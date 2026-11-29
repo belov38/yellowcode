@@ -1,5 +1,5 @@
 use std::{collections::HashSet, io::Write};
-use v8cont::{DataSource, EntrySpec, Format, V8Time, WriteOptions};
+use v8cont::{DataSource, V8Time};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -102,21 +102,6 @@ pub(crate) fn timestamp(value: &str, year_offset: i32) -> Result<V8Time, Error> 
     ))
 }
 
-struct SortedData<'a> {
-    source: &'a mut dyn DataSource,
-    indices: &'a [usize],
-}
-
-impl DataSource for SortedData<'_> {
-    fn write_data(&mut self, index: usize, out: &mut dyn Write) -> v8cont::Result<()> {
-        let original = self
-            .indices
-            .get(index)
-            .ok_or_else(|| v8cont::Error::LayoutMismatch("SQL CONFIG entry index".into()))?;
-        self.source.write_data(*original, out)
-    }
-}
-
 pub fn write_config(
     rows: &[ConfigRow],
     year_offset: i32,
@@ -134,7 +119,7 @@ pub fn write_config(
     }
     let mut names = HashSet::new();
     let mut entries = Vec::with_capacity(rows.len());
-    for (index, row) in rows.iter().enumerate() {
+    for row in rows {
         if row.name.is_empty() || !row.name.is_ascii() || row.name.as_bytes().contains(&0) {
             return Err(Error::Unsupported(
                 "empty, non-ASCII, or NUL-containing entry name",
@@ -148,28 +133,35 @@ pub fn write_config(
                 "multipart, attributed, or size-mismatched CONFIG entry",
             ));
         }
-        entries.push((
-            index,
-            EntrySpec {
-                name: row.name.clone(),
-                ctime: timestamp(&row.creation, year_offset)?,
-                mtime: timestamp(&row.modified, year_offset)?,
-                attrs: 0,
-                data_len: Some(row.stored_size),
-            },
-        ));
+        entries.push(cf_row(row, year_offset, 1)?);
     }
-    entries.sort_by(|a, b| a.1.name.cmp(&b.1.name));
-    let (indices, specs): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-    let mut sorted = SortedData {
-        source: data,
-        indices: &indices,
-    };
-    v8cont::write_container(
-        out,
-        &specs,
-        &mut sorted,
-        &WriteOptions::top_level(Format::F16),
-    )?;
-    Ok(())
+    config_rows::write_rows(&entries, data, out).map_err(Error::from_rows)
+}
+
+pub(crate) fn cf_row(
+    row: &ConfigRow,
+    year_offset: i32,
+    parts: usize,
+) -> Result<config_rows::Row, Error> {
+    Ok(config_rows::Row {
+        name: row.name.clone(),
+        creation: timestamp(&row.creation, year_offset)?,
+        modified: timestamp(&row.modified, year_offset)?,
+        size: row.stored_size,
+        parts,
+    })
+}
+
+impl Error {
+    pub(crate) fn from_rows(error: config_rows::Error) -> Self {
+        match error {
+            config_rows::Error::Invalid(reason) => Error::Invalid(reason),
+            config_rows::Error::Unsupported(reason) => Error::Unsupported(reason),
+            config_rows::Error::Container(error) => Error::Container(error),
+            config_rows::Error::Io(error) => Error::Container(v8cont::Error::Io(error)),
+            config_rows::Error::DynamicUpdate(_) | config_rows::Error::Main { .. } => {
+                Error::Invalid("unexpected configuration view")
+            }
+        }
+    }
 }

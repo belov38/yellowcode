@@ -27,6 +27,46 @@ macro_rules! examples {
 
 pub(crate) const EXAMPLES: &str = examples!();
 
+macro_rules! list_examples {
+    () => {
+        "\
+Примеры:
+  # Модули справочников подсистемы «Пользователи»
+  yellowcode config module list configuration.cf --kind Справочник --subsystem СтандартныеПодсистемы.Пользователи
+
+  # Все модули одного объекта: модули объекта, менеджера и форм
+  yellowcode config module list configuration.cf --path Документ.Счет
+
+  # Все модули в JSON
+  yellowcode config module list base --format json > modules.json"
+    };
+}
+
+const SHOW_EXAMPLES: &str = "\
+Примеры:
+  # Модуль объекта справочника
+  yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта
+
+  # Одна процедура с номерами строк
+  yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта --procedure ПередЗаписью -n
+
+  # Строки 100–160 модуля формы
+  yellowcode config module show configuration.cf Справочник.Пользователи.Форма.ФормаЭлемента.МодульФормы --lines 100:160
+
+  # Общий модуль целиком
+  yellowcode config module show backup.dt ОбщийМодуль.Пользователи > Пользователи.bsl";
+
+const OUTLINE_EXAMPLES: &str = "\
+Примеры:
+  # Процедуры и функции общего модуля
+  yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи
+
+  # То же в JSON
+  yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи --format json
+
+  # Затем текст одной из них
+  yellowcode config module show configuration.cf ОбщийМодуль.Пользователи --procedure ТекущийПользователь";
+
 const SOURCE_HELP: &str = "Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы";
 const MEMORY_LIMIT_HELP: &str =
     "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него";
@@ -39,7 +79,7 @@ pub(crate) enum Command {
         after_help = concat!(
             "Путь из списка принимают `yellowcode config module show` и `yellowcode config module outline`. Модули объектов внешних источников \
 данных не перечисляются и по путям модулей не адресуются.\n\n",
-            examples!()
+            list_examples!()
         )
     )]
     List {
@@ -54,7 +94,7 @@ pub(crate) enum Command {
     },
     #[command(
         about = "Текст модуля, целиком, по строкам или одна процедура",
-        after_help = EXAMPLES
+        after_help = SHOW_EXAMPLES
     )]
     Show {
         #[arg(help = SOURCE_HELP)]
@@ -90,7 +130,7 @@ pub(crate) enum Command {
     },
     #[command(
         about = "Процедуры и функции модуля с номерами строк",
-        after_help = EXAMPLES
+        after_help = OUTLINE_EXAMPLES
     )]
     Outline {
         #[arg(help = SOURCE_HELP)]

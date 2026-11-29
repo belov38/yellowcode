@@ -1,6 +1,6 @@
 use super::{
     BudgetMode, CONTROL_RESERVE, GIB, MIB, RawSettings, ResolvedPolicy, SettingSource,
-    SettingSources, caps, ceiling, history::Reduced,
+    SettingSources, caps, ceiling, history::Reduced, host_budget,
 };
 use crate::{Category, Limits, control::Target, discovery::Visibility};
 use std::fmt;
@@ -226,6 +226,8 @@ pub fn resolve(
         (size(raw, Field::Memory)?, BudgetMode::Explicit)
     } else if let Some(c) = envelope {
         (ceiling(c) / MIB * MIB, BudgetMode::Auto)
+    } else if let Some(ram) = reduced.physical_ceiling {
+        (host_budget(ram), BudgetMode::Host)
     } else {
         (GIB, BudgetMode::Fallback)
     };

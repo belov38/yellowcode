@@ -1,0 +1,9 @@
+exit 2
+--- stdout
+--- stderr
+error: the following required arguments were not provided:
+  --name <ИМЯ>
+
+Usage: yellowcode remote cfe --name <ИМЯ> --out <ФАЙЛ> <URL>
+
+For more information, try '--help'.

@@ -11,7 +11,7 @@ pub const PUBLIC: &[EnvVar] = &[
         about: "1 или true: отказ с кодом 4 командам, которые меняют данные (ib\u{a0}users\u{a0}create, edit, \
                 delete, clear-password, bak\u{a0}convert\u{a0}--server, remote\u{a0}call, \
                 remote\u{a0}create и remote\u{a0}write без\u{a0}--dry-run, remote\u{a0}form\u{a0}--command/--call, \
-                remote\u{a0}print\u{a0}--init-call, remote\u{a0}report\u{a0}--call/--init-call/--before/--variant); \
+                remote\u{a0}report\u{a0}--call/--before/--variant, --init-call любой команды remote); \
                 защита от ошибок, а не граница безопасности: переменную можно снять",
     },
     EnvVar {
@@ -47,6 +47,10 @@ pub const PUBLIC: &[EnvVar] = &[
     EnvVar {
         name: "YELLOWCODE_TRACE",
         about: "новый файл трассы bak\u{a0}convert\u{a0}--server без --trace",
+    },
+    EnvVar {
+        name: "YELLOWCODE_REMOTE_ANSWER_TIMEOUT",
+        about: "сколько секунд ждать ответа сервера без --answer-timeout (remote); 0 — без ограничения",
     },
     EnvVar {
         name: "YELLOWCODE_PLATFORM_RESOURCES",

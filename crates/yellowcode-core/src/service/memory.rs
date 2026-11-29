@@ -275,6 +275,7 @@ impl Context {
         let mode = match p.mode {
             BudgetMode::Auto => "auto",
             BudgetMode::Explicit => "explicit",
+            BudgetMode::Host => "host",
             BudgetMode::Fallback => "fallback",
         };
         (p.budget, mode, self.budget.clone())
@@ -331,6 +332,7 @@ impl Context {
         let mode = match p.mode {
             BudgetMode::Auto => "auto",
             BudgetMode::Explicit => "explicit",
+            BudgetMode::Host => "host",
             BudgetMode::Fallback => "fallback",
         };
         let visibility = match p.visibility {
@@ -352,6 +354,7 @@ impl Context {
             (self.sources.deployment, "deployment"),
             (self.sources.cgroup_v2, "cgroup_v2"),
             (self.sources.cgroup_v1, "cgroup_v1"),
+            (self.sources.job, "windows_job"),
             (self.sources.physical, "physical"),
         ];
         let mut any = false;

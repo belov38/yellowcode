@@ -30,6 +30,10 @@ bsl-compiler = { path = "../bsl-compiler" }
 bsl-prim = { path = "../bsl-prim", default-features = false }
 bsl-syntax = { path = "../bsl-syntax" }
 bsl-testhost = { path = "../bsl-testhost" }
+bsl-vm = { path = "../bsl-vm" }
+bsl-stdlib = { path = "../bsl-stdlib" }
+bsl-intl = { path = "../bsl-intl" }
+jiff = { version = "0.2", default-features = false, features = ["alloc", "std", "tz-system", "tzdb-bundle-platform"] }
 dtfile = { path = "../dtfile" }
 form-layout = { path = "../form-layout" }
 form-model = { path = "../form-model", features = ["mdconf"] }
@@ -41,6 +45,7 @@ memory-budget = { path = "../memory-budget" }
 query-console = { path = "../query-console" }
 onecd = { path = "../onecd", default-features = false }
 onec-client = { path = "../onec-client" }
+config-rows = { path = "../config-rows" }
 platform-catalog = { path = "../platform-catalog" }
 ui-style = { path = "../ui-style", features = ["font-files", "skin", "packages"] }
 v8cont = { path = "../v8cont" }

@@ -17,7 +17,7 @@ use crate::spreadsheet::{self, CellCount, Sheet, SheetChanges, SheetLimits};
 use crate::transport::{Response, TransportError};
 use crate::value::{EnumRef, Ref, Uuid, Value};
 use crate::wire::Wire;
-use crate::xml::{self, LoginInfo, XmlError};
+use crate::xml::{self, CallValues, LoginInfo, XmlError};
 
 pub const VERSION: &str = "8.5.1.1529";
 
@@ -85,6 +85,16 @@ pub enum SessionError {
     Sent { step: &'static str, error: String },
 }
 
+impl SessionError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            SessionError::Transport(TransportError::Timeout(_))
+                | SessionError::Native(crate::native::NativeError::Timeout(_))
+        )
+    }
+}
+
 pub trait RandomSource {
     fn fill(&mut self, buf: &mut [u8]) -> Result<(), SessionError>;
 }
@@ -96,6 +106,8 @@ impl RandomSource for OsRandom {
         getrandom::fill(buf).map_err(|e| SessionError::Random(e.to_string()))
     }
 }
+
+pub const KEYLESS_STEP: &str = "plain-text";
 
 #[derive(Debug, Clone)]
 pub struct Step {
@@ -250,6 +262,19 @@ type ComposedReport = (
 const ROWS_PER_REQUEST: usize = 1000;
 const DETAILS_PER_REQUEST: u32 = 1000;
 const GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn sent_if_timeout(e: SessionError) -> SessionError {
+    if e.is_timeout() {
+        SessionError::Sent {
+            step: "modules/call",
+            error: e.to_string(),
+        }
+    } else {
+        e
+    }
+}
+
+const LOGOUT_AFTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const GENERATION_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub struct Session<R: RandomSource = OsRandom> {
@@ -262,12 +287,14 @@ pub struct Session<R: RandomSource = OsRandom> {
     types: Option<Vec<u8>>,
     enum_texts: std::collections::HashMap<Uuid, Vec<String>>,
     steps: Vec<Step>,
+    keyless_noted: bool,
     pub(crate) version: String,
     auto_version: bool,
     sleep: fn(std::time::Duration),
     relogin: Option<Relogin>,
     relogins: u32,
     logging_in: bool,
+    timed_out: bool,
     started: Option<Prologue>,
     start_sent: bool,
 }
@@ -314,7 +341,7 @@ pub(crate) struct Prologue {
     pub(crate) conf: String,
     types: Option<Vec<u8>>,
     start_info: Vec<u8>,
-    defs: Vec<u8>,
+    pub(crate) defs: Vec<u8>,
     defs_cache: HttpCache,
 }
 
@@ -336,12 +363,14 @@ impl<R: RandomSource> Session<R> {
             types: None,
             enum_texts: Default::default(),
             steps: Vec::new(),
+            keyless_noted: false,
             version: VERSION.to_string(),
             auto_version: true,
             sleep: std::thread::sleep,
             relogin: None,
             relogins: 0,
             logging_in: false,
+            timed_out: false,
             started: None,
             start_sent: false,
         }
@@ -499,6 +528,18 @@ impl<R: RandomSource> Session<R> {
         }
     }
 
+    fn push_step(&mut self, step: Step) {
+        if !self.keyless_noted && self.tr.keyless() {
+            self.keyless_noted = true;
+            self.steps.push(Step {
+                name: KEYLESS_STEP,
+                status: 0,
+                ok: true,
+            });
+        }
+        self.steps.push(step);
+    }
+
     fn exchange_step(
         &mut self,
         name: &'static str,
@@ -511,7 +552,8 @@ impl<R: RandomSource> Session<R> {
         let resp = match self.tr.exchange(method, path, headers, body) {
             Ok(r) => r,
             Err(e) => {
-                self.steps.push(Step {
+                self.timed_out |= e.is_timeout();
+                self.push_step(Step {
                     name,
                     status: 0,
                     ok: false,
@@ -520,7 +562,7 @@ impl<R: RandomSource> Session<R> {
             }
         };
         let ok = accept.contains(&resp.status);
-        self.steps.push(Step {
+        self.push_step(Step {
             name,
             status: resp.status,
             ok,
@@ -540,7 +582,8 @@ impl<R: RandomSource> Session<R> {
         let resp = match self.tr.exchange_once(method, path, headers, body) {
             Ok(r) => r,
             Err(e) => {
-                self.steps.push(Step {
+                self.timed_out |= e.is_timeout();
+                self.push_step(Step {
                     name,
                     status: 0,
                     ok: false,
@@ -548,7 +591,7 @@ impl<R: RandomSource> Session<R> {
                 return Err(e);
             }
         };
-        self.steps.push(Step {
+        self.push_step(Step {
             name,
             status: resp.status,
             ok: accept.contains(&resp.status),
@@ -742,7 +785,7 @@ impl<R: RandomSource> Session<R> {
             Ok(Some(build)) if self.auto_version => self.version = build,
             Ok(_) => {}
             Err(e) => {
-                self.steps.push(Step {
+                self.push_step(Step {
                     name,
                     status: 0,
                     ok: false,
@@ -994,6 +1037,53 @@ impl<R: RandomSource> Session<R> {
         Self::decoded(&resp)
     }
 
+    pub fn server_module_members(
+        &mut self,
+        id: &ModuleId,
+    ) -> Result<Vec<crate::info::Member>, SessionError> {
+        let conf = self.config_version()?;
+        let body = self.module_defs(&conf, id.as_str())?;
+        Ok(crate::info::parse_members(&body)?)
+    }
+
+    pub fn server_module_call(
+        &mut self,
+        id: &ModuleId,
+        method: &str,
+        params: &[Value],
+    ) -> Result<CallValues, SessionError> {
+        let qid = percent_encode(id.as_str());
+        let call_body = body::zstd_compress(&xml::build_call_request(method, params)?);
+        let answer = self.call_once(
+            "modules/call",
+            &format!("/e1cib/modules/call?id={qid}"),
+            &call_body,
+        )?;
+        let sent = |error: String| SessionError::Sent {
+            step: "modules/call",
+            error,
+        };
+        let text = xml::value_text(&answer);
+        let doc = roxmltree::Document::parse(&text).map_err(|e| sent(e.to_string()))?;
+        let root = doc.root_element().tag_name();
+        if root.namespace() != Some(crate::answer::NS_WS) || root.name() != "response" {
+            return Err(sent(format!(
+                "the answer is <{}>, not a response",
+                root.name()
+            )));
+        }
+        xml::parse_call_result(&answer).map_err(|e| sent(e.to_string()))
+    }
+
+    pub(crate) fn config_version(&self) -> Result<String, SessionError> {
+        self.info
+            .as_ref()
+            .ok_or_else(|| SessionError::Protocol("not logged in".into()))?
+            .config
+            .clone()
+            .ok_or_else(|| SessionError::Protocol("login response had no config".into()))
+    }
+
     fn about(&mut self) -> Result<Vec<u8>, SessionError> {
         let h = self.headers("application/xml", false, false);
         let resp = self.step("about", "GET", "/e1cib/about", &h, &[], &[200])?;
@@ -1062,7 +1152,9 @@ impl<R: RandomSource> Session<R> {
             })?
         } else {
             let h = self.headers("application/xml", true, true);
-            let resp = self.step("modules/call", "POST", &path, &h, &call_body, &[200])?;
+            let resp = self
+                .step("modules/call", "POST", &path, &h, &call_body, &[200])
+                .map_err(sent_if_timeout)?;
             xml::parse_call_result(&Self::decoded(&resp)?)?
         };
         let (ret, params) = (values.ret, values.params);
@@ -1760,21 +1852,18 @@ impl<R: RandomSource> Session<R> {
         states: &mut Vec<String>,
     ) -> Result<(), SessionError> {
         let started = std::time::Instant::now();
-        let mut waited = std::time::Duration::ZERO;
-        let mut pause = POLL_FIRST;
+        let mut wait = report::Wait::new(POLL_FIRST, POLL_FACTOR, POLL_MAX, poll.timeout);
         let mut polls = 0usize;
         loop {
-            if waited.max(started.elapsed()) + pause > poll.timeout {
+            let Some(pause) = wait.next_pause(started.elapsed()) else {
                 return Err(ReportError::PollTimeout {
                     procedure: poll.procedure.to_string(),
                     seconds: poll.timeout.as_secs(),
                     calls: polls,
                 }
                 .into());
-            }
+            };
             (self.sleep)(pause);
-            waited += pause;
-            pause = pause.mul_f64(POLL_FACTOR).min(POLL_MAX);
             polls += 1;
             let (returned, changed) = self.form_call(
                 form,
@@ -1809,6 +1898,14 @@ impl<R: RandomSource> Session<R> {
             dcs::RefTypes::default()
         } else {
             dcs::RefTypes::new(&self.session_types("the values of the report settings")?)
+        };
+        let nested = dcs::nested_fields(dcs_form, opts.changes, opts.drilldown.map(|d| d.field));
+        let extended;
+        let dcs_form = if nested.is_empty() {
+            dcs_form
+        } else {
+            extended = self.with_nested_fields(dcs_form, &nested)?;
+            &extended
         };
         let mut edits = dcs::resolve(dcs_form, opts.changes, &types)?;
         if let Some(d) = opts.drilldown {
@@ -1855,6 +1952,34 @@ impl<R: RandomSource> Session<R> {
             Vec::new()
         };
         Ok((sheets, details, None))
+    }
+
+    fn with_nested_fields(
+        &mut self,
+        form: &dcs::DcsForm,
+        nested: &[(dcs::FieldUse, String)],
+    ) -> Result<dcs::DcsForm, SessionError> {
+        let report_type = form
+            .report_type
+            .clone()
+            .ok_or(dcs::DcsError::NoReportType)?;
+        let mut out = form.clone();
+        for (what, path) in nested {
+            let body = body::zstd_compress(&dcs::field_info_request(&report_type, *what, path));
+            let h = self.headers("application/xml", true, true);
+            let resp = self.step(
+                "dcs/getFieldInfo",
+                "POST",
+                dcs::FIELD_INFO,
+                &h,
+                &body,
+                &[200, 204],
+            )?;
+            if let Some(a) = dcs::read_field_info(&Self::decoded(&resp)?)? {
+                out.add_field(a);
+            }
+        }
+        Ok(out)
     }
 
     fn details_of(
@@ -1904,19 +2029,21 @@ impl<R: RandomSource> Session<R> {
         let mut answer = self.call_once("logForm/call", "/e1cib/logForm?cmd=call", &body)?;
         let mut sheets = self.sheets_of(&answer, limits)?;
         let started = std::time::Instant::now();
-        let mut waited = std::time::Duration::ZERO;
-        let mut pause = POLL_FIRST;
+        let mut wait = report::Wait::new(
+            POLL_FIRST,
+            POLL_FACTOR,
+            GENERATION_PAUSE_MAX,
+            GENERATION_TIMEOUT,
+        );
         while sheets.is_empty() && dcs::generating(&answer) {
-            if waited.max(started.elapsed()) + pause > GENERATION_TIMEOUT {
+            let Some(pause) = wait.next_pause(started.elapsed()) else {
                 return Err(dcs::DcsError::GenerationTimeout {
                     seconds: GENERATION_TIMEOUT.as_secs(),
                 }
                 .into());
-            }
+            };
             (self.sleep)(pause);
-            waited += pause;
-            pause = pause.mul_f64(POLL_FACTOR).min(GENERATION_PAUSE_MAX);
-            if started.elapsed() > GENERATION_TIMEOUT {
+            if !wait.may_call(started.elapsed()) {
                 return Err(dcs::DcsError::GenerationTimeout {
                     seconds: GENERATION_TIMEOUT.as_secs(),
                 }
@@ -2056,6 +2183,9 @@ impl<R: RandomSource> Session<R> {
     pub fn logout(&mut self) -> Result<(), SessionError> {
         if self.vrs.is_none() {
             return Ok(());
+        }
+        if self.timed_out {
+            self.tr.set_answer_timeout(Some(LOGOUT_AFTER_TIMEOUT));
         }
         let mut h = self.headers("*/*", true, false);
         h.push((

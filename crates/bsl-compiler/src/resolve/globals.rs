@@ -1,8 +1,8 @@
 use super::{Arity, GlobalLookup};
-use crate::app::AppNames;
+use crate::app::{AppNames, ContextValue};
 use crate::compat;
 use crate::ir::{Callee, GlobalRef, Place};
-use crate::options::CompileOptions;
+use crate::options::{CompileOptions, ModuleKind};
 use crate::sym::Sym;
 use bsl_prim::CompatMode;
 use bsl_syntax::ExecContext;
@@ -105,9 +105,17 @@ impl<'a> Platform<'a> {
     }
 }
 
+fn this_module_here(ctx: ExecContext) -> bool {
+    matches!(
+        ctx,
+        ExecContext::ThinClient | ExecContext::WebClient | ExecContext::ThickClientManaged
+    )
+}
+
 pub(crate) struct Globals<'a> {
     app: &'a dyn AppNames,
     module: &'a str,
+    kind: ModuleKind,
     platform: Platform<'a>,
 }
 
@@ -116,6 +124,7 @@ impl<'a> Globals<'a> {
         Globals {
             app: o.app,
             module: o.module_name,
+            kind: o.kind,
             platform: Platform::new(o),
         }
     }
@@ -124,8 +133,15 @@ impl<'a> Globals<'a> {
 impl GlobalLookup for Globals<'_> {
     fn value(&mut self, id: &Ident, sym: &Sym) -> Option<Place> {
         let name = id.name.as_str();
-        if self.app.context_value(self.module, name).is_some() {
-            return Some(Place::Context(sym.clone()));
+        match self.app.context_value(self.module, name) {
+            Some(ContextValue::Module(g)) if this_module_here(self.platform.ctx) => {
+                return Some(Place::Global(GlobalRef::App(g)));
+            }
+            Some(ContextValue::Module(_)) => {}
+            Some(ContextValue::ThisObject)
+                if self.kind == ModuleKind::Command && !self.platform.ctx.is_client() => {}
+            Some(_) => return Some(Place::Context(sym.clone())),
+            None => {}
         }
         let global = if let Some(g) = self.app.global_value(name, self.platform.ctx) {
             GlobalRef::App(g)

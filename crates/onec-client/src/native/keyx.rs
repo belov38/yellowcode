@@ -102,7 +102,7 @@ pub fn empty_answer_error(e: &EmptyAnswer<'_>) -> NativeError {
     } else {
         after.join(", then ")
     });
-    NativeError::Malformed(text)
+    NativeError::NoKeyMessage(text)
 }
 
 fn controls(pings: u64, signals: u64) -> String {

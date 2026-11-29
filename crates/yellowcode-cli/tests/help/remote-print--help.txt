@@ -16,6 +16,7 @@ Options:
       --ca-cert <PATH>              Доверять также сертификатам из этого файла PEM: корпоративный центр сертификации или самоподписанный сертификат сервера; можно повторять. Добавляются к встроенным корням, только для https://
       --server-version <ВЕРСИЯ>     Версия платформы, которую клиент сообщает серверу (например 8.3.27.2214); без неё — 8.5.1.1529, а вход, отклонённый из-за версии, повторяется один раз с версией сервера из ответа
       --worker <ХОСТ:ПОРТ>          Только /S: подключаться к рабочему процессу по этому адресу, а не по имени, которое назвал менеджер
+      --answer-timeout <СЕКУНДЫ>    Сколько ждать ответа сервера на каждый запрос, в секундах; 0 — без ограничения, как тонкий клиент ждёт серверный вызов. По умолчанию переменная YELLOWCODE_REMOTE_ANSWER_TIMEOUT, иначе 3600. Запрос без ответа в срок не повторяется: серверный вызов мог выполниться
       --form <ИМЯ_ФОРМЫ>            Полное имя формы, например ОбщаяФорма.ПечатьДокументов или Документ.Счет.Форма.ФормаПечати
       --param <ИМЯ=ЗНАЧЕНИЕ>        Параметр формы: имя и значение, как у remote call --param; для нескольких повторите флаг
       --param-json <ИМЯ=JSON>       Параметр формы: имя и значение в типизированном JSON, как у remote call --param-json
@@ -43,40 +44,12 @@ Options:
 Адрес https:// — соединение по TLS. Сертификат сервера проверяется всегда: по встроенным корням Mozilla (webpki-roots) и по сертификатам из файлов --ca-cert; отключить проверку нельзя.
 
 Примеры:
-  # Сводка сервера при входе без пользователя
-  yellowcode remote info http://127.0.0.1:28736
+  # Печатная форма счёта, как её открывает команда печати
+  yellowcode remote print http://server/base --user Администратор --password-env YC_PASSWORD --form ОбщаяФорма.ПечатьДокументов \
+    --param ИменаМакетов=Счет --param ИмяМенеджераПечати=Документ.Счет --param ПараметрыПечати=undef \
+    --ref 'ПараметрКоманды=Документ.Счет(<uuid>)'
 
-  # Параметры входа базы с пользователями, без входа и без пароля
-  yellowcode remote info http://server/base --auth-settings-only
-
-  # Метаданные под пользователем, пароль из переменной окружения YC_PASSWORD
-  yellowcode remote metadata http://server/base --user Администратор --password-env YC_PASSWORD
-
-  # Напрямую к кластеру (/S), без веб-публикации
-  yellowcode remote info 'Srvr="server:1541";Ref="base";' --user Администратор --password-env YC_PASSWORD
-
-  # Напрямую к ibsrv --direct-regport через туннель: рабочий процесс тоже через туннель
-  yellowcode remote info tcp://127.0.0.1:28730/base --worker 127.0.0.1:28731
-
-  # Веб-публикация по HTTPS с корпоративным центром сертификации
-  yellowcode remote info https://server/base --ca-cert corp-ca.pem
-
-  # Пароль из файла
-  yellowcode remote info http://server/base --user Администратор < password.txt
-
-  # Пользователь без пароля (в cmd: echo.| yellowcode remote info …)
-  printf '\n' | yellowcode remote info http://server/base --user Гость
-
-  # Вызвать экспортную функцию общего модуля с параметрами
-  yellowcode remote call http://server/base --call МойМодуль.МояФункция --param n:10 --param s:текст
-
-  # Записать тексты клиентских модулей в каталог
-  yellowcode remote modules http://server/base --out client-modules
-
-  # Вторая страница списка документов, по убыванию даты
-  yellowcode remote list http://server/base --object Документ.ПриходнаяНакладная --order 'Дата desc' --page 2
-
-  # Реквизиты формы отчёта, затем отчёт: серверная процедура формы с параметрами и её табличный документ
-  yellowcode remote report http://server/base --form Отчет.Остатки.Форма.ФормаОтчета
-  yellowcode remote report http://server/base --form Отчет.Остатки.Форма.ФормаОтчета --call СформироватьНаСервере --param d:2026-11-30T23:59:59 --format csv > report.csv
+  # Один табличный документ формы печати в CSV
+  yellowcode remote print http://server/base --user Администратор --password-env YC_PASSWORD --form Документ.Счет.Форма.ФормаПечати \
+    --ref 'Объекты=Документ.Счет(<uuid>)' --attribute ТабличныйДокумент --format csv > invoice.csv
 --- stderr

@@ -19,9 +19,6 @@ Options:
   -h, --help                         Print help
 
 Примеры:
-  # Модули справочников подсистемы «Пользователи»
-  yellowcode config module list configuration.cf --kind Справочник --subsystem СтандартныеПодсистемы.Пользователи
-
   # Модуль объекта справочника
   yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта
 
@@ -31,6 +28,6 @@ Options:
   # Строки 100–160 модуля формы
   yellowcode config module show configuration.cf Справочник.Пользователи.Форма.ФормаЭлемента.МодульФормы --lines 100:160
 
-  # Процедуры и функции общего модуля
-  yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи
+  # Общий модуль целиком
+  yellowcode config module show backup.dt ОбщийМодуль.Пользователи > Пользователи.bsl
 --- stderr

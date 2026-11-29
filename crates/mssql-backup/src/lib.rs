@@ -23,7 +23,7 @@ pub mod bak_record;
 pub mod bak_table;
 pub mod bak_values;
 pub mod config_cf;
-pub mod dynamic_update;
+pub use config_rows::dynamic_update;
 pub mod media;
 pub mod page_source;
 pub mod pages;

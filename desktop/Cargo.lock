@@ -674,6 +674,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "config-rows"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "brace",
+ "thiserror 2.0.21",
+ "v8cont",
+ "zraw",
+]
+
+[[package]]
 name = "cookie"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2503,6 +2514,7 @@ dependencies = [
  "bak-trace",
  "base64 0.22.1",
  "brace",
+ "config-rows",
  "dtfile",
  "getrandom 0.3.4",
  "ibschema",
@@ -2515,7 +2527,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "v8cont",
- "zraw",
 ]
 
 [[package]]
@@ -2881,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.31"
+version = "0.1.0-alpha.32"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -5922,16 +5933,21 @@ dependencies = [
  "base64 0.22.1",
  "brace",
  "bsl-compiler",
+ "bsl-intl",
  "bsl-prim",
+ "bsl-stdlib",
  "bsl-syntax",
  "bsl-testhost",
+ "bsl-vm",
  "clap",
  "code-console",
+ "config-rows",
  "dtfile",
  "form-layout",
  "form-model",
  "ibschema",
  "infobase",
+ "jiff",
  "libc",
  "mdconf",
  "memory-budget",

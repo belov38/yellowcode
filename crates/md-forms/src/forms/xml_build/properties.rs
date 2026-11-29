@@ -777,13 +777,9 @@ impl Builder<'_> {
         let path = self.data_path(xml::ctext(e, "DataPath", ""))?;
         let category = self
             .with_form_info(|info| {
-                info.resolve(&path).and_then(|(_, node)| node).map(|node| {
-                    if node.kind == crate::forms::ctx::NodeKind::Ts {
-                        "TabularSection".to_owned()
-                    } else {
-                        crate::forms::codecs_a::category(node.tname.as_deref())
-                    }
-                })
+                info.resolve(&path)
+                    .and_then(|(_, node)| node)
+                    .map(|node| crate::forms::codecs_a::node_category(&node))
             })?
             .flatten()
             .filter(|category| category != "none")

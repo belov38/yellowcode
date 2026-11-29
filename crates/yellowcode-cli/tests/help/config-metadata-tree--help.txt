@@ -19,8 +19,7 @@ Options:
       --format <FORMAT>              Формат вывода [default: json] [possible values: json, text]
   -h, --help                         Print help
 
-Пути к объектам — русские или английские имена через точку: Справочник.Номенклатура
-или Catalog.Номенклатура, реквизит — Справочник.Номенклатура.Реквизит.Артикул.
+Путь --path — русские или английские имена через точку: Справочник.Номенклатура или Catalog.Номенклатура.
 
 Примеры:
   # Всё дерево метаданных в JSON
@@ -29,12 +28,12 @@ Options:
   # Справочники и документы, два уровня, текстом
   yellowcode config metadata tree configuration.cf --kind Справочник,Документ --depth 2 --format text
 
+  # Объекты одной подсистемы
+  yellowcode config metadata tree configuration.cf --subsystem СтандартныеПодсистемы.Пользователи --depth 1 --format text
+
   # Один справочник с реквизитами и табличными частями
   yellowcode config metadata tree base --path Справочник.Контрагенты --depth 2 --format text
 
   # Плоский список узлов с parentId и depth
   yellowcode config metadata tree backup.dt --flat
-
-  # Свойства реквизита
-  yellowcode config metadata show configuration.cf Справочник.Контрагенты.Реквизит.ИНН --format text
 --- stderr

@@ -1,0 +1,293 @@
+use std::sync::Arc;
+
+use bsl_prim::{BslDate, Number, fold_name};
+use bsl_vm::{Arg, CallError, CallResult, Execution, Registry, Value};
+use platform_catalog::TypeIdx;
+
+use super::ui::{Got, arg, needs_answer, text};
+use super::{host_data, notify};
+
+const MODES: &[(&str, &[&str])] = &[
+    ("ДаНет", &["Да", "Нет"]),
+    ("ДаНетОтмена", &["Да", "Нет", "Отмена"]),
+    ("ОК", &["ОК"]),
+    ("ОКОтмена", &["ОК", "Отмена"]),
+    ("ПовторитьОтмена", &["Повторить", "Отмена"]),
+    (
+        "ПрерватьПовторитьПропустить",
+        &["Прервать", "Повторить", "Пропустить"],
+    ),
+];
+
+fn is_cancel(a: &str) -> bool {
+    matches!(fold_name(a.trim()).as_ref(), "cancel" | "отмена")
+}
+
+fn is_timeout(a: &str) -> bool {
+    matches!(fold_name(a.trim()).as_ref(), "timeout" | "таймаут")
+}
+
+fn return_codes() -> Option<TypeIdx> {
+    platform_catalog::catalog().find_type("КодВозвратаДиалога")
+}
+
+fn code(name: &str) -> Value {
+    return_codes()
+        .and_then(|t| bsl_stdlib::enums::client_enum_value(t, name))
+        .unwrap_or(Value::Undefined)
+}
+
+fn buttons(ex: &mut Execution, mode: &Value) -> CallResult<Vec<(Value, Vec<String>)>> {
+    if let Some(e) = bsl_stdlib::enums::as_enum_value(mode) {
+        let names = MODES
+            .iter()
+            .find(|(m, _)| *m == e.name_ru())
+            .map_or(&[][..], |(_, b)| *b);
+        let out = names
+            .iter()
+            .map(|n| {
+                let v = code(n);
+                let mut labels = vec![n.to_string()];
+                if let Some(en) = bsl_stdlib::enums::as_enum_value(&v) {
+                    labels.push(en.name_en().to_string());
+                }
+                (v, labels)
+            })
+            .collect();
+        return Ok(out);
+    }
+    if matches!(mode, Value::Object(_)) {
+        let count = ex.call_method(mode, "Количество", &mut [], true)?;
+        let n = match count {
+            Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+            _ => 0,
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut at = [Arg::Val(Value::Number(Number::from(i as i64)))];
+            let item = ex.call_method(mode, "Получить", &mut at, true)?;
+            let value = ex.get_member(&item, "Значение")?;
+            let shown = ex.get_member(&item, "Представление")?;
+            let mut labels = vec![ex.present(&shown)?.to_string_lossy()];
+            labels.push(ex.present(&value)?.to_string_lossy());
+            out.push((value, labels));
+        }
+        return Ok(out);
+    }
+    Ok(Vec::new())
+}
+
+fn journal(ex: &mut Execution, kind: &str, text: &str, answer: String, by: &str) {
+    super::flush_messages(ex);
+    if let Some(d) = host_data(ex) {
+        d.bridge
+            .borrow_mut()
+            .events
+            .push(onec_client::ClientEvent::Dialog {
+                kind: kind.to_string(),
+                text: text.to_string(),
+                answer,
+                by: by.to_string(),
+            });
+    }
+}
+
+fn got(ex: &mut Execution, kind: &str, text: &str, options: &str) -> CallResult<Got> {
+    let a = host_data(ex).and_then(|d| d.bridge.borrow_mut().ui.answer(text));
+    match a {
+        Some(g) => Ok(g),
+        None => {
+            let t = format!(
+                "{kind}: «{text}» needs an answer ({options}): --answer <answer> or --answer-for '<text>=<answer>'"
+            );
+            Err(CallError::Exc(needs_answer(ex, &t)))
+        }
+    }
+}
+
+fn question(ex: &mut Execution, kind: &str, args: &[Arg], first: usize) -> CallResult<Value> {
+    let text = text(ex, args, first)?;
+    let mode = arg(ex, args, first + 1)?;
+    let default = arg(ex, args, first + 3)?;
+    let buttons = buttons(ex, &mode)?;
+    let names: Vec<&str> = buttons
+        .iter()
+        .filter_map(|(_, l)| l.first().map(String::as_str))
+        .collect();
+    let options = names.join(", ");
+    let (value, by) = match got(ex, kind, &text, &options)? {
+        Got::Timeout => (code("Таймаут"), "timeout"),
+        Got::Default => {
+            let v = if matches!(default, Value::Undefined) {
+                buttons.first().map_or(Value::Undefined, |(v, _)| v.clone())
+            } else {
+                default
+            };
+            (v, "default")
+        }
+        Got::Answer { text: a, by } => {
+            let n = a.trim().parse::<usize>().ok();
+            let folded = fold_name(a.trim());
+            let hit = buttons.iter().enumerate().find(|(i, (_, labels))| {
+                n == Some(i + 1) || labels.iter().any(|l| fold_name(l) == folded)
+            });
+            match hit {
+                Some((_, (v, _))) => (v.clone(), by),
+                None if is_timeout(&a) => (code("Таймаут"), by),
+                None => {
+                    let t = format!(
+                        "{kind}: «{text}»: the answer {a:?} ({by}) is not a button of the question ({options}): give another one"
+                    );
+                    return Err(CallError::Exc(needs_answer(ex, &t)));
+                }
+            }
+        }
+    };
+    let shown = ex.present(&value)?.to_string_lossy();
+    journal(ex, kind, &text, shown, by);
+    Ok(value)
+}
+
+#[derive(Clone, Copy)]
+enum Input {
+    Number,
+    Text,
+    Date,
+    Value,
+}
+
+impl Input {
+    fn what(self) -> &'static str {
+        match self {
+            Input::Number => "a number",
+            Input::Text => "a string",
+            Input::Date => "a date: YYYY-MM-DD or YYYY-MM-DDThh:mm:ss",
+            Input::Value => "a value as --param: n:, d:, b:, s:…",
+        }
+    }
+}
+
+fn date_of(a: &str) -> Option<BslDate> {
+    let digits: String = a.chars().filter(char::is_ascii_digit).collect();
+    let part = |r: std::ops::Range<usize>| digits.get(r).and_then(|d| d.parse::<u32>().ok());
+    if digits.len() != 8 && digits.len() != 14 {
+        return None;
+    }
+    let (h, mi, s) = if digits.len() == 14 {
+        (part(8..10)?, part(10..12)?, part(12..14)?)
+    } else {
+        (0, 0, 0)
+    };
+    BslDate::from_parts(part(0..4)?, part(4..6)?, part(6..8)?, h, mi, s)
+}
+
+fn entered(ex: &mut Execution, input: Input, a: &str) -> Option<Value> {
+    match input {
+        Input::Number => Number::parse(&a.trim().replace(',', ".")).map(Value::Number),
+        Input::Text => Some(Value::from(a.strip_prefix("s:").unwrap_or(a))),
+        Input::Date => date_of(a.strip_prefix("d:").unwrap_or(a)).map(Value::Date),
+        Input::Value => {
+            let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
+            super::super::parse_param(a)
+                .ok()
+                .map(|v| super::values::to_vm(&v, ty))
+        }
+    }
+}
+
+fn input(
+    ex: &mut Execution,
+    kind: &str,
+    input: Input,
+    current: Value,
+    prompt: &str,
+) -> CallResult<Option<Value>> {
+    let (value, by) = match got(ex, kind, prompt, input.what())? {
+        Got::Timeout => (None, "timeout"),
+        Got::Default => (Some(current), "default"),
+        Got::Answer { text: a, by } if is_cancel(&a) || is_timeout(&a) => (None, by),
+        Got::Answer { text: a, by } => match entered(ex, input, &a) {
+            Some(v) => (Some(v), by),
+            None => {
+                let t = format!(
+                    "{kind}: «{prompt}»: the answer {a:?} ({by}) is not {}: give another one",
+                    input.what()
+                );
+                return Err(CallError::Exc(needs_answer(ex, &t)));
+            }
+        },
+    };
+    let shown = match &value {
+        Some(v) => ex.present(v)?.to_string_lossy(),
+        None => "(cancelled)".to_string(),
+    };
+    journal(ex, kind, prompt, shown, by);
+    Ok(value)
+}
+
+fn modal_input(ex: &mut Execution, args: &mut [Arg], kind: &str, i: Input) -> CallResult<Value> {
+    let current = arg(ex, args, 0)?;
+    let prompt = text(ex, args, 1)?;
+    match input(ex, kind, i, current, &prompt)? {
+        Some(v) => {
+            if let Some(Arg::Place(p)) = args.first() {
+                p.clone().set(ex, v)?;
+            }
+            Ok(Value::Bool(true))
+        }
+        None => Ok(Value::Bool(false)),
+    }
+}
+
+fn shown_input(ex: &mut Execution, args: &mut [Arg], kind: &str, i: Input) -> CallResult<Value> {
+    let callback = super::platform::callback_arg(ex, args, 0)?;
+    let current = arg(ex, args, 1)?;
+    let prompt = text(ex, args, 2)?;
+    let v = input(ex, kind, i, current, &prompt)?.unwrap_or(Value::Undefined);
+    notify::run(ex, &callback, v)?;
+    Ok(Value::Undefined)
+}
+
+fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
+    let c = platform_catalog::catalog();
+    let taken = reg.global_fn_names().contains(&fold_name(ru).to_string());
+    if let (Some(m), false) = (c.find_global_method(ru), taken) {
+        let en = m.info.name_en.clone();
+        reg.global_fn(ru, &en, f);
+    }
+}
+
+pub(super) fn register(reg: &mut Registry) {
+    add(
+        reg,
+        "Вопрос",
+        Arc::new(|ex, args| question(ex, "Вопрос", args, 0)),
+    );
+    add(
+        reg,
+        "ПоказатьВопрос",
+        Arc::new(|ex, args| {
+            let callback = super::platform::callback_arg(ex, args, 0)?;
+            let v = question(ex, "ПоказатьВопрос", args, 1)?;
+            notify::run(ex, &callback, v)?;
+            Ok(Value::Undefined)
+        }),
+    );
+    for (modal, shown, i) in [
+        ("ВвестиЧисло", "ПоказатьВводЧисла", Input::Number),
+        ("ВвестиСтроку", "ПоказатьВводСтроки", Input::Text),
+        ("ВвестиДату", "ПоказатьВводДаты", Input::Date),
+        ("ВвестиЗначение", "ПоказатьВводЗначения", Input::Value),
+    ] {
+        add(
+            reg,
+            modal,
+            Arc::new(move |ex, args| modal_input(ex, args, modal, i)),
+        );
+        add(
+            reg,
+            shown,
+            Arc::new(move |ex, args| shown_input(ex, args, shown, i)),
+        );
+    }
+}

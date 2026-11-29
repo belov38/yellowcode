@@ -10,6 +10,7 @@ use crate::object::{
     Asked, Cell, ObjectData, ObjectError, form_key, implied_type, main_of, object_of, parse_ref,
     type_of_id, uo_children,
 };
+use crate::record::{RecordAddress, register_of};
 use crate::session::{RandomSource, Session, SessionError};
 use crate::value::{Date, Decimal, EnumRef, NS_CONFIG, NS_CORE, NS_XS, Ref, TypeName, Uuid, Value};
 use crate::xml::{self, escape_attr, escape_text};
@@ -61,6 +62,7 @@ pub enum WriteMode {
 pub enum Target {
     New(String),
     Existing(Ref),
+    Record(RecordAddress),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +71,7 @@ pub struct WriteRequest {
     pub change: ObjectChange,
     pub mode: WriteMode,
     pub dry_run: bool,
+    pub delete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +97,14 @@ pub enum Outcome {
         code: Option<String>,
         data_version: Option<String>,
         presentation: String,
+    },
+    RecordWritten {
+        record: RecordAddress,
+        presentation: String,
+    },
+    RecordDeleted {
+        record: RecordAddress,
+        link: String,
     },
     Refused {
         reason: Option<String>,
@@ -156,17 +167,46 @@ pub fn new_object_ref(name: &str) -> Result<Ref, String> {
     parse_ref(&format!("cfg:{local}({})", zero())).map_err(|_| bad())
 }
 
-struct RawForm {
+pub(crate) struct RawForm {
     namespaces: Vec<(String, String)>,
     fid: String,
     form_id: String,
     fover: Option<String>,
-    values: Vec<String>,
+    pub(crate) values: Vec<String>,
     tables: Vec<Option<RawTable>>,
     prms: String,
     dd: String,
     attributes: usize,
     main_at: usize,
+}
+
+impl RawForm {
+    pub(crate) fn call_body(&self, params: &str, ops: usize, fields: &str) -> String {
+        let ns: String = self
+            .namespaces
+            .iter()
+            .map(|(p, u)| format!(" xmlns:{p}=\"{}\"", escape_attr(u)))
+            .collect();
+        let root = if self.attributes > 1 {
+            format!(" fields=\"{}\"", self.main_at)
+        } else {
+            String::new()
+        };
+        let fover = self.fover.as_ref().map_or(String::new(), |f| {
+            format!("<fover>{}</fover>", escape_text(f))
+        });
+        format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\"{ns}><rKey>{}</rKey>\
+             <id>{}</id><fid>{}</fid>{fover}<prm xmlns:m=\"{NS_MODULES}\" name=\"controller::write\">{params}</prm>\
+             <pchs sinDesc=\"0\" sin=\"{}\" seq=\"{ops}\"><uo:structure{root}>{fields}</uo:structure></pchs>{}{}</request>",
+            escape_text(&self.fid.to_uppercase()),
+            escape_text(&self.form_id),
+            escape_text(&self.fid),
+            usize::from(ops > 0),
+            self.prms,
+            self.dd,
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -224,7 +264,7 @@ fn raw_table(text: &str, n: Node) -> Result<RawTable, ObjectError> {
     })
 }
 
-fn raw_form(body: &[u8], data: &FormData) -> Result<RawForm, ObjectError> {
+pub(crate) fn raw_form(body: &[u8], data: &FormData) -> Result<RawForm, ObjectError> {
     let text = xml::value_text(body);
     let doc = Document::parse(&text).map_err(|e| shape(format!("logForm/query: {e}")))?;
     let root = doc.root_element();
@@ -1128,32 +1168,7 @@ fn plan(
         let list: Vec<String> = at.iter().map(usize::to_string).collect();
         format!("<uo:v fields=\"{}\">{body}</uo:v>", list.join(" "))
     };
-    let ns: String = raw
-        .namespaces
-        .iter()
-        .map(|(p, u)| format!(" xmlns:{p}=\"{}\"", escape_attr(u)))
-        .collect();
-    let root = if raw.attributes > 1 {
-        format!(" fields=\"{}\"", raw.main_at)
-    } else {
-        String::new()
-    };
-    let fover = raw.fover.as_ref().map_or(String::new(), |f| {
-        format!("<fover>{}</fover>", escape_text(f))
-    });
-    let body = format!(
-        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\"{ns}><rKey>{}</rKey>\
-         <id>{}</id><fid>{}</fid>{fover}<prm xmlns:m=\"{NS_MODULES}\" name=\"controller::write\">{}</prm>\
-         <pchs sinDesc=\"0\" sin=\"{}\" seq=\"{}\"><uo:structure{root}>{fields}</uo:structure></pchs>{}{}</request>",
-        escape_text(&raw.fid.to_uppercase()),
-        escape_text(&raw.form_id),
-        escape_text(&raw.fid),
-        params_xml(document_mode),
-        usize::from(ops > 0),
-        ops,
-        raw.prms,
-        raw.dd,
-    );
+    let body = raw.call_body(&params_xml(document_mode), ops, &fields);
     Ok(Plan {
         body,
         changes,
@@ -1162,7 +1177,7 @@ fn plan(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Answer {
+pub(crate) enum Answer {
     Done {
         ret: bool,
         presentation: String,
@@ -1196,7 +1211,7 @@ fn exception_text(root: Node) -> String {
     out.join("; ")
 }
 
-fn read_answer(status: u16, body: &[u8]) -> Result<Answer, ObjectError> {
+pub(crate) fn read_answer(status: u16, body: &[u8]) -> Result<Answer, ObjectError> {
     let text = xml::value_text(body);
     let bad = |what: String| ObjectError::WriteAnswer(what);
     let doc = Document::parse(&text).map_err(|e| bad(format!("HTTP {status}: {e}")))?;
@@ -1231,7 +1246,15 @@ fn read_answer(status: u16, body: &[u8]) -> Result<Answer, ObjectError> {
         .ok_or_else(|| bad("ret is not a boolean".to_string()))?;
     let presentation = child(prm, NS_MODULES, "param")
         .last()
-        .and_then(|p| p.text())
+        .and_then(|p| {
+            p.descendants()
+                .find(|n| {
+                    n.is_element()
+                        && n.tag_name().namespace() == Some(NS_CORE)
+                        && n.tag_name().name() == "presentation"
+                })
+                .map_or_else(|| p.text(), |n| n.text())
+        })
         .unwrap_or("")
         .to_string();
     let mut values = Vec::new();
@@ -1346,9 +1369,18 @@ fn outcome_of(answer: Answer, data: &FormData, r: &Ref) -> Result<Outcome, Objec
 impl<R: RandomSource> Session<R> {
     pub fn write_object(&mut self, w: &WriteRequest) -> Result<WriteResult, SessionError> {
         let (r, new) = match &w.target {
+            Target::New(name) if register_of(name).is_some() => return self.write_record(w),
+            Target::Record(_) => return self.write_record(w),
             Target::New(name) => (new_object_ref(name).map_err(ObjectError::Change)?, true),
             Target::Existing(r) => (r.clone(), false),
         };
+        if w.delete {
+            return Err(ObjectError::Change(
+                "only a record of a register is deleted (an object is marked for deletion)"
+                    .to_string(),
+            )
+            .into());
+        }
         let kind = kind_of(&r);
         if kind == Kind::Plain && w.mode != WriteMode::Default {
             return Err(
@@ -1420,7 +1452,27 @@ impl<R: RandomSource> Session<R> {
         if w.dry_run {
             return Ok(result);
         }
-        let req = body::zstd_compress(p.body.as_bytes());
+        let sent = |e: String| SessionError::from(ObjectError::WriteSent(e));
+        let (status, decoded) = self.send_write(&p.body)?;
+        let answer = read_answer(status, &decoded).map_err(|e| sent(e.to_string()))?;
+        let asked_messages = match &answer {
+            Answer::Done { .. } => true,
+            Answer::Exception { reason, .. } => reason.as_deref() == Some("-52"),
+        };
+        result.outcome = outcome_of(answer, &data, r).map_err(|e| sent(e.to_string()))?;
+        if asked_messages {
+            match self.user_messages() {
+                Ok(m) => result.messages = m,
+                Err(e) => result
+                    .warnings
+                    .push(format!("the messages to the user were not read: {e}")),
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn send_write(&mut self, body: &str) -> Result<(u16, Vec<u8>), SessionError> {
+        let req = body::zstd_compress(body.as_bytes());
         let h = self.headers("application/xml", true, true);
         let sent = |e: String| SessionError::from(ObjectError::WriteSent(e));
         let resp = self
@@ -1438,21 +1490,7 @@ impl<R: RandomSource> Session<R> {
             return Err(sent(format!("HTTP {status}")));
         }
         let decoded = Self::decoded(&resp).map_err(|e| sent(e.to_string()))?;
-        let answer = read_answer(status, &decoded).map_err(|e| sent(e.to_string()))?;
-        let asked_messages = match &answer {
-            Answer::Done { .. } => true,
-            Answer::Exception { reason, .. } => reason.as_deref() == Some("-52"),
-        };
-        result.outcome = outcome_of(answer, &data, r).map_err(|e| sent(e.to_string()))?;
-        if asked_messages {
-            match self.user_messages() {
-                Ok(m) => result.messages = m,
-                Err(e) => result
-                    .warnings
-                    .push(format!("the messages to the user were not read: {e}")),
-            }
-        }
-        Ok(result)
+        Ok((status, decoded))
     }
 
     pub(crate) fn user_messages(&mut self) -> Result<Vec<UserMessage>, SessionError> {

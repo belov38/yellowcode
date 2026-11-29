@@ -7,6 +7,7 @@ use std::{
 use crate::config_cf::{self, CfOptions, CfView, ConfigRow};
 use crate::dynamic_update::{self, Summary};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use config_rows::{Table, Tables, View};
 use serde::Deserialize;
 use v8cont::V8Time;
 
@@ -421,21 +422,6 @@ impl Builder {
     }
 }
 
-struct AppliedData<'a> {
-    spool: &'a mut Spool,
-    data: Vec<usize>,
-}
-
-impl v8cont::DataSource for AppliedData<'_> {
-    fn write_data(&mut self, index: usize, out: &mut dyn Write) -> v8cont::Result<()> {
-        let staged = *self
-            .data
-            .get(index)
-            .ok_or_else(|| v8cont::Error::LayoutMismatch("CONFIG entry index".into()))?;
-        v8cont::DataSource::write_data(&mut *self.spool, staged, out)
-    }
-}
-
 impl Spool {
     pub fn write_cf_stored(&mut self, out: &mut dyn Write) -> Result<(), Error> {
         self.write_cf_with(
@@ -453,24 +439,25 @@ impl Spool {
         out: &mut dyn Write,
     ) -> Result<Option<Summary>, Error> {
         self.refuse_storage_references()?;
-        let applied = match options.view {
-            CfView::Stored => None,
-            CfView::Applied => self.plan_applied_view()?,
+        let view = match options.view {
+            CfView::Stored => View::Stored,
+            CfView::Applied => View::Database,
         };
-        let Some(applied) = applied else {
-            let metadata = self.rows.clone();
-            config_cf::write_config(&metadata, self.year_offset, self, out)?;
-            return Ok(None);
+        let rows = self
+            .rows
+            .iter()
+            .zip(&self.entry_parts)
+            .map(|(row, &parts)| config_cf::cf_row(row, self.year_offset, parts))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tables = Tables {
+            config: &rows,
+            config_save: &[],
         };
-        let (rows, data) = self.applied_rows(&applied)?;
-        let year_offset = self.year_offset;
-        config_cf::write_config(
-            &rows,
-            year_offset,
-            &mut AppliedData { spool: self, data },
-            out,
-        )?;
-        Ok(Some(applied.summary))
+        config_rows::write_cf(tables, view, &mut StagedRows(self), out).map_err(|error| match error
+        {
+            config_rows::Error::DynamicUpdate(error) => Error::DynamicUpdate(error),
+            other => Error::Cf(config_cf::Error::from_rows(other)),
+        })
     }
 
     fn refuse_storage_references(&mut self) -> Result<(), Error> {
@@ -532,30 +519,6 @@ impl Spool {
         Ok(dynamic_update::plan(&entries, &mut read)?)
     }
 
-    fn applied_rows(
-        &self,
-        applied: &dynamic_update::Applied,
-    ) -> Result<(Vec<ConfigRow>, Vec<usize>), Error> {
-        let mut rows = Vec::with_capacity(applied.entries.len());
-        let mut data = Vec::with_capacity(applied.entries.len());
-        for placed in &applied.entries {
-            let (Some(meta), Some(source)) =
-                (self.rows.get(placed.meta), self.rows.get(placed.data))
-            else {
-                return Err(Error::Invalid("entry index"));
-            };
-            let mut row = meta.clone();
-            if let Some(name) = &placed.name {
-                row.name.clone_from(name);
-            }
-            row.data_size = source.stored_size;
-            row.stored_size = source.stored_size;
-            rows.push(row);
-            data.push(placed.data);
-        }
-        Ok((rows, data))
-    }
-
     pub fn reader(&mut self, index: usize) -> Result<io::Take<&mut File>, Error> {
         let offset = *self
             .offsets
@@ -600,5 +563,16 @@ impl v8cont::DataSource for Spool {
             ));
         }
         Ok(())
+    }
+}
+
+struct StagedRows<'a>(&'a mut Spool);
+
+impl config_rows::RowSource for StagedRows<'_> {
+    fn write_row(&mut self, table: Table, index: usize, out: &mut dyn Write) -> v8cont::Result<()> {
+        if table != Table::Config {
+            return Err(v8cont::Error::LayoutMismatch("CONFIG entry table".into()));
+        }
+        v8cont::DataSource::write_data(&mut *self.0, index, out)
     }
 }

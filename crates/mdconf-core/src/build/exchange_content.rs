@@ -79,9 +79,11 @@ impl<'a> Prepared<'a> {
 
 fn flag_positions(root: &Node) -> std::result::Result<HashMap<Guid, usize>, &'static str> {
     let list = root.as_list().ok_or("source is not a list")?;
-    if list.first().and_then(Node::as_atom) != Some("2") {
-        return Err("unsupported source version or token type");
-    }
+    let tail_allowed = match list.first().and_then(Node::as_atom) {
+        Some("2") => true,
+        Some("1") => false,
+        _ => return Err("unsupported source version or token type"),
+    };
     let n = list
         .get(1)
         .and_then(Node::as_atom)
@@ -107,7 +109,7 @@ fn flag_positions(root: &Node) -> std::result::Result<HashMap<Guid, usize>, &'st
     }
     match list.get(2 + 2 * n..).unwrap_or_default() {
         [] => {}
-        [x] if x.as_atom() == Some("0") => {}
+        [x] if tail_allowed && x.as_atom() == Some("0") => {}
         _ => return Err("unsupported source tail"),
     }
     Ok(positions)

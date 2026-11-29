@@ -1,0 +1,6 @@
+exit 2
+--- stdout
+--- stderr
+error: invalid value '1h' for '--dump-timeout <СЕКУНДЫ>': not a wait in seconds: "1h" (a whole number up to 604800, 0: no limit)
+
+For more information, try '--help'.

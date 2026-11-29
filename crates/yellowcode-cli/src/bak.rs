@@ -8,7 +8,25 @@ pub(crate) const SUMMARY: &str = "Копия восстанавливается 
 совместимости 8.3.14–8.5.1, копии которых записаны платформой 8.5.1; что не поддерживается, команда отклоняет и называет \
 причину; приёмка DT и 1CD текущей сборки не закончена (в ответе \"experimental\": true). Разностные, журнальные, шифрованные \
 (в том числе TDE), составные и повреждённые копии отклоняются до восстановления. Проверено только на SQL Server 2022. \
-Подробности: yellowcode bak convert --help и https://yellowcode.dev/guide/bak-convert/";
+Подробности: yellowcode bak convert --help и https://yellowcode.dev/guide/bak-convert/
+
+Примеры:
+  # Разобрать файл копии без SQL Server
+  yellowcode bak inspect base.bak
+
+  # CF прямо из файла копии, без SQL Server
+  yellowcode bak convert base.bak --to cf --output base.cf
+
+  # DT через SQL Server в Docker на той же машине; каталог с копией смонтирован в контейнер как /backup
+  SQLCMDPASSWORD='<пароль>' yellowcode bak convert /backup/base.bak --server 127.0.0.1 --user sa --trust-server-certificate --to dt --output base.dt";
+
+const INSPECT_EXAMPLES: &str = "\
+Файл читается прямо, без SQL Server; выводятся размер файла, области данных, число страниц SQL и размер журнала, \
+который не воспроизведён.
+
+Примеры:
+  yellowcode bak inspect base.bak
+  yellowcode bak inspect 'D:\\Backup\\base.bak'";
 
 fn parse_backup_set(value: &str) -> Result<u32, String> {
     let position = value
@@ -30,7 +48,10 @@ pub(crate) enum Format {
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    #[command(about = "Проверить структуру резервной копии без её восстановления")]
+    #[command(
+        about = "Проверить структуру резервной копии без её восстановления",
+        after_help = INSPECT_EXAMPLES
+    )]
     Inspect {
         #[arg(help = "Файл резервной копии MS SQL Server")]
         source: PathBuf,

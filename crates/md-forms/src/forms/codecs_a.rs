@@ -53,10 +53,17 @@ pub(crate) fn category(tname: Option<&str>) -> String {
 }
 
 pub(crate) fn table_cat(fc: &mut FormCtx<'_>, item: &Item) -> String {
-    match fc.info.item_node(item) {
-        None => "none".to_string(),
-        Some(n) if n.kind == NodeKind::Ts => "TabularSection".to_string(),
-        Some(n) => category(n.tname.as_deref()),
+    fc.info
+        .item_node(item)
+        .map_or_else(|| "none".to_string(), |n| node_category(&n))
+}
+
+pub(crate) fn node_category(n: &super::ctx::PathNode) -> String {
+    let std_table = n.kind == NodeKind::Std && super::ctx::is_std_table_type(n.tname.as_deref());
+    if n.kind == NodeKind::Ts || std_table {
+        "TabularSection".to_string()
+    } else {
+        category(n.tname.as_deref())
     }
 }
 
@@ -646,6 +653,14 @@ pub(crate) fn std_cmd<'t>(tables: TableView<'t>, key: &str) -> Py<Option<&'t str
     Ok(cmd.get(key).and_then(JsonRef::as_str))
 }
 
+fn any_std_cmd(tables: TableView<'_>, g: &str) -> Py<bool> {
+    let cmd = tables.misc.get("cmd").ok_or(Raised)?;
+    let keys = cmd.as_object().ok_or(Raised)?;
+    Ok(keys
+        .keys()
+        .any(|k| k.rsplit_once('|').is_some_and(|(_, id)| id == g)))
+}
+
 pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> {
     let Some(l) = v.as_list() else {
         return Ok(None);
@@ -681,9 +696,10 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
                     || fc.info.form.head().get(5).and_then(Node::as_i64) == Some(1)
             })
             .map(|nm| format!("Form.StandardCommand.{nm}"));
-        let literal = fc.info.owner.is_some_and(|o| {
-            o.starts_with("ExternalDataProcessor.") || o.starts_with("ExternalReport.")
-        }) && brace::Guid::parse(&g).is_some();
+        let literal = brace::Guid::parse(&g).is_some()
+            && (fc.info.owner.is_some_and(|o| {
+                o.starts_with("ExternalDataProcessor.") || o.starts_with("ExternalReport.")
+            }) || !any_std_cmd(fc.tables(), &g)?);
         return Ok(known.or_else(|| literal.then(|| format!("0:{g}"))));
     }
     let Some(it) = item_by_id(fc, &k) else {

@@ -8,14 +8,15 @@ use crate::dcs;
 use crate::formdescr::{FormData, FormField, FormTable, NS_UO, Slot, collection_columns};
 use crate::info::MemberKind;
 use crate::metadata::MdType;
-use crate::modules::{FormMethod, ModuleId, ModulesError, parse_form_module_ids};
+use crate::modules::{self, FormMethod, ModuleDef, ModuleId, ModulesError, parse_form_module_ids};
 use crate::object::{Cell, ObjectError, ObjectTable, cell, form_key, implied_type, uo_children};
 use crate::report::{self, FormAttribute, OpenedForm};
 use crate::session::{RandomSource, Session, SessionError};
 use crate::tabular::ValueList;
 use crate::value::{NS_CORE, Ref, TypeName, Value};
 use crate::write::{
-    Input, ObjectChange, UserMessage, field_value, named, same_name, settable, table_xml, value_xml,
+    Assign, Input, ObjectChange, UserMessage, field_value, named, same_name, settable, table_xml,
+    value_xml,
 };
 use crate::xml::{self, escape_attr};
 
@@ -182,6 +183,8 @@ pub struct Called {
     pub method: String,
     pub place: MethodPlace,
     pub command: Option<String>,
+    pub client: bool,
+    pub params: Vec<Value>,
     pub set: Vec<SetValue>,
     pub outcome: CallOutcome,
     pub messages: Vec<UserMessage>,
@@ -198,6 +201,8 @@ pub struct FormView {
     pub commands: Vec<FormCommand>,
     pub opening_messages: Vec<UserMessage>,
     pub calls: Vec<Called>,
+    pub clients: Vec<ClientRun>,
+    pub runs: Vec<Ran>,
     pub refused: Option<String>,
     pub not_run: Vec<String>,
     pub warnings: Vec<String>,
@@ -901,6 +906,7 @@ fn table_of(
                 FormTable {
                     field: st.attrs[i].attribute.field.clone(),
                     columns: columns.clone(),
+                    item: String::new(),
                 },
                 st.attrs[i].attribute.field.display_name().to_string(),
             )),
@@ -1105,7 +1111,9 @@ fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
     if status != 200 {
         return Err(shape(CALL, format!("HTTP {status} without an exception")));
     }
-    if root.tag_name().namespace() != Some(NS_WS) {
+    if root.tag_name().namespace() != Some(NS_WS)
+        || !matches!(root.tag_name().name(), "request" | "response")
+    {
         return Err(shape(
             CALL,
             format!("the root is <{}>", root.tag_name().name()),
@@ -1465,11 +1473,316 @@ fn step_text(a: &FormAction) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ran {
+    Call(usize),
+    Client(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientEvent {
+    Call(usize),
+    Module {
+        module: String,
+        method: String,
+        ret: Option<Value>,
+        failed: Option<String>,
+    },
+    Output {
+        kind: String,
+        text: String,
+    },
+    Dialog {
+        kind: String,
+        text: String,
+        answer: String,
+        by: String,
+    },
+    Form {
+        what: String,
+        form: usize,
+        name: String,
+        detail: Option<String>,
+    },
+    FormCall {
+        form: usize,
+        call: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientOutcome {
+    Done,
+    Failed {
+        text: String,
+        module: String,
+        line: u32,
+    },
+    Refused {
+        text: String,
+        module: Option<String>,
+        line: Option<u32>,
+    },
+    Unknown(String),
+    NeedsAnswer {
+        text: String,
+        module: Option<String>,
+        line: Option<u32>,
+    },
+    Unsupported {
+        text: String,
+        module: String,
+        line: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientRun {
+    pub command: String,
+    pub handler: String,
+    pub events: Vec<ClientEvent>,
+    pub pending: Vec<SetValue>,
+    pub outcome: ClientOutcome,
+    pub forms: Vec<FormView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormEvent {
+    OnOpen,
+    BeforeClose,
+    OnClose,
+    ChoiceProcessing,
+    NotificationProcessing,
+}
+
+impl FormEvent {
+    const IDS: [(&'static str, FormEvent); 5] = [
+        ("3ccc650e-f631-4cae-8e33-3eaac610b5f9", FormEvent::OnOpen),
+        (
+            "52dbb775-1631-4fd5-8c55-1615b5881dac",
+            FormEvent::BeforeClose,
+        ),
+        ("ca21cd18-35b2-4281-b5c8-016ecc8da8ac", FormEvent::OnClose),
+        (
+            "1d632984-de3c-4b4b-ad9f-d69682a10182",
+            FormEvent::ChoiceProcessing,
+        ),
+        (
+            "3699f6a3-9a2a-4c82-a775-6ff4824a08ca",
+            FormEvent::NotificationProcessing,
+        ),
+    ];
+
+    fn of_id(id: &str) -> Option<FormEvent> {
+        Self::IDS
+            .iter()
+            .find(|(i, _)| i.eq_ignore_ascii_case(id))
+            .map(|(_, e)| *e)
+    }
+}
+
+pub fn read_form_events(body: &[u8]) -> Result<Vec<(FormEvent, String)>, FormError> {
+    const A: &str = "logForm/elements";
+    let text = xml::value_text(body);
+    let doc = Document::parse(&text).map_err(|e| shape(A, e.to_string()))?;
+    let mut out = Vec::new();
+    for e in doc.root_element().children().filter(|n| {
+        n.is_element() && n.tag_name().namespace() == Some(NS_LF) && n.tag_name().name() == "event"
+    }) {
+        let Some(ev) = e.attribute("id").and_then(FormEvent::of_id) else {
+            continue;
+        };
+        let handler = e
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "handler")
+            .find(|n| n.attribute("callType").is_none_or(|c| c == "Before"))
+            .and_then(|n| n.attribute("handlerName"));
+        if let Some(h) = handler {
+            out.push((ev, h.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+pub enum Opening {
+    Opened(Box<FormRun>),
+    Refused {
+        reason: Option<String>,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Plan {
+    Server {
+        method: ServerMethod,
+        params: Vec<Value>,
+        command: Option<String>,
+    },
+    Client {
+        command: String,
+        handler: String,
+    },
+}
+
+pub struct FormRun {
+    form: OpenedForm,
+    opened: Opened,
+    d: Described,
+    st: FormState,
+    types: Vec<MdType>,
+    has_module: bool,
+    client_text: Option<String>,
+    module_name: Option<String>,
+    modules: Vec<ModuleDef>,
+    defs: Vec<u8>,
+    events: Option<Vec<(FormEvent, String)>>,
+    view: FormView,
+}
+
+impl FormRun {
+    pub fn view(&self) -> &FormView {
+        &self.view
+    }
+
+    pub fn view_mut(&mut self) -> &mut FormView {
+        &mut self.view
+    }
+
+    pub fn attributes(&self) -> &[FormAttr] {
+        &self.st.attrs
+    }
+
+    pub fn client_module(&self) -> Option<&str> {
+        self.client_text.as_deref()
+    }
+
+    pub fn module_name(&self) -> Option<&str> {
+        self.module_name.as_deref()
+    }
+
+    pub fn form_id(&self) -> &str {
+        &self.form.id
+    }
+
+    pub fn handler_of(&self, e: FormEvent) -> Option<&str> {
+        self.events
+            .as_ref()?
+            .iter()
+            .find(|(x, _)| *x == e)
+            .map(|(_, h)| h.as_str())
+    }
+
+    pub fn modules(&self) -> &[ModuleDef] {
+        &self.modules
+    }
+
+    pub fn typed(&self, a: &Assign) -> Result<(String, Value), FormError> {
+        let path = self.path_of(&a.name)?;
+        let (_, _, field) = target_of(&a.name, &self.st, self.d.data.as_ref())?;
+        let (v, _) = form_value(&a.input, field, &self.types)
+            .map_err(|e| refused(format!("{}: {e}", a.name)))?;
+        match v {
+            FormValue::Cell(Cell::Value(v)) => Ok((path, v)),
+            _ => Err(refused(format!(
+                "{}: this value is not set before a command whose handler runs on the client (not implemented)",
+                a.name
+            ))),
+        }
+    }
+
+    pub fn path_of(&self, name: &str) -> Result<String, FormError> {
+        let (at, in_main, field) = target_of(name, &self.st, self.d.data.as_ref())?;
+        Ok(match in_main {
+            Some((_, f)) => format!(
+                "{}.{}",
+                self.st.attrs[at].attribute.field.display_name(),
+                f.display_name()
+            ),
+            None => field.display_name().to_string(),
+        })
+    }
+
+    pub fn method(&self, name: &str) -> Option<&ServerMethod> {
+        find_method(&self.view.methods, name)
+    }
+
+    pub fn plan(&self, action: &FormAction, client: bool) -> Result<Plan, FormError> {
+        if let (true, FormAction::Command(name), Some(_)) = (client, action, &self.client_text)
+            && let Some(c) = self.view.commands.iter().find(|c| same_name(&c.name, name))
+            && let CommandRun::Client {
+                handler: Some(h), ..
+            } = &c.run
+            && c.handlers.len() == 1
+        {
+            return Ok(Plan::Client {
+                command: c.name.clone(),
+                handler: h.clone(),
+            });
+        }
+        let (method, params, command) = method_of(
+            action,
+            &self.view.methods,
+            &self.view.commands,
+            self.has_module,
+        )?;
+        Ok(Plan::Server {
+            method,
+            params,
+            command,
+        })
+    }
+}
+
 impl<R: RandomSource> Session<R> {
     pub fn run_form(&mut self, req: &FormRequest) -> Result<FormView, SessionError> {
-        let conf = self.prologue(true)?.conf;
+        let mut run = self.form_open(&req.target, false)?;
+        let planned = req
+            .steps
+            .iter()
+            .map(|s| run.plan(&s.action, false))
+            .collect::<Result<Vec<_>, _>>();
+        let planned = match planned {
+            Ok(p) => p,
+            Err(e) => return Err(self.form_abort(run, e.into())),
+        };
+        self.form_opening_messages(&mut run);
+        for (k, (step, plan)) in req.steps.iter().zip(planned).enumerate() {
+            let Plan::Server {
+                method,
+                params,
+                command,
+            } = plan
+            else {
+                unreachable!("a client plan is not made without `client`")
+            };
+            let called =
+                self.form_method_call(&mut run, &step.change, &method, &params, command, false);
+            let at = match called {
+                Ok(at) => at,
+                Err(e) if k == 0 => return Err(self.form_abort(run, e)),
+                Err(e) => {
+                    run.refuse(&req.steps[k..], e);
+                    break;
+                }
+            };
+            run.view.runs.push(Ran::Call(at));
+            if !matches!(run.view.calls[at].outcome, CallOutcome::Done { .. }) {
+                run.view.not_run = steps_text(&req.steps[k + 1..]);
+                break;
+            }
+        }
+        Ok(self.form_close(run))
+    }
+
+    pub fn form_open(
+        &mut self,
+        target: &FormTarget,
+        client: bool,
+    ) -> Result<FormRun, SessionError> {
+        let pro = self.prologue(true)?;
         let types = self.session_types("the types of the values of the form")?;
-        let (key, reference) = match &req.target {
+        let (key, reference) = match target {
             FormTarget::Form(k) => (k.clone(), None),
             FormTarget::Object { reference, key } => (
                 match key {
@@ -1480,26 +1793,130 @@ impl<R: RandomSource> Session<R> {
             ),
         };
         let (fid, answer) = self.open_form(&key, reference)?;
-        let work = self.form_in(&conf, &answer, &types, req, reference);
-        match work {
-            Ok(mut v) => {
-                if let Err(e) = self.close_form(&fid) {
-                    v.warnings.push(format!("the form was not closed: {e}"));
-                }
-                Ok(v)
-            }
-            Err(e) => self.closing(&fid, Err(e)),
+        let opened = self.form_in(
+            (&pro.conf, &pro.defs),
+            &answer,
+            types,
+            reference,
+            client,
+            false,
+        );
+        self.closing_on_error(&fid, opened)
+    }
+
+    pub fn form_open_with(
+        &mut self,
+        from: &FormRun,
+        key: &str,
+        params: &[(String, Value)],
+    ) -> Result<Opening, SessionError> {
+        let conf = self.config_version()?;
+        let types = self.session_types("the types of the values of the form")?;
+        let req = body::zstd_compress(&report::query_request_values(key, params)?);
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step(
+            QUERY,
+            "POST",
+            "/e1cib/logForm?cmd=query",
+            &h,
+            &req,
+            &[200, 400],
+        )?;
+        let answer = Self::decoded(&resp)?;
+        if resp.status == 400 {
+            return match read_answer(resp.status, &answer)? {
+                Answer::Failed { reason, text } => Ok(Opening::Refused { reason, text }),
+                Answer::Done { .. } => Err(shape(QUERY, "HTTP 400 without an exception").into()),
+            };
+        }
+        let fid = crate::object::opened(&answer).map_err(ObjectError::from)?;
+        let opened = self
+            .form_in((&conf, &from.defs), &answer, types, None, true, true)
+            .and_then(|mut run| {
+                self.form_events(&mut run)?;
+                Ok(run)
+            });
+        self.closing_on_error(&fid, opened)
+            .map(|run| Opening::Opened(Box::new(run)))
+    }
+
+    pub fn form_events(&mut self, run: &mut FormRun) -> Result<(), SessionError> {
+        if run.events.is_some() {
+            return Ok(());
+        }
+        let conf = self.config_version()?;
+        let roles = self
+            .login_info()
+            .and_then(|i| i.roles_id.clone())
+            .unwrap_or_else(|| "0".to_string());
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "logForm/elements",
+            "GET",
+            &format!(
+                "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={conf}&rolesId={roles}\
+&iweb=16",
+                run.form.id
+            ),
+            &h,
+            &[],
+            &[200],
+        )?;
+        run.events = Some(read_form_events(&Self::decoded(&resp)?)?);
+        Ok(())
+    }
+
+    pub fn forms_close(&mut self, runs: Vec<FormRun>) -> Vec<FormView> {
+        runs.into_iter().map(|r| self.form_close(r)).collect()
+    }
+
+    pub fn form_opening_messages(&mut self, run: &mut FormRun) {
+        match self.user_messages() {
+            Ok(m) => run.view.opening_messages = m,
+            Err(e) => run
+                .view
+                .warnings
+                .push(format!("the messages of the opening were not read: {e}")),
+        }
+    }
+
+    pub fn form_close(&mut self, mut run: FormRun) -> FormView {
+        if let Err(e) = self.close_form(&run.opened.fid) {
+            run.view
+                .warnings
+                .push(format!("the form was not closed: {e}"));
+        }
+        run.view
+    }
+
+    pub fn form_abort(&mut self, run: FormRun, e: SessionError) -> SessionError {
+        match self.closing::<()>(&run.opened.fid, Err(e)) {
+            Err(e) => e,
+            Ok(()) => SessionError::Protocol("the form was closed without its error".into()),
+        }
+    }
+
+    fn closing_on_error<T>(
+        &mut self,
+        fid: &str,
+        outcome: Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        match outcome {
+            Ok(v) => Ok(v),
+            Err(e) => self.closing(fid, Err(e)),
         }
     }
 
     fn form_in(
         &mut self,
-        conf: &str,
+        (conf, defs): (&str, &[u8]),
         answer: &[u8],
-        types: &[MdType],
-        req: &FormRequest,
+        types: Vec<MdType>,
         reference: Option<&Ref>,
-    ) -> Result<FormView, SessionError> {
+        with_wo: bool,
+        always_client: bool,
+    ) -> Result<FormRun, SessionError> {
         let opened = read_opened(answer)?;
         let form = report::read_opened(answer)?;
         let descr = self.form_description(conf, answer)?;
@@ -1509,15 +1926,17 @@ impl<R: RandomSource> Session<R> {
             .find(|(_, m)| *m)
             .map(|(id, _)| id.as_str());
         let d = described(&descr, main_id)?;
-        let mut st = state_of(answer, QUERY, &opened.properties, &d, types)?;
+        let st = state_of(answer, QUERY, &opened.properties, &d, &types)?;
         let (methods, client_id) = read_methods(answer)?;
+        let ids = parse_form_module_ids(answer).ok();
+        let module_name = ids.as_ref().map(|i| i.module_name.clone());
         let mut warnings = Vec::new();
         let names = read_commands(answer)?;
         let needs_client = names.iter().any(|(_, h)| match h.as_slice() {
             [one] => find_method(&methods, one).is_none(),
             _ => false,
         });
-        let client = match (&client_id, needs_client) {
+        let client = match (&client_id, needs_client || always_client) {
             (Some(id), true) => match self.module_source(id) {
                 Ok(s) => Some(s.text),
                 Err(e) => {
@@ -1527,24 +1946,34 @@ impl<R: RandomSource> Session<R> {
             },
             _ => None,
         };
-        let client_text = client.as_ref().map(|b| xml::value_text(b));
+        let client_text = client.as_ref().map(|b| xml::plain_text(b));
         let commands = commands_of(answer, &methods, client_text.as_deref())?;
+        let wo = ids.as_ref().and_then(|i| i.without_context.clone());
+        let full_text = match (&client_text, wo.filter(|_| with_wo)) {
+            (Some(ctx), Some(id)) => match self.module_source(&id) {
+                Ok(s) => Some(merge_parts(ctx, &xml::plain_text(&s.text))),
+                Err(e) => {
+                    warnings.push(format!(
+                        "the out-of-context part of the form module was not read: {e}"
+                    ));
+                    Some(ctx.clone())
+                }
+            },
+            (ctx, _) => ctx.clone(),
+        };
         if let Some((r, attr)) = reference.zip(st.attrs.iter().find(|a| a.main)) {
             check_reference(r, attr)?;
         }
-        let planned = req
-            .steps
-            .iter()
-            .map(|s| method_of(&s.action, &methods, &commands, client_id.is_some()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let opening_messages = match self.user_messages() {
+        let modules = match modules::parse_defs(defs) {
             Ok(m) => m,
             Err(e) => {
-                warnings.push(format!("the messages of the opening were not read: {e}"));
+                warnings.push(format!(
+                    "the modules of the configuration were not read: {e}"
+                ));
                 Vec::new()
             }
         };
-        let mut v = FormView {
+        let view = FormView {
             form_id: form.id.clone(),
             names: form.names.clone(),
             title: opened.title.clone(),
@@ -1552,97 +1981,93 @@ impl<R: RandomSource> Session<R> {
             attributes: st.attrs.clone(),
             methods,
             commands,
-            opening_messages,
+            opening_messages: Vec::new(),
             calls: Vec::new(),
+            clients: Vec::new(),
+            runs: Vec::new(),
             refused: None,
             not_run: Vec::new(),
             warnings,
         };
-        for (k, (step, (method, params, command))) in req.steps.iter().zip(planned).enumerate() {
-            let later = || {
-                req.steps[k + 1..]
-                    .iter()
-                    .map(|s| step_text(&s.action))
-                    .collect()
-            };
-            let prepared = self.prepare_call(
-                &form,
-                &opened,
-                &d,
-                types,
-                &mut st,
-                step,
-                &method,
-                &params,
-                &mut v.warnings,
-            );
-            let (body, set) = match prepared {
-                Ok(p) => p,
-                Err(e) if k == 0 => return Err(e),
-                Err(e) => {
-                    let text = match e {
-                        SessionError::Form(FormError::Refused(m)) => m,
-                        e => e.to_string(),
-                    };
-                    v.refused = Some(format!("{}: {text}", step_text(&step.action)));
-                    v.not_run = req.steps[k..]
-                        .iter()
-                        .map(|s| step_text(&s.action))
-                        .collect();
-                    break;
-                }
-            };
-            let outcome = self.send_call(&form, &d, types, &mut st, &method, body, &mut v.warnings);
-            let messages = match self.user_messages() {
-                Ok(m) => m,
-                Err(e) => {
-                    v.warnings
-                        .push(format!("the messages to the user were not read: {e}"));
-                    Vec::new()
-                }
-            };
-            let stop = !matches!(outcome, CallOutcome::Done { .. });
-            v.calls.push(Called {
-                method: method.name,
-                place: method.place,
-                command,
-                set,
-                outcome,
-                messages,
-            });
-            if stop {
-                v.not_run = later();
-                break;
-            }
-        }
-        Ok(v)
+        Ok(FormRun {
+            form,
+            opened,
+            d,
+            st,
+            types,
+            has_module: client_id.is_some(),
+            client_text: full_text,
+            module_name,
+            modules,
+            defs: defs.to_vec(),
+            events: None,
+            view,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub fn form_method_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+        method: &ServerMethod,
+        params: &[Value],
+        command: Option<String>,
+        client: bool,
+    ) -> Result<usize, SessionError> {
+        let mut warnings = Vec::new();
+        let prepared = self.prepare_call(run, change, method, params, &mut warnings);
+        run.view.warnings.append(&mut warnings);
+        let (body, set) = prepared?;
+        let outcome = self.send_call(run, method, body, &mut warnings);
+        run.view.warnings.append(&mut warnings);
+        let messages = match self.user_messages() {
+            Ok(m) => m,
+            Err(e) => {
+                run.view
+                    .warnings
+                    .push(format!("the messages to the user were not read: {e}"));
+                Vec::new()
+            }
+        };
+        run.view.calls.push(Called {
+            method: method.name.clone(),
+            place: method.place,
+            command,
+            client,
+            params: params.to_vec(),
+            set,
+            outcome,
+            messages,
+        });
+        Ok(run.view.calls.len() - 1)
+    }
+
     fn prepare_call(
         &mut self,
-        form: &OpenedForm,
-        opened: &Opened,
-        d: &Described,
-        types: &[MdType],
-        st: &mut FormState,
-        step: &FormStep,
+        run: &mut FormRun,
+        change: &ObjectChange,
         method: &ServerMethod,
         params: &[Value],
         warnings: &mut Vec<String>,
     ) -> Result<(Vec<u8>, Vec<SetValue>), SessionError> {
         Ok(match method.place {
             MethodPlace::Server => {
-                let (pchs, set) = pchs_of(&step.change, st, d, types)?;
+                let (pchs, set) = pchs_of(change, &run.st, &run.d, &run.types)?;
                 if pchs != report::EMPTY_PCHS {
-                    st.apply(&state::request_doc(&pchs), d, types, warnings)?;
+                    run.st
+                        .apply(&state::request_doc(&pchs), &run.d, &run.types, warnings)?;
                 }
-                let body =
-                    report::call_request_dd(form, &method.name, params, &pchs, st.dd.as_deref())?;
+                let body = report::call_request_dd(
+                    &run.form,
+                    &method.name,
+                    params,
+                    &pchs,
+                    run.st.dd.as_deref(),
+                )?;
                 (body, set)
             }
             MethodPlace::ServerWithoutContext => {
-                if !(step.change.set.is_empty() && step.change.tables.is_empty()) {
+                if !(change.set.is_empty() && change.tables.is_empty()) {
                     return Err(refused(format!(
                         "{} is a server method without context: it does not see the attributes of the form, they are not set",
                         method.name
@@ -1650,20 +2075,21 @@ impl<R: RandomSource> Session<R> {
                     .into());
                 }
                 (
-                    call_without_context_request(&form.id, &opened.fid, &method.name, params)?,
+                    call_without_context_request(
+                        &run.form.id,
+                        &run.opened.fid,
+                        &method.name,
+                        params,
+                    )?,
                     Vec::new(),
                 )
             }
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn send_call(
         &mut self,
-        form: &OpenedForm,
-        d: &Described,
-        types: &[MdType],
-        st: &mut FormState,
+        run: &mut FormRun,
         method: &ServerMethod,
         body: Vec<u8>,
         warnings: &mut Vec<String>,
@@ -1684,15 +2110,16 @@ impl<R: RandomSource> Session<R> {
             Ok(b) => b,
             Err(e) => return CallOutcome::Unknown(e.to_string()),
         };
+        let (d, types) = (&run.d, &run.types);
         match read_answer(resp.status, &decoded) {
             Err(e) => CallOutcome::Unknown(e.to_string()),
             Ok(Answer::Done { ret }) => {
-                let changed = match changes_of(&decoded, &st.attrs, d.data.as_ref(), types) {
+                let changed = match changes_of(&decoded, &run.st.attrs, d.data.as_ref(), types) {
                     Ok(c) => c,
                     Err(e) => return CallOutcome::Unknown(e.to_string()),
                 };
                 if method.place == MethodPlace::Server
-                    && let Err(e) = st.apply(&xml::value_text(&decoded), d, types, warnings)
+                    && let Err(e) = run.st.apply(&xml::value_text(&decoded), d, types, warnings)
                 {
                     warnings.push(format!(
                         "the data of the form are not followed after the call: {e}"
@@ -1702,13 +2129,13 @@ impl<R: RandomSource> Session<R> {
             }
             Ok(Answer::Failed { reason, text }) => {
                 let changed = if method.place == MethodPlace::Server {
-                    match self.synch(&form.remote_key, d, types) {
+                    match self.synch(&run.form.remote_key, d, types) {
                         Ok(mut after) => {
-                            let changed = diff(&st.attrs, &after.attrs);
+                            let changed = diff(&run.st.attrs, &after.attrs);
                             if after.dd.is_none() {
-                                after.dd = st.dd.take();
+                                after.dd = run.st.dd.take();
                             }
-                            *st = after;
+                            run.st = after;
                             changed
                         }
                         Err(e) => {
@@ -1751,6 +2178,41 @@ impl<R: RandomSource> Session<R> {
         st.apply(&xml::value_text(&answer), d, types, &mut Vec::new())?;
         (st.sin, st.seq) = synch_counters(&answer)?;
         Ok(st)
+    }
+}
+
+fn merge_parts(ctx: &str, wo: &str) -> String {
+    let mut other = wo.split('\n');
+    let mut lines: Vec<String> = ctx
+        .split('\n')
+        .map(|line| {
+            let o = other.next().unwrap_or("");
+            if line.trim().is_empty() && !o.trim().is_empty() {
+                let end = if line.ends_with('\r') { "\r" } else { "" };
+                format!("{}{end}", o.trim_end_matches('\r'))
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    lines.extend(other.map(str::to_string));
+    lines.join("\n")
+}
+
+pub fn steps_text(steps: &[FormStep]) -> Vec<String> {
+    steps.iter().map(|s| step_text(&s.action)).collect()
+}
+
+impl FormRun {
+    pub fn refuse(&mut self, rest: &[FormStep], e: SessionError) {
+        let text = match e {
+            SessionError::Form(FormError::Refused(m)) => m,
+            e => e.to_string(),
+        };
+        if let Some(first) = rest.first() {
+            self.view.refused = Some(format!("{}: {text}", step_text(&first.action)));
+        }
+        self.view.not_run = steps_text(rest);
     }
 }
 

@@ -46,6 +46,18 @@ impl Runtime {
         }))
     }
 
+    pub fn has_global_fn(&self, name: &str) -> bool {
+        self.0.registry.find_global_fn(name).is_some()
+    }
+
+    pub fn has_global_prop(&self, name: &str) -> bool {
+        self.0.registry.find_global_prop(name).is_some()
+    }
+
+    pub fn has_ctor(&self, t: TypeIdx) -> bool {
+        self.0.registry.find_ctor(t).is_some()
+    }
+
     pub(crate) fn global_fn_by_name(&self, name: &str) -> Option<crate::registry::GlobalFn> {
         self.0.registry.find_global_fn(name)
     }

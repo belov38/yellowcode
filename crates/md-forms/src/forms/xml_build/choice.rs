@@ -116,7 +116,11 @@ impl Builder<'_> {
                 Node::atom(DESTIME),
                 self.des_time(e)?,
             ])),
-            _ => Err(invalid("Value", "unsupported typed value")),
+            _ => {
+                let local = ty.rsplit(':').next().unwrap_or(ty);
+                crate::forms::codecs_b::system_enum_node(local, value.trim())
+                    .ok_or_else(|| invalid("Value", "unsupported typed value"))
+            }
         }
     }
     fn des_time(&self, e: &E) -> Result<Node> {

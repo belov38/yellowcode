@@ -122,7 +122,7 @@ enum Command {
     Bak(bak::Command),
     #[command(
         subcommand,
-        about = "Сервер 1С по сети, как тонкий клиент: сводка, метаданные, вызовы, модули, объекты, отчёты, запись, формы, печать",
+        about = "Сервер 1С по сети, как тонкий клиент: сводка, метаданные, вызовы, модули, объекты, отчёты, запись, формы, печать; конфигурация (CF) и база (DT) по /S, как Конфигуратор",
         after_help = remote::EXAMPLES
     )]
     Remote(remote::Command),
@@ -241,6 +241,13 @@ pub fn run_with_terminals(
     {
         remote::with_order(command, m);
     }
+    if let Some(Command::Remote(_)) = &cli.command
+        && let Err(message) =
+            remote::timeout_from_env(std::env::var_os(remote::TIMEOUT_ENV).as_deref())
+    {
+        let _ = writeln!(err, "yellowcode: {message}");
+        return 2;
+    }
     if let Some(Command::Bak(command)) = &cli.command
         && let Some(error) = command.usage_error()
     {
@@ -304,9 +311,14 @@ pub fn run_with_terminals(
         }
         Some(Command::Convert(args)) => convert::run(args, &mut output, err),
         Some(Command::Bak(command)) => bak::run(command, &mut output, err).map(|()| 0),
-        Some(Command::Remote(command)) => {
-            remote::run(command, input, &mut output, err, stdin_terminal)
-        }
+        Some(Command::Remote(command)) => remote::run(
+            command,
+            input,
+            &mut output,
+            err,
+            stdin_terminal,
+            progress_style,
+        ),
         None => cli_command()
             .write_long_help(&mut output)
             .map(|()| 0)

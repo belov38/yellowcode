@@ -14,4 +14,11 @@ Options:
       --progress <MODE>         Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
       --module <KIND>           Вид модуля из поля moduleKind списка. Выводит исходные байты BSL
   -h, --help                    Print help
+
+Примеры:
+  # Модули расширения: entryId объекта и moduleKind каждого модуля
+  yellowcode ext modules extension.cfe --format text
+
+  # Исходный текст одного модуля
+  yellowcode ext modules extension.cfe --entry-id <entryId> --module ObjectModule > ObjectModule.bsl
 --- stderr

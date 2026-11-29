@@ -16,18 +16,12 @@ Options:
   -h, --help                         Print help
 
 Примеры:
-  # Модули справочников подсистемы «Пользователи»
-  yellowcode config module list configuration.cf --kind Справочник --subsystem СтандартныеПодсистемы.Пользователи
-
-  # Модуль объекта справочника
-  yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта
-
-  # Одна процедура с номерами строк
-  yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта --procedure ПередЗаписью -n
-
-  # Строки 100–160 модуля формы
-  yellowcode config module show configuration.cf Справочник.Пользователи.Форма.ФормаЭлемента.МодульФормы --lines 100:160
-
   # Процедуры и функции общего модуля
   yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи
+
+  # То же в JSON
+  yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи --format json
+
+  # Затем текст одной из них
+  yellowcode config module show configuration.cf ОбщийМодуль.Пользователи --procedure ТекущийПользователь
 --- stderr

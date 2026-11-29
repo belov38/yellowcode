@@ -18,6 +18,7 @@ thiserror = "2"
 process-containment = { path = "../process-containment" }
 bak-trace = { path = "../bak-trace" }
 brace = { path = "../brace" }
+config-rows = { path = "../config-rows" }
 dtfile = { path = "../dtfile" }
 ibschema = { path = "../ibschema" }
 mdconf = { path = "../mdconf" }
@@ -25,7 +26,6 @@ memory-budget = { path = "../memory-budget" }
 onecd = { path = "../onecd" }
 serde = { version = "1", features = ["derive"] }
 v8cont = { path = "../v8cont" }
-zraw = { path = "../zraw" }
 
 [lints.clippy]
 dbg_macro = "warn"

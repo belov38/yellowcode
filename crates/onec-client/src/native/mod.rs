@@ -1,4 +1,12 @@
+pub mod binary;
 pub mod call;
+pub mod designer;
+mod dial;
+pub mod dumpib;
+pub mod extinfo;
+#[cfg(any(test, feature = "testing"))]
+pub mod fake;
+pub mod filehost;
 pub mod frame;
 pub mod keyx;
 pub mod liveness;
@@ -24,6 +32,7 @@ pub const NULL_GUID: &str = "00000000-0000-0000-0000-000000000000";
 pub const BOM: &[u8] = b"\xef\xbb\xbf";
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum NativeError {
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -44,10 +53,28 @@ pub enum NativeError {
     SecurityLevel(u8),
     #[error("the server refused the key exchange")]
     KeyRefused,
+    #[error("{0}")]
+    NoKeyMessage(String),
     #[error("server exception: {0}")]
     Server(String),
     #[error("the server asks to connect again: {0}")]
     Retry(String),
+    #[error("binary call stream: {what} at byte {offset}")]
+    Codec { offset: u64, what: String },
     #[error("random source failed: {0}")]
     Random(String),
+    #[error("{}", crate::transport::timeout_text(*.0))]
+    Timeout(u64),
+    #[error("infobase not found: {0}")]
+    InfobaseNotFound(String),
+    #[error("infobase login failed: {0}")]
+    LoginFailed(String),
+    #[error("access denied: {0}")]
+    AccessDenied(String),
+    #[error("client build {client} does not match server build {server}: {text}")]
+    VersionMismatch {
+        client: String,
+        server: String,
+        text: String,
+    },
 }

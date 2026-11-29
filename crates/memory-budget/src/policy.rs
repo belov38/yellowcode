@@ -5,6 +5,7 @@ use std::fmt;
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * MIB;
 pub const CONTROL_RESERVE: u64 = 4 * MIB;
+pub const HOST_CAP: u64 = 16 * GIB;
 #[derive(Clone, Debug, Default)]
 pub struct RawSettings {
     pub memory_limit: Option<String>,
@@ -32,6 +33,7 @@ pub struct SettingSources {
 pub enum BudgetMode {
     Auto,
     Explicit,
+    Host,
     Fallback,
 }
 #[derive(Clone, Debug)]
@@ -79,6 +81,9 @@ fn selected<'a>(
 fn ceiling(c: u64) -> u64 {
     ((u128::from(c) * 7) / 10) as u64
 }
+pub(crate) fn host_budget(ram: u64) -> u64 {
+    (ceiling(ram) / MIB * MIB).min(HOST_CAP)
+}
 fn default_cap(b: u64, percent: u64, max: u64) -> u64 {
     (((u128::from(b) * u128::from(percent)) / 100) as u64).min(max) / MIB * MIB
 }
@@ -118,6 +123,8 @@ pub fn resolve(
         (parse_bytes(raw, false)?, BudgetMode::Explicit)
     } else if let Some(c) = envelope {
         (ceiling(c) / MIB * MIB, BudgetMode::Auto)
+    } else if let Some(ram) = discovery.physical_memory {
+        (host_budget(ram), BudgetMode::Host)
     } else {
         (GIB, BudgetMode::Fallback)
     };

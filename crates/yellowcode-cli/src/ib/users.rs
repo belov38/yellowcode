@@ -43,23 +43,74 @@ Linux и macOS: установка пустого пароля. Windows: соз�
   # Очистить пароль выбранного пользователя с подтверждением
   yellowcode ib users clear-password base Администратор --confirm";
 
-const MUTATION_HELP: &str = "\
+macro_rules! mutation_help {
+    ($examples:literal) => {
+        concat!(
+            "\
 Изменения записываются напрямую в файл базы. Сначала закройте базу в 1С и сделайте резервную копию: при сбое записи или питания база может быть повреждена. Автоматической резервной копии и восстановления нет.
 
 Linux и macOS: установка пустого пароля. Windows: создание, изменение, установка пустого пароля и удаление пользователей.
 
 Примеры:
-  # Создать пользователя с пустым паролем и явно указанной ролью
+",
+            $examples
+        )
+    };
+}
+
+const LIST_EXAMPLES: &str = "\
+Примеры:
+  # Список пользователей
+  yellowcode ib users list base
+
+  # Список в JSON-файл
+  yellowcode ib users list base --format json > users.json
+
+  # Быстрее на большой конфигурации: роли без имён, только UUID
+  yellowcode ib users list base/1Cv8.1CD --no-role-names";
+
+const SHOW_EXAMPLES: &str = "\
+Примеры:
+  # Карточка пользователя по имени (регистр не важен)
+  yellowcode ib users show base Администратор
+
+  # Карточка по UUID, если имена повторяются в разных областях данных
+  yellowcode ib users show base 11111111-1111-1111-1111-111111111111
+
+  # В JSON
+  yellowcode ib users show base Администратор --format json";
+
+const CREATE_HELP: &str = mutation_help!("  # Пользователь с пустым паролем и одной ролью (UUID роли — из ib users show)
   yellowcode ib users create base --name Оператор --roles 11111111-1111-1111-1111-111111111111
 
-  # Изменить полное имя, сохранив пароль
+  # С полным именем, скрытый из списка выбора при входе
+  yellowcode ib users create base --name Обмен --full-name \"Служебный обмен\" --roles 11111111-1111-1111-1111-111111111111 --show-in-list false");
+
+const EDIT_HELP: &str = mutation_help!("  # Изменить полное имя, сохранив пароль
   yellowcode ib users edit base Оператор --full-name \"Сергей Иванов\"
 
-  # Удалить выбранного пользователя с подтверждением
+  # Заменить роли
+  yellowcode ib users edit base Оператор --roles 11111111-1111-1111-1111-111111111111,22222222-2222-2222-2222-222222222222
+
+  # Скрыть из списка выбора при входе
+  yellowcode ib users edit base Оператор --show-in-list false");
+
+const DELETE_HELP: &str = mutation_help!(
+    "  # Удалить пользователя с подтверждением
   yellowcode ib users delete base Оператор --confirm
 
-  # Очистить пароль выбранного пользователя с подтверждением
-  yellowcode ib users clear-password base Администратор --confirm";
+  # Удалить по UUID, если имена повторяются
+  yellowcode ib users delete base 11111111-1111-1111-1111-111111111111 --confirm"
+);
+
+const CLEAR_PASSWORD_HELP: &str = mutation_help!(
+    "  # Пустой пароль пользователю
+  yellowcode ib users clear-password base Администратор --confirm
+
+  # То же в файловой базе, загруженной из DT
+  yellowcode convert backup.dt --to 1cd --output new-base/1Cv8.1CD
+  yellowcode ib users clear-password new-base/1Cv8.1CD Администратор --confirm"
+);
 
 #[derive(clap::Args)]
 pub(crate) struct Base {
@@ -86,7 +137,7 @@ pub(crate) struct RoleNames {
 pub(crate) enum Command {
     #[command(
         about = "Список пользователей базы без служебной строки и секретов",
-        after_help = EXAMPLES
+        after_help = LIST_EXAMPLES
     )]
     List {
         #[command(flatten)]
@@ -96,7 +147,7 @@ pub(crate) enum Command {
     },
     #[command(
         about = "Карточка пользователя по имени или UUID; UUID нужен, если имена повторяются в разных областях данных",
-        after_help = EXAMPLES
+        after_help = SHOW_EXAMPLES
     )]
     Show {
         #[command(flatten)]
@@ -109,7 +160,7 @@ pub(crate) enum Command {
     /// Create a user with an empty password and an explicit role set.
     #[command(
         about = "Создать пользователя с пустым паролем и явно заданным набором ролей",
-        after_help = MUTATION_HELP
+        after_help = CREATE_HELP
     )]
     Create {
         #[command(flatten)]
@@ -138,7 +189,7 @@ pub(crate) enum Command {
     /// Edit only supplied public fields, preserving the existing password.
     #[command(
         about = "Изменить только указанные поля пользователя, сохранив существующий пароль",
-        after_help = MUTATION_HELP
+        after_help = EDIT_HELP
     )]
     Edit {
         #[command(flatten)]
@@ -173,7 +224,7 @@ pub(crate) enum Command {
     /// Delete the selected user with explicit confirmation.
     #[command(
         about = "Удалить выбранного пользователя с явным подтверждением",
-        after_help = MUTATION_HELP
+        after_help = DELETE_HELP
     )]
     Delete {
         #[command(flatten)]
@@ -198,7 +249,7 @@ pub(crate) enum Command {
     /// Clear the selected user's password with explicit confirmation.
     #[command(
         about = "Очистить пароль выбранного пользователя с явным подтверждением",
-        after_help = MUTATION_HELP
+        after_help = CLEAR_PASSWORD_HELP
     )]
     ClearPassword {
         #[command(flatten)]

@@ -8,6 +8,9 @@ autotests = false
 autoexamples = false
 autobenches = false
 
+[features]
+testing = []
+
 [dependencies]
 aes = "0.8"
 ruzstd = "0.9"

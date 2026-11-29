@@ -19,6 +19,15 @@ fn reserve(budget: &MemoryBudget, bytes: u64, stage: &str) -> Result<Reservation
 }
 
 fn refusal(budget: &MemoryBudget, stage: &str, limit: memory_budget::MemoryLimit) -> Error {
+    refusal_with(budget, stage, limit, None)
+}
+
+fn refusal_with(
+    budget: &MemoryBudget,
+    stage: &str,
+    limit: memory_budget::MemoryLimit,
+    least: Option<Least>,
+) -> Error {
     let mib = |bytes: u64| bytes.div_ceil(MIB);
     let (current, share) = budget
         .scope_snapshot()
@@ -26,15 +35,23 @@ fn refusal(budget: &MemoryBudget, stage: &str, limit: memory_budget::MemoryLimit
     let requested = limit.requested;
     match limit.reason {
         memory_budget::LimitReason::Category => {
-            let need = current.saturating_add(requested).saturating_mul(4);
+            let need = current.saturating_add(requested);
+            let least = least.unwrap_or(Least {
+                budget: RestoreLimits::least_budget(|l| l.metadata_bytes >= need),
+                covers: "later stages may need more",
+            });
+            let advice = match least.budget {
+                Some(b) => format!("set --memory-limit to at least {} MiB", b / MIB),
+                None => "no --memory-limit gives a share that large".into(),
+            };
             bad(format!(
                 "extension metadata exceeds the schema memory share: {stage} needs {} MiB more, \
                  {} of {} MiB are in use; the share is a quarter of --memory-limit, \
-                 set --memory-limit to at least {} MiB (later stages may need more)",
+                 {advice} ({})",
                 mib(requested),
                 mib(current),
                 share / MIB,
-                mib(need),
+                least.covers,
             ))
         }
         memory_budget::LimitReason::Global => {
@@ -51,6 +68,12 @@ fn refusal(budget: &MemoryBudget, stage: &str, limit: memory_budget::MemoryLimit
         }
         _ => bad("extension metadata size overflow"),
     }
+}
+
+#[derive(Clone, Copy)]
+struct Least {
+    budget: Option<u64>,
+    covers: &'static str,
 }
 
 fn parse_refusal(
@@ -316,54 +339,167 @@ fn index_count(schema: &LogicalSchema) -> usize {
     schema.tables.iter().map(table).sum()
 }
 
-fn state(t: &Table) -> Result<()> {
-    if t.splitters.iter().any(|s| !s.is_empty())
-        || t.one != 1
-        || !t.tail_s.is_empty()
-        || t.tail_n1 != 0
-        || t.tail_n2 != 0
-        || t.fields.iter().any(|f| {
-            !f.tail_s.is_empty() || f.tail_n != 0 || f.types.iter().any(|ty| ty.extra.is_some())
-        })
-        || t.indexes
-            .iter()
-            .any(|i| i.flag2 || i.n3 != 0 || i.list != [0] || i.n4 != 0 || i.n5 != 0)
-    {
-        return Err(bad("unsupported extension schema state"));
+fn state(t: &Table, owner: Option<&str>, base: Option<&Table>, flag2: bool) -> Result<()> {
+    let name = match owner {
+        Some(owner) => format!("{owner}.{}", t.name),
+        None => t.name.clone(),
+    };
+    let refuse = |what: String| {
+        Err(bad(format!(
+            "unsupported extension schema state: table {name}{what}"
+        )))
+    };
+    match base {
+        Some(base) => {
+            if t.splitters != base.splitters {
+                return refuse(": data separation splitters differ from the main table".into());
+            }
+            if t.one != base.one {
+                return refuse(format!(": table flag {} instead of {}", t.one, base.one));
+            }
+            if t.tail_s != base.tail_s || t.tail_n1 != base.tail_n1 || t.tail_n2 != base.tail_n2 {
+                return refuse(": table tail differs from the main table".into());
+            }
+        }
+        None => {
+            if t.splitters.iter().any(|s| !s.is_empty()) {
+                return refuse(": data separation splitters".into());
+            }
+            if t.one != 1 {
+                return refuse(format!(": table flag {} instead of 1", t.one));
+            }
+            if !t.tail_s.is_empty() || t.tail_n1 != 0 || t.tail_n2 != 0 {
+                return refuse(": nonempty table tail".into());
+            }
+        }
+    }
+    let inherited_field =
+        |f: &&ibschema::logical::Field| base.is_some_and(|b| b.fields.iter().any(|g| g == *f));
+    for f in t.fields.iter().filter(|f| !inherited_field(f)) {
+        if !f.tail_s.is_empty() || f.tail_n != 0 {
+            return refuse(format!(", field {}: nonempty field tail", f.name));
+        }
+        if f.types.iter().any(|ty| ty.extra.is_some()) {
+            return refuse(format!(", field {}: a type with a sixth element", f.name));
+        }
+    }
+    let inherited_index =
+        |i: &&ibschema::logical::Index| base.is_some_and(|b| b.indexes.iter().any(|j| j == *i));
+    for i in t.indexes.iter().filter(|i| !inherited_index(i)) {
+        if i.flag2 && !flag2 {
+            return refuse(format!(", index {}: index flag2", i.name));
+        }
+        if i.n3 != 0 || i.list != [0] || i.n4 != 0 || i.n5 != 0 {
+            return refuse(format!(", index {}: nonempty index tail", i.name));
+        }
     }
     for child in &t.nested {
-        state(child)?;
+        let child_base = base.and_then(|b| b.nested.iter().find(|n| n.name == child.name));
+        state(child, Some(&name), child_base, flag2)?;
     }
     Ok(())
 }
 
-fn catalog(t: &Table) -> bool {
-    t.kind == TableKind::Main
-        && t.key == KeyKind::Ref
-        && t.name == format!("Reference{}", t.number)
-        && t.parent.is_empty()
+const OWN_KINDS: [(&str, KeyKind, bool); 10] = [
+    ("Reference", KeyKind::Ref, true),
+    ("Document", KeyKind::Ref, true),
+    ("Enum", KeyKind::Ref, false),
+    ("Const", KeyKind::Plain, false),
+    ("InfoRg", KeyKind::Plain, false),
+    ("InfoRgOpt", KeyKind::Plain, false),
+    ("InfoRgSL", KeyKind::Plain, false),
+    ("AccumRg", KeyKind::Plain, false),
+    ("AccumRgT", KeyKind::Plain, false),
+    ("AccumRgOpt", KeyKind::Plain, false),
+];
+
+fn prefix(t: &Table) -> &str {
+    t.name.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+fn own_object(t: &Table) -> bool {
+    OWN_KINDS.iter().any(|(p, key, sections)| {
+        prefix(t) == *p
+            && t.name == format!("{p}{}", t.number)
+            && t.kind == TableKind::Main
+            && t.key == *key
+            && t.parent.is_empty()
+            && (*sections || t.nested.is_empty())
+    })
 }
 
 fn own_kind(t: &Table) -> String {
-    let prefix = t.name.trim_end_matches(|c: char| c.is_ascii_digit());
-    let kind = match prefix {
-        "Reference" => "catalog with an unsupported table shape",
+    let kind = match prefix(t) {
+        "Reference" => "catalog",
         "Document" => "document",
+        "Enum" => "enum",
+        "Const" => "constant",
         "InfoRg" => "information register",
+        "InfoRgOpt" => "information register options",
+        "InfoRgSL" => "information register slice last",
+        "InfoRgSF" => "information register slice first",
         "AccumRg" => "accumulation register",
+        "AccumRgT" => "accumulation register totals",
+        "AccumRgTn" => "accumulation register turnovers",
+        "AccumRgOpt" => "accumulation register options",
         "AccRg" => "accounting register",
         "CalcRg" => "calculation register",
         "Chrc" => "chart of characteristic types",
         "Acc" => "chart of accounts",
         "CKinds" => "chart of calculation types",
-        "Enum" => "enum",
         "Node" => "exchange plan",
         "BPr" => "business process",
         "Task" => "task",
-        "Const" => "constant",
+        "Seq" => "sequence",
+        "DocumentJournal" => "document journal",
         _ => "object",
     };
-    format!("{kind} {} (table {}X1)", t.name, t.name)
+    let shape = if OWN_KINDS.iter().any(|(p, _, _)| prefix(t) == *p) {
+        " with an unsupported table shape"
+    } else {
+        ""
+    };
+    format!("{kind}{shape} {} (table {}X1)", t.name, t.name)
+}
+
+pub(super) fn unsupported_own_purpose(purposes: &[String]) -> bool {
+    const REFUSED: [&str; 10] = [
+        "AccRg",
+        "CalcRg",
+        "Chrc",
+        "Acc",
+        "CKinds",
+        "Node",
+        "BPr",
+        "Task",
+        "Seq",
+        "DocumentJournal",
+    ];
+    purposes.iter().any(|p| {
+        let p = p.as_str();
+        let observed = OWN_KINDS.iter().any(|(k, _, _)| p == *k);
+        !observed
+            && (REFUSED
+                .iter()
+                .any(|k| p.starts_with(k) && !p.starts_with("AccumRg"))
+                || p.starts_with("AccumRg")
+                || p.starts_with("InfoRg")
+                || p.ends_with("ChngR"))
+    })
+}
+
+pub(super) fn twin_index(name: &str) -> String {
+    if name == "_IDRREFIDX" {
+        return name.to_owned();
+    }
+    let stem = name.trim_end_matches('@');
+    format!("{stem}X1{}", &name[stem.len()..])
+}
+
+pub(crate) fn untwin_index(name: &str) -> Option<String> {
+    let stem = name.trim_end_matches('@');
+    let base = stem.strip_suffix("X1").filter(|b| !b.ends_with('@'))?;
+    Some(format!("{base}{}", &name[stem.len()..]))
 }
 
 fn schema_profile(schema: &LogicalSchema, main: &LogicalSchema) -> Result<()> {
@@ -390,11 +526,10 @@ fn schema_profile(schema: &LogicalSchema, main: &LogicalSchema) -> Result<()> {
         } else {
             match main.table(&t.name) {
                 Some(base) => adopted(t, base)?,
-                None if catalog(t) => {}
+                None if own_object(t) => {}
                 None => {
                     return Err(bad(format!(
-                        "unsupported extension object schema; catalog storage is required: the extension's own {} \
-                         is not restored yet",
+                        "unsupported extension object schema: the extension's own {} is not restored yet",
                         own_kind(t)
                     )));
                 }
@@ -417,13 +552,41 @@ fn schema_profile(schema: &LogicalSchema, main: &LogicalSchema) -> Result<()> {
                 }
             }
         }
-        state(t)?;
+        let base = main.table(&t.name);
+        let flag2 = base.is_none() && ["InfoRg", "AccumRg"].iter().any(|p| t.name.starts_with(p));
+        state(t, None, base, flag2)?;
     }
     Ok(())
 }
 
+fn adopted_fields(t: &Table, base: &Table) -> bool {
+    let separators = base
+        .splitters
+        .iter()
+        .flatten()
+        .flatten()
+        .collect::<HashSet<_>>();
+    let tail = base
+        .fields
+        .iter()
+        .rev()
+        .take_while(|f| separators.contains(&f.name))
+        .count();
+    let (head, separated) = base.fields.split_at(base.fields.len() - tail);
+    t.fields.len() >= base.fields.len()
+        && t.fields.starts_with(head)
+        && t.fields.ends_with(separated)
+        && t.fields
+            .get(head.len()..t.fields.len() - separated.len())
+            .is_some_and(|added| {
+                added
+                    .iter()
+                    .all(|f| base.fields.iter().all(|g| g.name != f.name))
+            })
+}
+
 fn adopted(t: &Table, base: &Table) -> Result<()> {
-    if !t.fields.starts_with(&base.fields)
+    if !adopted_fields(t, base)
         || !t.indexes.starts_with(&base.indexes)
         || t.kind != base.kind
         || t.key != base.key
@@ -660,29 +823,47 @@ fn main_share(
             "schema byte limit (a product limit; --memory-limit does not raise it)",
         ));
     }
-    memory.main = Some(reserve(budget, main_live, "the main schema model")?);
+    let main_len = main_len as u64;
+    let before = budget.scope_snapshot().map_or(0, |s| s.current);
+    let need = add(add(before, main_live)?, mul(main_len, 16)?)?;
+    let least = Least {
+        budget: RestoreLimits::least_budget(|l| {
+            l.metadata_bytes >= need && l.atom_bytes >= main_len
+        }),
+        covers: "it covers the main schema and its storage row; the extension stages may need more",
+    };
+    memory.main = Some(
+        budget
+            .try_reserve(Category::Metadata, main_live)
+            .map_err(|limit| refusal_with(budget, "the main schema model", limit, Some(least)))?,
+    );
     let scope = budget
         .scope_snapshot()
         .ok_or_else(|| bad("extension metadata scope"))?;
     let row_cap = (scope.limit.saturating_sub(scope.current) / 16).min(STORAGE_ROW_MAX);
-    let main_len = main_len as u64;
     if row_cap < main_len {
-        return Err(refusal(
+        return Err(refusal_with(
             budget,
             "the extension storage rows",
             memory_budget::MemoryLimit {
                 category: Category::Metadata,
-                requested: mul(main_len, 8)?,
+                requested: mul(main_len, 16)?,
                 reason: memory_budget::LimitReason::Category,
             },
+            Some(least),
         ));
     }
     if limits.atom_bytes < main_len {
+        let advice = match least.budget {
+            Some(b) => format!("set --memory-limit to at least {} MiB", b / MIB),
+            None => "no --memory-limit gives a share that large".into(),
+        };
         return Err(bad(format!(
             "the main schema text ({} MiB) is over the row atom share of the memory budget \
-             ({} MiB); increase --memory-limit",
+             ({} MiB); {advice} ({})",
             main_len.div_ceil(MIB),
-            limits.atom_bytes / MIB
+            limits.atom_bytes / MIB,
+            least.covers,
         )));
     }
     memory.raw = Some(reserve(
@@ -923,9 +1104,7 @@ impl Block {
         for d in &mut descriptors {
             d.name.push_str("X1");
             for index in &mut d.indexes {
-                if index.name != "_IDRREFIDX" {
-                    index.name.push_str("X1");
-                }
+                index.name = twin_index(&index.name);
             }
         }
         namespace(main, &descriptors)?;
@@ -1032,7 +1211,7 @@ impl Block {
                 match reader.next_event()? {
                     Some(Event::TableEnd) => break,
                     Some(Event::Row(row)) => {
-                        if HISTORY.iter().any(|(name, _)| head.name == *name) {
+                        if history_rows_refused(&head.name) {
                             return Err(bad("unsupported nonempty extension history state"));
                         }
                         check_row(head, &row)?;
@@ -1092,8 +1271,12 @@ impl Block {
     }
 }
 
+fn history_rows_refused(name: &str) -> bool {
+    name != "DataHistoryMetadataExt" && HISTORY.iter().any(|(n, _)| name == *n)
+}
+
 pub(super) fn check_data_head(head: &TableHead) -> Result<()> {
-    if head.source == Source::Extension(SID) && HISTORY.iter().any(|(n, _)| head.name == *n) {
+    if head.source == Source::Extension(SID) && history_rows_refused(&head.name) {
         return Err(bad("unsupported nonempty extension history state"));
     }
     Ok(())

@@ -44,6 +44,7 @@ pub enum ModuleKind {
     Main,
     Client,
     Server,
+    Global,
 }
 
 impl ModuleKind {
@@ -52,16 +53,20 @@ impl ModuleKind {
             ModuleKind::Main => "main",
             ModuleKind::Client => "client",
             ModuleKind::Server => "server",
+            ModuleKind::Global => "global",
         }
     }
 
     pub fn is_client(self) -> bool {
-        matches!(self, ModuleKind::Main | ModuleKind::Client)
+        matches!(
+            self,
+            ModuleKind::Main | ModuleKind::Client | ModuleKind::Global
+        )
     }
 
     fn naming(self) -> &'static [&'static str] {
         match self {
-            ModuleKind::Main => &["name"],
+            ModuleKind::Main | ModuleKind::Global => &["name"],
             ModuleKind::Client => &["code", "name"],
             ModuleKind::Server => &["code"],
         }
@@ -167,7 +172,7 @@ pub struct ModuleDef {
     pub code: Option<String>,
     pub name: Option<String>,
     pub id: ModuleId,
-    pub cached: Option<bool>,
+    pub cached: Option<u8>,
     pub security_info: Option<String>,
 }
 
@@ -218,7 +223,7 @@ fn charset(content_type: &str) -> Option<&str> {
 pub fn parse_defs(body: &[u8]) -> Result<Vec<ModuleDef>, ModulesError> {
     let mut unrecognized = Vec::new();
     let parsed = answer::read(DEFS, body, NS_WS, &[], &mut unrecognized, |r| {
-        let nodes = r.children_of(NS_MODULES, &["main", "client", "server"]);
+        let nodes = r.children_of(NS_MODULES, &["main", "client", "server", "global"]);
         let modules = elements(r.root, DEFS, "response").and_then(|_| {
             nodes
                 .into_iter()
@@ -255,6 +260,7 @@ fn module_def(n: Node) -> Result<ModuleDef, ModulesError> {
     let kind = match n.tag_name().name() {
         "main" => ModuleKind::Main,
         "client" => ModuleKind::Client,
+        "global" => ModuleKind::Global,
         _ => ModuleKind::Server,
     };
     let tag = kind.tag();
@@ -283,8 +289,9 @@ fn module_def(n: Node) -> Result<ModuleDef, ModulesError> {
     let id = ModuleId::parse(&answer::attr(n, "id").ok_or_else(|| missing("id"))?)?;
     let cached = match n.attribute("cached") {
         None => None,
-        Some("0") => Some(false),
-        Some("1") => Some(true),
+        Some("0") => Some(0),
+        Some("1") => Some(1),
+        Some("2") => Some(2),
         Some(other) => {
             return Err(AnswerError::Bad {
                 answer: DEFS,
@@ -540,7 +547,7 @@ fn form_method(m: Node, kind: MemberKind) -> Result<FormMethod, ModulesError> {
             return Err(unknown(FORM, element, c));
         }
         for a in c.attributes() {
-            if a.namespace().is_some() || !matches!(a.name(), "pos" | "def") {
+            if a.namespace().is_some() || !matches!(a.name(), "pos" | "def" | "dir") {
                 return Err(ModulesError::UnknownAttribute {
                     answer: FORM,
                     element: "param",
@@ -555,6 +562,9 @@ fn form_method(m: Node, kind: MemberKind) -> Result<FormMethod, ModulesError> {
         };
         let pos = answer::attr(c, "pos").unwrap_or_default();
         let pos = answer::unsigned(&pos).ok_or_else(|| bad("pos", pos.clone()))?;
+        if let Some(d) = answer::attr(c, "dir").filter(|d| d != "In") {
+            return Err(bad("dir", d).into());
+        }
         match answer::attr(c, "def").as_deref() {
             Some("true") => defaults.push(pos),
             Some("false") | None => {}

@@ -1,0 +1,399 @@
+use std::any::Any;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use bsl_compiler::{
+    AppGlobal, AppNames, CommonFlags, CompatMode, CompileOptions, CompiledModule, ExecContext,
+    ModuleKind,
+};
+use bsl_prim::{Str, fold_name};
+use bsl_syntax::SourceText;
+use bsl_vm::{
+    AppHost, Arg, CallError, CallResult, Exception, Execution, GuardedOp, HostError, HostObject,
+    MemberId, MemberKind, ModuleContext, ModuleInstanceRef, ModuleRef, TypeId, Value as VmValue,
+};
+use onec_client::{
+    CallOutcome, Cell, ClientEvent, MemberKind as Kind, MethodPlace, SessionError, Value,
+};
+
+use super::names::{ClientNames, CommonModule};
+use super::values::{arg_value, from_vm, to_vm};
+use super::{Shared, flush_messages, host_data, stop};
+
+pub(crate) struct ClientHost {
+    names: ClientNames,
+    clients: Vec<CommonModule>,
+    servers: Vec<CommonModule>,
+}
+
+impl ClientHost {
+    pub(crate) fn new(names: ClientNames) -> ClientHost {
+        let mut clients: Vec<CommonModule> =
+            names.commons().filter(|m| m.client).cloned().collect();
+        let mut servers: Vec<CommonModule> =
+            names.commons().filter(|m| !m.client).cloned().collect();
+        clients.sort_by(|a, b| a.code.cmp(&b.code));
+        servers.sort_by(|a, b| a.code.cmp(&b.code));
+        ClientHost {
+            names,
+            clients,
+            servers,
+        }
+    }
+
+    pub(crate) fn names(&self) -> &ClientNames {
+        &self.names
+    }
+
+    fn bridge(ex: &mut Execution) -> Option<Shared> {
+        host_data(ex).map(|d| d.bridge.clone())
+    }
+
+    fn server_type(ex: &mut Execution) -> TypeId {
+        host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.server)
+    }
+
+    fn compile_client(
+        &self,
+        ex: &mut Execution,
+        m: &CommonModule,
+    ) -> Result<Arc<CompiledModule>, Exception> {
+        let Some(bridge) = Self::bridge(ex) else {
+            return Err(stop(ex, "the client code runs without its session", false));
+        };
+        let source = bridge.borrow_mut().session.module_source(&m.id);
+        let source = match source {
+            Ok(s) => s,
+            Err(e) => {
+                let t = format!("the client common module {} was not read: {e}", m.code);
+                return Err(stop(ex, &t, false));
+            }
+        };
+        let text = String::from_utf8_lossy(&source.text).into_owned();
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let o = CompileOptions {
+            module_name: &m.full,
+            kind: ModuleKind::Common(CommonFlags {
+                client_managed: true,
+                global: m.global,
+                ..CommonFlags::default()
+            }),
+            context: ExecContext::ThinClient,
+            compat: CompatMode::DontUse,
+            catalog: platform_catalog::catalog(),
+            app: &self.names,
+            extension: None,
+        };
+        bsl_compiler::compile(&SourceText::from_str(&m.full, text), &o).map_err(|e| {
+            let t = format!(
+                "the client common module {} does not compile: {} (line {})",
+                m.code,
+                e.render(bsl_compiler::Lang::Ru),
+                e.line
+            );
+            stop(ex, &t, false)
+        })
+    }
+}
+
+fn params_of(ex: &mut Execution, args: &[Arg], what: &str) -> Result<Vec<Value>, Exception> {
+    let mut out = Vec::with_capacity(args.len());
+    for (i, a) in args.iter().enumerate() {
+        let v = arg_value(ex, a)?;
+        match from_vm(ex, &v) {
+            Ok(v) => out.push(v),
+            Err(e) => {
+                let t = format!("{what}: the parameter {}: {e}", i + 1);
+                return Err(stop(ex, &t, false));
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl AppHost for ClientHost {
+    fn names(&self) -> &dyn AppNames {
+        &self.names
+    }
+
+    fn check(&self, ex: &Execution, op: GuardedOp) -> Result<(), HostError> {
+        match op {
+            GuardedOp::File => Err(super::ui::files_refused(ex)),
+            _ => Ok(()),
+        }
+    }
+
+    fn global_value(&self, ex: &mut Execution, g: &AppGlobal) -> Result<VmValue, Exception> {
+        let AppGlobal::CommonModule { name } = g;
+        let Some(m) = self
+            .servers
+            .iter()
+            .find(|m| fold_name(&m.full) == fold_name(name))
+        else {
+            return Err(ex.error(HostError::text(
+                &format!("Нет значения {name}"),
+                &format!("No value {name}"),
+            )));
+        };
+        let Some(bridge) = Self::bridge(ex) else {
+            return Err(stop(ex, "the client code runs without its session", false));
+        };
+        let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.module);
+        Ok(VmValue::Object(Rc::new(ServerModuleValue {
+            bridge: Rc::downgrade(&bridge),
+            module: m.clone(),
+            ty,
+        })))
+    }
+
+    fn module(&self, ex: &mut Execution, m: ModuleRef) -> Result<ModuleInstanceRef, Exception> {
+        let cached = host_data(ex).and_then(|d| {
+            d.instances
+                .iter()
+                .find(|(i, _)| *i == m.0)
+                .map(|(_, inst)| inst.clone())
+        });
+        if let Some(i) = cached {
+            return Ok(i);
+        }
+        let Some(module) = self.clients.get(m.0 as usize).cloned() else {
+            return Err(ex.error(HostError::text("Модуль не найден", "Module not found")));
+        };
+        let compiled = self.compile_client(ex, &module)?;
+        let inst = ex.instantiate(&compiled, ModuleContext::None)?;
+        if let Some(d) = host_data(ex) {
+            d.instances.push((m.0, inst.clone()));
+        }
+        Ok(inst)
+    }
+
+    fn module_ref(&self, name: &str) -> Option<ModuleRef> {
+        self.clients
+            .iter()
+            .position(|m| fold_name(&m.full) == fold_name(name))
+            .and_then(|i| u32::try_from(i).ok())
+            .map(ModuleRef)
+    }
+
+    fn call_other_part(
+        &self,
+        ex: &mut Execution,
+        inst: Option<&ModuleInstanceRef>,
+        name: &str,
+        args: &mut [Arg],
+    ) -> Result<VmValue, Exception> {
+        let params = params_of(ex, args, name)?;
+        flush_messages(ex);
+        let Some(bridge) = Self::bridge(ex) else {
+            return Err(stop(ex, "the client code runs without its session", false));
+        };
+        let k = inst
+            .and_then(|i| {
+                host_data(ex)?
+                    .forms
+                    .iter()
+                    .find(|(_, f)| Arc::ptr_eq(f.module(), i.module()))
+                    .map(|(k, _)| *k)
+            })
+            .unwrap_or(0);
+        let method = bridge
+            .borrow()
+            .run_at(k)
+            .and_then(|r| r.method(name).cloned());
+        let Some(method) = method else {
+            let t = format!("{name} is not a server method of the form");
+            return Err(stop(ex, &t, false));
+        };
+        let called = {
+            let mut b = bridge.borrow_mut();
+            let b = &mut *b;
+            let command = Some(b.command.clone());
+            let mut event = None;
+            let r = match b.form_parts(k) {
+                Some((session, run, pending)) => {
+                    let change = super::pending_change(pending, method.place);
+                    let r = session.form_method_call(run, &change, &method, &params, command, true);
+                    if r.is_ok() && method.place == MethodPlace::Server {
+                        pending.clear();
+                    }
+                    r.map(|at| {
+                        event = Some(at);
+                        run.view()
+                            .calls
+                            .get(at)
+                            .map(|c| c.outcome.clone())
+                            .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()))
+                    })
+                }
+                None => Err(SessionError::Protocol("the form is gone".into())),
+            };
+            if let Some(at) = event {
+                b.events.push(match k {
+                    0 => ClientEvent::Call(at),
+                    k => ClientEvent::FormCall { form: k, call: at },
+                });
+            }
+            r
+        };
+        let ty = Self::server_type(ex);
+        match called {
+            Err(e) => {
+                let t = match e {
+                    SessionError::Form(onec_client::FormError::Refused(m)) => m,
+                    e => e.to_string(),
+                };
+                Err(stop(
+                    ex,
+                    &format!("{name}: refused before the call: {t}"),
+                    false,
+                ))
+            }
+            Ok(CallOutcome::Done { ret, .. }) => Ok(match ret {
+                Some(Cell::Value(v)) => to_vm(&v, ty),
+                Some(Cell::Raw(_)) => super::values::server_value(ty, None, "значение"),
+                None => VmValue::Undefined,
+            }),
+            Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text))),
+            Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true)),
+        }
+    }
+}
+
+struct ServerModuleValue {
+    bridge: super::WeakShared,
+    module: CommonModule,
+    ty: TypeId,
+}
+
+impl ServerModuleValue {
+    fn members(&self) -> Result<Vec<onec_client::Member>, String> {
+        let bridge = self.shared()?;
+        let key = fold_name(&self.module.code).to_string();
+        if let Some((_, m)) = bridge.borrow().members.iter().find(|(k, _)| *k == key) {
+            return Ok(m.clone());
+        }
+        let got = bridge
+            .borrow_mut()
+            .session
+            .server_module_members(&self.module.id)
+            .map_err(|e| e.to_string())?;
+        bridge.borrow_mut().members.push((key, got.clone()));
+        Ok(got)
+    }
+
+    fn shared(&self) -> Result<Shared, String> {
+        self.bridge
+            .upgrade()
+            .ok_or_else(|| "the client session is closed".to_string())
+    }
+}
+
+impl HostObject for ServerModuleValue {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        let members = match self.members() {
+            Ok(m) => m,
+            Err(e) => {
+                let t = format!(
+                    "the methods of the server module {} were not read: {e}",
+                    self.module.code
+                );
+                return Err(stop(ex, &t, false));
+            }
+        };
+        Ok(members
+            .iter()
+            .position(|m| fold_name(&m.name) == fold_name(name))
+            .and_then(|i| u32::try_from(i).ok())
+            .map(MemberId))
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        let members = self.members().ok()?;
+        let x = members.get(m.0 as usize)?;
+        let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        Some(MemberKind::Method {
+            is_function: x.kind == Kind::Func,
+            min_args: clamp((x.params as usize).saturating_sub(x.defaults.len())),
+            max_args: Some(clamp(x.params as usize)),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        let Some(name) = self
+            .members()
+            .ok()
+            .and_then(|x| x.get(m.0 as usize).map(|x| x.name.clone()))
+        else {
+            return Err(HostError::text("Метод не найден", "No method").into());
+        };
+        let what = format!("{}.{name}", self.module.code);
+        let params = params_of(ex, args, &what)?;
+        flush_messages(ex);
+        let bridge = self.shared().map_err(|e| HostError::text(&e, &e))?;
+        let r = bridge
+            .borrow_mut()
+            .session
+            .server_module_call(&self.module.id, &name, &params);
+        let ty = ClientHost::server_type(ex);
+        let event = |ret: Option<Value>, failed: Option<String>| ClientEvent::Module {
+            module: self.module.code.clone(),
+            method: name.clone(),
+            ret,
+            failed,
+        };
+        match r {
+            Ok(values) => {
+                bridge
+                    .borrow_mut()
+                    .events
+                    .push(event(values.ret.clone(), None));
+                for (a, v) in args.iter().zip(&values.params) {
+                    if let Arg::Place(p) = a {
+                        p.clone().set(ex, to_vm(v, ty))?;
+                    }
+                }
+                Ok(values
+                    .ret
+                    .as_ref()
+                    .map_or(VmValue::Undefined, |v| to_vm(v, ty)))
+            }
+            Err(SessionError::Sent { error, .. }) => {
+                Err(CallError::Exc(stop(ex, &format!("{what}: {error}"), true)))
+            }
+            Err(SessionError::Step { message, .. }) => {
+                bridge
+                    .borrow_mut()
+                    .events
+                    .push(event(None, Some(message.clone())));
+                Err(CallError::Exc(
+                    ex.error(HostError::text(&message, &message)),
+                ))
+            }
+            Err(e) => {
+                let t = format!("{what}: refused before the call: {e}");
+                Err(CallError::Exc(stop(ex, &t, false)))
+            }
+        }
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from("ОбщийМодуль")))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<ServerModuleValue>()?;
+        Some(fold_name(&self.module.code) == fold_name(&other.module.code))
+    }
+}

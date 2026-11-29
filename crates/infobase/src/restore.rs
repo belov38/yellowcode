@@ -93,6 +93,25 @@ impl RestoreLimits {
     }
 }
 
+impl RestoreLimits {
+    pub(crate) fn least_budget(admits: impl Fn(&RestoreLimits) -> bool) -> Option<u64> {
+        let at = |mib: u64| admits(&RestoreLimits::from_budget(mib * MIB));
+        let (mut low, mut high) = (0u64, 1u64 << 24);
+        if !at(high) {
+            return None;
+        }
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if mid > 0 && at(mid) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        Some(high * MIB)
+    }
+}
+
 impl Default for RestoreLimits {
     fn default() -> RestoreLimits {
         RestoreLimits::from_budget(1024 * MIB)

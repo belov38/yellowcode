@@ -11,16 +11,50 @@ pub(crate) const EXAMPLES: &str = "\
 
   # Модули расширения, затем текст одного модуля
   yellowcode ext modules extension.cfe
-  yellowcode ext modules extension.cfe --entry-id <entryId> --module <moduleKind>
+  yellowcode ext modules extension.cfe --entry-id <entryId> --module ObjectModule
 
   # Перехваты методов
   yellowcode ext intercepts extension.cfe --format text
 
 Справка по команде: yellowcode ext <команда> --help";
 
+const INFO_EXAMPLES: &str = "\
+Примеры:
+  # Свойства расширения текстом
+  yellowcode ext info extension.cfe --format text
+
+  # То же в JSON
+  yellowcode ext info extension.cfe";
+
+const OBJECTS_EXAMPLES: &str = "\
+Ссылки выводятся в исходном порядке, включая дубликаты. Без дочерних объектов, форм и модулей. Это не полная проверка CFE.
+
+Примеры:
+  # Собственные и заимствованные объекты текстом
+  yellowcode ext objects extension.cfe --format text
+
+  # В JSON
+  yellowcode ext objects extension.cfe > objects.json";
+
+const MODULES_EXAMPLES: &str = "\
+Примеры:
+  # Модули расширения: entryId объекта и moduleKind каждого модуля
+  yellowcode ext modules extension.cfe --format text
+
+  # Исходный текст одного модуля
+  yellowcode ext modules extension.cfe --entry-id <entryId> --module ObjectModule > ObjectModule.bsl";
+
+const INTERCEPTS_EXAMPLES: &str = "\
+Примеры:
+  # Перехваты методов текстом
+  yellowcode ext intercepts extension.cfe --format text
+
+  # В JSON
+  yellowcode ext intercepts extension.cfe > intercepts.json";
+
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    #[command(about = "Свойства расширения из файла CFE (только чтение)")]
+    #[command(about = "Свойства расширения из файла CFE (только чтение)", after_help = INFO_EXAMPLES)]
     Info {
         #[arg(help = "Файл расширения CFE")]
         source: PathBuf,
@@ -29,7 +63,7 @@ pub(crate) enum Command {
     },
     #[command(
         about = "Объекты верхнего уровня расширения CFE (только чтение)",
-        after_help = "Ссылки выводятся в исходном порядке, включая дубликаты. Без дочерних объектов, форм и модулей. Это не полная проверка CFE."
+        after_help = OBJECTS_EXAMPLES
     )]
     Objects {
         #[arg(help = "Файл расширения CFE")]
@@ -37,7 +71,7 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value = "json", help = "Формат вывода")]
         format: Format,
     },
-    #[command(about = "Модули объектов расширения CFE (только чтение)")]
+    #[command(about = "Модули объектов расширения CFE (только чтение)", after_help = MODULES_EXAMPLES)]
     Modules {
         #[arg(help = "Файл расширения CFE")]
         source: PathBuf,
@@ -59,7 +93,10 @@ pub(crate) enum Command {
         )]
         module: Option<String>,
     },
-    #[command(about = "Перехваты методов в модулях расширения CFE (только чтение)")]
+    #[command(
+        about = "Перехваты методов в модулях расширения CFE (только чтение)",
+        after_help = INTERCEPTS_EXAMPLES
+    )]
     Intercepts {
         #[arg(help = "Файл расширения CFE")]
         source: PathBuf,

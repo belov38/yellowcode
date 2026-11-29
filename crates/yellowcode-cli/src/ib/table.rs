@@ -28,7 +28,7 @@ use yellowcode_core::service::{
   yellowcode ib table base Документ Счет --index ByDocDate --eq 0 --gte 2024-01-01 --lt 2024-02-01 --order desc
 
   # Только проведённые документы без пометки удаления
-  yellowcode ib table base Document Счет --posted true --deletion-mark false
+  yellowcode ib table base Документ Счет --posted true --deletion-mark false
 
   # Справочник в CSV
   yellowcode ib table base Справочник Контрагенты --format csv > contractors.csv

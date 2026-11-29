@@ -20,10 +20,16 @@ pub trait Wire: Send {
         self.exchange(method, path, headers, body)
     }
 
+    fn set_answer_timeout(&mut self, _timeout: Option<std::time::Duration>) {}
+
     fn set_version(&mut self, _build: &str) {}
 
     fn connect_build(&mut self) -> Result<Option<String>, SessionError> {
         Ok(None)
+    }
+
+    fn keyless(&self) -> bool {
+        false
     }
 }
 
@@ -48,6 +54,10 @@ impl Wire for HttpTransport {
         Ok(HttpTransport::exchange_once(
             self, method, path, headers, body,
         )?)
+    }
+
+    fn set_answer_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        HttpTransport::set_answer_timeout(self, timeout)
     }
 }
 
@@ -76,7 +86,15 @@ impl<W: Wire + ?Sized> Wire for Box<W> {
         (**self).set_version(build)
     }
 
+    fn set_answer_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        (**self).set_answer_timeout(timeout)
+    }
+
     fn connect_build(&mut self) -> Result<Option<String>, SessionError> {
         (**self).connect_build()
+    }
+
+    fn keyless(&self) -> bool {
+        (**self).keyless()
     }
 }

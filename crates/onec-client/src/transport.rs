@@ -8,7 +8,18 @@ use crate::tls::{self, Tls, TlsStream};
 pub const MAX_RESPONSE_BODY: usize = 64 * 1024 * 1024;
 const MAX_HEAD: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
-pub const ONCE_TIMEOUT: Duration = Duration::from_secs(600);
+pub const DEFAULT_ANSWER_TIMEOUT: Duration = Duration::from_secs(3600);
+
+fn is_timeout(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+pub(crate) fn waited(e: &io::Error, wait: Option<Duration>) -> Option<u64> {
+    wait.filter(|_| is_timeout(e)).map(|t| t.as_secs())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
@@ -26,6 +37,14 @@ pub enum TransportError {
     Malformed(String),
     #[error("response {0} exceeds {1} bytes")]
     TooLarge(&'static str, usize),
+    #[error("{}", timeout_text(*.0))]
+    Timeout(u64),
+}
+
+pub(crate) fn timeout_text(seconds: u64) -> String {
+    format!(
+        "no answer from the server within {seconds} s; --answer-timeout sets the wait, 0: no limit"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +166,7 @@ pub struct HttpTransport {
     base_location: String,
     tls: Option<Tls>,
     conn: Option<BufReader<Stream>>,
+    answer_timeout: Option<Duration>,
 }
 
 impl HttpTransport {
@@ -169,7 +189,17 @@ impl HttpTransport {
             base_location: base_url.trim_end_matches('/').to_string(),
             tls,
             conn: None,
+            answer_timeout: Some(DEFAULT_ANSWER_TIMEOUT),
         })
+    }
+
+    pub fn set_answer_timeout(&mut self, timeout: Option<Duration>) {
+        self.answer_timeout = timeout;
+        if let Some(c) = &self.conn {
+            if c.get_ref().tcp().set_read_timeout(timeout).is_err() {
+                self.conn = None;
+            }
+        }
     }
 
     pub fn base_location(&self) -> &str {
@@ -185,7 +215,18 @@ impl HttpTransport {
             None => Stream::Plain(s),
             Some(tls) => Stream::Tls(Box::new(tls.connect(s)?)),
         };
+        stream.tcp().set_read_timeout(self.answer_timeout)?;
         Ok(BufReader::new(stream))
+    }
+
+    fn read_answer(&self, conn: &mut BufReader<Stream>) -> Result<Response, TransportError> {
+        read_response(conn).map_err(|e| match e {
+            TransportError::Io(e) => match waited(&e, self.answer_timeout) {
+                Some(s) => TransportError::Timeout(s),
+                None => TransportError::Io(e),
+            },
+            other => other,
+        })
     }
 
     pub fn exchange(
@@ -217,11 +258,9 @@ impl HttpTransport {
         let req = self.request_bytes(method, path, headers, body);
         self.conn = None;
         let mut conn = self.connect()?;
-        conn.get_ref().tcp().set_read_timeout(Some(ONCE_TIMEOUT))?;
         conn.get_mut().write_all(&req)?;
         conn.get_mut().flush()?;
-        let resp = read_response(&mut conn)?;
-        conn.get_ref().tcp().set_read_timeout(Some(TIMEOUT))?;
+        let resp = self.read_answer(&mut conn)?;
         self.conn = Some(conn);
         Ok(resp)
     }
@@ -248,24 +287,22 @@ impl HttpTransport {
     }
 
     fn send_and_read(&mut self, req: &[u8]) -> Result<Response, TransportError> {
-        if self.conn.is_none() {
-            self.conn = Some(self.connect()?);
-        }
-        let conn = self
-            .conn
-            .as_mut()
-            .ok_or_else(|| TransportError::Malformed("no connection after connect".to_string()))?;
+        let mut conn = match self.conn.take() {
+            Some(c) => c,
+            None => self.connect()?,
+        };
         let result = conn
             .get_mut()
             .write_all(req)
             .and_then(|()| conn.get_mut().flush())
             .map_err(TransportError::Io)
-            .and_then(|()| read_response(conn));
+            .and_then(|()| self.read_answer(&mut conn));
+        self.conn = Some(conn);
         let result = match result {
             Err(TransportError::Io(e)) => Err(tls::classify(e, &self.base.host)),
             other => other,
         };
-        if let Err(TransportError::Tls(_)) = result {
+        if let Err(TransportError::Tls(_) | TransportError::Timeout(_)) = result {
             self.conn = None;
         }
         result

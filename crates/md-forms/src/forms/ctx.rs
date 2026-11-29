@@ -83,6 +83,9 @@ const STD_TABLES: [(&str, &str); 1] = [(
     "cfg:ChartOfAccountsObject|-12",
     "ChartOfAccountsExtDimensionTypes",
 )];
+pub(crate) fn is_std_table_type(tname: Option<&str>) -> bool {
+    tname.is_some_and(|t| STD_TABLES.iter().any(|(_, row)| *row == t))
+}
 pub(crate) const SET_CATEGORIES: [&str; 2] = ["DefinedType", "Characteristic"];
 const ITEM_CHAIN_MAX: usize = 490;
 

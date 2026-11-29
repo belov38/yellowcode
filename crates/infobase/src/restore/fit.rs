@@ -381,7 +381,8 @@ fn named_index(upper: &str, name: &str) -> Option<usize> {
         }
         digits.parse().ok()
     }
-    ordinal(upper, name).or_else(|| ordinal(upper.strip_suffix("X1")?, name.strip_suffix("X1")?))
+    ordinal(upper, name)
+        .or_else(|| ordinal(upper.strip_suffix("X1")?, &extensions::untwin_index(name)?))
 }
 
 pub(crate) fn kept_indexes(t: &Table, owner: Option<&Table>, d: &TableDescr) -> Vec<String> {
@@ -397,10 +398,10 @@ pub(crate) fn kept_indexes(t: &Table, owner: Option<&Table>, d: &TableDescr) -> 
         .filter(|i| {
             match named_index(
                 &upper,
-                if extension {
-                    i.name.strip_suffix("X1").unwrap_or(&i.name)
+                &if extension {
+                    extensions::untwin_index(&i.name).unwrap_or_else(|| i.name.clone())
                 } else {
-                    &i.name
+                    i.name.clone()
                 },
             ) {
                 Some(n) => n >= 1 && t.indexes.get(n - 1).is_some_and(|x| x.clustered),
@@ -490,6 +491,11 @@ enum Prepass {
     NoBlock,
 }
 
+enum Doomed {
+    Refused(crate::Error),
+    OwnKind,
+}
+
 fn prepass_inner(
     source: &Path,
     staging: &Path,
@@ -519,7 +525,11 @@ fn prepass_inner(
     ticks.send(notes);
 
     let compat = read_preamble(&mut reader)?;
-    let (next, cas) = skip_folders(
+    let Folders {
+        next,
+        cas,
+        extension_purposes,
+    } = skip_folders(
         &mut reader,
         &limits,
         row_limits,
@@ -529,10 +539,14 @@ fn prepass_inner(
     skip_users(&mut reader, next)?;
     let candidate = early && cas[0] > 0;
     let mut doomed = if candidate {
-        extensions::early_profile(compat).err()
+        extensions::early_profile(compat).err().map(Doomed::Refused)
     } else {
         None
     };
+    if candidate && doomed.is_none() && extensions::unsupported_own_purpose(&extension_purposes) {
+        doomed = Some(Doomed::OwnKind);
+    }
+    drop(extension_purposes);
 
     let schema = read_schema(&mut reader, &limits, row_limits)?;
     let walk = schema.walk();
@@ -540,7 +554,9 @@ fn prepass_inner(
         return Err(bad("schema table limit"));
     }
     if candidate && doomed.is_none() {
-        doomed = extensions::early_main_share(&schema, &limits, opts.memory_budget.as_ref()).err();
+        doomed = extensions::early_main_share(&schema, &limits, opts.memory_budget.as_ref())
+            .err()
+            .map(Doomed::Refused);
     }
     if let Some(refusal) = doomed {
         for head in TableHead::database(&schema)? {
@@ -549,9 +565,23 @@ fn prepass_inner(
             ticks.send(notes);
             reader.skip_table_rows(ROW_NODES, &mut || Ok(()))?;
         }
-        return match reader.next_event()? {
-            Some(Event::ExtensionsStart) => Err(refusal),
-            Some(Event::DataBaseEnd) => Ok(Prepass::NoBlock),
+        return match (reader.next_event()?, refusal) {
+            (Some(Event::ExtensionsStart), Doomed::Refused(refusal)) => Err(refusal),
+            (Some(Event::ExtensionsStart), Doomed::OwnKind) => {
+                let block = extensions::Block::read(
+                    &mut reader,
+                    &schema,
+                    &limits,
+                    row_limits,
+                    extension_memory,
+                    opts.memory_budget.as_ref(),
+                )?;
+                drop(block);
+                drop(reader);
+                *extension_memory = extensions::Memory::default();
+                Ok(Prepass::NoBlock)
+            }
+            (Some(Event::DataBaseEnd), _) => Ok(Prepass::NoBlock),
             _ => Err(bad("element order, layout or value")),
         };
     }
@@ -647,16 +677,23 @@ fn prepass_inner(
     Ok(Prepass::Plans(plans))
 }
 
+pub(super) struct Folders {
+    pub next: Option<Event>,
+    pub cas: [u64; 2],
+    pub extension_purposes: Vec<String>,
+}
+
 pub(super) fn skip_folders<R: Read>(
     reader: &mut DtReader<R>,
     limits: &RestoreLimits,
     row_limits: ReadLimits,
     without_users: bool,
     file_limit: u64,
-) -> Result<(Option<Event>, [u64; 2])> {
-    let (_, header_limits) = folder_header_limits(limits, row_limits);
+) -> Result<Folders> {
+    let (header_share, header_limits) = folder_header_limits(limits, row_limits);
     let mut files = 0u64;
     let mut cas = [0u64; 2];
+    let mut extension_purposes = Vec::new();
     let mut next = reader.next_event()?;
     for folder_name in FOLDERS {
         let head = TableHead::system(&Source::Folder(folder_name.into()))
@@ -680,12 +717,40 @@ pub(super) fn skip_folders<R: Read>(
                     return Err(bad("folder file limit"));
                 }
             }
-            discard_file(reader, folder_length(&metadata)?)?;
+            let length = folder_length(&metadata)?;
+            if folder_name == "Params"
+                && name.starts_with("DBNames-Ext-")
+                && length.saturating_add(header_share) <= limits.row_bytes
+            {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(
+                        usize::try_from(length).map_err(|_| bad("folder file size overflow"))?,
+                    )
+                    .map_err(|_| bad("folder file allocation failed"))?;
+                if reader.copy_folder_binary_with_work_limit(&mut bytes, length, ROW_NODES)?
+                    != length
+                {
+                    return Err(bad("folder DATASIZE differs from stored bytes"));
+                }
+                let rest = limits.row_bytes - header_share - bytes.capacity() as u64;
+                if let Some(names) = zraw::try_inflate(&bytes, rest)
+                    .and_then(|text| ibschema::dbnames::DbNames::parse(&text).ok())
+                {
+                    extension_purposes.extend(names.entries().iter().map(|e| e.purpose.clone()));
+                }
+                continue;
+            }
+            discard_file(reader, length)?;
         }
         reader.set_read_limits(row_limits);
         next = reader.next_event()?;
     }
-    Ok((next, cas))
+    Ok(Folders {
+        next,
+        cas,
+        extension_purposes,
+    })
 }
 
 fn skip_users<R: Read>(reader: &mut DtReader<R>, next: Option<Event>) -> Result<()> {

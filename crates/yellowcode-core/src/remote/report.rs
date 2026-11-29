@@ -222,6 +222,10 @@ fn setting_text(s: &UserSetting) -> String {
         Some(t) if t != s.label() => format!("{} ({})", printable(s.label()), printable(t)),
         _ => printable(s.label()),
     };
+    let name = match &s.grouping {
+        Some(g) => format!("[{}] {name}", printable(&g.path)),
+        None => name,
+    };
     let kind = match &s.kind {
         SettingKind::Parameter { .. } => "parameter".to_string(),
         SettingKind::Filter { comparison, .. } => format!("filter {}", printable(comparison)),
@@ -238,6 +242,12 @@ fn setting_text(s: &UserSetting) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        SettingKind::Other(t) if t == "SettingStructure" => {
+            return format!("{name}: structure (--group-add adds a grouping)");
+        }
+        SettingKind::Other(t) if t == "ConditionalAppearance" => {
+            return format!("{name}: conditional appearance (--appearance adds to it)");
+        }
         SettingKind::Other(t) => return format!("{name}: {} (not changed here)", printable(t)),
     };
     let used = if s.used { "used" } else { "not used" };
@@ -351,6 +361,7 @@ fn dcs_json(f: &DcsForm, details: &[DetailsItem]) -> Json {
                 "kind": kind,
                 "name": s.name(),
                 "title": s.title,
+                "grouping": s.grouping.as_ref().map(|g| g.path.clone()),
                 "used": s.used,
                 "comparison": comparison,
                 "value": s.value.as_ref().map(|v| json!({"type": v.type_name, "text": v.text})),

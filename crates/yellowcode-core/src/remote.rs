@@ -1,19 +1,32 @@
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
+mod cf;
+mod cfe;
+mod client;
+mod dt;
 mod form;
 mod info;
 mod list;
 mod metadata;
 mod modules;
 mod object;
+mod outfile;
 mod report;
 mod values;
 mod write;
 
+pub use cf::{CfReport, CfRequest, CfView, Fail as CfFail, FailKind as CfFailKind};
+pub use cfe::{
+    CfeReport, CfeRequest, CfeVersion, ExtensionsReport, ExtensionsRequest, Fail as CfeFail,
+    FailKind as CfeFailKind, Listed as ListedExtension,
+};
+pub use client::{Answers, Unanswered};
+pub use dt::{DtProgress, DtReport, DtRequest, Fail as DtFail, FailKind as DtFailKind};
 pub use form::{FormCall, FormCommandRequest, FormEdit, FormRun};
 pub use object::{ObjectRef, ObjectRequest};
 pub use onec_client::WriteMode;
+pub use onec_client::transport::DEFAULT_ANSWER_TIMEOUT;
 pub use report::ReportFormat;
 pub use write::{Edit, WriteCommand, WriteTarget};
 
@@ -33,6 +46,7 @@ use crate::output::Out;
 
 pub use list::{DEFAULT_LIMIT, DEFAULT_PAGE_SIZE, ListRequest};
 pub use onec_client::dcs::Change as DcsChange;
+pub use onec_client::dcs::DcsFilter;
 pub use onec_client::dlist::{Filter, ListError, Order, TablePeriod};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -61,6 +75,39 @@ pub struct Login {
     pub ca_certs: Vec<PathBuf>,
     pub server_version: Option<String>,
     pub worker: Option<String>,
+    pub answer_timeout: AnswerTimeout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerTimeout(pub Option<std::time::Duration>);
+
+impl Default for AnswerTimeout {
+    fn default() -> Self {
+        AnswerTimeout(Some(DEFAULT_ANSWER_TIMEOUT))
+    }
+}
+
+impl AnswerTimeout {
+    pub const MAX_SECONDS: u64 = 7 * 24 * 3600;
+
+    pub fn parse(arg: &str) -> std::result::Result<AnswerTimeout, String> {
+        let bad = || {
+            format!(
+                "not a wait in seconds: {arg:?} (a whole number up to {}, 0: no limit)",
+                Self::MAX_SECONDS
+            )
+        };
+        if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad());
+        }
+        match arg.parse::<u64>() {
+            Ok(0) => Ok(AnswerTimeout(None)),
+            Ok(s) if s <= Self::MAX_SECONDS => {
+                Ok(AnswerTimeout(Some(std::time::Duration::from_secs(s))))
+            }
+            _ => Err(bad()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -306,6 +353,10 @@ pub enum Request {
     Report(ReportRequest),
     Write(WriteCommand),
     Form(FormCommandRequest),
+    Cf(CfRequest),
+    Extensions(ExtensionsRequest),
+    Cfe(CfeRequest),
+    Dt(DtRequest),
 }
 
 pub fn run(
@@ -324,6 +375,10 @@ pub fn run(
         Request::Report(r) => run_report(r, out, err, input),
         Request::Write(r) => write::run(r, out, err, input),
         Request::Form(r) => form::run(r, out, err, input),
+        Request::Cf(r) => cf::run(r, out, err, input),
+        Request::Extensions(r) => cfe::run_extensions(r, out, err, input),
+        Request::Cfe(r) => cfe::run_cfe(r, out, err, input),
+        Request::Dt(r) => dt::run(r, out, err, input),
     }
 }
 
@@ -515,7 +570,13 @@ fn run_call(
     if let Some(w) = report.warning {
         writeln!(err, "{w}")?;
     }
-    report.outcome.map(|()| 0)
+    report.outcome.map(|()| {
+        if report.unknown {
+            form::UNKNOWN_EXIT
+        } else {
+            0
+        }
+    })
 }
 
 fn run_info(
@@ -628,6 +689,9 @@ fn info_report(
 
 fn auth_settings_only_report(login: &Login, json: bool, out: &mut Out) -> Result<i32> {
     let mut session = Session::new(transport(login)?);
+    if let Some(build) = &login.server_version {
+        session.set_version(build);
+    }
     match session.auth_settings() {
         Ok(a) if json => {
             let j = serde_json::json!({
@@ -684,10 +748,9 @@ fn transport(login: &Login) -> Result<Box<dyn Wire>> {
     if login.worker.is_some() {
         return Err("--worker is for /S addresses (Srvr=… or tcp://…)".into());
     }
-    Ok(Box::new(HttpTransport::with_ca_certs(
-        &login.url,
-        &login.ca_certs,
-    )?))
+    let mut tr = HttpTransport::with_ca_certs(&login.url, &login.ca_certs)?;
+    tr.set_answer_timeout(login.answer_timeout.0);
+    Ok(Box::new(tr))
 }
 
 fn native_options(login: &Login) -> Result<NativeOptions> {
@@ -700,6 +763,7 @@ fn native_options(login: &Login) -> Result<NativeOptions> {
     };
     let mut opts = NativeOptions {
         worker,
+        answer_timeout: login.answer_timeout.0,
         ..NativeOptions::default()
     };
     if let Some(build) = &login.server_version {
@@ -795,6 +859,7 @@ struct CallReport {
     lines: Vec<String>,
     warning: Option<String>,
     outcome: Result<()>,
+    unknown: bool,
 }
 
 fn call_report(
@@ -816,9 +881,11 @@ fn call_report(
         lines: vec![format!("RESULT FAIL {}", steps_line(session))],
         warning: None,
         outcome: Err(e),
+        unknown: false,
     };
     let result = match outcome {
         Ok(result) => result,
+        Err(e @ SessionError::Sent { .. }) => return call_unknown(&session, &e, opts.json),
         Err(e) => return fail(&session, e.into()),
     };
     if opts.json {
@@ -831,11 +898,13 @@ fn call_report(
                 lines: vec![text],
                 warning: None,
                 outcome: Ok(()),
+                unknown: false,
             },
             Err(e) => CallReport {
                 lines: Vec::new(),
                 warning: None,
                 outcome: Err(e.into()),
+                unknown: false,
             },
         };
     }
@@ -862,6 +931,31 @@ fn call_report(
         lines,
         warning,
         outcome: Ok(()),
+        unknown: false,
+    }
+}
+
+fn call_unknown(session: &Session, e: &SessionError, json: bool) -> CallReport {
+    let text = printable(&e.to_string());
+    let line = format!("RESULT UNKNOWN {}", steps_line(session));
+    let error = format!("yellowcode: {text}");
+    let (lines, warning) = if json {
+        let j = serde_json::json!({
+            "outcome": { "unknown": { "text": e.to_string() } },
+            "steps": session.steps().iter()
+                .map(|s| serde_json::json!({ "name": s.name, "status": s.status }))
+                .collect::<Vec<_>>(),
+        });
+        let doc = serde_json::to_string_pretty(&j).unwrap_or_default();
+        (vec![doc], format!("{line}\n{error}"))
+    } else {
+        (vec![format!("unknown: {text}"), line], error)
+    };
+    CallReport {
+        lines,
+        warning: Some(warning),
+        outcome: Ok(()),
+        unknown: true,
     }
 }
 

@@ -545,6 +545,46 @@ pub fn read_states(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wait {
+    factor: f64,
+    max: std::time::Duration,
+    timeout: std::time::Duration,
+    waited: std::time::Duration,
+    pause: std::time::Duration,
+}
+
+impl Wait {
+    pub fn new(
+        first: std::time::Duration,
+        factor: f64,
+        max: std::time::Duration,
+        timeout: std::time::Duration,
+    ) -> Wait {
+        Wait {
+            factor,
+            max,
+            timeout,
+            waited: std::time::Duration::ZERO,
+            pause: first,
+        }
+    }
+
+    pub fn next_pause(&mut self, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+        let pause = self.pause;
+        if self.waited.max(elapsed) + pause > self.timeout {
+            return None;
+        }
+        self.waited += pause;
+        self.pause = pause.mul_f64(self.factor).min(self.max);
+        Some(pause)
+    }
+
+    pub fn may_call(&self, elapsed: std::time::Duration) -> bool {
+        elapsed <= self.timeout
+    }
+}
+
 pub fn poll_running(
     procedure: &str,
     returned: Option<&Value>,

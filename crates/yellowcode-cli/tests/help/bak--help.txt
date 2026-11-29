@@ -15,4 +15,14 @@ Options:
   -h, --help                    Print help
 
 Копия восстанавливается во временную базу на вашем SQL Server, результат выгружается, временная база удаляется; без --server CF читается прямо из файла BAK. CF: из полной копии, в том числе сжатой; на копиях типовых конфигураций записи как в выгрузке Конфигуратора, с --raw — как конфигурация хранится в базе. DT и 1CD: базы с управляемыми блокировками, в том числе типовых конфигураций на БСП с режимом совместимости 8.3.14–8.5.1, копии которых записаны платформой 8.5.1; что не поддерживается, команда отклоняет и называет причину; приёмка DT и 1CD текущей сборки не закончена (в ответе "experimental": true). Разностные, журнальные, шифрованные (в том числе TDE), составные и повреждённые копии отклоняются до восстановления. Проверено только на SQL Server 2022. Подробности: yellowcode bak convert --help и https://yellowcode.dev/guide/bak-convert/
+
+Примеры:
+  # Разобрать файл копии без SQL Server
+  yellowcode bak inspect base.bak
+
+  # CF прямо из файла копии, без SQL Server
+  yellowcode bak convert base.bak --to cf --output base.cf
+
+  # DT через SQL Server в Docker на той же машине; каталог с копией смонтирован в контейнер как /backup
+  SQLCMDPASSWORD='<пароль>' yellowcode bak convert /backup/base.bak --server 127.0.0.1 --user sa --trust-server-certificate --to dt --output base.dt
 --- stderr

@@ -42,22 +42,53 @@ pub fn release(obj: &str, seq: u32) -> String {
     format!("{{0,{obj},{seq},0}}")
 }
 
-fn method(obj: &str, seq: u32, iface: &str, number: u32, argc: u32, tail: &str) -> String {
-    format!("{{0,{obj},{seq},4,{iface},0,{number},{argc},0,\r\n{tail}}}")
+const IN: u8 = 0;
+const OUT: u8 = 1;
+const INOUT: u8 = 2;
+
+fn method(
+    obj: &str,
+    seq: u32,
+    iface: &str,
+    index: u32,
+    ret_kind: u8,
+    params: &[(u8, Option<String>)],
+) -> String {
+    let mut out = format!(
+        "{{0,{obj},{seq},4,{iface},{index},{ret_kind},{},",
+        params.len()
+    );
+    for (i, (kind, value)) in params.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&kind.to_string());
+        if let Some(v) = value {
+            out.push_str(",\r\n");
+            out.push_str(v);
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn input(v: String) -> (u8, Option<String>) {
+    (IN, Some(v))
 }
 
 pub fn find_ib(obj: &str, seq: u32, ib: &str, app: &str, request_id: &str) -> String {
-    let tail = [
-        format!("{},0", s("")),
-        format!("{},0", s("")),
-        format!("{},0", s(ib)),
-        format!("{},0", s(app)),
-        format!("{},0", guidref(request_id)),
-        format!("{},0", s("")),
-        format!("{},1,1", s("")),
-    ]
-    .join(",\r\n");
-    method(obj, seq, IFACE_REGMNGR, 3, 9, &tail)
+    let params = [
+        input(s("")),
+        input(s("")),
+        input(s(ib)),
+        input(s(app)),
+        input(guidref(request_id)),
+        input(s("")),
+        input(s("")),
+        (OUT, None),
+        (OUT, None),
+    ];
+    method(obj, seq, IFACE_REGMNGR, 0, 3, &params)
 }
 
 pub fn create_instance(
@@ -68,19 +99,20 @@ pub fn create_instance(
     token: &[u8],
     last: &str,
 ) -> String {
-    let tail = [
-        format!("{},0", s(context)),
-        format!("{},0", guidref(context_id)),
-        format!("{},0", s(&client.app)),
-        format!("{},2", s(&client.computer)),
-        format!("{},1,0", ticket(token)),
-        format!("{},0", s(&client.version)),
-        format!("{},0", s(&client.lang)),
-        format!("{},0", s(&client.locale)),
-        format!("{},1", guidref(last)),
-    ]
-    .join(",\r\n");
-    method(OBJ_CREATOR, seq, IFACE_CREATOR, 1, 11, &tail)
+    let params = [
+        input(s(context)),
+        input(guidref(context_id)),
+        input(s(&client.app)),
+        input(s(&client.computer)),
+        (INOUT, Some(ticket(token))),
+        (OUT, None),
+        input(s(&client.version)),
+        input(s(&client.lang)),
+        input(s(&client.locale)),
+        input(guidref(last)),
+        (OUT, None),
+    ];
+    method(OBJ_CREATOR, seq, IFACE_CREATOR, 0, 1, &params)
 }
 
 pub const MANAGER_CONTEXT: (&str, &str) = ("RegMngrCntxt:RegMngrCntxt", CTX_REGMNGR);

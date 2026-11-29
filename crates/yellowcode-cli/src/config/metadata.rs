@@ -21,9 +21,42 @@ pub(crate) const EXAMPLES: &str = "\
   # Свойства реквизита
   yellowcode config metadata show configuration.cf Справочник.Контрагенты.Реквизит.ИНН --format text";
 
+const TREE_EXAMPLES: &str = "\
+Путь --path — русские или английские имена через точку: Справочник.Номенклатура или Catalog.Номенклатура.
+
+Примеры:
+  # Всё дерево метаданных в JSON
+  yellowcode config metadata tree configuration.cf > tree.json
+
+  # Справочники и документы, два уровня, текстом
+  yellowcode config metadata tree configuration.cf --kind Справочник,Документ --depth 2 --format text
+
+  # Объекты одной подсистемы
+  yellowcode config metadata tree configuration.cf --subsystem СтандартныеПодсистемы.Пользователи --depth 1 --format text
+
+  # Один справочник с реквизитами и табличными частями
+  yellowcode config metadata tree base --path Справочник.Контрагенты --depth 2 --format text
+
+  # Плоский список узлов с parentId и depth
+  yellowcode config metadata tree backup.dt --flat";
+
+const SHOW_EXAMPLES: &str = "\
+Путь — русские или английские имена через точку: Справочник.Номенклатура или Catalog.Номенклатура, реквизит —
+Справочник.Номенклатура.Реквизит.Артикул, табличная часть — Документ.Счет.ТабличнаяЧасть.Товары.
+
+Примеры:
+  # Справочник: свойства, реквизиты и табличные части
+  yellowcode config metadata show configuration.cf Справочник.Контрагенты --format text
+
+  # Свойства реквизита
+  yellowcode config metadata show configuration.cf Справочник.Контрагенты.Реквизит.ИНН --format text
+
+  # Документ в JSON
+  yellowcode config metadata show backup.dt Документ.Счет > invoice.json";
+
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    #[command(about = "Дерево метаданных, целиком или от одного объекта", after_help = EXAMPLES)]
+    #[command(about = "Дерево метаданных, целиком или от одного объекта", after_help = TREE_EXAMPLES)]
     Tree {
         #[arg(help = "Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы")]
         source: PathBuf,
@@ -62,7 +95,7 @@ pub(crate) enum Command {
         #[arg(long, value_enum, default_value = "json", help = "Формат вывода")]
         format: Format,
     },
-    #[command(about = "Свойства объекта метаданных", after_help = EXAMPLES)]
+    #[command(about = "Свойства объекта метаданных", after_help = SHOW_EXAMPLES)]
     Show {
         #[arg(help = "Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы")]
         source: PathBuf,

@@ -38,6 +38,14 @@ impl RsaKey {
         ))
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn from_parts(n: &[u8], d: &[u8]) -> Self {
+        Self {
+            n: BigUint::from_bytes_be(n),
+            d: BigUint::from_bytes_be(d),
+        }
+    }
+
     pub(crate) fn modulus(&self) -> Vec<u8> {
         left_pad(&self.n.to_bytes_be(), MODULUS_BYTES)
     }
@@ -65,6 +73,17 @@ impl RsaKey {
             return Err(bad());
         }
         Ok(em[sep + 1..].to_vec())
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn encrypt_pkcs1(&self, msg: &[u8], filler: u8) -> Vec<u8> {
+        assert!(msg.len() + 11 <= MODULUS_BYTES && filler != 0);
+        let mut em = vec![0u8, 2];
+        em.extend(std::iter::repeat_n(filler, MODULUS_BYTES - 3 - msg.len()));
+        em.push(0);
+        em.extend_from_slice(msg);
+        let c = BigUint::from_bytes_be(&em).modpow(&BigUint::from(E), &self.n);
+        left_pad(&c.to_bytes_be(), MODULUS_BYTES)
     }
 }
 

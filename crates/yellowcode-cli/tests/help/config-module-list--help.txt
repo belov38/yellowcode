@@ -23,15 +23,9 @@ Options:
   # Модули справочников подсистемы «Пользователи»
   yellowcode config module list configuration.cf --kind Справочник --subsystem СтандартныеПодсистемы.Пользователи
 
-  # Модуль объекта справочника
-  yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта
+  # Все модули одного объекта: модули объекта, менеджера и форм
+  yellowcode config module list configuration.cf --path Документ.Счет
 
-  # Одна процедура с номерами строк
-  yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта --procedure ПередЗаписью -n
-
-  # Строки 100–160 модуля формы
-  yellowcode config module show configuration.cf Справочник.Пользователи.Форма.ФормаЭлемента.МодульФормы --lines 100:160
-
-  # Процедуры и функции общего модуля
-  yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи
+  # Все модули в JSON
+  yellowcode config module list base --format json > modules.json
 --- stderr

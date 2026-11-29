@@ -28,6 +28,24 @@ pub(crate) fn register(reg: &mut Registry) {
     }
 }
 
+pub fn register_client(reg: &mut Registry) {
+    let c = catalog();
+    for (i, info) in c.types().iter().enumerate() {
+        let Ok(i) = u16::try_from(i) else { break };
+        if client_only(info) {
+            reg.system_enum(TypeIdx(i), manager(TypeIdx(i), enum_member));
+        }
+    }
+}
+
+fn client_only(info: &TypeInfo) -> bool {
+    info.kind == TypeKind::Enum
+        && info.avail.has(Context::ThinClient)
+        && !info.values.is_empty()
+        && !NOT_HERE.contains(&info.id.as_str())
+        && !managed_here(info)
+}
+
 pub(crate) fn managed_here(info: &TypeInfo) -> bool {
     info.kind == TypeKind::Enum
         && (info.avail.has(Context::Server) || info.enum_global)
@@ -66,6 +84,14 @@ fn enum_member(t: TypeIdx, i: usize) -> Option<Value> {
 
 pub fn enum_value(t: TypeIdx, name: &str) -> Option<Value> {
     member_fn(t)?(t, catalog().find_enum_value(t, name)?)
+}
+
+pub fn client_enum_value(t: TypeIdx, name: &str) -> Option<Value> {
+    let info = catalog().types().get(usize::from(t.0))?;
+    if !client_only(info) {
+        return None;
+    }
+    enum_member(t, catalog().find_enum_value(t, name)?)
 }
 
 pub fn as_enum_value(v: &Value) -> Option<&EnumValue> {

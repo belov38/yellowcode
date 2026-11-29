@@ -53,7 +53,14 @@ impl AppNames for StandNames {
         self.scan.global_method(name, ctx)
     }
     fn context_value(&self, module: &str, name: &str) -> Option<ContextValue> {
-        self.scan.context_value(module, name)
+        match self.scan.context_value(module, name)? {
+            ContextValue::Module(AppGlobal::CommonModule { name }) => {
+                Some(ContextValue::Module(AppGlobal::CommonModule {
+                    name: full_name(&name, self.script_variant),
+                }))
+            }
+            v => Some(v),
+        }
     }
     fn context_method(&self, module: &str, name: &str) -> bool {
         self.scan.context_method(module, name)

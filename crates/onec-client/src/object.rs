@@ -526,7 +526,9 @@ impl<R: RandomSource> Session<R> {
     ) -> Result<(FormData, Vec<Unrecognized>), SessionError> {
         let body = self.form_description(conf, answer)?;
         let mut unrecognized = Vec::new();
-        let data = FormData::from_answer(&body, &mut unrecognized).map_err(ObjectError::from)?;
+        let mut data =
+            FormData::from_answer(&body, &mut unrecognized).map_err(ObjectError::from)?;
+        crate::formdescr::apply_opened_changes(&mut data, answer).map_err(ObjectError::from)?;
         Ok((data, unrecognized))
     }
 

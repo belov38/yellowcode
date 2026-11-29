@@ -21,6 +21,36 @@ macro_rules! examples {
 
 pub(crate) const EXAMPLES: &str = examples!();
 
+macro_rules! list_examples {
+    () => {
+        "\
+Примеры:
+  # Схемы компоновки данных отчётов подсистемы
+  yellowcode config template list configuration.cf --type dcs --subsystem СтандартныеПодсистемы.Пользователи
+
+  # Табличные документы одного объекта
+  yellowcode config template list configuration.cf --type sheet --path Документ.Счет
+
+  # Все макеты в JSON
+  yellowcode config template list backup.dt --format json > templates.json"
+    };
+}
+
+macro_rules! show_examples {
+    () => {
+        "\
+Примеры:
+  # Содержимое схемы: наборы, запросы, параметры, варианты
+  yellowcode config template show configuration.cf Отчет.СведенияОПользователях.Макет.ОсновнаяСхемаКомпоновкиДанных
+
+  # Только текст запроса одного набора
+  yellowcode config template show configuration.cf Отчет.СведенияОПользователях.Макет.ОсновнаяСхемаКомпоновкиДанных --set Пользователи --query
+
+  # Табличный документ в JSON
+  yellowcode config template show configuration.cf Документ.Счет.Макет.ПечатнаяФорма --format json"
+    };
+}
+
 const SOURCE_HELP: &str = "Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы";
 const MEMORY_LIMIT_HELP: &str =
     "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него";
@@ -35,7 +65,7 @@ pub(crate) enum Command {
 `CommonTemplate.Имя` у общего; тип — `DataCompositionSchema`, `SpreadsheetDocument`, `TextDocument`, `HTMLDocument`, \
 `BinaryData` и т. д., `Unknown` — если конфигурация тип не называет. Путь из списка принимает `yellowcode config template show`. \
 Макеты без данных не перечисляются. `--format json`: объект с `schemaVersion: 1` и `templates[]` (`path`, `type`).\n\n",
-            examples!()
+            list_examples!()
         )
     )]
     List {
@@ -70,7 +100,7 @@ pub(crate) enum Command {
 нумеруются с 1 (`R3C2`), а в `--format json` строки и колонки считаются с 0. Остальные макеты: текст или список \
 файлов с размерами. `--format json`: объект с `schemaVersion: 1`, `path`, `type` и `view`; с `--query` — `path`, \
 `dataSet`, `query`. Нет такого набора с запросом — ошибка со списком наборов, у которых запрос есть.\n\n",
-            examples!()
+            show_examples!()
         )
     )]
     Show {

@@ -1,0 +1,282 @@
+use std::sync::Arc;
+
+use bsl_vm::{
+    Arg, CallError, CallResult, ErrorInfo, Exception, Execution, HostError, Registry, TypeImpl,
+    Value,
+};
+use onec_client::{FormRun, ObjectChange};
+
+use super::host_data;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Unanswered {
+    #[default]
+    Refuse,
+    Default,
+    Timeout,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Answers {
+    pub queue: Vec<String>,
+    pub by_text: Vec<(String, String)>,
+    pub unanswered: Unanswered,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Got {
+    Answer { text: String, by: &'static str },
+    Default,
+    Timeout,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InFormAction {
+    Command(String),
+    Close(Option<onec_client::Value>),
+    Choose(onec_client::Value),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InFormStep {
+    pub form: String,
+    pub change: ObjectChange,
+    pub action: InFormAction,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClientOptions {
+    pub answers: Answers,
+    pub in_form: Vec<(usize, InFormStep)>,
+}
+
+pub(crate) struct Opened {
+    pub(crate) run: FormRun,
+    pub(crate) name: String,
+    pub(crate) pending: Vec<(String, onec_client::Value)>,
+    pub(crate) open: bool,
+    pub(crate) closed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Ui {
+    pub(crate) answers: Answers,
+    pub(crate) taken: usize,
+    pub(crate) forms: Vec<Opened>,
+    pub(crate) in_form: Vec<InFormStep>,
+    pub(crate) unsupported: Vec<String>,
+}
+
+impl Ui {
+    pub(crate) fn answer(&mut self, text: &str) -> Option<Got> {
+        let folded = text.to_lowercase();
+        if let Some((_, a)) = self
+            .answers
+            .by_text
+            .iter()
+            .find(|(k, _)| !k.is_empty() && folded.contains(&k.to_lowercase()))
+        {
+            return Some(Got::Answer {
+                text: a.clone(),
+                by: "--answer-for",
+            });
+        }
+        if let Some(a) = self.answers.queue.get(self.taken) {
+            self.taken += 1;
+            return Some(Got::Answer {
+                text: a.clone(),
+                by: "--answer",
+            });
+        }
+        match self.answers.unanswered {
+            Unanswered::Refuse => None,
+            Unanswered::Default => Some(Got::Default),
+            Unanswered::Timeout => Some(Got::Timeout),
+        }
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Option<usize> {
+        if let Ok(n) = name.trim().parse::<usize>() {
+            return (n >= 1 && self.forms.get(n - 1).is_some_and(|f| !f.closed)).then_some(n);
+        }
+        let want = bsl_prim::fold_name(name.trim());
+        self.forms
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, f)| !f.closed)
+            .find(|(_, f)| {
+                let names = std::iter::once(f.name.as_str())
+                    .chain(f.run.view().names.iter().map(String::as_str));
+                names
+                    .map(bsl_prim::fold_name)
+                    .any(|n| n == want || n.ends_with(&format!(".{want}")))
+            })
+            .map(|(i, _)| i + 1)
+    }
+}
+
+pub(crate) fn unsupported_of(texts: &[String], info: &ErrorInfo) -> Option<String> {
+    let mut at = Some(info);
+    while let Some(i) = at {
+        let d = i.description.to_string_lossy();
+        if let Some(t) = texts.iter().find(|t| d.contains(t.as_str())) {
+            return Some(t.clone());
+        }
+        at = i.cause.as_deref();
+    }
+    None
+}
+
+fn unsupported_text(what: &str) -> String {
+    format!("{what}: недоступно в клиенте без пользователя (yellowcode remote form)")
+}
+
+pub(crate) fn unsupported(ex: &mut Execution, what: &str) -> CallError {
+    let text = unsupported_text(what);
+    if let Some(d) = host_data(ex) {
+        d.bridge.borrow_mut().ui.unsupported.push(text.clone());
+    }
+    CallError::Exc(ex.error(HostError::text(&text, &text)))
+}
+
+pub(crate) fn files_refused(ex: &Execution) -> HostError {
+    let text = unsupported_text("работа с файлами клиента");
+    if let Some(d) = ex
+        .host_data_ref()
+        .and_then(|d| d.downcast_ref::<super::HostData>())
+    {
+        d.bridge.borrow_mut().ui.unsupported.push(text.clone());
+    }
+    HostError::text(&text, &text)
+}
+
+const IMPOSSIBLE: &[&str] = &[
+    "НачатьПодключениеРасширенияРаботыСФайлами",
+    "ПодключитьРасширениеРаботыСФайлами",
+    "НачатьУстановкуРасширенияРаботыСФайлами",
+    "УстановитьРасширениеРаботыСФайлами",
+    "РабочийКаталогДанныхПользователя",
+    "НачатьПолучениеРабочегоКаталогаДанныхПользователя",
+    "КаталогДокументов",
+    "НачатьПолучениеКаталогаДокументов",
+    "НачатьПолучениеКаталогаВременныхФайлов",
+    "ПоместитьФайл",
+    "ПоместитьФайлы",
+    "НачатьПомещениеФайла",
+    "НачатьПомещениеФайлов",
+    "ПолучитьФайл",
+    "ПолучитьФайлы",
+    "НачатьПолучениеФайлов",
+    "НачатьКопированиеФайла",
+    "НачатьПеремещениеФайла",
+    "НачатьУдалениеФайлов",
+    "НачатьСозданиеКаталога",
+    "НачатьПоискФайлов",
+    "ЗапуститьПриложение",
+    "НачатьЗапускПриложения",
+    "КомандаСистемы",
+    "ПодключитьВнешнююКомпоненту",
+    "НачатьПодключениеВнешнейКомпоненты",
+    "УстановитьВнешнююКомпоненту",
+    "НачатьУстановкуВнешнейКомпоненты",
+    "НачатьПодключениеРасширенияРаботыСКриптографией",
+    "НачатьУстановкуРасширенияРаботыСКриптографией",
+    "ПолучитьCOMОбъект",
+    "ОткрытьСправку",
+    "ОткрытьСодержаниеСправки",
+    "ОткрытьИндексСправки",
+    "ЗавершитьРаботуСистемы",
+    "ПрекратитьРаботуСистемы",
+];
+
+const IMPOSSIBLE_TYPES: &[&str] = &[
+    "COMОбъект",
+    "ДиалогВыбораФайла",
+    "МенеджерКриптографии",
+    "ОписаниеПередаваемогоФайла",
+];
+
+fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
+    let c = platform_catalog::catalog();
+    let taken = reg
+        .global_fn_names()
+        .contains(&bsl_prim::fold_name(ru).to_string());
+    if let (Some(m), false) = (c.find_global_method(ru), taken) {
+        let en = m.info.name_en.clone();
+        reg.global_fn(ru, &en, f);
+    }
+}
+
+pub(crate) fn client_time_zone() -> String {
+    zone_name(
+        std::env::var("TZ").ok().as_deref(),
+        jiff::tz::TimeZone::try_system().ok().as_ref(),
+        jiff::Timestamp::now(),
+    )
+}
+
+fn zone_name(
+    tz: Option<&str>,
+    system: Option<&jiff::tz::TimeZone>,
+    now: jiff::Timestamp,
+) -> String {
+    let known = |name: &str| {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        bsl_intl::tz::tzdb().zone(&units).is_ok()
+    };
+    if let Some(tz) = tz.map(|t| t.trim_start_matches(':')).filter(|t| known(t)) {
+        return tz.to_string();
+    }
+    let Some(sys) = system else {
+        return "UTC".to_string();
+    };
+    if let Some(name) = sys.iana_name().filter(|n| known(n)) {
+        return name.to_string();
+    }
+    let secs = sys.to_offset(now).seconds();
+    let (sign, secs) = if secs < 0 { ('-', -secs) } else { ('+', secs) };
+    format!("GMT{sign}{}:{:02}", secs / 3600, secs % 3600 / 60)
+}
+
+pub(super) fn register(reg: &mut Registry) {
+    for name in IMPOSSIBLE {
+        add(
+            reg,
+            name,
+            Arc::new(move |ex, _args| Err(unsupported(ex, name))),
+        );
+    }
+    let c = platform_catalog::catalog();
+    for name in IMPOSSIBLE_TYPES {
+        if let Some(t) = c.find_type(name) {
+            reg.type_impl(
+                t,
+                TypeImpl {
+                    ctor: Some(Arc::new(move |ex, _args: &mut [Arg]| {
+                        Err(unsupported(ex, &format!("Новый {name}")))
+                    })),
+                },
+            );
+        }
+    }
+    for name in ["ОбновитьИнтерфейс", "ЗвуковойСигнал"] {
+        add(reg, name, Arc::new(|_ex, _args| Ok(Value::Undefined)));
+    }
+}
+
+pub(crate) fn arg(ex: &mut Execution, args: &[Arg], i: usize) -> CallResult<Value> {
+    match args.get(i) {
+        Some(Arg::Omitted) | None => Ok(Value::Undefined),
+        Some(a) => Ok(super::values::arg_value(ex, a)?),
+    }
+}
+
+pub(crate) fn text(ex: &mut Execution, args: &[Arg], i: usize) -> CallResult<String> {
+    let v = arg(ex, args, i)?;
+    Ok(ex.present(&v)?.to_string_lossy())
+}
+
+pub(crate) fn needs_answer(ex: &mut Execution, text: &str) -> Exception {
+    super::stop_with(ex, text, super::StopKind::NeedsAnswer)
+}

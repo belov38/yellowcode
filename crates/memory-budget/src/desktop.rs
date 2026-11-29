@@ -2,8 +2,6 @@ use crate::policy::{CONTROL_RESERVE, ConfigError, GIB, MIB};
 use crate::{BudgetError, Category, Limits, MemoryBudget};
 
 mod native;
-#[cfg(any(target_os = "windows", test))]
-mod windows_job;
 pub use native::facts;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

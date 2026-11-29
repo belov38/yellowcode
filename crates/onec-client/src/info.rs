@@ -155,6 +155,8 @@ pub struct SessionPart {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModulesPart {
     pub main: Option<String>,
+    pub client: usize,
+    pub global: usize,
     pub server: Vec<ServerModule>,
 }
 
@@ -222,7 +224,7 @@ impl ServerInfo {
             "modules/defs",
             a.defs,
             NS_MODULES,
-            &[],
+            HIDDEN_DEFS,
             &mut unrecognized,
             defs,
         )?;
@@ -338,8 +340,12 @@ fn start_info(r: &Reader, info: &mut ServerInfo) -> Result<(), InfoError> {
     Ok(())
 }
 
+const HIDDEN_DEFS: &[&str] = &["client", "global"];
+
 fn defs(r: &Reader) -> Result<ModulesPart, InfoError> {
     let main = r.one(NS_MODULES, "main")?.and_then(|n| attr(n, "name"));
+    let global = r.children(NS_MODULES, "global").len();
+    let client = global + r.children(NS_MODULES, "client").len();
     let mut server = Vec::new();
     for n in r.children(NS_MODULES, "server") {
         server.push(ServerModule {
@@ -348,7 +354,23 @@ fn defs(r: &Reader) -> Result<ModulesPart, InfoError> {
             members: None,
         });
     }
-    Ok(ModulesPart { main, server })
+    Ok(ModulesPart {
+        main,
+        client,
+        global,
+        server,
+    })
+}
+
+pub fn parse_members(body: &[u8]) -> Result<Vec<Member>, InfoError> {
+    read(
+        "modules/defs?id",
+        body,
+        NS_MODULES,
+        &[],
+        &mut Vec::new(),
+        members,
+    )
 }
 
 fn members(r: &Reader) -> Result<Vec<Member>, InfoError> {

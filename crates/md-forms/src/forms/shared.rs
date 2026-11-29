@@ -27,6 +27,10 @@ const BY_NAME_TAGS: [&str; 7] = [
     "AddressingAttribute",
 ];
 
+pub(crate) fn main_table_child(tag: &str) -> bool {
+    tag != "ExtDimensionAccountingFlag"
+}
+
 pub(super) enum TableOwner {
     Native(Arc<FormTables>),
     Embedded(bool, FormCompat),
@@ -614,7 +618,7 @@ impl LegacyShared {
             let Some(n) = name(u) else { continue };
             let p: Vec<&str> = n.split('.').collect();
             match p.as_slice() {
-                [k, o, _, c] => {
+                [k, o, tag, c] if main_table_child(tag) => {
                     sh.main_fields
                         .entry(format!("{k}.{o}"))
                         .or_default()

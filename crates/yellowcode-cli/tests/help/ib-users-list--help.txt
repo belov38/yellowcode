@@ -14,8 +14,6 @@ Options:
       --progress <MODE>         Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
   -h, --help                    Print help
 
-Linux и macOS: установка пустого пароля. Windows: создание, изменение, установка пустого пароля и удаление пользователей.
-
 Примеры:
   # Список пользователей
   yellowcode ib users list base
@@ -23,21 +21,6 @@ Linux и macOS: установка пустого пароля. Windows: соз�
   # Список в JSON-файл
   yellowcode ib users list base --format json > users.json
 
-  # Карточка пользователя по имени (регистр не важен)
-  yellowcode ib users show base Администратор
-
-  # Карточка по UUID, если имена повторяются в разных областях данных
-  yellowcode ib users show base 11111111-1111-1111-1111-111111111111
-
-  # Создать пользователя с пустым паролем и явно указанной ролью
-  yellowcode ib users create base --name Оператор --roles 11111111-1111-1111-1111-111111111111
-
-  # Изменить полное имя, сохранив пароль
-  yellowcode ib users edit base Оператор --full-name "Сергей Иванов"
-
-  # Удалить выбранного пользователя с подтверждением
-  yellowcode ib users delete base Оператор --confirm
-
-  # Очистить пароль выбранного пользователя с подтверждением
-  yellowcode ib users clear-password base Администратор --confirm
+  # Быстрее на большой конфигурации: роли без имён, только UUID
+  yellowcode ib users list base/1Cv8.1CD --no-role-names
 --- stderr

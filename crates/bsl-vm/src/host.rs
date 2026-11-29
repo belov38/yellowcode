@@ -68,6 +68,15 @@ pub trait AppHost: Send + Sync {
     fn check(&self, _ex: &Execution, _op: GuardedOp) -> Result<(), HostError> {
         Ok(())
     }
+    fn call_other_part(
+        &self,
+        _ex: &mut Execution,
+        _inst: Option<&ModuleInstanceRef>,
+        name: &str,
+        _args: &mut [crate::place::Arg],
+    ) -> Result<Value, Exception> {
+        Err(crate::exec::internal(format!("method {name} has no code")))
+    }
 }
 
 pub trait AppSerializer: Send + Sync {

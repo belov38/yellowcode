@@ -1,7 +1,7 @@
 use super::index::{GuidText, text};
 use super::values::{append, empty};
 use super::{GuidMap, ManagedIndex, Tree, kind_spec};
-use crate::forms::shared::{Shared as FormState, std_with_ru};
+use crate::forms::shared::{Shared as FormState, main_table_child, std_with_ru};
 use crate::forms::tables::{PropRef, TableView};
 use crate::{EntryData, ManagedEntries, ManagedEntriesError, ManagedEntrySource};
 use brace::{Guid, Node};
@@ -99,8 +99,8 @@ impl ManagedShared {
                 parts.next(),
                 parts.next(),
             ) {
-                (Some(kind), Some(object), Some(_), Some(child), None)
-                    if full.split_once('.') == Some((kind, object)) =>
+                (Some(kind), Some(object), Some(tag), Some(child), None)
+                    if full.split_once('.') == Some((kind, object)) && main_table_child(tag) =>
                 {
                     output.insert(child.to_string());
                 }

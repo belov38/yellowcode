@@ -16,6 +16,38 @@ use crate::objects::types::{ReferenceLookup, design_time_ref_resolved};
 const T_DESTIME: &str = "0e704aa2-07bd-48b9-8223-a0212c4d5fc2";
 const T_DTREF: &str = "5c14e26f-099b-4d37-84a6-b433d87400da";
 const T_FIXARR: &str = "4500381b-db30-4a10-9db4-990038032acf";
+const SYSTEM_ENUMS: [(&str, &str, &[&str]); 1] = [(
+    "872f7198-7083-4e3e-b57e-a2a9802c769e",
+    "ent:AccountType",
+    &["Active", "Passive", "ActivePassive"],
+)];
+
+pub(crate) fn system_enum_node(local_type: &str, name: &str) -> Option<Node> {
+    SYSTEM_ENUMS.iter().find_map(|(g, xml, names)| {
+        let code = names.iter().position(|n| *n == name)?;
+        (xml.rsplit(':').next() == Some(local_type)).then(|| {
+            Node::List(vec![
+                Node::str("#"),
+                Node::atom(*g),
+                Node::atom(code.to_string()),
+            ])
+        })
+    })
+}
+
+fn system_enum_value(v: &Node) -> Option<(&'static str, &'static str)> {
+    let [h, t, code] = v.as_list()? else {
+        return None;
+    };
+    if h.text()? != "#" {
+        return None;
+    }
+    let t = py_str(t);
+    let (_, xml, names) = SYSTEM_ENUMS.iter().find(|(g, _, _)| *g == t)?;
+    let code: usize = code.text()?.parse().ok()?;
+    Some((xml, names.get(code)?))
+}
+
 fn attr(k: &str, v: impl Into<String>) -> (String, String) {
     (k.to_string(), v.into())
 }
@@ -552,6 +584,14 @@ fn nil_el(tag: &str) -> E {
 }
 
 pub(crate) fn value_el(fc: &FormCtx<'_>, tag: &str, tv: &Node) -> Py<Option<E>> {
+    if let Some((t, name)) = system_enum_value(tv) {
+        return Ok(Some(E::new(
+            tag,
+            Some(name.to_string()),
+            xsi_type(t),
+            Vec::new(),
+        )));
+    }
     let Some(r) = tvalue(fc, tv)? else {
         return Ok(None);
     };

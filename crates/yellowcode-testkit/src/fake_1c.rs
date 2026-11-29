@@ -9,6 +9,10 @@ pub struct Answer {
 }
 
 pub fn serve(answer: impl Fn(&str) -> Answer + Send + 'static) -> u16 {
+    serve_with_body(move |path, _body| answer(path))
+}
+
+pub fn serve_with_body(answer: impl Fn(&str, &[u8]) -> Answer + Send + 'static) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
@@ -36,7 +40,7 @@ pub fn serve(answer: impl Fn(&str) -> Answer + Send + 'static) -> u16 {
                 let mut body = vec![0u8; len];
                 let _ = r.read_exact(&mut body);
                 let path = start.split_whitespace().nth(1).unwrap_or("");
-                let a = answer(path);
+                let a = answer(path, &body);
                 if a.status == 0 {
                     break;
                 }

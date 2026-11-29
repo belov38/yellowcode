@@ -24,9 +24,9 @@ Options:
   # Схемы компоновки данных отчётов подсистемы
   yellowcode config template list configuration.cf --type dcs --subsystem СтандартныеПодсистемы.Пользователи
 
-  # Содержимое схемы: наборы, запросы, параметры, варианты
-  yellowcode config template show configuration.cf Отчет.СведенияОПользователях.Макет.ОсновнаяСхемаКомпоновкиДанных
+  # Табличные документы одного объекта
+  yellowcode config template list configuration.cf --type sheet --path Документ.Счет
 
-  # Только текст запроса одного набора
-  yellowcode config template show configuration.cf Отчет.СведенияОПользователях.Макет.ОсновнаяСхемаКомпоновкиДанных --set Пользователи --query
+  # Все макеты в JSON
+  yellowcode config template list backup.dt --format json > templates.json
 --- stderr

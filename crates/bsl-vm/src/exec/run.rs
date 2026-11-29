@@ -611,6 +611,18 @@ fn run_ops(
                         return Err(internal("operand stack underflow"));
                     }
                     let target = ex.exec.frames[fi].home.clone();
+                    if let Some(callee) = target
+                        .methods
+                        .get(method as usize)
+                        .filter(|c| c.callable_only)
+                    {
+                        let name = callee.name.name.to_string();
+                        let mut args = call::pop_args(ex, sp_base, argc)?;
+                        let app = ex.runtime().app().clone();
+                        let v = app.call_other_part(ex, inst.as_ref(), &name, &mut args)?;
+                        push!(v);
+                        continue;
+                    }
                     let flags = ex.frame_flags();
                     push_frame(
                         ex,

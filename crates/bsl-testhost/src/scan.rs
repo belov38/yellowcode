@@ -770,6 +770,41 @@ impl ConfigScan {
     }
 }
 
+fn this_without_context(
+    module: &str,
+    commons: &HashMap<String, CommonModule>,
+) -> Option<ContextValue> {
+    let parts: Vec<String> = module.split('.').map(fold_name).collect();
+    match parts
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["общиймодуль" | "commonmodule", n, "модуль" | "module"] => {
+            let m = commons.get(*n)?;
+            (!m.flags.global && m.flags.client_managed).then(|| {
+                ContextValue::Module(AppGlobal::CommonModule {
+                    name: m.name.clone(),
+                })
+            })
+        }
+        [
+            "общаякоманда" | "commoncommand",
+            _,
+            "модулькоманды" | "commandmodule",
+        ]
+        | [
+            _,
+            _,
+            "команда" | "command",
+            _,
+            "модулькоманды" | "commandmodule",
+        ] => Some(ContextValue::ThisObject),
+        _ => None,
+    }
+}
+
 impl AppNames for ConfigScan {
     fn application_variable(
         &self,
@@ -793,8 +828,13 @@ impl AppNames for ConfigScan {
     }
 
     fn context_value(&self, module: &str, name: &str) -> Option<ContextValue> {
-        let c = self.module_ctx(module)?;
         let n = fold_name(name);
+        if matches!(n.as_str(), "этотобъект" | "thisobject")
+            && let Some(v) = this_without_context(module, &self.commons)
+        {
+            return Some(v);
+        }
+        let c = self.module_ctx(module)?;
         let is_this = (c.ctx != CtxKind::Manager
             && matches!(n.as_str(), "этотобъект" | "thisobject"))
             || (c.ctx == CtxKind::Form && matches!(n.as_str(), "этаформа" | "thisform"));

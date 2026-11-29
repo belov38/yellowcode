@@ -2,9 +2,10 @@ use std::io::{BufRead, Write};
 
 use onec_client::auth::printable;
 use onec_client::{
-    Assign, AttrValue, CallOutcome, Called, Cell, Changed, CommandRun, FormAction, FormAttr,
-    FormCommand, FormRequest, FormStep, FormTarget, FormValue, FormView, Input, MethodPlace,
-    ObjectChange, Ref, ServerMethod, Session, SessionError, SetValue, UserMessage, Value,
+    Assign, AttrValue, CallOutcome, Called, Cell, Changed, ClientEvent, ClientOutcome, ClientRun,
+    CommandRun, FormAction, FormAttr, FormCommand, FormRequest, FormStep, FormTarget, FormValue,
+    FormView, Input, MethodPlace, ObjectChange, Ran, Ref, ServerMethod, Session, SessionError,
+    SetValue, UserMessage, Value,
 };
 use serde_json::{Value as Json, json};
 
@@ -16,6 +17,10 @@ use crate::Result;
 use crate::output::Out;
 
 pub const UNKNOWN_EXIT: i32 = 3;
+
+pub const NEEDS_ANSWER_EXIT: i32 = 4;
+
+pub const UNSUPPORTED_EXIT: i32 = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FormEdit {
@@ -39,12 +44,15 @@ impl FormEdit {
 pub enum FormRun {
     Command(String),
     Call { name: String, params: Vec<Param> },
+    Close(Option<Param>),
+    Choose(Param),
 }
 
 #[derive(Debug, Clone)]
 pub struct FormCall {
     pub edits: Vec<FormEdit>,
     pub run: FormRun,
+    pub in_form: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +64,7 @@ pub struct FormCommandRequest {
     pub json: bool,
     pub presentations: bool,
     pub init: Option<super::InitCall>,
+    pub answers: super::client::Answers,
 }
 
 fn change_of(edits: &[FormEdit]) -> std::result::Result<ObjectChange, String> {
@@ -93,30 +102,69 @@ pub(super) fn run(
         (None, Some(key)) => FormTarget::Form(key.clone()),
         (None, None) => return Err("--form or --ref is needed".into()),
     };
-    let steps = r
-        .calls
-        .iter()
-        .map(|c| {
-            Ok(FormStep {
-                change: change_of(&c.edits)?,
-                action: match &c.run {
-                    FormRun::Command(name) => FormAction::Command(name.clone()),
-                    FormRun::Call { name, params } => FormAction::Call {
-                        name: name.clone(),
-                        params: params.iter().map(|Param(v)| v.clone()).collect(),
-                    },
+    let mut steps = Vec::new();
+    let mut in_form = Vec::new();
+    for c in &r.calls {
+        let change = change_of(&c.edits)?;
+        if let Some(form) = &c.in_form {
+            let Some(at) = steps.len().checked_sub(1) else {
+                return Err(
+                    "--in-form follows the --command whose client code opens the form".into(),
+                );
+            };
+            let action = match &c.run {
+                FormRun::Command(name) => super::client::InFormAction::Command(name.clone()),
+                FormRun::Close(v) => {
+                    super::client::InFormAction::Close(v.as_ref().map(|Param(v)| v.clone()))
+                }
+                FormRun::Choose(Param(v)) => super::client::InFormAction::Choose(v.clone()),
+                FormRun::Call { .. } => {
+                    return Err("--call is not run in a form the code opened: use --command".into());
+                }
+            };
+            in_form.push((
+                at,
+                super::client::InFormStep {
+                    form: form.clone(),
+                    change,
+                    action,
                 },
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
+            ));
+            continue;
+        }
+        let action = match &c.run {
+            FormRun::Command(name) => FormAction::Command(name.clone()),
+            FormRun::Call { name, params } => FormAction::Call {
+                name: name.clone(),
+                params: params.iter().map(|Param(v)| v.clone()).collect(),
+            },
+            FormRun::Close(_) | FormRun::Choose(_) => {
+                return Err(
+                    "--close and --choose act in a form the code opened: put --in-form before them"
+                        .into(),
+                );
+            }
+        };
+        steps.push(FormStep { change, action });
+    }
+    let opts = super::client::ClientOptions {
+        answers: r.answers.clone(),
+        in_form,
+    };
     let req = FormRequest { target, steps };
     let (session, login) = open_session(&r.login, input)?;
     let presentations = r.presentations;
     let init = r.init.clone();
     let (session, outcome, shown) = super::on_value_stack(move || {
         let mut session = session;
-        let outcome = super::start(&mut session, login, init.as_ref())
-            .and_then(|init| Ok((init, session.run_form(&req)?)));
+        let outcome = match super::start(&mut session, login, init.as_ref()) {
+            Ok(init) => {
+                let (s, view) = super::client::run_form(session, &req, &opts);
+                session = s;
+                view.map(|v| (init, v))
+            }
+            Err(e) => Err(e),
+        };
         let shown = match &outcome {
             Ok((_, v)) if presentations => Some(ask(&mut session, v).map_err(|e| e.to_string())),
             _ => None,
@@ -133,19 +181,34 @@ pub(super) fn run(
         Some(Ok(p)) => (Some(p), None),
         Some(Err(e)) => (None, Some(e)),
     };
-    let unknown = view.calls.iter().find_map(|c| match &c.outcome {
-        CallOutcome::Unknown(t) => Some(t.clone()),
-        _ => None,
-    });
-    let failed = view.calls.iter().find_map(|c| match &c.outcome {
-        CallOutcome::Failed { reason, text, .. } => Some(format!(
-            "the call {} failed on the server: {}{}",
-            c.method,
-            reason.as_ref().map_or(String::new(), |r| format!("{r}: ")),
-            printable(text)
-        )),
-        _ => None,
-    });
+    let unknown = view
+        .calls
+        .iter()
+        .find_map(|c| match &c.outcome {
+            CallOutcome::Unknown(t) => Some(t.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            view.clients.iter().find_map(|c| match &c.outcome {
+                ClientOutcome::Unknown(t) => Some(t.clone()),
+                _ => None,
+            })
+        });
+    let failed = view
+        .calls
+        .iter()
+        .filter(|c| !c.client)
+        .find_map(|c| match &c.outcome {
+            CallOutcome::Failed { reason, text, .. } => Some(format!(
+                "the call {} failed on the server: {}{}",
+                c.method,
+                reason.as_ref().map_or(String::new(), |r| format!("{r}: ")),
+                printable(text)
+            )),
+            _ => None,
+        });
+    let server_failed = failed.is_some();
+    let failed = failed.or_else(|| view.clients.iter().find_map(client_failure));
     let refused = view
         .refused
         .as_ref()
@@ -179,7 +242,11 @@ pub(super) fn run(
         };
         writeln!(out, "RESULT {status} {}", steps_line(&session))?;
     }
-    for w in &view.warnings {
+    for w in view.warnings.iter().chain(
+        view.clients
+            .iter()
+            .flat_map(|c| c.forms.iter().flat_map(|f| f.warnings.iter())),
+    ) {
         writeln!(err, "warning: {}", printable(w))?;
     }
     if let Some(e) = &pres_error {
@@ -192,6 +259,18 @@ pub(super) fn run(
             printable(&u)
         )?;
         return Ok(UNKNOWN_EXIT);
+    }
+    let stopped = view.clients.iter().find_map(|c| match &c.outcome {
+        _ if server_failed || refused.is_some() => None,
+        ClientOutcome::NeedsAnswer { .. } => Some((NEEDS_ANSWER_EXIT, c)),
+        ClientOutcome::Unsupported { .. } => Some((UNSUPPORTED_EXIT, c)),
+        _ => None,
+    });
+    if let Some((code, c)) = stopped {
+        if let Some(f) = client_failure(c) {
+            writeln!(err, "yellowcode: {f}")?;
+        }
+        return Ok(code);
     }
     match failed.or(refused) {
         Some(f) => Err(f.into()),
@@ -242,13 +321,29 @@ fn values_of(v: &FormView) -> Vec<&Value> {
             }
         }
     }
-    cells
+    for r in &v.clients {
+        for s in &r.pending {
+            cells.extend(s.old.iter().chain(&s.new).filter_map(form_value));
+        }
+    }
+    let mut out: Vec<&Value> = cells
         .into_iter()
         .filter_map(|c| match c {
             Cell::Value(v) => Some(v),
             Cell::Raw(_) => None,
         })
-        .collect()
+        .collect();
+    out.extend(v.calls.iter().flat_map(|c| c.params.iter()));
+    for f in v.clients.iter().flat_map(|c| c.forms.iter()) {
+        out.extend(values_of(f));
+    }
+    for r in &v.clients {
+        out.extend(r.events.iter().filter_map(|e| match e {
+            ClientEvent::Module { ret: Some(v), .. } => Some(v),
+            _ => None,
+        }));
+    }
+    out
 }
 
 fn ask(session: &mut Session, v: &FormView) -> std::result::Result<Shown, SessionError> {
@@ -515,7 +610,187 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
             .iter()
             .map(|m| message_line(m).replacen("message:", "message (opening):", 1)),
     );
-    for c in &v.calls {
+    if v.runs.is_empty() {
+        for c in &v.calls {
+            call_lines(c, pres, &mut l);
+        }
+    }
+    for r in &v.runs {
+        match *r {
+            Ran::Call(i) => {
+                if let Some(c) = v.calls.get(i) {
+                    call_lines(c, pres, &mut l);
+                }
+            }
+            Ran::Client(i) => {
+                if let Some(c) = v.clients.get(i) {
+                    client_lines(c, v, pres, &mut l);
+                }
+            }
+        }
+    }
+    if let Some(r) = &v.refused {
+        l.push(format!("refused: {}", printable(r)));
+    }
+    l.extend(
+        v.not_run
+            .iter()
+            .map(|s| format!("not run: {}", printable(s))),
+    );
+    l
+}
+
+fn at_text(module: Option<&str>, line: Option<u32>) -> String {
+    match (module, line) {
+        (Some(m), Some(n)) => format!(" ({}, line {n})", printable(m)),
+        (Some(m), None) => format!(" ({})", printable(m)),
+        (None, Some(n)) => format!(" (line {n})"),
+        (None, None) => String::new(),
+    }
+}
+
+fn client_failure(c: &ClientRun) -> Option<String> {
+    match &c.outcome {
+        ClientOutcome::Failed { text, module, line } => Some(format!(
+            "the client handler {} of the command {} failed: {}{}",
+            printable(&c.handler),
+            printable(&c.command),
+            printable(text),
+            at_text(Some(module), Some(*line))
+        )),
+        ClientOutcome::Refused { text, module, line } => Some(format!(
+            "the client handler {} of the command {} was stopped: {}{}",
+            printable(&c.handler),
+            printable(&c.command),
+            printable(text),
+            at_text(module.as_deref(), *line)
+        )),
+        ClientOutcome::NeedsAnswer { text, module, line } => Some(format!(
+            "the client handler {} of the command {} needs an answer: {}{}",
+            printable(&c.handler),
+            printable(&c.command),
+            printable(text),
+            at_text(module.as_deref(), *line)
+        )),
+        ClientOutcome::Unsupported { text, module, line } => Some(format!(
+            "the client handler {} of the command {} reached what a client without a user does not do: {}{}",
+            printable(&c.handler),
+            printable(&c.command),
+            printable(text),
+            at_text(Some(module), Some(*line))
+        )),
+        ClientOutcome::Done | ClientOutcome::Unknown(_) => None,
+    }
+}
+
+fn client_lines(c: &ClientRun, v: &FormView, pres: Option<&Shown>, l: &mut Vec<String>) {
+    l.push(format!(
+        "client: command {} (handler {})",
+        printable(&c.command),
+        printable(&c.handler)
+    ));
+    for e in &c.events {
+        match e {
+            ClientEvent::Call(i) => {
+                if let Some(x) = v.calls.get(*i) {
+                    call_lines(x, pres, l);
+                }
+            }
+            ClientEvent::Module {
+                module,
+                method,
+                ret,
+                failed,
+            } => {
+                let name = format!("{}.{}", printable(module), printable(method));
+                l.push(match (ret, failed) {
+                    (_, Some(f)) => format!("module call: {name}: failed: {}", printable(f)),
+                    (Some(r), None) => {
+                        format!("module call: {name}: return: {}", show(r, true, pres))
+                    }
+                    (None, None) => format!("module call: {name}"),
+                });
+            }
+            ClientEvent::Output { kind, text } if text.is_empty() => {
+                l.push(format!("shown: {}", printable(kind)));
+            }
+            ClientEvent::Output { kind, text } => {
+                l.push(format!("shown: {}: {}", printable(kind), printable(text)));
+            }
+            ClientEvent::Dialog {
+                kind,
+                text,
+                answer,
+                by,
+            } => l.push(format!(
+                "dialog: {}: {} -> {} ({})",
+                printable(kind),
+                printable(text),
+                printable(answer),
+                printable(by)
+            )),
+            ClientEvent::Form {
+                what,
+                form,
+                name,
+                detail,
+            } => {
+                let at = if *form == 0 {
+                    printable(name).to_string()
+                } else {
+                    format!("{} {}", form, printable(name))
+                };
+                l.push(match detail {
+                    Some(d) => format!("form {}: {at}: {}", printable(what), printable(d)),
+                    None => format!("form {}: {at}", printable(what)),
+                });
+            }
+            ClientEvent::FormCall { form, call } => {
+                if let Some(x) = form
+                    .checked_sub(1)
+                    .and_then(|i| c.forms.get(i))
+                    .and_then(|f| f.calls.get(*call))
+                {
+                    let mut lines = Vec::new();
+                    call_lines(x, pres, &mut lines);
+                    l.extend(lines.into_iter().map(|x| format!("form {form}: {x}")));
+                }
+            }
+        }
+    }
+    l.extend(
+        c.pending
+            .iter()
+            .map(|s| set_line(s, pres).replacen("set:", "changed (on the client):", 1)),
+    );
+    l.push(match &c.outcome {
+        ClientOutcome::Done => "client: done".to_string(),
+        ClientOutcome::Failed { text, module, line } => format!(
+            "client failed: {}{}",
+            printable(text),
+            at_text(Some(module), Some(*line))
+        ),
+        ClientOutcome::Refused { text, module, line } => format!(
+            "client refused: {}{}",
+            printable(text),
+            at_text(module.as_deref(), *line)
+        ),
+        ClientOutcome::Unknown(t) => format!("unknown: {}", printable(t)),
+        ClientOutcome::NeedsAnswer { text, module, line } => format!(
+            "client needs an answer: {}{}",
+            printable(text),
+            at_text(module.as_deref(), *line)
+        ),
+        ClientOutcome::Unsupported { text, module, line } => format!(
+            "client unsupported: {}{}",
+            printable(text),
+            at_text(Some(module), Some(*line))
+        ),
+    });
+}
+
+fn call_lines(c: &Called, pres: Option<&Shown>, l: &mut Vec<String>) {
+    {
         l.extend(c.set.iter().map(|s| set_line(s, pres)));
         l.push(format!(
             "call: {} ({}{})",
@@ -525,13 +800,19 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
                 .as_ref()
                 .map_or(String::new(), |n| format!(", command {}", printable(n)))
         ));
+        l.extend(
+            c.params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("param {}: {}", i + 1, show(p, true, pres))),
+        );
         match &c.outcome {
             CallOutcome::Done { ret, changed } => {
                 if let Some(r) = ret {
                     l.push(format!("return: {}", cell_text(r, true, pres)));
                 }
                 for x in changed {
-                    changed_lines(x, pres, &mut l);
+                    changed_lines(x, pres, l);
                 }
             }
             CallOutcome::Failed {
@@ -557,15 +838,6 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
         }
         l.extend(c.messages.iter().map(message_line));
     }
-    if let Some(r) = &v.refused {
-        l.push(format!("refused: {}", printable(r)));
-    }
-    l.extend(
-        v.not_run
-            .iter()
-            .map(|s| format!("not run: {}", printable(s))),
-    );
-    l
 }
 
 fn cell_json(c: &Cell) -> Json {
@@ -684,11 +956,80 @@ fn changed_json(c: &Changed) -> Json {
     }
 }
 
+fn client_json(c: &ClientRun) -> Json {
+    let events: Vec<Json> = c
+        .events
+        .iter()
+        .map(|e| match e {
+            ClientEvent::Call(i) => json!({ "call": i }),
+            ClientEvent::Module {
+                module,
+                method,
+                ret,
+                failed,
+            } => json!({ "module": {
+                "module": module,
+                "method": method,
+                "return": ret.as_ref().map_or(Json::Null, values::to_json),
+                "failed": failed,
+            } }),
+            ClientEvent::Output { kind, text } => {
+                json!({ "shown": { "kind": kind, "text": text } })
+            }
+            ClientEvent::Dialog {
+                kind,
+                text,
+                answer,
+                by,
+            } => json!({ "dialog": { "kind": kind, "text": text, "answer": answer, "by": by } }),
+            ClientEvent::Form {
+                what,
+                form,
+                name,
+                detail,
+            } => json!({ "form": { "what": what, "form": form, "name": name, "detail": detail } }),
+            ClientEvent::FormCall { form, call } => {
+                json!({ "form_call": { "form": form, "call": call } })
+            }
+        })
+        .collect();
+    let outcome = match &c.outcome {
+        ClientOutcome::Done => json!("done"),
+        ClientOutcome::Failed { text, module, line } => {
+            json!({ "failed": { "text": text, "module": module, "line": line } })
+        }
+        ClientOutcome::Refused { text, module, line } => {
+            json!({ "refused": { "text": text, "module": module, "line": line } })
+        }
+        ClientOutcome::Unknown(t) => json!({ "unknown": { "text": t } }),
+        ClientOutcome::NeedsAnswer { text, module, line } => {
+            json!({ "needs_answer": { "text": text, "module": module, "line": line } })
+        }
+        ClientOutcome::Unsupported { text, module, line } => {
+            json!({ "unsupported": { "text": text, "module": module, "line": line } })
+        }
+    };
+    json!({
+        "forms": c.forms.iter().map(view_json).collect::<Vec<_>>(),
+        "command": c.command,
+        "handler": c.handler,
+        "events": events,
+        "pending": c.pending.iter().map(|s| json!({
+            "path": s.path,
+            "old": s.old.as_ref().map_or(Json::Null, value_json),
+            "new": s.new.as_ref().map_or(Json::Null, value_json),
+        })).collect::<Vec<_>>(),
+        "outcome": outcome,
+    })
+}
+
 fn call_json(c: &Called) -> Json {
     let mut j = json!({
         "method": c.method,
         "place": place_json(c.place),
         "command": c.command,
+        "client": c.client,
+        "params": c.params.iter().map(values::to_json).collect::<Vec<_>>(),
         "set": c.set.iter().map(|s| json!({
             "path": s.path,
             "old": s.old.as_ref().map_or(Json::Null, value_json),
@@ -739,6 +1080,11 @@ pub(super) fn view_json(v: &FormView) -> Json {
         "commands": v.commands.iter().map(command_json).collect::<Vec<_>>(),
         "opening_messages": v.opening_messages.iter().map(|m| json!({ "text": m.text, "field": m.field })).collect::<Vec<_>>(),
         "calls": v.calls.iter().map(call_json).collect::<Vec<_>>(),
+        "clients": v.clients.iter().map(client_json).collect::<Vec<_>>(),
+        "runs": v.runs.iter().map(|r| match r {
+            Ran::Call(i) => json!({ "call": i }),
+            Ran::Client(i) => json!({ "client": i }),
+        }).collect::<Vec<_>>(),
         "refused": v.refused,
         "not_run": v.not_run,
         "warnings": v.warnings,

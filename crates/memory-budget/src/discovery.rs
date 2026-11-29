@@ -34,14 +34,52 @@ impl Discovery {
         }
     }
 }
+pub(crate) mod host;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod windows_job;
+pub const WINDOWS_JOB: &str = "windows-job";
 pub fn discover() -> Discovery {
     #[cfg(target_os = "linux")]
     {
         linux::discover()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        let (limit, visibility) = windows_job::discover();
+        let mut d = Discovery {
+            physical_memory: host::memory().0,
+            visibility,
+            membership_confirmed: visibility != Visibility::Unknown,
+            ..Discovery::default()
+        };
+        match limit {
+            Some(bytes) => d.bounds.push(ExternalBound {
+                source: WINDOWS_JOB.into(),
+                bytes,
+            }),
+            None if visibility != Visibility::Unknown => {
+                d.confirmed_unlimited.push(WINDOWS_JOB.into())
+            }
+            None => {}
+        }
+        if visibility == Visibility::Unknown {
+            d.warnings
+                .push("The memory limits of the current Windows job could not be read".into());
+        }
+        d
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Discovery {
+            physical_memory: host::memory().0,
+            visibility: Visibility::Visible,
+            membership_confirmed: true,
+            ..Discovery::default()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         Discovery { warnings: vec!["Native process/container memory discovery unavailable; use explicit deployment envelope".into()], ..Discovery::default() }
     }

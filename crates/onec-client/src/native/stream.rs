@@ -161,6 +161,16 @@ impl<S: Read + Write> MessageStream<S> {
         }
     }
 
+    pub fn message_reader(&mut self) -> MessageReader<'_, S> {
+        MessageReader {
+            st: self,
+            carry: [0; 4],
+            carry_at: 4,
+            control: 0,
+            done: false,
+        }
+    }
+
     pub fn trail(&mut self, max: usize) -> Vec<Next> {
         let mut out = Vec::new();
         while out.len() < max {
@@ -209,6 +219,89 @@ impl<S: Read + Write> MessageStream<S> {
     fn compact(&mut self) {
         self.buf.drain(..self.pos);
         self.pos = 0;
+    }
+}
+
+pub struct MessageReader<'a, S> {
+    st: &'a mut MessageStream<S>,
+    carry: [u8; 4],
+    carry_at: usize,
+    control: usize,
+    done: bool,
+}
+
+impl<S: Read + Write> MessageReader<'_, S> {
+    pub fn is_done(&self) -> bool {
+        self.done && self.carry_at >= self.carry.len()
+    }
+
+    fn step(&mut self, out: &mut [u8]) -> Result<usize, NativeError> {
+        loop {
+            if self.carry_at < self.carry.len() {
+                let rest = self.carry.get(self.carry_at..).unwrap_or_default();
+                let k = rest.len().min(out.len());
+                out[..k].copy_from_slice(&rest[..k]);
+                self.carry_at += k;
+                return Ok(k);
+            }
+            if self.done || out.is_empty() {
+                return Ok(0);
+            }
+            let st = &mut *self.st;
+            st.need(4)?;
+            let at = st.pos;
+            match MARKERS.iter().position(|m| st.buf[at..at + 4] == *m) {
+                Some(0) => {
+                    st.need(8)?;
+                    self.carry.copy_from_slice(&st.buf[st.pos + 4..st.pos + 8]);
+                    self.carry_at = 0;
+                    st.pos += 8;
+                }
+                Some(1) => {
+                    st.pos += 4;
+                    st.compact();
+                    self.done = true;
+                    return Ok(0);
+                }
+                Some(2) => {
+                    self.control += 1;
+                    st.pos += 4;
+                    st.pings += 1;
+                }
+                Some(_) => {
+                    self.control += 1;
+                    st.need(20)?;
+                    let mut id = [0u8; 16];
+                    id.copy_from_slice(&st.buf[st.pos + 4..st.pos + 20]);
+                    st.signals += 1;
+                    st.last_signal = Some(id);
+                    st.pos += 20;
+                }
+                None => {
+                    let end = st.buf[at + 1..]
+                        .iter()
+                        .position(|b| matches!(b, 0x65 | 0x66 | 0x21 | 0x22))
+                        .map_or(st.buf.len(), |i| at + 1 + i);
+                    let k = (end - at).min(out.len());
+                    out[..k].copy_from_slice(&st.buf[at..at + k]);
+                    st.pos += k;
+                    return Ok(k);
+                }
+            }
+            if self.control > MAX_CONTROL {
+                return Err(NativeError::TooLarge("pings and signals", MAX_CONTROL));
+            }
+        }
+    }
+}
+
+impl<S: Read + Write> Read for MessageReader<'_, S> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        self.step(out).map_err(|e| match e {
+            NativeError::Io(e) => e,
+            NativeError::Closed => std::io::Error::from(std::io::ErrorKind::UnexpectedEof),
+            e => std::io::Error::other(e.to_string()),
+        })
     }
 }
 

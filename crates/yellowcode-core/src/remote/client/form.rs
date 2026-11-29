@@ -1,0 +1,336 @@
+use std::any::Any;
+use std::rc::Rc;
+
+use bsl_prim::{Str, fold_name};
+use bsl_vm::{
+    Arg, CallError, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind,
+    ObjRef, TypeId, Value as VmValue,
+};
+use onec_client::{AttrValue, Cell, FormField, FormRun, FormValue, Value};
+
+use super::values::{from_vm, server_value, to_vm};
+use super::{Shared, Types, WeakShared, stop};
+
+fn shared(w: &WeakShared) -> CallResult<Shared> {
+    w.upgrade().ok_or_else(|| {
+        HostError::text("Сеанс клиента закрыт", "The client session is closed").into()
+    })
+}
+
+fn unsupported(ex: &mut Execution, path: &str) -> Exception {
+    let t = format!(
+        "{path}: this member of the form is not supported on this client (only the attributes of the form and the fields of its main attribute)"
+    );
+    stop(ex, &t, false)
+}
+
+fn named(f: &FormField, name: &str) -> bool {
+    let n = fold_name(name);
+    [f.name.as_deref(), f.name_ru.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|x| fold_name(x) == n)
+}
+
+pub(super) fn value_now(run: &FormRun, path: &str) -> Option<FormValue> {
+    let (head, field) = match path.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (path, None),
+    };
+    let a = run
+        .attributes()
+        .iter()
+        .find(|a| named(&a.attribute.field, head))?;
+    match (&a.value, field) {
+        (AttrValue::Cell(c), None) => Some(FormValue::Cell(c.clone())),
+        (AttrValue::Object { fields, .. }, Some(f)) => fields
+            .iter()
+            .find(|(x, _)| named(x, f))
+            .map(|(_, c)| FormValue::Cell(c.clone())),
+        _ => None,
+    }
+}
+
+fn pending(bridge: &Shared, k: usize, path: &str) -> Option<Value> {
+    bridge
+        .borrow_mut()
+        .pending_at(k)?
+        .iter()
+        .rev()
+        .find(|(p, _)| fold_name(p) == fold_name(path))
+        .map(|(_, v)| v.clone())
+}
+
+fn assign(bridge: &Shared, k: usize, path: String, v: Value) {
+    let mut b = bridge.borrow_mut();
+    if let Some(p) = b.pending_at(k) {
+        p.retain(|(p, _)| fold_name(p) != fold_name(&path));
+        p.push((path, v));
+    }
+}
+
+fn cell_to_vm(c: &Cell, ty: TypeId) -> VmValue {
+    match c {
+        Cell::Value(v) => to_vm(v, ty),
+        Cell::Raw(_) => server_value(ty, None, "значение"),
+    }
+}
+
+pub(super) struct FormObject {
+    bridge: WeakShared,
+    types: Types,
+    form: usize,
+}
+
+impl FormObject {
+    pub(super) fn index(&self) -> usize {
+        self.form
+    }
+}
+
+pub(super) fn form_value(bridge: WeakShared, types: Types, form: usize) -> ObjRef {
+    Rc::new(FormObject {
+        bridge,
+        types,
+        form,
+    })
+}
+
+fn not_set(what: &str) -> HostError {
+    HostError::text(
+        &format!("Значение «{what}» не изменяется кодом на этом клиенте (не реализовано)"),
+        &format!("The value «{what}» is not changed by code on this client (not implemented)"),
+    )
+}
+
+impl HostObject for FormObject {
+    fn type_id(&self) -> TypeId {
+        self.types.form
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let bridge = self.bridge.upgrade()?;
+        let b = bridge.borrow();
+        let i = b
+            .run_at(self.form)?
+            .attributes()
+            .iter()
+            .position(|a| named(&a.attribute.field, name));
+        match i {
+            Some(i) => u32::try_from(i).ok().map(MemberId),
+            None => super::windows::member(name),
+        }
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        match self.find_member(name) {
+            Some(m) => Ok(Some(m)),
+            None => Err(unsupported(ex, &format!("ЭтаФорма.{name}"))),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if m.0 >= super::windows::MEMBER_BASE {
+            return super::windows::member_kind(m);
+        }
+        Some(MemberKind::Property {
+            readable: true,
+            writable: true,
+        })
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        if m.0 >= super::windows::MEMBER_BASE {
+            return super::windows::get(ex, self.form, m);
+        }
+        let bridge = shared(&self.bridge)?;
+        let (name, value, main) = {
+            let b = bridge.borrow();
+            let Some(a) = b
+                .run_at(self.form)
+                .and_then(|r| r.attributes().get(m.0 as usize))
+            else {
+                return Err(HostError::text("Нет реквизита", "No attribute").into());
+            };
+            (
+                a.attribute.field.display_name().to_string(),
+                a.value.clone(),
+                a.main,
+            )
+        };
+        if let Some(v) = pending(&bridge, self.form, &name) {
+            return Ok(to_vm(&v, self.types.server));
+        }
+        let t = self.types.server;
+        Ok(match value {
+            AttrValue::Cell(c) => cell_to_vm(&c, t),
+            AttrValue::Object { .. } if main => VmValue::Object(Rc::new(MainObject {
+                bridge: self.bridge.clone(),
+                types: self.types,
+                attr: m.0 as usize,
+                form: self.form,
+            })),
+            AttrValue::Object { .. } => server_value(t, None, "ДанныеФормыСтруктура"),
+            AttrValue::Period(_) => server_value(t, None, "СтандартныйПериод"),
+            AttrValue::Rows { .. } => server_value(t, None, "ДанныеФормыКоллекция"),
+            AttrValue::Sheet => server_value(t, None, "ТабличныйДокумент"),
+            AttrValue::Other(_) => server_value(t, None, &name),
+        })
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        if m.0 >= super::windows::MEMBER_BASE {
+            return super::windows::set(ex, self.form, m, v);
+        }
+        let bridge = shared(&self.bridge)?;
+        let (name, settable) = {
+            let b = bridge.borrow();
+            let Some(a) = b
+                .run_at(self.form)
+                .and_then(|r| r.attributes().get(m.0 as usize))
+            else {
+                return Err(HostError::text("Нет реквизита", "No attribute").into());
+            };
+            let settable = matches!(a.value, AttrValue::Cell(_) | AttrValue::Other(_))
+                && !a.main
+                && !a.attribute.is_spreadsheet()
+                && a.attribute.object.is_none();
+            (a.attribute.field.display_name().to_string(), settable)
+        };
+        if !settable {
+            return Err(CallError::Exc(unsupported(
+                ex,
+                &format!("{name} (a value of this kind set by code)"),
+            )));
+        }
+        let v = from_vm(ex, &v).map_err(|e| HostError::text(&e, &e))?;
+        assign(&bridge, self.form, name, v);
+        Ok(())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        if m.0 >= super::windows::MEMBER_BASE {
+            return super::windows::call(ex, self.form, m, args);
+        }
+        Err(CallError::Exc(unsupported(ex, "ЭтаФорма (a method)")))
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        let bridge = shared(&self.bridge)?;
+        let b = bridge.borrow();
+        let title = b
+            .run_at(self.form)
+            .and_then(|r| r.view().title.clone())
+            .unwrap_or_default();
+        Ok(Some(Str::from(title.as_str())))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<FormObject>()?;
+        Some(self.form == other.form && self.bridge.ptr_eq(&other.bridge))
+    }
+}
+
+pub(super) struct MainObject {
+    bridge: WeakShared,
+    types: Types,
+    attr: usize,
+    form: usize,
+}
+
+impl MainObject {
+    fn field(&self, k: usize) -> Option<(String, FormField, Option<Cell>, bool)> {
+        let bridge = self.bridge.upgrade()?;
+        let b = bridge.borrow();
+        let a = b.run_at(self.form)?.attributes().get(self.attr)?;
+        let AttrValue::Object { fields, tables } = &a.value else {
+            return None;
+        };
+        let head = a.attribute.field.display_name().to_string();
+        if let Some((f, c)) = fields.get(k) {
+            return Some((head, f.clone(), Some(c.clone()), false));
+        }
+        tables
+            .get(k - fields.len())
+            .map(|(t, _, _)| (head, t.clone(), None, true))
+    }
+}
+
+impl HostObject for MainObject {
+    fn type_id(&self) -> TypeId {
+        self.types.main
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let bridge = self.bridge.upgrade()?;
+        let b = bridge.borrow();
+        let AttrValue::Object { fields, tables } =
+            &b.run_at(self.form)?.attributes().get(self.attr)?.value
+        else {
+            return None;
+        };
+        let k = fields
+            .iter()
+            .position(|(f, _)| named(f, name))
+            .or_else(|| {
+                tables
+                    .iter()
+                    .position(|(t, _, _)| named(t, name))
+                    .map(|i| fields.len() + i)
+            })?;
+        u32::try_from(k).ok().map(MemberId)
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        match self.find_member(name) {
+            Some(m) => Ok(Some(m)),
+            None => Err(unsupported(ex, &format!("Объект.{name}"))),
+        }
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Property {
+            readable: true,
+            writable: true,
+        })
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        let bridge = shared(&self.bridge)?;
+        let Some((head, f, cell, table)) = self.field(m.0 as usize) else {
+            return Err(HostError::text("Нет поля", "No field").into());
+        };
+        let path = format!("{head}.{}", f.display_name());
+        if table {
+            return Ok(server_value(self.types.server, None, &path));
+        }
+        if let Some(v) = pending(&bridge, self.form, &path) {
+            return Ok(to_vm(&v, self.types.server));
+        }
+        Ok(cell.map_or(VmValue::Undefined, |c| cell_to_vm(&c, self.types.server)))
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        let bridge = shared(&self.bridge)?;
+        let Some((head, f, _, table)) = self.field(m.0 as usize) else {
+            return Err(HostError::text("Нет поля", "No field").into());
+        };
+        let path = format!("{head}.{}", f.display_name());
+        if table {
+            return Err(CallError::Exc(unsupported(
+                ex,
+                &format!("{path} (a collection set by code)"),
+            )));
+        }
+        if f.read_only {
+            return Err(not_set(&path).into());
+        }
+        let v = from_vm(ex, &v).map_err(|e| HostError::text(&e, &e))?;
+        assign(&bridge, self.form, path, v);
+        Ok(())
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        Err(CallError::Exc(unsupported(ex, "Объект (a method)")))
+    }
+}

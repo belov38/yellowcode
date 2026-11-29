@@ -14,7 +14,7 @@ const DELETED: &str = "deleted";
 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 const GUID_LEN: usize = 36;
 const MAX_MARKER_BYTES: u64 = 64 * 1024;
-const MAX_DELETED_LIST_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_DELETED_LIST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DELETED_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
@@ -388,9 +388,9 @@ fn check_generations(generations: &[Generation]) -> Result<(), Error> {
     Ok(())
 }
 
-struct Mention {
-    name: String,
-    again: bool,
+pub(crate) struct Mention {
+    pub(crate) name: String,
+    pub(crate) again: bool,
 }
 
 fn read_deleted_lists(
@@ -424,7 +424,7 @@ fn read_deleted_lists(
     Ok(lists)
 }
 
-fn parse_deleted(packed: &[u8]) -> Result<Vec<Mention>, String> {
+pub(crate) fn parse_deleted(packed: &[u8]) -> Result<Vec<Mention>, String> {
     const PAIRS: &str =
         "the list is not a count followed by \"name\",flag pairs with the flag 0 or 1";
     let text = zraw::inflate(packed, MAX_DELETED_TEXT_BYTES)

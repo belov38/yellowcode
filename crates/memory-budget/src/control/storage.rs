@@ -196,6 +196,7 @@ pub struct SourceKinds {
     pub deployment: bool,
     pub cgroup_v2: bool,
     pub cgroup_v1: bool,
+    pub job: bool,
     pub physical: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -252,17 +253,36 @@ impl<'a> DiscoverySession<'a> {
             if let Some(value) = self.deployment {
                 tick.observe(Key::deployment(DEPLOYMENT_KEY), Bound::Finite(value));
             }
-            let reduced = tick.finish_complete(ConfirmedSweep::new(
-                b"deployment-only",
-                b"deployment-only",
-                true,
-            ));
+            let physical = crate::discovery::host::memory().0;
+            if let Some(bytes) = physical {
+                tick.physical(bytes);
+            }
+            #[cfg(target_os = "windows")]
+            let (job, visibility) = {
+                let (limit, visibility) = crate::discovery::windows_job::discover();
+                let key = Key::kernel(crate::discovery::WINDOWS_JOB.as_bytes(), b"current");
+                match limit {
+                    Some(bytes) => tick.observe(key, Bound::Finite(bytes)),
+                    None if visibility != Visibility::Unknown => {
+                        tick.observe(key, Bound::Unlimited)
+                    }
+                    None => {}
+                }
+                (limit.is_some(), visibility)
+            };
+            #[cfg(target_os = "macos")]
+            let (job, visibility) = (false, Visibility::Visible);
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            let (job, visibility) = (false, Visibility::Unknown);
+            let reduced = tick.finish_complete(ConfirmedSweep::new(b"native", b"native", true));
             Observation {
                 reduced,
-                visibility: Visibility::Unknown,
+                visibility,
                 soft_limit: None,
                 sources: SourceKinds {
                     deployment: self.deployment.is_some(),
+                    job,
+                    physical: physical.is_some(),
                     ..SourceKinds::default()
                 },
             }
@@ -306,6 +326,7 @@ impl<'a> DiscoverySession<'a> {
                 deployment: self.deployment.is_some(),
                 cgroup_v2: summary.cgroup_v2,
                 cgroup_v1: summary.cgroup_v1,
+                job: false,
                 physical: summary.physical_observed.is_some(),
             },
             summary,

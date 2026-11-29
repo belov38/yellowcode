@@ -1,24 +1,19 @@
 use std::io;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::time::Duration;
 
-use brace::{Guid, Node};
+use brace::Guid;
 
-use super::call::{self, ClientInfo, MANAGER_CONTEXT};
-use super::keyx::{self, ClientKey};
+use super::call;
+use super::dial::{CLOSE_TIMEOUT, Dialer, THIN};
 use super::liveness::Liveness;
 use super::stream::MessageStream;
-use super::{IFACE_REGMNGR, IFACE_VRS, NULL_GUID, NativeError, frame, ntlm};
+use super::{IFACE_VRS, NativeError, frame};
 use crate::session::{SessionError, VERSION};
 use crate::transport::{MAX_RESPONSE_BODY, Response};
 use crate::wire::Wire;
 
 pub const DEFAULT_PORT: u16 = 1541;
-const TIMEOUT: Duration = Duration::from_secs(60);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const TRAIL_WAIT: Duration = Duration::from_secs(2);
-const TRAIL_MESSAGES: usize = 4;
 const RETRY_PAUSES: [Duration; 3] = [
     Duration::from_millis(200),
     Duration::from_millis(1000),
@@ -135,30 +130,6 @@ fn idle_connection_closed(tcp: &TcpStream) -> bool {
     tcp.set_nonblocking(false).is_err() || closed
 }
 
-fn fails_over(e: &NativeError) -> bool {
-    match e {
-        NativeError::Server(m) => server_build_of(m).is_none(),
-        NativeError::Random(_) => false,
-        _ => true,
-    }
-}
-
-const LOOKUP_ROUNDS: usize = 3;
-const LOOKUP_PAUSE: Duration = Duration::from_millis(1500);
-
-fn initial_seq(r: u16) -> u32 {
-    1000 + u32::from(r) % 29_000
-}
-
-fn server_build_of(message: &str) -> Option<String> {
-    message.match_indices('(').find_map(|(i, _)| {
-        let inner = message[i + 1..].split(')').next()?;
-        let (_, server) = inner.split_once(" - ")?;
-        let server = server.trim();
-        crate::session::is_build(server).then(|| server.to_string())
-    })
-}
-
 pub fn split_host_port(s: &str) -> Option<(String, u16)> {
     let s = s.trim();
     let (host, port) = if let Some(rest) = s.strip_prefix('[') {
@@ -234,6 +205,7 @@ pub struct NativeOptions {
     pub computer: String,
     pub os_user: String,
     pub auto_version: bool,
+    pub answer_timeout: Option<Duration>,
 }
 
 impl Default for NativeOptions {
@@ -251,13 +223,14 @@ impl Default for NativeOptions {
             os_user: format!("{computer}\\{user}"),
             computer,
             auto_version: true,
+            answer_timeout: Some(crate::transport::DEFAULT_ANSWER_TIMEOUT),
         }
     }
 }
 
 pub type Fill = Box<dyn FnMut(&mut [u8]) -> Result<(), NativeError> + Send>;
 
-fn os_fill() -> Fill {
+pub(super) fn os_fill() -> Fill {
     Box::new(|buf: &mut [u8]| getrandom::fill(buf).map_err(|e| NativeError::Random(e.to_string())))
 }
 
@@ -270,16 +243,10 @@ struct Channel {
 }
 
 pub struct NativeTransport {
-    target: NativeTarget,
-    opts: NativeOptions,
-    fill: Fill,
-    client_id: Option<[u8; 16]>,
-    seq: u32,
+    dial: Dialer,
     channel: Option<Channel>,
     liveness: bool,
-    server_build: Option<String>,
     channels: u32,
-    lookup_sleep: fn(Duration),
 }
 
 impl NativeTransport {
@@ -289,21 +256,15 @@ impl NativeTransport {
 
     pub fn with_random(target: NativeTarget, opts: NativeOptions, fill: Fill) -> Self {
         Self {
-            target,
-            opts,
-            fill,
-            client_id: None,
-            seq: 0,
+            dial: Dialer::new(THIN, target, opts, fill),
             channel: None,
             liveness: true,
-            server_build: None,
             channels: 0,
-            lookup_sleep: std::thread::sleep,
         }
     }
 
     pub fn target(&self) -> &NativeTarget {
-        &self.target
+        &self.dial.target
     }
 
     pub fn set_liveness(&mut self, on: bool) {
@@ -315,233 +276,30 @@ impl NativeTransport {
     }
 
     pub fn set_worker(&mut self, worker: Option<(String, u16)>) {
-        self.opts.worker = worker;
+        self.dial.opts.worker = worker;
     }
 
     pub fn base_location(&self) -> String {
         format!(
             "e1c://server/{}/{}",
-            self.target
+            self.dial
+                .target
                 .servers
                 .first()
                 .map(Server::authority)
                 .unwrap_or_default(),
-            percent_encode(&self.target.ib)
+            percent_encode(&self.dial.target.ib)
         )
     }
 
-    fn connect_string(&self) -> String {
-        format!(
-            "Srvr=\"{}\";Ref=\"{}\";",
-            self.target.authority().replace('"', "\"\""),
-            self.target.ib.replace('"', "\"\"")
-        )
-    }
-
-    fn rand<const N: usize>(&mut self) -> Result<[u8; N], NativeError> {
-        let mut b = [0u8; N];
-        (self.fill)(&mut b)?;
-        Ok(b)
-    }
-
-    fn next_seq(&mut self) -> u32 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
-    }
-
-    fn client(&self) -> ClientInfo {
-        ClientInfo {
-            app: "1CV8C".into(),
-            computer: self.opts.computer.clone(),
-            version: self.opts.version.clone(),
-            lang: "1ru".into(),
-            locale: "1ru_RU".into(),
-        }
-    }
-
-    fn guid_text(b: [u8; 16]) -> String {
-        Guid::from_bytes(b).to_string()
-    }
-
-    fn open(&mut self, host: &str, port: u16) -> Result<MessageStream<TcpStream>, NativeError> {
-        let addrs: Vec<SocketAddr> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| {
-                NativeError::Io(io::Error::new(
-                    e.kind(),
-                    format!("cannot resolve {host}:{port}: {e}"),
-                ))
-            })?
-            .collect();
-        let mut last = None;
-        let mut tcp = None;
-        for a in &addrs {
-            match TcpStream::connect_timeout(a, CONNECT_TIMEOUT) {
-                Ok(s) => {
-                    tcp = Some(s);
-                    break;
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        let tcp = tcp.ok_or_else(|| {
-            let e = last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"));
-            NativeError::Io(io::Error::new(
-                e.kind(),
-                format!("cannot connect to {host}:{port}: {e}"),
-            ))
-        })?;
-        tcp.set_read_timeout(Some(TIMEOUT))?;
-        tcp.set_write_timeout(Some(TIMEOUT))?;
-        tcp.set_nodelay(true)?;
-        let mut stream = MessageStream::new(tcp);
-        stream.expect_greeting()?;
-        let id = match self.client_id {
-            Some(id) => id,
-            None => {
-                let id = self.rand::<16>()?;
-                self.client_id = Some(id);
-                id
-            }
-        };
-        stream.send_signal(&id)?;
-        Ok(stream)
-    }
-
-    fn key_exchange(
-        &mut self,
-        stream: &mut MessageStream<TcpStream>,
-        first_call: &str,
-    ) -> Result<Vec<Node>, NativeError> {
-        let fill = &mut self.fill;
-        let key = ClientKey::generate(&mut |b: &mut [u8]| fill(b))?;
-        stream.send_message(&keyx::request(&key.modulus(), first_call))?;
-        let (pings, signals) = (stream.pings(), stream.signals());
-        let answer = stream.read_message()?;
-        if keyx::is_empty_answer(&answer) {
-            let (pings, signals) = (stream.pings() - pings, stream.signals() - signals);
-            stream.get_ref().set_read_timeout(Some(TRAIL_WAIT))?;
-            let after = stream.trail(TRAIL_MESSAGES);
-            return Err(keyx::empty_answer_error(&keyx::EmptyAnswer {
-                answer: &answer,
-                pings,
-                signals,
-                last_signal: stream.last_signal(),
-                after: &after,
-            }));
-        }
-        let (_, reply) = key.open_answer(&answer)?;
-        call::parse_answer(&reply)
-    }
-
-    fn text_call(
-        stream: &mut MessageStream<TcpStream>,
-        text: &str,
-    ) -> Result<Vec<Node>, NativeError> {
-        stream.send_message(&call::message(text))?;
-        call::parse_answer(&stream.read_message()?)
-    }
-
-    fn lookup(&mut self) -> Result<(String, u16), NativeError> {
-        let mut servers = self.target.servers.clone();
-        servers.sort_by_key(Server::authority);
-        servers.dedup();
-        if let [one] = servers.as_slice() {
-            return self.lookup_on(&one.clone());
-        }
-        let mut failed = Vec::new();
-        for round in 0..LOOKUP_ROUNDS {
-            failed.clear();
-            for (i, server) in servers.iter().enumerate() {
-                if round > 0 || i > 0 {
-                    (self.lookup_sleep)(LOOKUP_PAUSE);
-                }
-                match self.lookup_on(server) {
-                    Err(e) if fails_over(&e) => failed.push(e),
-                    other => return other,
-                }
-            }
-        }
-        let texts = failed.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let text = format!(
-            "no server of {} answered: {}",
-            self.target.authority(),
-            texts.join("; ")
-        );
-        Err(
-            if !failed.is_empty() && failed.iter().all(|e| matches!(e, NativeError::Server(_))) {
-                NativeError::Server(text)
-            } else {
-                NativeError::Io(io::Error::new(io::ErrorKind::NotConnected, text))
-            },
-        )
-    }
-
-    fn lookup_on(&mut self, server: &Server) -> Result<(String, u16), NativeError> {
-        let mut m = self.open(&server.host, server.port)?;
-        let (ctx, ctx_id) = MANAGER_CONTEXT;
-        let first =
-            call::create_instance(self.next_seq(), &self.client(), ctx, ctx_id, b"", NULL_GUID);
-        let obj = call::created_object(&self.key_exchange(&mut m, &first)?)?;
-        let bind = call::bind(&obj, self.next_seq(), IFACE_REGMNGR);
-        Self::text_call(&mut m, &bind)?;
-        let request_id = Self::guid_text(self.rand::<16>()?);
-        let find = call::find_ib(&obj, self.next_seq(), &self.target.ib, "1CV8C", &request_id);
-        let worker = call::worker_address(&Self::text_call(&mut m, &find)?)?;
-        let release = call::release(&obj, self.next_seq());
-        m.send_message(&call::message(&release))?;
-        m.get_ref().set_read_timeout(Some(CLOSE_TIMEOUT))?;
-        let _ = m.read_message();
-        Ok(worker)
-    }
-
-    fn connect(&mut self) -> Result<Channel, NativeError> {
-        if self.seq == 0 {
-            self.seq = initial_seq(u16::from_le_bytes(self.rand::<2>()?));
-        }
-        let found = self.lookup()?;
-        let named = self.opts.worker.is_none();
-        let (host, port) = self.opts.worker.clone().unwrap_or(found);
-        let mut w = self.open(&host, port).map_err(|e| match e {
-            NativeError::Io(io) if named => NativeError::Io(io::Error::new(
-                io.kind(),
-                format!(
-                    "{io} (the worker process the manager named; give its address with --worker HOST:PORT)"
-                ),
-            )),
-            other => other,
-        })?;
-        let client = self.client();
-        let (ctx, ctx_id) = call::worker_context(&self.target.ib);
-        let last = Self::guid_text(self.rand::<16>()?);
-        let ticket = ntlm::intro_ticket(&self.opts.os_user);
-        let intro = call::create_instance(self.next_seq(), &client, &ctx, ctx_id, &ticket, &last);
-        self.key_exchange(&mut w, &intro)?;
-        let negotiate = call::create_instance(
-            self.next_seq(),
-            &client,
-            &ctx,
-            ctx_id,
-            &ntlm::negotiate(),
-            &last,
-        );
-        Self::text_call(&mut w, &negotiate)?;
-        let mic = self.rand::<16>()?;
-        let auth = call::create_instance(
-            self.next_seq(),
-            &client,
-            &ctx,
-            ctx_id,
-            &ntlm::authenticate_anonymous(&mic),
-            &last,
-        );
-        let session = call::created_object(&Self::text_call(&mut w, &auth)?)?;
-        let bind = call::bind(&session, self.next_seq(), IFACE_VRS);
-        Self::text_call(&mut w, &bind)?;
+    fn connect(dial: &mut Dialer, liveness: bool) -> Result<Channel, NativeError> {
+        let (mut w, session) = dial.worker()?;
+        let bind = call::bind(&session, dial.next_seq(), IFACE_VRS);
+        Dialer::text_call(&mut w, &bind)?;
         let session = Guid::parse(&session)
             .ok_or_else(|| NativeError::Malformed(format!("bad session object {session:?}")))?;
-        let cookie = frame::COOKIE_HIGH | u64::from(u32::from_le_bytes(self.rand::<4>()?));
-        let liveness = match (self.liveness, self.client_id, w.get_ref().peer_addr()) {
+        let cookie = frame::COOKIE_HIGH | u64::from(u32::from_le_bytes(dial.rand::<4>()?));
+        let liveness = match (liveness, dial.client_id, w.get_ref().peer_addr()) {
             (true, Some(id), Ok(peer)) => Liveness::start(peer, id).ok(),
             _ => None,
         };
@@ -556,20 +314,10 @@ impl NativeTransport {
 
     fn ensure_channel(&mut self) -> Result<&mut Channel, NativeError> {
         if self.channel.is_none() {
-            let channel = match self.connect() {
-                Err(NativeError::Server(m)) if self.opts.auto_version => {
-                    match server_build_of(&m).filter(|b| *b != self.opts.version) {
-                        Some(build) => {
-                            self.opts.version = build.clone();
-                            self.opts.auto_version = false;
-                            self.server_build = Some(build);
-                            self.connect()?
-                        }
-                        None => return Err(NativeError::Server(m)),
-                    }
-                }
-                other => other?,
-            };
+            let liveness = self.liveness;
+            let channel = self
+                .dial
+                .under_server_build(|d| Self::connect(d, liveness))?;
             self.channels += 1;
             self.channel = Some(channel);
         }
@@ -580,14 +328,24 @@ impl NativeTransport {
 
     fn round_trip(&mut self, http: &[u8]) -> Result<Response, NativeError> {
         self.ensure_channel()?;
-        let seq = self.next_seq();
+        let seq = self.dial.next_seq();
         let ch = self
             .channel
             .as_mut()
             .ok_or_else(|| NativeError::Malformed("no channel after connect".into()))?;
         let request = frame::request(&ch.session, seq, ch.frames == 0, ch.cookie, http)?;
         ch.stream.send_message(&request)?;
-        let answer = ch.stream.read_message()?;
+        ch.stream
+            .get_ref()
+            .set_read_timeout(self.dial.opts.answer_timeout)?;
+        let answer = ch.stream.read_message().map_err(|e| match e {
+            NativeError::Io(e) => match crate::transport::waited(&e, self.dial.opts.answer_timeout)
+            {
+                Some(s) => NativeError::Timeout(s),
+                None => NativeError::Io(e),
+            },
+            other => other,
+        })?;
         ch.frames += 1;
         frame::parse_http(&frame::response_http(&answer, MAX_RESPONSE_BODY)?)
     }
@@ -603,7 +361,7 @@ impl NativeTransport {
         let mut h = Vec::with_capacity(headers.len() + 2);
         h.push(("1C-BaseLocation".to_string(), self.base_location()));
         h.extend(headers.iter().cloned());
-        h.push(("1C-ConnectString".to_string(), self.connect_string()));
+        h.push(("1C-ConnectString".to_string(), self.dial.connect_string()));
         let http = frame::http_request(method, path, &h, body);
         let mut retries = RETRY_PAUSES.iter();
         loop {
@@ -632,7 +390,7 @@ impl NativeTransport {
         let Some(mut ch) = self.channel.take() else {
             return Ok(());
         };
-        let seq = self.next_seq();
+        let seq = self.dial.next_seq();
         ch.stream.get_ref().set_read_timeout(Some(CLOSE_TIMEOUT))?;
         ch.stream
             .send_message(&frame::close(&ch.session, seq, ch.frames > 0)?)?;
@@ -662,13 +420,21 @@ impl Wire for NativeTransport {
     }
 
     fn set_version(&mut self, build: &str) {
-        self.opts.version = build.to_string();
-        self.opts.auto_version = false;
+        self.dial.opts.version = build.to_string();
+        self.dial.opts.auto_version = false;
+    }
+
+    fn set_answer_timeout(&mut self, timeout: Option<Duration>) {
+        self.dial.opts.answer_timeout = timeout;
     }
 
     fn connect_build(&mut self) -> Result<Option<String>, SessionError> {
         self.ensure_channel()?;
-        Ok(self.server_build.clone())
+        Ok(self.dial.server_build.clone())
+    }
+
+    fn keyless(&self) -> bool {
+        self.dial.keyless
     }
 }
 

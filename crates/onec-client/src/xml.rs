@@ -122,6 +122,10 @@ pub struct CallValues {
     pub params: Vec<Value>,
 }
 
+pub(crate) fn plain_text(body: &[u8]) -> String {
+    String::from_utf8_lossy(strip_bom(body)).into_owned()
+}
+
 pub(crate) fn value_text(body: &[u8]) -> String {
     let raw = String::from_utf8_lossy(strip_bom(body));
     keep_carriage_returns(&raw).into_owned()

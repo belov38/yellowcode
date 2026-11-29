@@ -29,9 +29,10 @@ pub struct ParamSig {
     pub has_default: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextValue {
     ThisObject,
+    Module(AppGlobal),
     Member,
 }
 

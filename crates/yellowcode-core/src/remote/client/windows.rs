@@ -1,0 +1,794 @@
+use std::rc::Rc;
+use std::sync::Arc;
+
+use bsl_prim::fold_name;
+use bsl_vm::{
+    Arg, CallError, CallResult, Exception, Execution, HostError, MemberId, MemberKind,
+    ModuleContext, Place, Registry, Value as VmValue,
+};
+use onec_client::{CallOutcome, ClientEvent, FormAction, FormEvent, Opening, Plan, Value};
+
+use super::ui::{InFormAction, Opened, arg, needs_answer};
+use super::{Shared, host_data, notify, stop};
+
+pub(crate) struct FormVm {
+    pub(crate) object: VmValue,
+    pub(crate) owner: VmValue,
+    pub(crate) key: VmValue,
+    pub(crate) mode: VmValue,
+    pub(crate) on_close: VmValue,
+    pub(crate) close_on_choice: bool,
+    pub(crate) result: Option<VmValue>,
+}
+
+const MEMBERS: &[(&str, &str)] = &[
+    ("Закрыть", "Close"),
+    ("ОповеститьОВыборе", "NotifyChoice"),
+    ("Открыть", "Open"),
+    ("ОткрытьМодально", "DoModal"),
+    ("Открыта", "IsOpen"),
+    ("ВладелецФормы", "FormOwner"),
+    ("КлючУникальности", "UniqueKey"),
+    ("РежимОткрытияОкна", "WindowOpeningMode"),
+    ("ОписаниеОповещенияОЗакрытии", "OnCloseNotifyDescription"),
+    ("ЗакрыватьПриВыборе", "CloseOnChoice"),
+    ("ИмяФормы", "FormName"),
+    ("Параметры", "Parameters"),
+];
+
+const FIRST_PROPERTY: usize = 5;
+
+pub(super) const MEMBER_BASE: u32 = 1 << 20;
+
+pub(super) fn member(name: &str) -> Option<MemberId> {
+    let n = fold_name(name);
+    MEMBERS
+        .iter()
+        .position(|(ru, en)| fold_name(ru) == n || fold_name(en) == n)
+        .and_then(|i| u32::try_from(i).ok())
+        .map(|i| MemberId(MEMBER_BASE + i))
+}
+
+pub(super) fn is_member(name: &str) -> bool {
+    member(name).is_some()
+}
+
+pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
+    let i = m.0.checked_sub(MEMBER_BASE)? as usize;
+    let (ru, _) = MEMBERS.get(i)?;
+    if i >= FIRST_PROPERTY {
+        let writable = matches!(*ru, "ОписаниеОповещенияОЗакрытии" | "ЗакрыватьПриВыборе");
+        return Some(MemberKind::Property {
+            readable: true,
+            writable,
+        });
+    }
+    let (function, min, max) = match *ru {
+        "Закрыть" => (true, 0, 1),
+        "ОповеститьОВыборе" => (false, 1, 1),
+        "ОткрытьМодально" => (true, 0, 1),
+        "Открыта" => (true, 0, 0),
+        _ => (false, 0, 0),
+    };
+    Some(MemberKind::Method {
+        is_function: function,
+        min_args: min,
+        max_args: Some(max),
+    })
+}
+
+fn name_of(m: MemberId) -> &'static str {
+    m.0.checked_sub(MEMBER_BASE)
+        .and_then(|i| MEMBERS.get(i as usize))
+        .map_or("", |(ru, _)| ru)
+}
+
+fn vm(ex: &mut Execution, k: usize) -> Option<&mut FormVm> {
+    let d = host_data(ex)?;
+    k.checked_sub(1).and_then(|i| d.ui_forms.get_mut(i))
+}
+
+fn bridge(ex: &mut Execution) -> CallResult<Shared> {
+    host_data(ex).map(|d| d.bridge.clone()).ok_or_else(|| {
+        HostError::text("Сеанс клиента закрыт", "The client session is closed").into()
+    })
+}
+
+fn is_open(b: &super::Bridge, k: usize) -> bool {
+    match k {
+        0 => !b.main_closed,
+        _ => b.ui.forms.get(k - 1).is_some_and(|f| f.open && !f.closed),
+    }
+}
+
+fn shown_name(b: &super::Bridge, k: usize) -> String {
+    match k {
+        0 => b
+            .run
+            .view()
+            .names
+            .last()
+            .cloned()
+            .unwrap_or_else(|| b.run.form_id().to_string()),
+        _ => {
+            b.ui.forms
+                .get(k - 1)
+                .map_or_else(String::new, |f| f.name.clone())
+        }
+    }
+}
+
+fn journal(ex: &mut Execution, what: &str, k: usize, detail: Option<String>) {
+    super::flush_messages(ex);
+    if let Some(d) = host_data(ex) {
+        let mut b = d.bridge.borrow_mut();
+        let name = shown_name(&b, k);
+        b.events.push(ClientEvent::Form {
+            what: what.to_string(),
+            form: k,
+            name,
+            detail,
+        });
+    }
+}
+
+fn handler(ex: &mut Execution, k: usize, e: FormEvent) -> Option<String> {
+    let bridge = host_data(ex)?.bridge.clone();
+    let mut b = bridge.borrow_mut();
+    let b = &mut *b;
+    let run = if k == 0 {
+        &mut b.run
+    } else {
+        &mut b.ui.forms.get_mut(k - 1)?.run
+    };
+    if let Err(e) = b.session.form_events(run) {
+        let w = format!("the events of the form were not read: {e}");
+        run.view_mut().warnings.push(w);
+    }
+    run.handler_of(e).map(str::to_string)
+}
+
+fn run_event(
+    ex: &mut Execution,
+    k: usize,
+    e: FormEvent,
+    args: &mut [Arg],
+) -> Result<bool, Exception> {
+    let Some(name) = handler(ex, k, e) else {
+        return Ok(false);
+    };
+    let inst = host_data(ex).and_then(|d| {
+        d.forms
+            .iter()
+            .find(|(i, _)| *i == k)
+            .map(|(_, inst)| inst.clone())
+    });
+    let Some(inst) = inst else {
+        return Ok(false);
+    };
+    let params = inst
+        .module()
+        .method(&name)
+        .map_or(args.len(), |(_, m)| m.params.len());
+    let (given, _) = args.split_at_mut(params.min(args.len()));
+    ex.call(&inst, &name, given)?;
+    Ok(true)
+}
+
+fn flag(v: bool) -> Place {
+    Place::temp(VmValue::Bool(v))
+}
+
+fn flag_value(p: &Place) -> bool {
+    matches!(p.temp_value(), Some(VmValue::Bool(true)))
+}
+
+fn params_of(ex: &mut Execution, v: &VmValue) -> Result<Vec<(String, Value)>, Exception> {
+    if matches!(v, VmValue::Undefined) {
+        return Ok(Vec::new());
+    }
+    match super::values::from_vm(ex, v) {
+        Ok(Value::Structure(s)) => Ok(s.props().to_vec()),
+        Ok(_) => Err(ex.error(HostError::text(
+            "Неверный тип параметра (2)",
+            "Invalid parameter type (2)",
+        ))),
+        Err(e) => Err(stop(
+            ex,
+            &format!("ОткрытьФорму: the parameters: {e}"),
+            false,
+        )),
+    }
+}
+
+fn blocks_owner(mode: &VmValue) -> bool {
+    bsl_stdlib::enums::as_enum_value(mode)
+        .is_some_and(|e| e.name_ru() == "БлокироватьОкноВладельца")
+}
+
+fn same_key(ex: &mut Execution, name: &str, key: &VmValue) -> Option<usize> {
+    if matches!(key, VmValue::Undefined | VmValue::Bool(true)) {
+        return None;
+    }
+    let d = host_data(ex)?;
+    let b = d.bridge.borrow();
+    d.ui_forms.iter().enumerate().find_map(|(i, f)| {
+        let o = b.ui.forms.get(i)?;
+        let same = fold_name(&o.name) == fold_name(name)
+            && o.open
+            && !o.closed
+            && !blocks_owner(&f.mode)
+            && same_value(&f.key, key);
+        same.then_some(i + 1)
+    })
+}
+
+fn same_value(a: &VmValue, b: &VmValue) -> bool {
+    match (a, b) {
+        (VmValue::Undefined, VmValue::Undefined) | (VmValue::Null, VmValue::Null) => true,
+        (VmValue::Bool(x), VmValue::Bool(y)) => x == y,
+        (VmValue::Number(x), VmValue::Number(y)) => x == y,
+        (VmValue::String(x), VmValue::String(y)) => x == y,
+        (VmValue::Date(x), VmValue::Date(y)) => x == y,
+        (VmValue::Type(x), VmValue::Type(y)) => x == y,
+        (VmValue::Object(x), VmValue::Object(y)) => {
+            Rc::ptr_eq(x, y) || x.equals(&**y) == Some(true)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    Get,
+    Show,
+    Modal,
+}
+
+fn open_form(ex: &mut Execution, args: &mut [Arg], how: Open) -> CallResult<VmValue> {
+    let name_v = arg(ex, args, 0)?;
+    let VmValue::String(name) = &name_v else {
+        return Err(
+            HostError::text("Неверный тип параметра (1)", "Invalid parameter type (1)").into(),
+        );
+    };
+    let name = name.to_string_lossy();
+    let params = arg(ex, args, 1)?;
+    let owner = arg(ex, args, 2)?;
+    let (key, on_close, mode) = match how {
+        Open::Modal => (VmValue::Undefined, VmValue::Undefined, VmValue::Undefined),
+        Open::Get => (arg(ex, args, 3)?, VmValue::Undefined, VmValue::Undefined),
+        Open::Show => (arg(ex, args, 3)?, arg(ex, args, 6)?, arg(ex, args, 7)?),
+    };
+    if let Some(k) = same_key(ex, &name, &key) {
+        journal(ex, "activated", k, None);
+        return Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()));
+    }
+    let params = params_of(ex, &params)?;
+    super::flush_messages(ex);
+    let b = bridge(ex)?;
+    let opened = {
+        let mut bb = b.borrow_mut();
+        let bb = &mut *bb;
+        bb.session.form_open_with(&bb.run, &name, &params)
+    };
+    let run = match opened {
+        Ok(Opening::Opened(run)) => *run,
+        Ok(Opening::Refused { reason, text }) if reason.as_deref() == Some("-16") => {
+            b.borrow_mut().events.push(ClientEvent::Form {
+                what: "refused".to_string(),
+                form: 0,
+                name: name.clone(),
+                detail: Some(format!("-16: {text}")),
+            });
+            return Ok(VmValue::Undefined);
+        }
+        Ok(Opening::Refused { text, .. })
+        | Err(onec_client::SessionError::Step { message: text, .. }) => {
+            return Err(CallError::Exc(ex.error(HostError::text(&text, &text))));
+        }
+        Err(
+            e @ (onec_client::SessionError::Transport(_) | onec_client::SessionError::Native(_)),
+        ) => {
+            let t = format!("{name}: the form was asked and its answer is not known: {e}");
+            return Err(CallError::Exc(stop(ex, &t, true)));
+        }
+        Err(e) => {
+            let t = format!("{name}: the form was not opened: {e}");
+            return Err(CallError::Exc(stop(ex, &t, false)));
+        }
+    };
+    let k = instantiate(ex, &b, run, name.clone(), owner, key, mode, on_close)?;
+    journal(ex, "opened", k, None);
+    match how {
+        Open::Get => Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone())),
+        Open::Show => {
+            show(ex, k)?;
+            Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()))
+        }
+        Open::Modal => modal(ex, k),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parts of the state of one form"
+)]
+fn instantiate(
+    ex: &mut Execution,
+    b: &Shared,
+    run: onec_client::FormRun,
+    name: String,
+    owner: VmValue,
+    key: VmValue,
+    mode: VmValue,
+    on_close: VmValue,
+) -> CallResult<usize> {
+    let module = run.module_name().unwrap_or("Форма").to_string();
+    let text = run
+        .client_module()
+        .map(|t| super::with_server_methods(t, &run.view().methods));
+    let exports = host_data(ex).map_or_else(Vec::new, |d| d.exports.clone());
+    let names = super::names::ClientNames::new(&run, exports);
+    let k = {
+        let mut bb = b.borrow_mut();
+        bb.ui.forms.push(Opened {
+            run,
+            name,
+            pending: Vec::new(),
+            open: false,
+            closed: false,
+        });
+        bb.ui.forms.len()
+    };
+    let Some(types) = host_data(ex).map(|d| d.types) else {
+        return Err(HostError::text("Сеанс клиента закрыт", "The client session is closed").into());
+    };
+    let object = VmValue::Object(super::form::form_value(Rc::downgrade(b), types, k));
+    if let Some(d) = host_data(ex) {
+        d.ui_forms.push(FormVm {
+            object: object.clone(),
+            owner,
+            key,
+            mode,
+            on_close,
+            close_on_choice: true,
+            result: None,
+        });
+    }
+    let compiled = match text {
+        Some(t) => super::compile_form(&t, &module, &names)
+            .map_err(|(t, _)| CallError::Exc(stop(ex, &format!("{module}: {t}"), false)))?,
+        None => {
+            let t = format!("{module}: the client module of the form was not read");
+            return Err(CallError::Exc(stop(ex, &t, false)));
+        }
+    };
+    let VmValue::Object(obj) = object else {
+        return Err(HostError::text("Нет формы", "No form").into());
+    };
+    let inst = ex.instantiate(&compiled, ModuleContext::Form(obj))?;
+    if let Some(d) = host_data(ex) {
+        d.forms.push((k, inst));
+    }
+    Ok(k)
+}
+
+fn show(ex: &mut Execution, k: usize) -> CallResult<()> {
+    let b = bridge(ex)?;
+    if is_open(&b.borrow(), k) {
+        return Ok(());
+    }
+    if let Some(f) = b.borrow_mut().ui.forms.get_mut(k - 1) {
+        f.open = true;
+        f.closed = false;
+    }
+    let cancel = flag(false);
+    let mut args = [Arg::Place(cancel.clone())];
+    run_event(ex, k, FormEvent::OnOpen, &mut args)?;
+    if flag_value(&cancel) {
+        if let Some(f) = b.borrow_mut().ui.forms.get_mut(k - 1) {
+            f.open = false;
+        }
+        journal(ex, "not shown", k, Some("Отказ in ПриОткрытии".to_string()));
+    }
+    Ok(())
+}
+
+fn modal(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
+    show(ex, k)?;
+    run_in_form(ex, Some(k))?;
+    let b = bridge(ex)?;
+    let open = is_open(&b.borrow(), k);
+    if open {
+        let name = shown_name(&b.borrow(), k);
+        let t = format!(
+            "the modal form {name} needs to be closed: --in-form {k} --close [value] or --choose <value>"
+        );
+        return Err(CallError::Exc(needs_answer(ex, &t)));
+    }
+    Ok(vm(ex, k)
+        .and_then(|f| f.result.clone())
+        .unwrap_or(VmValue::Undefined))
+}
+
+pub(super) fn close(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<bool> {
+    let b = bridge(ex)?;
+    if !is_open(&b.borrow(), k) {
+        return Ok(false);
+    }
+    let cancel = flag(false);
+    let mut args = [
+        Arg::Place(cancel.clone()),
+        Arg::Val(VmValue::Bool(false)),
+        Arg::Place(Place::temp(VmValue::from(""))),
+        Arg::Place(flag(true)),
+    ];
+    run_event(ex, k, FormEvent::BeforeClose, &mut args)?;
+    if flag_value(&cancel) {
+        journal(
+            ex,
+            "not closed",
+            k,
+            Some("Отказ in ПередЗакрытием".to_string()),
+        );
+        return Ok(false);
+    }
+    {
+        let mut bb = b.borrow_mut();
+        if k == 0 {
+            bb.main_closed = true;
+        } else if let Some(f) = bb.ui.forms.get_mut(k - 1) {
+            f.open = false;
+            f.closed = true;
+        }
+    }
+    let detail = match &value {
+        VmValue::Undefined => None,
+        v => Some(ex.present(v)?.to_string_lossy()),
+    };
+    journal(ex, "closed", k, detail);
+    let mut args = [Arg::Val(VmValue::Bool(false))];
+    run_event(ex, k, FormEvent::OnClose, &mut args)?;
+    let on_close = vm(ex, k).map(|f| {
+        f.result = Some(value.clone());
+        f.on_close.clone()
+    });
+    if let Some(n) = on_close {
+        notify::run(ex, &n, value)?;
+    }
+    Ok(true)
+}
+
+fn choose(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<()> {
+    let shown = ex.present(&value)?.to_string_lossy();
+    journal(ex, "chosen", k, Some(shown));
+    let (owner, closing, me) = match vm(ex, k) {
+        Some(f) => (f.owner.clone(), f.close_on_choice, f.object.clone()),
+        None => (VmValue::Undefined, true, VmValue::Undefined),
+    };
+    if closing {
+        close(ex, k, value.clone())?;
+    }
+    let owner_form = owner.as_object().and_then(|o| {
+        o.as_any()
+            .downcast_ref::<super::form::FormObject>()
+            .map(|f| f.index())
+    });
+    if let Some(o) = owner_form {
+        let mut args = [Arg::Val(value), Arg::Val(me)];
+        run_event(ex, o, FormEvent::ChoiceProcessing, &mut args)?;
+    }
+    Ok(())
+}
+
+fn notify_forms(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue> {
+    let event = arg(ex, args, 0)?;
+    let param = arg(ex, args, 1)?;
+    let source = arg(ex, args, 2)?;
+    let shown = ex.present(&event)?.to_string_lossy();
+    journal(ex, "notified", 0, Some(shown));
+    let count = bridge(ex)?.borrow().ui.forms.len();
+    for k in 0..=count {
+        if !is_open(&bridge(ex)?.borrow(), k) {
+            continue;
+        }
+        let mut a = [
+            Arg::Val(event.clone()),
+            Arg::Val(param.clone()),
+            Arg::Val(source.clone()),
+        ];
+        run_event(ex, k, FormEvent::NotificationProcessing, &mut a)?;
+    }
+    Ok(VmValue::Undefined)
+}
+
+pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmValue> {
+    let name = name_of(m);
+    let f = vm(ex, k);
+    Ok(match (name, f) {
+        ("ВладелецФормы", Some(f)) => f.owner.clone(),
+        ("КлючУникальности", Some(f)) => f.key.clone(),
+        ("РежимОткрытияОкна", Some(f)) => f.mode.clone(),
+        ("ОписаниеОповещенияОЗакрытии", Some(f)) => f.on_close.clone(),
+        ("ЗакрыватьПриВыборе", Some(f)) => VmValue::Bool(f.close_on_choice),
+        ("ЗакрыватьПриВыборе", None) => VmValue::Bool(true),
+        ("ИмяФормы", _) => {
+            let b = bridge(ex)?;
+            let bb = b.borrow();
+            let name = bb
+                .run_at(k)
+                .and_then(|r| r.view().names.last().cloned())
+                .unwrap_or_default();
+            VmValue::from(name.as_str())
+        }
+        ("Параметры", _) => {
+            let mut p = onec_client::Structure::new();
+            let _ = p.insert("КлючНазначенияИспользования", Value::String(String::new()));
+            let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
+            super::values::to_vm(&Value::Structure(p), ty)
+        }
+        _ => VmValue::Undefined,
+    })
+}
+
+pub(super) fn set(ex: &mut Execution, k: usize, m: MemberId, v: VmValue) -> CallResult<()> {
+    let name = name_of(m);
+    if k == 0 {
+        return Ok(());
+    }
+    if let Some(f) = vm(ex, k) {
+        match name {
+            "ОписаниеОповещенияОЗакрытии" => f.on_close = v,
+            "ЗакрыватьПриВыборе" => {
+                f.close_on_choice = matches!(v, VmValue::Bool(true))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn call(
+    ex: &mut Execution,
+    k: usize,
+    m: MemberId,
+    args: &mut [Arg],
+) -> CallResult<VmValue> {
+    match name_of(m) {
+        "Закрыть" => {
+            let v = arg(ex, args, 0)?;
+            close(ex, k, v)?;
+            Ok(VmValue::Undefined)
+        }
+        "ОповеститьОВыборе" => {
+            let v = arg(ex, args, 0)?;
+            choose(ex, k, v)?;
+            Ok(VmValue::Undefined)
+        }
+        "Открыть" if k > 0 => {
+            show(ex, k)?;
+            Ok(VmValue::Undefined)
+        }
+        "ОткрытьМодально" if k > 0 => modal(ex, k),
+        "Открыта" => Ok(VmValue::Bool(is_open(&bridge(ex)?.borrow(), k))),
+        _ => Ok(VmValue::Undefined),
+    }
+}
+
+pub(super) fn run_in_form(ex: &mut Execution, only: Option<usize>) -> CallResult<()> {
+    loop {
+        let b = bridge(ex)?;
+        let next = {
+            let bb = b.borrow();
+            let at = match only {
+                None => (!bb.ui.in_form.is_empty()).then_some(0),
+                Some(k) => bb
+                    .ui
+                    .in_form
+                    .iter()
+                    .position(|s| bb.ui.find(&s.form) == Some(k)),
+            };
+            let Some((at, step)) = at.and_then(|i| bb.ui.in_form.get(i).map(|s| (i, s))) else {
+                return Ok(());
+            };
+            let form = step.form.clone();
+            (at, bb.ui.find(&form), form)
+        };
+        let (at, k, wanted) = next;
+        let step = b.borrow_mut().ui.in_form.remove(at);
+        let Some(k) = k else {
+            let t = format!("--in-form {wanted}: no open form of this name or number");
+            return Err(CallError::Exc(stop(ex, &t, false)));
+        };
+        let closes = !matches!(step.action, InFormAction::Command(_));
+        in_form_step(ex, k, step)?;
+        if only.is_some() && closes {
+            return Ok(());
+        }
+    }
+}
+
+fn in_form_step(ex: &mut Execution, k: usize, step: super::ui::InFormStep) -> CallResult<()> {
+    let b = bridge(ex)?;
+    let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
+    let typed: Result<Vec<(String, Value)>, String> = {
+        let bb = b.borrow();
+        match bb.ui.forms.get(k - 1) {
+            Some(f) => {
+                if !step.change.tables.is_empty() {
+                    Err("rows of tables are not changed in a form the code opened (not implemented)".to_string())
+                } else {
+                    step.change
+                        .set
+                        .iter()
+                        .map(|a| f.run.typed(a).map_err(|e| e.to_string()))
+                        .collect()
+                }
+            }
+            None => Ok(Vec::new()),
+        }
+    };
+    let typed = match typed {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(CallError::Exc(stop(
+                ex,
+                &format!("--in-form {}: {e}", step.form),
+                false,
+            )));
+        }
+    };
+    if let Some(f) = b.borrow_mut().ui.forms.get_mut(k - 1) {
+        for (p, v) in typed {
+            f.pending.retain(|(q, _)| fold_name(q) != fold_name(&p));
+            f.pending.push((p, v));
+        }
+    }
+    match step.action {
+        InFormAction::Close(v) => {
+            let v = v.map_or(VmValue::Undefined, |v| super::values::to_vm(&v, ty));
+            close(ex, k, v)?;
+        }
+        InFormAction::Choose(v) => choose(ex, k, super::values::to_vm(&v, ty))?,
+        InFormAction::Command(c) => command(ex, k, &c)?,
+    }
+    Ok(())
+}
+
+fn command(ex: &mut Execution, k: usize, c: &str) -> CallResult<()> {
+    let b = bridge(ex)?;
+    let outer = std::mem::replace(&mut b.borrow_mut().command, c.to_string());
+    let r = run_command(ex, &b, k, c);
+    b.borrow_mut().command = outer;
+    r
+}
+
+fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<()> {
+    let plan = b
+        .borrow()
+        .ui
+        .forms
+        .get(k - 1)
+        .map(|f| f.run.plan(&FormAction::Command(c.to_string()), true));
+    match plan {
+        Some(Ok(Plan::Client { handler, .. })) => {
+            let inst = host_data(ex).and_then(|d| {
+                d.forms
+                    .iter()
+                    .find(|(i, _)| *i == k)
+                    .map(|(_, x)| x.clone())
+            });
+            let Some(inst) = inst else { return Ok(()) };
+            let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
+            let params = inst
+                .module()
+                .method(&handler)
+                .map_or(0, |(_, m)| m.params.len());
+            let mut args: Vec<Arg> = (0..params.min(1))
+                .map(|_| Arg::Val(super::values::server_value(ty, None, "КомандаФормы")))
+                .collect();
+            ex.call(&inst, &handler, &mut args)?;
+            Ok(())
+        }
+        Some(Ok(Plan::Server {
+            method,
+            params,
+            command,
+        })) => {
+            super::flush_messages(ex);
+            let at = {
+                let mut bb = b.borrow_mut();
+                let bb = &mut *bb;
+                let Some(f) = bb.ui.forms.get_mut(k - 1) else {
+                    return Ok(());
+                };
+                let change = super::pending_change(&f.pending, method.place);
+                let r = bb
+                    .session
+                    .form_method_call(&mut f.run, &change, &method, &params, command, true);
+                if r.is_ok() && method.place == onec_client::MethodPlace::Server {
+                    f.pending.clear();
+                }
+                r.map(|at| (at, f.run.view().calls.get(at).map(|c| c.outcome.clone())))
+            };
+            match at {
+                Ok((at, outcome)) => {
+                    b.borrow_mut()
+                        .events
+                        .push(ClientEvent::FormCall { form: k, call: at });
+                    match outcome {
+                        Some(CallOutcome::Failed { text, .. }) => {
+                            Err(CallError::Exc(ex.error(HostError::text(&text, &text))))
+                        }
+                        Some(CallOutcome::Unknown(t)) => Err(CallError::Exc(stop(ex, &t, true))),
+                        _ => Ok(()),
+                    }
+                }
+                Err(e) => Err(CallError::Exc(stop(
+                    ex,
+                    &format!("--in-form command {c}: {e}"),
+                    false,
+                ))),
+            }
+        }
+        Some(Err(e)) => Err(CallError::Exc(stop(
+            ex,
+            &format!("--in-form command {c}: {e}"),
+            false,
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn active(ex: &mut Execution) -> CallResult<VmValue> {
+    let b = bridge(ex)?;
+    let count = b.borrow().ui.forms.len();
+    for k in (1..=count).rev() {
+        if is_open(&b.borrow(), k) {
+            return Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()));
+        }
+    }
+    Ok(host_data(ex)
+        .map(|d| d.main.clone())
+        .unwrap_or(VmValue::Undefined))
+}
+
+fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
+    let c = platform_catalog::catalog();
+    let taken = reg.global_fn_names().contains(&fold_name(ru).to_string());
+    if let (Some(m), false) = (c.find_global_method(ru), taken) {
+        let en = m.info.name_en.clone();
+        reg.global_fn(ru, &en, f);
+    }
+}
+
+pub(super) fn register(reg: &mut Registry) {
+    add(
+        reg,
+        "ОткрытьФорму",
+        Arc::new(|ex, args| open_form(ex, args, Open::Show)),
+    );
+    add(
+        reg,
+        "ПолучитьФорму",
+        Arc::new(|ex, args| open_form(ex, args, Open::Get)),
+    );
+    add(
+        reg,
+        "ОткрытьФормуМодально",
+        Arc::new(|ex, args| open_form(ex, args, Open::Modal)),
+    );
+    add(reg, "Оповестить", Arc::new(notify_forms));
+    add(
+        reg,
+        "ОповеститьОбИзменении",
+        Arc::new(|ex, args| {
+            let v = arg(ex, args, 0)?;
+            let shown = ex.present(&v)?.to_string_lossy();
+            journal(ex, "changed", 0, Some(shown));
+            Ok(VmValue::Undefined)
+        }),
+    );
+    add(reg, "АктивноеОкно", Arc::new(|ex, _args| active(ex)));
+}

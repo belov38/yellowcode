@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use onec_client::auth::printable;
 use onec_client::{
-    Applied, Assign, Cell, Input, ObjectChange, Outcome, Ref, RowEdit, TableEdit, Target,
-    UserMessage, Value, WriteMode, WriteRequest, WriteResult,
+    Applied, Assign, Cell, Input, ObjectChange, Outcome, RecordAddress, Ref, RowEdit, TableEdit,
+    Target, UserMessage, Value, WriteMode, WriteRequest, WriteResult,
 };
 use onec_client::{ObjectError, SessionError};
 use serde_json::{Value as Json, json};
@@ -15,19 +15,32 @@ use crate::output::Out;
 
 pub const UNKNOWN_EXIT: i32 = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WriteTarget {
     New(String),
     Existing(Ref),
+    Record(RecordAddress),
 }
 
 impl WriteTarget {
     pub fn parse_new(arg: &str) -> std::result::Result<WriteTarget, String> {
-        onec_client::write::new_object_ref(arg)?;
+        if onec_client::record::register_of(arg).is_some() {
+            onec_client::record::writable_register(arg)?;
+        } else {
+            onec_client::write::new_object_ref(arg)?;
+        }
         Ok(WriteTarget::New(arg.to_string()))
     }
 
     pub fn parse_existing(arg: &str) -> std::result::Result<WriteTarget, String> {
+        let register = arg
+            .split_once('(')
+            .and_then(|(name, _)| onec_client::record::register_of(name.trim()));
+        if register.is_some() {
+            let name = arg.split_once('(').map_or(arg, |(n, _)| n.trim());
+            onec_client::record::writable_register(name)?;
+            return RecordAddress::parse(arg).map(WriteTarget::Record);
+        }
         onec_client::object::parse_ref(arg).map(WriteTarget::Existing)
     }
 }
@@ -124,6 +137,7 @@ pub struct WriteCommand {
     pub data: Option<PathBuf>,
     pub mode: WriteMode,
     pub deletion_mark: Option<bool>,
+    pub delete: bool,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -377,16 +391,32 @@ pub(super) fn run(
             "--data - reads the changes from stdin: give the password by --password-env".into(),
         );
     }
+    match (&r.target, r.delete, r.deletion_mark) {
+        (WriteTarget::Record(_), _, Some(_)) => {
+            return Err(
+                "a record of a register has no deletion mark: --delete-record deletes it".into(),
+            );
+        }
+        (WriteTarget::Existing(_), true, _) => {
+            return Err(
+                "--delete-record deletes a record of a register; an object is marked for deletion (--mark-deletion)"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
     let change = change_of(&r, input)?;
     let target = match &r.target {
         WriteTarget::New(name) => Target::New(name.clone()),
         WriteTarget::Existing(r) => Target::Existing(r.clone()),
+        WriteTarget::Record(a) => Target::Record(a.clone()),
     };
     let req = WriteRequest {
         target,
         change,
         mode: r.mode,
         dry_run: r.dry_run,
+        delete: r.delete,
     };
     let (mut session, login) = open_session(&r.login, input)?;
     let outcome = login.and_then(|()| session.write_object(&req));
@@ -442,6 +472,7 @@ fn target_text(t: &WriteTarget) -> String {
     match t {
         WriteTarget::New(name) => format!("new {}", printable(name)),
         WriteTarget::Existing(r) => format!("{}({})", r.type_name(), r.uuid()),
+        WriteTarget::Record(a) => printable(&a.text()),
     }
 }
 
@@ -512,6 +543,19 @@ fn result_lines(t: &WriteTarget, r: &WriteResult) -> Vec<String> {
             }
             l.push(format!("presentation: {}", printable(presentation)));
         }
+        Outcome::RecordWritten {
+            record,
+            presentation,
+        } => {
+            l.push(format!("written: {}", printable(&record.text())));
+            l.push(format!("presentation: {}", printable(presentation)));
+        }
+        Outcome::RecordDeleted { record, link } => {
+            l.push(format!("deleted: {}", printable(&record.text())));
+            if !link.is_empty() {
+                l.push(format!("link: {}", printable(link)));
+            }
+        }
         Outcome::Refused { reason, text } => l.push(format!(
             "refused: {}{}",
             reason.as_ref().map_or(String::new(), |r| format!("{r}: ")),
@@ -556,6 +600,24 @@ fn result_json(t: &WriteTarget, r: &WriteResult, session: &onec_client::Session)
             "code": code,
             "version": data_version,
             "presentation": presentation,
+        } }),
+        Outcome::RecordWritten {
+            record,
+            presentation,
+        } => json!({ "written": {
+            "record": record.text(),
+            "key": record.key.iter().map(|a| json!({
+                "name": a.name,
+                "value": match &a.input {
+                    Input::Text(t) => json!(t),
+                    Input::Value(v) => values::to_json(v),
+                },
+            })).collect::<Vec<_>>(),
+            "presentation": presentation,
+        } }),
+        Outcome::RecordDeleted { record, link } => json!({ "deleted": {
+            "record": record.text(),
+            "link": link,
         } }),
         Outcome::Refused { reason, text } => {
             json!({ "refused": { "reason": reason, "text": text } })

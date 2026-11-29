@@ -25,7 +25,7 @@ Options:
 
   # Модули расширения, затем текст одного модуля
   yellowcode ext modules extension.cfe
-  yellowcode ext modules extension.cfe --entry-id <entryId> --module <moduleKind>
+  yellowcode ext modules extension.cfe --entry-id <entryId> --module ObjectModule
 
   # Перехваты методов
   yellowcode ext intercepts extension.cfe --format text

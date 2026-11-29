@@ -63,6 +63,7 @@ impl FormField {
 pub struct FormTable {
     pub field: FormField,
     pub columns: Vec<FormField>,
+    pub(crate) item: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,7 @@ pub struct FormData {
     pub fields: Vec<FormField>,
     pub tables: Vec<FormTable>,
     pub layout: Vec<Slot>,
+    pub(crate) structure: String,
 }
 
 struct Structure<'a, 'i> {
@@ -155,12 +157,13 @@ fn form_data(r: &Reader, main_id: Option<&str>) -> Result<FormData, AnswerError>
         .find_map(|f| object_of(*f).map(|s| (attr(*f, "name"), s)))
         .ok_or_else(|| r.missing("object field of root"))?;
     let object = object.ok_or_else(|| r.missing("name of the object field of root"))?;
-    let rows = collections.get(&main).cloned().unwrap_or(main);
+    let rows_name = collections.get(&main).cloned().unwrap_or(main);
     let rows = structures
-        .get(&rows)
-        .ok_or_else(|| r.missing(&format!("structure {rows}")))?;
+        .get(&rows_name)
+        .ok_or_else(|| r.missing(&format!("structure {rows_name}")))?;
     let mut data = FormData {
         object,
+        structure: rows_name.clone(),
         ..FormData::default()
     };
     for f in &rows.fields {
@@ -187,11 +190,86 @@ fn form_data(r: &Reader, main_id: Option<&str>) -> Result<FormData, AnswerError>
                 data.tables.push(FormTable {
                     field: field(r, *f)?,
                     columns,
+                    item: item.clone(),
                 });
             }
         }
     }
     Ok(data)
+}
+
+pub(crate) fn apply_opened_changes(data: &mut FormData, answer: &[u8]) -> Result<(), AnswerError> {
+    const ANSWER: &str = "logForm/query";
+    let bad = |what: String| AnswerError::Bad {
+        answer: ANSWER,
+        field: "pdchs".into(),
+        value: what,
+    };
+    read(ANSWER, answer, NS_WS, &[], &mut Vec::new(), |r| {
+        let Some(pdchs) = r.one(NS_WS, "pdchs")? else {
+            return Ok(());
+        };
+        for c in pdchs.children().filter(Node::is_element) {
+            if c.tag_name().namespace() != Some(NS_UO) {
+                return Err(bad(format!("<{}>", c.tag_name().name())));
+            }
+            match c.tag_name().name() {
+                "added" => continue,
+                "changed" => {}
+                other => return Err(bad(format!("<uo:{other}>"))),
+            }
+            let name = attr(c, "name").ok_or_else(|| r.missing("pdchs changed name"))?;
+            let table = data.tables.iter().position(|t| t.item == name);
+            if name != data.structure && table.is_none() {
+                continue;
+            }
+            let mut added = Vec::new();
+            let mut removed = Vec::new();
+            for a in c.children().filter(Node::is_element) {
+                match (a.tag_name().namespace() == Some(NS_UO), a.tag_name().name()) {
+                    (true, "added") => {
+                        let f = field(r, a)?;
+                        if table.is_some() && object_of(a).is_some() {
+                            return Err(bad(format!(
+                                "a column {} of an object type added to {name}",
+                                f.display_name()
+                            )));
+                        }
+                        added.push((f, object_of(a).is_some()));
+                    }
+                    (true, "removed") if table.is_some() => {
+                        removed.push(a.text().unwrap_or("").trim().to_string());
+                    }
+                    (_, other) => {
+                        return Err(bad(format!("<{other}> of the attributes of {name}")));
+                    }
+                }
+            }
+            match table {
+                Some(t) => {
+                    let columns = &mut data.tables[t].columns;
+                    for id in &removed {
+                        let i = columns.iter().position(|c| &c.id == id).ok_or_else(|| {
+                            bad(format!("removed {id} is not a column of {name}"))
+                        })?;
+                        columns.remove(i);
+                    }
+                    columns.extend(added.into_iter().map(|(f, _)| f));
+                }
+                None => {
+                    for (f, object) in added {
+                        if object {
+                            data.layout.push(Slot::Other);
+                        } else {
+                            data.layout.push(Slot::Field(data.fields.len()));
+                            data.fields.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn collection_columns(

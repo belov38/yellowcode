@@ -14,4 +14,11 @@ Options:
   -h, --help                    Print help
 
 Ссылки выводятся в исходном порядке, включая дубликаты. Без дочерних объектов, форм и модулей. Это не полная проверка CFE.
+
+Примеры:
+  # Собственные и заимствованные объекты текстом
+  yellowcode ext objects extension.cfe --format text
+
+  # В JSON
+  yellowcode ext objects extension.cfe > objects.json
 --- stderr

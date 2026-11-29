@@ -11,7 +11,7 @@ fn limit(flags: u32, process: usize, job: usize) -> Option<u64> {
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn discover() -> (Option<u64>, Visibility) {
+pub(crate) fn discover() -> (Option<u64>, Visibility) {
     use std::ffi::c_void;
     #[repr(C)]
     #[derive(Default)]
@@ -71,6 +71,6 @@ pub(super) fn discover() -> (Option<u64>, Visibility) {
     }
     (
         limit(info.basic.flags, info.process_memory, info.job_memory),
-        Visibility::Partial,
+        Visibility::Visible,
     )
 }
