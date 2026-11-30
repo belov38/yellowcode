@@ -5,6 +5,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use des::cipher::{BlockEncrypt, KeyInit};
 
+use crate::native::cipher::ChannelCipher;
+use crate::native::keyx::{ChannelKey, offer_letter};
 use crate::native::rsa::RsaKey;
 use crate::native::stream::{self, GREETING, MessageStream};
 use crate::native::{BOM, NativeError};
@@ -37,7 +39,16 @@ pub(crate) fn text(s: &str) -> Vec<u8> {
     [BOM, s.as_bytes()].concat()
 }
 
-pub(crate) fn key_answer(request: &[u8], reply: &str) -> Vec<u8> {
+pub(crate) fn channel_key(level: u8) -> ChannelKey {
+    ChannelKey {
+        level,
+        key: vec![0x31; 24],
+        iv: vec![0x52; 8],
+        iv_step: vec![0x63; 8],
+    }
+}
+
+pub(crate) fn key_answer_at(request: &[u8], reply: &str, level: u8) -> Vec<u8> {
     let len = usize::from(u16::from_le_bytes([request[0], request[1]]));
     let head = std::str::from_utf8(&request[2..2 + len]).unwrap();
     let b64 = head
@@ -50,13 +61,19 @@ pub(crate) fn key_answer(request: &[u8], reply: &str) -> Vec<u8> {
     let n = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .unwrap();
-    let (k, iv, step) = ([0x31u8; 24], [0x52u8; 8], [0x63u8; 8]);
+    let ChannelKey {
+        key: k,
+        iv,
+        iv_step: step,
+        ..
+    } = channel_key(level);
     let e = base64::engine::general_purpose::STANDARD;
     let blk = format!(
-        "\u{feff}\"n\",{{#base64:{}}},{{#base64:{}}},{{#base64:{}}}",
-        e.encode(k),
-        e.encode(iv),
-        e.encode(step)
+        "\u{feff}\"{}\",{{#base64:{}}},{{#base64:{}}},{{#base64:{}}}",
+        offer_letter(level),
+        e.encode(&k),
+        e.encode(&iv),
+        e.encode(&step)
     );
     let mut plain = (blk.len() as u16).to_le_bytes().to_vec();
     plain.extend_from_slice(blk.as_bytes());
@@ -92,6 +109,10 @@ pub enum Scripted {
 pub type Handler = Arc<dyn Fn(bool, Incoming<'_>) -> Scripted + Send + Sync>;
 
 pub fn spawn_scripted(handler: Handler) -> u16 {
+    spawn_scripted_at(handler, 0)
+}
+
+pub fn spawn_scripted_at(handler: Handler, level: u8) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -99,14 +120,14 @@ pub fn spawn_scripted(handler: Handler) -> u16 {
             let Ok(s) = s else { return };
             let handler = handler.clone();
             std::thread::spawn(move || {
-                let _ = serve_scripted(s, &handler);
+                let _ = serve_scripted(s, &handler, level);
             });
         }
     });
     port
 }
 
-fn serve_scripted(s: TcpStream, handler: &Handler) -> Result<(), NativeError> {
+fn serve_scripted(s: TcpStream, handler: &Handler, level: u8) -> Result<(), NativeError> {
     let mut w = s.try_clone()?;
     w.write_all(&GREETING)?;
     let mut st = MessageStream::new(s);
@@ -127,7 +148,12 @@ fn serve_scripted(s: TcpStream, handler: &Handler) -> Result<(), NativeError> {
         Incoming::Key(call)
     };
     match (handler(manager, incoming), plain.is_some()) {
-        (Scripted::Text(t), false) => st.send_message(&key_answer(&first, &t))?,
+        (Scripted::Text(t), false) => {
+            st.send_message(&key_answer_at(&first, &t, level))?;
+            if level > 0 {
+                st.set_cipher(ChannelCipher::new(&channel_key(level), 0x5eed)?);
+            }
+        }
         (Scripted::Text(t), true) => st.send_message(&text(&t))?,
         (Scripted::EmptyKey, _) => {
             let mut wire = stream::M3.to_vec();

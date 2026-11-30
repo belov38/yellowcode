@@ -37,6 +37,10 @@ impl Place {
         Place(Kind::Local { abs })
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.0, Kind::Local { .. })
+    }
+
     pub(crate) fn member(obj: ObjRef, name: &str) -> Place {
         Place(Kind::Member {
             obj,

@@ -157,6 +157,7 @@ pub struct ModulesPart {
     pub main: Option<String>,
     pub client: usize,
     pub global: usize,
+    pub extensions: usize,
     pub server: Vec<ServerModule>,
 }
 
@@ -346,6 +347,12 @@ fn defs(r: &Reader) -> Result<ModulesPart, InfoError> {
     let main = r.one(NS_MODULES, "main")?.and_then(|n| attr(n, "name"));
     let global = r.children(NS_MODULES, "global").len();
     let client = global + r.children(NS_MODULES, "client").len();
+    let extensions = r
+        .children_of(NS_MODULES, &["main", "global", "client", "server"])
+        .iter()
+        .flat_map(|n| n.children())
+        .filter(|c| is(*c, NS_MODULES, "extension"))
+        .count();
     let mut server = Vec::new();
     for n in r.children(NS_MODULES, "server") {
         server.push(ServerModule {
@@ -358,6 +365,7 @@ fn defs(r: &Reader) -> Result<ModulesPart, InfoError> {
         main,
         client,
         global,
+        extensions,
         server,
     })
 }

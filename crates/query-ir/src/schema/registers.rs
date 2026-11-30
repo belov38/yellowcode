@@ -510,6 +510,7 @@ fn information(b: &mut Builder<'_>, r: &mut Reg<'_>, owner: &str) {
     r.meta.subordinate = text_prop(o, "WriteMode") == Some("RecorderSubordinate");
     r.meta.filter_on_period = bool_prop(o, "MainFilterOnPeriod");
     r.meta.slice_last = bool_prop(o, "EnableTotalsSliceLast");
+    r.meta.slice_first = bool_prop(o, "EnableTotalsSliceFirst");
 }
 
 fn accounting<'a>(b: &mut Builder<'_>, r: &mut Reg<'a>, objs: &ObjIndex<'a>, owner: &str) {
@@ -929,7 +930,7 @@ fn information_vts(b: &mut Builder<'_>, r: &Reg<'_>) -> Result<(), SchemaError> 
         information_fields(f, r, !r.meta.slice_last);
     })?;
     simple_vt(b, r, VtKind::SliceFirst, "SliceFirst", |f| {
-        information_fields(f, r, true);
+        information_fields(f, r, !r.meta.slice_first);
     })
 }
 

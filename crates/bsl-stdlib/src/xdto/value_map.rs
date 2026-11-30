@@ -39,6 +39,10 @@ pub trait XdtoCodec: Send + Sync {
     ) -> Result<Value, Exception>;
 
     fn xdto_type(&self) -> QName;
+
+    fn root_namespaces(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +154,10 @@ fn codec_of_type(t: TypeIdx) -> Option<Arc<dyn XdtoCodec>> {
 
 pub(crate) fn has_codec(q: &QName) -> bool {
     codec_of_name(q).is_some()
+}
+
+pub(crate) fn root_namespaces(q: &QName) -> &'static [(&'static str, &'static str)] {
+    codec_of_name(q).map_or(&[], |c| c.root_namespaces())
 }
 
 fn codec_of_name(q: &QName) -> Option<Arc<dyn XdtoCodec>> {

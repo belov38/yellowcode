@@ -55,6 +55,13 @@ pub(crate) struct Job {
     hash: i32,
 }
 
+pub(crate) fn job_id_of(v: &Value) -> Option<Uuid16> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    o.as_any().downcast_ref::<Job>().map(Job::id)
+}
+
 impl Job {
     pub(crate) fn new_value(
         app: &Arc<Application>,

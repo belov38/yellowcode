@@ -198,7 +198,7 @@ impl StdoutTap {
         result
     }
 
-    fn counts(&self) -> (u64, u64) {
+    pub(super) fn counts(&self) -> (u64, u64) {
         (
             self.bytes.load(Ordering::Relaxed),
             self.lines.load(Ordering::Relaxed),
@@ -518,10 +518,14 @@ pub fn failure_kind(message: &str) -> (&'static str, &'static str) {
     if message.contains("does not accept the options of the Microsoft ODBC sqlcmd") {
         return ("wrong_client", "connect");
     }
-    KINDS
+    let (class, stage) = KINDS
         .iter()
         .find(|(prefix, _, _)| message.starts_with(prefix))
-        .map_or(("other", "other"), |(_, class, stage)| (class, stage))
+        .map_or(("other", "other"), |(_, class, stage)| (class, stage));
+    if message.contains(super::lifecycle::STOPPED_BY_LIMIT) {
+        return ("lifecycle_timeout", stage);
+    }
+    (class, stage)
 }
 
 pub fn failure_refusal(message: &str) -> Option<(&'static str, &'static str)> {

@@ -133,9 +133,18 @@ IDS_TYPE_PRESENTATION_BSLENUMHOLDER	Итератор	Iterator
 IDS_TYPE_PRESENTATION_BSLEXCEPTION	Информация об ошибке	Error information
 IDS_UNKNOWN_MODULE_NAME	Неизвестный модуль	Unknown module
 backbas:IDS_BECAUSE	по причине:	Reason:
+backbas:IDS_ERRORINFO_INET_MESSAGETEMPLATE	<fontsize 140%>К сожалению, возникла ошибка сетевого соединения</>\n\n{param}\n\nПроверьте сетевое соединение и попробуйте повторить операцию.\nЕсли ошибка повторится, возможно, сервер временно недоступен, обратитесь к техническому специалисту.	<fontsize 140%>Unfortunately, a network connection error occurred.</>\n\n{param}\n\nCheck the network connection and retry the action.\nIf the error persists, the server might be temporarily unavailable. Contact technical support.
+backbas:IDS_ERRORINFO_LOCALFILE_MESSAGETEMPLATE	<fontsize 140%>К сожалению, возникла ошибка при работе с файлом</>\n\n{param}\n\nЧто может помочь?\n    • Убедитесь, что файл не захвачен другой программой\n    • Проверьте доступность диска\n    • Убедитесь, что есть разрешения на доступ к файлу\n    • Проверьте свободное место на диске\n\nЕсли ошибка повторится, обратитесь к техническому специалисту.	<fontsize 140%>Unfortunately, an error occurred during operations with the file.</>\n\n{param}\n\nWhat do I do now?\n    • Make sure the file is not accessed by another application\n    • Check disk accessibility\n    • Make sure you have permissions to access the file\n    • Check free disk space\n\nIf the error persists, contact technical support.
+backbas:IDS_ERRORINFO_OTHER_MESSAGETEMPLATE	<fontsize 140%>К сожалению, возникла непредвиденная ошибка</>\n\nПопробуйте повторить операцию.\nЕсли ошибка повторится, попробуйте перезапустить приложение или обратитесь к администратору приложения или техническому специалисту.	<fontsize 140%>Unfortunately, an unexpected error occurred.</>\n\nYou may retry the action.\nIf the error persists, try restarting the application or contact application administrator or technical support.
+backbas:IDS_ERRORINFO_RIGHTS_MESSAGETEMPLATE	<fontsize 140%>{param}</>\n\nПопробуйте уточнить параметры действия или обратиться к администратору приложения для предоставления прав.	<fontsize 140%>{param}</>\n\nTry to clarify the parameters of the action or contact application administrator for granting rights.
+backbas:IDS_ERRORINFO_SEANCE_MESSAGETEMPLATE	<fontsize 120%>К сожалению, возникла непредвиденная ошибка или сеанс был завершен администратором</>\n\nПопробуйте повторить операцию.\nЕсли ошибка повторится, перезапустите приложение.	<fontsize 120%>Unfortunately, an unexpected error occurred or the session was terminated by administrator</>\n\nRetry the action.\nIf the error persists, restart the application.
+backbas:IDS_ERRORINFO_UNEXPECTEDERROR	Непредвиденная ошибка	Unexpected error
 backbas:IDS_ERR_BSL_LIBRARY_INIT	Ошибка инициализации библиотеки модулей	Module library initialization error
 backbas:IDS_ERR_BSL_MODULE_INIT_1	Ошибка инициализации модуля: %s	Module initialization error: %s
+backend:IDS_DATASEP_CANNOTCONDCHANGE	Запрещено изменение значение условного разделения по разделителю '%s'	Changing conditional separation value by '%s' separator is not allowed
+backend:IDS_ERR_BADSPRNAME	Неверное имя разделителя %s	Wrong separator name %s
 backend:IDS_ERR_CONVERSION_ERROR	Ошибка преобразования	Conversion error
+backend:IDS_ERR_DSSAFENOTACTIVE	В данной процедуре/функции не был установлен безопасный режим разделения данных по разделителю %s	Safe mode for data separation by separator %s was not set in this procedure or function
 backend:IDS_ERR_PRIVILEGEDNOTACTIVE	В данной процедуре/ функции не был установлен привилегированный режим	This procedure/function has not set privileged mode
 backend:IDS_ERR_SAFENOTACTIVE	В данной процедуре/ функции не был установлен безопасный режим	Safe mode was not set in this procedure or function
 backend:IDS_ERR_STACKOVERFLOW	Переполнение стека встроенного языка на сервере	1C:Enterprise language stack overflow on the server
@@ -145,6 +154,34 @@ core85:IDS_BADLOCALENAME	Ошибочное имя локализации	Incorr
 core85:IDS_BADTIMEZONEID	Ошибочный идентификатор часового пояса	Invalid time zone identifier
 core85:IDS_CNVERROR_BADNAME	Неправильное имя кодировки	Invalid encoding name
 core85:IDS_DISP_E_GETPICTURETYPE	Невозможно определить тип картинки	Cannot determine picture type
+core85:IDS_ENUM_EXCEPTIONCATEGORY_ACCESS	Нарушение прав доступа	Access violation
+core85:IDS_ENUM_EXCEPTIONCATEGORY_ALL	Все ошибки	All errors
+core85:IDS_ENUM_EXCEPTIONCATEGORY_APPLICATION	Исключение, вызванное из встроенного языка	An exception called from 1C:Enterprise language
+core85:IDS_ENUM_EXCEPTIONCATEGORY_BSLCOMPILE	Ошибка компиляции встроенного языка	Error of 1C:Enterprise language compilation
+core85:IDS_ENUM_EXCEPTIONCATEGORY_BSLRUNTIME	Ошибка во время выполнения встроенного языка	Error during 1C:Enterprise language execution
+core85:IDS_ENUM_EXCEPTIONCATEGORY_BSLUSAGE	Ошибка использования встроенного языка	Error of 1C:Enterprise language usage
+core85:IDS_ENUM_EXCEPTIONCATEGORY_CONFIGURATION	Ошибка конфигурации	Configuration error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_DBCOPIES	Ошибка копии базы данных	Database copy error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_DBDATA	Ошибка хранимых данных	Stored data error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_DBSEGMENTS	Ошибка табличного пространства базы данных	Database tablespace error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_DCS	Ошибка настроек компоновки данных	Error of data composition settings
+core85:IDS_ENUM_EXCEPTIONCATEGORY_DOCUMENT_CONVERSION	Ошибка преобразования документа	Document conversion error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_ECS	Ошибка системы взаимодействия	Collaboration system error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_EXTERNALDATASOURCE	Ошибка внешнего источника данных	External data source error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_FORCEDSHUTDOWN	Принудительное завершение работы	Force termination
+core85:IDS_ENUM_EXCEPTIONCATEGORY_FTEXTSEARCH	Ошибка полнотекстового поиска	Full-text search error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_INET	Ошибка сети	Network error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_INVALID_PASSWORD	Неправильный пароль	Incorrect password
+core85:IDS_ENUM_EXCEPTIONCATEGORY_LOCALFILE	Ошибка доступа к локальному файлу	Error of access to local file
+core85:IDS_ENUM_EXCEPTIONCATEGORY_MULTIMEDIAERROR	Ошибка cредств мультимедиа	Multimedia tools error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_NAVIGATOR	Ошибка перехода по навигационной ссылке	Error when opening URL
+core85:IDS_ENUM_EXCEPTIONCATEGORY_OSPERMISSIONDENIED	Отсутствие разрешения для использования функциональности	No permission to use functionality
+core85:IDS_ENUM_EXCEPTIONCATEGORY_OTHER	Прочая ошибка	Other error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_PRINTER	Ошибка работы с принтером	Error of working with printer
+core85:IDS_ENUM_EXCEPTIONCATEGORY_SEANCE	Ошибка сеанса	Session error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_SIGNATURE_VERIFICATION_ERROR	Ошибка проверки подписи	Signature verification error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_SPEECH	Ошибка системы работы с речью	Speech service error
+core85:IDS_ENUM_EXCEPTIONCATEGORY_UNSUPPORTED_FORMAT	Неподдерживаемый формат	Unsupported format
 core85:IDS_ERR_DELETED_ROW	Выполнение операции невозможно, т.к. строка была удалена.	Operation cannot be completed because the row has been deleted.
 core85:IDS_ERR_ILLEGAL_ARGUMENT	Недопустимое значение аргумента функции	Invalid value of function argument
 core85:IDS_ERR_INVALID_BINARY_STRING_FORMAT	Неверный формат двоичной строки	Invalid binary string format
@@ -237,6 +274,11 @@ json:IDS_READER_NOT_OPEN_ERROR	Источник данных JSON не откр�
 json:IDS_READING_UNEXPECTED_TOKEN	Непредвиденный символ при чтении JSON	Unexpected token during JSON reading
 json:IDS_XDTOJSON_INVALIDTYPE	Недопустимый тип значения	Invalid value type
 json:IDS_XDTOJSON_UNKNOWNTYPE	Неизвестный тип '%s'	Unknown type: %s
+mngbase:IDS_ERR_GETFILETOTEMPSTORAGE	Ошибка получения значения из временного хранилища	Error getting value from temporary storage
+mngbase:IDS_ERR_REMOVEFILEFROMTEMPSTORAGE	Ошибка удаления значения из временного хранилища	Error removing value from temporary storage
+mngcore:IDS_ERRORPROCESSINGMANAGER_METHODNOTAVAILABLEONSERVER	Метод недоступен на сервере	The method is unavailable on the server
+mngcore:IDS_FS_PARENT_SEANCE_NOT_FOUND_OR_EXPIRED_URL	Недействительный адрес или не найден родительский сеанс задания	Cannot find the task parent session or the address is not valid
+mngcore:IDS_FS_UNSERIALIZABLE_VALUE	Переданное значение не может быть помещено во временное хранилище	The transferred value cannot be located in the temporary storage
 mngcore:IDS_JSON_INVALID_PROPERTY_NAME	Недопустимое имя свойства: '%s' для чтения JSON в объект %s	Invalid property name %s is encountered when reading JSON data to a %s object
 mngcore:IDS_JSON_UNSUPPORTED_VALUE_TYPE	Значение содержит данные недопустимых типов.	Value contains data of invalid types.
 xdto:IDS_XDTOEXCEPTION_ABSTRACTTYPE_NAMED	Попытка создания объекта абстрактного типа '%s'	Attempt to create abstract type object '%s'

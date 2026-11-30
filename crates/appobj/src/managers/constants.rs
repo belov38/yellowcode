@@ -155,6 +155,7 @@ pub(crate) fn write(
     if app.options().read_only_scope.is_some() {
         return Err(write_refusal(member, "приложение только для чтения (read_scope)").into());
     }
+    crate::separation_mode::guard_conditional_constant(app, ex, &def.name)?;
     if !crate::session::call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
         return Err(HostError::not_implemented("P6", "application write security provider").into());
     }

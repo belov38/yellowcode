@@ -89,6 +89,10 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the command line is parsed once into one value: the size of the largest command does not matter"
+)]
 #[derive(Subcommand)]
 enum Command {
     #[command(about = "Открыть источник в окне приложения (yellowcode-desktop)")]
@@ -220,21 +224,11 @@ pub fn run_with_terminals(
         }
     };
     let readonly_value = std::env::var_os(readonly::ENV);
-    match readonly::readonly_from_env(readonly_value.as_deref()) {
-        Err(message) => {
-            let _ = writeln!(err, "yellowcode: {message}");
-            return 2;
-        }
-        Ok(true) => {
-            if let (Some(command), Some(value)) = (&cli.command, &readonly_value)
-                && command.effect() == readonly::Effect::Change
-            {
-                let path = readonly::command_path(&matches);
-                let _ = writeln!(err, "yellowcode: {}", readonly::refusal(&path, value));
-                return readonly::REFUSED;
-            }
-        }
-        Ok(false) => {}
+    if let Err((code, message)) =
+        readonly::guard(&mut cli.command, &matches, readonly_value.as_deref())
+    {
+        let _ = writeln!(err, "yellowcode: {message}");
+        return code;
     }
     if let Some(Command::Remote(command)) = &mut cli.command
         && let Some(("remote", m)) = matches.subcommand()

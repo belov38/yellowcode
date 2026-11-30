@@ -203,6 +203,8 @@ pub(crate) struct ModuleInstance {
     module: Arc<CompiledModule>,
     pub(crate) vars: RefCell<Vec<Value>>,
     ctx: ModuleContext,
+    pub(crate) layers: RefCell<Option<Rc<crate::intercept::Layers>>>,
+    pub(crate) base: RefCell<Option<std::rc::Weak<ModuleInstance>>>,
 }
 
 impl Drop for ModuleInstance {
@@ -223,6 +225,8 @@ impl ModuleInstanceRef {
             module,
             vars: RefCell::new(vars),
             ctx,
+            layers: RefCell::new(None),
+            base: RefCell::new(None),
         }))
     }
 

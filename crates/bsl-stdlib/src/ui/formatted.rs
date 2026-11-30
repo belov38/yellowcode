@@ -27,7 +27,7 @@ pub(super) fn presentation_input_len(value: &Value) -> Option<u64> {
     Some(formatted.markup.len() as u64)
 }
 
-fn new_formatted(markup: String) -> Value {
+pub(crate) fn new_formatted(markup: String) -> Value {
     Value::Object(Rc::new(Formatted { markup }))
 }
 
@@ -39,7 +39,7 @@ fn unsupported() -> bsl_vm::CallError {
     ctor_not_implemented(types().formatted).into()
 }
 
-fn escape(text: &str, out: &mut String) {
+pub(crate) fn escape(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
             '<' => out.push_str("<<"),

@@ -1,0 +1,901 @@
+use crate::model::{Area, Cell, Kind, Sheet};
+use bsl_prim::Str;
+use bsl_stdlib::bind::{arg_i64, arg_str, arg_value, is_given, msg, type_mismatch};
+use bsl_vm::{
+    Arg, CallResult, Execution, HostError, HostObject, MemberId, MemberKind, MsgRef, TypeId,
+    TypeIdx, Value,
+};
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+const DOC: &str = "SpreadsheetDocument";
+const RANGE: &str = "SpreadsheetDocumentRange";
+const PARAMS: &str = "SpreadsheetDocumentTemplateParameters";
+const AREAS: &str = "SpreadsheetDocumentAreaCollection";
+
+const KEY_BASE: u32 = 0x1000_0000;
+
+fn catalog_type(id: &str) -> Option<TypeIdx> {
+    platform_catalog::catalog().find_type(id)
+}
+
+fn type_name(id: &str) -> &'static str {
+    catalog_type(id).map_or("", |t| {
+        platform_catalog::catalog().type_info(t).name_ru.as_str()
+    })
+}
+
+fn member(t: TypeIdx, m: MemberId, method: bool) -> &'static str {
+    let info = platform_catalog::catalog().type_info(t);
+    let Ok(i) = usize::try_from(m.0) else {
+        return "";
+    };
+    if method {
+        i.checked_sub(info.properties.len())
+            .and_then(|i| info.methods.get(i))
+            .map_or("", |m| m.name_en.as_str())
+    } else {
+        info.properties.get(i).map_or("", |p| p.name_en.as_str())
+    }
+}
+
+fn refuse(id: &str, member: &str) -> bsl_vm::CallError {
+    HostError::not_implemented(type_name(id), member).into()
+}
+
+fn value_mismatch(param: usize) -> HostError {
+    let mut e = HostError::key(msg::VALUE_MISMATCH);
+    if let MsgRef::Key(k) = &mut e.msg {
+        k.args = vec![param.to_string()];
+    }
+    e
+}
+
+fn enum_value(t: &str, v: &str) -> Value {
+    catalog_type(t)
+        .and_then(|t| bsl_stdlib::enums::enum_value(t, v))
+        .unwrap_or(Value::Undefined)
+}
+
+fn enum_name(v: &Value) -> Option<&'static str> {
+    v.as_object()?
+        .as_any()
+        .downcast_ref::<bsl_stdlib::enums::EnumValue>()
+        .map(|e| e.name_en())
+}
+
+fn num(n: u32) -> Value {
+    Value::from(i64::from(n))
+}
+
+fn doc_defaults() -> Vec<(&'static str, Value)> {
+    vec![
+        ("ShowGrid", Value::Bool(true)),
+        ("ShowHeaders", Value::Bool(true)),
+        ("ShowGroups", Value::Bool(true)),
+        ("Protection", Value::Bool(false)),
+        ("ReadOnly", Value::Bool(false)),
+        ("PrintParametersKey", Value::from("")),
+        ("PrintParametersName", Value::from("")),
+        ("WindowOptionsKey", Value::from("")),
+        ("FitToPage", Value::Bool(false)),
+        ("PageOrientation", enum_value("PageOrientation", "Portrait")),
+        ("TopMargin", Value::from(10i64)),
+        ("BottomMargin", Value::from(10i64)),
+        ("LeftMargin", Value::from(10i64)),
+        ("RightMargin", Value::from(10i64)),
+        ("Copies", Value::from(1i64)),
+        ("PerPage", Value::from(0i64)),
+        ("Collate", Value::Bool(true)),
+        ("BlackAndWhite", Value::Bool(false)),
+        ("PrinterName", Value::from("")),
+        ("PageSize", Value::Undefined),
+        ("FixedTop", Value::from(0i64)),
+        ("FixedLeft", Value::from(0i64)),
+        ("TotalsBelow", Value::Bool(true)),
+        ("TotalsRight", Value::Bool(true)),
+        ("LanguageCode", Value::Undefined),
+        ("TemplateLanguageCode", Value::Undefined),
+    ]
+}
+
+pub(crate) struct Doc {
+    me: Weak<Doc>,
+    ty: TypeIdx,
+    pub(crate) sheet: RefCell<Sheet>,
+    props: RefCell<Vec<(&'static str, Value)>>,
+}
+
+pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
+    let ty = catalog_type(DOC)?;
+    Some(Rc::new_cyclic(|me| Doc {
+        me: me.clone(),
+        ty,
+        sheet: RefCell::new(sheet),
+        props: RefCell::new(doc_defaults()),
+    }))
+}
+
+pub(crate) fn construct(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
+    new_doc(Sheet::default())
+        .map(|d| Value::Object(d))
+        .ok_or_else(|| refuse(DOC, "Новый"))
+}
+
+pub(crate) fn doc_of(v: &Value) -> Option<Rc<Doc>> {
+    v.as_object()?.as_any().downcast_ref::<Doc>()?.me.upgrade()
+}
+
+impl Doc {
+    fn rc(&self) -> CallResult<Rc<Doc>> {
+        self.me.upgrade().ok_or_else(|| refuse(DOC, ""))
+    }
+
+    fn area_of(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<(Area, String)> {
+        let given: Vec<bool> = (0..4).map(|i| is_given(args.get(i))).collect();
+        if args.get(4).is_some_and(|a| is_given(Some(a))) {
+            return Err(refuse(DOC, "Область: ФорматСтрок"));
+        }
+        if !given.iter().any(|g| *g) {
+            return Ok((Area::table(), String::new()));
+        }
+        let first = arg_value(ex, args.first())?;
+        if let Value::String(s) = &first {
+            if given.iter().skip(1).any(|g| *g) {
+                return Err(type_mismatch(2).into());
+            }
+            let name = s.to_string_lossy();
+            return self
+                .sheet
+                .borrow()
+                .resolve(&name)
+                .ok_or_else(|| value_mismatch(1).into());
+        }
+        let mut n = [None; 4];
+        for (i, slot) in n.iter_mut().enumerate() {
+            if given.get(i).copied().unwrap_or(false) {
+                let v = arg_i64(ex, args.get(i), i + 1)?;
+                let v = u32::try_from(v.max(1) - 1).map_err(|_| value_mismatch(i + 1))?;
+                *slot = Some(v);
+            }
+        }
+        let area = match n {
+            [Some(r1), Some(c1), r2, c2] => {
+                let r2 = r2.unwrap_or(r1);
+                let c2 = c2.unwrap_or(c1);
+                Area::rect(r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2))
+            }
+            [Some(r1), None, r2, None] => {
+                let r2 = r2.unwrap_or(r1);
+                Area::rows(r1.min(r2), r1.max(r2))
+            }
+            [None, Some(c1), _, c2] => {
+                let c2 = c2.unwrap_or(c1);
+                Area::columns(c1.min(c2), c1.max(c2))
+            }
+            _ => return Err(value_mismatch(1).into()),
+        };
+        Ok((area, String::new()))
+    }
+
+    fn prop(&self, en: &str) -> Option<Value> {
+        self.props
+            .borrow()
+            .iter()
+            .find(|(n, _)| *n == en)
+            .map(|(_, v)| v.clone())
+    }
+
+    fn output(&self, ex: &mut Execution, args: &[Arg], join: bool) -> CallResult<Value> {
+        let src = arg_value(ex, args.first())?;
+        let Some(src) = doc_of(&src) else {
+            return Err(type_mismatch(1).into());
+        };
+        if is_given(args.get(1)) {
+            arg_i64(ex, args.get(1), 2)?;
+        }
+        if is_given(args.get(2)) {
+            arg_str(ex, args.get(2))?;
+        }
+        let piece = {
+            let s = src.sheet.borrow().clone();
+            materialize(ex, s)?
+        };
+        let area = {
+            let mut dest = self.sheet.borrow_mut();
+            let (top, left) = if join { dest.cursor } else { (dest.height, 0) };
+            let area = dest.place(&piece, top, left, !join);
+            let right = area.right.saturating_add(1);
+            dest.cursor = (top, right);
+            area
+        };
+        Ok(Value::Object(Rc::new(Range::new(self.rc()?, area, None))))
+    }
+}
+
+fn materialize(ex: &mut Execution, mut sheet: Sheet) -> CallResult<Sheet> {
+    for row in sheet.rows.values_mut() {
+        for cell in row.cells.values_mut() {
+            let text = cell_text(ex, cell)?;
+            if let Some(p) = &cell.detail_parameter
+                && let Some(v) = cell.value_of(p)
+            {
+                cell.details = v.clone();
+            }
+            cell.shown = Some(text);
+        }
+    }
+    Ok(sheet)
+}
+
+fn shown_value(ex: &mut Execution, v: &Value, fmt: Option<&str>) -> CallResult<String> {
+    if let Some(f) = fmt.filter(|f| !f.is_empty())
+        && matches!(v, Value::Number(_) | Value::Date(_) | Value::Bool(_))
+    {
+        let mut args = [Arg::Val(v.clone()), Arg::Val(Value::from(f))];
+        let out = ex.call_global("Формат", &mut args)?;
+        return Ok(bsl_stdlib::present::present(ex, &out)?.to_string_lossy());
+    }
+    Ok(bsl_stdlib::present::present(ex, v)?.to_string_lossy())
+}
+
+pub(crate) fn cell_text(ex: &mut Execution, cell: &Cell) -> CallResult<String> {
+    if let Some(s) = &cell.shown {
+        return Ok(s.clone());
+    }
+    let fmt = cell.fmt.as_ref().and_then(|f| f.format_string());
+    match cell.fill_type().as_str() {
+        "Parameter" => {
+            let v = cell
+                .parameter
+                .as_deref()
+                .and_then(|p| cell.value_of(p))
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            shown_value(ex, &v, fmt.as_deref())
+        }
+        "Template" => {
+            let text = cell.plain_text();
+            let mut out = String::new();
+            let mut rest = text.as_str();
+            while let Some(open) = rest.find('[') {
+                let after = rest.get(open + 1..).unwrap_or_default();
+                let Some(close) = after.find(']') else { break };
+                out.push_str(rest.get(..open).unwrap_or_default());
+                let name = after.get(..close).unwrap_or_default().trim();
+                if name.is_empty() {
+                    out.push_str(rest.get(open..open + close + 2).unwrap_or_default());
+                } else {
+                    let v = cell.value_of(name).cloned().unwrap_or(Value::Undefined);
+                    out.push_str(&shown_value(ex, &v, fmt.as_deref())?);
+                }
+                rest = after.get(close + 1..).unwrap_or_default();
+            }
+            out.push_str(rest);
+            Ok(out)
+        }
+        _ => Ok(cell.plain_text()),
+    }
+}
+
+impl HostObject for Doc {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let en = member(self.ty, m, false);
+        match en {
+            "TableHeight" => Ok(num(self.sheet.borrow().height)),
+            "TableWidth" => Ok(num(self.sheet.borrow().width())),
+            "Template" => Ok(Value::Bool(self.sheet.borrow().template_mode)),
+            "Parameters" => Ok(Value::Object(Rc::new(Params::new(self.rc()?)))),
+            "Areas" => Ok(Value::Object(Rc::new(Areas::new(self.rc()?)))),
+            _ => self.prop(en).ok_or_else(|| refuse(DOC, en)),
+        }
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let en = member(self.ty, m, false);
+        if en == "Template" {
+            self.sheet.borrow_mut().template_mode = matches!(v, Value::Bool(true));
+            return Ok(());
+        }
+        let mut props = self.props.borrow_mut();
+        match props.iter_mut().find(|(n, _)| *n == en) {
+            Some(slot) => {
+                slot.1 = v;
+                Ok(())
+            }
+            None => Err(refuse(DOC, en)),
+        }
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let en = member(self.ty, m, true);
+        match en {
+            "GetArea" => {
+                let (area, _) = self.area_of(ex, args)?;
+                let piece = self.sheet.borrow().extract(&area);
+                new_doc(piece)
+                    .map(|d| Value::Object(d))
+                    .ok_or_else(|| refuse(DOC, en))
+            }
+            "Area" => {
+                let (area, name) = self.area_of(ex, args)?;
+                let name = (!name.is_empty()).then_some(name);
+                Ok(Value::Object(Rc::new(Range::new(self.rc()?, area, name))))
+            }
+            "Put" => self.output(ex, args, false),
+            "Join" => self.output(ex, args, true),
+            "Clear" => {
+                self.sheet.borrow_mut().clear();
+                Ok(Value::Undefined)
+            }
+            _ => Err(refuse(DOC, en)),
+        }
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(None)
+    }
+}
+
+pub(crate) struct Range {
+    ty: TypeIdx,
+    doc: Rc<Doc>,
+    area: Area,
+    name: Option<String>,
+}
+
+impl Range {
+    fn new(doc: Rc<Doc>, area: Area, name: Option<String>) -> Range {
+        Range {
+            ty: catalog_type(RANGE).unwrap_or(doc.ty),
+            doc,
+            area,
+            name,
+        }
+    }
+
+    fn name(&self) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
+        let a = &self.area;
+        let span = |p: char, from: u32, to: u32| {
+            if from == to {
+                format!("{p}{}", from + 1)
+            } else {
+                format!("{p}{}:{p}{}", from + 1, to + 1)
+            }
+        };
+        match a.kind {
+            Kind::Rect if a.top == a.bottom && a.left == a.right => {
+                format!("R{}C{}", a.top + 1, a.left + 1)
+            }
+            Kind::Rect => format!(
+                "R{}C{}:R{}C{}",
+                a.top + 1,
+                a.left + 1,
+                a.bottom + 1,
+                a.right + 1
+            ),
+            Kind::Rows => span('R', a.top, a.bottom),
+            Kind::Columns => span('C', a.left, a.right),
+            Kind::Table => String::new(),
+        }
+    }
+
+    fn first(&self) -> Option<Cell> {
+        let sheet = self.doc.sheet.borrow();
+        let (r, c) = sheet.first_cell(&self.area);
+        sheet.cell(r, c).cloned()
+    }
+
+    fn each(&self, mut f: impl FnMut(&mut Cell)) {
+        let mut sheet = self.doc.sheet.borrow_mut();
+        for (r, c) in sheet.write_targets(&self.area) {
+            f(sheet.cell_mut(r, c));
+        }
+    }
+
+    fn font(&self, ex: &mut Execution) -> CallResult<Value> {
+        let sheet = self.doc.sheet.borrow();
+        let (r, c) = sheet.first_cell(&self.area);
+        let cell = sheet.cell(r, c);
+        if let Some(v) = cell.and_then(|c| c.prop("Font")) {
+            return Ok(v.clone());
+        }
+        let row = sheet.rows.get(&r);
+        let column = row
+            .and_then(|row| match &row.columns_id {
+                None => sheet.default_columns(),
+                Some(id) => sheet.columns.iter().find(|s| s.id.as_ref() == Some(id)),
+            })
+            .and_then(|set| set.items.get(&c));
+        let raw = cell
+            .and_then(|c| c.fmt.as_ref())
+            .and_then(|f| f.font())
+            .or_else(|| row.and_then(|r| r.fmt.as_ref()).and_then(|f| f.font()))
+            .or_else(|| column.and_then(|f| f.font()))
+            .or_else(|| sheet.default_format.as_ref().and_then(|f| f.font()))
+            .map(str::to_owned);
+        drop(sheet);
+        font_value(ex, raw.as_deref())
+    }
+}
+
+fn font_value(ex: &mut Execution, raw: Option<&str>) -> CallResult<Value> {
+    let mut args: Vec<Arg> = Vec::new();
+    if let Some(raw) = raw {
+        let xml = crate::model::wrap(raw);
+        if let Ok(doc) = roxmltree::Document::parse(&xml)
+            && let Some(e) = doc.root_element().first_element_child()
+            && e.attribute("ref").is_none()
+        {
+            let flag = |n: &str| match e.attribute(n) {
+                Some(v) => Arg::Val(Value::Bool(v == "true")),
+                None => Arg::Omitted,
+            };
+            let int = |n: &str| {
+                e.attribute(n)
+                    .and_then(|h| h.parse::<i64>().ok())
+                    .map_or(Arg::Omitted, |h| Arg::Val(Value::from(h)))
+            };
+            args.push(
+                e.attribute("faceName")
+                    .map_or(Arg::Omitted, |n| Arg::Val(Value::from(n))),
+            );
+            args.push(int("height"));
+            args.push(flag("bold"));
+            args.push(flag("italic"));
+            args.push(flag("underline"));
+            args.push(flag("strikeout"));
+            args.push(int("scale"));
+        }
+    }
+    Ok(ex.construct_by_name("Шрифт", &mut args)?)
+}
+
+const STORED: &[&str] = &[
+    "TextColor",
+    "BackColor",
+    "BorderColor",
+    "HorizontalAlign",
+    "VerticalAlign",
+    "TextPlacement",
+    "Indent",
+    "MarkNegatives",
+    "Protection",
+    "Hyperlink",
+    "Comment",
+    "TextOrientation",
+    "Visible",
+];
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+impl HostObject for Range {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let en = member(self.ty, m, false);
+        let a = &self.area;
+        match en {
+            "Name" => return Ok(Value::from(self.name().as_str())),
+            "Top" => return Ok(num(if a.has_rows() { a.top + 1 } else { 0 })),
+            "Bottom" => return Ok(num(if a.has_rows() { a.bottom + 1 } else { 0 })),
+            "Left" => return Ok(num(if a.has_columns() { a.left + 1 } else { 0 })),
+            "Right" => return Ok(num(if a.has_columns() { a.right + 1 } else { 0 })),
+            "AreaType" => {
+                return Ok(enum_value(
+                    "SpreadsheetDocumentCellAreaType",
+                    match a.kind {
+                        Kind::Rect => "Rectangle",
+                        Kind::Rows => "Rows",
+                        Kind::Columns => "Columns",
+                        Kind::Table => "Table",
+                    },
+                ));
+            }
+            "Font" => return self.font(ex),
+            _ => {}
+        }
+        let cell = self.first().unwrap_or_default();
+        let text = |o: &Option<String>| Value::from(o.as_deref().unwrap_or_default());
+        match en {
+            "Text" => Ok(Value::from(cell_text(ex, &cell)?.as_str())),
+            "Parameter" => Ok(text(&cell.parameter)),
+            "DetailsParameter" => Ok(text(&cell.detail_parameter)),
+            "PictureParameter" => Ok(text(&cell.picture_parameter)),
+            "Details" => Ok(cell.details.clone()),
+            "FillType" => Ok(enum_value(
+                "SpreadsheetDocumentAreaFillType",
+                &cell.fill_type(),
+            )),
+            "Format" => Ok(Value::from(
+                cell.fmt
+                    .as_ref()
+                    .and_then(|f| f.format_string())
+                    .unwrap_or_default()
+                    .as_str(),
+            )),
+            _ => cell.prop(en).cloned().ok_or_else(|| refuse(RANGE, en)),
+        }
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let en = member(self.ty, m, false);
+        let opt_str = |ex: &mut Execution, v: &Value| -> CallResult<Option<String>> {
+            let s = bsl_stdlib::present::present(ex, v)?.to_string_lossy();
+            Ok((!s.is_empty()).then_some(s))
+        };
+        match en {
+            "Text" => {
+                let s = bsl_stdlib::present::present(ex, &v)?.to_string_lossy();
+                self.each(|c| {
+                    let lang = c.text.first().map(|(l, _)| l.clone()).unwrap_or_default();
+                    c.text = vec![(lang, s.clone())];
+                    c.shown = (c.fill_type() == "Parameter").then(|| s.clone());
+                });
+            }
+            "Parameter" => {
+                let p = opt_str(ex, &v)?;
+                self.each(|c| c.parameter = p.clone());
+            }
+            "DetailsParameter" => {
+                let p = opt_str(ex, &v)?;
+                self.each(|c| c.detail_parameter = p.clone());
+            }
+            "Details" => self.each(|c| c.details = v.clone()),
+            "FillType" => {
+                let Some(name) = enum_name(&v) else {
+                    return Err(HostError::key(msg::PROPERTY_VALUE_MISMATCH).into());
+                };
+                let xml = format!("<fillType>{name}</fillType>");
+                self.each(|c| {
+                    c.fmt_mut().set_raw("fillType", xml.clone());
+                    c.shown = None;
+                });
+            }
+            "Format" => {
+                let s = bsl_stdlib::present::present(ex, &v)?.to_string_lossy();
+                let xml = format!(
+                    "<format><v8:item><v8:lang>ru</v8:lang><v8:content>{}</v8:content></v8:item></format>",
+                    xml_escape(&s)
+                );
+                self.each(|c| {
+                    if s.is_empty() {
+                        c.fmt_mut().remove("format");
+                    } else {
+                        c.fmt_mut().set_raw("format", xml.clone());
+                    }
+                });
+            }
+            "Name" => {
+                let name = bsl_stdlib::present::present(ex, &v)?.to_string_lossy();
+                if name.is_empty() {
+                    return Err(refuse(RANGE, "Имя (пустое)"));
+                }
+                let key = bsl_prim::fold_name(&name);
+                let mut sheet = self.doc.sheet.borrow_mut();
+                sheet.named.retain(|n| bsl_prim::fold_name(&n.name) != key);
+                sheet.named.push(crate::model::Named {
+                    name,
+                    area: self.area.clone(),
+                });
+            }
+            "Font" => self.each(|c| c.set_prop("Font", v.clone())),
+            _ if STORED.contains(&en) => {
+                if let Some(en) = STORED.iter().find(|s| **s == en) {
+                    self.each(|c| c.set_prop(en, v.clone()));
+                }
+            }
+            _ => return Err(refuse(RANGE, en)),
+        }
+        Ok(())
+    }
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        let en = member(self.ty, m, true);
+        match en {
+            "Clear" => {
+                let mut sheet = self.doc.sheet.borrow_mut();
+                for (r, c) in sheet.cells_in(&self.area) {
+                    if let Some(row) = sheet.rows.get_mut(&r) {
+                        row.cells.remove(&c);
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+            "Merge" if self.area.kind == Kind::Rect => {
+                let a = &self.area;
+                let mut sheet = self.doc.sheet.borrow_mut();
+                sheet
+                    .merges
+                    .retain(|m| !(m.row == Some(a.top) && m.col == Some(a.left)));
+                sheet.merges.push(crate::model::Merge {
+                    row: Some(a.top),
+                    col: Some(a.left),
+                    width: a.right - a.left,
+                    height: a.bottom - a.top,
+                });
+                Ok(Value::Undefined)
+            }
+            "UndoMerge" => {
+                let a = self.area.clone();
+                let mut sheet = self.doc.sheet.borrow_mut();
+                sheet.merges.retain(|m| match (m.row, m.col) {
+                    (Some(r), Some(c)) => !a.contains(&Area::rect(r, c, r, c)),
+                    _ => true,
+                });
+                Ok(Value::Undefined)
+            }
+            _ => Err(refuse(RANGE, en)),
+        }
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(None)
+    }
+}
+
+pub(crate) struct Params {
+    ty: TypeIdx,
+    doc: Rc<Doc>,
+}
+
+impl Params {
+    fn new(doc: Rc<Doc>) -> Params {
+        Params {
+            ty: catalog_type(PARAMS).unwrap_or(doc.ty),
+            doc,
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.doc.sheet.borrow().param_names()
+    }
+
+    fn by_member(&self, m: MemberId) -> Option<String> {
+        let i = m.0.checked_sub(KEY_BASE)?;
+        self.names().into_iter().nth(i as usize)
+    }
+
+    fn by_index(&self, ex: &mut Execution, key: &Value, param: usize) -> CallResult<String> {
+        match key {
+            Value::String(s) => {
+                let name = s.to_string_lossy();
+                let k = bsl_prim::fold_name(&name);
+                self.names()
+                    .into_iter()
+                    .find(|n| bsl_prim::fold_name(n) == k)
+                    .ok_or_else(|| HostError::key(msg::PROP_NOT_FOUND).with_arg(name).into())
+            }
+            _ => {
+                let i = arg_i64(ex, Some(&Arg::Val(key.clone())), param)?;
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| self.names().into_iter().nth(i))
+                    .ok_or_else(|| HostError::key(msg::RANGE).into())
+            }
+        }
+    }
+
+    fn fill(&self, ex: &mut Execution, src: &Value) -> CallResult<()> {
+        let Some(obj) = src.as_object() else {
+            return Ok(());
+        };
+        for name in self.names() {
+            let tid = HostObject::type_id(&**obj);
+            let readable = match ex.runtime().types().member(tid, &name) {
+                Some((_, MemberKind::Property { readable, .. })) => readable,
+                Some((_, MemberKind::Method { .. })) => false,
+                None => match obj.find_member_guarded(ex, &name)? {
+                    Some(m) => !matches!(
+                        obj.member_kind(m),
+                        Some(
+                            MemberKind::Property {
+                                readable: false,
+                                ..
+                            } | MemberKind::Method { .. }
+                        )
+                    ),
+                    None => false,
+                },
+            };
+            if readable && !obj.lacks_property(&name) {
+                let v = ex.get_member(src, &name)?;
+                self.doc.sheet.borrow_mut().set_param(&name, &v);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl HostObject for Params {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        match self.by_member(m) {
+            Some(name) => Ok(self.doc.sheet.borrow().param(&name)),
+            None => Err(refuse(PARAMS, member(self.ty, m, false))),
+        }
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        match self.by_member(m) {
+            Some(name) => {
+                self.doc.sheet.borrow_mut().set_param(&name, &v);
+                Ok(())
+            }
+            None => Err(refuse(PARAMS, member(self.ty, m, false))),
+        }
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let k = bsl_prim::fold_name(name);
+        let i = self
+            .names()
+            .iter()
+            .position(|n| bsl_prim::fold_name(n) == k)?;
+        Some(MemberId(KEY_BASE + u32::try_from(i).ok()?))
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        self.by_member(m)?;
+        Some(MemberKind::Property {
+            readable: true,
+            writable: true,
+        })
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let en = member(self.ty, m, true);
+        match en {
+            "Count" => Ok(Value::from(
+                i64::try_from(self.names().len()).unwrap_or(i64::MAX),
+            )),
+            "Get" => {
+                let key = arg_value(ex, args.first())?;
+                let name = self.by_index(ex, &key, 1)?;
+                Ok(self.doc.sheet.borrow().param(&name))
+            }
+            "Set" => {
+                let key = arg_value(ex, args.first())?;
+                let name = self.by_index(ex, &key, 1)?;
+                let v = arg_value(ex, args.get(1))?;
+                self.doc.sheet.borrow_mut().set_param(&name, &v);
+                Ok(Value::Undefined)
+            }
+            "Fill" => {
+                let src = arg_value(ex, args.first())?;
+                self.fill(ex, &src)?;
+                Ok(Value::Undefined)
+            }
+            _ => Err(refuse(PARAMS, en)),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let name = self.by_index(ex, key, 1)?;
+        Ok(self.doc.sheet.borrow().param(&name))
+    }
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let name = self.by_index(ex, key, 1)?;
+        self.doc.sheet.borrow_mut().set_param(&name, &v);
+        Ok(())
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(None)
+    }
+}
+
+pub(crate) struct Areas {
+    ty: TypeIdx,
+    doc: Rc<Doc>,
+}
+
+impl Areas {
+    fn new(doc: Rc<Doc>) -> Areas {
+        Areas {
+            ty: catalog_type(AREAS).unwrap_or(doc.ty),
+            doc,
+        }
+    }
+
+    fn item(&self, i: usize) -> Option<Value> {
+        let n = self.doc.sheet.borrow().named.get(i).cloned()?;
+        Some(Value::Object(Rc::new(Range::new(
+            self.doc.clone(),
+            n.area,
+            Some(n.name),
+        ))))
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        let k = bsl_prim::fold_name(name);
+        self.doc
+            .sheet
+            .borrow()
+            .named
+            .iter()
+            .position(|n| bsl_prim::fold_name(&n.name) == k)
+    }
+
+    fn by_key(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let i = match key {
+            Value::String(s) => self.position(&s.to_string_lossy()),
+            _ => usize::try_from(arg_i64(ex, Some(&Arg::Val(key.clone())), 1)?).ok(),
+        };
+        i.and_then(|i| self.item(i))
+            .ok_or_else(|| HostError::key(msg::RANGE).into())
+    }
+}
+
+impl HostObject for Areas {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        m.0.checked_sub(KEY_BASE)
+            .and_then(|i| self.item(i as usize))
+            .ok_or_else(|| refuse(AREAS, member(self.ty, m, false)))
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(refuse(AREAS, member(self.ty, m, false)))
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        Some(MemberId(
+            KEY_BASE + u32::try_from(self.position(name)?).ok()?,
+        ))
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        m.0.checked_sub(KEY_BASE)?;
+        Some(MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let en = member(self.ty, m, true);
+        match en {
+            "Count" => Ok(Value::from(
+                i64::try_from(self.doc.sheet.borrow().named.len()).unwrap_or(i64::MAX),
+            )),
+            "Get" => {
+                let key = arg_value(ex, args.first())?;
+                self.by_key(ex, &key)
+            }
+            "Find" => {
+                let name = arg_str(ex, args.first())?.to_string_lossy();
+                Ok(self
+                    .position(&name)
+                    .and_then(|i| self.item(i))
+                    .unwrap_or(Value::Undefined))
+            }
+            _ => Err(refuse(AREAS, en)),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        self.by_key(ex, key)
+    }
+    fn iter_len(&self, _: &mut Execution) -> Option<usize> {
+        Some(self.doc.sheet.borrow().named.len())
+    }
+    fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
+        self.item(i)
+            .ok_or_else(|| HostError::key(msg::RANGE).into())
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(None)
+    }
+}

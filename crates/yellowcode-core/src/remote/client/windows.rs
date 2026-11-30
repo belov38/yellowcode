@@ -9,7 +9,7 @@ use bsl_vm::{
 use onec_client::{CallOutcome, ClientEvent, FormAction, FormEvent, Opening, Plan, Value};
 
 use super::ui::{InFormAction, Opened, arg, needs_answer};
-use super::{Shared, host_data, notify, stop};
+use super::{Shared, host_data, stop};
 
 pub(crate) struct FormVm {
     pub(crate) object: VmValue,
@@ -455,7 +455,7 @@ pub(super) fn close(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<
         f.on_close.clone()
     });
     if let Some(n) = on_close {
-        notify::run(ex, &n, value)?;
+        super::queue::notify_now(ex, &n, value)?;
     }
     Ok(true)
 }

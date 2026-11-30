@@ -2,7 +2,7 @@ use super::{
     Request, RunError,
     diag::Retained,
     diagnostic,
-    tracing::{StdoutTap, Watch},
+    tracing::{StdoutTap, Watch, step_for},
 };
 use process_containment::{Pipe, Process, interrupt};
 use std::{
@@ -341,8 +341,146 @@ fn failure(message: impl Into<String>) -> RunError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Default,
+    Flag,
+    StorageSize { bytes: u64 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limit {
+    pub origin: Origin,
+    pub expected_answer: Option<u64>,
+}
+
+impl Limit {
+    pub(super) fn of(request: &Request) -> Self {
+        Self {
+            origin: if request.lifecycle_timeout.is_some() {
+                Origin::Flag
+            } else {
+                Origin::Default
+            },
+            expected_answer: None,
+        }
+    }
+}
+
+pub(super) const STOPPED_BY_LIMIT: &str =
+    "the SQL client was stopped at this limit, before the end of its answer";
+
+const LARGEST_LIMIT: u64 = 65_534 + 120;
+
+fn step_words(step: &str) -> String {
+    match step {
+        "restore" => "the restore of the backup".into(),
+        "year_offset" => "the year offset check".into(),
+        "config_read" => "the read of the configuration".into(),
+        "schema_storage" | "extensions_ngs" => "the read of the extension storage".into(),
+        "support" | "extra_table" | "users_email" => "the check of the system data".into(),
+        "blob_count" => "the count of the binary storage".into(),
+        "blob" => "the pass over the binary storage".into(),
+        "catalog" => "the table catalog".into(),
+        "inventory" => "the table inventory".into(),
+        "schema" => "the read of the database schema".into(),
+        "folder" => "the read of the folders".into(),
+        "users" => "the read of the users".into(),
+        "data_table" => "a data batch".into(),
+        other => format!("step {other}"),
+    }
+}
+
+fn size_words(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
+    for (unit, scale) in UNITS {
+        if bytes >= scale {
+            let tenths = u128::from(bytes) * 10 / u128::from(scale);
+            return format!("{}.{} {unit}", tenths / 10, tenths % 10);
+        }
+    }
+    format!("{bytes} bytes")
+}
+
+fn limit_for_work(work: u64) -> u64 {
+    if work >= 360 {
+        work + 120
+    } else {
+        work.saturating_mul(4).div_ceil(3)
+    }
+}
+
+fn suggested_limit(budget: u64, work: u64, read: u64, expected: Option<u64>) -> Option<u64> {
+    if budget >= LARGEST_LIMIT {
+        return None;
+    }
+    let need = match expected {
+        Some(expected) if read > 0 && expected > read => {
+            let need = u128::from(work) * u128::from(expected) * 3 / (u128::from(read) * 2);
+            u64::try_from(need).unwrap_or(u64::MAX)
+        }
+        _ => work.saturating_mul(2),
+    };
+    let total = limit_for_work(need.max(1));
+    let total = if total >= 60 {
+        total.div_ceil(60).saturating_mul(60)
+    } else {
+        total
+    };
+    Some(total.clamp(budget + 1, LARGEST_LIMIT))
+}
+
+pub(super) fn limit_reached(
+    limit: &Limit,
+    step: &str,
+    budget: Duration,
+    work: Duration,
+    read: u64,
+    detail: &str,
+) -> String {
+    let (budget, work) = (budget.as_secs(), work.as_secs());
+    let reserve = budget.saturating_sub(work);
+    let given = match limit.origin {
+        Origin::Flag => {
+            format!("--sqlcmd-lifecycle-timeout {budget} gives each SQL command {budget} s")
+        }
+        Origin::Default => format!(
+            "the default limit of a SQL command is {budget} s (--sqlcmd-lifecycle-timeout sets another)"
+        ),
+        Origin::StorageSize { bytes } => format!(
+            "the default limit of this command is {budget} s, from the size of the binary storage ({}; \
+             --sqlcmd-lifecycle-timeout sets another)",
+            size_words(bytes)
+        ),
+    };
+    let answer = match limit.expected_answer {
+        Some(expected) => format!(" of about {}", size_words(expected)),
+        None => String::new(),
+    };
+    let advice = match suggested_limit(budget, work, read, limit.expected_answer) {
+        Some(value) => format!("repeat with --sqlcmd-lifecycle-timeout {value} or more"),
+        None => {
+            format!("the limit is already the largest one that sqlcmd can use ({LARGEST_LIMIT} s)")
+        }
+    };
+    let diagnostics = if detail.is_empty() {
+        String::new()
+    } else {
+        format!("; sqlcmd diagnostics: {detail}")
+    };
+    let message = format!(
+        "sqlcmd lifecycle timeout: the SQL command of {} was stopped at its time limit: {given}, {work} s of work and \
+         {reserve} s to stop the client; the command had read {} of its answer{answer} in {work} s; {advice}{diagnostics}; \
+         {STOPPED_BY_LIMIT}; {STOPPED_UNPROVEN}",
+        step_words(step),
+        size_words(read),
+    );
+    diagnostic(message.as_bytes(), true)
+}
+
 pub(super) fn exchange<T>(
     request: &Request,
+    limit: &Limit,
     command: &mut Command,
     script: &str,
     consume: impl FnOnce(Reader) -> Result<T, String>,
@@ -510,6 +648,27 @@ pub(super) fn exchange<T>(
         return Err(failure(format!(
             "interrupted by {}; SQL client exchange uncertain; server-side completion/cancellation unproven",
             kind.name()
+        )));
+    }
+    let step = step_for(script);
+    if control.expired.load(Ordering::Acquire)
+        && deadline == requested_deadline
+        && !control.answer_ended.load(Ordering::Acquire)
+        && !matches!(step, "cleanup" | "remove_unfinished")
+        && parsed.is_err()
+        && matches!(sent, Ok(Ok(())))
+        && matches!(status, Ok(Ok(_)))
+        && let Ok((kept, unread)) = &diagnostics
+        && !matches!(unread, Some(Unread::Failed(_)))
+    {
+        let detail = kept.render(&super::password_bytes());
+        return Err(failure(limit_reached(
+            limit,
+            step,
+            budget,
+            control.work_deadline.saturating_duration_since(start),
+            tap.counts().0,
+            &detail,
         )));
     }
     if refused

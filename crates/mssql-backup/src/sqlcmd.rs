@@ -292,8 +292,53 @@ fn query_timeout_seconds(lifecycle: Option<Duration>) -> u64 {
     (budget - reserve).as_secs().clamp(1, 65_534)
 }
 
+const STORAGE_RATE: u64 = 4_000_000;
+const STORAGE_BASE: u64 = 600;
+const DEFAULT_WORK: u64 = 1800;
+
+fn storage_limit(request: &Request, pages: u64) -> (Request, lifecycle::Limit) {
+    let bytes = pages.saturating_mul(8192);
+    let expected_answer = (bytes > 0).then(|| bytes.saturating_mul(2));
+    if request.lifecycle_timeout.is_some() {
+        return (
+            request.clone(),
+            lifecycle::Limit {
+                origin: lifecycle::Origin::Flag,
+                expected_answer,
+            },
+        );
+    }
+    let work = STORAGE_BASE
+        .saturating_add(bytes.div_ceil(STORAGE_RATE))
+        .clamp(DEFAULT_WORK, 65_534);
+    let origin = if work > DEFAULT_WORK {
+        lifecycle::Origin::StorageSize { bytes }
+    } else {
+        lifecycle::Origin::Default
+    };
+    (
+        Request {
+            lifecycle_timeout: Some(Duration::from_secs(work + 120)),
+            ..request.clone()
+        },
+        lifecycle::Limit {
+            origin,
+            expected_answer,
+        },
+    )
+}
+
 fn run<T>(
     request: &Request,
+    script: &str,
+    consume: impl FnOnce(lifecycle::Reader) -> Result<T, String>,
+) -> Result<T, RunError> {
+    run_limited(request, &lifecycle::Limit::of(request), script, consume)
+}
+
+fn run_limited<T>(
+    request: &Request,
+    limit: &lifecycle::Limit,
     script: &str,
     consume: impl FnOnce(lifecycle::Reader) -> Result<T, String>,
 ) -> Result<T, RunError> {
@@ -326,7 +371,7 @@ fn run<T>(
             command.arg("-E");
         }
     }
-    lifecycle::exchange(request, &mut command, script, consume).map_err(|mut error| {
+    lifecycle::exchange(request, limit, &mut command, script, consume).map_err(|mut error| {
         if error.started && !error.message.contains("server-side completion/cancellation unproven") {
             error.message.push_str("; SQL client exchange uncertain; root reap unconfirmed; server-side completion/cancellation unproven");
         }
@@ -706,25 +751,22 @@ fn cleanup_after_success(request: &Request, plan: &SqlPlan) -> Result<(), RunErr
 }
 
 fn confirmed_gone(export: Error, plan: &SqlPlan) -> Error {
-    let open = format!(
-        "{}; {}",
-        lifecycle::STOPPED_BY_REFUSAL,
-        lifecycle::STOPPED_UNPROVEN
-    );
-    if !export.message.contains(&open) {
-        return export;
+    for stopped in [lifecycle::STOPPED_BY_REFUSAL, lifecycle::STOPPED_BY_LIMIT] {
+        let open = format!("{stopped}; {}", lifecycle::STOPPED_UNPROVEN);
+        if export.message.contains(&open) {
+            return Error {
+                message: export.message.replace(
+                    &open,
+                    &format!(
+                        "{stopped}; temporary database {} (cleanup confirmed that it is gone)",
+                        plan.database_name()
+                    ),
+                ),
+                interrupted: export.interrupted,
+            };
+        }
     }
-    Error {
-        message: export.message.replace(
-            &open,
-            &format!(
-                "{}; temporary database {} (cleanup confirmed that it is gone)",
-                lifecycle::STOPPED_BY_REFUSAL,
-                plan.database_name()
-            ),
-        ),
-        interrupted: export.interrupted,
-    }
+    export
 }
 
 fn final_cleanup(
@@ -1734,6 +1776,7 @@ fn convert_dt_inner_owned(
             }
         };
         drop(config);
+        let mut storage_pages = 0;
         let tables = if legacy {
             None
         } else {
@@ -1753,6 +1796,7 @@ fn convert_dt_inner_owned(
             let storage = tables
                 .next()
                 .ok_or_else(|| err("missing storage catalog"))?;
+            storage_pages = storage.pages;
             let mut all_catalogs: Vec<sql_catalog::TableCatalog> = tables.collect();
             let ext_catalogs = all_catalogs.split_off(heads.len());
             Some((storage.columns, all_catalogs, ext_catalogs))
@@ -1764,7 +1808,8 @@ fn convert_dt_inner_owned(
                     let script = plan
                         .blob_spool_script(storage_catalog)
                         .map_err(|e| err(e.to_string()))?;
-                    let spool = run(request, &script, |out| {
+                    let (storage_request, limit) = storage_limit(request, storage_pages);
+                    let spool = run_limited(&storage_request, &limit, &script, |out| {
                         sql_blob::read_spool(out, parent(&request.output), count, &memory.ledger)
                             .map_err(|e| e.to_string())
                     })

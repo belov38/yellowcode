@@ -1,12 +1,16 @@
 use crate::model::{AppModel, KINDS, ObjId, ObjKind};
 use crate::names::AppNamesImpl;
+use bsl_compiler::ir::Intercept;
 use bsl_compiler::{
     AppGlobal, AppMethodSig, AppNames, ApplicationVariable, CatalogBuiltins, CompileError,
     CompileOptions, CompiledModule, ContextValue, ModuleKind, compile,
 };
 use bsl_prim::{CompatMode, fold_name};
 use bsl_syntax::{ExecContext, ParseMode, ParseOptions, SourceText};
-use bsl_vm::{Exception, Execution, ModuleContext, ModuleInstanceRef, ModuleRef};
+use bsl_vm::{
+    Exception, Execution, InterceptKind, Interceptor, Layer, ModuleContext, ModuleInstanceRef,
+    ModuleRef,
+};
 use platform_catalog::messages::Lang;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -98,6 +102,8 @@ struct ExtSource {
     facts: usize,
     extension: String,
     base: String,
+    base_ref: Option<ModuleRef>,
+    safe: std::result::Result<bool, String>,
     text: Arc<str>,
     methods: OnceLock<std::result::Result<Arc<[ExtMethod]>, String>>,
 }
@@ -157,6 +163,7 @@ fn list_methods(module: &str, text: &str) -> std::result::Result<Arc<[ExtMethod]
 struct Unprefixed<'a> {
     names: &'a AppNamesImpl,
     base: &'a str,
+    methods: &'a HashSet<String>,
 }
 
 impl AppNames for Unprefixed<'_> {
@@ -173,7 +180,10 @@ impl AppNames for Unprefixed<'_> {
         self.names.context_value(self.base, name)
     }
     fn context_method(&self, _module: &str, name: &str) -> bool {
-        self.names.context_method(self.base, name)
+        let folded = fold_name(name);
+        matches!(folded.as_str(), "продолжитьвызов" | "proceedwithcall")
+            || self.methods.contains(&folded)
+            || self.names.context_method(self.base, name)
     }
 }
 
@@ -192,6 +202,7 @@ pub struct Modules {
     entries: Vec<Entry>,
     by_name: HashMap<String, u32>,
     ext_by_obj: HashMap<ObjId, Vec<ModuleRef>>,
+    layers: HashMap<u32, Vec<ModuleRef>>,
     managers_ok: [OnceLock<()>; KINDS.len()],
 }
 
@@ -282,6 +293,7 @@ impl Modules {
             entries,
             by_name,
             ext_by_obj: HashMap::new(),
+            layers: HashMap::new(),
             managers_ok: std::array::from_fn(|_| OnceLock::new()),
         }
     }
@@ -296,6 +308,14 @@ impl Modules {
             let Some(e) = facts.get(i) else {
                 continue;
             };
+            let safe = match &e.info {
+                Ok(info) if !info.security_profile.is_empty() => {
+                    Err(format!("расширение «{}» с профилем безопасности", e.name))
+                }
+                Ok(info) => Ok(info.safe_mode),
+                Err(why) => Err(format!("расширение «{}»: {why}", e.name)),
+            };
+            self.add_layers(i, e, &safe);
             let Ok(managers) = &e.managers else {
                 continue;
             };
@@ -314,11 +334,14 @@ impl Modules {
                     model.obj(obj).name
                 );
                 let at = ModuleRef(self.entries.len() as u32);
+                let base_ref = self.module_ref(&base);
                 self.entries.push(Entry {
                     source: Source::Extension(Box::new(ExtSource {
                         facts: i,
                         extension: e.name.clone(),
                         base: base.clone(),
+                        base_ref,
+                        safe: safe.clone(),
                         text: m.text.clone(),
                         methods: OnceLock::new(),
                     })),
@@ -328,9 +351,65 @@ impl Modules {
                     compiled: OnceLock::new(),
                 });
                 self.ext_by_obj.entry(obj).or_default().push(at);
+                if let Some(b) = base_ref {
+                    self.layers.entry(b.0).or_default().push(at);
+                }
             }
         }
         self
+    }
+
+    fn add_layers(
+        &mut self,
+        i: usize,
+        e: &crate::ExtensionFacts,
+        safe: &std::result::Result<bool, String>,
+    ) {
+        let Ok(list) = &e.modules else {
+            return;
+        };
+        for m in list {
+            let Some(base_ref) = self.module_ref(&format!("{}.{}.{}", m.kind, m.object, m.module))
+            else {
+                continue;
+            };
+            let Some(base) = self.entry(base_ref) else {
+                continue;
+            };
+            let (base_name, kind, owner) = (base.name.clone(), base.kind, base.owner);
+            let at = ModuleRef(self.entries.len() as u32);
+            self.entries.push(Entry {
+                source: Source::Extension(Box::new(ExtSource {
+                    facts: i,
+                    extension: e.name.clone(),
+                    base: base_name.clone(),
+                    base_ref: Some(base_ref),
+                    safe: safe.clone(),
+                    text: m.text.clone(),
+                    methods: OnceLock::new(),
+                })),
+                name: format!("{} {base_name}", e.name),
+                kind,
+                owner,
+                compiled: OnceLock::new(),
+            });
+            self.layers.entry(base_ref.0).or_default().push(at);
+        }
+    }
+
+    pub(crate) fn layer_runs(&self, facts: usize, module: ModuleRef) -> bool {
+        self.layers.get(&module.0).is_some_and(|refs| {
+            refs.iter().any(|&l| {
+                matches!(self.entry(l).map(|e| &e.source), Some(Source::Extension(x)) if x.facts == facts)
+            })
+        })
+    }
+
+    pub(crate) fn layer_base(&self, m: ModuleRef) -> Option<ModuleRef> {
+        match &self.entry(m)?.source {
+            Source::Extension(x) => x.base_ref,
+            Source::Config(_) => None,
+        }
     }
 
     pub(crate) fn extension_modules(&self) -> impl Iterator<Item = ModuleRef> + '_ {
@@ -390,6 +469,14 @@ impl Modules {
         self.entries.get(m.0 as usize)
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn name_of(&self, m: ModuleRef) -> Option<&str> {
         self.entry(m).map(|e| e.name.as_str())
     }
@@ -407,7 +494,21 @@ impl Modules {
             Source::Config(at) => (self.names.module_at(*at).map_or(&[][..], |s| s.text), None),
             Source::Extension(x) => (x.text.as_bytes(), Some(&**x)),
         };
-        let hash: [u8; 32] = Sha256::digest(text).into();
+        let mut methods = HashSet::new();
+        if let Some(b) = extension.and_then(|x| x.base_ref) {
+            if let Ok(base) = self.compiled(b) {
+                methods.extend(base.methods.iter().map(|m| m.name.folded.to_string()));
+            }
+        }
+        let mut sorted: Vec<&String> = methods.iter().collect();
+        sorted.sort();
+        let mut digest = Sha256::new();
+        digest.update(text);
+        for m in sorted {
+            digest.update([0]);
+            digest.update(m.as_bytes());
+        }
+        let hash: [u8; 32] = digest.finalize().into();
         let ctx = ExecContext::Server;
         let key = Key {
             text: hash,
@@ -421,6 +522,7 @@ impl Modules {
             let unprefixed = extension.map(|x| Unprefixed {
                 names: &self.names,
                 base: &x.base,
+                methods: &methods,
             });
             let app: &dyn AppNames = match &unprefixed {
                 Some(u) => u,
@@ -470,7 +572,108 @@ impl Modules {
         ctx: ModuleContext,
     ) -> Result<ModuleInstanceRef, Exception> {
         let c = self.compiled_or_fatal(m, ex.lang())?;
-        ex.instantiate(&c, ctx)
+        let copy = same_context(&ctx);
+        let inst = ex.instantiate(&c, ctx)?;
+        self.attach_layers(ex, m, &inst, &copy)?;
+        Ok(inst)
+    }
+
+    pub(crate) fn attach_layers(
+        &self,
+        ex: &mut Execution,
+        m: ModuleRef,
+        inst: &ModuleInstanceRef,
+        ctx: &ModuleContext,
+    ) -> Result<(), Exception> {
+        let Some(refs) = self.layers.get(&m.0) else {
+            return Ok(());
+        };
+        let base_text = match self.entry(m).map(|e| &e.source) {
+            Some(Source::Config(at)) => self.names.module_at(*at).map_or(&[][..], |s| s.text),
+            _ => &[][..],
+        };
+        let base_text = String::from_utf8_lossy(base_text);
+        let mut layers = Vec::with_capacity(refs.len());
+        let mut hooks = Vec::new();
+        for &l in refs {
+            let Some(Entry {
+                source: Source::Extension(x),
+                ..
+            }) = self.entry(l)
+            else {
+                continue;
+            };
+            let safe = match &x.safe {
+                Ok(safe) => *safe,
+                Err(why) => return Err(self.layer_refusal(ex, m, why)),
+            };
+            let compiled = match self.compiled(l) {
+                Ok(c) => c,
+                Err(ModuleError::Compile(err)) => {
+                    let name = self.name_of(l).unwrap_or("");
+                    let why = format!(
+                        "модуль расширения «{}» не компилируется: {}",
+                        x.extension,
+                        err.cause_text(name, ex.lang())
+                    );
+                    return Err(self.layer_refusal(ex, m, &why));
+                }
+                Err(ModuleError::InvalidRef(r)) => return Err(invalid_ref(r)),
+            };
+            let layer = layers.len();
+            for (k, code) in compiled.methods.iter().enumerate() {
+                let Some(x_) = &code.intercept else {
+                    continue;
+                };
+                let (kind, target) = match x_ {
+                    Intercept::Before(t) => (InterceptKind::Before, t),
+                    Intercept::After(t) => (InterceptKind::After, t),
+                    Intercept::Around(t) => (InterceptKind::Around, t),
+                    Intercept::ChangeAndValidate(t) => (InterceptKind::Replace, t),
+                };
+                let Some((target_idx, _)) = inst.module().method(target) else {
+                    let why = format!(
+                        "расширение «{}» перехватывает метод {target}, которого нет в модуле",
+                        x.extension
+                    );
+                    return Err(self.layer_refusal(ex, m, &why));
+                };
+                if kind == InterceptKind::Replace
+                    && !crate::intercepts::unchanged_part_matches(
+                        &base_text,
+                        target,
+                        &x.text,
+                        &code.name.name,
+                    )
+                {
+                    continue;
+                }
+                let method = u32::try_from(k).map_err(|_| invalid_ref(l))?;
+                hooks.push((
+                    target_idx,
+                    Interceptor {
+                        layer,
+                        kind,
+                        method,
+                    },
+                ));
+            }
+            let li = ex.instantiate(&compiled, same_context(ctx))?;
+            layers.push(Layer { inst: li, safe });
+        }
+        if layers.is_empty() {
+            return Ok(());
+        }
+        inst.attach_layers(layers, &hooks)
+            .map_err(|e| self.layer_refusal(ex, m, &e.to_string()))
+    }
+
+    fn layer_refusal(&self, ex: &mut Execution, m: ModuleRef, why: &str) -> Exception {
+        let module = self.name_of(m).unwrap_or("");
+        ex.error(bsl_vm::HostError::not_implemented(
+            "Перехват расширения",
+            &format!("{module}: {why}"),
+        ))
     }
 
     pub(crate) fn manager_of(&self, m: ModuleRef) -> Option<ObjId> {
@@ -578,4 +781,12 @@ pub(crate) fn internal_error(text: String) -> Exception {
         text,
         cause: None,
     }))
+}
+
+pub(crate) fn same_context(ctx: &ModuleContext) -> ModuleContext {
+    match ctx {
+        ModuleContext::None => ModuleContext::None,
+        ModuleContext::Object(o) => ModuleContext::Object(o.clone()),
+        ModuleContext::Form(o) => ModuleContext::Form(o.clone()),
+    }
 }

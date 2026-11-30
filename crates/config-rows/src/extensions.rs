@@ -31,6 +31,7 @@ pub struct Extension {
     pub unsafe_action_warnings: bool,
     pub synonym: Vec<(String, String)>,
     pub pending: bool,
+    pub version: String,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -52,14 +53,23 @@ pub fn ref_guid(id: &[u8; 16]) -> Guid {
     Guid::from_bytes(b)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Zipped {
-    generation: Option<[u8; 20]>,
-    unsafe_action_warnings: bool,
-    safe_mode: bool,
-    security_profile: String,
-    synonym: Vec<(String, String)>,
-    active: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZippedInfo {
+    pub hash: [u8; 20],
+    pub unsafe_action_warnings: bool,
+    pub block: [u8; 8],
+    pub safe_mode: bool,
+    pub security_profile: String,
+    pub synonym: Vec<(String, String)>,
+    pub active: bool,
+    pub version: String,
+    pub main_roles: bool,
+}
+
+impl ZippedInfo {
+    pub fn generation(&self) -> Option<[u8; 20]> {
+        (self.hash != [0; 20]).then_some(self.hash)
+    }
 }
 
 fn flag(atom: &Atom, what: &'static str) -> Result<bool, ExtensionsError> {
@@ -104,7 +114,7 @@ fn local_string(text: &str) -> Result<Vec<(String, String)>, ExtensionsError> {
         .collect()
 }
 
-fn zipped(bytes: &[u8]) -> Result<Zipped, ExtensionsError> {
+pub fn zipped_list(bytes: &[u8]) -> Result<Vec<BinNode>, ExtensionsError> {
     if bytes.len() > ZIPPED_BYTES {
         return Err(ExtensionsError::TooLong);
     }
@@ -130,6 +140,11 @@ fn zipped(bytes: &[u8]) -> Result<Zipped, ExtensionsError> {
     {
         return Err(ExtensionsError::Malformed);
     }
+    Ok(body)
+}
+
+pub fn zipped_info(bytes: &[u8]) -> Result<ZippedInfo, ExtensionsError> {
+    let body = zipped_list(bytes)?;
     let [
         BinNode::Atom(version),
         BinNode::List(locator),
@@ -138,7 +153,7 @@ fn zipped(bytes: &[u8]) -> Result<Zipped, ExtensionsError> {
         BinNode::Atom(safe_mode),
         BinNode::Atom(profile),
         BinNode::Atom(synonym),
-        BinNode::Atom(reserved),
+        BinNode::Atom(version_text),
         BinNode::Atom(active),
         BinNode::Atom(main_roles),
     ] = body.as_slice()
@@ -152,24 +167,26 @@ fn zipped(bytes: &[u8]) -> Result<Zipped, ExtensionsError> {
         return Err(ExtensionsError::Unsupported("version"));
     }
     let hash: [u8; 20] = narrow(key, "generation")?;
-    narrow::<8>(block, "block")?;
-    if reserved.as_int() != Some(0) {
-        return Err(ExtensionsError::Unsupported("reserved value"));
-    }
-    flag(main_roles, "main roles")?;
-    Ok(Zipped {
-        generation: (hash != [0; 20]).then_some(hash),
+    let block: [u8; 8] = narrow(block, "block")?;
+    let version = version_text
+        .as_str()
+        .ok_or(ExtensionsError::Unsupported("version text"))?;
+    let security_profile = profile
+        .as_str()
+        .ok_or(ExtensionsError::Unsupported("security profile"))?;
+    let synonym = synonym
+        .as_str()
+        .ok_or(ExtensionsError::Unsupported("synonym"))?;
+    Ok(ZippedInfo {
+        hash,
         unsafe_action_warnings: flag(warnings, "unsafe action warnings")?,
+        block,
         safe_mode: flag(safe_mode, "safe mode")?,
-        security_profile: profile
-            .as_str()
-            .ok_or(ExtensionsError::Unsupported("security profile"))?,
-        synonym: local_string(
-            &synonym
-                .as_str()
-                .ok_or(ExtensionsError::Unsupported("synonym"))?,
-        )?,
+        security_profile,
+        synonym: local_string(&synonym)?,
         active: flag(active, "activity")?,
+        version,
+        main_roles: flag(main_roles, "main roles")?,
     })
 }
 
@@ -181,7 +198,7 @@ pub fn extension(
     row: &ExtensionsInfoRow,
     config_cas_save: &[Row],
 ) -> Result<Extension, ExtensionsError> {
-    let z = zipped(&row.zipped_info)?;
+    let z = zipped_info(&row.zipped_info)?;
     let id = ref_guid(&row.id);
     let manifest = format!("{}configinfo", save_prefix(&id));
     Ok(Extension {
@@ -190,12 +207,13 @@ pub fn extension(
         order: row.order,
         purpose: row.purpose,
         scope: row.scope,
-        generation: z.generation,
+        generation: z.generation(),
         active: z.active,
         safe_mode: z.safe_mode,
         security_profile: z.security_profile,
         unsafe_action_warnings: z.unsafe_action_warnings,
         synonym: z.synonym,
+        version: z.version,
         pending: config_cas_save
             .iter()
             .any(|r| r.name.eq_ignore_ascii_case(&manifest)),

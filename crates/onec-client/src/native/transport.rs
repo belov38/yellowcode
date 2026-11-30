@@ -40,6 +40,7 @@ impl Server {
 pub struct NativeTarget {
     pub servers: Vec<Server>,
     pub ib: String,
+    pub security_level: u8,
 }
 
 impl NativeTarget {
@@ -73,7 +74,16 @@ impl NativeTarget {
         };
         let server = get("Srvr").ok_or_else(|| format!("{address:?}: no Srvr"))?;
         let ib = get("Ref").ok_or_else(|| format!("{address:?}: no Ref"))?;
-        Self::from_parts(address, server, ib)
+        let mut target = Self::from_parts(address, server, ib)?;
+        if let Some(v) = get("SLev") {
+            target.security_level = match v.trim() {
+                "0" => 0,
+                "1" => 1,
+                "2" => 2,
+                _ => return Err(format!("{address:?}: SLev is 0, 1 or 2, not {v:?}")),
+            };
+        }
+        Ok(target)
     }
 
     fn from_parts(address: &str, servers: &str, ib: &str) -> Result<Self, String> {
@@ -93,6 +103,7 @@ impl NativeTarget {
         Ok(Self {
             servers,
             ib: ib.to_string(),
+            security_level: 0,
         })
     }
 
@@ -198,9 +209,34 @@ fn connection_string(s: &str) -> Result<Vec<(String, String)>, String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerOverride {
+    Reach(String, u16),
+    Bound {
+        named: (String, u16),
+        reach: (String, u16),
+    },
+}
+
+impl WorkerOverride {
+    pub fn reach(&self) -> (String, u16) {
+        match self {
+            WorkerOverride::Reach(h, p) => (h.clone(), *p),
+            WorkerOverride::Bound { reach, .. } => reach.clone(),
+        }
+    }
+
+    pub(super) fn claimed(&self) -> (String, u16) {
+        match self {
+            WorkerOverride::Reach(h, p) => (h.clone(), *p),
+            WorkerOverride::Bound { named, .. } => named.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeOptions {
-    pub worker: Option<(String, u16)>,
+    pub worker: Option<WorkerOverride>,
     pub version: String,
     pub computer: String,
     pub os_user: String,
@@ -276,7 +312,7 @@ impl NativeTransport {
     }
 
     pub fn set_worker(&mut self, worker: Option<(String, u16)>) {
-        self.dial.opts.worker = worker;
+        self.dial.opts.worker = worker.map(|(h, p)| WorkerOverride::Reach(h, p));
     }
 
     pub fn base_location(&self) -> String {

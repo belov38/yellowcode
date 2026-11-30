@@ -1,6 +1,6 @@
 use std::{collections::HashSet, io::Write};
 
-use v8cont::{DataSource, EntrySpec, Format, WriteOptions};
+use v8cont::{DataSource, EntrySpec, Format, StorageVer, WriteOptions};
 
 use crate::{Error, Row};
 
@@ -57,16 +57,50 @@ pub fn write_rows(
     data: &mut dyn DataSource,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
+    write_rows_placed(rows, &[], 0, data, out).map(|_| ())
+}
+
+pub(crate) fn write_rows_placed(
+    rows: &[Row],
+    first: &[usize],
+    extra: u64,
+    data: &mut dyn DataSource,
+    out: &mut dyn Write,
+) -> Result<u32, Error> {
     let (indices, specs) = sorted_specs(rows)?;
+    let mut position = vec![usize::MAX; rows.len()];
+    for (at, &row) in indices.iter().enumerate() {
+        if let Some(slot) = position.get_mut(row) {
+            *slot = at;
+        }
+    }
+    let mut placed = vec![false; rows.len()];
+    let mut physical = Vec::with_capacity(rows.len());
+    for &row in first {
+        let at = position
+            .get(row)
+            .copied()
+            .ok_or(Error::Invalid("placed entry index"))?;
+        let slot = placed
+            .get_mut(at)
+            .ok_or(Error::Invalid("placed entry index"))?;
+        if std::mem::replace(slot, true) {
+            return Err(Error::Invalid("entry placed twice"));
+        }
+        physical.push(at);
+    }
+    physical.extend((0..specs.len()).filter(|&at| !placed.get(at).copied().unwrap_or(true)));
+    let storage_ver = u64::try_from(rows.len())
+        .ok()
+        .and_then(|n| n.checked_add(extra))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::Unsupported("storage_ver beyond u32"))?;
+    let mut options = WriteOptions::top_level(Format::F16);
+    options.storage_ver = StorageVer::Fixed(storage_ver);
     let mut sorted = SortedData {
         source: data,
         indices: &indices,
     };
-    v8cont::write_container(
-        out,
-        &specs,
-        &mut sorted,
-        &WriteOptions::top_level(Format::F16),
-    )?;
-    Ok(())
+    v8cont::write_container_in_order(out, &specs, &physical, &mut sorted, &options)?;
+    Ok(storage_ver)
 }

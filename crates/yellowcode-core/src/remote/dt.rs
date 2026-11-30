@@ -45,6 +45,7 @@ pub enum FailKind {
     InfobaseBusy,
     Interrupted,
     Connection,
+    Worker,
     Server,
     Output,
 }
@@ -63,6 +64,7 @@ impl FailKind {
             FailKind::InfobaseBusy => "infobase_busy",
             FailKind::Interrupted => "interrupted",
             FailKind::Connection => "connection",
+            FailKind::Worker => "worker",
             FailKind::Server => "server",
             FailKind::Output => "output",
         }
@@ -481,7 +483,8 @@ fn native_fail(e: NativeError) -> Fail {
         NativeError::LoginFailed(_) => FailKind::LoginFailed,
         NativeError::AccessDenied(_) => FailKind::AccessDenied,
         NativeError::VersionMismatch { .. } => FailKind::VersionMismatch,
-        NativeError::SecurityLevel(_) => FailKind::SecurityLevel,
+        NativeError::SecurityLevel(..) => FailKind::SecurityLevel,
+        NativeError::WorkerMismatch(_) => FailKind::Worker,
         NativeError::Server(_) | NativeError::Retry(_) => FailKind::Server,
         _ => FailKind::Connection,
     };

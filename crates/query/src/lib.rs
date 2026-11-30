@@ -12,10 +12,12 @@ mod host;
 pub use host::{QueryHost, QueryHostProvider, VmExecHost};
 mod errors;
 mod query_obj;
+pub mod schema;
 
 pub fn register(reg: &mut bsl_vm::Registry, provider: std::sync::Arc<dyn QueryHostProvider>) {
     use bsl_vm::TypeImpl;
     use std::sync::Arc;
+    schema::register_with_host(reg, provider.clone());
     if let Some(ty) = platform_catalog::catalog().find_type("Query") {
         reg.type_impl(
             ty,

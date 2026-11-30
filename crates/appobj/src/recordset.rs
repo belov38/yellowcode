@@ -500,9 +500,12 @@ pub(crate) fn create_set(
         let mi = ex
             .instantiate_weighted(
                 &compiled,
-                ModuleContext::Object(ctx),
+                ModuleContext::Object(ctx.clone()),
                 crate::objects::BODY_WEIGHT,
             )
+            .map_err(CallError::Exc)?;
+        app.modules()
+            .attach_layers(ex, m, &mi, &ModuleContext::Object(ctx))
             .map_err(CallError::Exc)?;
         set.state.borrow_mut().module = Some(mi);
     }

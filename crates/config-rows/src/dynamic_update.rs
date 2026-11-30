@@ -218,7 +218,10 @@ enum Parsed<'a> {
 
 fn is_stream_suffix(text: &str) -> bool {
     text.strip_prefix('.').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        !digits.is_empty()
+            && digits
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
 }
 
@@ -413,7 +416,12 @@ fn read_deleted_lists(
                 ),
             ));
         }
-        let names = parse_deleted(&read(listed.index)?).map_err(|detail| {
+        let earlier: Vec<&str> = generations
+            .iter()
+            .take(slot)
+            .map(|g| g.guid.as_str())
+            .collect();
+        let names = parse_list(&read(listed.index)?, &earlier).map_err(|detail| {
             refuse(
                 Refusal::DeletedList,
                 format!("generation {number}: {detail}"),
@@ -425,6 +433,10 @@ fn read_deleted_lists(
 }
 
 pub(crate) fn parse_deleted(packed: &[u8]) -> Result<Vec<Mention>, String> {
+    parse_list(packed, &[])
+}
+
+fn parse_list(packed: &[u8], earlier: &[&str]) -> Result<Vec<Mention>, String> {
     const PAIRS: &str =
         "the list is not a count followed by \"name\",flag pairs with the flag 0 or 1";
     let text = zraw::inflate(packed, MAX_DELETED_TEXT_BYTES)
@@ -464,7 +476,14 @@ pub(crate) fn parse_deleted(packed: &[u8]) -> Result<Vec<Mention>, String> {
     if names.is_empty() {
         return Err("the list holds no name".to_owned());
     }
-    if let Some(at) = names.iter().position(|(name, _)| !is_object_name(name)) {
+    let leftover = |name: &str| {
+        (name == MARKER_NAME && !earlier.is_empty())
+            || matches!(parse_copy(name), Parsed::Copy { generation, .. } if earlier.contains(&generation))
+    };
+    if let Some(at) = names
+        .iter()
+        .position(|(name, _)| !is_object_name(name) && !leftover(name))
+    {
         return Err(format!(
             "name {} of the list is not an object file name (a GUID or GUID.k)",
             at + 1
@@ -472,6 +491,7 @@ pub(crate) fn parse_deleted(packed: &[u8]) -> Result<Vec<Mention>, String> {
     }
     Ok(names
         .into_iter()
+        .filter(|(name, _)| !leftover(name))
         .map(|(name, again)| Mention {
             name: name.to_owned(),
             again,
@@ -580,12 +600,12 @@ fn simulate<'a>(classified: &Classified<'a>, deleted: &[Vec<Mention>]) -> Result
                     format!("generation {number} copies and deletes the same entry"),
                 ));
             }
-            if current.contains_key(name) {
-                if mention.again {
+            if let Some(existing) = current.get(name) {
+                if mention.again && existing.added {
                     return Err(refuse(
                         Refusal::DeletedList,
                         format!(
-                            "generation {number}: name {position} of the deleted list has the flag 0 (a deletion listed again) but an entry of that name exists"
+                            "generation {number}: name {position} of the deleted list has the flag 0 on an entry an earlier generation added"
                         ),
                     ));
                 }

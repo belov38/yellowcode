@@ -281,6 +281,13 @@ impl Out<'_> {
         if root && ns.is_empty() && self.w.lookup_uri("").is_none() {
             self.w.namespace(self.ex, "", "")?;
         }
+        if root && let XdtoData::Object { ty, .. } = d {
+            for (prefix, uri) in super::value_map::root_namespaces(ty) {
+                if self.w.prefix_of(uri).is_none() {
+                    self.w.namespace(self.ex, prefix, uri)?;
+                }
+            }
+        }
         let qn = self.qualified_names(d, depth, &mut gen_n)?;
         if root {
             if ns != NS_XS && self.w.prefix_of(NS_XS).is_none() {

@@ -6,6 +6,7 @@ use brace::{Guid, Node};
 
 use super::binary::{CTX_DESIGNER, DESIGNER_APP};
 use super::call::{self, ClientInfo, MANAGER_CONTEXT};
+use super::cipher::ChannelCipher;
 use super::keyx::{self, ClientKey};
 use super::stream::MessageStream;
 use super::transport::{Fill, NativeOptions, NativeTarget, Server};
@@ -16,18 +17,21 @@ pub(super) struct Profile {
     pub(super) app: &'static str,
     pub(super) worker_context: &'static str,
     pub(super) one_kind: bool,
+    pub(super) guard_worker: bool,
 }
 
 pub(super) const THIN: Profile = Profile {
     app: "1CV8C",
     worker_context: CTX_IB,
     one_kind: false,
+    guard_worker: false,
 };
 
 pub(super) const DESIGNER: Profile = Profile {
     app: DESIGNER_APP,
     worker_context: CTX_DESIGNER,
     one_kind: true,
+    guard_worker: true,
 };
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(60);
@@ -71,6 +75,8 @@ pub(super) struct Dialer {
     pub(super) server_build: Option<String>,
     pub(super) lookup_sleep: fn(Duration),
     pub(super) keyless: bool,
+    worker_named: Option<(String, u16)>,
+    worker_reach: Option<(String, u16)>,
 }
 
 impl Dialer {
@@ -91,6 +97,24 @@ impl Dialer {
             server_build: None,
             lookup_sleep: std::thread::sleep,
             keyless: false,
+            worker_named: None,
+            worker_reach: None,
+        }
+    }
+
+    pub(super) fn designer_reset_hint(&self) -> impl Fn(NativeError) -> NativeError + use<> {
+        let apply = self.profile.guard_worker && self.opts.worker.is_some();
+        let named = self.worker_named.clone();
+        let reach = self.worker_reach.clone();
+        move |e| match (&named, &reach) {
+            (Some((nh, np)), Some((rh, rp))) if apply && is_reset(&e) => {
+                NativeError::WorkerMismatch(format!(
+                    "the worker {rh}:{rp} closed the Designer connection without an answer; it may be the thin \
+                     client's worker, not the Designer's — the manager names {nh}:{np} for the Designer. A Designer \
+                     session aimed at the thin client's worker exits the server (R10)."
+                ))
+            }
+            _ => e,
         }
     }
 
@@ -173,9 +197,10 @@ impl Dialer {
         stream: &mut MessageStream<TcpStream>,
         first_call: &str,
     ) -> Result<Vec<Node>, NativeError> {
+        let asked = self.target.security_level;
         let fill = &mut self.fill;
         let key = ClientKey::generate(&mut |b: &mut [u8]| fill(b))?;
-        stream.send_message(&keyx::request(&key.modulus(), first_call))?;
+        stream.send_message(&keyx::request(&key.modulus(), asked, first_call))?;
         let (pings, signals) = (stream.pings(), stream.signals());
         let answer = stream.read_message()?;
         if keyx::is_empty_answer(&answer) {
@@ -190,7 +215,14 @@ impl Dialer {
                 after: &after,
             }));
         }
-        let (_, reply) = key.open_answer(&answer)?;
+        let (channel, reply) = key.open_answer(&answer)?;
+        if channel.level < asked {
+            return Err(NativeError::SecurityLevel(channel.level, asked));
+        }
+        if channel.level > 0 {
+            let seed = u64::from_le_bytes(self.rand::<8>()?);
+            stream.set_cipher(ChannelCipher::new(&channel, seed)?);
+        }
         call::parse_answer(&reply)
     }
 
@@ -276,6 +308,9 @@ impl Dialer {
             return Ok((stream, answer));
         }
         let why = match self.key_exchange(&mut stream, &text) {
+            Err(NativeError::NoKeyMessage(_)) if self.target.security_level > 0 => {
+                return Err(NativeError::SecurityLevel(0, self.target.security_level));
+            }
             Err(NativeError::NoKeyMessage(why)) => why,
             other => return other.map(|answer| (stream, answer)),
         };
@@ -344,7 +379,10 @@ impl Dialer {
         }
         let found = self.lookup()?;
         let named = self.opts.worker.is_none();
-        let (host, port) = self.opts.worker.clone().unwrap_or(found);
+        let (host, port) = self.worker_target(&found)?;
+        self.worker_named = Some(found.clone());
+        self.worker_reach = Some((host.clone(), port));
+        let reset = self.designer_reset_hint();
         let w = self.open(&host, port).map_err(|e| match e {
             NativeError::Io(io) if named => NativeError::Io(io::Error::new(
                 io.kind(),
@@ -352,7 +390,7 @@ impl Dialer {
                     "{io} (the worker process the manager named; give its address with --worker HOST:PORT)"
                 ),
             )),
-            other => other,
+            other => reset(other),
         })?;
         let client = self.client();
         let (ctx, _) = call::worker_context(&self.target.ib);
@@ -360,7 +398,7 @@ impl Dialer {
         let last = self.kind()?;
         let ticket = ntlm::intro_ticket(&self.opts.os_user);
         let intro = |seq: u32| call::create_instance(seq, &client, &ctx, ctx_id, &ticket, &last);
-        let (mut w, _) = self.first_call(w, &host, port, &intro)?;
+        let (mut w, _) = self.first_call(w, &host, port, &intro).map_err(&reset)?;
         let negotiate = call::create_instance(
             self.next_seq(),
             &client,
@@ -369,7 +407,7 @@ impl Dialer {
             &ntlm::negotiate(),
             &last,
         );
-        Self::text_call(&mut w, &negotiate)?;
+        Self::text_call(&mut w, &negotiate).map_err(&reset)?;
         let mic = self.rand::<16>()?;
         let auth = call::create_instance(
             self.next_seq(),
@@ -379,7 +417,39 @@ impl Dialer {
             &ntlm::authenticate_anonymous(&mic),
             &last,
         );
-        let session = call::created_object(&Self::text_call(&mut w, &auth)?)?;
+        let session = call::created_object(&Self::text_call(&mut w, &auth).map_err(&reset)?)?;
         Ok((w, session))
+    }
+
+    fn worker_target(&self, found: &(String, u16)) -> Result<(String, u16), NativeError> {
+        let Some(w) = &self.opts.worker else {
+            return Ok(found.clone());
+        };
+        if self.profile.guard_worker {
+            let (ch, cp) = w.claimed();
+            if cp != found.1 {
+                return Err(NativeError::WorkerMismatch(format!(
+                    "--worker {ch}:{cp} is not the worker the manager named for the Designer ({}:{}); pass that \
+                     address, or for a tunnel the bound form --worker {}:{}=<reachable host:port>. A Designer \
+                     session aimed at another worker (the thin client's) exits the server (R10).",
+                    found.0, found.1, found.0, found.1
+                )));
+            }
+        }
+        Ok(w.reach())
+    }
+}
+
+fn is_reset(e: &NativeError) -> bool {
+    match e {
+        NativeError::Closed => true,
+        NativeError::Io(io) => matches!(
+            io.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+        ),
+        _ => false,
     }
 }

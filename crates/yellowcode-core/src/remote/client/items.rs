@@ -1,0 +1,1657 @@
+use std::any::Any;
+use std::rc::Rc;
+
+use bsl_prim::{Str, fold_name};
+use bsl_vm::{
+    Arg, CallError, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind,
+    TypeId, Value as VmValue,
+};
+use onec_client::{
+    Coll, FormItem, FormRun, ItemEvent, ItemProp, PropValue, Session, SessionError, Value,
+    tabular::{ListItem, ValueList},
+};
+
+use super::collections;
+use super::values::{arg_value, from_vm, to_vm};
+use super::{Shared, Types, WeakShared, stop};
+
+pub(super) fn is_form_member(folded: &str) -> bool {
+    matches!(
+        folded,
+        "элементы" | "items" | "текущийэлемент" | "currentitem"
+    )
+}
+
+pub(super) const FORM_ITEMS: MemberId = MemberId(u32::MAX - 1);
+pub(super) const FORM_CURRENT: MemberId = MemberId(u32::MAX - 2);
+
+pub(super) fn form_member(name: &str) -> Option<MemberId> {
+    match &*fold_name(name) {
+        "элементы" | "items" => Some(FORM_ITEMS),
+        "текущийэлемент" | "currentitem" => Some(FORM_CURRENT),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ItemTypes {
+    pub(super) all: TypeId,
+    pub(super) item: TypeId,
+    pub(super) list: TypeId,
+    pub(super) rows: TypeId,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ItemsHost {
+    local: Vec<(usize, i64, String, Value)>,
+}
+
+fn shared(w: &WeakShared) -> CallResult<Shared> {
+    w.upgrade().ok_or_else(|| {
+        HostError::text("Сеанс клиента закрыт", "The client session is closed").into()
+    })
+}
+
+fn loaded(ex: &mut Execution, bridge: &Shared, form: usize) -> Result<(), Exception> {
+    let r = {
+        let mut b = bridge.borrow_mut();
+        if b.frm(form).items_loaded() {
+            return Ok(());
+        }
+        match b.form_parts(form) {
+            Some((session, run, _)) => session.form_items(run),
+            None => return Err(stop(ex, "the form of the items is closed", false)),
+        }
+    };
+    r.map_err(|e| {
+        let t = format!("the items of the form were not read (logForm?cmd=elements): {e}");
+        stop(ex, &t, false)
+    })
+}
+
+fn refuse(ex: &mut Execution, what: &str) -> CallError {
+    CallError::Exc(stop(
+        ex,
+        &format!("{what}: not supported on this client (not implemented)"),
+        false,
+    ))
+}
+
+pub(super) fn items_value(bridge: WeakShared, types: Types, form: usize) -> VmValue {
+    VmValue::Object(Rc::new(ItemsObject {
+        bridge,
+        form,
+        types,
+    }))
+}
+
+pub(super) fn item_value(bridge: &WeakShared, form: usize, types: Types, id: i64) -> VmValue {
+    VmValue::Object(Rc::new(ItemObject {
+        bridge: bridge.clone(),
+        form,
+        types,
+        id,
+    }))
+}
+
+pub(super) fn current_item(
+    ex: &mut Execution,
+    bridge: &WeakShared,
+    types: Types,
+    form: usize,
+) -> CallResult<VmValue> {
+    let b = shared(bridge)?;
+    loaded(ex, &b, form)?;
+    let id = b.borrow().frm(form).current().item;
+    Ok(match id {
+        Some(id) if b.borrow().frm(form).item(id).is_some() => item_value(bridge, form, types, id),
+        _ => VmValue::Undefined,
+    })
+}
+
+fn item_of(v: &VmValue) -> Option<i64> {
+    match v {
+        VmValue::Object(o) => o.as_any().downcast_ref::<ItemObject>().map(|i| i.id),
+        _ => None,
+    }
+}
+
+pub(super) fn set_current_item(
+    ex: &mut Execution,
+    bridge: &WeakShared,
+    v: &VmValue,
+    form: usize,
+) -> CallResult<()> {
+    let b = shared(bridge)?;
+    loaded(ex, &b, form)?;
+    let Some(id) = item_of(v) else {
+        return Err(HostError::text(
+            "Неверный тип значения: ожидается элемент формы",
+            "Wrong type: an item of the form is expected",
+        )
+        .into());
+    };
+    b.borrow_mut().frm_mut(form).current_mut().item = Some(id);
+    Ok(())
+}
+
+const ITEMS_FIND: MemberId = MemberId(u32::MAX - 10);
+const ITEMS_COUNT: MemberId = MemberId(u32::MAX - 11);
+const ITEMS_CHANGE: MemberId = MemberId(u32::MAX - 12);
+
+struct ItemsObject {
+    bridge: WeakShared,
+    form: usize,
+    types: Types,
+}
+
+impl ItemsObject {
+    fn ids(&self) -> CallResult<Vec<i64>> {
+        let b = shared(&self.bridge)?;
+        let ids = b
+            .borrow()
+            .frm(self.form)
+            .items()
+            .iter()
+            .map(|i| i.id)
+            .collect();
+        Ok(ids)
+    }
+}
+
+fn item_by_key(
+    ex: &mut Execution,
+    run: &FormRun,
+    ids: &[i64],
+    key: &VmValue,
+) -> CallResult<Option<i64>> {
+    match key {
+        VmValue::String(s) => {
+            let n = s.to_string_lossy();
+            Ok(ids.iter().copied().find(|id| {
+                run.item(*id)
+                    .is_some_and(|i| fold_name(&i.name) == fold_name(&n))
+            }))
+        }
+        VmValue::Number(n) => {
+            let i = n.to_i64().and_then(|i| usize::try_from(i).ok());
+            Ok(i.and_then(|i| ids.get(i).copied()))
+        }
+        _ => Err(CallError::Exc(ex.error(HostError::text(
+            "Неверный тип индекса",
+            "Wrong type of the index",
+        )))),
+    }
+}
+
+impl HostObject for ItemsObject {
+    fn type_id(&self) -> TypeId {
+        self.types.items.all
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        let b = self
+            .bridge
+            .upgrade()
+            .ok_or_else(|| stop(ex, "the client session is closed", false))?;
+        loaded(ex, &b, self.form)?;
+        match &*fold_name(name) {
+            "найти" | "find" => return Ok(Some(ITEMS_FIND)),
+            "количество" | "count" => return Ok(Some(ITEMS_COUNT)),
+            "добавить"
+            | "add"
+            | "удалить"
+            | "delete"
+            | "переместить"
+            | "move"
+            | "вставить"
+            | "insert" => {
+                return Ok(Some(ITEMS_CHANGE));
+            }
+            _ => {}
+        }
+        let at = b
+            .borrow()
+            .frm(self.form)
+            .items()
+            .iter()
+            .position(|i| fold_name(&i.name) == fold_name(name));
+        match at.and_then(|i| u32::try_from(i).ok()) {
+            Some(i) => Ok(Some(MemberId(i))),
+            None => Err(stop(
+                ex,
+                &format!("Элементы.{name}: no such item of the form"),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        Some(match m {
+            ITEMS_FIND => MemberKind::Method {
+                is_function: true,
+                min_args: 1,
+                max_args: Some(1),
+            },
+            ITEMS_COUNT => MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: Some(0),
+            },
+            ITEMS_CHANGE => MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: None,
+            },
+            _ => MemberKind::Property {
+                readable: true,
+                writable: false,
+            },
+        })
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        let ids = self.ids()?;
+        let id = ids
+            .get(m.0 as usize)
+            .copied()
+            .ok_or_else(|| HostError::text("Нет элемента", "No item"))?;
+        Ok(item_value(&self.bridge, self.form, self.types, id))
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(HostError::text(
+            "Поле объекта недоступно для записи",
+            "The field is read only",
+        )
+        .into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        match m {
+            ITEMS_COUNT => Ok(VmValue::Number(bsl_prim::Number::from_i64(
+                i64::try_from(self.ids()?.len()).unwrap_or(i64::MAX),
+            ))),
+            ITEMS_FIND => {
+                let key = arg_value(ex, args.first().unwrap_or(&Arg::Omitted))?;
+                let b = shared(&self.bridge)?;
+                let ids = self.ids()?;
+                let found = item_by_key(ex, b.borrow().frm(self.form), &ids, &key)?;
+                Ok(found.map_or(VmValue::Undefined, |id| {
+                    item_value(&self.bridge, self.form, self.types, id)
+                }))
+            }
+            _ => Err(refuse(
+                ex,
+                "Элементы.Добавить/Удалить/Переместить on the client",
+            )),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &VmValue) -> CallResult<VmValue> {
+        let b = shared(&self.bridge)?;
+        loaded(ex, &b, self.form)?;
+        let ids = self.ids()?;
+        let found = item_by_key(ex, b.borrow().frm(self.form), &ids, key)?;
+        found
+            .map(|id| item_value(&self.bridge, self.form, self.types, id))
+            .ok_or_else(|| HostError::text("Элемент не найден", "No such item").into())
+    }
+    fn iter_len(&self, ex: &mut Execution) -> Option<usize> {
+        let b = self.bridge.upgrade()?;
+        loaded(ex, &b, self.form).ok()?;
+        self.ids().ok().map(|i| i.len())
+    }
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<VmValue> {
+        let id = self
+            .ids()?
+            .get(i)
+            .copied()
+            .ok_or_else(|| HostError::text("Нет элемента", "No item"))?;
+        Ok(item_value(&self.bridge, self.form, self.types, id))
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from("ВсеЭлементыФормы")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Name,
+    Prop(ItemProp),
+    CurrentPage,
+    CurrentRow,
+    CurrentData,
+    Selected,
+    CurrentItem,
+    Parent,
+    Children,
+    Local,
+    RowData,
+    Expand,
+    Collapse,
+    Refresh,
+    Refused,
+}
+
+const MEMBERS: &[(&str, &str, Member)] = &[
+    ("Имя", "name", Member::Name),
+    ("Видимость", "visible", Member::Prop(ItemProp::Visible)),
+    ("Доступность", "enabled", Member::Prop(ItemProp::Enabled)),
+    (
+        "ТолькоПросмотр",
+        "readonly",
+        Member::Prop(ItemProp::ReadOnly),
+    ),
+    ("Заголовок", "title", Member::Prop(ItemProp::Title)),
+    ("Пометка", "check", Member::Prop(ItemProp::Check)),
+    (
+        "СписокВыбора",
+        "choicelist",
+        Member::Prop(ItemProp::ChoiceList),
+    ),
+    ("ОтборСтрок", "rowfilter", Member::Prop(ItemProp::RowFilter)),
+    ("ТекущаяСтраница", "currentpage", Member::CurrentPage),
+    ("ТекущаяСтрока", "currentrow", Member::CurrentRow),
+    ("ТекущиеДанные", "currentdata", Member::CurrentData),
+    ("ВыделенныеСтроки", "selectedrows", Member::Selected),
+    ("ТекущийЭлемент", "currentitem", Member::CurrentItem),
+    ("Родитель", "parent", Member::Parent),
+    ("ПодчиненныеЭлементы", "childitems", Member::Children),
+    ("ДанныеСтроки", "rowdata", Member::RowData),
+    ("Развернуть", "expand", Member::Expand),
+    ("Свернуть", "collapse", Member::Collapse),
+    ("Обновить", "refresh", Member::Refresh),
+    ("КнопкаПоУмолчанию", "defaultbutton", Member::Local),
+    ("ОтображениеСтраниц", "pagesrepresentation", Member::Local),
+    ("ТекстПодвала", "footertext", Member::Local),
+    ("Подсказка", "tooltip", Member::Local),
+    ("ПодсказкаВвода", "inputhint", Member::Local),
+    (
+        "АвтоОтметкаНезаполненного",
+        "automarkincomplete",
+        Member::Local,
+    ),
+    ("ОтметкаНезаполненного", "markincomplete", Member::Local),
+    ("КнопкаОчистки", "clearbutton", Member::Local),
+    ("КнопкаВыбора", "choicebutton", Member::Local),
+    ("КнопкаОткрытия", "openbutton", Member::Local),
+    ("Картинка", "picture", Member::Local),
+    ("Ширина", "width", Member::Local),
+    ("Высота", "height", Member::Local),
+    ("ЦветТекста", "textcolor", Member::Local),
+    ("ЦветФона", "backcolor", Member::Local),
+    ("Шрифт", "font", Member::Local),
+    ("Отображение", "representation", Member::Local),
+    ("Формат", "format", Member::Local),
+    ("Редактирование", "edit", Member::Local),
+    ("ДобавитьСтроку", "addrow", Member::Refused),
+    ("СкопироватьСтроку", "copyrow", Member::Refused),
+    ("ИзменитьСтроку", "changerow", Member::Refused),
+    (
+        "ЗакончитьРедактированиеСтроки",
+        "endeditrow",
+        Member::Refused,
+    ),
+    ("Активизировать", "activate", Member::Refused),
+    (
+        "ПолучитьВыделенныеОбласти",
+        "getselectedareas",
+        Member::Refused,
+    ),
+];
+
+const METHOD_BASE: u32 = 1000;
+
+fn member_of(name: &str) -> Option<(usize, Member)> {
+    let n = fold_name(name);
+    MEMBERS
+        .iter()
+        .position(|(ru, en, _)| fold_name(ru) == n || fold_name(en) == n)
+        .and_then(|i| MEMBERS.get(i).map(|m| (i, m.2)))
+}
+
+fn member_name(i: usize) -> &'static str {
+    MEMBERS.get(i).map_or("", |m| m.0)
+}
+
+fn is_method(m: Member) -> bool {
+    matches!(
+        m,
+        Member::RowData | Member::Expand | Member::Collapse | Member::Refresh | Member::Refused
+    )
+}
+
+pub(super) struct ItemObject {
+    bridge: WeakShared,
+    form: usize,
+    types: Types,
+    pub(super) id: i64,
+}
+
+impl ItemObject {
+    fn item(&self) -> CallResult<FormItem> {
+        let b = shared(&self.bridge)?;
+        let item = b.borrow().frm(self.form).item(self.id).cloned();
+        item.ok_or_else(|| HostError::text("Элемент удален", "The item is deleted").into())
+    }
+
+    fn member(m: MemberId) -> Option<(usize, Member)> {
+        let i = m.0.checked_sub(METHOD_BASE).unwrap_or(m.0) as usize;
+        MEMBERS.get(i).map(|x| (i, x.2))
+    }
+
+    fn collection(&self, run: &FormRun, item: &FormItem) -> Option<Coll> {
+        let path = item.data_path.as_deref()?;
+        collection_of_path(run, path)
+    }
+
+    fn refuse(&self, ex: &mut Execution, what: &str) -> CallError {
+        let name = self.item().map(|i| i.name).unwrap_or_default();
+        refuse(ex, &format!("Элементы.{name}.{what}"))
+    }
+}
+
+pub(super) fn collection_of_path(run: &FormRun, path: &str) -> Option<Coll> {
+    let (head, rest) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path, None),
+    };
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let at = run.attributes().iter().position(|a| {
+        let f = &a.attribute.field;
+        [f.name.as_deref(), f.name_ru.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|n| same(n, head))
+    })?;
+    match rest {
+        None => run.collection(at, None),
+        Some(t) => run.table_collection(at, t),
+    }
+}
+
+fn bool_of(ex: &mut Execution, v: &VmValue, what: &str) -> CallResult<bool> {
+    match v {
+        VmValue::Bool(b) => Ok(*b),
+        _ => Err(CallError::Exc(ex.error(HostError::text(
+            &format!("Неверный тип значения ({what})"),
+            &format!("Wrong type of the value ({what})"),
+        )))),
+    }
+}
+
+fn kept(ex: &mut Execution, v: &VmValue, what: &str) -> CallResult<Value> {
+    from_vm(ex, v).map_err(|e| CallError::Exc(stop(ex, &format!("{what}: {e}"), false)))
+}
+
+fn row_value(v: &Value, types: Types) -> VmValue {
+    to_vm(v, types.server)
+}
+
+fn shown_row(bridge: &WeakShared, form: usize, v: &Value, types: Types) -> VmValue {
+    if let Value::Ref(r) = v
+        && let Some(p) = bridge
+            .upgrade()
+            .and_then(|b| b.borrow().frm(form).presentation_of(r))
+    {
+        return super::values::server_value(types.server, Some(v.clone()), &p);
+    }
+    row_value(v, types)
+}
+
+impl HostObject for ItemObject {
+    fn type_id(&self) -> TypeId {
+        self.types.items.item
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        match member_of(name) {
+            Some((i, m)) => {
+                let i = u32::try_from(i).unwrap_or(u32::MAX);
+                Ok(Some(MemberId(if is_method(m) {
+                    METHOD_BASE + i
+                } else {
+                    i
+                })))
+            }
+            None => {
+                let item = self.item().map(|i| i.name).unwrap_or_default();
+                Err(stop(
+                    ex,
+                    &format!(
+                        "Элементы.{item}.{name}: this property of an item is not supported on this client (not implemented)"
+                    ),
+                    false,
+                ))
+            }
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        let (_, x) = Self::member(m)?;
+        Some(match x {
+            Member::RowData => MemberKind::Method {
+                is_function: true,
+                min_args: 1,
+                max_args: Some(1),
+            },
+            Member::Expand => MemberKind::Method {
+                is_function: false,
+                min_args: 1,
+                max_args: Some(2),
+            },
+            Member::Collapse => MemberKind::Method {
+                is_function: false,
+                min_args: 1,
+                max_args: Some(1),
+            },
+            Member::Refresh => MemberKind::Method {
+                is_function: false,
+                min_args: 0,
+                max_args: Some(0),
+            },
+            Member::Refused => MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: None,
+            },
+            Member::Name
+            | Member::Parent
+            | Member::Children
+            | Member::CurrentData
+            | Member::Selected => MemberKind::Property {
+                readable: true,
+                writable: false,
+            },
+            _ => MemberKind::Property {
+                readable: true,
+                writable: true,
+            },
+        })
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        let Some((i, x)) = Self::member(m) else {
+            return Err(HostError::text("Нет свойства", "No property").into());
+        };
+        let b = shared(&self.bridge)?;
+        let item = self.item()?;
+        let t = self.types;
+        match x {
+            Member::Name => Ok(VmValue::String(Str::from(item.name.as_str()))),
+            Member::Prop(ItemProp::ChoiceList) => Ok(VmValue::Object(Rc::new(ChoiceList {
+                bridge: self.bridge.clone(),
+                form: self.form,
+                types: t,
+                id: self.id,
+            }))),
+            Member::Prop(p) => Ok(match item.prop(p) {
+                PropValue::Bool(v) => VmValue::Bool(v),
+                PropValue::Text(s) => VmValue::String(Str::from(s.unwrap_or_default().as_str())),
+                PropValue::Value(Some(Value::Structure(s))) => {
+                    let plain = bsl_stdlib::new_structure(
+                        s.props()
+                            .iter()
+                            .map(|(k, x)| (k.as_str(), to_vm(x, t.server)))
+                            .collect(),
+                    );
+                    bsl_stdlib::api::new_fixed_structure(ex, &plain)?
+                }
+                PropValue::Value(Some(v)) => row_value(&v, t),
+                PropValue::Value(None) | PropValue::List(_) => VmValue::Undefined,
+            }),
+            Member::CurrentPage => {
+                if item.kind.as_deref() != Some("Pages") {
+                    return Err(self.refuse(
+                        ex,
+                        "ТекущаяСтраница of an item that is not a group of pages",
+                    ));
+                }
+                let guard = b.borrow();
+                let run = guard.frm(self.form);
+                let page = run.current().page(self.id).map(str::to_string);
+                let pages: Vec<&FormItem> = run
+                    .items()
+                    .iter()
+                    .filter(|p| p.parent == Some(self.id) && p.kind.as_deref() == Some("Page"))
+                    .collect();
+                let found = match page {
+                    Some(name) => pages.iter().find(|p| p.name == name),
+                    None => pages.iter().find(|p| p.visible),
+                };
+                Ok(found.map_or(VmValue::Undefined, |p| {
+                    item_value(&self.bridge, self.form, t, p.id)
+                }))
+            }
+            Member::CurrentRow => {
+                let row = b
+                    .borrow()
+                    .frm(self.form)
+                    .current()
+                    .table(self.id)
+                    .and_then(|c| c.row.clone());
+                Ok(row.map_or(VmValue::Undefined, |r| {
+                    shown_row(&self.bridge, self.form, &r, t)
+                }))
+            }
+            Member::CurrentData => {
+                let (row, coll) = {
+                    let guard = b.borrow();
+                    let run = guard.frm(self.form);
+                    (
+                        run.current().table(self.id).and_then(|c| c.row.clone()),
+                        self.collection(run, &item),
+                    )
+                };
+                match (row, coll) {
+                    (None, _) => Ok(VmValue::Undefined),
+                    (Some(r), Some(c)) => {
+                        let Some(id) = row_id(&r) else {
+                            return Ok(VmValue::Undefined);
+                        };
+                        if !b.borrow().frm(self.form).coll_contains(c, id) {
+                            return Ok(VmValue::Undefined);
+                        }
+                        Ok(collections::row_value(&self.bridge, self.form, t, c, id))
+                    }
+                    (Some(r), None) => Ok(VmValue::Object(Rc::new(ListRow {
+                        bridge: self.bridge.clone(),
+                        form: self.form,
+                        types: t,
+                        table: self.id,
+                        name: item.name.clone(),
+                        key: r,
+                    }))),
+                }
+            }
+            Member::Selected => Ok(VmValue::Object(Rc::new(Selected {
+                bridge: self.bridge.clone(),
+                form: self.form,
+                types: t,
+                table: self.id,
+            }))),
+            Member::CurrentItem => {
+                let column = b
+                    .borrow()
+                    .frm(self.form)
+                    .current()
+                    .table(self.id)
+                    .and_then(|c| c.column.clone());
+                let found =
+                    column.and_then(|c| b.borrow().frm(self.form).find_item(&c).map(|i| i.id));
+                Ok(found.map_or(VmValue::Undefined, |id| {
+                    item_value(&self.bridge, self.form, t, id)
+                }))
+            }
+            Member::Parent => Ok(match item.parent {
+                Some(p) if b.borrow().frm(self.form).item(p).is_some() => {
+                    item_value(&self.bridge, self.form, t, p)
+                }
+                _ => VmValue::Undefined,
+            }),
+            Member::Children => Ok(VmValue::Object(Rc::new(Children {
+                bridge: self.bridge.clone(),
+                form: self.form,
+                types: t,
+                parent: self.id,
+            }))),
+            Member::Local => {
+                let name = member_name(i);
+                let v = b
+                    .borrow()
+                    .items
+                    .local
+                    .iter()
+                    .rev()
+                    .find(|(f, id, n, _)| *f == self.form && *id == self.id && n == name)
+                    .map(|(_, _, _, v)| v.clone());
+                match v {
+                    Some(v) => Ok(row_value(&v, t)),
+                    None => Err(self.refuse(
+                        ex,
+                        &format!("{name} (the value the server gave is not read; set by the code it stays on the client)"),
+                    )),
+                }
+            }
+            _ => Err(HostError::text("Нет свойства", "No property").into()),
+        }
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        let Some((i, x)) = Self::member(m) else {
+            return Err(HostError::text("Нет свойства", "No property").into());
+        };
+        let b = shared(&self.bridge)?;
+        let item = self.item()?;
+        let set = |b: &Shared, p: ItemProp, pv: PropValue| -> CallResult<()> {
+            b.borrow_mut()
+                .frm_mut(self.form)
+                .set_item(self.id, p, pv)
+                .map(|_| ())
+                .map_err(|e| HostError::text(&e, &e).into())
+        };
+        match x {
+            Member::Prop(
+                p @ (ItemProp::Visible | ItemProp::Enabled | ItemProp::ReadOnly | ItemProp::Check),
+            ) => {
+                let flag = bool_of(ex, &v, p.name_ru())?;
+                set(&b, p, PropValue::Bool(flag))
+            }
+            Member::Prop(ItemProp::Title) => {
+                let text = match &v {
+                    VmValue::String(s) => s.to_string_lossy(),
+                    VmValue::Undefined => String::new(),
+                    other => match from_vm(ex, other) {
+                        Ok(Value::Number(n)) => n.to_string(),
+                        _ => {
+                            return Err(
+                                self.refuse(ex, "Заголовок of this type (a formatted string)")
+                            );
+                        }
+                    },
+                };
+                set(&b, ItemProp::Title, PropValue::Text(Some(text)))
+            }
+            Member::Prop(ItemProp::RowFilter) => {
+                let value = match kept(ex, &v, "ОтборСтрок")? {
+                    Value::Undefined => None,
+                    Value::Structure(s) => {
+                        let mut fixed = onec_client::Structure::new_fixed();
+                        for (k, x) in s.props() {
+                            fixed
+                                .insert(k, x.clone())
+                                .map_err(|e| HostError::text(&e.to_string(), &e.to_string()))?;
+                        }
+                        Some(Value::Structure(fixed))
+                    }
+                    _ => {
+                        return Err(HostError::text(
+                            "Неверный тип значения (ОтборСтрок): ожидается ФиксированнаяСтруктура",
+                            "Wrong type (ОтборСтрок): a fixed structure is expected",
+                        )
+                        .into());
+                    }
+                };
+                set(&b, ItemProp::RowFilter, PropValue::Value(value))
+            }
+            Member::Prop(ItemProp::ChoiceList) => {
+                let Some(items) = bsl_stdlib::value_list_items(&v) else {
+                    return Err(
+                        self.refuse(ex, "СписокВыбора set to a value that is not a value list")
+                    );
+                };
+                let mut list = ValueList::default();
+                for (x, pres, check) in items {
+                    let x = kept(ex, &x, "СписокВыбора")?;
+                    let mut li = ListItem::new(x);
+                    li.presentation = pres;
+                    li.check = check;
+                    list.push(li)
+                        .map_err(|e| HostError::text(&e.to_string(), &e.to_string()))?;
+                }
+                set(&b, ItemProp::ChoiceList, PropValue::List(list))
+            }
+            Member::CurrentPage => {
+                let Some(page) = item_of(&v) else {
+                    return Err(HostError::text(
+                        "Неверный тип значения: ожидается страница",
+                        "Wrong type: a page is expected",
+                    )
+                    .into());
+                };
+                let name = b.borrow().frm(self.form).item(page).map(|p| p.name.clone());
+                let Some(name) = name else {
+                    return Err(HostError::text("Элемент удален", "The item is deleted").into());
+                };
+                b.borrow_mut()
+                    .frm_mut(self.form)
+                    .current_mut()
+                    .set_page(self.id, name);
+                Ok(())
+            }
+            Member::CurrentRow => {
+                let row = match kept(ex, &v, "ТекущаяСтрока")? {
+                    Value::Undefined => None,
+                    r => Some(r),
+                };
+                let first = first_column(b.borrow().frm(self.form), self.id);
+                let mut bb = b.borrow_mut();
+                let t = bb.frm_mut(self.form).current_mut().table_mut(self.id);
+                t.selected = row.iter().cloned().collect();
+                t.row = row;
+                if t.column.is_none() {
+                    t.column = first;
+                }
+                Ok(())
+            }
+            Member::CurrentItem => {
+                let Some(col) = item_of(&v) else {
+                    return Err(HostError::text(
+                        "Неверный тип значения: ожидается элемент формы",
+                        "Wrong type: an item of the form is expected",
+                    )
+                    .into());
+                };
+                let name = b.borrow().frm(self.form).item(col).map(|c| c.name.clone());
+                b.borrow_mut()
+                    .frm_mut(self.form)
+                    .current_mut()
+                    .table_mut(self.id)
+                    .column = name;
+                Ok(())
+            }
+            Member::Local => {
+                let value = kept(ex, &v, member_name(i))?;
+                let mut bb = b.borrow_mut();
+                bb.items.local.push((
+                    self.form,
+                    self.id,
+                    member_name(i).to_string(),
+                    value.clone(),
+                ));
+                bb.frm_mut(self.form)
+                    .view_mut()
+                    .items
+                    .push(ItemEvent::Changed {
+                        item: item.name.clone(),
+                        property: member_name(i).to_string(),
+                        before: PropValue::Value(None),
+                        after: PropValue::Value(Some(value)),
+                        by_server: false,
+                        sent: false,
+                    });
+                Ok(())
+            }
+            _ => Err(HostError::text(
+                "Поле объекта недоступно для записи",
+                "The field is read only",
+            )
+            .into()),
+        }
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        let Some((i, x)) = Self::member(m) else {
+            return Err(HostError::text("Метод не найден", "No method").into());
+        };
+        let b = shared(&self.bridge)?;
+        let item = self.item()?;
+        let t = self.types;
+        match x {
+            Member::RowData => {
+                let key = arg_value(ex, args.first().unwrap_or(&Arg::Omitted))?;
+                let key = kept(ex, &key, "ДанныеСтроки")?;
+                let coll = self.collection(b.borrow().frm(self.form), &item);
+                let Some(c) = coll else {
+                    return Err(self.refuse(ex, "ДанныеСтроки of a table that shows no collection"));
+                };
+                let found =
+                    row_id(&key).filter(|id| b.borrow().frm(self.form).coll_contains(c, *id));
+                Ok(found.map_or(VmValue::Undefined, |id| {
+                    collections::row_value(&self.bridge, self.form, t, c, id)
+                }))
+            }
+            Member::Expand | Member::Collapse => {
+                let key = arg_value(ex, args.first().unwrap_or(&Arg::Omitted))?;
+                let key = kept(ex, &key, member_name(i))?;
+                let all = match args.get(1) {
+                    Some(a) => {
+                        let v = arg_value(ex, a)?;
+                        matches!(v, VmValue::Bool(true))
+                    }
+                    None => false,
+                };
+                let mut ids = vec![key.clone()];
+                let coll = self.collection(b.borrow().frm(self.form), &item);
+                if all && let (Some(c), Some(id)) = (coll, row_id(&key)) {
+                    let guard = b.borrow();
+                    let run = guard.frm(self.form);
+                    let mut todo = vec![id];
+                    while let Some(n) = todo.pop() {
+                        let kids = run.coll_rows(c, Some(n)).unwrap_or_default();
+                        ids.extend(
+                            kids.iter()
+                                .map(|k| Value::Number(onec_client::Decimal::from_i64(*k))),
+                        );
+                        todo.extend(kids);
+                    }
+                }
+                let mut bb = b.borrow_mut();
+                let tc = bb.frm_mut(self.form).current_mut().table_mut(self.id);
+                if x == Member::Expand {
+                    for k in ids {
+                        if !tc.expanded.contains(&k) {
+                            tc.expanded.push(k);
+                        }
+                    }
+                } else {
+                    tc.expanded.retain(|e| *e != key);
+                }
+                Ok(VmValue::Undefined)
+            }
+            Member::Refresh => {
+                b.borrow_mut()
+                    .frm_mut(self.form)
+                    .view_mut()
+                    .items
+                    .push(ItemEvent::Changed {
+                        item: item.name.clone(),
+                        property: "Обновить()".to_string(),
+                        before: PropValue::Value(None),
+                        after: PropValue::Value(None),
+                        by_server: false,
+                        sent: false,
+                    });
+                Ok(VmValue::Undefined)
+            }
+            _ => Err(self.refuse(ex, &format!("{}()", member_name(i)))),
+        }
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from(self.item()?.name.as_str())))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let o = other.as_any().downcast_ref::<ItemObject>()?;
+        Some(o.id == self.id)
+    }
+}
+
+pub(super) fn row_id(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_str().parse().ok(),
+        _ => None,
+    }
+}
+
+fn first_column(run: &FormRun, table: i64) -> Option<String> {
+    run.items()
+        .iter()
+        .find(|i| i.parent == Some(table) && i.tag == "field")
+        .map(|i| i.name.clone())
+}
+
+struct ChoiceList {
+    bridge: WeakShared,
+    form: usize,
+    types: Types,
+    id: i64,
+}
+
+const LIST_METHODS: &[(&str, &str, bool, u16, u16)] = &[
+    ("количество", "count", true, 0, 0),
+    ("добавить", "add", true, 1, 4),
+    ("очистить", "clear", false, 0, 0),
+    ("выгрузитьзначения", "unloadvalues", true, 0, 0),
+    ("найтипозначению", "findbyvalue", true, 1, 1),
+    ("удалить", "delete", false, 1, 1),
+];
+
+impl ChoiceList {
+    fn list(&self) -> CallResult<ValueList> {
+        let b = shared(&self.bridge)?;
+        let l = b
+            .borrow()
+            .frm(self.form)
+            .item(self.id)
+            .map(|i| i.choice.clone());
+        l.ok_or_else(|| HostError::text("Элемент удален", "The item is deleted").into())
+    }
+
+    fn put(&self, l: ValueList) -> CallResult<()> {
+        let b = shared(&self.bridge)?;
+        let r = b.borrow_mut().frm_mut(self.form).set_item(
+            self.id,
+            ItemProp::ChoiceList,
+            PropValue::List(l),
+        );
+        r.map(|_| ()).map_err(|e| HostError::text(&e, &e).into())
+    }
+}
+
+impl HostObject for ChoiceList {
+    fn type_id(&self) -> TypeId {
+        self.types.items.list
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        let n = fold_name(name);
+        match LIST_METHODS
+            .iter()
+            .position(|(ru, en, ..)| *ru == &*n || *en == &*n)
+        {
+            Some(i) => Ok(Some(MemberId(u32::try_from(i).unwrap_or(u32::MAX)))),
+            None => Err(stop(
+                ex,
+                &format!("СписокВыбора.{name}: not supported on this client (not implemented)"),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        let (_, _, f, min, max) = LIST_METHODS.get(m.0 as usize)?;
+        Some(MemberKind::Method {
+            is_function: *f,
+            min_args: *min,
+            max_args: Some(*max),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        let mut vals = Vec::new();
+        for a in args.iter() {
+            vals.push(arg_value(ex, a)?);
+        }
+        let list = self.list()?;
+        let count = |l: &ValueList| {
+            VmValue::Number(bsl_prim::Number::from_i64(
+                i64::try_from(l.items().len()).unwrap_or(i64::MAX),
+            ))
+        };
+        match LIST_METHODS.get(m.0 as usize).map(|x| x.0) {
+            Some("количество") => Ok(count(&list)),
+            Some("добавить") => {
+                let v = kept(
+                    ex,
+                    vals.first().unwrap_or(&VmValue::Undefined),
+                    "СписокВыбора.Добавить",
+                )?;
+                let mut li = ListItem::new(v);
+                if let Some(VmValue::String(p)) = vals.get(1) {
+                    li.presentation = p.to_string_lossy();
+                }
+                if let Some(VmValue::Bool(c)) = vals.get(2) {
+                    li.check = *c;
+                }
+                if vals
+                    .get(3)
+                    .is_some_and(|p| !matches!(p, VmValue::Undefined))
+                {
+                    return Err(refuse(ex, "СписокВыбора.Добавить with a picture"));
+                }
+                let mut l = list;
+                l.push(li)
+                    .map_err(|e| HostError::text(&e.to_string(), &e.to_string()))?;
+                self.put(l)?;
+                Ok(VmValue::Undefined)
+            }
+            Some("очистить") => {
+                let mut empty = ValueList::default();
+                empty.value_type = list.value_type.clone();
+                self.put(empty)?;
+                Ok(VmValue::Undefined)
+            }
+            Some("выгрузитьзначения") => Ok(bsl_stdlib::new_array(
+                list.items()
+                    .iter()
+                    .map(|i| to_vm(&i.value, self.types.server))
+                    .collect(),
+            )),
+            Some("найтипозначению") => {
+                let v = kept(
+                    ex,
+                    vals.first().unwrap_or(&VmValue::Undefined),
+                    "НайтиПоЗначению",
+                )?;
+                if list.items().iter().any(|i| i.value == v) {
+                    return Err(refuse(
+                        ex,
+                        "СписокВыбора.НайтиПоЗначению of a value in the list (its item)",
+                    ));
+                }
+                Ok(VmValue::Undefined)
+            }
+            _ => Err(refuse(ex, "СписокВыбора.Удалить")),
+        }
+    }
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        None
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from("СписокЗначений")))
+    }
+}
+
+struct Selected {
+    bridge: WeakShared,
+    form: usize,
+    types: Types,
+    table: i64,
+}
+
+const SEL_METHODS: &[(&str, &str, bool, u16, u16)] = &[
+    ("количество", "count", true, 0, 0),
+    ("добавить", "add", false, 1, 1),
+    ("удалить", "delete", false, 1, 1),
+    ("очистить", "clear", false, 0, 0),
+    ("найти", "find", true, 1, 1),
+    ("получить", "get", true, 1, 1),
+];
+
+impl Selected {
+    fn rows(&self) -> CallResult<Vec<Value>> {
+        let b = shared(&self.bridge)?;
+        let r = b
+            .borrow()
+            .frm(self.form)
+            .current()
+            .table(self.table)
+            .map(|t| t.selected.clone())
+            .unwrap_or_default();
+        Ok(r)
+    }
+
+    fn put(&self, rows: Vec<Value>) -> CallResult<()> {
+        let b = shared(&self.bridge)?;
+        b.borrow_mut()
+            .frm_mut(self.form)
+            .current_mut()
+            .table_mut(self.table)
+            .selected = rows;
+        Ok(())
+    }
+}
+
+impl HostObject for Selected {
+    fn type_id(&self) -> TypeId {
+        self.types.items.rows
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        let n = fold_name(name);
+        match SEL_METHODS
+            .iter()
+            .position(|(ru, en, ..)| *ru == &*n || *en == &*n)
+        {
+            Some(i) => Ok(Some(MemberId(u32::try_from(i).unwrap_or(u32::MAX)))),
+            None => Err(stop(
+                ex,
+                &format!("ВыделенныеСтроки.{name}: not supported on this client (not implemented)"),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        let (_, _, f, min, max) = SEL_METHODS.get(m.0 as usize)?;
+        Some(MemberKind::Method {
+            is_function: *f,
+            min_args: *min,
+            max_args: Some(*max),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        let arg = match args.first() {
+            Some(a) => {
+                let v = arg_value(ex, a)?;
+                Some(kept(ex, &v, "ВыделенныеСтроки")?)
+            }
+            None => None,
+        };
+        let mut rows = self.rows()?;
+        let num = |n: usize| {
+            VmValue::Number(bsl_prim::Number::from_i64(
+                i64::try_from(n).unwrap_or(i64::MAX),
+            ))
+        };
+        match SEL_METHODS.get(m.0 as usize).map(|x| x.0) {
+            Some("количество") => Ok(num(rows.len())),
+            Some("добавить") => {
+                if let Some(v) = arg
+                    && !rows.contains(&v)
+                {
+                    rows.push(v);
+                    self.put(rows)?;
+                }
+                Ok(VmValue::Undefined)
+            }
+            Some("удалить") => {
+                if let Some(v) = arg {
+                    rows.retain(|r| *r != v);
+                    self.put(rows)?;
+                }
+                Ok(VmValue::Undefined)
+            }
+            Some("очистить") => {
+                self.put(Vec::new())?;
+                Ok(VmValue::Undefined)
+            }
+            Some("найти") => Ok(arg
+                .and_then(|v| rows.iter().position(|r| *r == v))
+                .map_or(VmValue::Undefined, num)),
+            Some("получить") => {
+                let i = arg
+                    .as_ref()
+                    .and_then(row_id)
+                    .and_then(|i| usize::try_from(i).ok());
+                i.and_then(|i| rows.get(i))
+                    .map(|v| row_value(v, self.types))
+                    .ok_or_else(|| {
+                        HostError::text(
+                            "Индекс находится за границами диапазона",
+                            "Index out of range",
+                        )
+                        .into()
+                    })
+            }
+            _ => Err(HostError::text("Метод не найден", "No method").into()),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &VmValue) -> CallResult<VmValue> {
+        let i = match key {
+            VmValue::Number(n) => n.to_i64().and_then(|i| usize::try_from(i).ok()),
+            _ => None,
+        };
+        let rows = self.rows()?;
+        match i.and_then(|i| rows.get(i)) {
+            Some(v) => Ok(shown_row(&self.bridge, self.form, v, self.types)),
+            None => Err(CallError::Exc(ex.error(HostError::text(
+                "Индекс находится за границами диапазона",
+                "Index out of range",
+            )))),
+        }
+    }
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        self.rows().ok().map(|r| r.len())
+    }
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<VmValue> {
+        let rows = self.rows()?;
+        rows.get(i)
+            .map(|v| shown_row(&self.bridge, self.form, v, self.types))
+            .ok_or_else(|| HostError::text("Нет строки", "No row").into())
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from("Массив")))
+    }
+}
+
+struct Children {
+    bridge: WeakShared,
+    form: usize,
+    types: Types,
+    parent: i64,
+}
+
+impl Children {
+    fn ids(&self) -> CallResult<Vec<i64>> {
+        let b = shared(&self.bridge)?;
+        let ids = b
+            .borrow()
+            .frm(self.form)
+            .items()
+            .iter()
+            .filter(|i| i.parent == Some(self.parent) && !i.predefined)
+            .map(|i| i.id)
+            .collect();
+        Ok(ids)
+    }
+}
+
+impl HostObject for Children {
+    fn type_id(&self) -> TypeId {
+        self.types.items.all
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        match &*fold_name(name) {
+            "найти" | "find" => return Ok(Some(ITEMS_FIND)),
+            "количество" | "count" => return Ok(Some(ITEMS_COUNT)),
+            _ => {}
+        }
+        let ids = self
+            .ids()
+            .map_err(|_| stop(ex, "the client session is closed", false))?;
+        let b = self
+            .bridge
+            .upgrade()
+            .ok_or_else(|| stop(ex, "the client session is closed", false))?;
+        let at = ids.iter().position(|id| {
+            b.borrow()
+                .frm(self.form)
+                .item(*id)
+                .is_some_and(|i| fold_name(&i.name) == fold_name(name))
+        });
+        match at.and_then(|i| u32::try_from(i).ok()) {
+            Some(i) => Ok(Some(MemberId(i))),
+            None => Err(stop(
+                ex,
+                &format!(
+                    "ПодчиненныеЭлементы.{name}: not supported on this client (not implemented)"
+                ),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        Some(match m {
+            ITEMS_FIND => MemberKind::Method {
+                is_function: true,
+                min_args: 1,
+                max_args: Some(1),
+            },
+            ITEMS_COUNT => MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: Some(0),
+            },
+            _ => MemberKind::Property {
+                readable: true,
+                writable: false,
+            },
+        })
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        let id = self
+            .ids()?
+            .get(m.0 as usize)
+            .copied()
+            .ok_or_else(|| HostError::text("Нет элемента", "No item"))?;
+        Ok(item_value(&self.bridge, self.form, self.types, id))
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(HostError::text(
+            "Поле объекта недоступно для записи",
+            "The field is read only",
+        )
+        .into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        let ids = self.ids()?;
+        match m {
+            ITEMS_COUNT => Ok(VmValue::Number(bsl_prim::Number::from_i64(
+                i64::try_from(ids.len()).unwrap_or(i64::MAX),
+            ))),
+            _ => {
+                let key = arg_value(ex, args.first().unwrap_or(&Arg::Omitted))?;
+                let b = shared(&self.bridge)?;
+                let found = item_by_key(ex, b.borrow().frm(self.form), &ids, &key)?;
+                Ok(found.map_or(VmValue::Undefined, |id| {
+                    item_value(&self.bridge, self.form, self.types, id)
+                }))
+            }
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &VmValue) -> CallResult<VmValue> {
+        let ids = self.ids()?;
+        let b = shared(&self.bridge)?;
+        let found = item_by_key(ex, b.borrow().frm(self.form), &ids, key)?;
+        found
+            .map(|id| item_value(&self.bridge, self.form, self.types, id))
+            .ok_or_else(|| HostError::text("Элемент не найден", "No such item").into())
+    }
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        self.ids().ok().map(|i| i.len())
+    }
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<VmValue> {
+        let id = self
+            .ids()?
+            .get(i)
+            .copied()
+            .ok_or_else(|| HostError::text("Нет элемента", "No item"))?;
+        Ok(item_value(&self.bridge, self.form, self.types, id))
+    }
+}
+
+struct ListRow {
+    bridge: WeakShared,
+    form: usize,
+    types: Types,
+    table: i64,
+    name: String,
+    key: Value,
+}
+
+impl ListRow {
+    fn fields(&self) -> Vec<(String, String, Option<Value>)> {
+        self.bridge
+            .upgrade()
+            .and_then(|b| b.borrow().frm(self.form).list_row(self.table, &self.key))
+            .unwrap_or_default()
+    }
+}
+
+const LIST_KEY: MemberId = MemberId(u32::MAX - 1);
+
+impl HostObject for ListRow {
+    fn type_id(&self) -> TypeId {
+        self.types.coll.row
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        let n = fold_name(name);
+        let fields = self.fields();
+        if let Some(i) = fields
+            .iter()
+            .position(|(ru, en, _)| fold_name(ru) == n || fold_name(en) == n)
+        {
+            return Ok(Some(MemberId(u32::try_from(i).unwrap_or(u32::MAX))));
+        }
+        if matches!(&*n, "ссылка" | "ref") {
+            return Ok(Some(LIST_KEY));
+        }
+        Err(stop(
+            ex,
+            &format!(
+                "Элементы.{}.ТекущиеДанные.{name}: {}",
+                self.name,
+                if fields.is_empty() {
+                    "the row of the dynamic list is not in the portion the form opened with (not read on this client)"
+                } else {
+                    "no such field of the rows of the dynamic list"
+                }
+            ),
+            false,
+        ))
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        if m == LIST_KEY {
+            return Ok(shown_row(&self.bridge, self.form, &self.key, self.types));
+        }
+        match self.fields().get(m.0 as usize) {
+            Some((_, _, Some(v))) => Ok(row_value(v, self.types)),
+            Some((ru, _, None)) => Err(CallError::Exc(stop(
+                ex,
+                &format!(
+                    "Элементы.{}.ТекущиеДанные.{ru}: a value of this type is not read by this client",
+                    self.name
+                ),
+                false,
+            ))),
+            None => Err(HostError::text("Нет поля", "No field").into()),
+        }
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(HostError::text(
+            "Поле объекта недоступно для записи",
+            "The field is read only",
+        )
+        .into())
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        Err(refuse(ex, "a method of a row of a dynamic list"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selection {
+    pub table: String,
+    pub current: bool,
+    pub rows: Vec<SelectedRow>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectedRow {
+    Number(Vec<usize>),
+    Ref(onec_client::Ref),
+}
+
+impl Selection {
+    pub fn parse_current(arg: &str) -> Result<Selection, String> {
+        let (table, rows) = split(arg, "--current Таблица=<N|N.M|ссылка>")?;
+        Ok(Selection {
+            table,
+            current: true,
+            rows: vec![row_of(&rows)?],
+        })
+    }
+
+    pub fn parse_select(arg: &str) -> Result<Selection, String> {
+        let (table, rows) = split(arg, "--select Таблица=N,M")?;
+        let rows = rows
+            .split(',')
+            .map(|r| row_of(r.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Selection {
+            table,
+            current: false,
+            rows,
+        })
+    }
+}
+
+fn split(arg: &str, form: &str) -> Result<(String, String), String> {
+    match arg.split_once('=') {
+        Some((t, r)) if !t.trim().is_empty() && !r.trim().is_empty() => {
+            Ok((t.trim().to_string(), r.trim().to_string()))
+        }
+        _ => Err(format!("not a row of a table: {arg:?} ({form})")),
+    }
+}
+
+fn row_of(text: &str) -> Result<SelectedRow, String> {
+    if text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        let path = text
+            .split('.')
+            .map(|n| n.parse::<usize>().ok().filter(|n| *n > 0))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("not a number of a row: {text:?} (1, 2… or 1.2 in a tree)"))?;
+        return Ok(SelectedRow::Number(path));
+    }
+    onec_client::object::parse_ref(text).map(SelectedRow::Ref)
+}
+
+fn selected_value(
+    run: &FormRun,
+    coll: Option<Coll>,
+    table: &str,
+    r: &SelectedRow,
+) -> Result<Value, String> {
+    match (r, coll) {
+        (SelectedRow::Ref(x), None) => Ok(Value::Ref(x.clone())),
+        (SelectedRow::Ref(_), Some(_)) => Err(format!(
+            "{table}: the table shows a collection of the form data, its row is given by its number"
+        )),
+        (SelectedRow::Number(_), None) => Err(format!(
+            "{table}: the table shows no collection of the form data, its row is given by a reference"
+        )),
+        (SelectedRow::Number(path), Some(c)) => {
+            let mut parent = None;
+            let mut id = None;
+            for (depth, n) in path.iter().enumerate() {
+                let rows = run.coll_rows(c, parent)?;
+                let Some(x) = n.checked_sub(1).and_then(|i| rows.get(i)) else {
+                    return Err(format!(
+                        "{table}: no row {} ({} rows at this level)",
+                        path.iter()
+                            .take(depth + 1)
+                            .map(usize::to_string)
+                            .collect::<Vec<_>>()
+                            .join("."),
+                        rows.len()
+                    ));
+                };
+                id = Some(*x);
+                parent = Some(*x);
+                if !run.coll_is_tree(c) && depth > 0 {
+                    return Err(format!("{table}: a table has no nested rows"));
+                }
+            }
+            id.map(|i| Value::Number(onec_client::Decimal::from_i64(i)))
+                .ok_or_else(|| format!("{table}: no row given"))
+        }
+    }
+}
+
+pub(super) fn apply_selection(
+    session: &mut Session,
+    run: &mut FormRun,
+    selections: &[Selection],
+) -> Result<(), SessionError> {
+    if selections.is_empty() {
+        return Ok(());
+    }
+    session.form_items(run)?;
+    let refused = |t: String| SessionError::Form(onec_client::FormError::Refused(t));
+    for s in selections {
+        let item = run
+            .find_item(&s.table)
+            .filter(|i| i.tag == "table")
+            .cloned()
+            .ok_or_else(|| refused(format!("{}: no such table of the form", s.table)))?;
+        let coll = item
+            .data_path
+            .as_deref()
+            .and_then(|p| collection_of_path(run, p));
+        let values = s
+            .rows
+            .iter()
+            .map(|r| selected_value(run, coll, &item.name, r))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(refused)?;
+        let first = first_column(run, item.id);
+        let t = run.current_mut().table_mut(item.id);
+        if s.current {
+            t.row = values.first().cloned();
+            t.selected = values;
+            if t.column.is_none() {
+                t.column = first;
+            }
+        } else {
+            t.selected = values;
+        }
+    }
+    Ok(())
+}

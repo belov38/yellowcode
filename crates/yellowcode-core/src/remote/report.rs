@@ -129,6 +129,9 @@ fn text_lines(view: &ReportView, sheets: &[&ReportSheet]) -> Vec<String> {
             l.push(format!("drilldown: #{} by {}", dd.id, printable(&dd.field)));
         }
     }
+    if let Some(r) = &view.recipe {
+        l.push(recipe_line(r));
+    }
     for c in view.init.iter().chain(&view.calls) {
         l.push(format!(
             "call: {} -> {}",
@@ -179,6 +182,28 @@ fn text_lines(view: &ReportView, sheets: &[&ReportSheet]) -> Vec<String> {
         }
     }
     l
+}
+
+fn recipe_line(r: &onec_client::Recipe) -> String {
+    let params: Vec<String> = r
+        .params
+        .iter()
+        .map(|v| super::values::to_json(v).to_string())
+        .collect();
+    let running = r
+        .poll
+        .running
+        .as_deref()
+        .map_or_else(String::new, |f| format!(" while {f}"));
+    printable(&format!(
+        "recipe: command {} (handler {}): start {}({}), poll {}{running} (idle handler {})",
+        r.command,
+        r.handler,
+        r.start,
+        params.join(", "),
+        r.poll.procedure,
+        r.poll.idle_handler
+    ))
 }
 
 fn variant_text(v: &Variant) -> String {
@@ -472,6 +497,20 @@ fn report_json(view: &ReportView, sheets: &[&ReportSheet], steps: &[Step]) -> Js
     };
     if let Some(c) = &view.init {
         o.insert("init".into(), call_json(c));
+    }
+    if let Some(r) = &view.recipe {
+        o.insert(
+            "recipe".into(),
+            json!({
+                "command": r.command,
+                "handler": r.handler,
+                "start": r.start,
+                "params": r.params.iter().map(super::values::to_json).collect::<Vec<_>>(),
+                "poll": r.poll.procedure,
+                "running": r.poll.running,
+                "idle_handler": r.poll.idle_handler,
+            }),
+        );
     }
     if !view.calls.is_empty() {
         o.insert(

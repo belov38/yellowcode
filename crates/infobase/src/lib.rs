@@ -26,6 +26,7 @@ pub mod restore;
 pub mod seed;
 pub mod service;
 pub mod store1cd;
+pub mod templates;
 
 pub use error::{Error, Result};
 pub use maybe_charged::MaybeCharged;

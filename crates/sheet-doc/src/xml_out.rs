@@ -1,0 +1,233 @@
+use crate::model::{Format, FormatItem, Sheet};
+use std::fmt::Write;
+use std::rc::Rc;
+
+pub type Shown<'a> = &'a dyn Fn(u32, u32) -> Option<String>;
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#xD;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct Tables {
+    formats: Vec<Rc<Format>>,
+    fonts: Vec<String>,
+    lines: Vec<String>,
+}
+
+impl Tables {
+    fn format(&mut self, f: &Rc<Format>) -> usize {
+        if let Some(i) = self
+            .formats
+            .iter()
+            .position(|g| Rc::ptr_eq(g, f) || **g == **f)
+        {
+            return i + 1;
+        }
+        for (_, item) in &f.items {
+            match item {
+                FormatItem::Font(raw) if !self.fonts.contains(raw) => self.fonts.push(raw.clone()),
+                FormatItem::Line(raw) if !self.lines.contains(raw) => self.lines.push(raw.clone()),
+                _ => {}
+            }
+        }
+        self.formats.push(f.clone());
+        self.formats.len()
+    }
+
+    fn write_format(&self, out: &mut String, f: &Format) {
+        out.push_str("<format>");
+        for (name, item) in &f.items {
+            match item {
+                FormatItem::Raw(raw) => out.push_str(raw),
+                FormatItem::Font(raw) => {
+                    let i = self.fonts.iter().position(|x| x == raw).unwrap_or(0);
+                    let _ = write!(out, "<{name}>{i}</{name}>");
+                }
+                FormatItem::Line(raw) => {
+                    let i = self.lines.iter().position(|x| x == raw).unwrap_or(0);
+                    let _ = write!(out, "<{name}>{i}</{name}>");
+                }
+            }
+        }
+        out.push_str("</format>");
+    }
+}
+
+pub fn write(sheet: &Sheet, shown: Shown) -> String {
+    let mut t = Tables::default();
+    let mut body = String::new();
+    if let Some(l) = &sheet.languages {
+        body.push_str(l);
+    }
+    for set in &sheet.columns {
+        if set.id.is_none() && set.size == 0 && set.items.is_empty() && set.default.is_none() {
+            continue;
+        }
+        body.push_str("<columns>");
+        if let Some(id) = &set.id {
+            let _ = write!(body, "<id>{}</id>", esc(id));
+        }
+        let _ = write!(body, "<size>{}</size>", set.size);
+        if let Some(f) = &set.default {
+            let n = t.format(f);
+            let _ = write!(
+                body,
+                "<columnsItem><index>-1</index><column><formatIndex>{n}</formatIndex></column></columnsItem>"
+            );
+        }
+        for (i, f) in &set.items {
+            let n = t.format(f);
+            let _ = write!(
+                body,
+                "<columnsItem><index>{i}</index><column><formatIndex>{n}</formatIndex></column></columnsItem>"
+            );
+        }
+        body.push_str("</columns>");
+    }
+    for (r, row) in &sheet.rows {
+        let _ = write!(body, "<rowsItem><index>{r}</index><row>");
+        if let Some(id) = &row.columns_id {
+            let _ = write!(body, "<columnsID>{}</columnsID>", esc(id));
+        }
+        if let Some(f) = &row.fmt {
+            let n = t.format(f);
+            let _ = write!(body, "<formatIndex>{n}</formatIndex>");
+        }
+        if row.cells.is_empty() && row.fmt.is_none() {
+            body.push_str("<empty>true</empty>");
+        }
+        let mut prev: Option<u32> = None;
+        for (c, cell) in &row.cells {
+            body.push_str("<c>");
+            if prev.map_or(*c != 0, |p| p + 1 != *c) {
+                let _ = write!(body, "<i>{c}</i>");
+            }
+            prev = Some(*c);
+            body.push_str("<c>");
+            if let Some(f) = &cell.fmt {
+                let n = t.format(f);
+                let _ = write!(body, "<f>{n}</f>");
+            }
+            let text = shown(*r, *c);
+            match (&text, cell.text.as_slice()) {
+                (Some(s), _) if !s.is_empty() => {
+                    let _ = write!(body, "<t>{}</t>", esc(s));
+                }
+                (Some(_), _) | (None, []) => {}
+                (None, items) if items.iter().all(|(l, _)| l.is_empty()) => {
+                    let s: String = items.iter().map(|(_, c)| c.as_str()).collect();
+                    let _ = write!(body, "<t>{}</t>", esc(&s));
+                }
+                (None, items) => {
+                    body.push_str("<tl>");
+                    for (l, content) in items {
+                        let _ = write!(
+                            body,
+                            "<v8:item><v8:lang>{}</v8:lang><v8:content>{}</v8:content></v8:item>",
+                            esc(l),
+                            esc(content)
+                        );
+                    }
+                    body.push_str("</tl>");
+                }
+            }
+            if let Some(p) = &cell.parameter {
+                let _ = write!(body, "<parameter>{}</parameter>", esc(p));
+            }
+            if let Some(p) = &cell.detail_parameter {
+                let _ = write!(body, "<detailParameter>{}</detailParameter>", esc(p));
+            }
+            if let Some(p) = &cell.picture_parameter {
+                let _ = write!(body, "<pictureParameter>{}</pictureParameter>", esc(p));
+            }
+            if let Some(v) = &cell.raw_value {
+                body.push_str(v);
+            }
+            body.push_str("</c></c>");
+        }
+        body.push_str("</row></rowsItem>");
+    }
+    let others = |name: &str, out: &mut String| {
+        for (n, raw) in &sheet.other {
+            if n == name {
+                out.push_str(raw);
+            }
+        }
+    };
+    others("drawing", &mut body);
+    if sheet.template_mode {
+        body.push_str("<templateMode>true</templateMode>");
+    }
+    if let Some(f) = &sheet.default_format {
+        let n = t.format(f);
+        let _ = write!(body, "<defaultFormatIndex>{n}</defaultFormatIndex>");
+    }
+    let _ = write!(body, "<height>{}</height>", sheet.height);
+    others("vgRows", &mut body);
+    for m in &sheet.merges {
+        let at = |v: Option<u32>| v.map_or(-1, i64::from);
+        let _ = write!(body, "<merge><r>{}</r><c>{}</c>", at(m.row), at(m.col));
+        if m.width > 0 {
+            let _ = write!(body, "<w>{}</w>", m.width);
+        }
+        if m.height > 0 {
+            let _ = write!(body, "<h>{}</h>", m.height);
+        }
+        body.push_str("</merge>");
+    }
+    for n in &sheet.named {
+        let a = &n.area;
+        let (top, bottom) = if a.has_rows() {
+            (i64::from(a.top), i64::from(a.bottom))
+        } else {
+            (-1, -1)
+        };
+        let (left, right) = if a.has_columns() {
+            (i64::from(a.left), i64::from(a.right))
+        } else {
+            (-1, -1)
+        };
+        let _ = write!(
+            body,
+            "<namedItem xsi:type=\"NamedItemCells\"><name>{}</name><area><type>{}</type><beginRow>{top}</beginRow>\
+             <endRow>{bottom}</endRow><beginColumn>{left}</beginColumn><endColumn>{right}</endColumn>",
+            esc(&n.name),
+            a.kind.xml()
+        );
+        if let Some(id) = &a.columns_id {
+            let _ = write!(body, "<columnsID>{}</columnsID>", esc(id));
+        }
+        body.push_str("</area></namedItem>");
+    }
+    others("namedItem", &mut body);
+    for l in &t.lines {
+        body.push_str(l);
+    }
+    for f in &t.fonts {
+        body.push_str(f);
+    }
+    for f in &t.formats {
+        t.write_format(&mut body, f);
+    }
+    for (n, raw) in &sheet.other {
+        if !matches!(n.as_str(), "drawing" | "vgRows" | "namedItem") {
+            body.push_str(raw);
+        }
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<document {}>{body}</document>",
+        crate::model::NAMESPACES
+    )
+}

@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use crate::answer::{NS_MODULES, NS_VRS, NS_WS, attr, boolean};
 use crate::body;
 use crate::dcs;
-use crate::formdescr::{FormData, FormField, FormTable, NS_UO, Slot, collection_columns};
+use crate::formdescr::{
+    FormData, FormField, FormTable, NS_UO, Slot, collection_columns, tree_columns,
+};
 use crate::info::MemberKind;
 use crate::metadata::MdType;
 use crate::modules::{self, FormMethod, ModuleDef, ModuleId, ModulesError, parse_form_module_ids};
@@ -20,7 +22,13 @@ use crate::write::{
 };
 use crate::xml::{self, escape_attr};
 
+mod coll;
+mod items;
 mod state;
+pub use coll::Coll;
+pub use items::{
+    Current, CurrentView, FormItem, ItemEvent, ItemProp, PropValue, TableCurrent, TableView,
+};
 use state::{FormState, Kind, Place};
 
 const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
@@ -190,7 +198,7 @@ pub struct Called {
     pub messages: Vec<UserMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct FormView {
     pub form_id: String,
     pub names: Vec<String>,
@@ -206,6 +214,8 @@ pub struct FormView {
     pub refused: Option<String>,
     pub not_run: Vec<String>,
     pub warnings: Vec<String>,
+    pub items: Vec<ItemEvent>,
+    pub current: Option<CurrentView>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -676,10 +686,12 @@ fn main_value(n: Node, data: &FormData, types: &[MdType]) -> AttrValue {
     AttrValue::Object { fields, tables }
 }
 
+#[derive(Clone)]
 struct Described {
     attributes: Vec<FormAttribute>,
     data: Option<FormData>,
     collections: HashMap<String, Vec<FormField>>,
+    trees: HashMap<String, Vec<FormField>>,
 }
 
 fn described(descr: &[u8], main_id: Option<&str>) -> Result<Described, SessionError> {
@@ -689,10 +701,12 @@ fn described(descr: &[u8], main_id: Option<&str>) -> Result<Described, SessionEr
         None => FormData::from_answer(descr, &mut Vec::new()).ok(),
     };
     let collections = collection_columns(descr).map_err(ObjectError::from)?;
+    let trees = tree_columns(descr).map_err(ObjectError::from)?;
     Ok(Described {
         attributes,
         data,
         collections,
+        trees,
     })
 }
 
@@ -735,7 +749,9 @@ fn state_of(
         });
         nodes.push(at.map(|i| values[i]));
     }
-    Ok(FormState::from_values(attrs, &nodes, d, types))
+    let mut st = FormState::from_values(attrs, &nodes, d, types);
+    st.dd = ws_children(root, "dd").next().map(items::Dd::read);
+    Ok(st)
 }
 
 type Target<'a> = (usize, Option<(usize, &'a FormField)>, &'a FormField);
@@ -924,7 +940,10 @@ fn pchs_of(
     d: &Described,
     types: &[MdType],
 ) -> Result<(String, Vec<SetValue>), FormError> {
-    if change.set.is_empty() && change.tables.is_empty() {
+    if change.set.is_empty()
+        && change.tables.is_empty()
+        && st.journal.iter().all(|(_, j)| j.is_empty())
+    {
         return Ok((report::EMPTY_PCHS.to_string(), Vec::new()));
     }
     let data = d.data.as_ref();
@@ -1008,7 +1027,7 @@ fn pchs_of(
                 None => c.path,
             },
             old: c.old.map(FormValue::Cell),
-            new: c.new.map(|v| FormValue::Cell(Cell::Value(v))),
+            new: c.new.map(FormValue::Cell),
         }));
         match place {
             (at, Some(ti)) => {
@@ -1016,6 +1035,34 @@ fn pchs_of(
                 let slot = data
                     .and_then(|d| d.layout.iter().position(|s| *s == Slot::Table(ti)))
                     .ok_or_else(|| refused(format!("{}: no slot of the table", t.name)))?;
+                main.push((slot, x));
+            }
+            (at, None) => own.push((at, x)),
+        }
+    }
+    for (key, j) in &st.journal {
+        if j.is_empty() {
+            continue;
+        }
+        let place: Place = (key.attr(), key.table());
+        let table = coll::table_of_key(st, d, *key)
+            .ok_or_else(|| refused("a collection the client code changed is not known"))?;
+        if seen.contains(&place) {
+            return Err(refused(format!(
+                "{}: the client code changed the table, it is not changed again before the call",
+                table.field.display_name()
+            )));
+        }
+        seen.push(place);
+        let (x, n) = coll::journal_xml(st, *key, j, &table, types).map_err(refused)?;
+        ops += n;
+        applied.extend(j.applied().iter().cloned());
+        match place {
+            (at, Some(ti)) => {
+                main_at = Some(at);
+                let slot = data
+                    .and_then(|d| d.layout.iter().position(|s| *s == Slot::Table(ti)))
+                    .ok_or_else(|| refused("no slot of the table the client code changed"))?;
                 main.push((slot, x));
             }
             (at, None) => own.push((at, x)),
@@ -1508,6 +1555,37 @@ pub enum ClientEvent {
         form: usize,
         call: usize,
     },
+    Callback {
+        kind: CallbackKind,
+        procedure: String,
+        module: String,
+    },
+    CallbackFailed {
+        procedure: String,
+        text: String,
+        module: Option<String>,
+        line: Option<u32>,
+    },
+    IdleLeft {
+        procedure: String,
+        module: String,
+        interval_ms: u64,
+        once: bool,
+        due_ms: u64,
+        skipped: bool,
+    },
+    AwaitLeft {
+        procedure: String,
+        module: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackKind {
+    Notify,
+    Queued,
+    Idle { run: u32 },
+    Resumed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1635,6 +1713,10 @@ pub struct FormRun {
     client_text: Option<String>,
     module_name: Option<String>,
     modules: Vec<ModuleDef>,
+    items: Option<items::Items>,
+    early_elchs: Vec<(bool, items::ElemChange)>,
+    conf: String,
+    lists: Vec<crate::dlist::FormListRows>,
     defs: Vec<u8>,
     events: Option<Vec<(FormEvent, String)>>,
     view: FormView,
@@ -1701,6 +1783,10 @@ impl FormRun {
             ),
             None => field.display_name().to_string(),
         })
+    }
+
+    pub fn structure_field(&self, raw: &str, field: &str) -> Result<Value, String> {
+        crate::recipe::raw_structure_field(raw, &crate::report::root_namespaces(&self.form), field)
     }
 
     pub fn method(&self, name: &str) -> Option<&ServerMethod> {
@@ -1882,6 +1968,7 @@ impl<R: RandomSource> Session<R> {
     }
 
     pub fn form_close(&mut self, mut run: FormRun) -> FormView {
+        run.close_items();
         if let Err(e) = self.close_form(&run.opened.fid) {
             run.view
                 .warnings
@@ -1908,7 +1995,7 @@ impl<R: RandomSource> Session<R> {
         }
     }
 
-    fn form_in(
+    pub(crate) fn form_in(
         &mut self,
         (conf, defs): (&str, &[u8]),
         answer: &[u8],
@@ -1981,14 +2068,17 @@ impl<R: RandomSource> Session<R> {
             attributes: st.attrs.clone(),
             methods,
             commands,
-            opening_messages: Vec::new(),
-            calls: Vec::new(),
-            clients: Vec::new(),
-            runs: Vec::new(),
-            refused: None,
-            not_run: Vec::new(),
             warnings,
+            ..FormView::default()
         };
+        let lists = crate::dlist::form_portions(answer, &crate::dlist::TypeIndex::new(&types));
+        let text = xml::value_text(answer);
+        let early_elchs = Document::parse(&text)
+            .map(|doc| items::elchs_of(doc.root_element()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (false, c))
+            .collect();
         Ok(FormRun {
             form,
             opened,
@@ -1999,6 +2089,10 @@ impl<R: RandomSource> Session<R> {
             client_text: full_text,
             module_name,
             modules,
+            items: None,
+            early_elchs,
+            conf: conf.to_string(),
+            lists,
             defs: defs.to_vec(),
             events: None,
             view,
@@ -2055,15 +2149,25 @@ impl<R: RandomSource> Session<R> {
                 let (pchs, set) = pchs_of(change, &run.st, &run.d, &run.types)?;
                 if pchs != report::EMPTY_PCHS {
                     run.st
-                        .apply(&state::request_doc(&pchs), &run.d, &run.types, warnings)?;
+                        .apply_own(&state::request_doc(&pchs), &run.d, &run.types, warnings)?;
                 }
+                let elchs = run
+                    .items
+                    .as_ref()
+                    .map(items::Items::elchs)
+                    .unwrap_or_default();
+                let dd = run.st.dd.as_ref().map(items::Dd::text);
                 let body = report::call_request_dd(
                     &run.form,
                     &method.name,
                     params,
-                    &pchs,
-                    run.st.dd.as_deref(),
+                    &format!("{elchs}{pchs}"),
+                    dd.as_deref(),
                 )?;
+                run.st.journal.clear();
+                if let Some(items) = run.items.as_mut() {
+                    items.take_elchs();
+                }
                 (body, set)
             }
             MethodPlace::ServerWithoutContext => {
@@ -2118,12 +2222,14 @@ impl<R: RandomSource> Session<R> {
                     Ok(c) => c,
                     Err(e) => return CallOutcome::Unknown(e.to_string()),
                 };
-                if method.place == MethodPlace::Server
-                    && let Err(e) = run.st.apply(&xml::value_text(&decoded), d, types, warnings)
-                {
-                    warnings.push(format!(
-                        "the data of the form are not followed after the call: {e}"
-                    ));
+                if method.place == MethodPlace::Server {
+                    let text = xml::value_text(&decoded);
+                    if let Err(e) = run.st.apply(&text, d, types, warnings) {
+                        warnings.push(format!(
+                            "the data of the form are not followed after the call: {e}"
+                        ));
+                    }
+                    run.answer_items(&text, warnings);
                 }
                 CallOutcome::Done { ret, changed }
             }

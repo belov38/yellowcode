@@ -13,14 +13,19 @@ mod assemble;
 pub mod cfe;
 mod config_save;
 pub mod dynamic_update;
+pub mod ext_root;
 pub mod extensions;
+mod main_order;
 
 use std::io::{self, Write};
 
 pub use assemble::write_rows;
-pub use cfe::{CasRowSource, CasTable, CasTables, CfeError, CfeView, write_cfe};
+pub use cfe::{
+    CasRowSource, CasTable, CasTables, CfeEntry, CfeError, CfeView, cfe_len, write_cfe,
+    write_entries,
+};
 pub use config_save::MainRefusal;
-pub use extensions::{Extension, ExtensionsInfoRow, list_extensions};
+pub use extensions::{Extension, ExtensionsInfoRow, ZippedInfo, list_extensions, zipped_info};
 pub use v8cont::V8Time;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +61,15 @@ pub enum View {
     Main,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Storage {
+    #[default]
+    Dbms,
+    File,
+}
+
+pub const FILE_PAGE_DATA: u64 = 0x200 - 55;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid configuration rows: {0}")]
@@ -78,33 +92,90 @@ pub enum Error {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockOrder {
+    Names,
+    Platform,
+    Approximate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    pub dynamic_update: Option<dynamic_update::Summary>,
+    pub block_order: BlockOrder,
+    pub storage: Storage,
+    pub storage_ver: u32,
+}
+
 pub fn write_cf(
     tables: Tables<'_>,
     view: View,
+    storage: Storage,
     source: &mut dyn RowSource,
     out: &mut dyn Write,
-) -> Result<Option<dynamic_update::Summary>, Error> {
+) -> Result<Written, Error> {
     let plan = match view {
         View::Stored => Plan::of(Table::Config, tables.config),
-        View::Database => database(tables.config, source)?,
-        View::Main => config_save::plan(tables, source)?,
+        View::Database => database(tables.config, storage, source)?,
+        View::Main => config_save::plan(tables, storage, source)?,
     };
     let rows: Vec<Row> = plan.entries.iter().map(|entry| entry.row.clone()).collect();
-    write_rows(
+    let saved: Vec<usize> = (0..plan.entries.len())
+        .filter(|&at| {
+            plan.entries
+                .get(at)
+                .is_some_and(|entry| entry.table == Table::ConfigSave)
+        })
+        .collect();
+    let names: Vec<&str> = saved
+        .iter()
+        .filter_map(|&at| rows.get(at).map(|row| row.name.as_str()))
+        .collect();
+    let (first, block_order) = if saved.is_empty() {
+        (Vec::new(), BlockOrder::Names)
+    } else if let Some(order) = main_order::platform_order(&names) {
+        let first = order
+            .iter()
+            .filter_map(|&at| saved.get(at).copied())
+            .collect();
+        (first, BlockOrder::Platform)
+    } else {
+        let mut first = saved;
+        first.sort_by(|&a, &b| {
+            rows.get(a)
+                .map(|r| &r.name)
+                .cmp(&rows.get(b).map(|r| &r.name))
+        });
+        (first, BlockOrder::Approximate)
+    };
+    let extra = plan
+        .entries
+        .iter()
+        .try_fold(0u64, |sum, entry| sum.checked_add(entry.counts))
+        .ok_or(Error::Unsupported("storage_ver beyond u32"))?;
+    let storage_ver = assemble::write_rows_placed(
         &rows,
+        &first,
+        extra,
         &mut Placed {
             source,
             entries: &plan.entries,
         },
         out,
     )?;
-    Ok(plan.summary)
+    Ok(Written {
+        dynamic_update: plan.summary,
+        block_order,
+        storage,
+        storage_ver,
+    })
 }
 
 struct Entry {
     row: Row,
     table: Table,
     index: usize,
+    counts: u64,
 }
 
 struct Plan {
@@ -122,6 +193,7 @@ impl Plan {
                     row: row.clone(),
                     table,
                     index,
+                    counts: 0,
                 })
                 .collect(),
             summary: None,
@@ -129,7 +201,7 @@ impl Plan {
     }
 }
 
-fn database(config: &[Row], source: &mut dyn RowSource) -> Result<Plan, Error> {
+fn database(config: &[Row], storage: Storage, source: &mut dyn RowSource) -> Result<Plan, Error> {
     let described: Vec<dynamic_update::Entry<'_>> = config
         .iter()
         .map(|row| dynamic_update::Entry {
@@ -152,10 +224,27 @@ fn database(config: &[Row], source: &mut dyn RowSource) -> Result<Plan, Error> {
             row.name.clone_from(name);
         }
         row.size = data.size;
+        let counts = if placed.name.is_some() {
+            match storage {
+                Storage::Dbms => 0,
+                Storage::File => 1,
+            }
+        } else if placed.meta == placed.data {
+            0
+        } else {
+            let counted = match storage {
+                Storage::Dbms => true,
+                Storage::File => {
+                    meta.size > FILE_PAGE_DATA || differs(source, config, placed.meta, placed.data)?
+                }
+            };
+            if counted { 2 } else { 0 }
+        };
         entries.push(Entry {
             row,
             table: Table::Config,
             index: placed.data,
+            counts,
         });
     }
     Ok(Plan {
@@ -189,6 +278,62 @@ fn read_row(
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
     }
     Ok(bounded.bytes)
+}
+
+fn differs(source: &mut dyn RowSource, config: &[Row], a: usize, b: usize) -> io::Result<bool> {
+    let (Some(left), Some(right)) = (config.get(a), config.get(b)) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "entry index"));
+    };
+    if left.size != right.size {
+        return Ok(true);
+    }
+    let expected = read_row(source, config, Table::Config, a)?;
+    let mut compare = Compare {
+        expected: &expected,
+        at: 0,
+        equal: true,
+    };
+    source
+        .write_row(Table::Config, b, &mut compare)
+        .map_err(|error| match error {
+            v8cont::Error::Io(error) => error,
+            v8cont::Error::LayoutMismatch(_) => io::Error::from(io::ErrorKind::UnexpectedEof),
+            other => io::Error::other(other),
+        })?;
+    if compare.at != expected.len() {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    Ok(!compare.equal)
+}
+
+struct Compare<'a> {
+    expected: &'a [u8],
+    at: usize,
+    equal: bool,
+}
+
+impl Write for Compare<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let end = self
+            .at
+            .checked_add(buf.len())
+            .filter(|&end| end <= self.expected.len())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a row source wrote more than the size of its row",
+                )
+            })?;
+        if self.expected.get(self.at..end) != Some(buf) {
+            self.equal = false;
+        }
+        self.at = end;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 struct Bounded {

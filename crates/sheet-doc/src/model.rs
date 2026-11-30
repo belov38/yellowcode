@@ -1,0 +1,755 @@
+use bsl_vm::Value;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormatItem {
+    Raw(String),
+    Font(String),
+    Line(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Format {
+    pub items: Vec<(String, FormatItem)>,
+}
+
+impl Format {
+    fn raw(&self, name: &str) -> Option<&str> {
+        self.items.iter().find_map(|(n, i)| match i {
+            FormatItem::Raw(s) if n == name => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn text(&self, name: &str) -> Option<String> {
+        let xml = wrap(self.raw(name)?);
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let e = doc.root_element().first_element_child()?;
+        Some(e.text().unwrap_or_default().to_owned())
+    }
+
+    pub fn fill_type(&self) -> String {
+        self.text("fillType").unwrap_or_else(|| "Text".into())
+    }
+
+    pub fn format_string(&self) -> Option<String> {
+        let xml = wrap(self.raw("format")?);
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let e = doc.root_element().first_element_child()?;
+        local_text_of(e).into_iter().next().map(|(_, c)| c)
+    }
+
+    pub fn font(&self) -> Option<&str> {
+        self.items.iter().find_map(|(n, i)| match i {
+            FormatItem::Font(s) if n == "font" => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn set_raw(&mut self, name: &str, xml: String) {
+        match self.items.iter_mut().find(|(n, _)| n == name) {
+            Some(slot) => slot.1 = FormatItem::Raw(xml),
+            None => self.items.push((name.to_owned(), FormatItem::Raw(xml))),
+        }
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.items.retain(|(n, _)| n != name);
+    }
+}
+
+pub(crate) const NAMESPACES: &str = "xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
+     xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
+     xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
+     xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
+
+pub(crate) fn wrap(fragment: &str) -> String {
+    format!("<w {NAMESPACES}>{fragment}</w>")
+}
+
+pub(crate) fn local_text_of(e: roxmltree::Node) -> Vec<(String, String)> {
+    e.children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "item")
+        .map(|item| {
+            let part = |name: &str| {
+                item.children()
+                    .find(|n| n.is_element() && n.tag_name().name() == name)
+                    .and_then(|n| n.text())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            (part("lang"), part("content"))
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Cell {
+    pub fmt: Option<Rc<Format>>,
+    pub text: Vec<(String, String)>,
+    pub parameter: Option<String>,
+    pub detail_parameter: Option<String>,
+    pub picture_parameter: Option<String>,
+    pub values: Vec<(String, Value)>,
+    pub details: Value,
+    pub shown: Option<String>,
+    pub raw_value: Option<String>,
+    pub props: Vec<(&'static str, Value)>,
+}
+
+impl Cell {
+    pub fn plain_text(&self) -> String {
+        self.text
+            .iter()
+            .find(|(l, _)| l == "ru")
+            .or_else(|| self.text.first())
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn fill_type(&self) -> String {
+        self.fmt
+            .as_ref()
+            .map_or_else(|| "Text".into(), |f| f.fill_type())
+    }
+
+    pub fn param_names(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let fill = self.fill_type();
+        if fill == "Parameter" {
+            out.extend(self.parameter.clone());
+        }
+        if fill == "Template" {
+            out.extend(template_names(&self.plain_text()));
+        }
+        out.extend(self.detail_parameter.clone());
+        out.extend(self.picture_parameter.clone());
+        out
+    }
+
+    pub fn value_of(&self, name: &str) -> Option<&Value> {
+        let key = bsl_prim::fold_name(name);
+        self.values
+            .iter()
+            .find(|(n, _)| bsl_prim::fold_name(n) == key)
+            .map(|(_, v)| v)
+    }
+
+    pub fn set_value(&mut self, name: &str, v: Value) {
+        let key = bsl_prim::fold_name(name);
+        match self
+            .values
+            .iter_mut()
+            .find(|(n, _)| bsl_prim::fold_name(n) == key)
+        {
+            Some(slot) => slot.1 = v,
+            None => self.values.push((name.to_owned(), v)),
+        }
+    }
+
+    pub fn prop(&self, en: &str) -> Option<&Value> {
+        self.props.iter().find(|(n, _)| *n == en).map(|(_, v)| v)
+    }
+
+    pub fn set_prop(&mut self, en: &'static str, v: Value) {
+        match self.props.iter_mut().find(|(n, _)| *n == en) {
+            Some(slot) => slot.1 = v,
+            None => self.props.push((en, v)),
+        }
+    }
+
+    pub fn fmt_mut(&mut self) -> &mut Format {
+        Rc::make_mut(self.fmt.get_or_insert_with(Default::default))
+    }
+}
+
+pub fn template_names(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in text.split('[').skip(1) {
+        let Some((name, _)) = part.split_once(']') else {
+            continue;
+        };
+        let name = name.trim();
+        let key = bsl_prim::fold_name(name);
+        if !name.is_empty() && !out.iter().any(|n| bsl_prim::fold_name(n) == key) {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Row {
+    pub fmt: Option<Rc<Format>>,
+    pub columns_id: Option<String>,
+    pub cells: BTreeMap<u32, Cell>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnSet {
+    pub id: Option<String>,
+    pub size: u32,
+    pub items: BTreeMap<u32, Rc<Format>>,
+    pub default: Option<Rc<Format>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Rect,
+    Rows,
+    Columns,
+    Table,
+}
+
+impl Kind {
+    pub fn xml(self) -> &'static str {
+        match self {
+            Kind::Rect => "Rectangle",
+            Kind::Rows => "Rows",
+            Kind::Columns => "Columns",
+            Kind::Table => "Table",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub kind: Kind,
+    pub top: u32,
+    pub bottom: u32,
+    pub left: u32,
+    pub right: u32,
+    pub columns_id: Option<String>,
+}
+
+impl Area {
+    pub fn rect(top: u32, left: u32, bottom: u32, right: u32) -> Area {
+        Area {
+            kind: Kind::Rect,
+            top,
+            bottom,
+            left,
+            right,
+            columns_id: None,
+        }
+    }
+
+    pub fn rows(top: u32, bottom: u32) -> Area {
+        Area {
+            kind: Kind::Rows,
+            top,
+            bottom,
+            left: 0,
+            right: 0,
+            columns_id: None,
+        }
+    }
+
+    pub fn columns(left: u32, right: u32) -> Area {
+        Area {
+            kind: Kind::Columns,
+            top: 0,
+            bottom: 0,
+            left,
+            right,
+            columns_id: None,
+        }
+    }
+
+    pub fn table() -> Area {
+        Area {
+            kind: Kind::Table,
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: 0,
+            columns_id: None,
+        }
+    }
+
+    pub fn has_rows(&self) -> bool {
+        matches!(self.kind, Kind::Rect | Kind::Rows)
+    }
+
+    pub fn has_columns(&self) -> bool {
+        matches!(self.kind, Kind::Rect | Kind::Columns)
+    }
+
+    fn row_in(&self, r: u32) -> bool {
+        !self.has_rows() || (self.top..=self.bottom).contains(&r)
+    }
+
+    fn col_in(&self, c: u32) -> bool {
+        !self.has_columns() || (self.left..=self.right).contains(&c)
+    }
+
+    pub fn contains(&self, other: &Area) -> bool {
+        let rows = !self.has_rows()
+            || (other.has_rows() && self.top <= other.top && other.bottom <= self.bottom);
+        let cols = !self.has_columns()
+            || (other.has_columns() && self.left <= other.left && other.right <= self.right);
+        rows && cols
+    }
+
+    pub fn intersect(&self, other: &Area) -> Option<Area> {
+        let (top, bottom, has_rows) = match (self.has_rows(), other.has_rows()) {
+            (true, true) => (self.top.max(other.top), self.bottom.min(other.bottom), true),
+            (true, false) => (self.top, self.bottom, true),
+            (false, true) => (other.top, other.bottom, true),
+            (false, false) => (0, 0, false),
+        };
+        let (left, right, has_cols) = match (self.has_columns(), other.has_columns()) {
+            (true, true) => (self.left.max(other.left), self.right.min(other.right), true),
+            (true, false) => (self.left, self.right, true),
+            (false, true) => (other.left, other.right, true),
+            (false, false) => (0, 0, false),
+        };
+        if (has_rows && top > bottom) || (has_cols && left > right) {
+            return None;
+        }
+        let kind = match (has_rows, has_cols) {
+            (true, true) => Kind::Rect,
+            (true, false) => Kind::Rows,
+            (false, true) => Kind::Columns,
+            (false, false) => Kind::Table,
+        };
+        Some(Area {
+            kind,
+            top,
+            bottom,
+            left,
+            right,
+            columns_id: self.columns_id.clone().or_else(|| other.columns_id.clone()),
+        })
+    }
+
+    fn shifted(&self, rows: u32, cols: u32) -> Area {
+        let mut a = self.clone();
+        if a.has_rows() {
+            a.top = a.top.saturating_add(rows);
+            a.bottom = a.bottom.saturating_add(rows);
+        }
+        if a.has_columns() {
+            a.left = a.left.saturating_add(cols);
+            a.right = a.right.saturating_add(cols);
+        }
+        a
+    }
+}
+
+pub fn parse_address(s: &str) -> Option<Area> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let (a, b) = match s.split_once(':') {
+        Some((a, b)) => (a.to_owned(), Some(b.to_owned())),
+        None => (s, None),
+    };
+    let first = parse_point(&a)?;
+    let second = match b {
+        Some(b) => parse_point(&b)?,
+        None => first,
+    };
+    let one = |n: u32| n.saturating_sub(1);
+    match (first, second) {
+        ((Some(r1), Some(c1)), (Some(r2), Some(c2))) => Some(Area::rect(
+            one(r1.min(r2)),
+            one(c1.min(c2)),
+            one(r1.max(r2)),
+            one(c1.max(c2)),
+        )),
+        ((Some(r1), None), (Some(r2), None)) => Some(Area::rows(one(r1.min(r2)), one(r1.max(r2)))),
+        ((None, Some(c1)), (None, Some(c2))) => {
+            Some(Area::columns(one(c1.min(c2)), one(c1.max(c2))))
+        }
+        _ => None,
+    }
+}
+
+type Point = (Option<u32>, Option<u32>);
+
+fn parse_point(s: &str) -> Option<Point> {
+    let mut row = None;
+    let mut col = None;
+    let mut chars = s.chars().peekable();
+    let mut seen = false;
+    while let Some(c) = chars.next() {
+        let is_row = matches!(c, 'R' | 'r');
+        let is_col = matches!(c, 'C' | 'c');
+        if !is_row && !is_col {
+            return None;
+        }
+        let mut digits = String::new();
+        while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+            digits.push(d);
+            chars.next();
+        }
+        let n: u32 = digits.parse().ok()?;
+        let n = n.max(1);
+        if is_row && row.is_none() && col.is_none() {
+            row = Some(n);
+        } else if is_col && col.is_none() {
+            col = Some(n);
+        } else {
+            return None;
+        }
+        seen = true;
+    }
+    seen.then_some((row, col))
+}
+
+#[derive(Clone, Debug)]
+pub struct Named {
+    pub name: String,
+    pub area: Area,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Merge {
+    pub row: Option<u32>,
+    pub col: Option<u32>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Sheet {
+    pub languages: Option<String>,
+    pub columns: Vec<ColumnSet>,
+    pub rows: BTreeMap<u32, Row>,
+    pub height: u32,
+    pub template_mode: bool,
+    pub default_format: Option<Rc<Format>>,
+    pub named: Vec<Named>,
+    pub merges: Vec<Merge>,
+    pub other: Vec<(String, String)>,
+    pub cursor: (u32, u32),
+}
+
+impl Sheet {
+    pub fn default_columns(&self) -> Option<&ColumnSet> {
+        self.columns.first().filter(|c| c.id.is_none())
+    }
+
+    fn column_set(&self, id: Option<&str>) -> Option<&ColumnSet> {
+        match id {
+            None => self.default_columns(),
+            Some(id) => self.columns.iter().find(|c| c.id.as_deref() == Some(id)),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        let cells = self
+            .rows
+            .values()
+            .filter_map(|r| r.cells.keys().next_back())
+            .map(|c| c.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        cells.max(self.default_columns().map_or(0, |c| c.size))
+    }
+
+    pub fn find_named(&self, name: &str) -> Option<&Named> {
+        let key = bsl_prim::fold_name(name.trim());
+        self.named
+            .iter()
+            .find(|n| bsl_prim::fold_name(&n.name) == key)
+    }
+
+    pub fn resolve(&self, name: &str) -> Option<(Area, String)> {
+        if let Some((a, b)) = name.split_once('|') {
+            let (a, _) = self.resolve(a)?;
+            let (b, _) = self.resolve(b)?;
+            return Some((a.intersect(&b)?, String::new()));
+        }
+        if let Some(n) = self.find_named(name) {
+            return Some((n.area.clone(), n.name.clone()));
+        }
+        parse_address(name).map(|a| (a, String::new()))
+    }
+
+    pub fn cell(&self, r: u32, c: u32) -> Option<&Cell> {
+        self.rows.get(&r)?.cells.get(&c)
+    }
+
+    pub fn cell_mut(&mut self, r: u32, c: u32) -> &mut Cell {
+        self.height = self.height.max(r.saturating_add(1));
+        self.rows.entry(r).or_default().cells.entry(c).or_default()
+    }
+
+    pub fn cells_in(&self, a: &Area) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for (r, row) in &self.rows {
+            if !a.row_in(*r) {
+                continue;
+            }
+            for c in row.cells.keys() {
+                if a.col_in(*c) {
+                    out.push((*r, *c));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn first_cell(&self, a: &Area) -> (u32, u32) {
+        let r = if a.has_rows() { a.top } else { 0 };
+        let c = if a.has_columns() { a.left } else { 0 };
+        (r, c)
+    }
+
+    pub fn write_targets(&self, a: &Area) -> Vec<(u32, u32)> {
+        if a.kind == Kind::Rect {
+            let mut out = Vec::new();
+            for r in a.top..=a.bottom {
+                for c in a.left..=a.right {
+                    out.push((r, c));
+                }
+            }
+            out
+        } else {
+            self.cells_in(a)
+        }
+    }
+
+    pub fn param_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for row in self.rows.values() {
+            for cell in row.cells.values() {
+                for name in cell.param_names() {
+                    let key = bsl_prim::fold_name(&name);
+                    if !out.iter().any(|n| bsl_prim::fold_name(n) == key) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_param(&mut self, name: &str, v: &Value) {
+        let key = bsl_prim::fold_name(name);
+        for row in self.rows.values_mut() {
+            for cell in row.cells.values_mut() {
+                if cell
+                    .param_names()
+                    .iter()
+                    .any(|n| bsl_prim::fold_name(n) == key)
+                {
+                    cell.set_value(name, v.clone());
+                }
+            }
+        }
+    }
+
+    pub fn param(&self, name: &str) -> Value {
+        let key = bsl_prim::fold_name(name);
+        for row in self.rows.values() {
+            for cell in row.cells.values() {
+                if cell
+                    .param_names()
+                    .iter()
+                    .any(|n| bsl_prim::fold_name(n) == key)
+                {
+                    return cell.value_of(name).cloned().unwrap_or(Value::Undefined);
+                }
+            }
+        }
+        Value::Undefined
+    }
+
+    pub fn extract(&self, a: &Area) -> Sheet {
+        let height = if a.has_rows() {
+            a.bottom.saturating_sub(a.top).saturating_add(1)
+        } else {
+            self.height
+        };
+        let (dr, dc) = (
+            if a.has_rows() { a.top } else { 0 },
+            if a.has_columns() { a.left } else { 0 },
+        );
+        let mut out = Sheet {
+            languages: self.languages.clone(),
+            height,
+            template_mode: self.template_mode,
+            default_format: self.default_format.clone(),
+            ..Sheet::default()
+        };
+        if a.has_columns() {
+            let set = self.column_set(a.columns_id.as_deref());
+            let mut cs = ColumnSet {
+                id: None,
+                size: a.right.saturating_sub(a.left).saturating_add(1),
+                items: BTreeMap::new(),
+                default: set.and_then(|s| s.default.clone()),
+            };
+            if let Some(set) = set {
+                for (c, f) in set.items.range(a.left..=a.right) {
+                    cs.items.insert(c - dc, f.clone());
+                }
+            }
+            out.columns.push(cs);
+        } else {
+            out.columns = self.columns.clone();
+        }
+        for (r, row) in &self.rows {
+            if !a.row_in(*r) {
+                continue;
+            }
+            let mut nr = Row {
+                fmt: row.fmt.clone(),
+                columns_id: if a.has_columns() {
+                    None
+                } else {
+                    row.columns_id.clone()
+                },
+                cells: BTreeMap::new(),
+            };
+            for (c, cell) in &row.cells {
+                if a.col_in(*c) {
+                    nr.cells.insert(c - dc, cell.clone());
+                }
+            }
+            out.rows.insert(r - dr, nr);
+        }
+        for n in &self.named {
+            if a.contains(&n.area) {
+                let mut area = n.area.clone();
+                if area.has_rows() {
+                    area.top -= dr;
+                    area.bottom -= dr;
+                }
+                if area.has_columns() {
+                    area.left -= dc;
+                    area.right -= dc;
+                    if a.has_columns() {
+                        area.columns_id = None;
+                    }
+                }
+                out.named.push(Named {
+                    name: n.name.clone(),
+                    area,
+                });
+            }
+        }
+        for m in &self.merges {
+            let rows = m
+                .row
+                .map_or(!a.has_rows(), |r| a.row_in(r) && a.row_in(r + m.height));
+            let cols = m
+                .col
+                .map_or(!a.has_columns(), |c| a.col_in(c) && a.col_in(c + m.width));
+            if rows && cols {
+                out.merges.push(Merge {
+                    row: m.row.map(|r| r - dr),
+                    col: m.col.map(|c| c - dc),
+                    ..*m
+                });
+            }
+        }
+        out
+    }
+
+    fn adopt_columns(&mut self, set: &ColumnSet) -> Option<String> {
+        let same = |a: &ColumnSet, b: &ColumnSet| {
+            a.size == b.size && a.items == b.items && a.default == b.default
+        };
+        match self.columns.first() {
+            Some(d) if d.id.is_none() && same(d, set) => return None,
+            None if self.rows.is_empty() => {
+                self.columns.push(ColumnSet {
+                    id: None,
+                    ..set.clone()
+                });
+                return None;
+            }
+            _ => {}
+        }
+        if let Some(found) = self
+            .columns
+            .iter()
+            .filter(|c| c.id.is_some())
+            .find(|c| same(c, set))
+        {
+            return found.id.clone();
+        }
+        let id = match &set.id {
+            Some(id) if !self.columns.iter().any(|c| c.id.as_ref() == Some(id)) => id.clone(),
+            _ => new_set_id(self.columns.len()),
+        };
+        if self.columns.first().is_none_or(|c| c.id.is_some()) {
+            self.columns.insert(0, ColumnSet::default());
+        }
+        self.columns.push(ColumnSet {
+            id: Some(id.clone()),
+            ..set.clone()
+        });
+        Some(id)
+    }
+
+    pub fn place(&mut self, src: &Sheet, top: u32, left: u32, columns: bool) -> Area {
+        let mut ids: Vec<(Option<String>, Option<String>)> = Vec::new();
+        if columns {
+            for set in &src.columns {
+                let id = self.adopt_columns(set);
+                ids.push((set.id.clone(), id));
+            }
+        }
+        let src_default = src.default_columns().is_some();
+        for (r, row) in &src.rows {
+            let target = self.rows.entry(top + r).or_default();
+            if columns {
+                target.fmt = row.fmt.clone();
+                let key = row.columns_id.clone();
+                target.columns_id = if key.is_none() && !src_default {
+                    None
+                } else {
+                    ids.iter()
+                        .find(|(k, _)| *k == key)
+                        .and_then(|(_, v)| v.clone())
+                };
+            }
+            for (c, cell) in &row.cells {
+                target.cells.insert(left + c, cell.clone());
+            }
+        }
+        for n in &src.named {
+            let area = n.area.shifted(top, left);
+            let area = Area {
+                columns_id: area.columns_id.as_ref().and_then(|k| {
+                    ids.iter()
+                        .find(|(s, _)| s.as_ref() == Some(k))
+                        .and_then(|(_, v)| v.clone())
+                }),
+                ..area
+            };
+            let key = bsl_prim::fold_name(&n.name);
+            self.named.retain(|m| bsl_prim::fold_name(&m.name) != key);
+            self.named.push(Named {
+                name: n.name.clone(),
+                area,
+            });
+        }
+        for m in &src.merges {
+            self.merges.push(Merge {
+                row: m.row.map(|r| r + top),
+                col: m.col.map(|c| c + left),
+                ..*m
+            });
+        }
+        let h = src.height.max(1);
+        let w = src.width().max(1);
+        self.height = self.height.max(top + h);
+        Area::rect(top, left, top + h - 1, left + w - 1)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Sheet {
+            languages: self.languages.take(),
+            ..Sheet::default()
+        };
+    }
+}
+
+fn new_set_id(n: usize) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}

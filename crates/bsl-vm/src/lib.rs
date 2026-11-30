@@ -5,17 +5,20 @@
 #![forbid(unsafe_code)]
 
 mod access;
+pub mod coverage;
 pub mod error;
 mod exec;
 mod fragment;
 pub mod fs;
 pub mod global;
 pub mod host;
+pub mod intercept;
 mod lang;
 mod module;
 pub mod object;
 pub mod ops;
 pub mod place;
+mod promise;
 pub mod registry;
 mod retained_workspace;
 mod reuse;
@@ -27,6 +30,7 @@ pub use session_graph::{SessionExport, SessionImports, SessionObject, session_sh
 pub mod types;
 pub mod value;
 
+pub use coverage::{CoverageSink, QueryHit, UnitCoverage};
 pub use error::{
     Category, CategorySet, Cause, ErrorInfo, ErrorWireIdentity, ErrorWireIdentityParts,
     ErrorWireMetadata, Exception, FatalError, FatalKind, HostError, MsgKey, MsgRef, StackEntry,
@@ -36,11 +40,13 @@ pub use host::{
     AppHost, AppSerializer, AppXdto, AppXdtoProp, AppXdtoValue, ExecFlags, GuardedOp,
     IbRegionalSettings, ModuleContext, ModuleInstanceRef, ModuleRef, ReuseStore, SessionEnv,
 };
-pub use lang::{error_info_of, error_info_value};
+pub use intercept::{InterceptKind, Interceptor, Layer, LayerError};
+pub use lang::{category_value, error_info_of, error_info_value};
 pub use module::module_init_error;
 pub use object::{CallError, CallResult, HostObject, RetainedMemory, creation_number};
 pub use ops::{BinOp, CmpOp};
 pub use place::{Arg, Place};
+pub use promise::{Outcome as PromiseOutcome, Promise, Resumable};
 pub use registry::{AppTypeInfo, CtorFn, GlobalFn, GlobalProp, Presenter, Registry, TypeImpl};
 pub use retained_workspace::{RetainedWorkspace, retained_hash_bytes};
 pub use runtime::{

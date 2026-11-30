@@ -162,6 +162,13 @@ impl ClientNames {
         self.commons.values()
     }
 
+    fn client_common(&self, module: &str) -> Option<&CommonModule> {
+        let m = fold_name(module);
+        self.commons
+            .values()
+            .find(|c| c.client && !c.global && fold_name(&c.full) == m)
+    }
+
     fn is_form(&self, module: &str) -> bool {
         fold_name(module) == fold_name(&self.form_module)
     }
@@ -182,10 +189,17 @@ impl AppNames for ClientNames {
     }
 
     fn context_value(&self, module: &str, name: &str) -> Option<ContextValue> {
-        if !self.is_form(module) {
-            return None;
-        }
         let n = fold_name(name);
+        if !self.is_form(module) {
+            return (is_this(&n))
+                .then(|| self.client_common(module))
+                .flatten()
+                .map(|m| {
+                    ContextValue::Module(AppGlobal::CommonModule {
+                        name: m.full.clone(),
+                    })
+                });
+        }
         if is_this(&n) {
             Some(ContextValue::ThisObject)
         } else if self.attrs.contains(&*n) || self.form_props.contains(&*n) {

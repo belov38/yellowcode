@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use yellowcode_core::output::Out;
 use yellowcode_core::remote::{
-    AnswerTimeout, Answers, CfRequest, CfView, FormCall, FormCommandRequest, FormEdit, FormRun,
-    Unanswered,
+    AnswerTimeout, Answers, CfRequest, CfStorage, CfView, FormCall, FormCommandRequest, FormEdit,
+    FormRun, IdleMode, IdleOptions, Selection, Unanswered,
 };
 use yellowcode_core::remote::{
     CallRequest, DEFAULT_LIMIT, DEFAULT_PAGE_SIZE, DcsChange, DcsFilter, DcsRequest, Edit, Filter,
@@ -56,8 +56,9 @@ macro_rules! notes {
 1541) или к ibsrv --direct-regport. Менеджер называет рабочий процесс по имени компьютера сервера; если это имя \
 отсюда не разрешается, адрес рабочего процесса задаёт --worker хост:порт. Несколько менеджеров через запятую \
 (Srvr=\"хост1:порт1,хост2:порт2\") перебираются, как у тонкого клиента: по порядку текстов хост:порт, до трёх \
-кругов; недоступный или отказавший менеджер передаёт поиск базы следующему. Поддерживается только уровень \
-безопасности соединения 0 (сервер, требующий шифрованного канала, получает отказ с объяснением). Если сервер \
+кругов; недоступный или отказавший менеджер передаёт поиск базы следующему. Уровень безопасности соединения \
+выбирает сервер; на уровнях 1 и 2 весь обмен шифруется. SLev=1 или SLev=2 в строке подключения требует не ниже \
+этого уровня; соединению с адреса loopback (localhost, ssh-туннель) сервер всегда даёт уровень 0. Если сервер \
 завершил сеанс (перезапуск, rac session terminate), команда входит заново и повторяет запрос, если он только читает; \
 вызов серверной процедуры, вызов формы и запись не повторяются.
 
@@ -450,7 +451,8 @@ NULL, {\"n\":\"1.5\"} Число (голое число JSON не принима
             long,
             value_name = "КАТАЛОГ",
             help = "Записать тексты в этот каталог (несуществующий или пустой), по файлу <имя>.bsl на модуль: \
-все клиентские модули списка или модули из --id. Записываются все файлы или ни одного"
+все клиентские модули списка или модули из --id. Модуль расширения конфигурации — файл по его имени в списке \
+(«<расширение> <имя модуля>.bsl»). Записываются все файлы или ни одного"
         )]
         out: Option<PathBuf>,
         #[arg(
@@ -632,6 +634,7 @@ NULL, {\"n\":\"1.5\"} Число (голое число JSON не принима
         about = "Открыть форму отчёта и показать её реквизиты; с --call — вызвать серверную процедуру формы (с --poll — дождаться длительной операции), с --generate — сформировать отчёт на СКД; вывести табличный документ",
         group = clap::ArgGroup::new("which").required(true).args(["form", "report"]),
         group = clap::ArgGroup::new("run").multiple(true).args(["call", "generate", "sets", "filters", "offs", "ons", "fields", "dcs_orders", "group_adds", "appearances", "drilldown", "details"]),
+        group = clap::ArgGroup::new("waits").multiple(true).args(["poll", "generate", "sets", "filters", "offs", "ons", "fields", "dcs_orders", "group_adds", "appearances", "drilldown", "details"]),
         after_help = concat!(
             "Войти на сервер, открыть форму по её имени (logForm?cmd=query) и показать её реквизиты с типами; \
 реквизит-табличный документ помечен (spreadsheet). С --call вызвать серверную процедуру этой формы \
@@ -667,12 +670,22 @@ message: (сообщения пользователю).\n\n\
 'Метка=CatalogRef.<Имя>:<представление>' (полное имя типа, без префикса или строка/число/булево/дата). Неизвестная \
 настройка и неверное значение — ошибка до формирования. Строки результата приходят с ячейками (все в пределах \
 строк отчёта); отчёт, который формируется дольше 2 с, сервер дорабатывает в фоне — CLI опрашивает его \
-(controller::checkBackgroundExecution, паузы 1 с ×1,4 до 20 с; новый опрос не начинается позже 600 с). --drilldown R<строка>C<колонка> \
+(controller::checkBackgroundExecution, паузы 1 с ×1,4 до 20 с; новый опрос не начинается позже --timeout, по умолчанию 600 с). --drilldown R<строка>C<колонка> \
 --by Поле — «Расшифровать...» ячейки (dcs?cmd=startDetailsProcessingExecute, затем та же форма отчёта с параметром \
 Расшифровка): выводится отчёт расшифровки. --details добавляет расшифровку каждой ячейки \
-(dcs?cmd=loadDetailsPart): значения полей ячейки и её группировок. Форма, «Сформировать» которой — код конфигурации \
-(например, форма отчёта БСП), документа не даёт: это ошибка с подсказкой вызвать её серверную процедуру через --call \
-(с --poll, если она формирует отчёт в фоне).\n\n\
+(dcs?cmd=loadDetailsPart): значения полей ячейки и её группировок.\n\n\
+Если «Сформировать» формы — её клиентский код (например, форма отчёта БСП), платформенная команда документа не \
+даёт; тогда CLI читает клиентский модуль формы (modules/src) и ищет в нём, как этот код формирует отчёт: команду, \
+обработчик которой присваивает результат серверной функции формы и, если он Истина, подключает обработчик ожидания \
+(ПодключитьОбработчикОжидания), а обработчик ожидания вызывает серверную функцию формы без параметров и подключается \
+снова, пока поле её результата Истина. CLI вызывает функцию запуска с параметрами, которые передаёт обработчик \
+(литералы, реквизиты формы, поля реквизита-структуры, Не/И/Или — по данным открытой формы), и опрашивает функцию \
+проверки (паузы 1 с ×1,4 до 15 с, не дольше --timeout); найденное выводится строкой recipe:. Остальной клиентский \
+код не выполняется, изменения настроек уходят с платформенной командой перед этим. Нет такого кода — ошибка с \
+подсказкой вызвать серверную процедуру формы через --call (с --poll). Если код конфигурации ждёт стартового вызова \
+клиента, функция запуска вернёт Ложь и форма покажет причину — нужен --init-call (имя функции и её параметры \
+CLI не угадывает). При YELLOWCODE_READONLY этот путь не выполняется: его вызовы — серверные методы формы, как у \
+remote form --command.\n\n\
 ВНИМАНИЕ: --variant ЗАПИСЫВАЕТ В БАЗУ. Сервер запоминает выбранный вариант как текущий вариант отчёта у \
 пользователя (в хранилище его настроек), так же как при выборе варианта в клиенте 1С: следующее открытие отчёта \
 этим пользователем, в том числе в клиенте 1С, начнётся с этого варианта. Без --variant команда открывает текущий \
@@ -792,9 +805,9 @@ call: процедуры формы и \
             value_name = "СЕКУНДЫ",
             default_value_t = 600,
             value_parser = clap::value_parser!(u64).range(1..),
-            requires = "poll",
-            help = "Сколько ждать длительную операцию; по истечении — ошибка (операция может продолжаться на \
-сервере, форма закрывается)"
+            requires = "waits",
+            help = "Сколько ждать длительную операцию (--poll) или отчёт, который формируется в фоне (--generate); \
+по истечении — ошибка (операция может продолжаться на сервере, форма закрывается)"
         )]
         timeout: u64,
         #[arg(
@@ -870,6 +883,10 @@ BeginsWith/НачинаетсяС, NotBeginsWith, Like/Подобно, NotLike, 
 объект JSON с ячейками, расшифровками и объединениями (строка RESULT при ошибке — в stderr)"
         )]
         format: ReportFormatArg,
+        /// `YELLOWCODE_READONLY`: the recipe of the client code of the form is not followed (its calls are server
+        /// methods of the form, as those of `remote form --command`); set by `readonly_mode`, not a flag.
+        #[arg(skip)]
+        no_client_code: bool,
     },
     #[command(
         about = "Открыть форму с параметрами (например, форму печати документов) и вывести табличные документы, \
@@ -907,9 +924,16 @@ d:, u:, s:, undef), --param-json Имя=JSON (типизированный JSON,
         #[arg(
             long,
             value_name = "ИМЯ_ФОРМЫ",
+            required_unless_present = "list",
             help = "Полное имя формы, например ОбщаяФорма.ПечатьДокументов или Документ.Счет.Форма.ФормаПечати"
         )]
-        form: String,
+        form: Option<String>,
+        #[arg(
+            long,
+            help = "Список печатных форм объекта: не реализовано — его знает только серверный код конфигурации \
+(менеджер печати), команда отказывает до входа с объяснением"
+        )]
+        list: bool,
         #[arg(
             long = "param",
             value_name = "ИМЯ=ЗНАЧЕНИЕ",
@@ -958,9 +982,11 @@ d:, u:, s:, undef), --param-json Имя=JSON (типизированный JSON,
 записывается без проведения, с --post — проводится. Запись независимого регистра сведений \
 (--object РегистрСведений.Имя) создаётся через его форму записи: --set задаёт период, измерения, ресурсы и \
 реквизиты записи; строка written: — ключ записи в виде, который принимает remote write --ref. Записи других \
-регистров (накопления и подчинённых регистратору) пишет регистратор — команда отказывает до запросов. Код выхода: 0 — записано (или --dry-run), 1 — не записано \
-или ошибка до записи, 3 — запись отправлена, итог неизвестен (RESULT UNKNOWN): прочитайте объект, прежде чем \
-повторять.\n\n\
+регистров (накопления и подчинённых регистратору) пишет регистратор — команда отказывает до запросов. С --start бизнес-процесс стартует, с --complete \
+задача выполняется той же записью, как кнопками «Старт» и «Выполнено» формы. Код выхода: 0 — записано (или \
+--dry-run), 1 — не записано, записано без части изменений (строки not applied:: сервер оставил прежний \
+ТипЗначения, не стартовал процесс, не выполнил задачу) или ошибка до записи, 3 — запись отправлена, итог \
+неизвестен (RESULT UNKNOWN): прочитайте объект, прежде чем повторять.\n\n\
 ВНИМАНИЕ: команда ИЗМЕНЯЕТ ДАННЫЕ БАЗЫ. Запись выполняет на сервере код формы и объекта (ПередЗаписью, \
 проверку заполнения, проведение) так же, как запись пользователем. Запускайте её только на тестовых базах и \
 копиях; сначала проверьте изменения с --dry-run. Отмены записи нет.\n\n",
@@ -988,7 +1014,10 @@ d:, u:, s:, undef), --param-json Имя=JSON (типизированный JSON,
 порядку). Значение читается по типу поля: число 12.5, строка как есть, true/false, дата ГГГГ-ММ-ДД или \
 ГГГГ-ММ-ДДTчч:мм:сс (время — чч:мм:сс), ссылка — uuid или <Вид>.<Имя>(<uuid>), перечисление — имя значения; \
 пустое значение (Поле=) — пустое значение типа. Поле составного типа требует префикс, как у --param: s:, n:, \
-d:, b:, u:, undef или ссылку. Имена — русские или английские, без учёта регистра. Для нескольких повторите флаг"
+d:, b:, u:, undef или ссылку. Поле типа ОписаниеТипов (ТипЗначения плана видов характеристик) — описание типов: \
+Строка(50), Строка(10, Фиксированная), Число(15, 2), Число(10, 0, Неотрицательное), Дата, Дата(Время), Булево, \
+<Вид>Ссылка.<Имя>, несколько через запятую. Имена — русские или английские, без учёта регистра. Для нескольких \
+повторите флаг"
         )]
         set: Vec<Edit>,
         #[arg(
@@ -1025,6 +1054,20 @@ d:, b:, u:, undef или ссылку. Имена — русские или ан
             help = "Отменить проведение документа (РежимЗаписи ОтменаПроведения)"
         )]
         unpost: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["post", "unpost", "complete"],
+            help = "Записать и стартовать бизнес-процесс (как кнопка «Старт» формы); стартован ли он — по ответу \
+записи (строка not applied:, если нет)"
+        )]
+        start: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["post", "unpost"],
+            help = "Записать и выполнить задачу (как кнопка «Выполнено» формы); выполнена ли она — по ответу \
+записи (строка not applied:, если нет)"
+        )]
+        complete: bool,
         #[arg(
             long = "dry-run",
             help = "Не записывать: войти, открыть форму (при этом выполняется код формы на сервере), описать и \
@@ -1050,14 +1093,17 @@ d:, b:, u:, undef или ссылку. Имена — русские или ан
 записать объект через форму (logForm?cmd=call controller::write), затем закрыть форму. На сервер уходят только \
 изменённые поля и всегда ВерсияДанных: если объект изменили после открытия формы, сервер отказывает. Проведённый \
 документ с изменениями без --post/--unpost перепроводится (пометка на удаление снимает проведение), непроведённый \
-записывается без проведения; без изменений документ записывается только с --post или --unpost. Запись \
+записывается без проведения; без изменений документ записывается только с --post или --unpost, бизнес-процесс \
+— с --start (запись и старт, как кнопка «Старт»), задача — с --complete (запись и выполнение, как кнопка \
+«Выполнено»). Запись \
 регистра сведений открывается по ключу (--ref РегистрСведений.Имя(Период=…; Измерение=…)) и записывается \
 целиком, как её пишет тонкий клиент; изменение периода или измерения переносит запись на новый ключ; \
 --delete-record удаляет её (misc?cmd=delete, как кнопка «Удалить» формы записи). Записи регистров накопления и \
 подчинённых регистратору пишет регистратор — команда отказывает. Если запись \
 отправлена, а ответ не получен или не разобран, команда сообщает, что итог неизвестен: прочитайте объект (remote object), \
-прежде чем повторять. Код выхода: 0 — записано (или --dry-run), 1 — не записано или ошибка до записи, 3 — \
-запись отправлена, итог неизвестен (RESULT UNKNOWN).\n\n\
+прежде чем повторять. Код выхода: 0 — записано (или --dry-run), 1 — не записано, записано без части изменений \
+(строки not applied:: сервер оставил прежний ТипЗначения, не стартовал процесс, не выполнил задачу) или ошибка до \
+записи, 3 — запись отправлена, итог неизвестен (RESULT UNKNOWN).\n\n\
 ВНИМАНИЕ: команда ИЗМЕНЯЕТ ДАННЫЕ БАЗЫ. Запись выполняет на сервере код формы и объекта (ПередЗаписью, \
 проверку заполнения, проведение) так же, как запись пользователем. Запускайте её только на тестовых базах и \
 копиях; сначала проверьте изменения с --dry-run. Отмены записи нет.\n\n",
@@ -1071,7 +1117,14 @@ d:, b:, u:, undef или ссылку. Имена — русские или ан
   yellowcode remote write http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Документ.Счет(<uuid>)' --unpost
 
   # Пометить элемент справочника на удаление
-  yellowcode remote write http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Справочник.Номенклатура(<uuid>)' --mark-deletion")
+  yellowcode remote write http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Справочник.Номенклатура(<uuid>)' --mark-deletion
+
+  # Тип значения вида характеристик: строка до 50 символов или номенклатура
+  yellowcode remote write http://server/base --user Администратор --password-env YC_PASSWORD --ref 'ПланВидовХарактеристик.ВидыСвойств(<uuid>)' --set 'ТипЗначения=Строка(50), СправочникСсылка.Номенклатура'
+
+  # Стартовать бизнес-процесс; выполнить задачу
+  yellowcode remote write http://server/base --user Администратор --password-env YC_PASSWORD --ref 'БизнесПроцесс.Согласование(<uuid>)' --start
+  yellowcode remote write http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Задача.ЗадачаИсполнителя(<uuid>)' --complete")
         )
     )]
     Write {
@@ -1086,7 +1139,10 @@ d:, b:, u:, undef или ссылку. Имена — русские или ан
 порядку). Значение читается по типу поля: число 12.5, строка как есть, true/false, дата ГГГГ-ММ-ДД или \
 ГГГГ-ММ-ДДTчч:мм:сс (время — чч:мм:сс), ссылка — uuid или <Вид>.<Имя>(<uuid>), перечисление — имя значения; \
 пустое значение (Поле=) — пустое значение типа. Поле составного типа требует префикс, как у --param: s:, n:, \
-d:, b:, u:, undef или ссылку. Имена — русские или английские, без учёта регистра. Для нескольких повторите флаг"
+d:, b:, u:, undef или ссылку. Поле типа ОписаниеТипов (ТипЗначения плана видов характеристик) — описание типов: \
+Строка(50), Строка(10, Фиксированная), Число(15, 2), Число(10, 0, Неотрицательное), Дата, Дата(Время), Булево, \
+<Вид>Ссылка.<Имя>, несколько через запятую. Имена — русские или английские, без учёта регистра. Для нескольких \
+повторите флаг"
         )]
         set: Vec<Edit>,
         #[arg(
@@ -1123,6 +1179,20 @@ d:, b:, u:, undef или ссылку. Имена — русские или ан
             help = "Отменить проведение документа (РежимЗаписи ОтменаПроведения)"
         )]
         unpost: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["post", "unpost", "complete"],
+            help = "Записать и стартовать бизнес-процесс (как кнопка «Старт» формы); стартован ли он — по ответу \
+записи (строка not applied:, если нет)"
+        )]
+        start: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["post", "unpost"],
+            help = "Записать и выполнить задачу (как кнопка «Выполнено» формы); выполнена ли она — по ответу \
+записи (строка not applied:, если нет)"
+        )]
+        complete: bool,
         #[arg(
             long = "dry-run",
             help = "Не записывать: войти, открыть форму (при этом выполняется код формы на сервере), описать и \
@@ -1151,7 +1221,7 @@ d:, b:, u:, undef или ссылку. Имена — русские или ан
         unmark_deletion: bool,
         #[arg(
             long = "delete-record",
-            conflicts_with_all = ["set", "delete_rows", "clear_tables", "data", "post", "unpost", "mark_deletion", "unmark_deletion"],
+            conflicts_with_all = ["set", "delete_rows", "clear_tables", "data", "post", "unpost", "start", "complete", "mark_deletion", "unmark_deletion"],
             help = "Удалить запись регистра сведений по ключу --ref (как кнопка «Удалить» формы записи: \
 misc?cmd=delete); объекты так не удаляются — только помечаются на удаление"
         )]
@@ -1182,9 +1252,21 @@ default или timeout. ОткрытьФорму, ПолучитьФорму и 
 <форма> и следующий за ним --command, --close [значение] или --choose <значение>, изменения --set перед ним — в этой \
 форме. Незакрытые формы в конце перечисляются и закрываются на сервере. ТекущаяДата — часы и часовой пояс этой \
 машины. То, что клиент без пользователя не может (файлы клиента, COM, ЗапуститьПриложение, внешние компоненты), — \
-исключение кода с модулем и строкой; не пойманное — код выхода 5. Что клиент не поддерживает (Элементы, прочие методы \
-формы, колбэки сверх диалогов и форм) — отказ до первого \
+исключение кода с модулем и строкой; не пойманное — код выхода 5. Элементы формы и \
+коллекции данных формы код меняет здесь: свойства элементов (Видимость, Доступность, ТолькоПросмотр, Заголовок, \
+Пометка, СписокВыбора, ОтборСтрок) уходят на сервер со следующим вызовом, текущий элемент, страница, строка и \
+выделенные строки — состояние формы в каждом вызове, строки таблиц значений, табличных частей и деревьев (Добавить, \
+Вставить, Удалить, Очистить, Сдвинуть) — изменения данных формы; после вызовов печатаются изменения элементов \
+(item:) и текущее состояние (current:). Что клиент не поддерживает (прочие методы формы, \
+Элементы.Добавить, табличный документ, ТекущиеДанные строки динамического списка вне порции открытия) — отказ до первого \
 вызова, если это видно по коду обработчика, иначе остановка кода в этом месте (client refused:) с модулем и строкой. \
+Колбэки — как у тонкого клиента без цикла событий: ВыполнитьОбработкуОповещения вызывает процедуру описания сразу; \
+колбэк предупреждения, продолжение кода Асинх-метода после Ждать и обработчики ожидания (ПодключитьОбработчикОжидания) \
+выполняются после обработчика команды, обработчики ожидания — по своему сроку, по часам (callback:). Ошибка в колбэке \
+приходит вызывающему коду как «Непредвиденная ошибка», а печатается исходный текст с модулем и строкой (callback \
+failed:). Команда закончена, когда ждать нечего или ближайший срок дальше --idle-horizon: оставшиеся обработчики — \
+работа сеанса, они печатаются (idle left:) и не выполняются; --idle skip не ждёт (idle skipped:), --idle refuse \
+отказывает; --timeout, --max-idle-runs и --max-callbacks ограничивают команду (отказ, client refused:). \
 --call вызывает серверный метод формы с параметрами --param/--param-json \
 (метод &НаСервереБезКонтекста — через logForm?cmd=callWOContext, без данных формы). Вызовов может быть несколько: \
 они выполняются в одной открытой форме по порядку флагов, как нажатия кнопок пользователем; --param относится к \
@@ -1316,6 +1398,25 @@ failed:, client refused:), 3 — вызов отправлен, итог неи�
         #[command(flatten)]
         interactive: Box<InteractiveArgs>,
         #[arg(
+            long = "current",
+            value_name = "ТАБЛИЦА=СТРОКА",
+            value_parser = Selection::parse_current,
+            conflicts_with = "list",
+            help = "Текущая строка таблицы формы перед первым вызовом, как её выбрал бы пользователь: номер строки \
+коллекции (1, 2…; в дереве 1.2 — вторая подчинённая первой), у таблицы динамического списка — ссылка; строка \
+становится и выделенной; для нескольких таблиц повторите флаг"
+        )]
+        current: Vec<Selection>,
+        #[arg(
+            long = "select",
+            value_name = "ТАБЛИЦА=N,M",
+            value_parser = Selection::parse_select,
+            conflicts_with = "list",
+            help = "Выделенные строки таблицы формы перед первым вызовом (ВыделенныеСтроки): номера строк через \
+запятую или ссылки; после --current той же таблицы заменяет её выделение"
+        )]
+        select: Vec<Selection>,
+        #[arg(
             long,
             help = "Только показать реквизиты, серверные методы и команды формы (так же без --command и --call)"
         )]
@@ -1325,6 +1426,46 @@ failed:, client refused:), 3 — вызов отправлен, итог неи�
             help = "Не запрашивать представления ссылок и значений перечислений (misc?cmd=refs)"
         )]
         no_presentations: bool,
+        #[arg(
+            long,
+            value_enum,
+            default_value = "wait",
+            value_name = "РЕЖИМ",
+            help = "Обработчики ожидания клиентского кода, которым нужно ждать: wait — ждать их срока по часам, \
+skip — не ждать (перечислить и закончить команду), refuse — отказ команды"
+        )]
+        idle: IdleArg,
+        #[arg(
+            long = "idle-horizon",
+            value_name = "СЕКУНД",
+            default_value_t = 15.0,
+            value_parser = parse_seconds,
+            help = "Обработчик ожидания со сроком дальше этого после конца очереди — работа сеанса: \
+не выполняется, перечисляется (idle left:)"
+        )]
+        idle_horizon: f64,
+        #[arg(
+            long,
+            value_name = "СЕКУНД",
+            default_value_t = 600.0,
+            value_parser = parse_seconds,
+            help = "Предел времени клиентского кода одной команды вместе с ожиданием обработчиков"
+        )]
+        timeout: f64,
+        #[arg(
+            long = "max-idle-runs",
+            value_name = "N",
+            default_value_t = 200,
+            help = "Предел срабатываний обработчиков ожидания одного имени за команду"
+        )]
+        max_idle_runs: u32,
+        #[arg(
+            long = "max-callbacks",
+            value_name = "N",
+            default_value_t = 10000,
+            help = "Предел задач очереди клиентского кода за команду (колбэки, обработчики ожидания, продолжения после Ждать)"
+        )]
+        max_callbacks: u64,
         #[arg(long, help = JSON_HELP)]
         json: bool,
         /// The order of the flags of the calls and their changes (`with_order`); none: as given, one call.
@@ -1361,11 +1502,19 @@ db — конфигурация базы данных (как /DumpDBCfg)"
         /// The block asked of every `read`, in bytes (service setting).
         #[arg(long, value_name = "БАЙТ", hide = true)]
         read_block: Option<u64>,
+        #[arg(
+            long,
+            value_enum,
+            value_name = "ХРАНЕНИЕ",
+            help = "Где база хранит таблицы: dbms — СУБД (кластер; по умолчанию), file — файловая база (ibsrv). \
+Влияет только на поле storage_ver заголовка CF после динамического обновления"
+        )]
+        storage: Option<CfStorageArg>,
         #[arg(long, help = JSON_HELP)]
         json: bool,
     },
     #[command(
-        about = "Показать расширения конфигурации на сервере 1С по /S: имя, синоним, назначение, активность, поколение",
+        about = "Показать расширения конфигурации на сервере 1С по /S: имя, синоним, назначение, активность, поколение, версия",
         after_help = EXTENSIONS_HELP
     )]
     Extensions {
@@ -1479,8 +1628,11 @@ pub(crate) struct ExtServerArgs {
     server_version: Option<String>,
     #[arg(
         long,
-        value_name = "ХОСТ:ПОРТ",
-        help = "Подключаться к рабочему процессу по этому адресу, а не по имени, которое назвал менеджер"
+        value_name = "ХОСТ:ПОРТ[=ХОСТ:ПОРТ]",
+        help = "Адрес рабочего процесса Конфигуратора, а не по имени, которое назвал менеджер. Порт должен \
+совпадать с тем, который менеджер называет Конфигуратору; иначе — отказ (сеанс Конфигуратора на порту тонкого \
+клиента завершает сервер). Для туннеля со сдвигом порта — привязанная форма НАЗВАННЫЙ=КУДА, где НАЗВАННЫЙ — \
+рабочий процесс, который назвал менеджер"
     )]
     worker: Option<String>,
     #[arg(
@@ -1523,15 +1675,18 @@ login_failed) — укажите --user. Пароль (--user) не переда
 поданного конвейером или из файла; если stdin — терминал, команда отказывает до первого запроса.
 
 Адрес — строка подключения Srvr=\"хост[:порт]\";Ref=\"база\"; или tcp://хост[:порт]/база: менеджер кластера \
-(порт по умолчанию 1541) или ibsrv --direct-regport. Поддерживается только уровень безопасности соединения 0.",
+(порт по умолчанию 1541) или ibsrv --direct-regport. SLev=1 или SLev=2 в строке подключения требует \
+шифрованного канала не ниже этого уровня (с адреса loopback сервер даёт только уровень 0).",
     "
 
 Вывод: сборка и вход, затем строка на расширение в порядке расширений: имя, purpose (patch, customization, add-on — \
 как у ibcmd), scope (infobase, data-separation), active, generation — SHA-1 применённого поколения (hash-sum у \
 ibcmd; none — расширение ни разу не применялось), saved — есть ли сохранённая, но не применённая версия (partial — в ConfigCASSave только часть строк расширения \
-без его configinfo; cfe --view saved такую версию отклоняет), синонимы; --json — один объект, у каждого \
-расширения ещё id, order, safe_mode, security_profile, unsafe_action_warnings, saved_partial. \
-Свойство «Версия» из метаданных расширения не выводится. Ошибка — строка RESULT FAIL kind=<вид> в stdout (в --json \
+без его configinfo; cfe --view saved такую версию отклоняет), version — свойство «Версия» применённого поколения \
+из корня расширения в ConfigCAS, в кавычках, или none(<причина>): never-applied — расширение ни разу не применялось, \
+unsupported-body — версия структуры корня, которую разбор не знает, unreadable-root — корень не читается (причина в stderr); синонимы. --json — один \
+объект, у каждого расширения ещё id, order, safe_mode, security_profile, unsafe_action_warnings, saved_partial, \
+version (null без значения), version_note (причина или null) и version_error (текст для unreadable-root). Ошибка — строка RESULT FAIL kind=<вид> в stdout (в --json \
 — объект с полями kind и error) и текст в stderr, код выхода 1.
 
 Примеры:
@@ -1560,13 +1715,14 @@ const CFE_HELP: &str = concat!(
 запроса.
 
 Адрес — строка подключения Srvr=\"хост[:порт]\";Ref=\"база\"; или tcp://хост[:порт]/база: менеджер кластера \
-(порт по умолчанию 1541) или ibsrv --direct-regport. Поддерживается только уровень безопасности соединения 0.",
+(порт по умолчанию 1541) или ibsrv --direct-regport. SLev=1 или SLev=2 в строке подключения требует \
+шифрованного канала не ниже этого уровня (с адреса loopback сервер даёт только уровень 0).",
     "
 
 Ограничения:
   --view applied совпадает с /DumpCfg -Extension и ibcmd config save --extension --db побайтно;
-  --view saved совпадает с ibcmd config save --extension по записям (имена, данные), но не по временам изменённых \
-записей и не по порядку блоков в файле;
+  --view saved совпадает с /DumpCfg -Extension и ibcmd config save --extension побайтно, кроме времён изменённых \
+записей: платформа ставит им текущее время выгрузки (две её выгрузки одной базы различаются), здесь — времена строк;
   CFE расширения, которое ни разу не применялось, не выгружается (вид never_applied): есть только его сохранённая \
 версия, --view saved;
   манифест или сохранённая версия вида, который ещё не сверен с платформой, — отказ (вид refused).
@@ -1590,6 +1746,13 @@ extension_not_found, never_applied, no_saved_version, refused, login_failed, out
 pub(crate) enum CfViewArg {
     Main,
     Db,
+}
+
+/// `cf --storage`.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum CfStorageArg {
+    Dbms,
+    File,
 }
 
 /// The server and the login of `cf`: a `/S` address only, the password as for the other subcommands; no TLS and no
@@ -1624,8 +1787,11 @@ pub(crate) struct CfServerArgs {
     server_version: Option<String>,
     #[arg(
         long,
-        value_name = "ХОСТ:ПОРТ",
-        help = "Подключаться к рабочему процессу по этому адресу, а не по имени, которое назвал менеджер"
+        value_name = "ХОСТ:ПОРТ[=ХОСТ:ПОРТ]",
+        help = "Адрес рабочего процесса Конфигуратора, а не по имени, которое назвал менеджер. Порт должен \
+совпадать с тем, который менеджер называет Конфигуратору; иначе — отказ (сеанс Конфигуратора на порту тонкого \
+клиента завершает сервер). Для туннеля со сдвигом порта — привязанная форма НАЗВАННЫЙ=КУДА, где НАЗВАННЫЙ — \
+рабочий процесс, который назвал менеджер"
     )]
     worker: Option<String>,
     #[arg(
@@ -1661,8 +1827,7 @@ Config и ConfigSave и сложить из них файл CF так, как е
 переименовывается в него, только когда записан целиком; при ошибке --out не меняется. Если команду прервать \
 (Ctrl-C), рядом с --out может остаться временный файл .yellowcode-*.cf.part.
 
-На уровне безопасности соединения 0 сервер отдаёт файлы конфигурации и сеансу без входа; без --user команда не \
-входит в базу. С --user сеанс входит пользователем базы.
+Сервер отдаёт файлы конфигурации и сеансу без входа; без --user команда не входит в базу. С --user сеанс входит пользователем базы.
 
 Пароль (--user) не передаётся в командной строке и не набирается с клавиатуры: --password-env ИМЯ берёт его из \
 переменной окружения, а без этого флага пароль читается одной строкой из stdin, поданного конвейером или из \
@@ -1670,16 +1835,22 @@ Config и ConfigSave и сложить из них файл CF так, как е
 `printf '\\n' | yellowcode remote cf …` в sh, bash, zsh; `echo.| yellowcode remote cf …` в cmd.
 
 Адрес — строка подключения Srvr=\"хост[:порт]\";Ref=\"база\"; или tcp://хост[:порт]/база: менеджер кластера \
-(порт по умолчанию 1541) или ibsrv --direct-regport. Поддерживается только уровень безопасности соединения 0.
+(порт по умолчанию 1541) или ibsrv --direct-regport. SLev=1 или SLev=2 в строке подключения требует \
+шифрованного канала не ниже этого уровня (с адреса loopback сервер даёт только уровень 0).
 
 Ограничения:
-  --view main совпадает с /DumpCfg по записям (имена, данные, времена), но не по порядку блоков в файле;
-  после динамического обновления поле storage_ver заголовка файла может отличаться от файла платформы;
+  --view main совпадает с /DumpCfg по записям (имена, данные, времена); порядок блоков приблизителен, если в \
+имени файла ConfigSave есть заглавная буква;
+  после динамического обновления поле storage_ver заголовка файла зависит от того, где база хранит таблицы, а по /S \
+этого не видно: по умолчанию команда пишет его как у базы в СУБД (кластер), для файловой базы под ibsrv нужен \
+--storage file. PostgreSQL и другие СУБД считаются как Microsoft SQL Server, это не сверено с платформой;
   если ConfigSave имеет вид, который ещё не сверен с платформой (файлы динамического обновления в самой \
-ConfigSave, удаления поверх динамического обновления), --view main отказывает с объяснением, а --view db работает;
+ConfigSave, удаление объекта, который остался после динамического обновления), --view main отказывает с объяснением, \
+а --view db работает;
   расширения конфигурации не выгружаются.
 
-Вывод: сборка, вид, был ли вход, был ли повтор по версии, число файлов таблиц и записей CF, размер, время; \
+Вывод: сборка, вид, был ли вход, был ли повтор по версии, число файлов таблиц и записей CF, размер, вид хранения \
+(по умолчанию или из --storage) и storage_ver, время; \
 --json — один объект с этими полями. Ошибка — строка RESULT FAIL kind=<вид> в stdout (в --json — объект с полями \
 kind и error) и текст в stderr, код выхода 1. Виды: infobase_not_found, login_failed, access_denied, \
 version_mismatch, table_not_found, file_gone, main_refused, output_exists и другие.
@@ -1793,7 +1964,8 @@ const DT_HELP: &str = "\
 поданного конвейером или из файла. Если stdin — терминал, команда отказывает до первого запроса.
 
 Адрес — строка подключения Srvr=\"хост[:порт]\";Ref=\"база\"; или tcp://хост[:порт]/база: менеджер кластера \
-(порт по умолчанию 1541) или ibsrv --direct-regport. Поддерживается только уровень безопасности соединения 0. \
+(порт по умолчанию 1541) или ibsrv --direct-regport. SLev=1 или SLev=2 в строке подключения требует \
+шифрованного канала не ниже этого уровня (с адреса loopback сервер даёт только уровень 0). \
 Если stderr — терминал, команда показывает, сколько принято (--progress).
 
 Вывод: сборка, пользователь, размер, число кусков ответа, ожидание сервера, время; --json — один объект с этими \
@@ -1922,6 +2094,21 @@ pub(crate) struct ReportSettingsArgs {
         help = "Поле отчёта, по которому сгруппировать отчёт расшифровки --drilldown"
     )]
     by: Option<String>,
+}
+
+/// `--idle` of `form`.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(crate) enum IdleArg {
+    Wait,
+    Skip,
+    Refuse,
+}
+
+fn parse_seconds(s: &str) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(v) if (0.0..=86_400.0).contains(&v) => Ok(v),
+        _ => Err(format!("not a number of seconds from 0 to 86400: {s:?}")),
+    }
 }
 
 /// The output form of `report`.
@@ -2053,6 +2240,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             details,
             attribute,
             format,
+            no_client_code,
         } => Request::Report(ReportRequest {
             login: login.login(stdin_terminal)?,
             open_params: Vec::new(),
@@ -2071,7 +2259,12 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                     .collect(),
                 more.drilldown.zip(more.by),
                 details,
-            ),
+                std::time::Duration::from_secs(timeout),
+            )
+            .map(|d| DcsRequest {
+                client_code: !no_client_code,
+                ..d
+            }),
             form: form
                 .or_else(|| report.map(|r| format!("{r}.Форма")))
                 .unwrap_or_default(),
@@ -2092,6 +2285,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                 ReportFormatArg::Json => ReportFormat::Json,
             },
         }),
+        Command::Print { list: true, .. } => return Err(PRINT_LIST.to_string()),
         Command::Print {
             login,
             form,
@@ -2101,9 +2295,10 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             init,
             attribute,
             format,
+            list: false,
         } => Request::Report(ReportRequest {
             login: login.login(stdin_terminal)?,
-            form,
+            form: form.unwrap_or_default(),
             open_params: params.into_iter().chain(params_json).chain(refs).collect(),
             init: init.call(),
             attributes: Vec::new(),
@@ -2127,6 +2322,8 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             data,
             post,
             unpost,
+            start,
+            complete,
             dry_run,
             json,
             object,
@@ -2139,7 +2336,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                 .chain(clear_tables)
                 .collect(),
             data,
-            mode: write_mode(post, unpost),
+            mode: write_mode(post, unpost, start, complete),
             deletion_mark: None,
             delete: false,
             dry_run,
@@ -2153,6 +2350,8 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             data,
             post,
             unpost,
+            start,
+            complete,
             dry_run,
             json,
             reference,
@@ -2168,7 +2367,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                 .chain(clear_tables)
                 .collect(),
             data,
-            mode: write_mode(post, unpost),
+            mode: write_mode(post, unpost, start, complete),
             deletion_mark: match (mark_deletion, unmark_deletion) {
                 (true, _) => Some(true),
                 (_, true) => Some(false),
@@ -2191,9 +2390,16 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             call,
             params,
             params_json,
+            current,
+            select,
             interactive,
             list: _,
             no_presentations,
+            idle,
+            idle_horizon,
+            timeout,
+            max_idle_runs,
+            max_callbacks,
             json,
             order,
         } => {
@@ -2229,6 +2435,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                 json,
                 presentations: !no_presentations,
                 init: init.call(),
+                selections: current.into_iter().chain(select).collect(),
                 answers: Answers {
                     queue: answers,
                     by_text: answers_for,
@@ -2238,6 +2445,18 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                         UnansweredArg::Timeout => Unanswered::Timeout,
                     },
                 },
+                idle: IdleOptions {
+                    idle: match idle {
+                        IdleArg::Wait => IdleMode::Wait,
+                        IdleArg::Skip => IdleMode::Skip,
+                        IdleArg::Refuse => IdleMode::Refuse,
+                    },
+                    horizon: std::time::Duration::from_secs_f64(idle_horizon),
+                    timeout: std::time::Duration::from_secs_f64(timeout),
+                    max_idle_runs,
+                    max_callbacks,
+                    virtual_clock: false,
+                },
             })
         }
         Command::Cf {
@@ -2246,6 +2465,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             view,
             force,
             read_block,
+            storage,
             json,
         } => Request::Cf(CfRequest {
             login: server.login(false)?,
@@ -2257,6 +2477,10 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             },
             force,
             read_block,
+            storage: storage.map(|s| match s {
+                CfStorageArg::Dbms => CfStorage::Dbms,
+                CfStorageArg::File => CfStorage::File,
+            }),
             json,
         }),
         Command::Extensions { server, json } => Request::Extensions(ExtensionsRequest {
@@ -2330,6 +2554,12 @@ const FORM_ORDERED: &[&str] = &[
     "close",
     "choose",
 ];
+
+pub(crate) fn readonly_mode(command: &mut Command) {
+    if let Command::Report { no_client_code, .. } = command {
+        *no_client_code = true;
+    }
+}
 
 pub(crate) fn with_order(command: &mut Command, matches: &clap::ArgMatches) {
     let Command::Form { order, .. } = command else {
@@ -2472,13 +2702,21 @@ fn parse_attr(arg: &str) -> std::result::Result<(String, String), String> {
     }
 }
 
-fn write_mode(post: bool, unpost: bool) -> WriteMode {
-    match (post, unpost) {
-        (true, _) => WriteMode::Post,
-        (_, true) => WriteMode::Unpost,
+fn write_mode(post: bool, unpost: bool, start: bool, complete: bool) -> WriteMode {
+    match (post, unpost, start, complete) {
+        (true, ..) => WriteMode::Post,
+        (_, true, ..) => WriteMode::Unpost,
+        (_, _, true, _) => WriteMode::Start,
+        (.., true) => WriteMode::Complete,
         _ => WriteMode::Default,
     }
 }
+
+const PRINT_LIST: &str = "remote print --list: not implemented: the list of the print forms of an object is known \
+only to the server code of the configuration (its print manager: a server module the client does not call), and \
+the client code of a print command of the object (its command module and the print library: the forms it opens, \
+the questions it asks, the history of printing it writes) is not run by this client; open the print form with \
+--form and the parameters its print command passes (the client module of the command: remote modules --out)";
 
 fn dcs_request(
     report: bool,
@@ -2487,6 +2725,7 @@ fn dcs_request(
     changes: Vec<DcsChange>,
     drilldown: Option<(String, String)>,
     details: bool,
+    timeout: std::time::Duration,
 ) -> Option<DcsRequest> {
     let generate = generate || details || drilldown.is_some() || !changes.is_empty();
     (report || generate || variant.is_some()).then_some(DcsRequest {
@@ -2495,6 +2734,8 @@ fn dcs_request(
         generate,
         details,
         drilldown,
+        timeout: Some(timeout),
+        client_code: true,
     })
 }
 

@@ -8,8 +8,9 @@ use bsl_vm::{
 };
 use onec_client::{AttrValue, Cell, FormField, FormRun, FormValue, Value};
 
+use super::items::{FORM_CURRENT, FORM_ITEMS};
 use super::values::{from_vm, server_value, to_vm};
-use super::{Shared, Types, WeakShared, stop};
+use super::{Shared, Types, WeakShared, collections, items, stop};
 
 fn shared(w: &WeakShared) -> CallResult<Shared> {
     w.upgrade().ok_or_else(|| {
@@ -76,6 +77,13 @@ fn cell_to_vm(c: &Cell, ty: TypeId) -> VmValue {
     }
 }
 
+const FORM_METHOD: u32 = u32::MAX - 100;
+
+fn form_method_of(m: MemberId) -> Option<usize> {
+    let k = usize::try_from(FORM_METHOD.checked_sub(m.0)?).ok()?;
+    (k < 2).then_some(k)
+}
+
 pub(super) struct FormObject {
     bridge: WeakShared,
     types: Types,
@@ -111,6 +119,9 @@ impl HostObject for FormObject {
         self
     }
     fn find_member(&self, name: &str) -> Option<MemberId> {
+        if let Some(k) = super::queue::form_method(name) {
+            return u32::try_from(k).ok().map(|k| MemberId(FORM_METHOD - k));
+        }
         let bridge = self.bridge.upgrade()?;
         let b = bridge.borrow();
         let i = b
@@ -120,7 +131,7 @@ impl HostObject for FormObject {
             .position(|a| named(&a.attribute.field, name));
         match i {
             Some(i) => u32::try_from(i).ok().map(MemberId),
-            None => super::windows::member(name),
+            None => items::form_member(name).or_else(|| super::windows::member(name)),
         }
     }
     fn find_member_guarded(
@@ -134,19 +145,51 @@ impl HostObject for FormObject {
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if form_method_of(m).is_some() {
+            return Some(MemberKind::Method {
+                is_function: false,
+                min_args: 1,
+                max_args: Some(3),
+            });
+        }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::member_kind(m);
         }
         Some(MemberKind::Property {
             readable: true,
-            writable: true,
+            writable: m != FORM_ITEMS,
         })
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        match m {
+            FORM_ITEMS => {
+                return Ok(items::items_value(
+                    self.bridge.clone(),
+                    self.types,
+                    self.form,
+                ));
+            }
+            FORM_CURRENT => return items::current_item(ex, &self.bridge, self.types, self.form),
+            _ => {}
+        }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::get(ex, self.form, m);
         }
         let bridge = shared(&self.bridge)?;
+        let coll = bridge
+            .borrow()
+            .frm(self.form)
+            .collection(m.0 as usize, None);
+        if let Some(c) = coll {
+            let tree = bridge.borrow().frm(self.form).coll_is_tree(c);
+            return Ok(collections::coll_value(
+                &self.bridge,
+                self.form,
+                self.types,
+                c,
+                tree,
+            ));
+        }
         let (name, value, main) = {
             let b = bridge.borrow();
             let Some(a) = b
@@ -181,6 +224,9 @@ impl HostObject for FormObject {
         })
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        if m == FORM_CURRENT {
+            return items::set_current_item(ex, &self.bridge, &v, self.form);
+        }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::set(ex, self.form, m, v);
         }
@@ -210,6 +256,9 @@ impl HostObject for FormObject {
         Ok(())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        if let Some(k) = form_method_of(m) {
+            return super::queue::form_call(ex, self.form, k, args);
+        }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::call(ex, self.form, m, args);
         }
@@ -304,7 +353,14 @@ impl HostObject for MainObject {
         };
         let path = format!("{head}.{}", f.display_name());
         if table {
-            return Ok(server_value(self.types.server, None, &path));
+            let coll = bridge
+                .borrow()
+                .frm(self.form)
+                .table_collection(self.attr, f.display_name());
+            return Ok(match coll {
+                Some(c) => collections::coll_value(&self.bridge, self.form, self.types, c, false),
+                None => server_value(self.types.server, None, &path),
+            });
         }
         if let Some(v) = pending(&bridge, self.form, &path) {
             return Ok(to_vm(&v, self.types.server));

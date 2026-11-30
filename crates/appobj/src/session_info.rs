@@ -45,9 +45,9 @@ impl HostObject for SessionInfo {
             .raw()
             .into())
     }
-    fn call(&self, _: &mut Execution, member: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, member: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         match crate::meta::member_name(catalog(), self.ty, member) {
-            Some((true, _, "GetBackgroundJob")) => background_job(self.app),
+            Some((true, _, "GetBackgroundJob")) => background_job(ex, self.app),
             other => Err(HostError::not_implemented(
                 "InfoBaseSession",
                 other.map_or("?", |(_, _, en)| en),
@@ -57,12 +57,13 @@ impl HostObject for SessionInfo {
     }
 }
 
-fn background_job(app: AppKind) -> CallResult<Value> {
+fn background_job(ex: &mut Execution, app: AppKind) -> CallResult<Value> {
     match app {
         AppKind::HttpService => Ok(Value::Undefined),
-        AppKind::BackgroundJob => {
-            Err(HostError::not_implemented("InfoBaseSession", "GetBackgroundJob").into())
-        }
+        AppKind::BackgroundJob => match call_ctx(ex).and_then(|c| c.sess.job.clone()) {
+            Some(r) => crate::bgjobs::object::job_value(&r),
+            None => Err(HostError::not_implemented("InfoBaseSession", "GetBackgroundJob").into()),
+        },
         AppKind::Cli => {
             Err(HostError::not_implemented("InfoBaseSession", "GetBackgroundJob (CLI)").into())
         }

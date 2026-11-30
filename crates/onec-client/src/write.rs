@@ -15,6 +15,8 @@ use crate::session::{RandomSource, Session, SessionError};
 use crate::value::{Date, Decimal, EnumRef, NS_CONFIG, NS_CORE, NS_XS, Ref, TypeName, Uuid, Value};
 use crate::xml::{self, escape_attr, escape_text};
 
+mod valuetype;
+
 const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const NS_ENT: &str = "http://v8.1c.ru/8.1/data/enterprise";
 
@@ -56,6 +58,8 @@ pub enum WriteMode {
     Default,
     Post,
     Unpost,
+    Start,
+    Complete,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,7 +88,7 @@ pub struct UserMessage {
 pub struct Applied {
     pub path: String,
     pub old: Option<Cell>,
-    pub new: Option<Value>,
+    pub new: Option<Cell>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +123,7 @@ pub struct WriteResult {
     pub document_mode: Option<&'static str>,
     pub changes: Vec<Applied>,
     pub outcome: Outcome,
+    pub not_applied: Vec<String>,
     pub messages: Vec<UserMessage>,
     pub warnings: Vec<String>,
 }
@@ -127,14 +132,34 @@ pub struct WriteResult {
 enum Kind {
     Plain,
     Document,
+    BusinessProcess,
+    Task,
 }
 
 fn kind_of(r: &Ref) -> Kind {
-    if r.type_name().local().starts_with("DocumentRef.") {
+    let local = r.type_name().local();
+    if local.starts_with("DocumentRef.") {
         Kind::Document
+    } else if local.starts_with("BusinessProcessRef.") {
+        Kind::BusinessProcess
+    } else if local.starts_with("TaskRef.") {
+        Kind::Task
     } else {
         Kind::Plain
     }
+}
+
+fn check_mode(kind: Kind, mode: WriteMode) -> Result<(), ObjectError> {
+    let refused = match (kind, mode) {
+        (_, WriteMode::Default)
+        | (Kind::Document, WriteMode::Post | WriteMode::Unpost)
+        | (Kind::BusinessProcess, WriteMode::Start)
+        | (Kind::Task, WriteMode::Complete) => return Ok(()),
+        (_, WriteMode::Post | WriteMode::Unpost) => "only a document is posted or unposted",
+        (_, WriteMode::Start) => "only a business process is started",
+        (_, WriteMode::Complete) => "only a task is executed",
+    };
+    Err(ObjectError::Change(refused.to_string()))
 }
 
 fn zero() -> Uuid {
@@ -655,6 +680,12 @@ fn empty_xml(field: &FormField, types: &[MdType]) -> Result<String, ObjectError>
     }
 }
 
+pub(crate) fn empty_value(field: &FormField, types: &[MdType]) -> Value {
+    implied_type(&field.ty, types)
+        .and_then(|ty| single_text("", &ty).ok())
+        .unwrap_or(Value::Undefined)
+}
+
 pub(crate) fn change_error(path: &str, e: impl std::fmt::Display) -> ObjectError {
     ObjectError::Change(format!("{path}: {e}"))
 }
@@ -666,7 +697,7 @@ pub(crate) fn settable(f: &FormField, path: &str) -> Result<(), ObjectError> {
     Ok(())
 }
 
-fn is_line_number(c: &FormField) -> bool {
+pub(crate) fn is_line_number(c: &FormField) -> bool {
     c.name.as_deref() == Some("LineNumber") && c.id.starts_with('-')
 }
 
@@ -799,7 +830,7 @@ pub(crate) fn table_xml(
                 applied.push(Applied {
                     path,
                     old: old_cell(*line, ci),
-                    new: Some(v),
+                    new: Some(Cell::Value(v)),
                 });
             }
         }
@@ -823,7 +854,7 @@ pub(crate) fn table_xml(
                 applied.push(Applied {
                     path,
                     old: None,
-                    new: Some(v),
+                    new: Some(Cell::Value(v)),
                 });
             }
             if cells.is_empty() {
@@ -947,7 +978,7 @@ fn column_id(raw: &str) -> Option<&str> {
         .map(|(id, _)| id)
 }
 
-fn column_totals(given: &[String], table: &FormTable, rows: &[&[String]]) -> String {
+pub(crate) fn column_totals(given: &[String], table: &FormTable, rows: &[&[String]]) -> String {
     let mut out = String::new();
     for (ci, c) in table.columns.iter().enumerate() {
         if !matches!(c.ty.ids.as_slice(), [one] if one.eq_ignore_ascii_case(NUMBER)) {
@@ -980,15 +1011,25 @@ pub(crate) struct Plan {
     pub(crate) body: String,
     pub(crate) changes: Vec<Applied>,
     pub(crate) document_mode: Option<&'static str>,
+    pub(crate) value_types: Vec<(usize, crate::tabular::TypeDescription)>,
 }
 
 fn params_xml(mode: Option<&str>) -> String {
+    let flag = |name: &str| {
+        format!(
+            "<m:param xsi:type=\"v8:Structure\"><v8:Property name=\"{name}\"><v8:Value xsi:type=\"xs:boolean\">\
+             true</v8:Value></v8:Property></m:param><m:param xsi:type=\"xs:boolean\">true</m:param>\
+             <m:param xsi:type=\"xs:string\"/>"
+        )
+    };
     match mode {
         None => {
             "<m:param xsi:type=\"v8:Structure\"/><m:param xsi:type=\"xs:boolean\">false</m:param>\
                  <m:param xsi:type=\"xs:string\"/>"
                 .to_string()
         }
+        Some(START) => flag("Старт"),
+        Some(COMPLETE) => flag("ВыполнитьЗадачу"),
         Some(m) => format!(
             "<m:param xsi:type=\"v8:Structure\"><v8:Property name=\"РежимЗаписи\"><v8:Value \
              xmlns:d5p1=\"{NS_ENT}\" xsi:type=\"d5p1:DocumentWriteMode\">{m}</v8:Value></v8:Property></m:param>\
@@ -1006,22 +1047,45 @@ fn field_slot(data: &FormData, name: &str) -> Option<usize> {
     })
 }
 
+const START: &str = "Start";
+const COMPLETE: &str = "Complete";
+
+fn flag_set(object: &ObjectData, name: &str) -> bool {
+    object
+        .fields
+        .iter()
+        .any(|f| f.field.name.as_deref() == Some(name) && f.value == Cell::Value(Value::Bool(true)))
+}
+
 fn document_mode(
     kind: Kind,
     mode: WriteMode,
     object: &ObjectData,
     marked: bool,
 ) -> Result<Option<&'static str>, ObjectError> {
-    let posted = object.fields.iter().any(|f| {
-        f.field.name.as_deref() == Some("Posted") && f.value == Cell::Value(Value::Bool(true))
-    });
+    check_mode(kind, mode)?;
+    let posted = flag_set(object, "Posted");
     Ok(match (kind, mode) {
-        (Kind::Plain, WriteMode::Default) => None,
-        (Kind::Plain, _) => {
+        (Kind::BusinessProcess, WriteMode::Start) if flag_set(object, "Started") => {
             return Err(ObjectError::Change(
-                "only a document is posted or unposted".to_string(),
+                "the business process is started already".to_string(),
             ));
         }
+        (Kind::Task, WriteMode::Complete) if flag_set(object, "Executed") => {
+            return Err(ObjectError::Change(
+                "the task is executed already".to_string(),
+            ));
+        }
+        (_, WriteMode::Start | WriteMode::Complete)
+            if marked || flag_set(object, "DeletionMark") =>
+        {
+            return Err(ObjectError::Change(
+                "an object marked for deletion is not started or executed".to_string(),
+            ));
+        }
+        (_, WriteMode::Start) => Some(START),
+        (_, WriteMode::Complete) => Some(COMPLETE),
+        (Kind::Plain | Kind::BusinessProcess | Kind::Task, _) => None,
         (Kind::Document, WriteMode::Post) if marked => {
             return Err(ObjectError::Change(
                 "a document marked for deletion is not posted: --post with the deletion mark"
@@ -1049,6 +1113,7 @@ fn plan(
 ) -> Result<Plan, ObjectError> {
     let mut values: Vec<Option<String>> = vec![None; data.layout.len()];
     let mut changes = Vec::new();
+    let mut value_types = Vec::new();
     let mut marked = false;
     for a in &change.set {
         let at = data
@@ -1070,15 +1135,26 @@ fn plan(
         if values[at].is_some() {
             return Err(change_error(&a.name, "the field is set twice"));
         }
-        let (v, x) = match platform_enum_value(&a.input, f) {
-            Some(r) => r.map_err(|e| change_error(&a.name, e))?,
-            None => {
-                let v = field_value(&a.input, f, types).map_err(|e| change_error(&a.name, e))?;
-                let x = value_xml(&v, implied_type(&f.ty, types).is_none())?;
-                (v, x)
-            }
+        let (v, x) = if valuetype::is_type_description(&f.ty) {
+            let Input::Text(t) = &a.input else {
+                return Err(change_error(&a.name, "a value type is given by its text"));
+            };
+            let td = valuetype::parse(t, types).map_err(|e| change_error(&a.name, e))?;
+            value_types.push((at, td.clone()));
+            (Cell::Raw(valuetype::shown(&td)), valuetype::wire_xml(&td))
+        } else {
+            let (v, x) = match platform_enum_value(&a.input, f) {
+                Some(r) => r.map_err(|e| change_error(&a.name, e))?,
+                None => {
+                    let v =
+                        field_value(&a.input, f, types).map_err(|e| change_error(&a.name, e))?;
+                    let x = value_xml(&v, implied_type(&f.ty, types).is_none())?;
+                    (v, x)
+                }
+            };
+            marked |= f.name.as_deref() == Some("DeletionMark") && v == Value::Bool(true);
+            (Cell::Value(v), x)
         };
-        marked |= f.name.as_deref() == Some("DeletionMark") && v == Value::Bool(true);
         values[at] = Some(x);
         changes.push(Applied {
             path: f.display_name().to_string(),
@@ -1122,7 +1198,9 @@ fn plan(
     let document_mode = document_mode(kind, mode, object, marked)?;
     if changes.is_empty() && !new && mode == WriteMode::Default {
         return Err(ObjectError::Change(
-            "nothing to change (a document is posted or unposted alone only with --post or --unpost)".to_string(),
+            "nothing to change (a document is posted or unposted alone only with --post or --unpost, a business \
+             process started with --start, a task executed with --complete)"
+                .to_string(),
         ));
     }
     let version = field_slot(data, "DataVersion");
@@ -1173,6 +1251,7 @@ fn plan(
         body,
         changes,
         document_mode,
+        value_types,
     })
 }
 
@@ -1366,6 +1445,55 @@ fn outcome_of(answer: Answer, data: &FormData, r: &Ref) -> Result<Outcome, Objec
     })
 }
 
+fn not_applied(decoded: &[u8], data: &FormData, plan: &Plan, result: &mut WriteResult) {
+    let text = xml::value_text(decoded);
+    let Ok(doc) = Document::parse(&text) else {
+        result
+            .warnings
+            .push("the answer of the write was not read again".to_string());
+        return;
+    };
+    let root = doc.root_element();
+    let name = |slot: usize| match data.layout.get(slot) {
+        Some(Slot::Field(i)) => data.fields[*i].display_name().to_string(),
+        _ => slot.to_string(),
+    };
+    for (slot, sent) in &plan.value_types {
+        match valuetype::answer_value(root, *slot).map(valuetype::of_node) {
+            Some(Ok(after)) if valuetype::same(sent, &after) => {}
+            Some(Ok(after)) => result.not_applied.push(format!(
+                "{}: the server kept the value type {} (not {}): a type the chart does not take?",
+                name(*slot),
+                valuetype::text_of(&after),
+                valuetype::text_of(sent)
+            )),
+            Some(Err(e)) => result.warnings.push(format!(
+                "{}: the value type after the write was not read: {e}",
+                name(*slot)
+            )),
+            None => result.warnings.push(format!(
+                "{}: the answer of the write does not show the value type",
+                name(*slot)
+            )),
+        }
+    }
+    let (flag, what) = match plan.document_mode {
+        Some(START) => ("Started", "the business process is not started"),
+        Some(COMPLETE) => ("Executed", "the task is not executed"),
+        _ => return,
+    };
+    let shown = field_slot(data, flag).and_then(|s| valuetype::answer_value(root, s));
+    match shown.map(|n| n.text().unwrap_or("").trim().to_string()) {
+        Some(t) if t == "true" => {}
+        Some(_) => result
+            .not_applied
+            .push(format!("{what} (the answer shows {flag} false)")),
+        None => result
+            .warnings
+            .push(format!("the answer of the write does not show {flag}")),
+    }
+}
+
 impl<R: RandomSource> Session<R> {
     pub fn write_object(&mut self, w: &WriteRequest) -> Result<WriteResult, SessionError> {
         let (r, new) = match &w.target {
@@ -1382,11 +1510,7 @@ impl<R: RandomSource> Session<R> {
             .into());
         }
         let kind = kind_of(&r);
-        if kind == Kind::Plain && w.mode != WriteMode::Default {
-            return Err(
-                ObjectError::Change("only a document is posted or unposted".to_string()).into(),
-            );
-        }
+        check_mode(kind, w.mode)?;
         let conf = self.prologue(true)?.conf;
         let types = self.session_types("the types of the values of the object")?;
         let key = form_key(&r)?;
@@ -1442,10 +1566,11 @@ impl<R: RandomSource> Session<R> {
             form_id: object.form_id.clone(),
             title: object.title.clone(),
             document_mode: p.document_mode,
-            changes: p.changes,
+            changes: p.changes.clone(),
             outcome: Outcome::DryRun {
                 body: p.body.clone(),
             },
+            not_applied: Vec::new(),
             messages: Vec::new(),
             warnings: Vec::new(),
         };
@@ -1460,6 +1585,9 @@ impl<R: RandomSource> Session<R> {
             Answer::Exception { reason, .. } => reason.as_deref() == Some("-52"),
         };
         result.outcome = outcome_of(answer, &data, r).map_err(|e| sent(e.to_string()))?;
+        if matches!(result.outcome, Outcome::Written { .. }) {
+            not_applied(&decoded, &data, &p, &mut result);
+        }
         if asked_messages {
             match self.user_messages() {
                 Ok(m) => result.messages = m,

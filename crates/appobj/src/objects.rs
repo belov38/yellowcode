@@ -28,6 +28,7 @@ const ATTR_BASE: u32 = 1 << 20;
 const TAB_BASE: u32 = 1 << 21;
 const VAR_BASE: u32 = 1 << 22;
 const METHOD_BASE: u32 = 1 << 23;
+const LAYER_BASE: u32 = 1 << 24;
 
 const EXPORT_CALL_WEIGHT: u32 = 120;
 
@@ -286,7 +287,10 @@ fn instance(
             ty,
         });
         let mi = ex
-            .instantiate_weighted(&compiled, ModuleContext::Object(ctx), BODY_WEIGHT)
+            .instantiate_weighted(&compiled, ModuleContext::Object(ctx.clone()), BODY_WEIGHT)
+            .map_err(CallError::Exc)?;
+        app.modules()
+            .attach_layers(ex, m, &mi, &ModuleContext::Object(ctx))
             .map_err(CallError::Exc)?;
         inst.state.borrow_mut().module = Some(mi);
     }
@@ -301,6 +305,19 @@ impl ObjectInstance {
 
     pub(crate) fn module(&self) -> Option<ModuleInstanceRef> {
         self.state.borrow().module.clone()
+    }
+
+    fn layer_method(&self, m: MemberId) -> Option<(ModuleInstanceRef, String)> {
+        let k = ((m.0 - LAYER_BASE) >> 16) as usize;
+        let layer = self.module()?.layer_at(k)?;
+        let name = layer
+            .module()
+            .methods
+            .get(((m.0 - LAYER_BASE) & 0xFFFF) as usize)?
+            .name
+            .name
+            .to_string();
+        Some((layer, name))
     }
 
     pub(crate) fn rc(&self) -> Result<Rc<ObjectInstance>, HostError> {
@@ -1385,6 +1402,14 @@ impl HostObject for ObjectInstance {
     }
 
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if m.0 >= LAYER_BASE {
+            let (layer, name) = self
+                .layer_method(m)
+                .ok_or_else(|| internal("no such method of an extension"))?;
+            return ex
+                .call_weighted(&layer, &name, args, EXPORT_CALL_WEIGHT)
+                .map_err(CallError::Exc);
+        }
         if m.0 >= METHOD_BASE {
             let module = self
                 .module()
@@ -1480,11 +1505,17 @@ impl HostObject for ObjectInstance {
         if let Some(i) = Self::exported_var(&module, name).and_then(|i| u32::try_from(i).ok()) {
             return Some(MemberId(VAR_BASE + i));
         }
-        module
+        if let Some(m) = module
             .module()
             .method(name)
             .filter(|(_, code)| code.export)
             .map(|(i, _)| MemberId(METHOD_BASE + i))
+        {
+            return Some(m);
+        }
+        let (k, i, safe) = module.layer_export_at(name)?;
+        let k = u32::try_from(k).ok().filter(|k| *k < 0x80)?;
+        (!safe && i < 0x1_0000).then(|| MemberId(LAYER_BASE + (k << 16) + i))
     }
 
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
@@ -1498,7 +1529,14 @@ impl HostObject for ObjectInstance {
             return None;
         }
         let module = self.module()?;
-        let code = module.module().methods.get((m.0 - METHOD_BASE) as usize)?;
+        let layer;
+        let (module, idx) = if m.0 >= LAYER_BASE {
+            layer = module.layer_at(((m.0 - LAYER_BASE) >> 16) as usize)?;
+            (&layer, (m.0 - LAYER_BASE) & 0xFFFF)
+        } else {
+            (&module, m.0 - METHOD_BASE)
+        };
+        let code = module.module().methods.get(idx as usize)?;
         let clamp = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         let required = code
             .params

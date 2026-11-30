@@ -9,12 +9,19 @@ use super::{BOM, NativeError};
 pub const MAX_KEY_BLOCK: usize = 8192;
 const DES_BLOCK: usize = 8;
 
-pub const OFFER: char = 'n';
+pub fn offer_letter(level: u8) -> char {
+    match level {
+        0 => 'n',
+        1 => 'y',
+        _ => 'c',
+    }
+}
 
-pub fn request(modulus: &[u8], first_call: &str) -> Vec<u8> {
+pub fn request(modulus: &[u8], level: u8, first_call: &str) -> Vec<u8> {
     let b64 = base64::engine::general_purpose::STANDARD;
+    let offer = offer_letter(level);
     let key = format!(
-        "\"{OFFER}\",\r\n{{#base64:{}}},\r\n{{#base64:{}}},",
+        "\"{offer}\",\r\n{{#base64:{}}},\r\n{{#base64:{}}},",
         b64.encode(modulus),
         b64.encode([1u8, 0, 1])
     );
@@ -201,8 +208,8 @@ pub fn parse_key_block(plain: &[u8]) -> Result<ChannelKey, NativeError> {
     };
     let level = match letter {
         'n' => 0,
-        'y' => return Err(NativeError::SecurityLevel(1)),
-        'c' => return Err(NativeError::SecurityLevel(2)),
+        'y' => 1,
+        'c' => 2,
         'u' => return Err(NativeError::KeyRefused),
         other => return Err(bad(&format!("unknown level letter {other:?}"))),
     };
@@ -213,7 +220,7 @@ pub fn parse_key_block(plain: &[u8]) -> Result<ChannelKey, NativeError> {
     let (key, iv, iv_step) = (decode_b64(k)?, decode_b64(iv)?, decode_b64(step)?);
     if key.len() != 24 || iv.len() != DES_BLOCK || iv_step.len() != DES_BLOCK {
         return Err(bad(&format!(
-            "level 0 wants a 24/8/8-byte key, IV and step, got {}/{}/{}",
+            "only DES-EDE3 with a 24/8/8-byte key, IV and step is implemented, got {}/{}/{}",
             key.len(),
             iv.len(),
             iv_step.len()

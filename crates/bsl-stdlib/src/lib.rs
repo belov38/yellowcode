@@ -12,6 +12,7 @@ pub mod collate;
 pub mod collections;
 mod convert;
 pub mod enums;
+mod errproc;
 mod fs;
 mod globals;
 mod json;
@@ -57,6 +58,7 @@ pub fn register(reg: &mut Registry) {
     reg.set_presenter(Arc::new(present::present));
     convert::register(reg);
     enums::register(reg);
+    errproc::register(reg);
     symbols::register(reg);
     collections::register(reg);
     values::register(reg);

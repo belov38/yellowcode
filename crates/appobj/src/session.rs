@@ -102,6 +102,9 @@ pub struct SessionState {
     pub(crate) reuse: ReuseStore,
     pub(crate) presentations: crate::present::PresentationCache,
     pub(crate) safe_mode_disabled: bool,
+    pub(crate) job: Option<std::sync::Arc<crate::bgjobs::record::JobRecord>>,
+    pub(crate) temp: crate::temp_storage::TempStorage,
+    pub(crate) presence: Option<crate::exclusive::SessionPresence>,
 }
 
 impl std::fmt::Debug for SessionState {
@@ -125,6 +128,9 @@ impl SessionState {
             reuse: ReuseStore::default(),
             presentations: crate::present::PresentationCache::default(),
             safe_mode_disabled: false,
+            job: None,
+            temp: crate::temp_storage::TempStorage::default(),
+            presence: None,
         }
     }
 
@@ -188,6 +194,7 @@ pub(crate) struct CallContext {
     #[allow(dead_code)]
     pub opts: CallOptions,
     pub(crate) handler_modes: Vec<crate::events::HandlerMode>,
+    pub(crate) temp: crate::temp_storage::CallTemp,
 }
 
 pub const READ_CACHE_CAP: usize = 2048;
@@ -381,6 +388,7 @@ impl SessionParams {
         if !ok {
             return Err(type_mismatch().into());
         }
+        crate::separation_mode::guard_session_param(&self.app, ex, &self.name_of(i))?;
         let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
         if let Some(s) = c.params.get_mut(i) {
             *s = ParamSlot::Set(v);

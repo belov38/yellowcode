@@ -3,6 +3,7 @@ use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
+use config_rows::ext_root::{self, AppliedVersion};
 use config_rows::extensions::{self, Extension};
 use config_rows::{CasRowSource, CasTable, CasTables, CfeError, CfeView};
 use onec_client::NativeOptions;
@@ -127,6 +128,7 @@ pub struct ExtensionsReport {
 pub struct Listed {
     pub extension: Extension,
     pub saved_partial: bool,
+    pub version: AppliedVersion,
 }
 
 fn saved_partial(ext: &Extension, config_cas_save: &[config_rows::Row]) -> bool {
@@ -171,6 +173,15 @@ pub fn run_extensions(
             } else {
                 for line in extensions_lines(&report) {
                     writeln!(out, "{line}")?;
+                }
+                for l in &report.extensions {
+                    if let AppliedVersion::Unreadable(why) = &l.version {
+                        writeln!(
+                            err,
+                            "warning: extension {}: version: {why}",
+                            l.extension.name
+                        )?;
+                    }
                 }
             }
             Ok(0)
@@ -298,7 +309,9 @@ fn extinfo_fail(e: ExtInfoError, anonymous: bool) -> Fail {
             Some(kind) => Fail::common(kind, text),
             None => Fail::common(cf::FailKind::Server, text),
         },
-        ExtInfoError::NoDatabase => Fail::common(cf::FailKind::Server, text),
+        ExtInfoError::NoDatabase
+        | ExtInfoError::UnknownDatabase { .. }
+        | ExtInfoError::NoTable { .. } => Fail::common(cf::FailKind::Server, text),
         ExtInfoError::Rows(_) => Fail::common(cf::FailKind::InvalidRows, text),
         ExtInfoError::Native { source, .. } => Fail::common(native_fail(source).kind, text),
     }
@@ -309,8 +322,8 @@ fn info_rows(
     anonymous: bool,
 ) -> std::result::Result<Vec<ExtensionsInfoRow>, Fail> {
     let mut s = session.borrow_mut();
-    let infobase = s.infobase();
-    extinfo::extensions_info(&mut *s, infobase).map_err(|e| extinfo_fail(e, anonymous))
+    let (infobase, build) = (s.infobase(), s.version().to_string());
+    extinfo::extensions_info(&mut *s, infobase, &build).map_err(|e| extinfo_fail(e, anonymous))
 }
 
 fn extension(
@@ -372,15 +385,20 @@ fn list(
     let result = (|| {
         let info = info_rows(&session, anonymous)?;
         let save = rows(&listing(&session, Table::ConfigCasSave)?);
-        let mut list = info
+        let listed = info
             .iter()
-            .map(|row| {
-                extension(row, &save).map(|extension| Listed {
-                    saved_partial: saved_partial(&extension, &save),
-                    extension,
-                })
-            })
+            .map(|row| extension(row, &save))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        let versions = versions(&session, &listed)?;
+        let mut list: Vec<Listed> = listed
+            .into_iter()
+            .zip(versions)
+            .map(|(extension, version)| Listed {
+                saved_partial: saved_partial(&extension, &save),
+                extension,
+                version,
+            })
+            .collect();
         list.sort_by_key(|l| l.extension.order);
         Ok(list)
     })();
@@ -390,6 +408,45 @@ fn list(
         extensions,
         seconds: started.elapsed().as_secs_f64(),
     })
+}
+
+fn versions(
+    session: &RefCell<DesignerSession>,
+    list: &[Extension],
+) -> std::result::Result<Vec<AppliedVersion>, Fail> {
+    if list.iter().all(|e| e.generation.is_none()) {
+        return Ok(vec![AppliedVersion::NeverApplied; list.len()]);
+    }
+    let infobase = session.borrow().infobase();
+    let mut remote = Shared(session);
+    let mut cas = FileHost::open(&mut remote, infobase, Table::ConfigCas).map_err(host_fail)?;
+    let cas_files = cas.list().map_err(host_fail)?;
+    let cas_rows = rows(&cas_files);
+    let mut source = Source {
+        cas,
+        cas_files,
+        save: None,
+        save_files: Vec::new(),
+        opt: ReadOptions::default(),
+        error: None,
+    };
+    let mut versions = Vec::with_capacity(list.len());
+    for ext in list {
+        match ext_root::applied_version(&cas_rows, ext, &mut source) {
+            Ok(v) => versions.push(v),
+            Err(e) => {
+                return Err(match source.error.take() {
+                    Some(read) => host_fail(read).into(),
+                    None => Fail::common(
+                        cf::FailKind::InvalidRows,
+                        format!("extension {}: the version: {e}", ext.name),
+                    ),
+                });
+            }
+        }
+    }
+    source.cas.close().map_err(host_fail)?;
+    Ok(versions)
 }
 
 fn find<'a>(
@@ -715,6 +772,10 @@ fn extensions_lines(r: &ExtensionsReport) -> Vec<String> {
                 yes(e.pending)
             },
         );
+        match (l.version.value(), l.version.note()) {
+            (Some(v), _) => line.push_str(&format!(" version={}", quoted(v))),
+            (None, note) => line.push_str(&format!(" version=none({})", note.unwrap_or_default())),
+        }
         for (lang, text) in &e.synonym {
             line.push_str(&format!(" synonym.{lang}={}", quoted(text)));
         }
@@ -757,6 +818,12 @@ fn extensions_json(r: &ExtensionsReport) -> serde_json::Value {
                 "generation": hex(&e.generation),
                 "saved": e.pending,
                 "saved_partial": l.saved_partial,
+                "version": l.version.value(),
+                "version_note": l.version.note(),
+                "version_error": match &l.version {
+                    AppliedVersion::Unreadable(why) => Some(why.as_str()),
+                    _ => None,
+                },
             })
         })
         .collect();

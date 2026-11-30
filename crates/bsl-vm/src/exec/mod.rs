@@ -1,4 +1,5 @@
 mod call;
+mod chain;
 mod frame;
 mod handler;
 mod iter;
@@ -9,7 +10,8 @@ pub(crate) use call::{arg_initial, is_omitted};
 
 pub(crate) use call::{METHOD_NOT_FOUND, Reentry, call_index};
 pub(crate) use frame::{Frame, MethodRef, code_of};
-pub(crate) use run::{pop, push_fragment, push_frame, run_until_return};
+pub(crate) use handler::{Caught, catch_from};
+pub(crate) use run::{pop, push_fragment, push_frame, refers_to_slot, run_until_return};
 
 use crate::error::info::Position;
 use crate::error::{Exception, FatalError, FatalKind, StackEntry, catalog_text};
@@ -31,6 +33,8 @@ pub(crate) struct ExecState {
     pub frame_weight: Option<u64>,
     pub fragments: crate::fragment::FragmentCache,
     pub host_code_ran: bool,
+    pub waiting: crate::promise::Waiting,
+    pub proceeds: Vec<chain::Proceed>,
 }
 
 pub(crate) fn fatal(kind: FatalKind, text: String) -> Exception {
@@ -46,6 +50,26 @@ pub(crate) fn internal(text: impl Into<String>) -> Exception {
 }
 
 impl Execution {
+    pub fn cover_query(&self, text: &str) {
+        let Some(sink) = &self.opts.coverage else {
+            return;
+        };
+        let at = self.exec.frames.iter().rev().find_map(|f| {
+            (!f.module.name.is_empty()).then(|| {
+                (
+                    f.module.name.clone(),
+                    f.code().map_or(0, |c| frame::line_at(c, f.pc)),
+                )
+            })
+        });
+        let (module, line) = at.unwrap_or_default();
+        sink.query(crate::coverage::QueryHit {
+            text: text.to_string(),
+            module,
+            line,
+        });
+    }
+
     #[doc(hidden)]
     pub fn bare_instance(
         &mut self,

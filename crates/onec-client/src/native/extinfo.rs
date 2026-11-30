@@ -54,6 +54,20 @@ fn idrref(g: Guid) -> [u8; 16] {
 pub enum ExtInfoError {
     #[error("getServerDataBase gave no database object: log in with an infobase user")]
     NoDatabase,
+    #[error(
+        "IDataBaseEx of {methods} methods on {build}: the index of executeSDBLEx_SOS is known for 8.3.25 and 8.5.1 \
+         with 57 methods and 8.3.27 with 59 only; the query was not sent"
+    )]
+    UnknownDatabase { build: String, methods: u32 },
+    #[error(
+        "executeSDBLEx_SOS, the method {index} of {methods} of IDataBaseEx on {build}, gave no table (Undefined): \
+         the method at this index is likely another one on this build"
+    )]
+    NoTable {
+        build: String,
+        methods: u32,
+        index: u32,
+    },
     #[error("{what}: server exception: {message}")]
     Server { what: &'static str, message: String },
     #[error("the rows of _ExtensionsInfo: {0}")]
@@ -92,6 +106,7 @@ impl ExtInfoError {
 
 struct Run<'r, R: RemoteObjects> {
     remote: &'r mut R,
+    build: &'r str,
     lost: bool,
 }
 
@@ -116,12 +131,11 @@ impl<R: RemoteObjects> Run<'_, R> {
         self.check(r)
     }
 
-    fn bind(&mut self, object: Guid) -> Result<(), ExtInfoError> {
+    fn bind(&mut self, object: Guid) -> Result<u32, ExtInfoError> {
         const WHAT: &str = "bind IDataBaseEx";
         let r = self
             .remote
             .bind(object, IFACE_DATABASE_EX)
-            .map(drop)
             .map_err(|e| ExtInfoError::of(WHAT, e));
         self.check(r)
     }
@@ -151,12 +165,25 @@ impl<R: RemoteObjects> Run<'_, R> {
     }
 
     fn select(&mut self, db: Guid) -> Result<Vec<ExtensionsInfoRow>, ExtInfoError> {
-        self.bind(db)?;
+        let methods = self.bind(db)?;
+        let index = designer::execute_sdbl_index(self.build, methods).ok_or_else(|| {
+            ExtInfoError::UnknownDatabase {
+                build: self.build.to_string(),
+                methods,
+            }
+        })?;
         let r = self.call(
             "executeSDBLEx_SOS",
             db,
-            designer::execute_sdbl(EXTENSIONS_QUERY),
+            designer::execute_sdbl(index, EXTENSIONS_QUERY),
         )?;
+        if matches!(r.ret, Some(Value::Undefined)) {
+            return Err(ExtInfoError::NoTable {
+                build: self.build.to_string(),
+                methods,
+                index,
+            });
+        }
         rows(&r)
     }
 
@@ -186,9 +213,11 @@ fn first_error<T>(
 pub fn extensions_info<R: RemoteObjects>(
     remote: &mut R,
     infobase: Guid,
+    build: &str,
 ) -> Result<Vec<ExtensionsInfoRow>, ExtInfoError> {
     let mut run = Run {
         remote,
+        build,
         lost: false,
     };
     run.call(
@@ -280,6 +309,56 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
+    fn any_mark(&mut self, what: &str) -> Result<String, ExtInfoError> {
+        self.next(what)?
+            .as_atom()
+            .and_then(Atom::as_str)
+            .ok_or_else(|| bad(format!("{what}: no mark")))
+    }
+
+    fn sized_bytes(&mut self, what: &str) -> Result<Vec<u8>, ExtInfoError> {
+        let len = self.int(what)?;
+        let b = self
+            .next(what)?
+            .as_atom()
+            .and_then(Atom::as_bytes)
+            .ok_or_else(|| bad(format!("{what}: not bytes after the mark 'B'")))?;
+        if usize::try_from(len).ok() != Some(b.len()) {
+            return Err(bad(format!(
+                "{what}: {} bytes, the length says {len}",
+                b.len()
+            )));
+        }
+        Ok(b.to_vec())
+    }
+
+    fn binary_value(&mut self, what: &str) -> Result<Vec<u8>, ExtInfoError> {
+        match self.any_mark(what)?.as_str() {
+            "H" => self.binary(what),
+            "B" => self.sized_bytes(what),
+            got => Err(bad(format!(
+                "{what}: {got:?} instead of the mark 'H' or 'B'"
+            ))),
+        }
+    }
+
+    fn row_version(&mut self, what: &str) -> Result<i64, ExtInfoError> {
+        match self.any_mark(what)?.as_str() {
+            "V" => self.int(what),
+            "B" => {
+                let b = self.sized_bytes(what)?;
+                let b: [u8; 8] = b
+                    .try_into()
+                    .map_err(|b: Vec<u8>| bad(format!("{what}: {} bytes, not 8", b.len())))?;
+                i64::try_from(u64::from_be_bytes(b))
+                    .map_err(|_| bad(format!("{what}: {b:02x?} is out of range")))
+            }
+            got => Err(bad(format!(
+                "{what}: {got:?} instead of the mark 'V' or 'B'"
+            ))),
+        }
+    }
+
     fn value<T>(
         &mut self,
         want: u8,
@@ -359,14 +438,14 @@ fn row(c: &mut Cursor<'_>) -> Result<ExtensionsInfoRow, ExtInfoError> {
     let update_time = c.value(b'D', c_update, Cursor::int)?;
     let purpose = c.value(b'N', c_purpose, Cursor::int)?;
     let scope = c.value(b'N', c_scope, Cursor::int)?;
-    let zipped_info = c.value(b'H', c_zipped, Cursor::binary)?;
+    let zipped_info = c.binary_value(c_zipped)?;
     let master_node = c.value(b'S', c_master, Cursor::str)?;
     let used_in_distributed_infobase = match c.value(b'L', c_dib, Cursor::int)? {
         0 => false,
         1 => true,
         v => return Err(bad(format!("{c_dib} is {v}"))),
     };
-    let version = c.value(b'V', c_version, Cursor::int)?;
+    let version = c.row_version(c_version)?;
     Ok(ExtensionsInfoRow {
         id,
         id_table,

@@ -275,6 +275,17 @@ pub(crate) fn apply_opened_changes(data: &mut FormData, answer: &[u8]) -> Result
 pub(crate) fn collection_columns(
     body: &[u8],
 ) -> Result<HashMap<String, Vec<FormField>>, AnswerError> {
+    columns_of(body, "collection")
+}
+
+pub(crate) fn tree_columns(body: &[u8]) -> Result<HashMap<String, Vec<FormField>>, AnswerError> {
+    columns_of(body, "tree")
+}
+
+fn columns_of(
+    body: &[u8],
+    what: &'static str,
+) -> Result<HashMap<String, Vec<FormField>>, AnswerError> {
     read(
         "logForm/dataDescrWMethods",
         body,
@@ -289,7 +300,7 @@ pub(crate) fn collection_columns(
                     && n.tag_name().name() == local
             };
             let mut out = HashMap::new();
-            for c in descr.children().filter(|n| uo(n, "collection")) {
+            for c in descr.children().filter(|n| uo(n, what)) {
                 let (Some(name), Some(item)) = (attr(c, "name"), attr(c, "itemType")) else {
                     continue;
                 };

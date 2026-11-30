@@ -21,6 +21,7 @@ pub mod metadata;
 pub mod modules;
 pub mod native;
 pub mod object;
+pub mod recipe;
 pub mod record;
 pub mod refs;
 pub mod report;
@@ -42,10 +43,11 @@ pub use dcs::{
 pub use dlist::{ListError, ListQuery, ListView};
 pub use enums::{EnumPresentation, EnumPresentations};
 pub use formcall::{
-    AttrValue, CallOutcome, Called, Changed, ClientEvent, ClientOutcome, ClientRun, CommandRun,
-    FormAction, FormAttr, FormCommand, FormError, FormEvent, FormRequest, FormRun, FormStep,
-    FormTarget, FormValue, FormView, MethodPlace, Opening, Period, Plan, Ran, ServerMethod,
-    SetValue, read_form_events,
+    AttrValue, CallOutcome, CallbackKind, Called, Changed, ClientEvent, ClientOutcome, ClientRun,
+    Coll, CommandRun, Current, CurrentView, FormAction, FormAttr, FormCommand, FormError,
+    FormEvent, FormItem, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView,
+    ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran, ServerMethod,
+    SetValue, TableCurrent, TableView, read_form_events,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};
@@ -56,6 +58,7 @@ pub use modules::{
 };
 pub use native::transport::{NativeOptions, NativeTarget, NativeTransport};
 pub use object::{Cell, ObjectData, ObjectError, ObjectField, ObjectTable};
+pub use recipe::{Recipe, RecipeFinder, RecipePoll};
 pub use record::RecordAddress;
 pub use refs::{Presentation, Presentations};
 pub use report::{FormAttribute, OpenedForm, ReportError};

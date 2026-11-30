@@ -14,7 +14,13 @@ const TYPE_MISMATCH: &str = "core85:IDS_PARAMETER_N_TYPE_MISMATCH";
 const VALUE_MISMATCH: &str = "core85:IDS_PARAMETER_N_VALUE_MISMATCH";
 const RAISE_CALL: &str = "rt$raise";
 
-pub(super) fn catch(ex: &mut Execution, floor: usize, info: &Rc<ErrorInfo>) -> bool {
+pub(crate) enum Caught {
+    Handler,
+    Returned(Value),
+    No,
+}
+
+pub(crate) fn catch_from(ex: &mut Execution, floor: usize, info: &Rc<ErrorInfo>) -> Caught {
     while ex.exec.frames.len() > floor {
         let fi = ex.exec.frames.len() - 1;
         let f = &ex.exec.frames[fi];
@@ -31,12 +37,21 @@ pub(super) fn catch(ex: &mut Execution, floor: usize, info: &Rc<ErrorInfo>) -> b
             f.handlers.truncate(h.depth as usize);
             f.handler_exc = Some(info.clone());
             f.pc = h.target;
-            return true;
+            return Caught::Handler;
         }
         super::run::drop_slots(ex, base);
-        ex.exec.frames.pop();
+        let promise = ex.exec.frames.pop().and_then(|f| f.promise);
+        if let Some(p) = promise {
+            let v = crate::promise::settled_value(ex, p, Err(info.clone()));
+            if fi == floor {
+                return Caught::Returned(v);
+            }
+            ex.exec.stack.push(v);
+            ex.exec.frames[fi - 1].pc += 1;
+            return Caught::Handler;
+        }
     }
-    false
+    Caught::No
 }
 
 pub(super) fn enter(ex: &mut Execution) -> Result<(), Exception> {

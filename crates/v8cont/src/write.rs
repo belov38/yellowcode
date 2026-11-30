@@ -123,18 +123,49 @@ fn page_header(f: Format, data_size: u64, page_size: u64) -> Result<Vec<u8>> {
     })
 }
 
-struct Planned {
-    header: Vec<u8>,
-    header_addr: u64,
-    data_addr: Option<u64>,
-}
-
 pub fn write_container(
     out: &mut dyn Write,
     specs: &[EntrySpec],
     data: &mut dyn DataSource,
     opts: &WriteOptions,
 ) -> Result<u64> {
+    write_pages(out, specs, data, opts, None)
+}
+
+pub fn write_container_in_order(
+    out: &mut dyn Write,
+    specs: &[EntrySpec],
+    physical: &[usize],
+    data: &mut dyn DataSource,
+    opts: &WriteOptions,
+) -> Result<u64> {
+    let mut seen = vec![false; specs.len()];
+    let complete = physical.len() == specs.len()
+        && physical.iter().all(|&at| {
+            seen.get_mut(at)
+                .is_some_and(|slot| !std::mem::replace(slot, true))
+        });
+    if !complete {
+        return Err(Error::LayoutMismatch(format!(
+            "the physical order of {} entries is not a permutation of {} entries",
+            physical.len(),
+            specs.len()
+        )));
+    }
+    write_pages(out, specs, data, opts, Some(physical))
+}
+
+fn write_pages(
+    out: &mut dyn Write,
+    specs: &[EntrySpec],
+    data: &mut dyn DataSource,
+    opts: &WriteOptions,
+    physical: Option<&[usize]>,
+) -> Result<u64> {
+    let order: Vec<usize> = match physical {
+        Some(order) => order.to_vec(),
+        None => (0..specs.len()).collect(),
+    };
     let f = opts.format;
     let n = u64::try_from(specs.len()).map_err(|_| overflow())?;
     let ph = f.page_header_size();
@@ -150,7 +181,11 @@ pub fn write_container(
     check_f15(f, toc_size)?;
     check_f15(f, toc_page)?;
     let mut plan = Vec::with_capacity(specs.len());
-    for (i, s) in specs.iter().enumerate() {
+    let mut addrs = vec![(0, None); specs.len()];
+    for &i in &order {
+        let s = specs
+            .get(i)
+            .ok_or_else(|| Error::LayoutMismatch(format!("no entry {i}")))?;
         let header = entry_header_bytes(s.ctime, s.mtime, s.attrs, &s.name);
         if parse_entry_header(&header).is_none_or(|(_, _, _, name)| name != s.name) {
             return Err(Error::LayoutMismatch(format!(
@@ -171,11 +206,10 @@ pub fn write_container(
             }
             None => None,
         };
-        plan.push(Planned {
-            header,
-            header_addr,
-            data_addr,
-        });
+        if let Some(slot) = addrs.get_mut(i) {
+            *slot = (header_addr, data_addr);
+        }
+        plan.push((i, header));
     }
     check_f15(f, pos.saturating_sub(1))?;
 
@@ -201,10 +235,10 @@ pub fn write_container(
     w.write_all(&page_header(f, toc_size, toc_page)?)?;
     let a = usize::try_from(f.addr_size()).map_err(|_| overflow())?;
     let mut toc = Vec::new();
-    for p in &plan {
+    for &(header_addr, data_addr) in &addrs {
         for v in [
-            p.header_addr,
-            p.data_addr.unwrap_or(f.undefined()),
+            header_addr,
+            data_addr.unwrap_or(f.undefined()),
             f.undefined(),
         ] {
             toc.extend_from_slice(v.to_le_bytes().get(..a).unwrap_or_default());
@@ -213,10 +247,14 @@ pub fn write_container(
     w.write_all(&toc)?;
     zeros(&mut w, toc_page - toc_size)?;
 
-    for (i, (s, p)) in specs.iter().zip(&plan).enumerate() {
-        let hlen = p.header.len() as u64;
+    for (i, header) in &plan {
+        let i = *i;
+        let s = specs
+            .get(i)
+            .ok_or_else(|| Error::LayoutMismatch(format!("no entry {i}")))?;
+        let hlen = header.len() as u64;
         w.write_all(&page_header(f, hlen, hlen)?)?;
-        w.write_all(&p.header)?;
+        w.write_all(header)?;
         if let Some(len) = s.data_len {
             let page = len.max(MIN_DATA_PAGE);
             w.write_all(&page_header(f, len, page)?)?;

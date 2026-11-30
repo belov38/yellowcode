@@ -952,6 +952,9 @@ impl Infobase {
     pub fn configuration(&self) -> Option<Arc<Configuration>> {
         self.config.clone()
     }
+    pub fn template_reader(&self) -> crate::templates::TemplateReader {
+        crate::templates::TemplateReader::new(Arc::clone(self.raw.db_arc()))
+    }
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }

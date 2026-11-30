@@ -43,6 +43,7 @@ pub struct AppOptions {
     pub connection_string: Option<String>,
     pub event_log_level: Option<u32>,
     pub extension_model: ExtensionModel,
+    pub templates: Option<Arc<dyn crate::TemplateSource>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,6 +92,7 @@ impl Default for AppOptions {
             connection_string: None,
             event_log_level: None,
             extension_model: ExtensionModel::Unknown,
+            templates: None,
         }
     }
 }
@@ -149,6 +151,7 @@ pub struct ExtensionFacts {
     pub version: std::result::Result<String, String>,
     pub structure: std::result::Result<ExtensionStructure, String>,
     pub managers: std::result::Result<Vec<ExtensionManagerModule>, String>,
+    pub modules: std::result::Result<Vec<ExtensionModule>, String>,
     pub data: std::result::Result<Arc<[u8]>, String>,
 }
 
@@ -164,6 +167,7 @@ impl std::fmt::Debug for ExtensionFacts {
             .field("version", &self.version)
             .field("structure", &self.structure)
             .field("managers", &self.managers)
+            .field("modules", &self.modules)
             .field(
                 "data",
                 &self
@@ -194,6 +198,25 @@ impl std::fmt::Debug for ExtensionManagerModule {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExtensionModule {
+    pub kind: String,
+    pub object: String,
+    pub module: String,
+    pub text: Arc<str>,
+}
+
+impl std::fmt::Debug for ExtensionModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExtensionModule")
+            .field("kind", &self.kind)
+            .field("object", &self.object)
+            .field("module", &self.module)
+            .field("text", &format_args!("{} bytes", self.text.len()))
+            .finish()
+    }
+}
+
 impl Default for ExtensionFacts {
     fn default() -> Self {
         fn not_given<T>() -> std::result::Result<T, String> {
@@ -209,6 +232,7 @@ impl Default for ExtensionFacts {
             version: not_given(),
             structure: not_given(),
             managers: not_given(),
+            modules: not_given(),
             data: not_given(),
         }
     }
@@ -273,6 +297,7 @@ pub struct Application {
     me: Weak<Application>,
     md: Mutex<Weak<crate::meta::MdCtx>>,
     write_epoch: AtomicU64,
+    exclusive: Arc<crate::exclusive::ExclusiveState>,
     query: OnceLock<std::result::Result<Arc<QueryCtx>, String>>,
     streams: Arc<AtomicUsize>,
     predefined: crate::predefined::Predefined,
@@ -280,6 +305,8 @@ pub struct Application {
     locks: Arc<crate::locks::LockTable>,
     last_real_time_day: Mutex<Option<(u32, u32, u32)>>,
     users: OnceLock<InfoBaseUsers>,
+    pub(crate) bg_jobs: crate::bgjobs::record::Jobs,
+    pub(crate) job_host: Mutex<Option<Weak<dyn crate::bgjobs::JobHost>>>,
 }
 
 pub(crate) struct QueryCtx {
@@ -342,6 +369,7 @@ impl Application {
             me: me.clone(),
             md: Mutex::new(Weak::new()),
             write_epoch: AtomicU64::new(0),
+            exclusive: Default::default(),
             query: OnceLock::new(),
             streams: Arc::new(AtomicUsize::new(0)),
             predefined: crate::predefined::Predefined::default(),
@@ -349,6 +377,8 @@ impl Application {
             locks: Arc::default(),
             last_real_time_day: Mutex::new(None),
             users: OnceLock::new(),
+            bg_jobs: Default::default(),
+            job_host: Mutex::new(None),
         }))
     }
 
@@ -579,6 +609,9 @@ impl Application {
         crate::functional_option::register(self, reg);
         crate::users::register(self, reg)?;
         crate::session_info::register(self, reg);
+        crate::temp_storage::register(reg);
+        crate::exclusive::register(self, reg);
+        crate::separation_mode::register(self, reg);
         crate::txn_globals::register(self, reg);
         crate::event_log::register(self, reg);
         crate::delete::register(self, reg);
@@ -591,7 +624,10 @@ impl Application {
         crate::bgjobs::register(self, reg);
         crate::history::register(self, reg);
         crate::picture_lib::register(self, reg);
+        crate::templates::register(self, reg);
         query::register(reg, query);
+        dcs_objects::register(reg);
+        sheet_doc::register(reg);
         Ok(())
     }
 
@@ -641,7 +677,15 @@ impl Application {
         start: SessionStart,
         hooks: &mut dyn SessionHooks,
     ) -> std::result::Result<SessionState, SessionError> {
-        let state = SessionState::new(start, self.model.session_params.len());
+        let mut state = SessionState::new(start, self.model.session_params.len());
+        let presence = crate::exclusive::SessionPresence::new(&self.exclusive);
+        if presence.blocked() {
+            return Err(SessionError::Hook(
+                "Не реализовано в реплике (Глобальный контекст.УстановитьМонопольныйРежим: начало сеанса при монопольном режиме другого сеанса)"
+                    .into(),
+            ));
+        }
+        state.presence = Some(presence);
         hooks.zones_set(&state)?;
         self.modules
             .initialize_globals(ex.lang())
@@ -698,6 +742,7 @@ impl Application {
             selections: Vec::new(),
             opts,
             handler_modes: Vec::new(),
+            temp: Default::default(),
         }));
     }
 
@@ -720,8 +765,10 @@ impl Application {
             mut sess,
             params,
             txn,
+            temp,
             ..
         } = ctx;
+        crate::temp_storage::end_call(temp, &mut sess);
         let rolled_back = txn.finish(self);
         sess.params = params
             .iter()

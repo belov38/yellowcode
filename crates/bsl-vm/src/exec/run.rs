@@ -60,7 +60,7 @@ impl Execution {
     }
 }
 
-fn const_value(c: &Const) -> Value {
+pub(super) fn const_value(c: &Const) -> Value {
     match c {
         Const::Number(n) => Value::Number(n.clone()),
         Const::String(s) => Value::String(Str::from_units(s)),
@@ -116,10 +116,6 @@ fn store_assigned(ex: &mut Execution, abs: usize, v: Value) -> Result<(), Except
     let old = std::mem::replace(slot, v);
     crate::drop_assigned(old);
     Ok(())
-}
-
-fn unsupported(op: Op) -> Exception {
-    internal(format!("unsupported op {op:?}"))
 }
 
 fn store_global(
@@ -220,6 +216,7 @@ fn push_frame_weighted(
     }
     let nslots = code.slot_names.len();
     let nparams = code.params.len();
+    let is_async = code.is_async;
     if argc > nparams || nparams > nslots {
         return Err(internal("wrong argument count"));
     }
@@ -238,12 +235,13 @@ fn push_frame_weighted(
                 .default
                 .and_then(|d| module.consts.get(d as usize))
                 .map_or(Value::Undefined, const_value);
-        } else if p.by_val
+        } else if (p.by_val || is_async)
             && let Some(r) = call::arg_ref(slot)
         {
             *slot = r.init.clone();
         }
     }
+    let promise = is_async.then(|| crate::promise::for_frame(ex));
     ex.exec.frames.push(Frame {
         reuse: None,
         method,
@@ -258,10 +256,16 @@ fn push_frame_weighted(
         flags,
         safe_depth: 0,
         privileged_depth: 0,
+        separation_safe: Vec::new(),
         outer: None,
         used,
+        promise,
     });
     Ok(())
+}
+
+pub(crate) fn refers_to_slot(v: &Value) -> bool {
+    call::arg_ref(v).is_some_and(|r| r.place.is_local())
 }
 
 pub(crate) fn push_fragment(
@@ -321,11 +325,11 @@ fn run_loop(
             crate::reuse::reconcile(ex)?;
         }
         match result {
-            Err(Exception::Catchable(info)) => {
-                if !handler::catch(ex, floor, &info) {
-                    return Err(Exception::Catchable(info));
-                }
-            }
+            Err(Exception::Catchable(info)) => match handler::catch_from(ex, floor, &info) {
+                handler::Caught::Handler => {}
+                handler::Caught::Returned(v) => return Ok((v, Vec::new())),
+                handler::Caught::No => return Err(Exception::Catchable(info)),
+            },
             r => return r,
         }
     }
@@ -426,7 +430,13 @@ fn run_ops(
             )
         };
         let code = code_of(&module, method).ok_or_else(|| internal("no such method"))?;
+        let coverage = ex.opts.coverage.clone().filter(|_| !module.name.is_empty());
         loop {
+            if let Some(sink) = &coverage
+                && let Ok(i) = code.lines.binary_search_by_key(&pc, |&(p, _)| p)
+            {
+                sink.hit(&module.name, module.context, code.lines[i].1);
+            }
             crate::reuse::census_before_instruction(ex, after_host_code)?;
             let Some(&op) = code.code.get(pc as usize) else {
                 return Err(internal("jump or flow out of the code"));
@@ -623,6 +633,14 @@ fn run_ops(
                         push!(v);
                         continue;
                     }
+                    if let Some(i) = &inst
+                        && let Some(v) = super::chain::intercepted(ex, i, method, |ex| {
+                            call::pop_args(ex, sp_base, argc)
+                        })
+                    {
+                        push!(v?);
+                        continue;
+                    }
                     let flags = ex.frame_flags();
                     push_frame(
                         ex,
@@ -646,9 +664,16 @@ fn run_ops(
                         Vec::new()
                     };
                     drop_slots(ex, base);
-                    if let Some(frame) = ex.exec.frames.pop()
-                        && let Some(pending) = frame.reuse
-                    {
+                    let (pending, promise) = ex
+                        .exec
+                        .frames
+                        .pop()
+                        .map_or((None, None), |f| (f.reuse, f.promise));
+                    let v = match promise {
+                        Some(p) => crate::promise::settled_value(ex, p, Ok(v)),
+                        None => v,
+                    };
+                    if let Some(pending) = pending {
                         crate::reuse::publish(ex, pending, &v)?;
                     }
                     crate::reuse::reconcile(ex)?;
@@ -732,7 +757,21 @@ fn run_ops(
                 }
                 Op::AddHandler => return Err(handler_op(ex, "ДобавитьОбработчик")),
                 Op::RemoveHandler => return Err(handler_op(ex, "УдалитьОбработчик")),
-                Op::Await => return Err(unsupported(op)),
+                Op::Await => {
+                    let v = pop!();
+                    match crate::promise::await_value(v) {
+                        crate::promise::Awaited::Value(x) => push!(x),
+                        crate::promise::Awaited::Suspend(waits) => {
+                            let own = crate::promise::suspend(ex, waits)?;
+                            if fi == floor {
+                                return Ok((own, Vec::new()));
+                            }
+                            push!(own);
+                            ex.exec.frames[fi - 1].pc += 1;
+                            continue 'frame;
+                        }
+                    }
+                }
             }
         }
     }

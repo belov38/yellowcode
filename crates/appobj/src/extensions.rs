@@ -813,8 +813,15 @@ impl Index {
             modules.push((m.name, text));
         }
         let mut targets = std::collections::HashMap::new();
-        for e in &app.options().extensions {
+        for (i, e) in app.options().extensions.iter().enumerate() {
             for x in &e.intercepts {
+                if app
+                    .modules()
+                    .module_ref(&x.module)
+                    .is_some_and(|r| app.modules().layer_runs(i, r))
+                {
+                    continue;
+                }
                 let module = app
                     .modules()
                     .module_ref(&x.module)

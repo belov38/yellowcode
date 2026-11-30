@@ -1,5 +1,6 @@
 pub mod binary;
 pub mod call;
+pub mod cipher;
 pub mod designer;
 mod dial;
 pub mod dumpib;
@@ -47,10 +48,10 @@ pub enum NativeError {
     #[error("key exchange: {0}")]
     Crypto(String),
     #[error(
-        "the server requires security level {0} (an encrypted channel); only level 0 is implemented, \
-         lower the security level of the server or connect over /WS"
+        "the server chose security level {0}, lower than the level {1} asked (SLev); a server gives level 0 to \
+         every connection from a loopback address (localhost, an ssh tunnel)"
     )]
-    SecurityLevel(u8),
+    SecurityLevel(u8, u8),
     #[error("the server refused the key exchange")]
     KeyRefused,
     #[error("{0}")]
@@ -71,6 +72,8 @@ pub enum NativeError {
     LoginFailed(String),
     #[error("access denied: {0}")]
     AccessDenied(String),
+    #[error("{0}")]
+    WorkerMismatch(String),
     #[error("client build {client} does not match server build {server}: {text}")]
     VersionMismatch {
         client: String,

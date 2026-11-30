@@ -197,6 +197,10 @@ fn module_word(w: &str) -> Option<CtxKind> {
 }
 
 impl AppNamesImpl {
+    pub(crate) fn common_flags(&self, name: &str) -> Option<CommonFlags> {
+        self.commons.get(&fold_name(name)).map(|m| m.flags)
+    }
+
     pub fn new(model: Arc<AppModel>) -> AppNamesImpl {
         let cfg = &model.config;
         let md_index: HashMap<_, _> = cfg

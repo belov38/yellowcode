@@ -1,6 +1,6 @@
 exit 2
 --- stdout
 --- stderr
-error: invalid value 'urn:form:md:0:x' for '--id <URN>': module id of an unknown shape: "urn:form:md:0:x"
+error: invalid value 'urn:form:md:0:x' for '--id <URN>': module id of an unknown shape: "urn:form:md:0:x" (expected urn:module:md:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'] or urn:module:extnmd:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'];extension='<name>')
 
 For more information, try '--help'.

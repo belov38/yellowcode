@@ -25,6 +25,7 @@ ibschema = { path = "../ibschema" }
 onecd = { path = "../onecd" }
 zraw = { path = "../zraw" }
 brace = { path = "../brace" }
+config-rows = { path = "../config-rows" }
 mdconf = { path = "../mdconf" }
 mdschema = { path = "../mdschema" }
 v8cont = { path = "../v8cont" }

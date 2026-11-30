@@ -1,0 +1,1004 @@
+use roxmltree::Node;
+
+use super::{FormRun, NS_LF, raw_of, ws_children};
+use crate::answer::NS_WS;
+use crate::session::{RandomSource, Session, SessionError};
+use crate::tabular::ValueList;
+use crate::value::{NS_CORE, TypeName, Value};
+use crate::write::same_name;
+use crate::xml::{self, escape_attr, escape_text};
+
+const ITEM_TAGS: &[&str] = &[
+    "field",
+    "group",
+    "table",
+    "button",
+    "decoration",
+    "autoCommandBar",
+    "contextMenu",
+    "contextMenuRef",
+    "extTooltipRef",
+    "searchControlRef",
+    "searchStringRepresentationRef",
+    "viewStatusRepresentationRef",
+];
+
+const ROW_FILTER: &str = "13";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormItem {
+    pub id: i64,
+    pub name: String,
+    pub tag: String,
+    pub kind: Option<String>,
+    pub parent: Option<i64>,
+    pub predefined: bool,
+    pub data_path: Option<String>,
+    pub visible: bool,
+    pub enabled: bool,
+    pub read_only: bool,
+    pub title: Option<String>,
+    pub check: bool,
+    pub choice: ValueList,
+    pub row_filter: Option<Value>,
+    pub created: bool,
+}
+
+impl FormItem {
+    fn new(id: i64, name: String, tag: String) -> FormItem {
+        FormItem {
+            id,
+            name,
+            tag,
+            kind: None,
+            parent: None,
+            predefined: false,
+            data_path: None,
+            visible: true,
+            enabled: true,
+            read_only: false,
+            title: None,
+            check: false,
+            choice: ValueList::default(),
+            row_filter: None,
+            created: false,
+        }
+    }
+
+    pub fn prop(&self, p: ItemProp) -> PropValue {
+        match p {
+            ItemProp::Visible => PropValue::Bool(self.visible),
+            ItemProp::Enabled => PropValue::Bool(self.enabled),
+            ItemProp::ReadOnly => PropValue::Bool(self.read_only),
+            ItemProp::Check => PropValue::Bool(self.check),
+            ItemProp::Title => PropValue::Text(self.title.clone()),
+            ItemProp::ChoiceList => PropValue::List(self.choice.clone()),
+            ItemProp::RowFilter => PropValue::Value(self.row_filter.clone()),
+        }
+    }
+
+    fn set(&mut self, p: ItemProp, v: PropValue) -> Result<(), String> {
+        match (p, v) {
+            (ItemProp::Visible, PropValue::Bool(b)) => self.visible = b,
+            (ItemProp::Enabled, PropValue::Bool(b)) => self.enabled = b,
+            (ItemProp::ReadOnly, PropValue::Bool(b)) => self.read_only = b,
+            (ItemProp::Check, PropValue::Bool(b)) => self.check = b,
+            (ItemProp::Title, PropValue::Text(t)) => self.title = t,
+            (ItemProp::ChoiceList, PropValue::List(l)) => self.choice = l,
+            (ItemProp::RowFilter, PropValue::Value(v)) => self.row_filter = v,
+            (p, v) => {
+                return Err(format!(
+                    "{}: not a value of the property: {v:?}",
+                    p.name_ru()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn sent_as(&self, p: ItemProp) -> Option<Option<&'static str>> {
+        let kind = self.kind.as_deref();
+        let data = match (self.tag.as_str(), kind) {
+            ("field", Some("InputField")) => Some("inputData"),
+            ("field", Some("LabelField")) => Some("textData"),
+            ("decoration", Some("Label")) => Some("textData"),
+            ("group" | "table" | "button", _) => None,
+            _ => return None,
+        };
+        let fits = match p {
+            ItemProp::Visible | ItemProp::Enabled | ItemProp::Title => true,
+            ItemProp::ReadOnly => matches!(self.tag.as_str(), "field" | "table"),
+            ItemProp::Check => self.tag == "button",
+            ItemProp::ChoiceList => self.tag == "field" && kind == Some("InputField"),
+            ItemProp::RowFilter => self.tag == "table",
+        };
+        fits.then_some(data)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemProp {
+    Visible,
+    Enabled,
+    ReadOnly,
+    Title,
+    Check,
+    ChoiceList,
+    RowFilter,
+}
+
+impl ItemProp {
+    pub fn name_ru(self) -> &'static str {
+        match self {
+            ItemProp::Visible => "Видимость",
+            ItemProp::Enabled => "Доступность",
+            ItemProp::ReadOnly => "ТолькоПросмотр",
+            ItemProp::Title => "Заголовок",
+            ItemProp::Check => "Пометка",
+            ItemProp::ChoiceList => "СписокВыбора",
+            ItemProp::RowFilter => "ОтборСтрок",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropValue {
+    Bool(bool),
+    Text(Option<String>),
+    List(ValueList),
+    Value(Option<Value>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a run has few events; the values of a change are read where they are"
+)]
+pub enum ItemEvent {
+    Changed {
+        item: String,
+        property: String,
+        before: PropValue,
+        after: PropValue,
+        by_server: bool,
+        sent: bool,
+    },
+    Created {
+        item: String,
+        tag: Option<String>,
+        kind: Option<String>,
+        parent: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TableCurrent {
+    pub id: i64,
+    pub row: Option<Value>,
+    pub column: Option<String>,
+    pub selected: Vec<Value>,
+    pub expanded: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Current {
+    pub item: Option<i64>,
+    pub pages: Vec<(i64, String)>,
+    pub tables: Vec<TableCurrent>,
+}
+
+impl Current {
+    pub fn table(&self, id: i64) -> Option<&TableCurrent> {
+        self.tables.iter().find(|t| t.id == id)
+    }
+
+    pub fn table_mut(&mut self, id: i64) -> &mut TableCurrent {
+        if let Some(i) = self.tables.iter().position(|t| t.id == id) {
+            return &mut self.tables[i];
+        }
+        self.tables.push(TableCurrent {
+            id,
+            ..TableCurrent::default()
+        });
+        let last = self.tables.len() - 1;
+        &mut self.tables[last]
+    }
+
+    pub fn page(&self, pages: i64) -> Option<&str> {
+        self.pages
+            .iter()
+            .find(|(g, _)| *g == pages)
+            .map(|(_, p)| p.as_str())
+    }
+
+    pub fn set_page(&mut self, pages: i64, page: String) {
+        match self.pages.iter_mut().find(|(g, _)| *g == pages) {
+            Some(x) => x.1 = page,
+            None => self.pages.push((pages, page)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Part {
+    Raw(String),
+    M {
+        attrs: Vec<(String, String)>,
+        inner: String,
+    },
+    G(i64),
+    T {
+        id: i64,
+        attrs: Vec<(String, String)>,
+        rest: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) struct Dd {
+    parts: Vec<Part>,
+    pub(super) current: Current,
+}
+
+fn local<'a>(n: &Node<'a, '_>) -> &'a str {
+    n.tag_name().name()
+}
+
+fn plain_attrs(n: Node, skip: &str) -> Vec<(String, String)> {
+    n.attributes()
+        .filter(|a| a.namespace().is_none() && a.name() != skip)
+        .map(|a| (a.name().to_string(), a.value().to_string()))
+        .collect()
+}
+
+fn attrs_text(attrs: &[(String, String)]) -> String {
+    attrs
+        .iter()
+        .map(|(k, v)| format!(" {k}=\"{}\"", escape_attr(v)))
+        .collect()
+}
+
+fn values_of(n: Node) -> Option<Vec<Value>> {
+    n.children()
+        .filter(|c| c.is_element() && local(c) == "Value")
+        .map(|c| xml::typed_value(c, None).ok())
+        .collect()
+}
+
+fn values_xml(elem: &str, values: &[Value]) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let inner: String = values
+        .iter()
+        .filter_map(|v| xml::value_element("v8:Value", v).ok())
+        .collect();
+    format!("<{elem}>{inner}</{elem}>")
+}
+
+fn id_of(n: Node, name: &str) -> Option<i64> {
+    n.attribute(name).and_then(|v| v.parse().ok())
+}
+
+impl Dd {
+    pub(super) fn read(dd: Node) -> Dd {
+        let mut parts = Vec::new();
+        let mut current = Current::default();
+        for c in dd.children().filter(|c| c.is_element()) {
+            match local(&c) {
+                "m" => {
+                    current.item = id_of(c, "ce");
+                    parts.push(Part::M {
+                        attrs: plain_attrs(c, "ce"),
+                        inner: c
+                            .children()
+                            .filter(|x| x.is_element())
+                            .map(raw_of)
+                            .collect(),
+                    });
+                }
+                "g" => match (id_of(c, "id"), c.attribute("cp")) {
+                    (Some(id), Some(cp)) => {
+                        current.set_page(id, cp.to_string());
+                        parts.push(Part::G(id));
+                    }
+                    _ => parts.push(Part::Raw(raw_of(c))),
+                },
+                "t" => {
+                    let Some(id) = id_of(c, "id") else {
+                        parts.push(Part::Raw(raw_of(c)));
+                        continue;
+                    };
+                    let mut t = TableCurrent {
+                        id,
+                        ..TableCurrent::default()
+                    };
+                    let mut rest = Vec::new();
+                    for x in c.children().filter(|x| x.is_element()) {
+                        let name = local(&x);
+                        let read = match name {
+                            "cr" => xml::typed_value(x, None).ok().map(|v| t.row = Some(v)),
+                            "cf" => {
+                                t.column = x.text().map(str::to_string);
+                                Some(())
+                            }
+                            "srs" => values_of(x).map(|v| t.selected = v),
+                            "ers" => values_of(x).map(|v| t.expanded = v),
+                            _ => None,
+                        };
+                        if read.is_none() {
+                            rest.push((name.to_string(), raw_of(x)));
+                        }
+                    }
+                    current.tables.push(t);
+                    parts.push(Part::T {
+                        id,
+                        attrs: plain_attrs(c, "id"),
+                        rest,
+                    });
+                }
+                _ => parts.push(Part::Raw(raw_of(c))),
+            }
+        }
+        Dd { parts, current }
+    }
+
+    fn table_xml(
+        &self,
+        t: &TableCurrent,
+        attrs: &[(String, String)],
+        rest: &[(String, String)],
+    ) -> String {
+        let mut x = format!("<t id=\"{}\"{}>", t.id, attrs_text(attrs));
+        if let Some(r) = &t.row
+            && let Ok(v) = xml::value_element("cr", r)
+        {
+            x.push_str(&v);
+        }
+        if let Some(c) = &t.column {
+            x.push_str(&format!("<cf>{}</cf>", escape_text(c)));
+        }
+        x.push_str(&values_xml("srs", &t.selected));
+        x.push_str(&values_xml("ers", &t.expanded));
+        for (name, raw) in rest {
+            let set = match name.as_str() {
+                "cr" => t.row.is_some(),
+                "srs" => !t.selected.is_empty(),
+                "ers" => !t.expanded.is_empty(),
+                _ => false,
+            };
+            if !set {
+                x.push_str(raw);
+            }
+        }
+        x.push_str("</t>");
+        x
+    }
+
+    pub(super) fn text(&self) -> String {
+        let cur = &self.current;
+        let mut out = String::from("<dd>");
+        let m = |attrs: &[(String, String)], inner: &str| {
+            let ce = cur.item.map_or(String::new(), |c| format!(" ce=\"{c}\""));
+            if inner.is_empty() {
+                format!("<m{ce}{}/>", attrs_text(attrs))
+            } else {
+                format!("<m{ce}{}>{inner}</m>", attrs_text(attrs))
+            }
+        };
+        let has_m = self.parts.iter().any(|p| matches!(p, Part::M { .. }));
+        let new_pages: Vec<&(i64, String)> = cur
+            .pages
+            .iter()
+            .filter(|(g, _)| !self.parts.contains(&Part::G(*g)))
+            .collect();
+        let page = |(g, cp): &(i64, String)| format!("<g id=\"{g}\" cp=\"{}\"/>", escape_attr(cp));
+        if !has_m {
+            if cur.item.is_some() {
+                out.push_str(&m(&[], ""));
+            }
+            out.extend(new_pages.iter().map(|p| page(p)));
+        }
+        for p in &self.parts {
+            match p {
+                Part::Raw(r) => out.push_str(r),
+                Part::M { attrs, inner } => {
+                    out.push_str(&m(attrs, inner));
+                    out.extend(new_pages.iter().map(|p| page(p)));
+                }
+                Part::G(g) => {
+                    if let Some(x) = cur.pages.iter().find(|(id, _)| id == g) {
+                        out.push_str(&page(x));
+                    }
+                }
+                Part::T { id, attrs, rest } => {
+                    if let Some(t) = cur.table(*id) {
+                        out.push_str(&self.table_xml(t, attrs, rest));
+                    }
+                }
+            }
+        }
+        for t in &cur.tables {
+            let known = self
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::T { id, .. } if *id == t.id));
+            if !known {
+                out.push_str(&self.table_xml(t, &[], &[]));
+            }
+        }
+        out.push_str("</dd>");
+        out
+    }
+}
+
+fn title_of(n: Node) -> String {
+    match n.children().find(|c| c.is_element() && local(c) == "str") {
+        Some(s) => s.text().unwrap_or("").to_string(),
+        None => n.text().unwrap_or("").to_string(),
+    }
+}
+
+fn lf_child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    n.children()
+        .find(|c| c.is_element() && c.tag_name().namespace() == Some(NS_LF) && local(c) == name)
+}
+
+fn list_type() -> TypeName {
+    TypeName::new(NS_CORE, "ValueListType")
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Given {
+    kind: Option<String>,
+    data_path: Option<String>,
+    visible: Option<bool>,
+    enabled: Option<bool>,
+    read_only: Option<bool>,
+    check: Option<bool>,
+    title: Option<String>,
+    choice: Option<ValueList>,
+    row_filter: Option<Option<Value>>,
+}
+
+fn flag(n: Node, name: &str) -> Option<bool> {
+    n.attribute(name).map(|v| v == "true")
+}
+
+fn given(n: Node) -> Given {
+    let choice = lf_child(n, "inputData")
+        .and_then(|d| lf_child(d, "valList"))
+        .and_then(|l| match xml::typed_value(l, Some(&list_type())) {
+            Ok(Value::ValueList(v)) => Some(v),
+            _ => None,
+        });
+    let row_filter = lf_child(n, "addProps").and_then(|a| {
+        a.children()
+            .filter(|p| p.is_element() && local(p) == "prop")
+            .find(|p| lf_child(*p, "id").and_then(|i| i.text()) == Some(ROW_FILTER))
+            .and_then(|p| lf_child(p, "val"))
+            .map(|v| match xml::typed_value(v, None) {
+                Ok(Value::Undefined) | Err(_) => None,
+                Ok(v) => Some(v),
+            })
+    });
+    Given {
+        kind: n.attribute("kind").map(str::to_string),
+        data_path: lf_child(n, "propName").and_then(|p| p.text().map(str::to_string)),
+        visible: flag(n, "visible"),
+        enabled: flag(n, "enabled"),
+        read_only: flag(n, "readOnly"),
+        check: flag(n, "check"),
+        title: lf_child(n, "title").map(title_of),
+        choice,
+        row_filter,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum ElemChange {
+    Created {
+        id: i64,
+        parent: Option<i64>,
+        name: String,
+    },
+    Changed {
+        id: i64,
+        tag: String,
+        given: Box<Given>,
+    },
+    Other {
+        id: Option<i64>,
+        kind: String,
+    },
+}
+
+pub(super) fn elchs_of(root: Node) -> Vec<ElemChange> {
+    let mut out = Vec::new();
+    for e in ws_children(root, "elchs").flat_map(|e| e.children()) {
+        if !(e.is_element() && local(&e) == "elemcs") {
+            continue;
+        }
+        let id = id_of(e, "id");
+        match (e.attribute("type"), id) {
+            (Some("0"), Some(id)) => out.push(ElemChange::Created {
+                id,
+                parent: id_of(e, "pid"),
+                name: e.attribute("name").unwrap_or("").to_string(),
+            }),
+            (Some("3"), Some(id)) => {
+                if let Some(body) = e.children().find(|c| c.is_element()) {
+                    if local(&body) == "main"
+                        && body
+                            .children()
+                            .filter(|c| c.is_element())
+                            .all(|c| local(&c) == "formURL")
+                    {
+                        continue;
+                    }
+                    out.push(ElemChange::Changed {
+                        id,
+                        tag: local(&body).to_string(),
+                        given: Box::new(given(body)),
+                    });
+                }
+            }
+            (t, id) => out.push(ElemChange::Other {
+                id,
+                kind: t.unwrap_or("").to_string(),
+            }),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) struct Items {
+    pub(super) list: Vec<FormItem>,
+    journal: Vec<(i64, ItemProp)>,
+}
+
+pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
+    let text = xml::value_text(body);
+    let doc = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    if root.tag_name().namespace() != Some(NS_WS) {
+        return Err(format!("the root is <{}>", root.tag_name().name()));
+    }
+    let mut list = Vec::new();
+    for n in root.descendants() {
+        if !(n.is_element()
+            && n.tag_name().namespace() == Some(NS_LF)
+            && ITEM_TAGS.contains(&local(&n)))
+        {
+            continue;
+        }
+        let (Some(id), Some(name)) = (id_of(n, "id"), n.attribute("name")) else {
+            continue;
+        };
+        if n.ancestors()
+            .any(|a| a.is_element() && local(&a) == "navigator")
+        {
+            continue;
+        }
+        let mut parent = None;
+        let mut predefined = false;
+        for a in n.ancestors().skip(1).filter(|a| a.is_element()) {
+            if a.tag_name().namespace() != Some(NS_LF) {
+                continue;
+            }
+            if local(&a) == "predefined" {
+                predefined = true;
+            } else if ITEM_TAGS.contains(&local(&a)) && a.attribute("name").is_some() {
+                parent = id_of(a, "id");
+                break;
+            }
+        }
+        let mut item = FormItem::new(id, name.to_string(), local(&n).to_string());
+        item.parent = parent;
+        item.predefined = predefined;
+        apply_given(&mut item, &given(n));
+        list.push(item);
+    }
+    if list.is_empty() {
+        return Err("no items".to_string());
+    }
+    Ok(Items {
+        list,
+        journal: Vec::new(),
+    })
+}
+
+fn apply_given(item: &mut FormItem, g: &Given) {
+    if let Some(k) = &g.kind {
+        item.kind = Some(k.clone());
+    }
+    if let Some(p) = &g.data_path {
+        item.data_path = Some(p.clone());
+    }
+    if let Some(v) = g.visible {
+        item.visible = v;
+    }
+    if let Some(v) = g.enabled {
+        item.enabled = v;
+    }
+    if let Some(v) = g.read_only {
+        item.read_only = v;
+    }
+    if let Some(v) = g.check {
+        item.check = v;
+    }
+    if let Some(t) = &g.title {
+        item.title = Some(t.clone());
+    }
+    if let Some(c) = &g.choice {
+        item.choice = c.clone();
+    }
+    if let Some(f) = &g.row_filter {
+        item.row_filter = f.clone();
+    }
+}
+
+const PROPS: [ItemProp; 7] = [
+    ItemProp::Visible,
+    ItemProp::Enabled,
+    ItemProp::ReadOnly,
+    ItemProp::Title,
+    ItemProp::Check,
+    ItemProp::ChoiceList,
+    ItemProp::RowFilter,
+];
+
+impl Items {
+    pub(super) fn get(&self, id: i64) -> Option<&FormItem> {
+        self.list.iter().find(|i| i.id == id)
+    }
+
+    pub(super) fn by_name(&self, name: &str) -> Option<&FormItem> {
+        self.list.iter().find(|i| same_name(&i.name, name))
+    }
+
+    fn name(&self, id: Option<i64>) -> Option<String> {
+        id.and_then(|i| self.get(i)).map(|i| i.name.clone())
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        changes: &[ElemChange],
+        events: &mut Vec<ItemEvent>,
+        warnings: &mut Vec<String>,
+    ) {
+        for c in changes {
+            match c {
+                ElemChange::Created { id, parent, name } => {
+                    if self.get(*id).is_some() {
+                        continue;
+                    }
+                    let mut item = FormItem::new(*id, name.clone(), String::new());
+                    item.parent = *parent;
+                    item.created = true;
+                    events.push(ItemEvent::Created {
+                        item: name.clone(),
+                        tag: None,
+                        kind: None,
+                        parent: self.name(*parent),
+                    });
+                    self.list.push(item);
+                }
+                ElemChange::Changed { id, tag, given } => {
+                    let Some(at) = self.list.iter().position(|i| i.id == *id) else {
+                        warnings.push(format!(
+                            "the server changed the item {id}, which the client does not know"
+                        ));
+                        continue;
+                    };
+                    let before = self.list[at].clone();
+                    let item = &mut self.list[at];
+                    if item.tag.is_empty() {
+                        item.tag = tag.clone();
+                    }
+                    let first_kind = item.kind.is_none() && given.kind.is_some();
+                    apply_given(item, given);
+                    if first_kind && let Some(ItemEvent::Created {
+                        tag: t, kind: k, ..
+                    }) = events.iter_mut().rev().find(
+                        |e| matches!(e, ItemEvent::Created { item: n, .. } if *n == before.name),
+                    ) {
+                        *t = Some(tag.clone());
+                        k.clone_from(&given.kind);
+                    }
+                    if before.created && before.kind.is_none() {
+                        continue;
+                    }
+                    let after = self.list[at].clone();
+                    for p in PROPS {
+                        let (b, a) = (before.prop(p), after.prop(p));
+                        if b != a {
+                            events.push(ItemEvent::Changed {
+                                item: after.name.clone(),
+                                property: p.name_ru().to_string(),
+                                before: b,
+                                after: a,
+                                by_server: true,
+                                sent: false,
+                            });
+                        }
+                    }
+                }
+                ElemChange::Other { id, kind } => warnings.push(format!(
+                    "a change of the item {} of the type {kind} is not followed by the client",
+                    id.map_or_else(|| "?".to_string(), |i| i.to_string())
+                )),
+            }
+        }
+    }
+
+    pub(super) fn set(
+        &mut self,
+        id: i64,
+        p: ItemProp,
+        v: PropValue,
+        events: &mut Vec<ItemEvent>,
+    ) -> Result<bool, String> {
+        let item = self
+            .list
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("no item {id}"))?;
+        let before = item.prop(p);
+        item.set(p, v)?;
+        let sent = item.sent_as(p).is_some();
+        let after = item.prop(p);
+        events.push(ItemEvent::Changed {
+            item: item.name.clone(),
+            property: p.name_ru().to_string(),
+            before,
+            after,
+            by_server: false,
+            sent,
+        });
+        if sent && !self.journal.contains(&(id, p)) {
+            self.journal.push((id, p));
+        }
+        Ok(sent)
+    }
+
+    pub(super) fn take_elchs(&mut self) -> String {
+        let x = self.elchs();
+        self.journal.clear();
+        x
+    }
+
+    pub(super) fn elchs(&self) -> String {
+        let mut out = String::new();
+        for &(id, p) in &self.journal {
+            let Some(item) = self.get(id) else { continue };
+            let Some(data) = item.sent_as(p) else {
+                continue;
+            };
+            out.push_str(&elemcs(item, p, data));
+        }
+        if out.is_empty() {
+            return out;
+        }
+        format!("<elchs xmlns:lf=\"{NS_LF}\">{out}</elchs>")
+    }
+}
+
+fn elemcs(item: &FormItem, p: ItemProp, data: Option<&str>) -> String {
+    let tag = &item.tag;
+    let b = |v: bool| if v { "true" } else { "false" };
+    let (attr, mut inner) = match p {
+        ItemProp::Visible => (format!(" visible=\"{}\"", b(item.visible)), String::new()),
+        ItemProp::Enabled => (format!(" enabled=\"{}\"", b(item.enabled)), String::new()),
+        ItemProp::ReadOnly => (
+            format!(" readOnly=\"{}\"", b(item.read_only)),
+            String::new(),
+        ),
+        ItemProp::Check => (format!(" check=\"{}\"", b(item.check)), String::new()),
+        ItemProp::Title => {
+            let t = escape_text(item.title.as_deref().unwrap_or(""));
+            let title = if tag == "decoration" {
+                format!("<lf:title><lf:str>{t}</lf:str></lf:title>")
+            } else {
+                format!("<lf:title>{t}</lf:title>")
+            };
+            (String::new(), title)
+        }
+        ItemProp::ChoiceList | ItemProp::RowFilter => (String::new(), String::new()),
+    };
+    let data_xml = match (p, data) {
+        (ItemProp::ChoiceList, Some(d)) => {
+            let list = xml::value_element_as(
+                "lf:valList",
+                &Value::ValueList(item.choice.clone()),
+                Some(&list_type()),
+            )
+            .unwrap_or_default();
+            format!("<lf:{d}>{list}</lf:{d}>")
+        }
+        (_, Some(d)) => format!("<lf:{d}/>"),
+        (_, None) => String::new(),
+    };
+    if p == ItemProp::RowFilter {
+        let val = match &item.row_filter {
+            Some(v) => xml::value_element("lf:val", v).unwrap_or_default(),
+            None => "<lf:val xsi:nil=\"true\"/>".to_string(),
+        };
+        inner = format!(
+            "<lf:addProps><lf:prop><lf:id>{ROW_FILTER}</lf:id>{val}</lf:prop></lf:addProps>"
+        );
+    }
+    inner.push_str(&data_xml);
+    let body = if inner.is_empty() {
+        format!("<lf:{tag}{attr}/>")
+    } else {
+        format!("<lf:{tag}{attr}>{inner}</lf:{tag}>")
+    };
+    format!(
+        "<lf:elemcs type=\"3\" id=\"{}\">{body}</lf:elemcs>",
+        item.id
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CurrentView {
+    pub item: Option<String>,
+    pub pages: Vec<(String, String)>,
+    pub tables: Vec<TableView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableView {
+    pub table: String,
+    pub row: Option<Value>,
+    pub column: Option<String>,
+    pub selected: Vec<Value>,
+}
+
+pub(super) fn current_view(items: &Items, current: &Current) -> CurrentView {
+    let name = |id: i64| items.name(Some(id)).unwrap_or_else(|| id.to_string());
+    CurrentView {
+        item: current.item.map(name),
+        pages: current
+            .pages
+            .iter()
+            .map(|(g, p)| (name(*g), p.clone()))
+            .collect(),
+        tables: current
+            .tables
+            .iter()
+            .filter(|t| t.row.is_some() || !t.selected.is_empty())
+            .map(|t| TableView {
+                table: name(t.id),
+                row: t.row.clone(),
+                column: t.column.clone(),
+                selected: t.selected.clone(),
+            })
+            .collect(),
+    }
+}
+
+impl FormRun {
+    pub fn items_loaded(&self) -> bool {
+        self.items.is_some()
+    }
+
+    pub fn items(&self) -> &[FormItem] {
+        self.items.as_ref().map_or(&[], |i| i.list.as_slice())
+    }
+
+    pub fn item(&self, id: i64) -> Option<&FormItem> {
+        self.items.as_ref()?.get(id)
+    }
+
+    pub fn find_item(&self, name: &str) -> Option<&FormItem> {
+        self.items.as_ref()?.by_name(name)
+    }
+
+    pub fn set_item(&mut self, id: i64, p: ItemProp, v: PropValue) -> Result<bool, String> {
+        let items = self
+            .items
+            .as_mut()
+            .ok_or_else(|| "the items of the form were not read".to_string())?;
+        items.set(id, p, v, &mut self.view.items)
+    }
+
+    pub fn current(&self) -> Current {
+        self.st
+            .dd
+            .as_ref()
+            .map(|d| d.current.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn current_mut(&mut self) -> &mut Current {
+        &mut self.st.dd.get_or_insert_with(Dd::default).current
+    }
+
+    pub fn list_row(
+        &self,
+        table: i64,
+        key: &Value,
+    ) -> Option<Vec<(String, String, Option<Value>)>> {
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let k = list.key?;
+        let row = list
+            .rows
+            .iter()
+            .find(|r| matches!(r.get(k), Some(crate::dlist::Cell::Value(v)) if v == key))?;
+        Some(
+            list.fields
+                .iter()
+                .zip(row)
+                .map(|((ru, en), c)| {
+                    let v = match c {
+                        crate::dlist::Cell::Value(v) => Some(v.clone()),
+                        _ => None,
+                    };
+                    (ru.clone(), en.clone(), v)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn presentation_of(&self, r: &crate::value::Ref) -> Option<String> {
+        self.lists
+            .iter()
+            .flat_map(|l| l.refs.iter())
+            .find(|(u, _)| *u == r.uuid())
+            .map(|(_, t)| t.clone())
+    }
+
+    pub(super) fn answer_items(&mut self, text: &str, warnings: &mut Vec<String>) {
+        let Ok(doc) = roxmltree::Document::parse(text) else {
+            return;
+        };
+        let changes = elchs_of(doc.root_element());
+        match self.items.as_mut() {
+            Some(items) => items.apply(&changes, &mut self.view.items, warnings),
+            None => self
+                .early_elchs
+                .extend(changes.into_iter().map(|c| (true, c))),
+        }
+    }
+
+    pub(super) fn close_items(&mut self) {
+        if let Some(items) = &self.items {
+            let current = self.current();
+            self.view.current = Some(current_view(items, &current));
+        }
+    }
+}
+
+impl<R: RandomSource> Session<R> {
+    pub fn form_items(&mut self, run: &mut FormRun) -> Result<(), SessionError> {
+        if run.items.is_some() {
+            return Ok(());
+        }
+        let roles = self
+            .login_info()
+            .and_then(|i| i.roles_id.clone())
+            .unwrap_or_else(|| "0".to_string());
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let path = format!(
+            "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={}&rolesId={roles}",
+            run.form.id, run.conf
+        );
+        let resp = self.step("logForm/elements", "GET", &path, &h, &[], &[200])?;
+        let body = Self::decoded(&resp)?;
+        let mut items = read_elements(&body)
+            .map_err(|e| SessionError::Protocol(format!("logForm/elements: {e}")))?;
+        let early = std::mem::take(&mut run.early_elchs);
+        let mut warnings = Vec::new();
+        let (calls, opening): (Vec<_>, Vec<_>) = early.into_iter().partition(|(call, _)| *call);
+        let opening: Vec<ElemChange> = opening.into_iter().map(|(_, c)| c).collect();
+        let calls: Vec<ElemChange> = calls.into_iter().map(|(_, c)| c).collect();
+        items.apply(&opening, &mut Vec::new(), &mut warnings);
+        items.apply(&calls, &mut run.view.items, &mut warnings);
+        run.view.warnings.append(&mut warnings);
+        run.items = Some(items);
+        Ok(())
+    }
+}

@@ -25,8 +25,10 @@ pub(crate) struct Frame {
     pub flags: ExecFlags,
     pub safe_depth: u64,
     pub privileged_depth: u64,
+    pub separation_safe: Vec<(Box<str>, u64)>,
     pub outer: Option<usize>,
     pub used: u64,
+    pub promise: Option<Rc<crate::promise::Promise>>,
 }
 
 impl Frame {

@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::{Entry, Error, Plan, Row, RowSource, Table, Tables, dynamic_update};
+use crate::{Entry, Error, Plan, Row, RowSource, Storage, Table, Tables, dynamic_update};
 
 const DELETED: &str = "deleted";
 
@@ -37,7 +37,11 @@ fn refuse(refusal: MainRefusal, detail: impl Into<String>) -> Error {
     }
 }
 
-pub(crate) fn plan(tables: Tables<'_>, source: &mut dyn RowSource) -> Result<Plan, Error> {
+pub(crate) fn plan(
+    tables: Tables<'_>,
+    storage: Storage,
+    source: &mut dyn RowSource,
+) -> Result<Plan, Error> {
     let save = tables.config_save;
     if let Some(at) = save
         .iter()
@@ -56,16 +60,7 @@ pub(crate) fn plan(tables: Tables<'_>, source: &mut dyn RowSource) -> Result<Pla
         Some(index) => deleted_names(save, index, source)?,
         None => Vec::new(),
     };
-    let base = crate::database(tables.config, source)?;
-    if !deleted.is_empty() && base.summary.is_some() {
-        return Err(refuse(
-            MainRefusal::DeletedAfterDynamicUpdate,
-            format!(
-                "ConfigSave deletes {} names over the leftovers of a dynamic update",
-                deleted.len()
-            ),
-        ));
-    }
+    let base = crate::database(tables.config, storage, source)?;
     let in_save: HashSet<&str> = save.iter().map(|row| row.name.as_str()).collect();
     let by_name: HashMap<&str, usize> = base
         .entries
@@ -73,8 +68,34 @@ pub(crate) fn plan(tables: Tables<'_>, source: &mut dyn RowSource) -> Result<Pla
         .enumerate()
         .map(|(at, entry)| (entry.row.name.as_str(), at))
         .collect();
+    let stored: HashSet<&str> = tables.config.iter().map(|row| row.name.as_str()).collect();
     let mut dropped = HashSet::with_capacity(deleted.len());
     for (at, name) in deleted.iter().enumerate() {
+        if base.summary.is_some() {
+            if by_name.contains_key(name.as_str()) {
+                return Err(refuse(
+                    MainRefusal::DeletedAfterDynamicUpdate,
+                    format!(
+                        "name {} of {} of the list is an entry of the leftovers of a dynamic update",
+                        at + 1,
+                        deleted.len()
+                    ),
+                ));
+            }
+            if stored.contains(name.as_str()) && !in_save.contains(name.as_str()) {
+                if !dropped.insert(name.as_str()) {
+                    return Err(refuse(
+                        MainRefusal::DeletedList,
+                        format!(
+                            "name {} of {} of the list is named twice",
+                            at + 1,
+                            deleted.len()
+                        ),
+                    ));
+                }
+                continue;
+            }
+        }
         if !by_name.contains_key(name.as_str()) || in_save.contains(name.as_str()) {
             return Err(refuse(
                 MainRefusal::DeletedMissing,
@@ -110,6 +131,7 @@ pub(crate) fn plan(tables: Tables<'_>, source: &mut dyn RowSource) -> Result<Pla
             row: placed,
             table: Table::ConfigSave,
             index,
+            counts: 0,
         });
     }
     let summary = base.summary;

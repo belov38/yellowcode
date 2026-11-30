@@ -13,9 +13,41 @@ mod out;
 
 use out::{check_output_dir, file_names, write_all, write_new_file};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    module: usize,
+    ext: Option<usize>,
+}
+
+fn entries(defs: &ModuleDefs) -> Vec<(Slot, &ModuleDef)> {
+    let mut out = Vec::new();
+    for (module, m) in defs.modules.iter().enumerate() {
+        out.push((Slot { module, ext: None }, m));
+        for (e, x) in m.extensions.iter().enumerate() {
+            out.push((
+                Slot {
+                    module,
+                    ext: Some(e),
+                },
+                x,
+            ));
+        }
+    }
+    out
+}
+
+fn listed_stem(defs: &ModuleDefs, slot: Slot) -> String {
+    let m = defs.modules.get(slot.module);
+    let m = match slot.ext {
+        Some(e) => m.and_then(|m| m.extensions.get(e)),
+        None => m,
+    };
+    m.map(ModuleDef::title).unwrap_or_default().to_string()
+}
+
 struct Planned {
     id: ModuleId,
-    listed: Option<usize>,
+    listed: Option<Slot>,
     file: String,
 }
 
@@ -97,27 +129,26 @@ fn fetch(
 ) -> std::result::Result<Fetched, Fail> {
     let defs = session.run_modules().map_err(Fail::Session)?;
     let by_id = !ids.is_empty();
-    let wanted: Vec<(ModuleId, Option<usize>)> = if !sources {
+    let listed = entries(&defs);
+    let wanted: Vec<(ModuleId, Option<Slot>)> = if !sources {
         Vec::new()
     } else if by_id {
         ids.iter()
-            .map(|id| (id.clone(), defs.modules.iter().position(|m| m.id == *id)))
+            .map(|id| {
+                let slot = listed.iter().find(|(_, m)| m.id == *id).map(|(s, _)| *s);
+                (id.clone(), slot)
+            })
             .collect()
     } else {
-        defs.modules
+        listed
             .iter()
-            .enumerate()
             .filter(|(_, m)| m.kind.is_client())
-            .map(|(i, m)| (m.id.clone(), Some(i)))
+            .map(|(s, m)| (m.id.clone(), Some(*s)))
             .collect()
     };
     let stems: Vec<String> = wanted
         .iter()
-        .map(|(id, listed)| {
-            listed
-                .and_then(|i| defs.modules.get(i))
-                .map_or_else(|| id_stem(id), |m| m.title().to_string())
-        })
+        .map(|(id, slot)| slot.map_or_else(|| id_stem(id), |s| listed_stem(&defs, s)))
         .collect();
     let files =
         file_names(&stems.iter().map(String::as_str).collect::<Vec<_>>()).map_err(Fail::Names)?;
@@ -163,19 +194,28 @@ fn module_line(m: &ModuleDef) -> String {
         "{} {}{code} version {} id {}",
         m.kind.tag(),
         shown(m.title()),
-        m.id.version(),
+        m.id.version().unwrap_or("-"),
         m.id
     )
 }
 
-fn file_lines(plan: &Planned, src: &ModuleSource, l: &mut Vec<String>) {
+fn extension_line(m: &ModuleDef) -> String {
+    format!(
+        "  extension {} version {} id {}",
+        shown(m.title()),
+        m.id.version().unwrap_or("-"),
+        m.id
+    )
+}
+
+fn file_lines(indent: &str, plan: &Planned, src: &ModuleSource, l: &mut Vec<String>) {
     l.push(format!(
-        "  file: {} ({} bytes)",
+        "{indent}file: {} ({} bytes)",
         shown(&plan.file),
         src.text.len()
     ));
     if let Some(w) = src.charset_warning() {
-        l.push(format!("  warning: {}", shown(&w)));
+        l.push(format!("{indent}warning: {}", shown(&w)));
     }
 }
 
@@ -184,19 +224,28 @@ fn modules_lines(f: &Fetched) -> Vec<String> {
     if f.defs.modules.is_empty() {
         l.push("-".into());
     }
-    for (i, m) in f.defs.modules.iter().enumerate() {
-        l.push(module_line(m));
+    for (slot, m) in entries(&f.defs) {
+        let indent = match slot.ext {
+            None => {
+                l.push(module_line(m));
+                "  "
+            }
+            Some(_) => {
+                l.push(extension_line(m));
+                "    "
+            }
+        };
         if !f.by_id
-            && let Some((plan, src)) = f.sources.iter().find(|(p, _)| p.listed == Some(i))
+            && let Some((plan, src)) = f.sources.iter().find(|(p, _)| p.listed == Some(slot))
         {
-            file_lines(plan, src, &mut l);
+            file_lines(indent, plan, src, &mut l);
         }
     }
     if f.by_id {
         l.push(format!("[by id] ({})", f.sources.len()));
         for (plan, src) in &f.sources {
             l.push(format!("id {}", plan.id));
-            file_lines(plan, src, &mut l);
+            file_lines("  ", plan, src, &mut l);
         }
     }
     l
@@ -220,7 +269,43 @@ fn id_json(id: &ModuleId) -> Json {
         "property": id.property(),
         "ext": id.ext(),
         "version": id.version(),
+        "extension": id.extension(),
     })
+}
+
+fn module_json(f: &Fetched, slot: Slot, m: &ModuleDef) -> Json {
+    let source = (!f.by_id)
+        .then(|| f.sources.iter().find(|(p, _)| p.listed == Some(slot)))
+        .flatten()
+        .map(|(p, s)| source_json(p, s));
+    let mut j = json!({
+        "kind": m.kind.tag(),
+        "name": m.name,
+        "code": m.code,
+        "client": m.kind.is_client(),
+    });
+    if let (Json::Object(o), Json::Object(id)) = (&mut j, id_json(&m.id)) {
+        o.extend(id);
+        o.insert("cached".into(), json!(m.cached));
+        o.insert("security_info".into(), json!(m.security_info));
+        o.insert("source".into(), source.unwrap_or(Json::Null));
+        if slot.ext.is_none() {
+            let ext: Vec<Json> = m
+                .extensions
+                .iter()
+                .enumerate()
+                .map(|(e, x)| {
+                    let s = Slot {
+                        module: slot.module,
+                        ext: Some(e),
+                    };
+                    module_json(f, s, x)
+                })
+                .collect();
+            o.insert("extensions".into(), Json::Array(ext));
+        }
+    }
+    j
 }
 
 fn modules_json(f: &Fetched, dir: Option<&Path>, steps: &[Step]) -> Json {
@@ -229,25 +314,7 @@ fn modules_json(f: &Fetched, dir: Option<&Path>, steps: &[Step]) -> Json {
         .modules
         .iter()
         .enumerate()
-        .map(|(i, m)| {
-            let source = (!f.by_id)
-                .then(|| f.sources.iter().find(|(p, _)| p.listed == Some(i)))
-                .flatten()
-                .map(|(p, s)| source_json(p, s));
-            let mut j = json!({
-                "kind": m.kind.tag(),
-                "name": m.name,
-                "code": m.code,
-                "client": m.kind.is_client(),
-            });
-            if let (Json::Object(o), Json::Object(id)) = (&mut j, id_json(&m.id)) {
-                o.extend(id);
-                o.insert("cached".into(), json!(m.cached));
-                o.insert("security_info".into(), json!(m.security_info));
-                o.insert("source".into(), source.unwrap_or(Json::Null));
-            }
-            j
-        })
+        .map(|(module, m)| module_json(f, Slot { module, ext: None }, m))
         .collect();
     let by_id: Option<Vec<Json>> = f.by_id.then(|| {
         f.sources

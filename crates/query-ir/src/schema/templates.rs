@@ -288,6 +288,9 @@ fn fixed_cond(tkey: &str, ru: &str, meta: Option<&ObjMeta>) -> Cond {
             ("SliceLast", "НомерСтроки" | "Активность") => {
                 Cond::If(m.subordinate && !m.slice_last)
             }
+            ("SliceFirst", "НомерСтроки" | "Активность") => {
+                Cond::If(m.subordinate && !m.slice_first)
+            }
             ("*" | "SliceLast" | "SliceFirst", "Регистратор" | "НомерСтроки" | "Активность") => {
                 Cond::If(m.subordinate)
             }

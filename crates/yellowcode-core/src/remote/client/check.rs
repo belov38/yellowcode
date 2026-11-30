@@ -58,7 +58,9 @@ fn unsupported(
             let name = sym(i)?;
             let n = fold_name(&name);
             let call = matches!(op, Op::CallContext { .. });
-            let given = super::windows::is_member(&name);
+            let given = super::windows::is_member(&name)
+                || super::items::is_form_member(&n)
+                || (call && super::queue::form_method(&name).is_some());
             (!given && (call || !(is_this(&n) || names.is_attribute(&name)))).then(|| {
                 format!(
                     "{name}: this member of the form is not supported on this client (only the attributes of the form)"

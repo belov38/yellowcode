@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 
 use super::NativeError;
+use super::cipher::{ChannelCipher, Opener};
 
 pub const GREETING: [u8; 5] = [0x53, 0xF5, 0xC6, 0x1A, 0x7B];
 pub const M0: [u8; 4] = [0x65, 0x52, 0xB1, 0xA5];
@@ -53,6 +54,7 @@ pub struct MessageStream<S> {
     pings: u64,
     signals: u64,
     last_signal: Option<[u8; 16]>,
+    cipher: Option<ChannelCipher>,
 }
 
 impl<S: Read + Write> MessageStream<S> {
@@ -69,7 +71,16 @@ impl<S: Read + Write> MessageStream<S> {
             pings: 0,
             signals: 0,
             last_signal: None,
+            cipher: None,
         }
+    }
+
+    pub fn set_cipher(&mut self, cipher: ChannelCipher) {
+        self.cipher = Some(cipher);
+    }
+
+    pub fn level(&self) -> u8 {
+        self.cipher.as_ref().map_or(0, ChannelCipher::level)
     }
 
     pub fn pings(&self) -> u64 {
@@ -107,12 +118,24 @@ impl<S: Read + Write> MessageStream<S> {
     }
 
     pub fn send_message(&mut self, payload: &[u8]) -> Result<(), NativeError> {
-        self.io.write_all(&escape(payload))?;
+        let wire = match self.cipher.as_mut() {
+            Some(c) => escape(&c.seal(payload)),
+            None => escape(payload),
+        };
+        self.io.write_all(&wire)?;
         self.io.flush()?;
         Ok(())
     }
 
     pub fn read_message(&mut self) -> Result<Vec<u8>, NativeError> {
+        let msg = self.read_raw()?;
+        match self.cipher.as_mut() {
+            Some(c) if !msg.is_empty() => c.open(&msg),
+            _ => Ok(msg),
+        }
+    }
+
+    fn read_raw(&mut self) -> Result<Vec<u8>, NativeError> {
         let mut msg = Vec::new();
         let mut control = 0usize;
         loop {
@@ -162,12 +185,15 @@ impl<S: Read + Write> MessageStream<S> {
     }
 
     pub fn message_reader(&mut self) -> MessageReader<'_, S> {
+        let opener = self.cipher.as_mut().map(ChannelCipher::opener);
         MessageReader {
             st: self,
             carry: [0; 4],
             carry_at: 4,
             control: 0,
             done: false,
+            opener,
+            finished: false,
         }
     }
 
@@ -228,14 +254,52 @@ pub struct MessageReader<'a, S> {
     carry_at: usize,
     control: usize,
     done: bool,
+    opener: Option<Opener>,
+    finished: bool,
 }
 
 impl<S: Read + Write> MessageReader<'_, S> {
     pub fn is_done(&self) -> bool {
-        self.done && self.carry_at >= self.carry.len()
+        self.done
+            && self.carry_at >= self.carry.len()
+            && self
+                .opener
+                .as_ref()
+                .is_none_or(|o| self.finished && o.out.is_empty())
     }
 
     fn step(&mut self, out: &mut [u8]) -> Result<usize, NativeError> {
+        if self.opener.is_none() {
+            return self.step_raw(out);
+        }
+        let mut raw = [0u8; READ_CHUNK];
+        loop {
+            if let Some(o) = self.opener.as_mut() {
+                if let Some(e) = o.error() {
+                    return Err(e);
+                }
+                if !o.out.is_empty() || self.finished || out.is_empty() {
+                    let k = o.out.len().min(out.len());
+                    for (d, b) in out.iter_mut().zip(o.out.drain(..k)) {
+                        *d = b;
+                    }
+                    return Ok(k);
+                }
+            }
+            let n = self.step_raw(&mut raw)?;
+            let Some(o) = self.opener.as_mut() else {
+                return Ok(0);
+            };
+            if n == 0 {
+                o.finish()?;
+                self.finished = true;
+            } else {
+                o.feed(&raw[..n]);
+            }
+        }
+    }
+
+    fn step_raw(&mut self, out: &mut [u8]) -> Result<usize, NativeError> {
         loop {
             if self.carry_at < self.carry.len() {
                 let rest = self.carry.get(self.carry_at..).unwrap_or_default();

@@ -95,6 +95,16 @@ pub(crate) fn obj_get(
             _ => {}
         }
     }
+    if let MdPath::Other(i) = path
+        && f == "состав"
+        && model
+            .config
+            .objects
+            .get(i)
+            .is_some_and(|o| o.kind == md_model::MdKind::CommonAttribute)
+    {
+        return super::ca_content::content(cx, i);
+    }
     if let MdPath::Object(o) = path
         && f == "состав"
         && model.obj(o).kind == crate::model::ObjKind::ExchangePlan

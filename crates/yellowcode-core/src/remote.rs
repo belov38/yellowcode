@@ -21,7 +21,8 @@ pub use cfe::{
     CfeReport, CfeRequest, CfeVersion, ExtensionsReport, ExtensionsRequest, Fail as CfeFail,
     FailKind as CfeFailKind, Listed as ListedExtension,
 };
-pub use client::{Answers, Unanswered};
+pub use client::{Answers, IdleMode, IdleOptions, SelectedRow, Selection, Unanswered};
+pub use config_rows::Storage as CfStorage;
 pub use dt::{DtProgress, DtReport, DtRequest, Fail as DtFail, FailKind as DtFailKind};
 pub use form::{FormCall, FormCommandRequest, FormEdit, FormRun};
 pub use object::{ObjectRef, ObjectRequest};
@@ -32,6 +33,7 @@ pub use write::{Edit, WriteCommand, WriteTarget};
 
 pub use onec_client::Uuid;
 use onec_client::auth::printable;
+use onec_client::native::transport::WorkerOverride;
 pub use onec_client::session::is_build;
 use onec_client::session::{Session, client_nm, login_query, new_cln_id};
 use onec_client::{
@@ -340,6 +342,8 @@ pub struct DcsRequest {
     pub generate: bool,
     pub details: bool,
     pub drilldown: Option<(String, String)>,
+    pub timeout: Option<std::time::Duration>,
+    pub client_code: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +386,15 @@ pub fn run(
     }
 }
 
+fn not_followed(e: SessionError, recipe_off: bool) -> SessionError {
+    match e {
+        SessionError::Dcs(onec_client::DcsError::NoDocument) if recipe_off => {
+            onec_client::ReportError::RecipeNotFollowed.into()
+        }
+        e => e,
+    }
+}
+
 fn run_report(
     r: ReportRequest,
     out: &mut Out,
@@ -392,6 +405,7 @@ fn run_report(
     let (session, login) = open_session(&r.login, input)?;
     let params: Vec<Value> = r.params.into_iter().map(|Param(v)| v).collect();
     let (form, call, attribute, format, dcs) = (r.form, r.call, r.attribute, r.format, r.dcs);
+    let recipe_off = dcs.as_ref().is_some_and(|d| d.generate && !d.client_code);
     let (before, poll) = (r.before, r.poll);
     let init: Option<(String, Vec<Value>)> = r
         .init
@@ -429,12 +443,17 @@ fn run_report(
                         .drilldown
                         .as_ref()
                         .map(|(cell, field)| onec_client::DrillDownOptions { cell, field }),
+                    recipe: d
+                        .client_code
+                        .then_some(onec_client::RecipeFinder(&client::find_recipe)),
+                    timeout: d.timeout,
                 }),
             })
         });
         let _ = session.logout();
         (session, outcome)
     })?;
+    let outcome = outcome.map_err(|e| not_followed(e, recipe_off));
     match outcome {
         Ok(view) => {
             let lines = report::report_lines(&view, attribute.as_deref(), format, session.steps());
@@ -754,13 +773,7 @@ fn transport(login: &Login) -> Result<Box<dyn Wire>> {
 }
 
 fn native_options(login: &Login) -> Result<NativeOptions> {
-    let worker = match &login.worker {
-        Some(w) => Some(
-            onec_client::native::transport::split_host_port(w)
-                .ok_or_else(|| format!("bad --worker {w:?}: expected host:port"))?,
-        ),
-        None => None,
-    };
+    let worker = login.worker.as_deref().map(parse_worker).transpose()?;
     let mut opts = NativeOptions {
         worker,
         answer_timeout: login.answer_timeout.0,
@@ -771,6 +784,23 @@ fn native_options(login: &Login) -> Result<NativeOptions> {
         opts.auto_version = false;
     }
     Ok(opts)
+}
+
+fn parse_worker(arg: &str) -> Result<WorkerOverride> {
+    let hp = |s: &str| {
+        onec_client::native::transport::split_host_port(s)
+            .ok_or_else(|| format!("bad --worker {arg:?}: expected host:port or named=reach"))
+    };
+    Ok(match arg.split_once('=') {
+        Some((named, reach)) => WorkerOverride::Bound {
+            named: hp(named)?,
+            reach: hp(reach)?,
+        },
+        None => {
+            let (h, p) = hp(arg)?;
+            WorkerOverride::Reach(h, p)
+        }
+    })
 }
 
 fn open_session(

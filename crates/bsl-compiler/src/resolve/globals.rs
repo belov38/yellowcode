@@ -90,6 +90,11 @@ impl<'a> Platform<'a> {
         (known && !compat::hides(self.compat, g)).then_some((i, g))
     }
 
+    pub(crate) fn method_name_clashes(self, name: &str) -> bool {
+        self.method(name)
+            .is_some_and(|(_, g)| g.server_known || !g.info.avail.has(Context::Server))
+    }
+
     pub(crate) fn new_type(self, name: &str) -> Option<TypeIdx> {
         self.catalog.find_types(name).iter().copied().find(|&t| {
             let info = self.catalog.type_info(t);
@@ -153,6 +158,14 @@ impl GlobalLookup for Globals<'_> {
             GlobalRef::SystemEnum(self.platform.system_enum(name)?)
         };
         Some(Place::Global(global))
+    }
+
+    fn method_name_taken(&mut self, id: &Ident, with_context: bool) -> bool {
+        let name = id.name.as_str();
+        let global_module = matches!(self.kind, ModuleKind::Common(f) if f.global);
+        self.platform.method_name_clashes(name)
+            || (!global_module && self.app.global_method(name, self.platform.ctx).is_some())
+            || (with_context && self.app.context_method(self.module, name))
     }
 
     fn method(&mut self, id: &Ident, sym: &Sym) -> Option<(Callee, Arity)> {

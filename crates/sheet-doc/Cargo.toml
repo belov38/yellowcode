@@ -1,0 +1,26 @@
+[package]
+name = "sheet-doc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+publish = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[dependencies]
+roxmltree = "0.21"
+brace = { path = "../brace" }
+bsl-lib = { path = "../bsl-lib" }
+bsl-vm = { path = "../bsl-vm" }
+bsl-stdlib = { path = "../bsl-stdlib" }
+bsl-prim = { path = "../bsl-prim" }
+platform-catalog = { path = "../platform-catalog" }
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+unused_result_ok = "warn"

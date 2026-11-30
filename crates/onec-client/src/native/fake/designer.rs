@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use brace::Guid;
 
-use super::scripted::{Incoming, Scripted, spawn_scripted};
+use super::scripted::{Incoming, Scripted, spawn_scripted_at};
 use crate::native::binary::call::{
     Answer, Kind, Op, Param, Reply, Request, ServerException, ValueReply,
 };
@@ -107,6 +107,11 @@ pub struct Stand {
     pub dump_two_files: bool,
     pub extensions: Vec<ExtensionsInfoRow>,
     pub extensions_refused: Option<String>,
+    pub database_methods: u32,
+    pub sql_marks: bool,
+    pub level: u8,
+    pub worker_resets: bool,
+    pub bind_resets: bool,
 }
 
 impl Stand {
@@ -194,7 +199,23 @@ fn ref_guid(id: &[u8; 16]) -> Guid {
     Guid::from_bytes(b)
 }
 
+fn database_methods(stand: &Stand) -> u32 {
+    if stand.database_methods == 0 {
+        57
+    } else {
+        stand.database_methods
+    }
+}
+
 pub fn extensions_value(rows: &[ExtensionsInfoRow]) -> Value {
+    extensions_table(rows, false)
+}
+
+pub fn extensions_value_sql(rows: &[ExtensionsInfoRow]) -> Value {
+    extensions_table(rows, true)
+}
+
+fn extensions_table(rows: &[ExtensionsInfoRow], sql: bool) -> Value {
     let mark = |c: &str| Node::Atom(Atom::str(c));
     let int = |v: i64| Node::Atom(Atom::int(i128::from(v)));
     let text = |t: &str| Node::Atom(Atom::str(t));
@@ -238,15 +259,31 @@ pub fn extensions_value(rows: &[ExtensionsInfoRow]) -> Value {
             int(r.purpose),
             mark("N"),
             int(r.scope),
-            mark("H"),
-            Node::List(wire::seq([Node::Atom(Atom::bytes(&r.zipped_info))])),
+        ]);
+        let version = r.version.to_be_bytes();
+        if sql {
+            t.extend([
+                mark("B"),
+                int(r.zipped_info.len() as i64),
+                Node::Atom(Atom::bytes(&r.zipped_info)),
+            ]);
+        } else {
+            t.extend([
+                mark("H"),
+                Node::List(wire::seq([Node::Atom(Atom::bytes(&r.zipped_info))])),
+            ]);
+        }
+        t.extend([
             mark("S"),
             text(&r.master_node),
             mark("L"),
             int(i64::from(r.used_in_distributed_infobase)),
-            mark("V"),
-            int(r.version),
         ]);
+        if sql {
+            t.extend([mark("B"), int(8), Node::Atom(Atom::bytes(&version))]);
+        } else {
+            t.extend([mark("V"), int(r.version)]);
+        }
     }
     Value::Typed {
         ty: Guid::parse(T_SDBL_RESULT).unwrap(),
@@ -372,6 +409,7 @@ fn binary(answer: Vec<u8>) -> Scripted {
 }
 
 pub fn spawn(stand: Stand) -> Fake {
+    let level = stand.level;
     let stand = Arc::new(stand);
     let events = Arc::new(Mutex::new(Vec::new()));
     let objects = Arc::new(Mutex::new(Objects::default()));
@@ -462,6 +500,10 @@ pub fn spawn(stand: Stand) -> Fake {
                 Scripted::Text("{1,200,1,\r\n{\"S\",\"V8IntroTicketAck\"}}".into())
             }
             (false, Incoming::Text(t)) if t.contains("TlRMTVNTUAABAAAA") => {
+                if stand.worker_resets {
+                    log("worker reset".into());
+                    return Scripted::Drop;
+                }
                 Scripted::Text("{1,201,1,\r\n{\"U\"},11,0}".into())
             }
             (false, Incoming::Text(t)) if t.contains("TlRMTVNTUAADAAAA") => {
@@ -472,6 +514,10 @@ pub fn spawn(stand: Stand) -> Fake {
             (false, Incoming::Text(t))
                 if t.contains(&format!("{SESSION},")) && t.contains(IFACE_INFOBASE) =>
             {
+                if stand.bind_resets {
+                    log("bind reset".into());
+                    return Scripted::Drop;
+                }
                 log("bind IServerInfoBase".into());
                 Scripted::Text("{1,203,189}".into())
             }
@@ -503,7 +549,7 @@ pub fn spawn(stand: Stand) -> Fake {
                         let methods = match objects.live.get(&req.object) {
                             Some(Obj::File(..)) => 6,
                             Some(Obj::Stat(_)) => 3,
-                            Some(Obj::Database) => 57,
+                            Some(Obj::Database) => database_methods(&stand),
                             _ => 7,
                         };
                         binary(
@@ -642,7 +688,12 @@ pub fn spawn(stand: Stand) -> Fake {
                             ));
                         }
                         if iface == Guid::parse(IFACE_DATABASE_EX).unwrap() {
-                            if !matches!(target, Some(Obj::Database)) || c.method != 53 {
+                            let index = match database_methods(&stand) {
+                                57 => Some(53),
+                                59 => Some(55),
+                                _ => None,
+                            };
+                            if !matches!(target, Some(Obj::Database)) || Some(c.method) != index {
                                 log(format!(
                                     "unexpected database call {} on {}",
                                     c.method, req.object
@@ -659,7 +710,11 @@ pub fn spawn(stand: Stand) -> Fake {
                             }
                             return binary(value_with(
                                 &req,
-                                Some(extensions_value(&stand.extensions)),
+                                Some(if stand.sql_marks {
+                                    extensions_value_sql(&stand.extensions)
+                                } else {
+                                    extensions_value(&stand.extensions)
+                                }),
                                 vec![
                                     in_param(),
                                     Param {
@@ -798,7 +853,7 @@ pub fn spawn(stand: Stand) -> Fake {
             }
         }
     };
-    let fake_port = spawn_scripted(Arc::new(handler));
+    let fake_port = spawn_scripted_at(Arc::new(handler), level);
     port.set(fake_port).unwrap();
     Fake {
         port: fake_port,

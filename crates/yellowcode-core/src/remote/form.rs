@@ -3,9 +3,9 @@ use std::io::{BufRead, Write};
 use onec_client::auth::printable;
 use onec_client::{
     Assign, AttrValue, CallOutcome, Called, Cell, Changed, ClientEvent, ClientOutcome, ClientRun,
-    CommandRun, FormAction, FormAttr, FormCommand, FormRequest, FormStep, FormTarget, FormValue,
-    FormView, Input, MethodPlace, ObjectChange, Ran, Ref, ServerMethod, Session, SessionError,
-    SetValue, UserMessage, Value,
+    CommandRun, CurrentView, FormAction, FormAttr, FormCommand, FormRequest, FormStep, FormTarget,
+    FormValue, FormView, Input, ItemEvent, MethodPlace, ObjectChange, PropValue, Ran, Ref,
+    ServerMethod, Session, SessionError, SetValue, UserMessage, Value,
 };
 use serde_json::{Value as Json, json};
 
@@ -64,7 +64,9 @@ pub struct FormCommandRequest {
     pub json: bool,
     pub presentations: bool,
     pub init: Option<super::InitCall>,
+    pub selections: Vec<super::client::Selection>,
     pub answers: super::client::Answers,
+    pub idle: super::client::IdleOptions,
 }
 
 fn change_of(edits: &[FormEdit]) -> std::result::Result<ObjectChange, String> {
@@ -150,6 +152,8 @@ pub(super) fn run(
     let opts = super::client::ClientOptions {
         answers: r.answers.clone(),
         in_form,
+        selections: r.selections.clone(),
+        idle: r.idle.clone(),
     };
     let req = FormRequest { target, steps };
     let (session, login) = open_session(&r.login, input)?;
@@ -629,6 +633,10 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
             }
         }
     }
+    l.extend(v.items.iter().map(|e| item_line(e, pres)));
+    if let Some(c) = &v.current {
+        current_lines(c, pres, &mut l);
+    }
     if let Some(r) = &v.refused {
         l.push(format!("refused: {}", printable(r)));
     }
@@ -640,12 +648,174 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
     l
 }
 
+fn prop_text(p: &PropValue, pres: Option<&Shown>) -> String {
+    match p {
+        PropValue::Bool(b) => b.to_string(),
+        PropValue::Text(t) => format!("{:?}", printable(t.as_deref().unwrap_or(""))),
+        PropValue::List(l) => format!(
+            "[{}]",
+            l.items()
+                .iter()
+                .map(|i| show(&i.value, true, pres))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        PropValue::Value(Some(v)) => show(v, true, pres),
+        PropValue::Value(None) => "Неопределено".to_string(),
+    }
+}
+
+fn item_line(e: &ItemEvent, pres: Option<&Shown>) -> String {
+    match e {
+        ItemEvent::Changed {
+            item,
+            property,
+            before,
+            after,
+            by_server,
+            sent,
+        } => {
+            let by = match (by_server, sent) {
+                (true, _) => "server",
+                (false, true) => "client",
+                (false, false) => "client, kept on the client",
+            };
+            if property.ends_with("()") {
+                return format!(
+                    "item: {}.{} (client: not sent, the client shows nothing)",
+                    printable(item),
+                    printable(property)
+                );
+            }
+            let before = match before {
+                PropValue::Value(None) if !by_server && !sent => String::new(),
+                b => format!("{} -> ", prop_text(b, pres)),
+            };
+            format!(
+                "item: {}.{}: {before}{} ({by})",
+                printable(item),
+                printable(property),
+                prop_text(after, pres)
+            )
+        }
+        ItemEvent::Created {
+            item,
+            tag,
+            kind,
+            parent,
+        } => format!(
+            "item: +{} ({}{}){} (server)",
+            printable(item),
+            printable(tag.as_deref().unwrap_or("?")),
+            kind.as_ref()
+                .map_or(String::new(), |k| format!(" {}", printable(k))),
+            parent
+                .as_ref()
+                .map_or(String::new(), |p| format!(" in {}", printable(p)))
+        ),
+    }
+}
+
+fn current_lines(c: &CurrentView, pres: Option<&Shown>, l: &mut Vec<String>) {
+    if let Some(i) = &c.item {
+        l.push(format!("current: item {}", printable(i)));
+    }
+    for (g, p) in &c.pages {
+        l.push(format!("current: page {}: {}", printable(g), printable(p)));
+    }
+    for t in &c.tables {
+        let row = t.row.as_ref().map_or("Неопределено".to_string(), |r| {
+            show(r, true, pres)
+        });
+        let selected: Vec<String> = t.selected.iter().map(|r| show(r, true, pres)).collect();
+        l.push(format!(
+            "current: table {}: row {row}{}, selected [{}]",
+            printable(&t.table),
+            t.column
+                .as_ref()
+                .map_or(String::new(), |c| format!(", column {}", printable(c))),
+            selected.join(", ")
+        ));
+    }
+}
+
+fn prop_json(p: &PropValue) -> Json {
+    match p {
+        PropValue::Bool(b) => json!(b),
+        PropValue::Text(t) => json!(t),
+        PropValue::List(l) => json!(
+            l.items()
+                .iter()
+                .map(|i| values::to_json(&i.value))
+                .collect::<Vec<_>>()
+        ),
+        PropValue::Value(v) => v.as_ref().map_or(Json::Null, values::to_json),
+    }
+}
+
+fn item_json(e: &ItemEvent) -> Json {
+    match e {
+        ItemEvent::Changed {
+            item,
+            property,
+            before,
+            after,
+            by_server,
+            sent,
+        } => json!({
+            "name": item,
+            "property": property,
+            "before": prop_json(before),
+            "after": prop_json(after),
+            "by": if *by_server { "server" } else { "client" },
+            "sent": *by_server || *sent,
+        }),
+        ItemEvent::Created {
+            item,
+            tag,
+            kind,
+            parent,
+        } => json!({ "created": { "name": item, "tag": tag, "kind": kind, "parent": parent } }),
+    }
+}
+
+fn current_json(c: &CurrentView) -> Json {
+    json!({
+        "item": c.item,
+        "pages": c.pages.iter().map(|(g, p)| json!({ "pages": g, "page": p })).collect::<Vec<_>>(),
+        "tables": c.tables.iter().map(|t| json!({
+            "table": t.table,
+            "row": t.row.as_ref().map_or(Json::Null, values::to_json),
+            "column": t.column,
+            "selected": t.selected.iter().map(values::to_json).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn at_text(module: Option<&str>, line: Option<u32>) -> String {
     match (module, line) {
         (Some(m), Some(n)) => format!(" ({}, line {n})", printable(m)),
         (Some(m), None) => format!(" ({})", printable(m)),
         (None, Some(n)) => format!(" (line {n})"),
         (None, None) => String::new(),
+    }
+}
+
+fn callback_kind(k: &onec_client::CallbackKind) -> String {
+    match k {
+        onec_client::CallbackKind::Notify => "notify".to_string(),
+        onec_client::CallbackKind::Queued => "queued".to_string(),
+        onec_client::CallbackKind::Idle { run } => format!("idle #{run}"),
+        onec_client::CallbackKind::Resumed => "after Ждать".to_string(),
+    }
+}
+
+fn ms_text(ms: u64) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{} s", ms / 1000)
+    } else {
+        let s = format!("{:.3}", ms as f64 / 1000.0);
+        format!("{} s", s.trim_end_matches('0'))
     }
 }
 
@@ -756,6 +926,51 @@ fn client_lines(c: &ClientRun, v: &FormView, pres: Option<&Shown>, l: &mut Vec<S
                     l.extend(lines.into_iter().map(|x| format!("form {form}: {x}")));
                 }
             }
+            ClientEvent::Callback {
+                kind,
+                procedure,
+                module,
+            } => l.push(format!(
+                "callback: {} {}{}",
+                callback_kind(kind),
+                printable(procedure),
+                at_text(
+                    Some(module).filter(|m| !m.is_empty()).map(String::as_str),
+                    None
+                )
+            )),
+            ClientEvent::CallbackFailed {
+                procedure,
+                text,
+                module,
+                line,
+            } => l.push(format!(
+                "callback failed: {}: {}{} (the caller gets «Непредвиденная ошибка»)",
+                printable(procedure),
+                printable(text),
+                at_text(module.as_deref(), *line)
+            )),
+            ClientEvent::IdleLeft {
+                procedure,
+                module,
+                interval_ms,
+                once,
+                due_ms,
+                skipped,
+            } => l.push(format!(
+                "idle {}: {} ({}), {} {}, due in {}",
+                if *skipped { "skipped" } else { "left" },
+                printable(procedure),
+                printable(module),
+                if *once { "once after" } else { "every" },
+                ms_text(*interval_ms),
+                ms_text(*due_ms)
+            )),
+            ClientEvent::AwaitLeft { procedure, module } => l.push(format!(
+                "await left: {} ({}): the promise it waits for was not settled",
+                printable(procedure),
+                printable(module)
+            )),
         }
     }
     l.extend(
@@ -991,6 +1206,41 @@ fn client_json(c: &ClientRun) -> Json {
             ClientEvent::FormCall { form, call } => {
                 json!({ "form_call": { "form": form, "call": call } })
             }
+            ClientEvent::Callback {
+                kind,
+                procedure,
+                module,
+            } => {
+                let (k, run) = match kind {
+                    onec_client::CallbackKind::Notify => ("notify", None),
+                    onec_client::CallbackKind::Queued => ("queued", None),
+                    onec_client::CallbackKind::Idle { run } => ("idle", Some(*run)),
+                    onec_client::CallbackKind::Resumed => ("resumed", None),
+                };
+                json!({ "callback": { "kind": k, "run": run, "procedure": procedure, "module": module } })
+            }
+            ClientEvent::CallbackFailed {
+                procedure,
+                text,
+                module,
+                line,
+            } => json!({ "callback_failed": {
+                "procedure": procedure, "text": text, "module": module, "line": line,
+            } }),
+            ClientEvent::IdleLeft {
+                procedure,
+                module,
+                interval_ms,
+                once,
+                due_ms,
+                skipped,
+            } => json!({ "idle_left": {
+                "procedure": procedure, "module": module, "interval_ms": interval_ms, "once": once,
+                "due_ms": due_ms, "skipped": skipped,
+            } }),
+            ClientEvent::AwaitLeft { procedure, module } => {
+                json!({ "await_left": { "procedure": procedure, "module": module } })
+            }
         })
         .collect();
     let outcome = match &c.outcome {
@@ -1088,7 +1338,11 @@ pub(super) fn view_json(v: &FormView) -> Json {
         "refused": v.refused,
         "not_run": v.not_run,
         "warnings": v.warnings,
+        "items": v.items.iter().map(item_json).collect::<Vec<_>>(),
     });
+    if let Some(c) = &v.current {
+        put(&mut j, "current", current_json(c));
+    }
     if let [c] = v.calls.as_slice() {
         let call = call_json(c);
         put(

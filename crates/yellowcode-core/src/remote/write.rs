@@ -440,7 +440,8 @@ pub(super) fn run(
             return Err(e.into());
         }
     };
-    let refused = matches!(result.outcome, Outcome::Refused { .. });
+    let refused =
+        matches!(result.outcome, Outcome::Refused { .. }) || !result.not_applied.is_empty();
     if r.json {
         let j = result_json(&r.target, &result, &session);
         writeln!(out, "{}", serde_json::to_string_pretty(&j)?)?;
@@ -464,6 +465,11 @@ pub(super) fn run(
         )
         .into()),
         Outcome::Refused { reason: None, text } => Err(printable(&text).into()),
+        _ if !result.not_applied.is_empty() => Err(format!(
+            "the server wrote the object without some of the changes: {}",
+            printable(&result.not_applied.join("; "))
+        )
+        .into()),
         _ => Ok(0),
     }
 }
@@ -490,12 +496,8 @@ fn applied_line(a: &Applied) -> String {
         (_, None) if a.path.contains("[+") => format!("change: {path}: added"),
         (_, None) if a.path.contains('[') => format!("change: {path}: removed"),
         (_, None) => format!("change: {path}: cleared"),
-        (None, Some(v)) => format!("change: {path}: {}", show(v, true, None)),
-        (old, Some(v)) => format!(
-            "change: {path}: {} -> {}",
-            old_text(old),
-            show(v, true, None)
-        ),
+        (None, new) => format!("change: {path}: {}", old_text(new)),
+        (old, new) => format!("change: {path}: {} -> {}", old_text(old), old_text(new)),
     }
 }
 
@@ -562,6 +564,11 @@ fn result_lines(t: &WriteTarget, r: &WriteResult) -> Vec<String> {
             printable(text)
         )),
     }
+    l.extend(
+        r.not_applied
+            .iter()
+            .map(|n| format!("not applied: {}", printable(n))),
+    );
     l.extend(r.messages.iter().map(message_line));
     l
 }
@@ -582,7 +589,7 @@ fn result_json(t: &WriteTarget, r: &WriteResult, session: &onec_client::Session)
             json!({
                 "path": a.path,
                 "old": cell_json(&a.old),
-                "new": a.new.as_ref().map_or(Json::Null, values::to_json),
+                "new": cell_json(&a.new),
             })
         })
         .collect();
@@ -640,6 +647,7 @@ fn result_json(t: &WriteTarget, r: &WriteResult, session: &onec_client::Session)
         "mode": r.document_mode,
         "changes": changes,
         "outcome": outcome,
+        "not_applied": r.not_applied,
         "messages": messages,
         "warnings": r.warnings,
         "steps": steps,

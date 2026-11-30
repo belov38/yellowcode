@@ -16,6 +16,7 @@ bsl-prim = { path = "../bsl-prim" }
 query-exec = { path = "../query-exec" }
 query-ir = { path = "../query-ir" }
 query-syntax = { path = "../query-syntax" }
+query-builder = { path = "../query-builder" }
 ibschema = { path = "../ibschema" }
 platform-catalog = { path = "../platform-catalog" }
 

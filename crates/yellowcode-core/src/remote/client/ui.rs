@@ -48,6 +48,8 @@ pub struct InFormStep {
 pub struct ClientOptions {
     pub answers: Answers,
     pub in_form: Vec<(usize, InFormStep)>,
+    pub selections: Vec<super::items::Selection>,
+    pub idle: super::queue::IdleOptions,
 }
 
 pub(crate) struct Opened {

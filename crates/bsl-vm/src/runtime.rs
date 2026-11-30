@@ -147,6 +147,7 @@ pub struct ExecOptions {
     pub weights: StackWeights,
     pub max_native_depth: u32,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub coverage: Option<Arc<crate::coverage::CoverageSink>>,
 }
 
 impl Default for ExecOptions {
@@ -161,6 +162,7 @@ impl Default for ExecOptions {
             weights: StackWeights::default(),
             max_native_depth: 64,
             cancel: None,
+            coverage: None,
         }
     }
 }

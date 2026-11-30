@@ -1056,6 +1056,69 @@ pub fn parse_form(body: &[u8], types: &TypeIndex) -> Result<ListForm, AnswerErro
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FormListRows {
+    pub(crate) table: i64,
+    pub(crate) fields: Vec<(String, String)>,
+    pub(crate) key: Option<usize>,
+    pub(crate) rows: Vec<Vec<Cell>>,
+    pub(crate) refs: Vec<(Uuid, String)>,
+}
+
+pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows> {
+    const A: &str = "logForm/query";
+    let text = body_text(body);
+    let Ok(doc) = parse_doc(A, &text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dsfd in doc
+        .root_element()
+        .children()
+        .filter(|c| is(*c, NS_WS, "dsfd"))
+    {
+        let (Some(table), Some(answer)) = (
+            dsfd.attribute("id").and_then(|i| i.parse().ok()),
+            child(dsfd, NS_WS, "answer"),
+        ) else {
+            continue;
+        };
+        let Ok(first) = portion(A, answer, None, types) else {
+            continue;
+        };
+        let parts: Vec<&Part> = first.forward.iter().chain(first.backward.iter()).collect();
+        let Some(head) = parts.iter().find(|p| p.descr.is_some()) else {
+            continue;
+        };
+        let (Some(descr), roles) = (head.descr.clone(), head.roles.clone().unwrap_or_default())
+        else {
+            continue;
+        };
+        out.push(FormListRows {
+            table,
+            fields: descr
+                .fields
+                .iter()
+                .map(|f| (f.name_ru.clone(), f.name.clone()))
+                .collect(),
+            key: roles.key.as_deref().and_then(|k| descr.field(k)),
+            rows: parts
+                .iter()
+                .flat_map(|p| p.rows.iter().map(|r| r.cells.clone()))
+                .collect(),
+            refs: first
+                .refs
+                .iter()
+                .filter_map(|((_, u), p)| match p {
+                    Presentation::Valid(t) => Some((*u, t.clone())),
+                    _ => None,
+                })
+                .collect(),
+        });
+    }
+    out
+}
+
 fn list_ref_type(p: &Portion, descr: &RowDescr, roles: &Roles) -> Option<TypeName> {
     let parts = || p.forward.iter().chain(p.backward.iter());
     if let Some(r) = parts().find_map(|x| x.parent.as_ref()) {

@@ -526,7 +526,7 @@ fn record_plan(
         changes.push(Applied {
             path: f.display_name().to_string(),
             old: shown.cells.get(slot).cloned().flatten(),
-            new: Some(v),
+            new: Some(Cell::Value(v)),
         });
     }
     let body = raw.call_body(
@@ -613,9 +613,10 @@ impl<R: RandomSource> Session<R> {
         };
         let name = writable_register(register).map_err(ObjectError::Change)?;
         if w.mode != WriteMode::Default {
-            return Err(
-                ObjectError::Change("only a document is posted or unposted".to_string()).into(),
-            );
+            return Err(ObjectError::Change(
+                "a record of a register is not posted, started or executed".to_string(),
+            )
+            .into());
         }
         if !w.change.tables.is_empty() {
             return Err(ObjectError::Change(
@@ -777,6 +778,7 @@ impl<R: RandomSource> Session<R> {
             document_mode: None,
             changes: Vec::new(),
             outcome: Outcome::DryRun { body: body.clone() },
+            not_applied: Vec::new(),
             messages: Vec::new(),
             warnings: Vec::new(),
         };
@@ -867,6 +869,7 @@ impl<R: RandomSource> Session<R> {
             document_mode: None,
             changes,
             outcome: Outcome::DryRun { body: body.clone() },
+            not_applied: Vec::new(),
             messages: Vec::new(),
             warnings: Vec::new(),
         };

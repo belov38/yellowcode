@@ -8,6 +8,7 @@ use v8cont::{
 
 use crate::Row;
 use crate::extensions::{Extension, save_prefix};
+use crate::main_order;
 
 pub const MANIFEST_STORED_BYTES: u64 = 1 << 20;
 pub const MANIFEST_TEXT_BYTES: u64 = 4 << 20;
@@ -58,7 +59,7 @@ pub enum CfeError {
     #[error("the extension was never applied and has no saved version")]
     NoVersion,
     #[error(
-        "ConfigCASSave holds {0} rows of the extension without its configinfo: a partial saved version is not supported"
+        "ConfigCASSave holds {0} rows of the extension without its configinfo (a saved version without its manifest) is not supported"
     )]
     PartialSave(usize),
     #[error("ConfigCAS has no manifest of the generation of the extension")]
@@ -86,28 +87,34 @@ const ENTRY_HEADER: u64 = 24;
 const FILE_HEADER: u64 = 16;
 const F15_LIMIT: u64 = 0x7fff_ffff;
 
-#[derive(Debug, Clone)]
-struct Entry {
-    name: String,
-    ctime: V8Time,
-    mtime: V8Time,
-    size: u64,
-    table: CasTable,
-    index: usize,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfeEntry {
+    pub name: String,
+    pub ctime: V8Time,
+    pub mtime: V8Time,
+    pub size: u64,
 }
 
-fn hex(bytes: &[u8]) -> String {
+#[derive(Debug, Clone)]
+struct Entry {
+    entry: CfeEntry,
+    table: CasTable,
+    index: usize,
+    saved_row: bool,
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn by_name(rows: &[Row]) -> HashMap<String, usize> {
+pub(crate) fn by_name(rows: &[Row]) -> HashMap<String, usize> {
     rows.iter()
         .enumerate()
         .map(|(i, r)| (r.name.to_ascii_lowercase(), i))
         .collect()
 }
 
-fn top_level_values(text: &str) -> Option<Vec<(usize, usize)>> {
+pub(crate) fn top_level_values(text: &str) -> Option<Vec<(usize, usize)>> {
     let (mut depth, mut quoted, mut spans, mut start) = (0usize, false, Vec::new(), 0usize);
     let mut gap_ok = true;
     for (at, c) in text.char_indices() {
@@ -193,7 +200,7 @@ fn observed(name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b'.' || b == b'-')
 }
 
-fn check_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), CfeError> {
+pub fn check_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), CfeError> {
     let mut previous: Option<&str> = None;
     for name in names {
         if !observed(name) {
@@ -236,7 +243,7 @@ impl Write for Capped {
     }
 }
 
-fn read_manifest(
+pub(crate) fn read_manifest(
     source: &mut dyn CasRowSource,
     table: CasTable,
     index: usize,
@@ -281,12 +288,15 @@ fn plan(
     let entry = |rows: &[Row], table, index: usize, name: &str| -> Result<Entry, CfeError> {
         let row = rows.get(index).ok_or(CfeError::Manifest("a row index"))?;
         Ok(Entry {
-            name: name.to_owned(),
-            ctime: row.creation,
-            mtime: row.modified,
-            size: row.size,
+            entry: CfeEntry {
+                name: name.to_owned(),
+                ctime: row.creation,
+                mtime: row.modified,
+                size: row.size,
+            },
             table,
             index,
+            saved_row: table == CasTable::ConfigCasSave,
         })
     };
     let cas = by_name(tables.config_cas);
@@ -318,19 +328,21 @@ fn plan(
             )?,
         )
     };
-    let text = read_manifest(source, info.table, info.index, info.size)?;
+    let text = read_manifest(source, info.table, info.index, info.entry.size)?;
     let pairs = manifest_entries(&text)?;
     check_names(pairs.iter().map(|(n, _)| n.as_str()))?;
     let save = by_name(tables.config_cas_save);
     let mut entries = Vec::with_capacity(pairs.len() + 1);
     let mut missing = 0usize;
     for (name, digest) in &pairs {
-        if let Some(&index) = cas.get(&hex(digest)) {
-            entries.push(entry(tables.config_cas, CasTable::ConfigCas, index, name)?);
-        } else if let Some(&index) = (kind == CfeSource::Saved)
+        let save_index = (kind == CfeSource::Saved)
             .then(|| save.get(&format!("{prefix}{name}").to_ascii_lowercase()))
-            .flatten()
-        {
+            .flatten();
+        if let Some(&index) = cas.get(&hex(digest)) {
+            let mut e = entry(tables.config_cas, CasTable::ConfigCas, index, name)?;
+            e.saved_row = save_index.is_some();
+            entries.push(e);
+        } else if let Some(&index) = save_index {
             entries.push(entry(
                 tables.config_cas_save,
                 CasTable::ConfigCasSave,
@@ -352,17 +364,23 @@ fn header_len(name: &str) -> u64 {
     ENTRY_HEADER + 2 * name.encode_utf16().count() as u64
 }
 
-fn layout(entries: &[Entry], toc: &[usize]) -> Result<Layout, CfeError> {
+fn layout(entries: &[CfeEntry], toc: &[usize]) -> Result<Layout, CfeError> {
     let n = entries.len() as u64;
     let toc_len = n.checked_mul(TOC_RECORD).ok_or(CfeError::TooLarge)?;
     let mut at = FILE_HEADER;
-    let toc_page = PageRec(at, toc_len.max(PAGE), toc_len);
-    at += PAGE_HEADER + toc_page.1;
+    let mut toc_pages = vec![PageRec(at, PAGE, toc_len)];
+    at += PAGE_HEADER + PAGE;
     let mut physical = Vec::with_capacity(entries.len());
-    for e in entries {
+    for (added, e) in (1u64..).zip(entries) {
         let h = header_len(&e.name);
         let header = PageRec(at, h, h);
         at = at.checked_add(PAGE_HEADER + h).ok_or(CfeError::TooLarge)?;
+        if added * TOC_RECORD > toc_pages.len() as u64 * PAGE {
+            toc_pages.push(PageRec(at, PAGE, 0));
+            at = at
+                .checked_add(PAGE_HEADER + PAGE)
+                .ok_or(CfeError::TooLarge)?;
+        }
         let data = PageRec(at, e.size.max(PAGE), e.size);
         at = at
             .checked_add(PAGE_HEADER)
@@ -385,7 +403,7 @@ fn layout(entries: &[Entry], toc: &[usize]) -> Result<Layout, CfeError> {
             reserved: 0,
         },
         file_len: at,
-        toc: vec![toc_page],
+        toc: toc_pages,
         entries: toc
             .iter()
             .map(|&i| physical.get(i).cloned().ok_or(CfeError::TooLarge))
@@ -395,36 +413,60 @@ fn layout(entries: &[Entry], toc: &[usize]) -> Result<Layout, CfeError> {
 }
 
 struct Placed<'a> {
-    source: &'a mut dyn CasRowSource,
-    entries: &'a [Entry],
+    data: &'a mut dyn DataSource,
     toc: &'a [usize],
 }
 
 impl DataSource for Placed<'_> {
     fn write_data(&mut self, index: usize, out: &mut dyn Write) -> v8cont::Result<()> {
-        let entry = self
+        let block = *self
             .toc
             .get(index)
-            .and_then(|&i| self.entries.get(i))
             .ok_or_else(|| v8cont::Error::LayoutMismatch("CFE entry index".into()))?;
-        self.source.write_row(entry.table, entry.index, out)
+        self.data.write_data(block, out)
     }
 }
 
-pub fn write_cfe(
-    tables: CasTables<'_>,
-    ext: &Extension,
-    view: CfeView,
-    source: &mut dyn CasRowSource,
-    out: &mut dyn Write,
-) -> Result<CfeSummary, CfeError> {
-    let (kind, entries) = plan(tables, ext, view, source)?;
+fn toc_order(entries: &[CfeEntry]) -> Vec<usize> {
     let mut toc: Vec<usize> = (0..entries.len()).collect();
     toc.sort_by(|&a, &b| {
         let name = |i: usize| entries.get(i).map_or("", |e| e.name.as_str());
         name(a).cmp(name(b))
     });
-    let layout = layout(&entries, &toc)?;
+    toc
+}
+
+fn check_entries(entries: &[CfeEntry]) -> Result<(), CfeError> {
+    let Some((last, manifest)) = entries.split_last() else {
+        return Err(CfeError::Order("no configinfo"));
+    };
+    if last.name != "configinfo" {
+        return Err(CfeError::Order("configinfo is not the last entry"));
+    }
+    check_names(manifest.iter().map(|e| e.name.as_str()))
+}
+
+pub fn cfe_len(entries: &[CfeEntry]) -> Result<u64, CfeError> {
+    check_entries(entries)?;
+    Ok(layout(entries, &toc_order(entries))?.file_len)
+}
+
+pub fn write_entries(
+    entries: &[CfeEntry],
+    data: &mut dyn DataSource,
+    out: &mut dyn Write,
+) -> Result<u64, CfeError> {
+    check_entries(entries)?;
+    write_blocks(entries, data, out)
+}
+
+fn write_blocks(
+    entries: &[CfeEntry],
+    data: &mut dyn DataSource,
+    out: &mut dyn Write,
+) -> Result<u64, CfeError> {
+    let toc = toc_order(entries);
+    let layout = layout(entries, &toc)?;
     let specs: Vec<EntrySpec> = toc
         .iter()
         .filter_map(|&i| entries.get(i))
@@ -442,15 +484,64 @@ pub fn write_cfe(
         &[],
         None,
         &specs,
-        &mut Placed {
+        &mut Placed { data, toc: &toc },
+    )?;
+    Ok(layout.file_len)
+}
+
+struct Rows<'a> {
+    source: &'a mut dyn CasRowSource,
+    entries: &'a [Entry],
+}
+
+impl DataSource for Rows<'_> {
+    fn write_data(&mut self, index: usize, out: &mut dyn Write) -> v8cont::Result<()> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or_else(|| v8cont::Error::LayoutMismatch("CFE entry index".into()))?;
+        self.source.write_row(entry.table, entry.index, out)
+    }
+}
+
+fn saved_order(planned: Vec<Entry>) -> Result<Vec<Entry>, CfeError> {
+    let (saved, rest): (Vec<Entry>, Vec<Entry>) = planned.into_iter().partition(|e| e.saved_row);
+    let names: Vec<&str> = saved.iter().map(|e| e.entry.name.as_str()).collect();
+    let order = main_order::platform_order(&names)
+        .ok_or(CfeError::Order("an entry name outside lower-case ASCII"))?;
+    let mut slots: Vec<Option<Entry>> = saved.into_iter().map(Some).collect();
+    let mut blocks = order
+        .into_iter()
+        .map(|i| slots.get_mut(i).and_then(Option::take))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(CfeError::Order("the order of the platform lost an entry"))?;
+    blocks.extend(rest);
+    Ok(blocks)
+}
+
+pub fn write_cfe(
+    tables: CasTables<'_>,
+    ext: &Extension,
+    view: CfeView,
+    source: &mut dyn CasRowSource,
+    out: &mut dyn Write,
+) -> Result<CfeSummary, CfeError> {
+    let (kind, mut planned) = plan(tables, ext, view, source)?;
+    if kind == CfeSource::Saved {
+        planned = saved_order(planned)?;
+    }
+    let entries: Vec<CfeEntry> = planned.iter().map(|e| e.entry.clone()).collect();
+    let bytes = write_blocks(
+        &entries,
+        &mut Rows {
             source,
-            entries: &entries,
-            toc: &toc,
+            entries: &planned,
         },
+        out,
     )?;
     Ok(CfeSummary {
         source: kind,
         entries: entries.len(),
-        bytes: layout.file_len,
+        bytes,
     })
 }

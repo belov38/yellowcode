@@ -11,6 +11,7 @@ use bsl_vm::{ExecOptions, Execution, Registry, Runtime, SessionEnv};
 use rand::{TryRngCore, rngs::OsRng};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ pub struct ProcessConfig {
     pub exec: ExecOptions,
     pub idle_timeout: Duration,
     pub computer: String,
+    pub schedule_jobs: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -122,7 +124,6 @@ struct Slot {
 }
 struct Sessions {
     accepting: bool,
-    next_number: u32,
     slots: HashMap<SessionHandle, Slot>,
 }
 
@@ -136,6 +137,14 @@ pub struct RuntimeProcess {
     process_id: [u8; 16],
     epoch: [u8; 16],
     sessions: Mutex<Sessions>,
+    numbers: Arc<AtomicU32>,
+    _jobs: Arc<dyn appobj::JobHost>,
+    planner: Mutex<
+        Option<(
+            Arc<std::sync::atomic::AtomicBool>,
+            std::thread::JoinHandle<()>,
+        )>,
+    >,
 }
 
 fn opaque_id() -> Result<[u8; 16], ProcessError> {
@@ -178,6 +187,25 @@ impl RuntimeProcess {
             crate::service::objects::register(&mut registry);
             extend(&mut registry);
             let runtime = Runtime::new(catalog, registry, app.host());
+            let numbers = Arc::new(AtomicU32::new(5));
+            let jobs: Arc<dyn appobj::JobHost> = Arc::new(appobj::ThreadJobHost::new(
+                runtime.clone(),
+                &app,
+                config.env.clone(),
+                config.exec.clone(),
+                {
+                    let numbers = numbers.clone();
+                    Arc::new(move || numbers.fetch_add(1, Ordering::SeqCst))
+                },
+            ));
+            app.install_job_host(&jobs);
+            let planner = match config.schedule_jobs {
+                Some(first) => Some(
+                    start_planner(&app, &runtime, &config, first)
+                        .map_err(|_| ProcessError::Open)?,
+                ),
+                None => None,
+            };
             Ok(Self {
                 app,
                 services,
@@ -189,12 +217,18 @@ impl RuntimeProcess {
                 epoch: opaque_id()?,
                 sessions: Mutex::new(Sessions {
                     accepting: true,
-                    next_number: 5,
                     slots: HashMap::new(),
                 }),
+                numbers,
+                _jobs: jobs,
+                planner: Mutex::new(planner),
             })
         }))
         .unwrap_or(Err(ProcessError::Internal))
+    }
+
+    pub fn application(&self) -> &Arc<Application> {
+        &self.app
     }
 
     pub fn context(&self, correlation_id: [u8; 16]) -> NativeContext {
@@ -237,12 +271,14 @@ impl RuntimeProcess {
     ) -> Result<SessionHandle, ProcessError> {
         let user = self.admit(context, credentials)?;
         let number = {
-            let mut sessions = self.lock();
+            let sessions = self.lock();
             if !sessions.accepting {
                 return Err(ProcessError::Stopped);
             }
-            let number = sessions.next_number;
-            sessions.next_number = number.checked_add(1).ok_or(ProcessError::Internal)?;
+            let number = self.numbers.fetch_add(1, Ordering::SeqCst);
+            if number == u32::MAX {
+                return Err(ProcessError::Internal);
+            }
             number
         };
         let handle = SessionHandle(opaque_id()?);
@@ -693,12 +729,93 @@ impl RuntimeProcess {
     }
 
     pub fn stop(&self) {
+        self.stop_planner();
+        self.app.cancel_background_jobs();
         let mut sessions = self.lock();
         sessions.accepting = false;
         let removed = std::mem::take(&mut sessions.slots);
         drop(sessions);
         drop(removed);
     }
+}
+
+impl RuntimeProcess {
+    pub fn run_scheduled_job(
+        &self,
+        id: appobj::model::Uuid16,
+    ) -> Result<appobj::model::Uuid16, String> {
+        let mut ex = self
+            .runtime
+            .execution(self.config.env.clone(), self.config.exec.clone());
+        let now = appobj::local_now(&mut ex).ok_or("local time")?;
+        self.app.run_scheduled_job(id, now)
+    }
+
+    fn stop_planner(&self) {
+        let taken = self
+            .planner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some((stop, handle)) = taken {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RuntimeProcess {
+    fn drop(&mut self) {
+        self.stop_planner();
+    }
+}
+
+const PLANNER_STEP: Duration = Duration::from_millis(100);
+
+fn start_planner(
+    app: &Arc<Application>,
+    runtime: &Runtime,
+    config: &ProcessConfig,
+    first: Duration,
+) -> std::io::Result<(
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+)> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (app, runtime, env, exec) = (
+        app.clone(),
+        runtime.clone(),
+        config.env.clone(),
+        config.exec.clone(),
+    );
+    let flag = stop.clone();
+    let handle = std::thread::Builder::new()
+        .name("scheduled jobs".into())
+        .spawn(move || {
+            let sleep = |d: Duration| {
+                let end = Instant::now() + d;
+                while !flag.load(Ordering::SeqCst) && Instant::now() < end {
+                    std::thread::sleep(
+                        PLANNER_STEP.min(end.saturating_duration_since(Instant::now())),
+                    );
+                }
+            };
+            sleep(first);
+            let mut planner = appobj::Planner::new();
+            while !flag.load(Ordering::SeqCst) {
+                let looked = catch_unwind(AssertUnwindSafe(|| {
+                    let mut ex = runtime.execution(env.clone(), exec.clone());
+                    if let Some(now) = appobj::local_now(&mut ex) {
+                        planner.tick(&app, now);
+                    }
+                }));
+                if looked.is_err() {
+                    return;
+                }
+                sleep(Duration::from_secs(1));
+            }
+        })?;
+    Ok((stop, handle))
 }
 
 struct SessionEvents<'a> {

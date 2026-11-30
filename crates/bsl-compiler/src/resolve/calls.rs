@@ -4,8 +4,8 @@ use super::{
 };
 use crate::app::AppMethodSig;
 use crate::bytecode::MethodCode;
-use crate::ir::Callee;
-use crate::split::MethodRole;
+use crate::ir::{Callee, Directive};
+use crate::split::{MethodRole, directive_of};
 use crate::sym::{Interner, Sym};
 use bsl_syntax::Span;
 use bsl_syntax::ast::{Arg, Ident, Method, MethodKind};
@@ -107,6 +107,21 @@ impl Resolver<'_> {
     pub(super) fn report_duplicates(&mut self, dups: &[&Ident]) {
         for id in dups {
             self.check(PROC_DEFINED, id);
+        }
+    }
+
+    pub(super) fn report_taken_names(&mut self, methods: &[(&Method, MethodRole)]) {
+        for (m, role) in methods {
+            if *role != MethodRole::Compiled {
+                continue;
+            }
+            let with_context = !matches!(
+                directive_of(&m.annotations),
+                Some(Directive::AtServerNoContext | Directive::AtClientAtServerNoContext)
+            );
+            if self.globals.method_name_taken(&m.name, with_context) {
+                self.check(PROC_DEFINED, &m.name);
+            }
         }
     }
 

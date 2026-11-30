@@ -30,5 +30,5 @@ pub use source::ReadAt;
 pub use time::V8Time;
 pub use write::{
     DataSource, EntrySpec, FORMAT16_PLACEHOLDER, NewEntry, StorageVer, VecData, WriteOptions,
-    build_container, write_container,
+    build_container, write_container, write_container_in_order,
 };

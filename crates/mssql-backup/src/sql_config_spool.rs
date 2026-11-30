@@ -453,8 +453,15 @@ impl Spool {
             config: &rows,
             config_save: &[],
         };
-        config_rows::write_cf(tables, view, &mut StagedRows(self), out).map_err(|error| match error
-        {
+        config_rows::write_cf(
+            tables,
+            view,
+            config_rows::Storage::Dbms,
+            &mut StagedRows(self),
+            out,
+        )
+        .map(|written| written.dynamic_update)
+        .map_err(|error| match error {
             config_rows::Error::DynamicUpdate(error) => Error::DynamicUpdate(error),
             other => Error::Cf(config_cf::Error::from_rows(other)),
         })

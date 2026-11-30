@@ -1,6 +1,6 @@
 mod color;
 mod font;
-mod formatted;
+pub(crate) mod formatted;
 mod frame;
 mod picture;
 mod picture_lib;

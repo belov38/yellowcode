@@ -37,6 +37,9 @@ const ASYNC_INVALID: MsgId = MsgId("IDS_STX_ASYNC_INVALID");
 pub(crate) trait GlobalLookup {
     fn value(&mut self, name: &ast::Ident, sym: &Sym) -> Option<Place>;
     fn method(&mut self, name: &ast::Ident, sym: &Sym) -> Option<(Callee, Arity)>;
+    fn method_name_taken(&mut self, _name: &ast::Ident, _with_context: bool) -> bool {
+        false
+    }
 }
 
 pub(crate) fn select_error(
@@ -93,6 +96,7 @@ pub(crate) fn resolve(
     let (methods, dups) = Methods::build(&v.methods, &mut r.interner);
     r.methods = methods;
     r.report_duplicates(&dups);
+    r.report_taken_names(&v.methods);
     let methods = v
         .methods
         .iter()

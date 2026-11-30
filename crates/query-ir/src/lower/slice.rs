@@ -177,19 +177,21 @@ impl Lower<'_> {
         } else {
             role::TOTALS_SLICE_LAST
         };
-        let totals = if safe && hidden_active.is_none() {
-            self.map
-                .object(md)
-                .and_then(|o| o.service.iter().find(|(p, _)| p == purpose))
-                .map(|(_, t)| *t)
-        } else {
-            None
-        };
+        let totals =
+            if safe && (hidden_active.is_none() || self.map.table(main).separators.is_empty()) {
+                self.map
+                    .object(md)
+                    .and_then(|o| o.service.iter().find(|(p, _)| p == purpose))
+                    .map(|(_, t)| *t)
+            } else {
+                None
+            };
         let totals = totals.filter(|t| self.slice_fields(v, *t, &fields).is_some());
-        let mut input = self.slice_input(v, main, &fields, hidden_active)?;
+        let mut input = self.slice_input(v, main, &fields, hidden_active.map(Trailing::Stored))?;
         let totals = totals
             .map(|t| {
-                let branch = self.slice_input(v, t, &fields, None)?;
+                let branch =
+                    self.slice_input(v, t, &fields, hidden_active.map(|_| Trailing::Active))?;
                 if branch.width != input.width || branch.signal != input.signal {
                     return later("Q7b-DeferredSecurityRead", "Q7c");
                 }
@@ -350,12 +352,14 @@ impl Lower<'_> {
         v: &SliceS,
         table: TableId,
         required: &[QFieldId],
-        extra: Option<FieldId>,
+        extra: Option<Trailing>,
     ) -> R<Row> {
         let mut fields = self.slice_fields(v, table, required).ok_or_else(|| {
             crate::ExecError::Fatal("slice field missing from base storage".into())
         })?;
-        fields.extend(extra);
+        if let Some(Trailing::Stored(field)) = extra {
+            fields.push(field);
+        }
         let width = fields.len();
         self.set_level(v.inner);
         self.inner += 1;
@@ -381,6 +385,9 @@ impl Lower<'_> {
             let mut exprs = (0..width)
                 .map(|i| p16(i as i64).map(PExpr::Col))
                 .collect::<R<Vec<_>>>()?;
+            if let Some(Trailing::Active) = extra {
+                exprs.push(PExpr::Lit(crate::QValue::Bool(true)));
+            }
             let signal = row
                 .signal
                 .map(|_| {
@@ -409,6 +416,12 @@ impl Lower<'_> {
         self.inner -= 1;
         result
     }
+}
+
+#[derive(Clone, Copy)]
+enum Trailing {
+    Stored(FieldId),
+    Active,
 }
 
 fn slice_primitive(ty: &crate::QType) -> bool {

@@ -28,6 +28,8 @@ md-model = { path = "../md-model" }
 mdschema = { path = "../mdschema" }
 platform-catalog = { path = "../platform-catalog" }
 query = { path = "../query" }
+dcs-objects = { path = "../dcs-objects" }
+sheet-doc = { path = "../sheet-doc" }
 query-syntax = { path = "../query-syntax" }
 query-exec = { path = "../query-exec" }
 query-ir = { path = "../query-ir" }

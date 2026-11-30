@@ -19,6 +19,7 @@ const TYPE_NOT_DEFINED: &str = "bsl:IDS_RTE_TYPENOTDEFINED";
 const PROP_NOT_FOUND: &str = "bsl:IDS_RTE_VALPROP_NOTFOUND";
 const PROP_NOT_WRITABLE: &str = "bsl:IDS_RTE_PROP_NONWRITABLE";
 const METHOD_NOT_FOUND: &str = "bsl:IDS_RTE_VALMETHOD_NOTFOUND";
+const UNEXPECTED: &str = "backbas:IDS_ERRORINFO_UNEXPECTEDERROR";
 
 pub(crate) fn register_language(reg: &mut Registry) {
     reg.global_fn("ТипЗнч", "TypeOf", Arc::new(|ex, args| type_of(ex, args)));
@@ -42,7 +43,11 @@ pub(crate) fn register_language(reg: &mut Registry) {
         "BriefErrorDescription",
         Arc::new(|ex, args| {
             let info = info_arg(ex, args)?;
-            Ok(Value::String(Str::from(info.brief())))
+            let mut text = info.brief();
+            if text.is_empty() {
+                text = crate::error::catalog_text(UNEXPECTED, &[], "", ex.lang());
+            }
+            Ok(Value::String(Str::from(text)))
         }),
     );
     reg.global_fn(
@@ -66,6 +71,49 @@ pub fn error_info_of(v: &Value) -> Option<Rc<ErrorInfo>> {
 
 pub fn error_info_value(info: Rc<ErrorInfo>) -> Value {
     wrap(info)
+}
+
+fn category_caption_key(c: Category) -> &'static str {
+    match c {
+        Category::AllErrors => "core85:IDS_ENUM_EXCEPTIONCATEGORY_ALL",
+        Category::ExceptionRaisedFromScript => "core85:IDS_ENUM_EXCEPTIONCATEGORY_APPLICATION",
+        Category::AccessViolation => "core85:IDS_ENUM_EXCEPTIONCATEGORY_ACCESS",
+        Category::UnsupportedFormat => "core85:IDS_ENUM_EXCEPTIONCATEGORY_UNSUPPORTED_FORMAT",
+        Category::InvalidPassword => "core85:IDS_ENUM_EXCEPTIONCATEGORY_INVALID_PASSWORD",
+        Category::NoPermissionToUseFunctionality => {
+            "core85:IDS_ENUM_EXCEPTIONCATEGORY_OSPERMISSIONDENIED"
+        }
+        Category::ExternalDataSourceError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_EXTERNALDATASOURCE",
+        Category::ScriptRuntimeError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_BSLRUNTIME",
+        Category::LocalFileAccessError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_LOCALFILE",
+        Category::ScriptUseError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_BSLUSAGE",
+        Category::ScriptCompileError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_BSLCOMPILE",
+        Category::ConfigurationError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_CONFIGURATION",
+        Category::DatabaseCopyError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_DBCOPIES",
+        Category::DataCompositionSettingsError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_DCS",
+        Category::GotoUrlError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_NAVIGATOR",
+        Category::FullTextSearchError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_FTEXTSEARCH",
+        Category::DocumentConversionError => {
+            "core85:IDS_ENUM_EXCEPTIONCATEGORY_DOCUMENT_CONVERSION"
+        }
+        Category::SignatureVerificationError => {
+            "core85:IDS_ENUM_EXCEPTIONCATEGORY_SIGNATURE_VERIFICATION_ERROR"
+        }
+        Category::PrinterError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_PRINTER",
+        Category::SpeechProcessingError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_SPEECH",
+        Category::SessionError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_SEANCE",
+        Category::NetworkError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_INET",
+        Category::CollaborationSystemError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_ECS",
+        Category::MultimediaToolsError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_MULTIMEDIAERROR",
+        Category::DatabaseTablespaceError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_DBSEGMENTS",
+        Category::StoredDataError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_DBDATA",
+        Category::ForcedShutdown => "core85:IDS_ENUM_EXCEPTIONCATEGORY_FORCEDSHUTDOWN",
+        Category::OtherError => "core85:IDS_ENUM_EXCEPTIONCATEGORY_OTHER",
+    }
+}
+
+pub fn category_value(c: Category) -> Value {
+    Value::Object(Rc::new(CategoryValue(c)))
 }
 
 pub(crate) fn category_of(v: &Value) -> Option<Category> {
@@ -253,11 +301,10 @@ impl HostObject for CategoryValue {
     }
 
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
-        if self.0 == Category::ConfigurationError {
-            return Ok(Some(Str::from(match ex.lang() {
-                Lang::Ru => "Ошибка конфигурации",
-                Lang::En => "Configuration error",
-            })));
+        let lang = ex.lang();
+        if let Some(text) = platform_catalog::messages::text_key(category_caption_key(self.0), lang)
+        {
+            return Ok(Some(Str::from(text)));
         }
         Ok(Some(Str::from(match ex.script_variant() {
             Lang::Ru => self.0.name_ru(),

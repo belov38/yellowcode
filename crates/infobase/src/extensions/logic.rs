@@ -1,5 +1,5 @@
 use super::cas::CasSource;
-use super::cfe::{self, CfeEntry};
+use super::cfe::{self, CfeEntry, RowEntry};
 use super::zipped::{ZippedInfo, zipped_info};
 use brace::{Guid, Node};
 use mdconf::EntrySource;
@@ -33,6 +33,7 @@ pub struct ExtensionFacts {
     pub version: Result<String, String>,
     pub structure: Result<ExtensionStructure, String>,
     pub managers: Result<Vec<ManagerSource>, String>,
+    pub modules: Result<Vec<ModuleSource>, String>,
     pub data: Result<Arc<[u8]>, String>,
 }
 
@@ -48,6 +49,7 @@ impl std::fmt::Debug for ExtensionFacts {
             .field("version", &self.version)
             .field("structure", &self.structure)
             .field("managers", &self.managers)
+            .field("modules", &self.modules)
             .field(
                 "data",
                 &self
@@ -84,6 +86,31 @@ impl std::fmt::Debug for ManagerSource {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ModuleSource {
+    pub kind: String,
+    pub object: String,
+    pub module: String,
+    pub text: String,
+}
+
+impl std::fmt::Debug for ModuleSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use sha2::{Digest, Sha256};
+        let digest: [u8; 32] = Sha256::digest(self.text.as_bytes()).into();
+        let short: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        f.debug_struct("ModuleSource")
+            .field("kind", &self.kind)
+            .field("object", &self.object)
+            .field("module", &self.module)
+            .field(
+                "text",
+                &format_args!("{} bytes, sha256 {short}…", self.text.len()),
+            )
+            .finish()
+    }
+}
+
 impl Default for ExtensionFacts {
     fn default() -> Self {
         fn not_read<T>() -> Result<T, String> {
@@ -99,6 +126,7 @@ impl Default for ExtensionFacts {
             version: not_read(),
             structure: not_read(),
             managers: not_read(),
+            modules: not_read(),
             data: not_read(),
         }
     }
@@ -311,6 +339,8 @@ fn collect(
     let mut tops = Vec::new();
     let mut managers: Result<Vec<ManagerSource>, String> = Ok(Vec::new());
     let mut manager_bytes = 0usize;
+    let mut modules: Result<Vec<ModuleSource>, String> = Ok(Vec::new());
+    let mut module_bytes = 0usize;
     let mut objects = root
         .objects(&source)
         .map_err(|e| format!("the objects of the extension: {e}"))?;
@@ -360,6 +390,20 @@ fn collect(
                     },
                     (MAX_MANAGERS, MAX_MANAGER_BYTES),
                 );
+            } else if matches!(header.belonging(), ObjectBelonging::Adopted)
+                && BORROWED_MODULES.contains(&module.name())
+            {
+                keep_module(
+                    &mut modules,
+                    &mut module_bytes,
+                    ModuleSource {
+                        kind: kind.to_string(),
+                        object: name.clone(),
+                        module: module.name().to_string(),
+                        text: text.to_string(),
+                    },
+                    (MAX_MANAGERS, MAX_MANAGER_BYTES),
+                );
             }
             for (annotation, method, target) in
                 scan_intercepts(text).map_err(|why| format!("{path}: {why}"))?
@@ -386,6 +430,7 @@ fn collect(
     let read = |name: &str| entry(&source, budget, name);
     facts.structure = structure(&read, budget, root.manifest().root_id, &names, &tops);
     facts.managers = managers;
+    facts.modules = modules;
     Ok(())
 }
 
@@ -394,9 +439,9 @@ fn data(
     budget: &MemoryBudget,
     entries: &[mdconf::configinfo::ConfigInfoEntry],
 ) -> Result<Arc<[u8]>, String> {
-    cfe::check_names(entries.iter().map(|e| e.name.as_str()))?;
+    cfe::check_names(entries.iter().map(|e| e.name.as_str())).map_err(|e| e.to_string())?;
     let names = std::iter::once("configinfo").chain(entries.iter().map(|e| e.name.as_str()));
-    let mut stored = Vec::with_capacity(entries.len() + 1);
+    let mut rows = Vec::with_capacity(entries.len() + 1);
     let mut total = 0u64;
     for name in names {
         let (ctime, mtime, attrs) = source
@@ -406,31 +451,56 @@ fn data(
             .stored_len(name)
             .map_err(|e| format!("{name}: {e}"))?
             .ok_or_else(|| format!("{name}: no row in ConfigCAS"))?;
-        let next = cfe::within(total, len, cfe::MAX_BYTES)
+        total = cfe::within(total, len, cfe::MAX_BYTES)
             .ok_or_else(|| format!("more than {} bytes", cfe::MAX_BYTES))?;
-        let bytes = source
-            .stored_owned_bounded(name, len as usize)
-            .map_err(|e| format!("{name}: {e}"))?
-            .ok_or_else(|| format!("{name}: no row in ConfigCAS"))?;
-        total = next;
-        stored.push((name, ctime, mtime, attrs, bytes));
+        rows.push(RowEntry {
+            entry: CfeEntry {
+                name: name.to_owned(),
+                ctime,
+                mtime,
+                size: len,
+            },
+            attrs,
+        });
     }
-    let list: Vec<CfeEntry<'_>> = stored
-        .iter()
-        .map(|(name, ctime, mtime, attrs, bytes)| CfeEntry {
-            name,
-            ctime: *ctime,
-            mtime: *mtime,
-            attrs: *attrs,
-            data: bytes,
-        })
-        .collect();
-    let (configinfo, manifest) = list.split_first().ok_or("no configinfo")?;
-    let size = cfe::size(configinfo, manifest).map_or(cfe::MAX_BYTES, |s| s.min(cfe::MAX_BYTES));
+    rows.rotate_left(1);
+    let size = cfe::size(&rows)?;
     let _working = budget
-        .try_reserve(Category::ReaderWorking, size.saturating_mul(2))
+        .try_reserve(Category::ReaderWorking, size.min(cfe::MAX_BYTES))
         .map_err(|e| format!("the CFE: {e}"))?;
-    cfe::container(configinfo, manifest, cfe::MAX_BYTES).map(Arc::from)
+    cfe::container(
+        &rows,
+        &mut Rows {
+            source,
+            rows: &rows,
+        },
+        cfe::MAX_BYTES,
+    )
+    .map(Arc::from)
+}
+
+struct Rows<'a> {
+    source: &'a CasSource<'a>,
+    rows: &'a [RowEntry],
+}
+
+impl v8cont::DataSource for Rows<'_> {
+    fn write_data(&mut self, index: usize, out: &mut dyn std::io::Write) -> v8cont::Result<()> {
+        let row = self
+            .rows
+            .get(index)
+            .ok_or_else(|| v8cont::Error::LayoutMismatch(format!("no row for entry {index}")))?;
+        let name = row.entry.name.as_str();
+        let len = usize::try_from(row.entry.size)
+            .map_err(|_| v8cont::Error::LayoutMismatch(format!("{name}: too long")))?;
+        let bytes = self
+            .source
+            .stored_owned_bounded(name, len)
+            .map_err(|e| std::io::Error::other(format!("{name}: {e}")))?
+            .ok_or_else(|| std::io::Error::other(format!("{name}: no row in ConfigCAS")))?;
+        out.write_all(&bytes)?;
+        Ok(())
+    }
 }
 
 fn keep_manager(
@@ -446,6 +516,32 @@ fn keep_manager(
     if *bytes > max_bytes || list.len() == max_modules {
         *managers = Err(format!(
             "more than {max_modules} manager modules or {max_bytes} bytes of their texts"
+        ));
+    } else {
+        list.push(source);
+    }
+}
+
+const BORROWED_MODULES: [&str; 4] = [
+    "Module",
+    "ObjectModule",
+    "RecordSetModule",
+    "ValueManagerModule",
+];
+
+fn keep_module(
+    modules: &mut Result<Vec<ModuleSource>, String>,
+    bytes: &mut usize,
+    source: ModuleSource,
+    (max_modules, max_bytes): (usize, usize),
+) {
+    let Ok(list) = modules else {
+        return;
+    };
+    *bytes = bytes.saturating_add(source.text.len());
+    if *bytes > max_bytes || list.len() == max_modules {
+        *modules = Err(format!(
+            "more than {max_modules} modules of borrowed objects or {max_bytes} bytes of their texts"
         ));
     } else {
         list.push(source);
@@ -492,33 +588,8 @@ fn tree(
 
 fn version(source: &CasSource<'_>, budget: &MemoryBudget, root_id: Guid) -> Result<String, String> {
     let read = |name: &str| entry(source, budget, name);
-    version_of_root(&*tree(&read, budget, &root_id.to_string())?)
-}
-
-fn version_of_root(root: &Node) -> Result<String, String> {
-    let body = root
-        .get(&[3, 1, 1])
-        .ok_or("the root has no body of the configuration")?;
-    let len = body.as_list().map_or(0, <[Node]>::len);
-    if !matches!(
-        (body.at(0).and_then(Node::as_atom), len),
-        (Some("53"), 49) | (Some("55"), 51) | (Some("76"), 77)
-    ) {
-        return Err("the body of the root has another version".into());
-    }
-    let mdschema::StaticConfigPath::Body(path) = mdschema::static_schema()
-        .config_prop("Version")
-        .and_then(|p| p.path())
-        .ok_or("the schema has no Version")?
-    else {
-        return Err("the schema has no Version in the body".into());
-    };
-    let at: Vec<usize> = path.iter().collect();
-    match body.get(&at).and_then(Node::as_str) {
-        Some("") => Ok(String::new()),
-        Some(_) => Err("the position of Version in this body is not confirmed".into()),
-        None => Err("Version is not a string".into()),
-    }
+    config_rows::ext_root::version(&*tree(&read, budget, &root_id.to_string())?)
+        .map_err(|e| e.to_string())
 }
 
 fn header(node: &Node) -> Option<(Guid, bool)> {

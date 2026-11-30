@@ -1,0 +1,528 @@
+use crate::node::Node;
+use crate::spec::{self, Init};
+use bsl_vm::{Arg, CallResult, Execution, HostError, TypeId, Value};
+use std::rc::Rc;
+
+const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+const XS: &str = "http://www.w3.org/2001/XMLSchema";
+const DCSCOR: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
+const V8: &str = "http://v8.1c.ru/8.1/data/core";
+
+const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "DataCompositionSchema",
+        "dataSource",
+        "",
+        "DataSources",
+        "DataCompositionSchemaDataSource",
+    ),
+    (
+        "DataCompositionSchema",
+        "dataSet",
+        "DataSetQuery",
+        "DataSets",
+        "DataCompositionSchemaDataSetQuery",
+    ),
+    (
+        "DataCompositionSchema",
+        "dataSet",
+        "DataSetObject",
+        "DataSets",
+        "DataCompositionSchemaDataSetObject",
+    ),
+    (
+        "DataCompositionSchema",
+        "dataSet",
+        "DataSetUnion",
+        "DataSets",
+        "DataCompositionSchemaDataSetUnion",
+    ),
+    (
+        "DataCompositionSchemaDataSetUnion",
+        "item",
+        "DataSetQuery",
+        "Items",
+        "DataCompositionSchemaDataSetQuery",
+    ),
+    (
+        "DataCompositionSchemaDataSetUnion",
+        "item",
+        "DataSetObject",
+        "Items",
+        "DataCompositionSchemaDataSetObject",
+    ),
+    (
+        "DataCompositionSchema",
+        "calculatedField",
+        "",
+        "CalculatedFields",
+        "DataCompositionSchemaCalculatedField",
+    ),
+    (
+        "DataCompositionSchema",
+        "totalField",
+        "",
+        "TotalFields",
+        "DataCompositionSchemaTotalField",
+    ),
+    (
+        "DataCompositionSchema",
+        "parameter",
+        "",
+        "Parameters",
+        "DataCompositionSchemaParameter",
+    ),
+    (
+        "DataCompositionSchema",
+        "settingsVariant",
+        "",
+        "SettingVariants",
+        "DataCompositionSettingsVariant",
+    ),
+    (
+        "*DataSet",
+        "field",
+        "DataSetFieldField",
+        "Fields",
+        "DataCompositionSchemaDataSetField",
+    ),
+    (
+        "DataCompositionFilter",
+        "item",
+        "FilterItemComparison",
+        "Items",
+        "DataCompositionFilterItem",
+    ),
+    (
+        "DataCompositionFilter",
+        "item",
+        "FilterItemGroup",
+        "Items",
+        "DataCompositionFilterItemGroup",
+    ),
+    (
+        "DataCompositionFilterItemGroup",
+        "item",
+        "FilterItemComparison",
+        "Items",
+        "DataCompositionFilterItem",
+    ),
+    (
+        "DataCompositionFilterItemGroup",
+        "item",
+        "FilterItemGroup",
+        "Items",
+        "DataCompositionFilterItemGroup",
+    ),
+    (
+        "DataCompositionOrder",
+        "item",
+        "OrderItemField",
+        "Items",
+        "DataCompositionOrderItem",
+    ),
+    (
+        "DataCompositionOrder",
+        "item",
+        "OrderItemAuto",
+        "Items",
+        "DataCompositionAutoOrderItem",
+    ),
+    (
+        "DataCompositionSelectedFields",
+        "item",
+        "SelectedItemField",
+        "Items",
+        "DataCompositionSelectedField",
+    ),
+    (
+        "DataCompositionSelectedFields",
+        "item",
+        "SelectedItemFolder",
+        "Items",
+        "DataCompositionSelectedFieldGroup",
+    ),
+    (
+        "DataCompositionSelectedFields",
+        "item",
+        "SelectedItemAuto",
+        "Items",
+        "DataCompositionAutoSelectedField",
+    ),
+    (
+        "DataCompositionSelectedFieldGroup",
+        "item",
+        "SelectedItemField",
+        "Items",
+        "DataCompositionSelectedField",
+    ),
+    (
+        "DataCompositionSelectedFieldGroup",
+        "item",
+        "SelectedItemFolder",
+        "Items",
+        "DataCompositionSelectedFieldGroup",
+    ),
+    (
+        "DataCompositionSelectedFieldGroup",
+        "item",
+        "SelectedItemAuto",
+        "Items",
+        "DataCompositionAutoSelectedField",
+    ),
+    (
+        "DataCompositionConditionalAppearance",
+        "item",
+        "",
+        "Items",
+        "DataCompositionConditionalAppearanceItem",
+    ),
+    (
+        "DataCompositionAppearanceFields",
+        "item",
+        "",
+        "Items",
+        "DataCompositionAppearanceField",
+    ),
+    (
+        "DataCompositionSettings",
+        "item",
+        "StructureItemGroup",
+        "Structure",
+        "DataCompositionGroup",
+    ),
+    (
+        "DataCompositionGroup",
+        "item",
+        "StructureItemGroup",
+        "Structure",
+        "DataCompositionGroup",
+    ),
+    (
+        "DataCompositionGroupFields",
+        "item",
+        "GroupItemField",
+        "Items",
+        "DataCompositionGroupField",
+    ),
+    (
+        "DataCompositionGroupFields",
+        "item",
+        "GroupItemAuto",
+        "Items",
+        "DataCompositionAutoGroupField",
+    ),
+];
+
+const RENAMES: &[(&str, &str, &str)] = &[
+    ("*", "left", "LeftValue"),
+    ("*", "right", "RightValue"),
+    (
+        "DataCompositionConditionalAppearanceItem",
+        "selection",
+        "Fields",
+    ),
+    ("DataCompositionGroup", "groupItems", "GroupFields"),
+    ("*", "periodAdditionType", "AdditionType"),
+    ("*", "periodAdditionBegin", "BeginOfPeriod"),
+    ("*", "periodAdditionEnd", "EndOfPeriod"),
+    ("*", "autoFillFields", "AutoFillAvailableFields"),
+    ("*", "availableAsField", "IncludeInAvailableFields"),
+];
+
+fn fail(what: &str) -> bsl_vm::CallError {
+    HostError::not_implemented("СхемаКомпоновкиДанных", what).into()
+}
+
+pub fn schema_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
+    let doc = parse(xml)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "DataCompositionSchema" {
+        return Err(fail("корень XML не DataCompositionSchema"));
+    }
+    let node = Node::new_rc("DataCompositionSchema").ok_or_else(|| fail("тип"))?;
+    read_into(ex, X(root), &node)?;
+    Ok(node.into_value())
+}
+
+pub fn settings_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
+    let doc = parse(xml)?;
+    let node = Node::new_rc("DataCompositionSettings").ok_or_else(|| fail("тип"))?;
+    read_into(ex, X(doc.root_element()), &node)?;
+    Ok(node.into_value())
+}
+
+fn parse(xml: &[u8]) -> CallResult<roxmltree::Document<'_>> {
+    let text = std::str::from_utf8(xml).map_err(|_| fail("XML не UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    roxmltree::Document::parse(text).map_err(|e| fail(&format!("XML: {e}")))
+}
+
+pub(crate) trait Src: Copy {
+    fn name(self) -> String;
+    fn xsi(self) -> Option<(String, String)>;
+    fn kids(self) -> Vec<Self>;
+    fn text(self) -> String;
+    fn nil(self) -> bool;
+    fn object_value(self, ex: &mut Execution) -> CallResult<Value>;
+}
+
+#[derive(Clone, Copy)]
+struct X<'a>(roxmltree::Node<'a, 'a>);
+
+impl Src for X<'_> {
+    fn name(self) -> String {
+        self.0.tag_name().name().to_owned()
+    }
+    fn xsi(self) -> Option<(String, String)> {
+        let t = self.0.attribute((XSI, "type"))?;
+        let (ns, local) = match t.split_once(':') {
+            Some((prefix, local)) => (self.0.lookup_namespace_uri(Some(prefix)), local),
+            None => (self.0.lookup_namespace_uri(None), t),
+        };
+        Some((ns.unwrap_or("").to_owned(), local.to_owned()))
+    }
+    fn kids(self) -> Vec<Self> {
+        self.0
+            .children()
+            .filter(|c| c.is_element())
+            .map(X)
+            .collect()
+    }
+    fn text(self) -> String {
+        self.0.text().unwrap_or("").to_owned()
+    }
+    fn nil(self) -> bool {
+        self.0.attribute((XSI, "nil")) == Some("true")
+    }
+    fn object_value(self, ex: &mut Execution) -> CallResult<Value> {
+        xdto_value(ex, self.0)
+    }
+}
+
+fn local_string<S: Src>(el: S) -> String {
+    for item in el.kids().into_iter().filter(|c| c.name() == "item") {
+        if let Some(c) = item.kids().into_iter().find(|c| c.name() == "content") {
+            return c.text();
+        }
+    }
+    el.text()
+}
+
+fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
+    if el.nil() {
+        return Ok(Value::Null);
+    }
+    let text = el.text();
+    let Some((ns, local)) = el.xsi() else {
+        return Ok(Value::from(text.as_str()));
+    };
+    match (ns.as_str(), local.as_str()) {
+        (DCSCOR, "Field") => Ok(crate::field::new_field(&text)),
+        (DCSCOR, "Parameter") => Ok(crate::field::new_parameter(&text)),
+        (XS, "string") => Ok(Value::from(text.as_str())),
+        (V8, "LocalStringType") => Ok(Value::from(local_string(el).as_str())),
+        (XS, "boolean") => Ok(Value::Bool(text == "true")),
+        (XS, "decimal") => Ok(bsl_stdlib::from_xml_string(ex, TypeId::NUMBER, &text)?),
+        (XS, "dateTime") => Ok(bsl_stdlib::from_xml_string(ex, TypeId::DATE, &text)?),
+        _ => Ok(el.object_value(ex).unwrap_or(Value::Undefined)),
+    }
+}
+
+fn xdto_value(ex: &mut Execution, el: roxmltree::Node) -> CallResult<Value> {
+    let src = el.document().input_text();
+    let fragment = src.get(el.range()).ok_or_else(|| fail("фрагмент XML"))?;
+    let name_end = fragment
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .ok_or_else(|| fail("фрагмент XML"))?;
+    let mut decls = String::new();
+    for ns in el.namespaces() {
+        let attr = match ns.name() {
+            Some(p) => format!(" xmlns:{p}=\"{}\"", ns.uri()),
+            None => format!(" xmlns=\"{}\"", ns.uri()),
+        };
+        if !fragment
+            .get(..fragment.find('>').unwrap_or(0))
+            .unwrap_or("")
+            .contains(attr.trim_start())
+        {
+            decls.push_str(&attr);
+        }
+    }
+    let text = format!(
+        "{}{}{}",
+        fragment.get(..name_end).unwrap_or(""),
+        decls,
+        fragment.get(name_end..).unwrap_or("")
+    );
+    let ty = platform_catalog::catalog()
+        .find_type("XMLReader")
+        .ok_or_else(|| fail("ЧтениеXML"))?;
+    let reader = ex.construct(ty, &mut [])?;
+    ex.call_method(
+        &reader,
+        "УстановитьСтроку",
+        &mut [Arg::Val(Value::from(text.as_str()))],
+        false,
+    )?;
+    ex.call_method(&reader, "Прочитать", &mut [], true)?;
+    let serializer = ex.global_property("СериализаторXDTO")?;
+    Ok(ex.call_method(&serializer, "ПрочитатьXML", &mut [Arg::Val(reader)], true)?)
+}
+
+pub(crate) fn prop_name_of(container: &str, element: &str) -> Option<&'static str> {
+    if let Some((_, _, p)) = RENAMES
+        .iter()
+        .find(|(c, e, _)| (*c == "*" || *c == container) && *e == element)
+    {
+        return Some(p);
+    }
+    let spec = spec::find(container)?;
+    spec.props
+        .iter()
+        .find(|p| {
+            let mut c = p.en.chars();
+            c.next()
+                .is_some_and(|f| f.to_ascii_lowercase().to_string() + c.as_str() == element)
+        })
+        .map(|p| p.en)
+}
+
+fn elem_spec(container: &str, element: &str, xsi: &str) -> Option<(&'static str, &'static str)> {
+    let dataset = container.starts_with("DataCompositionSchemaDataSet")
+        && container != "DataCompositionSchemaDataSets";
+    ELEMS
+        .iter()
+        .find(|(c, e, t, _, _)| {
+            (*c == container || (*c == "*DataSet" && dataset))
+                && *e == element
+                && (t.is_empty() || *t == xsi)
+        })
+        .map(|(_, _, _, coll, key)| (*coll, *key))
+}
+
+pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> CallResult<()> {
+    let key = node.key();
+    let rights: Vec<S> = el
+        .kids()
+        .into_iter()
+        .filter(|c| c.name() == "right")
+        .collect();
+    let several = rights.len() > 1;
+    if several {
+        let ty = platform_catalog::catalog()
+            .find_type("ValueList")
+            .ok_or_else(|| fail("СписокЗначений"))?;
+        let list = ex.construct(ty, &mut [])?;
+        for r in &rights {
+            let v = value(ex, *r)?;
+            ex.call_method(&list, "Добавить", &mut [Arg::Val(v)], false)?;
+        }
+        node.assign("RightValue", list);
+    }
+    for c in el.kids() {
+        let name = c.name();
+        let name = name.as_str();
+        if name == "right" && several {
+            continue;
+        }
+        let xsi = c.xsi().map(|(_, l)| l).unwrap_or_default();
+        let xsi = xsi.as_str();
+        if let Some((coll, elem)) = elem_spec(key, name, xsi) {
+            let target = if coll.is_empty() {
+                Some(node.clone())
+            } else {
+                node.child(coll)
+            };
+            let Some(target) = target else { continue };
+            let Some(child) = target.push_new(elem) else {
+                continue;
+            };
+            read_into(ex, c, &child)?;
+            continue;
+        }
+        if name == "item" && node.spec_methods().contains(&"SetParameterValue") {
+            let pname = c
+                .kids()
+                .into_iter()
+                .find(|x| x.name() == "parameter")
+                .map(Src::text)
+                .unwrap_or_default();
+            let item = match node.param(&pname) {
+                Some(item) => Some(item),
+                None => node
+                    .child("Items")
+                    .and_then(|items| items.push_new(items.default_elem()?)),
+            };
+            if let Some(item) = item {
+                item.assign("Use", Value::Bool(true));
+                read_into(ex, c, &item)?;
+            }
+            continue;
+        }
+        let Some(en) = prop_name_of(key, name) else {
+            continue;
+        };
+        let Some(prop) = node.spec_prop(en) else {
+            continue;
+        };
+        match &prop.init {
+            Init::Child(_) => {
+                if let Some(child) = node.child(en) {
+                    read_into(ex, c, &child)?;
+                }
+            }
+            Init::Bool(_) => node.assign(prop.en, Value::Bool(c.text() == "true")),
+            Init::Field => node.assign(prop.en, crate::field::new_field(&c.text())),
+            Init::Param => node.assign(prop.en, crate::field::new_parameter(&c.text())),
+            Init::Enum(t, _) => {
+                let v = platform_catalog::catalog()
+                    .find_type(t)
+                    .and_then(|t| bsl_stdlib::enums::enum_value(t, &c.text()));
+                if let Some(v) = v {
+                    node.assign(prop.en, v);
+                }
+            }
+            Init::Str(_) => node.assign(prop.en, Value::from(local_string(c).as_str())),
+            Init::Undef | Init::Num(_) => {
+                let v = value(ex, c)?;
+                node.assign(prop.en, v);
+            }
+            Init::Structure => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn items_of(node: &Rc<Node>) -> Vec<Rc<Node>> {
+    let key = node.key();
+    let coll = ELEMS
+        .iter()
+        .find(|(c, e, _, _, _)| *c == key && *e == "item")
+        .map(|(_, _, _, coll, _)| *coll);
+    let target = match coll {
+        Some("") => Some(node.clone()),
+        Some(c) => node.child(c),
+        None => node.child("Items"),
+    };
+    target.map(|t| t.items_rc()).unwrap_or_default()
+}
+
+pub(crate) fn list_items(ex: &mut Execution, v: &Value) -> CallResult<Option<Vec<Value>>> {
+    let Some(t) = platform_catalog::catalog().find_type("ValueList") else {
+        return Ok(None);
+    };
+    if v.type_id() != TypeId::of_catalog(t) {
+        return Ok(None);
+    }
+    let arr = ex.call_method(v, "ВыгрузитьЗначения", &mut [], true)?;
+    let n = match ex.call_method(&arr, "Количество", &mut [], true)? {
+        Value::Number(n) => n.trunc_to_i64_saturating(),
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        out.push(ex.call_method(&arr, "Получить", &mut [Arg::Val(Value::from(i))], true)?);
+    }
+    Ok(Some(out))
+}

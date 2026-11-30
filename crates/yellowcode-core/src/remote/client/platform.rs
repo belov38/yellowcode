@@ -17,7 +17,7 @@ fn text_of(ex: &mut Execution, args: &[Arg], i: usize) -> CallResult<String> {
     Ok(ex.present(&v)?.to_string_lossy())
 }
 
-fn output(ex: &mut Execution, kind: &str, text: String) {
+pub(super) fn output(ex: &mut Execution, kind: &str, text: String) {
     flush_messages(ex);
     if let Some(d) = host_data(ex) {
         d.bridge
@@ -68,8 +68,10 @@ pub(super) fn register(reg: &mut Registry) {
             let callback = callback_arg(ex, args, 0)?;
             let t = text_of(ex, args, 1)?;
             output(ex, "ПоказатьПредупреждение", t);
-            let mut extra = [Arg::Val(super::notify::extra(&callback))];
-            super::notify::call(ex, &callback, &mut extra)?;
+            if !matches!(callback, Value::Undefined) {
+                let extra = super::notify::extra(&callback);
+                super::queue::later(ex, callback, vec![extra]);
+            }
             Ok(Value::Undefined)
         }),
     );

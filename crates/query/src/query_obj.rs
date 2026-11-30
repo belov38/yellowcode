@@ -51,6 +51,7 @@ impl Query {
     }
     fn execute(&self, ex: &mut Execution, mode: RunMode) -> CallResult<Value> {
         let text = self.text.borrow().to_string_lossy();
+        ex.cover_query(&text);
         let fields = bsl_stdlib::structure_fields(&self.params)
             .ok_or_else(|| errors::internal("query parameters are not a structure"))?;
         let manager = self.manager.borrow().clone();

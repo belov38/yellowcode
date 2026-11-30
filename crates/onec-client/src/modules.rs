@@ -24,7 +24,9 @@ pub enum ModulesError {
         answer: &'static str,
         element: &'static str,
     },
-    #[error("module id of an unknown shape: {0:?}")]
+    #[error(
+        "module id of an unknown shape: {0:?} (expected urn:module:md:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'] or urn:module:extnmd:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'];extension='<name>')"
+    )]
     BadId(String),
     #[error("modules/defs: module id {0} is listed twice")]
     DuplicateId(String),
@@ -79,10 +81,13 @@ pub struct ModuleId {
     object: (usize, usize),
     property: (usize, usize),
     ext: Option<(usize, usize)>,
-    version: (usize, usize),
+    version: Option<(usize, usize)>,
+    extension: Option<(usize, usize)>,
 }
 
 const ID_PREFIX: &str = "urn:module:md:";
+const ID_PREFIX_EXTENSION: &str = "urn:module:extnmd:";
+const ID_EXTENSION: &str = ";extension='";
 const ID_PROPERTY: &str = "@property='";
 const ID_EXT: &str = ";ext='";
 const ID_VERSION: &str = ";version='";
@@ -90,7 +95,10 @@ const ID_VERSION: &str = ";version='";
 impl ModuleId {
     pub fn parse(raw: &str) -> Result<ModuleId, ModulesError> {
         let bad = || ModulesError::BadId(raw.to_string());
-        let rest = raw.strip_prefix(ID_PREFIX).ok_or_else(bad)?;
+        let (rest, of_extension) = match raw.strip_prefix(ID_PREFIX) {
+            Some(r) => (r, false),
+            None => (raw.strip_prefix(ID_PREFIX_EXTENSION).ok_or_else(bad)?, true),
+        };
         let (object, rest) = rest.split_once(ID_PROPERTY).ok_or_else(bad)?;
         let (property, rest) = rest.split_once('\'').ok_or_else(bad)?;
         let (ext, rest) = match rest.strip_prefix(ID_EXT) {
@@ -100,15 +108,32 @@ impl ModuleId {
             }
             None => (None, rest),
         };
-        let version = rest
-            .strip_prefix(ID_VERSION)
-            .and_then(|v| v.strip_suffix('\''))
-            .ok_or_else(bad)?;
+        let (version, rest) = match rest.strip_prefix(ID_VERSION) {
+            Some(r) => {
+                let (v, r) = r.split_once('\'').ok_or_else(bad)?;
+                (Some(v), r)
+            }
+            None => (None, rest),
+        };
+        let extension = match rest.strip_prefix(ID_EXTENSION) {
+            Some(r) => Some(r.strip_suffix('\'').ok_or_else(bad)?),
+            None if rest.is_empty() => None,
+            None => return Err(bad()),
+        };
+        let name_ok = |n: &str| {
+            !n.is_empty()
+                && !n
+                    .chars()
+                    .any(|c| c == '\'' || c.is_control() || c.is_whitespace())
+        };
+        if extension.is_some() != of_extension || extension.is_some_and(|n| !name_ok(n)) {
+            return Err(bad());
+        }
         let digits = |t: &str, ok: fn(&u8) -> bool| !t.is_empty() && t.bytes().all(|b| ok(&b));
         if Uuid::parse(object).is_err()
             || Uuid::parse(property).is_err()
             || ext.is_some_and(|e| !digits(e, u8::is_ascii_digit))
-            || !digits(version, u8::is_ascii_hexdigit)
+            || version.is_some_and(|v| !digits(v, u8::is_ascii_hexdigit))
         {
             return Err(bad());
         }
@@ -121,7 +146,8 @@ impl ModuleId {
             object: span(object),
             property: span(property),
             ext: ext.map(span),
-            version: span(version),
+            version: version.map(span),
+            extension: extension.map(span),
         })
     }
 
@@ -145,12 +171,26 @@ impl ModuleId {
         self.ext.map(|r| self.part(r))
     }
 
-    pub fn version(&self) -> &str {
-        self.part(self.version)
+    pub fn version(&self) -> Option<&str> {
+        self.version.map(|r| self.part(r))
     }
 
-    pub fn module_key(&self) -> &str {
-        self.part((0, self.version.0 - ID_VERSION.len()))
+    pub fn extension(&self) -> Option<&str> {
+        self.extension.map(|r| self.part(r))
+    }
+
+    pub fn module_key(&self) -> String {
+        match self.version {
+            Some((from, to)) => {
+                let start = from - ID_VERSION.len();
+                format!(
+                    "{}{}",
+                    self.part((0, start)),
+                    self.part((to + 1, self.raw.len()))
+                )
+            }
+            None => self.raw.clone(),
+        }
     }
 }
 
@@ -174,6 +214,7 @@ pub struct ModuleDef {
     pub id: ModuleId,
     pub cached: Option<u8>,
     pub security_info: Option<String>,
+    pub extensions: Vec<ModuleDef>,
 }
 
 impl ModuleDef {
@@ -227,7 +268,7 @@ pub fn parse_defs(body: &[u8]) -> Result<Vec<ModuleDef>, ModulesError> {
         let modules = elements(r.root, DEFS, "response").and_then(|_| {
             nodes
                 .into_iter()
-                .map(module_def)
+                .map(|n| module_def(n, None))
                 .collect::<Result<Vec<_>, _>>()
         });
         Ok(modules)
@@ -236,9 +277,13 @@ pub fn parse_defs(body: &[u8]) -> Result<Vec<ModuleDef>, ModulesError> {
         return Err(ModulesError::UnknownElement { answer: DEFS, name });
     }
     let modules = parsed?;
-    for (i, m) in modules.iter().enumerate() {
-        if modules.iter().take(i).any(|p| p.id == m.id) {
-            return Err(ModulesError::DuplicateId(m.id.to_string()));
+    let ids: Vec<&ModuleId> = modules
+        .iter()
+        .flat_map(|m| std::iter::once(&m.id).chain(m.extensions.iter().map(|e| &e.id)))
+        .collect();
+    for (i, id) in ids.iter().enumerate() {
+        if ids.iter().take(i).any(|p| p == id) {
+            return Err(ModulesError::DuplicateId(id.to_string()));
         }
     }
     if modules
@@ -256,20 +301,30 @@ pub fn parse_defs(body: &[u8]) -> Result<Vec<ModuleDef>, ModulesError> {
     Ok(modules)
 }
 
-fn module_def(n: Node) -> Result<ModuleDef, ModulesError> {
-    let kind = match n.tag_name().name() {
-        "main" => ModuleKind::Main,
-        "client" => ModuleKind::Client,
-        "global" => ModuleKind::Global,
-        _ => ModuleKind::Server,
+fn module_def(n: Node, parent: Option<ModuleKind>) -> Result<ModuleDef, ModulesError> {
+    let kind = match (parent, n.tag_name().name()) {
+        (Some(k), _) => k,
+        (None, "main") => ModuleKind::Main,
+        (None, "client") => ModuleKind::Client,
+        (None, "global") => ModuleKind::Global,
+        (None, _) => ModuleKind::Server,
     };
-    let tag = kind.tag();
+    let tag = if parent.is_some() {
+        EXTENSION
+    } else {
+        kind.tag()
+    };
     let missing = |field: &str| AnswerError::Missing {
         answer: DEFS,
         field: format!("{tag} {field}"),
     };
+    let naming: &[&str] = if parent.is_some() {
+        &["name"]
+    } else {
+        kind.naming()
+    };
     for a in n.attributes() {
-        let known = a.name() == "id" || a.name() == "cached" || kind.naming().contains(&a.name());
+        let known = a.name() == "id" || a.name() == "cached" || naming.contains(&a.name());
         if a.namespace().is_some() || !known {
             return Err(ModulesError::UnknownAttribute {
                 answer: DEFS,
@@ -279,7 +334,7 @@ fn module_def(n: Node) -> Result<ModuleDef, ModulesError> {
         }
     }
     let naming = |attr: &str| -> Result<Option<String>, AnswerError> {
-        if !kind.naming().contains(&attr) {
+        if !naming.contains(&attr) {
             return Ok(None);
         }
         answer::attr(n, attr).map(Some).ok_or_else(|| missing(attr))
@@ -302,12 +357,15 @@ fn module_def(n: Node) -> Result<ModuleDef, ModulesError> {
         }
     };
     let mut security_info = None;
+    let mut extensions = Vec::new();
     for c in elements(n, DEFS, tag)? {
         if answer::is(c, NS_MODULES, "securityInfo") {
             let value = leaf(c, DEFS, "securityInfo")?;
             set_once(&mut security_info, value, DEFS, tag, "securityInfo")?;
+        } else if parent.is_none() && answer::is(c, NS_MODULES, EXTENSION) {
+            extensions.push(module_def(c, Some(kind))?);
         } else {
-            return Err(unknown(DEFS, tag, c));
+            return Err(unknown(DEFS, n.tag_name().name(), c));
         }
     }
     Ok(ModuleDef {
@@ -317,8 +375,11 @@ fn module_def(n: Node) -> Result<ModuleDef, ModulesError> {
         id,
         cached,
         security_info,
+        extensions,
     })
 }
+
+const EXTENSION: &str = "extension";
 
 fn elements<'a, 'i>(
     n: Node<'a, 'i>,

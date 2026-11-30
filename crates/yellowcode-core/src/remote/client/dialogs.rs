@@ -244,8 +244,15 @@ fn shown_input(ex: &mut Execution, args: &mut [Arg], kind: &str, i: Input) -> Ca
     let current = arg(ex, args, 1)?;
     let prompt = text(ex, args, 2)?;
     let v = input(ex, kind, i, current, &prompt)?.unwrap_or(Value::Undefined);
-    notify::run(ex, &callback, v)?;
+    later(ex, callback, v);
     Ok(Value::Undefined)
+}
+
+fn later(ex: &mut Execution, callback: Value, answer: Value) {
+    if notify::is_notify(&callback) {
+        let extra = notify::extra(&callback);
+        super::queue::later(ex, callback, vec![answer, extra]);
+    }
 }
 
 fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
@@ -269,7 +276,7 @@ pub(super) fn register(reg: &mut Registry) {
         Arc::new(|ex, args| {
             let callback = super::platform::callback_arg(ex, args, 0)?;
             let v = question(ex, "ПоказатьВопрос", args, 1)?;
-            notify::run(ex, &callback, v)?;
+            later(ex, callback, v);
             Ok(Value::Undefined)
         }),
     );

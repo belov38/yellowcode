@@ -1,5 +1,7 @@
 use roxmltree::{Document, Node};
 
+use super::coll::{CollKey, Journal, Tree};
+use super::items::Dd;
 use super::{
     AttrValue, Described, FormAttr, FormError, Period, Slot, field_cell, main_value, own_value,
     positions, raw_of, shape, ws_children,
@@ -20,6 +22,7 @@ pub(super) enum Kind {
     Main,
     Sheet,
     Rows(Vec<FormField>),
+    Tree(Vec<FormField>),
     Period,
     Value,
 }
@@ -76,9 +79,11 @@ pub(super) struct FormState {
     pub(super) attrs: Vec<FormAttr>,
     pub(super) kinds: Vec<Kind>,
     pub(super) tables: Vec<(Place, Option<Rows>)>,
+    pub(super) trees: Vec<(usize, Option<Tree>)>,
+    pub(super) journal: Vec<(CollKey, Journal)>,
     pub(super) sin: u64,
     pub(super) seq: u64,
-    pub(super) dd: Option<String>,
+    pub(super) dd: Option<Dd>,
 }
 
 fn op_index(n: Node, name: &str) -> Result<usize, String> {
@@ -93,7 +98,7 @@ fn op_id(n: Node, name: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("uo:{} without its {name}", n.tag_name().name()))
 }
 
-fn row_cells(
+pub(super) fn row_cells(
     item: Node,
     columns: &[FormField],
     types: &[MdType],
@@ -186,6 +191,25 @@ pub(super) fn apply_rows(
                             rows.rows.remove(at);
                         }
                         "clear" => rows.rows.clear(),
+                        "move" => {
+                            let at = op_index(op, "index")?;
+                            let delta = op_id(op, "delta")?;
+                            let to = i64::try_from(at).map_err(|e| e.to_string())? + delta;
+                            let to = usize::try_from(to)
+                                .map_err(|_| format!("uo:move {at} by {delta}"))?;
+                            if at >= len || to >= len {
+                                return Err(format!("uo:move {at} by {delta} of {len} rows"));
+                            }
+                            let row = rows.rows.remove(at);
+                            rows.rows.insert(to, row);
+                        }
+                        "swap" => {
+                            let (a, b) = (op_index(op, "index1")?, op_index(op, "index2")?);
+                            if a >= len || b >= len {
+                                return Err(format!("uo:swap {a} {b} of {len} rows"));
+                            }
+                            rows.rows.swap(a, b);
+                        }
                         other => return Err(format!("unknown operation uo:{other}")),
                     }
                 }
@@ -248,6 +272,8 @@ pub(super) fn kinds_of(data: &Described, attrs: &[FormAttr]) -> Vec<Kind> {
                 Kind::Sheet
             } else if let Some(columns) = a.object.as_ref().and_then(|s| data.collections.get(s)) {
                 Kind::Rows(columns.clone())
+            } else if let Some(columns) = a.object.as_ref().and_then(|s| data.trees.get(s)) {
+                Kind::Tree(columns.clone())
             } else if a.field.ty.ids.len() == 1 && a.field.ty.ids[0].eq_ignore_ascii_case(PERIOD) {
                 Kind::Period
             } else {
@@ -257,6 +283,10 @@ pub(super) fn kinds_of(data: &Described, attrs: &[FormAttr]) -> Vec<Kind> {
         .collect()
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the value, its place and kind, the description, and the two lists of collections it fills"
+)]
 fn full_value(
     n: Node,
     place: usize,
@@ -265,8 +295,13 @@ fn full_value(
     data: &Described,
     types: &[MdType],
     tables: &mut Vec<(Place, Option<Rows>)>,
+    trees: &mut Vec<(usize, Option<Tree>)>,
 ) -> AttrValue {
     match (k, &data.data) {
+        (Kind::Tree(columns), _) => {
+            trees.push((place, Tree::read(n, columns, types).ok()));
+            AttrValue::Other(raw_of(n))
+        }
         (Kind::Main, Some(d)) => {
             let v = main_value(n, d, types);
             let values: Vec<Node> = uo_children(n)
@@ -314,9 +349,19 @@ impl FormState {
     ) -> FormState {
         let kinds = kinds_of(data, &attrs);
         let mut tables = Vec::new();
+        let mut trees = Vec::new();
         for (place, (a, v)) in attrs.iter_mut().zip(values).enumerate() {
             a.value = match v {
-                Some(n) => full_value(*n, place, a, &kinds[place], data, types, &mut tables),
+                Some(n) => full_value(
+                    *n,
+                    place,
+                    a,
+                    &kinds[place],
+                    data,
+                    types,
+                    &mut tables,
+                    &mut trees,
+                ),
                 None => AttrValue::Other(String::new()),
             };
         }
@@ -324,6 +369,8 @@ impl FormState {
             attrs,
             kinds,
             tables,
+            trees,
+            journal: Vec::new(),
             sin: 0,
             seq: 0,
             dd: None,
@@ -344,11 +391,32 @@ impl FormState {
         types: &[MdType],
         warnings: &mut Vec<String>,
     ) -> Result<(), FormError> {
+        self.apply_body(body, data, types, warnings, false)
+    }
+
+    pub(super) fn apply_own(
+        &mut self,
+        body: &str,
+        data: &Described,
+        types: &[MdType],
+        warnings: &mut Vec<String>,
+    ) -> Result<(), FormError> {
+        self.apply_body(body, data, types, warnings, true)
+    }
+
+    fn apply_body(
+        &mut self,
+        body: &str,
+        data: &Described,
+        types: &[MdType],
+        warnings: &mut Vec<String>,
+        skip_own: bool,
+    ) -> Result<(), FormError> {
         const WHAT: &str = "logForm/call";
         let doc = Document::parse(body).map_err(|e| shape(WHAT, e.to_string()))?;
         let root = doc.root_element();
         if let Some(dd) = ws_children(root, "dd").next() {
-            self.dd = Some(raw_of(dd));
+            self.dd = Some(Dd::read(dd));
         }
         let Some(pchs) = ws_children(root, "pchs").next() else {
             return Ok(());
@@ -365,6 +433,14 @@ impl FormState {
             .collect();
         let places = positions(structure, values.len(), WHAT)?;
         for (place, v) in places.into_iter().zip(values) {
+            if skip_own
+                && self
+                    .journal
+                    .iter()
+                    .any(|(k, _)| k.attr() == place && k.table().is_none())
+            {
+                continue;
+            }
             if place >= self.attrs.len() {
                 return Err(shape(
                     WHAT,
@@ -379,6 +455,15 @@ impl FormState {
                         .collect();
                     let slots = positions(v, inner.len(), WHAT)?;
                     for (p, x) in slots.into_iter().zip(inner) {
+                        if skip_own
+                            && let Some(Slot::Table(ti)) = d.layout.get(p)
+                            && self
+                                .journal
+                                .iter()
+                                .any(|(k, _)| *k == CollKey::Table((place, Some(*ti))))
+                        {
+                            continue;
+                        }
                         match d.layout.get(p) {
                             Some(Slot::Field(i)) => {
                                 let f = &d.fields[*i];
@@ -429,6 +514,9 @@ impl FormState {
                         self.attrs[place].value = AttrValue::Rows { columns, rows };
                     }
                 }
+                (Kind::Tree(columns), _) => {
+                    self.apply_tree(place, v, &columns, types, warnings, &name)
+                }
                 (Kind::Sheet, _) => {}
                 (Kind::Period, _) => {
                     self.attrs[place].value =
@@ -438,6 +526,32 @@ impl FormState {
             }
         }
         Ok(())
+    }
+
+    fn apply_tree(
+        &mut self,
+        place: usize,
+        n: Node,
+        columns: &[FormField],
+        types: &[MdType],
+        warnings: &mut Vec<String>,
+        name: &str,
+    ) {
+        let Some(entry) = self.trees.iter_mut().find(|(p, _)| *p == place) else {
+            return;
+        };
+        let Some(tree) = entry.1.as_mut() else {
+            entry.1 = Tree::read(n, columns, types)
+                .ok()
+                .filter(|_| uo_children(n).any(|c| c.tag_name().name() == "item"));
+            return;
+        };
+        if let Err(e) = tree.apply(n, columns, types) {
+            warnings.push(format!(
+                "the nodes of {name} are not followed after this answer: {e}"
+            ));
+            entry.1 = None;
+        }
     }
 
     fn apply_table(

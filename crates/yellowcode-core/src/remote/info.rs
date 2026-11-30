@@ -81,6 +81,9 @@ pub(super) fn info_lines(i: &ServerInfo) -> Vec<String> {
         "client: {} (global {})",
         i.modules.client, i.modules.global
     ));
+    if i.modules.extensions > 0 {
+        l.raw(format!("extensions: {}", i.modules.extensions));
+    }
     if i.modules.server.is_empty() {
         l.raw("server: -".into());
     }
@@ -297,6 +300,7 @@ pub(super) fn info_json(i: &ServerInfo, steps: &[Step], auth_settings_error: Opt
             "main": i.modules.main,
             "client": i.modules.client,
             "global": i.modules.global,
+            "extensions": i.modules.extensions,
             "server": i.modules.server.iter().map(|m| json!({
                 "code": m.code,
                 "id": m.id,

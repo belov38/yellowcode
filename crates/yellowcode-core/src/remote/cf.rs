@@ -47,6 +47,7 @@ pub struct CfRequest {
     pub force: bool,
     pub read_block: Option<u64>,
     pub stdin_terminal: bool,
+    pub storage: Option<config_rows::Storage>,
     pub json: bool,
 }
 
@@ -65,6 +66,7 @@ pub enum FailKind {
     MainRefused,
     InvalidRows,
     Connection,
+    Worker,
     Server,
     Output,
 }
@@ -85,6 +87,7 @@ impl FailKind {
             FailKind::MainRefused => "main_refused",
             FailKind::InvalidRows => "invalid_rows",
             FailKind::Connection => "connection",
+            FailKind::Worker => "worker",
             FailKind::Server => "server",
             FailKind::Output => "output",
         }
@@ -126,6 +129,10 @@ pub struct CfReport {
     pub entries: usize,
     pub bytes: u64,
     pub dynamic_update: Option<config_rows::dynamic_update::Summary>,
+    pub block_order: config_rows::BlockOrder,
+    pub storage: config_rows::Storage,
+    pub storage_given: bool,
+    pub storage_ver: u32,
     pub seconds: f64,
 }
 
@@ -233,14 +240,20 @@ fn download(
             inner: BufWriter::new(temp.as_file_mut()),
             bytes: 0,
         };
-        let written = write_cf(&session, r.view, opt, &mut sink);
+        let written = write_cf(
+            &session,
+            r.view,
+            r.storage.unwrap_or_default(),
+            opt,
+            &mut sink,
+        );
         written.and_then(|w| {
             sink.flush().map_err(|e| output_error(&r.out, &e))?;
             Ok((w, sink.bytes))
         })
     };
     let closed = session.into_inner().close();
-    let ((tables, dynamic_update), bytes) = written?;
+    let ((tables, written), bytes) = written?;
     if let Err(e) = closed {
         let _ = writeln!(err, "warning: ending the Designer session: {e}");
     }
@@ -267,7 +280,11 @@ fn download(
         config_save_files: tables.1,
         entries,
         bytes,
-        dynamic_update,
+        dynamic_update: written.dynamic_update,
+        block_order: written.block_order,
+        storage: written.storage,
+        storage_given: r.storage.is_some(),
+        storage_ver: written.storage_ver,
         seconds: started.elapsed().as_secs_f64(),
     })
 }
@@ -292,9 +309,10 @@ type Counts = (usize, Option<usize>);
 fn write_cf(
     session: &RefCell<DesignerSession>,
     view: CfView,
+    storage: config_rows::Storage,
     opt: ReadOptions,
     out: &mut dyn Write,
-) -> std::result::Result<(Counts, Option<config_rows::dynamic_update::Summary>), Fail> {
+) -> std::result::Result<(Counts, config_rows::Written), Fail> {
     let infobase = session.borrow().infobase();
     let (mut a, mut b) = (Shared(session), Shared(session));
     let mut config = FileHost::open(&mut a, infobase, Table::Config).map_err(host_fail)?;
@@ -327,6 +345,7 @@ fn write_cf(
             config_save: &save_rows,
         },
         view.rows(),
+        storage,
         &mut source,
         out,
     );
@@ -336,8 +355,8 @@ fn write_cf(
         error,
         ..
     } = source;
-    let summary = match (written, error) {
-        (Ok(summary), _) => summary,
+    let written = match (written, error) {
+        (Ok(written), _) => written,
         (Err(_), Some(e)) => return Err(host_fail(e)),
         (Err(e), None) => return Err(rows_fail(e)),
     };
@@ -345,7 +364,7 @@ fn write_cf(
         save.close().map_err(host_fail)?;
     }
     config.close().map_err(host_fail)?;
-    Ok((counts, summary))
+    Ok((counts, written))
 }
 
 pub(super) fn rows(files: &[FileStat]) -> Vec<config_rows::Row> {
@@ -440,7 +459,8 @@ pub(super) fn native_fail(e: NativeError) -> Fail {
         NativeError::LoginFailed(_) => FailKind::LoginFailed,
         NativeError::AccessDenied(_) => FailKind::AccessDenied,
         NativeError::VersionMismatch { .. } => FailKind::VersionMismatch,
-        NativeError::SecurityLevel(_) => FailKind::SecurityLevel,
+        NativeError::SecurityLevel(..) => FailKind::SecurityLevel,
+        NativeError::WorkerMismatch(_) => FailKind::Worker,
         NativeError::Server(_) | NativeError::Retry(_) => FailKind::Server,
         _ => FailKind::Connection,
     };
@@ -540,8 +560,8 @@ fn main_refusal_text(refusal: config_rows::MainRefusal) -> &'static str {
              one that ConfigSave itself has."
         }
         config_rows::MainRefusal::DeletedAfterDynamicUpdate => {
-            "ConfigSave deletes objects over the leftovers of a dynamic update; that combination is not verified \
-             yet."
+            "ConfigSave deletes an object that is still in the configuration once the leftovers of a dynamic \
+             update are applied; that combination is not verified yet."
         }
     }
 }
@@ -583,6 +603,23 @@ fn report_lines(r: &CfReport) -> Vec<String> {
             d.generations, d.replaced, d.added, d.deleted
         ));
     }
+    lines.push(format!(
+        "storage {} ({}), storage_ver {}",
+        storage_name(r.storage),
+        if r.storage_given {
+            "--storage"
+        } else {
+            "default; give --storage file for a file infobase of ibsrv"
+        },
+        r.storage_ver
+    ));
+    if r.block_order == config_rows::BlockOrder::Approximate {
+        lines.push(
+            "block order approximate: a ConfigSave name is outside lower-case ASCII, its files are placed by name \
+             (the entries and their bytes are those of the dump)"
+                .to_string(),
+        );
+    }
     lines.push(format!("time {:.1} s", r.seconds));
     lines.push("RESULT OK".to_string());
     lines
@@ -609,6 +646,25 @@ fn report_json(r: &CfReport) -> serde_json::Value {
             "added": d.added,
             "deleted": d.deleted,
         })),
+        "block_order": block_order_name(r.block_order),
+        "storage": storage_name(r.storage),
+        "storage_source": if r.storage_given { "flag" } else { "default" },
+        "storage_ver": r.storage_ver,
         "seconds": r.seconds,
     })
+}
+
+fn storage_name(storage: config_rows::Storage) -> &'static str {
+    match storage {
+        config_rows::Storage::Dbms => "dbms",
+        config_rows::Storage::File => "file",
+    }
+}
+
+fn block_order_name(order: config_rows::BlockOrder) -> &'static str {
+    match order {
+        config_rows::BlockOrder::Names => "names",
+        config_rows::BlockOrder::Platform => "platform",
+        config_rows::BlockOrder::Approximate => "approximate",
+    }
 }

@@ -107,13 +107,17 @@ impl HostObject for Message {
                 Ok(Value::Undefined)
             }
             Some((true, ru, "Message")) => {
-                let (text, has_data) = {
+                let (text, field, has_data) = {
                     let st = self.state.borrow();
                     let text = match text_of(&st.text) {
                         Value::String(s) => s.to_string_lossy(),
                         _ => String::new(),
                     };
-                    (text, st.data.is_some())
+                    let field = match text_of(&st.field) {
+                        Value::String(s) => s.to_string_lossy(),
+                        _ => String::new(),
+                    };
+                    (text, field, st.data.is_some())
                 };
                 if crate::events::in_fill_check() {
                     if !has_data {
@@ -123,6 +127,11 @@ impl HostObject for Message {
                     }
                     crate::events::fail_fill_check();
                 }
+                if let Some(job) = crate::session::call_ctx(ex).and_then(|c| c.sess.job.clone()) {
+                    crate::bgjobs::run::move_messages(ex, &job);
+                    job.add_messages([crate::bgjobs::record::SentMessage { text, field }]);
+                    return Ok(Value::Undefined);
+                }
                 ex.push_message(UserMessage { text, status: None });
                 Ok(Value::Undefined)
             }
@@ -130,6 +139,19 @@ impl HostObject for Message {
             None => Err(self.refuse(&m.0.to_string()).into()),
         }
     }
+}
+
+pub(crate) fn with_text(text: &str, field: &str) -> Option<Value> {
+    let ty = catalog().find_type(TYPE)?;
+    Some(Value::Object(Rc::new(Message {
+        ty,
+        state: RefCell::new(State {
+            text: Some(Value::from(text)),
+            field: (!field.is_empty()).then(|| Value::from(field)),
+            ..State::default()
+        }),
+        hash: creation_number() as i32,
+    })))
 }
 
 pub(crate) fn register(reg: &mut Registry) {

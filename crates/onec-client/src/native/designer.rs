@@ -309,15 +309,16 @@ impl fmt::Debug for DesignerSession {
 
 fn open(dial: &mut Dialer) -> Result<Opened, NativeError> {
     let (mut stream, object) = dial.worker()?;
+    let reset = dial.designer_reset_hint();
     let bind = call::bind(&object, dial.next_seq(), IFACE_INFOBASE);
-    Dialer::text_call(&mut stream, &bind)?;
+    Dialer::text_call(&mut stream, &bind).map_err(&reset)?;
     let infobase = Guid::parse(&object)
         .ok_or_else(|| NativeError::Malformed(format!("bad session object {object:?}")))?;
     let instance = Guid::from_bytes(dial.rand::<16>()?);
     let mut frames = Frames::new();
     let connect = designer::connect(&dial.connect_string(), &dial.opts.version, instance)?;
     let req = frames.call(dial.next_seq(), infobase, connect);
-    let answer = exchange(&mut stream, &req, dial.opts.answer_timeout)?;
+    let answer = exchange(&mut stream, &req, dial.opts.answer_timeout).map_err(&reset)?;
     answer.into_value(&req)?;
     Ok(Opened {
         stream,
@@ -372,7 +373,11 @@ const LOGIN_FAILED: [&str; 3] = [
     "Неверно указан пользователь или пароль",
     "Неправильное имя или пароль пользователя",
 ];
-const ACCESS_DENIED: [&str; 2] = ["Нарушение прав доступа", "Недостаточно прав"];
+const ACCESS_DENIED: [&str; 3] = [
+    "Нарушение прав доступа",
+    "Недостаточно прав",
+    "недостаточно прав на исполнение операции",
+];
 
 pub fn kind_of(text: String) -> NativeError {
     let has = |set: &[&str]| set.iter().any(|s| text.contains(s));

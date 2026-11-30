@@ -137,17 +137,30 @@ impl ObjMgr {
 
     fn intercepted(&self, folded: &str) -> Option<String> {
         let module = fold_name(&self.intercept_module());
-        self.app.options().extensions.iter().find_map(|e| {
-            e.intercepts
-                .iter()
-                .find(|x| fold_name(&x.module) == module && fold_name(&x.target) == folded)
-                .map(|x| {
-                    format!(
-                        "расширение «{}» перехватывает метод ({})",
-                        e.name, x.annotation
-                    )
-                })
-        })
+        let mods = self.app.modules();
+        let runs = |i: usize| {
+            mods.of_object(self.obj, md_model::ModuleKind::ManagerModule)
+                .is_some_and(|r| mods.layer_runs(i, r))
+        };
+        self.app
+            .options()
+            .extensions
+            .iter()
+            .enumerate()
+            .find_map(|(i, e)| {
+                if runs(i) {
+                    return None;
+                }
+                e.intercepts
+                    .iter()
+                    .find(|x| fold_name(&x.module) == module && fold_name(&x.target) == folded)
+                    .map(|x| {
+                        format!(
+                            "расширение «{}» перехватывает метод ({})",
+                            e.name, x.annotation
+                        )
+                    })
+            })
     }
 
     fn resolve(&self, name: &str, lang: Lang) -> Result<Option<MemberId>, String> {
@@ -340,6 +353,15 @@ impl HostObject for ObjMgr {
                 .get(idx)
                 .map(|code| code.name.name.to_string())
                 .unwrap_or_default();
+            if let Some(base) = self.app.modules().layer_base(mref) {
+                let inst = self
+                    .app
+                    .instance_in_call(ex, base)
+                    .map_err(CallError::Exc)?;
+                if let Some((layer, _, _)) = inst.find_export(&name, bsl_vm::ExecFlags::default()) {
+                    return ex.call(&layer, &name, args).map_err(CallError::Exc);
+                }
+            }
             let inst = self
                 .app
                 .instance_in_call(ex, mref)
@@ -381,6 +403,15 @@ impl HostObject for ObjMgr {
                         "internal: no exported method",
                     )
                 })?;
+            if let Some(base) = self.app.modules().layer_base(mref) {
+                let inst = self
+                    .app
+                    .instance_in_call(ex, base)
+                    .map_err(CallError::Exc)?;
+                if let Some((layer, _, _)) = inst.find_export(&name, bsl_vm::ExecFlags::default()) {
+                    return ex.call(&layer, &name, args).map_err(CallError::Exc);
+                }
+            }
             let inst = self
                 .app
                 .instance_in_call(ex, mref)
@@ -411,6 +442,7 @@ impl HostObject for ObjMgr {
             "СоздатьКлючЗаписи" if self.kind() == ObjKind::InformationRegister => {
                 crate::recordset::create_key(ex, &self.app, self.obj, args)
             }
+            "ПолучитьМакет" => crate::templates::get(ex, &self.app, self.obj, args),
             "ПустаяСсылка" => Ok(empty_ref(&self.app, self.obj)?),
             "ЭтотУзел" => crate::select::this_node(ex, &self.app, self.obj),
             "Получить" if self.kind() == ObjKind::InformationRegister => {

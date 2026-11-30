@@ -211,10 +211,20 @@ pub(crate) fn server_database() -> Call {
     call(IFACE_INFOBASE, 21, 1, Vec::new())
 }
 
-pub(crate) fn execute_sdbl(text: &str) -> Call {
+pub(crate) fn execute_sdbl_index(build: &str, methods: u32) -> Option<u32> {
+    let mut parts = build.split('.');
+    let branch = (parts.next()?, parts.next()?, parts.next()?);
+    match (branch, methods) {
+        (("8", "5", "1") | ("8", "3", "25"), 57) => Some(53),
+        (("8", "3", "27"), 59) => Some(55),
+        _ => None,
+    }
+}
+
+pub(crate) fn execute_sdbl(index: u32, text: &str) -> Call {
     call(
         IFACE_DATABASE_EX,
-        53,
+        index,
         1,
         vec![Param::input(s(text)), Param::output(), Param::output()],
     )

@@ -100,6 +100,7 @@ impl Command {
                     details: _,
                     attribute: _,
                     format: _,
+                    no_client_code: _,
                 } => change_if(
                     call.is_some() || init.is_set() || !before.is_empty() || variant.is_some(),
                 ),
@@ -112,6 +113,7 @@ impl Command {
                     init,
                     attribute: _,
                     format: _,
+                    list: _,
                 } => change_if(init.is_set()),
                 remote::Command::Create {
                     login: _,
@@ -121,6 +123,8 @@ impl Command {
                     data: _,
                     post: _,
                     unpost: _,
+                    start: _,
+                    complete: _,
                     dry_run,
                     json: _,
                     object: _,
@@ -133,6 +137,8 @@ impl Command {
                     data: _,
                     post: _,
                     unpost: _,
+                    start: _,
+                    complete: _,
                     dry_run,
                     json: _,
                     reference: _,
@@ -153,10 +159,17 @@ impl Command {
                     call,
                     params: _,
                     params_json: _,
+                    current: _,
+                    select: _,
                     interactive: _,
                     list: _,
                     json: _,
                     no_presentations: _,
+                    idle: _,
+                    idle_horizon: _,
+                    timeout: _,
+                    max_idle_runs: _,
+                    max_callbacks: _,
                     order: _,
                 } => change_if(!command.is_empty() || !call.is_empty() || init.is_set()),
                 remote::Command::Cf {
@@ -165,6 +178,7 @@ impl Command {
                     view: _,
                     force,
                     read_block: _,
+                    storage: _,
                     json: _,
                 } => change_if(*force),
                 remote::Command::Extensions { server: _, json: _ } => Effect::Read,
@@ -231,6 +245,25 @@ pub(crate) fn command_path(matches: &clap::ArgMatches) -> String {
         current = sub;
     }
     names.join(" ")
+}
+
+pub(crate) fn guard(
+    command: &mut Option<Command>,
+    matches: &clap::ArgMatches,
+    value: Option<&OsStr>,
+) -> Result<(), (i32, String)> {
+    if !readonly_from_env(value).map_err(|m| (2, m))? {
+        return Ok(());
+    }
+    if let (Some(c), Some(v)) = (command.as_ref(), value)
+        && c.effect() == Effect::Change
+    {
+        return Err((REFUSED, refusal(&command_path(matches), v)));
+    }
+    if let Some(Command::Remote(c)) = command {
+        remote::readonly_mode(c);
+    }
+    Ok(())
 }
 
 pub(crate) fn refusal(path: &str, value: &OsStr) -> String {

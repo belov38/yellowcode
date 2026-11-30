@@ -1,0 +1,738 @@
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bsl_prim::fold_name;
+use bsl_vm::{
+    Arg, CallResult, ErrorInfo, Exception, Execution, FatalError, FatalKind, HostError,
+    ModuleInstanceRef, Place, PromiseOutcome, Registry, Value,
+};
+use onec_client::{CallbackKind, ClientEvent};
+
+use super::values::arg_value;
+use super::{Stop, flush_messages, host_data, notify};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdleMode {
+    #[default]
+    Wait,
+    Skip,
+    Refuse,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdleOptions {
+    pub idle: IdleMode,
+    pub horizon: Duration,
+    pub timeout: Duration,
+    pub max_idle_runs: u32,
+    pub max_callbacks: u64,
+    #[doc(hidden)]
+    pub virtual_clock: bool,
+}
+
+impl Default for IdleOptions {
+    fn default() -> IdleOptions {
+        IdleOptions {
+            idle: IdleMode::Wait,
+            horizon: Duration::from_secs(15),
+            timeout: Duration::from_secs(600),
+            max_idle_runs: 200,
+            max_callbacks: 10_000,
+            virtual_clock: false,
+        }
+    }
+}
+
+const AT_ONCE: Duration = Duration::from_millis(200);
+
+enum Task {
+    Notify {
+        notify: Value,
+        args: Vec<Value>,
+    },
+    Settle {
+        promise: Value,
+        outcome: PromiseOutcome,
+    },
+    Error {
+        notify: Value,
+        info: Rc<ErrorInfo>,
+    },
+}
+
+type Owner = Option<(usize, ModuleInstanceRef)>;
+
+#[derive(Clone)]
+struct Idle {
+    owner: Owner,
+    name: String,
+    interval: Duration,
+    once: bool,
+    due: Duration,
+    seq: u64,
+}
+
+impl Idle {
+    fn same(&self, owner: &Owner, name: &str) -> bool {
+        fold_name(&self.name) == fold_name(name)
+            && self.owner.as_ref().map(|(i, _)| *i) == owner.as_ref().map(|(i, _)| *i)
+    }
+
+    fn at_once(&self) -> bool {
+        self.once && self.interval <= AT_ONCE
+    }
+
+    fn module(&self) -> String {
+        self.owner
+            .as_ref()
+            .map_or_else(|| "global".to_string(), |(_, i)| i.module().name.clone())
+    }
+}
+
+pub(crate) struct Queue {
+    opts: IdleOptions,
+    started: Instant,
+    waited: Duration,
+    tasks: VecDeque<Task>,
+    idle: Vec<Idle>,
+    seq: u64,
+    runs: HashMap<String, u32>,
+    done: u64,
+}
+
+impl Queue {
+    pub(crate) fn new(opts: IdleOptions) -> Queue {
+        Queue {
+            opts,
+            started: Instant::now(),
+            waited: Duration::ZERO,
+            tasks: VecDeque::new(),
+            idle: Vec::new(),
+            seq: 0,
+            runs: HashMap::new(),
+            done: 0,
+        }
+    }
+
+    fn now(&self) -> Duration {
+        if self.opts.virtual_clock {
+            self.waited
+        } else {
+            self.started.elapsed()
+        }
+    }
+
+    fn sleep(&mut self, d: Duration) {
+        if self.opts.virtual_clock {
+            self.waited += d;
+        } else {
+            std::thread::sleep(d);
+        }
+    }
+
+    fn next_idle(&self) -> Option<&Idle> {
+        self.idle.iter().min_by_key(|h| (h.due, h.seq))
+    }
+}
+
+fn queue(ex: &mut Execution) -> Option<&mut Queue> {
+    host_data(ex).map(|d| &mut d.queue)
+}
+
+fn event(ex: &mut Execution, e: ClientEvent) {
+    flush_messages(ex);
+    if let Some(d) = host_data(ex) {
+        d.bridge.borrow_mut().events.push(e);
+    }
+}
+
+fn refuse(ex: &mut Execution, text: String) -> Exception {
+    if let Some(d) = host_data(ex) {
+        let mut b = d.bridge.borrow_mut();
+        if b.stop.is_none() {
+            b.stop = Some(Stop::Refused {
+                text: text.clone(),
+                module: None,
+                line: None,
+            });
+        }
+    }
+    Exception::Fatal(Rc::new(FatalError {
+        kind: FatalKind::Later {
+            what: "client code",
+            stage: "remote form",
+        },
+        text,
+        cause: None,
+    }))
+}
+
+fn unexpected(ex: &mut Execution, procedure: &str, e: Exception) -> Exception {
+    let Exception::Catchable(i) = e else {
+        return e;
+    };
+    let module = i.module_name.to_string_lossy();
+    event(
+        ex,
+        ClientEvent::CallbackFailed {
+            procedure: procedure.to_string(),
+            text: i.description.to_string_lossy(),
+            module: (!module.is_empty()).then_some(module),
+            line: (i.line != 0).then_some(i.line),
+        },
+    );
+    ex.error(HostError::text("Непредвиденная ошибка", "Unexpected error"))
+}
+
+fn target(ex: &mut Execution, notify: &Value) -> Option<(String, Value)> {
+    let Value::Object(o) = notify else {
+        return None;
+    };
+    let mut field = |name: &str| {
+        let m = o.find_member(name)?;
+        o.get(ex, m).ok()
+    };
+    let procedure = match field("ИмяПроцедуры")? {
+        Value::String(s) => s.to_string_lossy(),
+        _ => return None,
+    };
+    Some((procedure, field("Модуль")?))
+}
+
+fn checked(
+    ex: &mut Execution,
+    procedure: &str,
+    module: &Value,
+    given: usize,
+) -> Result<ModuleInstanceRef, Exception> {
+    let Some(inst) = notify::instance_of(ex, module) else {
+        let t = format!(
+            "{procedure}: the module of the description is not a form or a client common module"
+        );
+        return Err(ex.error(HostError::text(&t, &t)));
+    };
+    let wrong = match inst.module().method(procedure) {
+        None => Some("there is no such procedure in the module"),
+        Some((_, m)) if m.callable_only => Some("the procedure is a server method"),
+        Some((_, m)) if !m.export => Some("the procedure is not an export one"),
+        Some((_, m)) => {
+            let required = m
+                .params
+                .iter()
+                .rposition(|p| p.default.is_none())
+                .map_or(0, |i| i + 1);
+            (given < required || given > m.params.len())
+                .then_some("the procedure takes another number of parameters")
+        }
+    };
+    match wrong {
+        None => Ok(inst),
+        Some(w) => {
+            let t = format!("{procedure} ({}): {w} (given {given})", inst.module().name);
+            Err(ex.error(HostError::text(&t, &t)))
+        }
+    }
+}
+
+fn run_notify(
+    ex: &mut Execution,
+    kind: CallbackKind,
+    notify: &Value,
+    args: &mut [Arg],
+) -> Result<Value, Exception> {
+    let Some((procedure, module)) = target(ex, notify) else {
+        return notify::call(ex, notify, args);
+    };
+    let label =
+        notify::instance_of(ex, &module).map_or_else(String::new, |i| i.module().name.clone());
+    event(
+        ex,
+        ClientEvent::Callback {
+            kind,
+            procedure: procedure.clone(),
+            module: label,
+        },
+    );
+    let r =
+        checked(ex, &procedure, &module, args.len()).and_then(|_| notify::call(ex, notify, args));
+    if kind == CallbackKind::Queued {
+        return r;
+    }
+    r.map_err(|e| unexpected(ex, &procedure, e))
+}
+
+pub(crate) fn notify_now(
+    ex: &mut Execution,
+    notify: &Value,
+    result: Value,
+) -> Result<Value, Exception> {
+    if !notify::is_notify(notify) {
+        return Ok(Value::Undefined);
+    }
+    let mut args = [Arg::Val(result), Arg::Val(notify::extra(notify))];
+    run_notify(ex, CallbackKind::Notify, notify, &mut args)
+}
+
+pub(crate) fn later(ex: &mut Execution, notify: Value, args: Vec<Value>) {
+    if let Some(q) = queue(ex) {
+        q.tasks.push_back(Task::Notify { notify, args });
+    }
+}
+
+pub(crate) fn settle_later(ex: &mut Execution, promise: Value, outcome: PromiseOutcome) {
+    if let Some(q) = queue(ex) {
+        q.tasks.push_back(Task::Settle { promise, outcome });
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "the asynchronous functions of files and components are not implemented yet"
+)]
+pub(crate) fn fail_later(ex: &mut Execution, notify: Value, info: Rc<ErrorInfo>) {
+    if let Some(q) = queue(ex) {
+        q.tasks.push_back(Task::Error { notify, info });
+    }
+}
+
+fn text_arg(ex: &mut Execution, args: &[Arg], i: usize) -> CallResult<String> {
+    let v = match args.get(i) {
+        Some(a) => arg_value(ex, a)?,
+        None => Value::Undefined,
+    };
+    Ok(ex.present(&v)?.to_string_lossy())
+}
+
+fn attach(ex: &mut Execution, owner: Owner, args: &[Arg]) -> CallResult<Value> {
+    let name = text_arg(ex, args, 0)?;
+    let interval = match args.get(1) {
+        Some(a) => {
+            let v = arg_value(ex, a)?;
+            bsl_vm::ops::to_number(ex, &v)?.to_f64()
+        }
+        None => 0.0,
+    };
+    let once = match args.get(2) {
+        Some(Arg::Omitted) | None => false,
+        Some(a) => {
+            let v = arg_value(ex, a)?;
+            bsl_vm::ops::to_bool(ex, &v)?
+        }
+    };
+    if !once && interval < 1.0 {
+        let t = format!("a repeating idle handler with an interval below 1 s ({interval} s)");
+        event(
+            ex,
+            ClientEvent::CallbackFailed {
+                procedure: name,
+                text: t,
+                module: None,
+                line: None,
+            },
+        );
+        return Err(HostError::text("Непредвиденная ошибка", "Unexpected error").into());
+    }
+    let interval = Duration::try_from_secs_f64(interval.max(0.0)).unwrap_or(Duration::MAX);
+    if let Some(q) = queue(ex) {
+        q.idle.retain(|h| !h.same(&owner, &name));
+        q.seq += 1;
+        let due = q.now().saturating_add(interval);
+        let seq = q.seq;
+        q.idle.push(Idle {
+            owner,
+            name,
+            interval,
+            once,
+            due,
+            seq,
+        });
+    }
+    Ok(Value::Undefined)
+}
+
+fn detach(ex: &mut Execution, owner: Owner, args: &[Arg]) -> CallResult<Value> {
+    let name = text_arg(ex, args, 0)?;
+    if let Some(q) = queue(ex) {
+        q.idle.retain(|h| !h.same(&owner, &name));
+    }
+    Ok(Value::Undefined)
+}
+
+const FORM_METHODS: [&str; 2] = [
+    "ПодключитьОбработчикОжидания",
+    "ОтключитьОбработчикОжидания",
+];
+
+pub(crate) fn form_method(name: &str) -> Option<usize> {
+    let n = fold_name(name);
+    FORM_METHODS
+        .iter()
+        .position(|m| fold_name(m) == n || en(m).is_some_and(|e| fold_name(&e) == n))
+}
+
+pub(crate) fn form_call(
+    ex: &mut Execution,
+    form: usize,
+    k: usize,
+    args: &[Arg],
+) -> CallResult<Value> {
+    let owner = host_data(ex).and_then(|d| d.forms.iter().find(|(i, _)| *i == form).cloned());
+    if owner.is_none() {
+        return Err(HostError::text("Форма не открыта", "The form is not open").into());
+    }
+    match k {
+        0 => attach(ex, owner, args),
+        _ => detach(ex, owner, args),
+    }
+}
+
+fn en(ru: &str) -> Option<String> {
+    platform_catalog::catalog()
+        .find_global_method(ru)
+        .map(|m| m.info.name_en.clone())
+}
+
+fn add(reg: &mut Registry, ru: &str, f: bsl_vm::GlobalFn) {
+    let taken = reg.global_fn_names().contains(&fold_name(ru).to_string());
+    if let (Some(en), false) = (en(ru), taken) {
+        reg.global_fn(ru, &en, f);
+    }
+}
+
+pub(super) fn register(reg: &mut Registry) {
+    add(
+        reg,
+        "ВыполнитьОбработкуОповещения",
+        Arc::new(|ex, args| {
+            let notify = match args.first() {
+                Some(a) => arg_value(ex, a)?,
+                None => Value::Undefined,
+            };
+            if matches!(notify, Value::Undefined) {
+                return Ok(Value::Undefined);
+            }
+            if !notify::is_notify(&notify) {
+                return Err(HostError::text(
+                    "Неверный тип параметра (1)",
+                    "Invalid parameter type (1)",
+                )
+                .into());
+            }
+            let result = match args.get(1) {
+                Some(a) => arg_value(ex, a)?,
+                None => Value::Undefined,
+            };
+            let mut call = [Arg::Val(result), Arg::Val(notify::extra(&notify))];
+            Ok(run_notify(ex, CallbackKind::Notify, &notify, &mut call)?)
+        }),
+    );
+    add(
+        reg,
+        "ПодключитьОбработчикОжидания",
+        Arc::new(|ex, args| attach(ex, None, args)),
+    );
+    add(
+        reg,
+        "ОтключитьОбработчикОжидания",
+        Arc::new(|ex, args| detach(ex, None, args)),
+    );
+    add(
+        reg,
+        "ПредупреждениеАсинх",
+        Arc::new(|ex, args| {
+            let t = text_arg(ex, args, 0)?;
+            super::platform::output(ex, "ПредупреждениеАсинх", t);
+            let p = ex.new_promise();
+            settle_later(ex, p.clone(), Ok(Value::Undefined));
+            Ok(p)
+        }),
+    );
+}
+
+fn run_idle(ex: &mut Execution, h: &Idle, run: u32) -> Result<(), Exception> {
+    let inst = match &h.owner {
+        Some((_, i)) => Some(i.clone()),
+        None => global_instance(ex, &h.name)?,
+    };
+    let Some(inst) = inst.filter(|i| {
+        i.module()
+            .method(&h.name)
+            .is_some_and(|(_, m)| !m.callable_only)
+    }) else {
+        let t = format!(
+            "the procedure {} of the idle handler is not a client procedure of its module ({})",
+            h.name,
+            h.module()
+        );
+        return Err(ex.error(HostError::text(&t, &t)));
+    };
+    event(
+        ex,
+        ClientEvent::Callback {
+            kind: CallbackKind::Idle { run },
+            procedure: h.name.clone(),
+            module: inst.module().name.clone(),
+        },
+    );
+    ex.call(&inst, &h.name, &mut []).map(drop)
+}
+
+fn global_instance(ex: &mut Execution, name: &str) -> Result<Option<ModuleInstanceRef>, Exception> {
+    let globals = host_data(ex).map(|d| d.globals.clone()).unwrap_or_default();
+    let app = ex.runtime().app().clone();
+    for g in globals {
+        let Some(r) = app.module_ref(&g) else {
+            continue;
+        };
+        let inst = app.module(ex, r)?;
+        if inst.module().method(name).is_some_and(|(_, m)| m.export) {
+            return Ok(Some(inst));
+        }
+    }
+    Ok(None)
+}
+
+fn run_task(ex: &mut Execution, t: Task) -> Result<(), Exception> {
+    match t {
+        Task::Notify { notify, args } => {
+            let mut args: Vec<Arg> = args.into_iter().map(Arg::Val).collect();
+            run_notify(ex, CallbackKind::Queued, &notify, &mut args).map(drop)
+        }
+        Task::Settle { promise, outcome } => {
+            ex.settle_promise(&promise, outcome);
+            Ok(())
+        }
+        Task::Error { notify, info } => {
+            let Some((procedure, module)) = notify::error_handler(&notify) else {
+                return Err(Exception::Catchable(info));
+            };
+            let standard = Place::temp(Value::Bool(true));
+            let mut args = [
+                Arg::Val(bsl_vm::error_info_value(info.clone())),
+                Arg::Place(standard.clone()),
+                Arg::Val(notify::extra(&notify)),
+            ];
+            let label = notify::instance_of(ex, &module)
+                .map_or_else(String::new, |i| i.module().name.clone());
+            event(
+                ex,
+                ClientEvent::Callback {
+                    kind: CallbackKind::Queued,
+                    procedure: procedure.clone(),
+                    module: label,
+                },
+            );
+            let inst = checked(ex, &procedure, &module, args.len())?;
+            ex.call(&inst, &procedure, &mut args)?;
+            match standard.temp_value() {
+                Some(Value::Bool(false)) => Ok(()),
+                _ => Err(Exception::Catchable(info)),
+            }
+        }
+    }
+}
+
+fn count(ex: &mut Execution) -> Result<(), Exception> {
+    let Some(q) = queue(ex) else {
+        return Ok(());
+    };
+    q.done += 1;
+    let (done, max) = (q.done, q.opts.max_callbacks);
+    let (now, timeout) = (q.now(), q.opts.timeout);
+    if done > max {
+        let t = format!("the client code ran more than {max} callbacks (--max-callbacks)");
+        return Err(refuse(ex, t));
+    }
+    if now > timeout {
+        return Err(timed_out(ex));
+    }
+    Ok(())
+}
+
+fn secs(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms.is_multiple_of(1000) {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{:.1} s", d.as_secs_f64())
+    }
+}
+
+fn waiting_text(q: &Queue) -> String {
+    let now = q.now();
+    let all: Vec<String> = q
+        .idle
+        .iter()
+        .map(|h| {
+            format!(
+                "{} ({}, due in {})",
+                h.name,
+                h.module(),
+                secs(h.due.saturating_sub(now))
+            )
+        })
+        .collect();
+    if all.is_empty() {
+        "none".to_string()
+    } else {
+        all.join(", ")
+    }
+}
+
+fn timed_out(ex: &mut Execution) -> Exception {
+    let t = queue(ex).map_or_else(String::new, |q| {
+        format!(
+            "the command ran past --timeout {}; idle handlers waiting: {}",
+            secs(q.opts.timeout),
+            waiting_text(q)
+        )
+    });
+    refuse(ex, t)
+}
+
+enum Next {
+    Run(u64, Duration),
+    End { skipped: bool },
+}
+
+fn next(ex: &mut Execution) -> Result<Next, Exception> {
+    let Some(q) = queue(ex) else {
+        return Ok(Next::End { skipped: false });
+    };
+    let Some(h) = q.next_idle() else {
+        return Ok(Next::End { skipped: false });
+    };
+    let wait = h.due.saturating_sub(q.now());
+    if h.at_once() || wait.is_zero() {
+        return Ok(Next::Run(h.seq, Duration::ZERO));
+    }
+    if wait > q.opts.horizon {
+        return Ok(Next::End { skipped: false });
+    }
+    match q.opts.idle {
+        IdleMode::Wait if q.now() + wait > q.opts.timeout => Err(timed_out(ex)),
+        IdleMode::Wait => Ok(Next::Run(h.seq, wait)),
+        IdleMode::Skip => Ok(Next::End { skipped: true }),
+        IdleMode::Refuse => {
+            let t = format!(
+                "the idle handler {} ({}) needs a wait of {} (--idle refuse; --idle wait runs it)",
+                h.name,
+                h.module(),
+                secs(wait)
+            );
+            Err(refuse(ex, t))
+        }
+    }
+}
+
+pub(crate) fn drain(ex: &mut Execution) -> Result<(), Exception> {
+    let r = drain_inner(ex);
+    for (module, procedure) in ex.suspended_methods() {
+        event(ex, ClientEvent::AwaitLeft { procedure, module });
+    }
+    ex.drop_suspended();
+    r
+}
+
+fn stopped(ex: &mut Execution) -> bool {
+    host_data(ex).is_some_and(|d| d.bridge.borrow().stop.is_some())
+}
+
+fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
+    loop {
+        if stopped(ex) {
+            return Ok(());
+        }
+        if let Some(r) = ex.take_ready() {
+            count(ex)?;
+            let (module, procedure) = r.method();
+            event(
+                ex,
+                ClientEvent::Callback {
+                    kind: CallbackKind::Resumed,
+                    procedure,
+                    module,
+                },
+            );
+            if let Some(e) = ex.resume(r)? {
+                return Err(Exception::Catchable(e));
+            }
+            continue;
+        }
+        if let Some(t) = queue(ex).and_then(|q| q.tasks.pop_front()) {
+            count(ex)?;
+            run_task(ex, t)?;
+            continue;
+        }
+        let (seq, wait) = match next(ex)? {
+            Next::Run(seq, wait) => (seq, wait),
+            Next::End { skipped } => {
+                left(ex, skipped);
+                return Ok(());
+            }
+        };
+        count(ex)?;
+        let Some(q) = queue(ex) else {
+            return Ok(());
+        };
+        q.sleep(wait);
+        let Some(h) = q.idle.iter().find(|h| h.seq == seq).cloned() else {
+            continue;
+        };
+        if h.once {
+            q.idle.retain(|x| x.seq != seq);
+        }
+        let key = fold_name(&h.name).to_string();
+        let run = {
+            let n = q.runs.entry(key).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let max = q.opts.max_idle_runs;
+        if run > max {
+            let t = format!(
+                "the idle handler {} ({}) ran {max} times (--max-idle-runs)",
+                h.name,
+                h.module()
+            );
+            return Err(refuse(ex, t));
+        }
+        run_idle(ex, &h, run)?;
+        if !h.once
+            && let Some(q) = queue(ex)
+        {
+            let now = q.now();
+            if let Some(x) = q.idle.iter_mut().find(|x| x.seq == h.seq) {
+                x.due = next_due(h.due, h.interval, now);
+            }
+        }
+    }
+}
+
+fn next_due(due: Duration, interval: Duration, now: Duration) -> Duration {
+    due.saturating_add(interval).max(now)
+}
+
+fn left(ex: &mut Execution, skipped: bool) {
+    let Some(q) = queue(ex) else {
+        return;
+    };
+    let now = q.now();
+    let horizon = q.opts.horizon;
+    let mut idle = std::mem::take(&mut q.idle);
+    idle.sort_by_key(|h| (h.due, h.seq));
+    for h in idle {
+        let due = h.due.saturating_sub(now);
+        let e = ClientEvent::IdleLeft {
+            procedure: h.name.clone(),
+            module: h.module(),
+            interval_ms: u64::try_from(h.interval.as_millis()).unwrap_or(u64::MAX),
+            once: h.once,
+            due_ms: u64::try_from(due.as_millis()).unwrap_or(u64::MAX),
+            skipped: skipped && due <= horizon,
+        };
+        event(ex, e);
+    }
+}

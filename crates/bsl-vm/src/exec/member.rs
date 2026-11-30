@@ -266,9 +266,42 @@ pub(super) fn call_context(
     argc: u32,
     want: bool,
 ) -> Result<(), Exception> {
+    if let Some(v) = layer_call(ex, module, inst, sp_base, i, argc)? {
+        ex.exec.stack.push(v);
+        return Ok(());
+    }
     let ctx = context_object(inst)?;
     let mut args = pop_args(ex, sp_base, argc as usize)?;
     let v = ex.call_method(&ctx, &name(module, i)?, &mut args, want)?;
     ex.exec.stack.push(v);
     Ok(())
+}
+
+fn layer_call(
+    ex: &mut Execution,
+    module: &CompiledModule,
+    inst: Option<&ModuleInstanceRef>,
+    sp_base: usize,
+    i: u32,
+    argc: u32,
+) -> Result<Option<Value>, Exception> {
+    let Some(base) = inst.and_then(ModuleInstanceRef::base) else {
+        return Ok(None);
+    };
+    let sym = module
+        .syms
+        .get(i as usize)
+        .ok_or_else(|| internal("name out of range"))?;
+    if super::chain::is_proceed(&sym.folded) {
+        let args = pop_args(ex, sp_base, argc as usize)?;
+        return super::chain::proceed(ex, &sym.name, args).map(Some);
+    }
+    let Some((idx, code)) = base.module().method(&sym.name) else {
+        return Ok(None);
+    };
+    super::call::check_call(ex, code, &sym.name, argc as usize, false)?;
+    let args = pop_args(ex, sp_base, argc as usize)?;
+    let flags = ex.frame_flags();
+    let reentry = super::call::Reentry::OnTopOfFrame(ex.opts.weights.reentry);
+    super::chain::call_hooked(ex, &base, idx, &args, flags, reentry).map(Some)
 }

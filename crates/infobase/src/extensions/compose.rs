@@ -599,6 +599,23 @@ fn add_extension_with<'m>(
                         .map_err(|e| e.prefixed(&path))?;
                     additions.objects.push(object);
                 }
+                MdKind::CommonModule => {
+                    let mut own = own_object(entries, main, additions, kind, &header)
+                        .map_err(|e| e.prefixed(&path))?;
+                    let tree = entries
+                        .entry_tree(object.reference.entry_id)
+                        .map_err(|e| e.prefixed(&path))?;
+                    let spec = schema.kind(kind_name).ok_or_else(|| {
+                        ComposeError::refused(format!("{path}: a kind without a spec"))
+                    })?;
+                    own.props.extend(
+                        common_module_props(spec, &tree)
+                            .map_err(|why| ComposeError::refused(format!("{path}: {why}")))?,
+                    );
+                    own.modules = own_module_text(&object)
+                        .map_err(|why| ComposeError::refused(format!("{path}: {why}")))?;
+                    additions.objects.push(own);
+                }
                 _ => {
                     return Err(ComposeError::refused(format!(
                         "{path}: an own object of this kind"
@@ -635,6 +652,61 @@ fn add_extension_with<'m>(
         }
     }
     Ok(())
+}
+
+fn common_module_props(spec: &mdschema::KindSpec, tree: &brace::Node) -> Result<Vec<Prop>, String> {
+    let mut out = Vec::new();
+    for (name, p) in &spec.props {
+        let (Some(path), codec) = (&p.path, p.codec) else {
+            continue;
+        };
+        let value = match codec {
+            Codec::Bool => {
+                let atom = tree.get(path).and_then(brace::Node::as_atom);
+                match atom {
+                    Some("0") => Value::Bool(false),
+                    Some("1") => Value::Bool(true),
+                    _ => return Err(format!("the property {name} is not a flag")),
+                }
+            }
+            Codec::Enum if name == "ReturnValuesReuse" => {
+                let atom = tree
+                    .get(path)
+                    .and_then(brace::Node::as_atom)
+                    .ok_or_else(|| format!("the property {name} is missing"))?;
+                let text = p
+                    .map
+                    .get(atom)
+                    .ok_or_else(|| format!("the property {name} has an unknown value"))?;
+                Value::Text(text.clone())
+            }
+            _ => continue,
+        };
+        out.push(Prop {
+            name: name.clone(),
+            codec,
+            value,
+        });
+    }
+    Ok(out)
+}
+
+fn own_module_text(
+    object: &mdconf::extension_objects::ExtensionObject<'_>,
+) -> Result<Vec<mdconf::model::Module>, String> {
+    let mut out = Vec::new();
+    for module in object.modules().map_err(|e| e.to_string())? {
+        let module = module.map_err(|e| e.to_string())?;
+        if module.name() != "Module" {
+            continue;
+        }
+        let text = module.read().map_err(|e| format!("the module: {e}"))?;
+        out.push(mdconf::model::Module {
+            kind: mdconf::model::ModuleKind::Module,
+            source: text.as_ref().to_vec(),
+        });
+    }
+    Ok(out)
 }
 
 fn target_is(target: Option<brace::Guid>, id: brace::Guid) -> bool {

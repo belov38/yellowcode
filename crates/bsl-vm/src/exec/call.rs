@@ -166,6 +166,11 @@ pub(super) fn call_app(
         .module()
         .method(&sig.name)
         .ok_or_else(|| internal(format!("no method {} in {}", sig.name, sig.module)))?;
+    if let Some(value) = super::chain::intercepted(ex, &inst, idx, |ex| pop_args(ex, sp_base, argc))
+    {
+        ex.exec.stack.push(value?);
+        return Ok(false);
+    }
     let value = push_external_frame(
         ex,
         inst.module().clone(),
@@ -279,6 +284,17 @@ pub(crate) fn call_index(
     flags: ExecFlags,
     reentry: Reentry,
 ) -> Result<Value, Exception> {
+    super::chain::call_hooked(ex, inst, idx, args, flags, reentry)
+}
+
+pub(super) fn call_raw(
+    ex: &mut Execution,
+    inst: &ModuleInstanceRef,
+    idx: u32,
+    args: &[Arg],
+    flags: ExecFlags,
+    reentry: Reentry,
+) -> Result<Value, Exception> {
     let module = inst.module().clone();
     let code = module
         .methods
@@ -335,12 +351,21 @@ pub(super) fn enter_module_value(
         },
         _ => return Ok(None),
     };
-    let module = inst.module().clone();
-    let Some((idx, code)) = crate::module::exported(&module, name) else {
+    let Some((inst, idx, flags)) = inst.find_export(name, flags) else {
         return Err(ex.vm_error(METHOD_NOT_FOUND, Some(name)));
     };
+    let module = inst.module().clone();
+    let code = module
+        .methods
+        .get(idx as usize)
+        .ok_or_else(|| internal("method out of range"))?;
     check_call(ex, code, name, argc, want)?;
     ex.exec.stack.remove(pos);
+    if let Some(value) = super::chain::intercepted(ex, &inst, idx, |ex| pop_args(ex, sp_base, argc))
+    {
+        ex.exec.stack.push(value?);
+        return Ok(Some(false));
+    }
     let value = push_external_frame(
         ex,
         module,

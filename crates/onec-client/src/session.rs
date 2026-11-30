@@ -197,6 +197,8 @@ pub struct DcsOptions<'a> {
     pub generate: bool,
     pub details: bool,
     pub drilldown: Option<DrillDownOptions<'a>>,
+    pub recipe: Option<crate::recipe::RecipeFinder<'a>>,
+    pub timeout: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -230,6 +232,7 @@ pub struct ReportView {
     pub messages: Vec<crate::write::UserMessage>,
     pub warnings: Vec<String>,
     pub states: Vec<String>,
+    pub recipe: Option<crate::recipe::Recipe>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +250,7 @@ struct ReportParts {
     messages: Vec<crate::write::UserMessage>,
     warnings: Vec<String>,
     states: Vec<String>,
+    recipe: Option<crate::recipe::Recipe>,
 }
 
 const POLL_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1595,7 +1599,7 @@ impl<R: RandomSource> Session<R> {
                 }
             }
         }
-        let outcome = self.report_of(&form, &body, &pro.conf, &roles, opts);
+        let outcome = self.report_of(&form, &body, &pro, &roles, opts);
         let closed = self.close_form(&form.fid);
         let parts = outcome?;
         closed?;
@@ -1609,6 +1613,7 @@ impl<R: RandomSource> Session<R> {
             messages: parts.messages,
             warnings: parts.warnings,
             states: parts.states,
+            recipe: parts.recipe,
         })
     }
 
@@ -1647,10 +1652,11 @@ impl<R: RandomSource> Session<R> {
         &mut self,
         form: &OpenedForm,
         query: &[u8],
-        conf: &str,
+        pro: &Prologue,
         roles: &str,
         opts: ReportOptions,
     ) -> Result<ReportParts, SessionError> {
+        let conf = pro.conf.as_str();
         let sysver = self.version.clone();
         let h = self.headers("application/xml", false, false);
         let resp = self.step(
@@ -1688,8 +1694,21 @@ impl<R: RandomSource> Session<R> {
                     ..Default::default()
                 });
             }
-            let (sheets, details, drilldown) =
-                self.compose(form, opts.form, &dcs_form, d, opts.limits)?;
+            let composed = self.compose(form, opts.form, &dcs_form, d, opts.limits);
+            let (sheets, details, drilldown) = match (composed, d.recipe) {
+                (Err(SessionError::Dcs(dcs::DcsError::NoDocument)), Some(find)) => {
+                    return self.generate_by_recipe(
+                        form,
+                        (query, pro),
+                        attributes,
+                        dcs_form,
+                        d,
+                        find,
+                        opts.limits,
+                    );
+                }
+                (composed, _) => composed?,
+            };
             return Ok(ReportParts {
                 attributes,
                 sheets,
@@ -1779,6 +1798,7 @@ impl<R: RandomSource> Session<R> {
             messages,
             warnings,
             states,
+            recipe: None,
         })
     }
 
@@ -1842,6 +1862,79 @@ impl<R: RandomSource> Session<R> {
         Ok((returned, any))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn generate_by_recipe(
+        &mut self,
+        form: &OpenedForm,
+        (query, pro): (&[u8], &Prologue),
+        attributes: Vec<FormAttribute>,
+        dcs_form: dcs::DcsForm,
+        d: DcsOptions,
+        find: crate::recipe::RecipeFinder,
+        limits: SheetLimits,
+    ) -> Result<ReportParts, SessionError> {
+        if d.drilldown.is_some() {
+            return Err(ReportError::RecipeDrillDown.into());
+        }
+        let types = self.session_types("the types of the values of the form")?;
+        let run = self.form_in((&pro.conf, &pro.defs), query, types, None, true, true)?;
+        let recipe = (find.0)(&run).map_err(ReportError::NoRecipe)?;
+        let mut warnings = run.view().warnings.clone();
+        let (mut sheets, mut states, mut calls) = (Vec::new(), Vec::new(), Vec::new());
+        let (returned, changed) = self.form_call(
+            form,
+            &recipe.start,
+            &recipe.params,
+            report::EMPTY_PCHS,
+            limits,
+            &mut sheets,
+            &mut states,
+        )?;
+        let refused = matches!(returned, Some(Value::Bool(false)));
+        calls.push(FormCall {
+            procedure: recipe.start.clone(),
+            returned,
+        });
+        if !refused && !changed {
+            let poll = Poll {
+                procedure: &recipe.poll.procedure,
+                running: recipe.poll.running.as_deref(),
+                timeout: d.timeout.unwrap_or(GENERATION_TIMEOUT),
+            };
+            self.poll_form(form, poll, limits, &mut sheets, &mut calls, &mut states)?;
+        }
+        if sheets.is_empty() {
+            return Err(ReportError::RecipeNoDocument {
+                start: recipe.start.clone(),
+                refused,
+                states,
+            }
+            .into());
+        }
+        if d.details {
+            warnings.push(
+                "the details of the cells are not read: the report was generated by the client code of the form \
+                 (not implemented)"
+                    .to_string(),
+            );
+        }
+        let messages = self.messages_or_warning(&mut warnings);
+        Ok(ReportParts {
+            attributes,
+            sheets,
+            dcs: Some(DcsView {
+                form: dcs_form,
+                details: Vec::new(),
+                drilldown: None,
+            }),
+            calls,
+            messages,
+            warnings,
+            states,
+            recipe: Some(recipe),
+        })
+    }
+
     fn poll_form(
         &mut self,
         form: &OpenedForm,
@@ -1854,16 +1947,22 @@ impl<R: RandomSource> Session<R> {
         let started = std::time::Instant::now();
         let mut wait = report::Wait::new(POLL_FIRST, POLL_FACTOR, POLL_MAX, poll.timeout);
         let mut polls = 0usize;
+        let timeout = |calls: usize| -> SessionError {
+            ReportError::PollTimeout {
+                procedure: poll.procedure.to_string(),
+                seconds: poll.timeout.as_secs(),
+                calls,
+            }
+            .into()
+        };
         loop {
             let Some(pause) = wait.next_pause(started.elapsed()) else {
-                return Err(ReportError::PollTimeout {
-                    procedure: poll.procedure.to_string(),
-                    seconds: poll.timeout.as_secs(),
-                    calls: polls,
-                }
-                .into());
+                return Err(timeout(polls));
             };
             (self.sleep)(pause);
+            if !wait.may_call(started.elapsed()) {
+                return Err(timeout(polls));
+            }
             polls += 1;
             let (returned, changed) = self.form_call(
                 form,
@@ -1934,7 +2033,8 @@ impl<R: RandomSource> Session<R> {
         })
         .map_err(|e| failure.take().unwrap_or(SessionError::Dcs(e)))?;
         let pchs = dcs_form.compose_pchs(&edits)?;
-        let (sheets, answer) = self.compose_result(form, &pchs, limits)?;
+        let timeout = opts.timeout.unwrap_or(GENERATION_TIMEOUT);
+        let (sheets, answer) = self.compose_result(form, &pchs, limits, timeout)?;
         if let Some(d) = opts.drilldown {
             return self.drill_down(
                 form,
@@ -1942,7 +2042,7 @@ impl<R: RandomSource> Session<R> {
                 dcs_form,
                 (&sheets, &answer),
                 d,
-                opts.details,
+                (opts.details, timeout),
                 limits,
             );
         }
@@ -2019,6 +2119,7 @@ impl<R: RandomSource> Session<R> {
         form: &OpenedForm,
         pchs: &str,
         limits: SheetLimits,
+        timeout: std::time::Duration,
     ) -> Result<(Vec<ReportSheet>, Vec<u8>), SessionError> {
         let body = body::zstd_compress(&report::call_request_with(
             form,
@@ -2029,23 +2130,18 @@ impl<R: RandomSource> Session<R> {
         let mut answer = self.call_once("logForm/call", "/e1cib/logForm?cmd=call", &body)?;
         let mut sheets = self.sheets_of(&answer, limits)?;
         let started = std::time::Instant::now();
-        let mut wait = report::Wait::new(
-            POLL_FIRST,
-            POLL_FACTOR,
-            GENERATION_PAUSE_MAX,
-            GENERATION_TIMEOUT,
-        );
+        let mut wait = report::Wait::new(POLL_FIRST, POLL_FACTOR, GENERATION_PAUSE_MAX, timeout);
         while sheets.is_empty() && dcs::generating(&answer) {
             let Some(pause) = wait.next_pause(started.elapsed()) else {
                 return Err(dcs::DcsError::GenerationTimeout {
-                    seconds: GENERATION_TIMEOUT.as_secs(),
+                    seconds: timeout.as_secs(),
                 }
                 .into());
             };
             (self.sleep)(pause);
             if !wait.may_call(started.elapsed()) {
                 return Err(dcs::DcsError::GenerationTimeout {
-                    seconds: GENERATION_TIMEOUT.as_secs(),
+                    seconds: timeout.as_secs(),
                 }
                 .into());
             }
@@ -2072,7 +2168,7 @@ impl<R: RandomSource> Session<R> {
         dcs_form: &dcs::DcsForm,
         (sheets, answer): (&[ReportSheet], &[u8]),
         d: DrillDownOptions,
-        details: bool,
+        (details, timeout): (bool, std::time::Duration),
         limits: SheetLimits,
     ) -> Result<ComposedReport, SessionError> {
         let id = drilldown::details_id(sheets.iter().map(|s| &s.sheet), d.cell)?;
@@ -2102,7 +2198,7 @@ impl<R: RandomSource> Session<R> {
         let (details_form, _) =
             self.open_form_with(&drilldown::open_request(key, &address, id, &field))?;
         let outcome = self
-            .compose_result(&details_form, report::EMPTY_PCHS, limits)
+            .compose_result(&details_form, report::EMPTY_PCHS, limits, timeout)
             .and_then(|(sheets, answer)| {
                 let items = if details {
                     self.details_of(&sheets, &answer, limits)?

@@ -1,16 +1,24 @@
 mod check;
+mod collections;
 mod dialogs;
 mod form;
 mod host;
+mod items;
 mod names;
 mod notify;
 mod platform;
+mod queue;
+mod recipe;
 mod ui;
 mod values;
 mod windows;
 
 pub use ui::{Answers, Unanswered};
 pub(crate) use ui::{ClientOptions, InFormAction, InFormStep};
+
+pub use items::{SelectedRow, Selection};
+pub use queue::{IdleMode, IdleOptions};
+pub(super) use recipe::find as find_recipe;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -59,6 +67,7 @@ pub(crate) struct Bridge {
     events: Vec<ClientEvent>,
     stop: Option<Stop>,
     members: Vec<(String, Vec<onec_client::Member>)>,
+    items: items::ItemsHost,
     ui: ui::Ui,
     main_closed: bool,
 }
@@ -75,6 +84,20 @@ impl Bridge {
         }
         let f = self.ui.forms.get_mut(k - 1)?;
         Some((&mut self.session, &mut f.run, &mut f.pending))
+    }
+
+    pub(crate) fn frm(&self, k: usize) -> &FormRun {
+        self.run_at(k).unwrap_or(&self.run)
+    }
+
+    pub(crate) fn frm_mut(&mut self, k: usize) -> &mut FormRun {
+        match k {
+            0 => &mut self.run,
+            _ => match self.ui.forms.get_mut(k - 1) {
+                Some(f) => &mut f.run,
+                None => &mut self.run,
+            },
+        }
     }
 
     pub(crate) fn run_at(&self, k: usize) -> Option<&FormRun> {
@@ -122,6 +145,8 @@ pub(crate) struct Types {
     server: TypeId,
     module: TypeId,
     picture: TypeId,
+    items: items::ItemTypes,
+    coll: collections::CollTypes,
 }
 
 pub(crate) struct HostData {
@@ -132,6 +157,8 @@ pub(crate) struct HostData {
     main: bsl_vm::Value,
     exports: Vec<bsl_compiler::AppMethodSig>,
     types: Types,
+    queue: queue::Queue,
+    globals: Vec<String>,
 }
 
 pub(crate) fn host_data(ex: &mut Execution) -> Option<&mut HostData> {
@@ -258,6 +285,7 @@ fn registry() -> (Registry, Types) {
     dialogs::register(&mut reg);
     windows::register(&mut reg);
     ui::register(&mut reg);
+    queue::register(&mut reg);
     let mut app = |ru: &str, en: &str| {
         reg.register_app_type(bsl_vm::AppTypeInfo {
             name_ru: ru.to_string(),
@@ -276,6 +304,16 @@ fn registry() -> (Registry, Types) {
         server: app(values::SERVER_VALUE_RU, values::SERVER_VALUE_EN),
         module: app("ОбщийМодульСервера", "ServerCommonModule"),
         picture: app("КартинкаКлиента", "ClientPicture"),
+        items: items::ItemTypes {
+            all: app("ЭлементыФормыКлиента", "ClientFormItems"),
+            item: app("ЭлементФормыКлиента", "ClientFormItem"),
+            list: app("СписокВыбораКлиента", "ClientChoiceList"),
+            rows: app("ВыделенныеСтрокиКлиента", "ClientSelectedRows"),
+        },
+        coll: collections::CollTypes {
+            collection: app("КоллекцияДанныхФормыКлиента", "ClientFormDataCollection"),
+            row: app("СтрокаДанныхФормыКлиента", "ClientFormDataRow"),
+        },
     };
     (reg, types)
 }
@@ -345,9 +383,15 @@ fn exec_handler(
     (command, handler): (&str, &str),
     dialogs: &mut Dialogs,
     in_form: Vec<ui::InFormStep>,
+    idle: &IdleOptions,
 ) -> Handled {
     let exports = global_exports(&mut session, &run);
     let names = ClientNames::new(&run, exports.clone());
+    let globals: Vec<String> = names
+        .commons()
+        .filter(|m| m.global)
+        .map(|m| m.full.clone())
+        .collect();
     let module = names.form_module().to_string();
     let compiled = match run.client_module() {
         Some(text) => compile_form(
@@ -390,6 +434,7 @@ fn exec_handler(
         events: Vec::new(),
         stop: None,
         members: Vec::new(),
+        items: items::ItemsHost::default(),
         ui: ui::Ui {
             answers: std::mem::take(&mut dialogs.answers),
             taken: dialogs.taken,
@@ -410,6 +455,8 @@ fn exec_handler(
             main: bsl_vm::Value::Object(form.clone()),
             exports,
             types,
+            queue: queue::Queue::new(idle.clone()),
+            globals,
         }));
         let r = ex
             .instantiate(&compiled, ModuleContext::Form(form))
@@ -424,14 +471,18 @@ fn exec_handler(
                 let mut args: Vec<Arg> = (0..params.min(1))
                     .map(|_| Arg::Val(values::server_value(types.server, None, "КомандаФормы")))
                     .collect();
-                ex.call(&inst, handler, &mut args)
+                let v = ex.call(&inst, handler, &mut args)?;
+                queue::drain(&mut ex)?;
+                Ok(v)
             })
             .and_then(|v| match windows::run_in_form(&mut ex, None) {
-                Ok(()) => Ok(v),
+                Ok(()) => queue::drain(&mut ex).map(|()| v),
                 Err(bsl_vm::CallError::Exc(e)) => Err(e),
                 Err(bsl_vm::CallError::Host(e)) => Err(ex.error(e)),
             });
         flush_messages(&mut ex);
+        ex.drop_suspended();
+        drop(ex.take_host_data());
         r
     };
     drop(rt);
@@ -457,7 +508,7 @@ fn exec_handler(
         .session
         .forms_close(opened.into_iter().map(|f| f.run).collect());
     let outcome = outcome_of(result, b.stop.clone(), &b.ui.unsupported);
-    let pending_set = b
+    let mut pending_set: Vec<SetValue> = b
         .pending
         .iter()
         .map(|(path, v)| SetValue {
@@ -468,6 +519,7 @@ fn exec_handler(
             ))),
         })
         .collect();
+    pending_set.extend(b.run.coll_unsent());
     let ran = ClientRun {
         command: command.to_string(),
         handler: handler.to_string(),
@@ -550,6 +602,10 @@ pub(super) fn run_form(
         Ok(r) => r,
         Err(e) => return (session, Err(e)),
     };
+    if let Err(e) = items::apply_selection(&mut session, &mut run, &opts.selections) {
+        let e = session.form_abort(run, e);
+        return (session, Err(e));
+    }
     let planned = req
         .steps
         .iter()
@@ -648,10 +704,12 @@ pub(super) fn run_form(
                     (&command, &handler),
                     &mut dialogs,
                     in_form,
+                    &opts.idle,
                 );
                 (session, run) = (s, r);
                 pending = left;
                 if let ClientOutcome::Refused { text, module, line } = &ran.outcome
+                    && module.is_some()
                     && k == 0
                     && run.view().calls.len() == calls_before
                     && !ran
