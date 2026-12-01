@@ -29,6 +29,7 @@ mod event;
 mod event_names;
 mod handlers;
 mod items;
+mod layout;
 mod state;
 pub use coll::Coll;
 pub use event::EventPlan;
@@ -36,6 +37,7 @@ pub use handlers::{EventHandler, HandlerPlace, ReportHint};
 pub use items::{
     Current, CurrentView, FormItem, ItemEvent, ItemProp, PropValue, TableCurrent, TableView,
 };
+pub use layout::FormLayout;
 use state::{FormState, Kind, Place};
 
 const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
@@ -219,6 +221,7 @@ pub struct FormView {
     pub form_id: String,
     pub names: Vec<String>,
     pub title: Option<String>,
+    pub title_by_code: bool,
     pub read_only: bool,
     pub modified: bool,
     pub attributes: Vec<FormAttr>,
@@ -237,6 +240,7 @@ pub struct FormView {
     pub module: Option<FormModule>,
     pub handlers: Vec<EventHandler>,
     pub documents: Vec<crate::session::ReportSheet>,
+    pub layout: Option<FormLayout>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,15 +531,7 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         .filter(|n| n.is_element() && n.tag_name().name() == "title")
         .filter_map(|n| n.text().map(str::to_string))
         .last();
-    let title = set_title.or_else(|| {
-        ws_children(root, "dd")
-            .next()
-            .and_then(|dd| {
-                dd.descendants()
-                    .find(|n| n.is_element() && n.tag_name().name() == "attl")
-            })
-            .and_then(|n| n.text().map(str::to_string))
-    });
+    let title = set_title.or_else(|| dd_title(root));
     let read_only = ws_children(root, "elchs").any(|e| {
         e.descendants().any(|n| {
             n.is_element()
@@ -1103,6 +1099,16 @@ fn pchs_of(
         ),
         applied,
     ))
+}
+
+fn dd_title(root: Node) -> Option<String> {
+    ws_children(root, "dd")
+        .next()
+        .and_then(|dd| {
+            dd.descendants()
+                .find(|n| n.is_element() && n.tag_name().name() == "attl")
+        })
+        .and_then(|n| n.text().map(str::to_string))
 }
 
 pub fn call_without_context_request(
@@ -2177,6 +2183,7 @@ impl<R: RandomSource> Session<R> {
         if !run.items_loaded() {
             let _ = run.items_from(&body);
         }
+        self.form_layout(run);
         Ok(())
     }
 
@@ -2367,8 +2374,57 @@ impl<R: RandomSource> Session<R> {
         command: Option<String>,
         client: bool,
     ) -> Result<usize, SessionError> {
+        self.call_with(run, change, method, params, None, command, client)
+    }
+
+    pub fn form_write_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+        document_mode: Option<&str>,
+    ) -> Result<usize, SessionError> {
+        if let Some(m) = document_mode
+            && !matches!(m, "Write" | "Posting" | "UndoPosting")
+        {
+            return Err(refused(format!("{m}: not a mode of the write of a document")).into());
+        }
+        let count = if document_mode.is_some() { 4 } else { 3 };
+        let method = ServerMethod {
+            name: "controller::write".into(),
+            function: true,
+            params: count,
+            required: count,
+            place: MethodPlace::Server,
+        };
+        let mut mode = crate::value::Structure::new();
+        let mut shown = Vec::new();
+        if let Some(m) = document_mode {
+            mode.insert("РежимЗаписи", Value::String(m.to_string()))
+                .map_err(|e| SessionError::Protocol(e.to_string()))?;
+            shown.push(Value::Structure(mode));
+            shown.push(Value::Bool(crate::write::posting(m)));
+        } else {
+            shown.push(Value::Structure(mode));
+        }
+        shown.push(Value::Bool(false));
+        shown.push(Value::String(String::new()));
+        let raw = crate::write::params_xml(document_mode);
+        self.call_with(run, change, &method, &shown, Some(&raw), None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_with(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+        method: &ServerMethod,
+        params: &[Value],
+        raw: Option<&str>,
+        command: Option<String>,
+        client: bool,
+    ) -> Result<usize, SessionError> {
         let mut warnings = Vec::new();
-        let prepared = self.prepare_call(run, change, method, params, &mut warnings);
+        let prepared = self.prepare_call(run, change, method, params, raw, &mut warnings);
         run.view.warnings.append(&mut warnings);
         let (body, set) = prepared?;
         let outcome = self.send_call(run, method, body, &mut warnings);
@@ -2401,6 +2457,7 @@ impl<R: RandomSource> Session<R> {
         change: &ObjectChange,
         method: &ServerMethod,
         params: &[Value],
+        raw: Option<&str>,
         warnings: &mut Vec<String>,
     ) -> Result<(Vec<u8>, Vec<SetValue>), SessionError> {
         Ok(match method.place {
@@ -2416,13 +2473,23 @@ impl<R: RandomSource> Session<R> {
                     .map(items::Items::elchs)
                     .unwrap_or_default();
                 let dd = run.st.dd.as_ref().map(items::Dd::text);
-                let body = report::call_request_dd(
-                    &run.form,
-                    &method.name,
-                    params,
-                    &format!("{elchs}{pchs}"),
-                    dd.as_deref(),
-                )?;
+                let changes = format!("{elchs}{pchs}");
+                let body = match raw {
+                    Some(raw) => report::call_request_dd_xml(
+                        &run.form,
+                        &method.name,
+                        raw,
+                        &changes,
+                        dd.as_deref(),
+                    )?,
+                    None => report::call_request_dd(
+                        &run.form,
+                        &method.name,
+                        params,
+                        &changes,
+                        dd.as_deref(),
+                    )?,
+                };
                 run.st.journal.clear();
                 if let Some(items) = run.items.as_mut() {
                     items.take_elchs();
@@ -2495,6 +2562,14 @@ impl<R: RandomSource> Session<R> {
                         ));
                     }
                     run.answer_items(&text, warnings);
+                    if !run.view.title_by_code
+                        && let Some(t) = Document::parse(&text)
+                            .ok()
+                            .and_then(|d| dd_title(d.root_element()))
+                    {
+                        run.view.title = Some(t);
+                    }
+                    run.answer_layout(&text);
                 }
                 CallOutcome::Done { ret, changed }
             }

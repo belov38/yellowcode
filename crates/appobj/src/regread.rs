@@ -105,7 +105,9 @@ pub(crate) fn manager_call(
     }
     let reg = Reg::new(app, obj, ru);
     read_right(ex, app, &reg, ru)?;
-    reg.check_shape()?;
+    reg.check_shape_with(
+        reg.def.kind == ObjKind::InformationRegister && ru == "СоздатьМенеджерЗаписи",
+    )?;
     let a = |ex: &mut Execution, i| arg_value(ex, args, i);
     match (reg.def.kind, ru) {
         (ObjKind::InformationRegister, "СрезПоследних" | "СрезПервых") => {
@@ -208,6 +210,10 @@ impl<'a> Reg<'a> {
     }
 
     fn check_shape(&self) -> CallResult<()> {
+        self.check_shape_with(false)
+    }
+
+    fn check_shape_with(&self, attributes: bool) -> CallResult<()> {
         if self.app.model().script != md_model::ScriptVariant::Russian {
             return Err(self.refuse("английский вариант встроенного языка").into());
         }
@@ -235,7 +241,7 @@ impl<'a> Reg<'a> {
         if common {
             return Err(self.refuse("общий реквизит").into());
         }
-        if self.fields(FieldRole::Attribute).next().is_some() {
+        if !attributes && self.fields(FieldRole::Attribute).next().is_some() {
             return Err(self.refuse("реквизиты регистра").into());
         }
         if self.def.kind == ObjKind::InformationRegister {
@@ -1162,6 +1168,7 @@ impl RecordManager {
             .collect();
         fields.extend(reg.fields(FieldRole::Dimension).map(|(i, _)| i));
         fields.extend(reg.fields(FieldRole::Resource).map(|(i, _)| i));
+        fields.extend(reg.fields(FieldRole::Attribute).map(|(i, _)| i));
         let mut values = Vec::with_capacity(fields.len());
         for &i in &fields {
             let f = reg.def.fields.get(i).ok_or_else(|| internal("a field"))?;
@@ -1242,7 +1249,7 @@ impl RecordManager {
         for (slot, &i) in self.fields.iter().enumerate() {
             let f = reg.def.fields.get(i).ok_or_else(|| internal("a field"))?;
             names.push(f.name.clone());
-            if f.role == FieldRole::Resource && f.std.is_none() {
+            if matches!(f.role, FieldRole::Resource | FieldRole::Attribute) && f.std.is_none() {
                 continue;
             }
             let v = match values.get(slot).cloned().unwrap_or(Value::Undefined) {
@@ -1353,30 +1360,23 @@ impl RecordManager {
                 _ => return Err(refuse("замещение не Истина")),
             }
         }
-        if app
-            .modules()
-            .of_object(self.obj, md_model::ModuleKind::RecordSetModule)
-            .is_some()
-            || crate::events::has_write_subscriptions(&app, def, "RecordSet")
-        {
-            return Err(refuse("обработчики записи набора"));
-        }
         if let Some(why) = crate::extensions::write_refusal(&app, def, "RecordSet") {
             return Err(refuse(&why));
         }
         let key = self.key_values();
-        match &*self.read_key.borrow() {
-            Some(read) => {
-                let same = read.len() == key.len()
-                    && read.iter().zip(&key).all(|(a, b)| bsl_vm::ops::equal(a, b));
-                if !same {
-                    return Err(refuse("ключ изменён после чтения"));
-                }
+        if let Some(read) = &*self.read_key.borrow() {
+            let same = read.len() == key.len()
+                && read.iter().zip(&key).all(|(a, b)| bsl_vm::ops::equal(a, b));
+            if !same {
+                return Err(refuse("ключ изменён после чтения"));
             }
-            None if !write => return Err(refuse("запись не прочитана")),
-            None => {}
         }
         let set = crate::recordset::create_set(ex, &app, self.obj)?;
+        if let Value::Object(o) = &set
+            && let Some(rs) = o.as_any().downcast_ref::<crate::recordset::RecordSet>()
+        {
+            rs.core.by_manager.set(true);
+        }
         let filter = ex.get_member(&set, "Отбор")?;
         let values = self.values.borrow().clone();
         for s in self.key_slots() {
@@ -1412,15 +1412,23 @@ impl RecordManager {
                 )?;
             }
         }
-        let mut a = [Arg::Val(Value::Bool(true))];
-        ex.call_method(&set, "Записать", &mut a, false)?;
-        Ok(())
+        crate::recordset::write_set(ex, &set, true)
     }
 }
 
 impl HostObject for RecordManager {
     fn type_id(&self) -> TypeId {
         self.ty
+    }
+
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let m = crate::recordset::indexed_member(self, ex, key)?;
+        self.get(ex, m)
+    }
+
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let m = crate::recordset::indexed_member(self, ex, key)?;
+        self.set(ex, m, v)
     }
 
     fn as_any(&self) -> &dyn Any {

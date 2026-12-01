@@ -191,3 +191,193 @@ pub fn build_cred_req5(
 pub fn cred_blob(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
+
+pub fn cred_from_json(body: &[u8]) -> Result<Vec<u8>, String> {
+    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Vec::new());
+    }
+    let json =
+        crate::json::parse(body).map_err(|e| format!("{} at byte {}", e.message, e.offset))?;
+    let crate::json::Json::Object(members) = json else {
+        return Err(format!("{} instead of an object", json.kind()));
+    };
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut creds = members.iter().filter(|(k, _)| k == "cred");
+    let Some((_, cred)) = creds.next() else {
+        return Err("no cred in the answer".into());
+    };
+    if creds.next().is_some() {
+        return Err("cred is given more than once".into());
+    }
+    let crate::json::Json::String(text) = cred else {
+        return Err(format!("cred is {}, not a string", cred.kind()));
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|e| format!("cred is not base64: {e}"))
+}
+
+pub fn cred_json(blob: &[u8]) -> String {
+    format!("{{\r\n\"cred\": \"{}\"\r\n}}", cred_blob(blob))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Ans2 {
+    pub noise: [u8; 16],
+    pub hash_type: u8,
+    pub salt: Vec<u8>,
+    pub strong: bool,
+}
+
+impl std::fmt::Debug for Ans2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ans2")
+            .field("hash_type", &self.hash_type)
+            .field("salt_len", &self.salt.len())
+            .field("strong", &self.strong)
+            .finish_non_exhaustive()
+    }
+}
+
+fn open_round1(blob: &[u8]) -> Option<Vec<u8>> {
+    if !blob.len().is_multiple_of(16) || blob.len() > MAX_BLOB {
+        return None;
+    }
+    let iv = step_iv(&R1_IV, &R1_INC);
+    let plain = aes_cbc_decrypt(&R1_KEY, &iv, blob);
+    unpad(plain)
+}
+
+const MAX_BLOB: usize = 4096;
+
+fn unpad(mut plain: Vec<u8>) -> Option<Vec<u8>> {
+    let pad = usize::from(*plain.last()?);
+    if pad == 0 || pad > 16 {
+        return None;
+    }
+    plain.truncate(plain.len().saturating_sub(pad));
+    Some(plain)
+}
+
+fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    if rest.len() < n {
+        return None;
+    }
+    let (head, tail) = rest.split_at(n);
+    *rest = tail;
+    Some(head)
+}
+
+fn crc_follows(plain: &[u8], body_len: usize) -> bool {
+    match (plain.get(..body_len), plain.get(body_len..)) {
+        (Some(body), Some(crc)) => crc == crc32_le(body),
+        _ => false,
+    }
+}
+
+pub fn parse_cred_ans2(blob: &[u8]) -> Option<Ans2> {
+    let plain = open_round1(blob)?;
+    let mut rest = plain.as_slice();
+    let noise_len = *take(&mut rest, 1)?.first()?;
+    let noise: [u8; 16] = take(&mut rest, usize::from(noise_len))?.try_into().ok()?;
+    let hash_type = *take(&mut rest, 1)?.first()?;
+    let salt_len = *take(&mut rest, 1)?.first()?;
+    let salt = take(&mut rest, usize::from(salt_len))?.to_vec();
+    let strong = *take(&mut rest, 1)?.first()? != 0;
+    let body_len = plain.len() - rest.len();
+    (rest.len() == 4 && crc_follows(&plain, body_len)).then_some(Ans2 {
+        noise,
+        hash_type,
+        salt,
+        strong,
+    })
+}
+
+pub mod server {
+    use super::*;
+
+    pub fn stored_key(stored_hash: &str) -> [u8; 32] {
+        Sha256::digest(stored_hash.as_bytes()).into()
+    }
+
+    pub fn parse_cred_req1(blob: &[u8]) -> Option<String> {
+        let plain = open_round1(blob)?;
+        let mut rest = plain.as_slice();
+        if take(&mut rest, 1)? != [0x01] || take(&mut rest, 1)? != [0x10] {
+            return None;
+        }
+        take(&mut rest, 16)?;
+        let len: [u8; 4] = take(&mut rest, 4)?.try_into().ok()?;
+        let name = take(&mut rest, usize::try_from(u32::from_le_bytes(len)).ok()?)?;
+        let name = std::str::from_utf8(name).ok()?.to_owned();
+        let body_len = plain.len() - rest.len();
+        (rest.len() == 4 && crc_follows(&plain, body_len)).then_some(name)
+    }
+
+    pub fn build_cred_ans2(
+        noise: &[u8; 16],
+        hash_type: u8,
+        salt: &[u8],
+        strong: bool,
+        pad_tail: &[u8; 16],
+    ) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + 16 + salt.len() + 4);
+        body.push(0x10);
+        body.extend_from_slice(noise);
+        body.push(hash_type);
+        body.push(u8::try_from(salt.len()).unwrap_or(u8::MAX));
+        body.extend_from_slice(salt.get(..usize::from(u8::MAX)).unwrap_or(salt));
+        body.push(u8::from(strong));
+        let crc = crc32_le(&body);
+        body.extend_from_slice(&crc);
+        let iv = step_iv(&R1_IV, &R1_INC);
+        aes_cbc_encrypt(&R1_KEY, &iv, &tail_pad(&body, pad_tail))
+    }
+
+    pub fn open_cred_req3(blob: &[u8], key: &[u8; 32]) -> Option<[u8; 32]> {
+        if blob.len() != 54 || blob.first() != Some(&0x03) || blob.get(1) != Some(&0x30) {
+            return None;
+        }
+        if blob.get(50..) != Some(&crc32_le(blob.get(..50)?)[..]) {
+            return None;
+        }
+        let dec = aes_cbc_decrypt(key, &CRED_IV, blob.get(2..50)?);
+        if dec.last() != Some(&0x10) {
+            return None;
+        }
+        unmask(dec.get(..32)?).try_into().ok()
+    }
+
+    pub fn build_cred_ans4(rc: &[u8; 32], rs: &[u8; 32], pad_tail: &[u8; 16]) -> Vec<u8> {
+        let ers = aes_cbc_encrypt(rc, &CRED_IV, &tail_pad(&unmask(rs), pad_tail));
+        let mut out = Vec::with_capacity(1 + ers.len() + 1 + 4);
+        out.push(0x30);
+        out.extend_from_slice(&ers);
+        out.push(0x30);
+        let crc = crc32_le(&out);
+        out.extend_from_slice(&crc);
+        out
+    }
+
+    pub fn open_cred_req5(blob: &[u8], rs: &[u8; 32]) -> Option<String> {
+        if !blob.len().is_multiple_of(16) || blob.len() > MAX_BLOB {
+            return None;
+        }
+        let mut iv_rev = CRED_IV;
+        iv_rev.reverse();
+        let plain = unpad(aes_cbc_decrypt(rs, &iv_rev, blob))?;
+        let mut rest = plain.as_slice();
+        if take(&mut rest, 1)? != [0x20] {
+            return None;
+        }
+        take(&mut rest, 32)?;
+        let len: [u8; 4] = take(&mut rest, 4)?.try_into().ok()?;
+        let password = take(&mut rest, usize::try_from(u32::from_le_bytes(len)).ok()?)?;
+        let password = std::str::from_utf8(password).ok()?.to_owned();
+        let body_len = plain.len() - rest.len();
+        (rest.len() == 4 && crc_follows(&plain, body_len)).then_some(password)
+    }
+}

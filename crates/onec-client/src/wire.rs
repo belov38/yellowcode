@@ -20,6 +20,16 @@ pub trait Wire: Send {
         self.exchange(method, path, headers, body)
     }
 
+    fn exchange_call(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<Response, SessionError> {
+        self.exchange_once(method, path, headers, body)
+    }
+
     fn set_answer_timeout(&mut self, _timeout: Option<std::time::Duration>) {}
 
     fn set_version(&mut self, _build: &str) {}
@@ -80,6 +90,16 @@ impl<W: Wire + ?Sized> Wire for Box<W> {
         body: &[u8],
     ) -> Result<Response, SessionError> {
         (**self).exchange_once(method, path, headers, body)
+    }
+
+    fn exchange_call(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<Response, SessionError> {
+        (**self).exchange_call(method, path, headers, body)
     }
 
     fn set_version(&mut self, build: &str) {

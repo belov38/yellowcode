@@ -197,3 +197,161 @@ pub(super) fn changes(
     }
     Ok(out)
 }
+
+pub(super) fn kept_changes(ex: &mut Execution) {
+    let Some(d) = host_data(ex) else {
+        return;
+    };
+    let values: Vec<((usize, usize), VmValue)> = d
+        .attr_values
+        .iter()
+        .filter(|(_, _, v)| planner::is_planner(v))
+        .map(|(at, _, v)| (*at, v.clone()))
+        .collect();
+    let bridge = d.bridge.clone();
+    for ((k, place), v) in values {
+        let Some(form) = bridge.borrow().form_id_at(k) else {
+            continue;
+        };
+        let key = (form, place);
+        let kept = if planner::is_changed(&v) {
+            match planner::write(ex, &v, planner::ANSWER_PREFIXES) {
+                Ok(Some(xml)) => Some(format!("<uo:v>{xml}</uo:v>")),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(d) = host_data(ex) {
+            d.planners.retain(|(k, _)| *k != key);
+            if let Some(raw) = kept {
+                d.planners.push((key, raw));
+            }
+        }
+    }
+}
+
+pub(super) fn kept_raw(
+    ex: &mut Execution,
+    bridge: &Shared,
+    k: usize,
+    place: usize,
+) -> Option<String> {
+    let form = bridge.borrow().form_id_at(k)?;
+    host_data(ex)?
+        .planners
+        .iter()
+        .find(|(key, _)| key.0 == form && key.1 == place)
+        .map(|(_, raw)| raw.clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandardCommand {
+    Back,
+    Today,
+    Forward,
+}
+
+impl StandardCommand {
+    pub(crate) fn of(name: &str) -> Option<StandardCommand> {
+        match name {
+            "Back" => Some(StandardCommand::Back),
+            "Today" => Some(StandardCommand::Today),
+            "Forward" => Some(StandardCommand::Forward),
+            _ => None,
+        }
+    }
+}
+
+fn date_of(ex: &mut Execution, v: &VmValue, name: &str) -> Result<bsl_prim::BslDate, Exception> {
+    match ex.get_member(v, name)? {
+        VmValue::Date(d) => Ok(d),
+        _ => Err(not_here(ex, &format!("{name} of a period that is no date"))),
+    }
+}
+
+fn moved(
+    ex: &mut Execution,
+    periods: &VmValue,
+    command: StandardCommand,
+    today: bsl_prim::BslDate,
+) -> Result<Vec<(bsl_prim::BslDate, bsl_prim::BslDate)>, Exception> {
+    let count = match ex.call_method(periods, "Количество", &mut [], true)? {
+        VmValue::Number(n) => n.to_i64().unwrap_or(0),
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    for i in 0..count {
+        let p = ex.call_method(periods, "Получить", &mut [Arg::Val(VmValue::from(i))], true)?;
+        let (begin, end) = (date_of(ex, &p, "Начало")?, date_of(ex, &p, "Конец")?);
+        let length = end.sub_date(begin).add(&Number::from_i64(1));
+        let start = match command {
+            StandardCommand::Back => begin.add_seconds(&Number::from_i64(0).sub(&length)),
+            StandardCommand::Forward => begin.add_seconds(&length),
+            StandardCommand::Today => {
+                let d = today.parts();
+                bsl_prim::BslDate::from_parts(d.year, d.month, d.day, 0, 0, 0).unwrap_or(today)
+            }
+        };
+        let last = start.add_seconds(&length.sub(&Number::from_i64(1)));
+        out.push((start, last));
+    }
+    Ok(out)
+}
+
+fn fill(
+    ex: &mut Execution,
+    periods: &VmValue,
+    with: &[(bsl_prim::BslDate, bsl_prim::BslDate)],
+) -> Result<(), Exception> {
+    ex.call_method(periods, "Очистить", &mut [], false)?;
+    for (b, e) in with {
+        ex.call_method(
+            periods,
+            "Добавить",
+            &mut [Arg::Val(VmValue::Date(*b)), Arg::Val(VmValue::Date(*e))],
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn standard_command(
+    ex: &mut Execution,
+    inst: &bsl_vm::ModuleInstanceRef,
+    main: &VmValue,
+    attr: &str,
+    item: VmValue,
+    handler: &str,
+    command: StandardCommand,
+) -> Result<VmValue, Exception> {
+    let planner = ex.get_member(main, attr)?;
+    let periods = ex.get_member(&planner, "ТекущиеПериодыОтображения")?;
+    let today = match ex.call_global("ТекущаяДата", &mut [])? {
+        VmValue::Date(d) => d,
+        _ => bsl_prim::BslDate::EMPTY,
+    };
+    let new = moved(ex, &periods, command, today)?;
+    let standard = bsl_vm::Place::temp(VmValue::Bool(true));
+    let mut result = VmValue::Undefined;
+    if !handler.is_empty() {
+        let given = ex.construct_by_name("Планировщик", &mut [])?;
+        let given = ex.get_member(&given, "ТекущиеПериодыОтображения")?;
+        fill(ex, &given, &new)?;
+        let params = inst
+            .module()
+            .method(handler)
+            .map_or(0, |(_, m)| m.params.len());
+        let mut args: Vec<Arg> = vec![
+            Arg::Val(item),
+            Arg::Val(given),
+            Arg::Place(standard.clone()),
+        ];
+        args.truncate(params);
+        result = ex.call(inst, handler, &mut args)?;
+    }
+    if matches!(standard.temp_value(), Some(VmValue::Bool(true))) {
+        fill(ex, &periods, &new)?;
+    }
+    Ok(result)
+}

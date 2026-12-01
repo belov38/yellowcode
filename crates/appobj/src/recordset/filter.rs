@@ -102,6 +102,20 @@ impl FilterItem {
         Ok(Value::Undefined)
     }
 
+    fn unset_value(&self, ex: &mut Execution) -> CallResult<Value> {
+        let cols = self.core.cols()?;
+        let col = cols
+            .get(self.col)
+            .ok_or_else(|| internal("no column of the filter"))?;
+        let single = self.core.field(col).filter(|f| f.types.single().is_some());
+        let Some(f) = single else {
+            return Err(self
+                .refusal("Значение: элемент не устанавливали, составной тип")
+                .into());
+        };
+        crate::values::typedesc::cast_to_field(&self.core.app, ex, f, Value::Undefined)
+    }
+
     fn cast(&self, ex: &mut Execution, value: Value) -> CallResult<Value> {
         let cols = self.core.cols()?;
         let col = cols
@@ -144,7 +158,7 @@ impl HostObject for FilterItem {
             }
             Some((false, "Значение", _)) => match self.state.borrow().value.clone() {
                 Some(v) => Ok(v),
-                None => Err(self.refusal("Значение: элемент не устанавливали").into()),
+                None => self.unset_value(ex),
             },
             Some((false, "ТипЗначения", _)) => {
                 let cols = self.core.cols()?;

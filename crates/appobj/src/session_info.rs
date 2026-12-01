@@ -18,15 +18,19 @@ impl HostObject for SessionInfo {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _: &mut Execution, member: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, member: MemberId) -> CallResult<Value> {
         let property = catalog()
             .types()
             .get(usize::from(self.ty.0))
             .and_then(|t| t.properties.get(member.0 as usize));
         match property.map(|p| p.name_en.as_str()) {
+            Some("SessionStarted") => session_started(ex),
+            Some("SessionNumber" | "ConnectionNumber") => number(ex, &mut []),
+            Some("ComputerName") if self.app == AppKind::HttpService => Ok(Value::from("")),
             Some("ApplicationName") => match self.app {
                 AppKind::HttpService => Ok(Value::from("HTTPServiceConnection")),
                 AppKind::BackgroundJob => Ok(Value::from("BackgroundJob")),
+                AppKind::ThinClient => Ok(Value::from("1CV8C")),
                 AppKind::Cli => Err(HostError::not_implemented(
                     "InfoBaseSession",
                     "ApplicationName (CLI)",
@@ -59,7 +63,7 @@ impl HostObject for SessionInfo {
 
 fn background_job(ex: &mut Execution, app: AppKind) -> CallResult<Value> {
     match app {
-        AppKind::HttpService => Ok(Value::Undefined),
+        AppKind::HttpService | AppKind::ThinClient => Ok(Value::Undefined),
         AppKind::BackgroundJob => match call_ctx(ex).and_then(|c| c.sess.job.clone()) {
             Some(r) => crate::bgjobs::object::job_value(&r),
             None => Err(HostError::not_implemented("InfoBaseSession", "GetBackgroundJob").into()),
@@ -92,7 +96,35 @@ fn run_mode(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
             "ТекущийРежимЗапуска (CLI)",
         )
         .into()),
+        AppKind::ThinClient => Err(HostError::not_implemented(
+            "Глобальный контекст",
+            "ТекущийРежимЗапуска (тонкий клиент)",
+        )
+        .into()),
     }
+}
+
+fn session_started(ex: &mut Execution) -> CallResult<Value> {
+    let started = call_ctx(ex).ok_or_else(outside_call)?.sess.started_at();
+    if started == bsl_prim::BslDate::EMPTY {
+        return Err(HostError::not_implemented(
+            "InfoBaseSession",
+            "SessionStarted (момент начала сеанса не задан)",
+        )
+        .into());
+    }
+    let (Value::Date(local), Value::Date(utc)) = (
+        ex.call_global("ТекущаяДата", &mut [])?,
+        ex.call_global("ТекущаяУниверсальнаяДата", &mut [])?,
+    ) else {
+        return Err(HostError::text("internal: ТекущаяДата", "internal: CurrentDate").into());
+    };
+    let offset = local.whole_seconds() - utc.whole_seconds();
+    Ok(Value::Date(
+        started
+            .trunc_seconds()
+            .add_seconds(&bsl_prim::Number::from_i64(offset)),
+    ))
 }
 
 fn refused(name: &str, what: &str) -> HostError {

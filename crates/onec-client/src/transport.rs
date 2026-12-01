@@ -39,6 +39,8 @@ pub enum TransportError {
     TooLarge(&'static str, usize),
     #[error("{}", timeout_text(*.0))]
     Timeout(u64),
+    #[error(transparent)]
+    NotSent(Box<TransportError>),
 }
 
 pub(crate) fn timeout_text(seconds: u64) -> String {
@@ -220,7 +222,11 @@ impl HttpTransport {
     }
 
     fn read_answer(&self, conn: &mut BufReader<Stream>) -> Result<Response, TransportError> {
-        read_response(conn).map_err(|e| match e {
+        self.timed(read_response(conn))
+    }
+
+    fn timed<T>(&self, r: Result<T, TransportError>) -> Result<T, TransportError> {
+        r.map_err(|e| match e {
             TransportError::Io(e) => match waited(&e, self.answer_timeout) {
                 Some(s) => TransportError::Timeout(s),
                 None => TransportError::Io(e),
@@ -240,11 +246,14 @@ impl HttpTransport {
         let had_conn = self.conn.is_some();
         match self.send_and_read(&req) {
             Ok(r) => Ok(r),
-            Err(TransportError::Io(_)) | Err(TransportError::Malformed(_)) if had_conn => {
+            Err(Failed {
+                error: TransportError::Io(_),
+                answered: false,
+            }) if had_conn => {
                 self.conn = None;
-                self.send_and_read(&req)
+                self.send_and_read(&req).map_err(|f| f.error)
             }
-            Err(e) => Err(e),
+            Err(f) => Err(f.error),
         }
     }
 
@@ -257,7 +266,9 @@ impl HttpTransport {
     ) -> Result<Response, TransportError> {
         let req = self.request_bytes(method, path, headers, body);
         self.conn = None;
-        let mut conn = self.connect()?;
+        let mut conn = self
+            .connect()
+            .map_err(|e| TransportError::NotSent(Box::new(e)))?;
         conn.get_mut().write_all(&req)?;
         conn.get_mut().flush()?;
         let resp = self.read_answer(&mut conn)?;
@@ -286,26 +297,55 @@ impl HttpTransport {
         req
     }
 
-    fn send_and_read(&mut self, req: &[u8]) -> Result<Response, TransportError> {
+    fn send_and_read(&mut self, req: &[u8]) -> Result<Response, Failed> {
         let mut conn = match self.conn.take() {
             Some(c) => c,
-            None => self.connect()?,
+            None => self.connect().map_err(Failed::unanswered)?,
         };
-        let result = conn
+        let sent = conn
             .get_mut()
             .write_all(req)
-            .and_then(|()| conn.get_mut().flush())
-            .map_err(TransportError::Io)
-            .and_then(|()| self.read_answer(&mut conn));
-        self.conn = Some(conn);
-        let result = match result {
-            Err(TransportError::Io(e)) => Err(tls::classify(e, &self.base.host)),
-            other => other,
+            .and_then(|()| conn.get_mut().flush());
+        let result = match sent {
+            Err(e) => Err(Failed::unanswered(TransportError::Io(e))),
+            Ok(()) => {
+                match self.timed(conn.fill_buf().map(|b| !b.is_empty()).map_err(Into::into)) {
+                    Err(e) => Err(Failed::unanswered(e)),
+                    Ok(false) => Err(Failed::unanswered(TransportError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed before an answer",
+                    )))),
+                    Ok(true) => self.read_answer(&mut conn).map_err(|error| Failed {
+                        error,
+                        answered: true,
+                    }),
+                }
+            }
         };
-        if let Err(TransportError::Tls(_) | TransportError::Timeout(_)) = result {
-            self.conn = None;
+        if result.is_ok() {
+            self.conn = Some(conn);
         }
-        result
+        result.map_err(|f| match f.error {
+            TransportError::Io(e) => Failed {
+                error: tls::classify(e, &self.base.host),
+                ..f
+            },
+            _ => f,
+        })
+    }
+}
+
+struct Failed {
+    error: TransportError,
+    answered: bool,
+}
+
+impl Failed {
+    fn unanswered(error: TransportError) -> Self {
+        Self {
+            error,
+            answered: false,
+        }
     }
 }
 
@@ -313,13 +353,10 @@ fn read_response<R: BufRead>(r: &mut R) -> Result<Response, TransportError> {
     let mut head = Vec::new();
     loop {
         let before = head.len();
-        if r.read_until(b'\n', &mut head)? == 0 {
+        if read_line_within(r, &mut head, MAX_HEAD, "head")? == 0 {
             return Err(TransportError::Malformed(
                 "connection closed before headers".to_string(),
             ));
-        }
-        if head.len() > MAX_HEAD {
-            return Err(TransportError::TooLarge("head", MAX_HEAD));
         }
         if head[before..].iter().all(|&b| b == b'\r' || b == b'\n')
             && head[before..].contains(&b'\n')
@@ -381,24 +418,55 @@ fn read_response<R: BufRead>(r: &mut R) -> Result<Response, TransportError> {
     })
 }
 
+fn read_line_within<R: BufRead>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    limit: usize,
+    what: &'static str,
+) -> Result<usize, TransportError> {
+    let room = limit.saturating_sub(buf.len()).saturating_add(1);
+    let n = r.by_ref().take(room as u64).read_until(b'\n', buf)?;
+    if buf.len() > limit {
+        return Err(TransportError::TooLarge(what, limit));
+    }
+    Ok(n)
+}
+
 fn read_chunked<R: BufRead>(r: &mut R) -> Result<Vec<u8>, TransportError> {
     let mut body = Vec::new();
     loop {
-        let mut line = String::new();
-        r.read_line(&mut line)?;
+        let mut line = Vec::new();
+        read_line_within(r, &mut line, MAX_HEAD, "chunk size line")?;
+        if !line.ends_with(b"\r\n") {
+            return Err(TransportError::Malformed(
+                "chunk size line without CRLF".to_string(),
+            ));
+        }
+        let line = String::from_utf8_lossy(&line);
         let size_hex = line.trim().split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| TransportError::Malformed(format!("bad chunk size: {size_hex:?}")))?;
         if size == 0 {
+            let mut trailer = Vec::new();
             loop {
-                let mut t = String::new();
-                if r.read_line(&mut t)? == 0 || t == "\r\n" || t == "\n" {
+                let before = trailer.len();
+                if read_line_within(r, &mut trailer, MAX_HEAD, "trailer")? == 0 {
+                    return Err(TransportError::Malformed(
+                        "chunked body ends before its last line".to_string(),
+                    ));
+                }
+                if !trailer.ends_with(b"\r\n") {
+                    return Err(TransportError::Malformed(
+                        "trailer line without CRLF".to_string(),
+                    ));
+                }
+                if trailer[before..] == *b"\r\n" {
                     break;
                 }
             }
             break;
         }
-        if body.len() + size > MAX_RESPONSE_BODY {
+        if size > MAX_RESPONSE_BODY - body.len() {
             return Err(TransportError::TooLarge("body", MAX_RESPONSE_BODY));
         }
         let mut chunk = vec![0u8; size];
@@ -406,6 +474,11 @@ fn read_chunked<R: BufRead>(r: &mut R) -> Result<Vec<u8>, TransportError> {
         body.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
         r.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(TransportError::Malformed(
+                "no CRLF after the data of a chunk".to_string(),
+            ));
+        }
     }
     Ok(body)
 }

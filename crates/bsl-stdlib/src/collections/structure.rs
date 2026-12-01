@@ -359,9 +359,15 @@ impl Structure {
 
     fn insert(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<()> {
         let key = arg_str(ex, args.first())?;
-        if !is_name(key.units()) {
+        let trimmed = bsl_lib::trim::trim(key.units());
+        if !is_name(trimmed) {
             return Err(HostError::key(msg::BAD_KEY).into());
         }
+        let key = if trimmed.len() == key.units().len() {
+            key.clone()
+        } else {
+            Str::from_units(trimmed)
+        };
         let v = arg_value(ex, args.get(1))?;
         reserve_values(ex, self.len() as u64 + 1)?;
         let old = self.fields.borrow_mut().insert(key, v);
@@ -371,10 +377,10 @@ impl Structure {
 
     fn property(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         let key = arg_str(ex, args.first())?;
+        let key = named_key(key.units())?;
         let found = {
             let f = self.fields.borrow();
-            f.find_units(key.units())
-                .map(|i| f.entries[i].value.clone())
+            f.find_units(key).map(|i| f.entries[i].value.clone())
         };
         if let Some(Arg::Place(p)) = args.get(1) {
             p.set(ex, found.clone().unwrap_or_default())?;
@@ -384,9 +390,10 @@ impl Structure {
 
     fn delete(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<()> {
         let key = arg_str(ex, args.first())?;
+        let key = named_key(key.units())?;
         let removed = {
             let mut f = self.fields.borrow_mut();
-            match f.find_units(key.units()) {
+            match f.find_units(key) {
                 Some(i) => f.remove(i),
                 None => None,
             }
@@ -398,10 +405,7 @@ impl Structure {
     fn slot(&self, ex: &mut Execution, key: &Value) -> CallResult<usize> {
         let found = match key {
             Value::String(s) => self.fields.borrow().find_units(s.units()),
-            other => {
-                let s = ex.present(other)?;
-                self.fields.borrow().find_units(s.units())
-            }
+            _ => return Err(HostError::key("bsl:IDS_RTE_NOTINDEXED").into()),
         };
         match found {
             Some(i) => Ok(i),
@@ -705,6 +709,15 @@ impl bsl_vm::SessionObject for SessionStructure {
     }
 }
 
+fn named_key(units: &[u16]) -> CallResult<&[u16]> {
+    let key = bsl_lib::trim::trim(units);
+    if is_name(key) {
+        Ok(key)
+    } else {
+        Err(HostError::key(msg::BAD_KEY).into())
+    }
+}
+
 pub(crate) fn is_name(units: &[u16]) -> bool {
     let mut chars = char::decode_utf16(units.iter().copied());
     let first_ok = match chars.next() {
@@ -735,7 +748,7 @@ pub(super) fn from_keys(ex: &mut Execution, keys: &Str, values: &[Arg]) -> CallR
 }
 
 pub(super) fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let fields = fields_of_args(ex, args, |s| s.is_fixed())?;
+    let fields = fields_of_args(ex, args, |s| s.is_fixed(), false)?;
     Ok(Structure::new_value(fields, false))
 }
 
@@ -743,15 +756,24 @@ pub(super) fn fields_of_args(
     ex: &mut Execution,
     args: &mut [Arg],
     copyable: fn(&Structure) -> bool,
+    fixed: bool,
 ) -> CallResult<Fields> {
+    if args.first().is_none_or(|a| matches!(a, Arg::Omitted)) {
+        return Ok(Fields::default());
+    }
     let first = arg_value(ex, args.first())?;
     match &first {
-        Value::Undefined => Ok(Fields::default()),
         Value::String(keys) => from_keys(ex, keys, args.get(1..).unwrap_or_default()),
-        _ => match Structure::of(&first) {
+        _ if Structure::of(&first).is_some() => match Structure::of(&first) {
             Some(s) if copyable(s) => Ok(s.fields()),
             _ => Err(type_mismatch(1).into()),
         },
+        _ if fixed => Err(type_mismatch(1).into()),
+        Value::Undefined | Value::Null => Ok(Fields::default()),
+        other => {
+            let keys = ex.present(other)?;
+            from_keys(ex, &keys, args.get(1..).unwrap_or_default())
+        }
     }
 }
 

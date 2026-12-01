@@ -152,12 +152,23 @@ impl TableRow {
         }
         Ok(())
     }
-    fn read(&self, ex: &mut Execution, id: u32, retained: u64) -> CallResult<Value> {
-        let cells = self.record.cells.borrow();
-        ex.charge(cells.0.len() as u64)?;
-        match cells.0.iter().find(|(key, _)| *key == id) {
-            Some((_, value)) => clone_cell(ex, value, retained),
-            None => Ok(Value::Undefined),
+    fn read(&self, ex: &mut Execution, column: &ColumnRecord, retained: u64) -> CallResult<Value> {
+        let value = {
+            let cells = self.record.cells.borrow();
+            ex.charge(cells.0.len() as u64)?;
+            match cells.0.iter().find(|(key, _)| *key == column.id) {
+                Some((_, value)) => clone_cell(ex, value, retained)?,
+                None => return Ok(Value::Undefined),
+            }
+        };
+        match unread_instance(ex, column, &value)? {
+            Some(instance) => {
+                self.writable()?;
+                self.state
+                    .keep_instance(ex, &self.record, column.id, &instance)?;
+                Ok(instance)
+            }
+            None => Ok(value),
         }
     }
     fn write(&self, ex: &mut Execution, column: Rc<ColumnRecord>, value: Value) -> CallResult<()> {
@@ -266,7 +277,7 @@ impl HostObject for TableRow {
             m.0.checked_sub(COLUMN_BASE)
                 .and_then(|id| self.state.columns.record(id))
                 .ok_or_else(|| not_implemented(idx("ValueTableRow"), m))?;
-        self.read(ex, column.id, retained)
+        self.read(ex, &column, retained)
     }
     fn set(&self, ex: &mut Execution, m: MemberId, value: Value) -> CallResult<()> {
         ex.charge(self.state.columns.len() as u64)?;
@@ -292,7 +303,7 @@ impl HostObject for TableRow {
                     Ok(Value::Undefined)
                 } else {
                     self.state.check_revision(revision, schema)?;
-                    self.read(ex, column.id, 0)
+                    self.read(ex, &column, 0)
                 }
             }
             _ => Err(not_implemented(idx("ValueTableRow"), m).into()),
@@ -317,7 +328,7 @@ impl HostObject for TableRow {
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         let column = self.state.columns.cell_column(ex, key)?;
-        self.read(ex, column.id, 0)
+        self.read(ex, &column, 0)
     }
     fn index_set(&self, ex: &mut Execution, key: &Value, value: Value) -> CallResult<()> {
         let column = self.state.columns.cell_column(ex, key)?;

@@ -7,3 +7,4 @@ pub mod query;
 pub mod query_output;
 pub mod schema_notes;
 pub mod table;
+pub mod thin;

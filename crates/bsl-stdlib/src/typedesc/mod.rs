@@ -11,6 +11,7 @@ use bsl_vm::{
     SharedValue, TypeId, TypeIdx, TypeImpl, Value,
 };
 pub use cast::cast_value;
+pub(crate) use cast::{lazy_instance, new_instance};
 use qualifiers::Qualifier;
 pub use qualifiers::{
     AllowedLength, AllowedSign, BinaryQualifiers, DateParts, DateQualifiers, NumberQualifiers,

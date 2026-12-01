@@ -66,7 +66,7 @@ impl TableState {
         let live = live.saturating_add(value_bytes(&column_selector));
         ex.reserve(live)?;
         let mut columns = self
-            .search_columns(ex, &column_selector, live)
+            .search_columns(ex, &column_selector, live, false)
             .map_err(|error| {
                 if columns_only && !matches!(column_selector, Value::Undefined | Value::String(_)) {
                     type_mismatch(1).into()

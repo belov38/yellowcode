@@ -54,6 +54,11 @@ pub struct ProcessConfig {
     pub schedule_jobs: Option<Duration>,
 }
 
+enum Principal<'a> {
+    Login(Option<Credentials<'a>>),
+    Session,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProcessError {
     #[error("cannot initialize the application runtime")]
@@ -249,6 +254,13 @@ impl RuntimeProcess {
         context: &NativeContext,
         credentials: Option<Credentials<'_>>,
     ) -> Result<SessionUser, ProcessError> {
+        self.admit_context(context)?;
+        self.directory
+            .authenticate(credentials)
+            .map_err(|_| ProcessError::Unauthorized)
+    }
+
+    fn admit_context(&self, context: &NativeContext) -> Result<(), ProcessError> {
         if context.version != NATIVE_VERSION
             || context.process_id != self.process_id
             || context.epoch != self.epoch
@@ -259,15 +271,30 @@ impl RuntimeProcess {
         if !self.lock().accepting {
             return Err(ProcessError::Stopped);
         }
-        self.directory
-            .authenticate(credentials)
-            .map_err(|_| ProcessError::Unauthorized)
+        Ok(())
     }
 
     pub fn open_session(
         &self,
         context: &NativeContext,
         credentials: Option<Credentials<'_>>,
+    ) -> Result<SessionHandle, ProcessError> {
+        self.open_session_of(context, credentials, AppKind::HttpService)
+    }
+
+    pub fn open_client_session(
+        &self,
+        context: &NativeContext,
+        credentials: Option<Credentials<'_>>,
+    ) -> Result<SessionHandle, ProcessError> {
+        self.open_session_of(context, credentials, AppKind::ThinClient)
+    }
+
+    fn open_session_of(
+        &self,
+        context: &NativeContext,
+        credentials: Option<Credentials<'_>>,
+        app: AppKind,
     ) -> Result<SessionHandle, ProcessError> {
         let user = self.admit(context, credentials)?;
         let number = {
@@ -284,7 +311,7 @@ impl RuntimeProcess {
         let handle = SessionHandle(opaque_id()?);
         let mut execution = None;
         let started = catch_unwind(AssertUnwindSafe(|| {
-            self.initialize_session(&mut execution, user.clone(), number)
+            self.initialize_session(&mut execution, user.clone(), number, app)
         }));
         let cleanup = self.cleanup(&mut execution);
         let disposed = catch_unwind(AssertUnwindSafe(|| drop(execution)));
@@ -321,6 +348,7 @@ impl RuntimeProcess {
         execution: &mut Option<Execution>,
         user: SessionUser,
         number: u32,
+        app: AppKind,
     ) -> Result<SessionState, ProcessError> {
         let mut init_options = self.config.exec.clone();
         init_options.safe_mode_disabled = false;
@@ -332,7 +360,7 @@ impl RuntimeProcess {
         let start = SessionStart {
             user,
             number,
-            app: AppKind::HttpService,
+            app,
             computer: self.config.computer.clone(),
             started_at: self.config.env.now_utc(),
         };
@@ -353,48 +381,83 @@ impl RuntimeProcess {
         self.call_as(
             context,
             handle,
-            credentials,
-            RightTarget::HttpMethod {
+            Principal::Login(credentials),
+            Some(RightTarget::HttpMethod {
                 service: method.service,
                 template: method.template,
                 method: method.method,
-            },
+            }),
             reuse,
             run,
         )
+    }
+
+    pub fn client_call<T: Send>(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+        run: impl FnOnce(&Application, &mut Execution) -> Result<T, ProcessError>,
+    ) -> Result<T, ProcessError> {
+        self.call_as(context, handle, Principal::Session, None, Reuse::Keep, run)
+    }
+
+    pub fn close_client_session(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+    ) -> Result<(), ProcessError> {
+        self.admit_context(context)?;
+        let mut sessions = self.lock();
+        let removed = sessions.slots.remove(&handle).ok_or(ProcessError::Gone)?;
+        drop(sessions);
+        drop(removed);
+        Ok(())
     }
 
     fn call_as<T: Send>(
         &self,
         context: &NativeContext,
         handle: SessionHandle,
-        credentials: Option<Credentials<'_>>,
-        target: RightTarget<'_>,
+        principal: Principal<'_>,
+        target: Option<RightTarget<'_>>,
         reuse: Reuse,
         run: impl FnOnce(&Application, &mut Execution) -> Result<T, ProcessError>,
     ) -> Result<T, ProcessError> {
-        let user = self.admit(context, credentials)?;
-        let (state, number) = {
+        let login = match principal {
+            Principal::Login(credentials) => Some(self.admit(context, credentials)?),
+            Principal::Session => {
+                self.admit_context(context)?;
+                None
+            }
+        };
+        let (state, number, user) = {
             let mut sessions = self.lock();
             if !sessions.accepting {
                 return Err(ProcessError::Stopped);
             }
             let slot = sessions.slots.get_mut(&handle).ok_or(ProcessError::Gone)?;
-            if slot.user != user {
+            if login.as_ref().is_some_and(|u| slot.user != *u) {
                 return Err(ProcessError::Unauthorized);
             }
+            let user = login.unwrap_or_else(|| slot.user.clone());
             if slot.state.is_some() && slot.last_used.elapsed() >= self.config.idle_timeout {
                 let removed = sessions.slots.remove(&handle);
                 drop(sessions);
                 drop(removed);
                 return Err(ProcessError::Gone);
             }
-            let use_right =
-                md_model::parts::Right::from_name("Use").ok_or(ProcessError::Internal)?;
-            if !self.app.has_right(&user, target, Right(use_right)) {
-                return Err(ProcessError::Forbidden);
+            if let Some(target) = target {
+                let use_right =
+                    md_model::parts::Right::from_name("Use").ok_or(ProcessError::Internal)?;
+                if !self.app.has_right(&user, target, Right(use_right)) {
+                    return Err(ProcessError::Forbidden);
+                }
             }
-            (slot.state.take().ok_or(ProcessError::Busy)?, slot.number)
+            (
+                slot.state.take().ok_or(ProcessError::Busy)?,
+                slot.number,
+                user,
+            )
         };
         let mut execution = None;
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -581,8 +644,8 @@ impl RuntimeProcess {
                 return match self.call_as(
                     context,
                     handle,
-                    credentials,
-                    RightTarget::Object(op.id),
+                    Principal::Login(credentials),
+                    Some(RightTarget::Object(op.id)),
                     reuse,
                     |_, _| Ok(()),
                 ) {
@@ -605,8 +668,8 @@ impl RuntimeProcess {
         let result = self.call_as(
             context,
             handle,
-            credentials,
-            RightTarget::Object(op.id),
+            Principal::Login(credentials),
+            Some(RightTarget::Object(op.id)),
             reuse,
             |app, ex| {
                 if let Err(refusal) = ws::admit_operation(op) {
@@ -709,6 +772,18 @@ impl RuntimeProcess {
         drop(sessions);
         drop(removed);
         Ok(())
+    }
+
+    pub fn has_users(&self) -> bool {
+        self.directory.has_users()
+    }
+
+    pub fn login_record(&self, name: &str) -> Option<crate::users::LoginRecord> {
+        self.directory.login_record(name)
+    }
+
+    pub fn session_number(&self, handle: SessionHandle) -> Option<u32> {
+        self.lock().slots.get(&handle).map(|s| s.number)
     }
 
     pub fn expire_idle(&self) -> usize {

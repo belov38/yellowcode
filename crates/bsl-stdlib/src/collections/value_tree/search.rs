@@ -133,9 +133,16 @@ impl<'a> Query<'a> {
         &self,
         ex: &mut Execution,
         key: &Value,
+        param: usize,
     ) -> CallResult<Rc<ColumnRecord>> {
         let live = self.reserve(ex, 0)?;
-        if matches!(key, Value::String(_) | Value::Number(_)) {
+        if let Value::String(name) = key {
+            return match self.rows.state.columns.named_cell_column(ex, name)? {
+                Some(column) => Ok(column),
+                None => Err(super::super::columns::column_not_in_collection_at(param).into()),
+            };
+        }
+        if matches!(key, Value::Number(_)) {
             return column(&self.rows.state, ex, key, live);
         }
         let text = crate::present::present_for_collection(ex, key, live)?;
@@ -222,7 +229,7 @@ fn column(
             .saturating_add(2048),
     )?;
     let _guard = crate::present::CollectionPresentationGuard::enter(live);
-    state.columns.cell_column(ex, key)
+    state.columns.listed_column(ex, key)
 }
 fn columns(
     state: &TreeState,
@@ -248,6 +255,9 @@ fn columns(
     ex.reserve(live)?;
     let mut result = vec_with_capacity(ex, count)?;
     for units in name.units().split(|u| *u == u16::from(b',')) {
+        if units.is_empty() {
+            continue;
+        }
         let blank = |u: &u16| matches!(*u, 9 | 10 | 13 | 32);
         let first = units.iter().position(|u| !blank(u)).unwrap_or(units.len());
         let end = units
@@ -265,6 +275,9 @@ fn columns(
             &Value::String(Str::from_units(units)),
             live,
         )?);
+    }
+    if result.is_empty() {
+        return Err(HostError::not_implemented("ДеревоЗначений", "СписокКолонокИзЗапятых").into());
     }
     Ok(result)
 }
@@ -286,7 +299,7 @@ impl TreeRows {
         while let Some(node) = walk.next(ex, &self.state)? {
             for column in &columns {
                 let value = q.cell(ex, &node, column.id)?;
-                if q.equal(ex, &value, &q.values[0])? {
+                if q.equal(ex, &value, &q.values[0])? && !super::is_unread(ex, column, &value) {
                     q.reserve(ex, HANDLE_BYTES.saturating_add(value_bytes(&value)))?;
                     return self.state.row(ex, node);
                 }
@@ -331,7 +344,7 @@ impl TreeRows {
             let mut matches = true;
             for (column, (_, needle)) in columns.iter().zip(&pairs) {
                 let value = q.cell(ex, &node, column.id)?;
-                if !q.equal(ex, &value, needle)? {
+                if !q.equal(ex, &value, needle)? || super::is_unread(ex, column, &value) {
                     matches = false;
                     break;
                 }
@@ -350,7 +363,7 @@ impl TreeRows {
         q.extract(ex, 0)?;
         q.extract(ex, 1)?;
         let recursive = q.recursive(ex, 1)?;
-        let column = q.selected_column(ex, &q.values[0])?;
+        let column = q.selected_column(ex, &q.values[0], 1)?;
         q.check()?;
         let mut walk = q.walker(ex, recursive)?;
         let mut sum = Number::from_i64(0);

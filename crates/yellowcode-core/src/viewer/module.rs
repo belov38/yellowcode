@@ -110,6 +110,8 @@ pub fn line_ranges(units: &[u16]) -> Vec<(usize, usize)> {
             i += 1;
             if units.get(i) == Some(&0x0A) {
                 i += 1;
+            } else if units.get(i) == Some(&0x0D) && units.get(i + 1) == Some(&0x0A) {
+                i += 2;
             }
             start = i;
         } else {
@@ -123,22 +125,31 @@ pub fn line_ranges(units: &[u16]) -> Vec<(usize, usize)> {
 }
 
 pub fn split_lines(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut it = text.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        if c == '\n' || c == '\r' {
-            out.push(text.get(start..i).unwrap_or_default());
-            if c == '\r'
-                && let Some(&(_, '\n')) = it.peek()
-            {
-                it.next();
-            }
-            start = it.peek().map_or(text.len(), |&(j, _)| j);
+    let mut i = 0usize;
+    while i < b.len() {
+        let len = break_len(b, i);
+        if len == 0 {
+            i += 1;
+            continue;
         }
+        out.push(text.get(start..i).unwrap_or_default());
+        i += len;
+        start = i;
     }
     if start < text.len() {
         out.push(text.get(start..).unwrap_or_default());
     }
     out
+}
+
+pub(crate) fn break_len(b: &[u8], i: usize) -> usize {
+    match (b.get(i), b.get(i + 1), b.get(i + 2)) {
+        (Some(b'\r'), Some(b'\r'), Some(b'\n')) => 3,
+        (Some(b'\r'), Some(b'\n'), _) => 2,
+        (Some(b'\n' | b'\r'), _, _) => 1,
+        _ => 0,
+    }
 }

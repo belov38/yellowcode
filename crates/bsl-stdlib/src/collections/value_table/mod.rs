@@ -71,9 +71,71 @@ fn adjust_cell(ex: &mut Execution, td: &Value, value: Value, live: u64) -> CallR
     else {
         return Err(type_mismatch(1).into());
     };
+    if crate::typedesc::lazy_instance(ex, td, &value).is_some() {
+        return Ok(Value::Undefined);
+    }
     Ok(guarded_cast(ex, td, value, live)?)
 }
+fn is_unread(ex: &mut Execution, column: &ColumnRecord, value: &Value) -> bool {
+    if !matches!(value, Value::Undefined) {
+        return false;
+    }
+    let td = column.value_type();
+    td.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<TypeDescription>())
+        .is_some_and(|td| crate::typedesc::lazy_instance(ex, td, value).is_some())
+}
+fn unread_instance(
+    ex: &mut Execution,
+    column: &ColumnRecord,
+    value: &Value,
+) -> CallResult<Option<Value>> {
+    if !matches!(value, Value::Undefined) {
+        return Ok(None);
+    }
+    let td = column.value_type();
+    let Some(td) = td
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<TypeDescription>())
+    else {
+        return Ok(None);
+    };
+    match crate::typedesc::lazy_instance(ex, td, value) {
+        Some(kind) => Ok(Some(crate::typedesc::new_instance(ex, kind)?)),
+        None => Ok(None),
+    }
+}
 impl TableState {
+    fn keep_instance(
+        &self,
+        ex: &mut Execution,
+        record: &RowRecord,
+        id: u32,
+        instance: &Value,
+    ) -> CallResult<()> {
+        let live = self.live(ex)?;
+        ex.reserve(live.saturating_add(value_bytes(instance)))?;
+        let old = {
+            let mut cells = record.cells.borrow_mut();
+            match cells.0.iter_mut().find(|(key, _)| *key == id) {
+                Some((_, cell)) if matches!(cell, Value::Undefined) => {
+                    std::mem::replace(cell, instance.clone())
+                }
+                _ => return Ok(()),
+            }
+        };
+        let before = record.bytes.get();
+        let after = record.calculate_bytes();
+        record.bytes.set(after);
+        self.records_bytes.set(
+            self.records_bytes
+                .get()
+                .saturating_sub(before)
+                .saturating_add(after),
+        );
+        release(vec![old]);
+        Ok(())
+    }
     fn visit_values(
         &self,
         visit: &mut super::retire::Visitor<'_>,

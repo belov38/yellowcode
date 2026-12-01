@@ -3,7 +3,7 @@ use onec_client::{FormTarget, FormView, Session, SessionError};
 pub use super::client::FieldChange;
 use super::client::{
     ClientOptions, ClientState, Coverage, Live, StartMode, change_live, command_live, open_live,
-    write_live,
+    page_live, planner_live, start_live, write_live,
 };
 
 pub struct Opened {
@@ -47,6 +47,15 @@ impl LiveForms {
 
     pub fn set_answers(&mut self, answers: Vec<String>) {
         self.opts.answers.queue = answers;
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        self.opts.start = StartMode::On;
+        self.state = ClientState::new(StartMode::On, self.opts.connection.clone());
+        let session = self.take().map_err(|e| e.to_string())?;
+        let (session, r) = start_live(session, &self.opts, &mut self.state);
+        self.session = Some(session);
+        r
     }
 
     pub fn session_mut(&mut self) -> Option<&mut Session> {
@@ -136,8 +145,51 @@ impl LiveForms {
         r
     }
 
-    pub fn write(&mut self, k: usize) -> Result<(), String> {
-        self.with_live(k, write_live)
+    pub fn planner_command(&mut self, k: usize, item: &str, command: &str) -> Result<(), String> {
+        let Some(command) = super::client::planner_command(command) else {
+            return Err(format!(
+                "the standard command {command} of a planner is not implemented in the replica"
+            ));
+        };
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let r = self.with_live(k, |s, l| {
+            planner_live(s, l, item, command, &opts, &mut state)
+        });
+        self.state = state;
+        r
+    }
+
+    pub fn page(&mut self, k: usize, page: &str) -> Result<(), String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let r = self.with_live(k, |s, l| page_live(s, l, page, &opts, &mut state));
+        self.state = state;
+        r
+    }
+
+    pub fn write(&mut self, k: usize, document: bool) -> Result<(), String> {
+        self.with_live(k, |s, l| write_live(s, l, document))
     }
 
     pub fn view(&self, k: usize) -> Option<FormView> {

@@ -338,6 +338,7 @@ pub(crate) fn std_fields(o: &MdObject, b: &Behavior, cx: &StdCtx<'_>) -> Vec<Fie
                 types: std_type(a, b, cx),
                 usage: Usage::ForFolderAndItem,
                 fill_check,
+                deny_incomplete: false,
                 indexed: false,
             }
         })
@@ -354,6 +355,7 @@ pub(crate) fn line_number_field(script: ScriptVariant, length: u32) -> FieldDef 
         types: TypeSet::number(length, 0, true),
         usage: Usage::ForFolderAndItem,
         fill_check: false,
+        deny_incomplete: false,
         indexed: false,
     }
 }

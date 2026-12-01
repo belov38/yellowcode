@@ -13,6 +13,7 @@ pub mod process;
 mod query;
 pub mod runtime;
 pub mod service;
+pub mod thin;
 pub mod users;
 
 pub use query::{QueryConfig, QueryProcess};

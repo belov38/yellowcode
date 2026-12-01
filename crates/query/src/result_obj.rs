@@ -63,8 +63,8 @@ pub(crate) fn materialized(
         let mut converted = Vec::with_capacity(rows.len());
         for row in rows {
             let mut cells = Vec::with_capacity(cols.len());
-            for q in row.iter().take(cols.len()) {
-                cells.push(values::to_value(ex, host, q)?);
+            for (q, c) in row.iter().zip(cols.iter()) {
+                cells.push(values::to_column_value(ex, host, q, &c.ty)?);
             }
             if cells.len() != cols.len() {
                 return Err(errors::internal("query result row width"));

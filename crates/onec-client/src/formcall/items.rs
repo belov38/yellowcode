@@ -569,6 +569,12 @@ pub(super) struct Items {
 
 const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
 
+const ADDITIONS: [&str; 3] = [
+    "searchStringRepresentationRef",
+    "viewStatusRepresentationRef",
+    "searchControlRef",
+];
+
 pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     let text = xml::value_text(body);
     let doc = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
@@ -600,6 +606,13 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
             }
             if local(&a) == "predefined" {
                 predefined = true;
+                if let Some(r) = a
+                    .children()
+                    .find(|c| c.is_element() && *c != n && ADDITIONS.contains(&local(c)))
+                {
+                    parent = id_of(r, "id");
+                    break;
+                }
             } else if ITEM_TAGS.contains(&local(&a)) && a.attribute("name").is_some() {
                 parent = id_of(a, "id");
                 break;
@@ -967,6 +980,18 @@ impl FormRun {
             .map(|(_, t)| t.clone())
     }
 
+    pub(super) fn answer_layout(&mut self, text: &str) {
+        if let Ok(doc) = roxmltree::Document::parse(text) {
+            let fop = crate::report::fop_of(doc.root_element());
+            if !fop.is_empty() {
+                self.form.fop = fop;
+            }
+        }
+        if let Some(l) = self.view.layout.as_mut() {
+            l.apply_answer(text);
+        }
+    }
+
     pub(super) fn answer_items(&mut self, text: &str, warnings: &mut Vec<String>) {
         let Ok(doc) = roxmltree::Document::parse(text) else {
             return;
@@ -1021,7 +1046,9 @@ impl<R: RandomSource> Session<R> {
             run.events = super::read_form_events(&body).ok();
             run.read_handlers(&body, &mut |id| self.client_module_text(id));
         }
-        run.items_from(&body)
+        run.items_from(&body)?;
+        self.form_layout(run);
+        Ok(())
     }
 }
 

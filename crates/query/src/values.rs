@@ -247,6 +247,28 @@ fn platform_type(ex: &Execution, name: &str) -> CallResult<Value> {
         .map(Value::Type)
         .ok_or_else(|| errors::internal("missing catalog type"))
 }
+pub fn to_column_value(
+    ex: &mut Execution,
+    host: &dyn QueryHost,
+    v: &QValue,
+    ty: &QType,
+) -> CallResult<Value> {
+    if let QValue::Binary(b) = v
+        && !b.is_empty()
+        && ty.others == [Other::TypeDescription]
+        && ty.refs.is_empty()
+    {
+        let storage = bsl_stdlib::value_storage_from_bytes(std::sync::Arc::from(&b[..]));
+        let kept = ex.call_method(&storage, "Получить", &mut [], true);
+        if let Ok(out) = kept
+            && bsl_stdlib::type_description_of(&out).is_some()
+        {
+            return Ok(out);
+        }
+    }
+    to_value(ex, host, v)
+}
+
 pub fn to_value(ex: &mut Execution, host: &dyn QueryHost, v: &QValue) -> CallResult<Value> {
     ex.charge(1)?;
     Ok(match v {

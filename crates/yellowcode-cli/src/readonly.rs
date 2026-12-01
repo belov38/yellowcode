@@ -50,6 +50,7 @@ impl Command {
                     None => Effect::Read,
                 },
             },
+            Command::Server(_) => Effect::Change,
             Command::Remote(command) => match command {
                 remote::Command::Info { .. }
                 | remote::Command::Metadata { .. }

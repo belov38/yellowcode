@@ -679,7 +679,7 @@ const ALL_DIRS: [&str; 19] = [
 ];
 
 fn parse_exports(module: &str, bytes: &[u8], ctx: ExecContext) -> Vec<AppMethodSig> {
-    let src = SourceText::from_utf8(module, bytes);
+    let src = SourceText::from_module_utf8(module, bytes);
     let cat = platform_catalog::catalog();
     let builtins = CatalogBuiltins(cat);
     let out = bsl_syntax::parse(

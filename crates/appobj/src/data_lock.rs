@@ -148,6 +148,8 @@ fn space_key(def: &ObjDef) -> String {
 struct Space {
     text: String,
     key: String,
+    obj: crate::model::ObjId,
+    records: bool,
 }
 
 enum Refused {
@@ -198,7 +200,142 @@ fn parse_space(model: &AppModel, text: &str) -> Result<Space, Refused> {
     Ok(Space {
         text: text.to_owned(),
         key: format!("{}{suffix}", space_key(def)),
+        obj: def.id,
+        records: !suffix.is_empty(),
     })
+}
+
+struct SpaceField<'a> {
+    name: &'a str,
+    types: std::borrow::Cow<'a, crate::model::TypeSet>,
+}
+
+fn space_fields<'a>(app: &'a Application, item: &Item) -> Option<(bool, Vec<SpaceField<'a>>)> {
+    use crate::model::{TypeAtom, TypeSet};
+    let def = app.model().obj(item.space.obj);
+    if item.space.records {
+        return None;
+    }
+    match def.kind {
+        ObjKind::InformationRegister
+            if def.behavior.write_mode == Some(InfoRegWriteMode::Independent) =>
+        {
+            let mut out: Vec<SpaceField<'a>> = def
+                .fields
+                .iter()
+                .filter(|f| f.role == crate::model::FieldRole::Dimension)
+                .map(|f| SpaceField {
+                    name: f.name.as_str(),
+                    types: std::borrow::Cow::Borrowed(&f.types),
+                })
+                .collect();
+            if def
+                .behavior
+                .periodicity
+                .is_some_and(|p| p != crate::model::Periodicity::Nonperiodical)
+            {
+                out.push(SpaceField {
+                    name: "Период",
+                    types: std::borrow::Cow::Owned(TypeSet::of_atom(TypeAtom::Date)),
+                });
+            }
+            Some((true, out))
+        }
+        ObjKind::Catalog | ObjKind::Document => Some((
+            false,
+            vec![SpaceField {
+                name: "Ссылка",
+                types: std::borrow::Cow::Owned(TypeSet::of_atom(TypeAtom::Ref(def.id))),
+            }],
+        )),
+        _ => None,
+    }
+}
+
+fn english(name: &str) -> &str {
+    match name {
+        "Период" => "Period",
+        "Ссылка" => "Ref",
+        _ => name,
+    }
+}
+
+fn fits(app: &Application, types: &crate::model::TypeSet, v: &Value) -> Option<bool> {
+    use crate::model::TypeAtom;
+    let has = |want: fn(&TypeAtom) -> bool| types.atoms.iter().any(want);
+    Some(match v {
+        Value::Undefined => types.atoms.len() > 1 || has(|a| matches!(a, TypeAtom::Undefined)),
+        Value::Null if types.atoms.len() > 1 => return None,
+        Value::Null => has(|a| matches!(a, TypeAtom::Null)),
+        Value::Bool(_) => has(|a| matches!(a, TypeAtom::Bool)),
+        Value::Number(_) => has(|a| matches!(a, TypeAtom::Number)),
+        Value::String(_) => has(|a| matches!(a, TypeAtom::String)),
+        Value::Date(_) => has(|a| matches!(a, TypeAtom::Date)),
+        Value::Object(_) => crate::recordset::accepts_key_value(app, types, v),
+        _ => return None,
+    })
+}
+
+fn check_fields(app: &Application, item: &Item) -> CallResult<()> {
+    let Some((closed, fields)) = space_fields(app, item) else {
+        return Ok(());
+    };
+    let entries = item.entries.borrow().clone();
+    let space = item.space.key.as_str();
+    let refuse = |what: &str| -> bsl_vm::CallError {
+        HostError::not_implemented(ITEM, &format!("Заблокировать: {what}")).into()
+    };
+    let mut unknown = None;
+    let mut wrong: Vec<usize> = Vec::new();
+    for e in &entries {
+        let (Value::String(given), Some(value)) = (&e.field, &e.value) else {
+            continue;
+        };
+        let given = given.to_string_lossy();
+        let folded = fold_name(&given);
+        let Some(at) = fields
+            .iter()
+            .position(|f| fold_name(f.name) == folded || fold_name(english(f.name)) == folded)
+        else {
+            if closed && unknown.is_none() {
+                unknown = Some(given);
+            }
+            continue;
+        };
+        let Some(field) = fields.get(at) else {
+            continue;
+        };
+        match fits(app, &field.types, value) {
+            Some(true) => {}
+            Some(false) => wrong.push(at),
+            None => return Err(refuse("значение поля блокировки")),
+        }
+    }
+    if let Some(name) = unknown {
+        if !wrong.is_empty() {
+            return Err(refuse("неизвестное поле и значение другого типа"));
+        }
+        return Err(use_error(keys::LOCK_FIELD_NOT_FOUND, &[space, &name]).into());
+    }
+    wrong.sort_unstable();
+    wrong.dedup();
+    let dims = fields.iter().filter(|f| f.name != "Период").count();
+    if wrong.iter().filter(|&&i| i < dims).count() > 1 {
+        return Err(refuse("значения другого типа в нескольких измерениях"));
+    }
+    match wrong.first().and_then(|&i| fields.get(i)) {
+        Some(f) => Err(use_error(keys::LOCK_WRONG_VALUE_TYPE, &[space, f.name]).into()),
+        None => Ok(()),
+    }
+}
+
+fn use_error(key: &'static str, args: &[&str]) -> HostError {
+    let mut e = HostError::text(
+        &errors::render(key, args, Lang::Ru),
+        &errors::render(key, args, Lang::En),
+    );
+    e.categories = Some(bsl_vm::CategorySet::of(&[bsl_vm::Category::ScriptUseError]));
+    e
 }
 
 fn mode_value(mode: LockMode) -> Option<Value> {
@@ -301,7 +438,10 @@ impl Item {
             .as_ref()
             .and_then(|n| entries.iter().position(|e| name(e).as_ref() == Some(n)));
         match at.and_then(|i| entries.get_mut(i)) {
-            Some(slot) => *slot = entry,
+            Some(slot) => {
+                slot.value = entry.value;
+                slot.column = entry.column;
+            }
             None => entries.push(entry),
         }
     }
@@ -544,8 +684,11 @@ impl DataLock {
             return Err(l5_text(keys::DATALOCK_OUTSIDE_TRANSACTION).into());
         }
         txn.check().map_err(|e| e.host())?;
-        let wait = self.app.options().lock_timeout;
         let items: Vec<Rc<Item>> = self.items.borrow().clone();
+        for item in &items {
+            check_fields(&self.app, item)?;
+        }
+        let wait = self.app.options().lock_timeout;
         for item in items {
             if txn
                 .lock(self.app.locks(), &item.space.key, item.mode.get(), wait)

@@ -70,15 +70,29 @@ impl TreeRow {
         ex.reserve(crate::present::collection_presentation_live().saturating_add(live))?;
         Ok(live)
     }
-    fn read(&self, ex: &mut Execution, id: u32, extra: u64) -> CallResult<Value> {
+    fn read(&self, ex: &mut Execution, column: &ColumnRecord, extra: u64) -> CallResult<Value> {
         let live = self
             .live(ex, extra)?
             .saturating_add(crate::present::collection_presentation_live());
-        let cells = self.record.cells.borrow();
-        ex.charge(cells.0.len() as u64)?;
-        match cells.0.iter().find(|(key, _)| *key == id) {
-            Some((_, v)) => clone_cell(ex, v, live.saturating_add(value_bytes(v))),
-            None => Ok(Value::Undefined),
+        let value = {
+            let cells = self.record.cells.borrow();
+            ex.charge(cells.0.len() as u64)?;
+            match cells.0.iter().find(|(key, _)| *key == column.id) {
+                Some((_, v)) => clone_cell(ex, v, live.saturating_add(value_bytes(v)))?,
+                None => return Ok(Value::Undefined),
+            }
+        };
+        self.kept(ex, column, value)
+    }
+    fn kept(&self, ex: &mut Execution, column: &ColumnRecord, value: Value) -> CallResult<Value> {
+        match unread_instance(ex, column, &value)? {
+            Some(instance) => {
+                self.record.writable()?;
+                self.state
+                    .keep_instance(ex, &self.record, column.id, &instance)?;
+                Ok(instance)
+            }
+            None => Ok(value),
         }
     }
     fn write(
@@ -241,7 +255,7 @@ impl HostObject for TreeRow {
             Some("Rows") => self.state.rows(ex, Some(self.record.clone())),
             _ => {
                 let column = self.member_column(ex, m)?;
-                self.read(ex, column.id, 0)
+                self.read(ex, &column, 0)
             }
         }
     }
@@ -258,12 +272,15 @@ impl HostObject for TreeRow {
             return self.get(ex, m);
         }
         let column = self.member_column(ex, m)?;
-        let cells = self.record.cells.borrow();
-        ex.charge(cells.0.len() as u64)?;
-        match cells.0.iter().find(|(key, _)| *key == column.id) {
-            Some((_, value)) => clone_cell(ex, value, retained),
-            None => Ok(Value::Undefined),
-        }
+        let value = {
+            let cells = self.record.cells.borrow();
+            ex.charge(cells.0.len() as u64)?;
+            match cells.0.iter().find(|(key, _)| *key == column.id) {
+                Some((_, value)) => clone_cell(ex, value, retained)?,
+                None => return Ok(Value::Undefined),
+            }
+        };
+        self.kept(ex, &column, value)
     }
     fn set(&self, ex: &mut Execution, m: MemberId, value: Value) -> CallResult<()> {
         if matches!(
@@ -295,7 +312,7 @@ impl HostObject for TreeRow {
                     Ok(Value::Undefined)
                 } else {
                     self.state.check_source(rev, schema)?;
-                    self.read(ex, column.id, argument_bytes(ex, args))
+                    self.read(ex, &column, argument_bytes(ex, args))
                 }
             }
             _ => Err(not_implemented(idx("ValueTreeRow"), m).into()),
@@ -320,7 +337,7 @@ impl HostObject for TreeRow {
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         let column = self.indexed_column(ex, key, 0)?;
-        self.read(ex, column.id, value_bytes(key))
+        self.read(ex, &column, value_bytes(key))
     }
     fn index_set(&self, ex: &mut Execution, key: &Value, value: Value) -> CallResult<()> {
         let rev = self.state.revision.get();

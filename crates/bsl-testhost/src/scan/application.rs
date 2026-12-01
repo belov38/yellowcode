@@ -23,7 +23,7 @@ impl ConfigScan {
                 .find(|module| module.kind == application.kind())
             && let Ok(bytes) = std::fs::read(&module.path)
         {
-            let source = SourceText::from_utf8(
+            let source = SourceText::from_module_utf8(
                 &module.name,
                 bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
             );

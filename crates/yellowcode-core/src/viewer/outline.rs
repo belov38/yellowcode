@@ -27,7 +27,7 @@ const CONTEXTS: [ExecContext; 3] = [
 
 pub fn outline(text: &str) -> (Vec<OutlineItem>, Option<String>) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let src = SourceText::from_str("", text);
+    let src = SourceText::from_module_str("", text);
     let mut items: Vec<(u32, OutlineItem)> = Vec::new();
     let mut error = None;
     for ctx in CONTEXTS {

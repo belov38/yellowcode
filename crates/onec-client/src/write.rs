@@ -586,6 +586,15 @@ pub(crate) fn field_value(
                 Decimal::parse(&round_text(d.as_str(), places)).map_err(|e| e.to_string())?,
             )
         }
+        (Input::Value(_), Value::Date(d)) => {
+            let (y, mo, day, h, mi, s) = d.parts();
+            let fitted = match field.ty.date_fraction.as_deref() {
+                Some("Date") => Date::new(y, mo, day, 0, 0, 0),
+                Some("Time") => Date::new(1, 1, 1, h, mi, s),
+                _ => Some(d),
+            };
+            Value::Date(fitted.unwrap_or(d))
+        }
         (_, v) => v,
     };
     qualifiers(&v, &field.ty)?;
@@ -1084,7 +1093,7 @@ pub(crate) struct Plan {
     pub(crate) value_types: Vec<(usize, crate::tabular::TypeDescription)>,
 }
 
-fn params_xml(mode: Option<&str>) -> String {
+pub(crate) fn params_xml(mode: Option<&str>) -> String {
     let flag = |name: &str| {
         format!(
             "<m:param xsi:type=\"v8:Structure\"><v8:Property name=\"{name}\"><v8:Value xsi:type=\"xs:boolean\">\
@@ -1105,9 +1114,13 @@ fn params_xml(mode: Option<&str>) -> String {
              xmlns:d5p1=\"{NS_ENT}\" xsi:type=\"d5p1:DocumentWriteMode\">{m}</v8:Value></v8:Property></m:param>\
              <m:param xsi:type=\"xs:boolean\">{}</m:param><m:param xsi:type=\"xs:boolean\">false</m:param>\
              <m:param xsi:type=\"xs:string\"/>",
-            m == "Posting"
+            posting(m)
         ),
     }
+}
+
+pub(crate) fn posting(mode: &str) -> bool {
+    mode == "Posting"
 }
 
 fn field_slot(data: &FormData, name: &str) -> Option<usize> {
@@ -1164,10 +1177,16 @@ fn document_mode(
         }
         (Kind::Document, WriteMode::Post) => Some("Posting"),
         (Kind::Document, WriteMode::Unpost) => Some("UndoPosting"),
-        (Kind::Document, WriteMode::Default) if posted && marked => Some("UndoPosting"),
-        (Kind::Document, WriteMode::Default) if posted => Some("Posting"),
-        (Kind::Document, WriteMode::Default) => Some("Write"),
+        (Kind::Document, WriteMode::Default) => Some(default_document_mode(posted, marked)),
     })
+}
+
+pub fn default_document_mode(posted: bool, marked: bool) -> &'static str {
+    match (posted, marked) {
+        (true, true) => "UndoPosting",
+        (true, false) => "Posting",
+        (false, _) => "Write",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

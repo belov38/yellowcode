@@ -352,6 +352,7 @@ impl HostObject for MdColl {
                     None => Err(no_field(&name).into()),
                 }
             }
+            Value::Undefined => Err(HostError::key("bsl:IDS_RTE_NOTINDEXED").into()),
             _ => Err(Self::off_bound().into()),
         }
     }

@@ -27,6 +27,7 @@ pub trait Leaves {
 struct Shared {
     leaves: Rc<dyn Leaves>,
     changed: Cell<bool>,
+    periods: RefCell<std::rc::Weak<Coll>>,
 }
 
 enum Slot {
@@ -198,6 +199,14 @@ impl Node {
     fn set_x(&self, xml: &str, x: X) {
         if let Some(i) = self.k.prop(xml) {
             self.put(i, Slot::X(x.renamed(self.k.ns(), xml)));
+        }
+    }
+
+    fn date(&self, ex: &mut Execution, ru: &str) -> Result<BslDate, Exception> {
+        let i = self.k.props().iter().position(|p| p.ru == ru);
+        match i.map(|i| self.get_prop(ex, i)).transpose()? {
+            Some(Value::Date(d)) => Ok(d),
+            _ => Ok(BslDate::EMPTY),
         }
     }
 
@@ -601,6 +610,23 @@ impl HostObject for Coll {
                 self.items.borrow_mut().clear();
                 Value::Undefined
             }
+            "УдалитьНеиспользуемые" if self.c == C::Items => {
+                let periods = self.sh.periods.borrow().upgrade();
+                let mut spans = Vec::new();
+                for n in periods.iter().flat_map(|c| c.items.borrow().clone()) {
+                    spans.push((n.date(ex, "Начало")?, n.date(ex, "Конец")?));
+                }
+                let items = self.items.borrow().clone();
+                let mut kept = Vec::with_capacity(items.len());
+                for n in items {
+                    let (b, e) = (n.date(ex, "Начало")?, n.date(ex, "Конец")?);
+                    if spans.iter().any(|(pb, pe)| b <= *pe && e >= *pb) {
+                        kept.push(n);
+                    }
+                }
+                *self.items.borrow_mut() = kept;
+                Value::Undefined
+            }
             "Удалить" => {
                 let i = self.position(&arg(ex, args, 0)?)?;
                 self.items.borrow_mut().remove(i);
@@ -661,7 +687,15 @@ fn shared(leaves: Rc<dyn Leaves>) -> Rc<Shared> {
     Rc::new(Shared {
         leaves,
         changed: Cell::new(false),
+        periods: RefCell::new(std::rc::Weak::new()),
     })
+}
+
+fn planner_value(p: &Rc<Node>) -> Value {
+    if let Some(c) = p.coll(C::Periods) {
+        *p.sh.periods.borrow_mut() = Rc::downgrade(c);
+    }
+    node_value(p)
 }
 
 pub fn new(leaves: Rc<dyn Leaves>, today: BslDate) -> Value {
@@ -675,7 +709,7 @@ pub fn new(leaves: Rc<dyn Leaves>, today: BslDate) -> Value {
     if let Some(c) = p.coll(C::Periods) {
         c.items.borrow_mut().push(period);
     }
-    node_value(&p)
+    planner_value(&p)
 }
 
 pub fn register(reg: &mut bsl_vm::Registry, leaves: fn() -> Rc<dyn Leaves>) {
@@ -701,7 +735,7 @@ pub fn register(reg: &mut bsl_vm::Registry, leaves: fn() -> Rc<dyn Leaves>) {
 
 pub fn from_xml(leaves: Rc<dyn Leaves>, v: onec_client::roxmltree::Node) -> Value {
     let x = X::from_node(v, true);
-    node_value(&Node::of_xml(K::Planner, &x, &shared(leaves)))
+    planner_value(&Node::of_xml(K::Planner, &x, &shared(leaves)))
 }
 
 pub fn type_guid() -> Option<String> {
@@ -731,6 +765,16 @@ pub fn is_planner(v: &Value) -> bool {
 
 pub fn take_changed(v: &Value) -> bool {
     planner(v).is_some_and(|n| n.sh.changed.replace(false))
+}
+
+pub fn is_changed(v: &Value) -> bool {
+    planner(v).is_some_and(|n| n.sh.changed.get())
+}
+
+pub fn mark_changed(v: &Value) {
+    if let Some(n) = planner(v) {
+        n.sh.changed.set(true);
+    }
 }
 
 pub fn write(ex: &mut Execution, v: &Value, root: Prefixes) -> Result<Option<String>, Exception> {

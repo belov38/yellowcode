@@ -28,18 +28,31 @@ impl SourceText {
         Self::from_utf16(name, units)
     }
 
-    pub fn from_utf16(name: impl Into<String>, units: Vec<u16>) -> SourceText {
-        let mut line_starts = vec![0u32];
-        let mut i = 0usize;
-        while let Some(&c) = units.get(i) {
-            i += 1;
-            if c == 0x0D && units.get(i) == Some(&0x0A) {
-                i += 1;
-                line_starts.push(u32::try_from(i).unwrap_or(u32::MAX));
-            } else if c == 0x0A || c == 0x0D {
-                line_starts.push(u32::try_from(i).unwrap_or(u32::MAX));
-            }
+    pub fn from_module_utf8(name: impl Into<String>, bytes: &[u8]) -> SourceText {
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        let mut units = Vec::with_capacity(bytes.len());
+        if !decode_valid_utf8(bytes, &mut units) {
+            units.clear();
+            units.extend(String::from_utf8_lossy(bytes).encode_utf16());
         }
+        Self::from_module_utf16(name, units)
+    }
+
+    pub fn from_module_str(name: impl Into<String>, text: &str) -> SourceText {
+        Self::from_module_utf16(name, text.encode_utf16().collect())
+    }
+
+    pub fn from_module_utf16(name: impl Into<String>, units: Vec<u16>) -> SourceText {
+        let line_starts = line_starts(&units, true);
+        SourceText {
+            name: name.into(),
+            units,
+            line_starts,
+        }
+    }
+
+    pub fn from_utf16(name: impl Into<String>, units: Vec<u16>) -> SourceText {
+        let line_starts = line_starts(&units, false);
         SourceText {
             name: name.into(),
             units,
@@ -77,7 +90,10 @@ impl SourceText {
         };
         let line = self.units.get(start as usize..end).unwrap_or(&[]);
         match line {
-            [rest @ .., 0x0D, 0x0A] | [rest @ .., 0x0A] | [rest @ .., 0x0D] => rest,
+            [rest @ .., 0x0D, 0x0D, 0x0A]
+            | [rest @ .., 0x0D, 0x0A]
+            | [rest @ .., 0x0A]
+            | [rest @ .., 0x0D] => rest,
             _ => line,
         }
     }
@@ -100,6 +116,27 @@ impl SourceText {
         let start = (span.start as usize).min(end);
         String::from_utf16_lossy(self.units.get(start..end).unwrap_or(&[]))
     }
+}
+
+fn line_starts(units: &[u16], module: bool) -> Vec<u32> {
+    let mut out = vec![0u32];
+    let mut i = 0usize;
+    while let Some(&c) = units.get(i) {
+        i += 1;
+        if c == 0x0D && units.get(i) == Some(&0x0A) {
+            i += 1;
+        } else if module
+            && c == 0x0D
+            && units.get(i) == Some(&0x0D)
+            && units.get(i + 1) == Some(&0x0A)
+        {
+            i += 2;
+        } else if c != 0x0A && c != 0x0D {
+            continue;
+        }
+        out.push(u32::try_from(i).unwrap_or(u32::MAX));
+    }
+    out
 }
 
 fn decode_valid_utf8(b: &[u8], out: &mut Vec<u16>) -> bool {

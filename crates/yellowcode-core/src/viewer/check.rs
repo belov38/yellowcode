@@ -315,7 +315,7 @@ fn check_scanned(
             continue;
         }
         rep.modules += 1;
-        let src = SourceText::from_utf8(mf.name.as_str(), &it.module.source);
+        let src = SourceText::from_module_utf8(mf.name.as_str(), &it.module.source);
         let first = rep.diags.len();
         for ctx in contexts {
             rep.compiles += 1;

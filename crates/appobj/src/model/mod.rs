@@ -55,6 +55,7 @@ pub struct FieldDef {
     pub types: TypeSet,
     pub usage: Usage,
     pub fill_check: bool,
+    pub deny_incomplete: bool,
     pub indexed: bool,
 }
 
@@ -90,6 +91,7 @@ pub struct ObjDef {
     pub name: String,
     pub synonym: LocalString,
     pub object_presentation: LocalString,
+    pub record_presentation: LocalString,
     pub comment: String,
     pub fields: Vec<FieldDef>,
     pub value: Option<FieldDef>,
@@ -156,6 +158,7 @@ impl Ctx<'_> {
             types: self.types(c.type_desc()),
             usage: text(&c.props, "Use").map_or(Usage::ForItem, |t| parse_usage(&t)),
             fill_check: text(&c.props, "FillChecking").is_some_and(|t| t == "ShowError"),
+            deny_incomplete: text(&c.props, "DenyIncompleteValues").is_some_and(|t| t == "true"),
             indexed: text(&c.props, "Indexing").is_some_and(|t| t != "DontIndex"),
         }
     }
@@ -174,6 +177,7 @@ impl Ctx<'_> {
             types: self.types(td),
             usage: Usage::ForItem,
             fill_check: false,
+            deny_incomplete: false,
             indexed: false,
         }
     }
@@ -321,6 +325,10 @@ impl AppModel {
                     Some(Value::LStr(s)) => s.clone(),
                     _ => LocalString::default(),
                 },
+                record_presentation: match o.prop("RecordPresentation") {
+                    Some(Value::LStr(s)) => s.clone(),
+                    _ => LocalString::default(),
+                },
                 comment: o.comment.clone(),
                 fields,
                 value,
@@ -448,6 +456,7 @@ impl AppModel {
             name: String::new(),
             synonym: LocalString::default(),
             object_presentation: LocalString::default(),
+            record_presentation: LocalString::default(),
             comment: String::new(),
             fields: Vec::new(),
             value: None,

@@ -129,6 +129,7 @@ pub struct OpenedForm {
     pub fid: String,
     pub remote_key: String,
     pub fover: Option<String>,
+    pub fop: Vec<(String, String)>,
     pub names: Vec<String>,
     prms: Option<String>,
     dd: Option<String>,
@@ -142,6 +143,7 @@ impl OpenedForm {
             fid: String::new(),
             remote_key: String::new(),
             fover: None,
+            fop: Vec::new(),
             names: Vec::new(),
             prms: None,
             dd: None,
@@ -348,6 +350,20 @@ pub fn read_opened_sheets(
     Ok(out)
 }
 
+pub(crate) fn fop_of(root: roxmltree::Node<'_, '_>) -> Vec<(String, String)> {
+    root.children()
+        .filter(|n| n.tag_name().name() == "fop")
+        .filter_map(|f| {
+            let part = |local: &str| {
+                f.children()
+                    .find(|n| n.tag_name().name() == local)
+                    .map(|n| n.text().unwrap_or("").to_string())
+            };
+            Some((part("name")?, part("value").unwrap_or_default()))
+        })
+        .collect()
+}
+
 pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
     const ANSWER: &str = "logForm/query";
     let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
@@ -360,6 +376,7 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
         let fid = text_req("fid")?;
         let remote_key = text_req("remotekey")?;
         let fover = r.text(NS_WS, "fover")?;
+        let fop = fop_of(r.root);
         let names = r
             .children(NS_WS, "name")
             .into_iter()
@@ -373,6 +390,7 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
             fid,
             remote_key,
             fover,
+            fop,
             names,
             prms: raw("prms")?,
             dd: raw("dd")?,
@@ -464,6 +482,16 @@ pub(crate) fn call_request_dd(
     pchs: &str,
     dd: Option<&str>,
 ) -> Result<Vec<u8>, ReportError> {
+    call_request_dd_xml(form, procedure, &xml::params_xml(params)?, pchs, dd)
+}
+
+pub(crate) fn call_request_dd_xml(
+    form: &OpenedForm,
+    procedure: &str,
+    params: &str,
+    pchs: &str,
+    dd: Option<&str>,
+) -> Result<Vec<u8>, ReportError> {
     if let Some((p, uri)) = form
         .namespaces
         .iter()
@@ -485,13 +513,20 @@ pub(crate) fn call_request_dd(
         xml::escape_text(&form.id),
         xml::escape_text(&form.fid)
     ));
+    for (name, value) in &form.fop {
+        r.push_str(&format!(
+            "<fop><name>{}</name><value>{}</value></fop>",
+            xml::escape_text(name),
+            xml::escape_text(value)
+        ));
+    }
     if let Some(f) = &form.fover {
         r.push_str(&format!("<fover>{}</fover>", xml::escape_text(f)));
     }
     r.push_str(&format!(
         "<prm name=\"{}\">{}</prm>",
         xml::escape_attr(procedure),
-        xml::params_xml(params)?
+        params
     ));
     r.push_str(pchs);
     r.push_str(form.prms.as_deref().unwrap_or(""));

@@ -46,7 +46,7 @@ pub fn blocks_with(text: &str, items: &[OutlineItem], error: Option<&str>) -> Ve
         }
     }
 
-    let src = SourceText::from_str("", text);
+    let src = SourceText::from_module_str("", text);
     let lexed = tokenize(&src);
     let mut stack: Vec<(&'static str, u32)> = Vec::new();
     for t in &lexed.tokens {

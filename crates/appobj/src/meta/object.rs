@@ -640,6 +640,9 @@ impl HostObject for MdRoot {
             Some((true, ru, _)) => match fold(ru).as_str() {
                 "найтипополномуимени" => {
                     let v = arg_value(ex, args, 0)?;
+                    if matches!(v, Value::Undefined) {
+                        return Ok(Value::Undefined);
+                    }
                     let Value::String(s) = &v else {
                         return Err(props::type_mismatch(1).into());
                     };

@@ -53,7 +53,7 @@ fn freeze(ex: &mut Execution, src: &Value) -> Result<Value, Exception> {
 }
 
 pub(super) fn structure_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let fields = fields_of_args(ex, args, |_| true)?;
+    let fields = fields_of_args(ex, args, |_| true, true)?;
     Ok(Structure::new_value(fields, true))
 }
 

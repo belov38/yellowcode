@@ -12,7 +12,7 @@ pub fn cast_value(ex: &mut Execution, td: &TypeDescription, v: Value) -> Result<
     } else if is_point_in_time_only(td) && becomes_empty_point(&v) {
         return crate::values::moment::new_point_in_time(ex, BslDate::EMPTY, &Value::Undefined);
     } else if matches!(v, Value::Undefined) {
-        default(ex, td.types[0])?
+        default(ex, td.types[0], td.types.len() == 1)?
     } else {
         let mut converted = None;
         for t in &td.types {
@@ -23,7 +23,7 @@ pub fn cast_value(ex: &mut Execution, td: &TypeDescription, v: Value) -> Result<
         }
         match converted {
             Some(v) => v,
-            None => default(ex, td.types[0])?,
+            None => default(ex, td.types[0], td.types.len() == 1)?,
         }
     };
     match value {
@@ -148,7 +148,7 @@ fn convert(ex: &mut Execution, t: TypeId, v: &Value) -> Result<Option<Value>, Ex
         _ => None,
     })
 }
-fn default(ex: &mut Execution, t: TypeId) -> Result<Value, Exception> {
+fn default(ex: &mut Execution, t: TypeId, single: bool) -> Result<Value, Exception> {
     let app = ex
         .runtime()
         .types()
@@ -163,12 +163,103 @@ fn default(ex: &mut Execution, t: TypeId) -> Result<Value, Exception> {
         TypeId::DATE => Value::Date(BslDate::EMPTY),
         TypeId::BOOL => Value::Bool(false),
         TypeId::NULL => Value::Null,
+        TypeId::TYPE if single => Value::Type(TypeId::UNDEFINED),
         _ if t == TypeId::of_catalog(crate::collections::types().uuid) => {
             crate::values::new_uuid([0; 16])
         }
         _ if t == TypeId::of_catalog(crate::collections::types().binary) => {
             crate::values::new_binary_data(Vec::new())
         }
-        _ => Value::Undefined,
+        _ => match instance_kind(ex, t).filter(|_| single) {
+            Some(kind) => return new_instance(ex, kind),
+            None => Value::Undefined,
+        },
     })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InstanceKind {
+    Constructed(&'static str),
+    Fixed(&'static str, &'static str),
+    Storage,
+    Refused(&'static str),
+}
+
+pub(crate) fn instance_kind(ex: &mut Execution, t: TypeId) -> Option<InstanceKind> {
+    let idx = ex.runtime().types().catalog_type(t)?;
+    let name = platform_catalog::catalog()
+        .types()
+        .get(usize::from(idx.0))?
+        .name_ru
+        .as_str();
+    Some(match name {
+        "Массив" => InstanceKind::Constructed("Массив"),
+        "Структура" => InstanceKind::Constructed("Структура"),
+        "Соответствие" => InstanceKind::Constructed("Соответствие"),
+        "ТаблицаЗначений" => InstanceKind::Constructed("ТаблицаЗначений"),
+        "СписокЗначений" => InstanceKind::Constructed("СписокЗначений"),
+        "ДеревоЗначений" => InstanceKind::Constructed("ДеревоЗначений"),
+        "ФиксированнаяСтруктура" => {
+            InstanceKind::Constructed("ФиксированнаяСтруктура")
+        }
+        "ОписаниеТипов" => InstanceKind::Constructed("ОписаниеТипов"),
+        "СтандартныйПериод" => InstanceKind::Constructed("СтандартныйПериод"),
+        "Запрос" => InstanceKind::Constructed("Запрос"),
+        "ТекстовыйДокумент" => InstanceKind::Constructed("ТекстовыйДокумент"),
+        "ТабличныйДокумент" => InstanceKind::Constructed("ТабличныйДокумент"),
+        "ЧтениеXML" => InstanceKind::Constructed("ЧтениеXML"),
+        "ЗаписьXML" => InstanceKind::Constructed("ЗаписьXML"),
+        "ЗаписьJSON" => InstanceKind::Constructed("ЗаписьJSON"),
+        "ГенераторСлучайныхЧисел" => {
+            InstanceKind::Constructed("ГенераторСлучайныхЧисел")
+        }
+        "ФиксированныйМассив" => {
+            InstanceKind::Fixed("ФиксированныйМассив", "Массив")
+        }
+        "ФиксированноеСоответствие" => {
+            InstanceKind::Fixed("ФиксированноеСоответствие", "Соответствие")
+        }
+        "ХранилищеЗначения" => InstanceKind::Storage,
+        "Цвет" => InstanceKind::Refused("Цвет"),
+        "Шрифт" => InstanceKind::Refused("Шрифт"),
+        "Граница" => InstanceKind::Refused("Граница"),
+        "КлючИЗначение" => InstanceKind::Refused("КлючИЗначение"),
+        _ => return None,
+    })
+}
+
+pub(crate) fn new_instance(ex: &mut Execution, kind: InstanceKind) -> Result<Value, Exception> {
+    match kind {
+        InstanceKind::Constructed(name) => ex.construct_by_name(name, &mut []),
+        InstanceKind::Fixed(fixed, mutable) => {
+            let empty = ex.construct_by_name(mutable, &mut [])?;
+            ex.construct_by_name(fixed, &mut [bsl_vm::Arg::Val(empty)])
+        }
+        InstanceKind::Storage => ex.construct_by_name(
+            "ХранилищеЗначения",
+            &mut [bsl_vm::Arg::Val(Value::Undefined)],
+        ),
+        InstanceKind::Refused(name) => Err(ex.error(bsl_vm::HostError::not_implemented(
+            name,
+            "ЗначениеПоУмолчанию",
+        ))),
+    }
+}
+
+pub(crate) fn single_instance_kind(
+    ex: &mut Execution,
+    td: &TypeDescription,
+) -> Option<InstanceKind> {
+    match td.types[..] {
+        [t] if !td.keeps_undefined => instance_kind(ex, t),
+        _ => None,
+    }
+}
+
+pub(crate) fn lazy_instance(
+    ex: &mut Execution,
+    td: &TypeDescription,
+    value: &Value,
+) -> Option<InstanceKind> {
+    single_instance_kind(ex, td).filter(|_| !td.types.contains(&value.type_id()))
 }

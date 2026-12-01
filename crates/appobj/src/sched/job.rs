@@ -52,6 +52,8 @@ pub(crate) struct Job {
     pub(super) origin: RefCell<Origin>,
     pub(super) edit: RefCell<Edit>,
     pub(super) deleted: std::cell::Cell<bool>,
+    live_schedule: RefCell<Option<Value>>,
+    live_parameters: RefCell<Option<Value>>,
     hash: i32,
 }
 
@@ -76,6 +78,8 @@ impl Job {
             origin: RefCell::new(origin),
             edit: RefCell::new(Edit::default()),
             deleted: std::cell::Cell::new(false),
+            live_schedule: RefCell::new(None),
+            live_parameters: RefCell::new(None),
             hash: creation_number() as i32,
         }))
     }
@@ -102,7 +106,15 @@ impl Job {
     }
 
     pub(super) fn values(&self) -> CallResult<Values> {
-        let e = self.edit.borrow().clone();
+        let mut e = self.edit.borrow().clone();
+        if let Some(live) = self.live_schedule.borrow().as_ref() {
+            e.schedule = Schedule::of_value(live);
+        }
+        if let Some(live) = self.live_parameters.borrow().as_ref()
+            && bsl_stdlib::array_items(live).is_some_and(|items| !items.is_empty())
+        {
+            return Err(refusal(TYPE, "Параметры: непустой массив (запись)").into());
+        }
         let base = match self.stored() {
             Some(r) => Values {
                 use_: r.use_,
@@ -182,7 +194,25 @@ impl Job {
         Ok(value_of(&cx, ex, MdKey::Path(MdPath::Other(i))))
     }
 
+    fn indexed(&self, ex: &Execution, key: &Value) -> CallResult<(MemberId, String)> {
+        let Value::String(s) = key else {
+            return Err(HostError::key("bsl:IDS_RTE_NOTINDEXED").raw().into());
+        };
+        let name = s.to_string_lossy();
+        match ex
+            .runtime()
+            .types()
+            .member(TypeId::of_catalog(self.ty), &name)
+        {
+            Some((m, bsl_vm::MemberKind::Property { .. })) => Ok((m, name)),
+            _ => Err(no_field(&name).into()),
+        }
+    }
+
     fn schedule(&self) -> CallResult<Value> {
+        if let Some(live) = self.live_schedule.borrow().as_ref() {
+            return Ok(live.clone());
+        }
         let assigned = self.edit.borrow().schedule.clone();
         let s = match (assigned, self.stored()) {
             (Some(s), _) => s,
@@ -191,7 +221,9 @@ impl Job {
                 .map_err(|why| refusal(TYPE, &format!("Расписание: {why}")))?,
             (None, None) => self.md_schedule()?,
         };
-        Ok(JobSchedule::new_value(self.schedule_ty, s))
+        let live = JobSchedule::new_value(self.schedule_ty, s);
+        *self.live_schedule.borrow_mut() = Some(live.clone());
+        Ok(live)
     }
 
     pub(super) fn md_object(&self) -> Option<&md_model::MdObject> {
@@ -260,7 +292,6 @@ impl HostObject for Job {
                 "Key" => e.key.as_deref().map(Value::from),
                 "RestartCountOnFailure" => e.restart_count.map(number),
                 "RestartIntervalOnFailure" => e.restart_period.map(number),
-                "Parameters" if e.parameters_empty => Some(bsl_stdlib::new_array(Vec::new())),
                 _ => None,
             };
             if let Some(v) = assigned {
@@ -289,10 +320,16 @@ impl HostObject for Job {
             ("RestartIntervalOnFailure", None) => {
                 return self.md_number("RestartIntervalOnFailure");
             }
-            ("Parameters", Some(r)) if !r.parameters_empty => {
+            ("Parameters", Some(r))
+                if !r.parameters_empty && !self.edit.borrow().parameters_empty =>
+            {
                 return Err(refusal(TYPE, "Параметры: форма хранения не наблюдалась").into());
             }
-            ("Parameters", _) => bsl_stdlib::new_array(Vec::new()),
+            ("Parameters", _) => {
+                let mut live = self.live_parameters.borrow_mut();
+                live.get_or_insert_with(|| bsl_stdlib::new_array(Vec::new()))
+                    .clone()
+            }
             ("Key", Some(r)) => Value::from(r.key.as_str()),
             ("Description", Some(r)) => Value::from(r.description.as_str()),
             _ => return Err(refusal(TYPE, ru).into()),
@@ -324,6 +361,8 @@ impl HostObject for Job {
         match en {
             "Use" => match v {
                 Value::Bool(b) => e.use_ = Some(b),
+                Value::Number(n) if n.to_i64() == Some(1) => e.use_ = Some(true),
+                Value::Undefined | Value::Null => e.use_ = Some(false),
                 _ => return Err(bad()),
             },
             "UserName" => e.user_name = Some(text(v)?),
@@ -331,9 +370,15 @@ impl HostObject for Job {
             "Key" => e.key = Some(text(v)?),
             "RestartCountOnFailure" => e.restart_count = Some(count(v)?),
             "RestartIntervalOnFailure" => e.restart_period = Some(count(v)?),
-            "Schedule" => e.schedule = Some(Schedule::of_value(&v).ok_or_else(bad)?),
+            "Schedule" => {
+                e.schedule = Some(Schedule::of_value(&v).ok_or_else(bad)?);
+                *self.live_schedule.borrow_mut() = Some(v);
+            }
             "Parameters" => match bsl_stdlib::array_items(&v) {
-                Some(items) if items.is_empty() => e.parameters_empty = true,
+                Some(items) if items.is_empty() => {
+                    e.parameters_empty = true;
+                    *self.live_parameters.borrow_mut() = Some(v.clone());
+                }
                 Some(_) => {
                     return Err(refusal(TYPE, &format!("{ru}: непустой массив (запись)")).into());
                 }
@@ -342,6 +387,23 @@ impl HostObject for Job {
             _ => return Err(refusal(TYPE, &format!("{ru} (запись)")).into()),
         }
         Ok(())
+    }
+
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let (m, _) = self.indexed(ex, key)?;
+        self.get(ex, m)
+    }
+
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let (m, name) = self.indexed(ex, key)?;
+        match ex
+            .runtime()
+            .types()
+            .member(TypeId::of_catalog(self.ty), &name)
+        {
+            Some((_, bsl_vm::MemberKind::Property { writable: true, .. })) => self.set(ex, m, v),
+            _ => Err(crate::objtab::not_writable(&name).into()),
+        }
     }
 
     fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {

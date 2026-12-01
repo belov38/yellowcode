@@ -1,5 +1,6 @@
 mod filter;
 mod record;
+pub(crate) use record::indexed_member;
 mod store;
 
 use crate::exchange_params::ExchangeParams;
@@ -307,6 +308,7 @@ pub(crate) fn manager_get(
         obj,
         cols: None,
         modified: Cell::new(false),
+        by_manager: Cell::new(false),
     };
     let cols = core.cols()?;
     let dims: Vec<usize> = cols
@@ -433,6 +435,7 @@ pub(crate) struct SetCore {
     pub(crate) obj: ObjId,
     cols: Option<Rc<Vec<Column>>>,
     pub(crate) modified: Cell<bool>,
+    pub(crate) by_manager: Cell<bool>,
 }
 
 impl SetCore {
@@ -463,6 +466,18 @@ pub(crate) fn off_bound() -> HostError {
     HostError::key(bsl_stdlib::bind::msg::RANGE)
 }
 
+pub(crate) fn write_set(ex: &mut Execution, set: &Value, replace: bool) -> CallResult<()> {
+    let Value::Object(o) = set else {
+        return Err(internal("not a record set").into());
+    };
+    let rs = o
+        .as_any()
+        .downcast_ref::<RecordSet>()
+        .ok_or_else(|| internal("not a record set"))?
+        .rc()?;
+    store::write(ex, &rs, &[Arg::Val(Value::Bool(replace))]).map(drop)
+}
+
 pub(crate) fn create_set(
     ex: &mut Execution,
     app: &Arc<Application>,
@@ -478,6 +493,7 @@ pub(crate) fn create_set(
         obj,
         cols: columns(app, obj).ok().map(Rc::new),
         modified: Cell::new(false),
+        by_manager: Cell::new(false),
     });
     let set = Rc::new_cyclic(|me| RecordSet {
         core,

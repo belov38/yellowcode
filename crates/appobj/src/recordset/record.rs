@@ -32,6 +32,7 @@ pub(crate) struct Record {
     ty: TypeId,
     pub(crate) cols: Rc<Vec<Column>>,
     cells: RefCell<Vec<Slot>>,
+    pub(crate) read: std::cell::Cell<bool>,
 }
 
 impl Record {
@@ -53,6 +54,7 @@ impl Record {
             ty,
             cols,
             cells: RefCell::new(cells),
+            read: std::cell::Cell::new(false),
         }))
     }
 
@@ -169,6 +171,24 @@ fn slot_heap(s: &Slot) -> u64 {
     }
 }
 
+pub(crate) fn indexed_member(
+    obj: &dyn HostObject,
+    ex: &Execution,
+    key: &Value,
+) -> Result<MemberId, HostError> {
+    let Value::String(s) = key else {
+        return Err(HostError::key("bsl:IDS_RTE_NOTINDEXED").raw());
+    };
+    let name = s.to_string_lossy();
+    if let Some(m) = obj.find_member(&name) {
+        return Ok(m);
+    }
+    match ex.runtime().types().member(HostObject::type_id(obj), &name) {
+        Some((m, MemberKind::Property { .. })) => Ok(m),
+        _ => Err(crate::meta::no_field(&name)),
+    }
+}
+
 impl HostObject for Record {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.work(1)?;
@@ -208,6 +228,16 @@ impl HostObject for Record {
     fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         let name = member(ex, self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         Err(self.refusal(&name).into())
+    }
+
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let m = indexed_member(self, ex, key)?;
+        self.get(ex, m)
+    }
+
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let m = indexed_member(self, ex, key)?;
+        self.set(ex, m, v)
     }
 
     fn find_member(&self, name: &str) -> Option<MemberId> {

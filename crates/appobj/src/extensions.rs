@@ -93,8 +93,17 @@ enum Source {
 
 impl Manager {
     fn check_get(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Source> {
-        if !matches!(arg_value(ex, args, 0)?, Value::Undefined) {
-            return Err(refusal("Получить: Отбор").into());
+        match arg_value(ex, args, 0)? {
+            Value::Undefined => {}
+            v if catalog()
+                .find_type("Структура")
+                .is_some_and(|t| v.type_id() == bsl_vm::TypeId::of_catalog(t)) =>
+            {
+                if *self.app.extensions() != Presence::Absent {
+                    return Err(refusal("Получить: Отбор").into());
+                }
+            }
+            _ => return Err(type_mismatch(1).into()),
         }
         match arg_value(ex, args, 1)? {
             Value::Undefined => Ok(Source::Default),

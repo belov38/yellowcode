@@ -127,7 +127,7 @@ const INTERCEPTS: [&str; 8] = [
 ];
 
 fn list_methods(module: &str, text: &str) -> std::result::Result<Arc<[ExtMethod]>, String> {
-    let src = SourceText::from_utf8(module, text.as_bytes());
+    let src = SourceText::from_module_utf8(module, text.as_bytes());
     let builtins = CatalogBuiltins(platform_catalog::catalog());
     let out = bsl_syntax::parse(
         &src,
@@ -537,7 +537,7 @@ impl Modules {
                 app,
                 extension: extension.map(|x| x.extension.as_str()),
             };
-            let src = SourceText::from_utf8(&e.name, text);
+            let src = SourceText::from_module_utf8(&e.name, text);
             compile(&src, &o)
         })
     }

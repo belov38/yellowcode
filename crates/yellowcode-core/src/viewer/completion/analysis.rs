@@ -41,7 +41,7 @@ pub fn valid_position(text: &str, p: usize) -> bool {
 }
 fn parsed(units: &[u16], mode: ParseMode) -> bsl_syntax::ParseOutput {
     parse(
-        &SourceText::from_utf16("editor", units.to_vec()),
+        &SourceText::from_module_utf16("editor", units.to_vec()),
         &ParseOptions {
             mode,
             context: ExecContext::Server,
@@ -97,7 +97,7 @@ pub fn analyze(
     {
         *first = 32;
     }
-    let src = SourceText::from_utf16("editor", u.clone());
+    let src = SourceText::from_module_utf16("editor", u.clone());
     let lex = tokenize(&src);
     if lex.tokens.len() > 32768 {
         r.analysis_status = "limited";

@@ -152,7 +152,7 @@ fn members_of(keep: impl Fn(&platform_catalog::TypeInfo) -> bool) -> Members {
 }
 
 fn parse_exports(module: &str, bytes: &[u8], ctx: ExecContext) -> Vec<AppMethodSig> {
-    let src = SourceText::from_utf8(module, bytes);
+    let src = SourceText::from_module_utf8(module, bytes);
     let builtins = CatalogBuiltins(platform_catalog::catalog());
     let out = bsl_syntax::parse(
         &src,
@@ -199,6 +199,11 @@ fn module_word(w: &str) -> Option<CtxKind> {
 impl AppNamesImpl {
     pub(crate) fn common_flags(&self, name: &str) -> Option<CommonFlags> {
         self.commons.get(&fold_name(name)).map(|m| m.flags)
+    }
+
+    pub fn server_exports(&self, name: &str) -> Option<Arc<Vec<AppMethodSig>>> {
+        let c = self.commons.get(&fold_name(name))?;
+        Some(self.exports_of(c, ExecContext::Server))
     }
 
     pub fn new(model: Arc<AppModel>) -> AppNamesImpl {

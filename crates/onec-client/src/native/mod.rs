@@ -66,6 +66,8 @@ pub enum NativeError {
     Random(String),
     #[error("{}", crate::transport::timeout_text(*.0))]
     Timeout(u64),
+    #[error(transparent)]
+    NotSent(Box<NativeError>),
     #[error("infobase not found: {0}")]
     InfobaseNotFound(String),
     #[error("infobase login failed: {0}")]

@@ -229,6 +229,79 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><refs>",
     r.into_bytes()
 }
 
+pub fn parse_request(body: &[u8]) -> Result<Vec<(Uuid, Vec<Uuid>)>, AnswerError> {
+    let bad = |field: &str, value: &str| AnswerError::Bad {
+        answer: "refs request",
+        field: field.to_string(),
+        value: value.to_string(),
+    };
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let doc = roxmltree::Document::parse(&text).map_err(|e| AnswerError::Parse {
+        answer: "refs request",
+        message: e.to_string(),
+    })?;
+    let root = doc.root_element();
+    if !is(root, NS_WS, "request") {
+        return Err(bad("root", root.tag_name().name()));
+    }
+    let uuid = |n: Node, name: &str| {
+        let v = n.attribute(name).unwrap_or_default();
+        Uuid::parse(v).map_err(|_| bad(name, v))
+    };
+    let mut groups = Vec::new();
+    for refs in root.children().filter(Node::is_element) {
+        if !is(refs, NS_WS, "refs") {
+            return Err(bad("element", refs.tag_name().name()));
+        }
+        for item in refs.children().filter(Node::is_element) {
+            if !is(item, NS_WS, "item") {
+                return Err(bad("refs element", item.tag_name().name()));
+            }
+            let mut ids = Vec::new();
+            for one in item.children().filter(Node::is_element) {
+                if !is(one, NS_WS, "ref") {
+                    return Err(bad("item element", one.tag_name().name()));
+                }
+                ids.push(uuid(one, "id")?);
+            }
+            groups.push((uuid(item, "typeId")?, ids));
+        }
+    }
+    Ok(groups)
+}
+
+pub fn build_answer(groups: &[(Uuid, Vec<(Uuid, Presentation)>)]) -> Vec<u8> {
+    let mut r = String::from(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><refs>",
+    );
+    for (clsid, refs) in groups {
+        r.push_str(&format!("<item typeId=\"{clsid}\">"));
+        for (id, p) in refs {
+            match p {
+                Presentation::Valid(text) => r.push_str(&format!(
+                    "<ref id=\"{id}\" valid=\"true\">{}</ref>",
+                    crate::xml::escape_text(text)
+                )),
+                Presentation::NotFound(text) => r.push_str(&format!(
+                    "<ref id=\"{id}\">{}</ref>",
+                    crate::xml::escape_text(text)
+                )),
+                Presentation::Blank | Presentation::Empty | Presentation::UnknownType => {
+                    r.push_str(&format!("<ref id=\"{id}\"/>"))
+                }
+            }
+        }
+        r.push_str("</item>");
+    }
+    r.push_str("</refs></response>");
+    r.into_bytes()
+}
+
 pub(crate) fn parse_answer(
     body: &[u8],
     groups: &[(Uuid, Vec<Uuid>)],

@@ -19,6 +19,7 @@ pub(crate) struct AppSerializerImpl {
     app: Arc<Application>,
     by_type: OnceLock<HashMap<[u8; 16], ObjId>>,
     by_value: OnceLock<HashMap<[u8; 16], ObjId>>,
+    xdto_packages: OnceLock<Arc<[Arc<str>]>>,
 }
 
 impl AppSerializerImpl {
@@ -27,6 +28,7 @@ impl AppSerializerImpl {
             app,
             by_type: OnceLock::new(),
             by_value: OnceLock::new(),
+            xdto_packages: OnceLock::new(),
         }
     }
 
@@ -105,6 +107,22 @@ impl AppSerializer for AppSerializerImpl {
             });
         }
         self.app.types()?.xdto_name(t)
+    }
+
+    fn xdto_packages(&self) -> Arc<[Arc<str>]> {
+        self.xdto_packages
+            .get_or_init(|| {
+                self.app
+                    .model()
+                    .config
+                    .objects
+                    .iter()
+                    .filter(|o| o.kind == md_model::MdKind::XDTOPackage)
+                    .filter_map(|o| o.parts.xdto_package.as_deref())
+                    .map(|b| Arc::from(String::from_utf8_lossy(b).as_ref()))
+                    .collect()
+            })
+            .clone()
     }
 
     fn internal_write(

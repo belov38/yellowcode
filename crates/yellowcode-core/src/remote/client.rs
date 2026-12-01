@@ -12,6 +12,7 @@ mod platform;
 mod queue;
 mod recipe;
 mod ui;
+pub(crate) use ui::client_time_zone;
 mod user_message;
 mod values;
 mod windows;
@@ -93,6 +94,11 @@ impl Bridge {
         self.run_at(k).unwrap_or(&self.run)
     }
 
+    pub(crate) fn form_id_at(&self, k: usize) -> Option<String> {
+        let id = &self.frm(k).view().form_id;
+        (!id.is_empty()).then(|| id.clone())
+    }
+
     pub(crate) fn frm_mut(&mut self, k: usize) -> &mut FormRun {
         match k {
             0 => &mut self.run,
@@ -167,6 +173,7 @@ pub(crate) struct HostData {
     app_title: String,
     attr_values: Vec<((usize, usize), String, bsl_vm::Value)>,
     item_values: Vec<((usize, i64), &'static str, bsl_vm::Value)>,
+    planners: Vec<((String, usize), String)>,
     compiled: Vec<(String, Arc<bsl_compiler::CompiledModule>)>,
     types: Types,
     queue: queue::Queue,
@@ -426,6 +433,7 @@ pub(crate) struct ClientState {
     connection: String,
     client_id: [u8; 16],
     app_title: String,
+    planners: Vec<((String, usize), String)>,
 }
 
 impl ClientState {
@@ -471,6 +479,13 @@ pub(crate) enum Entry<'a> {
         item: &'a str,
         id: i64,
         handler: &'a str,
+    },
+    Planner {
+        item: &'a str,
+        id: i64,
+        attr: &'a str,
+        handler: &'a str,
+        command: planner::StandardCommand,
     },
     Start,
 }
@@ -578,7 +593,9 @@ fn exec_handler(
         Entry::Handler { command, handler } => (command, handler.to_string()),
         Entry::Event(p) => ("", p.handler.clone()),
         Entry::Open { handler } => ("", handler.to_string()),
-        Entry::Item { item, handler, .. } => (item, handler.to_string()),
+        Entry::Item { item, handler, .. } | Entry::Planner { item, handler, .. } => {
+            (item, handler.to_string())
+        }
         Entry::Start => ("", START_HANDLERS.join(", ")),
     };
     let handler = handler.as_str();
@@ -587,7 +604,11 @@ fn exec_handler(
         _ => None,
     };
     let names = match entry {
-        Entry::Handler { .. } | Entry::Open { .. } | Entry::Event(_) | Entry::Item { .. } => {
+        Entry::Handler { .. }
+        | Entry::Open { .. }
+        | Entry::Event(_)
+        | Entry::Item { .. }
+        | Entry::Planner { .. } => {
             ClientNames::new(&run, code.exports.clone(), code.app_vars.clone())
         }
         Entry::Start => ClientNames::application(&run, code.exports.clone(), code.app_vars.clone()),
@@ -613,7 +634,11 @@ fn exec_handler(
             return (session, run, done, initial);
         }
         (
-            Entry::Handler { .. } | Entry::Open { .. } | Entry::Event(_) | Entry::Item { .. },
+            Entry::Handler { .. }
+            | Entry::Open { .. }
+            | Entry::Event(_)
+            | Entry::Item { .. }
+            | Entry::Planner { .. },
             Some(text),
             _,
         ) => compile_form(
@@ -622,7 +647,11 @@ fn exec_handler(
             &names,
         ),
         (
-            Entry::Handler { .. } | Entry::Open { .. } | Entry::Event(_) | Entry::Item { .. },
+            Entry::Handler { .. }
+            | Entry::Open { .. }
+            | Entry::Event(_)
+            | Entry::Item { .. }
+            | Entry::Planner { .. },
             None,
             _,
         ) => Err((
@@ -655,6 +684,8 @@ fn exec_handler(
         Entry::Handler { .. } | Entry::Open { .. } | Entry::Event(_) | Entry::Item { .. } => {
             vec![handler]
         }
+        Entry::Planner { .. } if handler.is_empty() => Vec::new(),
+        Entry::Planner { .. } => vec![handler],
         Entry::Start => START_HANDLERS.to_vec(),
     };
     for h in checked {
@@ -702,6 +733,7 @@ fn exec_handler(
             server_reuse: std::mem::take(&mut state.server_reuse),
             attr_values: Vec::new(),
             item_values: Vec::new(),
+            planners: std::mem::take(&mut state.planners),
             connection: state.connection.clone(),
             client_id: state.client_id,
             app_title: std::mem::take(&mut state.app_title),
@@ -712,11 +744,28 @@ fn exec_handler(
         }));
         let r = match entry {
             Entry::Start => run_start(&mut ex, state, &code, &app_names),
-            Entry::Handler { .. } | Entry::Open { .. } | Entry::Event(_) | Entry::Item { .. } => ex
+            Entry::Handler { .. }
+            | Entry::Open { .. }
+            | Entry::Event(_)
+            | Entry::Item { .. }
+            | Entry::Planner { .. } => ex
                 .instantiate(&compiled, ModuleContext::Form(form))
                 .and_then(|inst| {
                     if let Some(d) = host_data(&mut ex) {
                         d.forms.push((0, inst.clone()));
+                    }
+                    if let Entry::Planner {
+                        id, attr, command, ..
+                    } = entry
+                    {
+                        let item = items::item_value(&Rc::downgrade(&bridge), 0, types, id);
+                        let main =
+                            host_data(&mut ex).map_or(bsl_vm::Value::Undefined, |d| d.main.clone());
+                        let v = planner::standard_command(
+                            &mut ex, &inst, &main, attr, item, handler, command,
+                        )?;
+                        queue::drain(&mut ex)?;
+                        return Ok(v);
                     }
                     let params = inst
                         .module()
@@ -781,6 +830,7 @@ fn exec_handler(
             Err(bsl_vm::CallError::Host(e)) => Err(ex.error(e)),
         });
         flush_messages(&mut ex);
+        planner::kept_changes(&mut ex);
         ex.drop_suspended();
         state.reuse = ex.detach_reuse();
         if let Some(d) = ex.take_host_data()
@@ -789,6 +839,7 @@ fn exec_handler(
             state.server_reuse = d.server_reuse;
             state.compiled = d.compiled;
             state.app_title = d.app_title;
+            state.planners = d.planners;
         }
         r
     };
@@ -1443,6 +1494,279 @@ pub(crate) fn change_live(
     )
 }
 
+pub(crate) fn planner_command(name: &str) -> Option<planner::StandardCommand> {
+    planner::StandardCommand::of(name)
+}
+
+pub(crate) fn planner_live(
+    mut session: Session,
+    live: Live,
+    item: &str,
+    command: planner::StandardCommand,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, Result<(), String>) {
+    let Live {
+        mut run,
+        mut pending,
+        shown,
+        failed,
+        modified,
+    } = live;
+    let field = run
+        .snapshot()
+        .item_states
+        .iter()
+        .find(|i| i.name == item)
+        .map(|i| (i.id, i.data_path.clone()));
+    let result = match field {
+        None => Err(format!("no item {item}")),
+        Some((_, None)) => Err(format!("the planner field {item} shows no attribute")),
+        Some((id, Some(attr))) => {
+            let handler = run
+                .view()
+                .handlers
+                .iter()
+                .find(|h| {
+                    h.item.as_deref() == Some(item)
+                        && h.event == Some("ПриСменеТекущегоПериодаОтображения")
+                })
+                .cloned();
+            match handler {
+                Some(h) if h.place != onec_client::HandlerPlace::Client => Err(format!(
+                    "the handler {} of ПриСменеТекущегоПериодаОтображения of {item} is not run here ({:?})",
+                    h.handler, h.place
+                )),
+                h => {
+                    let handler = h.map(|h| h.handler).unwrap_or_default();
+                    let mut dialogs = Dialogs {
+                        answers: opts.answers.clone(),
+                        taken: 0,
+                    };
+                    let carried = std::mem::take(&mut pending);
+                    session =
+                        start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+                    let (s, r, ran, left) = exec_handler(
+                        session,
+                        run,
+                        carried,
+                        Entry::Planner {
+                            item,
+                            id,
+                            attr: &attr,
+                            handler: &handler,
+                            command,
+                        },
+                        &mut dialogs,
+                        Vec::new(),
+                        &opts.idle,
+                        state,
+                        opts.coverage.0.clone(),
+                    );
+                    (session, run) = (s, r);
+                    pending = left;
+                    let out = outcome_refusal(&ran.outcome);
+                    push_start(&mut run, ran);
+                    match out {
+                        None => Ok(()),
+                        Some(t) => Err(t),
+                    }
+                }
+            }
+        }
+    };
+    (
+        session,
+        Live {
+            run,
+            pending,
+            shown,
+            failed,
+            modified,
+        },
+        result,
+    )
+}
+
+pub(crate) fn page_live(
+    mut session: Session,
+    live: Live,
+    page: &str,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, Result<(), String>) {
+    let Live {
+        mut run,
+        mut pending,
+        shown,
+        failed,
+        modified,
+    } = live;
+    let result = match page_change(&run, page) {
+        Err(e) => Err(e),
+        Ok(None) => Ok(()),
+        Ok(Some(change)) => {
+            let handler = run
+                .view()
+                .handlers
+                .iter()
+                .find(|h| {
+                    h.item.as_deref() == Some(change.group_name.as_str())
+                        && h.event_en == Some("OnCurrentPageChange")
+                })
+                .cloned();
+            match handler {
+                None => {
+                    change.apply(&mut run);
+                    Ok(())
+                }
+                Some(h) if h.place != onec_client::HandlerPlace::Client => Err(format!(
+                    "the handler {} of ПриСменеСтраницы of {} is not run here ({:?})",
+                    h.handler, change.group_name, h.place
+                )),
+                Some(_) => {
+                    let action = onec_client::FormAction::Event {
+                        target: format!("{}.ПриСменеСтраницы", change.group_name),
+                        page: Some(change.page_name.clone()),
+                        text: None,
+                    };
+                    match run.plan(&action, true) {
+                        Ok(Plan::Event(p)) => {
+                            change.apply(&mut run);
+                            let mut dialogs = Dialogs {
+                                answers: opts.answers.clone(),
+                                taken: 0,
+                            };
+                            let carried = std::mem::take(&mut pending);
+                            session = start_before_handler(
+                                session,
+                                &mut run,
+                                &mut dialogs,
+                                &opts.idle,
+                                state,
+                            );
+                            let (s, r, ran, left) = exec_handler(
+                                session,
+                                run,
+                                carried,
+                                Entry::Event(&p),
+                                &mut dialogs,
+                                Vec::new(),
+                                &opts.idle,
+                                state,
+                                opts.coverage.0.clone(),
+                            );
+                            (session, run) = (s, r);
+                            pending = left;
+                            let out = outcome_refusal(&ran.outcome);
+                            push_start(&mut run, ran);
+                            out.map_or(Ok(()), Err)
+                        }
+                        Ok(_) => Err(format!(
+                            "the page change of {} is no event",
+                            change.group_name
+                        )),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+            }
+        }
+    };
+    (
+        session,
+        Live {
+            run,
+            pending,
+            shown,
+            failed,
+            modified,
+        },
+        result,
+    )
+}
+
+struct PageChange {
+    group: i64,
+    group_name: String,
+    page_name: String,
+    first: Option<i64>,
+}
+
+impl PageChange {
+    fn apply(&self, run: &mut FormRun) {
+        let cur = run.current_mut();
+        match cur.pages.iter_mut().find(|(g, _)| *g == self.group) {
+            Some(e) => e.1 = self.page_name.clone(),
+            None => cur.pages.push((self.group, self.page_name.clone())),
+        }
+        if let Some(first) = self.first {
+            cur.item = Some(first);
+        }
+    }
+}
+
+fn page_change(run: &FormRun, page: &str) -> Result<Option<PageChange>, String> {
+    let it = run
+        .find_item(page)
+        .ok_or_else(|| format!("no item {page}"))?;
+    if it.kind.as_deref() != Some("Page") {
+        return Err(format!(
+            "the activation of the item {page} that is no page is not implemented in the replica"
+        ));
+    }
+    let group = it
+        .parent
+        .and_then(|g| run.item(g))
+        .ok_or_else(|| format!("the page {page} has no group"))?;
+    let shown = run
+        .current()
+        .page(group.id)
+        .map(str::to_string)
+        .or_else(|| {
+            run.items()
+                .iter()
+                .find(|i| i.parent == Some(group.id) && i.kind.as_deref() == Some("Page"))
+                .map(|i| i.name.clone())
+        });
+    if shown.as_deref() == Some(it.name.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(PageChange {
+        group: group.id,
+        group_name: group.name.clone(),
+        page_name: it.name.clone(),
+        first: first_input_in(run, it.id),
+    }))
+}
+
+fn first_input_in(run: &FormRun, of: i64) -> Option<i64> {
+    let inside = |id: i64| {
+        let mut up = run.item(id).and_then(|i| i.parent);
+        while let Some(p) = up {
+            if p == of {
+                return true;
+            }
+            up = run.item(p).and_then(|i| i.parent);
+        }
+        false
+    };
+    run.snapshot()
+        .item_states
+        .iter()
+        .find(|i| {
+            i.visible
+                && i.enabled
+                && !i.predefined
+                && match i.tag.as_str() {
+                    "field" => i.kind.as_deref() != Some("LabelField"),
+                    "table" => true,
+                    _ => false,
+                }
+                && inside(i.id)
+        })
+        .map(|i| i.id)
+}
+
 fn next_input_item(run: &FormRun, id: i64) -> Option<i64> {
     let view = run.snapshot();
     let at = view.item_states.iter().position(|i| i.id == id)?;
@@ -1507,7 +1831,11 @@ fn field_target(
     Ok((it.id, path, value))
 }
 
-pub(crate) fn write_live(mut session: Session, live: Live) -> (Session, Live, Result<(), String>) {
+pub(crate) fn write_live(
+    mut session: Session,
+    live: Live,
+    document: bool,
+) -> (Session, Live, Result<(), String>) {
     let Live {
         mut run,
         mut pending,
@@ -1515,20 +1843,15 @@ pub(crate) fn write_live(mut session: Session, live: Live) -> (Session, Live, Re
         failed,
         mut modified,
     } = live;
-    let method = onec_client::ServerMethod {
-        name: "controller::write".into(),
-        function: true,
-        params: 3,
-        required: 3,
-        place: onec_client::MethodPlace::Server,
-    };
-    let params = vec![
-        Value::Structure(onec_client::Structure::new()),
-        Value::Bool(false),
-        Value::String(String::new()),
-    ];
+    let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
+    let mode = document.then(|| {
+        onec_client::write::default_document_mode(
+            flag("Объект.Проведен"),
+            flag("Объект.ПометкаУдаления"),
+        )
+    });
     let change = with_pending(&run, &pending, &ObjectChange::default());
-    let result = match session.form_method_call(&mut run, &change, &method, &params, None, false) {
+    let result = match session.form_write_call(&mut run, &change, mode) {
         Ok(at) => {
             pending.clear();
             run.view_mut().runs.push(Ran::Call(at));
@@ -1762,6 +2085,17 @@ fn start_client(
     idle: &IdleOptions,
     state: &mut ClientState,
 ) -> (Session, ClientRun) {
+    start_counted(session, detached, dialogs, idle, state, None)
+}
+
+fn start_counted(
+    session: Session,
+    detached: FormRun,
+    dialogs: &mut Dialogs,
+    idle: &IdleOptions,
+    state: &mut ClientState,
+    coverage: Option<Arc<bsl_vm::CoverageSink>>,
+) -> (Session, ClientRun) {
     let (s, r, ran, _) = exec_handler(
         session,
         detached,
@@ -1771,10 +2105,38 @@ fn start_client(
         Vec::new(),
         idle,
         state,
-        None,
+        coverage,
     );
     drop(r);
     (s, ran)
+}
+
+pub(crate) fn start_live(
+    mut session: Session,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Result<(), String>) {
+    let detached = match session.client_start() {
+        Ok(r) => r,
+        Err(e) => return (session, Err(e.to_string())),
+    };
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (session, ran) = start_counted(
+        session,
+        detached,
+        &mut dialogs,
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    let result = match &ran.outcome {
+        ClientOutcome::Done => Ok(()),
+        other => Err(outcome_text(other)),
+    };
+    (session, result)
 }
 
 fn started_here(run: &FormRun) -> bool {

@@ -66,8 +66,10 @@ impl Selection {
             .provider
             .as_ref()
             .ok_or_else(|| errors::internal("virtual query record without host"))?;
-        crate::manager::with_host(ex, &**provider, |ex, h| {
-            crate::values::to_value(ex, h, &value)
+        let ty = self.data.result.columns.get(i).map(|c| c.ty.clone());
+        crate::manager::with_host(ex, &**provider, |ex, h| match &ty {
+            Some(ty) => crate::values::to_column_value(ex, h, &value, ty),
+            None => crate::values::to_value(ex, h, &value),
         })
     }
     fn find_next(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {

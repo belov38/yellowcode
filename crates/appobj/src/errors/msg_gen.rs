@@ -187,6 +187,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Operation cannot be performed due to version mismatch or lack of database record (entry may have been modified or deleted)!",
     },
     L5Msg {
+        key: "backend:IDS_ERROR_EMPTY_FIELD",
+        ru: "Значение поля \"&\" не может быть пустым!",
+        en: "\"&\" field value cannot be empty!",
+    },
+    L5Msg {
         key: "backend:IDS_ERR_INVALID_PROPERTY_NAME",
         ru: "Свойство %s не является свойством объекта метаданных %s.",
         en: "Property %s does not belong to metadata object %s.",
@@ -195,6 +200,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_ERR_NOTEXCLUSIVEMODE",
         ru: "Должен быть установлен монопольный режим",
         en: "Exclusive mode must be set",
+    },
+    L5Msg {
+        key: "backend:IDS_ERR_NO_CORRESPONDING_RECORD",
+        ru: "В регистре нет записи c совпадающими значениями ключевых полей.",
+        en: "There is no record with matching values of key fields in the register.",
     },
     L5Msg {
         key: "backend:IDS_ERR_SEARCH_LIST_BEYOND_LIMITS",
@@ -220,6 +230,16 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_FIELD_VALUE_DISABLED_BY_SELECT_CONDITIONS",
         ru: "Значение поля не соответствует установленному отбору",
         en: "Field value does not match the filter selected",
+    },
+    L5Msg {
+        key: "backend:IDS_LOCKMAN_FIELD_NOT_FOUND",
+        ru: "У пространства блокировок %s не существует поля с именем %s",
+        en: "%s lock namespace does not have a field named %s",
+    },
+    L5Msg {
+        key: "backend:IDS_LOCKMAN_WRONG_VALUE_TYPE",
+        ru: "Неверный тип значения: %s.%s",
+        en: "Invalid value type: %s.%s",
     },
     L5Msg {
         key: "backend:IDS_PREDEFINEDOBJ_NOT_EXISTS",
@@ -922,6 +942,7 @@ pub mod keys {
     pub const DOC_DATE_EMPTY: &str = "basic:IDS_DOCOBJERROR_DATEISEMPTY";
     pub const ELEMENT_NOT_SELECTED: &str = "basic:IDS_ELEMENT_NOT_SELECTED";
     pub const ENUMERATED_PROPERTY_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_OBJECTPROPERTY";
+    pub const FIELD_EMPTY: &str = "backend:IDS_ERROR_EMPTY_FIELD";
     pub const FIELD_WORD: &str = "backend:IDS_FIELD";
     pub const HANDLER_FAILED: &str = "backend:IDS_DBOBJERROR_CALLBACK";
     pub const INFOREG_CANT_SAVE: &str = "basic:IDS_INFOREG_CANTSAVE";
@@ -930,9 +951,12 @@ pub mod keys {
     pub const LEVELS_LIMIT: &str = "basic:IDS_REFOBJERROR_LEVELSLIMIT";
     pub const LEVELS_LOOP: &str = "basic:IDS_REFOBJERROR_LEVELSLOOP";
     pub const LIST_STREAM_ERROR: &str = "core85:IDS_LISTSTREAMERROR";
+    pub const LOCK_FIELD_NOT_FOUND: &str = "backend:IDS_LOCKMAN_FIELD_NOT_FOUND";
+    pub const LOCK_WRONG_VALUE_TYPE: &str = "backend:IDS_LOCKMAN_WRONG_VALUE_TYPE";
     pub const MD_OBJECT_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_MDCONTEXT";
     pub const NON_HIERARCHICAL: &str = "basic:IDS_CANT_PROCEE_FOR_NON_HIERACICAL";
     pub const NOT_EXCLUSIVE_MODE: &str = "backend:IDS_ERR_NOTEXCLUSIVEMODE";
+    pub const NO_CORRESPONDING_RECORD: &str = "backend:IDS_ERR_NO_CORRESPONDING_RECORD";
     pub const OBJECT_VERSION_MISMATCH: &str = "backend:IDS_DBOBJERROR_VERSION";
     pub const OWNER_EMPTY: &str = "basic:IDS_REFOBJERROR_EMPTYOWNER";
     pub const PARAMETER_TYPE_MISMATCH: &str = "core85:IDS_PARAMETER_N_TYPE_MISMATCH";

@@ -3,6 +3,7 @@ use icu46_sys::{Collator, Strength};
 use onecd::{BlobVal, Database, FieldType, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use v8users::password::Algorithm;
 use v8users::user::UserData;
 
 const MAX_USERS: usize = 10_000;
@@ -55,6 +56,33 @@ struct Entry {
     password_set: bool,
     show_in_list: bool,
     upper_hash: String,
+    algorithm: Algorithm,
+    salt: String,
+    salt_bytes: Option<[u8; 32]>,
+    role_set: u32,
+    password_changed_utc: Option<v8users::BslDate>,
+}
+
+#[derive(Clone)]
+pub struct LoginRecord {
+    pub user: SessionUser,
+    pub standard: bool,
+    pub algorithm: Algorithm,
+    pub upper_hash: String,
+    pub salt: Vec<u8>,
+    pub role_set: u32,
+    pub password_changed_utc: Option<v8users::BslDate>,
+}
+
+impl std::fmt::Debug for LoginRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRecord")
+            .field("user", &self.user.name)
+            .field("standard", &self.standard)
+            .field("algorithm", &self.algorithm)
+            .field("role_set", &self.role_set)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct UserDirectory {
@@ -147,9 +175,9 @@ impl UserDirectory {
             if !identities.insert(physical_id) {
                 return Err(DirectoryError::Duplicate);
             }
-            if card.password_hash_algorithm != 0 {
+            let Some(algorithm) = Algorithm::from_code(card.password_hash_algorithm) else {
                 return Err(DirectoryError::PasswordAlgorithm { row });
-            }
+            };
             let hashes = data.hashes();
             if card.is_service() {
                 if !physical_name.is_empty()
@@ -177,6 +205,14 @@ impl UserDirectory {
                 password_set: data.password_set(),
                 show_in_list: data.show_in_list(),
                 upper_hash: hashes.upper,
+                algorithm,
+                salt: data
+                    .secret32()
+                    .map(|b| v8users::password::salt_text(&b))
+                    .unwrap_or_default(),
+                salt_bytes: data.secret32(),
+                role_set: card.role_set,
+                password_changed_utc: data.password_changed_utc(),
             };
             if users.insert(key, entry).is_some() {
                 return Err(DirectoryError::Duplicate);
@@ -239,11 +275,42 @@ impl UserDirectory {
         )
         .map_err(|_| LoginError)?;
         let user = self.users.get(&key).ok_or(LoginError)?;
-        if user.standard && v8users::password::login_matches(&user.upper_hash, credentials.password)
+        if user.standard
+            && v8users::password::login_matches_with(
+                user.algorithm,
+                &user.upper_hash,
+                &user.salt,
+                credentials.password,
+            )
         {
             Ok(user.user.clone())
         } else {
             Err(LoginError)
         }
+    }
+
+    pub fn has_users(&self) -> bool {
+        !self.users.is_empty()
+    }
+
+    pub fn login_record(&self, name: &str) -> Option<LoginRecord> {
+        if name.is_empty() || name.len() > MAX_CREDENTIAL_BYTES {
+            return None;
+        }
+        let key = name_key(
+            &self.collator.lock().unwrap_or_else(|p| p.into_inner()),
+            name,
+        )
+        .ok()?;
+        let e = self.users.get(&key)?;
+        Some(LoginRecord {
+            user: e.user.clone(),
+            standard: e.standard,
+            algorithm: e.algorithm,
+            upper_hash: e.upper_hash.clone(),
+            salt: e.salt_bytes.map(|b| b.to_vec()).unwrap_or_default(),
+            role_set: e.role_set,
+            password_changed_utc: e.password_changed_utc,
+        })
     }
 }

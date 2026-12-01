@@ -195,6 +195,7 @@ impl AppModel {
                     types,
                     usage: super::Usage::ForFolderAndItem,
                     fill_check: false,
+                    deny_incomplete: false,
                     indexed: false,
                 };
                 o.tabular.push(super::TabDef {

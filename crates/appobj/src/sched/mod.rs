@@ -80,11 +80,13 @@ struct Filter {
     id: Option<Uuid16>,
     key: Option<String>,
     description: Option<String>,
+    nothing: bool,
 }
 
 impl Filter {
     fn keeps(&self, r: &JobRow) -> bool {
-        self.md.is_none_or(|m| m == r.md)
+        !self.nothing
+            && self.md.is_none_or(|m| m == r.md)
             && self.use_.is_none_or(|u| u == r.use_)
             && self.predefined.is_none_or(|p| p == r.predefined)
             && self.id.is_none_or(|i| i == r.id)
@@ -113,10 +115,12 @@ impl Manager {
 
     fn unknown_name(name: &str) -> HostError {
         let both = |lang: Lang| {
-            format!(
-                "{} ({name})",
-                errors::render(keys::PARAMETER_VALUE_MISMATCH, &["1"], lang)
-            )
+            let head = errors::render(keys::PARAMETER_VALUE_MISMATCH, &["1"], lang);
+            if name.is_empty() {
+                head
+            } else {
+                format!("{head} ({name})")
+            }
         };
         HostError::text(&both(Lang::Ru), &both(Lang::En))
     }
@@ -137,20 +141,24 @@ impl Manager {
         }
     }
 
+    fn job_index(&self, name: &str) -> Option<usize> {
+        let folded = fold_name(name);
+        self.app
+            .model()
+            .config
+            .objects
+            .iter()
+            .position(|o| o.kind == MdKind::ScheduledJob && fold_name(&o.name) == folded)
+    }
+
     fn job_md(&self, v: &Value, member: &str) -> CallResult<usize> {
         let cfg = &self.app.model().config;
         let index = match v {
-            Value::String(s) => {
-                let name = fold_name(&s.to_string_lossy());
-                cfg.objects
-                    .iter()
-                    .position(|o| o.kind == MdKind::ScheduledJob && fold_name(&o.name) == name)
-                    .ok_or_else(|| {
-                        self.refuse(&format!(
-                            "{member}: нет регламентного задания с таким именем"
-                        ))
-                    })?
-            }
+            Value::String(s) => self.job_index(&s.to_string_lossy()).ok_or_else(|| {
+                self.refuse(&format!(
+                    "{member}: нет регламентного задания с таким именем"
+                ))
+            })?,
             _ => match key_with_app(v) {
                 Some((MdKey::Path(MdPath::Other(i)), app)) if Arc::ptr_eq(app, &self.app) => i,
                 _ => {
@@ -206,10 +214,20 @@ impl Manager {
         for (key, value) in fields {
             let bad = || self.refuse(&format!("{member}: Отбор.{key}: значение"));
             match fold_name(&key).as_str() {
-                "метаданные" | "metadata" => {
-                    let i = self.job_md(&value, member)?;
-                    f.md = self.app.model().config.objects.get(i).map(|o| o.id);
-                }
+                "метаданные" | "metadata" => match (&value, self.md_value_job(&value)) {
+                    (Value::String(s), _) => {
+                        let name = s.to_string_lossy();
+                        let i = self
+                            .job_index(&name)
+                            .ok_or_else(|| Manager::unknown_name(&name))?;
+                        f.md = self.app.model().config.objects.get(i).map(|o| o.id);
+                    }
+                    (_, Some(None)) => f.nothing = true,
+                    (_, Some(Some(i))) => {
+                        f.md = self.app.model().config.objects.get(i).map(|o| o.id);
+                    }
+                    _ => return Err(type_mismatch(1).into()),
+                },
                 "использование" | "use" => match value {
                     Value::Bool(b) => f.use_ = Some(b),
                     _ => return Err(bad().into()),
@@ -227,6 +245,11 @@ impl Manager {
                 }
                 "ключ" => match value {
                     Value::String(s) => f.key = Some(s.to_string_lossy()),
+                    Value::Undefined => f.key = Some(String::new()),
+                    Value::Number(n) => match n.to_i64() {
+                        Some(k @ 0..=999) => f.key = Some(k.to_string()),
+                        _ => return Err(bad().into()),
+                    },
                     _ => return Err(bad().into()),
                 },
                 "наименование" => match value {
@@ -275,13 +298,7 @@ impl Manager {
             (_, Some(Some(i))) => i,
             (Value::String(s), None) => {
                 let name = s.to_string_lossy();
-                let folded = fold_name(&name);
-                self.app
-                    .model()
-                    .config
-                    .objects
-                    .iter()
-                    .position(|o| o.kind == MdKind::ScheduledJob && fold_name(&o.name) == folded)
+                self.job_index(&name)
                     .ok_or_else(|| Manager::unknown_name(&name))?
             }
             _ => self.job_md(&v, member)?,
@@ -306,12 +323,7 @@ impl Manager {
 
     fn find_by_id(&self, ex: &mut Execution, args: &[Arg], member: &str) -> CallResult<Value> {
         let v = arg_value(ex, args, 0)?;
-        if matches!(v, Value::String(_)) {
-            return Err(type_mismatch(1).into());
-        }
-        let b = bsl_stdlib::values::uuid_bytes(&v).ok_or_else(|| {
-            self.refuse(&format!("{member}: значение не УникальныйИдентификатор"))
-        })?;
+        let b = bsl_stdlib::values::uuid_bytes(&v).ok_or_else(|| type_mismatch(1))?;
         let id = Uuid16::from_bytes(b);
         Ok(self
             .rows(ex, member)?

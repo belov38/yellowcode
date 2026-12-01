@@ -10,10 +10,7 @@ fn number_work(value: &Value) -> u64 {
 }
 
 fn column_not_in_collection() -> HostError {
-    HostError::text(
-        "Недопустимое значение параметра (параметр номер '1') (Колонка не принадлежит коллекции)",
-        "Invalid parameter value (parameter number '1') (Column does not belong to collection)",
-    )
+    super::super::columns::column_not_in_collection_at(1)
 }
 
 impl TableState {
@@ -63,11 +60,32 @@ impl TableState {
         }
     }
 
+    pub(super) fn single_column(
+        &self,
+        ex: &mut Execution,
+        key: &Value,
+        live: u64,
+        param: usize,
+    ) -> CallResult<Rc<ColumnRecord>> {
+        if let Value::String(name) = key {
+            ex.reserve(
+                live.saturating_add((name.len() as u64).saturating_mul(40))
+                    .saturating_add(2048),
+            )?;
+            return match self.columns.named_cell_column(ex, name)? {
+                Some(column) => Ok(column),
+                None => Err(super::super::columns::column_not_in_collection_at(param).into()),
+            };
+        }
+        self.search_column(ex, key, live)
+    }
+
     pub(super) fn search_columns(
         &self,
         ex: &mut Execution,
         selector: &Value,
         live: u64,
+        commas_all: bool,
     ) -> CallResult<Vec<Rc<ColumnRecord>>> {
         let name = match selector {
             Value::Undefined => return self.columns.records(ex, live),
@@ -87,6 +105,9 @@ impl TableState {
         ex.reserve(live)?;
         let mut columns = vec_with_capacity(ex, n)?;
         for units in name.units().split(|u| *u == u16::from(b',')) {
+            if units.is_empty() {
+                continue;
+            }
             let blank = |u: &u16| matches!(*u, 9 | 10 | 13 | 32);
             let first = units.iter().position(|u| !blank(u)).unwrap_or(units.len());
             let end = units
@@ -99,7 +120,12 @@ impl TableState {
                     .saturating_add(2048),
             )?;
             let key = Value::String(Str::from_units(units));
-            columns.push(self.search_column(ex, &key, live)?);
+            ex.reserve(live.saturating_add(2048))?;
+            columns.push(self.columns.listed_column(ex, &key)?);
+        }
+        if columns.is_empty() && commas_all {
+            drop(columns);
+            return self.columns.records(ex, live);
         }
         Ok(columns)
     }
@@ -155,7 +181,7 @@ impl TableState {
         let selector = arg_value_cached(ex, args.get(1), base)?;
         let base = base.saturating_add(value_bytes(&selector));
         ex.reserve(base)?;
-        let columns = self.search_columns(ex, &selector, base)?;
+        let columns = self.search_columns(ex, &selector, base, true)?;
         let live = base.saturating_add(
             (columns.capacity() as u64)
                 .saturating_mul(std::mem::size_of::<Rc<ColumnRecord>>() as u64),
@@ -174,7 +200,7 @@ impl TableState {
                     live.saturating_add(scalar_clone_bytes(&value)),
                 )?;
                 ex.charge(number_work(&value).saturating_add(number_work(&needle)) / 64 + 1)?;
-                let equal = same_value(&value, &needle);
+                let equal = same_value(&value, &needle) && !is_unread(ex, column, &value);
                 self.check_revision(rev, schema)?;
                 if equal {
                     ex.reserve(
@@ -236,7 +262,14 @@ impl TableState {
         ex.reserve(live)?;
         let mut columns = vec_with_capacity(ex, pairs.len() as u64)?;
         for (name, _) in &pairs {
-            columns.push(self.search_column(ex, &Value::String(name.clone()), live)?);
+            ex.reserve(
+                live.saturating_add((name.len() as u64).saturating_mul(40))
+                    .saturating_add(2048),
+            )?;
+            columns.push(
+                self.columns
+                    .listed_column(ex, &Value::String(name.clone()))?,
+            );
         }
         self.check_revision(rev, schema)?;
         let count = self.len();
@@ -258,7 +291,7 @@ impl TableState {
                     live.saturating_add(scalar_clone_bytes(&value)),
                 )?;
                 ex.charge(number_work(&value).saturating_add(number_work(needle)) / 64 + 1)?;
-                let equal = same_value(&value, needle);
+                let equal = same_value(&value, needle) && !is_unread(ex, column, &value);
                 self.check_revision(rev, schema)?;
                 if !equal {
                     matches = false;

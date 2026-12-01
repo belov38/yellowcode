@@ -27,6 +27,7 @@ mod progress;
 mod readonly;
 mod remote;
 mod scope;
+mod server;
 
 pub const VERSION: &str = yellowcode_core::VERSION;
 
@@ -131,6 +132,10 @@ enum Command {
         after_help = remote::EXAMPLES
     )]
     Remote(remote::Command),
+    #[command(
+        about = "Yellowcode как сервер 1С для родного тонкого клиента (1cv8c /WS), пара к remote; экспериментально"
+    )]
+    Server(server::Args),
 }
 
 fn cli_command() -> clap::Command {
@@ -324,6 +329,7 @@ pub fn run_with_terminals(
             stdin_terminal,
             progress_style,
         ),
+        Some(Command::Server(args)) => server::run(args, err).map(|()| 0),
         None => cli_command()
             .write_long_help(&mut output)
             .map(|()| 0)

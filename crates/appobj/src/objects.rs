@@ -251,10 +251,22 @@ fn instance(
     };
     if matches!(def.kind, ObjKind::DataProcessor | ObjKind::Report) {
         for (slot, f) in attributes.iter_mut().zip(&def.fields) {
+            if let Some(TypeAtom::AnyRef(Some(kind))) = f.types.single() {
+                let mut of_kind = app.model().of_kind(*kind);
+                if let (Some(only), None) = (of_kind.next(), of_kind.next()) {
+                    *slot = Some(
+                        crate::values::refs::empty_ref(app, only.id).map_err(CallError::Host)?,
+                    );
+                }
+                continue;
+            }
             let made = match f.types.single() {
                 Some(TypeAtom::Platform(q)) if q == "v8:ValueListType" => "СписокЗначений",
                 Some(TypeAtom::Platform(q)) if q == "v8:ValueTable" => "ТаблицаЗначений",
                 Some(TypeAtom::Platform(q)) if q == "v8:ValueTree" => "ДеревоЗначений",
+                Some(TypeAtom::Platform(q)) if q == "dcsset:SettingsComposer" => {
+                    "КомпоновщикНастроекКомпоновкиДанных"
+                }
                 _ => continue,
             };
             *slot = Some(ex.construct_by_name(made, &mut [])?);
@@ -966,8 +978,13 @@ impl ObjectInstance {
         self.refuse_group_without_hierarchy("Скопировать")?;
         let new = new_instance(ex, &self.app, self.obj, self.folder_flag().unwrap_or(false))?;
         let def = self.app.model().obj(self.obj);
+        let code_copied = def.kind == crate::model::ObjKind::Catalog && !def.behavior.autonumbering;
         let mut values: Vec<(usize, Value)> = Vec::with_capacity(def.fields.len());
         for (i, f) in def.fields.iter().enumerate() {
+            if code_copied && f.std == Some(StdAttr::Code) {
+                values.push((i, self.attr(ex, i)?));
+                continue;
+            }
             if matches!(
                 f.std,
                 Some(

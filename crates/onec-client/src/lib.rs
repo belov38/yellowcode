@@ -50,10 +50,10 @@ pub use eventlog::{
 pub use formcall::{
     AttrValue, CallOutcome, CallbackKind, Called, Changed, ClientEvent, ClientOutcome, ClientRun,
     Coll, CommandRun, Current, CurrentView, EventHandler, EventPlan, FormAction, FormAttr,
-    FormCommand, FormError, FormEvent, FormItem, FormModule, FormRequest, FormRun, FormStep,
-    FormTarget, FormValue, FormView, HandlerPlace, ItemEvent, ItemProp, MethodPlace, Opening,
-    Period, Plan, PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent, TableView,
-    read_form_events,
+    FormCommand, FormError, FormEvent, FormItem, FormLayout, FormModule, FormRequest, FormRun,
+    FormStep, FormTarget, FormValue, FormView, HandlerPlace, ItemEvent, ItemProp, MethodPlace,
+    Opening, Period, Plan, PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent,
+    TableView, read_form_events,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};

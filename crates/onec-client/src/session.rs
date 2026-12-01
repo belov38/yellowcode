@@ -313,15 +313,8 @@ const ROWS_PER_REQUEST: usize = 1000;
 const DETAILS_PER_REQUEST: u32 = 1000;
 const GENERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn sent_if_timeout(e: SessionError) -> SessionError {
-    if e.is_timeout() {
-        SessionError::Sent {
-            step: "modules/call",
-            error: e.to_string(),
-        }
-    } else {
-        e
-    }
+fn module_named(code: &str, name: &str) -> bool {
+    crate::value::fold_key(code) == crate::value::fold_key(name)
 }
 
 const LOGOUT_AFTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -629,7 +622,35 @@ impl<R: RandomSource> Session<R> {
         body: &[u8],
         accept: &[u16],
     ) -> Result<Response, SessionError> {
-        let resp = match self.tr.exchange_once(method, path, headers, body) {
+        self.step_sent(name, method, path, headers, body, accept, false)
+            .map_err(|e| match e {
+                SessionError::Transport(TransportError::NotSent(cause)) => {
+                    SessionError::Transport(*cause)
+                }
+                SessionError::Native(crate::native::NativeError::NotSent(cause)) => {
+                    SessionError::Native(*cause)
+                }
+                e => e,
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_sent(
+        &mut self,
+        name: &'static str,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        accept: &[u16],
+        call: bool,
+    ) -> Result<Response, SessionError> {
+        let sent = if call {
+            self.tr.exchange_call(method, path, headers, body)
+        } else {
+            self.tr.exchange_once(method, path, headers, body)
+        };
+        let resp = match sent {
             Ok(r) => r,
             Err(e) => {
                 self.timed_out |= e.is_timeout();
@@ -655,13 +676,32 @@ impl<R: RandomSource> Session<R> {
         path: &str,
         body: &[u8],
     ) -> Result<Vec<u8>, SessionError> {
-        let sent = |e: SessionError| SessionError::Sent {
-            step: name,
-            error: e.to_string(),
+        self.call_sent(name, path, body, false)
+    }
+
+    fn call_sent(
+        &mut self,
+        name: &'static str,
+        path: &str,
+        body: &[u8],
+        call: bool,
+    ) -> Result<Vec<u8>, SessionError> {
+        let sent = |e: SessionError| match e {
+            e @ SessionError::Native(crate::native::NativeError::Retry(_)) => e,
+            SessionError::Transport(TransportError::NotSent(cause)) => {
+                SessionError::Transport(*cause)
+            }
+            SessionError::Native(crate::native::NativeError::NotSent(cause)) => {
+                SessionError::Native(*cause)
+            }
+            e => SessionError::Sent {
+                step: name,
+                error: e.to_string(),
+            },
         };
         let h = self.headers("application/xml", true, true);
         let resp = self
-            .step_once(name, "POST", path, &h, body, &[200])
+            .step_sent(name, "POST", path, &h, body, &[200], call)
             .map_err(sent)?;
         let decoded = Self::decoded(&resp).map_err(sent)?;
         if resp.status != 200 {
@@ -714,22 +754,9 @@ impl<R: RandomSource> Session<R> {
         (h, body::zstd_compress(json.as_bytes()))
     }
 
-    fn cred_of(resp_body: &[u8]) -> Vec<u8> {
-        let text = String::from_utf8_lossy(resp_body);
-        let Some(start) = text
-            .find("\"cred\"")
-            .and_then(|i| text[i..].find(':').map(|j| i + j + 1))
-        else {
-            return Vec::new();
-        };
-        let after = text[start..].trim_start();
-        let after = after.strip_prefix('"').unwrap_or("");
-        let Some(end) = after.find('"') else {
-            return Vec::new();
-        };
-        base64::engine::general_purpose::STANDARD
-            .decode(&after[..end])
-            .unwrap_or_default()
+    fn cred_of(resp_body: &[u8]) -> Result<Vec<u8>, SessionError> {
+        cred::cred_from_json(resp_body)
+            .map_err(|what| SessionError::Protocol(format!("malformed login answer: {what}")))
     }
 
     pub fn cred_login(&mut self, query: &str, c: &Credentials) -> Result<(), SessionError> {
@@ -761,10 +788,22 @@ impl<R: RandomSource> Session<R> {
             .to_string();
         let sid = sid_from_vrs(&vrs)?;
         self.vrs = Some(vrs);
+        let ans2 = Self::decoded(&resp)
+            .and_then(|b| Self::cred_of(&b))
+            .ok()
+            .and_then(|a| cred::parse_cred_ans2(&a));
+        let strong = c.strong || ans2.as_ref().is_some_and(|a| a.strong);
+        if let Some(a) = ans2.as_ref().filter(|a| a.hash_type != 0) {
+            return Err(SessionError::Protocol(format!(
+                "the password of the user is stored by the hash algorithm {} (not SHA-1): \
+                 the login of such a user is not supported yet",
+                a.hash_type
+            )));
+        }
+        let key = cred::pwkey(c.password, strong);
 
         let rc: [u8; 32] = self.rand()?;
         let pad3: [u8; 16] = self.rand()?;
-        let key = cred::pwkey(c.password, c.strong);
         let blob = cred::cred_blob(&cred::build_cred_req3(&rc, &key, &pad3));
         let (h, b) = self.cred_json(&blob);
         let resp = self.step(
@@ -775,7 +814,7 @@ impl<R: RandomSource> Session<R> {
             &b,
             &[200],
         )?;
-        let ans4 = Self::cred_of(&Self::decoded(&resp)?);
+        let ans4 = Self::cred_of(&Self::decoded(&resp)?)?;
         if ans4.is_empty() {
             return Err(SessionError::PasswordRejected);
         }
@@ -1104,25 +1143,16 @@ impl<R: RandomSource> Session<R> {
     ) -> Result<CallValues, SessionError> {
         let qid = percent_encode(id.as_str());
         let call_body = body::zstd_compress(&xml::build_call_request(method, params)?);
-        let answer = self.call_once(
+        let answer = self.call_sent(
             "modules/call",
             &format!("/e1cib/modules/call?id={qid}"),
             &call_body,
+            true,
         )?;
-        let sent = |error: String| SessionError::Sent {
+        xml::parse_call_answer(&answer).map_err(|e| SessionError::Sent {
             step: "modules/call",
-            error,
-        };
-        let text = xml::value_text(&answer);
-        let doc = roxmltree::Document::parse(&text).map_err(|e| sent(e.to_string()))?;
-        let root = doc.root_element().tag_name();
-        if root.namespace() != Some(crate::answer::NS_WS) || root.name() != "response" {
-            return Err(sent(format!(
-                "the answer is <{}>, not a response",
-                root.name()
-            )));
-        }
-        xml::parse_call_result(&answer).map_err(|e| sent(e.to_string()))
+            error: e.to_string(),
+        })
     }
 
     pub(crate) fn config_version(&self) -> Result<String, SessionError> {
@@ -1147,15 +1177,16 @@ impl<R: RandomSource> Session<R> {
         cold: bool,
     ) -> Result<CallResult, SessionError> {
         let pro = self.prologue(cold)?;
-        let result = self.module_call(&pro, call, params, false)?;
-        self.about()?;
+        let result = self.module_call(&pro, call, params)?;
+        let h = self.headers("application/xml", false, false);
+        let _ = self.step("about", "GET", "/e1cib/about", &h, &[], &[200]);
         Ok(result)
     }
 
     pub fn start_call(&mut self, call: &str, params: &[Value]) -> Result<FormCall, SessionError> {
         let pro = self.prologue(true)?;
         self.start_sent = true;
-        let returned = self.module_call(&pro, call, params, true)?.ret;
+        let returned = self.module_call(&pro, call, params)?.ret;
         self.started = Some(pro);
         Ok(FormCall {
             procedure: call.to_string(),
@@ -1176,7 +1207,6 @@ impl<R: RandomSource> Session<R> {
         pro: &Prologue,
         call: &str,
         params: &[Value],
-        once: bool,
     ) -> Result<CallResult, SessionError> {
         let conf = pro.conf.as_str();
         let modules = xml::parse_server_modules(&pro.defs)?;
@@ -1194,7 +1224,7 @@ impl<R: RandomSource> Session<R> {
         };
         let module_id = modules
             .iter()
-            .find(|(code, _)| code == &module)
+            .find(|(code, _)| module_named(code, &module))
             .map(|(_, id)| id.clone())
             .ok_or_else(|| SessionError::Protocol(format!("no server module {module}")))?;
         let members = xml::parse_module_members(&self.module_defs(conf, &module_id)?)?;
@@ -1202,19 +1232,11 @@ impl<R: RandomSource> Session<R> {
 
         let call_body = body::zstd_compress(&xml::build_call_request(&func, params)?);
         let path = format!("/e1cib/modules/call?id={qid}");
-        let values = if once {
-            let answer = self.call_once("modules/call", &path, &call_body)?;
-            xml::parse_call_result(&answer).map_err(|e| SessionError::Sent {
-                step: "modules/call",
-                error: e.to_string(),
-            })?
-        } else {
-            let h = self.headers("application/xml", true, true);
-            let resp = self
-                .step("modules/call", "POST", &path, &h, &call_body, &[200])
-                .map_err(sent_if_timeout)?;
-            xml::parse_call_result(&Self::decoded(&resp)?)?
-        };
+        let answer = self.call_sent("modules/call", &path, &call_body, true)?;
+        let values = xml::parse_call_answer(&answer).map_err(|e| SessionError::Sent {
+            step: "modules/call",
+            error: e.to_string(),
+        })?;
         Ok(CallResult {
             members,
             ret: values.ret,

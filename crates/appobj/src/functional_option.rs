@@ -224,7 +224,7 @@ fn attribute_value(
         return Err(refused(&format!("параметр {key} не ссылка Catalog.{}", def.name)).into());
     };
     if r.is_empty() {
-        return Err(refused(&format!("параметр {key} пуст")).into());
+        return Ok(Value::Bool(false));
     }
     let Some(name) = boolean_attribute(app, catalog, field) else {
         return Err(refused("реквизит не Булево").into());

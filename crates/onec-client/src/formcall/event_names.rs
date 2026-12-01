@@ -57,6 +57,11 @@ pub(super) const EVENTS: &[(&str, &str, &str)] = &[
         "АвтоПодбор",
     ),
     (
+        "182ec253-1e88-4cf8-a120-a036f526aa47",
+        "TimeScaleItemClick",
+        "НажатиеНаЭлементеШкалыВремени",
+    ),
+    (
         "1952a54f-35ad-4928-902f-df212ab38ca3",
         "OnSaveDataInSettingsAtServer",
         "ПриСохраненииДанныхВНастройкахНаСервере",
@@ -160,6 +165,11 @@ pub(super) const EVENTS: &[(&str, &str, &str)] = &[
         "ПриИзмененииСодержимогоОбласти",
     ),
     (
+        "42e99a57-7fb6-4457-a5c9-7087fb362737",
+        "InsideDragCheck",
+        "ПроверкаПеретаскиванияВнутри",
+    ),
+    (
         "44498116-1641-4bfa-ae33-86e53c205797",
         "URLListGetProcessing",
         "ОбработкаПолученияСпискаНавигационныхСсылок",
@@ -201,6 +211,11 @@ pub(super) const EVENTS: &[(&str, &str, &str)] = &[
         "ДокументСформирован",
     ),
     (
+        "53d8653f-e73c-44f4-957c-0ecc97f3ed89",
+        "DimensionItemClick",
+        "НажатиеНаЭлементеИзмерения",
+    ),
+    (
         "5426e344-5740-4f23-99c1-99179a200dc5",
         "ExternalEvent",
         "ВнешнееСобытие",
@@ -239,6 +254,11 @@ pub(super) const EVENTS: &[(&str, &str, &str)] = &[
         "6b3175a5-c143-4179-a670-ef231dc0a688",
         "OnReopen",
         "ПриПовторномОткрытии",
+    ),
+    (
+        "6c3798f2-424e-47d8-bd3a-41c7864ac414",
+        "WrappedTimeScaleHeaderClick",
+        "НажатиеНаПеренесенномЗаголовкеШкалыВремени",
     ),
     (
         "6d4d6747-a823-4f61-ab31-a426572f2c6c",
@@ -361,6 +381,11 @@ pub(super) const EVENTS: &[(&str, &str, &str)] = &[
         "aeba313d-c467-44b3-b4a2-956340932c8f",
         "Creating",
         "Создание",
+    ),
+    (
+        "b34abb58-ee89-4119-945c-6432e9ef04a9",
+        "CommandGenerateProcessing",
+        "ОбработкаФормированияКоманд",
     ),
     (
         "b3b65989-73ac-4db3-b6cb-398cb41a062f",
@@ -493,6 +518,11 @@ pub(super) const EVENTS: &[(&str, &str, &str)] = &[
         "f72043b8-2d79-414e-bc4e-3972fe9dbca1",
         "ChoiceProcessing",
         "ОбработкаВыбора",
+    ),
+    (
+        "fd4c4b83-6102-4e5e-a62d-0c75b5479991",
+        "PlannerActionClick",
+        "НажатиеНаДействиеПланировщика",
     ),
     (
         "fe115cc8-9e33-4684-a166-bd5136fe7a9f",

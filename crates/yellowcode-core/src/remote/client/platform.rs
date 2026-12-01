@@ -199,6 +199,27 @@ pub(super) fn register(reg: &mut Registry) {
             }),
         );
     }
+    add(
+        reg,
+        "УстановитьКраткийЗаголовокПриложения",
+        Arc::new(|ex, args| {
+            text_of(ex, args, 0)?;
+            Ok(Value::Undefined)
+        }),
+    );
+    for manager in MANAGERS {
+        if let Some(p) = platform_catalog::catalog().find_global_property(manager.name) {
+            let en = p.name_en.clone();
+            reg.global_prop(
+                manager.name,
+                &en,
+                Arc::new(move |ex| {
+                    let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.app);
+                    Ok(Value::Object(std::rc::Rc::new(Manager { ty, of: manager })))
+                }),
+            );
+        }
+    }
     let library = "БиблиотекаКартинок";
     if let Some(p) = platform_catalog::catalog().find_global_property(library) {
         let en = p.name_en.clone();
@@ -315,6 +336,68 @@ impl HostObject for ClientApplication {
             )
             .unwrap_or(Value::Undefined)),
         }
+    }
+}
+
+struct ManagerOf {
+    name: &'static str,
+    methods: &'static [(&'static str, &'static str)],
+}
+
+const MANAGERS: [&ManagerOf; 2] = [
+    &ManagerOf {
+        name: "ПанельЗадачОС",
+        methods: &[("УстановитьКнопки", "SetButtons")],
+    },
+    &ManagerOf {
+        name: "ГлобальныйПоиск",
+        methods: &[("УстановитьОписание", "SetDescription")],
+    },
+];
+
+struct Manager {
+    ty: TypeId,
+    of: &'static ManagerOf,
+}
+
+impl HostObject for Manager {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let n = bsl_prim::fold_name(name);
+        self.of
+            .methods
+            .iter()
+            .position(|(ru, en)| bsl_prim::fold_name(ru) == n || bsl_prim::fold_name(en) == n)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(MemberId)
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        match self.find_member(name) {
+            Some(m) => Ok(Some(m)),
+            None => Err(super::stop(
+                ex,
+                &format!("{}.{name}: not implemented on this client", self.of.name),
+                false,
+            )),
+        }
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<Value> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, _ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+        Ok(Value::Undefined)
     }
 }
 

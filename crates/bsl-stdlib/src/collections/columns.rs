@@ -21,6 +21,17 @@ use std::{
 pub(super) const COLUMN_BASE: u32 = 0x10000;
 const BAD_NAME: &str = "core85:IDS_VT_COLUMNCODE_ERROR";
 
+pub(super) fn column_not_in_collection_at(param: usize) -> HostError {
+    HostError::text(
+        &format!(
+            "Недопустимое значение параметра (параметр номер '{param}') (Колонка не принадлежит коллекции)"
+        ),
+        &format!(
+            "Invalid parameter value (parameter number '{param}') (Column does not belong to collection)"
+        ),
+    )
+}
+
 struct ColumnData {
     name: Str,
     folded: String,
@@ -541,6 +552,20 @@ impl Columns {
             _ => return Err(missing_field(ex, key)?.into()),
         };
         Ok(self.schema.entries.borrow()[i].clone())
+    }
+
+    pub(super) fn listed_column(
+        &self,
+        ex: &mut Execution,
+        key: &Value,
+    ) -> CallResult<Rc<ColumnRecord>> {
+        match key {
+            Value::String(name) => match self.named_cell_column(ex, name)? {
+                Some(column) => Ok(column),
+                None => Err(HostError::key(BAD_NAME).into()),
+            },
+            _ => self.cell_column(ex, key),
+        }
     }
 
     pub(super) fn named_cell_column(

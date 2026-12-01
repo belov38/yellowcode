@@ -219,6 +219,175 @@ pub(crate) fn fields_of(b: &[u8]) -> Option<Vec<(u64, Wire<'_>)>> {
     Some(out)
 }
 
+fn header_and_rest(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut at = 0;
+    if read_varint(b, &mut at)? != 0x0a {
+        return None;
+    }
+    let n = usize::try_from(read_varint(b, &mut at)?).ok()?;
+    let end = at.checked_add(n)?;
+    Some((b.get(at..end)?, b.get(end..)?))
+}
+
+#[derive(Debug)]
+pub(crate) struct Queued<'a> {
+    pub version: [u8; 16],
+    pub user: [u8; 16],
+    pub utc_ticks: u64,
+    pub txn: [u8; 16],
+    pub change: Change,
+    pub tail: &'a [u8],
+}
+
+struct Parts<'a> {
+    desc: &'a [u8],
+    change: Change,
+    values: Vec<&'a [u8]>,
+    lines: Vec<&'a [u8]>,
+}
+
+fn change_of(n: u64) -> Option<Change> {
+    match n {
+        0 => Some(Change::New),
+        1 => Some(Change::Changed),
+        2 => Some(Change::Deleted),
+        _ => None,
+    }
+}
+
+fn parts(tail: &[u8]) -> Result<Parts<'_>, &'static str> {
+    let fields = fields_of(tail).ok_or("содержимое версии не разобрано")?;
+    let mut it = fields.into_iter().peekable();
+    let desc = match it.next() {
+        Some((2, Wire::Bytes(d))) => d,
+        _ => return Err("содержимое версии без описания"),
+    };
+    let change = match it.peek() {
+        Some((3, Wire::Varint(n))) => {
+            let c = change_of(*n).ok_or("вид изменения строки очереди")?;
+            it.next();
+            c
+        }
+        _ => Change::New,
+    };
+    if !matches!(it.next(), Some((4, Wire::Varint(1)))) {
+        return Err("поле 4 содержимого версии");
+    }
+    let mut values = Vec::new();
+    while let Some((5, Wire::Bytes(v))) = it.peek() {
+        values.push(*v);
+        it.next();
+    }
+    let mut lines = Vec::new();
+    while let Some((6, Wire::Bytes(v))) = it.peek() {
+        lines.push(*v);
+        it.next();
+    }
+    if it.next().is_some() {
+        return Err("поле содержимого версии");
+    }
+    Ok(Parts {
+        desc,
+        change,
+        values,
+        lines,
+    })
+}
+
+pub(crate) fn queued(content: &[u8]) -> Result<Queued<'_>, &'static str> {
+    let Some((h, tail)) = header_and_rest(content) else {
+        return Err("строка очереди без заголовка");
+    };
+    let (mut version, mut user, mut ticks, mut txn) = (None, None, None, None);
+    let mut node = None;
+    let mut tail_of_header = None;
+    for (k, w) in fields_of(h).ok_or("заголовок строки очереди не разобран")?
+    {
+        match (k, w) {
+            (1, Wire::Bytes(b)) if version.is_none() => {
+                version = Some(<[u8; 16]>::try_from(b).ok())
+            }
+            (2, Wire::Bytes(_)) => {}
+            (3, Wire::Bytes(b)) if user.is_none() => user = Some(<[u8; 16]>::try_from(b).ok()),
+            (4 | 5, Wire::Bytes([])) => {}
+            (4 | 5, Wire::Bytes(_)) => return Err("имя пользователя в строке очереди"),
+            (6, Wire::Varint(t)) if ticks.is_none() => ticks = Some(t),
+            (7, Wire::Bytes(b)) if txn.is_none() => txn = Some(<[u8; 16]>::try_from(b).ok()),
+            (8, Wire::Bytes(b)) if node.is_none() => node = Some(b),
+            (11, _) => return Err("строка очереди объекта, изменённого расширением"),
+            (14, Wire::Varint(0)) if tail_of_header.is_none() => tail_of_header = Some(()),
+            _ => return Err("поле заголовка строки очереди"),
+        }
+    }
+    let mut empty_node = Vec::with_capacity(20);
+    bytes(&mut empty_node, 1, &[0; 16]);
+    number(&mut empty_node, 2, 0);
+    if node != Some(empty_node.as_slice()) {
+        return Err("узел в строке очереди");
+    }
+    let (Some(Some(version)), Some(Some(user)), Some(utc_ticks), Some(Some(txn)), Some(())) =
+        (version, user, ticks, txn, tail_of_header)
+    else {
+        return Err("заголовок строки очереди неполон");
+    };
+    let change = parts(tail)?.change;
+    Ok(Queued {
+        version,
+        user,
+        utc_ticks,
+        txn,
+        change,
+        tail,
+    })
+}
+
+pub(crate) fn delta(before: &[u8], after: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let (b, a) = (parts(before)?, parts(after)?);
+    if b.change == Change::Deleted {
+        return Err("изменение после удаления");
+    }
+    if b.desc != a.desc {
+        return Err("описание версии изменилось");
+    }
+    if b.lines != a.lines {
+        return Err("изменение строк табличной части");
+    }
+    let mut items = Vec::new();
+    let mut tabs = false;
+    for (k, w) in fields_of(a.desc).ok_or("описание версии не разобрано")?
+    {
+        match (k, w) {
+            (1, Wire::Bytes(_)) => {}
+            (2, Wire::Bytes(item)) => items.push(item),
+            (3, Wire::Bytes(_)) => tabs = true,
+            _ => return Err("поле описания версии"),
+        }
+    }
+    if items.len() != a.values.len() || items.len() != b.values.len() {
+        return Err("значения версии не по описанию");
+    }
+    let changed: Vec<usize> = (0..items.len())
+        .filter(|&i| b.values.get(i) != a.values.get(i))
+        .collect();
+    let mut out = Vec::new();
+    if !changed.is_empty() || tabs {
+        let mut desc = Vec::new();
+        for &i in &changed {
+            if let Some(item) = items.get(i) {
+                bytes(&mut desc, 2, item);
+            }
+        }
+        bytes(&mut out, 2, &desc);
+    }
+    number(&mut out, 4, 2);
+    for &i in &changed {
+        if let Some(v) = a.values.get(i) {
+            bytes(&mut out, 5, v);
+        }
+    }
+    Ok(out)
+}
+
 fn described_item(item: &[u8]) -> Option<Field> {
     let mut field = None;
     for (k, v) in fields_of(item)? {

@@ -426,18 +426,29 @@ impl Dialer {
             return Ok(found.clone());
         };
         if self.profile.guard_worker {
-            let (ch, cp) = w.claimed();
-            if cp != found.1 {
+            let claimed = w.claimed();
+            if !same_worker(&claimed, found) {
                 return Err(NativeError::WorkerMismatch(format!(
-                    "--worker {ch}:{cp} is not the worker the manager named for the Designer ({}:{}); pass that \
-                     address, or for a tunnel the bound form --worker {}:{}=<reachable host:port>. A Designer \
-                     session aimed at another worker (the thin client's) exits the server (R10).",
-                    found.0, found.1, found.0, found.1
+                    "--worker {}:{} is not the worker the manager named for the Designer ({}:{}); pass that \
+                     address, or to connect elsewhere (a tunnel, an address of that computer) the bound form \
+                     --worker {}:{}=<reachable host:port>. A Designer session aimed at another worker (the thin \
+                     client's) exits the server (R10).",
+                    claimed.0, claimed.1, found.0, found.1, found.0, found.1
                 )));
             }
         }
         Ok(w.reach())
     }
+}
+
+fn same_worker(claimed: &(String, u16), found: &(String, u16)) -> bool {
+    let host = |h: &str| h.trim_start_matches('[').trim_end_matches(']').to_string();
+    let (a, b) = (host(&claimed.0), host(&found.0));
+    let same_host = match (a.parse::<std::net::IpAddr>(), b.parse::<std::net::IpAddr>()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a.eq_ignore_ascii_case(&b),
+    };
+    claimed.1 == found.1 && same_host
 }
 
 fn is_reset(e: &NativeError) -> bool {

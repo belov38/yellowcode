@@ -28,6 +28,10 @@ const MEMBERS: &[(&str, &str)] = &[
     ("ОткрытьМодально", "DoModal"),
     ("Открыта", "IsOpen"),
     ("ОбновитьОтображениеДанных", "RefreshDataRepresentation"),
+    (
+        "УстановитьПараметрыФункциональныхОпцийФормы",
+        "SetFormFunctionalOptionParameters",
+    ),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -38,7 +42,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Заголовок", "Title"),
 ];
 
-const FIRST_PROPERTY: usize = 6;
+const FIRST_PROPERTY: usize = 7;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -74,6 +78,9 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         "ОткрытьМодально" => (true, 0, 1),
         "Открыта" => (true, 0, 0),
         "ОбновитьОтображениеДанных" => (false, 0, 1),
+        "УстановитьПараметрыФункциональныхОпцийФормы" => {
+            (false, 0, 2)
+        }
         _ => (false, 0, 0),
     };
     Some(MemberKind::Method {
@@ -553,7 +560,11 @@ pub(super) fn set(ex: &mut Execution, k: usize, m: MemberId, v: VmValue) -> Call
     let name = name_of(m);
     if name == "Заголовок" {
         let t = ex.present(&v)?.to_string_lossy();
-        bridge(ex)?.borrow_mut().frm_mut(k).view_mut().title = Some(t);
+        let b = bridge(ex)?;
+        let mut bb = b.borrow_mut();
+        let view = bb.frm_mut(k).view_mut();
+        view.title = Some(t);
+        view.title_by_code = true;
         return Ok(());
     }
     if k == 0 {
@@ -594,7 +605,94 @@ pub(super) fn call(
         }
         "ОткрытьМодально" if k > 0 => modal(ex, k),
         "Открыта" => Ok(VmValue::Bool(is_open(&bridge(ex)?.borrow(), k))),
+        "УстановитьПараметрыФункциональныхОпцийФормы" => {
+            set_fo_params(ex, k, args)?;
+            Ok(VmValue::Undefined)
+        }
         _ => Ok(VmValue::Undefined),
+    }
+}
+
+const SET_FO_PARAMS: &str = "form::setFuncOptionsParams";
+
+pub(super) fn fo_params(set: &[(String, Value)]) -> Vec<Value> {
+    let count = |n: usize| Value::Number(onec_client::Decimal::from_i64(n as i64));
+    let mut out = vec![count(set.len())];
+    for (name, value) in set {
+        out.push(Value::String(name.clone()));
+        out.push(value.clone());
+    }
+    out.push(count(0));
+    out
+}
+
+fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<()> {
+    let method = "УстановитьПараметрыФункциональныхОпцийФормы";
+    let reset = match args.get(1) {
+        Some(Arg::Val(v)) => v.clone(),
+        _ => VmValue::Undefined,
+    };
+    if !matches!(&reset, VmValue::Undefined)
+        && !matches!(&reset, VmValue::String(s) if s.is_empty())
+    {
+        return Err(HostError::not_implemented(method, "параметры для сброса").into());
+    }
+    let given = arg(ex, args, 0)?;
+    let set = match super::values::from_vm(ex, &given) {
+        Ok(Value::Structure(s)) => s.props().to_vec(),
+        Ok(Value::Undefined) => Vec::new(),
+        Ok(_) => {
+            return Err(HostError::text("Неверный тип параметра", "Invalid parameter type").into());
+        }
+        Err(e) => return Err(HostError::not_implemented(method, &e).into()),
+    };
+    let params = fo_params(&set);
+    let server = onec_client::ServerMethod {
+        name: SET_FO_PARAMS.to_string(),
+        function: false,
+        params: u32::try_from(params.len()).unwrap_or(u32::MAX),
+        required: 0,
+        place: onec_client::MethodPlace::Server,
+    };
+    let b = bridge(ex)?;
+    let outcome = {
+        let mut bb = b.borrow_mut();
+        let bb = &mut *bb;
+        let command = Some(bb.command.clone());
+        let mut event = None;
+        let r = match bb.form_parts(k) {
+            Some((session, run, pending)) => {
+                let change = super::pending_change(pending, server.place);
+                let r = session.form_method_call(run, &change, &server, &params, command, true);
+                if r.is_ok() {
+                    pending.clear();
+                }
+                r.map(|at| {
+                    event = Some(at);
+                    run.view()
+                        .calls
+                        .get(at)
+                        .map(|c| c.outcome.clone())
+                        .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()))
+                })
+            }
+            None => Err(onec_client::SessionError::Protocol(
+                "the form is gone".into(),
+            )),
+        };
+        if let Some(at) = event {
+            bb.events.push(match k {
+                0 => ClientEvent::Call(at),
+                k => ClientEvent::FormCall { form: k, call: at },
+            });
+        }
+        r
+    };
+    match outcome {
+        Ok(CallOutcome::Done { .. }) => Ok(()),
+        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
+        Err(e) => Err(stop(ex, &format!("{method}: {e}"), false).into()),
     }
 }
 

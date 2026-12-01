@@ -27,7 +27,7 @@ impl TableState {
         let live = self.live(ex)?;
         let key = arg_value_cached(ex, args.first(), live)?;
         let live = live.saturating_add(value_bytes(&key));
-        let column = self.search_column(ex, &key, live)?;
+        let column = self.single_column(ex, &key, live, 1)?;
         self.check_revision(revision, schema)?;
         let count = self.len();
         ex.charge(count as u64)?;
@@ -39,7 +39,11 @@ impl TableState {
         ex.reserve(live)?;
         let mut values = vec_with_capacity(ex, count as u64)?;
         for row in self.rows.borrow().iter() {
-            let value = self.search_cell(ex, row, column.id, live)?;
+            let mut value = self.search_cell(ex, row, column.id, live)?;
+            if let Some(instance) = unread_instance(ex, &column, &value)? {
+                self.keep_instance(ex, row, column.id, &instance)?;
+                value = instance;
+            }
             live = live.saturating_add(scalar_clone_bytes(&value));
             values.push(value);
         }
@@ -61,7 +65,7 @@ impl TableState {
         let (values, live) = array.guarded_items(ex, live)?;
         let key = arg_value_cached(ex, args.get(1), live)?;
         let live = live.saturating_add(value_bytes(&key));
-        let column = self.search_column(ex, &key, live)?;
+        let column = self.single_column(ex, &key, live, 2)?;
         self.check_revision(revision, schema)?;
         if values.is_empty() || self.len() == 0 {
             return Ok(Value::Undefined);
@@ -93,7 +97,7 @@ impl TableState {
         let selector = arg_value_cached(ex, args.get(1), live)?;
         let live = live.saturating_add(value_bytes(&selector));
         ex.reserve(live)?;
-        let columns = self.search_columns(ex, &selector, live)?;
+        let columns = self.search_columns(ex, &selector, live, true)?;
         let live = live.saturating_add(
             (columns.capacity() as u64)
                 .saturating_mul(std::mem::size_of::<Rc<ColumnRecord>>() as u64),

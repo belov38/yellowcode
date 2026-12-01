@@ -773,9 +773,40 @@ impl Manager {
             t.queues_empty(r).map_err(|e| e.to_string())
         })?;
         if !empty {
-            return Err(refusal(&format!("{member}: очередь не пуста")).into());
+            self.transfer(ex, member)?;
         }
         Ok(Value::Undefined)
+    }
+
+    fn transfer(&self, ex: &mut Execution, member: &str) -> CallResult<()> {
+        let fail = |e: String| -> CallError { refusal(&format!("{member}: {e}")).into() };
+        let txn = CallTxn::of_call(ex).ok_or_else(|| fail("вне вызова".into()))?;
+        txn.check().map_err(|e| e.host())?;
+        if self.app.options().read_only_scope.is_some() {
+            return Err(fail("приложение только для чтения (read_scope)".into()));
+        }
+        let tables = HistTables::of(&self.app).map_err(fail)?;
+        let rows = {
+            let r = self.app.store().read().map_err(|e| fail(e.to_string()))?;
+            tables.queued(&*r).map_err(|e| fail(e.to_string()))?.len()
+        };
+        ex.charge(u64::try_from(rows).unwrap_or(u64::MAX))?;
+        txn.begin();
+        let app = &*self.app;
+        match txn.with_write(app, |w| tables.transfer(w)) {
+            Ok(Ok(_)) => {
+                txn.commit(app).map_err(|e| e.call_error(ex))?;
+                Ok(())
+            }
+            Ok(Err(why)) => {
+                let _ = txn.rollback(app);
+                Err(fail(format!("очередь не пуста: {why}")))
+            }
+            Err(e) => {
+                let _ = txn.rollback(app);
+                Err(e.call_error(ex))
+            }
+        }
     }
 }
 

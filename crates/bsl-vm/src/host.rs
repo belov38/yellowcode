@@ -88,6 +88,9 @@ pub trait AppHost: Send + Sync {
 
 pub trait AppSerializer: Send + Sync {
     fn xdto_type(&self, t: TypeId) -> Option<XdtoName>;
+    fn xdto_packages(&self) -> Arc<[Arc<str>]> {
+        Arc::from(Vec::new())
+    }
     fn internal_write(
         &self,
         _ex: &mut Execution,

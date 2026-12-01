@@ -1,0 +1,225 @@
+use crate::process::ProcessError;
+use bsl_vm::{Exception, Execution, TypeId, Value};
+use yellowcode_core::service::thin as w;
+
+pub type Converted<T> = Result<Result<T, String>, ProcessError>;
+
+fn fatal<T>(r: Result<T, Exception>) -> Result<Result<T, String>, ProcessError> {
+    match r {
+        Ok(v) => Ok(Ok(v)),
+        Err(e @ Exception::Fatal(_)) => Err(e.into()),
+        Err(_) => Ok(Err("a value that does not convert to its XML form".into())),
+    }
+}
+
+fn applied_name(ex: &Execution, t: TypeId) -> Option<String> {
+    ex.runtime().types().app_type(t)?;
+    ex.runtime()
+        .app()
+        .serializer()?
+        .xdto_type(t)
+        .map(|x| x.name)
+}
+
+fn is_reference(name: &str) -> bool {
+    super::model::REF_SETS
+        .iter()
+        .any(|(_, _, set, _)| name.strip_prefix(set).is_some_and(|r| r.starts_with('.')))
+}
+
+fn type_name(ex: &mut Execution, v: &Value) -> String {
+    match ex.present(&Value::Type(v.type_id())) {
+        Ok(s) => s.to_string_lossy(),
+        Err(_) => "?".into(),
+    }
+}
+
+pub fn to_wire(ex: &mut Execution, v: &Value) -> Converted<w::Value> {
+    to_wire_at(ex, v, 0)
+}
+
+fn to_wire_at(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::Value> {
+    Ok(Ok(match v {
+        Value::Undefined => w::Value::Undefined,
+        Value::Null => w::Value::Null,
+        Value::Bool(b) => w::Value::Bool(*b),
+        Value::String(s) => w::Value::String(s.to_string_lossy()),
+        Value::Number(_) => {
+            let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            match w::Decimal::parse(&text) {
+                Ok(d) => w::Value::Number(d),
+                Err(_) => return Ok(Err(format!("the number {text}"))),
+            }
+        }
+        Value::Date(_) => {
+            let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
+                Ok(t) => t,
+                Err(e) => return Ok(Err(e)),
+            };
+            match w::Date::parse(&text) {
+                Ok(d) => w::Value::Date(d),
+                Err(_) => return Ok(Err(format!("the date {text}"))),
+            }
+        }
+        Value::Type(_) => return Ok(Err("a value of the type Тип".into())),
+        Value::Object(_) => return object_to_wire(ex, v, depth),
+    }))
+}
+
+fn object_to_wire(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::Value> {
+    let collection = bsl_stdlib::array_items(v).is_some()
+        || bsl_stdlib::structure_fields(v).is_some()
+        || bsl_stdlib::map_pairs(v).is_some();
+    if collection && depth >= w::MAX_DEPTH {
+        return Ok(Err(format!(
+            "collections nested deeper than {}",
+            w::MAX_DEPTH
+        )));
+    }
+    let depth = depth + 1;
+    if let Some(items) = bsl_stdlib::array_items(v) {
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            match to_wire_at(ex, item, depth)? {
+                Ok(x) => out.push(x),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        return Ok(Ok(w::Value::Array(if bsl_stdlib::is_fixed_array(v) {
+            w::Array::fixed(out)
+        } else {
+            w::Array::new(out)
+        })));
+    }
+    if let Some(fields) = bsl_stdlib::structure_fields(v) {
+        let mut out = if bsl_stdlib::is_fixed_structure(v) {
+            w::Structure::new_fixed()
+        } else {
+            w::Structure::new()
+        };
+        for (key, item) in &fields {
+            let item = match to_wire_at(ex, item, depth)? {
+                Ok(x) => x,
+                Err(e) => return Ok(Err(e)),
+            };
+            if out.insert(key, item).is_err() {
+                return Ok(Err(format!("the structure key {key}")));
+            }
+        }
+        return Ok(Ok(w::Value::Structure(out)));
+    }
+    if let Some(pairs) = bsl_stdlib::map_pairs(v) {
+        let mut out = if bsl_stdlib::is_fixed_map(v) {
+            w::Map::new_fixed()
+        } else {
+            w::Map::new()
+        };
+        for (key, item) in &pairs {
+            let (key, item) = match (to_wire_at(ex, key, depth)?, to_wire_at(ex, item, depth)?) {
+                (Ok(k), Ok(i)) => (k, i),
+                (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+            };
+            if out.insert(key, item).is_err() {
+                return Ok(Err("a key of a map that is not a primitive value".into()));
+            }
+        }
+        return Ok(Ok(w::Value::Map(out)));
+    }
+    if let Some(name) = applied_name(ex, v.type_id()).filter(|n| is_reference(n)) {
+        let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        let reference = w::Uuid::parse(&text)
+            .ok()
+            .and_then(|u| w::Ref::new(w::TypeName::config(&name), u).ok());
+        return Ok(match reference {
+            Some(r) => Ok(w::Value::Ref(r)),
+            None => Err(format!("the reference {name} {text}")),
+        });
+    }
+    Ok(Err(format!("a value of the type {}", type_name(ex, v))))
+}
+
+pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
+    Ok(Ok(match v {
+        w::Value::Undefined => Value::Undefined,
+        w::Value::Null => Value::Null,
+        w::Value::Bool(b) => Value::Bool(*b),
+        w::Value::String(s) => Value::from(s.as_str()),
+        w::Value::Number(n) => {
+            return fatal(bsl_stdlib::from_xml_string(ex, TypeId::NUMBER, n.as_str()));
+        }
+        w::Value::Date(d) => {
+            return fatal(bsl_stdlib::from_xml_string(
+                ex,
+                TypeId::DATE,
+                &d.to_string(),
+            ));
+        }
+        w::Value::Ref(r) => {
+            let name = r.type_name().local();
+            let t = ex
+                .runtime()
+                .types()
+                .by_name(name)
+                .filter(|t| applied_name(ex, *t).as_deref() == Some(name));
+            return match t {
+                Some(t) => fatal(bsl_stdlib::from_xml_string(ex, t, &r.uuid().to_string())),
+                None => Ok(Err(format!("the reference type {name}"))),
+            };
+        }
+        w::Value::Array(a) => {
+            let mut items = Vec::with_capacity(a.items.len());
+            for item in &a.items {
+                match from_wire(ex, item)? {
+                    Ok(x) => items.push(x),
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            if a.fixed {
+                bsl_stdlib::new_fixed_array_of(items)
+            } else {
+                bsl_stdlib::new_array(items)
+            }
+        }
+        w::Value::Structure(s) => {
+            let mut fields = Vec::with_capacity(s.len());
+            for (key, item) in s.props() {
+                match from_wire(ex, item)? {
+                    Ok(x) => fields.push((key.as_str(), x)),
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            if s.is_fixed() {
+                bsl_stdlib::new_fixed_structure_of(fields)
+            } else {
+                bsl_stdlib::new_structure(fields)
+            }
+        }
+        w::Value::Map(m) => {
+            let mut pairs = Vec::with_capacity(m.len());
+            for (key, item) in m.pairs() {
+                match (from_wire(ex, key)?, from_wire(ex, item)?) {
+                    (Ok(k), Ok(i)) => pairs.push((k, i)),
+                    (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+                }
+            }
+            if m.is_fixed() {
+                bsl_stdlib::new_fixed_map(ex, pairs)
+            } else {
+                let map = bsl_stdlib::new_map();
+                for (k, i) in pairs {
+                    if let Err(e) = bsl_stdlib::map_put(ex, &map, k, i) {
+                        return fatal(Err(ex.call_error(e)));
+                    }
+                }
+                map
+            }
+        }
+        other => return Ok(Err(format!("a value of the kind {:?}", other.kind()))),
+    }))
+}

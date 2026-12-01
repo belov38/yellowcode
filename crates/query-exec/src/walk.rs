@@ -191,26 +191,36 @@ impl Selection {
         Ok(point_of(&self.result, item).map_or("", |p| p.name.as_str()))
     }
 
+    fn shown(&self) -> Option<&Item> {
+        self.pos
+            .min(self.items.len())
+            .checked_sub(1)
+            .and_then(|i| self.items.get(i))
+    }
+
     pub fn value(&self, column: usize) -> Result<&QValue, WalkError> {
-        let item = self.current_or_err()?;
         if column >= self.width() {
             return Err(WalkError::ColumnNotFound(column.to_string()));
         }
+        let Some(item) = self.shown() else {
+            return Ok(&QValue::Undefined);
+        };
         Ok(row_of(&self.result, item)
             .and_then(|r| r.get(column))
             .unwrap_or(&QValue::Null))
     }
 
     pub fn source_row(&self) -> Result<Option<RowRef>, WalkError> {
-        Ok(match self.current_or_err()? {
-            Item::Row(i) => Some(RowRef::Detail(*i)),
-            Item::Rec { tree: None, id } => self
+        Ok(match self.shown() {
+            None => None,
+            Some(Item::Row(i)) => Some(RowRef::Detail(*i)),
+            Some(Item::Rec { tree: None, id }) => self
                 .result
                 .totals
                 .as_ref()
                 .and_then(|t| t.records.get(*id as usize))
                 .map(|r| r.row),
-            _ => None,
+            Some(_) => None,
         })
     }
 

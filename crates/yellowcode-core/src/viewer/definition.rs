@@ -117,7 +117,7 @@ pub(crate) fn method_location(
 }
 
 fn probe_at(text: &str, path: &str, kind: ModuleKind, line: u32, col: u32) -> Option<Candidate> {
-    let src = SourceText::from_str("", text);
+    let src = SourceText::from_module_str("", text);
     let units = src.units();
     let (ls, le) = *line_ranges(units).get(usize::try_from(line.checked_sub(1)?).ok()?)?;
     let off = ls.checked_add(usize::try_from(col.checked_sub(1)?).ok()?)?;

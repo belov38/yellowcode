@@ -28,7 +28,7 @@ impl AppNamesImpl {
                 .iter()
                 .find(|module| module.kind == kind)
             {
-                let source = SourceText::from_utf8(
+                let source = SourceText::from_module_utf8(
                     "application",
                     module
                         .source

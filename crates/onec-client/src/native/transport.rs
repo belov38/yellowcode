@@ -362,7 +362,7 @@ impl NativeTransport {
             .ok_or_else(|| NativeError::Malformed("no channel after connect".into()))
     }
 
-    fn round_trip(&mut self, http: &[u8]) -> Result<Response, NativeError> {
+    fn round_trip(&mut self, http: &[u8], sent: &mut bool) -> Result<Response, NativeError> {
         self.ensure_channel()?;
         let seq = self.dial.next_seq();
         let ch = self
@@ -370,6 +370,7 @@ impl NativeTransport {
             .as_mut()
             .ok_or_else(|| NativeError::Malformed("no channel after connect".into()))?;
         let request = frame::request(&ch.session, seq, ch.frames == 0, ch.cookie, http)?;
+        *sent = true;
         ch.stream.send_message(&request)?;
         ch.stream
             .get_ref()
@@ -393,6 +394,7 @@ impl NativeTransport {
         headers: &[(String, String)],
         body: &[u8],
         once: bool,
+        unsent: bool,
     ) -> Result<Response, NativeError> {
         let mut h = Vec::with_capacity(headers.len() + 2);
         h.push(("1C-BaseLocation".to_string(), self.base_location()));
@@ -408,8 +410,10 @@ impl NativeTransport {
             {
                 self.channel = None;
             }
-            let e = match self.round_trip(&http) {
+            let mut sent = false;
+            let e = match self.round_trip(&http, &mut sent) {
                 Ok(r) => return Ok(r),
+                Err(e) if unsent && !sent => NativeError::NotSent(Box::new(e)),
                 Err(e) => e,
             };
             self.channel = None;
@@ -442,7 +446,7 @@ impl Wire for NativeTransport {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<Response, SessionError> {
-        Ok(self.send(method, path, headers, body, false)?)
+        Ok(self.send(method, path, headers, body, false, false)?)
     }
 
     fn exchange_once(
@@ -452,7 +456,17 @@ impl Wire for NativeTransport {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<Response, SessionError> {
-        Ok(self.send(method, path, headers, body, true)?)
+        Ok(self.send(method, path, headers, body, true, true)?)
+    }
+
+    fn exchange_call(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<Response, SessionError> {
+        Ok(self.send(method, path, headers, body, false, true)?)
     }
 
     fn set_version(&mut self, build: &str) {

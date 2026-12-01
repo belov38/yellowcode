@@ -246,13 +246,21 @@ fn admit_user(
     if inst.loading() {
         return Err(user_refusal("удаление при ОбменДанными.Загрузка").into());
     }
-    if reachable(app, def.id).len() > 1 {
-        return Err(user_refusal("удаление справочника с подчинёнными справочниками").into());
+    let tree = reachable(app, def.id);
+    if tree.len() > 1 {
+        let mut all = asked == DataWrite::Allowed;
+        for &sub in tree.iter().skip(1) {
+            all = all
+                && data_write(ex, app, app.model().obj(sub).md, &["Delete"])? == DataWrite::Allowed;
+        }
+        if !all {
+            return Err(user_refusal("удаление справочника с подчинёнными справочниками").into());
+        }
     }
     if asked == DataWrite::Denied {
         return Err(crate::rights::access_violation().into());
     }
-    Err(user_refusal("удаление с правом Удаление").into())
+    Ok(())
 }
 
 fn subordinates(app: &Application, obj: ObjId) -> Vec<ObjId> {

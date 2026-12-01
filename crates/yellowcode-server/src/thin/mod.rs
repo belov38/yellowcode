@@ -1,0 +1,1025 @@
+mod model;
+mod texts;
+mod values;
+mod wire;
+
+pub use model::{Model, Refusal};
+pub use texts::{ALL as PLATFORM_TEXTS, MAIN_SECTION_ZIP};
+
+use crate::process::{NativeContext, ProcessError, RuntimeProcess, SessionHandle};
+use crate::service::{RequestData, ResponseData};
+use crate::users::{Credentials, LoginRecord};
+use rand::{TryRngCore, rngs::OsRng};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use wire::{answer, cached, empty, esc, exception, refused, xml};
+use yellowcode_core::service::thin as w;
+use yellowcode_core::service::thin::cred_server as cred;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    Zstd,
+    Deflate,
+    Identity,
+}
+
+impl Encoding {
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Encoding::Zstd => Some("zstd"),
+            Encoding::Deflate => Some("deflate"),
+            Encoding::Identity => None,
+        }
+    }
+}
+
+pub fn negotiate(accept: Option<&str>) -> Encoding {
+    let mut best: Option<(f32, Encoding)> = None;
+    for part in accept.unwrap_or_default().split(',') {
+        let mut fields = part.split(';');
+        let name = fields.next().unwrap_or_default().trim();
+        let q = fields
+            .filter_map(|f| f.trim().strip_prefix("q="))
+            .find_map(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        let enc = if name.eq_ignore_ascii_case("zstd") {
+            Encoding::Zstd
+        } else if name.eq_ignore_ascii_case("deflate") {
+            Encoding::Deflate
+        } else {
+            continue;
+        };
+        if q > 0.0 && best.is_none_or(|(b, _)| q > b) {
+            best = Some((q, enc));
+        }
+    }
+    best.map_or(Encoding::Identity, |(_, e)| e)
+}
+
+pub struct ThinConfig {
+    pub alias: String,
+    pub locale: String,
+}
+
+#[derive(Default)]
+struct Turn {
+    state: Mutex<TurnState>,
+    free: Condvar,
+}
+
+#[derive(Default)]
+struct TurnState {
+    busy: bool,
+    next: u64,
+    waiting: VecDeque<u64>,
+}
+
+struct TurnGuard(Arc<Turn>);
+
+impl Turn {
+    fn enter(turn: &Arc<Turn>) -> TurnGuard {
+        let mut state = turn.state.lock().unwrap_or_else(|p| p.into_inner());
+        let me = state.next;
+        state.next = state.next.wrapping_add(1);
+        state.waiting.push_back(me);
+        while state.busy || state.waiting.front() != Some(&me) {
+            state = turn.free.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+        state.waiting.pop_front();
+        state.busy = true;
+        TurnGuard(Arc::clone(turn))
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.busy = false;
+        drop(state);
+        self.0.free.notify_all();
+    }
+}
+
+#[derive(Clone, Default)]
+struct Shown {
+    name: String,
+    full_name: String,
+}
+
+struct Seance {
+    handle: SessionHandle,
+    version: String,
+    shown: Shown,
+    turn: Arc<Turn>,
+}
+
+struct Pending {
+    name: String,
+    record: Option<LoginRecord>,
+    version: String,
+    stage: Stage,
+    started: Instant,
+}
+
+enum Stage {
+    Answered,
+    Proved([u8; 32]),
+    Refused,
+}
+
+pub struct ThinServer {
+    process: Arc<RuntimeProcess>,
+    model: Model,
+    config: ThinConfig,
+    instance_id: String,
+    nobody: String,
+    sessions: Mutex<HashMap<String, Seance>>,
+    pending: Mutex<HashMap<String, Pending>>,
+    sequence: AtomicU64,
+}
+
+fn random<const N: usize>() -> Result<[u8; N], ProcessError> {
+    let mut b = [0u8; N];
+    OsRng
+        .try_fill_bytes(&mut b)
+        .map_err(|_| ProcessError::Internal)?;
+    Ok(b)
+}
+
+fn random_guid() -> Result<String, ProcessError> {
+    let mut b = random::<16>()?;
+    if let Some(x) = b.get_mut(6) {
+        *x = (*x & 0x0f) + 0x40;
+    }
+    if let Some(x) = b.get_mut(8) {
+        *x = (*x & 0x3f) + 0x80;
+    }
+    Ok(wire::guid(&b))
+}
+
+fn query<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
+    req.query
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn header<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
+    req.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn named_seance(req: &RequestData) -> Option<String> {
+    header(req, "vrs-session")
+        .and_then(wire::seance_of)
+        .or_else(|| {
+            query(req, "sid")
+                .filter(|s| wire::is_guid(s))
+                .map(str::to_ascii_lowercase)
+        })
+}
+
+fn not_found(req: &RequestData) -> ResponseData {
+    exception(
+        404,
+        &format!(
+            "HTTP: Not found\n{}",
+            texts::request_failed(&req.method, &req.path)
+        ),
+    )
+}
+
+fn ticks_left(changed: Option<v8users::BslDate>, now: SystemTime) -> i64 {
+    const UNIX_EPOCH_SECONDS: i64 = 62_135_596_800;
+    let Some(changed) = changed.filter(|d| *d != v8users::BslDate::EMPTY) else {
+        return 0;
+    };
+    let Ok(since) = now.duration_since(SystemTime::UNIX_EPOCH) else {
+        return 0;
+    };
+    let now = i64::try_from(since.as_secs())
+        .unwrap_or(i64::MAX)
+        .saturating_add(UNIX_EPOCH_SECONDS);
+    -(now.saturating_sub(changed.whole_seconds()).max(0))
+        .saturating_mul(v8users::BslDate::TICKS_PER_SECOND)
+}
+
+impl ThinServer {
+    pub fn new(process: Arc<RuntimeProcess>, config: ThinConfig) -> Result<ThinServer, Refusal> {
+        if config.locale != "ru_RU" {
+            return Err(Refusal(format!("the locale of the base {}", config.locale)));
+        }
+        let app = process.application();
+        let model = Model::build(&app.model().config, app.store().storage())?;
+        let digest = <w::Sha256 as w::Digest>::digest(
+            format!("yellowcode thin user {}", model.config_id).as_bytes(),
+        );
+        let mut nobody = [0u8; 16];
+        for (to, from) in nobody.iter_mut().zip(digest) {
+            *to = from;
+        }
+        let instance_id = random_guid().map_err(|_| Refusal("no random source".into()))?;
+        Ok(ThinServer {
+            process,
+            model,
+            config,
+            instance_id,
+            nobody: wire::guid(&nobody),
+            sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            sequence: AtomicU64::new(1),
+        })
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    fn context(&self) -> NativeContext {
+        let n = u128::from(self.sequence.fetch_add(1, Ordering::Relaxed));
+        self.process.context(n.to_le_bytes())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Seance>> {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn handle(&self, req: &RequestData) -> ResponseData {
+        let free = matches!(
+            (req.method.as_str(), req.path.as_str()),
+            ("POST", "/e1cib/login") | ("POST", "/e1cib/additionalAuthSettings")
+        );
+        let Some(id) = named_seance(req).filter(|_| !free) else {
+            if !free && self.process.has_users() {
+                return refused(&format!(
+                    "запрос {} {} без сеанса в базе с пользователями",
+                    req.method, req.path
+                ));
+            }
+            return self.dispatch(req, None);
+        };
+        let turn = self.lock().get(&id).map(|s| Arc::clone(&s.turn));
+        let Some(turn) = turn else {
+            return self.not_a_session(req, &id);
+        };
+        let _turn = Turn::enter(&turn);
+        let live = self
+            .lock()
+            .get(&id)
+            .map(|s| (s.handle, s.version.clone(), s.shown.clone()));
+        let Some((handle, version, shown)) = live else {
+            return wire::session_gone(&req.method, &req.path, &id);
+        };
+        let r = self.dispatch(
+            req,
+            Some(&Live {
+                id: &id,
+                handle,
+                version: &version,
+                shown: &shown,
+            }),
+        );
+        let mut sessions = self.lock();
+        if sessions.contains_key(&id) && self.process.session_number(handle).is_none() {
+            sessions.remove(&id);
+            return wire::session_gone(&req.method, &req.path, &id);
+        }
+        r
+    }
+
+    fn not_a_session(&self, req: &RequestData, id: &str) -> ResponseData {
+        let mut pending = self.lock_pending();
+        if !pending.contains_key(id) {
+            return wire::session_gone(&req.method, &req.path, id);
+        }
+        if (req.method.as_str(), req.path.as_str()) == ("POST", "/e1cib/logout") {
+            pending.remove(id);
+            return empty(200);
+        }
+        wire::forbidden(&req.method, &req.path)
+    }
+
+    fn dispatch(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        let method = req.method.as_str();
+        let cmd = query(req, "cmd");
+        match (method, req.path.as_str()) {
+            ("GET", "/e1csys/backend/_mainSection.zip") => {
+                let mut r = answer(200, Some("application/zip"), MAIN_SECTION_ZIP.to_vec());
+                r.headers.push((
+                    "Content-Disposition".to_owned(),
+                    "inline; filename*=\"utf-8'en'_mainSection.zip\"".to_owned(),
+                ));
+                cached(r, "private")
+            }
+            ("POST", "/e1cib/login") => self.login(req),
+            ("GET", "/e1cib/types") => cached(xml(self.model.types_xml.clone()), "public"),
+            ("POST", "/e1cib/misc") if cmd == Some("startInfo") => match live {
+                Some(l) => self.start_info(req, l),
+                None => refused("стартовые параметры (misc?cmd=startInfo) вне сеанса"),
+            },
+            ("POST", "/e1cib/misc") if cmd == Some("refs") => match live {
+                Some(l) => self.refs(req, l.handle),
+                None => refused("представления ссылок вне сеанса"),
+            },
+            ("GET", "/e1cib/metadata/splash") => not_found(req),
+            ("GET", "/e1cib/modules/defs") => match query(req, "id") {
+                None => cached(xml(self.model.defs_xml.clone()), "public"),
+                Some(id) => self.exports(id),
+            },
+            ("GET", "/e1cib/modules/src") => self.source(query(req, "id").unwrap_or_default()),
+            ("POST", "/e1cib/modules/call") => match live {
+                Some(l) => self.call(req, l.handle),
+                None => refused("серверный вызов вне сеанса"),
+            },
+            ("GET", "/e1cib/userSettings") => {
+                let mut r = empty(204);
+                r.headers.push((
+                    "Cache-Control".to_owned(),
+                    "private, must-revalidate, max-age=0".to_owned(),
+                ));
+                r
+            }
+            ("POST", "/e1cib/userSettings") if cmd == Some("saveArray") => empty(200),
+            ("GET", "/e1cib/cmi/cmiStartData") => {
+                cached(xml(self.model.cmi_xml.clone()), "private")
+            }
+            ("GET", "/e1cib/cmi/commands") => self.commands(req),
+            ("GET", "/e1cib/about") => self.about(req, live),
+            ("POST", "/e1cib/additionalAuthSettings") => auth_settings(),
+            ("GET", "/e1cib/favorites") => xml(EMPTY_RESPONSE),
+            ("POST", "/e1cib/history") if cmd == Some("addHistoryItems") => empty(200),
+            ("POST", "/e1cib/logout") => self.logout(live),
+            (_, "/e1cib/license/getlast") => not_found(req),
+            (_, p) if p.starts_with("/e1cib/logForm") => {
+                refused("открытие форм (logForm): шаги 3–4 направления")
+            }
+            (m, p) => refused(&format!(
+                "{m} {p}{}",
+                cmd.map(|c| format!("?cmd={c}")).unwrap_or_default()
+            )),
+        }
+    }
+
+    fn login(&self, req: &RequestData) -> ResponseData {
+        self.process.expire_idle();
+        self.lock()
+            .retain(|_, s| self.process.session_number(s.handle).is_some());
+        if req.body.is_empty() && query(req, "sid").is_none() {
+            return self.plain_login(req);
+        }
+        let blob = match w::cred_from_json(&req.body) {
+            Ok(b) => b,
+            Err(e) => return refused(&format!("тело входа не cred ({e})")),
+        };
+        match query(req, "sid") {
+            None => self.round1(req, &blob),
+            Some(sid) => self.next_round(req, &sid.to_ascii_lowercase(), &blob),
+        }
+    }
+
+    fn plain_login(&self, req: &RequestData) -> ResponseData {
+        if self.lock().len() >= MAX_SESSIONS {
+            return refused(&format!("больше {MAX_SESSIONS} сеансов тонких клиентов"));
+        }
+        let context = self.context();
+        match self.process.open_client_session(&context, None) {
+            Ok(handle) => self.opened(
+                handle,
+                None,
+                None,
+                query(req, "version").unwrap_or_default().to_owned(),
+            ),
+            Err(ProcessError::Unauthorized) => match random_guid() {
+                Ok(g) => wire::login_refused(&req.method, &req.path, &g),
+                Err(e) => exception(e.status(), &e.to_string()),
+            },
+            Err(e) => exception(e.status(), &e.to_string()),
+        }
+    }
+
+    fn round1(&self, req: &RequestData, blob: &[u8]) -> ResponseData {
+        let Some(name) = cred::parse_cred_req1(blob) else {
+            return match random_guid() {
+                Ok(g) => wire::login_refused(&req.method, &req.path, &g),
+                Err(e) => exception(e.status(), &e.to_string()),
+            };
+        };
+        if !self.process.has_users() {
+            return refused("вход с паролем в базу без пользователей");
+        }
+        if self.lock().len() >= MAX_SESSIONS {
+            return refused(&format!("больше {MAX_SESSIONS} сеансов тонких клиентов"));
+        }
+        let record = self
+            .process
+            .login_record(&name)
+            .filter(|r| !r.upper_hash.is_empty());
+        if record.as_ref().is_some_and(|r| !r.standard) {
+            return refused("вход паролем пользователя без стандартной аутентификации");
+        }
+        if record
+            .as_ref()
+            .is_some_and(|r| r.algorithm != v8users::password::Algorithm::Sha1 && r.salt.is_empty())
+        {
+            return refused("пароль с солью, которая не 32 байта в base64");
+        }
+        let (noise, pad, sid) = match (random::<16>(), random::<16>(), random_guid()) {
+            (Ok(n), Ok(p), Ok(g)) => (n, p, g),
+            _ => return exception(500, &ProcessError::Internal.to_string()),
+        };
+        let ans2 = match &record {
+            Some(r) => cred::build_cred_ans2(&noise, r.algorithm.code(), &r.salt, false, &pad),
+            None => cred::build_cred_ans2(&noise, 0, &[], false, &pad),
+        };
+        let mut pending = self.lock_pending();
+        pending.retain(|_, p| p.started.elapsed() < PENDING_LIFE);
+        if pending.len() >= MAX_PENDING
+            && let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(_, p)| p.started)
+                .map(|(k, _)| k.clone())
+        {
+            pending.remove(&oldest);
+        }
+        pending.insert(
+            sid.clone(),
+            Pending {
+                name,
+                record,
+                version: query(req, "version").unwrap_or_default().to_owned(),
+                stage: Stage::Answered,
+                started: Instant::now(),
+            },
+        );
+        drop(pending);
+        self.cred_answer(&sid, &ans2)
+    }
+
+    fn cred_answer(&self, sid: &str, blob: &[u8]) -> ResponseData {
+        let mut r = answer(
+            200,
+            Some("application/json"),
+            w::cred_json(blob).into_bytes(),
+        );
+        r.headers.push((
+            "vrs-session".to_owned(),
+            wire::vrs_session(sid, &self.model.confver_bytes),
+        ));
+        r
+    }
+
+    fn next_round(&self, req: &RequestData, sid: &str, blob: &[u8]) -> ResponseData {
+        let mut pending = self.lock_pending();
+        let Some(p) = pending.get_mut(sid) else {
+            return wire::session_gone(&req.method, &req.path, sid);
+        };
+        match std::mem::replace(&mut p.stage, Stage::Refused) {
+            Stage::Answered => {
+                let rc = p
+                    .record
+                    .as_ref()
+                    .and_then(|r| cred::open_cred_req3(blob, &cred::stored_key(&r.upper_hash)));
+                let (Some(rc), Ok(rs), Ok(pad)) = (rc, random::<32>(), random::<16>()) else {
+                    drop(pending);
+                    return self.cred_answer(sid, &[]);
+                };
+                p.stage = Stage::Proved(rs);
+                drop(pending);
+                self.cred_answer(sid, &cred::build_cred_ans4(&rc, &rs, &pad))
+            }
+            Stage::Proved(rs) => {
+                let Some(password) = cred::open_cred_req5(blob, &rs) else {
+                    drop(pending);
+                    return wire::login_refused(&req.method, &req.path, sid);
+                };
+                let (name, version) = (p.name.clone(), p.version.clone());
+                let record = p.record.clone();
+                drop(pending);
+                let context = self.context();
+                let opened = self
+                    .process
+                    .open_client_session(&context, Some(Credentials::new(&name, &password)));
+                let (handle, record) = match (opened, record) {
+                    (Ok(h), Some(r)) => (h, r),
+                    (Ok(h), None) => {
+                        let _ = self.process.close_client_session(&self.context(), h);
+                        return wire::login_refused(&req.method, &req.path, sid);
+                    }
+                    (Err(ProcessError::Unauthorized), _) => {
+                        return wire::login_refused(&req.method, &req.path, sid);
+                    }
+                    (Err(e), _) => return exception(e.status(), &e.to_string()),
+                };
+                if self.lock_pending().remove(sid).is_none() {
+                    let _ = self.process.close_client_session(&self.context(), handle);
+                    return wire::login_refused(&req.method, &req.path, sid);
+                }
+                self.opened(handle, Some(sid.to_owned()), Some(&record), version)
+            }
+            Stage::Refused => {
+                drop(pending);
+                wire::login_refused(&req.method, &req.path, sid)
+            }
+        }
+    }
+
+    fn opened(
+        &self,
+        handle: SessionHandle,
+        seance: Option<String>,
+        user: Option<&LoginRecord>,
+        version: String,
+    ) -> ResponseData {
+        let shown = user
+            .map(|r| Shown {
+                name: r.user.name.clone(),
+                full_name: r.user.full_name.clone(),
+            })
+            .unwrap_or_default();
+        let started = self
+            .process
+            .session_number(handle)
+            .ok_or(ProcessError::Gone)
+            .and_then(|n| match seance {
+                Some(s) => Ok((n, s)),
+                None => random_guid().map(|g| (n, g)),
+            });
+        let (number, seance) = match started {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = self.process.close_client_session(&self.context(), handle);
+                return exception(e.status(), &e.to_string());
+            }
+        };
+        let m = &self.model;
+        let (user_id, roles, cred_ans6, ticks) = match user {
+            Some(r) => (
+                r.user.uuid.to_string(),
+                r.role_set,
+                "<app:credAns6>c3Vj</app:credAns6>".to_owned(),
+                ticks_left(r.password_changed_utc, SystemTime::now()),
+            ),
+            None => (self.nobody.clone(), 0, "<app:credAns6/>".to_owned(), 0),
+        };
+        let body = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">\
+<app:infoBaseInstanceID>{}</app:infoBaseInstanceID><app:infoBaseAlias>{}</app:infoBaseAlias>\
+<app:locale name=\"{}\" useSeanceFormats=\"true\" firstDayOfWeek=\"0\"/>{}\
+<app:config>{cv}</app:config><app:assemblyVersion>{cv}</app:assemblyVersion><app:types>{}</app:types>\
+<app:user>{user_id}</app:user><app:rolesID>{roles}</app:rolesID><app:seance>{seance}</app:seance><app:seanceNo>{number}</app:seanceNo>\
+<app:userRunMode>2</app:userRunMode><app:configRunMode>1</app:configRunMode>\
+<app:compatibilityMode>{c}</app:compatibilityMode><app:compatibilityModeLive>{c}</app:compatibilityModeLive>\
+<app:interfaceCompatibilityMode>0</app:interfaceCompatibilityMode><app:userSeparatorsEmpty>true</app:userSeparatorsEmpty>\
+<app:training>false</app:training><app:modalityUseMode>2</app:modalityUseMode>\
+<app:rigthClientsStart>127</app:rigthClientsStart><app:syncCallsUseMode>2</app:syncCallsUseMode>\
+<app:interactiveSecurity>1</app:interactiveSecurity><app:defaultPaperWidth>210</app:defaultPaperWidth>\
+<app:defaultPaperHeight>297</app:defaultPaperHeight><app:beginningOfCentury>1950</app:beginningOfCentury>\
+<app:infoBaseInFileMode>true</app:infoBaseInFileMode><app:countryUA>false</app:countryUA>{cred_ans6}\
+<app:passwordRequirementsComplianceStatus>0</app:passwordRequirementsComplianceStatus>\
+<app:passwordExpirationTicksLeft>{ticks}</app:passwordExpirationTicksLeft><app:passwordMinLength>0</app:passwordMinLength>\
+<app:cannotChangePassword>false</app:cannotChangePassword></response>",
+            self.instance_id,
+            esc(&self.config.alias),
+            esc(&self.config.locale),
+            m.langs,
+            m.types_hash,
+            cv = m.confver,
+            c = m.compat,
+        );
+        self.lock().insert(
+            seance.clone(),
+            Seance {
+                handle,
+                version,
+                shown,
+                turn: Arc::default(),
+            },
+        );
+        let mut r = xml(body);
+        r.headers.push((
+            "vrs-session".to_owned(),
+            wire::vrs_session(&seance, &m.confver_bytes),
+        ));
+        r
+    }
+
+    fn start_info(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
+        let m = &self.model;
+        let compress = texts::text(match negotiate(header(req, "Accept-Encoding")) {
+            Encoding::Zstd => texts::COMPRESS_ZSTD,
+            Encoding::Deflate => texts::COMPRESS_DEFLATE,
+            Encoding::Identity => texts::COMPRESS_NONE,
+        });
+        let zero = "00000000-0000-0000-0000-000000000000";
+        let server_type = server_type(std::env::consts::OS);
+        let version = live.version;
+        let body = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:us=\"http://v8.1c.ru/8.2/managed-application/user-settings\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+hasConfigExt=\"false\" mainWindowMode=\"Normal\" infoBaseInstanceID=\"{}\" confName=\"{name}\" commConfName=\"{shown}\" \
+commConfURL=\"\" commProvName=\"{}\" commProvURL=\"\" subsystemsPanelVer=\"{zero}\" foVer=\"{FO_VERSION}\" \
+mainWindowOptionsVer=\"{zero}\" notifyWindowOptionsVer=\"{zero}\" stateWindowOptionsVer=\"{zero}\" \
+desktopSpliterPosVer=\"{zero}\" desktopFormsWindowSettingsVerHash=\"{EMPTY_MD5}\" enableOutput=\"true\" \
+allowAllFunctionsMode=\"true\" allowSaveUserData=\"true\" clientSettings=\"272\" debugServerHTTP=\"\" \
+allowFullTextSearch=\"true\" taxi=\"true\" clientInterfaceVariant=\"Taxi\" clientInterfaceTheme=\"Light\" \
+clientInterfaceThemeFromAuto=\"Light\" clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\" \
+newInterfaceByDefault=\"true\" largeFont=\"true\" searchFormPresent=\"false\" allowMWMNormal=\"true\" \
+allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreenWorkplace=\"true\" allowMWMKiosk=\"true\">\
+<app:navStartPoint fragment=\"{id}\" subTheme=\"0:{id}\"/><app:desktop state=\"1\" availFormCount=\"0\"/>\
+<app:styleEntries/><app:fullConfName>{}</app:fullConfName><app:extensionLicensingText/>\
+<app:configLicenseInfo>{}</app:configLicenseInfo><app:compress>{}</app:compress><app:panels>\
+<app:top><app:panel><app:uuid>{P_SECTIONS}</app:uuid></app:panel></app:top>\
+<app:top><app:panel><app:uuid>{P_OPEN}</app:uuid></app:panel></app:top>\
+<app:panelDef id=\"{P_SECTIONS}\"/><app:panelDef id=\"{P_FUNCTIONS}\"/><app:panelDef id=\"{P_FAVORITES}\"/>\
+<app:panelDef id=\"{P_HISTORY}\"/><app:panelDef id=\"{P_OPEN}\"/></app:panels><app:choiceHistory/>\
+{}{}<app:externalResourceMode/><app:deploymentType>2</app:deploymentType>\
+<app:errorProcessingSettings><app:createReportMode>AskUser</app:createReportMode>\
+<app:createCrashReport>AskUser</app:createCrashReport><app:addUserName>AskUser</app:addUserName>\
+<app:addSystemInfo>AskUser</app:addSystemInfo><app:addScreenshot>AskUser</app:addScreenshot>\
+<app:addErrorFullDescription>AskUser</app:addErrorFullDescription><app:addConfigInfo>AskUser</app:addConfigInfo>\
+<app:sendCrashReportTo1C>Send</app:sendCrashReportTo1C></app:errorProcessingSettings>\
+<app:configHash>{}</app:configHash><app:configCode>{name}</app:configCode><app:configVersion>{}</app:configVersion>\
+<app:dataZoneString/><app:configChangeEnabled>true</app:configChangeEnabled><app:serverVersion>{}</app:serverVersion>\
+<app:serverType>{server_type}</app:serverType><app:serverDBMS>DBEng8</app:serverDBMS><app:serverNeedFunctionalities/>\
+<app:urlExtDataSupport>true</app:urlExtDataSupport><app:startupErrorProcessingSettings>\
+<app:helpTextFormatted>false</app:helpTextFormatted><app:helpText/><app:helpUrl/><app:serviceUrl/><app:additionalInfo/>\
+</app:startupErrorProcessingSettings><app:appVariant/><app:dataZoneStringExclCondOff/><app:confCaption/>\
+<app:confShortCaption/></response>",
+            self.instance_id,
+            esc(&m.vendor),
+            esc(&m.full_name()),
+            esc(texts::text(texts::LICENSE_NOT_CHECKED)),
+            esc(compress),
+            element("userName", &live.shown.name),
+            element("fullUserName", &live.shown.full_name),
+            m.confver,
+            esc(&m.version),
+            esc(version),
+            name = esc(&m.name),
+            shown = esc(&m.presentation),
+            id = m.config_id,
+        );
+        xml(body)
+    }
+
+    fn commands(&self, req: &RequestData) -> ResponseData {
+        match query(req, "fragment") {
+            Some(f) if f == self.model.config_id => {
+                let mut r = empty(204);
+                r.headers.push((
+                    "Cache-Control".to_owned(),
+                    "private, max-age=31536000".to_owned(),
+                ));
+                r
+            }
+            other => refused(&format!(
+                "команды раздела {} (cmi/commands)",
+                other.unwrap_or_default()
+            )),
+        }
+    }
+
+    fn about(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        let compress = texts::text(match negotiate(header(req, "Accept-Encoding")) {
+            Encoding::Zstd => texts::COMPRESS_ZSTD,
+            Encoding::Deflate => texts::COMPRESS_DEFLATE,
+            Encoding::Identity => texts::COMPRESS_NONE,
+        });
+        let mut r = xml(format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><app:title/>{}<app:config/>\
+<app:presentation>{}</app:presentation><app:runMode/><app:compress>{}</app:compress>\
+<app:configLicenseInfo>{}</app:configLicenseInfo><app:developerInfo/></response>",
+            element(
+                "user",
+                &live
+                    .filter(|l| !l.shown.name.is_empty())
+                    .map(|l| format!("{}; {}", l.shown.name, l.shown.full_name))
+                    .unwrap_or_default()
+            ),
+            esc(&self.model.full_name()),
+            esc(compress),
+            esc(texts::text(texts::LICENSE_NOT_CHECKED)),
+        ));
+        r.headers
+            .push(("Cache-Control".to_owned(), "no-cache, no-store".to_owned()));
+        r
+    }
+
+    fn exports(&self, id: &str) -> ResponseData {
+        let Some(module) = self.model.servers.iter().find(|s| s.id == id) else {
+            return refused(&format!("описание модуля {id}"));
+        };
+        let Some(methods) = self
+            .process
+            .application()
+            .names()
+            .server_exports(&module.name)
+        else {
+            return refused(&format!("описание модуля {}", module.name));
+        };
+        let mut r = String::from(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+        );
+        for m in methods.iter() {
+            let element = if m.is_function { "func" } else { "proc" };
+            let mut head = format!(
+                "<{element} xmlns=\"http://v8.1c.ru/8.2/managed-application/modules\" name=\"{}\"",
+                esc(&m.name)
+            );
+            if !m.params.is_empty() {
+                head.push_str(&format!(" params=\"{}\"", m.params.len()));
+            }
+            let defaults: String = m
+                .params
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.has_default)
+                .map(|(i, _)| format!("<param pos=\"{i}\" def=\"true\"/>"))
+                .collect();
+            if defaults.is_empty() {
+                r.push_str(&head);
+                r.push_str("/>");
+            } else {
+                r.push_str(&format!("{head}>{defaults}</{element}>"));
+            }
+        }
+        r.push_str("</response>");
+        cached(xml(r), "public")
+    }
+
+    fn source(&self, id: &str) -> ResponseData {
+        match self.model.clients.iter().find(|c| c.id == id) {
+            Some(c) => cached(
+                answer(200, Some("text/plain; charset=utf-8"), c.source.clone()),
+                "private",
+            ),
+            None => refused(&format!("текст модуля {id}")),
+        }
+    }
+
+    fn call(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {
+        let id = query(req, "id").unwrap_or_default();
+        let Some(module) = self.model.servers.iter().find(|s| s.id == id) else {
+            return refused(&format!("серверный вызов модуля {id}"));
+        };
+        let (name, params) = match w::parse_call_request(&req.body) {
+            Ok(x) => x,
+            Err(e) => return exception(400, &e.to_string()),
+        };
+        let Some(methods) = self
+            .process
+            .application()
+            .names()
+            .server_exports(&module.name)
+        else {
+            return refused(&format!("серверный вызов модуля {}", module.name));
+        };
+        let Some(method) = methods
+            .iter()
+            .find(|m| m.name == name)
+            .or_else(|| methods.iter().find(|m| fold(&m.name) == fold(&name)))
+            .cloned()
+        else {
+            return exception(405, &format!("{}.{name}", module.name));
+        };
+        if params.len() > method.params.len() {
+            return refused(&format!(
+                "лишние параметры серверного вызова {}.{}",
+                module.name, method.name
+            ));
+        }
+        let module_name = module.name.clone();
+        let result = self
+            .process
+            .client_call(&self.context(), handle, |app, ex| {
+                let mut args = Vec::with_capacity(params.len());
+                for (p, sig) in params.iter().zip(&method.params) {
+                    let v = match values::from_wire(ex, p)? {
+                        Ok(v) => v,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    args.push(if sig.by_val {
+                        bsl_vm::Arg::Val(v)
+                    } else {
+                        bsl_vm::Arg::Place(bsl_vm::Place::temp(v))
+                    });
+                }
+                let instance =
+                    app.module_instance(ex, appobj::ModuleTarget::Common(module_name.clone()))?;
+                let ret = match ex.call(&instance, &method.name, &mut args) {
+                    Ok(v) => v,
+                    Err(e @ bsl_vm::Exception::Fatal(_)) => return Err(e.into()),
+                    Err(bsl_vm::Exception::Catchable(info)) => {
+                        return Ok(Err(format!(
+                            "исключение серверного вызова ({})",
+                            crate::service::ws::soap::exception_text(&info)
+                        )));
+                    }
+                };
+                let ret = if method.is_function {
+                    match values::to_wire(ex, &ret)? {
+                        Ok(v) => Some(v),
+                        Err(e) => return Ok(Err(e)),
+                    }
+                } else {
+                    None
+                };
+                let mut back = Vec::with_capacity(args.len());
+                for a in &args {
+                    back.push(match a {
+                        bsl_vm::Arg::Place(p) => {
+                            let v = p.temp_value().unwrap_or_default();
+                            match values::to_wire(ex, &v)? {
+                                Ok(x) => Some(x),
+                                Err(e) => return Ok(Err(e)),
+                            }
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(Ok((ret, back)))
+            });
+        match result {
+            Ok(Ok((ret, back))) => match w::build_call_response(&name, ret.as_ref(), &back) {
+                Ok(body) => xml(body),
+                Err(e) => refused(&format!("значение серверного вызова ({e})")),
+            },
+            Ok(Err(refusal)) => refused(&refusal),
+            Err(e) => exception(e.status(), &e.to_string()),
+        }
+    }
+
+    fn refs(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {
+        let groups = match w::parse_refs_request(&req.body) {
+            Ok(g) => g,
+            Err(e) => return exception(400, &e.to_string()),
+        };
+        let mut named = Vec::with_capacity(groups.len());
+        for (clsid, ids) in &groups {
+            match self.model.ref_types.get(&clsid.to_string()) {
+                Some(name) => named.push((*clsid, name.clone(), ids.clone())),
+                None => return refused(&format!("представление ссылки типа {clsid}")),
+            }
+        }
+        let result = self.process.client_call(&self.context(), handle, |_, ex| {
+            let mut out = Vec::with_capacity(named.len());
+            for (clsid, name, ids) in &named {
+                let Some(t) = ex.runtime().types().by_name(name) else {
+                    return Ok(Err(format!("представление ссылки типа {name}")));
+                };
+                let mut refs = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let r = bsl_stdlib::from_xml_string(ex, t, &id.to_string())?;
+                    let object = ex.call_method(&r, "ПолучитьОбъект", &mut [], true)?;
+                    let text = ex.present(&r)?.to_string_lossy();
+                    refs.push((
+                        *id,
+                        if matches!(object, bsl_vm::Value::Undefined) {
+                            w::Presentation::NotFound(text)
+                        } else {
+                            w::Presentation::Valid(text)
+                        },
+                    ));
+                }
+                out.push((*clsid, refs));
+            }
+            Ok(Ok(out))
+        });
+        match result {
+            Ok(Ok(groups)) => xml(w::build_refs_answer(&groups)),
+            Ok(Err(refusal)) => refused(&refusal),
+            Err(e) => exception(e.status(), &e.to_string()),
+        }
+    }
+
+    fn logout(&self, live: Option<&Live<'_>>) -> ResponseData {
+        if let Some(l) = live {
+            self.lock().remove(l.id);
+            let _ = self.process.close_client_session(&self.context(), l.handle);
+        }
+        empty(200)
+    }
+
+    pub fn sessions(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+pub fn open_process(
+    base: &yellowcode_core::service::thin::FileBase,
+) -> Result<Arc<RuntimeProcess>, String> {
+    let users = crate::users::UserDirectory::load(base.database())
+        .map_err(|e| format!("cannot read the users of the base: {e}"))?;
+    let open = appobj::AppOpen {
+        store: base.store(),
+        config: base.configuration(),
+        catalog: platform_catalog::catalog(),
+        event_sink: Arc::new(evlog::NullSink),
+        options: appobj::AppOptions {
+            locale: base.locale(),
+            ..appobj::AppOptions::default()
+        },
+    };
+    let computer = ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "localhost".to_owned());
+    let config = crate::process::ProcessConfig {
+        env: base.session_env(),
+        exec: bsl_vm::ExecOptions::default(),
+        idle_timeout: IDLE,
+        computer,
+        schedule_jobs: None,
+    };
+    RuntimeProcess::open(open, users, config)
+        .map(Arc::new)
+        .map_err(|e| format!("cannot open the application: {e}"))
+}
+
+fn fold(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut l = c.to_lowercase();
+            match (l.next(), l.next()) {
+                (Some(x), None) => x,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+fn server_type(os: &str) -> &'static str {
+    match os {
+        "windows" => "Windows_x86_64",
+        "macos" => "MacOS_aarch64",
+        _ => "Linux_x86_64",
+    }
+}
+
+struct Live<'a> {
+    id: &'a str,
+    handle: SessionHandle,
+    version: &'a str,
+    shown: &'a Shown,
+}
+
+fn element(name: &str, text: &str) -> String {
+    if text.is_empty() {
+        format!("<app:{name}/>")
+    } else {
+        format!("<app:{name}>{}</app:{name}>", esc(text))
+    }
+}
+
+const MAX_SESSIONS: usize = 64;
+const PENDING_LIFE: Duration = Duration::from_secs(300);
+const MAX_PENDING: usize = 64;
+pub const IDLE: std::time::Duration = std::time::Duration::from_secs(28_800);
+
+const FO_VERSION: &str = "d98c1dd4-008f-04b2-e980-0998ecf8427e";
+const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const P_SECTIONS: &str = "b553047f-c9aa-4157-978d-448ecad24248";
+const P_FUNCTIONS: &str = "13322b22-3960-4d68-93a6-fe2dd7f28ca3";
+const P_FAVORITES: &str = "c933ac92-92cd-459d-81cc-e0c8a83ced99";
+const P_HISTORY: &str = "cbab57f2-a0f3-4f0a-89ea-4cb19570ab75";
+const P_OPEN: &str = "b2735bd3-d822-4430-ba59-c9e869693b24";
+
+const EMPTY_RESPONSE: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>";
+
+fn auth_settings() -> ResponseData {
+    let body = "{\n\"passwordRecoveryMethod\": 3,\n\"passwordRecoveryURL\": \"\",\n\
+\"allowSaveForReauthentication\": false,\n\"saveForReauthenticationByDefault\": false,\n\
+\"savedAuthenticationParametersLifeTime\": 432000,\n\"lcinfo\": {\n\"auth\": {\n\
+\"allowSaveForReauthentication\": false,\n\"savedAuthenticationParametersLifeTime\": 432000,\n\
+\"saveForReauthenticationByDefault\": false\n},\n\"authTypes\": [\n\"standard\"\n]\n},\n\
+\"enablePasswordRecovery\": false,\n\"inactivityTimeForTerminateSession\": 0,\n\
+\"inactivityTimeForTerminateSessionNotification\": 0\n}";
+    let mut r = answer(200, Some("application/json"), body.as_bytes().to_vec());
+    r.headers
+        .push(("Cache-Control".to_owned(), "no-cache, no-store".to_owned()));
+    r.headers
+        .push(("1C-AuthSettingsProtoVersion".to_owned(), "1".to_owned()));
+    r
+}

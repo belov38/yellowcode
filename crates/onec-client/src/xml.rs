@@ -140,9 +140,25 @@ pub(crate) fn has_xsi_type(n: Node) -> bool {
     n.attribute((NS_XSI, "type")).is_some() || n.attribute((NS_XSI, "nil")).is_some()
 }
 
-pub fn parse_call_result(body: &[u8]) -> Result<CallValues, XmlError> {
+pub fn parse_call_answer(body: &[u8]) -> Result<CallValues, XmlError> {
     let text = value_text(body);
     let doc = Document::parse(&text)?;
+    let root = doc.root_element().tag_name();
+    if root.namespace() != Some(crate::answer::NS_WS) || root.name() != "response" {
+        return Err(XmlError::Parse(format!(
+            "the answer is <{}>, not a response",
+            root.name()
+        )));
+    }
+    call_values(&doc)
+}
+
+pub fn parse_call_result(body: &[u8]) -> Result<CallValues, XmlError> {
+    let text = value_text(body);
+    call_values(&Document::parse(&text)?)
+}
+
+fn call_values(doc: &Document<'_>) -> Result<CallValues, XmlError> {
     let mut out = CallValues::default();
     for n in doc.root_element().children() {
         if !n.is_element() || n.tag_name().namespace() != Some(NS_MODULES) {
@@ -577,6 +593,70 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ",
         }
         r.push_str("</request>");
     }
+    Ok(r.into_bytes())
+}
+
+pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Value>), XmlError> {
+    let text = value_text(body);
+    let doc = Document::parse(&text)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "request" {
+        return Err(XmlError::Parse(format!(
+            "call request root <{}>",
+            root.tag_name().name()
+        )));
+    }
+    let name = root
+        .attribute("name")
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| XmlError::Parse("call request without a method name".to_string()))?;
+    let mut params = Vec::new();
+    for n in root.children().filter(|n| n.is_element()) {
+        if n.tag_name().namespace() != Some(NS_MODULES) || n.tag_name().name() != "param" {
+            return Err(XmlError::Shape(format!(
+                "<{}> in a call request",
+                n.tag_name().name()
+            )));
+        }
+        params.push(value_of(n)?);
+    }
+    Ok((name.to_string(), params))
+}
+
+pub fn build_call_response(
+    name: &str,
+    ret: Option<&Value>,
+    params: &[Option<Value>],
+) -> Result<Vec<u8>, XmlError> {
+    if !ret.is_none_or(fits_depth) || !params.iter().flatten().all(fits_depth) {
+        return Err(XmlError::TooDeep);
+    }
+    let mut r = String::from(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:m=\"http://v8.1c.ru/8.2/managed-application/modules\" \
+xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ",
+    );
+    r.push_str(&format!("name=\"{}\"", escape_attr(name)));
+    if ret.is_none() && params.is_empty() {
+        r.push_str("/>");
+        return Ok(r.into_bytes());
+    }
+    r.push('>');
+    if let Some(v) = ret {
+        push_value(&mut r, "m:ret", v);
+    }
+    for p in params {
+        match p {
+            Some(v) => push_param(&mut r, v),
+            None => r.push_str("<m:param/>"),
+        }
+    }
+    r.push_str("</response>");
     Ok(r.into_bytes())
 }
 

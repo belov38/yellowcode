@@ -27,6 +27,7 @@ pub enum AppKind {
     HttpService,
     BackgroundJob,
     Cli,
+    ThinClient,
 }
 
 #[derive(Clone, Debug)]

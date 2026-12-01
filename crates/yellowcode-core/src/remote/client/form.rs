@@ -252,9 +252,14 @@ impl HostObject for FormObject {
             AttrValue::Rows { .. } => server_value(t, None, "ДанныеФормыКоллекция"),
             AttrValue::Sheet => server_value(t, None, "ТабличныйДокумент"),
             AttrValue::Other(raw) if super::planner::is_planner_field(&field) => {
+                let earlier = super::planner::kept_raw(ex, &bridge, self.form, m.0 as usize);
+                let raw = earlier.clone().unwrap_or(raw);
                 let made = kept(ex, (self.form, m.0 as usize), &raw, |_| {
                     super::planner::of_raw(&raw).unwrap_or_default()
                 });
+                if earlier.is_some() {
+                    crate::remote::planner::mark_changed(&made);
+                }
                 if matches!(made, VmValue::Undefined) {
                     server_value(t, None, &name)
                 } else {

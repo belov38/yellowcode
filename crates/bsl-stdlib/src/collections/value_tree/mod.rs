@@ -121,7 +121,39 @@ fn adjust(ex: &mut Execution, td: &Value, v: Value, live: u64) -> CallResult<Val
         .as_object()
         .and_then(|o| o.as_any().downcast_ref::<TypeDescription>())
         .ok_or_else(|| type_mismatch(1))?;
+    if crate::typedesc::lazy_instance(ex, td, &v).is_some() {
+        return Ok(Value::Undefined);
+    }
     Ok(guarded_cast(ex, td, v, live)?)
+}
+pub(super) fn is_unread(ex: &mut Execution, column: &ColumnRecord, value: &Value) -> bool {
+    if !matches!(value, Value::Undefined) {
+        return false;
+    }
+    let td = column.value_type();
+    td.as_object()
+        .and_then(|o| o.as_any().downcast_ref::<TypeDescription>())
+        .is_some_and(|td| crate::typedesc::lazy_instance(ex, td, value).is_some())
+}
+fn unread_instance(
+    ex: &mut Execution,
+    column: &ColumnRecord,
+    value: &Value,
+) -> CallResult<Option<Value>> {
+    if !matches!(value, Value::Undefined) {
+        return Ok(None);
+    }
+    let td = column.value_type();
+    let Some(td) = td
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<TypeDescription>())
+    else {
+        return Ok(None);
+    };
+    match crate::typedesc::lazy_instance(ex, td, value) {
+        Some(kind) => Ok(Some(crate::typedesc::new_instance(ex, kind)?)),
+        None => Ok(None),
+    }
 }
 fn push(out: &mut Vec<Value>, value: Value, prepared: bool) {
     if prepared {
@@ -151,6 +183,28 @@ impl TreeState {
     }
     fn node(&self, id: usize) -> Option<Rc<Node>> {
         self.arena.borrow().get(id)?.clone()
+    }
+    fn keep_instance(
+        &self,
+        ex: &mut Execution,
+        node: &Node,
+        id: u32,
+        instance: &Value,
+    ) -> CallResult<()> {
+        let live = self.live(ex)?;
+        ex.reserve(live.saturating_add(value_bytes(instance)))?;
+        let old = {
+            let mut cells = node.cells.borrow_mut();
+            match cells.0.iter_mut().find(|(key, _)| *key == id) {
+                Some((_, cell)) if matches!(cell, Value::Undefined) => {
+                    std::mem::replace(cell, instance.clone())
+                }
+                _ => return Ok(()),
+            }
+        };
+        self.update_bytes(node);
+        drop(old);
+        Ok(())
     }
     fn update_bytes(&self, node: &Node) {
         let before = node.bytes.replace(node.bytes());

@@ -528,6 +528,11 @@ fn admit_write(
     let op = document.map(|m| m.op);
     let asked = match data_write(ex, app, def.md, &["Update"])? {
         DataWrite::NoUsers => return Ok(()),
+        DataWrite::Privileged
+            if def.kind == ObjKind::Catalog && op.is_none() && !inst.loading() =>
+        {
+            return Ok(());
+        }
         DataWrite::Privileged => {
             return Err(user_refusal("запись в привилегированном режиме").into());
         }
@@ -536,7 +541,11 @@ fn admit_write(
     if def.kind == ObjKind::ExchangePlan {
         return Err(user_refusal("запись узла плана обмена").into());
     }
-    if is_new {
+    if is_new
+        && (def.kind != ObjKind::Catalog
+            || op.is_some()
+            || data_write(ex, app, def.md, &["Insert"])? != DataWrite::Allowed)
+    {
         return Err(user_refusal("запись нового объекта").into());
     }
     match op {
@@ -547,11 +556,14 @@ fn admit_write(
     if inst.loading() {
         return Err(user_refusal("ОбменДанными.Загрузка").into());
     }
+    if is_new {
+        return plans_read(ex, app, def);
+    }
     if asked == DataWrite::Denied {
         return Err(crate::rights::access_violation().into());
     }
     match op {
-        None => Err(user_refusal("запись справочника с правом Изменение").into()),
+        None => plans_read(ex, app, def),
         Some(DocWrite::Post)
             if data_write(ex, app, def.md, &["Posting"])? != DataWrite::Allowed =>
         {
@@ -704,10 +716,13 @@ fn real_time_check(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<()> 
     Ok(())
 }
 
-fn real_time_date(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<()> {
+fn real_time_date(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+) -> CallResult<Option<bsl_vm::CallError>> {
     let def = inst.app.model().obj(inst.obj);
     let Some(i) = def.fields.iter().position(|f| f.std == Some(StdAttr::Date)) else {
-        return Ok(());
+        return Ok(None);
     };
     let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
     let day = |v: &Value| match v {
@@ -722,7 +737,7 @@ fn real_time_date(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<()> {
     if matches!(given, Value::Date(d) if d == bsl_prim::BslDate::EMPTY) {
         inst.assign(ex, i, now)?;
         inst.app.note_real_time_day(today);
-        return Ok(());
+        return Ok(None);
     }
     let refuse = |what: &str| -> bsl_vm::CallError {
         HostError::not_implemented(&inst.type_name(), &format!("Записать: {what}")).into()
@@ -741,7 +756,7 @@ fn real_time_date(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<()> {
     if date == today {
         inst.assign(ex, i, now)?;
         inst.app.note_real_time_day(today);
-        return Ok(());
+        return Ok(None);
     }
     if inst.app.last_real_time_day() == Some(date) {
         return Err(refuse(
@@ -755,7 +770,7 @@ fn real_time_date(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<()> {
         Category::ScriptRuntimeError,
         Category::OtherError,
     ]));
-    Err(e.into())
+    Ok(Some(e.into()))
 }
 
 pub(crate) fn load_mode_error() -> HostError {
@@ -884,13 +899,18 @@ fn steps(
     if post {
         inst.set_posted(true)?;
     }
-    if ctx.document.as_ref().is_some_and(DocumentModes::real_time) {
-        real_time_date(ex, inst)?;
-    }
+    let other_day = if ctx.document.as_ref().is_some_and(DocumentModes::real_time) {
+        real_time_date(ex, inst)?
+    } else {
+        None
+    };
     if unposts {
         inst.set_posted(false)?;
     }
     write_hooks::before_write(ex, ctx)?;
+    if let Some(e) = other_day {
+        return Err(e);
+    }
     let sets = match &ctx.document {
         Some(_) if post => {
             crate::posting::no_changed_sets(inst)?;

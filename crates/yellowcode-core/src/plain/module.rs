@@ -68,21 +68,20 @@ pub fn parse_lines(s: &str) -> Result<Selection, String> {
 }
 
 pub fn line_spans(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut it = text.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        if c == '\n' || c == '\r' {
-            let mut end = i + 1;
-            if c == '\r'
-                && let Some(&(_, '\n')) = it.peek()
-            {
-                it.next();
-                end += 1;
-            }
-            out.push(text.get(start..end).unwrap_or_default());
-            start = end;
+    let mut i = 0usize;
+    while i < b.len() {
+        let len = crate::viewer::module::break_len(b, i);
+        if len == 0 {
+            i += 1;
+            continue;
         }
+        let end = i + len;
+        out.push(text.get(start..end).unwrap_or_default());
+        start = end;
+        i = end;
     }
     if start < text.len() {
         out.push(text.get(start..).unwrap_or_default());

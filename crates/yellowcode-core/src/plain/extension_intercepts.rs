@@ -157,7 +157,7 @@ pub(super) fn intercepts_with_budget(
         .try_reserve(Category::Result, 4096)
         .map_err(Error::Retained)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let source = SourceText::from_str("", text);
+    let source = SourceText::from_module_str("", text);
     let contexts = if text.contains('#') && has_conditionals(&source) {
         &CONTEXTS[..]
     } else {

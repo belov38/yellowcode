@@ -306,6 +306,10 @@ impl HostObject for RefObject {
             Some((true, "ПолучитьОбъект")) if !self.is_enum() => {
                 crate::objects::get_object(ex, &self.app, self.r)
             }
+            Some((true, "Скопировать")) => {
+                let object = crate::objects::get_object(ex, &self.app, self.r)?;
+                Ok(ex.call_method(&object, "Скопировать", args, true)?)
+            }
             Some((true, ru @ ("Уровень" | "ПолныйКод" | "ПринадлежитЭлементу")))
                 if !self.is_enum() =>
             {

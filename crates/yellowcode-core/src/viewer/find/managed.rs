@@ -227,11 +227,7 @@ impl<'a> Iterator for Lines<'a> {
         match rest.find(['\n', '\r']) {
             Some(end) => {
                 let line = rest.get(..end)?;
-                let skip = if rest.get(end..end + 2) == Some("\r\n") {
-                    2
-                } else {
-                    1
-                };
+                let skip = crate::viewer::module::break_len(rest.as_bytes(), end).max(1);
                 self.at += end + skip;
                 Some(line)
             }

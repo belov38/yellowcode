@@ -176,9 +176,10 @@ impl Manager {
                 };
                 Box::new(move |_, l| l.state == s)
             }
-            "ключ" | "key" => match text(&value) {
-                Some(t) => Box::new(move |r, _| fold_name(&r.key) == t),
-                None => return bad(),
+            "ключ" | "key" => match (text(&value), &value) {
+                (Some(t), _) => Box::new(move |r, _| fold_name(&r.key) == t),
+                (None, Value::Undefined) => Box::new(|r, _| r.key.is_empty()),
+                (None, _) => return bad(),
             },
             "наименование" | "description" => match text(&value) {
                 Some(t) => Box::new(move |r, _| fold_name(&r.description) == t),
@@ -218,7 +219,7 @@ impl Manager {
 
     fn find_by_id(&self, ex: &mut Execution, args: &[Arg], member: &str) -> CallResult<Value> {
         let v = arg_value(ex, args, 0)?;
-        if matches!(v, Value::String(_)) {
+        if matches!(v, Value::String(_) | Value::Undefined) {
             return Err(crate::meta::type_mismatch(1).into());
         }
         let Some(b) = bsl_stdlib::values::uuid_bytes(&v) else {

@@ -117,7 +117,7 @@ fn runs(units: &[u16], classes: &[Class], s: usize, e: usize) -> Vec<(Class, Str
 
 pub fn highlight(text: &str, color: bool) -> String {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let src = SourceText::from_str("", text);
+    let src = SourceText::from_module_str("", text);
     let units = src.units();
     let classes = if color { classify(&src) } else { Vec::new() };
     let mut out = String::with_capacity(text.len() + text.len() / 8);
@@ -145,7 +145,7 @@ pub fn highlight(text: &str, color: bool) -> String {
 
 pub fn classified_lines(text: &str) -> Vec<Vec<(&'static str, String)>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let src = SourceText::from_str("", text);
+    let src = SourceText::from_module_str("", text);
     let units = src.units();
     let classes = classify(&src);
     line_ranges(units)

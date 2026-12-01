@@ -773,7 +773,7 @@ fn is_space(c: u16) -> bool {
     matches!(c, 0x20 | 0x09 | 0x0A | 0x0D | 0x0C | 0x0B | 0xA0 | 0x3000)
 }
 
-fn filled(ex: &mut Execution, v: &Value) -> bool {
+pub(crate) fn filled(ex: &mut Execution, v: &Value) -> bool {
     match v {
         Value::Undefined | Value::Null => false,
         Value::Bool(_) | Value::Type(_) => true,

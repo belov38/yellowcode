@@ -6,7 +6,7 @@ impl TreeRows {
     pub(super) fn unload_column(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let mut q = Query::new(self, ex, args, 1, false)?;
         q.extract(ex, 0)?;
-        let column = q.selected_column(ex, &q.cached()[0])?;
+        let column = q.selected_column(ex, &q.cached()[0], 1)?;
         q.check()?;
         let count = self.len();
         ex.charge(count as u64)?;
@@ -23,7 +23,11 @@ impl TreeRows {
             let node = self
                 .with_ids(|ids| ids.get(index).and_then(|id| self.state.node(*id)))
                 .ok_or_else(changed)?;
-            let value = q.cell(ex, &node, column.id)?;
+            let mut value = q.cell(ex, &node, column.id)?;
+            if let Some(instance) = unread_instance(ex, &column, &value)? {
+                self.state.keep_instance(ex, &node, column.id, &instance)?;
+                value = instance;
+            }
             q.add_scratch(value_bytes(&value));
             q.reserve(ex, 0)?;
             values.push(value);
@@ -43,7 +47,7 @@ impl TreeRows {
         let (values, snapshot_live) = source.guarded_items(ex, base)?;
         q.add_scratch(snapshot_live.saturating_sub(base));
         q.extract(ex, 1)?;
-        let column = q.selected_column(ex, &q.cached()[1])?;
+        let column = q.selected_column(ex, &q.cached()[1], 2)?;
         q.check()?;
         self.writable()?;
         let count = values.len().min(self.len());
