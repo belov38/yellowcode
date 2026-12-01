@@ -160,6 +160,7 @@ impl RecordAddress {
             .map(|a| match &a.input {
                 Input::Text(t) => format!("{}={}", a.name, quoted(t)),
                 Input::Value(v) => format!("{}={}", a.name, quoted(&input_text(v, true))),
+                Input::Xml(x) => format!("{}={}", a.name, quoted(x)),
             })
             .collect();
         format!("{}({})", self.register, parts.join("; "))

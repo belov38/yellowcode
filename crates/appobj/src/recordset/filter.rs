@@ -67,6 +67,18 @@ impl FilterItem {
         st.value_assigned && !st.use_given
     }
 
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn is_standard(&self) -> bool {
+        self.core
+            .cols()
+            .ok()
+            .and_then(|c| c.get(self.col).map(|c| c.std.is_some()))
+            .unwrap_or(true)
+    }
+
     pub(crate) fn used_value(&self) -> Option<Value> {
         let st = self.state.borrow();
         if st.used { st.value.clone() } else { None }

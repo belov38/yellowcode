@@ -365,6 +365,7 @@ dependencies = [
  "bsl-prim",
  "bsl-vm",
  "icu46-sys",
+ "onec-morph",
  "platform-catalog",
  "rand 0.9.5",
  "zraw",
@@ -2908,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.33"
+version = "0.1.0-alpha.34"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -2925,6 +2926,13 @@ dependencies = [
  "yellowcode-core",
  "yellowcode-http",
  "yellowcode-testkit",
+ "zip",
+]
+
+[[package]]
+name = "onec-morph"
+version = "0.1.0"
+dependencies = [
  "zip",
 ]
 

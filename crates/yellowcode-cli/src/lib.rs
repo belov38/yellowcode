@@ -18,6 +18,7 @@ mod bak;
 mod bak_report;
 mod config;
 mod convert;
+mod convert_report;
 pub mod env;
 mod ext;
 mod ib;
@@ -292,6 +293,14 @@ pub fn run_with_terminals(
             return 2;
         }
     };
+    let convert_hint = convert_report::wants_hint(cli.command.as_ref());
+    let convert_trace = match convert_report::begin(cli.command.as_ref()) {
+        Ok(trace) => trace,
+        Err(message) => {
+            let _ = writeln!(err, "yellowcode: {message}");
+            return 2;
+        }
+    };
     let grep_command = matches!(cli.command, Some(Command::Config(config::Command::Grep(_))));
     let result = match cli.command {
         Some(Command::Open(args)) => {
@@ -303,7 +312,9 @@ pub fn run_with_terminals(
         Some(Command::Ib(command)) => {
             ib::run(command, cli.platform_build, input, &mut output, err, tty)
         }
-        Some(Command::Convert(args)) => convert::run(args, &mut output, err),
+        Some(Command::Convert(args)) => {
+            convert::run(args, &mut output, err, convert_trace.as_ref())
+        }
         Some(Command::Bak(command)) => bak::run(command, &mut output, err).map(|()| 0),
         Some(Command::Remote(command)) => remote::run(
             command,
@@ -330,10 +341,12 @@ pub fn run_with_terminals(
     match result {
         Ok(code) => {
             bak_report::end(report, code, None, err);
+            convert_report::end(convert_trace, code, None, err);
             code
         }
         Err(_) if output.closed && !user_mutation => {
             bak_report::end(report, 0, None, err);
+            convert_report::end(convert_trace, 0, None, err);
             0
         }
         Err(error) => {
@@ -355,6 +368,10 @@ pub fn run_with_terminals(
                 1
             };
             bak_report::end(report, code, Some(&error.to_string()), err);
+            convert_report::end(convert_trace, code, Some(&error.to_string()), err);
+            if convert_hint {
+                let _ = writeln!(err, "{}", convert_report::HINT);
+            }
             code
         }
     }

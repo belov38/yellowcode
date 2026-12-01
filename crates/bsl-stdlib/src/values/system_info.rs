@@ -4,9 +4,12 @@ use bsl_vm::{Arg, CallResult, Execution, HostObject, MemberId, Registry, TypeId,
 use platform_catalog::{TypeIdx, catalog};
 use std::{any::Any, rc::Rc, sync::Arc};
 
+pub type SystemInfoProperties = Arc<dyn Fn(&mut Execution, &str) -> Option<Value> + Send + Sync>;
+
 struct SystemInfo {
     ty: TypeIdx,
     hash: i32,
+    props: Option<SystemInfoProperties>,
 }
 
 impl HostObject for SystemInfo {
@@ -16,10 +19,14 @@ impl HostObject for SystemInfo {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _: &mut Execution, member: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, member: MemberId) -> CallResult<Value> {
         match property_name(self.ty, member) {
             Some("AppVersion") => Ok(Value::from(catalog().platform())),
-            _ => Err(not_implemented(self.ty, member).raw().into()),
+            Some(name) => match self.props.as_ref().and_then(|p| p(ex, name)) {
+                Some(v) => Ok(v),
+                None => Err(not_implemented(self.ty, member).raw().into()),
+            },
+            None => Err(not_implemented(self.ty, member).raw().into()),
         }
     }
     fn set(&self, _: &mut Execution, member: MemberId, _: Value) -> CallResult<()> {
@@ -37,10 +44,20 @@ impl HostObject for SystemInfo {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
-    let Some(ty) = catalog().find_type("SystemInfo") else {
-        return;
-    };
-    reg.type_impl(
+    if let Some((ty, imp)) = implementation(None) {
+        reg.type_impl(ty, imp);
+    }
+}
+
+pub fn register_with(reg: &mut Registry, props: Option<SystemInfoProperties>) {
+    if let Some((ty, imp)) = implementation(props) {
+        reg.replace_type_impl(ty, imp);
+    }
+}
+
+fn implementation(props: Option<SystemInfoProperties>) -> Option<(TypeIdx, TypeImpl)> {
+    let ty = catalog().find_type("SystemInfo")?;
+    Some((
         ty,
         TypeImpl {
             ctor: Some(Arc::new(move |_, args| {
@@ -50,8 +67,9 @@ pub(crate) fn register(reg: &mut Registry) {
                 Ok(Value::Object(Rc::new(SystemInfo {
                     ty,
                     hash: bsl_vm::creation_number() as i32,
+                    props: props.clone(),
                 })))
             })),
         },
-    );
+    ))
 }

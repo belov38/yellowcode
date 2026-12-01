@@ -225,9 +225,9 @@ fn named(f: &onec_client::FormField, name: &str) -> bool {
         .any(|x| fold_name(x) == n)
 }
 
-fn cell_vm(c: &Cell, t: Types) -> VmValue {
+fn cell_vm(ex: &Execution, c: &Cell, t: Types) -> VmValue {
     match c {
-        Cell::Value(v) => to_vm(v, t.server),
+        Cell::Value(v) => to_vm(ex, v, t.server),
         Cell::Raw(_) => server_value(t.server, None, "значение"),
     }
 }
@@ -413,7 +413,7 @@ impl HostObject for CollObject {
                     for (ci, v) in &keys {
                         let c = b.borrow().frm(self.form).coll_cell(self.coll, id, *ci);
                         let cv = c
-                            .map(|c| cell_vm(&c, self.types))
+                            .map(|c| cell_vm(ex, &c, self.types))
                             .unwrap_or(VmValue::Undefined);
                         if !bsl_vm::ops::equal(&cv, v) {
                             all = false;
@@ -558,7 +558,7 @@ impl HostObject for RowObject {
             .frm(self.form)
             .coll_cell(self.coll, self.id, m.0 as usize);
         match c {
-            Ok(c) => Ok(cell_vm(&c, self.types)),
+            Ok(c) => Ok(cell_vm(ex, &c, self.types)),
             Err(_) => Err(self.gone(ex)),
         }
     }

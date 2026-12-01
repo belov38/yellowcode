@@ -184,6 +184,58 @@ fn text_lines(view: &ReportView, sheets: &[&ReportSheet]) -> Vec<String> {
     l
 }
 
+pub(super) fn with_client(
+    mut lines: Vec<String>,
+    format: ReportFormat,
+    report: Option<&super::client::ClientReport>,
+) -> Vec<String> {
+    let Some(r) = report else {
+        return lines;
+    };
+    match format {
+        ReportFormat::Csv => lines,
+        ReportFormat::Text => {
+            let mut l = Vec::new();
+            for c in &r.view.clients {
+                super::form::client_lines(c, &r.view, None, &mut l);
+            }
+            if let Some(why) = &r.recipe_instead {
+                l.push(format!("recipe instead: {}", printable(why)));
+            }
+            let at = lines
+                .iter()
+                .position(|x| x.starts_with("[spreadsheet] "))
+                .unwrap_or(lines.len());
+            lines.splice(at..at, l);
+            lines
+        }
+        ReportFormat::Json => {
+            let Some(mut j) = lines
+                .first()
+                .and_then(|t| serde_json::from_str::<Json>(t).ok())
+            else {
+                return lines;
+            };
+            if let Some(o) = j.as_object_mut() {
+                o.insert(
+                    "clients".into(),
+                    Json::Array(
+                        r.view
+                            .clients
+                            .iter()
+                            .map(super::form::client_json)
+                            .collect(),
+                    ),
+                );
+                if let Some(why) = &r.recipe_instead {
+                    o.insert("recipe_instead".into(), json!(why));
+                }
+            }
+            serde_json::to_string_pretty(&j).map_or(lines, |t| vec![t])
+        }
+    }
+}
+
 fn recipe_line(r: &onec_client::Recipe) -> String {
     let params: Vec<String> = r
         .params
@@ -424,7 +476,7 @@ fn one_line(s: &str) -> String {
     )
 }
 
-fn text_row(row: &[Cell]) -> String {
+pub(super) fn text_row(row: &[Cell]) -> String {
     let Some(last) = row
         .iter()
         .filter(|c| !c.text.is_empty())

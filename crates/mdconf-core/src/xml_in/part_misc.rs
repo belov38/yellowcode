@@ -29,6 +29,47 @@ pub(super) fn content(cx: &Context<'_>, n: N<'_, '_>, path: &Path) -> Result<Vec
         })
         .collect()
 }
+pub(super) fn aggregates(object: &crate::MdObject, root: N<'_, '_>) -> Option<Vec<Aggregate>> {
+    let prefix = format!("AccumulationRegister.{}.Dimension.", object.name);
+    let mut out = Vec::new();
+    for a in root.children().filter(|n| n.local() == "Aggregate") {
+        let id = attr(a, None, "id").and_then(brace::Guid::parse)?;
+        let use_ = match text(a, "Use") {
+            "Auto" => AggregateUse::Auto,
+            "Always" => AggregateUse::Always,
+            _ => return None,
+        };
+        let periodicity = AggregatePeriodicity::from_xml(text(a, "Periodicity"))?;
+        let mut marked = Vec::new();
+        for d in a
+            .children()
+            .find(|n| n.local() == "Dimensions")?
+            .children()
+            .filter(|n| n.local() == "Dimension")
+        {
+            let name = attr(d, None, "ref")?.strip_prefix(prefix.as_str())?;
+            if d.text().unwrap_or_default().trim() == "true" {
+                marked.push(name.to_owned());
+            }
+        }
+        let dimensions = object
+            .dimensions()
+            .filter(|c| marked.contains(&c.name))
+            .map(|c| c.id)
+            .collect::<Vec<_>>();
+        if dimensions.len() != marked.len() {
+            return None;
+        }
+        out.push(Aggregate {
+            id,
+            use_,
+            periodicity,
+            dimensions,
+        });
+    }
+    Some(out)
+}
+
 pub(super) fn schedule(n: N<'_, '_>, path: &Path) -> Result<Schedule> {
     if n.local() != "JobSchedule" || n.ns() != Some("http://v8.1c.ru/8.3/xcf/extrnprops") {
         return Err(err(path, "wrong schedule root"));

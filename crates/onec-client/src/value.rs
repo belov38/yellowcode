@@ -612,6 +612,10 @@ impl Decimal {
         Decimal(v.to_string())
     }
 
+    pub fn from_u64(v: u64) -> Decimal {
+        Decimal(v.to_string())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

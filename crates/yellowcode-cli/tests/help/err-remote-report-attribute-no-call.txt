@@ -4,6 +4,6 @@ exit 2
 error: the following required arguments were not provided:
   <--call <ПРОЦЕДУРА>|--generate|--set <ПАРАМЕТР=ЗНАЧЕНИЕ>|--filter <[ГРУППИРОВКА] ПОЛЕ ОП ЗНАЧЕНИЕ>|--off <НАСТРОЙКА>|--on <НАСТРОЙКА>|--field <[ГРУППИРОВКА] [+|-]ПОЛЕ>|--order <[ГРУППИРОВКА] ПОЛЕ [asc|desc]>|--group-add <ПОЛЕ[, ПОЛЕ…]>|--appearance <ПОЛЕ[, ПОЛЕ…]: ПАРАМЕТР=ЦВЕТ>|--drilldown <ЯЧЕЙКА>|--details>
 
-Usage: yellowcode remote report --attribute <РЕКВИЗИТ> <--form <ИМЯ_ФОРМЫ>|--report <ОТЧЕТ>> <--call <ПРОЦЕДУРА>|--generate|--set <ПАРАМЕТР=ЗНАЧЕНИЕ>|--filter <[ГРУППИРОВКА] ПОЛЕ ОП ЗНАЧЕНИЕ>|--off <НАСТРОЙКА>|--on <НАСТРОЙКА>|--field <[ГРУППИРОВКА] [+|-]ПОЛЕ>|--order <[ГРУППИРОВКА] ПОЛЕ [asc|desc]>|--group-add <ПОЛЕ[, ПОЛЕ…]>|--appearance <ПОЛЕ[, ПОЛЕ…]: ПАРАМЕТР=ЦВЕТ>|--drilldown <ЯЧЕЙКА>|--details> <URL>
+Usage: yellowcode remote report --attribute <РЕКВИЗИТ> <--form <ИМЯ_ФОРМЫ>|--report <ОТЧЕТ>|--ref <ССЫЛКА>> <--call <ПРОЦЕДУРА>|--generate|--set <ПАРАМЕТР=ЗНАЧЕНИЕ>|--filter <[ГРУППИРОВКА] ПОЛЕ ОП ЗНАЧЕНИЕ>|--off <НАСТРОЙКА>|--on <НАСТРОЙКА>|--field <[ГРУППИРОВКА] [+|-]ПОЛЕ>|--order <[ГРУППИРОВКА] ПОЛЕ [asc|desc]>|--group-add <ПОЛЕ[, ПОЛЕ…]>|--appearance <ПОЛЕ[, ПОЛЕ…]: ПАРАМЕТР=ЦВЕТ>|--drilldown <ЯЧЕЙКА>|--details> <URL>
 
 For more information, try '--help'.

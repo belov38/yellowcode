@@ -420,6 +420,9 @@ pub(super) fn plan(
         (None, Some(t)) => (Kind::Turnovers, t),
         _ => return Err(refusal(name, "регистр без таблицы итогов")),
     };
+    if kind == Kind::Turnovers && aggregate_mode(app, view, def)? {
+        return new_turnovers(app, def, ch);
+    }
     let calc = settings(app, view, def, kind)?;
     let map = app.store().storage();
     let layout = Layout::new(map, def, table)?;
@@ -528,6 +531,94 @@ pub(super) fn plan(
     {
         out.commit_refusal
             .get_or_insert_with(|| format!("итоги {name}: несколько новых строк итогов"));
+    }
+    Ok(out)
+}
+
+fn aggregate_mode(app: &Application, view: &dyn ReadTxn, def: &ObjDef) -> Result<bool, HostError> {
+    let Some(t) = service(app, def, role::ACCUMULATION_REGISTERS_AGGREGATES_OPTIONS) else {
+        return Ok(false);
+    };
+    let map = app.store().storage();
+    let Some(row) = settings_row(view, map, def, t)? else {
+        return Ok(false);
+    };
+    let info = map.table(t);
+    match (
+        std_value(info, &row, StdField::AggMode),
+        std_value(info, &row, StdField::EnableUse),
+    ) {
+        (Some(FieldValue::Bool(false)), _) => Ok(false),
+        (Some(FieldValue::Bool(true)), Some(FieldValue::Bool(true))) => Ok(true),
+        (Some(FieldValue::Bool(true)), _) => Err(refusal(
+            &def.name,
+            "режим агрегатов при выключенном использовании",
+        )),
+        _ => Err(refusal(&def.name, "поле AggMode настроек агрегатов")),
+    }
+}
+
+fn new_turnovers(
+    app: &Application,
+    def: &ObjDef,
+    ch: &Change<'_>,
+) -> Result<TotalsPlan, HostError> {
+    let name = &def.name;
+    if !ch.removed.is_empty() {
+        return Err(refusal(name, "снятие движений в режиме агрегатов"));
+    }
+    let table = service(app, def, role::NEW_TURNOVERS)
+        .ok_or_else(|| refusal(name, "нет таблицы новых оборотов"))?;
+    let map = app.store().storage();
+    let info = map.table(table);
+    if !info.separators.is_empty() {
+        return Err(refusal(name, "разделённая таблица новых оборотов"));
+    }
+    let period = info
+        .field_by_std(StdField::Period)
+        .ok_or_else(|| refusal(name, "новые обороты без периода"))?;
+    let mut dims = Vec::new();
+    let mut res = Vec::new();
+    for f in &def.fields {
+        let target = match f.role {
+            FieldRole::Dimension => &mut dims,
+            FieldRole::Resource => &mut res,
+            _ => continue,
+        };
+        let md =
+            f.md.ok_or_else(|| refusal(name, &format!("поле {} без метаданных", f.name)))?;
+        let fid = field_by_md(info, md)
+            .ok_or_else(|| refusal(name, &format!("{} не в новых оборотах", f.name)))?;
+        target.push(fid);
+    }
+    let mut out = TotalsPlan::default();
+    for m in ch.added {
+        if !m.active {
+            return Err(refusal(name, "неактивное движение"));
+        }
+        if m.kind != RecordKind::Turnover {
+            return Err(refusal(name, "вид движения не регистра"));
+        }
+        if m.dims.len() != dims.len() || m.res.len() != res.len() {
+            return Err(refusal(name, "движение не по полям регистра"));
+        }
+        let mut row = crate::predefined::blank_row(app, info, &[]);
+        put(&mut row, period, FieldValue::Date(m.period));
+        for (f, v) in dims.iter().zip(&m.dims) {
+            put(&mut row, *f, v.clone());
+        }
+        for (f, v) in res.iter().zip(&m.res) {
+            put(&mut row, *f, FieldValue::Number(v.clone()));
+        }
+        if let Some(f) = info.field_by_std(StdField::Splitter) {
+            put(&mut row, f, FieldValue::Number(Numeric::from_i64(0)));
+        }
+        out.edits.push(Edit::Insert { table, values: row });
+    }
+    if out.edits.len() > 1 {
+        out.commit_refusal = Some(format!(
+            "итоги {name}: несколько новых оборотов в режиме агрегатов"
+        ));
     }
     Ok(out)
 }

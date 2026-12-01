@@ -63,6 +63,11 @@ impl HostObject for BuilderObject {
         match method_name(t, m) {
             Some("Read") => {
                 let rv = arg_value(ex, args.first())?;
+                if args.len() == 1
+                    && let Some(doc) = super::html::read_html(ex, &rv)
+                {
+                    return doc;
+                }
                 let mut st = xml_reader(ex, &rv).map_err(|_| type_mismatch(1))?;
                 let root = st.read_tree(ex)?;
                 Ok(Value::Object(Rc::new(DocumentObject {

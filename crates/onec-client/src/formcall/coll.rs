@@ -8,6 +8,7 @@ use crate::formdescr::{FormField, FormTable};
 use crate::metadata::MdType;
 use crate::object::{Cell, implied_type, uo_children};
 use crate::value::{Decimal, Value};
+use crate::write::same_name;
 use crate::write::{
     Input, column_totals, empty_value, field_value, is_line_number, settable, value_xml,
 };
@@ -513,6 +514,79 @@ impl FormRun {
             _ => return None,
         };
         table_of_key(&self.st, &self.d, key).map(|_| Coll(key))
+    }
+
+    pub fn set_cells_on_client(
+        &mut self,
+        tables: &[crate::write::TableEdit],
+    ) -> Result<(), super::FormError> {
+        let refused = |t: String| super::FormError::Refused(t);
+        for t in tables {
+            let c = self.collection_named(&t.name).ok_or_else(|| {
+                refused(format!(
+                    "{}: no table of the form data of this name",
+                    t.name
+                ))
+            })?;
+            if t.clear {
+                return Err(refused(format!(
+                    "{}: a table is not cleared before a client handler (not implemented)",
+                    t.name
+                )));
+            }
+            for r in &t.rows {
+                let crate::write::RowEdit::Set { line, cells } = r else {
+                    return Err(refused(format!(
+                        "{}: rows are not added or deleted before a client handler (not implemented)",
+                        t.name
+                    )));
+                };
+                let rows = self.coll_rows(c, None).map_err(refused)?;
+                let id = line
+                    .checked_sub(1)
+                    .and_then(|i| rows.get(i))
+                    .copied()
+                    .ok_or_else(|| {
+                        refused(format!(
+                            "{}[{line}]: no such row ({} rows)",
+                            t.name,
+                            rows.len()
+                        ))
+                    })?;
+                let columns = self.coll_columns(c);
+                for a in cells {
+                    let col = columns
+                        .iter()
+                        .position(|f| crate::write::named(f, &a.name))
+                        .ok_or_else(|| {
+                            refused(format!("{}[{line}].{}: no such column", t.name, a.name))
+                        })?;
+                    let v = crate::write::field_value(&a.input, &columns[col], &self.types)
+                        .map_err(|e| refused(format!("{}[{line}].{}: {e}", t.name, a.name)))?;
+                    self.coll_set(c, id, col, v).map_err(refused)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collection_named(&self, name: &str) -> Option<Coll> {
+        let attrs = self.attributes();
+        let main = attrs.iter().position(|a| a.main);
+        let own = attrs
+            .iter()
+            .position(|a| crate::write::named(&a.attribute.field, name));
+        if let Some(c) = own.and_then(|at| self.collection(at, None)) {
+            return Some(c);
+        }
+        let main = main?;
+        let tail = match name.split_once('.') {
+            Some((head, tail)) if same_name(head, attrs[main].attribute.field.display_name()) => {
+                tail
+            }
+            _ => name,
+        };
+        self.table_collection(main, tail)
     }
 
     pub fn table_collection(&self, attr: usize, name: &str) -> Option<Coll> {

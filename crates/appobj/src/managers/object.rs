@@ -420,6 +420,9 @@ impl HostObject for ObjMgr {
         }
         let ru = self.member(ex, m).map_or("", |n| n.1);
         match ru {
+            "Создать" if matches!(self.kind(), ObjKind::DataProcessor | ObjKind::Report) => {
+                crate::objects::create_processor(ex, &self.app, self.obj)
+            }
             "СоздатьЭлемент" if self.kind() == ObjKind::Catalog => {
                 crate::write::admit_insert(ex, &self.app, self.obj, "СоздатьЭлемент")?;
                 crate::objects::create_item(ex, &self.app, self.obj)
@@ -456,7 +459,7 @@ impl HostObject for ObjMgr {
                 super::constants::set(ex, &self.app, self.obj, args)
             }
             "СоздатьМенеджерЗначения" if self.kind() == ObjKind::Constant => {
-                super::constants::ValueManager::create(&self.app, self.obj)
+                super::constants::ValueManager::create(ex, &self.app, self.obj)
             }
             "Количество" if self.is_enum() => Ok(Value::from(
                 i64::try_from(enums::count(&self.app, self.obj)).unwrap_or(i64::MAX),

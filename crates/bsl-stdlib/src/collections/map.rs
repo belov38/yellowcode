@@ -708,6 +708,18 @@ pub(super) fn copy_of_arg(
     }
 }
 
+pub fn new_map_of(ex: &Execution, pairs: Vec<(Value, Value)>) -> Value {
+    let mut table = Table::default();
+    for (k, v) in pairs {
+        drop(table.insert(ex, k, v));
+    }
+    Map::new_value(table, false)
+}
+
+pub fn is_fixed_map(v: &Value) -> bool {
+    Map::of(v).is_some_and(Map::is_fixed)
+}
+
 pub fn new_fixed_map(ex: &Execution, pairs: Vec<(Value, Value)>) -> Value {
     let mut table = Table::default();
     for (k, v) in pairs {

@@ -60,7 +60,42 @@ fn add(reg: &mut Registry, ru: &str, f: bsl_vm::GlobalFn) {
     }
 }
 
+fn predefined_value(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+    let path = text_of(ex, args, 0)?;
+    let parts: Vec<&str> = path.split('.').collect();
+    let refuse = || -> bsl_vm::CallError {
+        HostError::not_implemented("ПредопределенноеЗначение", &path).into()
+    };
+    let (Some(kind), Some(name), Some(value), 3) =
+        (parts.first(), parts.get(1), parts.get(2), parts.len())
+    else {
+        return Err(refuse());
+    };
+    if !matches!(bsl_prim::fold_name(kind).as_str(), "перечисление" | "enum") {
+        return Err(refuse());
+    }
+    let value = if bsl_prim::fold_name(value) == "пустаяссылка" {
+        ""
+    } else {
+        value
+    };
+    let ty =
+        onec_client::value::TypeName::parse(&format!("cfg:EnumRef.{name}")).ok_or_else(refuse)?;
+    let e = onec_client::EnumRef::new(ty, value).map_err(|_| refuse())?;
+    let server = host_data(ex).map(|d| d.types.server).ok_or_else(refuse)?;
+    Ok(super::values::to_vm(
+        ex,
+        &onec_client::Value::EnumRef(e),
+        server,
+    ))
+}
+
 pub(super) fn register(reg: &mut Registry) {
+    add(
+        reg,
+        "ПредопределенноеЗначение",
+        Arc::new(|ex, args| predefined_value(ex, args)),
+    );
     add(
         reg,
         "ПоказатьПредупреждение",
@@ -118,6 +153,52 @@ pub(super) fn register(reg: &mut Registry) {
             Ok(Value::Undefined)
         }),
     );
+    add(
+        reg,
+        "КаталогПрограммы",
+        Arc::new(|_ex, _args| Ok(Value::String("".into()))),
+    );
+    add(
+        reg,
+        "СтрокаСоединенияИнформационнойБазы",
+        Arc::new(|ex, _args| {
+            let c = host_data(ex).map_or_else(String::new, |d| d.connection.clone());
+            Ok(Value::String(c.as_str().into()))
+        }),
+    );
+    add(
+        reg,
+        "ПолучитьИнформациюЭкрановКлиента",
+        Arc::new(|_ex, _args| Ok(bsl_stdlib::new_array(Vec::new()))),
+    );
+    let go = "ПерейтиПоНавигационнойСсылке";
+    if let Some(m) = platform_catalog::catalog().find_global_method(go) {
+        let en = m.info.name_en.clone();
+        reg.global_fn(
+            go,
+            &en,
+            Arc::new(move |_ex, _args| {
+                Err(bsl_vm::HostError::not_implemented("Глобальный контекст", go).into())
+            }),
+        );
+    }
+    let launch = "ПараметрЗапуска";
+    if let Some(p) = platform_catalog::catalog().find_global_property(launch) {
+        let en = p.name_en.clone();
+        reg.global_prop(launch, &en, Arc::new(|_ex| Ok(Value::String("".into()))));
+    }
+    let app = "КлиентскоеПриложение";
+    if let Some(p) = platform_catalog::catalog().find_global_property(app) {
+        let en = p.name_en.clone();
+        reg.global_prop(
+            app,
+            &en,
+            Arc::new(|ex| {
+                let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.app);
+                Ok(Value::Object(std::rc::Rc::new(ClientApplication { ty })))
+            }),
+        );
+    }
     let library = "БиблиотекаКартинок";
     if let Some(p) = platform_catalog::catalog().find_global_property(library) {
         let en = p.name_en.clone();
@@ -129,6 +210,111 @@ pub(super) fn register(reg: &mut Registry) {
                 Ok(Value::Object(std::rc::Rc::new(Pictures { ty })))
             }),
         );
+    }
+}
+
+fn platform_type() -> &'static str {
+    platform_type_of(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn platform_type_of(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("windows", "x86") => "Windows_x86",
+        ("windows", _) => "Windows_x86_64",
+        ("macos", _) => "MacOS_x86_64",
+        ("linux", "aarch64") => "Linux_ARM64",
+        ("linux", "x86") => "Linux_x86",
+        _ => "Linux_x86_64",
+    }
+}
+
+pub(super) fn system_info(ex: &mut Execution, name: &str) -> Option<Value> {
+    match name {
+        "PlatformType" => bsl_stdlib::api::system_enum_value("ТипПлатформы", platform_type()),
+        "ClientID" => host_data(ex).map(|d| bsl_stdlib::values::new_uuid(d.client_id)),
+        "RAM" => Some(Value::Number(bsl_prim::Number::from(0))),
+        _ => None,
+    }
+}
+
+struct ClientApplication {
+    ty: TypeId,
+}
+
+const CLIENT_APPLICATION: [(&str, &str); 3] = [
+    ("ПолучитьЗаголовок", "GetCaption"),
+    ("УстановитьЗаголовок", "SetCaption"),
+    ("ТекущийВариантИнтерфейса", "CurrentInterfaceVariant"),
+];
+
+impl HostObject for ClientApplication {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let n = bsl_prim::fold_name(name);
+        CLIENT_APPLICATION
+            .iter()
+            .position(|(ru, en)| bsl_prim::fold_name(ru) == n || bsl_prim::fold_name(en) == n)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(MemberId)
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        match self.find_member(name) {
+            Some(m) => Ok(Some(m)),
+            None => Err(super::stop(
+                ex,
+                &format!("КлиентскоеПриложение.{name}: not implemented on this client"),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        let (function, min, max) = match m.0 {
+            0 => (true, 0, 0),
+            1 => (false, 1, 1),
+            _ => (true, 0, 0),
+        };
+        Some(MemberKind::Method {
+            is_function: function,
+            min_args: min,
+            max_args: Some(max),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<Value> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match m.0 {
+            0 => Ok(Value::String(
+                host_data(ex)
+                    .map_or_else(String::new, |d| d.app_title.clone())
+                    .as_str()
+                    .into(),
+            )),
+            1 => {
+                let t = text_of(ex, args, 0)?;
+                if let Some(d) = host_data(ex) {
+                    d.app_title = t;
+                }
+                Ok(Value::Undefined)
+            }
+            _ => Ok(bsl_stdlib::api::system_enum_value(
+                "ВариантИнтерфейсаКлиентскогоПриложения",
+                "Такси",
+            )
+            .unwrap_or(Value::Undefined)),
+        }
     }
 }
 

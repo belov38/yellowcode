@@ -30,6 +30,7 @@ pub mod msg {
     pub const BUFFER_READONLY: &str = "ext:IDS_ERROR_BUFFER_READONLY";
     pub const BYTE_RANGE: &str = "ext:IDS_ERROR_BYTE_RANGE_MISMATCH";
     pub const NEGATIVE_SIZE: &str = "ext:IDS_ERROR_COUNT_CANNOT_BE_NEGATIVE";
+    pub const RANDOM_BOUND: &str = "ext:IDS_EXT_ERR_RANDOM_NUMBERS_PARAMETER_MISMATCH";
     pub const INTEGER_RANGE: &str = "ext:IDS_ERROR_INTEGER_RANGE_MISMATCH";
     pub const STREAM_CLOSED: &str = "ext:IDS_STREAM_CLOSED_EXCEPTION";
     pub const FILE_NOT_OPEN: &str = "ext:IDS_SEQTEXT_ERR_NOTOPEN";
@@ -148,6 +149,7 @@ pub const MESSAGE_KEYS: &[&str] = &[
     msg::BUFFER_READONLY,
     msg::BYTE_RANGE,
     msg::NEGATIVE_SIZE,
+    msg::RANDOM_BOUND,
     msg::INTEGER_RANGE,
     msg::STREAM_CLOSED,
     msg::FILE_NOT_OPEN,

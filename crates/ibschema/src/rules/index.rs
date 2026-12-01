@@ -154,6 +154,7 @@ pub(crate) fn flags(purpose: &str, index: &str, cx: &Ctx) -> (bool, bool) {
         (p::ACCUM_RG_OPT | p::ACC_RG_OPT, "ByRegID") => C,
         (p::ACCUM_RG_AGG_GRID_K | p::ACCUM_RG_AGG_OPT_K, "ByID") => C,
         (x, "ByKey") if x.starts_with(p::ACCUM_RG_AGG_DICT) => C,
+        (x, "ByDims") if x.starts_with(p::ACCUM_RG_AGGREGATE) && !x.starts_with("AccumRgAgg") => C,
         (p::ACCUM_RG_ST, "ById") => C,
         (x, "ByPeriod") if x.starts_with(p::ACC_RG_AT) => C,
         (p::ACC_RG_CT | p::ACC_RG_ED, "ByPeriod") => C,

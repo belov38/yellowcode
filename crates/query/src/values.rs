@@ -22,6 +22,9 @@ fn query_type(ex: &mut Execution, host: &dyn QueryHost, ty: TypeId) -> CallResul
     if let Some(q) = host.schema().type_by_name(&[&name]) {
         return Ok(q);
     }
+    if let Some(r) = host.schema().ref_by_name(&name) {
+        return Ok(QType::reference(r));
+    }
     match host.from_value(ex, &Value::Type(ty))? {
         Some(QValue::Type(q)) => Ok(q),
         _ => Err(unsupported("тип значения")),

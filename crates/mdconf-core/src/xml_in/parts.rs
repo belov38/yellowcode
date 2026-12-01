@@ -375,6 +375,7 @@ fn object_parts(object: &mut crate::MdObject, parent: &Path, cx: &mut Context<'_
                     {
                         return Err(err(&path, "wrong aggregates root"));
                     }
+                    object.parts.aggregates = super::part_misc::aggregates(object, root);
                 }
                 _ => {}
             }

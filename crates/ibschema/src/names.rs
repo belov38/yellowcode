@@ -230,6 +230,7 @@ pub mod purpose {
     pub const ACCUM_RG_OPT: &str = "AccumRgOpt";
     pub const ACCUM_RG_AGG_GRID_K: &str = "AccumRgAggGridK";
     pub const ACCUM_RG_AGG_OPT_K: &str = "AccumRgAggOptK";
+    pub const ACCUM_RG_AGGREGATE: &str = "AccumRgA";
     pub const ACCUM_RG_AGG_DICT: &str = "AccumRgAggDict";
     pub const ACCUM_RG_DL_K: &str = "AccumRgDlK";
     pub const ACCUM_RG_BF_K: &str = "AccumRgBfK";
@@ -345,6 +346,10 @@ pub mod purpose {
     pub fn accum_rg_agg_dict(k: u32) -> String {
         format!("{ACCUM_RG_AGG_DICT}{k:x}h")
     }
+
+    pub fn accum_rg_aggregate(id: u32, periodicity: u32) -> String {
+        format!("{ACCUM_RG_AGGREGATE}{id:x}{periodicity}h")
+    }
 }
 
 pub mod role {
@@ -371,6 +376,7 @@ pub mod role {
     pub const ACCUMULATION_REGISTERS_AGGREGATE_LIST: &str = "AccumulationRegistersAggregateList";
     pub const ACCUMULATION_REGISTERS_AGGREGATES_OPTIONS: &str =
         "AccumulationRegistersAggregatesOptions";
+    pub const ACCUMULATION_REGISTER_AGGREGATE: &str = "AccumulationRegisterAggregate";
     pub const ACCUMULATION_REGISTER_DIMENSION_DICTIONARY: &str =
         "AccumulationRegisterDimensionDictionary";
     pub const NEW_TURNOVERS: &str = "NewTurnovers";

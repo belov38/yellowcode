@@ -14,6 +14,39 @@ use std::{
 
 pub mod external;
 pub mod form_renderer;
+pub mod survey;
+
+#[derive(Debug)]
+pub enum Step<'a> {
+    Source(&'static str),
+    Memory {
+        mode: &'static str,
+        budget: u64,
+    },
+    Begin(&'static str),
+    End(&'static str),
+    Progress(Progress<'a>),
+    Note(&'a str),
+    Restored {
+        rows: u64,
+        files: u64,
+        tables: u64,
+        users_dropped: u64,
+        warnings: u64,
+        reduced_indexes: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Progress<'a> {
+    pub phase: &'static str,
+    pub source_read: u64,
+    pub source_len: u64,
+    pub table: &'a str,
+    pub rows: u64,
+    pub files: u64,
+    pub written: u64,
+}
 
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -181,10 +214,20 @@ fn external_limits(budget: &memory_budget::MemoryBudget) {
     budget.set_limits(memory_budget::Limits::new(budget.snapshot().admission));
 }
 
-fn run_external(args: &Request, out: &mut dyn Write) -> Result<i32> {
+fn run_external(
+    args: &Request,
+    out: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
+) -> Result<i32> {
     external::validate(args)?;
     let (context, _reserve) =
         crate::service::memory::Settings::memory_only(args.memory_limit.clone()).resolve()?;
+    let (budget_bytes, mode, _) = context.restore_budget();
+    observe(&Step::Memory {
+        mode,
+        budget: budget_bytes,
+    });
+    observe(&Step::Begin("external"));
     let budget = context.ledger();
     external_limits(budget);
     let _control = budget.try_reserve(memory_budget::Category::Execution, 1 << 20)?;
@@ -213,6 +256,9 @@ fn run_external(args: &Request, out: &mut dyn Write) -> Result<i32> {
         },
     );
     drop(bridge);
+    if result.is_ok() {
+        observe(&Step::End("external"));
+    }
     if let Err(source) = result {
         if let Some(kind) = process_containment::interrupt::requested() {
             return Err(Box::new(external::Interrupted { kind, source }));
@@ -245,11 +291,39 @@ fn run_external(args: &Request, out: &mut dyn Write) -> Result<i32> {
 }
 
 pub fn run(args: Request, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+    run_observed(args, out, err, &mut |_| {})
+}
+
+pub fn source_tag(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::Cf => "cf",
+        SourceKind::Dt => "dt",
+        SourceKind::Infobase => "1cd",
+        SourceKind::XmlDir => "xml_dir",
+    }
+}
+
+pub fn detect_source(args: &Request) -> Option<(SourceKind, PathBuf)> {
     if matches!(args.to, Format::Xml | Format::Epf | Format::Erf) {
-        return run_external(&args, out);
+        return None;
+    }
+    let source = source::resolve(&args.source);
+    source::detect(&source).ok().map(|kind| (kind, source))
+}
+
+pub fn run_observed(
+    args: Request,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
+) -> Result<i32> {
+    if matches!(args.to, Format::Xml | Format::Epf | Format::Erf) {
+        observe(&Step::Source("external"));
+        return run_external(&args, out, observe);
     }
     let source = source::resolve(&args.source);
     let kind = source::detect(&source)?;
+    observe(&Step::Source(source_tag(kind)));
     match (kind, args.to) {
         (SourceKind::XmlDir, _) => {
             return Err("XML conversion is deferred until the complete feature is ready".into());
@@ -280,6 +354,10 @@ pub fn run(args: Request, out: &mut dyn Write, err: &mut dyn Write) -> Result<i3
     } else {
         None
     };
+    if let Some((context, _)) = &memory {
+        let (budget, mode, _) = context.restore_budget();
+        observe(&Step::Memory { mode, budget });
+    }
     match std::fs::symlink_metadata(&args.output) {
         Ok(_) => return Err(format!("output already exists: {}", args.output.display()).into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -297,9 +375,11 @@ pub fn run(args: Request, out: &mut dyn Write, err: &mut dyn Write) -> Result<i3
             let opening = memory
                 .as_ref()
                 .map(|(context, _)| source::OpenMemory::from_context(context));
+            observe(&Step::Begin("write_cf"));
             file(&args.output, |out| {
                 raw_cf(&source, kind, opening.as_ref(), out)
             })?;
+            observe(&Step::End("write_cf"));
         }
         Format::Dt => {
             let layout = match args.users_layout.ok_or("missing --users-layout")? {
@@ -308,25 +388,40 @@ pub fn run(args: Request, out: &mut dyn Write, err: &mut dyn Write) -> Result<i3
             };
             let mut opts = onecd::OpenOptions::read_only();
             opts.locking = onecd::Locking::None;
+            observe(&Step::Begin("write_dt"));
             let raw = RawIb::open_with(&source, opts)?;
             let txn = raw.db().read();
             file(&args.output, |out| {
                 write_dt(&txn, layout, out)?;
                 Ok(())
             })?;
+            observe(&Step::End("write_dt"));
         }
         Format::Xml | Format::Epf | Format::Erf => {
             return Err("unsupported conversion direction".into());
         }
         Format::Infobase => {
             let (context, _reserve) = memory.ok_or("memory settings")?;
-            report = Some(restore_dt(
+            observe(&Step::Begin("restore"));
+            let restored = restore_dt(
                 &source,
                 &args.output,
                 &context,
                 args.without_users,
                 err,
-            )?);
+                observe,
+            )?;
+            let r = &restored.0;
+            observe(&Step::Restored {
+                rows: r.rows,
+                files: r.files,
+                tables: r.tables as u64,
+                users_dropped: r.users_dropped,
+                warnings: r.warnings.len() as u64,
+                reduced_indexes: r.reduced_indexes.len() as u64,
+            });
+            observe(&Step::End("restore"));
+            report = Some(restored);
         }
     };
     let code = 0;
@@ -468,12 +563,25 @@ fn reduced_json(rs: &[infobase::restore::ReducedIndexes]) -> serde_json::Value {
         .into()
 }
 
+fn phase_tag(phase: infobase::restore::Phase) -> &'static str {
+    use infobase::restore::Phase;
+    match phase {
+        Phase::Fit => "fit",
+        Phase::Read => "read",
+        Phase::Metadata => "metadata",
+        Phase::Sync => "sync",
+        Phase::Verify => "verify",
+        Phase::Publish => "publish",
+    }
+}
+
 fn restore_dt(
     source: &Path,
     output: &Path,
     memory: &crate::service::memory::Context,
     without_users: bool,
     err: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
 ) -> Result<(infobase::restore::RestoreReport, f64)> {
     use infobase::restore::{
         Phase, RestoreEvent, RestoreLimits, RestoreOptions, restore_dt_new_file_with,
@@ -493,6 +601,19 @@ fn restore_dt(
     let mut last: Option<(Phase, std::time::Instant)> = None;
     let mut write_error = None;
     let mut sink = |event: &RestoreEvent| {
+        match event {
+            RestoreEvent::Note(note) => observe(&Step::Note(note)),
+            RestoreEvent::Progress(p) => observe(&Step::Progress(Progress {
+                phase: phase_tag(p.phase),
+                source_read: p.source_read,
+                source_len: p.source_len,
+                table: &p.table,
+                rows: p.rows,
+                files: p.files,
+                written: p.written,
+            })),
+            RestoreEvent::Reduced(_) => {}
+        }
         let line = match event {
             RestoreEvent::Note(note) => format!("yellowcode: restore: {note}"),
             RestoreEvent::Reduced(r) => {
@@ -507,14 +628,7 @@ fn restore_dt(
                     return;
                 }
                 last = Some((p.phase, now));
-                let phase = match p.phase {
-                    Phase::Fit => "fit",
-                    Phase::Read => "read",
-                    Phase::Metadata => "metadata",
-                    Phase::Sync => "sync",
-                    Phase::Verify => "verify",
-                    Phase::Publish => "publish",
-                };
+                let phase = phase_tag(p.phase);
                 let percent = (p.source_read * 100).checked_div(p.source_len).unwrap_or(0);
                 let secs = p.elapsed.as_secs();
                 format!(

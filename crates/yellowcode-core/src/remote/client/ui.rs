@@ -14,6 +14,7 @@ pub enum Unanswered {
     Refuse,
     Default,
     Timeout,
+    Wait,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -50,6 +51,42 @@ pub struct ClientOptions {
     pub in_form: Vec<(usize, InFormStep)>,
     pub selections: Vec<super::items::Selection>,
     pub idle: super::queue::IdleOptions,
+    pub coverage: Coverage,
+    pub observe: bool,
+    pub start: StartMode,
+    pub connection: String,
+    pub documents: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StartMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+#[derive(Clone, Default)]
+pub struct Coverage(pub Option<std::sync::Arc<bsl_vm::CoverageSink>>);
+
+impl std::fmt::Debug for Coverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "Coverage(sink)"
+        } else {
+            "Coverage(none)"
+        })
+    }
+}
+
+impl PartialEq for Coverage {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 pub(crate) struct Opened {
@@ -70,6 +107,17 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
+    pub(crate) fn waits(&self, text: &str) -> bool {
+        let folded = text.to_lowercase();
+        self.answers.unanswered == Unanswered::Wait
+            && self.answers.queue.get(self.taken).is_none()
+            && !self
+                .answers
+                .by_text
+                .iter()
+                .any(|(k, _)| !k.is_empty() && folded.contains(&k.to_lowercase()))
+    }
+
     pub(crate) fn answer(&mut self, text: &str) -> Option<Got> {
         let folded = text.to_lowercase();
         if let Some((_, a)) = self
@@ -91,9 +139,9 @@ impl Ui {
             });
         }
         match self.answers.unanswered {
-            Unanswered::Refuse => None,
             Unanswered::Default => Some(Got::Default),
             Unanswered::Timeout => Some(Got::Timeout),
+            Unanswered::Refuse | Unanswered::Wait => None,
         }
     }
 

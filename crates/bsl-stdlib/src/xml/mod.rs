@@ -1,4 +1,5 @@
 mod dom;
+mod html;
 mod reader;
 mod schema;
 mod writer;
@@ -149,5 +150,6 @@ pub(crate) fn register(reg: &mut Registry) {
     writer::register(reg);
     reader::register(reg);
     dom::register(reg);
+    html::register(reg);
     schema::register(reg);
 }

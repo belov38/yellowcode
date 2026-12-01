@@ -77,6 +77,13 @@ pub trait AppHost: Send + Sync {
     ) -> Result<Value, Exception> {
         Err(crate::exec::internal(format!("method {name} has no code")))
     }
+    fn application_variable(
+        &self,
+        _ex: &mut Execution,
+        _var: &bsl_compiler::ApplicationVariable,
+    ) -> Result<Option<Place>, Exception> {
+        Ok(None)
+    }
 }
 
 pub trait AppSerializer: Send + Sync {
@@ -129,6 +136,14 @@ pub trait AppSerializer: Send + Sync {
         _ex: &mut Execution,
         _v: &ObjRef,
     ) -> Result<Option<Vec<AppXdtoProp>>, Exception> {
+        Ok(None)
+    }
+    fn old_xml_read(
+        &self,
+        _ex: &mut Execution,
+        _t: TypeId,
+        _read: &mut dyn FnMut(&mut Execution) -> crate::CallResult<Vec<AppXdtoProp>>,
+    ) -> crate::CallResult<Option<Value>> {
         Ok(None)
     }
 }

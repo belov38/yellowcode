@@ -46,7 +46,7 @@ pub fn render(key: &str, args: &[&str], lang: Lang) -> String {
             continue;
         }
         let (arg, positional) = match it.peek() {
-            Some('s' | 'd') => {
+            Some('s' | 'd' | 'i') => {
                 let a = args.get(next).copied();
                 next += 1;
                 (a, false)
@@ -63,7 +63,7 @@ pub fn render(key: &str, args: &[&str], lang: Lang) -> String {
         match arg {
             Some(a) => {
                 it.next();
-                if positional && matches!(it.peek(), Some('s' | 'd')) {
+                if positional && matches!(it.peek(), Some('s' | 'd' | 'i')) {
                     it.next();
                 }
                 out.push_str(a);

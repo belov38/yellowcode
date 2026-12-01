@@ -577,6 +577,12 @@ impl Application {
 
     pub fn register(self: &Arc<Self>, reg: &mut bsl_vm::Registry) -> Result<()> {
         let query = Arc::new(crate::CallQueryProvider::new(self.clone())?);
+        bsl_stdlib::values::register_system_info(
+            reg,
+            Some(Arc::new(|_, name| {
+                (name == "AppVariant").then(|| bsl_vm::Value::from(""))
+            })),
+        );
         let types = AppTypes::register_with(&self.model, reg, Some(Arc::downgrade(self)))?;
         if let Err(second) = self.types.set(types) {
             debug_assert!(
@@ -604,24 +610,30 @@ impl Application {
         crate::xml_strings::register(reg);
         crate::platform_values::register(reg);
         crate::user_message::register(reg);
+        crate::serial::deletion::register(self, reg);
         crate::rights::register(self, reg);
         crate::access_right::register(reg);
         crate::functional_option::register(self, reg);
+        crate::navlink::register(self, reg);
         crate::users::register(self, reg)?;
         crate::session_info::register(self, reg);
         crate::temp_storage::register(reg);
         crate::exclusive::register(self, reg);
+        crate::server_env::register(reg);
         crate::separation_mode::register(self, reg);
         crate::txn_globals::register(self, reg);
         crate::event_log::register(self, reg);
         crate::delete::register(self, reg);
         crate::data_lock::register(self, reg);
         crate::settings_storage::register(self, reg);
+        crate::settings_desc::register(reg);
         crate::extensions::register(self, reg);
         crate::predefined::register(self, reg);
         crate::style::register(self, reg);
         crate::sched::register(self, reg);
         crate::bgjobs::register(self, reg);
+        bsl_stdlib::collab::register(reg);
+        crate::fts::register(reg);
         crate::history::register(self, reg);
         crate::picture_lib::register(self, reg);
         crate::templates::register(self, reg);
@@ -743,6 +755,7 @@ impl Application {
             opts,
             handler_modes: Vec::new(),
             temp: Default::default(),
+            sent: Vec::new(),
         }));
     }
 

@@ -329,6 +329,8 @@ enum Member {
     Children,
     Local,
     RowData,
+    Collection,
+    Popup,
     Expand,
     Collapse,
     Refresh,
@@ -363,6 +365,9 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("Развернуть", "expand", Member::Expand),
     ("Свернуть", "collapse", Member::Collapse),
     ("Обновить", "refresh", Member::Refresh),
+    ("ВыделенныеДаты", "selecteddates", Member::Collection),
+    ("Скрыть", "hide", Member::Popup),
+    ("Показать", "show", Member::Popup),
     ("КнопкаПоУмолчанию", "defaultbutton", Member::Local),
     ("ОтображениеСтраниц", "pagesrepresentation", Member::Local),
     ("ТекстПодвала", "footertext", Member::Local),
@@ -386,6 +391,21 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("Отображение", "representation", Member::Local),
     ("Формат", "format", Member::Local),
     ("Редактирование", "edit", Member::Local),
+    (
+        "ГиперссылкаПеренесенногоЗаголовкаШкалыВремени",
+        "wrappedtimescaleheaderhyperlink",
+        Member::Local,
+    ),
+    (
+        "ГиперссылкаЭлементаШкалыВремени",
+        "timescaleitemhyperlink",
+        Member::Local,
+    ),
+    (
+        "ГиперссылкаЭлементаИзмерения",
+        "dimensionitemhyperlink",
+        Member::Local,
+    ),
     ("ДобавитьСтроку", "addrow", Member::Refused),
     ("СкопироватьСтроку", "copyrow", Member::Refused),
     ("ИзменитьСтроку", "changerow", Member::Refused),
@@ -419,7 +439,12 @@ fn member_name(i: usize) -> &'static str {
 fn is_method(m: Member) -> bool {
     matches!(
         m,
-        Member::RowData | Member::Expand | Member::Collapse | Member::Refresh | Member::Refused
+        Member::RowData
+            | Member::Expand
+            | Member::Collapse
+            | Member::Refresh
+            | Member::Popup
+            | Member::Refused
     )
 }
 
@@ -486,11 +511,11 @@ fn kept(ex: &mut Execution, v: &VmValue, what: &str) -> CallResult<Value> {
     from_vm(ex, v).map_err(|e| CallError::Exc(stop(ex, &format!("{what}: {e}"), false)))
 }
 
-fn row_value(v: &Value, types: Types) -> VmValue {
-    to_vm(v, types.server)
+fn row_value(ex: &Execution, v: &Value, types: Types) -> VmValue {
+    to_vm(ex, v, types.server)
 }
 
-fn shown_row(bridge: &WeakShared, form: usize, v: &Value, types: Types) -> VmValue {
+fn shown_row(ex: &Execution, bridge: &WeakShared, form: usize, v: &Value, types: Types) -> VmValue {
     if let Value::Ref(r) = v
         && let Some(p) = bridge
             .upgrade()
@@ -498,7 +523,7 @@ fn shown_row(bridge: &WeakShared, form: usize, v: &Value, types: Types) -> VmVal
     {
         return super::values::server_value(types.server, Some(v.clone()), &p);
     }
-    row_value(v, types)
+    row_value(ex, v, types)
 }
 
 impl HostObject for ItemObject {
@@ -552,7 +577,7 @@ impl HostObject for ItemObject {
                 min_args: 1,
                 max_args: Some(1),
             },
-            Member::Refresh => MemberKind::Method {
+            Member::Refresh | Member::Popup => MemberKind::Method {
                 is_function: false,
                 min_args: 0,
                 max_args: Some(0),
@@ -566,7 +591,8 @@ impl HostObject for ItemObject {
             | Member::Parent
             | Member::Children
             | Member::CurrentData
-            | Member::Selected => MemberKind::Property {
+            | Member::Selected
+            | Member::Collection => MemberKind::Property {
                 readable: true,
                 writable: false,
             },
@@ -584,6 +610,25 @@ impl HostObject for ItemObject {
         let item = self.item()?;
         let t = self.types;
         match x {
+            Member::Collection => {
+                let name = member_name(i);
+                let key = (self.form, self.id);
+                let Some(d) = super::host_data(ex) else {
+                    return Err(self.refuse(ex, name));
+                };
+                if let Some((_, _, v)) = d
+                    .item_values
+                    .iter()
+                    .find(|(k, n, _)| *k == key && *n == name)
+                {
+                    return Ok(v.clone());
+                }
+                let v = ex.construct_by_name("Массив", &mut [])?;
+                if let Some(d) = super::host_data(ex) {
+                    d.item_values.push((key, name, v.clone()));
+                }
+                Ok(v)
+            }
             Member::Name => Ok(VmValue::String(Str::from(item.name.as_str()))),
             Member::Prop(ItemProp::ChoiceList) => Ok(VmValue::Object(Rc::new(ChoiceList {
                 bridge: self.bridge.clone(),
@@ -598,12 +643,12 @@ impl HostObject for ItemObject {
                     let plain = bsl_stdlib::new_structure(
                         s.props()
                             .iter()
-                            .map(|(k, x)| (k.as_str(), to_vm(x, t.server)))
+                            .map(|(k, x)| (k.as_str(), to_vm(ex, x, t.server)))
                             .collect(),
                     );
                     bsl_stdlib::api::new_fixed_structure(ex, &plain)?
                 }
-                PropValue::Value(Some(v)) => row_value(&v, t),
+                PropValue::Value(Some(v)) => row_value(ex, &v, t),
                 PropValue::Value(None) | PropValue::List(_) => VmValue::Undefined,
             }),
             Member::CurrentPage => {
@@ -637,7 +682,7 @@ impl HostObject for ItemObject {
                     .table(self.id)
                     .and_then(|c| c.row.clone());
                 Ok(row.map_or(VmValue::Undefined, |r| {
-                    shown_row(&self.bridge, self.form, &r, t)
+                    shown_row(ex, &self.bridge, self.form, &r, t)
                 }))
             }
             Member::CurrentData => {
@@ -712,7 +757,7 @@ impl HostObject for ItemObject {
                     .find(|(f, id, n, _)| *f == self.form && *id == self.id && n == name)
                     .map(|(_, _, _, v)| v.clone());
                 match v {
-                    Some(v) => Ok(row_value(&v, t)),
+                    Some(v) => Ok(row_value(ex, &v, t)),
                     None => Err(self.refuse(
                         ex,
                         &format!("{name} (the value the server gave is not read; set by the code it stays on the client)"),
@@ -933,6 +978,7 @@ impl HostObject for ItemObject {
                 }
                 Ok(VmValue::Undefined)
             }
+            Member::Popup => Ok(VmValue::Undefined),
             Member::Refresh => {
                 b.borrow_mut()
                     .frm_mut(self.form)
@@ -1098,7 +1144,7 @@ impl HostObject for ChoiceList {
             Some("выгрузитьзначения") => Ok(bsl_stdlib::new_array(
                 list.items()
                     .iter()
-                    .map(|i| to_vm(&i.value, self.types.server))
+                    .map(|i| to_vm(ex, &i.value, self.types.server))
                     .collect(),
             )),
             Some("найтипозначению") => {
@@ -1250,7 +1296,7 @@ impl HostObject for Selected {
                     .and_then(row_id)
                     .and_then(|i| usize::try_from(i).ok());
                 i.and_then(|i| rows.get(i))
-                    .map(|v| row_value(v, self.types))
+                    .map(|v| row_value(ex, v, self.types))
                     .ok_or_else(|| {
                         HostError::text(
                             "Индекс находится за границами диапазона",
@@ -1269,7 +1315,7 @@ impl HostObject for Selected {
         };
         let rows = self.rows()?;
         match i.and_then(|i| rows.get(i)) {
-            Some(v) => Ok(shown_row(&self.bridge, self.form, v, self.types)),
+            Some(v) => Ok(shown_row(ex, &self.bridge, self.form, v, self.types)),
             None => Err(CallError::Exc(ex.error(HostError::text(
                 "Индекс находится за границами диапазона",
                 "Index out of range",
@@ -1279,10 +1325,10 @@ impl HostObject for Selected {
     fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
         self.rows().ok().map(|r| r.len())
     }
-    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<VmValue> {
+    fn iter_get(&self, ex: &mut Execution, i: usize) -> CallResult<VmValue> {
         let rows = self.rows()?;
         rows.get(i)
-            .map(|v| shown_row(&self.bridge, self.form, v, self.types))
+            .map(|v| shown_row(ex, &self.bridge, self.form, v, self.types))
             .ok_or_else(|| HostError::text("Нет строки", "No row").into())
     }
     fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
@@ -1488,10 +1534,16 @@ impl HostObject for ListRow {
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
         if m == LIST_KEY {
-            return Ok(shown_row(&self.bridge, self.form, &self.key, self.types));
+            return Ok(shown_row(
+                ex,
+                &self.bridge,
+                self.form,
+                &self.key,
+                self.types,
+            ));
         }
         match self.fields().get(m.0 as usize) {
-            Some((_, _, Some(v))) => Ok(row_value(v, self.types)),
+            Some((_, _, Some(v))) => Ok(row_value(ex, v, self.types)),
             Some((ru, _, None)) => Err(CallError::Exc(stop(
                 ex,
                 &format!(
@@ -1530,7 +1582,14 @@ pub enum SelectedRow {
 
 impl Selection {
     pub fn parse_current(arg: &str) -> Result<Selection, String> {
-        let (table, rows) = split(arg, "--current Таблица=<N|N.M|ссылка>")?;
+        let bracketed = arg
+            .trim()
+            .strip_suffix(']')
+            .and_then(|a| a.split_once('['))
+            .filter(|(t, n)| !t.trim().is_empty() && !n.contains('='))
+            .map(|(t, n)| format!("{t}={n}"));
+        let arg = bracketed.as_deref().unwrap_or(arg);
+        let (table, rows) = split(arg, "--current Таблица=<N|N.M|ссылка> или Таблица[N]")?;
         Ok(Selection {
             table,
             current: true,

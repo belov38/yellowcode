@@ -5,13 +5,16 @@ mod cf;
 mod cfe;
 mod client;
 mod dt;
+mod eventlog;
 mod form;
 mod info;
 mod list;
+pub mod live;
 mod metadata;
 mod modules;
 mod object;
 mod outfile;
+pub mod planner;
 mod report;
 mod values;
 mod write;
@@ -21,13 +24,60 @@ pub use cfe::{
     CfeReport, CfeRequest, CfeVersion, ExtensionsReport, ExtensionsRequest, Fail as CfeFail,
     FailKind as CfeFailKind, Listed as ListedExtension,
 };
-pub use client::{Answers, IdleMode, IdleOptions, SelectedRow, Selection, Unanswered};
+pub use client::{Answers, IdleMode, IdleOptions, SelectedRow, Selection, StartMode, Unanswered};
 pub use config_rows::Storage as CfStorage;
 pub use dt::{DtProgress, DtReport, DtRequest, Fail as DtFail, FailKind as DtFailKind};
+pub use eventlog::EventLogRequest;
 pub use form::{FormCall, FormCommandRequest, FormEdit, FormRun};
+
+pub fn open_form_as_thin_client(
+    session: onec_client::session::Session,
+    key: &str,
+    coverage: Option<std::sync::Arc<bsl_vm::CoverageSink>>,
+) -> (
+    onec_client::session::Session,
+    std::result::Result<onec_client::FormView, onec_client::SessionError>,
+) {
+    open_form_observed(
+        session,
+        onec_client::FormTarget::Form(key.to_string()),
+        coverage,
+        false,
+    )
+}
+
+pub fn open_form_observed(
+    session: onec_client::session::Session,
+    target: onec_client::FormTarget,
+    coverage: Option<std::sync::Arc<bsl_vm::CoverageSink>>,
+    observe: bool,
+) -> (
+    onec_client::session::Session,
+    std::result::Result<onec_client::FormView, onec_client::SessionError>,
+) {
+    let req = onec_client::FormRequest {
+        target,
+        steps: Vec::new(),
+    };
+    let opts = client::ClientOptions {
+        answers: Default::default(),
+        in_form: Vec::new(),
+        selections: Vec::new(),
+        idle: Default::default(),
+        coverage: client::Coverage(coverage),
+        observe,
+        start: client::StartMode::Off,
+        connection: String::new(),
+        documents: false,
+    };
+    client::run_form(session, &req, &opts)
+}
 pub use object::{ObjectRef, ObjectRequest};
+pub use onec_client::Date;
 pub use onec_client::WriteMode;
+pub use onec_client::eventlog::DEFAULT_LIMIT as EVENTLOG_DEFAULT_LIMIT;
 pub use onec_client::transport::DEFAULT_ANSWER_TIMEOUT;
+pub use onec_client::{EventFilter, EventLevel, EventLogColumn, EventLogQuery, TransactionStatus};
 pub use report::ReportFormat;
 pub use write::{Edit, WriteCommand, WriteTarget};
 
@@ -37,7 +87,7 @@ use onec_client::native::transport::WorkerOverride;
 pub use onec_client::session::is_build;
 use onec_client::session::{Session, client_nm, login_query, new_cln_id};
 use onec_client::{
-    Array, Assign, CallResult, Credentials, Date, DcsOptions, Decimal, EnumPresentation,
+    Array, Assign, CallResult, Credentials, DcsOptions, Decimal, EnumPresentation,
     EnumPresentations, EnumRef, HttpTransport, InfoOptions, Input, Map, MetadataOptions, ModuleId,
     NativeOptions, NativeTarget, NativeTransport, Poll, Presentation, Presentations, ReportOptions,
     SessionError, Structure, Value, Wire,
@@ -122,6 +172,10 @@ impl Param {
 
     pub fn parse_json(arg: &str) -> std::result::Result<Param, String> {
         parse_param_json(arg).map(Param)
+    }
+
+    pub fn into_value(self) -> Value {
+        self.0
     }
 }
 
@@ -316,6 +370,7 @@ pub struct ModulesRequest {
 pub struct ReportRequest {
     pub login: Login,
     pub form: String,
+    pub reference: Option<ObjectRef>,
     pub open_params: Vec<FormParam>,
     pub init: Option<InitCall>,
     pub attributes: Vec<(String, String)>,
@@ -344,6 +399,7 @@ pub struct DcsRequest {
     pub drilldown: Option<(String, String)>,
     pub timeout: Option<std::time::Duration>,
     pub client_code: bool,
+    pub client_start: StartMode,
 }
 
 #[derive(Debug, Clone)]
@@ -361,6 +417,7 @@ pub enum Request {
     Extensions(ExtensionsRequest),
     Cfe(CfeRequest),
     Dt(DtRequest),
+    EventLog(EventLogRequest),
 }
 
 pub fn run(
@@ -383,6 +440,7 @@ pub fn run(
         Request::Extensions(r) => cfe::run_extensions(r, out, err, input),
         Request::Cfe(r) => cfe::run_cfe(r, out, err, input),
         Request::Dt(r) => dt::run(r, out, err, input),
+        Request::EventLog(r) => eventlog::run(r, out, err, input),
     }
 }
 
@@ -405,6 +463,8 @@ fn run_report(
     let (session, login) = open_session(&r.login, input)?;
     let params: Vec<Value> = r.params.into_iter().map(|Param(v)| v).collect();
     let (form, call, attribute, format, dcs) = (r.form, r.call, r.attribute, r.format, r.dcs);
+    let url = r.login.url.clone();
+    let reference = r.reference.map(ObjectRef::into_ref);
     let recipe_off = dcs.as_ref().is_some_and(|d| d.generate && !d.client_code);
     let (before, poll) = (r.before, r.poll);
     let init: Option<(String, Vec<Value>)> = r
@@ -418,45 +478,77 @@ fn run_report(
             input: Input::Text(text),
         })
         .collect();
-    let (session, outcome) = on_value_stack(move || {
+    let client_code = dcs.as_ref().is_some_and(|d| d.generate && d.client_code);
+    let start = match &dcs {
+        Some(d) if client_code => d.client_start,
+        _ => StartMode::Off,
+    };
+    let idle = client::IdleOptions {
+        timeout: dcs
+            .as_ref()
+            .and_then(|d| d.timeout)
+            .unwrap_or(client::IdleOptions::default().timeout),
+        ..client::IdleOptions::default()
+    };
+    let (session, outcome, client_report) = on_value_stack(move || {
         let mut session = session;
-        let outcome = login.and_then(|()| {
-            session.run_report(ReportOptions {
-                form: &form,
-                open_params: &open_params,
-                init: init.as_ref().map(|(c, p)| (c.as_str(), p.as_slice())),
-                attributes: &attributes,
-                before: &before,
-                call: call.as_deref().map(|c| (c, params.as_slice())),
-                poll: poll.as_ref().map(|p| Poll {
-                    procedure: &p.procedure,
-                    running: p.running.as_deref(),
-                    timeout: p.timeout,
-                }),
-                limits: onec_client::spreadsheet::DEFAULT_LIMITS,
-                dcs: dcs.as_ref().map(|d| DcsOptions {
-                    variant: d.variant.as_deref(),
-                    changes: &d.changes,
-                    generate: d.generate,
-                    details: d.details && format != ReportFormat::Csv,
-                    drilldown: d
-                        .drilldown
-                        .as_ref()
-                        .map(|(cell, field)| onec_client::DrillDownOptions { cell, field }),
-                    recipe: d
-                        .client_code
-                        .then_some(onec_client::RecipeFinder(&client::find_recipe)),
-                    timeout: d.timeout,
-                }),
-            })
-        });
+        let mut client_report = None;
+        let outcome = match login {
+            Err(e) => Err(e),
+            Ok(()) => {
+                let (s, c) = client::ReportClient::new(session, (start, &url), &idle);
+                session = s;
+                match c {
+                    Err(e) => Err(e),
+                    Ok(c) => match session.run_report(ReportOptions {
+                        form: &form,
+                        reference: reference.as_ref(),
+                        open_params: &open_params,
+                        init: init.as_ref().map(|(c, p)| (c.as_str(), p.as_slice())),
+                        attributes: &attributes,
+                        before: &before,
+                        call: call.as_deref().map(|c| (c, params.as_slice())),
+                        poll: poll.as_ref().map(|p| Poll {
+                            procedure: &p.procedure,
+                            running: p.running.as_deref(),
+                            timeout: p.timeout,
+                        }),
+                        limits: onec_client::spreadsheet::DEFAULT_LIMITS,
+                        dcs: dcs.as_ref().map(|d| DcsOptions {
+                            variant: d.variant.as_deref(),
+                            changes: &d.changes,
+                            generate: d.generate,
+                            details: d.details && format != ReportFormat::Csv,
+                            drilldown: d
+                                .drilldown
+                                .as_ref()
+                                .map(|(cell, field)| onec_client::DrillDownOptions { cell, field }),
+                            recipe: d
+                                .client_code
+                                .then_some(onec_client::RecipeFinder(&client::find_recipe)),
+                            timeout: d.timeout,
+                            client: client_code,
+                        }),
+                    }) {
+                        Err(e) => Err(e),
+                        Ok(view) => {
+                            let (s, r, report) = c.generate(session, view, &idle);
+                            session = s;
+                            client_report = report;
+                            r
+                        }
+                    },
+                }
+            }
+        };
         let _ = session.logout();
-        (session, outcome)
+        (session, outcome, client_report)
     })?;
     let outcome = outcome.map_err(|e| not_followed(e, recipe_off));
     match outcome {
         Ok(view) => {
-            let lines = report::report_lines(&view, attribute.as_deref(), format, session.steps());
+            let lines = report::report_lines(&view, attribute.as_deref(), format, session.steps())
+                .map(|l| report::with_client(l, format, client_report.as_ref()));
             match lines {
                 Ok(lines) => {
                     for line in lines {
@@ -497,6 +589,16 @@ fn run_report(
             Ok(form::UNKNOWN_EXIT)
         }
         Err(e) => {
+            if let Some(c) = &client_report {
+                let lines = report::with_client(vec![String::new()], ReportFormat::Text, Some(c));
+                for line in lines.iter().filter(|l| !l.is_empty()) {
+                    if format == ReportFormat::Text {
+                        writeln!(out, "{line}")?;
+                    } else {
+                        writeln!(err, "{line}")?;
+                    }
+                }
+            }
             if format == ReportFormat::Text {
                 users_hint(&r.login.user, &e, out)?;
             } else {
@@ -955,7 +1057,14 @@ fn call_report(
     if !result.members.is_empty() {
         lines.push(format!("module functions: {}", result.members.join(", ")));
     }
-    lines.extend(result_lines(&result.ret, &result.params, pres.as_ref()));
+    let mut shown = result_lines(&result.ret, &result.params, pres.as_ref());
+    let first = usize::from(result.ret.is_some());
+    for i in &result.not_returned {
+        if let Some(l) = shown.get_mut(first + i) {
+            *l = format!("param {}: (not returned)", i + 1);
+        }
+    }
+    lines.extend(shown);
     lines.push(format!("RESULT OK {}", steps_line(&session)));
     CallReport {
         lines,
@@ -1338,6 +1447,12 @@ fn call_json(
         "params".into(),
         serde_json::Value::Array(result.params.iter().map(values::to_json).collect()),
     );
+    if !result.not_returned.is_empty() {
+        o.insert(
+            "not_returned".into(),
+            serde_json::Value::Array(result.not_returned.iter().map(|i| (i + 1).into()).collect()),
+        );
+    }
     match pres {
         None => {}
         Some(Ok(p)) => {

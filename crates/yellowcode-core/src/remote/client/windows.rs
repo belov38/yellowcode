@@ -27,6 +27,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Открыть", "Open"),
     ("ОткрытьМодально", "DoModal"),
     ("Открыта", "IsOpen"),
+    ("ОбновитьОтображениеДанных", "RefreshDataRepresentation"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -34,9 +35,10 @@ const MEMBERS: &[(&str, &str)] = &[
     ("ЗакрыватьПриВыборе", "CloseOnChoice"),
     ("ИмяФормы", "FormName"),
     ("Параметры", "Parameters"),
+    ("Заголовок", "Title"),
 ];
 
-const FIRST_PROPERTY: usize = 5;
+const FIRST_PROPERTY: usize = 6;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -57,7 +59,10 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
     let i = m.0.checked_sub(MEMBER_BASE)? as usize;
     let (ru, _) = MEMBERS.get(i)?;
     if i >= FIRST_PROPERTY {
-        let writable = matches!(*ru, "ОписаниеОповещенияОЗакрытии" | "ЗакрыватьПриВыборе");
+        let writable = matches!(
+            *ru,
+            "ОписаниеОповещенияОЗакрытии" | "ЗакрыватьПриВыборе" | "Заголовок"
+        );
         return Some(MemberKind::Property {
             readable: true,
             writable,
@@ -68,6 +73,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         "ОповеститьОВыборе" => (false, 1, 1),
         "ОткрытьМодально" => (true, 0, 1),
         "Открыта" => (true, 0, 0),
+        "ОбновитьОтображениеДанных" => (false, 0, 1),
         _ => (false, 0, 0),
     };
     Some(MemberKind::Method {
@@ -328,8 +334,10 @@ fn instantiate(
     let text = run
         .client_module()
         .map(|t| super::with_server_methods(t, &run.view().methods));
-    let exports = host_data(ex).map_or_else(Vec::new, |d| d.exports.clone());
-    let names = super::names::ClientNames::new(&run, exports);
+    let (exports, app_vars) = host_data(ex).map_or_else(Default::default, |d| {
+        (d.code.exports.clone(), d.code.app_vars.clone())
+    });
+    let names = super::names::ClientNames::new(&run, exports, app_vars);
     let k = {
         let mut bb = b.borrow_mut();
         bb.ui.forms.push(Opened {
@@ -513,6 +521,15 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
         ("ОписаниеОповещенияОЗакрытии", Some(f)) => f.on_close.clone(),
         ("ЗакрыватьПриВыборе", Some(f)) => VmValue::Bool(f.close_on_choice),
         ("ЗакрыватьПриВыборе", None) => VmValue::Bool(true),
+        ("Заголовок", _) => {
+            let b = bridge(ex)?;
+            let bb = b.borrow();
+            let title = bb
+                .run_at(k)
+                .and_then(|r| r.view().title.clone())
+                .unwrap_or_default();
+            VmValue::from(title.as_str())
+        }
         ("ИмяФормы", _) => {
             let b = bridge(ex)?;
             let bb = b.borrow();
@@ -526,7 +543,7 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
             let mut p = onec_client::Structure::new();
             let _ = p.insert("КлючНазначенияИспользования", Value::String(String::new()));
             let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
-            super::values::to_vm(&Value::Structure(p), ty)
+            super::values::to_vm(ex, &Value::Structure(p), ty)
         }
         _ => VmValue::Undefined,
     })
@@ -534,6 +551,11 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
 
 pub(super) fn set(ex: &mut Execution, k: usize, m: MemberId, v: VmValue) -> CallResult<()> {
     let name = name_of(m);
+    if name == "Заголовок" {
+        let t = ex.present(&v)?.to_string_lossy();
+        bridge(ex)?.borrow_mut().frm_mut(k).view_mut().title = Some(t);
+        return Ok(());
+    }
     if k == 0 {
         return Ok(());
     }
@@ -647,10 +669,10 @@ fn in_form_step(ex: &mut Execution, k: usize, step: super::ui::InFormStep) -> Ca
     }
     match step.action {
         InFormAction::Close(v) => {
-            let v = v.map_or(VmValue::Undefined, |v| super::values::to_vm(&v, ty));
+            let v = v.map_or(VmValue::Undefined, |v| super::values::to_vm(ex, &v, ty));
             close(ex, k, v)?;
         }
-        InFormAction::Choose(v) => choose(ex, k, super::values::to_vm(&v, ty))?,
+        InFormAction::Choose(v) => choose(ex, k, super::values::to_vm(ex, &v, ty))?,
         InFormAction::Command(c) => command(ex, k, &c)?,
     }
     Ok(())
@@ -697,13 +719,18 @@ fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<
             command,
         })) => {
             super::flush_messages(ex);
+            let planners = match method.place {
+                onec_client::MethodPlace::Server => super::planner::changes(ex, b, k)?,
+                onec_client::MethodPlace::ServerWithoutContext => Vec::new(),
+            };
             let at = {
                 let mut bb = b.borrow_mut();
                 let bb = &mut *bb;
                 let Some(f) = bb.ui.forms.get_mut(k - 1) else {
                     return Ok(());
                 };
-                let change = super::pending_change(&f.pending, method.place);
+                let mut change = super::pending_change(&f.pending, method.place);
+                change.set.extend(planners);
                 let r = bb
                     .session
                     .form_method_call(&mut f.run, &change, &method, &params, command, true);
@@ -737,6 +764,7 @@ fn run_command(ex: &mut Execution, b: &Shared, k: usize, c: &str) -> CallResult<
             &format!("--in-form command {c}: {e}"),
             false,
         ))),
+        Some(Ok(Plan::Event(_))) => Ok(()),
         None => Ok(()),
     }
 }

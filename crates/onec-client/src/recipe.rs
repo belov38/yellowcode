@@ -49,3 +49,10 @@ pub(crate) fn raw_structure_field(raw: &str, ns: &str, field: &str) -> Result<Va
         .ok_or_else(|| format!("the field {field} has no value"))?;
     crate::xml::value_of(v).map_err(|e| format!("the field {field} is not read: {e}"))
 }
+
+pub(crate) fn raw_value(raw: &str, ns: &str) -> Option<crate::xml::RawValue> {
+    let text = format!("<w {ns}>{raw}</w>");
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    let value = doc.root_element().first_element_child()?;
+    Some(crate::xml::raw_value_of(value))
+}

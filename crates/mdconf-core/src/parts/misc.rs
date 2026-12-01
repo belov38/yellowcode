@@ -1,8 +1,8 @@
 use md_xmlout::codec::parts::misc::*;
 
 use super::{
-    ContentItem, MiscSource, R, Schedule, Style, count, fetch, fetch_brace, find_mut, miss,
-    plain_path,
+    Aggregate, AggregatePeriodicity, AggregateUse, ContentItem, MiscSource, R, Schedule, Style,
+    count, fetch, fetch_brace, find_mut, miss, plain_path,
 };
 use crate::entries::EntryData;
 use crate::load::LoadCtx;
@@ -43,6 +43,85 @@ fn typed_schedule(p: &Parsed, source: &Node) -> Schedule {
         detailed,
         source: MiscSource::native(source.clone()),
     }
+}
+
+fn last_guid(s: &str) -> Option<Guid> {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(35))
+        .rev()
+        .find_map(|i| s.get(i..i + 36).and_then(Guid::parse))
+}
+
+pub(crate) fn parse_aggregates(dims_of_register: &[Guid], t: &Node) -> R<Vec<Aggregate>> {
+    let l = t.as_list().ok_or("shape")?;
+    if atext(l, 0)? != "0" {
+        return Err("version");
+    }
+    let body = at(l, 1)?.as_list().ok_or("shape")?;
+    let cols = at(body, 1)?.as_list().ok_or("shape")?;
+    let ncols = count(at(cols, 0)?)?;
+    if ncols < 3 {
+        return Err("columns");
+    }
+    let mut dims = Vec::new();
+    for k in 3..ncols {
+        let col = at(cols, k + 1)?.as_list().ok_or("column")?;
+        let dim = last_guid(atext(col, 1)?).ok_or("column")?;
+        if !dims_of_register.contains(&dim) {
+            return Err("dimension");
+        }
+        dims.push(dim);
+    }
+    let table = at(body, 2)?.as_list().ok_or("shape")?;
+    if count(at(table, 1)?)? != ncols {
+        return Err("columns");
+    }
+    for k in 0..ncols {
+        let (a, b) = (atext(table, 2 + 2 * k)?, atext(table, 3 + 2 * k)?);
+        if a != b || count(at(table, 2 + 2 * k)?)? != k {
+            return Err("column order");
+        }
+    }
+    let rows = at(table, 2 + 2 * ncols)?.as_list().ok_or("rows")?;
+    let n = count(at(rows, 1)?)?;
+    let value = |row: &[Node], k: usize| -> R<String> {
+        let v = at(row, 3 + k)?.as_list().ok_or("value")?;
+        Ok(atext(v, 1)?.to_owned())
+    };
+    let mut out = Vec::new();
+    for r in 0..n {
+        let row = at(rows, 2 + r)?.as_list().ok_or("row")?;
+        let id_node = at(row, 3)?.as_list().ok_or("row")?;
+        let id = at(id_node, 2)?
+            .as_list()
+            .and_then(|x| x.get(1))
+            .and_then(|x| x.text())
+            .and_then(Guid::parse)
+            .ok_or("aggregate")?;
+        let use_ = match value(row, 1)?.as_str() {
+            "0" => AggregateUse::Auto,
+            "1" => AggregateUse::Always,
+            _ => return Err("use"),
+        };
+        let periodicity =
+            AggregatePeriodicity::from_code(num(&value(row, 2)?)).ok_or("periodicity")?;
+        let mut dimensions = Vec::new();
+        for (k, d) in dims.iter().enumerate() {
+            match value(row, 3 + k)?.as_str() {
+                "1" => dimensions.push(*d),
+                "0" => {}
+                _ => return Err("dimension flag"),
+            }
+        }
+        dimensions.sort_by_key(|d| dims_of_register.iter().position(|x| x == d));
+        out.push(Aggregate {
+            id,
+            use_,
+            periodicity,
+            dimensions,
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) fn parse_content(cfg: &Configuration, t: &Node) -> R<Vec<ContentItem>> {
@@ -125,6 +204,24 @@ pub(crate) fn load(cx: &LoadCtx, cfg: &mut Configuration) -> Result<()> {
                 }
             }
             Err(why) => miss(cfg, &["misc", "sched", why]),
+        }
+    }
+    for id in ids_of(cfg, MdKind::AccumulationRegister) {
+        let Some(node) = fetch_brace(cx, cfg, &format!("{id}.3"), &["misc", "aggregates"])? else {
+            continue;
+        };
+        let parsed =
+            cfg.objects.iter().find(|o| o.id == id).map(|o| {
+                parse_aggregates(&o.dimensions().map(|d| d.id).collect::<Vec<_>>(), &node)
+            });
+        match parsed {
+            Some(Ok(list)) => {
+                if let Some(o) = find_mut(&mut cfg.objects, id) {
+                    o.parts.aggregates = Some(list);
+                }
+            }
+            Some(Err(why)) => miss(cfg, &["misc", "aggregates", why]),
+            None => {}
         }
     }
     for id in ids_of(cfg, MdKind::ExchangePlan) {

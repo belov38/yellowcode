@@ -207,6 +207,18 @@ fn slavic(w: &SlavicWords, n: u64, gender: u8, r: &Rules<'_>) -> String {
     out.join(" ")
 }
 
+pub(crate) fn russian_cardinal(n: u64, gender: u8) -> Option<String> {
+    let sl = words().spell.get("ru")?;
+    let Spell::Slavic(w) = &sl.words else {
+        return None;
+    };
+    let r = Rules {
+        language: "ru",
+        forms: sl.forms,
+    };
+    Some(slavic(w, n, gender, &r))
+}
+
 fn push_hundreds<'a>(
     units: &'a [String],
     hundreds: &'a Hundreds,

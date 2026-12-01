@@ -6,112 +6,110 @@
 
 Скачать — [Releases](https://github.com/belov38/yellowcode/releases). Документация — [yellowcode.dev](https://yellowcode.dev/).
 
-## Совместимость
-
-Проверенные версии БП, УНФ, ЗУП, ERP, Документооборота и БСП, результаты открытия и известные проблемы — [матрица совместимости](https://yellowcode.dev/compatibility/).
-
 ## Установка
 
-Только командная строка — через npm или PyPI. Командная строка вместе с окном приложения — пакетом для своей системы.
-
-В пакетах с окном рядом с ним лежит консольная программа `yellowcode` — где именно, сказано в разделе своей системы. Открыть источник в окне — `yellowcode open <файл>`.
-
-### npm
-
-Node.js 18+. Linux x86_64 и ARM64 с glibc 2.36+, macOS Apple Silicon, Windows x64.
-
 ```sh
-npx @belov.ai/yellowcode --help        # запуск без установки
+npx @belov.ai/yellowcode --help        # Node.js 18+, запуск без установки
 npm install -g @belov.ai/yellowcode    # установка: дальше просто yellowcode
+
+uvx yellowcode --help                  # Python 3.8+, запуск без установки
+pipx install yellowcode                # установка; или pip install yellowcode
 ```
 
-### PyPI
+Linux x86_64 и ARM64 с glibc 2.36+, macOS Apple Silicon, Windows x64.
 
-Python 3.8+. Те же системы, что у npm.
+Приложение с окном, Homebrew, Scoop, репозитории APT и DNF, установщики `.dmg`, `.exe`, `.deb`, `.rpm`, `.AppImage` — [страница установки](https://yellowcode.dev/start/install/).
 
-```sh
-uvx yellowcode --help          # запуск без установки
-pipx install yellowcode        # установка: дальше просто yellowcode; или pip install yellowcode
-```
-
-### macOS
-
-Apple Silicon, командная строка и окно:
-
-```sh
-brew install --cask belov38/yellowcode/yellowcode
-```
-
-или `.dmg` со страницы выпуска. Обновление: `brew update && brew upgrade --cask belov38/yellowcode/yellowcode`.
-
-Консольная программа — `/Applications/Yellowcode.app/Contents/MacOS/yellowcode`. Ни DMG, ни Homebrew не добавляют её в `PATH`; можно сделать ссылку:
-
-```sh
-ln -s /Applications/Yellowcode.app/Contents/MacOS/yellowcode /opt/homebrew/bin/yellowcode
-```
-
-Через ссылку `--platform-build` с версией не по умолчанию может не найти ресурсы платформы из пакета; для неё вызывайте программу по настоящему пути.
-
-### Windows
-
-x64, командная строка и окно. Через Scoop — `yellowcode` сразу в `PATH`, окно — ярлык «Yellowcode» в меню «Пуск»:
-
-```powershell
-scoop bucket add yellowcode https://github.com/belov38/scoop-yellowcode
-scoop install yellowcode
-```
-
-Или установщик `Yellowcode-<версия>-windows-x64-setup.exe`, или без установки — `Yellowcode-<версия>-windows-x64-portable.zip` (распакуйте; консоль — `yellowcode.exe`, окно — `yellowcode-desktop.exe`).
-
-Установщик кладёт консольную программу в `%LOCALAPPDATA%\Yellowcode\yellowcode.exe` и не меняет `PATH`: вызывайте по полному пути (`& "$env:LOCALAPPDATA\Yellowcode\yellowcode.exe" --help` в PowerShell, `"%LOCALAPPDATA%\Yellowcode\yellowcode.exe" --help` в cmd) или добавьте этот каталог в `PATH` сами.
-
-### Linux
-
-x86_64 (Debian 12, Ubuntu 24.04 и новее) и ARM64, в том числе Raspberry Pi 4/5 с 64-битной Raspberry Pi OS (Bookworm). Из репозитория обновления приходят вместе с системными. Пакет `yellowcode-cli` — только командная строка (для серверов и CI), `yellowcode` — командная строка и окно.
-
-Debian и Ubuntu:
-
-```sh
-sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSL https://yellowcode.dev/apt/yellowcode.gpg -o /etc/apt/keyrings/yellowcode.gpg
-sudo curl -fsSL https://yellowcode.dev/apt/yellowcode.sources -o /etc/apt/sources.list.d/yellowcode.sources
-sudo apt update && sudo apt install yellowcode-cli
-```
-
-Fedora:
-
-```sh
-sudo curl -fsSL https://yellowcode.dev/rpm/yellowcode.repo -o /etc/yum.repos.d/yellowcode.repo
-sudo dnf install yellowcode-cli
-```
-
-Или файлом со страницы выпуска: `.deb`, `.rpm` или `.AppImage`. Пакеты ставят `/usr/bin/yellowcode` и `/usr/bin/yellowcode-desktop`, оба уже в `PATH`.
-
-`.AppImage` открывает окно; консольные команды — после слова `cli`: `./Yellowcode-<версия>-linux-amd64.AppImage cli --help`. Через ссылку с именем `yellowcode` образ работает как консоль и без `cli`: `ln -s "$PWD/Yellowcode-<версия>-linux-amd64.AppImage" ~/.local/bin/yellowcode`. Без FUSE (`--appimage-extract-and-run`) временный каталог образа удаляется при выходе консоли, поэтому вместо `cli open <файл>` используйте `cli open <файл> --smoke` или запускайте окно напрямую (образ без `cli`).
-
-## Как начать
+## Что можно сделать
 
 Источник — файл `.cf`, `.dt`, файловая база (`1Cv8.1CD` или каталог базы); для расширений — `.cfe`. Без установки вместо `yellowcode` пишите `npx @belov.ai/yellowcode` или `uvx yellowcode`.
 
-```sh
-# Справочники и документы конфигурации
-yellowcode config metadata tree configuration.cf --kind Справочник,Документ --depth 2 --format text
+### Посмотреть конфигурацию без Конфигуратора
 
-# Процедуры модуля и текст одной из них
+```sh
+yellowcode config metadata tree configuration.cf --kind Справочник,Документ --depth 2 --format text
 yellowcode config module outline configuration.cf ОбщийМодуль.Пользователи
 yellowcode config module show configuration.cf Справочник.Пользователи.МодульОбъекта --procedure ПередЗаписью
-
-# Где используется регистр, с контекстом
-yellowcode config grep -F РегистрНакопления.Продажи configuration.cf -C 2
-
-# Модули и макеты подсистемы в каталог, как в выгрузке конфигуратора
-yellowcode config export configuration.cf --subsystem СтандартныеПодсистемы.Пользователи --output users-src
-
-# Запрос к файловой базе
-yellowcode ib query base --text 'ВЫБРАТЬ ПЕРВЫЕ 10 Код, Наименование ИЗ Справочник.Валюты' --format json
-
-# Сводка сервера 1С при входе без пользователя
-yellowcode remote info http://server/base
 ```
+
+Подробнее — [Конфигурация](https://yellowcode.dev/guide/configuration/).
+
+### Найти, где используется объект, и выгрузить исходники
+
+```sh
+yellowcode config grep -F РегистрНакопления.Продажи configuration.cf -C 2
+yellowcode config export configuration.cf --subsystem СтандартныеПодсистемы.Пользователи --output users-src
+```
+
+Выгрузка раскладывает модули и макеты по каталогам, как выгрузка конфигуратора в файлы.
+
+### Посмотреть перехваты расширения
+
+```sh
+yellowcode ext intercepts extension.cfe --format text
+```
+
+### Выполнить запрос к файловой базе
+
+```sh
+yellowcode ib query base --text 'ВЫБРАТЬ ПЕРВЫЕ 10 Код, Наименование ИЗ Справочник.Валюты' --format json
+```
+
+Подробнее — [Файловая база](https://yellowcode.dev/guide/infobase/).
+
+### Открыть файловую базу, если пароль неизвестен
+
+Сначала закройте базу в 1С и сделайте копию каталога: команда пишет прямо в файл базы.
+
+```sh
+yellowcode ib users list base
+yellowcode ib users clear-password base Администратор --confirm
+```
+
+Подробнее — [FAQ](https://yellowcode.dev/faq/).
+
+### Развернуть выгрузку DT без 1С
+
+```sh
+yellowcode convert backup.dt --to cf --output configuration.cf                        # только конфигурация
+yellowcode convert backup.dt --to 1cd --output new-base/1Cv8.1CD --without-users      # база без пользователей
+```
+
+Каталог `new-base` создайте заранее. База без пользователей открывается без входа, с полными правами. Подробнее — [Конвертация](https://yellowcode.dev/guide/convert/).
+
+### Получить CF из резервной копии MS SQL Server
+
+```sh
+yellowcode bak convert base.bak --to cf --output base.cf
+```
+
+SQL Server для этого не нужен; сжатые копии — через `--server`. Подробнее — [CF, DT и 1CD из копии](https://yellowcode.dev/guide/bak-convert/).
+
+### Забрать конфигурацию и базу с сервера 1С
+
+```sh
+yellowcode remote info http://server/base                                # сводка, вход без пользователя
+yellowcode remote cf 'Srvr="server:1541";Ref="base";' --out base.cf      # конфигурация по /S, как Конфигуратор
+yellowcode remote dt tcp://server/base --user Администратор --password-env YC_PASSWORD --out base.dt
+```
+
+Для выгрузки DT нужно право «Администрирование», на время выгрузки база занята. Пароль передаётся только через переменную окружения или stdin.
+
+### Сформировать отчёт на сервере 1С
+
+```sh
+yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --report Отчет.Остатки \
+  --set 'Период=2026-01-01..2026-03-31' --format csv > report.csv
+```
+
+Так же работают списки, объекты, формы, печать и запись. Подробнее — [Сервер 1С](https://yellowcode.dev/guide/remote/).
+
+### Дать работу с 1С ИИ-агенту
+
+Агент вызывает `yellowcode` как обычную программу и читает `yellowcode <команда> --help`. С `YELLOWCODE_READONLY=1` команды, которые меняют данные, отказывают; давайте агенту копию базы. Готовый фрагмент для файла инструкций агента — [Быстрый старт](https://yellowcode.dev/start/quick-start/#ии-агент), документация для агентов — [`llms.txt`](https://yellowcode.dev/llms.txt).
+
+## Совместимость
+
+Проверенные версии БП, УНФ, ЗУП, ERP, Документооборота и БСП, результаты открытия и известные проблемы — [матрица совместимости](https://yellowcode.dev/compatibility/).
 
 Справка по любой команде — `yellowcode <команда> --help`, в конце `yellowcode --help` — коды выхода и переменные окружения.

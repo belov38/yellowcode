@@ -1,4 +1,6 @@
+pub(crate) mod deletion;
 mod object;
+mod old_read;
 
 use crate::Application;
 use crate::errors::{self, keys};
@@ -96,6 +98,12 @@ fn unhex(s: &str) -> Option<RefId> {
 
 impl AppSerializer for AppSerializerImpl {
     fn xdto_type(&self, t: TypeId) -> Option<XdtoName> {
+        if deletion::type_idx().is_some_and(|d| TypeId::of_catalog(d) == t) {
+            return Some(XdtoName {
+                namespace: deletion::NS_DATA.into(),
+                name: "ObjectDeletion".into(),
+            });
+        }
         self.app.types()?.xdto_name(t)
     }
 
@@ -194,12 +202,51 @@ impl AppSerializer for AppSerializerImpl {
         ex: &mut Execution,
         v: &ObjRef,
     ) -> Result<Option<Vec<bsl_vm::AppXdtoProp>>, Exception> {
-        let Some(o) = object::catalog_object(&self.app, v) else {
+        if let Some(d) = v.as_any().downcast_ref::<deletion::ObjectDeletion>() {
+            return Ok(Some(d.old_xml()));
+        }
+        if let Some(set) = v.as_any().downcast_ref::<crate::recordset::RecordSet>() {
+            return match record_set_props(ex, set)? {
+                Ok(props) => Ok(Some(props)),
+                Err(e) => Err(ex.error(e)),
+            };
+        }
+        let props = if let Some(o) = object::catalog_object(&self.app, v) {
+            object::object_props(ex, &self.app, o, object::Writer::Old)?
+        } else if let Some(o) = object::document_object(&self.app, v) {
+            object::document_props_old(ex, &self.app, o)?
+        } else {
             return Ok(None);
         };
-        match object::object_props(ex, &self.app, o, object::Writer::Old)? {
+        match props {
             Ok(props) => Ok(Some(props)),
             Err(e) => Err(ex.error(e)),
+        }
+    }
+
+    fn old_xml_read(
+        &self,
+        ex: &mut Execution,
+        t: TypeId,
+        read: &mut dyn FnMut(&mut Execution) -> bsl_vm::CallResult<Vec<bsl_vm::AppXdtoProp>>,
+    ) -> bsl_vm::CallResult<Option<Value>> {
+        if deletion::type_idx().is_some_and(|d| TypeId::of_catalog(d) == t) {
+            let props = read(ex)?;
+            return deletion::from_old_xml(&self.app, props).map(Some);
+        }
+        match self.app.types().and_then(|ty| ty.describe(t)) {
+            Some((obj, Category::Object)) => {
+                let props = read(ex)?;
+                old_read::read(ex, &self.app, obj, props).map(Some)
+            }
+            Some((obj, Category::RecordSet)) => {
+                let name = &self.app.model().obj(obj).name;
+                Err(
+                    HostError::not_implemented("ПрочитатьXML", &format!("набор записей {name}"))
+                        .into(),
+                )
+            }
+            _ => Ok(None),
         }
     }
 
@@ -227,4 +274,59 @@ impl AppSerializer for AppSerializerImpl {
         };
         self.value_of(ex, RefValue { obj, id })
     }
+}
+
+fn record_set_props(
+    ex: &mut Execution,
+    set: &crate::recordset::RecordSet,
+) -> Result<Result<Vec<bsl_vm::AppXdtoProp>, HostError>, Exception> {
+    let def = set.core.def();
+    let refused = |what: &str| {
+        HostError::not_implemented(
+            &format!("РегистрСведенийНаборЗаписей.{}", def.name),
+            &format!("XML: {what}"),
+        )
+    };
+    if def.kind != ObjKind::InformationRegister {
+        return Ok(Err(refused("набор записей этого вида")));
+    }
+    if !set.records().is_empty() {
+        return Ok(Err(refused("набор с записями")));
+    }
+    let filter = set.filter(ex).map_err(|e| match e {
+        bsl_vm::CallError::Host(h) => ex.error(h),
+        bsl_vm::CallError::Exc(x) => x,
+    })?;
+    let mut items = Vec::new();
+    for item in &filter.items {
+        if item.use_unknown() {
+            return Ok(Err(refused("Использование элемента отбора не задано")));
+        }
+        let Some(value) = item.used_value() else {
+            continue;
+        };
+        if item.is_standard() {
+            return Ok(Err(refused(&format!("отбор по полю «{}»", item.name()))));
+        }
+        items.push(bsl_vm::AppXdtoProp {
+            name: item.name().to_string(),
+            ns: None,
+            value: bsl_vm::AppXdtoValue::Value {
+                value,
+                typed: false,
+            },
+        });
+    }
+    Ok(Ok(vec![
+        bsl_vm::AppXdtoProp {
+            name: "Filter".into(),
+            ns: None,
+            value: bsl_vm::AppXdtoValue::Object(items),
+        },
+        bsl_vm::AppXdtoProp {
+            name: "Records".into(),
+            ns: None,
+            value: bsl_vm::AppXdtoValue::Object(Vec::new()),
+        },
+    ]))
 }

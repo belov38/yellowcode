@@ -1,5 +1,5 @@
 use crate::Application;
-use crate::model::{ObjId, StdAttr, TabDef};
+use crate::model::{ObjId, ObjKind, StdAttr, TabDef};
 use crate::read_budget as budget;
 use crate::readtab::{TabView, column_index};
 use crate::values::field::default_of;
@@ -178,6 +178,26 @@ impl ObjTab {
     }
 
     fn presentation_of(&self, ex: &mut Execution, ty: TypeId) -> CallResult<Option<bsl_prim::Str>> {
+        let def = self.app.model().obj(self.obj);
+        if matches!(def.kind, ObjKind::DataProcessor | ObjKind::Report) {
+            let lang = ex.script_variant();
+            let (part, row) = if lang == bsl_vm::Lang::Ru {
+                ("ТабличнаяЧасть", "Строка")
+            } else {
+                ("TabularSection", "Row")
+            };
+            let row = if ty == self.row_ty { row } else { "" };
+            let tab = self.def()?;
+            return Ok(Some(bsl_prim::Str::from(
+                format!(
+                    "{}{part}{row}.{}.{}",
+                    def.kind.name(lang),
+                    def.name,
+                    tab.name
+                )
+                .as_str(),
+            )));
+        }
         if self.def().is_ok_and(|t| t.std_list.is_some()) {
             return Ok(Some(bsl_prim::Str::from(
                 ex.runtime().types().name(ty, ex.script_variant()),

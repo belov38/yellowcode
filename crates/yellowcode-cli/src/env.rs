@@ -46,7 +46,7 @@ pub const PUBLIC: &[EnvVar] = &[
     },
     EnvVar {
         name: "YELLOWCODE_TRACE",
-        about: "новый файл трассы bak\u{a0}convert\u{a0}--server без --trace",
+        about: "новый файл трассы bak\u{a0}convert\u{a0}--server и convert без --trace",
     },
     EnvVar {
         name: "YELLOWCODE_REMOTE_ANSWER_TIMEOUT",

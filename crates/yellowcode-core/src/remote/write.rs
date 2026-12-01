@@ -618,6 +618,7 @@ fn result_json(t: &WriteTarget, r: &WriteResult, session: &onec_client::Session)
                 "value": match &a.input {
                     Input::Text(t) => json!(t),
                     Input::Value(v) => values::to_json(v),
+                    Input::Xml(x) => json!(x),
                 },
             })).collect::<Vec<_>>(),
             "presentation": presentation,

@@ -68,9 +68,45 @@ pub(crate) struct Args {
                 Такая база открывается без входа, с полными правами"
     )]
     without_users: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Записать трассу (журнал для отчёта о сбое) в новый файл, при успехе и при отказе: шаги, память, \
+                заголовок и служебные записи источника, место ошибки разбора схемы (переменная YELLOWCODE_TRACE). \
+                Строк таблиц, текста модулей, имён пользователей и путей в трассе нет"
+    )]
+    trace: Option<PathBuf>,
 }
 
 impl Args {
+    pub(crate) fn trace(&self) -> Option<&std::path::Path> {
+        self.trace.as_deref()
+    }
+
+    pub(crate) fn source(&self) -> &std::path::Path {
+        &self.source
+    }
+
+    pub(crate) fn output(&self) -> &std::path::Path {
+        &self.output
+    }
+
+    pub(crate) fn target(&self) -> Format {
+        self.to
+    }
+
+    pub(crate) fn memory_limit_given(&self) -> bool {
+        self.memory_limit.is_some()
+    }
+
+    pub(crate) fn without_users(&self) -> bool {
+        self.without_users
+    }
+
+    pub(crate) fn users_layout(&self) -> Option<Layout> {
+        self.users_layout
+    }
+
     pub(crate) fn restores(&self) -> bool {
         matches!(self.to, Format::Infobase)
     }
@@ -93,6 +129,14 @@ pub(crate) fn run(
     args: Args,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    report: Option<&crate::convert_report::Session>,
 ) -> yellowcode_core::Result<i32> {
-    convert::run(args.into(), out, err)
+    let request: Request = args.into();
+    match report {
+        Some(report) => {
+            report.survey_before(&request);
+            convert::run_observed(request, out, err, &mut |step| report.step(step))
+        }
+        None => convert::run(request, out, err),
+    }
 }

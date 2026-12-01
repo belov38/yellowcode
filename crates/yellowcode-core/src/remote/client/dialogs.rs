@@ -78,6 +78,18 @@ fn buttons(ex: &mut Execution, mode: &Value) -> CallResult<Vec<(Value, Vec<Strin
 }
 
 fn journal(ex: &mut Execution, kind: &str, text: &str, answer: String, by: &str) {
+    journal_question(ex, kind, text, answer, by, Vec::new(), String::new());
+}
+
+fn journal_question(
+    ex: &mut Execution,
+    kind: &str,
+    text: &str,
+    answer: String,
+    by: &str,
+    buttons: Vec<String>,
+    title: String,
+) {
     super::flush_messages(ex);
     if let Some(d) = host_data(ex) {
         d.bridge
@@ -88,6 +100,8 @@ fn journal(ex: &mut Execution, kind: &str, text: &str, answer: String, by: &str)
                 text: text.to_string(),
                 answer,
                 by: by.to_string(),
+                buttons,
+                title,
             });
     }
 }
@@ -105,7 +119,29 @@ fn got(ex: &mut Execution, kind: &str, text: &str, options: &str) -> CallResult<
     }
 }
 
+fn got_unless(
+    ex: &mut Execution,
+    kind: &str,
+    text: &str,
+    options: &str,
+    waits: bool,
+) -> CallResult<Option<Got>> {
+    if waits {
+        return Ok(None);
+    }
+    got(ex, kind, text, options).map(Some)
+}
+
 fn question(ex: &mut Execution, kind: &str, args: &[Arg], first: usize) -> CallResult<Value> {
+    question_or_wait(ex, kind, args, first).map(|v| v.unwrap_or(Value::Undefined))
+}
+
+fn question_or_wait(
+    ex: &mut Execution,
+    kind: &str,
+    args: &[Arg],
+    first: usize,
+) -> CallResult<Option<Value>> {
     let text = text(ex, args, first)?;
     let mode = arg(ex, args, first + 1)?;
     let default = arg(ex, args, first + 3)?;
@@ -115,25 +151,28 @@ fn question(ex: &mut Execution, kind: &str, args: &[Arg], first: usize) -> CallR
         .filter_map(|(_, l)| l.first().map(String::as_str))
         .collect();
     let options = names.join(", ");
-    let (value, by) = match got(ex, kind, &text, &options)? {
-        Got::Timeout => (code("Таймаут"), "timeout"),
-        Got::Default => {
+    let waits =
+        kind == "ВопросАсинх" && host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(&text));
+    let (value, by) = match got_unless(ex, kind, &text, &options, waits)? {
+        None => (None, "waits"),
+        Some(Got::Timeout) => (Some(code("Таймаут")), "timeout"),
+        Some(Got::Default) => {
             let v = if matches!(default, Value::Undefined) {
                 buttons.first().map_or(Value::Undefined, |(v, _)| v.clone())
             } else {
                 default
             };
-            (v, "default")
+            (Some(v), "default")
         }
-        Got::Answer { text: a, by } => {
+        Some(Got::Answer { text: a, by }) => {
             let n = a.trim().parse::<usize>().ok();
             let folded = fold_name(a.trim());
             let hit = buttons.iter().enumerate().find(|(i, (_, labels))| {
                 n == Some(i + 1) || labels.iter().any(|l| fold_name(l) == folded)
             });
             match hit {
-                Some((_, (v, _))) => (v.clone(), by),
-                None if is_timeout(&a) => (code("Таймаут"), by),
+                Some((_, (v, _))) => (Some(v.clone()), by),
+                None if is_timeout(&a) => (Some(code("Таймаут")), by),
                 None => {
                     let t = format!(
                         "{kind}: «{text}»: the answer {a:?} ({by}) is not a button of the question ({options}): give another one"
@@ -143,8 +182,16 @@ fn question(ex: &mut Execution, kind: &str, args: &[Arg], first: usize) -> CallR
             }
         }
     };
-    let shown = ex.present(&value)?.to_string_lossy();
-    journal(ex, kind, &text, shown, by);
+    let shown = match &value {
+        Some(v) => ex.present(v)?.to_string_lossy(),
+        None => String::new(),
+    };
+    let title = match arg(ex, args, first + 4)? {
+        Value::Undefined => String::new(),
+        t => ex.present(&t)?.to_string_lossy(),
+    };
+    let titles = names.iter().map(|n| (*n).to_string()).collect();
+    journal_question(ex, kind, &text, shown, by, titles, title);
     Ok(value)
 }
 
@@ -190,7 +237,7 @@ fn entered(ex: &mut Execution, input: Input, a: &str) -> Option<Value> {
             let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
             super::super::parse_param(a)
                 .ok()
-                .map(|v| super::values::to_vm(&v, ty))
+                .map(|v| super::values::to_vm(ex, &v, ty))
         }
     }
 }
@@ -269,6 +316,18 @@ pub(super) fn register(reg: &mut Registry) {
         reg,
         "Вопрос",
         Arc::new(|ex, args| question(ex, "Вопрос", args, 0)),
+    );
+    add(
+        reg,
+        "ВопросАсинх",
+        Arc::new(|ex, args| {
+            let v = question_or_wait(ex, "ВопросАсинх", args, 0)?;
+            let p = ex.new_promise();
+            if let Some(v) = v {
+                super::queue::settle_later(ex, p.clone(), Ok(v));
+            }
+            Ok(p)
+        }),
     );
     add(
         reg,

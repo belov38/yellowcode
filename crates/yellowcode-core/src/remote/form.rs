@@ -3,9 +3,10 @@ use std::io::{BufRead, Write};
 use onec_client::auth::printable;
 use onec_client::{
     Assign, AttrValue, CallOutcome, Called, Cell, Changed, ClientEvent, ClientOutcome, ClientRun,
-    CommandRun, CurrentView, FormAction, FormAttr, FormCommand, FormRequest, FormStep, FormTarget,
-    FormValue, FormView, Input, ItemEvent, MethodPlace, ObjectChange, PropValue, Ran, Ref,
-    ServerMethod, Session, SessionError, SetValue, UserMessage, Value,
+    CommandRun, CurrentView, EventHandler, FormAction, FormAttr, FormCommand, FormModule,
+    FormRequest, FormStep, FormTarget, FormValue, FormView, HandlerPlace, Input, ItemEvent,
+    MethodPlace, ObjectChange, PropValue, Ran, Ref, ServerMethod, Session, SessionError, SetValue,
+    UserMessage, Value,
 };
 use serde_json::{Value as Json, json};
 
@@ -43,7 +44,15 @@ impl FormEdit {
 #[derive(Debug, Clone)]
 pub enum FormRun {
     Command(String),
-    Call { name: String, params: Vec<Param> },
+    Event {
+        target: String,
+        page: Option<String>,
+        text: Option<String>,
+    },
+    Call {
+        name: String,
+        params: Vec<Param>,
+    },
     Close(Option<Param>),
     Choose(Param),
 }
@@ -60,6 +69,7 @@ pub struct FormCommandRequest {
     pub login: super::Login,
     pub form: Option<String>,
     pub reference: Option<Ref>,
+    pub ext_proc: Option<String>,
     pub calls: Vec<FormCall>,
     pub json: bool,
     pub presentations: bool,
@@ -67,6 +77,8 @@ pub struct FormCommandRequest {
     pub selections: Vec<super::client::Selection>,
     pub answers: super::client::Answers,
     pub idle: super::client::IdleOptions,
+    pub start: super::client::StartMode,
+    pub documents: bool,
 }
 
 fn change_of(edits: &[FormEdit]) -> std::result::Result<ObjectChange, String> {
@@ -96,13 +108,20 @@ pub(super) fn run(
     err: &mut dyn Write,
     input: &mut dyn BufRead,
 ) -> Result<i32> {
-    let target = match (&r.reference, &r.form) {
-        (Some(reference), key) => FormTarget::Object {
+    let target = match (&r.reference, &r.form, &r.ext_proc) {
+        (Some(_), _, Some(_)) => {
+            return Err("--ext-proc opens a form by --form, not by --ref".into());
+        }
+        (Some(reference), key, None) => FormTarget::Object {
             reference: reference.clone(),
             key: key.clone(),
         },
-        (None, Some(key)) => FormTarget::Form(key.clone()),
-        (None, None) => return Err("--form or --ref is needed".into()),
+        (None, Some(key), Some(processor)) => FormTarget::External {
+            key: key.clone(),
+            processor: processor.clone(),
+        },
+        (None, Some(key), None) => FormTarget::Form(key.clone()),
+        (None, None, _) => return Err("--form or --ref is needed".into()),
     };
     let mut steps = Vec::new();
     let mut in_form = Vec::new();
@@ -123,6 +142,11 @@ pub(super) fn run(
                 FormRun::Call { .. } => {
                     return Err("--call is not run in a form the code opened: use --command".into());
                 }
+                FormRun::Event { .. } => {
+                    return Err(
+                        "--event is not run in a form the code opened (not implemented): use --command".into(),
+                    );
+                }
             };
             in_form.push((
                 at,
@@ -136,6 +160,11 @@ pub(super) fn run(
         }
         let action = match &c.run {
             FormRun::Command(name) => FormAction::Command(name.clone()),
+            FormRun::Event { target, page, text } => FormAction::Event {
+                target: target.clone(),
+                page: page.clone(),
+                text: text.clone(),
+            },
             FormRun::Call { name, params } => FormAction::Call {
                 name: name.clone(),
                 params: params.iter().map(|Param(v)| v.clone()).collect(),
@@ -154,6 +183,11 @@ pub(super) fn run(
         in_form,
         selections: r.selections.clone(),
         idle: r.idle.clone(),
+        coverage: Default::default(),
+        observe: false,
+        start: r.start,
+        connection: super::client::connection_of(&r.login.url),
+        documents: r.documents,
     };
     let req = FormRequest { target, steps };
     let (session, login) = open_session(&r.login, input)?;
@@ -236,7 +270,8 @@ pub(super) fn run(
         for line in init.iter().map(super::init_line) {
             writeln!(out, "{line}")?;
         }
-        for line in view_lines(&view, pres.as_ref()) {
+        let target = report_target(&r);
+        for line in view_lines_for(&view, pres.as_ref(), Some(&target)) {
             writeln!(out, "{line}")?;
         }
         let status = match (&unknown, failed.is_some() || refused.is_some()) {
@@ -265,7 +300,9 @@ pub(super) fn run(
         return Ok(UNKNOWN_EXIT);
     }
     let stopped = view.clients.iter().find_map(|c| match &c.outcome {
-        _ if server_failed || refused.is_some() => None,
+        _ if server_failed || refused.is_some() || (c.command.is_empty() && c.event.is_none()) => {
+            None
+        }
         ClientOutcome::NeedsAnswer { .. } => Some((NEEDS_ANSWER_EXIT, c)),
         ClientOutcome::Unsupported { .. } => Some((UNSUPPORTED_EXIT, c)),
         _ => None,
@@ -532,6 +569,136 @@ fn command_line(c: &FormCommand) -> String {
     }
 }
 
+fn module_lines(m: &FormModule, l: &mut Vec<String>) {
+    l.push(format!(
+        "module: {} (its text: remote modules --out <dir> --id <part>)",
+        printable(&m.name)
+    ));
+    l.push(format!("module part: client {}", printable(&m.context)));
+    if let Some(wo) = &m.without_context {
+        l.push(format!("module part: out of context {}", printable(wo)));
+    }
+}
+
+fn handler_lines(h: &EventHandler, target: Option<&str>, l: &mut Vec<String>) {
+    let event = match h.item_shown() {
+        Some(i) => format!("{}.{}", printable(i), printable(h.event_name())),
+        None => printable(h.event_name()).to_string(),
+    };
+    let mut place = match &h.place {
+        HandlerPlace::Server => "server".to_string(),
+        HandlerPlace::Client => "client".to_string(),
+        HandlerPlace::Unknown(r) => format!("not known: {}", printable(r)),
+    };
+    if let (Some(_), Some(item)) = (&h.path, &h.item) {
+        place.push_str(&format!(", item {}", printable(item)));
+    }
+    let ext = h
+        .call_type
+        .as_ref()
+        .map_or(String::new(), |c| format!(", extension {}", printable(c)));
+    let calls = if h.calls.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; calls {}",
+            h.calls
+                .iter()
+                .map(|c| printable(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    l.push(format!(
+        "event: {event} -> {} ({place}{ext}){calls}",
+        printable(&h.handler)
+    ));
+    for r in &h.reports {
+        let read = match target {
+            Some(t) => format!(
+                "remote report {t} --call {} --attribute {}",
+                shell_word(&r.method),
+                shell_word(&r.attribute)
+            ),
+            None => format!(
+                "remote report with the same --form/--ref, --call {} --attribute {}",
+                printable(&r.method),
+                printable(&r.attribute)
+            ),
+        };
+        l.push(format!(
+            "report: {} <- {} (the page change calls it by the client code; remote form --call {} shows what it \
+             changes): {read}",
+            printable(&r.attribute),
+            printable(&r.method),
+            printable(&r.method),
+        ));
+    }
+}
+
+fn shell_word(w: &str) -> String {
+    let plain = !w.is_empty()
+        && w.chars().all(|c| {
+            c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '-' | '=' | ',' | '@')
+        });
+    if plain {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    }
+}
+
+fn report_target(r: &FormCommandRequest) -> String {
+    let mut t = vec![shell_word(&r.login.url)];
+    if let Some(u) = &r.login.user {
+        t.push(format!("--user {}", shell_word(u)));
+    }
+    if let super::Password::Env(n) = &r.login.password {
+        t.push(format!("--password-env {}", shell_word(n)));
+    }
+    if r.login.strong {
+        t.push("--strong-password".to_string());
+    }
+    if let Some(w) = &r.login.worker {
+        t.push(format!("--worker {}", shell_word(w)));
+    }
+    if let Some(reference) = &r.reference {
+        t.push(format!(
+            "--ref {}",
+            shell_word(&format!("{}({})", reference.type_name(), reference.uuid()))
+        ));
+    }
+    if let Some(f) = &r.form {
+        t.push(format!("--form {}", shell_word(f)));
+    }
+    t.join(" ")
+}
+
+fn handler_json(h: &EventHandler) -> Json {
+    let (place, reason) = match &h.place {
+        HandlerPlace::Server => ("server", None),
+        HandlerPlace::Client => ("client", None),
+        HandlerPlace::Unknown(r) => ("unknown", Some(r)),
+    };
+    json!({
+        "item": h.item,
+        "event": h.event,
+        "event_en": h.event_en,
+        "event_id": h.event_id,
+        "handler": h.handler,
+        "call_type": h.call_type,
+        "place": place,
+        "reason": reason,
+        "calls": h.calls,
+        "path": h.path,
+        "reports": h
+            .reports
+            .iter()
+            .map(|r| json!({ "method": r.method, "attribute": r.attribute }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 fn set_line(s: &SetValue, pres: Option<&Shown>) -> String {
     let old = s.old.as_ref().map_or(String::new(), |c| {
         format!("{} -> ", value_text(c, true, pres))
@@ -545,7 +712,7 @@ fn set_line(s: &SetValue, pres: Option<&Shown>) -> String {
     format!("set: {}: {old}{new}", printable(&s.path))
 }
 
-fn changed_lines(c: &Changed, pres: Option<&Shown>, l: &mut Vec<String>) {
+fn changed_lines(c: &Changed, call: &Called, pres: Option<&Shown>, l: &mut Vec<String>) {
     match c {
         Changed::Value { path, old, new } => {
             let old = old.as_ref().map_or(String::new(), |c| {
@@ -577,7 +744,15 @@ fn changed_lines(c: &Changed, pres: Option<&Shown>, l: &mut Vec<String>) {
             }
         }
         Changed::Sheet { path } => l.push(format!(
-            "changed: {}: (spreadsheet document; remote report reads it)",
+            "changed: {}: (spreadsheet document; read it with remote report, the same --form/--ref and --call {}{} \
+             --attribute {})",
+            printable(path),
+            printable(&call.method),
+            if call.params.is_empty() {
+                ""
+            } else {
+                " (with the same parameters)"
+            },
             printable(path)
         )),
         Changed::Other { path } => {
@@ -593,7 +768,11 @@ fn message_line(m: &UserMessage) -> String {
     }
 }
 
-pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
+pub(super) fn view_lines_for(
+    v: &FormView,
+    pres: Option<&Shown>,
+    target: Option<&str>,
+) -> Vec<String> {
     let mut l = vec![format!("form: {}", printable(&v.form_id))];
     if let Some(n) = v.names.last() {
         l.push(format!("name: {}", printable(n)));
@@ -609,6 +788,12 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
     }
     l.extend(v.methods.iter().map(method_line));
     l.extend(v.commands.iter().map(command_line));
+    if let Some(m) = &v.module {
+        module_lines(m, &mut l);
+    }
+    for h in &v.handlers {
+        handler_lines(h, target, &mut l);
+    }
     l.extend(
         v.opening_messages
             .iter()
@@ -633,6 +818,9 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
             }
         }
     }
+    for d in &v.documents {
+        document_lines(v, d, &mut l);
+    }
     l.extend(v.items.iter().map(|e| item_line(e, pres)));
     if let Some(c) = &v.current {
         current_lines(c, pres, &mut l);
@@ -646,6 +834,58 @@ pub(super) fn view_lines(v: &FormView, pres: Option<&Shown>) -> Vec<String> {
             .map(|s| format!("not run: {}", printable(s))),
     );
     l
+}
+
+const DOCUMENT_ROWS: usize = 200;
+
+fn attribute_at(v: &FormView, position: usize) -> String {
+    v.attributes
+        .iter()
+        .find(|a| a.attribute.position == position)
+        .map_or_else(
+            || format!("#{position}"),
+            |a| a.attribute.field.display_name().to_string(),
+        )
+}
+
+fn document_lines(v: &FormView, d: &onec_client::ReportSheet, l: &mut Vec<String>) {
+    l.push(format!(
+        "document: {}: {} rows, {} columns",
+        printable(&attribute_at(v, d.position)),
+        d.sheet.height,
+        d.sheet.width
+    ));
+    let rows = d.sheet.rows();
+    for row in rows.iter().take(DOCUMENT_ROWS) {
+        l.push(format!("  {}", super::report::text_row(row)));
+    }
+    if rows.len() > DOCUMENT_ROWS {
+        l.push(format!(
+            "  ... {} more rows (remote report with the same --form/--ref and --call reads the whole document)",
+            rows.len() - DOCUMENT_ROWS
+        ));
+    }
+}
+
+fn document_json(v: &FormView, d: &onec_client::ReportSheet) -> Json {
+    let all = d.sheet.rows();
+    let rows: Vec<Vec<String>> = all
+        .iter()
+        .take(DOCUMENT_ROWS)
+        .map(|r| {
+            super::report::text_row(r)
+                .split(" | ")
+                .map(str::to_string)
+                .collect()
+        })
+        .collect();
+    json!({
+        "attribute": attribute_at(v, d.position),
+        "rows_count": d.sheet.height,
+        "columns_count": d.sheet.width,
+        "rows": rows,
+        "truncated": all.len() > DOCUMENT_ROWS,
+    })
 }
 
 fn prop_text(p: &PropValue, pres: Option<&Shown>) -> String {
@@ -820,32 +1060,30 @@ fn ms_text(ms: u64) -> String {
 }
 
 fn client_failure(c: &ClientRun) -> Option<String> {
+    let of = match &c.event {
+        Some(e) => format!("the event {}", printable(e)),
+        None if c.command.is_empty() => return None,
+        None => format!("the command {}", printable(&c.command)),
+    };
+    let h = printable(&c.handler);
     match &c.outcome {
         ClientOutcome::Failed { text, module, line } => Some(format!(
-            "the client handler {} of the command {} failed: {}{}",
-            printable(&c.handler),
-            printable(&c.command),
+            "the client handler {h} of {of} failed: {}{}",
             printable(text),
             at_text(Some(module), Some(*line))
         )),
         ClientOutcome::Refused { text, module, line } => Some(format!(
-            "the client handler {} of the command {} was stopped: {}{}",
-            printable(&c.handler),
-            printable(&c.command),
+            "the client handler {h} of {of} was stopped: {}{}",
             printable(text),
             at_text(module.as_deref(), *line)
         )),
         ClientOutcome::NeedsAnswer { text, module, line } => Some(format!(
-            "the client handler {} of the command {} needs an answer: {}{}",
-            printable(&c.handler),
-            printable(&c.command),
+            "the client handler {h} of {of} needs an answer: {}{}",
             printable(text),
             at_text(module.as_deref(), *line)
         )),
         ClientOutcome::Unsupported { text, module, line } => Some(format!(
-            "the client handler {} of the command {} reached what a client without a user does not do: {}{}",
-            printable(&c.handler),
-            printable(&c.command),
+            "the client handler {h} of {of} reached what a client without a user does not do: {}{}",
             printable(text),
             at_text(Some(module), Some(*line))
         )),
@@ -853,12 +1091,24 @@ fn client_failure(c: &ClientRun) -> Option<String> {
     }
 }
 
-fn client_lines(c: &ClientRun, v: &FormView, pres: Option<&Shown>, l: &mut Vec<String>) {
-    l.push(format!(
-        "client: command {} (handler {})",
-        printable(&c.command),
-        printable(&c.handler)
-    ));
+pub(super) fn client_lines(c: &ClientRun, v: &FormView, pres: Option<&Shown>, l: &mut Vec<String>) {
+    l.push(if let Some(e) = &c.event {
+        format!(
+            "client: event {} (handler {})",
+            printable(e),
+            printable(&c.handler)
+        )
+    } else if !c.command.is_empty() {
+        format!(
+            "client: command {} (handler {})",
+            printable(&c.command),
+            printable(&c.handler)
+        )
+    } else if super::client::is_start_handler(&c.handler) {
+        format!("client: start ({})", printable(&c.handler))
+    } else {
+        format!("client: opening (handler {})", printable(&c.handler))
+    });
     for e in &c.events {
         match e {
             ClientEvent::Call(i) => {
@@ -892,6 +1142,7 @@ fn client_lines(c: &ClientRun, v: &FormView, pres: Option<&Shown>, l: &mut Vec<S
                 text,
                 answer,
                 by,
+                ..
             } => l.push(format!(
                 "dialog: {}: {} -> {} ({})",
                 printable(kind),
@@ -1013,6 +1264,7 @@ fn call_lines(c: &Called, pres: Option<&Shown>, l: &mut Vec<String>) {
             place_text(c.place),
             c.command
                 .as_ref()
+                .filter(|n| !n.is_empty())
                 .map_or(String::new(), |n| format!(", command {}", printable(n)))
         ));
         l.extend(
@@ -1027,7 +1279,7 @@ fn call_lines(c: &Called, pres: Option<&Shown>, l: &mut Vec<String>) {
                     l.push(format!("return: {}", cell_text(r, true, pres)));
                 }
                 for x in changed {
-                    changed_lines(x, pres, l);
+                    changed_lines(x, c, pres, l);
                 }
             }
             CallOutcome::Failed {
@@ -1042,7 +1294,7 @@ fn call_lines(c: &Called, pres: Option<&Shown>, l: &mut Vec<String>) {
                 ));
                 for x in changed {
                     let mut one = Vec::new();
-                    changed_lines(x, pres, &mut one);
+                    changed_lines(x, c, pres, &mut one);
                     if let Some(first) = one.first_mut() {
                         *first = first.replacen("changed:", "changed (after the exception):", 1);
                     }
@@ -1171,7 +1423,7 @@ fn changed_json(c: &Changed) -> Json {
     }
 }
 
-fn client_json(c: &ClientRun) -> Json {
+pub(super) fn client_json(c: &ClientRun) -> Json {
     let events: Vec<Json> = c
         .events
         .iter()
@@ -1196,6 +1448,7 @@ fn client_json(c: &ClientRun) -> Json {
                 text,
                 answer,
                 by,
+                ..
             } => json!({ "dialog": { "kind": kind, "text": text, "answer": answer, "by": by } }),
             ClientEvent::Form {
                 what,
@@ -1262,6 +1515,7 @@ fn client_json(c: &ClientRun) -> Json {
     json!({
         "forms": c.forms.iter().map(view_json).collect::<Vec<_>>(),
         "command": c.command,
+        "event": c.event,
         "handler": c.handler,
         "events": events,
         "pending": c.pending.iter().map(|s| json!({
@@ -1328,6 +1582,13 @@ pub(super) fn view_json(v: &FormView) -> Json {
             "place": place_json(m.place),
         })).collect::<Vec<_>>(),
         "commands": v.commands.iter().map(command_json).collect::<Vec<_>>(),
+        "module": v.module.as_ref().map(|m| json!({
+            "name": m.name,
+            "context": m.context,
+            "without_context": m.without_context,
+        })),
+        "handlers": v.handlers.iter().map(handler_json).collect::<Vec<_>>(),
+        "documents": v.documents.iter().map(|d| document_json(v, d)).collect::<Vec<_>>(),
         "opening_messages": v.opening_messages.iter().map(|m| json!({ "text": m.text, "field": m.field })).collect::<Vec<_>>(),
         "calls": v.calls.iter().map(call_json).collect::<Vec<_>>(),
         "clients": v.clients.iter().map(client_json).collect::<Vec<_>>(),

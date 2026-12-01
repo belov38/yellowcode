@@ -189,6 +189,15 @@ impl Settings {
     }
 }
 
+pub fn envelope() -> Option<(Option<u64>, Option<u64>)> {
+    let mut reserve = ControlReserve::try_new().ok()?;
+    let observation = super::control::observe(&mut reserve, None).ok()?;
+    Some((
+        observation.reduced.physical_ceiling,
+        observation.reduced.external_ceiling,
+    ))
+}
+
 pub fn process_root() -> Result<&'static MemoryBudget, BudgetError> {
     #[cfg(test)]
     {

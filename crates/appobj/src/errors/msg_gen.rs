@@ -197,6 +197,16 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Exclusive mode must be set",
     },
     L5Msg {
+        key: "backend:IDS_ERR_SEARCH_LIST_BEYOND_LIMITS",
+        ru: "Выход за границу множества найденных объектов",
+        en: "Beyond limits of found objects set",
+    },
+    L5Msg {
+        key: "backend:IDS_ERR_SETTINGSSTORAGE_KEYTOOLONG",
+        ru: "Длина значения параметра \"%s\" превышает максимально допустимое значение - %i (\"%s\").",
+        en: "Length of the \"%s\" parameter value exceeds the maximum allowed size of %i (\"%s\").",
+    },
+    L5Msg {
         key: "backend:IDS_ERR_TRANSNOTACTIVE",
         ru: "Транзакция не активна",
         en: "Transaction is not active",
@@ -305,6 +315,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "basic:IDS_CONST_MANAGER_TYPE_PRESENT",
         ru: "Константа менеджер",
         en: "Constant Manager",
+    },
+    L5Msg {
+        key: "basic:IDS_CONST_OBJ_CANTSAVE",
+        ru: "Не удалось записать",
+        en: "Failed to save",
     },
     L5Msg {
         key: "basic:IDS_CONST_VALUEKEY_TYPE_PRESENT",
@@ -445,6 +460,16 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "basic:IDS_INFOREG_SEL_TYPE_PRESENT",
         ru: "Регистр сведений выборка",
         en: "Information register Selected data",
+    },
+    L5Msg {
+        key: "basic:IDS_INVALID_OPERATION_FOR_BALANCES_REGISTER",
+        ru: "Для регистра типа остатки данная операция недоступна!",
+        en: "For balance type register this operation is not available!",
+    },
+    L5Msg {
+        key: "basic:IDS_METHOD_INVALID_IN_TOTALS_MODE",
+        ru: "Использование метода в режиме \"Итоги\" запрещено.",
+        en: "Cannot use the method in the Totals mode.",
     },
     L5Msg {
         key: "basic:IDS_PLANOFCHARACTERISTICKIND_LIST_TYPE_PRESENT",
@@ -630,6 +655,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "basic:IDS_SEQUENCE_RECORD_TYPE_PRESENT",
         ru: "Последвательность запись",
         en: "Sequence Record",
+    },
+    L5Msg {
+        key: "basic:IDS_USE_AGGREGATES_SWITCH_OFF",
+        ru: "Использование агрегатов выключено.",
+        en: "Use of aggregates is enabled.",
     },
     L5Msg {
         key: "basic:IDS_WRONG_PARAMETER_FLDNAME",
@@ -842,6 +872,26 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Predefined value \"%s\" not found.",
     },
     L5Msg {
+        key: "mngcore:IDS_ERR_SETTINGSSTORAGE_BADKEY",
+        ru: "Недопустимые параметры сохранения настроек",
+        en: "Invalid settings saving parameters",
+    },
+    L5Msg {
+        key: "mngcore:IDS_ERR_SETTINGSSTORAGE_BADSETTINGSFORMAT",
+        ru: "Ошибка формата объекта настроек",
+        en: "Setup object format error",
+    },
+    L5Msg {
+        key: "mngcore:IDS_ERR_SETTINGSSTORAGE_RANGE",
+        ru: "Выход за пределы выборки",
+        en: "Out of dataset",
+    },
+    L5Msg {
+        key: "mngcore:IDS_ERR_SETTINGSSTORAGE_STORAGEDOESNTSUPPORTDEFAULTSETTINGS",
+        ru: "Настройки по умолчанию не поддерживаются данным хранилищем",
+        en: "The default settings are not supported by this storage",
+    },
+    L5Msg {
         key: "xml2:IDS_XMLERR_DATACONVERSION",
         ru: "Ошибка преобразования данных XML",
         en: "Error transforming XML data",
@@ -849,6 +899,9 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
 ];
 
 pub mod keys {
+    pub const AGG_BALANCE_REGISTER: &str = "basic:IDS_INVALID_OPERATION_FOR_BALANCES_REGISTER";
+    pub const AGG_IN_TOTALS_MODE: &str = "basic:IDS_METHOD_INVALID_IN_TOTALS_MODE";
+    pub const AGG_USE_OFF: &str = "basic:IDS_USE_AGGREGATES_SWITCH_OFF";
     pub const ATTRIBUTE_NOT_FOR_FOLDER: &str = "basic:IDS_PROPERTY_NOT_FOR_FOLDER";
     pub const BAD_LOCK_NAMESPACE: &str = "backend:IDS_BADLOCKNAMESPACE";
     pub const CANT_GET_NEW_REF: &str = "backend:IDS_CANT_GET_NEWOBJECTREF";
@@ -858,6 +911,7 @@ pub mod keys {
     pub const CATALOG_HAS_NO_OWNER: &str = "basic:IDS_REFERENCE_HAVE_NOT_OWNER";
     pub const CATALOG_NOT_MULTILEVEL: &str = "basic:IDS_REFERENCE_NOT_MULTILEVEL";
     pub const CODE_NOT_UNIQUE: &str = "basic:IDS_REFOBJERROR_CODENOTUNIQUE";
+    pub const CONST_CANT_SAVE: &str = "basic:IDS_CONST_OBJ_CANTSAVE";
     pub const DATALOCK_OUTSIDE_TRANSACTION: &str =
         "backend:IDS_DATALOCK_CAN_USE_ONLY_IN_TRANSACTION";
     pub const DB_ACCESS: &str = "backend:IDS_DBERROR_ACCESS";
@@ -1047,8 +1101,15 @@ pub mod keys {
     pub const REF_NOT_UNIQUE: &str = "backend:IDS_DBERROR_REFISNOTUNIQUE";
     pub const REF_NOT_UNIQUE_TABLE: &str = "backend:IDS_SDBLERR_REFSELFISNTUNIQUE";
     pub const SAFE_MODE: &str = "core85:IDS_ERROR_SAFEMODE";
+    pub const SEARCH_LIST_BEYOND_LIMITS: &str = "backend:IDS_ERR_SEARCH_LIST_BEYOND_LIMITS";
     pub const SESSION_PARAMS_TYPE: &str = "backend:IDS_SESSIONPARAMS_MANAGER_TYPE_PRESENT";
     pub const SESSION_PARAM_NOT_INITIALIZED: &str = "backend:IDS_SESSION_PARAM_NOT_INITIALIZED";
+    pub const SETTINGS_BAD_FORMAT: &str = "mngcore:IDS_ERR_SETTINGSSTORAGE_BADSETTINGSFORMAT";
+    pub const SETTINGS_BAD_KEY: &str = "mngcore:IDS_ERR_SETTINGSSTORAGE_BADKEY";
+    pub const SETTINGS_KEY_TOO_LONG: &str = "backend:IDS_ERR_SETTINGSSTORAGE_KEYTOOLONG";
+    pub const SETTINGS_NO_DEFAULTS: &str =
+        "mngcore:IDS_ERR_SETTINGSSTORAGE_STORAGEDOESNTSUPPORTDEFAULTSETTINGS";
+    pub const SETTINGS_OUT_OF_SELECTION: &str = "mngcore:IDS_ERR_SETTINGSSTORAGE_RANGE";
     pub const TABLE_VALUE_NOT_FILLED: &str = "backend:IDS_TP_VALUE_NOT_FILLED";
     pub const TRANSACTION_NOT_ACTIVE: &str = "backend:IDS_ERR_TRANSNOTACTIVE";
     pub const TRANSACTION_POISONED: &str = "backend:IDS_DBERROR_TXNPREERROR";

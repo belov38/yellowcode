@@ -84,6 +84,10 @@ pub(super) fn item_ref(ex: &Execution, k: u32) -> Option<Vec<Node>> {
     Some(vec![Node::int(0), Node::atom(all.item(k)?.uuid.clone())])
 }
 
+pub(super) fn item_uuid(ex: &Execution, k: u32) -> Option<String> {
+    Some(items(ex)?.item(k)?.uuid.clone())
+}
+
 pub(super) fn item_by_uuid(ex: &Execution, uuid: &str) -> Option<u32> {
     items(ex)?.find_uuid(uuid)
 }

@@ -24,6 +24,7 @@ pub(super) enum Kind {
     Rows(Vec<FormField>),
     Tree(Vec<FormField>),
     Period,
+    Object(String),
     Value,
 }
 
@@ -83,6 +84,7 @@ pub(super) struct FormState {
     pub(super) journal: Vec<(CollKey, Journal)>,
     pub(super) sin: u64,
     pub(super) seq: u64,
+    pub(super) desc: u64,
     pub(super) dd: Option<Dd>,
 }
 
@@ -274,6 +276,8 @@ pub(super) fn kinds_of(data: &Described, attrs: &[FormAttr]) -> Vec<Kind> {
                 Kind::Rows(columns.clone())
             } else if let Some(columns) = a.object.as_ref().and_then(|s| data.trees.get(s)) {
                 Kind::Tree(columns.clone())
+            } else if data.objects.contains_key(&a.field.id) {
+                Kind::Object(a.field.id.clone())
             } else if a.field.ty.ids.len() == 1 && a.field.ty.ids[0].eq_ignore_ascii_case(PERIOD) {
                 Kind::Period
             } else {
@@ -336,6 +340,10 @@ fn full_value(
         (Kind::Period, _) => {
             period_of(n).map_or_else(|| AttrValue::Other(raw_of(n)), AttrValue::Period)
         }
+        (Kind::Object(id), _) => match data.objects.get(id) {
+            Some(d) => main_value(n, d, types),
+            None => AttrValue::Other(raw_of(n)),
+        },
         _ => own_value(n, &a.attribute, types),
     }
 }
@@ -373,7 +381,21 @@ impl FormState {
             journal: Vec::new(),
             sin: 0,
             seq: 0,
+            desc: 0,
             dd: None,
+        }
+    }
+
+    pub(super) fn description_counters(&mut self, root: Node) {
+        let Some(p) = ws_children(root, "pdchs").next() else {
+            return;
+        };
+        let c = |name: &str| p.attribute(name).and_then(|v| v.parse::<u64>().ok());
+        if let Some(d) = c("sin") {
+            self.desc = d;
+        }
+        if let (Some(sin), Some(seq)) = (c("sinUo"), c("seqUo")) {
+            (self.sin, self.seq) = (sin, seq);
         }
     }
 
@@ -418,6 +440,7 @@ impl FormState {
         if let Some(dd) = ws_children(root, "dd").next() {
             self.dd = Some(Dd::read(dd));
         }
+        self.description_counters(root);
         let Some(pchs) = ws_children(root, "pchs").next() else {
             return Ok(());
         };
@@ -518,6 +541,26 @@ impl FormState {
                     self.apply_tree(place, v, &columns, types, warnings, &name)
                 }
                 (Kind::Sheet, _) => {}
+                (Kind::Object(id), _) => {
+                    let Some(d) = data.objects.get(&id) else {
+                        continue;
+                    };
+                    let inner: Vec<Node> = uo_children(v)
+                        .filter(|x| x.tag_name().name() == "v")
+                        .collect();
+                    let slots = positions(v, inner.len(), WHAT)?;
+                    for (p, x) in slots.into_iter().zip(inner) {
+                        if let Some(Slot::Field(i)) = d.layout.get(p) {
+                            let f = &d.fields[*i];
+                            let new = field_cell(x, f, types);
+                            if let AttrValue::Object { fields, .. } = &mut self.attrs[place].value
+                                && let Some((_, c)) = fields.iter_mut().find(|(g, _)| g.id == f.id)
+                            {
+                                *c = new;
+                            }
+                        }
+                    }
+                }
                 (Kind::Period, _) => {
                     self.attrs[place].value =
                         period_of(v).map_or_else(|| AttrValue::Other(raw_of(v)), AttrValue::Period);

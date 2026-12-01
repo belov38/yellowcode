@@ -80,7 +80,9 @@ fn plan(ex: &mut Execution, v: &Value) -> CallResult<Plan> {
             body: None,
         });
     }
-    let (ns, name) = xml_type_of(ex, v.type_id()).ok_or_else(not_serializable)?;
+    let (ns, name) = xml_type_of(ex, v.type_id())
+        .or_else(|| host_data_type(ex, v.type_id()).map(|n| (NS_DATA.to_string(), n)))
+        .ok_or_else(not_serializable)?;
     if let Value::String(s) = v {
         ex.reserve((s.len() as u64).saturating_mul(3))?;
     }
@@ -95,6 +97,10 @@ fn plan(ex: &mut Execution, v: &Value) -> CallResult<Plan> {
             Some(text) => text,
             None if family == Family::Applied => {
                 body = Some(applied_body(ex, o)?.ok_or_else(not_serializable)?);
+                String::new()
+            }
+            None if family == Family::Data => {
+                body = Some(host_body(ex, o)?.ok_or_else(not_serializable)?);
                 String::new()
             }
             None => return Err(not_serializable()),
@@ -121,11 +127,31 @@ fn applied_body(ex: &mut Execution, o: &bsl_vm::ObjRef) -> CallResult<Option<Vec
     {
         return Ok(None);
     }
+    host_body(ex, o)
+}
+
+fn host_data_type(ex: &Execution, t: TypeId) -> Option<String> {
+    let app = ex.runtime().app();
+    let x = app.serializer()?.xdto_type(t)?;
+    (x.namespace == NS_DATA).then_some(x.name)
+}
+
+fn host_data_type_named(ex: &Execution, local: &str) -> Option<TypeId> {
+    let t = TypeId::of_catalog(platform_catalog::catalog().find_type(local)?);
+    (host_data_type(ex, t).as_deref() == Some(local)).then_some(t)
+}
+
+fn host_body(ex: &mut Execution, o: &bsl_vm::ObjRef) -> CallResult<Option<Vec<AppXdtoProp>>> {
     let app = ex.runtime().app().clone();
     let Some(serializer) = app.serializer() else {
         return Ok(None);
     };
     Ok(serializer.old_xml_write(ex, o)?)
+}
+
+struct BodyText {
+    text: String,
+    xsi_type: Option<String>,
 }
 
 fn body_refused(what: &str) -> bsl_vm::CallError {
@@ -136,7 +162,7 @@ fn body_texts(
     ex: &mut Execution,
     props: &[AppXdtoProp],
     guard: &mut crate::serial::depth::DepthGuard,
-    out: &mut Vec<String>,
+    out: &mut Vec<BodyText>,
     retained: &mut u64,
 ) -> CallResult<()> {
     if guard.enter().is_err() {
@@ -144,17 +170,26 @@ fn body_texts(
     }
     for prop in props {
         ex.charge(1)?;
-        if prop.ns.as_deref().is_some_and(|ns| !ns.is_empty()) || !crate::xml::is_ncname(&prop.name)
+        if prop
+            .ns
+            .as_deref()
+            .is_some_and(|ns| !ns.is_empty() && ns != NS_DATA)
+            || !crate::xml::is_ncname(&prop.name)
         {
             return Err(body_refused(
                 "свойство в пространстве имён или с недопустимым именем",
             ));
         }
         match &prop.value {
-            AppXdtoValue::Value {
-                value,
-                typed: false,
-            } => {
+            AppXdtoValue::Value { value, typed } => {
+                let xsi_type = match (typed, value) {
+                    (false, _) => None,
+                    (true, Value::Object(_)) => match xml_type_of(ex, value.type_id()) {
+                        Some((ns, name)) if ns != NS_XS && ns != NS_DATA => Some(name),
+                        _ => return Err(body_refused("значение с типом этого вида")),
+                    },
+                    (true, _) => return Err(body_refused("значение с типом этого вида")),
+                };
                 let text = match value {
                     Value::Object(_) => crate::serial::xmlvalue::xml_string(ex, value)?
                         .ok_or_else(|| xml_error(msg::XML_CONVERSION))?,
@@ -163,11 +198,11 @@ fn body_texts(
                 crate::xml::check_chars(&text)?;
                 *retained = retained.saturating_add((text.len() as u64).saturating_mul(3));
                 ex.reserve(*retained)?;
-                out.push(text);
+                out.push(BodyText { text, xsi_type });
             }
             AppXdtoValue::Object(children) => body_texts(ex, children, guard, out, retained)?,
             AppXdtoValue::Nil => {}
-            AppXdtoValue::Value { typed: true, .. } | AppXdtoValue::Text(_) => {
+            AppXdtoValue::Text(_) => {
                 return Err(type_mismatch(2).into());
             }
         }
@@ -180,19 +215,27 @@ fn emit_body(
     st: &mut XmlWriterState,
     ex: &mut Execution,
     props: &[AppXdtoProp],
-    texts: &mut std::vec::IntoIter<String>,
+    texts: &mut std::vec::IntoIter<BodyText>,
     guard: &mut crate::serial::depth::DepthGuard,
 ) -> CallResult<()> {
     if guard.enter().is_err() {
         return Err(crate::serial::cycle_fatal(ex).into());
     }
     for prop in props {
-        st.start_element(ex, &prop.name, None)?;
+        if prop.ns.as_deref() == Some(NS_DATA) {
+            data_element(st, ex, &prop.name)?;
+        } else {
+            st.start_element(ex, &prop.name, None)?;
+        }
         match &prop.value {
             AppXdtoValue::Value { .. } => {
-                let text = texts.next().ok_or_else(|| type_mismatch(2))?;
-                if !text.is_empty() {
-                    st.text(ex, &text)?;
+                let t = texts.next().ok_or_else(|| type_mismatch(2))?;
+                if let Some(name) = &t.xsi_type {
+                    ensure_prefix(st, ex, NS_XSI, "xsi")?;
+                    st.attribute(ex, "type", Some(NS_XSI), name)?;
+                }
+                if !t.text.is_empty() {
+                    st.text(ex, &t.text)?;
                 }
             }
             AppXdtoValue::Object(children) => emit_body(st, ex, children, texts, guard)?,
@@ -205,6 +248,21 @@ fn emit_body(
         st.end_element(ex)?;
     }
     guard.leave();
+    Ok(())
+}
+
+fn data_element(st: &mut XmlWriterState, ex: &mut Execution, name: &str) -> CallResult<()> {
+    let bound = st
+        .prefix_of(NS_DATA)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    let generated = format!("d{}p1", st.depth() + 1);
+    let prefix = bound.clone().unwrap_or_else(|| generated.clone());
+    st.start_element_full(ex, &qualified(&prefix, name))?;
+    st.namespace(ex, "", "")?;
+    if bound.is_none() {
+        st.namespace(ex, &generated, NS_DATA)?;
+    }
     Ok(())
 }
 
@@ -322,7 +380,8 @@ fn write_xml(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             &mut texts,
             &mut 0,
         )?;
-        st.start_element(ex, &p.name, None)?;
+        let ns = (p.family == Family::Data).then_some(NS_DATA);
+        st.start_element(ex, &p.name, ns)?;
         emit_body(
             &mut st,
             ex,
@@ -354,6 +413,7 @@ fn by_name(ex: &Execution, ns: &str, local: &str, via_xsi: bool) -> Option<TypeI
         ("", "decimal" | "string" | "dateTime" | "boolean" | "base64Binary") => {
             type_from_xml(ex, NS_XS, local)
         }
+        (NS_DATA, _) => type_from_xml(ex, ns, local).or_else(|| host_data_type_named(ex, local)),
         _ => type_from_xml(ex, ns, local),
     }
 }
@@ -412,7 +472,82 @@ fn read_xml(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         Some(_) => return Err(not_serializable()),
         None => element_type(ex, &st).ok_or_else(not_serializable)?,
     };
+    let app = ex.runtime().app().clone();
+    if let Some(serializer) = app.serializer() {
+        let mut read = |ex: &mut Execution| -> CallResult<Vec<AppXdtoProp>> {
+            match read_element(ex, &mut st, &mut crate::serial::depth::DepthGuard::new())? {
+                AppXdtoValue::Object(props) => Ok(props),
+                AppXdtoValue::Text(t) if t.trim().is_empty() => Ok(Vec::new()),
+                _ => Err(xml_error(msg::XML_INVALID_DATA).into()),
+            }
+        };
+        if let Some(v) = serializer.old_xml_read(ex, t, &mut read)? {
+            return Ok(v);
+        }
+    }
     read_value(ex, &mut st, t)
+}
+
+fn read_element(
+    ex: &mut Execution,
+    st: &mut XmlReaderState,
+    guard: &mut crate::serial::depth::DepthGuard,
+) -> CallResult<AppXdtoValue> {
+    if guard.enter().is_err() {
+        return Err(crate::serial::cycle_fatal(ex).into());
+    }
+    ex.charge(1)?;
+    if st.is_nil() {
+        st.read_simple(ex, false)?;
+        guard.leave();
+        return Ok(AppXdtoValue::Nil);
+    }
+    if let Some((ns, local)) = st.xsi_type() {
+        let t = by_name(ex, &ns, &local, true).ok_or_else(not_serializable)?;
+        let value = read_value(ex, st, t)?;
+        guard.leave();
+        return Ok(AppXdtoValue::Value { value, typed: true });
+    }
+    let mut text = String::new();
+    let mut children: Option<Vec<AppXdtoProp>> = None;
+    if !st.read(ex)? {
+        return Err(xml_error(msg::XML_INVALID_DATA).into());
+    }
+    loop {
+        match st.node() {
+            Some(XmlEvent::Text(s) | XmlEvent::Whitespace(s) | XmlEvent::CData(s)) => {
+                ex.reserve(
+                    (text.len() as u64)
+                        .saturating_add(s.len() as u64)
+                        .saturating_mul(2),
+                )?;
+                text.push_str(s);
+                if !st.read(ex)? {
+                    return Err(xml_error(msg::XML_INVALID_DATA).into());
+                }
+            }
+            Some(XmlEvent::Start { ns, local, .. }) => {
+                let (ns, name) = (ns.clone(), local.clone());
+                let value = read_element(ex, st, guard)?;
+                children.get_or_insert_with(Vec::new).push(AppXdtoProp {
+                    name,
+                    ns: (!ns.is_empty()).then_some(ns),
+                    value,
+                });
+            }
+            Some(XmlEvent::End { .. }) => {
+                st.read(ex)?;
+                break;
+            }
+            _ => return Err(xml_error(msg::XML_INVALID_DATA).into()),
+        }
+    }
+    guard.leave();
+    Ok(match children {
+        Some(c) if text.trim().is_empty() => AppXdtoValue::Object(c),
+        Some(_) => return Err(xml_error(msg::XML_INVALID_DATA).into()),
+        None => AppXdtoValue::Text(text),
+    })
 }
 
 fn can_read(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {

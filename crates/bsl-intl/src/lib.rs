@@ -8,6 +8,7 @@ pub mod error;
 pub use error::{LibError, MESSAGE_KEYS, msg};
 pub mod calendar;
 pub mod data;
+pub mod declension;
 pub mod format;
 pub mod grammar;
 pub mod locale;

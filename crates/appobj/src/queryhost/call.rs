@@ -90,6 +90,7 @@ impl QueryHostProvider for CallQueryProvider {
             txn: txn.as_deref(),
             own: OnceCell::new(),
             touched: Cell::new(false),
+            day: crate::aggregates::stats::session_day(ex),
         };
         f(ex, &host);
     }
@@ -214,6 +215,7 @@ struct CallQueryHost<'a> {
     txn: Option<&'a CallTxn>,
     own: OnceCell<Option<Ref<'a, Box<dyn WriteTxn>>>>,
     touched: Cell<bool>,
+    day: Option<ibschema::DateTime>,
 }
 fn later(what: &'static str, stage: &'static str) -> ExecError {
     ExecError::Later { what, stage }
@@ -312,6 +314,7 @@ impl QueryHost for CallQueryHost<'_> {
         temp: &TempTables,
     ) -> Result<(), ExecError> {
         self.ready()?;
+        crate::aggregates::stats::admit(&self.provider.app, self.txn, self.day, batch)?;
         if batch.stmts.len() > 1
             && self.provider.app.options().read_only_scope.is_none()
             && !super::admission::scalar_batch(batch, temp, &self.provider.ctx.schema)

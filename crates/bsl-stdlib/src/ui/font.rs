@@ -36,7 +36,23 @@ pub(crate) struct StyleRef {
     item: Option<u32>,
 }
 
-const STYLE_FONT_IDS: &[(&str, i32)] = &[("NormalTextFont", -31)];
+const STYLE_FONT_IDS: &[(&str, i32)] = &[
+    ("TextFont", -20),
+    ("SmallTextFont", -30),
+    ("NormalTextFont", -31),
+    ("LargeTextFont", -32),
+    ("ExtraLargeTextFont", -33),
+    ("TitleLevel1", -48),
+    ("TitleLevel3", -50),
+    ("TitleLevel4", -51),
+    ("TitleLevel5", -52),
+    ("TextLevel1", -53),
+    ("TextLevel2", -54),
+    ("TextLevel3", -55),
+    ("SubtitleLevel1", -56),
+    ("SubtitleLevel2", -57),
+    ("TitleLevel2", -59),
+];
 
 fn style_font_id(name: &str) -> Option<i32> {
     STYLE_FONT_IDS
@@ -183,29 +199,51 @@ pub(crate) fn font_data(v: &Value) -> Option<&FontData> {
 }
 
 impl FontData {
-    pub(crate) fn formatted_tags(&self) -> Option<Vec<String>> {
-        if self.scale != 100 || self.underline.is_some() || self.strike.is_some() {
+    pub(crate) fn formatted_tags(&self, ex: &Execution) -> Option<Vec<String>> {
+        if self.underline.is_some() || self.strike.is_some() {
             return None;
         }
         let points = |tenths: i64| (tenths % 10 == 0 && tenths > 0).then_some(tenths / 10);
         match self.kind {
             FontKind::Style => {
                 let st = self.style.as_ref()?;
-                let id = st.id.filter(|_| st.name == Some("NormalTextFont"))?;
                 if self.face.is_some() {
                     return None;
                 }
-                let second = match (self.size, self.bold, self.italic) {
-                    (None, Some(true), None) => "b".to_string(),
-                    (None, None, Some(true)) => "i".to_string(),
-                    (Some(s), None, None) => format!("fontsize {}", points(s)?),
+                let head = match st.item {
+                    Some(k) => format!("fontstyle 0:{}", style::item_uuid(ex, k)?),
+                    None => format!("fontstyle {}", st.id?),
+                };
+                let plain = self.size.is_none()
+                    && self.bold.is_none()
+                    && self.italic.is_none()
+                    && self.scale == 100;
+                if plain {
+                    return Some(vec![head]);
+                }
+                if st.item.is_some() || st.name != Some("NormalTextFont") {
+                    return None;
+                }
+                let size = |s: i64| points(s).map(|p| format!("fontsize {p}"));
+                let rest = match (self.size, self.bold, self.italic, self.scale) {
+                    (None, Some(true), None, 100) => vec!["b".to_string()],
+                    (None, None, Some(true), 100) => vec!["i".to_string()],
+                    (Some(s), None, None, 100) => vec![size(s)?],
+                    (Some(s), Some(true), None, 100) => vec![size(s)?, "b".to_string()],
+                    (None, Some(true), None, scale) if scale > 0 => {
+                        vec!["b".to_string(), format!("fontsize {scale}%")]
+                    }
                     _ => return None,
                 };
-                Some(vec![format!("fontstyle {id}"), second])
+                Some(std::iter::once(head).chain(rest).collect())
             }
             FontKind::Absolute => {
                 let face = self.face.as_ref()?;
-                if face != "Arial" || self.bold.is_some() || self.italic.is_some() {
+                if face != "Arial"
+                    || self.bold.is_some()
+                    || self.italic.is_some()
+                    || self.scale != 100
+                {
                     return None;
                 }
                 let size = points(self.size?)?;

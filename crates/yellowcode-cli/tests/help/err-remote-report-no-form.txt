@@ -2,8 +2,8 @@ exit 2
 --- stdout
 --- stderr
 error: the following required arguments were not provided:
-  <--form <ИМЯ_ФОРМЫ>|--report <ОТЧЕТ>>
+  <--form <ИМЯ_ФОРМЫ>|--report <ОТЧЕТ>|--ref <ССЫЛКА>>
 
-Usage: yellowcode remote report <--form <ИМЯ_ФОРМЫ>|--report <ОТЧЕТ>> <URL>
+Usage: yellowcode remote report <--form <ИМЯ_ФОРМЫ>|--report <ОТЧЕТ>|--ref <ССЫЛКА>> <URL>
 
 For more information, try '--help'.

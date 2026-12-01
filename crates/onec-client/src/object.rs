@@ -120,7 +120,10 @@ pub fn parse_ref(text: &str) -> Result<Ref, String> {
     Ref::new(TypeName::config(&local), uuid).map_err(|_| bad())
 }
 
-pub(crate) fn open_request(key: &str, r: Option<&Ref>) -> String {
+pub(crate) fn open_request_of(key: &str, r: Option<&Ref>, processor: Option<&str>) -> String {
+    let ext = processor.map_or(String::new(), |p| {
+        format!("<extProc xsi:type=\"xs:string\">{}</extProc>", escape(p))
+    });
     let prms = r.map_or(String::new(), |r| {
         format!(
             "<prms><prm><name>Ключ</name><val xsi:type=\"cfg:{}\">{}</val></prm></prms>",
@@ -132,9 +135,33 @@ pub(crate) fn open_request(key: &str, r: Option<&Ref>) -> String {
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
          xmlns:cfg=\"{NS_CONFIG}\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:v8=\"{NS_CORE}\" \
          xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key>{prms}<mw>0</mw>\
-         <mh>0</mh><pres>false</pres><trdata>false</trdata></request>",
+         <mh>0</mh><pres>false</pres>{ext}<trdata>false</trdata></request>",
         escape(key),
     )
+}
+
+pub(crate) fn open_request_with(
+    key: &str,
+    r: Option<&Ref>,
+    processor: Option<&str>,
+    params: &[(String, Value)],
+) -> Result<String, XmlError> {
+    let base = open_request_of(key, r, processor);
+    if params.is_empty() {
+        return Ok(base);
+    }
+    let mut extra = String::new();
+    for (name, value) in params {
+        extra.push_str(&format!(
+            "<prm><name>{}</name>{}</prm>",
+            escape(name),
+            xml::value_element("val", value)?
+        ));
+    }
+    Ok(match base.find("</prms>") {
+        Some(at) => format!("{}{extra}{}", &base[..at], &base[at..]),
+        None => base.replacen("</key>", &format!("</key><prms>{extra}</prms>"), 1),
+    })
 }
 
 fn escape(s: &str) -> String {
@@ -153,13 +180,36 @@ pub(crate) fn opened(body: &[u8]) -> Result<String, AnswerError> {
 }
 
 fn is_form_id(id: &str) -> bool {
-    let Some((kind, uuid)) = id
-        .strip_prefix("urn:form:md:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let (rest, external) = match id.strip_prefix("urn:form:md:") {
+        Some(rest) => (rest, false),
+        None => match id.strip_prefix("urn:form:ext:") {
+            Some(rest) => (rest, true),
+            None => return false,
+        },
+    };
+    let Some((kind, rest)) = rest.split_once(':') else {
         return false;
     };
-    !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_digit()) && Uuid::parse(uuid).is_ok()
+    let (uuid, tail) = match rest.split_once('@') {
+        Some((uuid, tail)) if external => (uuid, Some(tail)),
+        _ => (rest, None),
+    };
+    !kind.is_empty()
+        && kind.bytes().all(|b| b.is_ascii_digit())
+        && Uuid::parse(uuid).is_ok()
+        && tail.is_none_or(|t| !t.is_empty() && !t.chars().any(char::is_control))
+}
+
+pub(crate) fn form_id_query(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn form_id_of(body: &[u8]) -> Result<String, AnswerError> {
@@ -489,7 +539,17 @@ impl<R: RandomSource> Session<R> {
         key: &str,
         r: Option<&Ref>,
     ) -> Result<(String, Vec<u8>), SessionError> {
-        let req = body::zstd_compress(open_request(key, r).as_bytes());
+        self.open_form_of(key, r, None, &[])
+    }
+
+    pub(crate) fn open_form_of(
+        &mut self,
+        key: &str,
+        r: Option<&Ref>,
+        processor: Option<&str>,
+        params: &[(String, Value)],
+    ) -> Result<(String, Vec<u8>), SessionError> {
+        let req = body::zstd_compress(open_request_with(key, r, processor, params)?.as_bytes());
         let h = self.headers("application/xml", true, true);
         let resp = self.step(
             "logForm/query",
@@ -537,7 +597,7 @@ impl<R: RandomSource> Session<R> {
         conf: &str,
         answer: &[u8],
     ) -> Result<Vec<u8>, SessionError> {
-        let form_id = form_id_of(answer).map_err(ObjectError::from)?;
+        let form_id = form_id_query(&form_id_of(answer).map_err(ObjectError::from)?);
         let roles = self
             .login_info()
             .and_then(|i| i.roles_id.clone())

@@ -27,6 +27,18 @@ fn name_arg(ex: &mut Execution, a: Option<&Arg>, member: &str) -> CallResult<Str
     }
 }
 
+fn no_template() -> HostError {
+    use bsl_stdlib::bind::msg::VALUE_MISMATCH;
+    use bsl_vm::error::{MsgKey, MsgRef};
+    let mut e = HostError::key(VALUE_MISMATCH);
+    e.msg = MsgRef::Key(MsgKey {
+        key: VALUE_MISMATCH,
+        args: vec!["1".to_string()],
+        suffix: String::new(),
+    });
+    e
+}
+
 fn source(app: &Application, owner: ObjId) -> Option<&MdObject> {
     let md = app.model().obj(owner).md;
     app.model().config.objects.iter().find(|o| o.id == md)
@@ -48,7 +60,7 @@ pub(crate) fn get(
                 .find(|t| t.kind == SubKind::Template && fold_name(&t.name) == key)
         })
         .map(|t| t.id)
-        .ok_or_else(|| refuse(MEMBER, &format!("нет макета {name}")))?;
+        .ok_or_else(no_template)?;
     body(ex, app, id, false, MEMBER)
 }
 
@@ -63,7 +75,7 @@ fn get_common(ex: &mut Execution, app: &Application, args: &mut [Arg]) -> CallRe
         .iter()
         .find(|o| o.kind == MdKind::CommonTemplate && fold_name(&o.name) == key)
         .map(|o| o.id)
-        .ok_or_else(|| refuse(MEMBER, &format!("нет общего макета {name}")))?;
+        .ok_or_else(no_template)?;
     body(ex, app, id, true, MEMBER)
 }
 
@@ -78,7 +90,7 @@ fn file<'a>(t: &'a Template, suffix: &str) -> Option<&'a [u8]> {
         .map(|(_, b)| b.as_slice())
 }
 
-fn body(
+pub(crate) fn body(
     ex: &mut Execution,
     app: &Application,
     id: brace::Guid,

@@ -6,7 +6,7 @@ use bsl_vm::{
     Arg, CallError, CallResult, Exception, Execution, HostObject, MemberId, TypeId,
     Value as VmValue,
 };
-use onec_client::{Array, Date, Decimal, Map, Structure, Value};
+use onec_client::{Array, Date, Decimal, Map, RawValue, Structure, Value};
 
 pub(super) const SERVER_VALUE_RU: &str = "ЗначениеСервера";
 pub(super) const SERVER_VALUE_EN: &str = "ServerValue";
@@ -24,9 +24,64 @@ fn not_here(ex: &mut Execution, what: &str, member: &str) -> Exception {
     super::stop(ex, &t, false)
 }
 
+const IS_EMPTY: u32 = 0;
+
 const MAX_DEPTH: usize = 64;
 
+struct SessionServerValue {
+    ty: TypeId,
+    value: Option<Value>,
+    what: String,
+}
+
+impl bsl_vm::SessionObject for SessionServerValue {
+    fn retained_memory(&self, _: &mut dyn bsl_vm::RetainedMemory) -> Result<(), Exception> {
+        Ok(())
+    }
+    fn create(
+        &self,
+        _: &mut Execution,
+        _: &mut bsl_vm::SessionImports,
+    ) -> Result<VmValue, Exception> {
+        Ok(server_value(self.ty, self.value.clone(), &self.what))
+    }
+    fn fill(&self, _: &mut Execution, _: &VmValue, _: Vec<VmValue>) -> Result<(), Exception> {
+        Ok(())
+    }
+    fn clear(&self, _: &VmValue) {}
+    fn restore_bytes(&self, _: usize) -> u64 {
+        64
+    }
+}
+
 impl HostObject for ServerValue {
+    fn session_edges(&self, _: &mut dyn bsl_vm::SessionEdges) -> bool {
+        true
+    }
+    fn session_transfer_supported(&self) -> bool {
+        true
+    }
+    fn session_transfer(
+        &self,
+        out: &mut dyn bsl_vm::SessionExport,
+    ) -> Result<Option<Box<dyn bsl_vm::SessionObject>>, Exception> {
+        out.reserve(64)?;
+        Ok(Some(Box::new(SessionServerValue {
+            ty: self.ty,
+            value: self.value.clone(),
+            what: self.what.clone(),
+        })))
+    }
+    fn retained_memory(&self, _: &mut dyn bsl_vm::RetainedMemory) -> Result<bool, Exception> {
+        Ok(true)
+    }
+    fn reuse_reference_key(&self) -> Option<[u8; 16]> {
+        self.key()
+    }
+    fn boost_hash(&self) -> Option<i32> {
+        self.key()
+            .map(|k| i32::from_le_bytes([k[0], k[1], k[2], k[3]]))
+    }
     fn type_id(&self) -> TypeId {
         self.ty
     }
@@ -38,6 +93,10 @@ impl HostObject for ServerValue {
         ex: &mut Execution,
         name: &str,
     ) -> Result<Option<MemberId>, Exception> {
+        let n = bsl_prim::fold_name(name);
+        if matches!(self.value, Some(Value::Ref(_))) && (n == "пустая" || n == "isempty") {
+            return Ok(Some(MemberId(IS_EMPTY)));
+        }
         Err(not_here(ex, &self.what, name))
     }
     fn get(&self, ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
@@ -46,8 +105,11 @@ impl HostObject for ServerValue {
     fn set(&self, ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
         Err(CallError::Exc(not_here(ex, &self.what, "?")))
     }
-    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
-        Err(CallError::Exc(not_here(ex, &self.what, "?")))
+    fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        match (&self.value, m.0) {
+            (Some(Value::Ref(r)), IS_EMPTY) => Ok(VmValue::Bool(r.is_empty())),
+            _ => Err(CallError::Exc(not_here(ex, &self.what, "?"))),
+        }
     }
     fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
         Ok(Some(Str::from(self.what.as_str())))
@@ -56,6 +118,46 @@ impl HostObject for ServerValue {
         let other = other.as_any().downcast_ref::<ServerValue>()?;
         Some(self.value.is_some() && self.value == other.value)
     }
+}
+
+impl ServerValue {
+    fn key(&self) -> Option<[u8; 16]> {
+        match self.value.as_ref()? {
+            Value::Ref(r) => {
+                let t = r.type_name();
+                Some(keyed(&[
+                    t.ns().as_bytes(),
+                    t.local().as_bytes(),
+                    &r.uuid().bytes(),
+                ]))
+            }
+            Value::EnumRef(e) => {
+                let t = e.type_name();
+                Some(keyed(&[
+                    t.ns().as_bytes(),
+                    t.local().as_bytes(),
+                    e.name().as_bytes(),
+                ]))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn keyed(parts: &[&[u8]]) -> [u8; 16] {
+    let half = |seed: u64| {
+        let mut h = seed;
+        for b in parts.iter().flat_map(|p| p.iter().copied().chain([0])) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h.to_le_bytes()
+    };
+    let (a, b) = (half(0xcbf2_9ce4_8422_2325), half(0x8422_2325_cbf2_9ce4));
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&a);
+    out[8..].copy_from_slice(&b);
+    out
 }
 
 fn what_of(v: &Value) -> String {
@@ -90,7 +192,7 @@ fn date_to_vm(d: &Date) -> VmValue {
     }
 }
 
-pub(super) fn to_vm(v: &Value, server: TypeId) -> VmValue {
+pub(super) fn to_vm(ex: &Execution, v: &Value, server: TypeId) -> VmValue {
     match v {
         Value::Undefined => VmValue::Undefined,
         Value::Null => VmValue::Null,
@@ -101,16 +203,73 @@ pub(super) fn to_vm(v: &Value, server: TypeId) -> VmValue {
         },
         Value::String(s) => VmValue::String(Str::from(s.as_str())),
         Value::Date(d) => date_to_vm(d),
-        Value::Array(a) if !a.fixed => {
-            bsl_stdlib::new_array(a.items.iter().map(|x| to_vm(x, server)).collect())
+        Value::Uuid(u) => bsl_stdlib::values::new_uuid(u.bytes()),
+        Value::Array(a) => {
+            let items = a.items.iter().map(|x| to_vm(ex, x, server)).collect();
+            if a.fixed {
+                bsl_stdlib::new_fixed_array_of(items)
+            } else {
+                bsl_stdlib::new_array(items)
+            }
         }
-        Value::Structure(s) if !s.is_fixed() => bsl_stdlib::new_structure(
-            s.props()
+        Value::Structure(s) => {
+            let fields = s
+                .props()
                 .iter()
-                .map(|(k, x)| (k.as_str(), to_vm(x, server)))
-                .collect(),
-        ),
+                .map(|(k, x)| (k.as_str(), to_vm(ex, x, server)))
+                .collect();
+            if s.is_fixed() {
+                bsl_stdlib::new_fixed_structure_of(fields)
+            } else {
+                bsl_stdlib::new_structure(fields)
+            }
+        }
+        Value::Map(m) => {
+            let pairs = m
+                .pairs()
+                .iter()
+                .map(|(k, x)| (to_vm(ex, k, server), to_vm(ex, x, server)))
+                .collect();
+            if m.is_fixed() {
+                bsl_stdlib::new_fixed_map(ex, pairs)
+            } else {
+                bsl_stdlib::new_map_of(ex, pairs)
+            }
+        }
         other => server_value(server, Some(other.clone()), &what_of(other)),
+    }
+}
+
+pub(super) fn raw_to_vm(ex: &Execution, v: &RawValue, server: TypeId) -> VmValue {
+    match v {
+        RawValue::Value(v) => to_vm(ex, v, server),
+        RawValue::Structure { fixed, fields } => {
+            let fields = fields
+                .iter()
+                .map(|(k, x)| (k.as_str(), raw_to_vm(ex, x, server)))
+                .collect();
+            if *fixed {
+                bsl_stdlib::new_fixed_structure_of(fields)
+            } else {
+                bsl_stdlib::new_structure(fields)
+            }
+        }
+        RawValue::Array { fixed, items } => {
+            let items = items.iter().map(|x| raw_to_vm(ex, x, server)).collect();
+            if *fixed {
+                bsl_stdlib::new_fixed_array_of(items)
+            } else {
+                bsl_stdlib::new_array(items)
+            }
+        }
+        RawValue::Other(t) => {
+            let what = if t.is_empty() {
+                "значение"
+            } else {
+                t.as_str()
+            };
+            server_value(server, None, what)
+        }
     }
 }
 
@@ -155,15 +314,26 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
                     )
                 });
             }
+            if let Some(b) = bsl_stdlib::values::uuid_bytes(v) {
+                return Ok(Value::Uuid(onec_client::Uuid::from_bytes(b)));
+            }
             if let Some(items) = bsl_stdlib::array_items(v) {
                 let items = items
                     .iter()
                     .map(|x| from_vm(ex, x))
                     .collect::<Result<Vec<_>, _>>()?;
-                return Ok(Value::Array(Array::new(items)));
+                return Ok(Value::Array(if bsl_stdlib::is_fixed_array(v) {
+                    Array::fixed(items)
+                } else {
+                    Array::new(items)
+                }));
             }
             if let Some(fields) = bsl_stdlib::structure_fields(v) {
-                let mut s = Structure::new();
+                let mut s = if bsl_stdlib::is_fixed_structure(v) {
+                    Structure::new_fixed()
+                } else {
+                    Structure::new()
+                };
                 for (k, x) in fields {
                     let x = from_vm(ex, &x)?;
                     s.insert(&k, x).map_err(|e| e.to_string())?;
@@ -171,7 +341,11 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
                 return Ok(Value::Structure(s));
             }
             if let Some(pairs) = bsl_stdlib::map_pairs(v) {
-                let mut m = Map::new();
+                let mut m = if bsl_stdlib::is_fixed_map(v) {
+                    Map::new_fixed()
+                } else {
+                    Map::new()
+                };
                 for (k, x) in pairs {
                     let (k, x) = (from_vm(ex, &k)?, from_vm(ex, &x)?);
                     m.insert(k, x).map_err(|e| e.to_string())?;

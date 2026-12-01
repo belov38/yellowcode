@@ -124,14 +124,15 @@ fn store_global(
     sp_base: usize,
     i: u32,
 ) -> Result<(), Exception> {
-    pop(&mut ex.exec, sp_base)?;
+    let v = pop(&mut ex.exec, sp_base)?;
     let g = module
         .globals
         .get(i as usize)
         .ok_or_else(|| internal("global out of range"))?;
-    if matches!(g, GlobalRef::ApplicationVariable(_)) {
-        return Err(application_variable_later());
+    if let GlobalRef::ApplicationVariable(var) = g {
+        return application_variable_place(ex, var)?.set(ex, v);
     }
+    drop(v);
     let catalog = ex.runtime().registry().catalog;
     let name: String = match g {
         GlobalRef::PlatformProperty(p) => catalog
@@ -147,6 +148,15 @@ fn store_global(
     }
     .ok_or_else(|| internal("global out of range"))?;
     Err(ex.vm_error("bsl:IDS_RTE_PROP_NONWRITABLE", Some(&name)))
+}
+
+fn application_variable_place(
+    ex: &mut Execution,
+    var: &bsl_compiler::ApplicationVariable,
+) -> Result<crate::place::Place, Exception> {
+    let app = ex.runtime().app().clone();
+    app.application_variable(ex, var)?
+        .ok_or_else(application_variable_later)
 }
 
 fn application_variable_later() -> Exception {
@@ -566,8 +576,8 @@ fn run_ops(
                         }
                         GlobalRef::SystemEnum(t) => ex.system_enum(*t)?,
                         GlobalRef::App(g) => ex.app_global(g)?,
-                        GlobalRef::ApplicationVariable(_) => {
-                            return Err(application_variable_later());
+                        GlobalRef::ApplicationVariable(var) => {
+                            application_variable_place(ex, var)?.get(ex)?
                         }
                     };
                     push!(v);

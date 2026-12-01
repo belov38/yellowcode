@@ -19,6 +19,7 @@ bsl-prim = { path = "../bsl-prim", default-features = false }
 platform-catalog = { path = "../platform-catalog" }
 bsl-lib = { path = "../bsl-lib" }
 bsl-intl = { path = "../bsl-intl" }
+onec-morph = { path = "../onec-morph" }
 brace = { path = "../brace" }
 zraw = { path = "../zraw" }
 

@@ -93,6 +93,7 @@ struct Core {
 }
 
 struct Inner {
+    report: &'static str,
     cli: &'static str,
     commit: &'static str,
     limits: Limits,
@@ -151,6 +152,9 @@ impl Drop for Scope {
     }
 }
 
+const BAK_REPORT: &str = "yellowcode-bak-report";
+const CONVERT_REPORT: &str = "yellowcode-convert-report";
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -158,6 +162,31 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Trace {
     pub fn new(cli: &'static str, commit: &'static str) -> Trace {
         Trace::with_limits(cli, commit, Limits::default())
+    }
+
+    pub fn for_convert(cli: &'static str, commit: &'static str) -> Trace {
+        let trace = Trace::new(cli, commit);
+        trace.with_report(CONVERT_REPORT)
+    }
+
+    fn with_report(self, report: &'static str) -> Trace {
+        match Arc::try_unwrap(self.inner) {
+            Ok(inner) => Trace {
+                inner: Arc::new(Inner { report, ..inner }),
+            },
+            Err(inner) => Trace { inner },
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn convert_with_parts(
+        cli: &'static str,
+        commit: &'static str,
+        limits: Limits,
+        salt: Salt,
+        start_unix: i64,
+    ) -> Trace {
+        Trace::with_parts(cli, commit, limits, salt, start_unix).with_report(CONVERT_REPORT)
     }
 
     pub fn with_limits(cli: &'static str, commit: &'static str, limits: Limits) -> Trace {
@@ -177,6 +206,7 @@ impl Trace {
     ) -> Trace {
         Trace {
             inner: Arc::new(Inner {
+                report: BAK_REPORT,
                 cli,
                 commit,
                 limits,
@@ -199,6 +229,14 @@ impl Trace {
 
     pub fn hash(&self, text: &str) -> Hashed {
         self.inner.redactor.hash(text)
+    }
+
+    pub fn schema_name(&self, raw: &str) -> crate::SchemaText {
+        crate::service::name(&self.inner.redactor, raw)
+    }
+
+    pub fn schema_path(&self, raw: &str) -> crate::SchemaText {
+        crate::service::path(&self.inner.redactor, raw)
     }
 
     pub fn redactor(&self) -> Redactor {
@@ -593,7 +631,12 @@ impl Trace {
         hits += scrub_across(&mut tail_raw, &across);
         let tail_raw: VecDeque<String> = tail_raw.into();
         let header = scrubbed(
-            &header_line(self.inner.cli, self.inner.commit, self.inner.start_unix),
+            &header_line(
+                self.inner.report,
+                self.inner.cli,
+                self.inner.commit,
+                self.inner.start_unix,
+            ),
             &literals,
             secret,
             &mut hits,

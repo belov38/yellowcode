@@ -8,7 +8,7 @@ use crate::value::{NS_CORE, TypeName, Value};
 use crate::write::same_name;
 use crate::xml::{self, escape_attr, escape_text};
 
-const ITEM_TAGS: &[&str] = &[
+pub(super) const ITEM_TAGS: &[&str] = &[
     "field",
     "group",
     "table",
@@ -45,7 +45,7 @@ pub struct FormItem {
 }
 
 impl FormItem {
-    fn new(id: i64, name: String, tag: String) -> FormItem {
+    pub(super) fn new(id: i64, name: String, tag: String) -> FormItem {
         FormItem {
             id,
             name,
@@ -511,6 +511,9 @@ pub(super) enum ElemChange {
         id: Option<i64>,
         kind: String,
     },
+    Form {
+        parts: String,
+    },
 }
 
 pub(super) fn elchs_of(root: Node) -> Vec<ElemChange> {
@@ -528,12 +531,18 @@ pub(super) fn elchs_of(root: Node) -> Vec<ElemChange> {
             }),
             (Some("3"), Some(id)) => {
                 if let Some(body) = e.children().find(|c| c.is_element()) {
-                    if local(&body) == "main"
-                        && body
+                    if local(&body) == "main" {
+                        let other: Vec<&str> = body
                             .children()
                             .filter(|c| c.is_element())
-                            .all(|c| local(&c) == "formURL")
-                    {
+                            .map(|c| local(&c))
+                            .filter(|t| !matches!(*t, "formURL" | "addProps" | "title"))
+                            .collect();
+                        if !other.is_empty() {
+                            out.push(ElemChange::Form {
+                                parts: other.join(", "),
+                            });
+                        }
                         continue;
                     }
                     out.push(ElemChange::Changed {
@@ -557,6 +566,8 @@ pub(super) struct Items {
     pub(super) list: Vec<FormItem>,
     journal: Vec<(i64, ItemProp)>,
 }
+
+const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
 
 pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     let text = xml::value_text(body);
@@ -598,6 +609,9 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         item.parent = parent;
         item.predefined = predefined;
         apply_given(&mut item, &given(n));
+        if lf_child(n, "command").and_then(|c| c.text()) == Some(HIERARCHICAL_LIST) {
+            item.check = true;
+        }
         list.push(item);
     }
     if list.is_empty() {
@@ -725,6 +739,9 @@ impl Items {
                         }
                     }
                 }
+                ElemChange::Form { parts } => warnings.push(format!(
+                    "the server changed the form itself ({parts}), which the client does not follow"
+                )),
                 ElemChange::Other { id, kind } => warnings.push(format!(
                     "a change of the item {} of the type {kind} is not followed by the client",
                     id.map_or_else(|| "?".to_string(), |i| i.to_string())
@@ -963,10 +980,21 @@ impl FormRun {
         }
     }
 
+    pub fn snapshot(&self) -> super::FormView {
+        let mut v = self.view.clone();
+        v.attributes = self.st.attrs.clone();
+        if let Some(items) = &self.items {
+            v.current = Some(current_view(items, &self.current()));
+            v.item_states = items.list.clone();
+        }
+        v
+    }
+
     pub(super) fn close_items(&mut self) {
         if let Some(items) = &self.items {
             let current = self.current();
             self.view.current = Some(current_view(items, &current));
+            self.view.item_states = items.list.clone();
         }
     }
 }
@@ -984,11 +1012,23 @@ impl<R: RandomSource> Session<R> {
         let h = self.headers("application/xml", false, false);
         let path = format!(
             "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={}&rolesId={roles}",
-            run.form.id, run.conf
+            crate::object::form_id_query(&run.form.id),
+            run.conf
         );
         let resp = self.step("logForm/elements", "GET", &path, &h, &[], &[200])?;
         let body = Self::decoded(&resp)?;
-        let mut items = read_elements(&body)
+        if run.events.is_none() {
+            run.events = super::read_form_events(&body).ok();
+            run.read_handlers(&body, &mut |id| self.client_module_text(id));
+        }
+        run.items_from(&body)
+    }
+}
+
+impl FormRun {
+    pub(super) fn items_from(&mut self, body: &[u8]) -> Result<(), SessionError> {
+        let run = self;
+        let mut items = read_elements(body)
             .map_err(|e| SessionError::Protocol(format!("logForm/elements: {e}")))?;
         let early = std::mem::take(&mut run.early_elchs);
         let mut warnings = Vec::new();

@@ -30,7 +30,7 @@ const VAR_BASE: u32 = 1 << 22;
 const METHOD_BASE: u32 = 1 << 23;
 const LAYER_BASE: u32 = 1 << 24;
 
-const EXPORT_CALL_WEIGHT: u32 = 120;
+pub(crate) const EXPORT_CALL_WEIGHT: u32 = 120;
 
 pub(crate) const BODY_WEIGHT: u32 = 516;
 
@@ -63,6 +63,8 @@ pub(crate) struct State {
     pub(crate) created_in: Option<(std::rc::Weak<crate::txn::CallTxn>, u64)>,
     pub(crate) failed_new_write: Option<WriteStamp>,
     pub(crate) document_write: Option<(WriteStamp, bool)>,
+    pub(crate) composer: Option<Value>,
+    pub(crate) schema: Option<Value>,
 }
 
 impl State {
@@ -144,6 +146,14 @@ pub(crate) fn stored_instance(
 }
 
 pub(crate) fn create_document(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+) -> CallResult<Value> {
+    Ok(Value::Object(new_instance(ex, app, obj, false)?))
+}
+
+pub(crate) fn create_processor(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
@@ -239,6 +249,17 @@ fn instance(
     } else {
         Vec::new()
     };
+    if matches!(def.kind, ObjKind::DataProcessor | ObjKind::Report) {
+        for (slot, f) in attributes.iter_mut().zip(&def.fields) {
+            let made = match f.types.single() {
+                Some(TypeAtom::Platform(q)) if q == "v8:ValueListType" => "СписокЗначений",
+                Some(TypeAtom::Platform(q)) if q == "v8:ValueTable" => "ТаблицаЗначений",
+                Some(TypeAtom::Platform(q)) if q == "v8:ValueTree" => "ДеревоЗначений",
+                _ => continue,
+            };
+            *slot = Some(ex.construct_by_name(made, &mut [])?);
+        }
+    }
     let folder_field = def
         .fields
         .iter()
@@ -272,6 +293,8 @@ fn instance(
             created_in: None,
             failed_new_write: None,
             document_write: None,
+            composer: None,
+            schema: None,
         }),
     });
     if let Some(m) = app
@@ -324,6 +347,44 @@ impl ObjectInstance {
         self.me
             .upgrade()
             .ok_or_else(|| internal("the object instance is gone"))
+    }
+
+    fn report_composer(&self, ex: &mut Execution) -> CallResult<Value> {
+        if let Some(v) = self.state.borrow().composer.clone() {
+            return Ok(v);
+        }
+        let v = ex
+            .construct_by_name("КомпоновщикНастроекКомпоновкиДанных", &mut [])
+            .map_err(CallError::Exc)?;
+        self.state.borrow_mut().composer = Some(v.clone());
+        Ok(v)
+    }
+
+    fn report_schema(&self, ex: &mut Execution) -> CallResult<Value> {
+        if let Some(v) = self.state.borrow().schema.clone() {
+            return Ok(v);
+        }
+        let md = self.app.model().obj(self.obj).md;
+        let id = self
+            .app
+            .model()
+            .config
+            .objects
+            .iter()
+            .find(|o| o.id == md)
+            .and_then(|o| {
+                o.props
+                    .iter()
+                    .find(|p| p.name == "MainDataCompositionSchema")
+            })
+            .and_then(|p| match &p.value {
+                md_model::Value::Ref(r) => r.id,
+                _ => None,
+            })
+            .ok_or_else(|| self.not_implemented("СхемаКомпоновкиДанных: нет основной схемы"))?;
+        let v = crate::templates::body(ex, &self.app, id, false, "СхемаКомпоновкиДанных")?;
+        self.state.borrow_mut().schema = Some(v.clone());
+        Ok(v)
     }
 
     pub(crate) fn type_name(&self) -> String {
@@ -916,6 +977,9 @@ impl ObjectInstance {
                         | StdAttr::DeletionMark
                         | StdAttr::Code
                         | StdAttr::IsFolder
+                        | StdAttr::Date
+                        | StdAttr::Number
+                        | StdAttr::Posted
                 )
             ) || self.hidden(i)
             {
@@ -1306,6 +1370,16 @@ impl HostObject for ObjectInstance {
             {
                 self.movements(ex)
             }
+            Some((false, "КомпоновщикНастроек"))
+                if self.app.model().obj(self.obj).kind == ObjKind::Report =>
+            {
+                self.report_composer(ex)
+            }
+            Some((false, "СхемаКомпоновкиДанных"))
+                if self.app.model().obj(self.obj).kind == ObjKind::Report =>
+            {
+                self.report_schema(ex)
+            }
             Some((false, "ДополнительныеСвойства")) => self.extra(ex),
             Some((false, "ОбменДанными")) => {
                 let e: ObjRef = self.exchange()?;
@@ -1345,7 +1419,8 @@ impl HostObject for ObjectInstance {
             if def.kind == ObjKind::ExchangePlan {
                 return self.assign_node(ex, index, v);
             }
-            if def.kind != ObjKind::Catalog && !document_attr {
+            let processor_attr = matches!(def.kind, ObjKind::DataProcessor | ObjKind::Report);
+            if def.kind != ObjKind::Catalog && !document_attr && !processor_attr {
                 return Err(self.not_implemented(&field.name).into());
             }
             return self.assign(ex, index, v);
@@ -1450,6 +1525,14 @@ impl HostObject for ObjectInstance {
             Some((true, "УстановитьПометкуУдаления")) if document => {
                 crate::delete::set_mark_document(ex, self, args)
             }
+            Some((true, "ПолучитьМакет"))
+                if matches!(
+                    self.app.model().obj(self.obj).kind,
+                    ObjKind::DataProcessor | ObjKind::Report
+                ) =>
+            {
+                crate::templates::get(ex, &self.app, self.obj, args)
+            }
             Some((true, "Заполнить")) => self.fill(ex, args),
             Some((true, "ЭтоНовый")) => Ok(Value::Bool(self.state.borrow().is_new)),
             Some((true, "Модифицированность")) => {
@@ -1472,7 +1555,7 @@ impl HostObject for ObjectInstance {
             Some((true, "ПроверитьЗаполнение")) if catalog || document => {
                 Ok(Value::Bool(crate::events::check_filling(ex, &self.rc()?)?))
             }
-            Some((true, "Скопировать")) if catalog => self.copy(ex),
+            Some((true, "Скопировать")) if catalog || document => self.copy(ex),
             Some((true, "УстановитьНовыйКод")) if catalog => {
                 crate::codes::set_new_code_method(ex, &self.rc()?, args)
             }
@@ -1580,6 +1663,17 @@ impl HostObject for ObjectInstance {
 
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
         crate::present::object_presentation(ex, &self.app, self).map(Some)
+    }
+
+    fn filled_check(&self) -> Option<HostError> {
+        if matches!(
+            self.app.model().obj(self.obj).kind,
+            ObjKind::DataProcessor | ObjKind::Report
+        ) {
+            let ru = "Проверка мутабельных значений на заполненность не поддерживается";
+            return Some(HostError::text(ru, ru).raw());
+        }
+        None
     }
 
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {

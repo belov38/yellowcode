@@ -23,10 +23,12 @@ pub(super) enum Writer {
 }
 
 fn refused(def: &ObjDef, what: &str) -> HostError {
-    HostError::not_implemented(
-        &format!("СправочникОбъект.{}", def.name),
-        &format!("XML: {what}"),
-    )
+    let kind = if def.kind == ObjKind::Document {
+        "ДокументОбъект"
+    } else {
+        "СправочникОбъект"
+    };
+    HostError::not_implemented(&format!("{kind}.{}", def.name), &format!("XML: {what}"))
 }
 
 fn xs(name: &str) -> XdtoName {
@@ -53,6 +55,11 @@ fn attr(ex: &mut Execution, o: &ObjectInstance, i: usize) -> Result<Value, Excep
 pub(super) fn catalog_object<'a>(app: &Application, v: &'a ObjRef) -> Option<&'a ObjectInstance> {
     let o = v.as_any().downcast_ref::<ObjectInstance>()?;
     (std::ptr::eq(&*o.app, app) && app.model().obj(o.obj).kind == ObjKind::Catalog).then_some(o)
+}
+
+pub(super) fn document_object<'a>(app: &Application, v: &'a ObjRef) -> Option<&'a ObjectInstance> {
+    let o = v.as_any().downcast_ref::<ObjectInstance>()?;
+    (std::ptr::eq(&*o.app, app) && app.model().obj(o.obj).kind == ObjKind::Document).then_some(o)
 }
 
 fn own_objects(
@@ -90,7 +97,7 @@ fn own_objects(
 fn check_kind(app: &Application, def: &ObjDef, writer: Writer) -> Result<(), HostError> {
     let own = own_objects(app, def)?;
     let b = &def.behavior;
-    if !b.owners.is_empty() {
+    if !b.owners.is_empty() && (writer == Writer::Xdto || b.hierarchical) {
         return Err(refused(def, "подчинённый справочник"));
     }
     if b.hierarchical && !b.hierarchy_folders {
@@ -164,12 +171,15 @@ fn check_kind(app: &Application, def: &ObjDef, writer: Writer) -> Result<(), Hos
 }
 
 fn std_order(def: &ObjDef) -> Vec<StdAttr> {
-    let mut v = Vec::with_capacity(7);
+    let mut v = Vec::with_capacity(8);
     if def.behavior.hierarchical {
         v.push(StdAttr::IsFolder);
     }
     v.push(StdAttr::Ref);
     v.push(StdAttr::DeletionMark);
+    if !def.behavior.owners.is_empty() {
+        v.push(StdAttr::Owner);
+    }
     if def.behavior.hierarchical {
         v.push(StdAttr::Parent);
     }
@@ -289,7 +299,11 @@ pub(super) fn object_props(
                 attr(ex, o, i)?
             }
         };
-        let p = prop(std_name(a), plain(value));
+        let p = if a == StdAttr::Owner {
+            prop(std_name(a), AppXdtoValue::Value { value, typed: true })
+        } else {
+            prop(std_name(a), plain(value))
+        };
         if writer == Writer::Old && a == StdAttr::Ref {
             out.insert(0, p);
         } else {
@@ -500,4 +514,102 @@ pub(super) fn object_types(
     out.extend(rows);
     out.extend(values);
     Ok(Some(out))
+}
+
+pub(super) fn document_props_old(
+    ex: &mut Execution,
+    app: &Application,
+    o: &ObjectInstance,
+) -> Result<Result<Vec<AppXdtoProp>, HostError>, Exception> {
+    let def = app.model().obj(o.obj);
+    macro_rules! refuse {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            }
+        };
+    }
+    let own = refuse!(own_objects(app, def));
+    if own.contains(&def.md)
+        || def
+            .fields
+            .iter()
+            .any(|f| f.md.is_some_and(|m| own.contains(&m)))
+        || def.tabular.iter().any(|t| {
+            own.contains(&t.md)
+                || t.fields
+                    .iter()
+                    .any(|f| f.md.is_some_and(|m| own.contains(&m)))
+        })
+    {
+        return Ok(Err(refused(def, "данные расширения")));
+    }
+    for f in &def.fields {
+        match f.role {
+            FieldRole::Standard => {}
+            FieldRole::Attribute => refuse!(property_type(app, def, &f.name, &f.types).map(drop)),
+            _ => return Ok(Err(refused(def, &format!("поле «{}»", f.name)))),
+        }
+    }
+    for t in &def.tabular {
+        for f in t.fields.iter().filter(|f| f.std.is_none()) {
+            refuse!(property_type(app, def, &f.name, &f.types).map(drop));
+        }
+    }
+    refuse!(
+        o.live()
+            .map_err(|_| refused(def, "удалённый объект или отменённая запись нового"))
+    );
+    let r = o.state.borrow().r;
+    let Some(r) = r else {
+        return Ok(Err(refused(def, "ссылка нового объекта")));
+    };
+    let mut out = Vec::with_capacity(def.fields.len() + def.tabular.len());
+    out.push(prop(
+        std_name(StdAttr::Ref),
+        plain(ref_value(app, r).map_err(|e| ex.error(e))?),
+    ));
+    for a in [
+        StdAttr::DeletionMark,
+        StdAttr::Date,
+        StdAttr::Number,
+        StdAttr::Posted,
+    ] {
+        let i = refuse!(
+            field_of(def, a).ok_or_else(|| refused(def, &format!("нет поля {}", std_name(a))))
+        );
+        let value = attr(ex, o, i)?;
+        if a == StdAttr::Number && !matches!(value, Value::String(_)) {
+            return Ok(Err(refused(def, "номер не строка")));
+        }
+        out.push(prop(std_name(a), plain(value)));
+    }
+    for (i, f) in def.fields.iter().enumerate() {
+        if f.std.is_some() || o.hidden(i) {
+            continue;
+        }
+        let value = attr(ex, o, i)?;
+        let value = refuse!(attribute_value(def, &f.name, &f.types, value, Writer::Old));
+        out.push(prop(&f.name, value));
+    }
+    let tabs = o.state.borrow().tabular.clone();
+    for (t, tab) in def.tabular.iter().zip(tabs) {
+        let lines = tab.lines();
+        ex.charge((lines.len() as u64).saturating_mul(t.fields.len() as u64 + 1))?;
+        let mut rows = Vec::with_capacity(lines.len());
+        for line in lines {
+            let mut row = Vec::with_capacity(t.fields.len());
+            for (f, value) in t.fields.iter().zip(line) {
+                if f.std == Some(StdAttr::LineNumber) {
+                    continue;
+                }
+                let value = refuse!(attribute_value(def, &f.name, &f.types, value, Writer::Old));
+                row.push(prop(&f.name, value));
+            }
+            rows.push(prop("Row", AppXdtoValue::Object(row)));
+        }
+        out.push(prop(&t.name, AppXdtoValue::Object(rows)));
+    }
+    Ok(Ok(out))
 }

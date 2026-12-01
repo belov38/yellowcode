@@ -24,6 +24,7 @@ const NS_ENT: &str = "http://v8.1c.ru/8.1/data/enterprise";
 pub enum Input {
     Text(String),
     Value(Value),
+    Xml(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -551,7 +552,11 @@ pub(crate) fn field_value(
     let v = match (input, &single) {
         (Input::Text(t), Some(ty)) => single_text(t, ty)?,
         (Input::Text(t), None) => prefixed_text(t)?,
+        (Input::Value(Value::Undefined), Some(ty)) => single_text("", ty)?,
         (Input::Value(v), _) => v.clone(),
+        (Input::Xml(_), _) => {
+            return Err("a value given as its XML is not written to an object".to_string());
+        }
     };
     match &single {
         Some(ty) if !of_type(&v, ty) => {
@@ -574,8 +579,73 @@ pub(crate) fn field_value(
             type_text(&v)
         ));
     }
+    let v = match (input, v) {
+        (Input::Value(_), Value::Number(d)) if field.ty.digits.is_some_and(|d| d > 0) => {
+            let places = field.ty.fraction.unwrap_or(0) as usize;
+            Value::Number(
+                Decimal::parse(&round_text(d.as_str(), places)).map_err(|e| e.to_string())?,
+            )
+        }
+        (_, v) => v,
+    };
     qualifiers(&v, &field.ty)?;
     Ok(v)
+}
+
+fn round_text(t: &str, places: usize) -> String {
+    let (negative, body) = match t.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, t),
+    };
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    if frac.len() <= places {
+        return t.to_string();
+    }
+    let mut digits: Vec<u8> = int
+        .bytes()
+        .chain(frac.bytes().take(places))
+        .map(|b| b - b'0')
+        .collect();
+    if frac.as_bytes()[places] >= b'5' {
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, 1);
+                break;
+            }
+            i -= 1;
+            if digits[i] == 9 {
+                digits[i] = 0;
+            } else {
+                digits[i] += 1;
+                break;
+            }
+        }
+    }
+    let split = digits.len() - places;
+    let int: String = digits[..split]
+        .iter()
+        .map(|d| char::from(b'0' + d))
+        .collect();
+    let int = match int.trim_start_matches('0') {
+        "" => "0".to_string(),
+        i => i.to_string(),
+    };
+    let frac: String = digits[split..]
+        .iter()
+        .map(|d| char::from(b'0' + d))
+        .collect();
+    let frac = frac.trim_end_matches('0');
+    let text = if frac.is_empty() {
+        int
+    } else {
+        format!("{int}.{frac}")
+    };
+    if negative && text != "0" {
+        format!("-{text}")
+    } else {
+        text
+    }
 }
 
 fn type_text(v: &Value) -> String {

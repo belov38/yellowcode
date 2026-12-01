@@ -22,10 +22,17 @@ use crate::write::{
 };
 use crate::xml::{self, escape_attr};
 
+mod calls;
+mod code;
 mod coll;
+mod event;
+mod event_names;
+mod handlers;
 mod items;
 mod state;
 pub use coll::Coll;
+pub use event::EventPlan;
+pub use handlers::{EventHandler, HandlerPlace, ReportHint};
 pub use items::{
     Current, CurrentView, FormItem, ItemEvent, ItemProp, PropValue, TableCurrent, TableView,
 };
@@ -37,12 +44,21 @@ const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
 pub enum FormTarget {
     Form(String),
     Object { reference: Ref, key: Option<String> },
+    External { key: String, processor: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FormAction {
     Command(String),
-    Call { name: String, params: Vec<Value> },
+    Call {
+        name: String,
+        params: Vec<Value>,
+    },
+    Event {
+        target: String,
+        page: Option<String>,
+        text: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +220,7 @@ pub struct FormView {
     pub names: Vec<String>,
     pub title: Option<String>,
     pub read_only: bool,
+    pub modified: bool,
     pub attributes: Vec<FormAttr>,
     pub methods: Vec<ServerMethod>,
     pub commands: Vec<FormCommand>,
@@ -216,6 +233,17 @@ pub struct FormView {
     pub warnings: Vec<String>,
     pub items: Vec<ItemEvent>,
     pub current: Option<CurrentView>,
+    pub item_states: Vec<FormItem>,
+    pub module: Option<FormModule>,
+    pub handlers: Vec<EventHandler>,
+    pub documents: Vec<crate::session::ReportSheet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormModule {
+    pub name: String,
+    pub context: String,
+    pub without_context: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -299,61 +327,6 @@ fn find_method<'a>(methods: &'a [ServerMethod], name: &str) -> Option<&'a Server
     methods.iter().find(|m| same_name(&m.name, name))
 }
 
-fn code_of(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut chars = src.chars().peekable();
-    let mut in_string = false;
-    while let Some(c) = chars.next() {
-        if in_string {
-            match c {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                }
-                '"' => {
-                    in_string = false;
-                    out.push('"');
-                }
-                '\n' => {
-                    out.push('\n');
-                    loop {
-                        while chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
-                            chars.next();
-                        }
-                        let mut ahead = chars.clone();
-                        if !(ahead.next() == Some('/') && ahead.next() == Some('/')) {
-                            break;
-                        }
-                        for d in chars.by_ref() {
-                            if d == '\n' {
-                                out.push('\n');
-                                break;
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '"' => {
-                in_string = true;
-                out.push('"');
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -430,7 +403,12 @@ fn body_of<'c>(code: &'c str, name: &str) -> Option<&'c str> {
     found
 }
 
-fn command_run(handlers: &[String], methods: &[ServerMethod], client: Option<&str>) -> CommandRun {
+fn command_run_with(
+    handlers: &[String],
+    methods: &[ServerMethod],
+    client: Option<&str>,
+    commons: Option<&mut calls::Commons>,
+) -> CommandRun {
     let [handler] = handlers else {
         return CommandRun::Client {
             handler: handlers.first().cloned(),
@@ -454,27 +432,19 @@ fn command_run(handlers: &[String], methods: &[ServerMethod], client: Option<&st
         calls,
         reason: reason.to_string(),
     };
-    let Some(code) = client.map(code_of) else {
+    let Some(code) = client.map(code::Code::of) else {
         return client_only(
             Vec::new(),
             "the handler runs on the client and the client module was not read",
         );
     };
-    let Some(body) = body_of(&code, handler) else {
+    let Some(body) = body_of(&code.text, handler) else {
         return client_only(
             Vec::new(),
             "the handler runs on the client (it is not in the client part of the module)",
         );
     };
-    let mut calls: Vec<String> = Vec::new();
-    for (at, w) in words(body) {
-        let called = body[at + w.len()..].trim_start().starts_with('(');
-        if let Some(m) = find_method(methods, w)
-            .filter(|m| called && !calls.iter().any(|c| same_name(c, &m.name)))
-        {
-            calls.push(m.name.clone());
-        }
-    }
+    let calls = calls::calls_of(&code, body, methods, commons);
     let statements: Vec<&str> = body
         .split(';')
         .map(str::trim)
@@ -508,10 +478,19 @@ pub fn commands_of(
     methods: &[ServerMethod],
     client: Option<&str>,
 ) -> Result<Vec<FormCommand>, FormError> {
+    commands_with(query, methods, client, None)
+}
+
+fn commands_with(
+    query: &[u8],
+    methods: &[ServerMethod],
+    client: Option<&str>,
+    mut commons: Option<&mut calls::Commons>,
+) -> Result<Vec<FormCommand>, FormError> {
     Ok(read_commands(query)?
         .into_iter()
         .map(|(name, handlers)| {
-            let run = command_run(&handlers, methods, client);
+            let run = command_run_with(&handlers, methods, client, commons.as_deref_mut());
             FormCommand {
                 name,
                 handlers,
@@ -537,13 +516,26 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         .and_then(|n| n.text())
         .ok_or_else(|| shape(QUERY, "no fid"))?
         .to_string();
-    let title = ws_children(root, "dd")
-        .next()
-        .and_then(|dd| {
-            dd.descendants()
-                .find(|n| n.is_element() && n.tag_name().name() == "attl")
+    let set_title = ws_children(root, "elchs")
+        .flat_map(|e| e.descendants())
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace() == Some(NS_LF)
+                && n.tag_name().name() == "main"
         })
-        .and_then(|n| n.text().map(str::to_string));
+        .flat_map(|m| m.children())
+        .filter(|n| n.is_element() && n.tag_name().name() == "title")
+        .filter_map(|n| n.text().map(str::to_string))
+        .last();
+    let title = set_title.or_else(|| {
+        ws_children(root, "dd")
+            .next()
+            .and_then(|dd| {
+                dd.descendants()
+                    .find(|n| n.is_element() && n.tag_name().name() == "attl")
+            })
+            .and_then(|n| n.text().map(str::to_string))
+    });
     let read_only = ws_children(root, "elchs").any(|e| {
         e.descendants().any(|n| {
             n.is_element()
@@ -692,6 +684,7 @@ struct Described {
     data: Option<FormData>,
     collections: HashMap<String, Vec<FormField>>,
     trees: HashMap<String, Vec<FormField>>,
+    objects: HashMap<String, FormData>,
 }
 
 fn described(descr: &[u8], main_id: Option<&str>) -> Result<Described, SessionError> {
@@ -702,11 +695,18 @@ fn described(descr: &[u8], main_id: Option<&str>) -> Result<Described, SessionEr
     };
     let collections = collection_columns(descr).map_err(ObjectError::from)?;
     let trees = tree_columns(descr).map_err(ObjectError::from)?;
+    let mut objects = HashMap::new();
+    for a in attributes.iter().filter(|a| a.object.is_some()) {
+        if let Ok(d) = FormData::from_answer_main(descr, &a.field.id) {
+            objects.insert(a.field.id.clone(), d);
+        }
+    }
     Ok(Described {
         attributes,
         data,
         collections,
         trees,
+        objects,
     })
 }
 
@@ -751,6 +751,7 @@ fn state_of(
     }
     let mut st = FormState::from_values(attrs, &nodes, d, types);
     st.dd = ws_children(root, "dd").next().map(items::Dd::read);
+    st.description_counters(root);
     Ok(st)
 }
 
@@ -825,6 +826,10 @@ fn form_value(
     field: &FormField,
     types: &[MdType],
 ) -> Result<(FormValue, String), String> {
+    if let Input::Xml(x) = input {
+        let el = format!("<uo:v>{x}</uo:v>");
+        return Ok((FormValue::Cell(Cell::Raw(el.clone())), el));
+    }
     if is_period(field) {
         let Input::Text(t) = input else {
             return Err(
@@ -1093,7 +1098,8 @@ fn pchs_of(
     };
     Ok((
         format!(
-            "<pchs sinDesc=\"0\" sin=\"{sin}\" seq=\"{seq}\"><uo:structure{fields}>{body}</uo:structure></pchs>"
+            "<pchs sinDesc=\"{}\" sin=\"{sin}\" seq=\"{seq}\"><uo:structure{fields}>{body}</uo:structure></pchs>",
+            st.desc
         ),
         applied,
     ))
@@ -1141,7 +1147,20 @@ fn ret_of<'a, 'i>(n: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
 
 fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
     let text = xml::value_text(body);
-    let doc = Document::parse(&text).map_err(|e| shape(CALL, e.to_string()))?;
+    let doc = match Document::parse(&text) {
+        Ok(d) => d,
+        Err(_) if status != 200 => {
+            let first: String = text
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(500)
+                .collect();
+            return Err(shape(CALL, format!("HTTP {status}: {first}")));
+        }
+        Err(e) => return Err(shape(CALL, e.to_string())),
+    };
     let root = doc.root_element();
     if root.tag_name().namespace() == Some(NS_VRS) && root.tag_name().name() == "exception" {
         let reason = attr(root, "reason");
@@ -1412,6 +1431,9 @@ fn method_of(
     has_module: bool,
 ) -> Result<Planned, FormError> {
     match action {
+        FormAction::Event { target, .. } => Err(refused(format!(
+            "--event {target}: the handler of an event runs on the client"
+        ))),
         FormAction::Call { name, params } => {
             let m = match find_method(methods, name) {
                 Some(m) => m.clone(),
@@ -1517,6 +1539,7 @@ fn step_text(a: &FormAction) -> String {
     match a {
         FormAction::Command(c) => format!("command {c}"),
         FormAction::Call { name, .. } => format!("call {name}"),
+        FormAction::Event { target, .. } => format!("event {target}"),
     }
 }
 
@@ -1544,6 +1567,8 @@ pub enum ClientEvent {
         text: String,
         answer: String,
         by: String,
+        buttons: Vec<String>,
+        title: String,
     },
     Form {
         what: String,
@@ -1617,6 +1642,7 @@ pub enum ClientOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientRun {
     pub command: String,
+    pub event: Option<String>,
     pub handler: String,
     pub events: Vec<ClientEvent>,
     pub pending: Vec<SetValue>,
@@ -1701,6 +1727,7 @@ pub enum Plan {
         command: String,
         handler: String,
     },
+    Event(EventPlan),
 }
 
 pub struct FormRun {
@@ -1711,6 +1738,8 @@ pub struct FormRun {
     types: Vec<MdType>,
     has_module: bool,
     client_text: Option<String>,
+    whole_module: bool,
+    common_texts: calls::CommonTexts,
     module_name: Option<String>,
     modules: Vec<ModuleDef>,
     items: Option<items::Items>,
@@ -1719,10 +1748,80 @@ pub struct FormRun {
     lists: Vec<crate::dlist::FormListRows>,
     defs: Vec<u8>,
     events: Option<Vec<(FormEvent, String)>>,
+    sheet_answers: Vec<Vec<u8>>,
+    states: Vec<String>,
     view: FormView,
 }
 
 impl FormRun {
+    pub(crate) fn detached(conf: &str, defs: &[u8]) -> FormRun {
+        let d = Described {
+            attributes: Vec::new(),
+            data: None,
+            collections: HashMap::new(),
+            trees: HashMap::new(),
+            objects: HashMap::new(),
+        };
+        let st = FormState::from_values(Vec::new(), &[], &d, &[]);
+        let mut view = FormView::default();
+        let modules = match modules::parse_defs(defs) {
+            Ok(m) => m,
+            Err(e) => {
+                view.warnings.push(format!(
+                    "the modules of the configuration were not read: {e}"
+                ));
+                Vec::new()
+            }
+        };
+        FormRun {
+            form: OpenedForm::none(),
+            opened: Opened {
+                fid: String::new(),
+                title: None,
+                read_only: false,
+                properties: Vec::new(),
+            },
+            d,
+            st,
+            types: Vec::new(),
+            has_module: false,
+            client_text: None,
+            whole_module: false,
+            common_texts: Default::default(),
+            module_name: None,
+            modules,
+            items: None,
+            early_elchs: Vec::new(),
+            conf: conf.to_string(),
+            lists: Vec::new(),
+            defs: defs.to_vec(),
+            events: None,
+            sheet_answers: Vec::new(),
+            states: Vec::new(),
+            view,
+        }
+    }
+
+    pub fn detached_like(&self) -> FormRun {
+        FormRun::detached(&self.conf, &self.defs)
+    }
+
+    pub(crate) fn sheet_answers(&self) -> &[Vec<u8>] {
+        &self.sheet_answers
+    }
+
+    pub(crate) fn states(&self) -> &[String] {
+        &self.states
+    }
+
+    pub fn opened_form(&self) -> &OpenedForm {
+        &self.form
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.opened.fid.is_empty()
+    }
+
     pub fn view(&self) -> &FormView {
         &self.view
     }
@@ -1745,6 +1844,45 @@ impl FormRun {
 
     pub fn form_id(&self) -> &str {
         &self.form.id
+    }
+
+    fn read_handlers(&mut self, body: &[u8], fetch: &mut calls::Fetch) {
+        let mut fields: Vec<String> = Vec::new();
+        let mut sheets = Vec::new();
+        for a in &self.d.attributes {
+            fields.push(a.field.display_name().to_string());
+            if a.is_spreadsheet() {
+                sheets.push(a.field.display_name().to_string());
+            }
+        }
+        if let Some(data) = &self.d.data {
+            fields.extend(data.fields.iter().map(|f| f.display_name().to_string()));
+            for t in &data.tables {
+                fields.push(t.field.display_name().to_string());
+                fields.extend(t.columns.iter().map(|f| f.display_name().to_string()));
+            }
+        }
+        for columns in self.d.collections.values().chain(self.d.trees.values()) {
+            fields.extend(columns.iter().map(|f| f.display_name().to_string()));
+        }
+        let mut commons = calls::Commons::new(&self.modules, &mut self.common_texts, fetch);
+        let mut cx = handlers::HandlerContext {
+            methods: &self.view.methods,
+            client: self.client_text.as_deref(),
+            whole: self.whole_module,
+            commons: Some(&mut commons),
+            fields,
+            sheets,
+        };
+        let read = handlers::handlers_of(body, &mut cx);
+        let warnings = std::mem::take(&mut commons.warnings);
+        match read {
+            Ok(h) => self.view.handlers = h,
+            Err(e) => self.view.warnings.push(format!(
+                "the handlers of the events of the form were not read: {e}"
+            )),
+        }
+        self.view.warnings.extend(warnings);
     }
 
     pub fn handler_of(&self, e: FormEvent) -> Option<&str> {
@@ -1773,6 +1911,36 @@ impl FormRun {
         }
     }
 
+    pub fn value_of(&self, name: &str) -> Option<Value> {
+        let (at, in_main, _) = target_of(name, &self.st, self.d.data.as_ref()).ok()?;
+        match value_now(&self.st, at, in_main.map(|(_, f)| f))? {
+            FormValue::Cell(Cell::Value(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn snapshot_with(&self, changes: &[(String, Value)]) -> FormView {
+        let mut v = self.snapshot();
+        for (name, value) in changes {
+            let Ok((at, in_main, _)) = target_of(name, &self.st, self.d.data.as_ref()) else {
+                continue;
+            };
+            let Some(a) = v.attributes.get_mut(at) else {
+                continue;
+            };
+            match (&mut a.value, in_main) {
+                (AttrValue::Cell(c), None) => *c = Cell::Value(value.clone()),
+                (AttrValue::Object { fields, .. }, Some((_, f))) => {
+                    if let Some((_, c)) = fields.iter_mut().find(|(x, _)| x.id == f.id) {
+                        *c = Cell::Value(value.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        v
+    }
+
     pub fn path_of(&self, name: &str) -> Result<String, FormError> {
         let (at, in_main, field) = target_of(name, &self.st, self.d.data.as_ref())?;
         Ok(match in_main {
@@ -1789,11 +1957,25 @@ impl FormRun {
         crate::recipe::raw_structure_field(raw, &crate::report::root_namespaces(&self.form), field)
     }
 
+    pub fn raw_value(&self, raw: &str) -> Option<crate::xml::RawValue> {
+        crate::recipe::raw_value(raw, &crate::report::root_namespaces(&self.form))
+    }
+
     pub fn method(&self, name: &str) -> Option<&ServerMethod> {
         find_method(&self.view.methods, name)
     }
 
     pub fn plan(&self, action: &FormAction, client: bool) -> Result<Plan, FormError> {
+        if let FormAction::Event { target, page, text } = action {
+            if !client {
+                return Err(refused(format!(
+                    "--event {target}: the handler of an event runs on the client"
+                )));
+            }
+            return self
+                .event_plan(target, page.as_deref(), text.as_deref())
+                .map(Plan::Event);
+        }
         if let (true, FormAction::Command(name), Some(_)) = (client, action, &self.client_text)
             && let Some(c) = self.view.commands.iter().find(|c| same_name(&c.name, name))
             && let CommandRun::Client {
@@ -1866,26 +2048,39 @@ impl<R: RandomSource> Session<R> {
         target: &FormTarget,
         client: bool,
     ) -> Result<FormRun, SessionError> {
+        self.form_open_params(target, &[], client)
+    }
+
+    pub fn form_open_params(
+        &mut self,
+        target: &FormTarget,
+        params: &[(String, Value)],
+        client: bool,
+    ) -> Result<FormRun, SessionError> {
         let pro = self.prologue(true)?;
         let types = self.session_types("the types of the values of the form")?;
-        let (key, reference) = match target {
-            FormTarget::Form(k) => (k.clone(), None),
+        let (key, reference, processor) = match target {
+            FormTarget::Form(k) => (k.clone(), None, None),
             FormTarget::Object { reference, key } => (
                 match key {
                     Some(k) => k.clone(),
                     None => form_key(reference)?,
                 },
                 Some(reference),
+                None,
             ),
+            FormTarget::External { key, processor } => {
+                (key.clone(), None, Some(processor.as_str()))
+            }
         };
-        let (fid, answer) = self.open_form(&key, reference)?;
+        let (fid, answer) = self.open_form_of(&key, reference, processor, params)?;
         let opened = self.form_in(
             (&pro.conf, &pro.defs),
             &answer,
             types,
             reference,
             client,
-            false,
+            client,
         );
         self.closing_on_error(&fid, opened)
     }
@@ -1926,6 +2121,33 @@ impl<R: RandomSource> Session<R> {
             .map(|run| Opening::Opened(Box::new(run)))
     }
 
+    pub fn form_documents(&mut self, run: &mut FormRun, limits: crate::spreadsheet::SheetLimits) {
+        let mut docs: Vec<crate::session::ReportSheet> = Vec::new();
+        let answers = run.sheet_answers.clone();
+        for answer in &answers {
+            match self.sheets_of(answer, limits) {
+                Ok(sheets) => {
+                    for sheet in sheets {
+                        match docs.iter_mut().find(|s| s.position == sheet.position) {
+                            Some(old) => *old = sheet,
+                            None => docs.push(sheet),
+                        }
+                    }
+                }
+                Err(e) => run.view.warnings.push(format!(
+                    "a spreadsheet document the call changed was not read: {e}"
+                )),
+            }
+        }
+        run.view.documents = docs;
+    }
+
+    pub(crate) fn client_module_text(&mut self, id: &ModuleId) -> Result<String, String> {
+        self.module_source(id)
+            .map(|s| xml::plain_text(&s.text))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn form_events(&mut self, run: &mut FormRun) -> Result<(), SessionError> {
         if run.events.is_some() {
             return Ok(());
@@ -1943,13 +2165,18 @@ impl<R: RandomSource> Session<R> {
             &format!(
                 "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={conf}&rolesId={roles}\
 &iweb=16",
-                run.form.id
+                crate::object::form_id_query(&run.form.id)
             ),
             &h,
             &[],
             &[200],
         )?;
-        run.events = Some(read_form_events(&Self::decoded(&resp)?)?);
+        let body = Self::decoded(&resp)?;
+        run.events = Some(read_form_events(&body)?);
+        run.read_handlers(&body, &mut |id| self.client_module_text(id));
+        if !run.items_loaded() {
+            let _ = run.items_from(&body);
+        }
         Ok(())
     }
 
@@ -1969,6 +2196,9 @@ impl<R: RandomSource> Session<R> {
 
     pub fn form_close(&mut self, mut run: FormRun) -> FormView {
         run.close_items();
+        if run.is_detached() {
+            return run.view;
+        }
         if let Err(e) = self.close_form(&run.opened.fid) {
             run.view
                 .warnings
@@ -2012,12 +2242,24 @@ impl<R: RandomSource> Session<R> {
             .iter()
             .find(|(_, m)| *m)
             .map(|(id, _)| id.as_str());
-        let d = described(&descr, main_id)?;
+        let mut d = described(&descr, main_id)?;
+        let mut added_warning = None;
+        match report::read_added_attributes(answer, d.attributes.len()) {
+            Ok(added) => d.attributes.extend(added),
+            Err(e) => {
+                added_warning = Some(format!("the attributes the form added are not read: {e}"))
+            }
+        }
         let st = state_of(answer, QUERY, &opened.properties, &d, &types)?;
         let (methods, client_id) = read_methods(answer)?;
         let ids = parse_form_module_ids(answer).ok();
         let module_name = ids.as_ref().map(|i| i.module_name.clone());
-        let mut warnings = Vec::new();
+        let module = ids.as_ref().map(|i| FormModule {
+            name: i.module_name.clone(),
+            context: i.context.to_string(),
+            without_context: i.without_context.as_ref().map(ModuleId::to_string),
+        });
+        let mut warnings: Vec<String> = added_warning.into_iter().collect();
         let names = read_commands(answer)?;
         let needs_client = names.iter().any(|(_, h)| match h.as_slice() {
             [one] => find_method(&methods, one).is_none(),
@@ -2034,11 +2276,14 @@ impl<R: RandomSource> Session<R> {
             _ => None,
         };
         let client_text = client.as_ref().map(|b| xml::plain_text(b));
-        let commands = commands_of(answer, &methods, client_text.as_deref())?;
         let wo = ids.as_ref().and_then(|i| i.without_context.clone());
+        let mut whole_module = wo.is_none();
         let full_text = match (&client_text, wo.filter(|_| with_wo)) {
             (Some(ctx), Some(id)) => match self.module_source(&id) {
-                Ok(s) => Some(merge_parts(ctx, &xml::plain_text(&s.text))),
+                Ok(s) => {
+                    whole_module = true;
+                    Some(merge_parts(ctx, &xml::plain_text(&s.text)))
+                }
                 Err(e) => {
                     warnings.push(format!(
                         "the out-of-context part of the form module was not read: {e}"
@@ -2048,9 +2293,6 @@ impl<R: RandomSource> Session<R> {
             },
             (ctx, _) => ctx.clone(),
         };
-        if let Some((r, attr)) = reference.zip(st.attrs.iter().find(|a| a.main)) {
-            check_reference(r, attr)?;
-        }
         let modules = match modules::parse_defs(defs) {
             Ok(m) => m,
             Err(e) => {
@@ -2060,6 +2302,18 @@ impl<R: RandomSource> Session<R> {
                 Vec::new()
             }
         };
+        let mut common_texts = calls::CommonTexts::default();
+        let commands = {
+            let mut fetch = |id: &ModuleId| self.client_module_text(id);
+            let mut commons = calls::Commons::new(&modules, &mut common_texts, &mut fetch);
+            let commands =
+                commands_with(answer, &methods, full_text.as_deref(), Some(&mut commons))?;
+            warnings.append(&mut commons.warnings);
+            commands
+        };
+        if let Some((r, attr)) = reference.zip(st.attrs.iter().find(|a| a.main)) {
+            check_reference(r, attr)?;
+        }
         let view = FormView {
             form_id: form.id.clone(),
             names: form.names.clone(),
@@ -2069,6 +2323,7 @@ impl<R: RandomSource> Session<R> {
             methods,
             commands,
             warnings,
+            module,
             ..FormView::default()
         };
         let lists = crate::dlist::form_portions(answer, &crate::dlist::TypeIndex::new(&types));
@@ -2087,6 +2342,8 @@ impl<R: RandomSource> Session<R> {
             types,
             has_module: client_id.is_some(),
             client_text: full_text,
+            whole_module,
+            common_texts,
             module_name,
             modules,
             items: None,
@@ -2095,6 +2352,8 @@ impl<R: RandomSource> Session<R> {
             lists,
             defs: defs.to_vec(),
             events: None,
+            sheet_answers: Vec::new(),
+            states: Vec::new(),
             view,
         })
     }
@@ -2222,6 +2481,12 @@ impl<R: RandomSource> Session<R> {
                     Ok(c) => c,
                     Err(e) => return CallOutcome::Unknown(e.to_string()),
                 };
+                if changed.iter().any(|c| matches!(c, Changed::Sheet { .. })) {
+                    run.sheet_answers.push(decoded.clone());
+                }
+                if method.place == MethodPlace::Server {
+                    run.states = report::read_states(&decoded);
+                }
                 if method.place == MethodPlace::Server {
                     let text = xml::value_text(&decoded);
                     if let Err(e) = run.st.apply(&text, d, types, warnings) {
@@ -2235,7 +2500,7 @@ impl<R: RandomSource> Session<R> {
             }
             Ok(Answer::Failed { reason, text }) => {
                 let changed = if method.place == MethodPlace::Server {
-                    match self.synch(&run.form.remote_key, d, types) {
+                    match self.synch(&run.form.remote_key, run.st.desc, d, types) {
                         Ok(mut after) => {
                             let changed = diff(&run.st.attrs, &after.attrs);
                             if after.dd.is_none() {
@@ -2266,6 +2531,7 @@ impl<R: RandomSource> Session<R> {
     fn synch(
         &mut self,
         key: &str,
+        desc: u64,
         d: &Described,
         types: &[MdType],
     ) -> Result<FormState, SessionError> {
@@ -2283,6 +2549,7 @@ impl<R: RandomSource> Session<R> {
         let mut st = state_of(&answer, SYNCH, &[], d, types)?;
         st.apply(&xml::value_text(&answer), d, types, &mut Vec::new())?;
         (st.sin, st.seq) = synch_counters(&answer)?;
+        st.desc = st.desc.max(desc);
         Ok(st)
     }
 }

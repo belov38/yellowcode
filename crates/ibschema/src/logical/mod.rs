@@ -1,7 +1,10 @@
 mod binary;
+mod locate;
 mod managed;
 mod text;
 mod tree;
+
+pub use locate::node_path;
 
 pub const VAR: u32 = 0x8000_0000;
 

@@ -77,6 +77,18 @@ pub fn object_presentation(
     o: &ObjectInstance,
 ) -> CallResult<Str> {
     let (obj, _, row) = o.presentation_parts();
+    let def = app.model().obj(obj);
+    if matches!(def.kind, ObjKind::DataProcessor | ObjKind::Report) {
+        let lang = ex.script_variant();
+        let object = if lang == bsl_vm::Lang::Ru {
+            "Объект"
+        } else {
+            "Object"
+        };
+        return Ok(Str::from(
+            format!("{}{object}.{}", def.kind.name(lang), def.name).as_str(),
+        ));
+    }
     present_row(ex, app, obj, None, &row)
 }
 

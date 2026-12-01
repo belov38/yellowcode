@@ -96,6 +96,7 @@ impl ManagedConfiguration {
         .install_configuration(&entries, &index, &predefined, keep_source)?
         .install_configdump(&entries, &index, &settings, keep_source)?
         .load_schedules(&entries, &index, keep_source)?
+        .load_aggregates(&entries, keep_source)?
         .load_exchange_content(&entries, &index, keep_source)?
         .load_styles(&entries, &index, &predefined, keep_source)?
         .load_binary_parts(&entries, &index, keep_source)?;

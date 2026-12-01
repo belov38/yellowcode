@@ -42,19 +42,19 @@ pub(crate) fn auto_plans(app: &Application, obj: ObjId) -> Vec<ObjId> {
         .collect()
 }
 
-fn is_this_node(cell: Option<&FieldValue>) -> bool {
+pub(crate) fn is_this_node(cell: Option<&FieldValue>) -> bool {
     matches!(cell, Some(FieldValue::Uuid(u)) if !u.is_nil())
 }
 
-struct NodeTable {
-    table: TableId,
-    number: u32,
-    id: usize,
-    predefined: usize,
+pub(crate) struct NodeTable {
+    pub(crate) table: TableId,
+    pub(crate) number: u32,
+    pub(crate) id: usize,
+    pub(crate) predefined: usize,
 }
 
 impl NodeTable {
-    fn of(app: &Application, plan: ObjId) -> Result<NodeTable, HostError> {
+    pub(crate) fn of(app: &Application, plan: ObjId) -> Result<NodeTable, HostError> {
         let st = app
             .model()
             .storage_of(plan)
@@ -99,10 +99,10 @@ impl NodeTable {
 }
 
 pub(crate) struct ChangeTable<'a> {
-    table: TableId,
-    ti: &'a TableInfo,
-    node: usize,
-    msg: usize,
+    pub(crate) table: TableId,
+    pub(crate) ti: &'a TableInfo,
+    pub(crate) node: usize,
+    pub(crate) msg: usize,
     by_key: IndexId,
     key_fields: &'a [FieldId],
 }
@@ -153,7 +153,9 @@ impl<'a> ChangeTable<'a> {
         }))
     }
 
-    fn key_columns(&self) -> impl Iterator<Item = (usize, &'a ibschema::storage::FieldInfo)> + '_ {
+    pub(crate) fn key_columns(
+        &self,
+    ) -> impl Iterator<Item = (usize, &'a ibschema::storage::FieldInfo)> + '_ {
         self.ti
             .fields
             .iter()
@@ -412,7 +414,7 @@ impl<'a> Registration<'a> {
     }
 }
 
-fn node_arg(
+pub(crate) fn node_arg(
     ex: &mut Execution,
     app: &Application,
     method: &str,
@@ -658,7 +660,7 @@ pub(crate) fn manager_call(
         return Err(refusal(&format!("{method}: без данных")).into());
     }
     if !register && matches!(data, Value::Number(_)) {
-        return Err(refusal(&format!("{method}: номер сообщения")).into());
+        return crate::exchange_msg::delete_numbered(ex, app, plan, node, &data);
     }
     let (obj, key) = data_arg(app, method, register, plan, &data)?;
     let changes = ChangeTable::of(app, obj)?

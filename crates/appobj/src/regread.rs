@@ -101,7 +101,7 @@ pub(crate) fn manager_call(
     args: &[Arg],
 ) -> CallResult<Value> {
     if app.model().obj(obj).kind == ObjKind::AccumulationRegister && crate::aggregates::serves(ru) {
-        return crate::aggregates::manager_call(ex, app, obj, ru);
+        return crate::aggregates::manager_call(ex, app, obj, ru, args);
     }
     let reg = Reg::new(app, obj, ru);
     read_right(ex, app, &reg, ru)?;
@@ -218,6 +218,12 @@ impl<'a> Reg<'a> {
             _ => return Err(self.refuse("вид объекта").into()),
         };
         let full = format!("{}.{}", md.as_str(), self.def.name);
+        let transparent = |ca: &md_model::MdObject| {
+            self.def.kind == ObjKind::InformationRegister
+                && crate::recordset::text(ca, "DataSeparation") == Some("Separate")
+                && crate::recordset::text(ca, "SeparatedDataUse")
+                    != Some("IndependentlyAndSimultaneously")
+        };
         let common = self
             .app
             .model()
@@ -225,7 +231,7 @@ impl<'a> Reg<'a> {
             .objects
             .iter()
             .filter(|o| o.kind == MdKind::CommonAttribute)
-            .any(|ca| applies(ca, &full));
+            .any(|ca| applies(ca, &full) && !transparent(ca));
         if common {
             return Err(self.refuse("общий реквизит").into());
         }

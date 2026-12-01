@@ -67,6 +67,8 @@ pub enum ReportError {
          implemented"
     )]
     RecipeDrillDown,
+    #[error("{}", client_no_document(states))]
+    ClientNoDocument { states: Vec<String> },
     #[error(
         "the form gave no spreadsheet document: «Сформировать» of this form is code of the configuration, and under \
          YELLOWCODE_READONLY its client code is not followed (its calls are server methods of the form, as those of \
@@ -84,6 +86,21 @@ pub enum ReportError {
         field: &'static str,
         value: String,
     },
+}
+
+fn client_no_document(states: &[String]) -> String {
+    let mut out = "the client code of the form generated no document: its calls changed no spreadsheet document \
+                   (the client run shows its calls)"
+        .to_string();
+    let shown: Vec<&str> = states
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !shown.is_empty() {
+        out.push_str(&format!("; the form shows: {}", shown.join("; ")));
+    }
+    out
 }
 
 fn recipe_no_document(start: &str, refused: bool, states: &[String]) -> String {
@@ -116,6 +133,21 @@ pub struct OpenedForm {
     prms: Option<String>,
     dd: Option<String>,
     namespaces: Vec<(String, String)>,
+}
+
+impl OpenedForm {
+    pub(crate) fn none() -> OpenedForm {
+        OpenedForm {
+            id: String::new(),
+            fid: String::new(),
+            remote_key: String::new(),
+            fover: None,
+            names: Vec::new(),
+            prms: None,
+            dd: None,
+            namespaces: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

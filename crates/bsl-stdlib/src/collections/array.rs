@@ -446,6 +446,14 @@ pub(crate) fn new_fixed_array(items: Vec<Value>) -> Value {
     Array::new_value(items, true)
 }
 
+pub fn new_fixed_array_of(items: Vec<Value>) -> Value {
+    new_fixed_array(items)
+}
+
+pub fn is_fixed_array(v: &Value) -> bool {
+    Array::of(v).is_some_and(|a| a.fixed)
+}
+
 pub fn array_items(v: &Value) -> Option<Vec<Value>> {
     Array::of(v).map(Array::items)
 }

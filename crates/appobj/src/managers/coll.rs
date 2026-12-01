@@ -99,11 +99,26 @@ impl HostObject for CollMgr {
         let platform = platform_catalog::catalog();
         let (_, ru, en) = member_name(platform, self.tidx, m).unwrap_or((false, "", ""));
         match (ru, self.kind) {
+            ("СоздатьНабор", ObjKind::Constant) => {
+                return super::constants::ConstSet::create(ex, &self.app, args);
+            }
             ("ЗарегистрироватьИзменения", ObjKind::ExchangePlan) => {
                 return crate::changes::manager_call(ex, &self.app, true, args);
             }
             ("УдалитьРегистрациюИзменений", ObjKind::ExchangePlan) => {
                 return crate::changes::manager_call(ex, &self.app, false, args);
+            }
+            ("СоздатьЗаписьСообщения", ObjKind::ExchangePlan) => {
+                return crate::exchange_msg::create_writer(&self.app);
+            }
+            ("СоздатьЧтениеСообщения", ObjKind::ExchangePlan) => {
+                return crate::exchange_msg::create_reader(&self.app);
+            }
+            ("ВыбратьИзменения", ObjKind::ExchangePlan) => {
+                return crate::exchange_msg::select_changes(ex, &self.app, args);
+            }
+            ("ЗаписатьИзменения", ObjKind::ExchangePlan) => {
+                return crate::exchange_msg::write_changes(ex, &self.app, args);
             }
             _ => {}
         }

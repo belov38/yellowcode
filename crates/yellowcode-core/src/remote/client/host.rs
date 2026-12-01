@@ -58,6 +58,27 @@ impl ClientHost {
         ex: &mut Execution,
         m: &CommonModule,
     ) -> Result<Arc<CompiledModule>, Exception> {
+        let known = host_data(ex).and_then(|d| {
+            d.compiled
+                .iter()
+                .find(|(c, _)| fold_name(c) == fold_name(&m.code))
+                .map(|(_, c)| c.clone())
+        });
+        if let Some(c) = known {
+            return Ok(c);
+        }
+        let compiled = self.compile_text(ex, m)?;
+        if let Some(d) = host_data(ex) {
+            d.compiled.push((m.code.clone(), compiled.clone()));
+        }
+        Ok(compiled)
+    }
+
+    fn compile_text(
+        &self,
+        ex: &mut Execution,
+        m: &CommonModule,
+    ) -> Result<Arc<CompiledModule>, Exception> {
         let Some(bridge) = Self::bridge(ex) else {
             return Err(stop(ex, "the client code runs without its session", false));
         };
@@ -76,6 +97,7 @@ impl ClientHost {
             kind: ModuleKind::Common(CommonFlags {
                 client_managed: true,
                 global: m.global,
+                reuse: m.reuse,
                 ..CommonFlags::default()
             }),
             context: ExecContext::ThinClient,
@@ -121,6 +143,16 @@ impl AppHost for ClientHost {
             GuardedOp::File => Err(super::ui::files_refused(ex)),
             _ => Ok(()),
         }
+    }
+
+    fn application_variable(
+        &self,
+        ex: &mut Execution,
+        var: &bsl_compiler::ApplicationVariable,
+    ) -> Result<Option<bsl_vm::Place>, Exception> {
+        Ok(host_data(ex)
+            .and_then(|d| d.app.as_ref())
+            .and_then(|i| i.export_var(&var.name)))
     }
 
     fn global_value(&self, ex: &mut Execution, g: &AppGlobal) -> Result<VmValue, Exception> {
@@ -204,6 +236,10 @@ impl AppHost for ClientHost {
             let t = format!("{name} is not a server method of the form");
             return Err(stop(ex, &t, false));
         };
+        let planners = match method.place {
+            MethodPlace::Server => super::planner::changes(ex, &bridge, k)?,
+            MethodPlace::ServerWithoutContext => Vec::new(),
+        };
         let called = {
             let mut b = bridge.borrow_mut();
             let b = &mut *b;
@@ -211,7 +247,8 @@ impl AppHost for ClientHost {
             let mut event = None;
             let r = match b.form_parts(k) {
                 Some((session, run, pending)) => {
-                    let change = super::pending_change(pending, method.place);
+                    let mut change = super::pending_change(pending, method.place);
+                    change.set.extend(planners);
                     let r = session.form_method_call(run, &change, &method, &params, command, true);
                     if r.is_ok() && method.place == MethodPlace::Server {
                         pending.clear();
@@ -249,7 +286,7 @@ impl AppHost for ClientHost {
                 ))
             }
             Ok(CallOutcome::Done { ret, .. }) => Ok(match ret {
-                Some(Cell::Value(v)) => to_vm(&v, ty),
+                Some(Cell::Value(v)) => to_vm(ex, &v, ty),
                 Some(Cell::Raw(_)) => super::values::server_value(ty, None, "значение"),
                 None => VmValue::Undefined,
             }),
@@ -257,6 +294,21 @@ impl AppHost for ClientHost {
             Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true)),
         }
     }
+}
+
+fn reused(
+    ex: &mut Execution,
+    module: &str,
+    method: &str,
+    params: &[Value],
+) -> Option<Option<Value>> {
+    let d = host_data(ex)?;
+    d.server_reuse
+        .iter()
+        .find(|(m, f, p, _)| {
+            fold_name(m) == fold_name(module) && fold_name(f) == fold_name(method) && p == params
+        })
+        .map(|(_, _, _, r)| r.clone())
 }
 
 struct ServerModuleValue {
@@ -343,12 +395,18 @@ impl HostObject for ServerModuleValue {
         let what = format!("{}.{name}", self.module.code);
         let params = params_of(ex, args, &what)?;
         flush_messages(ex);
+        let ty = ClientHost::server_type(ex);
+        let session_reuse = self.module.reuse == bsl_compiler::Reuse::DuringSession;
+        if session_reuse && let Some(ret) = reused(ex, &self.module.code, &name, &params) {
+            return Ok(ret
+                .as_ref()
+                .map_or(VmValue::Undefined, |v| to_vm(ex, v, ty)));
+        }
         let bridge = self.shared().map_err(|e| HostError::text(&e, &e))?;
         let r = bridge
             .borrow_mut()
             .session
             .server_module_call(&self.module.id, &name, &params);
-        let ty = ClientHost::server_type(ex);
         let event = |ret: Option<Value>, failed: Option<String>| ClientEvent::Module {
             module: self.module.code.clone(),
             method: name.clone(),
@@ -361,15 +419,26 @@ impl HostObject for ServerModuleValue {
                     .borrow_mut()
                     .events
                     .push(event(values.ret.clone(), None));
-                for (a, v) in args.iter().zip(&values.params) {
+                if session_reuse && let Some(d) = host_data(ex) {
+                    d.server_reuse.push((
+                        self.module.code.clone(),
+                        name.clone(),
+                        params.clone(),
+                        values.ret.clone(),
+                    ));
+                }
+                for (i, (a, v)) in args.iter().zip(&values.params).enumerate() {
+                    if values.not_returned.contains(&i) {
+                        continue;
+                    }
                     if let Arg::Place(p) = a {
-                        p.clone().set(ex, to_vm(v, ty))?;
+                        p.clone().set(ex, to_vm(ex, v, ty))?;
                     }
                 }
                 Ok(values
                     .ret
                     .as_ref()
-                    .map_or(VmValue::Undefined, |v| to_vm(v, ty)))
+                    .map_or(VmValue::Undefined, |v| to_vm(ex, v, ty)))
             }
             Err(SessionError::Sent { error, .. }) => {
                 Err(CallError::Exc(stop(ex, &format!("{what}: {error}"), true)))

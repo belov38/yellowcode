@@ -1,5 +1,6 @@
-use super::color::{Color, ColorKind};
+use super::color::{Color, ColorKind, web_hex};
 use super::font::font_data;
+use super::style;
 use super::{NS_UI, SharedOf, data_text, types};
 use crate::bind::{arg_value, value_mismatch};
 use crate::collections::{ctor_not_implemented, not_implemented};
@@ -128,14 +129,23 @@ fn hex(r: u8, g: u8, b: u8) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-fn text_color_tag(v: &Value) -> Option<String> {
+fn style_ref(ex: &Execution, kind: &ColorKind) -> Option<String> {
+    match kind {
+        ColorKind::Style { id, .. } => id.map(|id| id.to_string()),
+        ColorKind::Item(k) => style::item_uuid(ex, *k).map(|u| format!("0:{u}")),
+        _ => None,
+    }
+}
+
+fn text_color_tag(ex: &Execution, v: &Value) -> Option<String> {
     let c = v.as_object()?.as_any().downcast_ref::<Color>()?;
     match &c.kind {
         ColorKind::Abs(r, g, b) => Some(format!("color {}", hex(*r, *g, *b))),
         ColorKind::Auto => Some("color #000000".to_string()),
-        ColorKind::Web("Red") => Some("color #ff0000".to_string()),
-        ColorKind::Style { id: Some(-3), .. } => Some("colorstyle -3".to_string()),
-        _ => None,
+        ColorKind::Web(n) => web_hex(n).map(|h| format!("color #{h:06x}")),
+        k @ ColorKind::Style { .. } => Some(format!("colorstyle {}", style_ref(ex, k)?)),
+        k @ ColorKind::Item(_) => Some(format!("colorstyle {}", style_ref(ex, k)?)),
+        ColorKind::Palette(_) => None,
     }
 }
 
@@ -143,6 +153,7 @@ fn back_color_tag(v: &Value) -> Option<String> {
     let c = v.as_object()?.as_any().downcast_ref::<Color>()?;
     match &c.kind {
         ColorKind::Abs(r, g, b) => Some(format!("bgcolor {}", hex(*r, *g, *b))),
+        ColorKind::Style { id: Some(id), .. } => Some(format!("bgcolorstyle {id}")),
         _ => None,
     }
 }
@@ -192,14 +203,14 @@ fn described_form(ex: &mut Execution, vals: &[Value]) -> CallResult<Value> {
     let mut tags: Vec<String> = Vec::new();
     let mut kinds: Vec<char> = Vec::new();
     if let Some(f) = font_data(&font) {
-        let Some(font_tags) = f.formatted_tags() else {
+        let Some(font_tags) = f.formatted_tags(ex) else {
             return Err(unsupported());
         };
         tags.extend(font_tags);
         kinds.push('f');
     }
     if !matches!(color, Value::Undefined) {
-        tags.push(text_color_tag(&color).ok_or_else(unsupported)?);
+        tags.push(text_color_tag(ex, &color).ok_or_else(unsupported)?);
         kinds.push('c');
     }
     if !matches!(back, Value::Undefined) {

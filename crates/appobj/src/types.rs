@@ -234,6 +234,7 @@ pub struct AppTypes {
     origin: HashMap<TypeId, Origin>,
     managers: HashMap<ObjKind, TypeId>,
     criteria: HashMap<String, TypeId>,
+    storages: HashMap<String, TypeId>,
     xdto: HashMap<TypeId, XdtoName>,
     pub diagnostics: Vec<String>,
 }
@@ -244,6 +245,7 @@ impl AppTypes {
             && self.by_tab == other.by_tab
             && self.managers == other.managers
             && self.criteria == other.criteria
+            && self.storages == other.storages
     }
 }
 
@@ -475,6 +477,7 @@ impl AppTypes {
             r.tabular(def, mds.get(&def.md).copied(), &model.lang_code);
         }
         r.criteria(model, &tpl);
+        r.storages(model, &tpl);
         for kind in KINDS {
             let name = format!("{}Менеджер", kind.collection(Lang::Ru));
             if let Some(t) = catalog.find_type(&name) {
@@ -500,6 +503,10 @@ impl AppTypes {
         self.criteria.get(name).copied()
     }
 
+    pub fn storage_manager(&self, name: &str) -> Option<TypeId> {
+        self.storages.get(name).copied()
+    }
+
     pub fn collection_manager(&self, kind: ObjKind) -> Option<TypeId> {
         self.managers.get(&kind).copied()
     }
@@ -516,21 +523,51 @@ impl AppTypes {
 
 impl Registrar<'_> {
     fn criteria(&mut self, model: &AppModel, tpl: &HashMap<String, TypeIdx>) {
-        let Some(template) = tpl.get(&fold_name("FilterCriterionManager")).copied() else {
-            return;
+        let found = self.kind_managers(
+            model,
+            tpl,
+            md_model::MdKind::FilterCriterion,
+            "FilterCriterionManager",
+            ("Критерий отбора менеджер", "Filter criterion manager"),
+        );
+        self.out.criteria = found;
+    }
+
+    fn storages(&mut self, model: &AppModel, tpl: &HashMap<String, TypeIdx>) {
+        let found = self.kind_managers(
+            model,
+            tpl,
+            md_model::MdKind::SettingsStorage,
+            "SettingsStorageManager",
+            ("Хранилище настроек менеджер", "Settings storage manager"),
+        );
+        self.out.storages = found;
+    }
+
+    fn kind_managers(
+        &mut self,
+        model: &AppModel,
+        tpl: &HashMap<String, TypeIdx>,
+        kind: md_model::MdKind,
+        template: &str,
+        prefix: (&str, &str),
+    ) -> HashMap<String, TypeId> {
+        let mut found = HashMap::new();
+        let Some(template) = tpl.get(&fold_name(template)).copied() else {
+            return found;
         };
         let ti = platform_catalog::catalog().type_info(template);
         let stem = |n: &str| n.split_once(".<").map_or(n, |s| s.0).to_string();
         let stems = (stem(&ti.name_ru), stem(&ti.name_en));
         let all = model.config.objects.iter();
-        for o in all.filter(|o| o.kind == md_model::MdKind::FilterCriterion) {
+        for o in all.filter(|o| o.kind == kind) {
             let Some(g) = o.generated_types.iter().find(|g| g.category == "Manager") else {
                 continue;
             };
             let name = synonym(&o.synonym, &o.name, &model.lang_code);
             let pres = (
-                format!("Критерий отбора менеджер: {name}"),
-                format!("Filter criterion manager: {name}"),
+                format!("{}: {name}", prefix.0),
+                format!("{}: {name}", prefix.1),
             );
             let ty = info(
                 stems.clone(),
@@ -550,8 +587,9 @@ impl Registrar<'_> {
             self.seen.insert(ru);
             self.seen.insert(en);
             let id = self.reg.register_app_type(ty);
-            self.out.criteria.insert(o.name.clone(), id);
+            found.insert(o.name.clone(), id);
         }
+        found
     }
 
     fn tabular(&mut self, def: &ObjDef, md: Option<&MdObject>, code: &str) {

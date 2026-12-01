@@ -81,6 +81,7 @@ impl Command {
                 remote::Command::Report {
                     login: _,
                     form: _,
+                    reference: _,
                     report: _,
                     call,
                     params: _,
@@ -100,6 +101,7 @@ impl Command {
                     details: _,
                     attribute: _,
                     format: _,
+                    client_start: _,
                     no_client_code: _,
                 } => change_if(
                     call.is_some() || init.is_set() || !before.is_empty() || variant.is_some(),
@@ -150,12 +152,17 @@ impl Command {
                     login: _,
                     init,
                     form: _,
+                    ext_proc: _,
                     reference: _,
                     set: _,
                     set_json: _,
                     delete_rows: _,
                     clear_tables: _,
                     command,
+                    event,
+                    page: _,
+                    text: _,
+                    no_documents: _,
                     call,
                     params: _,
                     params_json: _,
@@ -166,12 +173,19 @@ impl Command {
                     json: _,
                     no_presentations: _,
                     idle: _,
+                    client_start,
                     idle_horizon: _,
                     timeout: _,
                     max_idle_runs: _,
                     max_callbacks: _,
                     order: _,
-                } => change_if(!command.is_empty() || !call.is_empty() || init.is_set()),
+                } => change_if(
+                    !command.is_empty()
+                        || !event.is_empty()
+                        || !call.is_empty()
+                        || init.is_set()
+                        || *client_start == remote::StartArg::On,
+                ),
                 remote::Command::Cf {
                     server: _,
                     out: _,
@@ -198,6 +212,7 @@ impl Command {
                     dump_timeout: _,
                     json: _,
                 } => change_if(*force),
+                remote::Command::Eventlog { .. } => Effect::Read,
             },
         }
     }

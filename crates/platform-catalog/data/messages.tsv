@@ -241,6 +241,14 @@ ext:IDS_ERROR_COUNT_CANNOT_BE_NEGATIVE	Количество или размер 
 ext:IDS_ERROR_INTEGER_RANGE_MISMATCH	Недопустимое значение числа	Invalid number value
 ext:IDS_ERR_FILEINFO	Ошибка доступа к файлу: 	Error accessing file: 
 ext:IDS_ERR_FORMAT_STRING	Ошибка в форматной строке	Error in the format string
+ext:IDS_EXT_ERR_DECLENSION_BY_NUMBER_NUMERAL_PRESENTATION_UNACCEPTABLE_WITH_NUMERAL_TYPE	Переданные значения параметров "%s" и "%s" не могут использоваться вместе	Passed parameter values "%s" and "%s" cannot be combined
+ext:IDS_EXT_ERR_DECLENSION_BY_NUMBER_NUMERAL_UNACCEPTABLE_WITH_NUMERAL_TYPE	Переданное число не может быть порядковым числительным	The passed number cannot be ordinal
+ext:IDS_EXT_ERR_DECLENSION_BY_NUMBER_UNITS_ORDER	Число разрядов дробной части, указанное в параметре "%s", не может иметь переданное значение	Number of fractional parts digits, indicated in the "%s" parameter, cannot take the passed value
+ext:IDS_EXT_ERR_DECLENSION_BY_NUMBER_UNIT_UNACCEPTABLE_WITH_NUMERAL	Переданная единица измерения не может употребляться с переданным числом	The passed unit of measure cannot complement the passed number
+ext:IDS_EXT_ERR_DECLENSION_BY_NUMBER_UNIT_UNACCEPTABLE_WITH_SEQUENCE	Переданная единица измерения не может употребляться с переданным словосочетанием	The passed unit of measure cannot complement the passed phrase
+ext:IDS_EXT_ERR_DECLENSION_PARAM	Ошибка в переданном параметре	Invalid passed parameter
+ext:IDS_EXT_ERR_DECLENSION_VALUE	Значение параметра "%s" не поддерживается	The "%s" parameter value is not supported.
+ext:IDS_EXT_ERR_RANDOM_NUMBERS_PARAMETER_MISMATCH	Значение поля "%s" должно быть целым числом в диапазоне от 0 до 4294967295	The value of field "%s" must be an integer from 0 to 4294967295
 ext:IDS_FILE_NOT_FOUND_EXCEPTION	Файл не найден	The file is not found
 ext:IDS_RTE_COPYFILE_ERROR	Ошибка копирования файлов	Error copying files
 ext:IDS_RTE_DELETEFILES_ERROR	Ошибка удаления файлов	Error deleting files

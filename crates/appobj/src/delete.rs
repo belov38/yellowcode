@@ -1087,7 +1087,7 @@ pub(crate) fn set_mark_document(
         return Err(refuse(def, op, "новый документ").into());
     }
     if inst.loading() {
-        return Err(refuse(def, op, "ОбменДанными.Загрузка документа").into());
+        return Err(crate::write::load_mode_error().into());
     }
     if inst.state.borrow().modified.get() {
         return Err(refuse(def, op, "объект модифицирован").into());

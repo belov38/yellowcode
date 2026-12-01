@@ -297,6 +297,9 @@ impl AppNamesImpl {
         }
         for (o, obj) in cfg.objects.iter().enumerate() {
             let (kind, prefix, suffix) = match obj.kind {
+                MdKind::SettingsStorage => {
+                    (ModuleKind::Manager, "ХранилищеНастроек", "МодульМенеджера")
+                }
                 MdKind::HTTPService => (ModuleKind::HttpService, "HTTPСервис", "Модуль"),
                 MdKind::WebService => (ModuleKind::WebService, "WebСервис", "Модуль"),
                 MdKind::IntegrationService => {
@@ -305,10 +308,10 @@ impl AppNamesImpl {
                 MdKind::CommonCommand => (ModuleKind::Command, "ОбщаяКоманда", "МодульКоманды"),
                 _ => continue,
             };
-            let want = if obj.kind == MdKind::CommonCommand {
-                md_model::ModuleKind::CommandModule
-            } else {
-                md_model::ModuleKind::Module
+            let want = match obj.kind {
+                MdKind::CommonCommand => md_model::ModuleKind::CommandModule,
+                MdKind::SettingsStorage => md_model::ModuleKind::ManagerModule,
+                _ => md_model::ModuleKind::Module,
             };
             if let Some(mi) = obj.modules.iter().position(|m| m.kind == want) {
                 listed.push(Listed {
@@ -632,6 +635,20 @@ impl AppNamesImpl {
             return None;
         };
         let ctx = module_word(&fold_name(tail))?;
+        if ctx == CtxKind::Manager
+            && matches!(
+                fold_name(word).as_str(),
+                "хранилищенастроек" | "settingsstorage"
+            )
+        {
+            return Some(ModuleCtx {
+                kind: ctx,
+                template: self.template_members("ХранилищеНастроекМенеджер"),
+                own: HashSet::new(),
+                common_attrs: false,
+                extension: Arc::default(),
+            });
+        }
         let kind = ObjKind::from_word(word).filter(|k| ru_word(*k).is_some())?;
         let ru = kind.name(Lang::Ru);
         let (template, common_attrs) = match ctx {

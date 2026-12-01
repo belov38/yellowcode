@@ -20,12 +20,14 @@ pub(crate) use value_list::ValueList;
 pub use value_list::{new_value_list, value_list_items};
 
 pub(crate) use array::new_fixed_array;
-pub use array::{array_items, new_array};
+pub use array::{array_items, is_fixed_array, new_array, new_fixed_array_of};
 pub(crate) use codec::codecs;
-pub use structure::{new_structure, structure_fields, structure_get};
+pub use structure::{
+    is_fixed_structure, new_fixed_structure_of, new_structure, structure_fields, structure_get,
+};
 pub(crate) use xdto::xdto_codecs;
 
-pub use map::{map_pairs, map_put, new_fixed_map, new_map};
+pub use map::{is_fixed_map, map_pairs, map_put, new_fixed_map, new_map, new_map_of};
 pub(crate) use pair::KeyValue;
 pub(crate) use structure::is_name;
 pub(crate) use structure::{copy_number, copy_value};

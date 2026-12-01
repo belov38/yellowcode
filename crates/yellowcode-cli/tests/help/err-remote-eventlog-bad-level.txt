@@ -1,0 +1,6 @@
+exit 2
+--- stdout
+--- stderr
+error: invalid value 'Bad' for '--level <УРОВЕНЬ>': not a level of the event log: "Bad" (error, warning, information, note)
+
+For more information, try '--help'.

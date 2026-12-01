@@ -6,7 +6,7 @@ use crate::session::call_ctx;
 use bsl_prim::fold_name;
 use bsl_vm::{
     Arg, CallError, CallResult, Category, CategorySet, Cause, ErrorInfo, Exception, Execution,
-    HostError, ModuleInstanceRef, Place, UserMessage, Value,
+    HostError, ModuleInstanceRef, Place, Value,
 };
 use md_model::ScriptVariant;
 use platform_catalog::messages::Lang;
@@ -229,6 +229,13 @@ pub(crate) fn subscription_handlers(
         .collect()
 }
 
+fn platform(s: &crate::model::SubscriptionDef) -> impl Iterator<Item = &str> {
+    s.source.atoms.iter().filter_map(|a| match a {
+        TypeAtom::Platform(q) => Some(q.as_str()),
+        _ => None,
+    })
+}
+
 fn subscribed(
     app: &Application,
     def: &ObjDef,
@@ -236,23 +243,27 @@ fn subscribed(
     event: Event,
 ) -> Vec<(String, String)> {
     let kind_word = format!("cfg:{}{category}", def.kind.name(Lang::En));
-    app.model()
-        .subscriptions
-        .iter()
-        .filter(|s| {
-            s.event == event.names().1
-                && s.source.atoms.iter().any(|a| match a {
-                    TypeAtom::Platform(q) => {
-                        q == &kind_word
-                            || q.strip_prefix(kind_word.as_str())
-                                .and_then(|rest| rest.strip_prefix('.'))
-                                .is_some_and(|name| fold_name(name) == fold_name(&def.name))
-                    }
-                    _ => false,
-                })
-        })
+    let named = |q: &str| {
+        q.strip_prefix(kind_word.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|name| fold_name(name) == fold_name(&def.name))
+    };
+    let of_event = || {
+        app.model()
+            .subscriptions
+            .iter()
+            .filter(|s| s.event == event.names().1)
+    };
+    let mut out: Vec<(String, String)> = of_event()
+        .filter(|s| platform(s).any(named))
         .map(|s| s.handler.clone())
-        .collect()
+        .collect();
+    out.extend(
+        of_event()
+            .filter(|s| !platform(s).any(named) && platform(s).any(|q| q == kind_word))
+            .map(|s| s.handler.clone()),
+    );
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -392,6 +403,7 @@ fn fewer_fill_parameters(
 struct Level {
     weight: u32,
     privileged: bool,
+    flag: bool,
 }
 
 fn call(
@@ -404,13 +416,15 @@ fn call(
     level: Level,
 ) -> CallResult<()> {
     pad_missing(module, name, &mut args);
-    let frame = HandlerFrame::enter(ex);
+    let frame = level.flag.then(|| HandlerFrame::enter(ex));
     let outcome = if level.privileged {
         ex.call_privileged_weighted(module, name, &mut args, level.weight)
     } else {
         ex.call_weighted(module, name, &mut args, level.weight)
     };
-    frame.leave(ex);
+    if let Some(frame) = frame {
+        frame.leave(ex);
+    }
     match outcome {
         Ok(_) => Ok(()),
         Err(Exception::Catchable(info)) => Err(handler_failed(app, event, info).into()),
@@ -463,6 +477,7 @@ fn run_with(
             HostError::not_implemented(&name, &format!("{}: {why}", event.names().0)).into(),
         );
     }
+    let flag = owner.category != "ValueManager";
     let stopped = || {
         cancel
             .and_then(Place::temp_value)
@@ -483,6 +498,7 @@ fn run_with(
             Level {
                 weight: MODULE_WEIGHT,
                 privileged,
+                flag,
             },
         )?;
         if stopped() {
@@ -507,6 +523,7 @@ fn run_with(
             Level {
                 weight: SUBSCRIPTION_WEIGHT,
                 privileged,
+                flag,
             },
         )?;
     }
@@ -881,8 +898,8 @@ fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResu
             &format!("ПроверитьЗаполнение: реквизит {path}"),
         )
     };
-    let message = |ex: &mut Execution, text: String| {
-        ex.push_message(UserMessage { text, status: None });
+    let message = |ex: &mut Execution, text: String, field: String| {
+        crate::user_message::send(ex, text, field, String::new(), None);
     };
     let Some((section, column)) = path.split_once('.') else {
         if crate::read::field_index(def, path).is_none()
@@ -911,7 +928,7 @@ fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResu
         }
         let name = shown(app, &field.synonym, &field.name);
         let text = errors::render(keys::VALUE_NOT_FILLED, &[name.as_str()], ex.lang());
-        message(ex, text);
+        message(ex, text, field.name.clone());
         return Ok(false);
     };
     let t = crate::read::tabular_index(def, section).ok_or_else(unknown)?;
@@ -946,7 +963,7 @@ fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResu
             &[column_name.as_str(), row.as_str(), list_name.as_str()],
             ex.lang(),
         );
-        message(ex, text);
+        message(ex, text, format!("{}[{n}].{}", tab.name, column.name));
     }
     Ok(ok)
 }

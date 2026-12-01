@@ -1935,7 +1935,7 @@ impl<R: RandomSource> Session<R> {
                 &format!(
                     "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={conf}&rolesId={roles}\
 &iweb=16",
-                    form.form_id
+                    crate::object::form_id_query(&form.form_id)
                 ),
                 &h,
                 &[],

@@ -1,0 +1,963 @@
+use crate::Application;
+use crate::meta::{arg_value, member_name};
+use crate::read::{admit_data_read, internal, read_view, store_call_error};
+use crate::read_budget as budget;
+use crate::settings_desc::{Fields, as_description, new_description};
+use crate::txn::CallTxn;
+use bsl_prim::Str;
+use bsl_prim::fold_name;
+use bsl_vm::{
+    Arg, BslDate, CallError, CallResult, Execution, HostError, HostObject, MemberId, Registry,
+    TypeId, Value,
+};
+use ibschema::Numeric;
+use ibschema::fields::{FieldValue, encode};
+use ibschema::storage::{FieldId, TableId, TableInfo};
+use ibschema::store::StoreResult;
+use ibschema::values::{RefId, Uuid16};
+use platform_catalog::{TypeIdx, catalog};
+use std::any::Any;
+use std::rc::Rc;
+use std::sync::Arc;
+
+mod container;
+mod defaults;
+mod select;
+
+struct Global {
+    ru: &'static str,
+    table: &'static str,
+    configured: Option<&'static str>,
+    standard: Option<(&'static str, &'static str)>,
+}
+
+const STORAGES: [Global; 6] = [
+    Global {
+        ru: "ХранилищеОбщихНастроек",
+        table: "CommonSettings",
+        configured: Some("CommonSettingsStorage"),
+        standard: Some((
+            "ПолучитьСтандартноеХранилищеОбщихНастроек",
+            "GetStandardCommonSettingsStorage",
+        )),
+    },
+    Global {
+        ru: "ХранилищеСистемныхНастроек",
+        table: "SystemSettings",
+        configured: None,
+        standard: None,
+    },
+    Global {
+        ru: "ХранилищеВариантовОтчетов",
+        table: "RepVarSettings",
+        configured: Some("ReportsVariantsStorage"),
+        standard: Some((
+            "ПолучитьСтандартноеХранилищеВариантовОтчетов",
+            "GetStandardReportsVariantsStorage",
+        )),
+    },
+    Global {
+        ru: "ХранилищеПользовательскихНастроекОтчетов",
+        table: "RepSettings",
+        configured: Some("ReportsUserSettingsStorage"),
+        standard: Some((
+            "ПолучитьСтандартноеХранилищеПользовательскихНастроекОтчетов",
+            "GetStandardReportsUserSettingsStorage",
+        )),
+    },
+    Global {
+        ru: "ХранилищеНастроекДанныхФорм",
+        table: "FrmDtSettings",
+        configured: Some("FormDataSettingsStorage"),
+        standard: Some((
+            "ПолучитьСтандартноеХранилищеНастроекДанныхФорм",
+            "GetStandardFormDataSettingsStorage",
+        )),
+    },
+    Global {
+        ru: "ХранилищеПользовательскихНастроекДинамическихСписков",
+        table: "DynListSettings",
+        configured: Some("DynamicListsUserSettingsStorage"),
+        standard: Some((
+            "ПолучитьСтандартноеХранилищеПользовательскихНастроекДинамическихСписков",
+            "GetStandardDynamicListsUserSettingsStorage",
+        )),
+    },
+];
+
+pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
+    let catalog = catalog();
+    let Some(ty) = catalog.find_type("СтандартноеХранилищеНастроекМенеджер")
+    else {
+        return;
+    };
+    for g in &STORAGES {
+        let table = g.table;
+        if let Some((ru, en)) = g.standard
+            && catalog.find_global_method(ru).is_some()
+        {
+            let app = app.clone();
+            reg.global_fn(ru, en, Arc::new(move |_, _| Ok(standard(&app, table, ty))));
+        }
+        let Some(prop) = catalog.find_global_property(g.ru) else {
+            continue;
+        };
+        let named = g.configured.filter(|p| names_a_storage(app, p));
+        let app = app.clone();
+        match named {
+            None => reg.global_prop(
+                g.ru,
+                &prop.name_en,
+                Arc::new(move |_| Ok(standard(&app, table, ty))),
+            ),
+            Some(p) => {
+                let Some(name) = crate::settings_cfg::named_by(&app, p) else {
+                    continue;
+                };
+                reg.global_prop(
+                    g.ru,
+                    &prop.name_en,
+                    Arc::new(move |_| {
+                        crate::settings_cfg::manager(&app, &name)
+                            .ok_or_else(|| refusal_global(&name).into())
+                    }),
+                );
+            }
+        }
+    }
+}
+
+fn standard(app: &Arc<Application>, table: &'static str, ty: TypeIdx) -> Value {
+    Value::Object(Rc::new(Storage {
+        app: app.clone(),
+        table,
+        ty,
+    }))
+}
+
+fn refusal_global(name: &str) -> HostError {
+    HostError::not_implemented("ХранилищеНастроекМенеджер", name)
+}
+
+fn names_a_storage(app: &Application, prop: &str) -> bool {
+    use md_model::Value as Mv;
+    let named = |value: &Mv| match value {
+        Mv::Ref(r) => r.id.is_some_and(|id| id != Uuid16::NIL) || !r.name.is_empty(),
+        Mv::Text(t) => !t.is_empty(),
+        _ => true,
+    };
+    let props = &app.model().config.props;
+    props.iter().any(|p| p.name == prop && named(&p.value))
+}
+
+fn refusal(member: &str) -> HostError {
+    HostError::not_implemented("СтандартноеХранилищеНастроекМенеджер", member)
+}
+
+const OBJECT_KEY_LEN: usize = 256;
+
+const UNDECODED: &str = "Загрузить: запись в хранилище";
+
+struct Storage {
+    app: Arc<Application>,
+    table: &'static str,
+    ty: TypeIdx,
+}
+
+fn text_arg(
+    ex: &mut Execution,
+    args: &[Arg],
+    at: usize,
+    member: &str,
+    what: &str,
+) -> CallResult<Option<String>> {
+    match arg_value(ex, args, at)? {
+        Value::Undefined => Ok(None),
+        Value::String(s) => Ok(Some(s.to_string_lossy())),
+        _ => Err(refusal(&format!("{member}: {what}")).into()),
+    }
+}
+
+fn key_arg(
+    ex: &mut Execution,
+    args: &[Arg],
+    at: usize,
+    member: &str,
+    what: &str,
+) -> CallResult<Option<String>> {
+    match arg_value(ex, args, at)? {
+        Value::Undefined => Ok(None),
+        Value::String(s) => Ok(Some(s.to_string_lossy())),
+        n @ Value::Number(_) => match ex.call_global("Строка", &mut [Arg::Val(n)])? {
+            Value::String(s) => Ok(Some(s.to_string_lossy())),
+            _ => Err(internal("Строка").into()),
+        },
+        _ => Err(refusal(&format!("{member}: {what}")).into()),
+    }
+}
+
+fn key_of(row: &[FieldValue], at: usize) -> Result<String, HostError> {
+    match row.get(at) {
+        Some(FieldValue::String(s)) => Ok(s.clone()),
+        Some(FieldValue::Null) => Ok(String::new()),
+        _ => Err(internal(
+            "the settings table holds a key that is not a string",
+        )),
+    }
+}
+
+fn key_hash(key: &str) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in key.encode_utf16().flat_map(u16::to_le_bytes) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+struct Columns {
+    user: usize,
+    object: usize,
+    settings: usize,
+    version: usize,
+    presentation: usize,
+    data: usize,
+    changed: usize,
+    user_hash: usize,
+    settings_hash: usize,
+}
+
+impl Columns {
+    fn of(table: &TableInfo) -> Result<Self, HostError> {
+        let at = |name: &str| {
+            table
+                .field_by_name(name)
+                .map(|f| usize::from(f.0))
+                .ok_or_else(|| internal("the settings table lacks a column"))
+        };
+        Ok(Self {
+            user: at("UserId")?,
+            object: at("ObjectKey")?,
+            settings: at("SettingsKey")?,
+            version: at("Version")?,
+            presentation: at("SettingsPresentation")?,
+            data: at("SettingsData")?,
+            changed: at("ChangeDate")?,
+            user_hash: at("UserIdHash")?,
+            settings_hash: at("SettingsKeyHash")?,
+        })
+    }
+}
+
+fn fitting(table: &TableInfo, at: usize, cands: Vec<FieldValue>) -> Result<FieldValue, HostError> {
+    let fid = u16::try_from(at)
+        .map(FieldId)
+        .map_err(|_| internal("a column of the settings table"))?;
+    cands
+        .into_iter()
+        .find(|c| encode(table, fid, c).is_ok())
+        .ok_or_else(|| internal("the settings table does not take a value of the record"))
+}
+
+struct Keys {
+    object: String,
+    settings: String,
+    user: String,
+}
+
+impl Keys {
+    fn of(row: &[FieldValue], cols: &Columns) -> Result<Self, HostError> {
+        Ok(Self {
+            object: fold_name(&key_of(row, cols.object)?),
+            settings: key_of(row, cols.settings)?,
+            user: key_of(row, cols.user)?,
+        })
+    }
+}
+
+fn structure_breaks(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 16);
+    let mut quoted = false;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if !quoted && rest.starts_with(from) {
+            out.push_str(to);
+            rest = rest.get(from.len()..).unwrap_or_default();
+            continue;
+        }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        out.push(c);
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+    }
+    out
+}
+
+fn storage_error(key: &str, detail: Option<(&str, &str)>) -> HostError {
+    use crate::errors::render;
+    use platform_catalog::messages::Lang;
+    let text = |lang, line: Option<&str>| {
+        let head = render(key, &[], lang);
+        match line {
+            Some(l) => format!("{head}\n{l}"),
+            None => head,
+        }
+    };
+    let mut e = HostError::text(
+        &text(Lang::Ru, detail.map(|d| d.0)),
+        &text(Lang::En, detail.map(|d| d.1)),
+    );
+    e.categories = Some(bsl_vm::CategorySet::default());
+    e
+}
+
+fn key_too_long(key: &str, lang: platform_catalog::messages::Lang) -> String {
+    let param = match lang {
+        platform_catalog::messages::Lang::Ru => "КлючОбъекта",
+        platform_catalog::messages::Lang::En => "ObjectKey",
+    };
+    let limit = OBJECT_KEY_LEN.to_string();
+    crate::errors::render(
+        crate::errors::keys::SETTINGS_KEY_TOO_LONG,
+        &[param, &limit, key],
+        lang,
+    )
+}
+
+fn settings_text(ex: &mut Execution, value: &Value) -> CallResult<(String, Vec<Vec<u8>>)> {
+    use bsl_stdlib::serial::codec::InternalWriter;
+    let mut w = InternalWriter::storage();
+    let node = w.write_value(ex, value)?;
+    if w.unstorable() {
+        return Err(storage_error(crate::errors::keys::SETTINGS_BAD_FORMAT, None).into());
+    }
+    ex.reserve(w.estimate().saturating_mul(2))?;
+    if w.into_streams().is_empty() {
+        return Ok((brace::to_text_with(&node, brace::Newline::CrLf), Vec::new()));
+    }
+    drop(node);
+    let mut w = InternalWriter::new();
+    let mut node = w.write_value(ex, value)?;
+    ex.reserve(w.estimate().saturating_mul(2))?;
+    let mut parts = Vec::new();
+    container::split_parts(&mut node, &mut parts)
+        .map_err(|why| internal(&format!("the binary parts of the settings: {why}")))?;
+    Ok((brace::to_text_with(&node, brace::Newline::CrLf), parts))
+}
+
+fn decode(ex: &mut Execution, blob: &[u8]) -> CallResult<Value> {
+    let undecoded = || -> CallError { refusal(UNDECODED).into() };
+    let c = v8cont::Container::open(blob).map_err(|_| undecoded())?;
+    let entry = c
+        .entries()
+        .iter()
+        .find(|e| e.name == "$Stream$")
+        .ok_or_else(undecoded)?;
+    let data = c.read_data(entry).map_err(|_| undecoded())?;
+    let text = std::str::from_utf8(&data).map_err(|_| undecoded())?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut text = structure_breaks(text.trim_end_matches('\0'), "\r\n", "\n");
+    if text.contains("{#file:") {
+        ex.reserve((blob.len() as u64).saturating_mul(4))?;
+        let mut node = brace::parse(&text).map_err(|_| undecoded())?;
+        let file = |name: &str| {
+            let e = c.entries().iter().find(|e| e.name == name)?;
+            c.read_data(e).ok()
+        };
+        container::join_parts(&mut node, &file).map_err(|()| undecoded())?;
+        text = brace::to_text_with(&node, brace::Newline::Lf);
+    } else if c.entries().len() != 1 {
+        return Err(undecoded());
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    bsl_stdlib::serial::internal::value_from_internal(ex, &units).map_err(|_| undecoded())
+}
+
+struct Record {
+    keys: Keys,
+    object: String,
+    presentation: String,
+    data: Option<Vec<u8>>,
+    changed: Option<FieldValue>,
+}
+
+impl Record {
+    fn of(row: &[FieldValue], cols: &Columns) -> Result<Self, HostError> {
+        let presentation = match row.get(cols.presentation) {
+            Some(FieldValue::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let data = match row.get(cols.data) {
+            Some(FieldValue::Storage(b) | FieldValue::Binary(b)) => Some(b.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            keys: Keys::of(row, cols)?,
+            object: key_of(row, cols.object)?,
+            presentation,
+            data,
+            changed: row.get(cols.changed).cloned(),
+        })
+    }
+
+    fn order(&self) -> (u32, String, u32) {
+        (
+            key_hash(&self.keys.user),
+            self.keys.object.clone(),
+            key_hash(&self.keys.settings),
+        )
+    }
+
+    fn value(&self, ex: &mut Execution) -> CallResult<Value> {
+        match &self.data {
+            Some(b) => decode(ex, b),
+            None => Ok(Value::Undefined),
+        }
+    }
+}
+
+fn user_arg(
+    ex: &mut Execution,
+    args: &[Arg],
+    at: usize,
+    member: &str,
+) -> CallResult<Option<String>> {
+    text_arg(ex, args, at, member, "имя пользователя")
+}
+
+fn presentation_too_long(text: &str, lang: platform_catalog::messages::Lang) -> String {
+    let param = match lang {
+        platform_catalog::messages::Lang::Ru => "ОписаниеНастроек",
+        platform_catalog::messages::Lang::En => "SettingsDescription",
+    };
+    let limit = OBJECT_KEY_LEN.to_string();
+    crate::errors::render(
+        crate::errors::keys::SETTINGS_KEY_TOO_LONG,
+        &[param, &limit, text],
+        lang,
+    )
+}
+
+fn too_long(text: &str, render: fn(&str, platform_catalog::messages::Lang) -> String) -> HostError {
+    use platform_catalog::messages::Lang;
+    let (ru, en) = (render(text, Lang::Ru), render(text, Lang::En));
+    storage_error(crate::errors::keys::SETTINGS_BAD_KEY, Some((&ru, &en)))
+}
+
+impl Storage {
+    fn table(&self, member: &str) -> CallResult<(TableId, TableInfo)> {
+        let storage = self.app.store().storage();
+        let id = storage
+            .table_by_name(self.table)
+            .ok_or_else(|| internal("the base has no table of the settings storage"))?;
+        let table = storage.table(id);
+        if !table.separators.is_empty() && self.app.options().area().is_none() {
+            return Err(refusal(&format!("{member}: Разделение данных")).into());
+        }
+        Ok((id, table.clone()))
+    }
+
+    fn admit_read(&self, ex: &mut Execution) -> CallResult<()> {
+        admit_data_read(ex)?;
+        if !crate::session::call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
+            return Err(
+                HostError::not_implemented("P6", "application read security provider").into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn records(
+        &self,
+        ex: &mut Execution,
+        member: &str,
+        first: bool,
+        keep: impl Fn(&Keys) -> bool,
+    ) -> CallResult<Vec<Record>> {
+        let (id, table) = self.table(member)?;
+        let cols = Columns::of(&table)?;
+        let call_txn = CallTxn::of_call(ex);
+        let mut view = read_view(ex, call_txn.as_deref(), &self.app)?;
+        let ceiling = ex.options().memory_limit.unwrap_or(u64::MAX);
+        let remaining = ceiling.saturating_sub(ex.retained_workspace_bytes());
+        let memory = view
+            .read_memory(remaining)
+            .map_err(|e| store_call_error(ex, e))?;
+        let txn = view.txn();
+        let mut found = Vec::new();
+        for item in txn.scan(id).map_err(|e| store_call_error(ex, e))? {
+            ex.charge(1)?;
+            let (_, row) = item.map_err(|e| store_call_error(ex, e))?;
+            budget::admit(ex, &memory, budget::stored_row(&row))?;
+            let keys = Keys::of(&row, &cols)?;
+            if keep(&keys) {
+                found.push(Record::of(&row, &cols)?);
+                if first {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn find(
+        &self,
+        ex: &mut Execution,
+        member: &str,
+        object: &str,
+        settings: &str,
+        user: &str,
+    ) -> CallResult<Option<Record>> {
+        let found = self.records(ex, member, true, |k| {
+            k.user == user && k.object == object && k.settings == settings
+        })?;
+        Ok(found.into_iter().next())
+    }
+
+    fn load(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        const MEMBER: &str = "Загрузить";
+        self.admit_read(ex)?;
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
+        let description = match arg_value(ex, args, 2)? {
+            Value::Undefined => None,
+            v if as_description(&v).is_some() => Some(v),
+            _ => return Err(refusal("Загрузить: описание настроек").into()),
+        };
+        let user = user_arg(ex, args, 3, MEMBER)?.unwrap_or_default();
+        self.table(MEMBER)?;
+        let Some(object) = object else {
+            return Ok(Value::Undefined);
+        };
+        let Some(record) = self.find(ex, MEMBER, &object, &settings, &user)? else {
+            return Ok(Value::Undefined);
+        };
+        let value = record.value(ex)?;
+        if let Some(d) = description.as_ref().and_then(as_description) {
+            d.set_fields(Fields {
+                object_key: arg_value(ex, args, 0)?,
+                settings_key: given(ex, args, 1)?,
+                presentation: Str::from(record.presentation.as_str()),
+                user: Str::from(user.as_str()),
+            });
+        }
+        Ok(value)
+    }
+
+    fn get_description(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        const MEMBER: &str = "ПолучитьОписание";
+        self.admit_read(ex)?;
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
+        let user = user_arg(ex, args, 2, MEMBER)?.unwrap_or_default();
+        self.table(MEMBER)?;
+        let Some(object) = object else {
+            return Ok(Value::Undefined);
+        };
+        let Some(record) = self.find(ex, MEMBER, &object, &settings, &user)? else {
+            return Ok(Value::Undefined);
+        };
+        new_description(Fields {
+            object_key: arg_value(ex, args, 0)?,
+            settings_key: given(ex, args, 1)?,
+            presentation: Str::from(record.presentation.as_str()),
+            user: Str::from(user.as_str()),
+        })
+        .ok_or_else(|| refusal("ПолучитьОписание: ОписаниеНастроек").into())
+    }
+
+    fn save(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        const MEMBER: &str = "Сохранить";
+        self.admit_write(ex, MEMBER)?;
+        let Some(object) = key_arg(ex, args, 0, MEMBER, "ключ объекта")? else {
+            return Err(refusal("Сохранить: ключ объекта Неопределено").into());
+        };
+        if object.chars().count() > OBJECT_KEY_LEN {
+            return Err(too_long(&object, key_too_long).into());
+        }
+        let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
+        let value = arg_value(ex, args, 2)?;
+        let presentation = match arg_value(ex, args, 3)? {
+            Value::Undefined | Value::String(_) => None,
+            v => match as_description(&v) {
+                Some(d) => Some(d.fields().presentation.to_string_lossy()),
+                None => return Err(refusal("Сохранить: описание настроек").into()),
+            },
+        };
+        if let Some(p) = &presentation
+            && p.chars().count() > OBJECT_KEY_LEN
+        {
+            return Err(too_long(p, presentation_too_long).into());
+        }
+        let user = user_arg(ex, args, 4, MEMBER)?.unwrap_or_default();
+        let (text, parts) = settings_text(ex, &value)?;
+        let now = now(ex)?;
+        let container = container::build(&text, &parts, now)
+            .map_err(|why| internal(&format!("the container of the settings: {why}")))?;
+        let folded = fold_name(&object);
+        let presentation = match presentation {
+            Some(p) => p,
+            None => self
+                .find(ex, MEMBER, &folded, &settings, &user)?
+                .map(|r| r.presentation)
+                .unwrap_or_default(),
+        };
+        let fresh = Fresh {
+            object: &object,
+            settings: &settings,
+            user: &user,
+            presentation: &presentation,
+            data: Some(container),
+            now,
+        };
+        self.put(ex, MEMBER, &fresh)
+    }
+
+    fn set_description(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        const MEMBER: &str = "УстановитьОписание";
+        self.admit_write(ex, MEMBER)?;
+        let description = arg_value(ex, args, 2)?;
+        let Some(d) = as_description(&description) else {
+            return Err(value_mismatch(3).into());
+        };
+        let presentation = d.fields().presentation.to_string_lossy();
+        let Some(object) = key_arg(ex, args, 0, MEMBER, "ключ объекта")? else {
+            return Err(refusal("УстановитьОписание: ключ объекта Неопределено").into());
+        };
+        if object.chars().count() > OBJECT_KEY_LEN {
+            return Err(too_long(&object, key_too_long).into());
+        }
+        if presentation.chars().count() > OBJECT_KEY_LEN {
+            return Err(too_long(&presentation, presentation_too_long).into());
+        }
+        let settings = match key_arg(ex, args, 1, MEMBER, "ключ настроек")? {
+            Some(s) if !s.is_empty() => s,
+            _ => crate::history::random_v4().to_string(),
+        };
+        let user = user_arg(ex, args, 3, MEMBER)?.unwrap_or_default();
+        let now = now(ex)?;
+        let folded = fold_name(&object);
+        let data = self
+            .find(ex, MEMBER, &folded, &settings, &user)?
+            .and_then(|r| r.data);
+        let fresh = Fresh {
+            object: &object,
+            settings: &settings,
+            user: &user,
+            presentation: &presentation,
+            data,
+            now,
+        };
+        self.put(ex, MEMBER, &fresh)?;
+        Ok(Value::from(settings.as_str()))
+    }
+
+    fn put(&self, ex: &mut Execution, member: &str, fresh: &Fresh<'_>) -> CallResult<Value> {
+        let changed = query_ir::convert::date_from_q(fresh.now)
+            .ok_or_else(|| internal("the date of the write of the settings"))?;
+        let (id, table) = self.table(member)?;
+        let cols = Columns::of(&table)?;
+        let mut row = crate::predefined::blank_row(&self.app, &table, &[]);
+        let version = crate::history::random_v4();
+        let number = |n: u32| FieldValue::Number(Numeric::from_i64(i64::from(n)));
+        let data = match &fresh.data {
+            Some(c) => vec![
+                FieldValue::Storage(c.clone()),
+                FieldValue::Binary(c.clone()),
+            ],
+            None => vec![FieldValue::Null],
+        };
+        let fields = [
+            (cols.user, vec![FieldValue::String(fresh.user.to_string())]),
+            (
+                cols.object,
+                vec![FieldValue::String(fresh.object.to_string())],
+            ),
+            (
+                cols.settings,
+                vec![FieldValue::String(fresh.settings.to_string())],
+            ),
+            (
+                cols.version,
+                vec![
+                    FieldValue::Uuid(version),
+                    FieldValue::Binary(RefId::from_uuid(version).0.to_vec()),
+                ],
+            ),
+            (
+                cols.presentation,
+                if fresh.presentation.is_empty() {
+                    vec![FieldValue::Null, FieldValue::String(String::new())]
+                } else {
+                    vec![FieldValue::String(fresh.presentation.to_string())]
+                },
+            ),
+            (cols.data, data),
+            (cols.changed, vec![FieldValue::Date(changed)]),
+            (cols.user_hash, vec![number(key_hash(fresh.user))]),
+            (cols.settings_hash, vec![number(key_hash(fresh.settings))]),
+        ];
+        for (at, cands) in fields {
+            let value = fitting(&table, at, cands)?;
+            if let Some(slot) = row.get_mut(at) {
+                *slot = value;
+            }
+        }
+        let object = fold_name(fresh.object);
+        self.change(
+            ex,
+            id,
+            &cols,
+            |k| k.user == fresh.user && k.object == object && k.settings == fresh.settings,
+            Some(row),
+        )?;
+        Ok(Value::Undefined)
+    }
+
+    fn delete(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        const MEMBER: &str = "Удалить";
+        self.admit_write(ex, MEMBER)?;
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?;
+        let user = user_arg(ex, args, 2, MEMBER)?;
+        let (id, table) = self.table(MEMBER)?;
+        let cols = Columns::of(&table)?;
+        let matches = |k: &Keys| {
+            user.as_ref().is_none_or(|u| *u == k.user)
+                && object.as_ref().is_none_or(|o| *o == k.object)
+                && settings.as_ref().is_none_or(|s| *s == k.settings)
+        };
+        self.change(ex, id, &cols, matches, None)?;
+        Ok(Value::Undefined)
+    }
+
+    fn select(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        const MEMBER: &str = "Выбрать";
+        self.admit_read(ex)?;
+        let filter = match arg_value(ex, args, 0)? {
+            Value::Undefined => select::Filter::default(),
+            v => select::Filter::of(&v).map_err(|why| refusal(&format!("{MEMBER}: {why}")))?,
+        };
+        let mut found = self.records(ex, MEMBER, false, |k| filter.takes(k))?;
+        found.sort_by_key(Record::order);
+        let mut rows = Vec::with_capacity(found.len());
+        for r in found {
+            let value = r.value(ex)?;
+            let changed = date_value(r.changed.as_ref());
+            rows.push(select::Row {
+                object: Value::from(r.object.as_str()),
+                settings: Value::from(r.keys.settings.as_str()),
+                value,
+                user: Value::from(r.keys.user.as_str()),
+                presentation: Value::from(r.presentation.as_str()),
+                changed,
+            });
+        }
+        select::new_selection(select::SELECT_TYPE, rows).ok_or_else(|| refusal(MEMBER).into())
+    }
+
+    fn get_list(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        const MEMBER: &str = "ПолучитьСписок";
+        self.admit_read(ex)?;
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let user = user_arg(ex, args, 1, MEMBER)?.unwrap_or_default();
+        let list = ex.construct_by_name("СписокЗначений", &mut [])?;
+        let Some(object) = object else {
+            return Ok(list);
+        };
+        let mut found =
+            self.records(ex, MEMBER, false, |k| k.user == user && k.object == object)?;
+        found.sort_by_key(Record::order);
+        for r in found {
+            let mut add = [
+                Arg::Val(Value::from(r.keys.settings.as_str())),
+                Arg::Val(Value::from(r.presentation.as_str())),
+            ];
+            ex.call_method(&list, "Добавить", &mut add, false)?;
+        }
+        Ok(list)
+    }
+
+    fn admit_write(&self, ex: &mut Execution, member: &str) -> CallResult<()> {
+        if self.app.options().read_only_scope.is_some() {
+            return Err(refusal(&format!("{member}: приложение только для чтения")).into());
+        }
+        if !crate::session::call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
+            return Err(
+                HostError::not_implemented("P6", "application write security provider").into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn change(
+        &self,
+        ex: &mut Execution,
+        id: TableId,
+        cols: &Columns,
+        doomed: impl Fn(&Keys) -> bool,
+        row: Option<Vec<FieldValue>>,
+    ) -> CallResult<()> {
+        self.change_rows(ex, id, |r| Keys::of(r, cols).map(|k| doomed(&k)), row)
+    }
+
+    fn change_rows(
+        &self,
+        ex: &mut Execution,
+        id: TableId,
+        doomed: impl Fn(&[FieldValue]) -> Result<bool, HostError>,
+        row: Option<Vec<FieldValue>>,
+    ) -> CallResult<()> {
+        let app = &*self.app;
+        let txn =
+            CallTxn::of_call(ex).ok_or_else(|| internal("a write of settings outside a call"))?;
+        txn.check().map_err(|e| e.host())?;
+        txn.begin();
+        let written = txn.with_write(app, |w| -> StoreResult<Result<(), HostError>> {
+            let mut handles = Vec::new();
+            for item in w.scan(id)? {
+                let (h, stored) = item?;
+                match doomed(&stored) {
+                    Ok(true) => handles.push(h),
+                    Ok(false) => {}
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            for h in handles {
+                w.delete(id, h)?;
+            }
+            if let Some(row) = &row {
+                w.insert(id, row)?;
+            }
+            Ok(Ok(()))
+        });
+        let result = match written {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.into()),
+            Err(e) => Err(e.call_error(ex)),
+        };
+        match result {
+            Ok(()) => crate::fo_version::commit(ex, app, &txn).map(|_| ()),
+            Err(e) => {
+                let _ = txn.rollback(app);
+                Err(e)
+            }
+        }
+    }
+
+    fn unmodeled(&self, m: MemberId) -> CallError {
+        match member_name(catalog(), self.ty, m) {
+            Some((_, ru, _)) => refusal(ru).into(),
+            None => internal("unknown member of a settings storage").into(),
+        }
+    }
+}
+
+struct Fresh<'a> {
+    object: &'a str,
+    settings: &'a str,
+    user: &'a str,
+    presentation: &'a str,
+    data: Option<Vec<u8>>,
+    now: BslDate,
+}
+
+fn date_value(v: Option<&FieldValue>) -> Value {
+    match v {
+        Some(FieldValue::Date(d)) => Value::Date(query_ir::convert::date_to_q(d)),
+        _ => Value::Date(BslDate::EMPTY),
+    }
+}
+
+fn given(ex: &mut Execution, args: &[Arg], at: usize) -> CallResult<Value> {
+    match args.get(at) {
+        None | Some(Arg::Omitted) => Ok(Value::Undefined),
+        Some(_) => arg_value(ex, args, at),
+    }
+}
+
+fn value_mismatch(n: usize) -> HostError {
+    use bsl_stdlib::bind::msg::VALUE_MISMATCH;
+    let mut e = HostError::key(VALUE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: VALUE_MISMATCH,
+        args: vec![n.to_string()],
+        suffix: String::new(),
+    });
+    e
+}
+
+fn now(ex: &mut Execution) -> CallResult<BslDate> {
+    match ex.call_global("ТекущаяДата", &mut [])? {
+        Value::Date(d) => Ok(d),
+        _ => Err(internal("ТекущаяДата").into()),
+    }
+}
+
+impl HostObject for Storage {
+    fn retained_memory(
+        &self,
+        visit: &mut dyn bsl_vm::RetainedMemory,
+    ) -> Result<bool, bsl_vm::Exception> {
+        visit.work(1)?;
+        Ok(true)
+    }
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(crate::managers::kind_manager_string(
+            ex,
+            HostObject::type_id(self),
+        )))
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(self.unmodeled(m))
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(self.unmodeled(m))
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match member_name(catalog(), self.ty, m) {
+            Some((true, "Загрузить", _)) => self.load(ex, args),
+            Some((true, "Сохранить", _)) => self.save(ex, args),
+            Some((true, "Удалить", _)) => self.delete(ex, args),
+            Some((true, "ПолучитьОписание", _)) => self.get_description(ex, args),
+            Some((true, "УстановитьОписание", _)) => {
+                self.set_description(ex, args)
+            }
+            Some((true, "Выбрать", _)) => self.select(ex, args),
+            Some((true, "ПолучитьСписок", _)) => self.get_list(ex, args),
+            Some((true, "СохранитьНастройкуПоУмолчанию", _)) => {
+                self.save_default(ex, args)
+            }
+            Some((true, "ЗагрузитьНастройкуПоУмолчанию", _)) => {
+                self.load_default(ex, args)
+            }
+            Some((true, "ВыбратьНастройкиПоУмолчанию", _)) => {
+                self.select_defaults(ex, args)
+            }
+            Some((true, "УдалитьНастройкуПоУмолчанию", _)) => {
+                self.delete_default(ex, args)
+            }
+            _ => Err(self.unmodeled(m)),
+        }
+    }
+    fn boost_hash(&self) -> Option<i32> {
+        Some(0x7374_0000 | i32::from(self.ty.0))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let same = |o: &Storage| Arc::ptr_eq(&o.app, &self.app) && o.table == self.table;
+        Some(other.as_any().downcast_ref::<Storage>().is_some_and(same))
+    }
+}

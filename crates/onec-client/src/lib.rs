@@ -12,6 +12,7 @@ pub mod dcs;
 pub mod dlist;
 pub mod drilldown;
 pub mod enums;
+pub mod eventlog;
 pub mod formcall;
 pub mod formdescr;
 pub mod forms;
@@ -42,12 +43,17 @@ pub use dcs::{
 };
 pub use dlist::{ListError, ListQuery, ListView};
 pub use enums::{EnumPresentation, EnumPresentations};
+pub use eventlog::{
+    Column as EventLogColumn, ColumnValues, Event, EventFilter, EventLog, EventLogError,
+    EventLogQuery, Level as EventLevel, TransactionStatus,
+};
 pub use formcall::{
     AttrValue, CallOutcome, CallbackKind, Called, Changed, ClientEvent, ClientOutcome, ClientRun,
-    Coll, CommandRun, Current, CurrentView, FormAction, FormAttr, FormCommand, FormError,
-    FormEvent, FormItem, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView,
-    ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran, ServerMethod,
-    SetValue, TableCurrent, TableView, read_form_events,
+    Coll, CommandRun, Current, CurrentView, EventHandler, EventPlan, FormAction, FormAttr,
+    FormCommand, FormError, FormEvent, FormItem, FormModule, FormRequest, FormRun, FormStep,
+    FormTarget, FormValue, FormView, HandlerPlace, ItemEvent, ItemProp, MethodPlace, Opening,
+    Period, Plan, PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent, TableView,
+    read_form_events,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};
@@ -62,10 +68,11 @@ pub use recipe::{Recipe, RecipeFinder, RecipePoll};
 pub use record::RecordAddress;
 pub use refs::{Presentation, Presentations};
 pub use report::{FormAttribute, OpenedForm, ReportError};
+pub use roxmltree;
 pub use session::{
     CallResult, Credentials, DcsOptions, DcsView, DrillDownOptions, FormCall, InfoOptions,
-    InfoView, MetadataOptions, MetadataView, Poll, ReportOptions, ReportSheet, ReportView, Session,
-    SessionError, Step,
+    InfoView, MetadataOptions, MetadataView, PendingReport, PendingSlot, Poll, ReportOptions,
+    ReportSheet, ReportView, Session, SessionError, Step,
 };
 pub use spreadsheet::{Details, Merge, Sheet, SheetError, SheetLimits};
 pub use tabular::{
@@ -81,4 +88,4 @@ pub use write::{
     Applied, Assign, Input, ObjectChange, Outcome, RowEdit, TableEdit, Target, UserMessage,
     WriteMode, WriteRequest, WriteResult,
 };
-pub use xml::CallValues;
+pub use xml::{CallValues, RawValue};

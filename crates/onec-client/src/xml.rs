@@ -120,6 +120,7 @@ pub fn parse_module_members(body: &[u8]) -> Result<Vec<String>, XmlError> {
 pub struct CallValues {
     pub ret: Option<Value>,
     pub params: Vec<Value>,
+    pub not_returned: Vec<usize>,
 }
 
 pub(crate) fn plain_text(body: &[u8]) -> String {
@@ -154,6 +155,10 @@ pub fn parse_call_result(body: &[u8]) -> Result<CallValues, XmlError> {
                 ));
             }
             "ret" => out.ret = Some(value_of(n)?),
+            "param" if n.attributes().len() == 0 && !n.has_children() => {
+                out.not_returned.push(out.params.len());
+                out.params.push(Value::Undefined);
+            }
             "param" => out.params.push(value_of(n)?),
             _ => {}
         }
@@ -260,6 +265,70 @@ fn value_in(n: Node, depth: usize, implied: Option<&TypeName>) -> Result<Value, 
             .ok_or_else(|| XmlError::UnsupportedType("(no xsi:type)".to_string()))?,
     };
     value_of_type(n, &ty, depth)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawValue {
+    Value(Value),
+    Structure {
+        fixed: bool,
+        fields: Vec<(String, RawValue)>,
+    },
+    Array {
+        fixed: bool,
+        items: Vec<RawValue>,
+    },
+    Other(String),
+}
+
+const RAW_DEPTH: usize = 64;
+
+pub(crate) fn raw_value_of(n: Node) -> RawValue {
+    raw_at(n, 0)
+}
+
+fn raw_at(n: Node, depth: usize) -> RawValue {
+    if let Ok(v) = value_of(n) {
+        return RawValue::Value(v);
+    }
+    let written = n.attribute((NS_XSI, "type")).unwrap_or("");
+    let ty = resolve_qname(n, written);
+    let local = match &ty {
+        Some(t) if t.ns() == NS_CORE && depth < RAW_DEPTH => t.local(),
+        _ => return RawValue::Other(written.to_string()),
+    };
+    let fixed = local.starts_with("Fixed");
+    let children = || n.children().filter(|c| c.is_element());
+    let core = |c: &Node, name: &str| {
+        c.tag_name().namespace() == Some(NS_CORE) && c.tag_name().name() == name
+    };
+    match local {
+        "Structure" | "FixedStructure" => {
+            let mut fields = Vec::new();
+            for c in children() {
+                let (Some(name), true) = (c.attribute("name"), core(&c, "Property")) else {
+                    return RawValue::Other(written.to_string());
+                };
+                let v = c
+                    .children()
+                    .find(|v| v.is_element() && core(v, "Value"))
+                    .map_or_else(|| RawValue::Other(String::new()), |v| raw_at(v, depth + 1));
+                fields.push((name.to_string(), v));
+            }
+            RawValue::Structure { fixed, fields }
+        }
+        "Array" | "FixedArray" => {
+            let mut items = Vec::new();
+            for c in children() {
+                if !core(&c, "Value") {
+                    return RawValue::Other(written.to_string());
+                }
+                items.push(raw_at(c, depth + 1));
+            }
+            RawValue::Array { fixed, items }
+        }
+        _ => RawValue::Other(written.to_string()),
+    }
 }
 
 fn is_nil(n: Node) -> bool {

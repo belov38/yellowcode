@@ -149,19 +149,38 @@ fn type_of(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     Ok(Value::Type(v.type_id()))
 }
 
+fn caller_context(ex: &Execution) -> Context {
+    use bsl_compiler::ExecContext as E;
+    match ex.exec.frames.last().map(|f| f.module.context) {
+        Some(E::ThinClient) => Context::ThinClient,
+        Some(E::WebClient) => Context::WebClient,
+        Some(E::ThickClientManaged | E::ThickClientOrdinary) => Context::ThickClient,
+        Some(E::ExternalConnection) => Context::ExternalConnection,
+        Some(E::MobileClient) => Context::MobileClient,
+        Some(E::MobileAppClient) => Context::MobileAppClient,
+        Some(E::MobileAppServer) => Context::MobileAppServer,
+        Some(E::MobileStandaloneServer) => Context::MobileStandaloneServer,
+        Some(E::Server) | None => Context::Server,
+    }
+}
+
 fn type_by_name(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     let Value::String(s) = first_arg(ex, args)? else {
         return Err(mismatch(1).into());
     };
     let name = s.to_string_lossy();
+    let ctx = caller_context(ex);
     let types = ex.runtime().types();
     let known = types.by_name(&name).filter(|t| {
         types.app_type(*t).is_some()
             || types.catalog_type(*t).is_some_and(|i| {
-                catalog()
-                    .type_info(i)
-                    .accepts_type_name(&name)
-                    .unwrap_or_else(|| catalog().type_info(i).avail.has(Context::Server))
+                let info = catalog().type_info(i);
+                match ctx {
+                    Context::Server => info
+                        .accepts_type_name(&name)
+                        .unwrap_or_else(|| info.avail.has(Context::Server)),
+                    c => info.avail.has(c),
+                }
             })
     });
     match known {

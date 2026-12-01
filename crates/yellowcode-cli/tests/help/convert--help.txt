@@ -15,6 +15,7 @@ Options:
       --users-layout <USERS_LAYOUT>  Формат таблицы пользователей в DT при выгрузке 1CD -> DT (обязателен, сам не выбирается): users8 — таблица Users из 8 колонок, users-spr11 — таблица UsersSpr из 11 колонок (пользователи разделены по областям данных) [possible values: users8, users-spr11]
       --memory-limit <MEMORY_LIMIT>  Бюджет памяти для DT и EPF/ERF <-> XML: auto или целое число байт с суффиксом B/KiB/MiB/GiB (как у yellowcode ib query и yellowcode ib serve; переменная YELLOWCODE_MEMORY_LIMIT)
       --without-users                Только DT -> 1CD: загрузить базу без пользователей (если их нельзя перенести как есть). Такая база открывается без входа, с полными правами
+      --trace <FILE>                 Записать трассу (журнал для отчёта о сбое) в новый файл, при успехе и при отказе: шаги, память, заголовок и служебные записи источника, место ошибки разбора схемы (переменная YELLOWCODE_TRACE). Строк таблиц, текста модулей, имён пользователей и путей в трассе нет
   -h, --help                         Print help
 
 Поддерживаемые преобразования: EPF/ERF -> XML, XML -> EPF/ERF, DT -> CF, 1CD -> CF, 1CD -> DT, DT -> 1CD.

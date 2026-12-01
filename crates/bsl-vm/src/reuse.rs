@@ -404,7 +404,9 @@ pub(crate) fn lookup(
     let Some(code) = module.methods.get(method as usize) else {
         return Ok(Lookup::Bypass);
     };
-    if module.context != bsl_compiler::ExecContext::Server
+    let context = module.context == bsl_compiler::ExecContext::Server
+        || (ex.client_reuse && module.context.is_client());
+    if !context
         || !matches!(module.kind, ModuleKind::Common(flags) if matches!(flags.reuse, Reuse::DuringRequest | Reuse::DuringSession))
         || code.kind != MethodKind::Function
         || !code.export

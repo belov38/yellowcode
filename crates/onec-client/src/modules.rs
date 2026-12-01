@@ -25,7 +25,7 @@ pub enum ModulesError {
         element: &'static str,
     },
     #[error(
-        "module id of an unknown shape: {0:?} (expected urn:module:md:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'] or urn:module:extnmd:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'];extension='<name>')"
+        "module id of an unknown shape: {0:?} (expected urn:module:md:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'] or urn:module:extnmd:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'];extension='<name>' or urn:module:extmd:<uuid>@property='<uuid>'[;ext='<digits>'][;version='<hex>'];url='<address>')"
     )]
     BadId(String),
     #[error("modules/defs: module id {0} is listed twice")]
@@ -83,11 +83,14 @@ pub struct ModuleId {
     ext: Option<(usize, usize)>,
     version: Option<(usize, usize)>,
     extension: Option<(usize, usize)>,
+    url: Option<(usize, usize)>,
 }
 
 const ID_PREFIX: &str = "urn:module:md:";
 const ID_PREFIX_EXTENSION: &str = "urn:module:extnmd:";
+const ID_PREFIX_PROCESSOR: &str = "urn:module:extmd:";
 const ID_EXTENSION: &str = ";extension='";
+const ID_URL: &str = ";url='";
 const ID_PROPERTY: &str = "@property='";
 const ID_EXT: &str = ";ext='";
 const ID_VERSION: &str = ";version='";
@@ -95,9 +98,16 @@ const ID_VERSION: &str = ";version='";
 impl ModuleId {
     pub fn parse(raw: &str) -> Result<ModuleId, ModulesError> {
         let bad = || ModulesError::BadId(raw.to_string());
-        let (rest, of_extension) = match raw.strip_prefix(ID_PREFIX) {
-            Some(r) => (r, false),
-            None => (raw.strip_prefix(ID_PREFIX_EXTENSION).ok_or_else(bad)?, true),
+        let (rest, of_extension, of_processor) = if let Some(r) = raw.strip_prefix(ID_PREFIX) {
+            (r, false, false)
+        } else if let Some(r) = raw.strip_prefix(ID_PREFIX_PROCESSOR) {
+            (r, false, true)
+        } else {
+            (
+                raw.strip_prefix(ID_PREFIX_EXTENSION).ok_or_else(bad)?,
+                true,
+                false,
+            )
         };
         let (object, rest) = rest.split_once(ID_PROPERTY).ok_or_else(bad)?;
         let (property, rest) = rest.split_once('\'').ok_or_else(bad)?;
@@ -115,10 +125,17 @@ impl ModuleId {
             }
             None => (None, rest),
         };
-        let extension = match rest.strip_prefix(ID_EXTENSION) {
-            Some(r) => Some(r.strip_suffix('\'').ok_or_else(bad)?),
-            None if rest.is_empty() => None,
-            None => return Err(bad()),
+        let last = |prefix: &str| -> Result<Option<&str>, ModulesError> {
+            match rest.strip_prefix(prefix) {
+                Some(r) => Ok(Some(r.strip_suffix('\'').ok_or_else(bad)?)),
+                None if rest.is_empty() => Ok(None),
+                None => Err(bad()),
+            }
+        };
+        let (extension, url) = if of_processor {
+            (None, last(ID_URL)?)
+        } else {
+            (last(ID_EXTENSION)?, None)
         };
         let name_ok = |n: &str| {
             !n.is_empty()
@@ -126,7 +143,11 @@ impl ModuleId {
                     .chars()
                     .any(|c| c == '\'' || c.is_control() || c.is_whitespace())
         };
-        if extension.is_some() != of_extension || extension.is_some_and(|n| !name_ok(n)) {
+        if extension.is_some() != of_extension
+            || url.is_some() != of_processor
+            || extension.is_some_and(|n| !name_ok(n))
+            || url.is_some_and(|n| !name_ok(n))
+        {
             return Err(bad());
         }
         let digits = |t: &str, ok: fn(&u8) -> bool| !t.is_empty() && t.bytes().all(|b| ok(&b));
@@ -148,6 +169,7 @@ impl ModuleId {
             ext: ext.map(span),
             version: version.map(span),
             extension: extension.map(span),
+            url: url.map(span),
         })
     }
 
@@ -177,6 +199,10 @@ impl ModuleId {
 
     pub fn extension(&self) -> Option<&str> {
         self.extension.map(|r| self.part(r))
+    }
+
+    pub fn processor_url(&self) -> Option<&str> {
+        self.url.map(|r| self.part(r))
     }
 
     pub fn module_key(&self) -> String {

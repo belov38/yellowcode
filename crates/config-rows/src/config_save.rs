@@ -132,6 +132,7 @@ pub(crate) fn plan(
             table: Table::ConfigSave,
             index,
             counts: 0,
+            reserved: None,
         });
     }
     let summary = base.summary;

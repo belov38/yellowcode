@@ -110,6 +110,15 @@ impl KindManager {
         HostError::not_implemented(self.spec.manager, member)
     }
 
+    fn object_value(&self, name: &str) -> CallResult<Value> {
+        let found = match self.spec.kind {
+            MdKind::FilterCriterion => crate::regread::criterion_manager(&self.app, name)?,
+            MdKind::SettingsStorage => crate::settings_cfg::manager(&self.app, name),
+            _ => None,
+        };
+        found.ok_or_else(|| self.refusal(name).into())
+    }
+
     fn collection(&self) -> (bool, bool) {
         catalog()
             .type_info(self.ty)
@@ -134,13 +143,7 @@ impl HostObject for KindManager {
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         match self.named(m) {
-            Some(name) if self.spec.kind == MdKind::FilterCriterion => {
-                match crate::regread::criterion_manager(&self.app, name)? {
-                    Some(v) => Ok(v),
-                    None => Err(self.refusal(name).into()),
-                }
-            }
-            Some(name) => Err(self.refusal(name).into()),
+            Some(name) => self.object_value(name),
             None => Err(internal("unknown member of a metadata kind manager").into()),
         }
     }
@@ -175,13 +178,7 @@ impl HostObject for KindManager {
         };
         let name = s.to_string_lossy();
         match self.find(&name) {
-            Some((_, configured)) if self.spec.kind == MdKind::FilterCriterion => {
-                match crate::regread::criterion_manager(&self.app, configured)? {
-                    Some(v) => Ok(v),
-                    None => Err(self.refusal(configured).into()),
-                }
-            }
-            Some((_, configured)) => Err(self.refusal(configured).into()),
+            Some((_, configured)) => self.object_value(configured),
             None => Err(no_field(&name).into()),
         }
     }
@@ -190,6 +187,7 @@ impl HostObject for KindManager {
     }
     fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
         match self.names().nth(i) {
+            Some(name) if self.spec.kind == MdKind::SettingsStorage => self.object_value(name),
             Some(name) => Err(self.refusal(name).into()),
             None => Err(HostError::key(bsl_stdlib::bind::msg::INDEX_OFFBOUND)
                 .raw()

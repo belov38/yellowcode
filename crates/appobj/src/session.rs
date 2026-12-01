@@ -195,6 +195,7 @@ pub(crate) struct CallContext {
     pub opts: CallOptions,
     pub(crate) handler_modes: Vec<crate::events::HandlerMode>,
     pub(crate) temp: crate::temp_storage::CallTemp,
+    pub(crate) sent: Vec<crate::user_message::Sent>,
 }
 
 pub const READ_CACHE_CAP: usize = 2048;

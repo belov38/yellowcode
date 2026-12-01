@@ -212,6 +212,38 @@ pub fn list(path: &str) -> (u16, &'static [u8]) {
     }
 }
 
+fn eventlog_with(path: &str, call: &'static [u8]) -> (u16, &'static [u8]) {
+    let p = path.split('?').next().unwrap_or("");
+    match p {
+        "/e1cib/modules/src" => (404, b""),
+        "/e1cib/logForm" if path.contains("cmd=query") => {
+            (200, fx!("evlog-recon", "b/b01_query.xml"))
+        }
+        "/e1cib/logForm" if path.contains("cmd=dataDescrWMethods") => {
+            (200, fx!("evlog-recon", "descr.xml"))
+        }
+        "/e1cib/logForm" if path.contains("cmd=call") => (200, call),
+        "/e1cib/logForm" if path.contains("cmd=processFormsClose") => (200, b""),
+        "/e1cib/messages" => (204, b""),
+        _ => anonymous(path),
+    }
+}
+
+pub fn eventlog(path: &str) -> (u16, &'static [u8]) {
+    eventlog_with(path, fx!("evlog-recon", "b/b01_fill.xml"))
+}
+
+pub fn eventlog_values(path: &str) -> (u16, &'static [u8]) {
+    eventlog_with(path, fx!("evlog-recon", "b/values_all.xml"))
+}
+
+pub fn eventlog_no_right(path: &str) -> (u16, &'static [u8]) {
+    if path.contains("cmd=query") {
+        return (400, fx!("evlog-recon", "b/guest_query.400.xml"));
+    }
+    eventlog(path)
+}
+
 pub fn report(path: &str) -> (u16, &'static [u8]) {
     let p = path.split('?').next().unwrap_or("");
     match p {

@@ -119,7 +119,7 @@ fn warnings(v: &ListView) -> Vec<String> {
     w
 }
 
-fn show_date(d: &Date) -> String {
+pub(super) fn show_date(d: &Date) -> String {
     if d.is_empty() {
         return String::new();
     }

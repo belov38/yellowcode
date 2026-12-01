@@ -450,7 +450,14 @@ impl HostObject for Node {
             .ok_or_else(|| range().into())
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
-        if self.spec.items.is_some() || self.spec.id == "DataCompositionSettings" {
+        if self.spec.items.is_some()
+            || matches!(
+                self.spec.id,
+                "DataCompositionSettings"
+                    | "DataCompositionSettingsComposer"
+                    | "DataCompositionSchema"
+            )
+        {
             return Ok(Some(Str::from(type_name(self.ty))));
         }
         Ok(Some(Str::from("")))

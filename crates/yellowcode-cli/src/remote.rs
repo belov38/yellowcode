@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use yellowcode_core::output::Out;
 use yellowcode_core::remote::{
     AnswerTimeout, Answers, CfRequest, CfStorage, CfView, FormCall, FormCommandRequest, FormEdit,
-    FormRun, IdleMode, IdleOptions, Selection, Unanswered,
+    FormRun, IdleMode, IdleOptions, Selection, StartMode, Unanswered,
 };
 use yellowcode_core::remote::{
     CallRequest, DEFAULT_LIMIT, DEFAULT_PAGE_SIZE, DcsChange, DcsFilter, DcsRequest, Edit, Filter,
@@ -13,6 +13,10 @@ use yellowcode_core::remote::{
     ReportRequest, Request, TablePeriod, Uuid, WriteCommand, WriteMode, WriteTarget,
 };
 use yellowcode_core::remote::{CfeRequest, CfeVersion, ExtensionsRequest};
+use yellowcode_core::remote::{
+    Date, EVENTLOG_DEFAULT_LIMIT, EventFilter, EventLevel, EventLogColumn, EventLogQuery,
+    EventLogRequest, TransactionStatus,
+};
 use yellowcode_core::remote::{DtProgress, DtRequest};
 
 pub(crate) const TIMEOUT_ENV: &str = "YELLOWCODE_REMOTE_ANSWER_TIMEOUT";
@@ -631,8 +635,8 @@ NULL, {\"n\":\"1.5\"} Число (голое число JSON не принима
         json: bool,
     },
     #[command(
-        about = "Открыть форму отчёта и показать её реквизиты; с --call — вызвать серверную процедуру формы (с --poll — дождаться длительной операции), с --generate — сформировать отчёт на СКД; вывести табличный документ",
-        group = clap::ArgGroup::new("which").required(true).args(["form", "report"]),
+        about = "Открыть форму отчёта (или форму объекта по ссылке) и показать её реквизиты; с --call — вызвать серверную процедуру формы (с --poll — дождаться длительной операции), с --generate — сформировать отчёт на СКД; вывести табличный документ",
+        group = clap::ArgGroup::new("which").required(true).multiple(true).args(["form", "report", "reference"]),
         group = clap::ArgGroup::new("run").multiple(true).args(["call", "generate", "sets", "filters", "offs", "ons", "fields", "dcs_orders", "group_adds", "appearances", "drilldown", "details"]),
         group = clap::ArgGroup::new("waits").multiple(true).args(["poll", "generate", "sets", "filters", "offs", "ons", "fields", "dcs_orders", "group_adds", "appearances", "drilldown", "details"]),
         after_help = concat!(
@@ -643,6 +647,11 @@ NULL, {\"n\":\"1.5\"} Число (голое число JSON не принима
 содержимого дочитывается по строкам (moxel?cmd=getRowContents). Форма закрывается в конце (processFormsClose). \
 Какую процедуру и с какими параметрами зовёт команда формы, видно в тексте модуля формы \
 (yellowcode remote modules --out, contextModuleId формы).\n\n\
+Форма объекта: --ref <Вид>.<Имя>(<uuid>) открывает форму объекта на этой ссылке (параметр Ключ, как remote object \
+и remote form --ref) — форму --form, без него основную форму объекта (<Вид>.<Имя>.ФормаОбъекта). --call вызывает \
+серверную процедуру этой формы, например ту, которой обработчик смены страницы заполняет реквизит-табличный \
+документ; какой обработчик события какую процедуру зовёт, показывают строки event: у remote form с той же \
+ссылкой, а какой реквизит изменился — remote form с той же ссылкой и --call. Не вместе с --report и --variant.\n\n\
 Клиентский код формы и конфигурации CLI не выполняет; то, что он делает на сервере, задаётся флагами. \
 --init-call — функция общего модуля с вызовом сервера, которую клиентский код зовёт при запуске клиента (до \
 открытия формы). --attr — реквизиты формы, которые клиентский код заполняет при открытии; они уходят с первым \
@@ -675,17 +684,19 @@ message: (сообщения пользователю).\n\n\
 Расшифровка): выводится отчёт расшифровки. --details добавляет расшифровку каждой ячейки \
 (dcs?cmd=loadDetailsPart): значения полей ячейки и её группировок.\n\n\
 Если «Сформировать» формы — её клиентский код (например, форма отчёта БСП), платформенная команда документа не \
-даёт; тогда CLI читает клиентский модуль формы (modules/src) и ищет в нём, как этот код формирует отчёт: команду, \
-обработчик которой присваивает результат серверной функции формы и, если он Истина, подключает обработчик ожидания \
-(ПодключитьОбработчикОжидания), а обработчик ожидания вызывает серверную функцию формы без параметров и подключается \
-снова, пока поле её результата Истина. CLI вызывает функцию запуска с параметрами, которые передаёт обработчик \
-(литералы, реквизиты формы, поля реквизита-структуры, Не/И/Или — по данным открытой формы), и опрашивает функцию \
-проверки (паузы 1 с ×1,4 до 15 с, не дольше --timeout); найденное выводится строкой recipe:. Остальной клиентский \
-код не выполняется, изменения настроек уходят с платформенной командой перед этим. Нет такого кода — ошибка с \
-подсказкой вызвать серверную процедуру формы через --call (с --poll). Если код конфигурации ждёт стартового вызова \
-клиента, функция запуска вернёт Ложь и форма покажет причину — нужен --init-call (имя функции и её параметры \
-CLI не угадывает). При YELLOWCODE_READONLY этот путь не выполняется: его вызовы — серверные методы формы, как у \
-remote form --command.\n\n\
+даёт; тогда CLI читает клиентский модуль формы (modules/src), находит в нём команду, которая запускает формирование, \
+и исполняет её клиентский обработчик своим клиентом, как remote form --command (строки client:): серверные функции \
+формы, общие модули, обработчики ожидания опроса; документ — тот, который изменили вызовы этого кода. Перед ним \
+клиент стартует (--client-start auto): обработчики ПередНачаломРаботыСистемы и ПриНачалеРаботыСистемы модуля \
+приложения, как в тонком клиенте; так конфигурация на БСП сама заполняет параметры клиента на сервере, --init-call \
+не нужен. Если клиент обработчик не исполняет (то, чего этот клиент не умеет, видно до первого вызова), CLI следует \
+рецепту этого кода (строка recipe instead: с причиной): вызывает функцию запуска с параметрами, которые передаёт \
+обработчик (литералы, реквизиты формы, поля реквизита-структуры, Не/И/Или — по данным открытой формы), и \
+опрашивает функцию проверки (паузы 1 с ×1,4 до 15 с, не дольше --timeout); найденное выводится строкой recipe:. \
+Изменения настроек уходят с платформенной командой перед этим. Нет такого кода — ошибка с подсказкой вызвать \
+серверную процедуру формы через --call (с --poll); код без старта клиента (--client-start off) может отказать \
+сам — форма покажет причину. При YELLOWCODE_READONLY этот путь не выполняется и клиент не стартует: его вызовы — \
+код конфигурации, как у remote form --command.\n\n\
 ВНИМАНИЕ: --variant ЗАПИСЫВАЕТ В БАЗУ. Сервер запоминает выбранный вариант как текущий вариант отчёта у \
 пользователя (в хранилище его настроек), так же как при выборе варианта в клиенте 1С: следующее открытие отчёта \
 этим пользователем, в том числе в клиенте 1С, начнётся с этого варианта. Без --variant команда открывает текущий \
@@ -719,7 +730,11 @@ call: процедуры формы и \
   yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --form Отчет.Продажи.Форма \\
     --init-call СтандартныеПодсистемыВызовСервера.ПараметрыРаботыКлиентаПриЗапуске --init-param-json '{\"st\":{…}}' \\
     --call ФоновоеЗаданиеЗапустить --param b:false --param b:false \\
-    --poll ФоновоеЗаданиеПроверитьНаСервере --poll-while Выполняется --format csv > report.csv")
+    --poll ФоновоеЗаданиеПроверитьНаСервере --poll-while Выполняется --format csv > report.csv
+
+  # Табличный документ в форме документа: серверная процедура формы заполняет его реквизит
+  yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Документ.Счет(<uuid>)' \\
+    --call СформироватьОтчет --attribute Отчет --format csv > document.csv")
         )
     )]
     Report {
@@ -728,9 +743,21 @@ call: процедуры формы и \
         #[arg(
             long,
             value_name = "ИМЯ_ФОРМЫ",
-            help = "Полное имя формы, например Отчет.Остатки.Форма.ФормаОтчета"
+            conflicts_with = "report",
+            help = "Полное имя формы, например Отчет.Остатки.Форма.ФормаОтчета; с --ref — форма объекта, например \
+Документ.Счет.Форма.ФормаДокумента"
         )]
         form: Option<String>,
+        #[arg(
+            long = "ref",
+            value_name = "ССЫЛКА",
+            value_parser = ObjectRef::parse,
+            conflicts_with_all = ["report", "variant"],
+            help = "Открыть форму объекта по ссылке (параметр Ключ, как remote object и remote form --ref): \
+cfg:<Вид>Ref.<Имя>(<uuid>) или <Вид>.<Имя>(<uuid>); форма — --form, без него основная форма объекта \
+(<Вид>.<Имя>.ФормаОбъекта)"
+        )]
+        reference: Option<ObjectRef>,
         #[arg(
             long,
             value_name = "ОТЧЕТ",
@@ -883,6 +910,17 @@ BeginsWith/НачинаетсяС, NotBeginsWith, Like/Подобно, NotLike, 
 объект JSON с ячейками, расшифровками и объединениями (строка RESULT при ошибке — в stderr)"
         )]
         format: ReportFormatArg,
+        #[arg(
+            long = "client-start",
+            value_enum,
+            default_value = "auto",
+            value_name = "РЕЖИМ",
+            help = "Старт клиента перед клиентским кодом «Сформировать» формы (--generate, когда composeResult не дал \
+документа): auto — перед ним, после открытия формы (старт, который не закончился, — предупреждение), on — до \
+открытия формы (не закончился — ошибка), off — не выполнять. При YELLOWCODE_READONLY клиентский код не выполняется \
+и клиент не стартует"
+        )]
+        client_start: StartArg,
         /// `YELLOWCODE_READONLY`: the recipe of the client code of the form is not followed (its calls are server
         /// methods of the form, as those of `remote form --command`); set by `readonly_mode`, not a flag.
         #[arg(skip)]
@@ -1238,6 +1276,35 @@ misc?cmd=delete); объекты так не удаляются — только
 серверный метод без параметров), client — обработчик выполняется на клиенте; у неё перечислены серверные методы, \
 которые вызывает обработчик. Клиентский обработчик читается в клиентской части модуля формы (modules/src). Форма \
 закрывается в конце (processFormsClose).\n\n\
+Модуль формы (module:) — его имя и id частей (module part: client — клиентская часть, ext='3'; out of context — \
+внеконтекстная, ext='4'); их текст пишет remote modules --out <каталог> --id <id>. Обработчики событий формы и её \
+элементов (logForm?cmd=elements) печатаются строками event: [Элемент.]Событие -> Обработчик (server, client или not \
+known с причиной), с серверными методами, которые вызывает клиентский обработчик: методы формы и Модуль.Метод \
+серверных общих модулей — прямо, через клиентские процедуры модуля формы и клиентских общих модулей (их текст \
+читается modules/src), через процедуры, названные строкой (ПодключитьОбработчикОжидания(\"Имя\", …), \
+Новый ОписаниеОповещения(\"Имя\", ЭтотОбъект или общий модуль)); код читается, как его компилирует тонкий клиент \
+(ветки #Если других контекстов не учитываются). Так видно действия, которые выполняются не командой, а событием — \
+сменой страницы, окончанием ввода. Колонка таблицы названа путём Таблица.Колонка (по данным колонки), с именем \
+элемента (item …). У смены страницы, на которой лежит поле табличного документа, строка report: называет \
+серверный метод, который обработчик зовёт в ветке этой страницы, и готовую команду remote report … --call <метод> \
+--attribute <реквизит> (по клиентскому коду; что метод меняет, показывает remote form --call). Обработчик \
+расширения помечен extension After или Around.\n\n\
+--event Элемент.Событие (колонка — Таблица.Колонка.Событие, событие формы — Событие; событие — по русскому или \
+английскому имени, как в строках event:) выполняет клиентский обработчик события здесь, как --command: платформа \
+сначала ставит состояние (новая страница --page — текущая страница группы; у колонки — текущая колонка таблицы, если \
+у таблицы есть текущая строка: --current Таблица=N или Таблица[N]), затем зовёт обработчик с параметрами события: \
+Элемент — объект элемента, ТекущаяСтраница — страница --page, Текст — текст --text (ОкончаниеВводаТекста, \
+АвтоПодбор), СтандартнаяОбработка — Истина, Отказ и прочие флаги — Ложь, ДанныеВыбора и ПараметрыПолученияДанных — \
+Неопределено (ПриИзменении, ПриСменеСтраницы, ОкончаниеВводаТекста, АвтоПодбор, Открытие, Очистка, НачалоВыбора, \
+НачалоВыбораИзСписка, Нажатие, Регулирование, ПриНачалеРедактирования, ПриОкончанииРедактирования, \
+ПередУдалением, ПослеУдаления, ПриАктивизацииСтроки/Поля/Ячейки; другое событие — только обработчик с одним \
+параметром Элемент). Значение, которое пользователь вводит до события (ПриИзменении), задаёт --set перед --event, \
+также ячейка строки: Таблица[N].Колонка=значение. Серверный обработчик, обработчик, которого нет в модуле, и событие с \
+несколькими обработчиками (расширение) — отказ до вызова. Объект событием не записывается. --page и --text относятся \
+к ближайшему --event перед ними.\n\n\
+Табличные документы формы, которые изменили вызовы (как СформироватьОтчет при смене страницы), читаются до закрытия \
+формы и печатаются строками document: (первые 200 строк, как их печатает remote report; весь документ — remote report \
+с теми же --form/--ref и --call); --no-documents их не читает.\n\n\
 --command выполняет команду. Клиентский обработчик исполняется здесь, как в тонком клиенте: реквизиты формы — \
 данные открытой формы, присвоенные кодом значения уходят на сервер со следующим вызовом; серверные методы формы \
 (logForm?cmd=call, callWOContext), методы серверных общих модулей (modules/call) и клиентские общие модули — как у \
@@ -1267,6 +1334,13 @@ default или timeout. ОткрытьФорму, ПолучитьФорму и 
 failed:). Команда закончена, когда ждать нечего или ближайший срок дальше --idle-horizon: оставшиеся обработчики — \
 работа сеанса, они печатаются (idle left:) и не выполняются; --idle skip не ждёт (idle skipped:), --idle refuse \
 отказывает; --timeout, --max-idle-runs и --max-callbacks ограничивают команду (отказ, client refused:). \
+Перед первым клиентским обработчиком клиент стартует, как тонкий клиент (--client-start auto, строки client: start): \
+обработчики ПередНачаломРаботыСистемы и ПриНачалеРаботыСистемы модуля приложения с их колбэками и формами; \
+экспортные переменные модуля приложения (ПараметрыПриложения у БСП) живут, пока работает клиент, и видны \
+клиентским модулям; ПовтИсп общих модулей (cached в modules/defs) применяется: клиентский модуль на время сеанса \
+не вычисляет функцию с теми же параметрами второй раз, вызов серверного модуля на время сеанса не уходит второй раз. \
+Старт, который не закончился, — предупреждение (обработчики идут без него); --client-start on стартует до \
+открытия формы, и тогда незаконченный старт — ошибка; off не стартует и не читает модуль приложения. \
 --call вызывает серверный метод формы с параметрами --param/--param-json \
 (метод &НаСервереБезКонтекста — через logForm?cmd=callWOContext, без данных формы). Вызовов может быть несколько: \
 они выполняются в одной открытой форме по порядку флагов, как нажатия кнопок пользователем; --param относится к \
@@ -1277,6 +1351,10 @@ failed:). Команда закончена, когда ждать нечего 
 (Таблица[N].Колонка=значение); N — номер строки в данных формы перед этим вызовом, ТЧ[+N] — новая строка. Значение \
 читается по типу, как у remote write --set; стандартный период — ГГГГ-ММ-ДД..ГГГГ-ММ-ДД или вариант (ThisYear, \
 LastMonth…); список значений и другие значения своего типа — --set-json в типизированном JSON, как у --param-json. \
+Перед клиентским обработчиком (--command с клиентским обработчиком, --event) ячейки строк ставятся в данных формы \
+на клиенте и уходят на сервер со следующим вызовом; добавление, удаление и очистка строк перед ним — отказ. \
+Значение, которое клиентский код присваивает полю одного типа, приводится к типу, как это делает платформа: \
+Неопределено — пустое значение типа, число — округление до точности поля. \
 После каждого вызова печатаются сделанные изменения (set:), изменённые реквизиты (было -> стало, строки, которые \
 вернул сервер), возвращаемое значение функции и сообщения пользователю (/e1cib/messages); ссылки — с \
 представлениями. После исключения в методе данные формы перечитываются (logForm?cmd=synchException): печатается, \
@@ -1294,6 +1372,15 @@ failed:, client refused:), 3 — вызов отправлен, итог неи�
 
   # Задать реквизит и выполнить команду
   yellowcode remote form http://server/base --user Администратор --password-env YC_PASSWORD --form Обработка.Проба.Форма --set Объект.Число1=2 --command Сложить
+
+  # Журнал регистрации: форма встроенной обработки платформы и её серверная процедура заполнения
+  yellowcode remote form http://server/base --user Администратор --password-env YC_PASSWORD \\
+    --form ExternalDataProcessor.StandardEventLog.Form --ext-proc v8res://mngbase/StandardEventLog.epf --call FillJournalList
+
+  # События формы документа (смена страницы, окончание ввода) и метод, который строит отчёт на закладке
+  yellowcode remote form http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Документ.Счет(<uuid>)'
+  yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Документ.Счет(<uuid>)' \\
+    --call СформироватьОтчет --attribute Отчет
 
   # Команда формы элемента справочника
   yellowcode remote form http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Справочник.Задачи(<uuid>)' --command Пересчитать
@@ -1331,6 +1418,16 @@ failed:, client refused:), 3 — вызов отправлен, итог неи�
 открывается его форма объекта"
         )]
         reference: Option<ObjectRef>,
+        #[arg(
+            long = "ext-proc",
+            value_name = "АДРЕС",
+            value_parser = parse_ext_proc,
+            requires = "form",
+            conflicts_with = "reference",
+            help = "Адрес встроенной обработки платформы (только v8res://…), чья форма --form открывается: \
+--form ExternalDataProcessor.<Имя>.Form"
+        )]
+        ext_proc: Option<String>,
         #[arg(
             long = "set",
             value_name = "РЕКВИЗИТ=ЗНАЧЕНИЕ",
@@ -1371,6 +1468,34 @@ failed:, client refused:), 3 — вызов отправлен, итог неи�
         )]
         command: Vec<String>,
         #[arg(
+            long = "event",
+            value_name = "ЭЛЕМЕНТ.СОБЫТИЕ",
+            conflicts_with = "list",
+            help = "Выполнить клиентский обработчик события элемента (Элемент.Событие, колонка — Таблица.Колонка.Событие) \
+или формы (Событие), как его вызывает платформа: событие — по русскому или английскому имени (строки event: формы); \
+параметры события — по платформе: элемент, страница (--page), текст (--text); для нескольких повторите флаг"
+        )]
+        event: Vec<String>,
+        #[arg(
+            long = "page",
+            value_name = "СТРАНИЦА",
+            requires = "event",
+            help = "Новая страница смены страницы (ПриСменеСтраницы) ближайшего --event перед флагом: имя страницы группы"
+        )]
+        page: Vec<String>,
+        #[arg(
+            long = "text",
+            value_name = "ТЕКСТ",
+            requires = "event",
+            help = "Набранный текст окончания ввода (ОкончаниеВводаТекста, АвтоПодбор) ближайшего --event перед флагом"
+        )]
+        text: Vec<String>,
+        #[arg(
+            long = "no-documents",
+            help = "Не читать и не выводить табличные документы, которые изменили вызовы (document:)"
+        )]
+        no_documents: bool,
+        #[arg(
             long,
             value_name = "МЕТОД",
             conflicts_with = "list",
@@ -1402,9 +1527,9 @@ failed:, client refused:), 3 — вызов отправлен, итог неи�
             value_name = "ТАБЛИЦА=СТРОКА",
             value_parser = Selection::parse_current,
             conflicts_with = "list",
-            help = "Текущая строка таблицы формы перед первым вызовом, как её выбрал бы пользователь: номер строки \
-коллекции (1, 2…; в дереве 1.2 — вторая подчинённая первой), у таблицы динамического списка — ссылка; строка \
-становится и выделенной; для нескольких таблиц повторите флаг"
+            help = "Текущая строка таблицы формы перед первым вызовом (после открытия формы), как её выбрал бы \
+пользователь: номер строки коллекции (Таблица=1 или Таблица[1]; в дереве 1.2 — вторая подчинённая первой), у таблицы \
+динамического списка — ссылка; строка становится и выделенной; для нескольких таблиц повторите флаг"
         )]
         current: Vec<Selection>,
         #[arg(
@@ -1435,6 +1560,17 @@ failed:, client refused:), 3 — вызов отправлен, итог неи�
 skip — не ждать (перечислить и закончить команду), refuse — отказ команды"
         )]
         idle: IdleArg,
+        #[arg(
+            long = "client-start",
+            value_enum,
+            default_value = "auto",
+            value_name = "РЕЖИМ",
+            help = "Старт клиента — обработчики ПередНачаломРаботыСистемы и ПриНачалеРаботыСистемы модуля приложения, \
+как их выполняет тонкий клиент: auto — перед первым клиентским обработчиком команды (после открытия формы; старт, \
+который не закончился, — предупреждение, обработчики идут без него), on — до открытия формы (не закончился — ошибка \
+команды), off — не выполнять (модуль приложения не читается, его переменные клиентскому коду недоступны)"
+        )]
+        client_start: StartArg,
         #[arg(
             long = "idle-horizon",
             value_name = "СЕКУНД",
@@ -1507,7 +1643,7 @@ db — конфигурация базы данных (как /DumpDBCfg)"
             value_enum,
             value_name = "ХРАНЕНИЕ",
             help = "Где база хранит таблицы: dbms — СУБД (кластер; по умолчанию), file — файловая база (ibsrv). \
-Влияет только на поле storage_ver заголовка CF после динамического обновления"
+Влияет только на базу с остатками динамического обновления: поле storage_ver заголовка CF и раскладку страниц"
         )]
         storage: Option<CfStorageArg>,
         #[arg(long, help = JSON_HELP)]
@@ -1587,6 +1723,259 @@ db — конфигурация базы данных (как /DumpDBCfg)"
         #[arg(long, help = JSON_HELP)]
         json: bool,
     },
+    #[command(
+        about = "Журнал регистрации базы: события по отбору (последние N) или значения для отборов",
+        after_help = concat!(
+            "Войти на сервер и прочитать журнал регистрации так, как его показывает штатный просмотр управляемого \
+клиента: открыть форму встроенной обработки платформы (ExternalDataProcessor.StandardEventLog.Form, \
+v8res://mngbase/StandardEventLog.epf), задать отбор (SetFilterItems), заполнить список (FillJournalList) и закрыть \
+форму. Код конфигурации не вызывается, работает на любой базе; нужен пользователь с правом «Журнал регистрации» \
+(ЖурналРегистрации), без него сервер отказывает открыть форму — ошибка «no right «Журнал регистрации»».\n\n\
+Выдаются ПОСЛЕДНИЕ --limit событий отбора (по умолчанию 200, как у формы; 0 — все) по возрастанию даты: первая \
+строка — самая старая из них. Весь журнал за период — --limit 0 с --from/--to. Даты — местное время сервера, обе \
+границы включительно, до секунды: ГГГГ-ММ-ДД или ГГГГ-ММ-ДДTчч:мм:сс; дата без времени в --to — конец этого дня. \
+Флаги отбора складываются по И, повторы одного флага — по ИЛИ. Как и форма, без --event журнал не выдаёт \
+транзакционные события (_$Transaction$_.Begin/Commit/Rollback); --transactions выдаёт и их (отбор по всем событиям \
+журнала, значения берутся у сервера).\n\n\
+Таблица: дата, уровень, событие (представление), пользователь, компьютер, приложение (представление), метаданные \
+(представление), данные (представление), комментарий, сеанс, транзакция (статус и номер). --json — все 26 полей \
+строки формы с английскими именами (Date, Level, Event — внутреннее имя события, EventPresentation, UserName, \
+User — uuid пользователя, Data — типизированный JSON, как у remote call --param-json, …).\n\n\
+--values [КОЛОНКИ] вместо событий выводит значения, которые есть в журнале для отборов: пользователи (uuid и \
+имя), события (имя и представление), приложения, компьютеры, метаданные, рабочие серверы, порты, разделение данных. \
+Колонки через запятую: User, Event, ApplicationName, Computer, Metadata, ServerName, Port, SyncPort, \
+SessionDataSeparation; без значения — все. Уровни и статусы транзакций — постоянные списки (--level, \
+--transaction-status).\n\n",
+            tail!("  # Последние 200 событий
+  yellowcode remote eventlog http://server/base --user Администратор --password-env YC_PASSWORD
+
+  # Ошибки и предупреждения пользователя за день, в JSON
+  yellowcode remote eventlog http://server/base --user Администратор --password-env YC_PASSWORD \\
+    --from 2026-11-30 --to 2026-11-30 --level error --level warning --user-name Иванов --json
+
+  # Весь журнал периода с транзакционными событиями
+  yellowcode remote eventlog http://server/base --user Администратор --password-env YC_PASSWORD \\
+    --from 2026-11-01 --to 2026-11-30T23:59:59 --limit 0 --transactions --json > log.json
+
+  # Добавление элементов справочника и события без пользователя
+  yellowcode remote eventlog http://server/base --user Администратор --password-env YC_PASSWORD \\
+    --event '_$Data$_.New' --metadata Справочник.Номенклатура
+  yellowcode remote eventlog http://server/base --user Администратор --password-env YC_PASSWORD --user-name ''
+
+  # Значения для отборов: пользователи и события
+  yellowcode remote eventlog http://server/base --user Администратор --password-env YC_PASSWORD --values User,Event")
+        )
+    )]
+    Eventlog {
+        #[command(flatten)]
+        login: LoginArgs,
+        #[command(flatten)]
+        filter: EventLogFilterArgs,
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = EVENTLOG_DEFAULT_LIMIT,
+            help = "Сколько последних событий отбора выдать (по возрастанию даты); 0 — все"
+        )]
+        limit: u64,
+        #[arg(
+            long,
+            conflicts_with = "events",
+            help = "Выдать и транзакционные события (_$Transaction$_.*), которые форма без отбора по событию не \
+показывает: отбор по всем событиям журнала"
+        )]
+        transactions: bool,
+        #[arg(
+            long,
+            value_name = "КОЛОНКИ",
+            num_args = 0..=1,
+            default_missing_value = "",
+            value_parser = parse_eventlog_columns,
+            conflicts_with_all = ["limit", "transactions", "from", "to", "user_names", "events", "levels", "apps",
+                "computers", "servers", "metadata", "comment", "sessions", "transaction_statuses", "data"],
+            help = "Вместо событий — значения для отборов по колонкам через запятую (User, Event, ApplicationName, \
+Computer, Metadata, ServerName, Port, SyncPort, SessionDataSeparation); без значения — все колонки"
+        )]
+        values: Option<EventLogColumns>,
+        #[arg(long, help = JSON_HELP)]
+        json: bool,
+    },
+}
+
+/// The filter of `eventlog`.
+#[derive(clap::Args)]
+pub(crate) struct EventLogFilterArgs {
+    #[arg(
+        long,
+        value_name = "ДАТА",
+        value_parser = parse_eventlog_from,
+        help = "Начало периода, включительно: ГГГГ-ММ-ДД или ГГГГ-ММ-ДДTчч:мм:сс, местное время сервера"
+    )]
+    from: Option<Date>,
+    #[arg(
+        long,
+        value_name = "ДАТА",
+        value_parser = parse_eventlog_to,
+        help = "Конец периода, включительно: ГГГГ-ММ-ДДTчч:мм:сс или ГГГГ-ММ-ДД (до конца дня), местное время сервера"
+    )]
+    to: Option<Date>,
+    #[arg(
+        long = "user-name",
+        id = "user_names",
+        value_name = "ИМЯ",
+        help = "Пользователь информационной базы по имени; '' — события без пользователя. Для нескольких повторите флаг"
+    )]
+    user_names: Vec<String>,
+    #[arg(
+        long = "event",
+        id = "events",
+        value_name = "ИМЯ",
+        help = "Событие по внутреннему имени: _$Data$_.New, _$Session$_.Start, имя события конфигурации (имена — \
+--values Event). Для нескольких повторите флаг"
+    )]
+    events: Vec<String>,
+    #[arg(
+        long = "level",
+        id = "levels",
+        value_name = "УРОВЕНЬ",
+        value_parser = parse_eventlog_level,
+        help = "Уровень: error, warning, information, note (или Ошибка, Предупреждение, Информация, Примечание). \
+Для нескольких повторите флаг"
+    )]
+    levels: Vec<EventLevel>,
+    #[arg(
+        long = "app",
+        id = "apps",
+        value_name = "ИМЯ",
+        help = "Приложение по внутреннему имени: 1CV8C (тонкий клиент), WebClient, BackgroundJob, Designer… (имена — \
+--values ApplicationName). Для нескольких повторите флаг"
+    )]
+    apps: Vec<String>,
+    #[arg(
+        long = "computer",
+        id = "computers",
+        value_name = "ИМЯ",
+        help = "Компьютер. Для нескольких повторите флаг"
+    )]
+    computers: Vec<String>,
+    #[arg(
+        long = "server",
+        id = "servers",
+        value_name = "ИМЯ",
+        help = "Рабочий сервер. Для нескольких повторите флаг"
+    )]
+    servers: Vec<String>,
+    #[arg(
+        long = "metadata",
+        id = "metadata",
+        value_name = "ПОЛНОЕ_ИМЯ",
+        help = "Объект метаданных по полному имени на языке конфигурации: Справочник.Номенклатура. Для нескольких \
+повторите флаг"
+    )]
+    metadata: Vec<String>,
+    #[arg(
+        long,
+        value_name = "ТЕКСТ",
+        help = "Часть комментария, без учёта регистра"
+    )]
+    comment: Option<String>,
+    #[arg(
+        long = "session",
+        id = "sessions",
+        value_name = "НОМЕР",
+        help = "Номер сеанса. Для нескольких повторите флаг"
+    )]
+    sessions: Vec<u64>,
+    #[arg(
+        long = "transaction-status",
+        id = "transaction_statuses",
+        value_name = "СТАТУС",
+        value_parser = parse_eventlog_transaction,
+        help = "Статус транзакции: committed, rolled-back, unfinished, not-applicable (или Зафиксирована, Отменена, \
+НеЗавершена, НетТранзакции). Для нескольких повторите флаг"
+    )]
+    transaction_statuses: Vec<TransactionStatus>,
+    #[arg(
+        long = "data-json",
+        id = "data",
+        value_name = "JSON",
+        value_parser = Param::parse_json,
+        help = "Данные события — значение в типизированном JSON, как у remote call --param-json, например \
+'{\"ref\":[\"cfg:CatalogRef.Номенклатура\",\"<uuid>\"]}'"
+    )]
+    data: Option<Param>,
+}
+
+impl EventLogFilterArgs {
+    fn filter(self) -> EventFilter {
+        EventFilter {
+            start: self.from,
+            end: self.to,
+            users: self.user_names,
+            events: self.events,
+            levels: self.levels,
+            applications: self.apps,
+            computers: self.computers,
+            servers: self.servers,
+            metadata: self.metadata,
+            transaction_statuses: self.transaction_statuses,
+            sessions: self.sessions,
+            comment: self.comment,
+            data: self.data.map(Param::into_value),
+        }
+    }
+}
+
+fn parse_eventlog_date(s: &str, time: &str) -> Result<Date, String> {
+    let full = if s.len() == 10 {
+        format!("{s}T{time}")
+    } else {
+        s.to_string()
+    };
+    Date::parse(&full).map_err(|_| format!("not a date: {s:?} (ГГГГ-ММ-ДД or ГГГГ-ММ-ДДTчч:мм:сс)"))
+}
+
+fn parse_eventlog_from(s: &str) -> Result<Date, String> {
+    parse_eventlog_date(s, "00:00:00")
+}
+
+fn parse_eventlog_to(s: &str) -> Result<Date, String> {
+    parse_eventlog_date(s, "23:59:59")
+}
+
+fn parse_eventlog_level(s: &str) -> Result<EventLevel, String> {
+    EventLevel::parse(s).ok_or_else(|| {
+        format!("not a level of the event log: {s:?} (error, warning, information, note)")
+    })
+}
+
+fn parse_eventlog_transaction(s: &str) -> Result<TransactionStatus, String> {
+    TransactionStatus::parse(s).ok_or_else(|| {
+        format!(
+            "not a status of a transaction: {s:?} (committed, rolled-back, unfinished, not-applicable)"
+        )
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EventLogColumns(Vec<EventLogColumn>);
+
+fn parse_eventlog_columns(s: &str) -> Result<EventLogColumns, String> {
+    let mut out: Vec<EventLogColumn> = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let c = EventLogColumn::parse(part).ok_or_else(|| {
+            let all: Vec<&str> = EventLogColumn::ALL.iter().map(|c| c.name()).collect();
+            format!(
+                "not a column of the values of the event log: {part:?} ({}; levels, sessions and statuses of \
+                 transactions are fixed lists)",
+                all.join(", ")
+            )
+        })?;
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    Ok(EventLogColumns(out))
 }
 
 /// `cfe --view`.
@@ -1839,11 +2228,11 @@ Config и ConfigSave и сложить из них файл CF так, как е
 шифрованного канала не ниже этого уровня (с адреса loopback сервер даёт только уровень 0).
 
 Ограничения:
-  --view main совпадает с /DumpCfg по записям (имена, данные, времена); порядок блоков приблизителен, если в \
-имени файла ConfigSave есть заглавная буква;
-  после динамического обновления поле storage_ver заголовка файла зависит от того, где база хранит таблицы, а по /S \
-этого не видно: по умолчанию команда пишет его как у базы в СУБД (кластер), для файловой базы под ibsrv нужен \
---storage file. PostgreSQL и другие СУБД считаются как Microsoft SQL Server, это не сверено с платформой;
+  --view main совпадает с /DumpCfg побайтно, кроме времён записей, которые добавило динамическое обновление \
+(у платформы — момент выгрузки); порядок блоков приблизителен, если в имени файла ConfigSave есть заглавная буква;
+  после динамического обновления поле storage_ver заголовка файла и раскладка страниц зависят от того, где база \
+хранит таблицы, а по /S этого не видно: по умолчанию команда пишет файл как у базы в СУБД (кластер), для файловой \
+базы под ibsrv нужен --storage file. PostgreSQL и другие СУБД считаются как Microsoft SQL Server, это не сверено с платформой;
   если ConfigSave имеет вид, который ещё не сверен с платформой (файлы динамического обновления в самой \
 ConfigSave, удаление объекта, который остался после динамического обновления), --view main отказывает с объяснением, \
 а --view db работает;
@@ -2096,12 +2485,46 @@ pub(crate) struct ReportSettingsArgs {
     by: Option<String>,
 }
 
+/// `--client-start` of `form`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum StartArg {
+    Auto,
+    On,
+    Off,
+}
+
+impl StartArg {
+    pub(crate) fn mode(self) -> StartMode {
+        match self {
+            StartArg::Auto => StartMode::Auto,
+            StartArg::On => StartMode::On,
+            StartArg::Off => StartMode::Off,
+        }
+    }
+}
+
 /// `--idle` of `form`.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub(crate) enum IdleArg {
     Wait,
     Skip,
     Refuse,
+}
+
+fn parse_ext_proc(s: &str) -> Result<String, String> {
+    const SCHEME: &str = "v8res://";
+    let rest = s
+        .get(..SCHEME.len())
+        .filter(|p| p.eq_ignore_ascii_case(SCHEME))
+        .map(|_| &s[SCHEME.len()..]);
+    match rest {
+        Some(r) if !r.is_empty() && !r.chars().any(|c| c.is_control() || c.is_whitespace()) => {
+            Ok(s.to_string())
+        }
+        _ => Err(format!(
+            "not an address of a data processor of the platform: {s:?} (v8res://<resource>/<file>.epf)"
+        )),
+    }
 }
 
 fn parse_seconds(s: &str) -> Result<f64, String> {
@@ -2221,6 +2644,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
         Command::Report {
             login,
             form,
+            reference,
             report,
             call,
             params,
@@ -2240,6 +2664,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             details,
             attribute,
             format,
+            client_start,
             no_client_code,
         } => Request::Report(ReportRequest {
             login: login.login(stdin_terminal)?,
@@ -2263,11 +2688,13 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             )
             .map(|d| DcsRequest {
                 client_code: !no_client_code,
+                client_start: client_start.mode(),
                 ..d
             }),
             form: form
                 .or_else(|| report.map(|r| format!("{r}.Форма")))
                 .unwrap_or_default(),
+            reference,
             init: init.call(),
             attributes: attrs,
             before,
@@ -2299,6 +2726,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
         } => Request::Report(ReportRequest {
             login: login.login(stdin_terminal)?,
             form: form.unwrap_or_default(),
+            reference: None,
             open_params: params.into_iter().chain(params_json).chain(refs).collect(),
             init: init.call(),
             attributes: Vec::new(),
@@ -2382,11 +2810,16 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             init,
             form,
             reference,
+            ext_proc,
             set,
             set_json,
             delete_rows,
             clear_tables,
             command,
+            event,
+            page,
+            text,
+            no_documents,
             call,
             params,
             params_json,
@@ -2396,6 +2829,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             list: _,
             no_presentations,
             idle,
+            client_start,
             idle_horizon,
             timeout,
             max_idle_runs,
@@ -2413,6 +2847,9 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             } = *interactive;
             let calls = form_calls(
                 FormFlags {
+                    event,
+                    page,
+                    text,
                     set,
                     set_json,
                     delete_rows,
@@ -2431,6 +2868,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                 login: login.login(stdin_terminal)?,
                 form,
                 reference: reference.map(ObjectRef::into_ref),
+                ext_proc,
                 calls,
                 json,
                 presentations: !no_presentations,
@@ -2457,6 +2895,8 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                     max_callbacks,
                     virtual_clock: false,
                 },
+                start: client_start.mode(),
+                documents: !no_documents,
             })
         }
         Command::Cf {
@@ -2524,10 +2964,30 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             progress: None,
             json,
         }),
+        Command::Eventlog {
+            login,
+            filter,
+            limit,
+            transactions,
+            values,
+            json,
+        } => Request::EventLog(EventLogRequest {
+            login: login.login(stdin_terminal)?,
+            query: EventLogQuery {
+                filter: filter.filter(),
+                limit,
+                transactions,
+            },
+            values: values.map(|c| c.0),
+            json,
+        }),
     })
 }
 
 struct FormFlags {
+    event: Vec<String>,
+    page: Vec<String>,
+    text: Vec<String>,
     set: Vec<Edit>,
     set_json: Vec<FormEdit>,
     delete_rows: Vec<Edit>,
@@ -2542,6 +3002,9 @@ struct FormFlags {
 }
 
 const FORM_ORDERED: &[&str] = &[
+    "event",
+    "page",
+    "text",
     "set",
     "set_json",
     "delete_rows",
@@ -2594,6 +3057,9 @@ fn form_calls(
     let mut in_form = f.in_form.into_iter();
     let mut close = f.close.into_iter();
     let mut choose = f.choose.into_iter();
+    let mut event = f.event.into_iter();
+    let mut page = f.page.into_iter();
+    let mut text = f.text.into_iter();
     let mut calls: Vec<FormCall> = Vec::new();
     let mut edits: Vec<FormEdit> = Vec::new();
     let mut form: Option<String> = None;
@@ -2640,6 +3106,42 @@ fn form_calls(
                     run,
                     in_form: form.take(),
                 });
+            }
+            "event" => {
+                if form.is_some() {
+                    return Err(
+                        "--event is not run in a form the code opened (not implemented): use --in-form … --command"
+                            .into(),
+                    );
+                }
+                calls.push(FormCall {
+                    edits: std::mem::take(&mut edits),
+                    run: FormRun::Event {
+                        target: event.next().ok_or_else(|| missing(id))?,
+                        page: None,
+                        text: None,
+                    },
+                    in_form: None,
+                });
+            }
+            "page" | "text" => {
+                let v = match id {
+                    "page" => page.next(),
+                    _ => text.next(),
+                }
+                .ok_or_else(|| missing(id))?;
+                let Some(FormCall {
+                    run: FormRun::Event { page, text, .. },
+                    ..
+                }) = calls.last_mut()
+                else {
+                    return Err("--page and --text follow the --event they belong to".into());
+                };
+                let slot = if id == "page" { page } else { text };
+                if slot.is_some() {
+                    return Err(format!("--{id} is given twice for one --event"));
+                }
+                *slot = Some(v);
             }
             "call" => {
                 if form.is_some() {
@@ -2736,6 +3238,7 @@ fn dcs_request(
         drilldown,
         timeout: Some(timeout),
         client_code: true,
+        client_start: StartMode::Auto,
     })
 }
 

@@ -607,6 +607,46 @@ fn aggregates(
         out.push(t.finish());
     }
 
+    for a in cx.obj.parts.aggregates.iter().flatten() {
+        let mut mask = 1u32;
+        let mut own = Vec::new();
+        for (i, d) in cx.obj.dimensions().enumerate() {
+            if a.dimensions.contains(&d.id) {
+                let bit = u32::try_from(i + 1)
+                    .ok()
+                    .and_then(|b| 1u32.checked_shl(b))
+                    .ok_or_else(|| {
+                        crate::error::Error::Unsupported(
+                            "too many dimensions of an aggregate".into(),
+                        )
+                    })?;
+                mask |= bit;
+                own.push((names.number(d.id, purpose::FLD)?, d));
+            }
+        }
+        own.sort_by_key(|(n, _)| *n);
+        let mut t = table(
+            cx,
+            names,
+            &purpose::accum_rg_aggregate(mask, a.periodicity.code()),
+            role::ACCUMULATION_REGISTER_AGGREGATE,
+        )?;
+        t.std(StdField::Period, fields::period());
+        let mut keys = Vec::new();
+        for (_, d) in &own {
+            let at = cx.child_name(d);
+            let name = fields::item_name(d, names)?;
+            t.item(dim_key(&name), d.id, at);
+            keys.push(name);
+        }
+        group(&mut t, cx, names, Group::ResourcesAggregates)?;
+        separators_group(&mut t, cx, names)?;
+        let mut toks = vec![F(f::PERIOD)];
+        toks.extend(keys.iter().map(|k| F(k)));
+        t.rule(cx, names, "ByDims", true, &toks, None)?;
+        out.push(t.finish());
+    }
+
     let mut dl = table(cx, names, purpose::ACCUM_RG_DL_K, role::NEW_TURNOVERS)?;
     dl.std(StdField::Period, fields::period());
     group(&mut dl, cx, names, Group::Dims)?;

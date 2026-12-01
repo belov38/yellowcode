@@ -62,9 +62,16 @@ fn unsupported(
                 || super::items::is_form_member(&n)
                 || (call && super::queue::form_method(&name).is_some());
             (!given && (call || !(is_this(&n) || names.is_attribute(&name)))).then(|| {
-                format!(
-                    "{name}: this member of the form is not supported on this client (only the attributes of the form)"
-                )
+                if names.is_extension_member(&name) {
+                    format!(
+                        "{name}: this member of the extension of the form is not supported on this client (not \
+                         implemented)"
+                    )
+                } else {
+                    format!(
+                        "{name}: this member of the form is not supported on this client (only the attributes of the form)"
+                    )
+                }
             })
         }
         _ => None,

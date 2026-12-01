@@ -132,13 +132,128 @@ impl HostObject for Message {
                     job.add_messages([crate::bgjobs::record::SentMessage { text, field }]);
                     return Ok(Value::Undefined);
                 }
-                ex.push_message(UserMessage { text, status: None });
+                let (data_path, data_key) = {
+                    let st = self.state.borrow();
+                    let path = match text_of(&st.data_path) {
+                        Value::String(s) => s.to_string_lossy(),
+                        _ => String::new(),
+                    };
+                    (path, st.data_key.clone())
+                };
+                send(ex, text, field, data_path, data_key);
                 Ok(Value::Undefined)
             }
             Some((_, ru, _)) => Err(self.refuse(ru).into()),
             None => Err(self.refuse(&m.0.to_string()).into()),
         }
     }
+}
+
+pub(crate) struct Sent {
+    text: String,
+    field: String,
+    data_path: String,
+    data_key: Option<Value>,
+}
+
+pub(crate) fn send(
+    ex: &mut Execution,
+    text: String,
+    field: String,
+    data_path: String,
+    data_key: Option<Value>,
+) {
+    if let Some(ctx) = crate::session::call_ctx(ex) {
+        ctx.sent.push(Sent {
+            text: text.clone(),
+            field,
+            data_path,
+            data_key,
+        });
+    }
+    ex.push_message(UserMessage { text, status: None });
+}
+
+fn refuse_global(what: &str) -> bsl_vm::CallError {
+    HostError::not_implemented(
+        "Глобальный контекст",
+        &format!("ПолучитьСообщенияПользователю: {what}"),
+    )
+    .into()
+}
+
+fn get_user_messages(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let remove = if matches!(args.first(), None | Some(Arg::Omitted)) {
+        false
+    } else {
+        match crate::meta::arg_value(ex, args, 0)? {
+            Value::Bool(b) => b,
+            _ => return Err(refuse_global("параметр не Булево")),
+        }
+    };
+    if crate::session::call_ctx(ex).is_some_and(|c| c.sess.job.is_some()) {
+        return Err(refuse_global("в фоновом задании"));
+    }
+    let (kept, dropped) = ex.take_messages();
+    let mut sent = crate::session::call_ctx(ex)
+        .map(|c| std::mem::take(&mut c.sent))
+        .unwrap_or_default();
+    if dropped > 0 {
+        for m in kept {
+            ex.push_message(m);
+        }
+        if let Some(c) = crate::session::call_ctx(ex) {
+            c.sent = sent;
+        }
+        return Err(refuse_global("сообщений больше предела исполнения"));
+    }
+    let mut used = vec![false; sent.len()];
+    let mut items = Vec::with_capacity(kept.len());
+    for m in &kept {
+        ex.charge(1)?;
+        let found = sent
+            .iter()
+            .zip(used.iter_mut())
+            .find(|(s, u)| !**u && s.text == m.text);
+        let state = match found {
+            Some((s, u)) => {
+                *u = true;
+                State {
+                    text: Some(Value::from(s.text.as_str())),
+                    field: (!s.field.is_empty()).then(|| Value::from(s.field.as_str())),
+                    data_path: (!s.data_path.is_empty()).then(|| Value::from(s.data_path.as_str())),
+                    data_key: s.data_key.clone(),
+                    data: None,
+                }
+            }
+            None => State {
+                text: Some(Value::from(m.text.as_str())),
+                ..State::default()
+            },
+        };
+        items.push(new_message(state).ok_or_else(|| refuse_global("СообщениеПользователю"))?);
+    }
+    if remove {
+        sent.clear();
+    } else {
+        for m in kept {
+            ex.push_message(m);
+        }
+    }
+    if let Some(c) = crate::session::call_ctx(ex) {
+        c.sent = sent;
+    }
+    let array = bsl_stdlib::new_array(items);
+    Ok(bsl_stdlib::api::new_fixed_array(ex, &array)?)
+}
+
+fn new_message(state: State) -> Option<Value> {
+    let ty = catalog().find_type(TYPE)?;
+    Some(Value::Object(Rc::new(Message {
+        ty,
+        state: RefCell::new(state),
+        hash: creation_number() as i32,
+    })))
 }
 
 pub(crate) fn with_text(text: &str, field: &str) -> Option<Value> {
@@ -155,6 +270,11 @@ pub(crate) fn with_text(text: &str, field: &str) -> Option<Value> {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
+    reg.global_fn(
+        "ПолучитьСообщенияПользователю",
+        "GetUserMessages",
+        Arc::new(get_user_messages),
+    );
     let Some(ty) = catalog().find_type(TYPE) else {
         return;
     };

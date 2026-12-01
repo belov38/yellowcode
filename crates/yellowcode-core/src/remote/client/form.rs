@@ -6,10 +6,10 @@ use bsl_vm::{
     Arg, CallError, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind,
     ObjRef, TypeId, Value as VmValue,
 };
-use onec_client::{AttrValue, Cell, FormField, FormRun, FormValue, Value};
+use onec_client::{AttrValue, Cell, FormField, FormRun, FormValue, RawValue, Value};
 
 use super::items::{FORM_CURRENT, FORM_ITEMS};
-use super::values::{from_vm, server_value, to_vm};
+use super::values::{from_vm, raw_to_vm, server_value, to_vm};
 use super::{Shared, Types, WeakShared, collections, items, stop};
 
 fn shared(w: &WeakShared) -> CallResult<Shared> {
@@ -70,9 +70,32 @@ fn assign(bridge: &Shared, k: usize, path: String, v: Value) {
     }
 }
 
-fn cell_to_vm(c: &Cell, ty: TypeId) -> VmValue {
+fn kept(
+    ex: &mut Execution,
+    at: (usize, usize),
+    seen: &str,
+    make: impl FnOnce(&Execution) -> VmValue,
+) -> VmValue {
+    let known = super::host_data(ex).and_then(|d| {
+        d.attr_values
+            .iter()
+            .find(|(k, s, _)| *k == at && s == seen)
+            .map(|(_, _, v)| v.clone())
+    });
+    if let Some(v) = known {
+        return v;
+    }
+    let v = make(ex);
+    if let Some(d) = super::host_data(ex) {
+        d.attr_values.retain(|(k, _, _)| *k != at);
+        d.attr_values.push((at, seen.to_string(), v.clone()));
+    }
+    v
+}
+
+fn cell_to_vm(ex: &Execution, c: &Cell, ty: TypeId) -> VmValue {
     match c {
-        Cell::Value(v) => to_vm(v, ty),
+        Cell::Value(v) => to_vm(ex, v, ty),
         Cell::Raw(_) => server_value(ty, None, "значение"),
     }
 }
@@ -190,7 +213,7 @@ impl HostObject for FormObject {
                 tree,
             ));
         }
-        let (name, value, main) = {
+        let (name, value, main, field) = {
             let b = bridge.borrow();
             let Some(a) = b
                 .run_at(self.form)
@@ -202,25 +225,53 @@ impl HostObject for FormObject {
                 a.attribute.field.display_name().to_string(),
                 a.value.clone(),
                 a.main,
+                a.attribute.field.clone(),
             )
         };
         if let Some(v) = pending(&bridge, self.form, &name) {
-            return Ok(to_vm(&v, self.types.server));
+            return Ok(to_vm(ex, &v, self.types.server));
         }
         let t = self.types.server;
         Ok(match value {
-            AttrValue::Cell(c) => cell_to_vm(&c, t),
-            AttrValue::Object { .. } if main => VmValue::Object(Rc::new(MainObject {
-                bridge: self.bridge.clone(),
-                types: self.types,
-                attr: m.0 as usize,
-                form: self.form,
-            })),
-            AttrValue::Object { .. } => server_value(t, None, "ДанныеФормыСтруктура"),
+            AttrValue::Cell(Cell::Value(v @ (Value::Structure(_) | Value::Array(_)))) => {
+                kept(ex, (self.form, m.0 as usize), &format!("{v:?}"), |ex| {
+                    to_vm(ex, &v, t)
+                })
+            }
+            AttrValue::Cell(c) => cell_to_vm(ex, &c, t),
+            AttrValue::Object { .. } => {
+                let _ = main;
+                VmValue::Object(Rc::new(MainObject {
+                    bridge: self.bridge.clone(),
+                    types: self.types,
+                    attr: m.0 as usize,
+                    form: self.form,
+                }))
+            }
             AttrValue::Period(_) => server_value(t, None, "СтандартныйПериод"),
             AttrValue::Rows { .. } => server_value(t, None, "ДанныеФормыКоллекция"),
             AttrValue::Sheet => server_value(t, None, "ТабличныйДокумент"),
-            AttrValue::Other(_) => server_value(t, None, &name),
+            AttrValue::Other(raw) if super::planner::is_planner_field(&field) => {
+                let made = kept(ex, (self.form, m.0 as usize), &raw, |_| {
+                    super::planner::of_raw(&raw).unwrap_or_default()
+                });
+                if matches!(made, VmValue::Undefined) {
+                    server_value(t, None, &name)
+                } else {
+                    made
+                }
+            }
+            AttrValue::Other(raw) => {
+                let read = bridge.borrow().frm(self.form).raw_value(&raw);
+                match read {
+                    Some(r @ (RawValue::Structure { .. } | RawValue::Array { .. })) => {
+                        kept(ex, (self.form, m.0 as usize), &raw, |ex| {
+                            raw_to_vm(ex, &r, t)
+                        })
+                    }
+                    _ => server_value(t, None, &name),
+                }
+            }
         })
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
@@ -346,7 +397,7 @@ impl HostObject for MainObject {
             writable: true,
         })
     }
-    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
         let bridge = shared(&self.bridge)?;
         let Some((head, f, cell, table)) = self.field(m.0 as usize) else {
             return Err(HostError::text("Нет поля", "No field").into());
@@ -363,9 +414,11 @@ impl HostObject for MainObject {
             });
         }
         if let Some(v) = pending(&bridge, self.form, &path) {
-            return Ok(to_vm(&v, self.types.server));
+            return Ok(to_vm(ex, &v, self.types.server));
         }
-        Ok(cell.map_or(VmValue::Undefined, |c| cell_to_vm(&c, self.types.server)))
+        Ok(cell.map_or(VmValue::Undefined, |c| {
+            cell_to_vm(ex, &c, self.types.server)
+        }))
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
         let bridge = shared(&self.bridge)?;
@@ -381,6 +434,17 @@ impl HostObject for MainObject {
         }
         if f.read_only {
             return Err(not_set(&path).into());
+        }
+        let main = bridge
+            .borrow()
+            .run_at(self.form)
+            .and_then(|r| r.attributes().get(self.attr))
+            .is_some_and(|a| a.main);
+        if !main {
+            return Err(CallError::Exc(unsupported(
+                ex,
+                &format!("{path} (a field of an attribute that is not the main one set by code)"),
+            )));
         }
         let v = from_vm(ex, &v).map_err(|e| HostError::text(&e, &e))?;
         assign(&bridge, self.form, path, v);

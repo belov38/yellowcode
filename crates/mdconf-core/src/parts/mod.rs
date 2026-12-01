@@ -18,13 +18,13 @@ pub(crate) mod rights;
 
 pub(crate) use md_model::parts::MiscSource;
 pub use md_model::parts::{
-    AccountData, AccountType, CalcTypeData, CommandInterface, ConfigDumpInfo, ConfigParts,
-    ContentItem, ExtDimensionType, Help, ObjectParts, ObjectRights, Picture, Predefined,
-    PredefinedCode, PredefinedItem, RawPart, Restriction, Right, RightTarget, RightValue, Rights,
-    Schedule, Style,
+    AccountData, AccountType, Aggregate, AggregatePeriodicity, AggregateUse, CalcTypeData,
+    CommandInterface, ConfigDumpInfo, ConfigParts, ContentItem, ExtDimensionType, Help,
+    ObjectParts, ObjectRights, Picture, Predefined, PredefinedCode, PredefinedItem, RawPart,
+    Restriction, Right, RightTarget, RightValue, Rights, Schedule, Style,
 };
 use md_xmlout::codec::parts::{R, count, int, uint};
-pub(crate) use misc::parse_content;
+pub(crate) use misc::{parse_aggregates, parse_content};
 pub(crate) use pictures::ext_of as picture_extension;
 
 pub(crate) fn load(cx: &LoadCtx, cfg: &mut Configuration, stages: crate::Stages) -> Result<()> {

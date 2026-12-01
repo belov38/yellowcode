@@ -825,6 +825,9 @@ pub(super) mod managed_binary_parts;
 #[path = "schedule_graph.rs"]
 mod managed_schedules;
 
+#[path = "aggregates_graph.rs"]
+mod managed_aggregates;
+
 #[path = "style_graph.rs"]
 mod managed_styles;
 

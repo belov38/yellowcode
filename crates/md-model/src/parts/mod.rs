@@ -1,5 +1,6 @@
 use brace::Guid;
 
+mod aggregates;
 mod cmdi;
 mod configdump;
 mod help;
@@ -8,6 +9,7 @@ mod pictures;
 mod predefined;
 mod rights;
 
+pub use aggregates::{Aggregate, AggregatePeriodicity, AggregateUse};
 pub use cmdi::CommandInterface;
 pub use configdump::ConfigDumpInfo;
 pub use help::Help;
@@ -35,6 +37,7 @@ pub struct ObjectParts {
     pub form_help: Vec<(Guid, Help)>,
     pub picture: Option<Picture>,
     pub schedule: Option<Schedule>,
+    pub aggregates: Option<Vec<Aggregate>>,
     pub exchange_content: Option<Vec<ContentItem>>,
     pub exchange_content_stream: Option<Vec<u32>>,
     pub style: Option<Style>,

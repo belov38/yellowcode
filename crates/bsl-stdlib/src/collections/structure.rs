@@ -764,6 +764,19 @@ pub fn new_structure(fields: Vec<(&str, Value)>) -> Value {
     Structure::new_value(f, false)
 }
 
+pub fn new_fixed_structure_of(fields: Vec<(&str, Value)>) -> Value {
+    let mut f = Fields::default();
+    for (k, v) in fields {
+        let old = f.insert(Str::from(k), v);
+        drop(old);
+    }
+    Structure::new_value(f, true)
+}
+
+pub fn is_fixed_structure(v: &Value) -> bool {
+    Structure::of(v).is_some_and(|s| s.fixed)
+}
+
 pub fn structure_get(v: &Value, key: &str) -> Option<Value> {
     let f = Structure::of(v)?.fields.borrow();
     f.find(key).map(|i| f.entries[i].value.clone())

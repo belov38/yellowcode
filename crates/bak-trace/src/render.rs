@@ -12,11 +12,14 @@ pub(crate) const SCRUBBED: &str = "<scrubbed>";
 
 const SHORT_SECRET: usize = 6;
 
-pub(crate) const TEXT_KEYS: &[&str] = &["text", "name", "db", "message", "file"];
+pub(crate) const TEXT_KEYS: &[&str] = &[
+    "text", "name", "db", "message", "file", "at", "head", "window",
+];
 
-pub(crate) fn header_line(cli: &str, commit: &str, unix_seconds: i64) -> String {
+pub(crate) fn header_line(kind: &str, cli: &str, commit: &str, unix_seconds: i64) -> String {
     format!(
-        "{{\"schema\":1,\"kind\":\"yellowcode-bak-report\",\"names\":\"hashed\",\"cli\":{},\"commit\":{},\"os\":{},\"utc\":{}}}",
+        "{{\"schema\":1,\"kind\":{},\"names\":\"hashed\",\"cli\":{},\"commit\":{},\"os\":{},\"utc\":{}}}",
+        json_string(kind),
         json_string(cli),
         json_string(commit),
         json_string(&format!(

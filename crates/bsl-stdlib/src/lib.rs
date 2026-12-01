@@ -7,6 +7,7 @@
 pub mod api;
 mod binary;
 pub mod bind;
+pub mod collab;
 #[cfg(feature = "collate")]
 pub mod collate;
 pub mod collections;
@@ -32,7 +33,8 @@ mod xml;
 
 pub use binary::{binary_buffer_bytes, new_binary_buffer, stream_bytes};
 pub use collections::{
-    array_items, map_pairs, map_put, new_array, new_fixed_map, new_map, new_structure,
+    array_items, is_fixed_array, is_fixed_map, is_fixed_structure, map_pairs, map_put, new_array,
+    new_fixed_array_of, new_fixed_map, new_fixed_structure_of, new_map, new_map_of, new_structure,
     new_value_list, structure_fields, structure_get, value_list_items,
 };
 pub use fs::MemFs;

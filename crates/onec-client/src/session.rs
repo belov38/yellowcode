@@ -27,6 +27,8 @@ const FOVER: &str = "d98c1dd4-008f-04b2-e980-0998ecf8427e";
 const ZERO_VER: &str = "00000000-0000-0000-0000-000000000000";
 const CLANG: &str = "ru";
 
+const OBJECT_KEY_PARAM: &str = "Ключ";
+
 const ANY_STATUS: [u16; 500] = any_status();
 
 const fn any_status() -> [u16; 500] {
@@ -77,6 +79,8 @@ pub enum SessionError {
     Object(#[from] crate::object::ObjectError),
     #[error(transparent)]
     Form(#[from] crate::formcall::FormError),
+    #[error(transparent)]
+    EventLog(#[from] crate::eventlog::EventLogError),
     #[error("{0}")]
     Protocol(String),
     #[error(
@@ -127,6 +131,7 @@ pub struct CallResult {
     pub members: Vec<String>,
     pub ret: Option<Value>,
     pub params: Vec<Value>,
+    pub not_returned: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -157,6 +162,7 @@ pub struct MetadataView {
 #[derive(Debug, Clone, Copy)]
 pub struct ReportOptions<'a> {
     pub form: &'a str,
+    pub reference: Option<&'a Ref>,
     pub open_params: &'a [(String, Value)],
     pub init: Option<(&'a str, &'a [Value])>,
     pub attributes: &'a [crate::write::Assign],
@@ -171,6 +177,7 @@ impl<'a> ReportOptions<'a> {
     pub fn form(form: &'a str, limits: SheetLimits) -> Self {
         Self {
             form,
+            reference: None,
             open_params: &[],
             init: None,
             attributes: &[],
@@ -199,6 +206,43 @@ pub struct DcsOptions<'a> {
     pub drilldown: Option<DrillDownOptions<'a>>,
     pub recipe: Option<crate::recipe::RecipeFinder<'a>>,
     pub timeout: Option<std::time::Duration>,
+    pub client: bool,
+}
+
+pub struct PendingReport {
+    pub run: crate::formcall::FormRun,
+    pub recipe: crate::recipe::Recipe,
+    dcs_form: dcs::DcsForm,
+    details: bool,
+    timeout: Option<std::time::Duration>,
+    limits: SheetLimits,
+}
+
+#[derive(Clone, Default)]
+pub struct PendingSlot(std::sync::Arc<std::sync::Mutex<Option<PendingReport>>>);
+
+impl PendingSlot {
+    fn new(p: PendingReport) -> PendingSlot {
+        PendingSlot(std::sync::Arc::new(std::sync::Mutex::new(Some(p))))
+    }
+
+    pub fn take(&self) -> Option<PendingReport> {
+        self.0.lock().ok().and_then(|mut p| p.take())
+    }
+}
+
+impl std::fmt::Debug for PendingSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingSlot")
+    }
+}
+
+impl std::fmt::Debug for PendingReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingReport")
+            .field("recipe", &self.recipe)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -233,6 +277,7 @@ pub struct ReportView {
     pub warnings: Vec<String>,
     pub states: Vec<String>,
     pub recipe: Option<crate::recipe::Recipe>,
+    pub pending: Option<PendingSlot>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -251,6 +296,7 @@ struct ReportParts {
     warnings: Vec<String>,
     states: Vec<String>,
     recipe: Option<crate::recipe::Recipe>,
+    pending: Option<PendingSlot>,
 }
 
 const POLL_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1117,6 +1163,14 @@ impl<R: RandomSource> Session<R> {
         })
     }
 
+    pub fn client_start(&mut self) -> Result<crate::formcall::FormRun, SessionError> {
+        let pro = self.prologue(true)?;
+        self.start_sent = true;
+        let run = crate::formcall::FormRun::detached(&pro.conf, &pro.defs);
+        self.started = Some(pro);
+        Ok(run)
+    }
+
     fn module_call(
         &mut self,
         pro: &Prologue,
@@ -1161,11 +1215,11 @@ impl<R: RandomSource> Session<R> {
                 .map_err(sent_if_timeout)?;
             xml::parse_call_result(&Self::decoded(&resp)?)?
         };
-        let (ret, params) = (values.ret, values.params);
         Ok(CallResult {
             members,
-            ret,
-            params,
+            ret: values.ret,
+            params: values.params,
+            not_returned: values.not_returned,
         })
     }
 
@@ -1564,12 +1618,19 @@ impl<R: RandomSource> Session<R> {
             .as_ref()
             .and_then(|i| i.roles_id.clone())
             .unwrap_or_else(|| "0".to_string());
-        let (mut form, mut body) = if opts.open_params.is_empty() {
-            self.open_report_form(opts.form, &[])?
-        } else {
-            let request = report::query_request_values(opts.form, opts.open_params)?;
-            self.open_form_with(&request)?
+        let key = match opts.reference {
+            Some(r) if opts.form.is_empty() => crate::object::form_key(r)?,
+            _ => opts.form.to_string(),
         };
+        let opts = ReportOptions { form: &key, ..opts };
+        let params: Vec<(String, Value)> = opts
+            .reference
+            .map(|r| (OBJECT_KEY_PARAM.to_string(), Value::Ref(r.clone())))
+            .into_iter()
+            .chain(opts.open_params.iter().cloned())
+            .collect();
+        let (mut form, mut body) =
+            self.open_form_with(&report::query_request_values(opts.form, &params)?)?;
         if let Some(name) = opts.dcs.and_then(|d| d.variant) {
             let wanted = dcs::read_variants(&body).and_then(|(current, list)| {
                 let v = dcs::find_variant(&list, name)?;
@@ -1600,6 +1661,24 @@ impl<R: RandomSource> Session<R> {
             }
         }
         let outcome = self.report_of(&form, &body, &pro, &roles, opts);
+        if let Ok(parts) = &outcome
+            && parts.pending.is_some()
+        {
+            let parts = outcome?;
+            return Ok(ReportView {
+                form,
+                attributes: parts.attributes,
+                sheets: Vec::new(),
+                dcs: parts.dcs,
+                init,
+                calls: Vec::new(),
+                messages: Vec::new(),
+                warnings: parts.warnings,
+                states: Vec::new(),
+                recipe: None,
+                pending: parts.pending,
+            });
+        }
         let closed = self.close_form(&form.fid);
         let parts = outcome?;
         closed?;
@@ -1614,7 +1693,80 @@ impl<R: RandomSource> Session<R> {
             warnings: parts.warnings,
             states: parts.states,
             recipe: parts.recipe,
+            pending: None,
         })
+    }
+
+    pub fn finish_report_by_recipe(
+        &mut self,
+        mut view: ReportView,
+        pending: PendingReport,
+    ) -> Result<ReportView, SessionError> {
+        let form = pending.run.opened_form().clone();
+        let mut warnings = std::mem::take(&mut view.warnings);
+        warnings.extend(pending.run.view().warnings.iter().cloned());
+        let outcome = self.recipe_calls(&form, pending, warnings);
+        let closed = self.close_form(&form.fid);
+        let parts = outcome?;
+        closed?;
+        view.sheets = parts.sheets;
+        view.dcs = parts.dcs;
+        view.calls = parts.calls;
+        view.messages = parts.messages;
+        view.warnings = parts.warnings;
+        view.states = parts.states;
+        view.recipe = parts.recipe;
+        Ok(view)
+    }
+
+    pub fn finish_report_by_client(
+        &mut self,
+        mut view: ReportView,
+        pending: PendingReport,
+        run: &crate::formcall::FormRun,
+    ) -> Result<ReportView, SessionError> {
+        let fid = run.opened_form().fid.clone();
+        let outcome = (|| {
+            let mut sheets: Vec<ReportSheet> = Vec::new();
+            for answer in run.sheet_answers() {
+                for sheet in self.sheets_of(answer, pending.limits)? {
+                    match sheets.iter_mut().find(|s| s.position == sheet.position) {
+                        Some(old) => *old = sheet,
+                        None => sheets.push(sheet),
+                    }
+                }
+            }
+            if sheets.is_empty() {
+                return Err(SessionError::from(ReportError::ClientNoDocument {
+                    states: run.states().to_vec(),
+                }));
+            }
+            Ok(sheets)
+        })();
+        let mut warnings = std::mem::take(&mut view.warnings);
+        warnings.extend(run.view().warnings.iter().cloned());
+        if pending.details {
+            warnings.push(
+                "the details of the cells are not read: the report was generated by the client code of the form \
+                 (not implemented)"
+                    .to_string(),
+            );
+        }
+        let messages = match &outcome {
+            Ok(_) => self.messages_or_warning(&mut warnings),
+            Err(_) => Vec::new(),
+        };
+        let closed = self.close_form(&fid);
+        view.sheets = outcome?;
+        closed?;
+        view.dcs = Some(DcsView {
+            form: pending.dcs_form,
+            details: Vec::new(),
+            drilldown: None,
+        });
+        view.messages = messages;
+        view.warnings = warnings;
+        Ok(view)
     }
 
     fn open_report_form(
@@ -1664,7 +1816,7 @@ impl<R: RandomSource> Session<R> {
             "GET",
             &format!(
                 "/e1cib/logForm?sysver={sysver}&cmd=dataDescrWMethods&formId={}&confver={conf}&rolesId={roles}",
-                form.id
+                crate::object::form_id_query(&form.id)
             ),
             &h,
             &[],
@@ -1799,6 +1951,7 @@ impl<R: RandomSource> Session<R> {
             warnings,
             states,
             recipe: None,
+            pending: None,
         })
     }
 
@@ -1879,7 +2032,42 @@ impl<R: RandomSource> Session<R> {
         let types = self.session_types("the types of the values of the form")?;
         let run = self.form_in((&pro.conf, &pro.defs), query, types, None, true, true)?;
         let recipe = (find.0)(&run).map_err(ReportError::NoRecipe)?;
-        let mut warnings = run.view().warnings.clone();
+        let pending = PendingReport {
+            run,
+            recipe,
+            dcs_form,
+            details: d.details,
+            timeout: d.timeout,
+            limits,
+        };
+        if d.client {
+            return Ok(ReportParts {
+                attributes,
+                dcs: None,
+                pending: Some(PendingSlot::new(pending)),
+                ..Default::default()
+            });
+        }
+        let warnings = pending.run.view().warnings.clone();
+        let mut parts = self.recipe_calls(form, pending, warnings)?;
+        parts.attributes = attributes;
+        Ok(parts)
+    }
+
+    fn recipe_calls(
+        &mut self,
+        form: &OpenedForm,
+        pending: PendingReport,
+        mut warnings: Vec<String>,
+    ) -> Result<ReportParts, SessionError> {
+        let PendingReport {
+            recipe,
+            dcs_form,
+            details,
+            timeout,
+            limits,
+            ..
+        } = pending;
         let (mut sheets, mut states, mut calls) = (Vec::new(), Vec::new(), Vec::new());
         let (returned, changed) = self.form_call(
             form,
@@ -1899,7 +2087,7 @@ impl<R: RandomSource> Session<R> {
             let poll = Poll {
                 procedure: &recipe.poll.procedure,
                 running: recipe.poll.running.as_deref(),
-                timeout: d.timeout.unwrap_or(GENERATION_TIMEOUT),
+                timeout: timeout.unwrap_or(GENERATION_TIMEOUT),
             };
             self.poll_form(form, poll, limits, &mut sheets, &mut calls, &mut states)?;
         }
@@ -1911,7 +2099,7 @@ impl<R: RandomSource> Session<R> {
             }
             .into());
         }
-        if d.details {
+        if details {
             warnings.push(
                 "the details of the cells are not read: the report was generated by the client code of the form \
                  (not implemented)"
@@ -1920,7 +2108,7 @@ impl<R: RandomSource> Session<R> {
         }
         let messages = self.messages_or_warning(&mut warnings);
         Ok(ReportParts {
-            attributes,
+            attributes: Vec::new(),
             sheets,
             dcs: Some(DcsView {
                 form: dcs_form,
@@ -1932,6 +2120,7 @@ impl<R: RandomSource> Session<R> {
             warnings,
             states,
             recipe: Some(recipe),
+            pending: None,
         })
     }
 
@@ -2217,7 +2406,7 @@ impl<R: RandomSource> Session<R> {
         ))
     }
 
-    fn sheets_of(
+    pub(crate) fn sheets_of(
         &mut self,
         answer: &[u8],
         limits: SheetLimits,

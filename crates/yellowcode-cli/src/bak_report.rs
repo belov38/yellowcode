@@ -6,9 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const TRACE_VARIABLE: &str = "YELLOWCODE_TRACE";
+pub(crate) const TRACE_VARIABLE: &str = "YELLOWCODE_TRACE";
 
-const COMMIT: &str = match option_env!("YC_BUILD_COMMIT") {
+pub(crate) const COMMIT: &str = match option_env!("YC_BUILD_COMMIT") {
     Some(commit) if !commit.is_empty() => commit,
     _ => "unknown",
 };
@@ -19,7 +19,7 @@ pub(crate) struct Session {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
+pub(crate) enum Source {
     Flag,
     Variable,
 }
@@ -33,7 +33,10 @@ impl Source {
     }
 }
 
-fn requested(flag: Option<&Path>, variable: Option<OsString>) -> Option<(PathBuf, Source)> {
+pub(crate) fn requested(
+    flag: Option<&Path>,
+    variable: Option<OsString>,
+) -> Option<(PathBuf, Source)> {
     if let Some(path) = flag {
         return Some((path.to_path_buf(), Source::Flag));
     }
@@ -50,7 +53,7 @@ fn format_tag(format: Format) -> &'static str {
     }
 }
 
-fn unusable(source: Source, path: &Path, error: &io::Error) -> String {
+pub(crate) fn unusable(source: Source, path: &Path, error: &io::Error) -> String {
     let failure = bak_trace::WriteFailure::of(error);
     let number = failure
         .os_error

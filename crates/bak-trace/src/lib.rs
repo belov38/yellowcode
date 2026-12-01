@@ -22,6 +22,7 @@ mod redact;
 mod render;
 mod ring;
 mod scan;
+mod service;
 mod sink;
 mod table;
 mod tempdb;
@@ -45,6 +46,7 @@ pub use ring::{Ring, RingLimits};
 pub use scan::{
     HEAD_MESSAGES, MAX_MESSAGES, MAX_TEXT_CHARS, MessageSource, RawMessage, ScanSummary, StderrScan,
 };
+pub use service::{MAX_SERVICE_BYTES, SchemaText, ServiceBytes, ServiceRecord};
 pub use sink::{Destination, WriteFailure, io_kind_tag};
 pub use table::{ClearTable, TableVocabulary, extension_suffix, strip_extension_suffix};
 pub use tempdb::TempDbName;

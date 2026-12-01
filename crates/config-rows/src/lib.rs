@@ -114,7 +114,7 @@ pub fn write_cf(
     source: &mut dyn RowSource,
     out: &mut dyn Write,
 ) -> Result<Written, Error> {
-    let plan = match view {
+    let mut plan = match view {
         View::Stored => Plan::of(Table::Config, tables.config),
         View::Database => database(tables.config, storage, source)?,
         View::Main => config_save::plan(tables, storage, source)?,
@@ -148,6 +148,11 @@ pub fn write_cf(
         });
         (first, BlockOrder::Approximate)
     };
+    let reserved: Vec<Option<assemble::Reserved>> = plan
+        .entries
+        .iter_mut()
+        .map(|entry| entry.reserved.take())
+        .collect();
     let extra = plan
         .entries
         .iter()
@@ -157,6 +162,7 @@ pub fn write_cf(
         &rows,
         &first,
         extra,
+        &reserved,
         &mut Placed {
             source,
             entries: &plan.entries,
@@ -176,6 +182,7 @@ struct Entry {
     table: Table,
     index: usize,
     counts: u64,
+    reserved: Option<assemble::Reserved>,
 }
 
 struct Plan {
@@ -194,6 +201,7 @@ impl Plan {
                     table,
                     index,
                     counts: 0,
+                    reserved: None,
                 })
                 .collect(),
             summary: None,
@@ -215,6 +223,7 @@ fn database(config: &[Row], storage: Storage, source: &mut dyn RowSource) -> Res
         return Ok(Plan::of(Table::Config, config));
     };
     let mut entries = Vec::with_capacity(applied.entries.len());
+    let mut stored_of = Vec::with_capacity(applied.entries.len());
     for placed in &applied.entries {
         let (Some(meta), Some(data)) = (config.get(placed.meta), config.get(placed.data)) else {
             return Err(Error::Invalid("entry index"));
@@ -240,12 +249,45 @@ fn database(config: &[Row], storage: Storage, source: &mut dyn RowSource) -> Res
             };
             if counted { 2 } else { 0 }
         };
+        let replaced = placed.name.is_none() && placed.meta != placed.data;
         entries.push(Entry {
             row,
             table: Table::Config,
             index: placed.data,
             counts,
+            reserved: replaced.then(|| assemble::Reserved {
+                size: meta.size,
+                tail: Vec::new(),
+            }),
         });
+        stored_of.push(placed.meta);
+    }
+    if storage == Storage::File {
+        let mut objects: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for entry in &entries {
+            *objects
+                .entry(assemble::object_of(&entry.row.name))
+                .or_default() += 1;
+        }
+        let several: std::collections::HashSet<String> = objects
+            .into_iter()
+            .filter(|&(_, n)| n > 1)
+            .map(|(object, _)| object.to_owned())
+            .collect();
+        for entry in &mut entries {
+            if several.contains(assemble::object_of(&entry.row.name)) {
+                entry.reserved = None;
+            }
+        }
+    }
+    for (entry, &meta) in entries.iter_mut().zip(&stored_of) {
+        if let Some(stored) = entry.reserved.as_mut()
+            && stored.size > entry.row.size
+        {
+            let bytes = read_row(source, config, Table::Config, meta)?;
+            let from = usize::try_from(entry.row.size).map_err(|_| Error::Invalid("entry size"))?;
+            stored.tail = bytes.get(from..).unwrap_or_default().to_vec();
+        }
     }
     Ok(Plan {
         entries,

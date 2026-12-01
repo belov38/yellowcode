@@ -739,9 +739,9 @@ fn real_time_date(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<()> {
         ));
     }
     if date == today {
-        return Err(refuse(
-            "оперативное проведение документа датой текущего дня",
-        ));
+        inst.assign(ex, i, now)?;
+        inst.app.note_real_time_day(today);
+        return Ok(());
     }
     if inst.app.last_real_time_day() == Some(date) {
         return Err(refuse(
@@ -758,6 +758,18 @@ fn real_time_date(ex: &mut Execution, inst: &ObjectInstance) -> CallResult<()> {
     Err(e.into())
 }
 
+pub(crate) fn load_mode_error() -> HostError {
+    let mut e = HostError::text(
+        "Действие не может выполняться в режиме загрузки данных",
+        "The action cannot be performed in the data load mode",
+    );
+    e.categories = Some(bsl_vm::CategorySet::of(&[
+        bsl_vm::Category::AllErrors,
+        bsl_vm::Category::StoredDataError,
+    ]));
+    e
+}
+
 pub(crate) fn write_document(
     ex: &mut Execution,
     inst: &Rc<ObjectInstance>,
@@ -765,12 +777,8 @@ pub(crate) fn write_document(
 ) -> CallResult<()> {
     inst.live()?;
     let modes = document_modes(ex, inst, args)?;
-    if inst.loading() {
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            "Записать: ОбменДанными.Загрузка документа",
-        )
-        .into());
+    if inst.loading() && modes.op != DocWrite::Write {
+        return Err(load_mode_error().into());
     }
     let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
         let def = inst.app.model().obj(inst.obj);

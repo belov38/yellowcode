@@ -46,6 +46,8 @@ pub enum Value {
     Hash(Hashed),
     Text(Redacted),
     Table(crate::table::ClearTable),
+    Bytes(crate::service::ServiceBytes),
+    Schema(crate::service::SchemaText),
     Null,
 }
 
@@ -120,6 +122,24 @@ impl Event {
         self
     }
 
+    pub fn bytes(mut self, key: &'static str, value: crate::service::ServiceBytes) -> Self {
+        debug_assert!(
+            crate::render::TEXT_KEYS.contains(&key),
+            "bytes key {key:?} is not in render::TEXT_KEYS, so the final scan would not search it"
+        );
+        self.fields.push((key, Value::Bytes(value)));
+        self
+    }
+
+    pub fn schema(mut self, key: &'static str, value: crate::service::SchemaText) -> Self {
+        debug_assert!(
+            crate::render::TEXT_KEYS.contains(&key),
+            "schema key {key:?} is not in render::TEXT_KEYS, so the final scan would not search it"
+        );
+        self.fields.push((key, Value::Schema(value)));
+        self
+    }
+
     pub fn null(mut self, key: &'static str) -> Self {
         self.fields.push((key, Value::Null));
         self
@@ -183,6 +203,8 @@ impl Event {
                 Value::Hash(hash) => line.push_str(&json_string(hash.as_str())),
                 Value::Text(text) => line.push_str(&json_string(text.as_str())),
                 Value::Table(name) => line.push_str(&json_string(name.as_str())),
+                Value::Bytes(bytes) => line.push_str(&json_string(bytes.as_str())),
+                Value::Schema(text) => line.push_str(&json_string(text.as_str())),
                 Value::Null => line.push_str("null"),
             }
         }

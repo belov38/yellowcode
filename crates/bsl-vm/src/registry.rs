@@ -126,6 +126,10 @@ impl Registry {
         debug_assert!(old.is_none(), "type {} is implemented twice", t.0);
     }
 
+    pub fn replace_type_impl(&mut self, t: TypeIdx, imp: TypeImpl) {
+        drop(self.type_impls.insert(t, imp));
+    }
+
     pub fn fallback_type_impl(&mut self, t: TypeIdx, imp: TypeImpl) {
         self.fallback_impls.insert(t, imp);
     }

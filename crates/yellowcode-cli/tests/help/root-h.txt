@@ -74,7 +74,7 @@ Options:
   YELLOWCODE_CONTAINER_MEMORY_BYTES  не задана  — память контейнера в байтах; ограничивает бюджет памяти auto
                                                   (ib query, ib table, ib serve, convert в 1CD,
                                                   bak convert --to 1cd)
-  YELLOWCODE_TRACE                   не задана  — новый файл трассы bak convert --server без --trace
+  YELLOWCODE_TRACE                   не задана  — новый файл трассы bak convert --server и convert без --trace
   YELLOWCODE_REMOTE_ANSWER_TIMEOUT   не задана  — сколько секунд ждать ответа сервера без --answer-timeout
                                                   (remote); 0 — без ограничения
   YELLOWCODE_PLATFORM_RESOURCES      не задана  — каталог ресурсов платформы для --platform-build, отличной от
