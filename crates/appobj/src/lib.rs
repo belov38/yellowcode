@@ -26,6 +26,7 @@ mod delete;
 pub mod error;
 pub mod errors;
 mod event_log;
+mod event_log_read;
 mod events;
 mod exchange_msg;
 mod exchange_params;

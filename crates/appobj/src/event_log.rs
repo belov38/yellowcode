@@ -88,13 +88,12 @@ fn write_event(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResul
     };
     let level = level(&arg_value(ex, args, 1)?).ok_or_else(|| type_mismatch(2))?;
     let metadata = metadata(app, &arg_value(ex, args, 2)?)?;
-    let (data, data_presentation) = match arg_value(ex, args, 3)? {
-        Value::Undefined => (evlog::data::undefined(), String::new()),
-        Value::String(s) => (evlog::data::string(&s.to_string_lossy()), String::new()),
-        other => (
-            evlog::data::undefined(),
-            ex.present(&other)?.to_string_lossy(),
-        ),
+    let value = arg_value(ex, args, 3)?;
+    let data = crate::event_log_read::data_node(app, &value)?;
+    let data_presentation = if crate::values::refs::as_ref(&value).is_some() {
+        ex.present(&value)?.to_string_lossy()
+    } else {
+        String::new()
     };
     let comment = match arg_value(ex, args, 4)? {
         Value::Undefined => String::new(),
@@ -102,48 +101,83 @@ fn write_event(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResul
         _ => return Err(type_mismatch(5).into()),
     };
     let mode = arg_value(ex, args, 5)?;
-    if !matches!(mode, Value::Undefined) && enum_name(&mode, MODE).is_none() {
-        return Err(type_mismatch(6).into());
-    }
+    let transactional = match enum_name(&mode, MODE) {
+        _ if matches!(mode, Value::Undefined) => false,
+        Some("Transactional") => true,
+        Some(_) => false,
+        None => return Err(type_mismatch(6).into()),
+    };
+    let in_transaction =
+        transactional && crate::txn::CallTxn::of_call(ex).is_some_and(|t| t.active());
     let text = [&event, &comment, &data_presentation]
         .iter()
         .fold(1024u64, |n, s| {
             n.saturating_add((s.len() as u64).saturating_mul(2))
         });
     read_budget::reserve(ex, text)?;
-    let time = ex.env().now_utc();
-    let (user, number, computer) = match call_ctx(ex) {
+    let e = new_event(ex, level, event)?;
+    app.event_sink().write(evlog::Event {
+        comment,
+        metadata,
+        data,
+        data_presentation,
+        txn: in_transaction.then_some(evlog::TxnToken(0)),
+        ..e
+    });
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn new_event(
+    ex: &mut Execution,
+    level: evlog::Level,
+    event: String,
+) -> CallResult<evlog::Event> {
+    let time = match ex.call_global("ТекущаяДата", &mut [])? {
+        Value::Date(d) => d,
+        _ => ex.env().now_utc(),
+    };
+    let (user, number, computer, app_name) = match call_ctx(ex) {
         Some(c) => {
             let u = c.sess.user();
             let user = (!u.no_users).then(|| evlog::UserRef {
                 uuid: u.uuid,
                 name: u.name.clone(),
             });
-            (user, c.sess.number(), c.sess.computer().to_string())
+            let app_name = match c.sess.app() {
+                crate::session::AppKind::HttpService => "HTTPServiceConnection",
+                crate::session::AppKind::BackgroundJob => "BackgroundJob",
+                crate::session::AppKind::ThinClient => "1CV8C",
+                crate::session::AppKind::Cli => "",
+            };
+            (
+                user,
+                c.sess.number(),
+                c.sess.computer().to_string(),
+                app_name,
+            )
         }
-        None => (None, 0, String::new()),
+        None => (None, 0, String::new(), ""),
     };
-    app.event_sink().write(evlog::Event {
+    Ok(evlog::Event {
         time,
         level,
         status: evlog::TxStatus::None,
         txn: None,
         user,
         computer,
-        app: String::new(),
+        app: app_name.to_string(),
         connection: number,
         session: number,
         event,
-        comment,
-        metadata,
-        data,
-        data_presentation,
+        comment: String::new(),
+        metadata: evlog::Meta::None,
+        data: evlog::data::undefined(),
+        data_presentation: String::new(),
         server: String::new(),
         main_port: 0,
         aux_port: 0,
         separators: Vec::new(),
-    });
-    Ok(Value::Undefined)
+    })
 }
 
 pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {

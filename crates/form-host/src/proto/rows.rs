@@ -1,0 +1,1436 @@
+use appobj::Application;
+use brace::binary::{Atom, BinNode, Writer, encode_all};
+use bsl_vm::{Arg, Execution, Value};
+use md_model::{ChildTag, Configuration, MdKind, MdObject, Value as MdValue};
+
+use super::dlist::{ListField, MainTable, base64_lines, generated, num_prop, text_prop};
+use super::query::QueryError;
+use super::xml::{end, escape, leaf, open};
+
+const FIRST_PORTION: usize = 45;
+
+const CODE_REF: i128 = b'#' as i128;
+const CODE_BOOL: i128 = b'B' as i128;
+const CODE_STR: i128 = b'S' as i128;
+const CODE_NUM: i128 = b'N' as i128;
+const CODE_DATE: i128 = b'D' as i128;
+
+const PICTURES_CATALOG: &str = include_str!("picmnf/catalog_folders_items.xml");
+const PICTURES_CATALOG_ITEMS: &str = include_str!("picmnf/catalog_items.xml");
+const PICTURES_DOCUMENT: &str = include_str!("picmnf/document_posted.xml");
+const PICTURES_INFO_REGISTER: &str = include_str!("picmnf/information_register.xml");
+
+fn unobserved(what: impl Into<String>) -> QueryError {
+    QueryError::Unobserved(what.into())
+}
+
+fn atom(a: Atom) -> BinNode {
+    BinNode::Atom(a)
+}
+
+fn int(v: i128) -> BinNode {
+    atom(Atom::int(v))
+}
+
+fn text(v: &str) -> BinNode {
+    atom(Atom::str(v))
+}
+
+fn guid(v: &str) -> Result<BinNode, QueryError> {
+    let g = brace::Guid::parse(v).ok_or_else(|| unobserved(format!("a uuid of a row: {v}")))?;
+    Ok(atom(Atom::guid(g)))
+}
+
+#[derive(Debug, Clone)]
+enum Cell {
+    Ref { clsid: String },
+    Bool,
+    Str,
+    Num,
+    Date,
+    Picture,
+    InfoKey { clsid: String, dims: Vec<String> },
+}
+
+#[derive(Debug, Clone)]
+struct RowField {
+    id: u32,
+    en: String,
+    ru: String,
+    pattern: Vec<BinNode>,
+    service: bool,
+    column: Option<String>,
+    cell: Cell,
+}
+
+struct Shape {
+    fields: Vec<RowField>,
+    tables: Vec<(String, i128)>,
+    part_attrs: Vec<(&'static str, String)>,
+    key_column: Option<String>,
+    hierarchical: bool,
+    catalog: bool,
+    select: Vec<(String, String)>,
+    from: String,
+    order: String,
+    from_end: bool,
+    picture: bool,
+    pictures: &'static str,
+    normalize_keys: bool,
+    main_field: String,
+}
+
+fn pattern_of_type(
+    cfg: &Configuration,
+    td: &md_model::TypeDescription,
+) -> Result<Vec<BinNode>, QueryError> {
+    let mut out = Vec::new();
+    for t in &td.types {
+        let name = t.name.to_string();
+        let p = match name.as_str() {
+            "xs:boolean" => vec![int(CODE_BOOL)],
+            "xs:string" => {
+                let q = td
+                    .string
+                    .ok_or_else(|| unobserved("a string field without qualifiers"))?;
+                if q.fixed {
+                    return Err(unobserved("a string field of fixed length in a list"));
+                }
+                if q.length == 0 {
+                    vec![int(CODE_STR)]
+                } else {
+                    vec![int(CODE_STR), int(i128::from(q.length)), int(1)]
+                }
+            }
+            "xs:decimal" => {
+                let q = td
+                    .number
+                    .ok_or_else(|| unobserved("a number field without qualifiers"))?;
+                vec![
+                    int(CODE_NUM),
+                    int(i128::from(q.digits)),
+                    int(i128::from(q.fraction)),
+                    int(i128::from(q.nonnegative)),
+                ]
+            }
+            "xs:dateTime" => match td.date {
+                Some(md_model::DateFractions::DateTime) | None => vec![int(CODE_DATE)],
+                Some(md_model::DateFractions::Date) => vec![int(CODE_DATE), int(CODE_DATE)],
+                Some(md_model::DateFractions::Time) => {
+                    return Err(unobserved("a time field in a list"));
+                }
+            },
+            n if n.starts_with("cfg:") => {
+                let clsid = ref_clsid(cfg, &n[4..])
+                    .ok_or_else(|| unobserved(format!("the type {n} of a field of a list")))?;
+                vec![int(CODE_REF), guid(&clsid)?]
+            }
+            n => return Err(unobserved(format!("the type {n} of a field of a list"))),
+        };
+        out.push(BinNode::List(p));
+    }
+    if out.len() != 1 {
+        return Err(unobserved("a field of a composite type in a list"));
+    }
+    Ok(out)
+}
+
+fn ref_clsid(cfg: &Configuration, type_name: &str) -> Option<String> {
+    let (kind, name) = type_name.split_once('.')?;
+    let (mk, cat) = match kind {
+        "CatalogRef" => (MdKind::Catalog, "Ref"),
+        "DocumentRef" => (MdKind::Document, "Ref"),
+        "EnumRef" => (MdKind::Enum, "Ref"),
+        _ => return None,
+    };
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == mk && o.name == name)?;
+    generated(o, cat)
+}
+
+fn cell_of_type(cfg: &Configuration, td: &md_model::TypeDescription) -> Result<Cell, QueryError> {
+    let n = td
+        .types
+        .first()
+        .map(|t| t.name.to_string())
+        .unwrap_or_default();
+    Ok(match n.as_str() {
+        "xs:boolean" => Cell::Bool,
+        "xs:string" => Cell::Str,
+        "xs:decimal" => Cell::Num,
+        "xs:dateTime" => Cell::Date,
+        n if n.starts_with("cfg:") => Cell::Ref {
+            clsid: ref_clsid(cfg, &n[4..]).ok_or_else(|| unobserved(format!("the type {n}")))?,
+        },
+        n => return Err(unobserved(format!("the type {n} of a field of a list"))),
+    })
+}
+
+fn child_type<'a>(o: &'a MdObject, name: &str) -> Option<&'a md_model::TypeDescription> {
+    let c = o.children.iter().find(|c| {
+        matches!(
+            c.tag,
+            ChildTag::Attribute | ChildTag::Dimension | ChildTag::Resource
+        ) && c.name == name
+    })?;
+    match c.props.iter().find(|p| p.name == "Type").map(|p| &p.value) {
+        Some(MdValue::Type(t)) => Some(t),
+        _ => None,
+    }
+}
+
+fn string_pattern(len: u32) -> Vec<BinNode> {
+    vec![BinNode::List(vec![
+        int(CODE_STR),
+        int(i128::from(len)),
+        int(1),
+    ])]
+}
+
+fn simple(code: i128) -> Vec<BinNode> {
+    vec![BinNode::List(vec![int(code)])]
+}
+
+fn ref_pattern(clsid: &str) -> Result<Vec<BinNode>, QueryError> {
+    Ok(vec![BinNode::List(vec![int(CODE_REF), guid(clsid)?])])
+}
+
+fn own_field(cfg: &Configuration, o: &MdObject, f: &ListField) -> Result<RowField, QueryError> {
+    let td = child_type(o, &f.ru)
+        .ok_or_else(|| unobserved(format!("the type of the field {}", f.ru)))?;
+    Ok(RowField {
+        id: f.id,
+        en: f.ru.clone(),
+        ru: f.ru.clone(),
+        pattern: pattern_of_type(cfg, td)?,
+        service: false,
+        column: Some(f.ru.clone()),
+        cell: cell_of_type(cfg, td)?,
+    })
+}
+
+fn service(
+    en: &str,
+    ru: &str,
+    pattern: Vec<BinNode>,
+    column: Option<&str>,
+    cell: Cell,
+) -> RowField {
+    RowField {
+        id: 0,
+        en: en.into(),
+        ru: ru.into(),
+        pattern,
+        service: true,
+        column: column.map(str::to_string),
+        cell,
+    }
+}
+
+fn shown(en: &str, ru: &str, f: &ListField, pattern: Vec<BinNode>, cell: Cell) -> RowField {
+    RowField {
+        id: f.id,
+        en: en.into(),
+        ru: ru.into(),
+        pattern,
+        service: false,
+        column: Some(ru.to_string()),
+        cell,
+    }
+}
+
+pub(crate) fn first_row_picture(folders: bool) -> String {
+    let all = if folders {
+        PICTURES_CATALOG
+    } else {
+        PICTURES_CATALOG_ITEMS
+    };
+    let Some(a) = all.find("<manifest>") else {
+        return String::new();
+    };
+    let Some(b) = all[a..].find("</manifest>") else {
+        return String::new();
+    };
+    all[a + "<manifest>".len()..a + b].to_string()
+}
+
+pub(crate) fn has_row_picture(form_text: &str, list: &str) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(form_text) else {
+        return false;
+    };
+    doc.descendants()
+        .filter(|n| n.tag_name().name() == "Table")
+        .filter(|n| {
+            n.children()
+                .any(|c| c.tag_name().name() == "DataPath" && c.text().map(str::trim) == Some(list))
+        })
+        .any(|n| {
+            n.children().any(|c| {
+                c.tag_name().name() == "RowPictureDataPath"
+                    && c.text().map(str::trim).is_some_and(|t| {
+                        t.ends_with(".DefaultPicture") || t.ends_with(".СтандартнаяКартинка")
+                    })
+            })
+        })
+}
+
+fn shape(
+    cfg: &Configuration,
+    t: &MainTable,
+    used: &[ListField],
+    picture: bool,
+) -> Result<Shape, QueryError> {
+    let o = t.object;
+    let key_clsid = t.key_type.clone();
+    let mut fields: Vec<RowField> = Vec::new();
+    let is_used = |en: &str| used.iter().find(|f| f.en == Some(en));
+    let rest = |fields: &mut Vec<RowField>, skip: &[&str]| -> Result<(), QueryError> {
+        for f in used {
+            if f.en.is_some_and(|e| skip.contains(&e)) {
+                continue;
+            }
+            if f.en.is_some() {
+                return Err(unobserved(format!(
+                    "the rows of a list showing the field {}",
+                    f.ru
+                )));
+            }
+            fields.push(own_field(cfg, o, f)?);
+        }
+        Ok(())
+    };
+    let pic = || {
+        service(
+            "StandardRowPicture",
+            "СтандартнаяКартинкаСтроки",
+            simple(CODE_NUM),
+            None,
+            Cell::Picture,
+        )
+    };
+    let (part_attrs, key_column, catalog, from_end, pictures, normalize, main_field, order);
+    if o.kind == MdKind::Catalog {
+        if matches!(o.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty()) {
+            return Err(unobserved("the rows of a list of a catalog with owners"));
+        }
+        fields.push(service(
+            "Ref",
+            "Ссылка",
+            ref_pattern(&key_clsid)?,
+            Some("Ссылка"),
+            Cell::Ref {
+                clsid: key_clsid.clone(),
+            },
+        ));
+        fields.push(service(
+            "DeletionMark",
+            "ПометкаУдаления",
+            simple(CODE_BOOL),
+            Some("ПометкаУдаления"),
+            Cell::Bool,
+        ));
+    }
+    match o.kind {
+        MdKind::Catalog if !t.hierarchical => {
+            if let Some(f) = is_used("Description") {
+                fields.push(shown(
+                    "Description",
+                    "Наименование",
+                    f,
+                    string_pattern(num_prop(o, "DescriptionLength")),
+                    Cell::Str,
+                ));
+            }
+            if let Some(f) = is_used("Code") {
+                if text_prop(o, "CodeType") != Some("String") {
+                    return Err(unobserved("a numeric code in a list"));
+                }
+                fields.push(shown(
+                    "Code",
+                    "Код",
+                    f,
+                    string_pattern(num_prop(o, "CodeLength")),
+                    Cell::Str,
+                ));
+            }
+            rest(&mut fields, &["Description", "Code"])?;
+            main_field = t.order.to_string();
+            let mut a = vec![("key", "Ссылка".to_string())];
+            if picture {
+                a.push(("image", "StandardRowPicture".to_string()));
+            }
+            a.push(("marked", "ПометкаУдаления".to_string()));
+            part_attrs = a;
+            key_column = Some("Ссылка".to_string());
+            catalog = true;
+            from_end = false;
+            pictures = PICTURES_CATALOG_ITEMS;
+            normalize = false;
+            order = format!("Т.{}, Т.Ссылка", t.order);
+        }
+        MdKind::Catalog => {
+            fields.push(service(
+                "Parent",
+                "Родитель",
+                ref_pattern(&key_clsid)?,
+                Some("Родитель"),
+                Cell::Ref {
+                    clsid: key_clsid.clone(),
+                },
+            ));
+            fields.push(service(
+                "IsFolder",
+                "ЭтоГруппа",
+                simple(CODE_BOOL),
+                Some("ЭтоГруппа"),
+                Cell::Bool,
+            ));
+            if let Some(f) = is_used("Description") {
+                fields.push(shown(
+                    "Description",
+                    "Наименование",
+                    f,
+                    string_pattern(num_prop(o, "DescriptionLength")),
+                    Cell::Str,
+                ));
+            }
+            if let Some(f) = is_used("Code") {
+                if text_prop(o, "CodeType") != Some("String") {
+                    return Err(unobserved("a numeric code in a list"));
+                }
+                fields.push(shown(
+                    "Code",
+                    "Код",
+                    f,
+                    string_pattern(num_prop(o, "CodeLength")),
+                    Cell::Str,
+                ));
+            }
+            rest(&mut fields, &["Description", "Code"])?;
+            main_field = t.order.to_string();
+            let mut a = vec![
+                ("key", "Ссылка".to_string()),
+                ("folder", "ЭтоГруппа".to_string()),
+                ("parent", "Родитель".to_string()),
+            ];
+            if picture {
+                a.push(("image", "StandardRowPicture".to_string()));
+            }
+            a.push(("marked", "ПометкаУдаления".to_string()));
+            part_attrs = a;
+            key_column = Some("Ссылка".to_string());
+            catalog = true;
+            from_end = false;
+            pictures = PICTURES_CATALOG;
+            normalize = false;
+            order = format!("Т.ЭтоГруппа УБЫВ, Т.{}, Т.Ссылка", t.order);
+        }
+        MdKind::Document => {
+            let Some(date) = is_used("Date") else {
+                return Err(unobserved(
+                    "the rows of a list of documents that does not show Дата",
+                ));
+            };
+            fields.push(service(
+                "Ref",
+                "Ссылка",
+                ref_pattern(&key_clsid)?,
+                Some("Ссылка"),
+                Cell::Ref {
+                    clsid: key_clsid.clone(),
+                },
+            ));
+            fields.push(service(
+                "DeletionMark",
+                "ПометкаУдаления",
+                simple(CODE_BOOL),
+                Some("ПометкаУдаления"),
+                Cell::Bool,
+            ));
+            fields.push(shown("Date", "Дата", date, simple(CODE_DATE), Cell::Date));
+            fields.push(service(
+                "Posted",
+                "Проведен",
+                simple(CODE_BOOL),
+                Some("Проведен"),
+                Cell::Bool,
+            ));
+            if let Some(f) = is_used("Number") {
+                if text_prop(o, "NumberType") != Some("String") {
+                    return Err(unobserved("a numeric number in a list"));
+                }
+                fields.push(shown(
+                    "Number",
+                    "Номер",
+                    f,
+                    string_pattern(num_prop(o, "NumberLength")),
+                    Cell::Str,
+                ));
+            }
+            rest(&mut fields, &["Date", "Number"])?;
+            main_field = if num_prop(o, "NumberLength") > 0 {
+                "Номер"
+            } else {
+                "Дата"
+            }
+            .to_string();
+            let mut a = vec![
+                ("key", "Ссылка".to_string()),
+                ("period", "Дата".to_string()),
+                ("posted", "Проведен".to_string()),
+            ];
+            if picture {
+                a.push(("image", "StandardRowPicture".to_string()));
+            }
+            a.push(("marked", "ПометкаУдаления".to_string()));
+            part_attrs = a;
+            key_column = Some("Ссылка".to_string());
+            catalog = false;
+            from_end = true;
+            pictures = PICTURES_DOCUMENT;
+            normalize = false;
+            order = "Т.Дата УБЫВ, Т.Ссылка УБЫВ".to_string();
+        }
+        MdKind::InformationRegister => {
+            let key = generated(o, "RecordKey")
+                .ok_or_else(|| unobserved("the record key type of a register"))?;
+            let dims: Vec<String> = o
+                .children
+                .iter()
+                .filter(|c| c.tag == ChildTag::Dimension)
+                .map(|c| c.name.clone())
+                .collect();
+            let date_only =
+                text_prop(o, "InformationRegisterPeriodicity").is_some_and(|p| p != "Second");
+            let key_name = "СтрокаДинамическогоСписка.ГруппировкаСтроки";
+            fields.push(service(
+                key_name,
+                key_name,
+                ref_pattern(&key)?,
+                None,
+                Cell::InfoKey {
+                    clsid: key,
+                    dims: dims.clone(),
+                },
+            ));
+            let Some(period) = is_used("Period") else {
+                return Err(unobserved(
+                    "the rows of a list of a register that does not show Период",
+                ));
+            };
+            let pp = if date_only {
+                vec![BinNode::List(vec![int(CODE_DATE), int(CODE_DATE)])]
+            } else {
+                simple(CODE_DATE)
+            };
+            fields.push(shown("Period", "Период", period, pp, Cell::Date));
+            rest(&mut fields, &["Period"])?;
+            for d in &dims {
+                if !fields
+                    .iter()
+                    .any(|f| f.column.as_deref() == Some(d.as_str()))
+                {
+                    return Err(unobserved(
+                        "the rows of a list of a register that does not show each dimension",
+                    ));
+                }
+            }
+            main_field = "Период".to_string();
+            let mut a = vec![
+                ("key", key_name.to_string()),
+                ("period", "Период".to_string()),
+            ];
+            if picture {
+                a.push(("image", "StandardRowPicture".to_string()));
+            }
+            part_attrs = a;
+            key_column = None;
+            catalog = false;
+            from_end = true;
+            pictures = PICTURES_INFO_REGISTER;
+            normalize = true;
+            let mut o = vec!["Т.Период УБЫВ".to_string()];
+            o.extend(dims.iter().map(|d| format!("Т.{d} УБЫВ")));
+            order = o.join(", ");
+        }
+        _ => return Err(unobserved("the rows of a list of this kind")),
+    }
+    if picture {
+        fields.push(pic());
+    }
+    let first = used.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+    for (id, f) in (first..).zip(fields.iter_mut().filter(|f| f.service)) {
+        f.id = id;
+    }
+    let mut select: Vec<(String, String)> = Vec::new();
+    for f in &fields {
+        if let Some(c) = &f.column
+            && !select.iter().any(|(_, a)| a == c)
+        {
+            select.push((format!("Т.{c}"), c.clone()));
+        }
+    }
+    let kind_word = match o.kind {
+        MdKind::Catalog => "Справочник",
+        MdKind::Document => "Документ",
+        _ => "РегистрСведений",
+    };
+    Ok(Shape {
+        tables: Vec::new(),
+        fields,
+        part_attrs,
+        key_column,
+        hierarchical: t.hierarchical,
+        catalog,
+        select,
+        from: format!("{kind_word}.{}", o.name),
+        order,
+        from_end,
+        picture,
+        pictures,
+        normalize_keys: normalize,
+        main_field,
+    })
+}
+
+pub(crate) struct Row {
+    cells: Vec<(String, Value)>,
+    key: Option<String>,
+    parent: Option<String>,
+}
+
+fn read_all(ex: &mut Execution, cfg: &Configuration, s: &Shape) -> Result<Vec<Row>, QueryError> {
+    let cols: Vec<String> = s
+        .select
+        .iter()
+        .map(|(e, a)| format!("{e} КАК {a}"))
+        .collect();
+    let text = format!(
+        "ВЫБРАТЬ {} ИЗ {} КАК Т УПОРЯДОЧИТЬ ПО {}",
+        cols.join(", "),
+        s.from,
+        s.order
+    );
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let q = ex
+        .construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])
+        .map_err(code)?;
+    let result = ex
+        .call_method(&q, "Выполнить", &mut [], true)
+        .map_err(code)?;
+    let table = ex
+        .call_method(&result, "Выгрузить", &mut [], true)
+        .map_err(code)?;
+    let n = match ex
+        .call_method(&table, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    let mut rows = Vec::with_capacity(n);
+    for i in 0..n {
+        let row = ex
+            .call_method(
+                &table,
+                "Получить",
+                &mut [Arg::Val(Value::from(i as i64))],
+                true,
+            )
+            .map_err(code)?;
+        let mut cells = Vec::new();
+        for (_, a) in &s.select {
+            let v = ex.get_member(&row, a).map_err(code)?;
+            cells.push((a.clone(), v));
+        }
+        let key = match s.key_column.as_deref().and_then(|c| col(&cells, c)) {
+            Some(k) => {
+                let k = k.clone();
+                Some(xml_text(ex, &k)?)
+            }
+            None => None,
+        };
+        let parent = match col(&cells, "Родитель").filter(|_| s.hierarchical) {
+            Some(p) => {
+                let p = p.clone();
+                ref_uuid(ex, cfg, "", &p)?
+            }
+            None => None,
+        };
+        rows.push(Row { cells, key, parent });
+    }
+    Ok(rows)
+}
+
+fn col<'a>(row: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+    row.iter().find(|(a, _)| a == name).map(|(_, v)| v)
+}
+
+fn xml_text(ex: &mut Execution, v: &Value) -> Result<String, QueryError> {
+    match ex.call_global("XMLСтрока", &mut [Arg::Val(v.clone())]) {
+        Ok(Value::String(s)) => Ok(s.to_string_lossy()),
+        Ok(_) => Ok(String::new()),
+        Err(e) => Err(QueryError::Code(super::exc_text(&e))),
+    }
+}
+
+fn ref_uuid(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    clsid: &str,
+    v: &Value,
+) -> Result<Option<String>, QueryError> {
+    let empty = ex
+        .call_global("ЗначениеЗаполнено", &mut [Arg::Val(v.clone())])
+        .map(|b| matches!(b, Value::Bool(false)))
+        .unwrap_or(true);
+    if empty {
+        return Ok(None);
+    }
+    let t = xml_text(ex, v)?;
+    let owner = cfg
+        .objects
+        .iter()
+        .find(|o| generated(o, "Ref").as_deref() == Some(clsid));
+    if let Some(o) = owner.filter(|o| o.kind == MdKind::Enum) {
+        let c = o
+            .children
+            .iter()
+            .find(|c| c.tag == ChildTag::EnumValue && c.name == t)
+            .ok_or_else(|| unobserved(format!("the value {t} of an enumeration")))?;
+        return Ok(Some(c.id.to_string()));
+    }
+    Ok(Some(t))
+}
+
+fn ref_tables(app: &Application) -> Vec<(String, i128)> {
+    let storage = app.store().storage();
+    app.model()
+        .config
+        .objects
+        .iter()
+        .filter_map(|o| {
+            let clsid = generated(o, "Ref")?;
+            let n = storage
+                .object(o.id)
+                .and_then(|x| storage.ref_number(x.main))?;
+            Some((clsid, i128::from(n)))
+        })
+        .collect()
+}
+
+fn table_of_clsid(s: &Shape, clsid: &str) -> Result<i128, QueryError> {
+    s.tables
+        .iter()
+        .find(|(c, _)| c == clsid)
+        .map(|(_, n)| *n)
+        .ok_or_else(|| {
+            unobserved(format!(
+                "the table in the base of the reference type {clsid}"
+            ))
+        })
+}
+
+fn number_atom(v: &Value) -> BinNode {
+    let t = match v {
+        Value::Number(n) => n.to_string(),
+        _ => "0".into(),
+    };
+    atom(Atom::numeric_text(&t).unwrap_or_else(|| Atom::int(0)))
+}
+
+fn date_ticks(v: &Value) -> i128 {
+    match v {
+        Value::Date(d) => i128::from(d.ticks()),
+        _ => 0,
+    }
+}
+
+fn plain_cell(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    cell: &Cell,
+    v: &Value,
+) -> Result<RowNode, QueryError> {
+    Ok(RowNode::Node(BinNode::List(match cell {
+        Cell::Bool => vec![
+            int(CODE_BOOL),
+            int(i128::from(matches!(v, Value::Bool(true)))),
+        ],
+        Cell::Str => {
+            let s = match v {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            vec![int(CODE_STR), text(&s)]
+        }
+        Cell::Num => vec![int(CODE_NUM), number_atom(v)],
+        Cell::Date => vec![int(CODE_DATE), int(date_ticks(v))],
+        Cell::Ref { clsid } => {
+            let u = ref_uuid(ex, cfg, clsid, v)?;
+            let value = match u {
+                Some(u) => Atom::guid(
+                    brace::Guid::parse(&u)
+                        .ok_or_else(|| unobserved(format!("a uuid of a row: {u}")))?,
+                ),
+                None => Atom::int(0),
+            };
+            return Ok(RowNode::List(vec![
+                RowNode::Node(int(CODE_REF)),
+                RowNode::Node(guid(clsid)?),
+                RowNode::Node(int(table_of_clsid(s, clsid)?)),
+                RowNode::Glued(value),
+            ]));
+        }
+        Cell::Picture | Cell::InfoKey { .. } => {
+            return Err(unobserved("a computed cell as a value"));
+        }
+    })))
+}
+
+fn row_cells(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    row: &[(String, Value)],
+) -> Result<RowNode, QueryError> {
+    let mut cells = Vec::new();
+    for f in &s.fields {
+        let c = match &f.cell {
+            Cell::Picture => {
+                let marked =
+                    col(row, "ПометкаУдаления").is_some_and(|v| matches!(v, Value::Bool(true)));
+                if marked {
+                    return Err(unobserved("the picture of a row marked for deletion"));
+                }
+                let n = match s.key_column.as_deref() {
+                    _ if s.catalog && s.hierarchical => i128::from(
+                        !col(row, "ЭтоГруппа").is_some_and(|v| matches!(v, Value::Bool(true))),
+                    ),
+                    _ if s.catalog => 0,
+                    Some(_) if s.from.starts_with("Документ.") => {
+                        if !col(row, "Проведен").is_some_and(|v| matches!(v, Value::Bool(true)))
+                        {
+                            return Err(unobserved("the picture of an unposted document"));
+                        }
+                        0
+                    }
+                    _ => 0,
+                };
+                RowNode::Node(BinNode::List(vec![int(CODE_NUM), int(n)]))
+            }
+            Cell::InfoKey { clsid, dims } => {
+                let period = col(row, "Период").cloned().unwrap_or(Value::Undefined);
+                let mut k: Vec<RowNode> = [
+                    int(2),
+                    BinNode::List(vec![int(CODE_DATE), int(date_ticks(&period))]),
+                    int(0),
+                    int(0),
+                    int(dims.len() as i128),
+                ]
+                .into_iter()
+                .map(RowNode::Node)
+                .collect();
+                for d in dims {
+                    let f = s
+                        .fields
+                        .iter()
+                        .find(|f| f.column.as_deref() == Some(d.as_str()))
+                        .ok_or_else(|| unobserved("a dimension of the key"))?;
+                    let v = col(row, d).cloned().unwrap_or(Value::Undefined);
+                    k.push(plain_cell(ex, cfg, s, &f.cell, &v)?);
+                }
+                k.push(RowNode::Node(int(0)));
+                k.push(RowNode::Node(int(0)));
+                RowNode::List(vec![
+                    RowNode::Node(int(CODE_REF)),
+                    RowNode::Node(guid(clsid)?),
+                    RowNode::List(k),
+                ])
+            }
+            other => {
+                let v = f
+                    .column
+                    .as_deref()
+                    .and_then(|c| col(row, c))
+                    .cloned()
+                    .unwrap_or(Value::Undefined);
+                plain_cell(ex, cfg, s, other, &v)?
+            }
+        };
+        cells.push(c);
+    }
+    Ok(RowNode::List(cells))
+}
+
+enum RowNode {
+    Node(BinNode),
+    Glued(Atom),
+    List(Vec<RowNode>),
+}
+
+fn write_rows(w: &mut Writer<Vec<u8>>, n: &RowNode) -> std::io::Result<()> {
+    match n {
+        RowNode::Node(b) => w.node(b),
+        RowNode::Glued(a) => w.atom_joined(a),
+        RowNode::List(items) => {
+            w.open()?;
+            for i in items {
+                write_rows(w, i)?;
+            }
+            w.close()
+        }
+    }
+}
+
+fn encode_rows(n: &RowNode) -> Result<Vec<u8>, QueryError> {
+    let mut w = Writer::new(Vec::new());
+    write_rows(&mut w, n)
+        .and_then(|()| w.finish())
+        .map_err(|e| QueryError::Request(format!("the stream of the rows: {e}")))
+}
+
+fn descr_data(s: &Shape) -> Vec<u8> {
+    let mut fields = vec![int(0), int(s.fields.len() as i128)];
+    for f in &s.fields {
+        let mut pattern = vec![text("Pattern")];
+        pattern.extend(f.pattern.iter().cloned());
+        fields.push(BinNode::List(vec![
+            BinNode::List(vec![int(i128::from(f.id))]),
+            text(&f.en),
+            text(&f.ru),
+            BinNode::List(vec![int(0), int(0), BinNode::List(pattern)]),
+            int(if f.service { 2 } else { 0 }),
+            int(0),
+            int(0),
+        ]));
+    }
+    encode_all(&[BinNode::List(vec![
+        int(0),
+        int(1),
+        BinNode::List(vec![int(0), BinNode::List(fields), text("DynamicListRow")]),
+        int(0),
+        int(0),
+        int(0),
+        int(0),
+    ])])
+}
+
+fn descr_digest(data: &[u8]) -> String {
+    use sha2::Digest;
+    let d = sha2::Sha256::digest(data);
+    base64_lines(&d[..20])
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ListRef {
+    pub(crate) table: i32,
+    pub(crate) main: String,
+    pub(crate) used: Vec<ListField>,
+    pub(crate) picture: bool,
+}
+
+struct Portion<'r> {
+    forward: Vec<&'r Row>,
+    backward: Vec<&'r Row>,
+    backward_asked: bool,
+    fif: bool,
+    lil: bool,
+    backward_fif: bool,
+    level: &'static str,
+    parent: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_part(
+    out: &mut String,
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    t: &MainTable,
+    tag: &str,
+    mut attrs: Vec<(&'static str, String)>,
+    descr: bool,
+    rows: &[&Row],
+    parent: Option<&str>,
+) -> Result<(), QueryError> {
+    if descr {
+        attrs.extend(s.part_attrs.iter().cloned());
+        attrs.push(("mainField", s.main_field.clone()));
+    }
+    let a: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    open(out, tag, &a, false);
+    if descr {
+        if s.catalog && s.hierarchical {
+            let mut fu: Vec<(String, &str)> = Vec::new();
+            for f in s.fields.iter().filter(|f| !f.service) {
+                if f.en == f.ru {
+                    fu.push((f.ru.clone(), "0"));
+                } else {
+                    fu.push((f.en.clone(), "2"));
+                    fu.push((f.ru.clone(), "2"));
+                }
+            }
+            fu.sort();
+            for (n, u) in &fu {
+                leaf(out, "fu", &[("n", n), ("u", u)], "");
+            }
+        }
+        leaf(out, "dataName", &[], "DynamicListRow");
+        let dd = descr_data(s);
+        leaf(out, "dataDescrData", &[], &base64_lines(&dd));
+        leaf(out, "dataDescrDigest", &[], &descr_digest(&dd));
+    }
+    if s.hierarchical {
+        let ty = format!("cfg:CatalogRef.{}", t.object.name);
+        leaf(
+            out,
+            "rowsParent",
+            &[("xsi:type", &ty)],
+            parent.unwrap_or(EMPTY_UUID),
+        );
+    }
+    let mut cells = vec![
+        RowNode::Node(int(0)),
+        RowNode::Node(int(rows.len() as i128)),
+    ];
+    for r in rows {
+        cells.push(row_cells(ex, cfg, s, &r.cells)?);
+    }
+    leaf(
+        out,
+        "rowsData",
+        &[],
+        &base64_lines(&encode_rows(&RowNode::List(cells))?),
+    );
+    end(out, tag);
+    Ok(())
+}
+
+const EMPTY_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
+fn write_portion(
+    out: &mut String,
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    t: &MainTable,
+    p: &Portion,
+    descr: bool,
+) -> Result<(), QueryError> {
+    let mut fa: Vec<(&'static str, String)> = Vec::new();
+    if p.fif {
+        fa.push(("fif", "true".into()));
+    }
+    if p.lil {
+        fa.push(("lil", "true".into()));
+    }
+    write_part(
+        out,
+        ex,
+        cfg,
+        s,
+        t,
+        "forward",
+        fa,
+        descr,
+        &p.forward,
+        p.parent.as_deref(),
+    )?;
+    if !p.backward_asked || p.backward.is_empty() {
+        let a = [("intentionallyEmpty", "true")];
+        if s.hierarchical {
+            open(out, "backward", &a, false);
+            let ty = format!("cfg:CatalogRef.{}", t.object.name);
+            leaf(
+                out,
+                "rowsParent",
+                &[("xsi:type", &ty)],
+                p.parent.as_deref().unwrap_or(EMPTY_UUID),
+            );
+            end(out, "backward");
+        } else {
+            leaf(out, "backward", &a, "");
+        }
+    } else {
+        let mut ba: Vec<(&'static str, String)> = Vec::new();
+        if p.backward_fif {
+            ba.push(("fif", "true".into()));
+        }
+        let rows: Vec<&Row> = p.backward.iter().rev().copied().collect();
+        write_part(
+            out,
+            ex,
+            cfg,
+            s,
+            t,
+            "backward",
+            ba,
+            false,
+            &rows,
+            p.parent.as_deref(),
+        )?;
+    }
+    if s.picture {
+        if s.catalog && s.hierarchical {
+            let rows = p.backward.iter().chain(p.forward.iter());
+            let mut folder = false;
+            let mut item = false;
+            for r in rows {
+                if col(&r.cells, "ЭтоГруппа").is_some_and(|v| matches!(v, Value::Bool(true)))
+                {
+                    folder = true;
+                } else {
+                    item = true;
+                }
+            }
+            let manifests: Vec<&str> = s
+                .pictures
+                .split("</manifest>")
+                .filter(|m| m.contains("<manifest>"))
+                .collect();
+            out.push_str("<picmnf>");
+            for (k, m) in manifests.iter().enumerate() {
+                if (k == 0 && folder) || (k == 1 && item) {
+                    out.push_str(m.trim_start_matches("<picmnf>"));
+                    out.push_str("</manifest>");
+                }
+            }
+            out.push_str("</picmnf>");
+        } else {
+            out.push_str(s.pictures);
+        }
+    }
+    let mut refs: Vec<(String, String)> = Vec::new();
+    for r in p.backward.iter().chain(p.forward.iter()) {
+        if let (Some(id), Some(k)) = (
+            &r.key,
+            s.key_column.as_deref().and_then(|c| col(&r.cells, c)),
+        ) {
+            let k = k.clone();
+            let pr = match ex.call_global("Строка", &mut [Arg::Val(k)]) {
+                Ok(Value::String(x)) => x.to_string_lossy(),
+                _ => String::new(),
+            };
+            refs.push((id.clone(), pr));
+        }
+    }
+    let mut items: Vec<(String, Vec<(String, String)>)> = vec![(t.key_type.clone(), refs)];
+    if s.catalog {
+        for r in p.backward.iter().chain(p.forward.iter()) {
+            for f in &s.fields {
+                let Cell::Ref { clsid } = &f.cell else {
+                    continue;
+                };
+                let Some(c) = f.column.as_deref() else {
+                    continue;
+                };
+                if Some(c) == s.key_column.as_deref() || c == "Родитель" {
+                    continue;
+                }
+                let Some(v) = col(&r.cells, c) else {
+                    continue;
+                };
+                let v = v.clone();
+                let Some(id) = ref_uuid(ex, cfg, clsid, &v)? else {
+                    continue;
+                };
+                let pr = match ex.call_global("Строка", &mut [Arg::Val(v)]) {
+                    Ok(Value::String(x)) => x.to_string_lossy(),
+                    _ => String::new(),
+                };
+                match items.iter_mut().find(|(k, _)| k == clsid) {
+                    Some((_, list)) => {
+                        if !list.iter().any(|(i, _)| *i == id) {
+                            list.push((id, pr));
+                        }
+                    }
+                    None => items.push((clsid.clone(), vec![(id, pr)])),
+                }
+            }
+        }
+        order_refs(&mut items);
+    }
+    items.retain(|(_, list)| !list.is_empty());
+    if !items.is_empty() {
+        out.push_str("<refs>");
+        for (ty, list) in &items {
+            open(out, "item", &[("typeId", ty)], false);
+            for (id, pr) in list {
+                out.push_str("<ref id=\"");
+                escape(id, out);
+                out.push_str("\" valid=\"true\">");
+                escape(pr, out);
+                out.push_str("</ref>");
+            }
+            out.push_str("</item>");
+        }
+        out.push_str("</refs>");
+    }
+    Ok(())
+}
+
+fn order_refs(items: &mut [(String, Vec<(String, String)>)]) {
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, list) in items.iter_mut() {
+        list.sort_by_key(|(id, _)| stored_order(id));
+    }
+}
+
+fn stored_order(id: &str) -> String {
+    let p: Vec<&str> = id.split('-').collect();
+    match p.as_slice() {
+        [low, mid, high, clock, node] => {
+            format!("{clock}{node}{high}{mid}{low}").to_ascii_lowercase()
+        }
+        _ => id.to_ascii_lowercase(),
+    }
+}
+
+pub(crate) fn write_dsfd(
+    out: &mut String,
+    app: &Application,
+    ex: &mut Execution,
+    l: &ListRef,
+) -> Result<(), QueryError> {
+    let cfg: &Configuration = &app.model().config;
+    let t = super::dlist::main_table(cfg, &l.main)?;
+    let mut s = shape(cfg, &t, &l.used, l.picture)?;
+    s.tables = ref_tables(app);
+    let all = read_all(ex, cfg, &s)?;
+    let level: Vec<&Row> = all
+        .iter()
+        .filter(|r| !s.hierarchical || r.parent.is_none())
+        .collect();
+    let more = level.len() > FIRST_PORTION;
+    let forward: Vec<&Row> = if s.from_end {
+        level.iter().rev().take(FIRST_PORTION).copied().collect()
+    } else {
+        level.iter().take(FIRST_PORTION).copied().collect()
+    };
+    let (fif, lil) = if s.from_end {
+        (!more, true)
+    } else {
+        (true, !more)
+    };
+    let p = Portion {
+        forward,
+        backward: Vec::new(),
+        backward_asked: false,
+        fif,
+        lil,
+        backward_fif: false,
+        level: "-1",
+        parent: None,
+    };
+    let id = l.table.to_string();
+    open(out, "dsfd", &[("id", &id)], false);
+    let mut a: Vec<(&str, &str)> = vec![
+        (
+            "xmlns:dl",
+            "http://v8.1c.ru/8.2/managed-application/dynamic-list",
+        ),
+        ("level", p.level),
+    ];
+    if s.catalog {
+        a.push(("notFound", "true"));
+    }
+    open(out, "answer", &a, false);
+    write_portion(out, ex, cfg, &s, &t, &p, true)?;
+    leaf(
+        out,
+        "normalizeKeys",
+        &[],
+        if s.normalize_keys { "true" } else { "false" },
+    );
+    out.push_str("</answer></dsfd>");
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ListAsk {
+    pub(crate) table: i32,
+    pub(crate) fid: String,
+    pub(crate) forward: bool,
+    pub(crate) backward: bool,
+    pub(crate) page: usize,
+    pub(crate) level: i32,
+    pub(crate) parent: Option<String>,
+    pub(crate) check_c: Option<(String, String)>,
+    pub(crate) check_sl: Option<(String, String)>,
+    pub(crate) check_cp: bool,
+    pub(crate) autopos: bool,
+    pub(crate) need_descr: bool,
+    pub(crate) settings_changed: bool,
+}
+
+pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| QueryError::Request("dlist: the body is not UTF-8".into()))?
+        .trim_start_matches('\u{feff}');
+    let doc =
+        roxmltree::Document::parse(text).map_err(|e| QueryError::Request(format!("dlist: {e}")))?;
+    let r = doc.root_element();
+    let b = |n: &str| r.attribute(n) == Some("true");
+    let typed = |n: &str| {
+        r.children().find(|c| c.tag_name().name() == n).map(|c| {
+            (
+                c.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                    .unwrap_or("")
+                    .to_string(),
+                c.text().unwrap_or("").trim().to_string(),
+            )
+        })
+    };
+    let state = r
+        .children()
+        .find(|c| c.tag_name().name() == "list")
+        .and_then(|c| c.attribute("ChangeState"))
+        .unwrap_or("0");
+    Ok(ListAsk {
+        table: r
+            .attribute("tableId")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        fid: r.attribute("formUUID").unwrap_or("").to_lowercase(),
+        forward: b("forward"),
+        backward: b("backward"),
+        page: r
+            .attribute("page")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(22),
+        level: r
+            .attribute("level")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(-1),
+        parent: typed("parent").map(|(_, v)| v),
+        check_c: typed("checkC"),
+        check_sl: typed("checkSL"),
+        check_cp: typed("checkCP").is_some(),
+        autopos: b("autopos"),
+        need_descr: b("needDataDescr"),
+        settings_changed: state != "0",
+    })
+}
+
+pub(crate) fn dlist_answer(
+    app: &Application,
+    ex: &mut Execution,
+    l: &ListRef,
+    ask: &ListAsk,
+) -> Result<String, QueryError> {
+    if ask.settings_changed {
+        return Err(unobserved(
+            "dlist with changed settings of the list (filter, order)",
+        ));
+    }
+    let cfg: &Configuration = &app.model().config;
+    let t = super::dlist::main_table(cfg, &l.main)?;
+    let mut s = shape(cfg, &t, &l.used, l.picture)?;
+    s.tables = ref_tables(app);
+    let all = read_all(ex, cfg, &s)?;
+    let size = ask
+        .page
+        .checked_add(3)
+        .ok_or_else(|| QueryError::Request(format!("dlist: page {}", ask.page)))?;
+    let pos_key = ask
+        .check_c
+        .as_ref()
+        .or(ask.check_sl.as_ref())
+        .map(|(_, v)| v.clone());
+    if pos_key.is_some() && s.key_column.is_none() {
+        return Err(unobserved("dlist positioned on a record of a register"));
+    }
+    let parent: Option<String> = if !s.hierarchical || ask.check_cp {
+        None
+    } else if let Some(p) = &ask.parent {
+        Some(p.clone()).filter(|p| p != EMPTY_UUID)
+    } else if let Some(k) = &pos_key {
+        all.iter()
+            .find(|r| r.key.as_deref() == Some(k))
+            .and_then(|r| r.parent.clone())
+    } else {
+        None
+    };
+    let level: Vec<&Row> = all
+        .iter()
+        .filter(|r| !s.hierarchical || r.parent == parent)
+        .collect();
+    let at = match &pos_key {
+        Some(k) => level
+            .iter()
+            .position(|r| r.key.as_deref() == Some(k))
+            .ok_or_else(|| unobserved("dlist positioned on a row that is not in the list"))?,
+        None => 0,
+    };
+    let forward: Vec<&Row> = if ask.forward {
+        level[at..].iter().take(size).copied().collect()
+    } else {
+        Vec::new()
+    };
+    let back_from = at.saturating_sub(size);
+    let lil = ask.forward && at + forward.len() >= level.len();
+    let fill_back = ask.forward && !ask.backward && ask.autopos && lil && at > 0;
+    let backward: Vec<&Row> = if ask.backward || fill_back {
+        level[back_from..at].to_vec()
+    } else {
+        Vec::new()
+    };
+    let p = Portion {
+        lil,
+        fif: ask.forward && at == 0,
+        backward_fif: (ask.backward || fill_back) && back_from == 0 && !backward.is_empty(),
+        forward,
+        backward,
+        backward_asked: ask.backward || fill_back,
+        level: if ask.level == 0 { "0" } else { "-1" },
+        parent: parent.clone(),
+    };
+    let mut out = String::from(super::xml::PROLOG);
+    let mut a: Vec<(&str, &str)> = vec![
+        ("xmlns", "http://v8.1c.ru/8.2/mngsrv/ws"),
+        (
+            "xmlns:cfg",
+            "http://v8.1c.ru/8.1/data/enterprise/current-config",
+        ),
+        (
+            "xmlns:dcscor",
+            "http://v8.1c.ru/8.1/data-composition-system/core",
+        ),
+        (
+            "xmlns:dcsset",
+            "http://v8.1c.ru/8.1/data-composition-system/settings",
+        ),
+        (
+            "xmlns:dl",
+            "http://v8.1c.ru/8.2/managed-application/dynamic-list",
+        ),
+        ("xmlns:ent", "http://v8.1c.ru/8.1/data/enterprise"),
+        ("xmlns:uo", "http://v8.1c.ru/8.2/uobjects"),
+        ("xmlns:v8", "http://v8.1c.ru/8.1/data/core"),
+        ("xmlns:xs", "http://www.w3.org/2001/XMLSchema"),
+        ("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance"),
+        ("level", p.level),
+    ];
+    if s.catalog {
+        a.push(("notFound", "true"));
+    }
+    open(&mut out, "response", &a, false);
+    write_portion(&mut out, ex, cfg, &s, &t, &p, ask.need_descr || fill_back)?;
+    for (tag, v) in [("checkSL", &ask.check_sl), ("checkC", &ask.check_c)] {
+        if let Some((ty, val)) = v {
+            leaf(&mut out, tag, &[("xsi:type", ty)], val);
+        }
+    }
+    leaf(
+        &mut out,
+        "normalizeKeys",
+        &[],
+        if s.normalize_keys { "true" } else { "false" },
+    );
+    out.push_str("</response>");
+    Ok(out)
+}

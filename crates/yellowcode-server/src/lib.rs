@@ -9,6 +9,7 @@
     )
 )]
 
+pub mod front;
 pub mod process;
 mod query;
 pub mod runtime;

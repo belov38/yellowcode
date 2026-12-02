@@ -1,11 +1,13 @@
-use crate::runtime::{InputError, read_request};
+use crate::runtime::{InputError, RawRequest, decode_request, read_raw_request};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use yellowcode_core::service::thin as codec;
+use yellowcode_server::front::{Front, Raw, cookie_tag};
 use yellowcode_server::service::ResponseData;
+use yellowcode_server::service::wire::{Unimplemented, WireResponse};
 use yellowcode_server::thin::{Encoding, ThinConfig, ThinServer, negotiate, open_process};
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
@@ -41,18 +43,31 @@ pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
             locale: base.locale(),
         },
     )
-    .map_err(|r| format!("the configuration is not served yet: {r}"))?;
+    .map_err(|r| r.to_string());
     let listener = TcpListener::bind(config.listen).map_err(|e| e.to_string())?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
-    writeln!(
-        err,
-        "yellowcode: the server of the thin client listens on http://{address} (confver {})",
-        server.model().confver
-    )
+    match &server {
+        Ok(server) => writeln!(
+            err,
+            "yellowcode: the server listens on http://{address} (confver {}): the thin client, /hs and /ws",
+            server.model().confver
+        ),
+        Err(reason) => writeln!(
+            err,
+            "yellowcode: the server listens on http://{address}: /hs and /ws; the thin client is not served: {reason}"
+        ),
+    }
     .map_err(|e| e.to_string())?;
+    let seed = std::fs::canonicalize(&config.base).unwrap_or_else(|_| config.base.clone());
+    let front = Front::new(
+        Arc::clone(&process),
+        server,
+        address.port(),
+        cookie_tag(seed.to_string_lossy().as_bytes()),
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let result = serve(
-        Arc::new(server),
+        Arc::new(front),
         listener,
         &config,
         &stop,
@@ -76,7 +91,7 @@ impl Log for StderrLog {
 }
 
 pub fn serve(
-    server: Arc<ThinServer>,
+    server: Arc<Front>,
     listener: TcpListener,
     config: &Config,
     stop: &Arc<AtomicBool>,
@@ -134,7 +149,7 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 fn connection(
-    server: &ThinServer,
+    server: &Front,
     stream: &TcpStream,
     origin: &str,
     idle: Duration,
@@ -151,7 +166,7 @@ fn connection(
             Ok(n) if n > 0 => {}
             _ => return,
         }
-        let mut request = match read_request(&mut reader, origin) {
+        let raw = match read_raw_request(&mut reader) {
             Ok(r) => r,
             Err(InputError::Io(_)) => return,
             Err(e) => {
@@ -159,34 +174,113 @@ fn connection(
                 return;
             }
         };
-        let cmd = request
-            .query
-            .iter()
-            .find(|(k, _)| k == "cmd")
-            .map(|(_, v)| format!("?cmd={v}"))
-            .unwrap_or_default();
-        let sent = request.body.len();
-        let response = match decode(&request.headers, &request.body) {
-            Ok(body) => {
-                request.body = body;
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.handle(&request)))
-                    .unwrap_or_else(|_| plain(500))
-            }
-            Err(status) => plain(status),
+        let keep = if Front::is_thin(&raw.target) {
+            thin_request(server, stream, raw, origin, number, log)
+        } else {
+            service_request(server, stream, &raw, number, log)
         };
-        let encoding = negotiate(header(&request.headers, "Accept-Encoding"));
-        let written = write(stream, &response, Some(encoding));
-        log.line(&format!(
-            "thin c{number}: {} {}{cmd} {sent} -> {} {}",
-            request.method,
-            request.path,
-            response.status,
-            response.body.len()
-        ));
-        if written.is_err() {
+        if !keep {
             return;
         }
     }
+}
+
+fn thin_request(
+    server: &Front,
+    stream: &TcpStream,
+    raw: RawRequest,
+    origin: &str,
+    number: u64,
+    log: &dyn Log,
+) -> bool {
+    let mut request = match decode_request(raw, origin) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = write(stream, &plain(e.status()), None);
+            return false;
+        }
+    };
+    let cmd = request
+        .query
+        .iter()
+        .find(|(k, _)| k == "cmd")
+        .map(|(_, v)| format!("?cmd={v}"))
+        .unwrap_or_default();
+    let sent = request.body.len();
+    let response = match decode(&request.headers, &request.body) {
+        Ok(body) => {
+            request.body = body;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.thin(&request)))
+                .unwrap_or_else(|_| plain(500))
+        }
+        Err(status) => plain(status),
+    };
+    let encoding = negotiate(header(&request.headers, "Accept-Encoding"));
+    let written = write(stream, &response, Some(encoding));
+    log.line(&format!(
+        "thin c{number}: {} {}{cmd} {sent} -> {} {}",
+        request.method,
+        request.path,
+        response.status,
+        response.body.len()
+    ));
+    written.is_ok()
+}
+
+fn service_request(
+    server: &Front,
+    stream: &TcpStream,
+    raw: &RawRequest,
+    number: u64,
+    log: &dyn Log,
+) -> bool {
+    let peer = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_owned());
+    let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        server.wire(&Raw {
+            method: &raw.method,
+            target: &raw.target,
+            headers: &raw.headers,
+            body: &raw.body,
+            peer: &peer,
+        })
+    }))
+    .unwrap_or(Err(Unimplemented("an internal error of the replica")));
+    let path = raw.target.split('?').next().unwrap_or_default();
+    let (status, size, written, close) = match answer {
+        Ok(response) => {
+            let close = response.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("Connection") && v.eq_ignore_ascii_case("close")
+            });
+            let size = response.body.as_ref().map_or(0, Vec::len);
+            (response.status, size, write_wire(stream, &response), close)
+        }
+        Err(refusal) => {
+            let response = ResponseData {
+                status: 501,
+                headers: vec![(
+                    "Content-Type".to_owned(),
+                    "text/plain; charset=utf-8".to_owned(),
+                )],
+                body: format!("yellowcode: {refusal}").into_bytes(),
+            };
+            log.line(&format!("http c{number}: {refusal}"));
+            (
+                501,
+                response.body.len(),
+                write(stream, &response, None),
+                false,
+            )
+        }
+    };
+    log.line(&format!(
+        "http c{number}: {} {path} {} -> {status} {size}",
+        raw.method,
+        raw.body.len()
+    ));
+    written.is_ok() && !close
 }
 
 fn plain(status: u16) -> ResponseData {
@@ -238,7 +332,10 @@ fn reason(status: u16) -> &'static str {
 pub fn wire(response: &ResponseData, encoding: Option<Encoding>) -> io::Result<Vec<u8>> {
     let mut body = response.body.clone();
     let mut coded = None;
-    if !body.is_empty() && compressible(&response.headers) {
+    if !body.is_empty()
+        && !matches!(response.status, 400 | 402 | 404)
+        && compressible(&response.headers)
+    {
         match encoding {
             Some(Encoding::Zstd) => {
                 body = codec::zstd_compress(&body);
@@ -269,6 +366,28 @@ pub fn wire(response: &ResponseData, encoding: Option<Encoding>) -> io::Result<V
     let mut bytes = out.into_bytes();
     bytes.extend_from_slice(&body);
     Ok(bytes)
+}
+
+pub fn wire_bytes(response: &WireResponse) -> io::Result<Vec<u8>> {
+    let mut out = format!("HTTP/1.1 {} {}\r\n", response.status, response.reason);
+    for (k, v) in &response.headers {
+        if k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad header"));
+        }
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str("\r\n");
+    let mut bytes = out.into_bytes();
+    if let Some(body) = &response.body {
+        bytes.extend_from_slice(body);
+    }
+    Ok(bytes)
+}
+
+fn write_wire(mut stream: &TcpStream, response: &WireResponse) -> io::Result<()> {
+    let bytes = wire_bytes(response)?;
+    stream.write_all(&bytes)?;
+    stream.flush()
 }
 
 fn write(

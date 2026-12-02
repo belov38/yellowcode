@@ -40,6 +40,31 @@ pub fn base64url(bytes: &[u8]) -> String {
     out
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) + (u32::from(b[1]) << 8) + u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                let at = (n >> (18 - 6 * i)) & 63;
+                if let Some(c) = B64.get(at as usize) {
+                    out.push(char::from(*c));
+                }
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 fn unbase64url(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut acc = 0u32;
@@ -183,6 +208,30 @@ pub fn forbidden(method: &str, path: &str) -> ResponseData {
             super::texts::request_failed(method, path)
         ),
     )
+}
+
+pub fn log_event(body: &[u8]) -> Option<(String, String)> {
+    let text = std::str::from_utf8(body).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let root = text.find("<response ")?;
+    if !text[root..].trim_end().ends_with("</response>") {
+        return None;
+    }
+    let field = |name: &str| -> Option<String> {
+        let open = format!("<{name}>");
+        let close = format!("</{name}>");
+        let start = text.find(&open)? + open.len();
+        let end = start + text.get(start..)?.find(&close)?;
+        let raw = text.get(start..end)?;
+        (!raw.contains('<')).then(|| {
+            raw.replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&amp;", "&")
+        })
+    };
+    Some((field("eventID")?, field("severity")?))
 }
 
 pub fn refused(what: &str) -> ResponseData {

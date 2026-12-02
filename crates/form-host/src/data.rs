@@ -1,0 +1,1097 @@
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+
+use bsl_prim::Str;
+use bsl_vm::{
+    Arg, CallError, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind,
+    ObjRef, Registry, TypeId, Value,
+};
+use platform_catalog::TypeIdx;
+
+use crate::args;
+use crate::names::{own, own_index, refuse, same, type_idx};
+
+pub(crate) const STRUCT: &str = "ДанныеФормыСтруктура";
+pub(crate) const COLL: &str = "ДанныеФормыКоллекция";
+pub(crate) const ROW: &str = "ДанныеФормыЭлементКоллекции";
+pub(crate) const TREE: &str = "ДанныеФормыДерево";
+pub(crate) const TREE_ROW: &str = "ДанныеФормыЭлементДерева";
+pub(crate) const TREE_ITEMS: &str = "ДанныеФормыКоллекцияЭлементовДерева";
+
+#[derive(Default)]
+pub(crate) struct Fields(RefCell<Vec<(String, Value)>>);
+
+impl Fields {
+    fn find(&self, name: &str) -> Option<usize> {
+        self.0.borrow().iter().position(|(n, _)| same(n, name))
+    }
+    fn get(&self, i: usize) -> Option<Value> {
+        self.0.borrow().get(i).map(|(_, v)| v.clone())
+    }
+    fn set(&self, i: usize, v: Value) {
+        let old = self
+            .0
+            .borrow_mut()
+            .get_mut(i)
+            .map(|f| std::mem::replace(&mut f.1, v));
+        drop(old);
+    }
+    pub(crate) fn put(&self, name: &str, v: Value) {
+        match self.find(name) {
+            Some(i) => self.set(i, v),
+            None => self.0.borrow_mut().push((name.to_string(), v)),
+        }
+    }
+    pub(crate) fn value(&self, name: &str) -> Option<Value> {
+        self.find(name).and_then(|i| self.get(i))
+    }
+    fn names(&self) -> Vec<String> {
+        self.0.borrow().iter().map(|(n, _)| n.clone()).collect()
+    }
+    fn replace(&self, fields: Vec<(String, Value)>) {
+        let old = std::mem::replace(&mut *self.0.borrow_mut(), fields);
+        drop(old);
+    }
+}
+
+pub struct FormStruct {
+    t: TypeIdx,
+    pub(crate) fields: Fields,
+    origin: RefCell<Option<Value>>,
+    refusal: RefCell<Option<Exception>>,
+}
+
+pub struct FormColl {
+    t: TypeIdx,
+    me: Weak<FormColl>,
+    columns: RefCell<Vec<String>>,
+    defaults: RefCell<Vec<Value>>,
+    rows: Rc<RefCell<Vec<Rc<FormRow>>>>,
+    view: RefCell<Option<Rc<FormColl>>>,
+    ids: Rc<Cell<i64>>,
+    tree: bool,
+    parent: Option<Weak<FormRow>>,
+}
+
+pub struct FormRow {
+    t: TypeIdx,
+    id: i64,
+    fields: Fields,
+    owner: Weak<FormColl>,
+    children: Option<Rc<FormColl>>,
+}
+
+pub(crate) fn new_struct(fields: Vec<(String, Value)>, origin: Option<Value>) -> Rc<FormStruct> {
+    Rc::new(FormStruct {
+        t: type_idx(STRUCT),
+        fields: Fields(RefCell::new(fields)),
+        origin: RefCell::new(origin),
+        refusal: RefCell::new(None),
+    })
+}
+
+pub(crate) fn new_coll_with(columns: Vec<(String, Value)>, tree: bool) -> Rc<FormColl> {
+    let (names, defaults) = columns.into_iter().unzip();
+    coll_in(names, defaults, tree, Rc::new(Cell::new(0)), None)
+}
+
+fn coll_in(
+    columns: Vec<String>,
+    defaults: Vec<Value>,
+    tree: bool,
+    ids: Rc<Cell<i64>>,
+    parent: Option<Weak<FormRow>>,
+) -> Rc<FormColl> {
+    Rc::new_cyclic(|me| FormColl {
+        t: type_idx(match (tree, parent.is_none()) {
+            (false, _) => COLL,
+            (true, true) => TREE,
+            (true, false) => TREE_ITEMS,
+        }),
+        me: me.clone(),
+        columns: RefCell::new(columns),
+        defaults: RefCell::new(defaults),
+        rows: Rc::new(RefCell::new(Vec::new())),
+        view: RefCell::new(None),
+        ids,
+        tree,
+        parent,
+    })
+}
+
+impl FormColl {
+    pub(crate) fn add_column(&self, name: &str, default: Value) {
+        if self.columns.borrow().iter().any(|c| same(c, name)) {
+            return;
+        }
+        self.columns.borrow_mut().push(name.to_string());
+        self.defaults.borrow_mut().push(default.clone());
+        for r in self.rows.borrow().iter() {
+            r.put(name, default.clone());
+            if let Some(c) = &r.children {
+                c.add_column(name, default.clone());
+            }
+        }
+    }
+
+    pub(crate) fn add(&self, at: Option<usize>) -> Rc<FormRow> {
+        let id = self.ids.get();
+        self.ids.set(id + 1);
+        let fields = self
+            .columns
+            .borrow()
+            .iter()
+            .enumerate()
+            .map(|(k, c)| {
+                (
+                    c.clone(),
+                    self.defaults.borrow().get(k).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let columns = self.columns.borrow().clone();
+        let tree = self.tree;
+        let ids = self.ids.clone();
+        let row = Rc::new_cyclic(|me: &Weak<FormRow>| FormRow {
+            t: type_idx(if tree { TREE_ROW } else { ROW }),
+            id,
+            fields: Fields(RefCell::new(fields)),
+            owner: self.me.clone(),
+            children: tree.then(|| {
+                coll_in(
+                    columns,
+                    self.defaults.borrow().clone(),
+                    true,
+                    ids,
+                    Some(me.clone()),
+                )
+            }),
+        });
+        let mut rows = self.rows.borrow_mut();
+        let at = at.unwrap_or(rows.len()).min(rows.len());
+        rows.insert(at, row.clone());
+        row
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.rows.borrow().len()
+    }
+    pub(crate) fn add_with_id(&self, at: usize, id: i64) -> Rc<FormRow> {
+        let next = self.ids.get();
+        self.ids.set(id);
+        let row = self.add(Some(at));
+        self.ids.set(next.max(id + 1));
+        row
+    }
+    pub(crate) fn remove_at(&self, i: usize) -> bool {
+        let mut rows = self.rows.borrow_mut();
+        if i >= rows.len() {
+            return false;
+        }
+        let old = rows.remove(i);
+        drop(rows);
+        drop(old);
+        true
+    }
+    pub(crate) fn move_row(&self, i: usize, delta: i64) -> bool {
+        let mut rows = self.rows.borrow_mut();
+        let to = i as i64 + delta;
+        if i >= rows.len() || to < 0 || to as usize >= rows.len() {
+            return false;
+        }
+        let r = rows.remove(i);
+        rows.insert(to as usize, r);
+        true
+    }
+    pub(crate) fn swap_rows(&self, i: usize, j: usize) -> bool {
+        let mut rows = self.rows.borrow_mut();
+        if i >= rows.len() || j >= rows.len() {
+            return false;
+        }
+        rows.swap(i, j);
+        true
+    }
+    pub(crate) fn find_id(&self, id: i64) -> Option<(usize, Rc<FormRow>)> {
+        self.rows
+            .borrow()
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.id == id)
+            .map(|(i, r)| (i, r.clone()))
+    }
+    pub(crate) fn is_tree(&self) -> bool {
+        self.tree
+    }
+    fn items_view(&self) -> Rc<FormColl> {
+        if let Some(v) = self.view.borrow().as_ref() {
+            return v.clone();
+        }
+        let v = Rc::new_cyclic(|me| FormColl {
+            t: type_idx(TREE_ITEMS),
+            me: me.clone(),
+            columns: RefCell::new(self.columns.borrow().clone()),
+            defaults: RefCell::new(self.defaults.borrow().clone()),
+            rows: self.rows.clone(),
+            view: RefCell::new(None),
+            ids: self.ids.clone(),
+            tree: true,
+            parent: None,
+        });
+        *self.view.borrow_mut() = Some(v.clone());
+        v
+    }
+    pub(crate) fn rows(&self) -> Vec<Rc<FormRow>> {
+        self.rows.borrow().clone()
+    }
+    pub(crate) fn last_id(&self) -> i64 {
+        self.ids.get() - 1
+    }
+    pub(crate) fn row(&self, i: usize) -> Option<Rc<FormRow>> {
+        self.rows.borrow().get(i).cloned()
+    }
+    fn clear(&self) {
+        let old = std::mem::take(&mut *self.rows.borrow_mut());
+        drop(old);
+    }
+    fn index_of(&self, r: &FormRow) -> Option<usize> {
+        self.rows
+            .borrow()
+            .iter()
+            .position(|x| std::ptr::eq(Rc::as_ptr(x), r))
+    }
+    fn by_id(&self, id: i64) -> Option<Rc<FormRow>> {
+        for r in self.rows.borrow().iter() {
+            if r.id == id {
+                return Some(r.clone());
+            }
+            if let Some(found) = r.children.as_ref().and_then(|c| c.by_id(id)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+}
+
+impl FormRow {
+    pub(crate) fn put(&self, name: &str, v: Value) {
+        self.fields.put(name, v);
+    }
+    pub(crate) fn id(&self) -> i64 {
+        self.id
+    }
+    pub(crate) fn value(&self, name: &str) -> Option<Value> {
+        self.fields.value(name)
+    }
+    pub(crate) fn children(&self) -> Option<Rc<FormColl>> {
+        self.children.clone()
+    }
+}
+
+fn row_arg(ex: &mut Execution, c: &FormColl, args: &[Arg]) -> Result<Option<usize>, Exception> {
+    Ok(match args::value(ex, args, 0)? {
+        Value::Number(n) => n
+            .to_i64()
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| i < c.len()),
+        Value::Object(o) => o
+            .as_any()
+            .downcast_ref::<FormRow>()
+            .and_then(|r| c.index_of(r)),
+        _ => None,
+    })
+}
+
+fn index_error() -> CallError {
+    HostError::text(
+        "Индекс находится за границами диапазона",
+        "Index is out of range",
+    )
+    .into()
+}
+
+fn fields_member(f: &Fields, name: &str) -> Option<MemberId> {
+    f.find(name).and_then(own)
+}
+
+fn fields_get(f: &Fields, t: TypeIdx, m: MemberId) -> CallResult<Value> {
+    match own_index(m).and_then(|i| f.get(i)) {
+        Some(v) => Ok(v),
+        None => Err(refuse(t, m).into()),
+    }
+}
+
+fn fields_set(f: &Fields, t: TypeIdx, m: MemberId, v: Value) -> CallResult<()> {
+    match own_index(m) {
+        Some(i) if f.get(i).is_some() => {
+            f.set(i, v);
+            Ok(())
+        }
+        _ => Err(refuse(t, m).into()),
+    }
+}
+
+const FIELD: MemberKind = MemberKind::Property {
+    readable: true,
+    writable: true,
+};
+
+impl HostObject for FormStruct {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.t)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn property_names(&self, _ex: &mut Execution, _retained: u64) -> CallResult<Option<Vec<Str>>> {
+        Ok(Some(
+            self.fields
+                .names()
+                .iter()
+                .map(|n| Str::from(n.as_str()))
+                .collect(),
+        ))
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        fields_member(&self.fields, name)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        own_index(m).map(|_| FIELD)
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        fields_get(&self.fields, self.t, m)
+    }
+    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        fields_set(&self.fields, self.t, m, v)
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match crate::names::member_ru(self.t, m).unwrap_or("") {
+            "Свойство" => {
+                let name = args::text(ex, args, 0)?;
+                let found = self.fields.value(&name);
+                if let (Some(v), Some(Arg::Place(p))) = (&found, args.get(1)) {
+                    p.set(ex, v.clone())?;
+                }
+                Ok(Value::Bool(found.is_some()))
+            }
+            _ => Err(refuse(self.t, m).into()),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let name = key_name(ex, key)?;
+        self.fields.value(&name).ok_or_else(|| {
+            HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
+                .with_arg(&name)
+                .into()
+        })
+    }
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let name = key_name(ex, key)?;
+        match self.fields.find(&name) {
+            Some(i) => {
+                self.fields.set(i, v);
+                Ok(())
+            }
+            None => Err(HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
+                .with_arg(&name)
+                .into()),
+        }
+    }
+}
+
+fn key_name(_ex: &mut Execution, key: &Value) -> CallResult<String> {
+    match key {
+        Value::String(s) => Ok(s.to_string_lossy()),
+        _ => Err(HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
+            .with_arg("")
+            .into()),
+    }
+}
+
+impl FormColl {
+    fn columns_of(&self, list: &Value) -> CallResult<Vec<String>> {
+        let all = self.columns.borrow().clone();
+        let Value::String(s) = list else {
+            return Ok(all);
+        };
+        let mut out = Vec::new();
+        for name in s
+            .to_string_lossy()
+            .split(',')
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        {
+            let c = all.iter().find(|c| same(c, name)).ok_or_else(|| {
+                CallError::from(HostError::text(
+                    &format!("Колонка не найдена ({name})"),
+                    &format!("Column not found ({name})"),
+                ))
+            })?;
+            out.push(c.clone());
+        }
+        Ok(out)
+    }
+
+    fn unload(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let which = args::value(ex, args, 0)?;
+        let list = args::value(ex, args, 1)?;
+        let columns = self.columns_of(&list)?;
+        let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
+        let cols = ex.get_member(&table, "Колонки")?;
+        for c in &columns {
+            ex.call_method(
+                &cols,
+                "Добавить",
+                &mut [Arg::Val(Value::from(c.as_str()))],
+                false,
+            )?;
+        }
+        let picked: Vec<Rc<FormRow>> = match &which {
+            Value::Undefined => self.rows.borrow().clone(),
+            v => {
+                let n = match ex.call_method(v, "Количество", &mut [], true)? {
+                    Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
+                    _ => 0,
+                };
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let item = ex.call_method(
+                        v,
+                        "Получить",
+                        &mut [Arg::Val(Value::from(i as i64))],
+                        true,
+                    )?;
+                    let row = item
+                        .as_object()
+                        .and_then(|o| o.as_any().downcast_ref::<FormRow>())
+                        .and_then(|r| self.rows.borrow().iter().find(|x| x.id == r.id).cloned())
+                        .ok_or_else(|| {
+                            HostError::text("Неверный тип параметра", "Invalid parameter type")
+                        })?;
+                    out.push(row);
+                }
+                out
+            }
+        };
+        for r in picked {
+            let row = ex.call_method(&table, "Добавить", &mut [], true)?;
+            for c in &columns {
+                ex.set_member(&row, c, r.value(c).unwrap_or_default())?;
+            }
+        }
+        Ok(table)
+    }
+
+    fn load(&self, ex: &mut Execution, table: &Value) -> Result<(), Exception> {
+        let cols = ex.get_member(table, "Колонки")?;
+        let mut taken = Vec::new();
+        for c in self.columns.borrow().iter() {
+            let found = ex.call_method(
+                &cols,
+                "Найти",
+                &mut [Arg::Val(Value::from(c.as_str()))],
+                true,
+            )?;
+            if !matches!(found, Value::Undefined) {
+                taken.push(c.clone());
+            }
+        }
+        let n = match ex.call_method(table, "Количество", &mut [], true)? {
+            Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
+            _ => 0,
+        };
+        self.clear();
+        for i in 0..n {
+            let src = ex.call_method(
+                table,
+                "Получить",
+                &mut [Arg::Val(Value::from(i as i64))],
+                true,
+            )?;
+            let row = self.add(None);
+            for c in &taken {
+                let v = ex.get_member(&src, c)?;
+                row.put(c, v);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl HostObject for FormColl {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.t)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(refuse(self.t, m).into())
+    }
+    fn set(&self, _ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
+        Err(refuse(self.t, m).into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let name = crate::names::member_ru(self.t, m).unwrap_or("");
+        match name {
+            "Количество" => Ok(Value::from(self.len() as i64)),
+            "Добавить" => Ok(Value::Object(self.add(None))),
+            "Вставить" => {
+                let at = match args::value(ex, args, 0)? {
+                    Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
+                    _ => 0,
+                };
+                Ok(Value::Object(self.add(Some(at))))
+            }
+            "Очистить" => {
+                self.clear();
+                Ok(Value::Undefined)
+            }
+            "Удалить" => {
+                let i = row_arg(ex, self, args)?.ok_or_else(index_error)?;
+                let old = self.rows.borrow_mut().remove(i);
+                drop(old);
+                Ok(Value::Undefined)
+            }
+            "Получить" => {
+                let i = row_arg(ex, self, args)?.ok_or_else(index_error)?;
+                Ok(self
+                    .row(i)
+                    .map(|r| Value::Object(r as ObjRef))
+                    .unwrap_or_default())
+            }
+            "Индекс" => Ok(Value::from(
+                row_arg(ex, self, args)?.map_or(-1, |i| i as i64),
+            )),
+            "НайтиПоИдентификатору" => {
+                let id = match args::value(ex, args, 0)? {
+                    Value::Number(n) => n.trunc_to_i64_saturating(),
+                    _ => -1,
+                };
+                Ok(self
+                    .by_id(id)
+                    .map(|r| Value::Object(r as ObjRef))
+                    .unwrap_or_default())
+            }
+            "ПолучитьЭлементы" if self.t == type_idx(TREE) => {
+                Ok(Value::Object(self.items_view()))
+            }
+            "ПолучитьЭлементы" if self.tree => {
+                Ok(Value::Object(self.me.upgrade().ok_or_else(index_error)?))
+            }
+            "Выгрузить" => self.unload(ex, args),
+            "Загрузить" => {
+                let table = args::value(ex, args, 0)?;
+                self.load(ex, &table)?;
+                Ok(Value::Undefined)
+            }
+            "ПолучитьРодителя" => Ok(self
+                .parent
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|r| Value::Object(r as ObjRef))
+                .unwrap_or_default()),
+            _ => Err(refuse(self.t, m).into()),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let i = row_arg(ex, self, &[Arg::Val(key.clone())])?.ok_or_else(index_error)?;
+        Ok(self
+            .row(i)
+            .map(|r| Value::Object(r as ObjRef))
+            .unwrap_or_default())
+    }
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        Some(self.len())
+    }
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<Value> {
+        self.row(i)
+            .map(|r| Value::Object(r as ObjRef))
+            .ok_or_else(index_error)
+    }
+}
+
+impl HostObject for FormRow {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.t)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn property_names(&self, _ex: &mut Execution, _retained: u64) -> CallResult<Option<Vec<Str>>> {
+        Ok(Some(
+            self.fields
+                .names()
+                .iter()
+                .map(|n| Str::from(n.as_str()))
+                .collect(),
+        ))
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        fields_member(&self.fields, name)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        own_index(m).map(|_| FIELD)
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        fields_get(&self.fields, self.t, m)
+    }
+    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        fields_set(&self.fields, self.t, m, v)
+    }
+    fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+        match crate::names::member_ru(self.t, m).unwrap_or("") {
+            "ПолучитьИдентификатор" => Ok(Value::from(self.id)),
+            "ПолучитьЭлементы" => match &self.children {
+                Some(c) => Ok(Value::Object(c.clone())),
+                None => Err(refuse(self.t, m).into()),
+            },
+            "ПолучитьРодителя" => Ok(self
+                .owner
+                .upgrade()
+                .and_then(|c| c.parent.as_ref().and_then(Weak::upgrade))
+                .map(|r| Value::Object(r as ObjRef))
+                .unwrap_or_default()),
+            _ => Err(refuse(self.t, m).into()),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let name = key_name(ex, key)?;
+        self.fields.value(&name).ok_or_else(|| {
+            HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
+                .with_arg(&name)
+                .into()
+        })
+    }
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let name = key_name(ex, key)?;
+        match self.fields.find(&name) {
+            Some(i) => {
+                self.fields.set(i, v);
+                Ok(())
+            }
+            None => Err(HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
+                .with_arg(&name)
+                .into()),
+        }
+    }
+}
+
+fn applied_name(ex: &Execution, v: &Value) -> Option<String> {
+    let t = v.type_id();
+    ex.runtime().types().app_type(t).map(|i| i.name_ru.clone())
+}
+
+fn is_section(ex: &Execution, v: &Value) -> bool {
+    applied_name(ex, v).is_some_and(|n| n.contains("ТабличнаяЧасть") && !n.contains("Строка"))
+}
+
+fn is_value_table(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if crate::names::type_id("ТаблицаЗначений") == HostObject::type_id(&**o))
+}
+
+pub(crate) fn property_names(ex: &mut Execution, o: &ObjRef) -> Result<Vec<String>, Exception> {
+    match o.property_names(ex, 0) {
+        Ok(Some(n)) => Ok(n.iter().map(|s| s.to_string_lossy()).collect()),
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(ex.call_error(e)),
+    }
+}
+
+fn rows_of(ex: &mut Execution, o: &ObjRef) -> Result<Vec<Value>, Exception> {
+    let n = o.iter_len(ex).unwrap_or(0);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push(o.iter_get(ex, i).map_err(|e| ex.call_error(e))?);
+    }
+    Ok(out)
+}
+
+fn table_columns(ex: &mut Execution, t: &Value) -> Result<Vec<(String, Value)>, Exception> {
+    let cols = ex.get_member(t, "Колонки")?;
+    let Value::Object(o) = &cols else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for c in rows_of(ex, o)? {
+        if let Value::String(s) = ex.get_member(&c, "Имя")? {
+            let d = ex
+                .get_member(&c, "ТипЗначения")
+                .and_then(|t| type_default(ex, &t))
+                .unwrap_or_default();
+            out.push((s.to_string_lossy(), d));
+        }
+    }
+    Ok(out)
+}
+
+fn type_default(ex: &mut Execution, t: &Value) -> Result<Value, Exception> {
+    ex.call_method(
+        t,
+        "ПривестиЗначение",
+        &mut [Arg::Val(Value::Undefined)],
+        true,
+    )
+}
+
+fn names(columns: &[(String, Value)]) -> Vec<String> {
+    columns.iter().map(|(n, _)| n.clone()).collect()
+}
+
+pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
+    let Value::Object(o) = v else {
+        return Ok(v.clone());
+    };
+    if is_value_table(v) {
+        let columns = table_columns(ex, v)?;
+        let c = new_coll_with(columns.clone(), false);
+        fill_coll(ex, &c, o, &names(&columns))?;
+        return Ok(Value::Object(c));
+    }
+    if is_section(ex, v) {
+        return section_to_form(ex, v, None);
+    }
+    if applied_name(ex, v).is_none() {
+        return Ok(v.clone());
+    }
+    let mut names = property_names(ex, o)?;
+    for t in metadata_names(ex, v, "СтандартныеРеквизиты")
+        .into_iter()
+        .chain(metadata_names(ex, v, "Реквизиты"))
+        .chain(metadata_names(ex, v, "ТабличныеЧасти"))
+    {
+        if !names.iter().any(|n| same(n, &t)) {
+            names.push(t);
+        }
+    }
+    let mut fields = Vec::with_capacity(names.len() + 2);
+    for n in names {
+        let fv = ex.get_member(v, &n)?;
+        let fv = if is_section(ex, &fv) {
+            let md = section_columns(ex, v, &n);
+            section_to_form(ex, &fv, md)?
+        } else {
+            fv
+        };
+        fields.push((n, fv));
+    }
+    if let Some(id) = report_type_id(ex, v) {
+        if !fields.iter().any(|(n, _)| same(n, REPORT_COMPOSER)) {
+            let c = ex.get_member(v, REPORT_COMPOSER)?;
+            fields.insert(0, (REPORT_COMPOSER.to_string(), c));
+        }
+        fields.push((REPORT_TYPE_ID.to_string(), Value::from(id.as_str())));
+    }
+    Ok(Value::Object(new_struct(fields, Some(v.clone()))))
+}
+
+const REPORT_COMPOSER: &str = "КомпоновщикНастроек";
+const REPORT_TYPE_ID: &str = "ИдентификаторТипаОтчета";
+
+fn report_type_id(ex: &Execution, v: &Value) -> Option<String> {
+    let info = ex.runtime().types().app_type(v.type_id())?;
+    if !info.name_ru.starts_with("ОтчетОбъект.") {
+        return None;
+    }
+    let h: String = info.guid.iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        h.get(0..8)?,
+        h.get(8..12)?,
+        h.get(12..16)?,
+        h.get(16..20)?,
+        h.get(20..32)?
+    ))
+}
+
+fn section_to_form(
+    ex: &mut Execution,
+    v: &Value,
+    md: Option<Vec<(String, Value)>>,
+) -> Result<Value, Exception> {
+    let Value::Object(o) = v else {
+        return Ok(v.clone());
+    };
+    let columns = match ex.call_method(v, "ВыгрузитьКолонки", &mut [], true) {
+        Ok(t) => table_columns(ex, &t)?,
+        Err(_) => match md {
+            Some(md) => md,
+            None => {
+                let rows = rows_of(ex, o)?;
+                match rows.first() {
+                    Some(Value::Object(r)) => property_names(ex, r)?
+                        .into_iter()
+                        .map(|n| (n, Value::Undefined))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
+        },
+    };
+    let c = new_coll_with(columns.clone(), false);
+    fill_coll(ex, &c, o, &names(&columns))?;
+    Ok(Value::Object(c))
+}
+
+fn section_columns(ex: &mut Execution, v: &Value, name: &str) -> Option<Vec<(String, Value)>> {
+    let md = ex.call_method(v, "Метаданные", &mut [], true).ok()?;
+    let sections = ex.get_member(&md, "ТабличныеЧасти").ok()?;
+    let section = ex.get_member(&sections, name).ok()?;
+    let Value::Object(cols) = ex.get_member(&section, "Реквизиты").ok()? else {
+        return None;
+    };
+    let mut columns = Vec::new();
+    for c in rows_of(ex, &cols).ok()? {
+        if let Ok(Value::String(cn)) = ex.get_member(&c, "Имя") {
+            let d = ex
+                .get_member(&c, "Тип")
+                .and_then(|t| type_default(ex, &t))
+                .unwrap_or_default();
+            columns.push((cn.to_string_lossy(), d));
+        }
+    }
+    Some(columns)
+}
+
+fn metadata_names(ex: &mut Execution, v: &Value, what: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(md) = ex.call_method(v, "Метаданные", &mut [], true) else {
+        return out;
+    };
+    let Ok(Value::Object(sections)) = ex.get_member(&md, what) else {
+        return out;
+    };
+    let Ok(rows) = rows_of(ex, &sections) else {
+        return out;
+    };
+    for r in rows {
+        if let Ok(Value::String(n)) = ex.get_member(&r, "Имя") {
+            out.push(n.to_string_lossy());
+        }
+    }
+    out
+}
+
+fn fill_coll(
+    ex: &mut Execution,
+    c: &FormColl,
+    src: &ObjRef,
+    columns: &[String],
+) -> Result<(), Exception> {
+    c.clear();
+    for r in rows_of(ex, src)? {
+        let row = c.add(None);
+        for col in columns {
+            let fv = ex.get_member(&r, col)?;
+            row.put(col, fv);
+        }
+    }
+    Ok(())
+}
+
+pub fn from_metadata(
+    ex: &mut Execution,
+    collection: &str,
+    name: &str,
+    cause: Exception,
+) -> Result<Value, Exception> {
+    let md = ex.global_property("Метаданные")?;
+    let coll = ex.get_member(&md, collection)?;
+    let obj = ex.get_member(&coll, name)?;
+    let mut fields = Vec::new();
+    let attrs = ex.get_member(&obj, "Реквизиты")?;
+    if let Value::Object(a) = &attrs {
+        for r in rows_of(ex, a)? {
+            let Value::String(n) = ex.get_member(&r, "Имя")? else {
+                continue;
+            };
+            let t = ex.get_member(&r, "Тип")?;
+            let v = ex.call_method(
+                &t,
+                "ПривестиЗначение",
+                &mut [Arg::Val(Value::Undefined)],
+                true,
+            )?;
+            fields.push((n.to_string_lossy(), v));
+        }
+    }
+    let sections = ex.get_member(&obj, "ТабличныеЧасти")?;
+    if let Value::Object(ts) = &sections {
+        for r in rows_of(ex, ts)? {
+            let Value::String(n) = ex.get_member(&r, "Имя")? else {
+                continue;
+            };
+            let mut columns = Vec::new();
+            if let Value::Object(cols) = ex.get_member(&r, "Реквизиты")? {
+                for c in rows_of(ex, &cols)? {
+                    if let Value::String(cn) = ex.get_member(&c, "Имя")? {
+                        let d = ex
+                            .get_member(&c, "Тип")
+                            .and_then(|t| type_default(ex, &t))
+                            .unwrap_or_default();
+                        columns.push((cn.to_string_lossy(), d));
+                    }
+                }
+            }
+            fields.push((
+                n.to_string_lossy(),
+                Value::Object(new_coll_with(columns, false)),
+            ));
+        }
+    }
+    let s = new_struct(fields, None);
+    *s.refusal.borrow_mut() = Some(cause);
+    Ok(Value::Object(s))
+}
+
+pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Exception> {
+    let Value::Object(o) = v else {
+        return Ok(None);
+    };
+    if let Some(s) = o.as_any().downcast_ref::<FormStruct>() {
+        let Some(origin) = s.origin.borrow().clone() else {
+            if let Some(e) = s.refusal.borrow().clone() {
+                return Err(e);
+            }
+            return Ok(None);
+        };
+        let fields: Vec<(String, Value)> = s.fields.0.borrow().clone();
+        for (name, fv) in fields {
+            match &fv {
+                Value::Object(f) if f.as_any().downcast_ref::<FormColl>().is_some() => {
+                    let section = ex.get_member(&origin, &name)?;
+                    refill_section(ex, &section, f)?;
+                }
+                _ => {
+                    let _ = ex.set_member(&origin, &name, fv.clone());
+                }
+            }
+        }
+        return Ok(Some(origin));
+    }
+    if let Some(c) = o.as_any().downcast_ref::<FormColl>() {
+        let t = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
+        let cols = ex.get_member(&t, "Колонки")?;
+        let columns = c.columns.borrow().clone();
+        for col in &columns {
+            ex.call_method(
+                &cols,
+                "Добавить",
+                &mut [Arg::Val(Value::from(col.as_str()))],
+                false,
+            )?;
+        }
+        for i in 0..c.len() {
+            let Some(row) = c.row(i) else { continue };
+            let r = ex.call_method(&t, "Добавить", &mut [], true)?;
+            for col in &columns {
+                if let Some(fv) = row.fields.value(col) {
+                    ex.set_member(&r, col, fv)?;
+                }
+            }
+        }
+        return Ok(Some(t));
+    }
+    Ok(None)
+}
+
+fn refill_section(ex: &mut Execution, section: &Value, c: &ObjRef) -> Result<(), Exception> {
+    let Some(c) = c.as_any().downcast_ref::<FormColl>() else {
+        return Ok(());
+    };
+    ex.call_method(section, "Очистить", &mut [], false)?;
+    for i in 0..c.len() {
+        let Some(row) = c.row(i) else { continue };
+        let r = ex.call_method(section, "Добавить", &mut [], true)?;
+        let fields: Vec<(String, Value)> = row.fields.0.borrow().clone();
+        for (name, fv) in fields {
+            let _ = ex.set_member(&r, &name, fv);
+        }
+    }
+    Ok(())
+}
+
+pub fn fill_form(ex: &mut Execution, v: &Value, target: &Value) -> Result<bool, Exception> {
+    let Value::Object(t) = target else {
+        return Ok(false);
+    };
+    let made = to_form(ex, v)?;
+    let Value::Object(m) = &made else {
+        return Ok(false);
+    };
+    if let (Some(dst), Some(src)) = (
+        t.as_any().downcast_ref::<FormStruct>(),
+        m.as_any().downcast_ref::<FormStruct>(),
+    ) {
+        for (name, now) in src.fields.0.borrow().iter() {
+            if let (Some(Value::Object(old)), Value::Object(now)) = (dst.fields.value(name), now)
+                && let (Some(old), Some(now)) = (
+                    old.as_any().downcast_ref::<FormColl>(),
+                    now.as_any().downcast_ref::<FormColl>(),
+                )
+            {
+                keep_columns(old, now);
+            }
+        }
+        dst.fields.replace(src.fields.0.borrow().clone());
+        *dst.origin.borrow_mut() = src.origin.borrow().clone();
+        return Ok(true);
+    }
+    if let (Some(dst), Some(src)) = (
+        t.as_any().downcast_ref::<FormColl>(),
+        m.as_any().downcast_ref::<FormColl>(),
+    ) {
+        keep_columns(dst, src);
+        let rows = std::mem::take(&mut *src.rows.borrow_mut());
+        dst.clear();
+        for r in rows {
+            let row = dst.add(None);
+            row.fields.replace(r.fields.0.borrow().clone());
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn keep_columns(old: &FormColl, now: &FormColl) {
+    let columns = old.columns.borrow().clone();
+    let defaults = old.defaults.borrow().clone();
+    for (k, c) in columns.iter().enumerate() {
+        now.add_column(c, defaults.get(k).cloned().unwrap_or_default());
+    }
+}
+
+fn not_form_data() -> CallError {
+    HostError::text(
+        "Неверный тип параметра (ДанныеФормы)",
+        "Invalid parameter type (FormData)",
+    )
+    .into()
+}
+
+pub(crate) fn register(reg: &mut Registry) {
+    reg.global_fn(
+        "ДанныеФормыВЗначение",
+        "FormDataToValue",
+        Arc::new(|ex: &mut Execution, args: &mut [Arg]| {
+            let v = args::value(ex, args, 0)?;
+            match from_form(ex, &v)? {
+                Some(v) => Ok(v),
+                None => Err(not_form_data()),
+            }
+        }),
+    );
+    reg.global_fn(
+        "ЗначениеВДанныеФормы",
+        "ValueToFormData",
+        Arc::new(|ex: &mut Execution, args: &mut [Arg]| {
+            let v = args::value(ex, args, 0)?;
+            let target = args::value(ex, args, 1)?;
+            if fill_form(ex, &v, &target)? {
+                Ok(Value::Undefined)
+            } else {
+                Err(not_form_data())
+            }
+        }),
+    );
+}

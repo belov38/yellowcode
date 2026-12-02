@@ -1,7 +1,7 @@
 mod endpoint;
 mod input;
 pub use endpoint::{Endpoint, EndpointConfig, StartError};
-pub use input::{InputError, read_request};
+pub use input::{InputError, RawRequest, decode_request, read_raw_request, read_request};
 use yellowcode_server::{
     process::{NativeContext, Reuse, RuntimeProcess, SessionHandle},
     service::{RequestData, ResponseData, ServiceError},

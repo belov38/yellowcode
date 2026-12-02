@@ -32,6 +32,7 @@ const MEMBERS: &[(&str, &str)] = &[
         "УстановитьПараметрыФункциональныхОпцийФормы",
         "SetFormFunctionalOptionParameters",
     ),
+    ("Записать", "Write"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -44,7 +45,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Модифицированность", "Modified"),
 ];
 
-const FIRST_PROPERTY: usize = 7;
+const FIRST_PROPERTY: usize = 8;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -86,6 +87,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         "УстановитьПараметрыФункциональныхОпцийФормы" => {
             (false, 0, 2)
         }
+        "Записать" => (true, 0, 1),
         _ => (false, 0, 0),
     };
     Some(MemberKind::Method {
@@ -647,7 +649,74 @@ pub(super) fn call(
             set_fo_params(ex, k, args)?;
             Ok(VmValue::Undefined)
         }
+        "Записать" => write(ex, k, args),
         _ => Ok(VmValue::Undefined),
+    }
+}
+
+fn write(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<VmValue> {
+    let given = arg(ex, args, 0)?;
+    if !matches!(&given, VmValue::Undefined) {
+        return Err(stop(
+            ex,
+            "Записать(ПараметрыЗаписи): the parameters of the write are not implemented on this client",
+            false,
+        )
+        .into());
+    }
+    let b = bridge(ex)?;
+    let outcome = {
+        let mut bb = b.borrow_mut();
+        let bb = &mut *bb;
+        let mut event = None;
+        let r = match bb.form_parts(k) {
+            Some((session, run, pending)) => {
+                let document = run
+                    .view()
+                    .names
+                    .last()
+                    .is_some_and(|n| n.starts_with("Документ."));
+                let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
+                let mode = document.then(|| {
+                    onec_client::write::default_document_mode(
+                        flag("Объект.Проведен"),
+                        flag("Объект.ПометкаУдаления"),
+                    )
+                });
+                let change = super::pending_change(pending, onec_client::MethodPlace::Server);
+                let r = session.form_write_call(run, &change, mode);
+                if r.is_ok() {
+                    pending.clear();
+                }
+                r.map(|at| {
+                    event = Some(at);
+                    run.view()
+                        .calls
+                        .get(at)
+                        .map(|c| c.outcome.clone())
+                        .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()))
+                })
+            }
+            None => Err(onec_client::SessionError::Protocol(
+                "the form is gone".into(),
+            )),
+        };
+        if let Some(at) = event {
+            bb.events.push(match k {
+                0 => ClientEvent::Call(at),
+                k => ClientEvent::FormCall { form: k, call: at },
+            });
+        }
+        r
+    };
+    match outcome {
+        Ok(CallOutcome::Done { ret, .. }) => Ok(VmValue::Bool(matches!(
+            ret,
+            Some(onec_client::Cell::Value(Value::Bool(true)))
+        ))),
+        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
+        Err(e) => Err(stop(ex, &format!("Записать: {e}"), false).into()),
     }
 }
 

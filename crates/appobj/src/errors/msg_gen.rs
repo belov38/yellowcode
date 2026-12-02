@@ -102,6 +102,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "A reference can be set only for a new object.",
     },
     L5Msg {
+        key: "backend:IDS_CONTEXT_EVENTLOG_COLUMNNAME_ERROR",
+        ru: "Неправильное имя колонки журнала регистрации.",
+        en: "Invalid event log column name.",
+    },
+    L5Msg {
         key: "backend:IDS_DATAEXCHANGEENDPOINTS_OBJECT_TYPE_PRESENT",
         ru: "План обмена объект",
         en: "Exchange plan Object",
@@ -947,6 +952,7 @@ pub mod keys {
     pub const DOC_DATE_EMPTY: &str = "basic:IDS_DOCOBJERROR_DATEISEMPTY";
     pub const ELEMENT_NOT_SELECTED: &str = "basic:IDS_ELEMENT_NOT_SELECTED";
     pub const ENUMERATED_PROPERTY_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_OBJECTPROPERTY";
+    pub const EVENTLOG_COLUMN_NAME: &str = "backend:IDS_CONTEXT_EVENTLOG_COLUMNNAME_ERROR";
     pub const FIELD_EMPTY: &str = "backend:IDS_ERROR_EMPTY_FIELD";
     pub const FIELD_WORD: &str = "backend:IDS_FIELD";
     pub const HANDLER_FAILED: &str = "backend:IDS_DBOBJERROR_CALLBACK";

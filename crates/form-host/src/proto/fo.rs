@@ -1,0 +1,410 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use bsl_vm::{Arg, Execution, Value};
+use md_model::{Configuration, MdKind, MdObject};
+use roxmltree::{Document, Node};
+
+use super::xml::{leaf, open};
+
+const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
+
+const NOT_LAID_OUT: &[&str] = &[
+    "extTooltipRef",
+    "searchStringRepresentationRef",
+    "searchControlRef",
+    "viewStatusRepresentationRef",
+    "navigator",
+];
+
+const ADDITIONS: &[&str] = &[
+    "searchStringRepresentationRef",
+    "viewStatusRepresentationRef",
+    "searchControlRef",
+];
+
+fn content(o: &MdObject) -> Vec<String> {
+    match o.prop("Content") {
+        Some(md_model::Value::RefList(r)) => r.iter().map(|x| x.name.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn on(ex: &mut Execution, name: &str, params: &Value) -> bool {
+    let call = |ex: &mut Execution, with: bool| {
+        let mut args = vec![Arg::Val(Value::from(name))];
+        if with {
+            args.push(Arg::Val(params.clone()));
+        }
+        ex.call_global("ПолучитьФункциональнуюОпцию", &mut args)
+    };
+    let given = !matches!(params, Value::Undefined);
+    let r = match call(ex, given) {
+        Err(_) if given => call(ex, false),
+        r => r,
+    };
+    !matches!(r, Ok(Value::Bool(false)))
+}
+
+fn form_owner<'c>(cfg: &'c Configuration, form_id: &str) -> Option<(brace::Guid, &'c MdObject)> {
+    let uuid = form_id.strip_prefix("urn:form:md:0:")?;
+    cfg.objects.iter().find_map(|o| {
+        o.forms
+            .iter()
+            .find(|f| f.id.to_string() == uuid)
+            .map(|f| (f.id, o))
+    })
+}
+
+fn options(cfg: &Configuration) -> Vec<(String, Vec<String>)> {
+    cfg.objects
+        .iter()
+        .filter(|o| o.kind == MdKind::FunctionalOption)
+        .map(|o| (o.name.clone(), content(o)))
+        .filter(|(_, c)| !c.is_empty())
+        .collect()
+}
+
+pub(crate) fn hidden(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    form_id: &str,
+    params: &Value,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let options = options(cfg);
+    if options.is_empty() {
+        return out;
+    }
+    let Some((id, owner)) = form_owner(cfg, form_id) else {
+        return out;
+    };
+    let Some(desc) = super::descr::form_desc(cfg, id) else {
+        return out;
+    };
+    let Some(main) = desc
+        .attributes
+        .iter()
+        .find(|a| a.main)
+        .map(|a| a.name.clone())
+    else {
+        return out;
+    };
+    let prefix = format!("{}.{}", owner.kind.as_str(), owner.name);
+    let mut cache: BTreeMap<String, bool> = BTreeMap::new();
+    let mut stack: Vec<&form_model::Item> = desc.items.iter().collect();
+    while let Some(it) = stack.pop() {
+        stack.extend(it.children.iter());
+        let Some(path) = it.props.data_path.as_deref() else {
+            continue;
+        };
+        let parts: Vec<&str> = path.split('.').collect();
+        let Some((m, rest)) = parts.split_first() else {
+            continue;
+        };
+        if bsl_prim::fold_name(m) != bsl_prim::fold_name(&main) {
+            continue;
+        }
+        let full = match rest {
+            [a] => format!("{prefix}.Attribute.{a}"),
+            [t, a] => format!("{prefix}.TabularSection.{t}.Attribute.{a}"),
+            _ => continue,
+        };
+        let covering: Vec<&String> = options
+            .iter()
+            .filter(|(_, c)| c.contains(&full))
+            .map(|(n, _)| n)
+            .collect();
+        if covering.is_empty() {
+            continue;
+        }
+        let all_off = covering.iter().all(|n| {
+            let v = *cache
+                .entry((*n).clone())
+                .or_insert_with(|| on(ex, n, params));
+            !v
+        });
+        if all_off {
+            out.insert(it.name.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn fop_of(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    params: &Value,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if !matches!(params, Value::Object(_)) {
+        return out;
+    }
+    for p in cfg
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::FunctionalOptionsParameter)
+    {
+        let has = ex
+            .call_method(
+                params,
+                "Свойство",
+                &mut [Arg::Val(Value::from(p.name.as_str()))],
+                true,
+            )
+            .is_ok_and(|v| matches!(v, Value::Bool(true)));
+        if !has {
+            continue;
+        }
+        let Ok(v) = ex.get_member(params, &p.name) else {
+            continue;
+        };
+        if let Some(text) = ref_text(cfg, ex, &v) {
+            out.push((p.name.clone(), text));
+        }
+    }
+    out
+}
+
+fn ref_text(cfg: &Configuration, ex: &mut Execution, v: &Value) -> Option<String> {
+    let t = ex
+        .call_global("XMLТипЗнч", &mut [Arg::Val(v.clone())])
+        .ok()?;
+    let name = ex.get_member(&t, "ИмяТипа").ok()?;
+    let Value::String(name) = name else {
+        return None;
+    };
+    let name = name.to_string_lossy();
+    let (word, object) = name.split_once('.')?;
+    let kind = word.strip_suffix("Ref")?;
+    let type_id = cfg
+        .objects
+        .iter()
+        .find(|o| (o.kind.as_str(), o.name.as_str()) == (kind, object))?
+        .generated_types
+        .iter()
+        .find(|g| g.category == "Ref")?
+        .type_id;
+    let uuid = ex
+        .call_method(v, "УникальныйИдентификатор", &mut [], true)
+        .ok()?;
+    let uuid = ex.call_global("Строка", &mut [Arg::Val(uuid)]).ok()?;
+    let Value::String(uuid) = uuid else {
+        return None;
+    };
+    Some(format!("{type_id}:{}", uuid.to_string_lossy()))
+}
+
+pub(crate) fn params_of_query(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    fop: &[(String, String)],
+) -> Value {
+    if fop.is_empty() {
+        return Value::Undefined;
+    }
+    let Ok(s) = ex.construct_by_name("Структура", &mut []) else {
+        return Value::Undefined;
+    };
+    for (name, value) in fop {
+        let Some((type_id, uuid)) = value.split_once(':') else {
+            continue;
+        };
+        let Some(type_name) = super::call::ref_type_name(cfg, type_id) else {
+            continue;
+        };
+        let Ok(v) = super::call::xml_value(ex, &type_name, uuid) else {
+            continue;
+        };
+        let _ = ex.call_method(
+            &s,
+            "Вставить",
+            &mut [Arg::Val(Value::from(name.as_str())), Arg::Val(v)],
+            false,
+        );
+    }
+    s
+}
+
+struct Laid {
+    name: String,
+    tag: String,
+    parent: Option<String>,
+}
+
+fn items_of(elements: &str) -> Vec<Laid> {
+    fn walk(n: Node<'_, '_>, parent: Option<&str>, out: &mut Vec<Laid>) {
+        let addition = n.tag_name().name() == "predefined"
+            && n.children()
+                .any(|c| c.is_element() && ADDITIONS.contains(&c.tag_name().name()));
+        if addition {
+            return;
+        }
+        for c in n.children().filter(|c| c.is_element()) {
+            let named = c.tag_name().namespace() == Some(NS_LF)
+                && c.attribute("name").is_some()
+                && c.attribute("id").is_some();
+            if !named {
+                walk(c, parent, out);
+                continue;
+            }
+            let tag = c.tag_name().name();
+            if NOT_LAID_OUT.contains(&tag) {
+                continue;
+            }
+            let name = c.attribute("name").unwrap_or("").to_string();
+            out.push(Laid {
+                name: name.clone(),
+                tag: tag.to_string(),
+                parent: parent.map(str::to_string),
+            });
+            walk(c, Some(&name), out);
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(doc) = Document::parse(elements) {
+        walk(doc.root_element(), None, &mut out);
+    }
+    out
+}
+
+fn write_item(out: &mut String, it: &Laid, create: bool, titles: &[(String, String)]) {
+    let parent = it.parent.as_deref().unwrap_or("");
+    let one = |out: &mut String, name: &str, parent: &str, title: Option<&str>, of: &str| {
+        let mut attrs = vec![("name", name)];
+        if create {
+            attrs.push(("create", "true"));
+        }
+        open(out, "hlfl:item", &attrs, false);
+        leaf(out, "hlfl:parent", &[], parent);
+        out.push_str("<hlfl:elem>");
+        match title {
+            Some(t) => {
+                open(out, "hlfl:e", &[("formItem", of)], false);
+                leaf(out, "hlfl:title", &[], t);
+                out.push_str("</hlfl:e>");
+            }
+            None => leaf(out, "hlfl:e", &[("formItem", of)], ""),
+        }
+        out.push_str("</hlfl:elem></hlfl:item>");
+    };
+    let title = titles
+        .iter()
+        .find(|(n, _)| *n == it.name)
+        .map(|(_, t)| t.as_str());
+    if it.tag == "field" {
+        let group = format!("{}#richGroup", it.name);
+        one(out, &group, parent, None, &it.name);
+        one(out, &format!("{}#title", it.name), &group, None, &it.name);
+        one(out, &it.name, &group, title, &it.name);
+    } else {
+        one(out, &it.name, parent, title, &it.name);
+    }
+}
+
+fn laid_out<'a>(items: &'a [Laid], hidden: &BTreeSet<String>) -> Vec<&'a Laid> {
+    let mut gone: BTreeSet<&str> = BTreeSet::new();
+    let mut out = Vec::new();
+    for it in items {
+        let under_gone = it.parent.as_deref().is_some_and(|p| gone.contains(p));
+        if under_gone || hidden.contains(&it.name) {
+            gone.insert(&it.name);
+            continue;
+        }
+        out.push(it);
+    }
+    out
+}
+
+pub(crate) fn layouter(
+    elements: &str,
+    hidden: &BTreeSet<String>,
+    titles: &[(String, String)],
+) -> String {
+    let mut out = String::from(super::xml::PROLOG);
+    out.push_str(
+        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:hlfl=\"http://v8.1c.ru/8.3/managed-application/logform/hippo\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><hippo full=\"true\">\
+<hlfl:item name=\"\" create=\"true\"><hlfl:elem xsi:type=\"hlfl:Form\"/></hlfl:item>",
+    );
+    let items = items_of(elements);
+    for it in laid_out(&items, hidden) {
+        write_item(&mut out, it, true, titles);
+    }
+    out.push_str("</hippo></response>");
+    out
+}
+
+pub(crate) fn call_changes(
+    cfg: &Configuration,
+    form_id: &str,
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+) -> String {
+    if before == after {
+        return String::new();
+    }
+    match super::elements::elements(cfg, form_id) {
+        Ok(elements) => layout_changes(
+            &elements,
+            before,
+            after,
+            &super::elements::auto_titles(cfg, form_id),
+        ),
+        Err(_) => String::new(),
+    }
+}
+
+pub(crate) fn layout_changes(
+    elements: &str,
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+    titles: &[(String, String)],
+) -> String {
+    if before == after {
+        return String::new();
+    }
+    let items = items_of(elements);
+    let was: BTreeSet<&str> = laid_out(&items, before)
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    let now: BTreeSet<&str> = laid_out(&items, after)
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    let mut out = String::from("<hippo><key/><pre>");
+    for it in &items {
+        let name = it.name.as_str();
+        let parent_removed = it
+            .parent
+            .as_deref()
+            .is_some_and(|p| was.contains(p) && !now.contains(p));
+        if was.contains(name) && !now.contains(name) && !parent_removed {
+            let removed = if it.tag == "field" {
+                format!("{name}#richGroup")
+            } else {
+                name.to_string()
+            };
+            leaf(
+                &mut out,
+                "hlfl:item",
+                &[("name", &removed), ("remove", "true")],
+                "",
+            );
+        } else if now.contains(name) && !was.contains(name) {
+            write_item(&mut out, it, true, titles);
+        }
+    }
+    out.push_str("</pre></hippo>");
+    out
+}
+
+pub(crate) fn write_fop(out: &mut String, fop: &[(String, String)]) {
+    for (name, value) in fop {
+        out.push_str("<fop>");
+        leaf(out, "name", &[], name);
+        leaf(out, "value", &[], value);
+        out.push_str("</fop>");
+    }
+}

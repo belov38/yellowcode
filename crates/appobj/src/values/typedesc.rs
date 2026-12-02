@@ -30,7 +30,34 @@ pub(crate) fn from_metadata(
     if !diag.is_empty() || (!td.types.is_empty() && set.atoms.is_empty()) {
         return Err(unsupported().into());
     }
-    from_set(app, ex, &set)
+    let generated = generated_types(app, td);
+    Ok(new_type_description(description_with(
+        app, ex, &set, &generated,
+    )?))
+}
+
+fn generated_types(app: &Application, td: &md_model::TypeDescription) -> Vec<(String, TypeId)> {
+    let model = app.model();
+    let Some(refs) = app.types() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in &model.config.expand_type(td).types {
+        let Some(id) = t.type_id.filter(|_| !t.set) else {
+            continue;
+        };
+        let found = model.objects.iter().find_map(|o| {
+            o.generated
+                .iter()
+                .find(|g| g.type_id == id && g.category != "Ref")
+                .and_then(|g| Category::of_mdconf(&g.category))
+                .and_then(|cat| refs.type_of(o.id, cat))
+        });
+        if let Some(ty) = found {
+            out.push((t.name.to_string(), ty));
+        }
+    }
+    out
 }
 
 pub(crate) fn from_standard(
@@ -117,6 +144,15 @@ pub(crate) fn description_of(
     ex: &mut Execution,
     set: &TypeSet,
 ) -> CallResult<TypeDescription> {
+    description_with(app, ex, set, &[])
+}
+
+fn description_with(
+    app: &Application,
+    ex: &mut Execution,
+    set: &TypeSet,
+    generated: &[(String, TypeId)],
+) -> CallResult<TypeDescription> {
     let refs = app.types().ok_or_else(unsupported)?;
     let mut ids = Vec::new();
     for atom in &set.atoms {
@@ -130,7 +166,10 @@ pub(crate) fn description_of(
             TypeAtom::Uuid => platform_type(ex, "UUID").ok_or_else(unsupported)?,
             TypeAtom::ValueStorage => platform_type(ex, "ValueStorage").ok_or_else(unsupported)?,
             TypeAtom::Binary => platform_type(ex, "BinaryData").ok_or_else(unsupported)?,
-            TypeAtom::Platform(n) => platform_type(ex, n).ok_or_else(unsupported)?,
+            TypeAtom::Platform(n) => match generated.iter().find(|(q, _)| q == n) {
+                Some((_, ty)) => *ty,
+                None => platform_type(ex, n).ok_or_else(unsupported)?,
+            },
             TypeAtom::Ref(obj) => refs.type_of(*obj, Category::Ref).ok_or_else(unsupported)?,
             TypeAtom::AnyRef(kind) => {
                 if kind.is_some_and(|k| !k.is_reference()) {

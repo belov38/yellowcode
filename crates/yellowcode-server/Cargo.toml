@@ -23,6 +23,7 @@ bsl-vm = { path = "../bsl-vm" }
 query-exec = { path = "../query-exec" }
 query-ir = { path = "../query-ir" }
 evlog = { path = "../evlog" }
+form-host = { path = "../form-host" }
 v8users = { path = "../v8users" }
 onecd = { path = "../onecd", default-features = false }
 ibschema = { path = "../ibschema" }

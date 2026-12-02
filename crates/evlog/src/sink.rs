@@ -8,6 +8,9 @@ pub trait EventSink: Send + Sync {
     fn write(&self, e: Event);
     fn begin_txn(&self, token: TxnToken, e: Event);
     fn end_txn(&self, token: TxnToken, status: TxStatus, e: Event);
+    fn events(&self) -> Option<Vec<Event>> {
+        None
+    }
 }
 
 pub struct NullSink;
@@ -64,14 +67,19 @@ impl EventSink for MemorySink {
 
     fn end_txn(&self, token: TxnToken, status: TxStatus, mut e: Event) {
         let mut g = self.lock();
-        if let Some(idx) = g.begins.remove(&token)
-            && let Some(b) = g.events.get_mut(idx)
-        {
-            b.status = status;
+        let first = g.begins.remove(&token).unwrap_or(0);
+        for b in g.events.iter_mut().skip(first) {
+            if b.txn == Some(token) {
+                b.status = status;
+            }
         }
         e.status = status;
         e.txn = Some(token);
         g.events.push(e);
+    }
+
+    fn events(&self) -> Option<Vec<Event>> {
+        Some(self.lock().events.clone())
     }
 }
 

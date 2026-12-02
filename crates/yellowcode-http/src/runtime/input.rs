@@ -94,7 +94,47 @@ fn base_url(origin: &str, path: &str) -> String {
     url
 }
 
+#[derive(Default)]
+pub struct RawRequest {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+impl std::fmt::Debug for RawRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RawRequest(<redacted>)")
+    }
+}
+
 pub fn read_request(reader: &mut dyn Read, origin: &str) -> Result<RequestData, InputError> {
+    decode_request(read_raw_request(reader)?, origin)
+}
+
+pub fn decode_request(raw: RawRequest, origin: &str) -> Result<RequestData, InputError> {
+    let (raw_path, query) = raw.target.split_once('?').unwrap_or((&raw.target, ""));
+    let path = decode(raw_path, false)?;
+    if path.contains('\\') || path.split('/').any(|s| s == "..") {
+        return Err(bad());
+    }
+    let mut request = RequestData {
+        base_url: base_url(origin, &path),
+        path,
+        ..Default::default()
+    };
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        request
+            .query
+            .push((decode(key, true)?, decode(value, true)?));
+    }
+    request.method = raw.method;
+    request.headers = raw.headers;
+    request.body = raw.body;
+    Ok(request)
+}
+
+pub fn read_raw_request(reader: &mut dyn Read) -> Result<RawRequest, InputError> {
     let mut reader = StackReader::new(reader);
     let mut first = [0; REQUEST_LINE];
     let count = line(&mut reader, &mut first, 414)?;
@@ -111,23 +151,11 @@ pub fn read_request(reader: &mut dyn Read, origin: &str) -> Result<RequestData, 
     if !target.starts_with('/') || target.contains('#') || target.chars().any(char::is_control) {
         return Err(bad());
     }
-    let (raw_path, query) = target.split_once('?').unwrap_or((target, ""));
-    let path = decode(raw_path, false)?;
-    if path.contains('\\') || path.split('/').any(|s| s == "..") {
-        return Err(bad());
-    }
-    let mut request = RequestData {
+    let mut request = RawRequest {
         method: method.to_owned(),
-        base_url: base_url(origin, &path),
-        path,
+        target: target.to_owned(),
         ..Default::default()
     };
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        request
-            .query
-            .push((decode(key, true)?, decode(value, true)?));
-    }
     let mut buffer = [0; HEADERS];
     let (mut total, mut hosts, mut length, mut transfer, mut expect) =
         (0usize, 0usize, None, false, false);

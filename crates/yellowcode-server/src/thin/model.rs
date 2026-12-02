@@ -16,6 +16,9 @@ impl std::fmt::Display for Refusal {
 
 const MAIN_PROPERTY: &str = "d22e852a-cf8a-4f77-8ccb-3548e7792bea";
 const COMMON_PROPERTY: &str = "d5963243-262e-4398-b4d7-fb16d06484f6";
+const SESSION_PROPERTY: &str = "9b7bbbae-9771-46f2-9e4d-2489e0ffc702";
+const OBJECT_PROPERTY: &str = "a637f77f-3840-441d-a1c3-699c8c5cb7e0";
+const MANAGER_PROPERTY: &str = "d1b64a2c-8078-4982-8190-8f81aefda192";
 const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
 
 pub(crate) const REF_SETS: [(MdKind, &str, &str, &str); 2] = [
@@ -101,7 +104,19 @@ pub struct Model {
     pub clients: Vec<ClientModule>,
     pub servers: Vec<ServerModule>,
     pub ref_types: HashMap<String, String>,
+    pub sections: Vec<Section>,
+    pub module_ids: HashMap<String, String>,
 }
+
+pub struct Section {
+    pub id: String,
+    pub name: String,
+    pub shown: String,
+    pub navigator_xml: String,
+}
+
+const NAVIGATOR_GROUP: &str = "77ea1b8f-dd79-4717-9dba-5628e7f348cf";
+const NAVIGATOR_GROUP_PICTURE: &str = "v8res://mngcore/GroupLists.zip";
 
 fn text(v: Option<&Value>) -> Option<&str> {
     match v {
@@ -193,7 +208,9 @@ impl Model {
             .get(..16)
             .unwrap_or_default());
         let (defs_xml, clients, servers) = modules(c, &config_id)?;
+        let module_ids = server_module_ids(c, &config_id);
         let cmi_xml = cmi_xml(c, &config_id, &lang)?;
+        let sections = sections(c, &lang)?;
         let mut ref_types = HashMap::new();
         for (kind, _, set, _) in REF_SETS {
             for o in c.of_kind(kind) {
@@ -214,6 +231,13 @@ impl Model {
         for m in &clients {
             h.update((m.source.len() as u64).to_le_bytes());
             h.update(&m.source);
+        }
+        let forms = form_host::proto::session::forms_token(c);
+        h.update((forms.len() as u64).to_le_bytes());
+        h.update(forms.as_bytes());
+        for section in &sections {
+            h.update((section.navigator_xml.len() as u64).to_le_bytes());
+            h.update(section.navigator_xml.as_bytes());
         }
         let mut confver_bytes = [0u8; 16];
         for (to, from) in confver_bytes.iter_mut().zip(h.finalize()) {
@@ -236,7 +260,18 @@ impl Model {
             clients,
             servers,
             ref_types,
+            sections,
+            module_ids,
         })
+    }
+
+    pub fn section(&self, id: &str) -> Option<&Section> {
+        self.sections.iter().find(|s| s.id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn section_of_point(&self, point: &str) -> Option<&Section> {
+        let name = point.strip_prefix("e1cib/navigationpoint/")?;
+        self.sections.iter().find(|s| fold(&s.name) == fold(name))
     }
 
     pub fn full_name(&self) -> String {
@@ -277,6 +312,108 @@ fn placed_in_sections(c: &Configuration) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+fn fold(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut l = c.to_lowercase();
+            match (l.next(), l.next()) {
+                (Some(x), None) => x,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+fn command_words(kind: MdKind) -> Option<(&'static str, &'static str)> {
+    match kind {
+        MdKind::Catalog => Some(("Catalog", "Справочник")),
+        MdKind::Document => Some(("Document", "Документ")),
+        _ => None,
+    }
+}
+
+fn sections(c: &Configuration, lang: &str) -> Result<Vec<Section>, Refusal> {
+    let mut out = Vec::new();
+    for s in c
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::Subsystem && flag(o, "IncludeInCommandInterface"))
+    {
+        let refs = match s.prop("Content") {
+            Some(Value::RefList(refs)) => refs.as_slice(),
+            _ => &[],
+        };
+        let mut commands = Vec::new();
+        for r in refs {
+            let Some(o) = c.objects.iter().find(|o| {
+                r.id == Some(o.id)
+                    || command_words(o.kind)
+                        .is_some_and(|_| r.name == format!("{:?}.{}", o.kind, o.name))
+            }) else {
+                return Err(Refusal(format!(
+                    "the content {} of the subsystem {}",
+                    r.name, s.name
+                )));
+            };
+            let Some((en, ru)) = command_words(o.kind) else {
+                return Err(Refusal(format!(
+                    "{:?}.{} in the content of the subsystem {}",
+                    o.kind, o.name, s.name
+                )));
+            };
+            for prop in ["ListPresentation", "ExtendedListPresentation"] {
+                if let Some(Value::LStr(t)) = o.prop(prop)
+                    && local(t, lang).is_some()
+                {
+                    return Err(Refusal(format!("{prop} of {en}.{}", o.name)));
+                }
+            }
+            if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
+                return Err(Refusal(format!(
+                    "{en}.{} without its standard commands",
+                    o.name
+                )));
+            }
+            let shown = local(&o.synonym, lang).unwrap_or_else(|| o.name.clone());
+            commands.push((
+                fold(&shown),
+                shown,
+                o.id.to_string(),
+                en,
+                ru,
+                o.name.clone(),
+            ));
+        }
+        commands.sort();
+        let mut list = String::new();
+        for (_, shown, id, en, ru, name) in &commands {
+            let shown = esc(shown);
+            let name = esc(name);
+            list.push_str(&format!(
+                "<cmi:command id=\"0:{id}\" nameInt=\"{en}.{name}.OpenList\" nameRus=\"{ru}.{name}.ОткрытьСписок\" \
+md=\"{name}\" url=\"e1cib/command/{ru}.{name}.ОткрытьСписок\" include=\"true\"><cmi:text>{shown}</cmi:text>\
+<cmi:tooltip>{shown}</cmi:tooltip></cmi:command>"
+            ));
+        }
+        let group = esc(texts::text(texts::NAVIGATOR_GROUP));
+        let navigator_xml = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+<cmi:group id=\"{NAVIGATOR_GROUP}\" cat=\"navigator\" order=\"1\"><cmi:text>{group}</cmi:text><cmi:tooltip>{group}</cmi:tooltip>\
+<cmi:pic tx=\"0\" ty=\"0\" url=\"{NAVIGATOR_GROUP_PICTURE}\"/>{list}</cmi:group></response>"
+        );
+        out.push(Section {
+            id: s.id.to_string(),
+            name: s.name.clone(),
+            shown: local(&s.synonym, lang).unwrap_or_else(|| s.name.clone()),
+            navigator_xml,
+        });
+    }
+    Ok(out)
 }
 
 fn languages(c: &Configuration) -> Result<(String, String), Refusal> {
@@ -371,6 +508,64 @@ fn cached(o: &MdObject) -> Result<u8, Refusal> {
             o.name
         ))),
     }
+}
+
+fn server_module_ids(c: &Configuration, config_id: &str) -> HashMap<String, String> {
+    let id = |object: &str, property: &str, source: &[u8]| {
+        format!(
+            "urn:module:md:{object}@property='{property}';version='{}'",
+            version_of(source)
+        )
+    };
+    let mut out = HashMap::new();
+    if let Some(m) = c
+        .modules
+        .iter()
+        .find(|m| m.kind == ModuleKind::SessionModule)
+    {
+        out.insert(
+            "МодульСеанса".to_owned(),
+            id(config_id, SESSION_PROPERTY, &m.source),
+        );
+    }
+    for o in c
+        .of_kind(MdKind::CommonModule)
+        .filter(|o| flag(o, "Server"))
+    {
+        let source = o.module(ModuleKind::Module).map_or(&[][..], |m| &m.source);
+        let source = if flag(o, "ClientManagedApplication") {
+            with_bom(source)
+        } else {
+            source.to_vec()
+        };
+        out.insert(
+            format!("ОбщийМодуль.{}.Модуль", o.name),
+            id(&o.id.to_string(), COMMON_PROPERTY, &source),
+        );
+    }
+    for (kind, word) in [
+        (MdKind::Catalog, "Справочник"),
+        (MdKind::Document, "Документ"),
+    ] {
+        for o in c.of_kind(kind) {
+            for (module, suffix, property) in [
+                (ModuleKind::ObjectModule, "МодульОбъекта", OBJECT_PROPERTY),
+                (
+                    ModuleKind::ManagerModule,
+                    "МодульМенеджера",
+                    MANAGER_PROPERTY,
+                ),
+            ] {
+                if let Some(m) = o.module(module) {
+                    out.insert(
+                        format!("{word}.{}.{suffix}", o.name),
+                        id(&o.id.to_string(), property, &m.source),
+                    );
+                }
+            }
+        }
+    }
+    out
 }
 
 type Modules = (String, Vec<ClientModule>, Vec<ServerModule>);

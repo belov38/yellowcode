@@ -1,0 +1,384 @@
+use appobj::Application;
+use bsl_vm::Execution;
+use md_model::Configuration;
+use onec_client::transport::Response;
+
+use super::descr::{DescrError, describe, unknown_form_body};
+use super::query::{Opened, QueryError};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tokens {
+    pub confver: String,
+    pub fover: String,
+}
+
+impl Tokens {
+    pub fn of(cfg: &Configuration) -> Tokens {
+        Tokens {
+            confver: super::session::config_token(cfg),
+            fover: super::session::fo_version(cfg),
+        }
+    }
+}
+
+pub trait ExecSource {
+    fn execution(&mut self, app: &Application) -> Result<&mut Execution, String>;
+}
+
+pub struct Ready<'a>(pub &'a mut Execution);
+
+impl ExecSource for Ready<'_> {
+    fn execution(&mut self, _app: &Application) -> Result<&mut Execution, String> {
+        Ok(self.0)
+    }
+}
+
+const BASE: &str = "http://127.0.0.1/";
+
+pub struct FormSession {
+    tokens: Tokens,
+    forms: Vec<Opened>,
+    messages: Vec<String>,
+    next: Option<u64>,
+    native: bool,
+}
+
+fn xml(status: u16, body: String) -> Response {
+    Response {
+        status,
+        headers: vec![(
+            "content-type".into(),
+            "application/xml; charset=utf-8".into(),
+        )],
+        body: body.into_bytes(),
+    }
+}
+
+fn text(status: u16, body: Vec<u8>) -> Response {
+    Response {
+        status,
+        headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+        body,
+    }
+}
+
+fn query<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+    let q = path.split_once('?')?.1;
+    q.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
+pub(crate) fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn code_failed(text: &str) -> Response {
+    let mut body = String::from(super::xml::PROLOG);
+    body.push_str("<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xsi:type=\"Exception\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" clsid=\"580392e6-ba49-4280-ac67-fcd6f2180121\" reason=\"36\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">");
+    super::xml::escape(text, &mut body);
+    body.push_str("</descr></exception>");
+    xml(400, body)
+}
+
+fn not_implemented(what: &str) -> Response {
+    text(
+        501,
+        format!("not implemented in the replica: {what}").into_bytes(),
+    )
+}
+
+fn failed(e: QueryError, what: &str, cancelled: &str) -> Response {
+    match e {
+        QueryError::Code(t) => code_failed(&t),
+        QueryError::Raised(b) => xml(400, b),
+        QueryError::Cancelled => code_failed(cancelled),
+        QueryError::Request(t) | QueryError::Unobserved(t) => {
+            not_implemented(&format!("{what}: {t}"))
+        }
+    }
+}
+
+impl FormSession {
+    pub fn new(tokens: Tokens) -> FormSession {
+        FormSession {
+            tokens,
+            forms: Vec::new(),
+            messages: Vec::new(),
+            next: None,
+            native: false,
+        }
+    }
+
+    pub fn numbered_from(tokens: Tokens, first: u64) -> FormSession {
+        FormSession {
+            next: Some(first),
+            native: true,
+            ..FormSession::new(tokens)
+        }
+    }
+
+    pub fn serves(method: &str, path: &str) -> bool {
+        let route = path.split('?').next().unwrap_or("");
+        matches!(
+            (method, route),
+            ("GET" | "POST", "/e1cib/logForm") | ("POST", "/e1cib/dlist" | "/e1cib/messages")
+        )
+    }
+
+    fn unopened(&self, id: &str, cmd: &str) -> Option<Response> {
+        let opened = self
+            .forms
+            .iter()
+            .any(|f| f.form_id.eq_ignore_ascii_case(id));
+        (self.native && !opened).then(|| {
+            not_implemented(&format!(
+                "logForm?cmd={cmd} of {id}: a form the session did not open"
+            ))
+        })
+    }
+
+    fn keep_messages(&mut self, app: &Application, exs: &mut dyn ExecSource) {
+        if let Ok(ex) = exs.execution(app) {
+            self.keep(ex);
+        }
+    }
+
+    pub fn keep(&mut self, ex: &mut Execution) {
+        let (m, _) = ex.take_messages();
+        self.messages.extend(m.into_iter().map(|m| m.text));
+    }
+
+    pub fn answer(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Response {
+        let cfg: &Configuration = &app.model().config;
+        let route = path.split('?').next().unwrap_or("");
+        match (method, route, query(path, "cmd")) {
+            ("POST", "/e1cib/logForm", Some("query")) => {
+                let seq = match self.next.as_mut() {
+                    Some(n) => {
+                        let seq = *n;
+                        *n = n.wrapping_add(1);
+                        seq
+                    }
+                    None => self.forms.len() as u64 + 1,
+                };
+                if self.native
+                    && let Err(e) = super::query::native_scope(cfg, body)
+                {
+                    return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
+                }
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                let r = super::query::query(app, ex, body, seq, &self.tokens);
+                self.keep_messages(app, exs);
+                match r {
+                    Ok((body, opened)) => {
+                        self.forms.push(opened);
+                        xml(200, body)
+                    }
+                    Err(e) => failed(e, "logForm?cmd=query", "Отказ при открытии формы"),
+                }
+            }
+            ("POST", "/e1cib/logForm", Some(cmd @ ("call" | "callWOContext"))) => {
+                let fid = match super::call::call_fid(body) {
+                    Ok(f) => f,
+                    Err(e) => return text(400, format!("{e:?}").into_bytes()),
+                };
+                let Some(k) = self
+                    .forms
+                    .iter()
+                    .position(|f| f.fid.eq_ignore_ascii_case(&fid))
+                else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                let Some(o) = self.forms.get_mut(k) else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                let mut counters = o.counters;
+                let r = if cmd == "call" {
+                    super::call::call(app, ex, o, &mut counters, body)
+                } else {
+                    super::call::call_without_context(ex, o, body)
+                };
+                o.counters = counters;
+                self.keep_messages(app, exs);
+                match r {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, &format!("logForm?cmd={cmd}"), "Отказ"),
+                }
+            }
+            ("POST", "/e1cib/logForm", Some("synchException")) => {
+                let Some(key) = super::call::synch_key(body) else {
+                    return text(400, b"synchException: no key".to_vec());
+                };
+                let Some(o) = self.forms.iter().find(|f| f.fid.eq_ignore_ascii_case(&key)) else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                match super::call::synch(app, ex, o) {
+                    Ok(body) => xml(200, body),
+                    Err(QueryError::Code(t)) => code_failed(&t),
+                    Err(e) => not_implemented(&format!("logForm?cmd=synchException: {e:?}")),
+                }
+            }
+            ("POST", "/e1cib/messages", _) => {
+                let kept = std::mem::take(&mut self.messages);
+                match super::call::messages_body(&kept) {
+                    Some(body) => xml(200, body),
+                    None => text(204, Vec::new()),
+                }
+            }
+            ("POST", "/e1cib/logForm", Some("processFormsClose")) => {
+                let fids = super::call::close_fids(body);
+                self.forms
+                    .retain(|f| !fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)));
+                text(200, Vec::new())
+            }
+            ("POST", "/e1cib/dlist", Some("query")) => {
+                let ask = match super::rows::read_ask(body) {
+                    Ok(a) => a,
+                    Err(e) => return text(400, format!("{e:?}").into_bytes()),
+                };
+                let Some(l) = self
+                    .forms
+                    .iter()
+                    .find(|f| f.fid.eq_ignore_ascii_case(&ask.fid))
+                    .and_then(|f| f.lists.iter().find(|l| l.table == ask.table))
+                    .cloned()
+                else {
+                    return not_implemented("dlist?cmd=query: a list of no opened form");
+                };
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                match super::rows::dlist_answer(app, ex, &l, &ask) {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, "dlist?cmd=query", "Отказ"),
+                }
+            }
+            ("GET", "/e1cib/logForm", Some("elements")) => {
+                let Some(id) = query(path, "formId") else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                if let Some(r) = self.unopened(id, "elements") {
+                    return r;
+                }
+                match super::elements::elements(cfg, id) {
+                    Ok(body) => xml(200, body),
+                    Err(DescrError::UnknownForm) => xml(400, unknown_form_body(BASE)),
+                    Err(DescrError::Unobserved(what)) => {
+                        not_implemented(&format!("elements of {what}"))
+                    }
+                }
+            }
+            ("GET", "/e1cib/logForm", Some("layouter")) => {
+                let Some(id) = query(path, "formId") else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                if let Some(r) = self.unopened(id, "layouter") {
+                    return r;
+                }
+                let elements = match super::elements::elements(cfg, id) {
+                    Ok(body) => body,
+                    Err(DescrError::UnknownForm) => return xml(400, unknown_form_body(BASE)),
+                    Err(DescrError::Unobserved(what)) => {
+                        return not_implemented(&format!("layouter of {what}"));
+                    }
+                };
+                let fop: Vec<(String, String)> = path
+                    .split_once('?')
+                    .map(|(_, q)| q)
+                    .unwrap_or("")
+                    .split('&')
+                    .filter_map(|kv| kv.split_once('='))
+                    .filter_map(|(k, v)| {
+                        k.strip_prefix("fop.")
+                            .map(|n| (percent_decode(n), percent_decode(v)))
+                    })
+                    .collect();
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                let params = super::fo::params_of_query(cfg, ex, &fop);
+                let hidden = super::fo::hidden(cfg, ex, id, &params);
+                let titles = super::elements::field_titles(cfg, id);
+                let form = super::hippo::Form {
+                    titles: &titles,
+                    hidden: &hidden,
+                };
+                match super::hippo::layouter(&elements, &form) {
+                    Ok(body) => xml(200, body),
+                    Err(what) if self.native => not_implemented(&format!("layouter: {what}")),
+                    Err(_) => xml(
+                        200,
+                        super::fo::layouter(
+                            &elements,
+                            &hidden,
+                            &super::elements::auto_titles(cfg, id),
+                        ),
+                    ),
+                }
+            }
+            ("GET", "/e1cib/logForm", Some("dataDescrWMethods")) => {
+                let Some(id) = query(path, "formId") else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                if let Some(r) = self.unopened(id, "dataDescrWMethods") {
+                    return r;
+                }
+                match describe(cfg, id, true) {
+                    Ok(body) => xml(200, body),
+                    Err(DescrError::UnknownForm) => xml(400, unknown_form_body(BASE)),
+                    Err(DescrError::Unobserved(what)) => {
+                        not_implemented(&format!("dataDescrWMethods of {what}"))
+                    }
+                }
+            }
+            (m, _, cmd) => not_implemented(&format!(
+                "{m} {route}{}",
+                cmd.map(|c| format!("?cmd={c}")).unwrap_or_default()
+            )),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.forms.clear();
+        self.messages.clear();
+    }
+}

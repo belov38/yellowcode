@@ -21,6 +21,7 @@ pub enum Login {
     Started,
     Reused,
     Unrecorded,
+    AutoNew,
 }
 impl Login {
     pub fn of(headers: &[(String, String)]) -> Self {
@@ -30,16 +31,32 @@ impl Login {
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
                 .map(|(_, v)| v.trim())
         };
-        let (auth, cookie) = (find("Authorization").is_some(), find("Cookie").is_some());
+        let (auth, cookie) = (
+            find("Authorization").is_some(),
+            session_cookie(headers).is_some(),
+        );
         match find("IBSession") {
             None if cookie => Self::Reused,
             None if auth => Self::Credentials,
             None => Self::Anonymous,
             Some(v) if auth && v.eq_ignore_ascii_case("start") => Self::Started,
-            Some(v) if auth && cookie && v.eq_ignore_ascii_case("finish") => Self::Reused,
+            Some(v) if cookie && v.eq_ignore_ascii_case("finish") => Self::Reused,
             Some(_) => Self::Unrecorded,
         }
     }
+}
+
+pub fn session_cookie(headers: &[(String, String)]) -> Option<&str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Cookie"))
+        .flat_map(|(_, v)| v.split(';'))
+        .find_map(|pair| {
+            let (name, value) = pair.trim().split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("ibsession")
+                .then(|| value.trim())
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +81,18 @@ impl<'a> Call<'a> {
     pub fn with_reuse(self, reuse: &'a str) -> Self {
         Self {
             reuse: Some(reuse),
+            ..self
+        }
+    }
+    pub fn auto_use(self, new: bool) -> Self {
+        let login = match (new, self.login) {
+            (true, Login::Anonymous) => Login::Anonymous,
+            (true, _) => Login::AutoNew,
+            (false, _) => Login::Reused,
+        };
+        Self {
+            login,
+            reuse: Some("AutoUse"),
             ..self
         }
     }
@@ -104,6 +133,10 @@ fn predefined_cache(call: Call<'_>, answer: Answer, status: u16) -> Result<bool,
         )),
         (Login::Unrecorded, _) => Err(Unimplemented(
             "vrs-predefinedCache for an unrecorded combination of Authorization, Cookie and IBSession",
+        )),
+        (Login::AutoNew, Answer::Handler) => Ok(true),
+        (Login::AutoNew, _) => Err(Unimplemented(
+            "a 404, 405, 403 or 500 of the platform in a new session of an AutoUse service",
         )),
     }
 }
@@ -265,6 +298,9 @@ const EXCEPTION_CLSID: &str = "580392e6-ba49-4280-ac67-fcd6f2180121";
 const INNER_CLSID: &str = "4472f4ae-18e3-407c-a1f2-9650d2d50d57";
 const NO_SESSION_ID: &str = "Недопустимое значение аргумента функции\nsessionId != kUUIDNull\n[ibsrv - src\\ib-server-worker\\src\\serverImpl.cpp (279)]";
 const CATEGORY: &str = "00000000000000000000000000";
+const SEANCE_CLSID: &str = "60c686dc-798f-4d17-aadb-a90156a16eb8";
+const SEANCE_CATEGORY: &str = "00000000000000010000000000";
+const SEANCE_HELPER: &str = "0ebf8425-4151-48e7-85bf-be16b69ffce8";
 
 fn plain(text: &str) -> bool {
     !text.is_empty()
@@ -300,17 +336,142 @@ pub fn unknown_root(
         ));
     }
     russian(call)?;
-    let sysver = platform_catalog::startup::DEFAULT_BUILD;
-    let body = format!(
-        "{BOM}<?xml version=\"1.0\" encoding=\"UTF-8\"?><?xml-stylesheet type=\"text/xsl\" href=\"{origin}//e1csys/vrscore/exception.xslt?sysver={sysver}\"?>\
-<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Exception\" clsid=\"{EXCEPTION_CLSID}\" reason=\"503\">\
-<descr xmlns=\"http://v8.1c.ru/8.1/data/core\">HTTP: Service unavailable\nОшибка при выполнении запроса {method} к ресурсу {path}:</descr>\
-<inner xmlns=\"http://v8.1c.ru/8.1/data/core\" xsi:type=\"Exception\" clsid=\"{INNER_CLSID}\"><descr>{NO_SESSION_ID}</descr><data></data>\
-<category>{CATEGORY}</category><creationStack></creationStack></inner>\
-<category xmlns=\"http://v8.1c.ru/8.1/data/core\">{CATEGORY}</category><creationStack xmlns=\"http://v8.1c.ru/8.1/data/core\"/></exception>"
-    )
-    .into_bytes();
+    let body = exception_xml(
+        origin,
+        "503",
+        &format!(
+            "HTTP: Service unavailable\nОшибка при выполнении запроса {method} к ресурсу {path}:"
+        ),
+        &format!(
+            "<inner xmlns=\"http://v8.1c.ru/8.1/data/core\" xsi:type=\"Exception\" clsid=\"{INNER_CLSID}\"><descr>{NO_SESSION_ID}</descr><data></data>\
+<category>{CATEGORY}</category><creationStack></creationStack></inner>"
+        ),
+    );
     envelope(call, 503, None, Some(XML), body)
+}
+
+fn exception_xml(origin: &str, reason: &str, descr: &str, inner: &str) -> Vec<u8> {
+    let sysver = platform_catalog::startup::DEFAULT_BUILD;
+    let stack = if inner.is_empty() {
+        "<creationStack xmlns=\"http://v8.1c.ru/8.1/data/core\"></creationStack>"
+    } else {
+        "<creationStack xmlns=\"http://v8.1c.ru/8.1/data/core\"/>"
+    };
+    format!(
+        "{BOM}<?xml version=\"1.0\" encoding=\"UTF-8\"?><?xml-stylesheet type=\"text/xsl\" href=\"{origin}//e1csys/vrscore/exception.xslt?sysver={sysver}\"?>\
+<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Exception\" clsid=\"{EXCEPTION_CLSID}\" reason=\"{reason}\">\
+<descr xmlns=\"http://v8.1c.ru/8.1/data/core\">{descr}</descr>{inner}\
+<category xmlns=\"http://v8.1c.ru/8.1/data/core\">{CATEGORY}</category>{stack}</exception>"
+    )
+    .into_bytes()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionRefusal {
+    NoHeader,
+    ReuseUnavailable,
+    NotAcceptable,
+}
+
+pub fn session_refused(
+    call: Call<'_>,
+    origin: &str,
+    refusal: SessionRefusal,
+) -> Result<WireResponse, Unimplemented> {
+    if call.head {
+        return Err(Unimplemented("a refusal of session management to HEAD"));
+    }
+    if !plain(origin) {
+        return Err(Unimplemented(
+            "a refusal of session management for an origin that is not plain ASCII",
+        ));
+    }
+    russian(call)?;
+    let (status, descr) = match refusal {
+        SessionRefusal::NoHeader => (
+            400,
+            "Не указан заголовок управления сеансами или куки с идентификатором сеанса.",
+        ),
+        SessionRefusal::ReuseUnavailable => (400, "Переиспользование сеансов недоступно"),
+        SessionRefusal::NotAcceptable => (406, "HTTP: Not acceptable"),
+    };
+    let body = exception_xml(origin, &status.to_string(), descr, "");
+    envelope(call, status, None, Some(XML), body)
+}
+
+pub fn session_gone(
+    call: Call<'_>,
+    method: &str,
+    origin: &str,
+    path: &str,
+    session: &str,
+) -> Result<WireResponse, Unimplemented> {
+    if call.head || !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
+        return Err(Unimplemented(
+            "the answer to an ended reusable session for HEAD and methods not observed",
+        ));
+    }
+    if !plain(path) || !plain(origin) || path.contains(['?', '%']) || !plain(session) {
+        return Err(Unimplemented(
+            "the answer to an ended reusable session for a path with a query, an escape or not plain ASCII",
+        ));
+    }
+    russian(call)?;
+    let inner = format!(
+        "<inner xmlns=\"http://v8.1c.ru/8.1/data/core\" xmlns:scexc=\"http://v8.1c.ru/8.2/managed-application/seancecontextexception\" \
+xsi:type=\"scexc:SeanceContextException\" clsid=\"{SEANCE_CLSID}\" reason=\"1\"><descr>Сеанс отсутствует или удален\n\
+ID={session}, File=src\\backbas\\src\\SeanceContextBasImpl.cpp(8761)</descr><category>{SEANCE_CATEGORY}</category>\
+<uiHelperUUID>{SEANCE_HELPER}</uiHelperUUID><creationStack></creationStack></inner>"
+    );
+    let body = exception_xml(
+        origin,
+        "-3",
+        &format!("Ошибка работы сеанса\nОшибка при выполнении запроса {method} к ресурсу {path}:"),
+        &inner,
+    );
+    envelope(call, 500, None, Some(XML), body)
+}
+
+pub fn prefix_not_found(
+    call: Call<'_>,
+    method: &str,
+    origin: &str,
+    path: &str,
+) -> Result<WireResponse, Unimplemented> {
+    if call.head || method != "GET" {
+        return Err(Unimplemented(
+            "the 404 of a prefix without a resource to a method other than GET",
+        ));
+    }
+    if !plain(path) || !plain(origin) || path.contains(['?', '%']) {
+        return Err(Unimplemented(
+            "the 404 of a prefix without a resource for a path with a query, an escape or not plain ASCII",
+        ));
+    }
+    russian(call)?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let body = exception_xml(
+        origin,
+        "404",
+        &format!("HTTP: Not found\nОшибка при выполнении запроса {method} к ресурсу {path}:"),
+        "",
+    );
+    let mut response = envelope(call, 404, None, Some(XML), body)?;
+    response.headers.push(("vrs-rc".to_owned(), "1".to_owned()));
+    Ok(response)
+}
+
+pub fn set_cookie(response: &mut WireResponse, value: &str) {
+    let cookie = (
+        "Set-Cookie".to_owned(),
+        format!("ibsession={value};Path=/;Version=1"),
+    );
+    if response.status == 401 {
+        let at = response.headers.len().saturating_sub(1);
+        response.headers.insert(at, cookie);
+    } else {
+        response.headers.push(cookie);
+    }
 }
 
 pub fn unanswered_method(

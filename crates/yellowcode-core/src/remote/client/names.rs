@@ -18,6 +18,9 @@ const COMPOSER_EXTENSION: &str = "Extension for settings composer";
 
 const REPORT_TYPE_ID: &str = "ReportObjectTypeID";
 
+const CATALOG_EXTENSION: &str = "Extension for catalogs";
+const DOCUMENT_EXTENSION: &str = "Extension for documents";
+
 const COMPOSER_TYPE: &str = "DataCompositionSettingsComposer";
 
 pub(crate) const APPLICATION_MODULE: &str = "МодульУправляемогоПриложения";
@@ -134,6 +137,14 @@ pub(crate) fn extensions_of(run: &FormRun) -> Vec<&'static str> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    if matches!(&main.value, AttrValue::Object { .. }) {
+        let name = run.view().names.last().map(String::as_str).unwrap_or("");
+        if name.starts_with("Справочник.") {
+            out.push(CATALOG_EXTENSION);
+        } else if name.starts_with("Документ.") {
+            out.push(DOCUMENT_EXTENSION);
+        }
+    }
     if let AttrValue::Object { fields, .. } = &main.value
         && fields
             .iter()

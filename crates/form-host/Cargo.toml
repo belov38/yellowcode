@@ -1,0 +1,38 @@
+[package]
+name = "form-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+publish = false
+autotests = false
+autoexamples = false
+autobenches = false
+
+[dependencies]
+roxmltree = "0.21"
+serde_json = "1"
+sha2 = "0.10"
+appobj = { path = "../appobj" }
+bsl-compiler = { path = "../bsl-compiler" }
+bsl-prim = { path = "../bsl-prim" }
+bsl-stdlib = { path = "../bsl-stdlib" }
+bsl-vm = { path = "../bsl-vm" }
+brace = { path = "../brace" }
+dcs-objects = { path = "../dcs-objects" }
+form-model = { path = "../form-model", features = ["mdconf"] }
+ibschema = { path = "../ibschema" }
+md-model = { path = "../md-model" }
+mdconf = { path = "../mdconf" }
+onec-client = { path = "../onec-client" }
+platform-catalog = { path = "../platform-catalog" }
+serde = { version = "1", features = ["derive"] }
+bsl-syntax = { path = "../bsl-syntax" }
+yellowcode-core = { path = "../yellowcode-core" }
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+unused_result_ok = "warn"

@@ -1,4 +1,6 @@
+mod forms;
 mod model;
+mod raised;
 mod texts;
 mod values;
 mod wire;
@@ -113,6 +115,7 @@ struct Seance {
     version: String,
     shown: Shown,
     turn: Arc<Turn>,
+    forms: Option<forms::FormsWorker>,
 }
 
 struct Pending {
@@ -164,6 +167,18 @@ fn query<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.as_str())
+}
+
+fn query_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~:,;@!$'()*/".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn header<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
@@ -325,6 +340,10 @@ impl ThinServer {
                 Some(l) => self.start_info(req, l),
                 None => refused("стартовые параметры (misc?cmd=startInfo) вне сеанса"),
             },
+            ("POST", "/e1cib/misc") if cmd == Some("writeLogEvent") => match live {
+                Some(_) => self.log_event(req),
+                None => refused("событие журнала регистрации вне сеанса"),
+            },
             ("POST", "/e1cib/misc") if cmd == Some("refs") => match live {
                 Some(l) => self.refs(req, l.handle),
                 None => refused("представления ссылок вне сеанса"),
@@ -336,7 +355,7 @@ impl ThinServer {
             },
             ("GET", "/e1cib/modules/src") => self.source(query(req, "id").unwrap_or_default()),
             ("POST", "/e1cib/modules/call") => match live {
-                Some(l) => self.call(req, l.handle),
+                Some(l) => self.call(req, l),
                 None => refused("серверный вызов вне сеанса"),
             },
             ("GET", "/e1cib/userSettings") => {
@@ -358,8 +377,15 @@ impl ThinServer {
             ("POST", "/e1cib/history") if cmd == Some("addHistoryItems") => empty(200),
             ("POST", "/e1cib/logout") => self.logout(live),
             (_, "/e1cib/license/getlast") => not_found(req),
-            (_, p) if p.starts_with("/e1cib/logForm") => {
-                refused("открытие форм (logForm): шаги 3–4 направления")
+            (m, p) if form_host::proto::host::FormSession::serves(m, p) => match live {
+                Some(l) => self.forms(req, l),
+                None => refused(&format!("формы вне сеанса ({m} {p})")),
+            },
+            ("GET", p) if p.starts_with("/e1cib/cmi/point/") => {
+                self.point(p.trim_start_matches("/e1cib/cmi/point/"))
+            }
+            ("GET", p) if p.starts_with("/e1cib/cmi/handlerEx/") => {
+                self.handler(p.trim_start_matches("/e1cib/cmi/handlerEx/"))
             }
             (m, p) => refused(&format!(
                 "{m} {p}{}",
@@ -605,6 +631,7 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
                 version,
                 shown,
                 turn: Arc::default(),
+                forms: None,
             },
         );
         let mut r = xml(body);
@@ -687,10 +714,118 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
                 ));
                 r
             }
-            other => refused(&format!(
-                "команды раздела {} (cmi/commands)",
-                other.unwrap_or_default()
-            )),
+            Some(f) => match (self.model.section(f), query(req, "categories")) {
+                (Some(s), Some("5")) => cached(xml(s.navigator_xml.clone()), "private"),
+                (Some(s), c) => refused(&format!(
+                    "команды раздела {} категорий {} (cmi/commands)",
+                    s.name,
+                    c.unwrap_or_default()
+                )),
+                (None, _) => refused(&format!("команды раздела {f} (cmi/commands)")),
+            },
+            None => refused("команды раздела без fragment (cmi/commands)"),
+        }
+    }
+
+    fn point(&self, link: &str) -> ResponseData {
+        match self.model.section_of_point(link) {
+            Some(s) => cached(
+                xml(format!(
+                    "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+fragment=\"{id}\" subTheme=\"0:{id}\"/>",
+                    id = s.id
+                )),
+                "private",
+            ),
+            None => refused(&format!("навигационная ссылка {link} (cmi/point)")),
+        }
+    }
+
+    fn handler(&self, of: &str) -> ResponseData {
+        match of.strip_prefix("0:").and_then(|id| self.model.section(id)) {
+            Some(s) => {
+                let shown = esc(&s.shown);
+                cached(
+                    xml(format!(
+                        "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" theme=\"true\" subTheme=\"false\" standard=\"true\" \
+defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>Single</cmi:usageMode>\
+<cmi:modifiesData>false</cmi:modifiesData><cmi:createGroupCommand>false</cmi:createGroupCommand>\
+<cmi:url>e1cib/navigationpoint/{}</cmi:url><cmi:presentation>{shown}</cmi:presentation>\
+<cmi:shortPresentation>{shown}</cmi:shortPresentation></response>",
+                        esc(&s.name)
+                    )),
+                    "private",
+                )
+            }
+            None => refused(&format!("обработчик {of} (cmi/handlerEx)")),
+        }
+    }
+
+    fn forms(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
+        let jobs = {
+            let mut sessions = self.lock();
+            let Some(seance) = sessions.get_mut(live.id) else {
+                return wire::session_gone(&req.method, &req.path, live.id);
+            };
+            if seance.forms.is_none() {
+                let tokens = form_host::proto::host::Tokens {
+                    confver: self.model.confver.clone(),
+                    fover: FO_VERSION.to_owned(),
+                };
+                let first = match random::<8>() {
+                    Ok(b) => u64::from_le_bytes(b),
+                    Err(e) => return exception(e.status(), &e.to_string()),
+                };
+                match forms::FormsWorker::start(tokens, first) {
+                    Ok(w) => seance.forms = Some(w),
+                    Err(e) => return exception(e.status(), &e.to_string()),
+                }
+            }
+            match seance.forms.as_ref() {
+                Some(w) => w.sender(),
+                None => return exception(500, &ProcessError::Internal.to_string()),
+            }
+        };
+        let mut path = req.path.clone();
+        for (n, (k, v)) in req.query.iter().enumerate() {
+            path.push(if n == 0 { '?' } else { '&' });
+            path.push_str(&query_encode(k));
+            path.push('=');
+            path.push_str(&query_encode(v));
+        }
+        let request = forms::FormRequest {
+            method: req.method.clone(),
+            path,
+            body: req.body.clone(),
+        };
+        match forms::run(
+            &jobs,
+            Arc::clone(&self.process),
+            self.context(),
+            live.handle,
+            request,
+        ) {
+            Ok(a) if a.status == 501 => {
+                let what = String::from_utf8_lossy(&a.body);
+                refused(
+                    what.strip_prefix("not implemented in the replica: ")
+                        .unwrap_or(&what),
+                )
+            }
+            Ok(a) => {
+                let r = answer(a.status, a.content_type.as_deref(), a.body);
+                if req.method == "GET" && a.status == 200 {
+                    cached(r, "private")
+                } else {
+                    r
+                }
+            }
+            Err(e) => exception(e.status(), &e.to_string()),
         }
     }
 
@@ -768,16 +903,21 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 
     fn source(&self, id: &str) -> ResponseData {
-        match self.model.clients.iter().find(|c| c.id == id) {
-            Some(c) => cached(
-                answer(200, Some("text/plain; charset=utf-8"), c.source.clone()),
-                "private",
+        let text = match self.model.clients.iter().find(|c| c.id == id) {
+            Some(c) => Some(c.source.clone()),
+            None => form_host::proto::session::form_module_src(
+                &self.process.application().model().config,
+                id,
             ),
+        };
+        match text {
+            Some(t) => cached(answer(200, Some("text/plain; charset=utf-8"), t), "private"),
             None => refused(&format!("текст модуля {id}")),
         }
     }
 
-    fn call(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {
+    fn call(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
+        let handle = live.handle;
         let id = query(req, "id").unwrap_or_default();
         let Some(module) = self.model.servers.iter().find(|s| s.id == id) else {
             return refused(&format!("серверный вызов модуля {id}"));
@@ -809,14 +949,28 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             ));
         }
         let module_name = module.name.clone();
+        let language = request_language(req);
+        let origin = req.base_url.trim_end_matches('/').to_owned();
+        let module_ids = &self.model.module_ids;
+        let lookup = |m: &str| module_ids.get(m).cloned();
+        let lang = match &language {
+            Language::Known(lang) => Some(*lang),
+            Language::Absent | Language::Other(_) => None,
+        };
+        let place = raised::Place {
+            origin: &origin,
+            sysver: live.version,
+            lang: lang.unwrap_or_else(|| self.process.interface_language()),
+            module_id: &lookup,
+        };
         let result = self
             .process
-            .client_call(&self.context(), handle, |app, ex| {
+            .client_call_in(&self.context(), handle, lang, |app, ex| {
                 let mut args = Vec::with_capacity(params.len());
                 for (p, sig) in params.iter().zip(&method.params) {
                     let v = match values::from_wire(ex, p)? {
                         Ok(v) => v,
-                        Err(e) => return Ok(Err(e)),
+                        Err(e) => return Ok(Called::Refused(e)),
                     };
                     args.push(if sig.by_val {
                         bsl_vm::Arg::Val(v)
@@ -828,18 +982,39 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     app.module_instance(ex, appobj::ModuleTarget::Common(module_name.clone()))?;
                 let ret = match ex.call(&instance, &method.name, &mut args) {
                     Ok(v) => v,
+                    Err(bsl_vm::Exception::Fatal(f))
+                        if matches!(
+                            f.kind,
+                            bsl_vm::FatalKind::StackOverflow
+                                | bsl_vm::FatalKind::Memory
+                                | bsl_vm::FatalKind::Budget
+                                | bsl_vm::FatalKind::Later { .. }
+                        ) =>
+                    {
+                        return Ok(Called::Refused(format!(
+                            "фатальная ошибка серверного вызова ({})",
+                            f.text
+                        )));
+                    }
                     Err(e @ bsl_vm::Exception::Fatal(_)) => return Err(e.into()),
                     Err(bsl_vm::Exception::Catchable(info)) => {
-                        return Ok(Err(format!(
-                            "исключение серверного вызова ({})",
-                            crate::service::ws::soap::exception_text(&info)
-                        )));
+                        if let Language::Other(tag) = &language
+                            && platform_text(&info)
+                        {
+                            return Ok(Called::Refused(format!(
+                                "текст ошибки платформы на языке {tag}"
+                            )));
+                        }
+                        return Ok(match raised::answer(&info, &place) {
+                            Ok(r) => Called::Raised(r),
+                            Err(refusal) => Called::Refused(refusal),
+                        });
                     }
                 };
                 let ret = if method.is_function {
                     match values::to_wire(ex, &ret)? {
                         Ok(v) => Some(v),
-                        Err(e) => return Ok(Err(e)),
+                        Err(e) => return Ok(Called::Refused(e)),
                     }
                 } else {
                     None
@@ -851,21 +1026,36 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                             let v = p.temp_value().unwrap_or_default();
                             match values::to_wire(ex, &v)? {
                                 Ok(x) => Some(x),
-                                Err(e) => return Ok(Err(e)),
+                                Err(e) => return Ok(Called::Refused(e)),
                             }
                         }
                         _ => None,
                     });
                 }
-                Ok(Ok((ret, back)))
+                Ok(Called::Done(ret, back))
             });
         match result {
-            Ok(Ok((ret, back))) => match w::build_call_response(&name, ret.as_ref(), &back) {
+            Ok(Called::Done(ret, back)) => match w::build_call_response(&name, ret.as_ref(), &back)
+            {
                 Ok(body) => xml(body),
                 Err(e) => refused(&format!("значение серверного вызова ({e})")),
             },
-            Ok(Err(refusal)) => refused(&refusal),
+            Ok(Called::Raised(r)) => r,
+            Ok(Called::Refused(refusal)) => refused(&refusal),
             Err(e) => exception(e.status(), &e.to_string()),
+        }
+    }
+
+    fn log_event(&self, req: &RequestData) -> ResponseData {
+        match wire::log_event(&req.body) {
+            Some((event, severity)) if event == "_$PerformError$_" && severity == "3" => empty(200),
+            Some((event, severity)) => refused(&format!(
+                "событие журнала регистрации клиента {event} с важностью {severity}"
+            )),
+            None => exception(
+                400,
+                "the body of writeLogEvent is not <response> with eventID and severity",
+            ),
         }
     }
 
@@ -931,6 +1121,10 @@ pub fn open_process(
     let users = crate::users::UserDirectory::load(base.database())
         .map_err(|e| format!("cannot read the users of the base: {e}"))?
         .with_writer(Arc::new(base.user_rows()));
+    let computer = ["COMPUTERNAME", "HOSTNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "localhost".to_owned());
     let open = appobj::AppOpen {
         store: base.store(),
         config: base.configuration(),
@@ -938,13 +1132,10 @@ pub fn open_process(
         event_sink: Arc::new(evlog::NullSink),
         options: appobj::AppOptions {
             locale: base.locale(),
+            computer_name: Some(computer.clone()),
             ..appobj::AppOptions::default()
         },
     };
-    let computer = ["COMPUTERNAME", "HOSTNAME"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "localhost".to_owned());
     let config = crate::process::ProcessConfig {
         env: base.session_env(),
         exec: bsl_vm::ExecOptions::default(),
@@ -955,6 +1146,55 @@ pub fn open_process(
     RuntimeProcess::open(open, users, config)
         .map(Arc::new)
         .map_err(|e| format!("cannot open the application: {e}"))
+}
+
+enum Called {
+    Done(Option<w::Value>, Vec<Option<w::Value>>),
+    Raised(ResponseData),
+    Refused(String),
+}
+
+enum Language {
+    Known(bsl_vm::Lang),
+    Absent,
+    Other(String),
+}
+
+fn request_language(req: &RequestData) -> Language {
+    let Some(tag) = req
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("Accept-Language"))
+        .map(|(_, v)| v.split([',', ';']).next().unwrap_or_default().trim())
+        .filter(|t| !t.is_empty())
+    else {
+        return Language::Absent;
+    };
+    let primary = tag
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "ru" => Language::Known(bsl_vm::Lang::Ru),
+        "en" => Language::Known(bsl_vm::Lang::En),
+        _ => Language::Other(tag.to_owned()),
+    }
+}
+
+fn platform_text(info: &bsl_vm::ErrorInfo) -> bool {
+    let mut cur = Some(info);
+    while let Some(i) = cur {
+        if i.key.is_some()
+            || !i
+                .categories
+                .contains(bsl_vm::Category::ExceptionRaisedFromScript)
+        {
+            return true;
+        }
+        cur = i.cause.as_deref();
+    }
+    false
 }
 
 fn fold(name: &str) -> String {
@@ -1004,6 +1244,8 @@ const P_FUNCTIONS: &str = "13322b22-3960-4d68-93a6-fe2dd7f28ca3";
 const P_FAVORITES: &str = "c933ac92-92cd-459d-81cc-e0c8a83ced99";
 const P_HISTORY: &str = "cbab57f2-a0f3-4f0a-89ea-4cb19570ab75";
 const P_OPEN: &str = "b2735bd3-d822-4430-ba59-c9e869693b24";
+
+const HEAD: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>";
 
 const EMPTY_RESPONSE: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \

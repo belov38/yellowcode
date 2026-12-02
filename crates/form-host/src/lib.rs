@@ -1,0 +1,33 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
+mod args;
+mod attribute;
+mod chart;
+mod consts;
+pub mod data;
+mod form;
+mod items;
+mod names;
+mod opaque;
+mod open;
+pub mod proto;
+pub mod replay;
+pub mod scenario;
+
+pub use form::{AddedAttribute, AttributeChanges, ServerFormObject};
+pub use open::{
+    FormSpec, OpenError, OpenOutcome, OpenParams, ServerForm, WriteEvents, WriteOutcome,
+    form_names, open_on_server,
+};
+
+pub fn register(reg: &mut bsl_vm::Registry) {
+    data::register(reg);
+    attribute::register(reg);
+    chart::register(reg);
+    yellowcode_core::remote::planner::register(reg, || {
+        std::rc::Rc::new(yellowcode_core::remote::planner::VmLeaves)
+    });
+}

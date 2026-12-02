@@ -21,6 +21,7 @@ bsl-testhost = { path = "../bsl-testhost" }
 bsl-vm = { path = "../bsl-vm" }
 evlog = { path = "../evlog" }
 infobase = { path = "../infobase" }
+memory-budget = { path = "../memory-budget" }
 onecd = { path = "../onecd" }
 platform-catalog = { path = "../platform-catalog" }
 serde = { version = "1", features = ["derive"] }

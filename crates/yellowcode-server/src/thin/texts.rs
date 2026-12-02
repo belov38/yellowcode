@@ -10,6 +10,8 @@ pub const COMPRESS_ZSTD: Text = ("mngcore:IDS_TRAFFIC_CMPS_LEVEL_ZSTD", "сжа�
 pub const COMPRESS_DEFLATE: Text = ("mngcore:IDS_TRAFFIC_CMPS_LEVEL_DEFLATE", "сжатие: обычное");
 pub const COMPRESS_NONE: Text = ("mngcore:IDS_TRAFFIC_CMPS_LEVEL_NONE", "без сжатия");
 
+pub const NAVIGATOR_GROUP: Text = ("mngcore:IDS_CMD_USUAL", "Обычное");
+
 pub const AUTH_FAILED: Text = (
     "vrscore:IDS_ERR_PAYMENTREQUIRED",
     "Неверно указан пользователь или пароль",
@@ -24,9 +26,10 @@ pub const REQUEST_FAILED: Text = (
     "Ошибка при выполнении запроса %s к ресурсу %s:",
 );
 
-pub const ALL: [Text; 10] = [
+pub const ALL: [Text; 11] = [
     ROOT_SECTION,
     DESKTOP,
+    NAVIGATOR_GROUP,
     LICENSE_NOT_CHECKED,
     COMPRESS_ZSTD,
     COMPRESS_DEFLATE,

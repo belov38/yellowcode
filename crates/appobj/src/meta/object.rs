@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 const ROOT_FULL_NAME: u32 = u32::MAX;
 const ROOT_EXTENSION: u32 = u32::MAX - 1;
+const ROOT_PRESENTATION: u32 = u32::MAX - 2;
+const ROOT_PARENT: u32 = u32::MAX - 3;
 
 const NOT_INDEXED: &str = "bsl:IDS_RTE_NOTINDEXED";
 
@@ -633,8 +635,15 @@ impl HostObject for MdRoot {
                 full_name(&self.cx, MdPath::Configuration).as_str(),
             ));
         }
-        if m.0 == ROOT_EXTENSION {
+        if m.0 == ROOT_EXTENSION || m.0 == ROOT_PARENT {
             return Ok(Value::Undefined);
+        }
+        if m.0 == ROOT_PRESENTATION {
+            let synonym = props::root_get(&self.cx, ex, "Синоним", "Synonym")?;
+            return Ok(match &synonym {
+                Value::String(s) if !s.is_empty() => synonym,
+                _ => Value::from(root_text(&self.cx, "Name").as_str()),
+            });
         }
         match member_name(self.cx.catalog, self.cx.root.idx, m) {
             Some((true, ru, _)) => match fold(ru).as_str() {
@@ -678,11 +687,17 @@ impl HostObject for MdRoot {
             "расширениеконфигурации" | "configurationextension" => {
                 Some(MemberId(ROOT_EXTENSION))
             }
+            "представление" | "presentation" => Some(MemberId(ROOT_PRESENTATION)),
+            "родитель" | "parent" => Some(MemberId(ROOT_PARENT)),
             _ => None,
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        (m.0 == ROOT_FULL_NAME || m.0 == ROOT_EXTENSION).then_some(MemberKind::Method {
+        matches!(
+            m.0,
+            ROOT_FULL_NAME | ROOT_EXTENSION | ROOT_PRESENTATION | ROOT_PARENT
+        )
+        .then_some(MemberKind::Method {
             is_function: true,
             min_args: 0,
             max_args: Some(0),

@@ -207,10 +207,12 @@ fn parse_space(model: &AppModel, text: &str) -> Result<Space, Refused> {
 
 struct SpaceField<'a> {
     name: &'a str,
+    en: Option<&'a str>,
     types: std::borrow::Cow<'a, crate::model::TypeSet>,
+    observed: bool,
 }
 
-fn space_fields<'a>(app: &'a Application, item: &Item) -> Option<(bool, Vec<SpaceField<'a>>)> {
+fn space_fields<'a>(app: &'a Application, item: &Item) -> Option<(Vec<SpaceField<'a>>, bool)> {
     use crate::model::{TypeAtom, TypeSet};
     let def = app.model().obj(item.space.obj);
     if item.space.records {
@@ -226,7 +228,9 @@ fn space_fields<'a>(app: &'a Application, item: &Item) -> Option<(bool, Vec<Spac
                 .filter(|f| f.role == crate::model::FieldRole::Dimension)
                 .map(|f| SpaceField {
                     name: f.name.as_str(),
+                    en: None,
                     types: std::borrow::Cow::Borrowed(&f.types),
+                    observed: true,
                 })
                 .collect();
             if def
@@ -236,27 +240,55 @@ fn space_fields<'a>(app: &'a Application, item: &Item) -> Option<(bool, Vec<Spac
             {
                 out.push(SpaceField {
                     name: "Период",
+                    en: Some("Period"),
                     types: std::borrow::Cow::Owned(TypeSet::of_atom(TypeAtom::Date)),
+                    observed: true,
                 });
             }
-            Some((true, out))
+            Some((out, false))
         }
-        ObjKind::Catalog | ObjKind::Document | ObjKind::Task => Some((
-            false,
-            vec![SpaceField {
+        ObjKind::Catalog | ObjKind::Document | ObjKind::Task => {
+            let mut out = vec![SpaceField {
                 name: "Ссылка",
+                en: Some("Ref"),
                 types: std::borrow::Cow::Owned(TypeSet::of_atom(TypeAtom::Ref(def.id))),
-            }],
-        )),
+                observed: true,
+            }];
+            if def.kind == ObjKind::Task {
+                return Some((out, true));
+            }
+            let listed = app
+                .model()
+                .config
+                .object(def.md)
+                .and_then(|o| match o.prop("DataLockFields") {
+                    Some(md_model::Value::FieldList(names)) => Some(names.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            for full in &listed {
+                let mut parts = full.rsplitn(2, '.');
+                let (Some(last), Some(rest)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                let standard = rest.ends_with(".StandardAttribute");
+                let found = def.fields.iter().find(|f| match f.std {
+                    Some(a) if standard => a.names().1 == last,
+                    None if !standard => f.name == last,
+                    _ => false,
+                });
+                if let Some(f) = found {
+                    out.push(SpaceField {
+                        name: f.name.as_str(),
+                        en: f.std.map(|a| a.names().1),
+                        types: std::borrow::Cow::Borrowed(&f.types),
+                        observed: def.kind == ObjKind::Catalog,
+                    });
+                }
+            }
+            Some((out, false))
+        }
         _ => None,
-    }
-}
-
-fn english(name: &str) -> &str {
-    match name {
-        "Период" => "Period",
-        "Ссылка" => "Ref",
-        _ => name,
     }
 }
 
@@ -271,13 +303,24 @@ fn fits(app: &Application, types: &crate::model::TypeSet, v: &Value) -> Option<b
         Value::Number(_) => has(|a| matches!(a, TypeAtom::Number)),
         Value::String(_) => has(|a| matches!(a, TypeAtom::String)),
         Value::Date(_) => has(|a| matches!(a, TypeAtom::Date)),
-        Value::Object(_) => crate::recordset::accepts_key_value(app, types, v),
+        Value::Object(_) => match (
+            bsl_stdlib::values::uuid_bytes(v),
+            crate::values::refs::as_ref(v),
+        ) {
+            (Some(_), _) => has(|a| matches!(a, TypeAtom::Uuid)),
+            (None, Some(r)) => types.atoms.iter().any(|a| match a {
+                TypeAtom::Ref(o) => *o == r.obj,
+                TypeAtom::AnyRef(kind) => kind.is_none_or(|k| app.model().obj(r.obj).kind == k),
+                _ => false,
+            }),
+            (None, None) => crate::recordset::accepts_key_value(app, types, v),
+        },
         _ => return None,
     })
 }
 
 fn check_fields(app: &Application, item: &Item) -> CallResult<()> {
-    let Some((closed, fields)) = space_fields(app, item) else {
+    let Some((fields, open)) = space_fields(app, item) else {
         return Ok(());
     };
     let entries = item.entries.borrow().clone();
@@ -286,45 +329,44 @@ fn check_fields(app: &Application, item: &Item) -> CallResult<()> {
         HostError::not_implemented(ITEM, &format!("Заблокировать: {what}")).into()
     };
     let mut unknown = None;
-    let mut wrong: Vec<usize> = Vec::new();
+    let mut wrong: Vec<(bool, String, String)> = Vec::new();
     for e in &entries {
         let (Value::String(given), Some(value)) = (&e.field, &e.value) else {
             continue;
         };
         let given = given.to_string_lossy();
         let folded = fold_name(&given);
-        let Some(at) = fields
-            .iter()
-            .position(|f| fold_name(f.name) == folded || fold_name(english(f.name)) == folded)
-        else {
-            if closed && unknown.is_none() {
+        let Some((field, shown)) = fields.iter().find_map(|f| {
+            if fold_name(f.name) == folded {
+                Some((f, given.clone()))
+            } else if f.en.is_some_and(|en| fold_name(en) == folded) {
+                Some((f, f.name.to_string()))
+            } else {
+                None
+            }
+        }) else {
+            if open {
+                return Err(refuse(&format!("поле {given} пространства задачи")));
+            }
+            if unknown.is_none() {
                 unknown = Some(given);
             }
             continue;
         };
-        let Some(field) = fields.get(at) else {
-            continue;
-        };
+        if !field.observed {
+            return Err(refuse(&format!("поле блокировки данных {given} документа")));
+        }
         match fits(app, &field.types, value) {
             Some(true) => {}
-            Some(false) => wrong.push(at),
+            Some(false) => wrong.push((field.name == "Период", fold_name(&shown), shown)),
             None => return Err(refuse("значение поля блокировки")),
         }
     }
     if let Some(name) = unknown {
-        if !wrong.is_empty() {
-            return Err(refuse("неизвестное поле и значение другого типа"));
-        }
         return Err(use_error(keys::LOCK_FIELD_NOT_FOUND, &[space, &name]).into());
     }
-    wrong.sort_unstable();
-    wrong.dedup();
-    let dims = fields.iter().filter(|f| f.name != "Период").count();
-    if wrong.iter().filter(|&&i| i < dims).count() > 1 {
-        return Err(refuse("значения другого типа в нескольких измерениях"));
-    }
-    match wrong.first().and_then(|&i| fields.get(i)) {
-        Some(f) => Err(use_error(keys::LOCK_WRONG_VALUE_TYPE, &[space, f.name]).into()),
+    match wrong.iter().min_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1))) {
+        Some((_, _, name)) => Err(use_error(keys::LOCK_WRONG_VALUE_TYPE, &[space, name]).into()),
         None => Ok(()),
     }
 }

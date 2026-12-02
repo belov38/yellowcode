@@ -1,0 +1,876 @@
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use appobj::Application;
+use appobj::model::ObjKind;
+use bsl_compiler::CompiledModule;
+use bsl_prim::fold_name;
+use bsl_vm::{Arg, Exception, Execution, ModuleContext, ModuleInstanceRef, Place, Value};
+use form_model::{FormDesc, TypeDesc};
+use md_model::{MdKind, SubKind};
+use platform_catalog::messages::Lang;
+
+use crate::data;
+use crate::form::ServerFormObject;
+use crate::items;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    NoForm(String),
+    NoDescription(String),
+    Compile(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenError::NoForm(n) => write!(f, "no form {n}"),
+            OpenError::NoDescription(n) => write!(f, "the description of the form {n} is not read"),
+            OpenError::Compile(e) => write!(f, "the form module does not compile: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+pub struct FormSpec {
+    pub name: String,
+    pub module_name: String,
+    pub desc: FormDesc,
+    pub parameters: Vec<String>,
+    parameter_types: Vec<(String, TypeDesc)>,
+    list_queries: Vec<(String, String, bool)>,
+    additional_columns: Vec<(String, String, Vec<String>)>,
+    planner_settings: Vec<(String, String)>,
+    module: Option<Arc<CompiledModule>>,
+}
+
+fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "AdditionalColumns")
+    {
+        let Some(table) = t.attribute("table") else {
+            continue;
+        };
+        for c in t.children().filter(|n| n.tag_name().name() == "Column") {
+            let Some(name) = c.attribute("name") else {
+                continue;
+            };
+            let types = c
+                .children()
+                .filter(|n| n.tag_name().name() == "Type")
+                .flat_map(|n| n.children())
+                .filter(|n| n.tag_name().name() == "Type")
+                .filter_map(|n| n.text().map(|t| t.trim().to_string()))
+                .collect();
+            out.push((table.to_string(), name.to_string(), types));
+        }
+    }
+    out
+}
+
+fn list_queries(text: &str) -> Vec<(String, String, bool)> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for a in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "Attribute")
+    {
+        let Some(s) = a.children().find(|c| c.tag_name().name() == "Settings") else {
+            continue;
+        };
+        let child = |n: &str| {
+            s.children()
+                .find(|c| c.tag_name().name() == n)
+                .and_then(|c| c.text())
+                .unwrap_or("")
+                .to_string()
+        };
+        if s.children().all(|c| {
+            c.tag_name().name() != "DynamicDataRead"
+                && c.tag_name().name() != "MainTable"
+                && c.tag_name().name() != "QueryText"
+        }) {
+            continue;
+        }
+        out.push((
+            a.attribute("name").unwrap_or("").to_string(),
+            child("QueryText"),
+            child("ManualQuery") == "true",
+        ));
+    }
+    out
+}
+
+fn planner_settings(text: &str) -> Vec<(String, String)> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for a in doc
+        .descendants()
+        .filter(|n| n.tag_name().name() == "Attribute")
+    {
+        let Some(s) = a.children().find(|c| {
+            c.tag_name().name() == "Settings"
+                && c.attribute((NS_XSI, "type"))
+                    .and_then(|t| t.rsplit_once(':'))
+                    .is_some_and(|(p, l)| {
+                        l == "Planner" && c.lookup_namespace_uri(Some(p)) == Some(NS_PLANNER)
+                    })
+        }) else {
+            continue;
+        };
+        let mut wrapped = String::from("<w");
+        for ns in s.namespaces() {
+            match ns.name() {
+                Some(p) => wrapped.push_str(&format!(" xmlns:{p}=\"{}\"", ns.uri())),
+                None => wrapped.push_str(&format!(" xmlns=\"{}\"", ns.uri())),
+            }
+        }
+        wrapped.push('>');
+        wrapped.push_str(&text[s.range()]);
+        wrapped.push_str("</w>");
+        out.push((a.attribute("name").unwrap_or("").to_string(), wrapped));
+    }
+    out
+}
+
+const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+const NS_PLANNER: &str = "http://v8.1c.ru/8.3/data/planner";
+
+#[derive(Default, Clone)]
+pub struct OpenParams {
+    pub key: Option<Value>,
+    pub params: Vec<(String, Value)>,
+    pub uuid: Option<String>,
+}
+
+pub enum OpenOutcome {
+    Opened(ServerForm),
+    Cancelled,
+}
+
+pub struct ServerForm {
+    pub form: Rc<ServerFormObject>,
+    instance: Option<ModuleInstanceRef>,
+}
+
+pub fn form_names(app: &Application) -> Vec<String> {
+    let cfg = &app.model().config;
+    let mut out = Vec::new();
+    for o in &cfg.objects {
+        if o.kind == MdKind::CommonForm {
+            out.push(format!("ОбщаяФорма.{}", o.name));
+            continue;
+        }
+        let Some(word) = owner_word(o.kind) else {
+            continue;
+        };
+        for f in o.forms.iter().filter(|f| f.kind == SubKind::Form) {
+            out.push(format!("{word}.{}.Форма.{}", o.name, f.name));
+        }
+    }
+    out
+}
+
+fn owner_word(kind: MdKind) -> Option<&'static str> {
+    match kind {
+        MdKind::SettingsStorage => Some("ХранилищеНастроек"),
+        MdKind::FilterCriterion => Some("КритерийОтбора"),
+        k => ObjKind::of_md(k).map(|k| k.name(Lang::Ru)),
+    }
+}
+
+fn owner_kind(word: &str) -> Option<MdKind> {
+    match fold_name(word).as_str() {
+        "хранилищенастроек" | "settingsstorage" => Some(MdKind::SettingsStorage),
+        "критерийотбора" | "filtercriterion" => Some(MdKind::FilterCriterion),
+        _ => ObjKind::from_word(word).map(ObjKind::md_kind),
+    }
+}
+
+impl FormSpec {
+    pub fn of(app: &Application, name: &str) -> Result<FormSpec, OpenError> {
+        let cfg = &app.model().config;
+        let parts: Vec<&str> = name.split('.').collect();
+        let no = || OpenError::NoForm(name.to_string());
+        let (id, summary, module_name, xml_path) = match parts.as_slice() {
+            [w, n] if matches!(fold_name(w).as_str(), "общаяформа" | "commonform") => {
+                let o = cfg
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == MdKind::CommonForm && fold_name(&o.name) == fold_name(n))
+                    .ok_or_else(no)?;
+                let path = o
+                    .kind
+                    .folder()
+                    .map(|d| Path::new(d).join(&o.name).join("Ext").join("Form.xml"));
+                (
+                    o.id,
+                    o.form.as_ref(),
+                    format!("ОбщаяФорма.{}.Форма", o.name),
+                    path,
+                )
+            }
+            [w, n, f, form] if matches!(fold_name(f).as_str(), "форма" | "form") => {
+                let kind = owner_kind(w).ok_or_else(no)?;
+                let o = cfg
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == kind && fold_name(&o.name) == fold_name(n))
+                    .ok_or_else(no)?;
+                let word = owner_word(kind).ok_or_else(no)?;
+                let sub = o
+                    .forms
+                    .iter()
+                    .find(|x| x.kind == SubKind::Form && fold_name(&x.name) == fold_name(form))
+                    .ok_or_else(no)?;
+                let path = o.kind.folder().map(|d| {
+                    Path::new(d)
+                        .join(&o.name)
+                        .join("Forms")
+                        .join(&sub.name)
+                        .join("Ext")
+                        .join("Form.xml")
+                });
+                (
+                    sub.id,
+                    sub.form.as_ref(),
+                    format!("{word}.{}.Форма.{}.Форма", o.name, sub.name),
+                    path,
+                )
+            }
+            _ => return Err(no()),
+        };
+        let text = mdconf::forms::form_xml(cfg, id)
+            .map(|(t, _, _)| t.trim_start_matches('\u{feff}').to_string())
+            .or_else(|| {
+                let file = cfg.xml_origin.as_ref()?.get(xml_path.as_deref()?)?;
+                let text = std::str::from_utf8(file.bytes()).ok()?;
+                Some(text.trim_start_matches('\u{feff}').to_string())
+            })
+            .ok_or_else(|| OpenError::NoDescription(name.to_string()))?;
+        Self::build(app, name, module_name, &text, summary)
+    }
+
+    pub(crate) fn from_text(
+        app: &Application,
+        name: &str,
+        text: &str,
+    ) -> Result<FormSpec, OpenError> {
+        Self::build(app, name, format!("{name}.Форма"), text, None)
+    }
+
+    fn build(
+        app: &Application,
+        name: &str,
+        module_name: String,
+        text: &str,
+        summary: Option<&md_model::forms::Form>,
+    ) -> Result<FormSpec, OpenError> {
+        let desc = form_model::parse_form_xml(text)
+            .map_err(|_| OpenError::NoDescription(name.to_string()))?;
+        let parameter_types = parameter_types(text);
+        let list_queries = list_queries(text);
+        let additional_columns = additional_columns(text);
+        let planner_settings = planner_settings(text);
+        let parameters = summary
+            .map(|s| s.parameters.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default();
+        let module = match app.modules().module_ref(&module_name) {
+            Some(r) => Some(
+                app.modules()
+                    .compiled(r)
+                    .map_err(|e| OpenError::Compile(format!("{e:?}")))?,
+            ),
+            None => None,
+        };
+        Ok(FormSpec {
+            name: name.to_string(),
+            module_name,
+            desc,
+            parameters,
+            parameter_types,
+            list_queries,
+            additional_columns,
+            planner_settings,
+            module,
+        })
+    }
+
+    pub fn module(&self) -> Option<&Arc<CompiledModule>> {
+        self.module.as_ref()
+    }
+
+    pub fn handler(&self, event: &str) -> Option<&str> {
+        self.desc
+            .events
+            .iter()
+            .find(|(e, _)| e == event)
+            .map(|(_, h)| h.as_str())
+    }
+}
+
+fn applied(t: &str) -> Option<(ObjKind, &str, &str)> {
+    let rest = t.strip_prefix("cfg:")?;
+    let (head, name) = rest.split_once('.')?;
+    for suffix in ["RecordManager", "RecordSet", "Object", "Ref"] {
+        if let Some(k) = head.strip_suffix(suffix).and_then(ObjKind::from_en) {
+            return Some((k, suffix, name));
+        }
+    }
+    None
+}
+
+fn manager(ex: &mut Execution, kind: ObjKind, name: &str) -> Result<Value, Exception> {
+    let coll = ex.global_property(kind.collection(Lang::Ru))?;
+    ex.get_member(&coll, name)
+}
+
+fn create_method(kind: ObjKind) -> Option<&'static str> {
+    Some(match kind {
+        ObjKind::Catalog | ObjKind::ChartOfCharacteristicTypes => "СоздатьЭлемент",
+        ObjKind::Document => "СоздатьДокумент",
+        ObjKind::DataProcessor | ObjKind::Report => "Создать",
+        ObjKind::ExchangePlan => "СоздатьУзел",
+        ObjKind::ChartOfAccounts => "СоздатьСчет",
+        ObjKind::ChartOfCalculationTypes => "СоздатьВидРасчета",
+        ObjKind::BusinessProcess => "СоздатьБизнесПроцесс",
+        ObjKind::Task => "СоздатьЗадачу",
+        _ => return None,
+    })
+}
+
+fn initial(
+    ex: &mut Execution,
+    ty: &TypeDesc,
+    columns: &[(String, Value)],
+    main_table: Option<&str>,
+    key: Option<&Value>,
+    query: Option<&(String, String, bool)>,
+    fill: Option<&Value>,
+) -> Result<Value, Exception> {
+    use form_model::TypeKind as K;
+    Ok(match ty.kind() {
+        K::String(_) => Value::from(""),
+        K::Number { .. } => Value::from(0),
+        K::Boolean => Value::Bool(false),
+        K::Date(_) => Value::Date(bsl_prim::BslDate::EMPTY),
+        K::ValueTable => Value::Object(data::new_coll_with(columns.to_vec(), false)),
+        K::ValueTree => Value::Object(data::new_coll_with(columns.to_vec(), true)),
+        K::ValueList => ex.construct_by_name("СписокЗначений", &mut [])?,
+        K::Ref(t) | K::Enum(t) => match applied(&t) {
+            Some((kind, "Ref", name)) => {
+                let m = manager(ex, kind, name)?;
+                ex.call_method(&m, "ПустаяСсылка", &mut [], true)?
+            }
+            _ => Value::Undefined,
+        },
+        K::Other(t) => match applied(&t) {
+            Some((kind, "Object", name)) => {
+                let object = match key {
+                    Some(k) if !matches!(k, Value::Undefined) => {
+                        ex.call_method(k, "ПолучитьОбъект", &mut [], true)?
+                    }
+                    _ => {
+                        let made = match create_method(kind) {
+                            Some(method) => manager(ex, kind, name)
+                                .and_then(|m| ex.call_method(&m, method, &mut [], true)),
+                            None => return Ok(Value::Undefined),
+                        };
+                        match made {
+                            Ok(o) => {
+                                if kind == ObjKind::Document {
+                                    let today = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
+                                    let day =
+                                        ex.call_global("НачалоДня", &mut [Arg::Val(today)])?;
+                                    ex.set_member(&o, "Дата", day)?;
+                                }
+                                if let Some(data) = fill.filter(|_| kind.is_reference()) {
+                                    ex.call_method(
+                                        &o,
+                                        "Заполнить",
+                                        &mut [Arg::Val(data.clone())],
+                                        false,
+                                    )?;
+                                }
+                                o
+                            }
+                            Err(e) => {
+                                return data::from_metadata(ex, kind.collection(Lang::Ru), name, e);
+                            }
+                        }
+                    }
+                };
+                data::to_form(ex, &object)?
+            }
+            Some((kind, suffix @ ("RecordManager" | "RecordSet"), name)) => {
+                let m = manager(ex, kind, name)?;
+                let method = if suffix == "RecordSet" {
+                    "СоздатьНаборЗаписей"
+                } else {
+                    "СоздатьМенеджерЗаписи"
+                };
+                let v = ex.call_method(&m, method, &mut [], true)?;
+                data::to_form(ex, &v)?
+            }
+            _ if t.ends_with(":FormattedDocument") => {
+                let id = ex.construct_by_name("УникальныйИдентификатор", &mut [])?;
+                let id = ex.present(&id)?.to_string_lossy();
+                crate::opaque::formatted_document(&t, id)
+            }
+            _ if t.rsplit(':').next() == Some("Chart") => crate::chart::new_chart(),
+            _ => crate::opaque::value(&t),
+        },
+        K::DynamicList => Value::Object(items::dynamic_list(
+            main_table,
+            query.map_or("", |q| q.1.as_str()),
+            query.is_some_and(|q| q.2),
+        )),
+        K::None | K::Composite => Value::Undefined,
+    })
+}
+
+fn parameter_types(text: &str) -> Vec<(String, TypeDesc)> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in doc.descendants().filter(|n| {
+        n.tag_name().name() == "Parameter"
+            && n.parent_element()
+                .is_some_and(|e| e.tag_name().name() == "Parameters")
+    }) {
+        let Some(name) = p.attribute("name") else {
+            continue;
+        };
+        let Some(t) = p.children().find(|c| c.tag_name().name() == "Type") else {
+            continue;
+        };
+        let text_of = |n: &str| {
+            t.descendants()
+                .find(|c| c.tag_name().name() == n)
+                .and_then(|c| c.text())
+                .map(str::trim)
+        };
+        let types: Vec<String> = t
+            .children()
+            .filter(|c| c.tag_name().name() == "Type")
+            .filter_map(|c| c.text())
+            .map(|s| s.trim().to_string())
+            .collect();
+        let ty = TypeDesc {
+            types,
+            string_len: text_of("Length").and_then(|v| v.parse().ok()),
+            number: text_of("Digits")
+                .and_then(|d| Some((d.parse().ok()?, text_of("FractionDigits")?.parse().ok()?))),
+            date: None,
+        };
+        out.push((name.to_string(), ty));
+    }
+    out
+}
+
+fn planner(ex: &mut Execution, settings: Option<&(String, String)>) -> Result<Value, Exception> {
+    use yellowcode_core::remote::planner;
+    let leaves = Rc::new(planner::VmLeaves);
+    if let Some((_, text)) = settings
+        && let Ok(doc) = roxmltree::Document::parse(text)
+        && let Some(s) = doc.root_element().first_element_child()
+    {
+        return Ok(planner::from_xml(leaves, s));
+    }
+    let today = match ex.call_global("ТекущаяДатаСеанса", &mut [])? {
+        Value::Date(d) => d,
+        _ => bsl_prim::BslDate::EMPTY,
+    };
+    Ok(planner::new(leaves, today))
+}
+
+fn constants_set(ex: &mut Execution, names: &[String], main: bool) -> Result<Value, Exception> {
+    let m = ex.global_property("Константы")?;
+    let list = Value::from(names.join(",").as_str());
+    let set = ex.call_method(&m, "СоздатьНабор", &mut [Arg::Val(list)], true)?;
+    if main {
+        ex.call_method(&set, "Прочитать", &mut [], false)?;
+    }
+    let mut fields = Vec::with_capacity(names.len());
+    let Value::Object(o) = &set else {
+        return Ok(set);
+    };
+    for n in data::property_names(ex, o)? {
+        let v = ex.get_member(&set, &n)?;
+        fields.push((n, v));
+    }
+    Ok(Value::Object(data::new_struct(fields, Some(set.clone()))))
+}
+
+fn call_handler(
+    ex: &mut Execution,
+    inst: &ModuleInstanceRef,
+    handler: &str,
+    values: Vec<Value>,
+) -> Result<Vec<Value>, Exception> {
+    let n = inst
+        .module()
+        .method(handler)
+        .map_or(0, |(_, m)| m.params.len());
+    let places: Vec<Place> = values.into_iter().take(n).map(Place::temp).collect();
+    let mut args: Vec<Arg> = places.iter().cloned().map(Arg::Place).collect();
+    ex.call(inst, handler, &mut args)?;
+    Ok(places
+        .iter()
+        .map(|p| p.temp_value().unwrap_or_default())
+        .collect())
+}
+
+fn fill_data(params: &OpenParams) -> Option<Value> {
+    let given = |name: &str| {
+        params
+            .params
+            .iter()
+            .find(|(n, _)| fold_name(n) == fold_name(name))
+            .map(|(_, v)| v.clone())
+            .filter(|v| !matches!(v, Value::Undefined))
+    };
+    if given("ЗначениеКопирования").is_some() {
+        return None;
+    }
+    Some(
+        given("Основание")
+            .or_else(|| given("ЗначенияЗаполнения"))
+            .unwrap_or(Value::Undefined),
+    )
+}
+
+pub fn open_on_server(
+    ex: &mut Execution,
+    spec: &FormSpec,
+    params: &OpenParams,
+) -> Result<OpenOutcome, Exception> {
+    let mut attrs = Vec::with_capacity(spec.desc.attributes.len());
+    let mut main_object = None;
+    for a in &spec.desc.attributes {
+        let mut columns: Vec<(String, Value)> = Vec::with_capacity(a.columns.len());
+        for c in &a.columns {
+            let d = initial(ex, &c.ty, &[], None, None, None, None).unwrap_or_default();
+            columns.push((c.name.clone(), d));
+        }
+        let key = if a.main { params.key.as_ref() } else { None };
+        let v = if a.ty.types.len() == 1 && a.ty.types[0] == "cfg:ConstantsSet" {
+            constants_set(ex, &crate::consts::used(&spec.desc.items, &a.name), a.main)?
+        } else if a.ty.types.len() == 1 && a.ty.types[0].ends_with(":Planner") {
+            planner(ex, spec.planner_settings.iter().find(|(n, _)| *n == a.name))?
+        } else {
+            let q = spec.list_queries.iter().find(|q| q.0 == a.name);
+            let fill = if a.main { fill_data(params) } else { None };
+            initial(
+                ex,
+                &a.ty,
+                &columns,
+                a.main_table.as_deref(),
+                key,
+                q,
+                fill.as_ref(),
+            )?
+        };
+        if a.main {
+            main_object = Some(v.clone());
+        }
+        for (table, col, types) in &spec.additional_columns {
+            let Some(section) = table
+                .strip_prefix(&format!("{}.", a.name))
+                .and_then(|t| (!t.contains('.')).then_some(t))
+            else {
+                continue;
+            };
+            let coll = match &v {
+                Value::Object(o) => o
+                    .as_any()
+                    .downcast_ref::<crate::data::FormStruct>()
+                    .and_then(|st| st.fields.value(section)),
+                _ => None,
+            };
+            if let Some(Value::Object(c)) = coll
+                && let Some(c) = c.as_any().downcast_ref::<crate::data::FormColl>()
+            {
+                let ty = form_model::TypeDesc {
+                    types: types.clone(),
+                    ..Default::default()
+                };
+                let d = initial(ex, &ty, &[], None, None, None, None).unwrap_or_default();
+                c.add_column(col, d);
+            }
+        }
+        attrs.push((a.name.clone(), v));
+    }
+    let mut pfields: Vec<(String, Value)> = Vec::with_capacity(spec.parameters.len());
+    for p in &spec.parameters {
+        let v = match spec.parameter_types.iter().find(|(n, _)| n == p) {
+            Some((_, ty)) => initial(ex, ty, &[], None, None, None, None).unwrap_or_default(),
+            None => Value::Undefined,
+        };
+        pfields.push((p.clone(), v));
+    }
+    let main = spec.desc.attributes.iter().find(|a| a.main);
+    let mut standard: Vec<(&str, Value)> = Vec::new();
+    let mut key = params.key.clone();
+    match main.map(|a| a.ty.kind()) {
+        Some(form_model::TypeKind::Other(t)) => {
+            if let Some((kind, "Object", name)) = applied(&t) {
+                let mut empty = Value::Undefined;
+                if kind.is_reference() {
+                    let m = manager(ex, kind, name)?;
+                    empty = ex.call_method(&m, "ПустаяСсылка", &mut [], true)?;
+                    if key.is_none() {
+                        key = Some(empty.clone());
+                    }
+                }
+                standard.extend([
+                    ("Ключ", Value::Undefined),
+                    ("ЗначениеКопирования", empty),
+                    ("ЗначенияЗаполнения", Value::Undefined),
+                    ("Основание", Value::Undefined),
+                ]);
+            }
+        }
+        Some(form_model::TypeKind::DynamicList) => {
+            let filter = ex.construct_by_name("Структура", &mut [])?;
+            standard.extend([
+                ("РежимВыбора", Value::Bool(false)),
+                ("ЗакрыватьПриВыборе", Value::Bool(true)),
+                ("МножественныйВыбор", Value::Bool(false)),
+                ("ТекущаяСтрока", Value::Undefined),
+                ("Отбор", filter),
+            ]);
+        }
+        _ => {}
+    }
+    for (std_name, v) in standard {
+        if !pfields
+            .iter()
+            .any(|(n, _)| fold_name(n) == fold_name(std_name))
+        {
+            pfields.push((std_name.to_string(), v));
+        }
+    }
+    let key_param = key.map(|k| ("Ключ".to_string(), k));
+    for (n, v) in params.params.iter().chain(key_param.iter()) {
+        if let Some(f) = pfields
+            .iter_mut()
+            .find(|(x, _)| fold_name(x) == fold_name(n))
+        {
+            f.1 = v.clone();
+        } else {
+            pfields.push((n.clone(), v.clone()));
+        }
+    }
+    let parameters = Value::Object(data::new_struct(pfields, None));
+    let lists = |name: &str| {
+        spec.desc
+            .attributes
+            .iter()
+            .any(|a| a.name == name && a.ty.kind() == form_model::TypeKind::DynamicList)
+    };
+    let items = Value::Object(items::all_items(
+        &spec.desc.items,
+        spec.desc.auto_command_bar.as_ref(),
+        &lists,
+    ));
+    let title = spec.desc.title.as_ref().and_then(|t| t.any()).unwrap_or("");
+    let uuid = match &params.uuid {
+        Some(u) => ex.construct_by_name(
+            "УникальныйИдентификатор",
+            &mut [Arg::Val(Value::from(u.as_str()))],
+        )?,
+        None => ex.construct_by_name("УникальныйИдентификатор", &mut [])?,
+    };
+    let form = ServerFormObject::new(attrs, items, parameters, title, uuid);
+    form.set_date_parts(
+        spec.desc
+            .attributes
+            .iter()
+            .filter_map(|a| match a.ty.date {
+                Some(p @ (form_model::DateParts::Date | form_model::DateParts::Time)) => {
+                    Some((a.name.clone(), p))
+                }
+                _ => None,
+            })
+            .collect(),
+    );
+    let Some(module) = &spec.module else {
+        return Ok(OpenOutcome::Opened(ServerForm {
+            form,
+            instance: None,
+        }));
+    };
+    let inst = ex.instantiate(module, ModuleContext::Form(form.clone()))?;
+    if let Some(h) = spec.handler("OnCreateAtServer") {
+        let out = call_handler(ex, &inst, h, vec![Value::Bool(false), Value::Bool(true)])?;
+        if matches!(out.first(), Some(Value::Bool(true))) {
+            return Ok(OpenOutcome::Cancelled);
+        }
+    }
+    let existing = params
+        .key
+        .as_ref()
+        .is_some_and(|k| !matches!(k, Value::Undefined));
+    if existing && let Some(h) = spec.handler("OnReadAtServer") {
+        let current = match &main_object {
+            Some(v) => data::from_form(ex, v)?.unwrap_or_default(),
+            None => Value::Undefined,
+        };
+        call_handler(ex, &inst, h, vec![current])?;
+    }
+    Ok(OpenOutcome::Opened(ServerForm {
+        form,
+        instance: Some(inst),
+    }))
+}
+
+pub enum WriteOutcome {
+    Written(Value),
+    NotFilled,
+    Cancelled,
+}
+
+pub struct WriteEvents<'a> {
+    pub events: &'a [(String, String)],
+}
+
+impl WriteEvents<'_> {
+    fn handler(&self, event: &str) -> Option<&str> {
+        self.events
+            .iter()
+            .find(|(e, _)| e == event)
+            .map(|(_, h)| h.as_str())
+    }
+}
+
+fn timed_now(ex: &mut Execution, object: &Value) -> Result<(), Exception> {
+    if !matches!(
+        ex.call_method(object, "ЭтоНовый", &mut [], true)?,
+        Value::Bool(true)
+    ) {
+        return Ok(());
+    }
+    let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
+    let day = ex.call_global("НачалоДня", &mut [Arg::Val(now.clone())])?;
+    if let (Value::Date(date), Value::Date(day)) = (ex.get_member(object, "Дата")?, day)
+        && date == day
+    {
+        ex.set_member(object, "Дата", now)?;
+    }
+    Ok(())
+}
+
+impl ServerForm {
+    pub fn write(
+        &self,
+        ex: &mut Execution,
+        main: &str,
+        mode: Option<&str>,
+        ev: &WriteEvents,
+    ) -> Result<WriteOutcome, Exception> {
+        let data = self.form.attribute(main).unwrap_or_default();
+        let object = data::from_form(ex, &data)?.unwrap_or_default();
+        if mode.is_some() {
+            timed_now(ex, &object)?;
+        }
+        let inst = self.instance.clone();
+        let checked = mode.is_none_or(|m| m == "Posting");
+        let mut filled = !checked
+            || matches!(
+                ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
+                Value::Bool(true)
+            );
+        if checked && let (Some(inst), Some(h)) = (&inst, ev.handler("FillCheckProcessingAtServer"))
+        {
+            let checked = ex.construct_by_name("Массив", &mut [])?;
+            let out = call_handler(ex, inst, h, vec![Value::Bool(false), checked])?;
+            if matches!(out.first(), Some(Value::Bool(true))) {
+                filled = false;
+            }
+        }
+        if !filled {
+            return Ok(WriteOutcome::NotFilled);
+        }
+        let params = ex.construct_by_name("Структура", &mut [])?;
+        let doc_mode = match mode {
+            Some(m) => {
+                let name = match m {
+                    "Posting" => "Проведение",
+                    "UndoPosting" => "ОтменаПроведения",
+                    _ => "Запись",
+                };
+                let v = bsl_stdlib::api::system_enum_value("РежимЗаписиДокумента", name)
+                    .ok_or_else(|| {
+                        ex.error(bsl_vm::HostError::text(
+                            "Нет значения РежимЗаписиДокумента",
+                            "no value of DocumentWriteMode",
+                        ))
+                    })?;
+                ex.call_method(
+                    &params,
+                    "Вставить",
+                    &mut [Arg::Val(Value::from("РежимЗаписи")), Arg::Val(v.clone())],
+                    false,
+                )?;
+                Some(v)
+            }
+            None => None,
+        };
+        if let (Some(inst), Some(h)) = (&inst, ev.handler("BeforeWriteAtServer")) {
+            let out = call_handler(
+                ex,
+                inst,
+                h,
+                vec![Value::Bool(false), object.clone(), params.clone()],
+            )?;
+            if matches!(out.first(), Some(Value::Bool(true))) {
+                return Ok(WriteOutcome::Cancelled);
+            }
+        }
+        match doc_mode {
+            Some(m) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
+            None => ex.call_method(&object, "Записать", &mut [], false)?,
+        };
+        if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {
+            let out = call_handler(
+                ex,
+                inst,
+                h,
+                vec![Value::Bool(false), object.clone(), params.clone()],
+            )?;
+            if matches!(out.first(), Some(Value::Bool(true))) {
+                return Ok(WriteOutcome::Cancelled);
+            }
+        }
+        data::fill_form(ex, &object, &data)?;
+        if let (Some(inst), Some(h)) = (&inst, ev.handler("AfterWriteAtServer")) {
+            call_handler(ex, inst, h, vec![object.clone(), params])?;
+        }
+        Ok(WriteOutcome::Written(object))
+    }
+
+    pub fn call(
+        &self,
+        ex: &mut Execution,
+        method: &str,
+        args: &mut [Arg],
+    ) -> Result<Value, Exception> {
+        match &self.instance {
+            Some(inst) => ex.call(inst, method, args),
+            None => ex.call_global(method, args),
+        }
+    }
+}

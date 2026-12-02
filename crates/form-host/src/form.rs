@@ -1,0 +1,424 @@
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use bsl_prim::Str;
+use bsl_vm::{
+    Arg, CallError, CallResult, Execution, HostError, HostObject, MemberId, MemberKind, TypeId,
+    Value,
+};
+use platform_catalog::TypeIdx;
+
+use crate::args;
+use crate::data;
+use crate::names::{member_ru, own, own_index, refuse, same, type_idx};
+
+pub(crate) const FORM: &str = "ФормаКлиентскогоПриложения";
+const MODIFIED: &str = "Модифицированность";
+
+pub struct ServerFormObject {
+    t: TypeIdx,
+    attrs: RefCell<Vec<(String, Value)>>,
+    items: Value,
+    params: Value,
+    props: RefCell<Vec<(String, Value)>>,
+    dates: RefCell<Vec<(String, form_model::DateParts)>>,
+    changed: RefCell<AttributeChanges>,
+    main_changed: std::cell::Cell<bool>,
+}
+
+#[derive(Clone)]
+pub struct AddedAttribute {
+    pub name: String,
+    pub types: Value,
+    pub stored: bool,
+}
+
+#[derive(Default)]
+pub struct AttributeChanges {
+    pub added: Vec<AddedAttribute>,
+    pub removed: Vec<String>,
+}
+
+impl ServerFormObject {
+    pub(crate) fn fo_params(&self) -> Value {
+        self.prop("ПараметрыФункциональныхОпцийФормы")
+            .unwrap_or(Value::Undefined)
+    }
+
+    pub(crate) fn set_fo_params(&self, v: Value) {
+        self.put_prop("ПараметрыФункциональныхОпцийФормы", v);
+    }
+
+    pub(crate) fn set_date_parts(&self, dates: Vec<(String, form_model::DateParts)>) {
+        *self.dates.borrow_mut() = dates;
+    }
+
+    fn fit_date(&self, name: &str, d: bsl_prim::BslDate) -> bsl_prim::BslDate {
+        let parts = self
+            .dates
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, name))
+            .map(|(_, p)| *p);
+        let p = d.parts();
+        let fitted = match parts {
+            Some(form_model::DateParts::Date) => {
+                bsl_prim::BslDate::from_parts(p.year, p.month, p.day, 0, 0, 0)
+            }
+            Some(form_model::DateParts::Time) => {
+                bsl_prim::BslDate::from_parts(1, 1, 1, p.hour, p.minute, p.second)
+            }
+            _ => None,
+        };
+        fitted.unwrap_or(d)
+    }
+
+    pub(crate) fn new(
+        attrs: Vec<(String, Value)>,
+        items: Value,
+        params: Value,
+        title: &str,
+        uuid: Value,
+    ) -> Rc<ServerFormObject> {
+        Rc::new(ServerFormObject {
+            t: type_idx(FORM),
+            attrs: RefCell::new(attrs),
+            dates: RefCell::new(Vec::new()),
+            changed: RefCell::new(AttributeChanges::default()),
+            main_changed: std::cell::Cell::new(false),
+            items,
+            params,
+            props: RefCell::new(vec![
+                ("Заголовок".into(), Value::from(title)),
+                ("ТолькоПросмотр".into(), Value::Bool(false)),
+                ("КлючУникальности".into(), Value::Undefined),
+                ("ВладелецФормы".into(), Value::Undefined),
+                ("ЗакрыватьПриВыборе".into(), Value::Bool(true)),
+                ("ЗакрыватьПриЗакрытииВладельца".into(), Value::Bool(false)),
+                ("УникальныйИдентификатор".into(), uuid),
+            ]),
+        })
+    }
+
+    pub(crate) fn main_changed(&self, written: bool) {
+        self.main_changed.set(!written);
+    }
+
+    pub fn attribute(&self, name: &str) -> Option<Value> {
+        self.attrs
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, name))
+            .map(|(_, v)| v.clone())
+    }
+
+    pub fn set_attribute(&self, name: &str, v: Value) -> bool {
+        let mut attrs = self.attrs.borrow_mut();
+        match attrs.iter_mut().find(|(n, _)| same(n, name)) {
+            Some((_, slot)) => {
+                let old = std::mem::replace(slot, v);
+                drop(attrs);
+                drop(old);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn attribute_changes(&self) -> std::cell::Ref<'_, AttributeChanges> {
+        self.changed.borrow()
+    }
+
+    fn change_attributes(
+        &self,
+        ex: &mut Execution,
+        added: &Value,
+        removed: &Value,
+    ) -> CallResult<()> {
+        for v in array_values(ex, added)? {
+            let Some(a) = crate::attribute::RecordObject::form_attribute(&v) else {
+                return Err(HostError::text(
+                    "Неверный тип параметра (1)",
+                    "Invalid parameter type (1)",
+                )
+                .into());
+            };
+            if !a.path().is_empty() {
+                return Err(HostError::not_implemented(
+                    "ИзменитьРеквизиты",
+                    &format!("{}.{}", a.path(), a.name()),
+                )
+                .into());
+            }
+            let name = a.name();
+            if self.attribute(&name).is_some() {
+                return Err(HostError::text(
+                    &format!("Неуникальное имя реквизита формы ({name})"),
+                    &format!("The name of the form attribute is not unique ({name})"),
+                )
+                .into());
+            }
+            let types = a.types();
+            let value = default_of(ex, &types)?;
+            self.attrs.borrow_mut().push((name.clone(), value));
+            self.changed.borrow_mut().added.push(AddedAttribute {
+                name,
+                types,
+                stored: a.stored(),
+            });
+        }
+        for v in array_values(ex, removed)? {
+            let name = match v {
+                Value::String(s) => s.to_string_lossy(),
+                _ => {
+                    return Err(HostError::text(
+                        "Неверный тип параметра (2)",
+                        "Invalid parameter type (2)",
+                    )
+                    .into());
+                }
+            };
+            let mut attrs = self.attrs.borrow_mut();
+            let Some(i) = attrs.iter().position(|(n, _)| same(n, &name)) else {
+                drop(attrs);
+                return Err(no_attribute(&name));
+            };
+            let old = attrs.remove(i);
+            drop(attrs);
+            drop(old);
+            let mut changed = self.changed.borrow_mut();
+            match changed.added.iter().position(|a| same(&a.name, &name)) {
+                Some(j) => {
+                    changed.added.remove(j);
+                }
+                None => changed.removed.push(name),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn attribute_names(&self) -> Vec<String> {
+        self.attrs.borrow().iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    pub fn items(&self) -> &Value {
+        &self.items
+    }
+
+    fn put_attr(&self, name: &str, v: Value) -> bool {
+        let mut a = self.attrs.borrow_mut();
+        let old = a
+            .iter_mut()
+            .find(|(n, _)| same(n, name))
+            .map(|x| std::mem::replace(&mut x.1, v));
+        drop(a);
+        let found = old.is_some();
+        drop(old);
+        found
+    }
+
+    fn put_prop(&self, name: &str, v: Value) {
+        let mut props = self.props.borrow_mut();
+        let old = match props.iter_mut().find(|(n, _)| same(n, name)) {
+            Some(p) => Some(std::mem::replace(&mut p.1, v)),
+            None => {
+                props.push((name.to_string(), v));
+                None
+            }
+        };
+        drop(props);
+        drop(old);
+    }
+
+    pub(crate) fn title_now(&self) -> String {
+        match self.prop("Заголовок") {
+            Some(Value::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        }
+    }
+
+    fn prop(&self, name: &str) -> Option<Value> {
+        self.props
+            .borrow()
+            .iter()
+            .find(|(n, _)| same(n, name))
+            .map(|(_, v)| v.clone())
+    }
+}
+
+fn array_values(ex: &mut Execution, v: &Value) -> Result<Vec<Value>, CallError> {
+    if matches!(v, Value::Undefined) {
+        return Ok(Vec::new());
+    }
+    let n = match ex.call_method(v, "Количество", &mut [], true)? {
+        Value::Number(n) => n.to_i64().unwrap_or(0),
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    for i in 0..n {
+        out.push(ex.call_method(v, "Получить", &mut [Arg::Val(Value::from(i))], true)?);
+    }
+    Ok(out)
+}
+
+fn default_of(ex: &mut Execution, types: &Value) -> Result<Value, CallError> {
+    if matches!(types, Value::Undefined) {
+        return Ok(Value::Undefined);
+    }
+    Ok(ex.call_method(
+        types,
+        "ПривестиЗначение",
+        &mut [Arg::Val(Value::Undefined)],
+        true,
+    )?)
+}
+
+fn no_attribute(name: &str) -> CallError {
+    HostError::text(
+        &format!("Реквизит формы не найден ({name})"),
+        &format!("Form attribute not found ({name})"),
+    )
+    .into()
+}
+
+impl HostObject for ServerFormObject {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.t)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        self.attrs
+            .borrow()
+            .iter()
+            .position(|(n, _)| same(n, name))
+            .and_then(own)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        own_index(m).map(|_| MemberKind::Property {
+            readable: true,
+            writable: true,
+        })
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if let Some(i) = own_index(m) {
+            return self
+                .attrs
+                .borrow()
+                .get(i)
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| refuse(self.t, m).into());
+        }
+        match member_ru(self.t, m).unwrap_or("") {
+            "Элементы" => Ok(self.items.clone()),
+            "Параметры" => Ok(self.params.clone()),
+            MODIFIED => {
+                Err(HostError::not_implemented(FORM, "Модифицированность (на сервере)").into())
+            }
+            name => self.prop(name).ok_or_else(|| refuse(self.t, m).into()),
+        }
+    }
+    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        if let Some(i) = own_index(m) {
+            let mut a = self.attrs.borrow_mut();
+            let v = match (a.get(i), v) {
+                (Some((name, _)), Value::Date(d)) => Value::Date(self.fit_date(name, d)),
+                (_, v) => v,
+            };
+            let old = a.get_mut(i).map(|x| std::mem::replace(&mut x.1, v));
+            drop(a);
+            drop(old);
+            return Ok(());
+        }
+        let Some(name) = member_ru(self.t, m) else {
+            return Err(refuse(self.t, m).into());
+        };
+        if name == MODIFIED {
+            return match v {
+                Value::Bool(false) if !self.main_changed.get() => Ok(()),
+                _ => {
+                    Err(HostError::not_implemented(FORM, "Модифицированность (на сервере)").into())
+                }
+            };
+        }
+        let mut props = self.props.borrow_mut();
+        let old = match props.iter_mut().find(|(n, _)| same(n, name)) {
+            Some(p) => Some(std::mem::replace(&mut p.1, v)),
+            None => {
+                props.push((name.to_string(), v));
+                None
+            }
+        };
+        drop(props);
+        drop(old);
+        Ok(())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match member_ru(self.t, m).unwrap_or("") {
+            "ИзменитьРеквизиты" => {
+                let added = args::value(ex, args, 0)?;
+                let removed = args::value(ex, args, 1)?;
+                self.change_attributes(ex, &added, &removed)?;
+                Ok(Value::Undefined)
+            }
+            "РеквизитФормыВЗначение" => {
+                let name = args::text(ex, args, 0)?;
+                let v = self.attribute(&name).ok_or_else(|| no_attribute(&name))?;
+                match data::from_form(ex, &v)? {
+                    Some(v) => Ok(v),
+                    None => Ok(v),
+                }
+            }
+            "ЗначениеВРеквизитФормы" => {
+                let v = args::value(ex, args, 0)?;
+                let name = args::text(ex, args, 1)?;
+                let old = self.attribute(&name).ok_or_else(|| no_attribute(&name))?;
+                if !data::fill_form(ex, &v, &old)? {
+                    let made = data::to_form(ex, &v)?;
+                    self.put_attr(&name, made);
+                }
+                Ok(Value::Undefined)
+            }
+            "УстановитьПараметрыФункциональныхОпцийФормы" =>
+            {
+                let v = args::value(ex, args, 0)?;
+                self.put_prop("ПараметрыФункциональныхОпцийФормы", v);
+                Ok(Value::Undefined)
+            }
+            "ПолучитьПараметрыФункциональныхОпцийФормы" => {
+                match self.prop("ПараметрыФункциональныхОпцийФормы")
+                {
+                    Some(v) => Ok(v),
+                    None => Ok(ex.construct_by_name("Структура", &mut [])?),
+                }
+            }
+            _ => Err(refuse(self.t, m).into()),
+        }
+    }
+    fn index_get(&self, _ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let name = match key {
+            Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        self.attribute(&name).ok_or_else(|| no_attribute(&name))
+    }
+    fn index_set(&self, _ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let name = match key {
+            Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        if self.put_attr(&name, v) {
+            Ok(())
+        } else {
+            Err(no_attribute(&name))
+        }
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(match self.prop("Заголовок") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        })
+    }
+}

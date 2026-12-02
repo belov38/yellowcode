@@ -763,22 +763,8 @@ fn change_keys(
     Ok(keys)
 }
 
-fn fill_check(
-    ex: &mut Execution,
-    plan: &Plan<'_>,
-    filter: &Filter,
-    rec: &Record,
-    line: usize,
-) -> CallResult<()> {
+fn fill_check(ex: &mut Execution, plan: &Plan<'_>, rec: &Record, line: usize) -> CallResult<()> {
     for &col in &plan.dims {
-        if !plan.core.by_manager.get()
-            && filter
-                .items
-                .iter()
-                .any(|item| item.col == col && item.used_value().is_some())
-        {
-            continue;
-        }
         let Some(f) = plan
             .core
             .field(plan.cols.get(col).ok_or_else(|| internal("a column"))?)
@@ -816,7 +802,7 @@ fn rows_of(
     for (i, rec) in records.iter().enumerate() {
         ex.charge(1)?;
         if !loading && !rec.read.get() {
-            fill_check(ex, plan, filter, rec, i + 1)?;
+            fill_check(ex, plan, rec, i + 1)?;
         }
         if plan.periodic
             && let Some(&col) = plan.dims.first()

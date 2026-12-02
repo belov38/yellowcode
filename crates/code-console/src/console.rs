@@ -160,6 +160,7 @@ impl CodeConsole {
                     ib.extension_model_refusal(),
                     ib.warnings().contains(&infobase::Warning::Extensions),
                 ),
+                templates: Some(Arc::new(BaseTemplates(ib.template_reader()))),
                 ..AppOptions::default()
             },
         })
@@ -453,5 +454,17 @@ impl CodeConsole {
             computer: COMPUTER.to_string(),
             started_at: self.env.now_utc(),
         }
+    }
+}
+
+struct BaseTemplates(infobase::templates::TemplateReader);
+
+impl appobj::TemplateSource for BaseTemplates {
+    fn read(
+        &self,
+        id: appobj::TemplateId,
+        common: bool,
+    ) -> Result<Option<memory_budget::Charged<appobj::ConfigTemplate>>, String> {
+        self.0.read(id, common).map_err(|e| e.to_string())
     }
 }

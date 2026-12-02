@@ -655,6 +655,7 @@ dependencies = [
  "bsl-vm",
  "evlog",
  "infobase",
+ "memory-budget",
  "onecd",
  "platform-catalog",
  "serde",
@@ -1243,6 +1244,31 @@ name = "foreign-types-shared"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
+
+[[package]]
+name = "form-host"
+version = "0.1.0"
+dependencies = [
+ "appobj",
+ "brace",
+ "bsl-compiler",
+ "bsl-prim",
+ "bsl-stdlib",
+ "bsl-syntax",
+ "bsl-vm",
+ "dcs-objects",
+ "form-model",
+ "ibschema",
+ "md-model",
+ "mdconf",
+ "onec-client",
+ "platform-catalog",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
+ "yellowcode-core",
+]
 
 [[package]]
 name = "form-layout"
@@ -2909,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.36"
+version = "0.1.0-alpha.37"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -6038,6 +6064,7 @@ dependencies = [
  "bsl-stdlib",
  "bsl-vm",
  "evlog",
+ "form-host",
  "ibschema",
  "icu46-sys",
  "md-model",

@@ -447,6 +447,28 @@ impl RuntimeProcess {
         self.call_as(context, handle, Principal::Session, None, Reuse::Keep, run)
     }
 
+    pub fn interface_language(&self) -> bsl_vm::Lang {
+        self.config.env.interface_language()
+    }
+
+    pub fn client_call_in<T: Send>(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+        lang: Option<bsl_vm::Lang>,
+        run: impl FnOnce(&Application, &mut Execution) -> Result<T, ProcessError>,
+    ) -> Result<T, ProcessError> {
+        self.call_as_in(
+            context,
+            handle,
+            Principal::Session,
+            None,
+            Reuse::Keep,
+            lang,
+            run,
+        )
+    }
+
     pub fn close_client_session(
         &self,
         context: &NativeContext,
@@ -467,6 +489,20 @@ impl RuntimeProcess {
         principal: Principal<'_>,
         target: Option<RightTarget<'_>>,
         reuse: Reuse,
+        run: impl FnOnce(&Application, &mut Execution) -> Result<T, ProcessError>,
+    ) -> Result<T, ProcessError> {
+        self.call_as_in(context, handle, principal, target, reuse, None, run)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_as_in<T: Send>(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+        principal: Principal<'_>,
+        target: Option<RightTarget<'_>>,
+        reuse: Reuse,
+        lang: Option<bsl_vm::Lang>,
         run: impl FnOnce(&Application, &mut Execution) -> Result<T, ProcessError>,
     ) -> Result<T, ProcessError> {
         let login = match principal {
@@ -507,10 +543,16 @@ impl RuntimeProcess {
         };
         let mut execution = None;
         let result = catch_unwind(AssertUnwindSafe(|| {
-            execution = Some(
-                self.runtime
-                    .execution(self.config.env.clone(), self.config.exec.clone()),
-            );
+            let env = match lang {
+                Some(lang) if lang != self.config.env.interface_language() => {
+                    Arc::new(ErrorLanguage {
+                        inner: self.config.env.clone(),
+                        lang,
+                    }) as Arc<dyn SessionEnv>
+                }
+                _ => self.config.env.clone(),
+            };
+            execution = Some(self.runtime.execution(env, self.config.exec.clone()));
             let ex = execution.as_mut().ok_or(ProcessError::Internal)?;
             self.app.begin_call(
                 ex,
@@ -569,16 +611,52 @@ impl RuntimeProcess {
     ) -> Result<crate::service::ResponseData, crate::service::ServiceError> {
         self.services.service(&request.path)?;
         self.admit(context, credentials)?;
-        let route = self.services.route(&request.method, &request.path)?;
-        self.call(
+        self.service_call_as(
             context,
             handle,
-            credentials,
-            HttpMethod {
+            Principal::Login(credentials),
+            reuse,
+            request,
+        )
+    }
+
+    pub fn service_call_in_session(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+        reuse: Reuse,
+        request: &crate::service::RequestData,
+    ) -> Result<crate::service::ResponseData, crate::service::ServiceError> {
+        self.services.service(&request.path)?;
+        self.admit_context(context)?;
+        self.service_call_as(context, handle, Principal::Session, reuse, request)
+    }
+
+    pub fn http_service(
+        &self,
+        path: &str,
+    ) -> Result<&crate::service::ServiceDef, crate::service::RouteError> {
+        self.services.service(path)
+    }
+
+    fn service_call_as(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+        principal: Principal<'_>,
+        reuse: Reuse,
+        request: &crate::service::RequestData,
+    ) -> Result<crate::service::ResponseData, crate::service::ServiceError> {
+        let route = self.services.route(&request.method, &request.path)?;
+        self.call_as(
+            context,
+            handle,
+            principal,
+            Some(RightTarget::HttpMethod {
                 service: route.service.id,
                 template: &route.template.name,
                 method: &route.method.name,
-            },
+            }),
             reuse,
             |app, ex| {
                 let input = crate::service::objects::request(
@@ -982,5 +1060,49 @@ impl SessionHooks for SessionEvents<'_> {
             });
         }
         Ok(())
+    }
+}
+
+struct ErrorLanguage {
+    inner: Arc<dyn SessionEnv>,
+    lang: bsl_vm::Lang,
+}
+
+impl SessionEnv for ErrorLanguage {
+    fn reuse_clock(&self) -> Duration {
+        self.inner.reuse_clock()
+    }
+    fn locale(&self) -> &str {
+        self.inner.locale()
+    }
+    fn ib_locale(&self) -> &str {
+        self.inner.ib_locale()
+    }
+    fn collation(&self) -> &dyn bsl_vm::Collation {
+        self.inner.collation()
+    }
+    fn interface_language(&self) -> bsl_vm::Lang {
+        self.lang
+    }
+    fn presentation_language(&self) -> bsl_vm::Lang {
+        self.inner.presentation_language()
+    }
+    fn config_language(&self) -> &str {
+        self.inner.config_language()
+    }
+    fn ib_regional_settings(&self) -> Option<Arc<bsl_vm::IbRegionalSettings>> {
+        self.inner.ib_regional_settings()
+    }
+    fn time_zone(&self) -> &str {
+        self.inner.time_zone()
+    }
+    fn now_utc(&self) -> bsl_vm::BslDate {
+        self.inner.now_utc()
+    }
+    fn compat(&self) -> bsl_vm::CompatMode {
+        self.inner.compat()
+    }
+    fn code_pages(&self) -> [&str; 3] {
+        self.inner.code_pages()
     }
 }

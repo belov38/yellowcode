@@ -136,7 +136,7 @@ impl UsersManager {
 
     fn list(&self, ex: &mut Execution) -> CallResult<Value> {
         let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
-        if user.no_users && self.app.users().is_none() {
+        if user.no_users && self.app.users().is_none_or(|u| u.cards().next().is_none()) {
             return Ok(bsl_stdlib::new_array(Vec::new()));
         }
         let users = (!user.no_users).then(|| self.app.users()).flatten();

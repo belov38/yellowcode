@@ -44,6 +44,8 @@ pub struct AppOptions {
     pub event_log_level: Option<u32>,
     pub extension_model: ExtensionModel,
     pub templates: Option<Arc<dyn crate::TemplateSource>>,
+    pub platform_type: Option<String>,
+    pub computer_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,6 +95,8 @@ impl Default for AppOptions {
             event_log_level: None,
             extension_model: ExtensionModel::Unknown,
             templates: None,
+            platform_type: None,
+            computer_name: None,
         }
     }
 }
@@ -577,10 +581,19 @@ impl Application {
 
     pub fn register(self: &Arc<Self>, reg: &mut bsl_vm::Registry) -> Result<()> {
         let query = Arc::new(crate::CallQueryProvider::new(self.clone())?);
+        let platform_type = self
+            .options
+            .platform_type
+            .clone()
+            .unwrap_or_else(|| crate::server_env::platform_type().to_string());
         bsl_stdlib::values::register_system_info(
             reg,
-            Some(Arc::new(|_, name| {
-                (name == "AppVariant").then(|| bsl_vm::Value::from(""))
+            Some(Arc::new(move |_, name| match name {
+                "AppVariant" => Some(bsl_vm::Value::from("")),
+                "PlatformType" => {
+                    bsl_stdlib::api::system_enum_value("ТипПлатформы", &platform_type)
+                }
+                _ => None,
             })),
         );
         let types = AppTypes::register_with(&self.model, reg, Some(Arc::downgrade(self)))?;
@@ -619,10 +632,11 @@ impl Application {
         crate::session_info::register(self, reg);
         crate::temp_storage::register(reg);
         crate::exclusive::register(self, reg);
-        crate::server_env::register(reg);
+        crate::server_env::register(self, reg);
         crate::separation_mode::register(self, reg);
         crate::txn_globals::register(self, reg);
         crate::event_log::register(self, reg);
+        crate::event_log_read::register(self, reg);
         crate::delete::register(self, reg);
         crate::data_lock::register(self, reg);
         crate::settings_storage::register(self, reg);

@@ -19,6 +19,7 @@ mod globals;
 mod json;
 mod mail;
 mod mail_message;
+mod notification;
 pub mod present;
 pub mod serial;
 mod session;
@@ -70,6 +71,7 @@ pub fn register(reg: &mut Registry) {
     json::register(reg);
     mail::register(reg);
     mail_message::register(reg);
+    notification::register(reg);
     serial::register(reg);
     fs::register(reg);
     text::register(reg);

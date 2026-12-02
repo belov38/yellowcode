@@ -462,6 +462,10 @@ impl SetCore {
     }
 }
 
+fn index_off_bound() -> HostError {
+    HostError::key(bsl_stdlib::bind::msg::INDEX_OFFBOUND)
+}
+
 pub(crate) fn off_bound() -> HostError {
     HostError::key(bsl_stdlib::bind::msg::RANGE)
 }
@@ -595,13 +599,13 @@ impl RecordSet {
         Ok(e)
     }
 
-    fn record_at(&self, i: &Value) -> CallResult<Value> {
+    fn record_at(&self, i: &Value, off: fn() -> HostError) -> CallResult<Value> {
         let Value::Number(n) = i else {
             return Err(crate::meta::type_mismatch(1).into());
         };
-        let i = usize::try_from(n.trunc_to_i64_saturating()).map_err(|_| off_bound())?;
+        let i = usize::try_from(n.trunc_to_i64_saturating()).map_err(|_| off())?;
         let st = self.state.borrow();
-        let r = st.records.get(i).ok_or_else(off_bound)?;
+        let r = st.records.get(i).ok_or_else(off)?;
         let r: ObjRef = r.clone();
         Ok(Value::Object(r))
     }
@@ -721,7 +725,7 @@ impl HostObject for RecordSet {
             Some((true, "Удалить", _)) => self.delete(ex, args),
             Some((true, "Получить", _)) => {
                 let i = arg_value(ex, args, 0)?;
-                self.record_at(&i)
+                self.record_at(&i, off_bound)
             }
             Some((true, "Очистить", _)) => {
                 self.state.borrow_mut().records.clear();
@@ -751,7 +755,7 @@ impl HostObject for RecordSet {
     }
 
     fn index_get(&self, _: &mut Execution, key: &Value) -> CallResult<Value> {
-        self.record_at(key)
+        self.record_at(key, index_off_bound)
     }
 
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
