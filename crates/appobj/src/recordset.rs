@@ -830,6 +830,41 @@ struct KeyField {
     value: Option<Value>,
 }
 
+pub(crate) fn empty_accum_key(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+) -> CallResult<Value> {
+    let ty = type_of(app, obj, Category::RecordKey)?;
+    let def = app.model().obj(obj);
+    let mut fields = Vec::with_capacity(2);
+    for (std, value) in [
+        (StdAttr::Recorder, Value::Undefined),
+        (StdAttr::LineNumber, Value::from(0i64)),
+    ] {
+        if let Some(f) = def.fields.iter().find(|f| f.std == Some(std)) {
+            fields.push(KeyField {
+                name: f.name.clone(),
+                value: Some(value),
+            });
+        }
+    }
+    read_budget::reserve(
+        ex,
+        fields.iter().fold(
+            read_budget::rc_size::<RecordKey>()
+                .saturating_add(read_budget::slots::<KeyField>(fields.capacity())),
+            |n, f| n.saturating_add(f.name.capacity() as u64),
+        ),
+    )?;
+    Ok(Value::Object(Rc::new(RecordKey {
+        app: app.clone(),
+        obj,
+        ty,
+        fields,
+    })))
+}
+
 pub(crate) struct RecordKey {
     app: Arc<Application>,
     obj: ObjId,

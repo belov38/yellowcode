@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use onec_client::body::{decode_bounded, deflate_compress, zstd_compress};
 pub use onec_client::cred::{self, cred_from_json, cred_json, server as cred_server};
@@ -13,8 +14,91 @@ pub use onec_client::xml::{XmlError, build_call_response, parse_call_request};
 pub use sha2::{Digest, Sha256};
 
 pub struct FileBase {
-    base: infobase::Infobase,
+    base: Arc<infobase::Infobase>,
     config: Arc<mdconf::Configuration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserRowError {
+    Busy,
+    Other(String),
+}
+
+impl std::fmt::Display for UserRowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UserRowError::Busy => f.write_str("the writer of the base is busy"),
+            UserRowError::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+pub type UserRowEdit<'a> = dyn FnMut(&[u8]) -> Option<(Vec<u8>, onecd::DateTime)> + 'a;
+
+pub trait UserRowWriter: Send + Sync {
+    fn rewrite(
+        &self,
+        id: &[u8; 16],
+        wait: Duration,
+        edit: &mut UserRowEdit<'_>,
+    ) -> Result<bool, UserRowError>;
+}
+
+#[derive(Clone)]
+pub struct UserRows(Arc<infobase::Infobase>);
+
+impl UserRows {
+    pub fn of(base: Arc<infobase::Infobase>) -> UserRows {
+        UserRows(base)
+    }
+}
+
+impl UserRowWriter for UserRows {
+    fn rewrite(
+        &self,
+        id: &[u8; 16],
+        wait: Duration,
+        edit: &mut UserRowEdit<'_>,
+    ) -> Result<bool, UserRowError> {
+        use ibschema::values::ColumnValue;
+        let other = |e: infobase::Error| UserRowError::Other(e.to_string());
+        let mut txn = self.0.service_write(wait).map_err(|e| match e {
+            infobase::Error::WriterBusy => UserRowError::Busy,
+            e => other(e),
+        })?;
+        let columns = txn.user_columns().map_err(other)?;
+        let at = |name: &str| {
+            columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| UserRowError::Other(format!("V8USERS has no column {name}")))
+        };
+        let (id_col, data_col, changed_col) = (at("ID")?, at("DATA")?, at("CHANGED")?);
+        for (slot, mut row) in txn.users().map_err(other)? {
+            if !matches!(row.get(id_col), Some(ColumnValue::Bytes(b)) if b.as_slice() == id) {
+                continue;
+            }
+            let Some(ColumnValue::Bytes(data)) = row.get(data_col) else {
+                return Err(UserRowError::Other(
+                    "V8USERS: DATA is not stored bytes".to_owned(),
+                ));
+            };
+            let Some((data, changed)) = edit(data) else {
+                return Ok(true);
+            };
+            for (col, value) in [
+                (data_col, ColumnValue::Bytes(data)),
+                (changed_col, ColumnValue::DateTime(changed)),
+            ] {
+                *row.get_mut(col)
+                    .ok_or_else(|| UserRowError::Other("V8USERS: a short row".to_owned()))? = value;
+            }
+            txn.update_user(slot, &row).map_err(other)?;
+            txn.commit().map_err(other)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 impl FileBase {
@@ -46,7 +130,10 @@ impl FileBase {
         let config = base
             .configuration()
             .ok_or_else(|| "the base has no configuration".to_owned())?;
-        Ok(FileBase { base, config })
+        Ok(FileBase {
+            base: Arc::new(base),
+            config,
+        })
     }
 
     pub fn store(&self) -> Arc<dyn ibschema::store::Store> {
@@ -55,6 +142,10 @@ impl FileBase {
 
     pub fn configuration(&self) -> Arc<mdconf::Configuration> {
         Arc::clone(&self.config)
+    }
+
+    pub fn user_rows(&self) -> UserRows {
+        UserRows(Arc::clone(&self.base))
     }
 
     pub fn database(&self) -> &onecd::Database {

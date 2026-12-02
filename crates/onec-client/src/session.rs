@@ -171,6 +171,13 @@ pub struct ReportOptions<'a> {
     pub poll: Option<Poll<'a>>,
     pub limits: SheetLimits,
     pub dcs: Option<DcsOptions<'a>>,
+    pub file: Option<SheetFileOptions<'a>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SheetFileOptions<'a> {
+    pub file_type: crate::sheetfile::SheetFileType,
+    pub attribute: Option<&'a str>,
 }
 
 impl<'a> ReportOptions<'a> {
@@ -186,6 +193,7 @@ impl<'a> ReportOptions<'a> {
             poll: None,
             limits,
             dcs: None,
+            file: None,
         }
     }
 }
@@ -216,6 +224,22 @@ pub struct PendingReport {
     details: bool,
     timeout: Option<std::time::Duration>,
     limits: SheetLimits,
+    file: Option<FileWanted>,
+}
+
+#[derive(Debug, Clone)]
+struct FileWanted {
+    file_type: crate::sheetfile::SheetFileType,
+    attribute: Option<String>,
+}
+
+impl From<SheetFileOptions<'_>> for FileWanted {
+    fn from(f: SheetFileOptions<'_>) -> Self {
+        FileWanted {
+            file_type: f.file_type,
+            attribute: f.attribute.map(str::to_string),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -228,6 +252,14 @@ impl PendingSlot {
 
     pub fn take(&self) -> Option<PendingReport> {
         self.0.lock().ok().and_then(|mut p| p.take())
+    }
+
+    fn set_file(&self, file: FileWanted) {
+        if let Ok(mut p) = self.0.lock()
+            && let Some(p) = p.as_mut()
+        {
+            p.file = Some(file);
+        }
     }
 }
 
@@ -263,6 +295,7 @@ pub struct ReportSheet {
     pub position: usize,
     pub sheet: Sheet,
     pub rows_asked: bool,
+    pub file: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -793,14 +826,16 @@ impl<R: RandomSource> Session<R> {
             .ok()
             .and_then(|a| cred::parse_cred_ans2(&a));
         let strong = c.strong || ans2.as_ref().is_some_and(|a| a.strong);
-        if let Some(a) = ans2.as_ref().filter(|a| a.hash_type != 0) {
+        let (hash_type, salt) = ans2
+            .as_ref()
+            .map_or((0, &[][..]), |a| (a.hash_type, a.salt.as_slice()));
+        let Some(algorithm) = cred::hash_algorithm(hash_type) else {
             return Err(SessionError::Protocol(format!(
-                "the password of the user is stored by the hash algorithm {} (not SHA-1): \
-                 the login of such a user is not supported yet",
-                a.hash_type
+                "the password of the user is stored by the hash algorithm {hash_type} \
+                 (not SHA-1, SHA-256, SHA-512 or PBKDF2): the login of such a user is not supported"
             )));
-        }
-        let key = cred::pwkey(c.password, strong);
+        };
+        let key = cred::login_key(c.password, strong, algorithm, salt);
 
         let rc: [u8; 32] = self.rand()?;
         let pad3: [u8; 16] = self.rand()?;
@@ -1629,6 +1664,24 @@ impl<R: RandomSource> Session<R> {
         })
     }
 
+    fn write_sheet_file(
+        &mut self,
+        form: &OpenedForm,
+        attributes: &[FormAttribute],
+        sheets: &mut [ReportSheet],
+        file: &FileWanted,
+    ) -> Result<(), SessionError> {
+        let [i] = writable(attributes, sheets, file.attribute.as_deref())[..] else {
+            return Ok(());
+        };
+        let Some(one) = sheets.get_mut(i) else {
+            return Ok(());
+        };
+        one.file =
+            Some(self.sheet_file((&form.remote_key, &form.fid), one.position, file.file_type)?);
+        Ok(())
+    }
+
     pub fn run_report(&mut self, opts: ReportOptions) -> Result<ReportView, SessionError> {
         let init = match opts.init {
             Some((call, params)) => Some(self.start_call(call, params)?),
@@ -1682,10 +1735,14 @@ impl<R: RandomSource> Session<R> {
                 }
             }
         }
-        let outcome = self.report_of(&form, &body, &pro, &roles, opts);
+        let file = opts.file;
+        let mut outcome = self.report_of(&form, &body, &pro, &roles, opts);
         if let Ok(parts) = &outcome
-            && parts.pending.is_some()
+            && let Some(slot) = &parts.pending
         {
+            if let Some(f) = file {
+                slot.set_file(f.into());
+            }
             let parts = outcome?;
             return Ok(ReportView {
                 form,
@@ -1700,6 +1757,12 @@ impl<R: RandomSource> Session<R> {
                 recipe: None,
                 pending: parts.pending,
             });
+        }
+        if let (Ok(parts), Some(f)) = (&mut outcome, file)
+            && let Err(e) =
+                self.write_sheet_file(&form, &parts.attributes, &mut parts.sheets, &f.into())
+        {
+            outcome = Err(e);
         }
         let closed = self.close_form(&form.fid);
         let parts = outcome?;
@@ -1727,7 +1790,13 @@ impl<R: RandomSource> Session<R> {
         let form = pending.run.opened_form().clone();
         let mut warnings = std::mem::take(&mut view.warnings);
         warnings.extend(pending.run.view().warnings.iter().cloned());
-        let outcome = self.recipe_calls(&form, pending, warnings);
+        let file = pending.file.clone();
+        let mut outcome = self.recipe_calls(&form, pending, warnings);
+        if let (Ok(parts), Some(f)) = (&mut outcome, &file)
+            && let Err(e) = self.write_sheet_file(&form, &view.attributes, &mut parts.sheets, f)
+        {
+            outcome = Err(e);
+        }
         let closed = self.close_form(&form.fid);
         let parts = outcome?;
         closed?;
@@ -1747,7 +1816,8 @@ impl<R: RandomSource> Session<R> {
         pending: PendingReport,
         run: &crate::formcall::FormRun,
     ) -> Result<ReportView, SessionError> {
-        let fid = run.opened_form().fid.clone();
+        let form = run.opened_form().clone();
+        let fid = form.fid.clone();
         let outcome = (|| {
             let mut sheets: Vec<ReportSheet> = Vec::new();
             for answer in run.sheet_answers() {
@@ -1762,6 +1832,9 @@ impl<R: RandomSource> Session<R> {
                 return Err(SessionError::from(ReportError::ClientNoDocument {
                     states: run.states().to_vec(),
                 }));
+            }
+            if let Some(f) = &pending.file {
+                self.write_sheet_file(&form, &view.attributes, &mut sheets, f)?;
             }
             Ok(sheets)
         })();
@@ -2061,6 +2134,7 @@ impl<R: RandomSource> Session<R> {
             details: d.details,
             timeout: d.timeout,
             limits,
+            file: None,
         };
         if d.client {
             return Ok(ReportParts {
@@ -2482,6 +2556,7 @@ impl<R: RandomSource> Session<R> {
                 position: c.position,
                 sheet,
                 rows_asked,
+                file: None,
             });
         }
         Ok(sheets)
@@ -2589,6 +2664,18 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+pub fn login_query_paper(
+    cln_pid: u32,
+    cln_id: &str,
+    nm: &str,
+    paper: crate::sheetfile::Paper,
+) -> String {
+    let (name, width, height) = paper.size();
+    format!(
+        "vl=ru_RU&version={VERSION}&clnPid={cln_pid}&nm={nm}&dpps={name}&dppw={width}&dpph={height}&ni=1980582150&dppx=600&dppy=600&screenwidthcharunits=936&clnId={cln_id}"
+    )
+}
+
 pub fn login_query(cln_pid: u32, cln_id: &str, nm: &str) -> String {
     format!(
         "vl=ru_RU&version={VERSION}&clnPid={cln_pid}&nm={nm}&dpps=Letter&ni=1980582150&dppx=600&dppy=600&dpph=2794&screenwidthcharunits=936&clnId={cln_id}"
@@ -2631,3 +2718,18 @@ pub fn client_nm() -> String {
 }
 
 const START_INFO_BODY: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:d1p1=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"d1p1:FixedArray\"><d1p1:Value xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xsi:type=\"app:ClientDisplayInformation\" x=\"1024\" y=\"768\" dpi=\"96\"/></request>";
+
+pub fn writable(
+    attributes: &[FormAttribute],
+    sheets: &[ReportSheet],
+    attribute: Option<&str>,
+) -> Vec<usize> {
+    sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.sheet.height > 0 && attribute.is_none_or(|w| report::named(attributes, s.position, w))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}

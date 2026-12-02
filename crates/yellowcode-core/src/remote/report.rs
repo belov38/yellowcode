@@ -44,6 +44,79 @@ pub(super) fn report_lines(
     }
 }
 
+pub(super) fn report_file<'v>(
+    view: &'v ReportView,
+    attribute: Option<&str>,
+) -> Result<(String, &'v [u8]), String> {
+    let found: Vec<&ReportSheet> =
+        onec_client::session::writable(&view.attributes, &view.sheets, attribute)
+            .into_iter()
+            .filter_map(|i| view.sheets.get(i))
+            .collect();
+    match (found.as_slice(), attribute) {
+        ([one], _) => {
+            let name = attribute_name(view, one.position);
+            match one.file.as_deref() {
+                Some(data) => Ok((name, data)),
+                None => Err(format!(
+                    "{name}: the server did not write the document to a file"
+                )),
+            }
+        }
+        ([], None) => Err("the form has no spreadsheet document with rows to write".into()),
+        ([], Some(a)) => Err(format!(
+            "--attribute {a}: the form has no spreadsheet document with rows of that name"
+        )),
+        (many, _) => Err(format!(
+            "the form has {} spreadsheet documents with rows: choose one with --attribute ({})",
+            many.len(),
+            many.iter()
+                .map(|s| attribute_name(view, s.position))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+pub(super) fn notes_lines(view: &ReportView) -> Vec<String> {
+    let mut l = Vec::new();
+    for t in &view.states {
+        l.push(format!("state: {}", printable(t)));
+    }
+    for m in &view.messages {
+        l.push(match &m.field {
+            Some(f) => format!("message: {}: {}", printable(f), printable(&m.text)),
+            None => format!("message: {}", printable(&m.text)),
+        });
+    }
+    for w in &view.warnings {
+        l.push(format!("warning: {}", printable(w)));
+    }
+    l
+}
+
+pub(super) fn file_line(name: &str, file_type: onec_client::SheetFileType, len: usize) -> String {
+    format!(
+        "file: {}: {}, {len} bytes",
+        printable(name),
+        file_type.wire()
+    )
+}
+
+pub(super) fn write_file(out: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let fail = |e: std::io::Error| format!("{}: {e}", out.display());
+    let dir = match out.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(fail)?;
+    tmp.write_all(data).map_err(fail)?;
+    tmp.as_file().sync_all().map_err(fail)?;
+    tmp.persist(out).map_err(|e| fail(e.error))?;
+    Ok(())
+}
+
 fn chosen<'v>(
     view: &'v ReportView,
     attribute: Option<&str>,
@@ -76,13 +149,7 @@ fn chosen<'v>(
 }
 
 fn attribute_name(view: &ReportView, position: usize) -> String {
-    view.attributes
-        .iter()
-        .find(|a| a.position == position)
-        .map_or_else(
-            || format!("#{position}"),
-            |a| a.field.display_name().to_string(),
-        )
+    onec_client::report::attribute_name(&view.attributes, position)
 }
 
 fn type_text(a: &FormAttribute) -> String {
@@ -142,18 +209,7 @@ fn text_lines(view: &ReportView, sheets: &[&ReportSheet]) -> Vec<String> {
             )
         ));
     }
-    for t in &view.states {
-        l.push(format!("state: {}", printable(t)));
-    }
-    for m in &view.messages {
-        l.push(match &m.field {
-            Some(f) => format!("message: {}: {}", printable(f), printable(&m.text)),
-            None => format!("message: {}", printable(&m.text)),
-        });
-    }
-    for w in &view.warnings {
-        l.push(format!("warning: {}", printable(w)));
-    }
+    l.extend(notes_lines(view));
     for s in sheets {
         l.push(format!(
             "[spreadsheet] {}: {} rows, {} columns{}",

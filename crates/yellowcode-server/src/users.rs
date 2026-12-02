@@ -1,10 +1,13 @@
 use appobj::{InfoBaseUserCard, SessionUser, UserNameKey};
 use icu46_sys::{Collator, Strength};
-use onecd::{BlobVal, Database, FieldType, Value};
+use onecd::{BlobVal, Database, FieldType, Numeric, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use v8users::BslDate;
 use v8users::password::Algorithm;
 use v8users::user::UserData;
+pub use yellowcode_core::service::thin::{UserRowError, UserRowWriter};
 
 const MAX_USERS: usize = 10_000;
 const MAX_TOTAL_DATA: usize = 64 * 1_048_576;
@@ -52,6 +55,7 @@ impl std::fmt::Debug for Credentials<'_> {
 
 struct Entry {
     user: SessionUser,
+    id_cell: [u8; 16],
     standard: bool,
     password_set: bool,
     show_in_list: bool,
@@ -86,14 +90,70 @@ impl std::fmt::Debug for LoginRecord {
 }
 
 pub struct UserDirectory {
-    users: HashMap<Vec<u8>, Entry>,
+    users: RwLock<HashMap<Vec<u8>, Entry>>,
     collator: Arc<Mutex<Collator>>,
+    base_algorithm: Result<Algorithm, &'static str>,
+    rehashing: Mutex<()>,
+    writer: Option<Arc<dyn UserRowWriter>>,
+    refused: Mutex<HashSet<Vec<u8>>>,
+    told: Mutex<HashSet<Vec<u8>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rehash {
+    Kept,
+    Rewritten(Algorithm),
+    Refused,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RehashError {
+    #[error("the password algorithm of the base is not known: {0}")]
+    Base(&'static str),
+    #[error("the process does not write the users of the base")]
+    NoWriter,
+    #[error("not observed: {0}")]
+    NotObserved(&'static str),
+    #[error("the row of the user is gone or holds another user")]
+    Gone,
+    #[error("the record of the user has no password algorithm the replica knows")]
+    Algorithm,
+    #[error("the stored record does not take the password of the login")]
+    NotAccepted,
+    #[error("the record of the user: {0}")]
+    Record(v8users::Error),
+    #[error("the local time of the server is not known")]
+    Clock,
+    #[error("no random salt")]
+    Random,
+    #[error("the writer of the base is busy")]
+    Busy,
+    #[error("the write: {0}")]
+    Write(String),
+}
+
+impl RehashError {
+    pub fn lasting(&self) -> bool {
+        !matches!(
+            self,
+            RehashError::Clock
+                | RehashError::Random
+                | RehashError::Busy
+                | RehashError::Record(v8users::Error::PasswordCase)
+        )
+    }
+}
+
+impl From<v8users::Error> for RehashError {
+    fn from(e: v8users::Error) -> Self {
+        RehashError::Record(e)
+    }
 }
 
 impl std::fmt::Debug for UserDirectory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UserDirectory")
-            .field("user_count", &self.users.len())
+            .field("user_count", &self.read().len())
             .finish_non_exhaustive()
     }
 }
@@ -109,6 +169,99 @@ fn name_key(collator: &Collator, name: &str) -> Result<Vec<u8>, DirectoryError> 
         return Err(DirectoryError::Collation);
     }
     Ok(key)
+}
+
+fn base_algorithm(read: &onecd::ReadTxn) -> Result<Algorithm, &'static str> {
+    let params = read
+        .table("PARAMS")
+        .map_err(|_| "the base has no table PARAMS")?;
+    let column = |name| params.descr().field(name).map(|(i, _)| i);
+    let (Some(file), Some(part), Some(bytes)) =
+        (column("FILENAME"), column("PARTNO"), column("BINARYDATA"))
+    else {
+        return Err("PARAMS of another layout");
+    };
+    let mut found = None;
+    for (row, item) in params.scan().enumerate() {
+        if row >= 100_000 {
+            return Err("PARAMS exceeds the limit of the reader");
+        }
+        let (_, values) = item.map_err(|_| "PARAMS cannot be read")?;
+        let Some(Value::Char(name) | Value::VarChar(name)) = values.get(file) else {
+            return Err("PARAMS of another layout");
+        };
+        if !name.trim_end().eq_ignore_ascii_case("ibparams.inf") {
+            continue;
+        }
+        if found.is_some() || values.get(part) != Some(&Value::Numeric(Numeric::from_i64(0))) {
+            return Err("ibparams.inf of several parts");
+        }
+        found = Some(match values.get(bytes) {
+            Some(Value::Image(BlobVal::Ref(r))) if (r.len as usize) <= v8users::MAX_DATA_BYTES => {
+                params
+                    .blob_bytes(*r)
+                    .map_err(|_| "ibparams.inf cannot be read")?
+            }
+            _ => return Err("ibparams.inf of another layout"),
+        });
+    }
+    let found = found.ok_or("the base has no PARAMS/ibparams.inf")?;
+    v8users::rehash::base_algorithm(&found)
+        .map_err(|_| "field 22 of ibparams.inf is not an algorithm the replica knows")
+}
+
+fn refresh(entry: &mut Entry, data: &UserData) -> Result<(), RehashError> {
+    entry.algorithm = v8users::rehash::algorithm(data).ok_or(RehashError::Algorithm)?;
+    entry.upper_hash = data.hashes().upper;
+    entry.salt_bytes = data.secret32();
+    entry.salt = entry
+        .salt_bytes
+        .map(|b| v8users::password::salt_text(&b))
+        .unwrap_or_default();
+    Ok(())
+}
+
+type Write = (Vec<u8>, onecd::DateTime);
+
+fn rewritten(
+    stored: &[u8],
+    uuid: &v8users::Uuid16,
+    name: &str,
+    base: Algorithm,
+    password: &str,
+    now_local: impl FnOnce() -> Option<BslDate>,
+) -> Result<(UserData, Option<Write>), RehashError> {
+    let data = UserData::parse(&v8users::data::decode(stored)?.text)?;
+    if data.id().as_ref() != Some(uuid) || data.name() != Some(name) {
+        return Err(RehashError::Gone);
+    }
+    let algorithm = v8users::rehash::algorithm(&data).ok_or(RehashError::Algorithm)?;
+    let salt = data
+        .secret32()
+        .map(|b| v8users::password::salt_text(&b))
+        .unwrap_or_default();
+    if !data.std_auth()
+        || !v8users::password::login_matches_with(algorithm, &data.hashes().upper, &salt, password)
+    {
+        return Err(RehashError::NotAccepted);
+    }
+    if algorithm == base {
+        return Ok((data, None));
+    }
+    let mut salt = [0u8; 32];
+    rand::TryRngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut salt)
+        .map_err(|_| RehashError::Random)?;
+    let now = now_local().ok_or(RehashError::Clock)?;
+    let now =
+        BslDate::from_ticks(now.ticks() - i64::from(now.frac_ticks())).ok_or(RehashError::Clock)?;
+    let new = v8users::rehash::rehash(&data, base, password, &salt, now)?
+        .ok_or(RehashError::Algorithm)?;
+    let bytes = v8users::data::encode(&new.to_text(), &v8users::new_key())?;
+    let changed = ibschema::values::datetime_from_ticks(
+        u64::try_from(now.ticks()).map_err(|_| RehashError::Clock)?,
+    )
+    .map_err(|_| RehashError::Clock)?;
+    Ok((new, Some((bytes, changed))))
 }
 
 impl UserDirectory {
@@ -137,13 +290,13 @@ impl UserDirectory {
             let (_, values) = item.map_err(|_| DirectoryError::Table)?;
             let bad = || DirectoryError::Data { row };
             let inconsistent = || DirectoryError::Identity { row };
-            let physical_id = match values.get(id_col) {
-                Some(Value::Binary(bytes)) => ibschema::values::RefId(
-                    bytes.as_slice().try_into().map_err(|_| inconsistent())?,
-                )
-                .to_uuid(),
+            let id_cell: [u8; 16] = match values.get(id_col) {
+                Some(Value::Binary(bytes)) => {
+                    bytes.as_slice().try_into().map_err(|_| inconsistent())?
+                }
                 _ => return Err(inconsistent()),
             };
+            let physical_id = ibschema::values::RefId(id_cell).to_uuid();
             let physical_name = match values.get(name_col) {
                 Some(Value::Char(name) | Value::VarChar(name)) => name,
                 _ => return Err(inconsistent()),
@@ -201,6 +354,7 @@ impl UserDirectory {
                     roles: data.roles(),
                     no_users: false,
                 },
+                id_cell,
                 standard: data.std_auth(),
                 password_set: data.password_set(),
                 show_in_list: data.show_in_list(),
@@ -219,13 +373,35 @@ impl UserDirectory {
             }
         }
         Ok(Self {
-            users,
+            users: RwLock::new(users),
             collator: Arc::new(Mutex::new(collator)),
+            base_algorithm: base_algorithm(&read),
+            rehashing: Mutex::new(()),
+            writer: None,
+            refused: Mutex::new(HashSet::new()),
+            told: Mutex::new(HashSet::new()),
         })
     }
 
+    pub fn with_writer(mut self, writer: Arc<dyn UserRowWriter>) -> Self {
+        self.writer = Some(writer);
+        self
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<Vec<u8>, Entry>> {
+        self.users.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn key(&self, name: &str) -> Option<Vec<u8>> {
+        name_key(
+            &self.collator.lock().unwrap_or_else(|p| p.into_inner()),
+            name,
+        )
+        .ok()
+    }
+
     pub fn cards(&self) -> Vec<InfoBaseUserCard> {
-        self.users
+        self.read()
             .values()
             .map(|e| InfoBaseUserCard {
                 user: e.user.clone(),
@@ -248,7 +424,7 @@ impl UserDirectory {
         credentials: Option<Credentials<'_>>,
     ) -> Result<SessionUser, LoginError> {
         let Some(credentials) = credentials else {
-            return if self.users.is_empty() {
+            return if self.read().is_empty() {
                 Ok(SessionUser {
                     uuid: evlog::UserRef::nobody().uuid,
                     name: String::new(),
@@ -269,12 +445,9 @@ impl UserDirectory {
         {
             return Err(LoginError);
         }
-        let key = name_key(
-            &self.collator.lock().unwrap_or_else(|p| p.into_inner()),
-            credentials.name,
-        )
-        .map_err(|_| LoginError)?;
-        let user = self.users.get(&key).ok_or(LoginError)?;
+        let key = self.key(credentials.name).ok_or(LoginError)?;
+        let users = self.read();
+        let user = users.get(&key).ok_or(LoginError)?;
         if user.standard
             && v8users::password::login_matches_with(
                 user.algorithm,
@@ -289,20 +462,147 @@ impl UserDirectory {
         }
     }
 
+    pub fn base_algorithm(&self) -> Option<Algorithm> {
+        self.base_algorithm.ok()
+    }
+
+    pub fn rehash_after_login(
+        &self,
+        credentials: Credentials<'_>,
+        wait: Duration,
+        now_local: impl FnOnce() -> Option<BslDate>,
+    ) -> Result<Rehash, RehashError> {
+        let Some(key) = self.key(credentials.name) else {
+            return Err(RehashError::Gone);
+        };
+        let result = self.rehash_key(&key, credentials.password, None, wait, now_local);
+        if let Err(e) = &result
+            && e.lasting()
+        {
+            self.refused
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key);
+        }
+        result
+    }
+
+    pub fn refuse_rehash(
+        &self,
+        credentials: Credentials<'_>,
+        why: &'static str,
+    ) -> Result<Rehash, RehashError> {
+        let Some(key) = self.key(credentials.name) else {
+            return Err(RehashError::Gone);
+        };
+        let result = self.rehash_key(
+            &key,
+            credentials.password,
+            Some(why),
+            Duration::ZERO,
+            || None,
+        );
+        if matches!(result, Err(RehashError::NotObserved(_)))
+            && !self
+                .told
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key)
+        {
+            return Ok(Rehash::Refused);
+        }
+        result
+    }
+
+    fn rehash_key(
+        &self,
+        key: &[u8],
+        password: &str,
+        not_observed: Option<&'static str>,
+        wait: Duration,
+        now_local: impl FnOnce() -> Option<BslDate>,
+    ) -> Result<Rehash, RehashError> {
+        let needed = |users: &HashMap<Vec<u8>, Entry>| -> Result<Option<_>, RehashError> {
+            let entry = users.get(key).ok_or(RehashError::Gone)?;
+            if password.is_empty() {
+                return Ok(None);
+            }
+            let base = self.base_algorithm.map_err(RehashError::Base)?;
+            Ok((entry.algorithm != base).then(|| {
+                (
+                    base,
+                    entry.user.uuid,
+                    entry.user.name.clone(),
+                    entry.id_cell,
+                )
+            }))
+        };
+        if self
+            .refused
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(key)
+        {
+            return Ok(Rehash::Refused);
+        }
+        if needed(&self.read())?.is_none() {
+            return Ok(Rehash::Kept);
+        }
+        if let Some(why) = not_observed {
+            return Err(RehashError::NotObserved(why));
+        }
+        let writer = self.writer.as_ref().ok_or(RehashError::NoWriter)?;
+        let _one = self.rehashing.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((base, uuid, name, id_cell)) = needed(&self.read())? else {
+            return Ok(Rehash::Kept);
+        };
+        let mut now_local = Some(now_local);
+        let mut outcome = Err(RehashError::Gone);
+        let found = writer
+            .rewrite(&id_cell, wait, &mut |stored| {
+                let step = rewritten(stored, &uuid, &name, base, password, || {
+                    now_local.take().and_then(|f| f())
+                });
+                match step {
+                    Ok((data, write)) => {
+                        let done = match write {
+                            Some(_) => Rehash::Rewritten(base),
+                            None => Rehash::Kept,
+                        };
+                        outcome = Ok((data, done));
+                        write
+                    }
+                    Err(e) => {
+                        outcome = Err(e);
+                        None
+                    }
+                }
+            })
+            .map_err(|e| match e {
+                UserRowError::Busy => RehashError::Busy,
+                UserRowError::Other(why) => RehashError::Write(why),
+            })?;
+        if !found {
+            return Err(RehashError::Gone);
+        }
+        let (data, done) = outcome?;
+        let mut users = self.users.write().unwrap_or_else(|p| p.into_inner());
+        let entry = users.get_mut(key).ok_or(RehashError::Gone)?;
+        refresh(entry, &data)?;
+        Ok(done)
+    }
+
     pub fn has_users(&self) -> bool {
-        !self.users.is_empty()
+        !self.read().is_empty()
     }
 
     pub fn login_record(&self, name: &str) -> Option<LoginRecord> {
         if name.is_empty() || name.len() > MAX_CREDENTIAL_BYTES {
             return None;
         }
-        let key = name_key(
-            &self.collator.lock().unwrap_or_else(|p| p.into_inner()),
-            name,
-        )
-        .ok()?;
-        let e = self.users.get(&key)?;
+        let key = self.key(name)?;
+        let users = self.read();
+        let e = users.get(&key)?;
         Some(LoginRecord {
             user: e.user.clone(),
             standard: e.standard,

@@ -45,13 +45,21 @@ impl LiveForms {
         }
     }
 
+    pub fn set_clock(&mut self, env: std::sync::Arc<dyn bsl_vm::SessionEnv>) {
+        self.state.set_clock(env);
+    }
+
     pub fn set_answers(&mut self, answers: Vec<String>) {
         self.opts.answers.queue = answers;
     }
 
     pub fn start(&mut self) -> Result<(), String> {
         self.opts.start = StartMode::On;
+        let clock = self.state.take_clock();
         self.state = ClientState::new(StartMode::On, self.opts.connection.clone());
+        if let Some(c) = clock {
+            self.state.set_clock(c);
+        }
         let session = self.take().map_err(|e| e.to_string())?;
         let (session, r) = start_live(session, &self.opts, &mut self.state);
         self.session = Some(session);
@@ -101,7 +109,8 @@ impl LiveForms {
             .and_then(Option::take)
             .ok_or_else(|| format!("no opened form {k}"))?;
         let session = self.take().map_err(|e| e.to_string())?;
-        let (session, live, r) = f(session, live);
+        let (session, mut live, r) = f(session, live);
+        live.modified = live.run.view().modified;
         self.session = Some(session);
         if let Some(slot) = self.forms.get_mut(k) {
             *slot = Some(live);

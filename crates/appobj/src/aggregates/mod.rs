@@ -29,6 +29,7 @@ pub(crate) fn serves(ru: &str) -> bool {
             | "УстановитьИспользованиеАгрегатов"
             | "ОчиститьАгрегаты"
             | "ОбновитьАгрегаты"
+            | "ПерестроитьИспользованиеАгрегатов"
     )
 }
 
@@ -67,6 +68,12 @@ pub(crate) fn manager_call(
                 return Err(reg.refuse("параметры порции обновления").into());
             }
             write::update(ex, &reg).map(|()| Value::Undefined)
+        }
+        "ПерестроитьИспользованиеАгрегатов" => {
+            if !reg.read(ex)?.agg_mode {
+                return Err(platform_error(crate::errors::keys::AGG_IN_TOTALS_MODE).into());
+            }
+            Err(reg.refuse("оценка размера и эффекта").into())
         }
         _ => write::clear(ex, &reg).map(|()| Value::Undefined),
     }

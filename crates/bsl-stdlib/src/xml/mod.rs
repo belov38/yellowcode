@@ -3,6 +3,7 @@ mod html;
 mod reader;
 mod schema;
 mod writer;
+mod xslt;
 
 pub(crate) use reader::{XmlReaderState, reader_live_bytes, xml_reader};
 pub(crate) use schema::{export_schema_set, schema_set_packages};
@@ -152,4 +153,5 @@ pub(crate) fn register(reg: &mut Registry) {
     dom::register(reg);
     html::register(reg);
     schema::register(reg);
+    xslt::register(reg);
 }

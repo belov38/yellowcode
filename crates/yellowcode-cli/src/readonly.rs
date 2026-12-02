@@ -102,6 +102,7 @@ impl Command {
                     details: _,
                     attribute: _,
                     format: _,
+                    file: _,
                     client_start: _,
                     no_client_code: _,
                 } => change_if(
@@ -116,6 +117,7 @@ impl Command {
                     init,
                     attribute: _,
                     format: _,
+                    file: _,
                     list: _,
                 } => change_if(init.is_set()),
                 remote::Command::Create {

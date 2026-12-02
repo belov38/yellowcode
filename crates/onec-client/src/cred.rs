@@ -1,8 +1,8 @@
 use aes::Aes256;
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use base64::Engine;
-use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use v8users::password::{self, Algorithm};
 
 const CRED_IV: [u8; 16] = hex16("8e716cb23d487a0628bb6569209a7b9d");
 const R1_KEY: [u8; 32] = hex32("a3aeb390acbc1580aebf118dd5629be42e0e07adb134356a831053c5718109cd");
@@ -104,15 +104,21 @@ pub fn unmask(x: &[u8]) -> Vec<u8> {
 }
 
 pub fn pwkey(password: &str, strong: bool) -> [u8; 32] {
+    login_key(password, strong, Algorithm::Sha1, &[])
+}
+
+pub fn login_key(password: &str, strong: bool, algorithm: Algorithm, salt: &[u8]) -> [u8; 32] {
     let material = if strong {
         password.to_string()
     } else {
-        password.to_uppercase()
+        password::upper(password)
     };
-    let sha1 = Sha1::digest(material.as_bytes());
-    let chsm = base64::engine::general_purpose::STANDARD.encode(sha1);
-    let out = Sha256::digest(chsm.as_bytes());
-    out.into()
+    let salt = base64::engine::general_purpose::STANDARD.encode(salt);
+    server::stored_key(&password::stored_hash(algorithm, &material, &salt))
+}
+
+pub fn hash_algorithm(hash_type: u8) -> Option<Algorithm> {
+    Algorithm::from_code(u32::from(hash_type))
 }
 
 fn tail_pad(data: &[u8], tail: &[u8; 16]) -> Vec<u8> {

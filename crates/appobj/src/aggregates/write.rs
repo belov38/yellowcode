@@ -309,7 +309,7 @@ fn movement_range(reg: &Reg<'_>, txn: &dyn ReadTxn) -> Result<(DateTime, DateTim
 pub(super) fn update(ex: &mut Execution, reg: &Reg<'_>) -> CallResult<()> {
     let s = reg.read(ex)?;
     if !s.agg_mode {
-        return Err(reg.refuse("режим итогов").into());
+        return Err(super::platform_error(crate::errors::keys::AGG_IN_TOTALS_MODE).into());
     }
     if !s.enable_use {
         return Err(reg.refuse("использование агрегатов выключено").into());

@@ -635,6 +635,9 @@ fn own_value(n: Node, a: &FormAttribute, types: &[MdType]) -> AttrValue {
     if a.is_spreadsheet() {
         return AttrValue::Sheet;
     }
+    if a.is_chart() {
+        return AttrValue::Other(raw_of(n));
+    }
     if a.object.is_some() {
         return AttrValue::Other(raw_of(n));
     }
@@ -1850,6 +1853,10 @@ impl FormRun {
 
     pub fn form_id(&self) -> &str {
         &self.form.id
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.form.fid
     }
 
     fn read_handlers(&mut self, body: &[u8], fetch: &mut calls::Fetch) {

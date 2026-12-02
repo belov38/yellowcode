@@ -12,7 +12,7 @@ use rand::{TryRngCore, rngs::OsRng};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const NATIVE_VERSION: u16 = 1;
@@ -150,7 +150,18 @@ pub struct RuntimeProcess {
             std::thread::JoinHandle<()>,
         )>,
     >,
+    notice: OnceLock<Notice>,
 }
+
+pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone, Copy)]
+enum Login {
+    Rehashed,
+    WebService,
+}
+
+const REHASH_WAIT: Duration = Duration::from_secs(1);
 
 fn opaque_id() -> Result<[u8; 16], ProcessError> {
     let mut bytes = [0; 16];
@@ -227,6 +238,7 @@ impl RuntimeProcess {
                 numbers,
                 _jobs: jobs,
                 planner: Mutex::new(planner),
+                notice: OnceLock::new(),
             })
         }))
         .unwrap_or(Err(ProcessError::Internal))
@@ -249,6 +261,10 @@ impl RuntimeProcess {
         self.sessions.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub fn on_notice(&self, notice: Notice) {
+        let _ = self.notice.set(notice);
+    }
+
     fn admit(
         &self,
         context: &NativeContext,
@@ -258,6 +274,32 @@ impl RuntimeProcess {
         self.directory
             .authenticate(credentials)
             .map_err(|_| ProcessError::Unauthorized)
+    }
+
+    fn rehash(&self, credentials: Credentials<'_>, login: Login) {
+        let result = catch_unwind(AssertUnwindSafe(|| match login {
+            Login::Rehashed => self
+                .directory
+                .rehash_after_login(credentials, REHASH_WAIT, || {
+                    let mut ex = self
+                        .runtime
+                        .execution(self.config.env.clone(), self.config.exec.clone());
+                    appobj::local_now(&mut ex)
+                }),
+            Login::WebService => self
+                .directory
+                .refuse_rehash(credentials, "the record ibsrv writes after a login by /ws"),
+        }));
+        let refusal = match result {
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "internal error".to_owned(),
+        };
+        if let Some(notice) = self.notice.get() {
+            notice(&format!(
+                "the password rehash at a login is not done: {refusal}"
+            ));
+        }
     }
 
     fn admit_context(&self, context: &NativeContext) -> Result<(), ProcessError> {
@@ -279,7 +321,7 @@ impl RuntimeProcess {
         context: &NativeContext,
         credentials: Option<Credentials<'_>>,
     ) -> Result<SessionHandle, ProcessError> {
-        self.open_session_of(context, credentials, AppKind::HttpService)
+        self.open_session_of(context, credentials, AppKind::HttpService, Login::Rehashed)
     }
 
     pub fn open_client_session(
@@ -287,7 +329,7 @@ impl RuntimeProcess {
         context: &NativeContext,
         credentials: Option<Credentials<'_>>,
     ) -> Result<SessionHandle, ProcessError> {
-        self.open_session_of(context, credentials, AppKind::ThinClient)
+        self.open_session_of(context, credentials, AppKind::ThinClient, Login::Rehashed)
     }
 
     fn open_session_of(
@@ -295,8 +337,12 @@ impl RuntimeProcess {
         context: &NativeContext,
         credentials: Option<Credentials<'_>>,
         app: AppKind,
+        login: Login,
     ) -> Result<SessionHandle, ProcessError> {
         let user = self.admit(context, credentials)?;
+        if let Some(credentials) = credentials {
+            self.rehash(credentials, login);
+        }
         let number = {
             let sessions = self.lock();
             if !sessions.accepting {
@@ -571,7 +617,12 @@ impl RuntimeProcess {
                 Unimplemented("a web service with ReuseSessions other than DontUse").into(),
             );
         }
-        let handle = self.open_session(context, credentials)?;
+        let handle = self.open_session_of(
+            context,
+            credentials,
+            AppKind::HttpService,
+            Login::WebService,
+        )?;
         let result = self.ws_in_session(context, handle, credentials, Reuse::Keep, request);
         let closed = self.close_session(context, handle, credentials);
         match result {

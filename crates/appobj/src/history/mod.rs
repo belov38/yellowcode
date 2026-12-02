@@ -482,12 +482,10 @@ impl<'a> Queue<'a> {
             }
             Ok(n)
         };
-        let committed = self.app.store().read()?;
-        if count(&*committed)? > 0 {
-            return Ok(Err("в очереди истории уже есть строка этого ключа".into()));
-        }
-        let own = count(w)?;
-        Ok(Ok(i64::try_from(own).unwrap_or(i64::MAX).saturating_add(1)))
+        let held = count(w)?;
+        Ok(Ok(i64::try_from(held)
+            .unwrap_or(i64::MAX)
+            .saturating_add(1)))
     }
 
     fn put(

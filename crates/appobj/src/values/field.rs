@@ -82,6 +82,13 @@ pub fn default_of(app: &Application, f: &FieldDef) -> Result<Value, HostError> {
         Some(TypeAtom::Date) => Value::Date(BslDate::EMPTY),
         Some(TypeAtom::Uuid) => bsl_stdlib::values::new_uuid([0; 16]),
         Some(TypeAtom::Ref(obj)) => empty_ref(app, *obj)?,
+        Some(TypeAtom::AnyRef(Some(kind))) => {
+            let mut of_kind = app.model().of_kind(*kind);
+            match (of_kind.next(), of_kind.next()) {
+                (Some(only), None) => empty_ref(app, only.id)?,
+                _ => Value::Undefined,
+            }
+        }
         Some(TypeAtom::ValueStorage) => empty_storage(),
         _ => Value::Undefined,
     })

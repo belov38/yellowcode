@@ -18,6 +18,7 @@ use yellowcode_core::remote::{
     EventLogRequest, TransactionStatus,
 };
 use yellowcode_core::remote::{DtProgress, DtRequest};
+use yellowcode_core::remote::{Paper, ReportFile, SheetFileType};
 
 pub(crate) const TIMEOUT_ENV: &str = "YELLOWCODE_REMOTE_ANSWER_TIMEOUT";
 
@@ -734,7 +735,11 @@ call: процедуры формы и \
 
   # Табличный документ в форме документа: серверная процедура формы заполняет его реквизит
   yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Документ.Счет(<uuid>)' \\
-    --call СформироватьОтчет --attribute Отчет --format csv > document.csv")
+    --call СформироватьОтчет --attribute Отчет --format csv > document.csv
+
+  # Отчёт на СКД в XLSX: файл формирует сервер 1С
+  yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --report Отчет.Остатки \\
+    --generate --format xlsx --out report.xlsx")
         )
     )]
     Report {
@@ -905,11 +910,16 @@ BeginsWith/НачинаетсяС, NotBeginsWith, Like/Подобно, NotLike, 
             value_enum,
             default_value = "text",
             requires_if("csv", "run"),
+            requires_ifs([("pdf", "run"), ("xlsx", "run"), ("xls", "run"), ("ods", "run"), ("docx", "run")]),
             help = "text — реквизиты и строки документов; csv — один документ в CSV по RFC 4180 (все строки и \
 колонки, строки через CRLF; строка RESULT при ошибке — в stderr), нужен --call или --generate; json — один \
-объект JSON с ячейками, расшифровками и объединениями (строка RESULT при ошибке — в stderr)"
+объект JSON с ячейками, расшифровками и объединениями (строка RESULT при ошибке — в stderr); pdf, xlsx, xls, \
+ods, docx — один документ в файл --out: файл формирует сервер 1С (moxel?cmd=write), как при «Сохранить как» \
+клиента 1С; нужен --call или --generate"
         )]
         format: ReportFormatArg,
+        #[command(flatten)]
+        file: FileArgs,
         #[arg(
             long = "client-start",
             value_enum,
@@ -936,6 +946,11 @@ BeginsWith/НачинаетсяС, NotBeginsWith, Like/Подобно, NotLike, 
 дочитываются по строкам (moxel?cmd=getRowContents). Документ без строк не выводится. Форма закрывается в конце \
 (processFormsClose). Какую форму и с какими параметрами открывает команда печати, видно в тексте её клиентского \
 модуля (remote modules --out).\n\n\
+Файл: с --format pdf, xlsx, xls, ods или docx документ записывает в файл сам сервер 1С (moxel?cmd=write), как при \
+«Сохранить как» клиента 1С, до закрытия формы; команда сохраняет его в --out и выводит строку file: с именем \
+реквизита и размером. Записывается один документ со строками (их несколько — выберите --attribute). Страницы PDF \
+сервер раскладывает на бумаге, которую клиент называет при входе (--paper, по умолчанию A4), с полями и \
+ориентацией из настроек печати документа.\n\n\
 Параметр формы: --param Имя=значение (значение как у remote call --param: строка как есть или с префиксом n:, b:, \
 d:, u:, s:, undef), --param-json Имя=JSON (типизированный JSON, как у remote call --param-json), --ref \
 Имя=<Вид>.<Имя>(<uuid>) — ссылка в параметр-массив (повтор с тем же именем добавляет ссылку в тот же массив). \
@@ -953,7 +968,12 @@ d:, u:, s:, undef), --param-json Имя=JSON (типизированный JSON,
 
   # Один табличный документ формы печати в CSV
   yellowcode remote print http://server/base --user Администратор --password-env YC_PASSWORD --form Документ.Счет.Форма.ФормаПечати \\
-    --ref 'Объекты=Документ.Счет(<uuid>)' --attribute ТабличныйДокумент --format csv > invoice.csv")
+    --ref 'Объекты=Документ.Счет(<uuid>)' --attribute ТабличныйДокумент --format csv > invoice.csv
+
+  # Печатная форма счёта в PDF на A4: файл формирует сервер 1С, как при «Сохранить как» клиента 1С
+  yellowcode remote print http://server/base --user Администратор --password-env YC_PASSWORD --form ОбщаяФорма.ПечатьДокументов \\
+    --param ИменаМакетов=Счет --param ИмяМенеджераПечати=Документ.Счет --param ПараметрыПечати=undef \\
+    --ref 'ПараметрКоманды=Документ.Счет(<uuid>)' --format pdf --out invoice.pdf")
         )
     )]
     Print {
@@ -1007,9 +1027,12 @@ d:, u:, s:, undef), --param-json Имя=JSON (типизированный JSON,
             value_enum,
             default_value = "text",
             help = "text — реквизиты и строки документов; csv — один документ в CSV по RFC 4180 (строка RESULT \
-при ошибке — в stderr); json — один объект JSON с ячейками и объединениями"
+при ошибке — в stderr); json — один объект JSON с ячейками и объединениями; pdf, xlsx, xls, ods, docx — один \
+документ в файл --out: файл формирует сервер 1С (moxel?cmd=write), как при «Сохранить как» клиента 1С"
         )]
         format: ReportFormatArg,
+        #[command(flatten)]
+        file: FileArgs,
     },
     #[command(
         about = "Создать объект (справочник, документ, план, бизнес-процесс, задачу) через форму объекта или запись регистра сведений через форму записи, как тонкий клиент — ИЗМЕНЯЕТ ДАННЫЕ",
@@ -2542,6 +2565,76 @@ pub(crate) enum ReportFormatArg {
     Text,
     Csv,
     Json,
+    Pdf,
+    Xlsx,
+    Xls,
+    Ods,
+    Docx,
+}
+
+fn report_output(
+    format: ReportFormatArg,
+    file: FileArgs,
+) -> Result<(ReportFormat, Option<ReportFile>, Option<Paper>), String> {
+    let paper = file.paper.map(|p| match p {
+        PaperArg::A4 => Paper::A4,
+        PaperArg::A3 => Paper::A3,
+        PaperArg::A5 => Paper::A5,
+        PaperArg::Letter => Paper::Letter,
+        PaperArg::Legal => Paper::Legal,
+    });
+    let (text, file_type) = match format {
+        ReportFormatArg::Text => (ReportFormat::Text, None),
+        ReportFormatArg::Csv => (ReportFormat::Csv, None),
+        ReportFormatArg::Json => (ReportFormat::Json, None),
+        ReportFormatArg::Pdf => (ReportFormat::Text, Some(SheetFileType::Pdf)),
+        ReportFormatArg::Xlsx => (ReportFormat::Text, Some(SheetFileType::Xlsx)),
+        ReportFormatArg::Xls => (ReportFormat::Text, Some(SheetFileType::Xls)),
+        ReportFormatArg::Ods => (ReportFormat::Text, Some(SheetFileType::Ods)),
+        ReportFormatArg::Docx => (ReportFormat::Text, Some(SheetFileType::Docx)),
+    };
+    match (file_type, file.out) {
+        (Some(file_type), Some(out)) => Ok((
+            text,
+            Some(ReportFile { file_type, out }),
+            Some(paper.unwrap_or_default()),
+        )),
+        (Some(t), None) => Err(format!(
+            "--format {} needs --out <ФАЙЛ>: the file the server writes",
+            t.extension()
+        )),
+        (None, Some(_)) => Err("--out is for --format pdf, xlsx, xls, ods or docx".to_string()),
+        (None, None) => Ok((text, None, paper)),
+    }
+}
+
+/// The file of a document written by the server (`--format pdf|xlsx|xls|ods|docx`) and its paper.
+#[derive(clap::Args)]
+pub(crate) struct FileArgs {
+    #[arg(
+        long,
+        value_name = "ФАЙЛ",
+        help = "Файл для --format pdf|xlsx|xls|ods|docx (существующий файл заменяется); с другими форматами не используется"
+    )]
+    out: Option<PathBuf>,
+    #[arg(
+        long,
+        value_enum,
+        help = "Бумага, которую клиент сообщает серверу при входе как бумагу своего принтера: на ней сервер \
+раскладывает страницы PDF (и разрывы страниц печатных форм); по умолчанию A4 для --format pdf|xlsx|xls|ods|docx, \
+без файла и без --paper — вход как прежде"
+    )]
+    paper: Option<PaperArg>,
+}
+
+/// The paper of `--paper`.
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum PaperArg {
+    A4,
+    A3,
+    A5,
+    Letter,
+    Legal,
 }
 
 fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
@@ -2666,54 +2759,56 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             details,
             attribute,
             format,
+            file,
             client_start,
             no_client_code,
-        } => Request::Report(ReportRequest {
-            login: login.login(stdin_terminal)?,
-            open_params: Vec::new(),
-            dcs: dcs_request(
-                report.is_some(),
-                generate,
-                variant,
-                sets.into_iter()
-                    .chain(filters.into_iter().map(DcsChange::Filter))
-                    .chain(offs.into_iter().map(|name| DcsChange::Off { name }))
-                    .chain(more.ons.into_iter().map(|name| DcsChange::On { name }))
-                    .chain(more.fields)
-                    .chain(more.dcs_orders)
-                    .chain(more.group_adds)
-                    .chain(more.appearances)
-                    .collect(),
-                more.drilldown.zip(more.by),
-                details,
-                std::time::Duration::from_secs(timeout),
-            )
-            .map(|d| DcsRequest {
-                client_code: !no_client_code,
-                client_start: client_start.mode(),
-                ..d
-            }),
-            form: form
-                .or_else(|| report.map(|r| format!("{r}.Форма")))
-                .unwrap_or_default(),
-            reference,
-            init: init.call(),
-            attributes: attrs,
-            before,
-            call,
-            params: params.into_iter().chain(params_json).collect(),
-            poll: poll.map(|procedure| PollRequest {
-                procedure,
-                running: poll_while,
-                timeout: std::time::Duration::from_secs(timeout),
-            }),
-            attribute,
-            format: match format {
-                ReportFormatArg::Text => ReportFormat::Text,
-                ReportFormatArg::Csv => ReportFormat::Csv,
-                ReportFormatArg::Json => ReportFormat::Json,
-            },
-        }),
+        } => {
+            let (format, file, paper) = report_output(format, file)?;
+            Request::Report(ReportRequest {
+                login: login.login(stdin_terminal)?,
+                open_params: Vec::new(),
+                dcs: dcs_request(
+                    report.is_some(),
+                    generate,
+                    variant,
+                    sets.into_iter()
+                        .chain(filters.into_iter().map(DcsChange::Filter))
+                        .chain(offs.into_iter().map(|name| DcsChange::Off { name }))
+                        .chain(more.ons.into_iter().map(|name| DcsChange::On { name }))
+                        .chain(more.fields)
+                        .chain(more.dcs_orders)
+                        .chain(more.group_adds)
+                        .chain(more.appearances)
+                        .collect(),
+                    more.drilldown.zip(more.by),
+                    details,
+                    std::time::Duration::from_secs(timeout),
+                )
+                .map(|d| DcsRequest {
+                    client_code: !no_client_code,
+                    client_start: client_start.mode(),
+                    ..d
+                }),
+                form: form
+                    .or_else(|| report.map(|r| format!("{r}.Форма")))
+                    .unwrap_or_default(),
+                reference,
+                init: init.call(),
+                attributes: attrs,
+                before,
+                call,
+                params: params.into_iter().chain(params_json).collect(),
+                poll: poll.map(|procedure| PollRequest {
+                    procedure,
+                    running: poll_while,
+                    timeout: std::time::Duration::from_secs(timeout),
+                }),
+                attribute,
+                format,
+                file,
+                paper,
+            })
+        }
         Command::Print { list: true, .. } => return Err(PRINT_LIST.to_string()),
         Command::Print {
             login,
@@ -2724,26 +2819,28 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
             init,
             attribute,
             format,
+            file,
             list: false,
-        } => Request::Report(ReportRequest {
-            login: login.login(stdin_terminal)?,
-            form: form.unwrap_or_default(),
-            reference: None,
-            open_params: params.into_iter().chain(params_json).chain(refs).collect(),
-            init: init.call(),
-            attributes: Vec::new(),
-            before: Vec::new(),
-            call: None,
-            params: Vec::new(),
-            poll: None,
-            attribute,
-            format: match format {
-                ReportFormatArg::Text => ReportFormat::Text,
-                ReportFormatArg::Csv => ReportFormat::Csv,
-                ReportFormatArg::Json => ReportFormat::Json,
-            },
-            dcs: None,
-        }),
+        } => {
+            let (format, file, paper) = report_output(format, file)?;
+            Request::Report(ReportRequest {
+                login: login.login(stdin_terminal)?,
+                form: form.unwrap_or_default(),
+                reference: None,
+                open_params: params.into_iter().chain(params_json).chain(refs).collect(),
+                init: init.call(),
+                attributes: Vec::new(),
+                before: Vec::new(),
+                call: None,
+                params: Vec::new(),
+                poll: None,
+                attribute,
+                format,
+                dcs: None,
+                file,
+                paper,
+            })
+        }
         Command::Create {
             login,
             set,

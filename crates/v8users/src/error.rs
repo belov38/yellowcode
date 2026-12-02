@@ -26,6 +26,8 @@ pub enum Error {
     InvalidRebuildContext,
     #[error("CHANGED must have whole-second precision")]
     FractionalChanged,
+    #[error("the password was typed in another case than it was set")]
+    PasswordCase,
     #[error("role set numbers are exhausted (ROLESID u32::MAX given out)")]
     RoleSetNumbersExhausted,
     #[error("{0}")]

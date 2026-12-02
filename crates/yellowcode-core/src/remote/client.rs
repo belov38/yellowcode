@@ -29,6 +29,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use bsl_compiler::{CompatMode, CompileOptions, ExecContext, ModuleKind};
+use bsl_prim::fold_name;
 use bsl_syntax::SourceText;
 use bsl_vm::{
     Arg, Exception, ExecOptions, Execution, FatalError, FatalKind, HostError, ModuleContext,
@@ -434,9 +435,59 @@ pub(crate) struct ClientState {
     client_id: [u8; 16],
     app_title: String,
     planners: Vec<((String, usize), String)>,
+    clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
+}
+
+struct ClientEnv {
+    own: bsl_testhost::StandEnv,
+    clock: Arc<dyn bsl_vm::SessionEnv>,
+}
+
+impl bsl_vm::SessionEnv for ClientEnv {
+    fn locale(&self) -> &str {
+        self.own.locale()
+    }
+    fn ib_locale(&self) -> &str {
+        self.own.ib_locale()
+    }
+    fn collation(&self) -> &dyn bsl_prim::Collation {
+        self.own.collation()
+    }
+    fn interface_language(&self) -> bsl_vm::Lang {
+        self.own.interface_language()
+    }
+    fn presentation_language(&self) -> bsl_vm::Lang {
+        self.own.presentation_language()
+    }
+    fn config_language(&self) -> &str {
+        self.own.config_language()
+    }
+    fn ib_regional_settings(&self) -> Option<Arc<bsl_vm::IbRegionalSettings>> {
+        self.own.ib_regional_settings()
+    }
+    fn time_zone(&self) -> &str {
+        self.own.time_zone()
+    }
+    fn now_utc(&self) -> bsl_prim::BslDate {
+        self.clock.now_utc()
+    }
+    fn compat(&self) -> bsl_prim::CompatMode {
+        self.own.compat()
+    }
+    fn code_pages(&self) -> [&str; 3] {
+        self.own.code_pages()
+    }
 }
 
 impl ClientState {
+    pub(crate) fn set_clock(&mut self, clock: Arc<dyn bsl_vm::SessionEnv>) {
+        self.clock = Some(clock);
+    }
+
+    pub(crate) fn take_clock(&mut self) -> Option<Arc<dyn bsl_vm::SessionEnv>> {
+        self.clock.take()
+    }
+
     pub(crate) fn new(start: StartMode, connection: String) -> ClientState {
         ClientState {
             start,
@@ -710,10 +761,17 @@ fn exec_handler(
         },
         main_closed: false,
     }));
-    let env = bsl_testhost::StandEnv::bench_default().with_time_zone(&ui::client_time_zone());
+    let own = bsl_testhost::StandEnv::bench_default().with_time_zone(&ui::client_time_zone());
+    let env: Arc<dyn bsl_vm::SessionEnv> = match &state.clock {
+        Some(clock) => Arc::new(ClientEnv {
+            own,
+            clock: clock.clone(),
+        }),
+        None => Arc::new(own),
+    };
     let result = {
         let mut ex = rt.execution(
-            Arc::new(env),
+            env,
             ExecOptions {
                 coverage,
                 ..ExecOptions::default()
@@ -1283,6 +1341,7 @@ pub(crate) fn open_live(
         v.runs.push(Ran::Client(i));
     }
     observe_items(&mut session, &mut run, true);
+    let modified = run.view().modified;
     (
         session,
         Ok(Live {
@@ -1290,7 +1349,7 @@ pub(crate) fn open_live(
             pending,
             shown,
             failed,
-            modified: false,
+            modified,
         }),
     )
 }
@@ -1403,6 +1462,7 @@ pub enum FieldChange {
     Text(String),
     Clear,
     Toggle,
+    Value(onec_client::Value),
 }
 
 pub(crate) fn change_live(
@@ -1424,12 +1484,15 @@ pub(crate) fn change_live(
     let result = match target {
         Err(e) => Err(e),
         Ok((id, path, value)) => {
-            modified = true;
+            if marks_modified(&run, &path) {
+                modified = true;
+                run.view_mut().modified = true;
+            }
             match pending.iter_mut().find(|(p, _)| *p == path) {
                 Some(p) => p.1 = value,
                 None => pending.push((path, value)),
             }
-            if *change != FieldChange::Toggle
+            if matches!(change, FieldChange::Text(_) | FieldChange::Clear)
                 && let Some(next) = next_input_item(&run, id)
             {
                 run.current_mut().item = Some(next);
@@ -1786,6 +1849,22 @@ fn next_input_item(run: &FormRun, id: i64) -> Option<i64> {
         .map(|i| i.id)
 }
 
+fn marks_modified(run: &FormRun, path: &str) -> bool {
+    let head = fold_name(path.split('.').next().unwrap_or(path));
+    let named = |f: &onec_client::FormField, n: &str| {
+        [f.name.as_deref(), f.name_ru.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|x| fold_name(x) == n)
+    };
+    run.attributes().iter().any(|a| {
+        a.main
+            && named(&a.attribute.field, &head)
+            && matches!(&a.value, onec_client::AttrValue::Object { fields, .. }
+                if fields.iter().any(|(f, _)| named(f, &fold_name("Ссылка"))))
+    })
+}
+
 fn field_target(
     run: &FormRun,
     pending: &[(String, Value)],
@@ -1808,6 +1887,7 @@ fn field_target(
     let input = match change {
         FieldChange::Text(t) => onec_client::Input::Text(t.clone()),
         FieldChange::Clear => onec_client::Input::Text(String::new()),
+        FieldChange::Value(v) => onec_client::Input::Value(v.clone()),
         FieldChange::Toggle => {
             let path = run.path_of(&data).map_err(|e| e.to_string())?;
             let now = pending
@@ -1858,6 +1938,7 @@ pub(crate) fn write_live(
             match run.view().calls.get(at).map(|c| &c.outcome) {
                 Some(CallOutcome::Done { .. }) => {
                     modified = false;
+                    run.view_mut().modified = false;
                     Ok(())
                 }
                 Some(CallOutcome::Failed { text, .. }) => Err(text.clone()),

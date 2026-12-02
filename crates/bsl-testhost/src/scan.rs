@@ -752,6 +752,7 @@ impl ConfigScan {
                     (f.attrs, f.extension)
                 }
                 (Some(o), None) if r.ctx == CtxKind::Manager => (o.manager.clone(), Arc::default()),
+                (Some(_), None) if r.ctx == CtxKind::RecordSet => (HashSet::new(), Arc::default()),
                 (Some(o), None) => (o.members.clone(), Arc::default()),
                 (None, None) => (HashSet::new(), Arc::default()),
             };

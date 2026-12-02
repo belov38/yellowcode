@@ -79,6 +79,7 @@ pub use onec_client::WriteMode;
 pub use onec_client::eventlog::DEFAULT_LIMIT as EVENTLOG_DEFAULT_LIMIT;
 pub use onec_client::transport::DEFAULT_ANSWER_TIMEOUT;
 pub use onec_client::{EventFilter, EventLevel, EventLogColumn, EventLogQuery, TransactionStatus};
+pub use onec_client::{Paper, SheetFileType};
 pub use report::ReportFormat;
 pub use write::{Edit, WriteCommand, WriteTarget};
 
@@ -86,7 +87,7 @@ pub use onec_client::Uuid;
 use onec_client::auth::printable;
 use onec_client::native::transport::WorkerOverride;
 pub use onec_client::session::is_build;
-use onec_client::session::{Session, client_nm, login_query, new_cln_id};
+use onec_client::session::{Session, client_nm, login_query, login_query_paper, new_cln_id};
 use onec_client::{
     Array, Assign, CallResult, Credentials, DcsOptions, Decimal, EnumPresentation,
     EnumPresentations, EnumRef, HttpTransport, InfoOptions, Input, Map, MetadataOptions, ModuleId,
@@ -382,6 +383,14 @@ pub struct ReportRequest {
     pub attribute: Option<String>,
     pub format: ReportFormat,
     pub dcs: Option<DcsRequest>,
+    pub file: Option<ReportFile>,
+    pub paper: Option<onec_client::Paper>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReportFile {
+    pub file_type: onec_client::SheetFileType,
+    pub out: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -461,9 +470,11 @@ fn run_report(
     input: &mut dyn BufRead,
 ) -> Result<i32> {
     let open_params = form_params(r.open_params)?;
-    let (session, login) = open_session(&r.login, input)?;
+    let (session, login) = open_session_on(&r.login, r.paper, input)?;
+    let file = r.file;
     let params: Vec<Value> = r.params.into_iter().map(|Param(v)| v).collect();
     let (form, call, attribute, format, dcs) = (r.form, r.call, r.attribute, r.format, r.dcs);
+    let wanted = file.as_ref().map(|f| (f.file_type, attribute.clone()));
     let url = r.login.url.clone();
     let reference = r.reference.map(ObjectRef::into_ref);
     let recipe_off = dcs.as_ref().is_some_and(|d| d.generate && !d.client_code);
@@ -530,6 +541,12 @@ fn run_report(
                             timeout: d.timeout,
                             client: client_code,
                         }),
+                        file: wanted.as_ref().map(|(file_type, attribute)| {
+                            onec_client::SheetFileOptions {
+                                file_type: *file_type,
+                                attribute: attribute.as_deref(),
+                            }
+                        }),
                     }) {
                         Err(e) => Err(e),
                         Ok(view) => {
@@ -546,8 +563,34 @@ fn run_report(
         (session, outcome, client_report)
     })?;
     let outcome = outcome.map_err(|e| not_followed(e, recipe_off));
-    match outcome {
-        Ok(view) => {
+    match (outcome, &file) {
+        (Ok(view), Some(f)) => {
+            let notes = report::with_client(
+                report::notes_lines(&view),
+                ReportFormat::Text,
+                client_report.as_ref(),
+            );
+            for line in notes.iter().filter(|l| !l.is_empty()) {
+                writeln!(out, "{line}")?;
+            }
+            let written =
+                report::report_file(&view, attribute.as_deref()).and_then(|(name, data)| {
+                    report::write_file(&f.out, data)
+                        .map(|()| report::file_line(&name, f.file_type, data.len()))
+                });
+            match written {
+                Ok(line) => {
+                    writeln!(out, "{line}")?;
+                    writeln!(out, "RESULT OK {}", steps_line(&session))?;
+                    Ok(0)
+                }
+                Err(e) => {
+                    result_fail(format, &session, out, err)?;
+                    Err(e.into())
+                }
+            }
+        }
+        (Ok(view), None) => {
             let lines = report::report_lines(&view, attribute.as_deref(), format, session.steps())
                 .map(|l| report::with_client(l, format, client_report.as_ref()));
             match lines {
@@ -566,7 +609,7 @@ fn run_report(
                 }
             }
         }
-        Err(e @ SessionError::Sent { .. }) => {
+        (Err(e @ SessionError::Sent { .. }), _) => {
             let text = printable(&e.to_string());
             let line = format!("RESULT UNKNOWN {}", steps_line(&session));
             match format {
@@ -589,7 +632,7 @@ fn run_report(
             writeln!(err, "yellowcode: {text}")?;
             Ok(form::UNKNOWN_EXIT)
         }
-        Err(e) => {
+        (Err(e), _) => {
             if let Some(c) = &client_report {
                 let lines = report::with_client(vec![String::new()], ReportFormat::Text, Some(c));
                 for line in lines.iter().filter(|l| !l.is_empty()) {
@@ -910,13 +953,24 @@ fn open_session(
     login: &Login,
     input: &mut dyn BufRead,
 ) -> Result<(Session, std::result::Result<(), SessionError>)> {
+    open_session_on(login, None, input)
+}
+
+fn open_session_on(
+    login: &Login,
+    paper: Option<Paper>,
+    input: &mut dyn BufRead,
+) -> Result<(Session, std::result::Result<(), SessionError>)> {
     let password = password_of(login, |v| std::env::var(v), input)?;
     let tr = transport(login)?;
     let mut session = Session::new(tr);
     if let Some(build) = &login.server_version {
         session.set_version(build);
     }
-    let query = login_query(std::process::id(), &new_cln_id(), &client_nm());
+    let query = match paper {
+        Some(p) => login_query_paper(std::process::id(), &new_cln_id(), &client_nm(), p),
+        None => login_query(std::process::id(), &new_cln_id(), &client_nm()),
+    };
     let outcome = match (&login.user, &password) {
         (Some(u), Some(p)) => session.cred_login(
             &query,

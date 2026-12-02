@@ -929,7 +929,8 @@ pub fn open_process(
     base: &yellowcode_core::service::thin::FileBase,
 ) -> Result<Arc<RuntimeProcess>, String> {
     let users = crate::users::UserDirectory::load(base.database())
-        .map_err(|e| format!("cannot read the users of the base: {e}"))?;
+        .map_err(|e| format!("cannot read the users of the base: {e}"))?
+        .with_writer(Arc::new(base.user_rows()));
     let open = appobj::AppOpen {
         store: base.store(),
         config: base.configuration(),

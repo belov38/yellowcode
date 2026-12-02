@@ -81,7 +81,11 @@ Options:
       --attribute <РЕКВИЗИТ>
           Вывести только табличный документ этого реквизита формы
       --format <FORMAT>
-          text — реквизиты и строки документов; csv — один документ в CSV по RFC 4180 (все строки и колонки, строки через CRLF; строка RESULT при ошибке — в stderr), нужен --call или --generate; json — один объект JSON с ячейками, расшифровками и объединениями (строка RESULT при ошибке — в stderr) [default: text] [possible values: text, csv, json]
+          text — реквизиты и строки документов; csv — один документ в CSV по RFC 4180 (все строки и колонки, строки через CRLF; строка RESULT при ошибке — в stderr), нужен --call или --generate; json — один объект JSON с ячейками, расшифровками и объединениями (строка RESULT при ошибке — в stderr); pdf, xlsx, xls, ods, docx — один документ в файл --out: файл формирует сервер 1С (moxel?cmd=write), как при «Сохранить как» клиента 1С; нужен --call или --generate [default: text] [possible values: text, csv, json, pdf, xlsx, xls, ods, docx]
+      --out <ФАЙЛ>
+          Файл для --format pdf|xlsx|xls|ods|docx (существующий файл заменяется); с другими форматами не используется
+      --paper <PAPER>
+          Бумага, которую клиент сообщает серверу при входе как бумагу своего принтера: на ней сервер раскладывает страницы PDF (и разрывы страниц печатных форм); по умолчанию A4 для --format pdf|xlsx|xls|ods|docx, без файла и без --paper — вход как прежде [possible values: a4, a3, a5, letter, legal]
       --client-start <РЕЖИМ>
           Старт клиента перед клиентским кодом «Сформировать» формы (--generate, когда composeResult не дал документа): auto — перед ним, после открытия формы (старт, который не закончился, — предупреждение), on — до открытия формы (не закончился — ошибка), off — не выполнять. При YELLOWCODE_READONLY клиентский код не выполняется и клиент не стартует [default: auto] [possible values: auto, on, off]
   -h, --help
@@ -136,4 +140,8 @@ Options:
   # Табличный документ в форме документа: серверная процедура формы заполняет его реквизит
   yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --ref 'Документ.Счет(<uuid>)' \
     --call СформироватьОтчет --attribute Отчет --format csv > document.csv
+
+  # Отчёт на СКД в XLSX: файл формирует сервер 1С
+  yellowcode remote report http://server/base --user Администратор --password-env YC_PASSWORD --report Отчет.Остатки \
+    --generate --format xlsx --out report.xlsx
 --- stderr

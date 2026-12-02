@@ -667,6 +667,7 @@ impl AppNamesImpl {
             CtxKind::ValueManager | CtxKind::Form => return None,
         };
         let own = match self.model.find(kind, name) {
+            Some(_) if ctx == CtxKind::RecordSet => HashSet::new(),
             Some(id) => self.own_names(id, ctx == CtxKind::Manager),
             None => HashSet::new(),
         };

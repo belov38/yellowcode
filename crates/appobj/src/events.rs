@@ -212,6 +212,15 @@ fn names_slots(op: bsl_compiler::bytecode::Op, slots: &[u32]) -> bool {
     }
 }
 
+pub(crate) fn has_subscription(
+    app: &Application,
+    def: &ObjDef,
+    category: &str,
+    event: Event,
+) -> bool {
+    !subscribed(app, def, category, event).is_empty()
+}
+
 pub(crate) fn has_write_subscriptions(app: &Application, def: &ObjDef, category: &str) -> bool {
     [Event::BeforeWrite, Event::OnWrite]
         .into_iter()
@@ -373,7 +382,7 @@ fn fewer_fill_parameters(
     args: &mut Vec<Arg>,
     subscription: bool,
 ) -> CallResult<()> {
-    if event != Event::Filling {
+    if event != Event::Filling && !(subscription && event == Event::FillCheck) {
         return Ok(());
     }
     let Some((_, method)) = module.module().method(name) else {
@@ -381,6 +390,10 @@ fn fewer_fill_parameters(
     };
     let declared = method.params.len();
     if declared >= args.len() {
+        return Ok(());
+    }
+    if event == Event::FillCheck {
+        args.truncate(declared);
         return Ok(());
     }
     if subscription || declared != 2 {

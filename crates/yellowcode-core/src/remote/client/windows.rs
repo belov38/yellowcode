@@ -40,6 +40,8 @@ const MEMBERS: &[(&str, &str)] = &[
     ("ИмяФормы", "FormName"),
     ("Параметры", "Parameters"),
     ("Заголовок", "Title"),
+    ("УникальныйИдентификатор", "UUID"),
+    ("Модифицированность", "Modified"),
 ];
 
 const FIRST_PROPERTY: usize = 7;
@@ -65,7 +67,10 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
     if i >= FIRST_PROPERTY {
         let writable = matches!(
             *ru,
-            "ОписаниеОповещенияОЗакрытии" | "ЗакрыватьПриВыборе" | "Заголовок"
+            "ОписаниеОповещенияОЗакрытии"
+                | "ЗакрыватьПриВыборе"
+                | "Заголовок"
+                | "Модифицированность"
         );
         return Some(MemberKind::Property {
             readable: true,
@@ -537,6 +542,11 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
                 .unwrap_or_default();
             VmValue::from(title.as_str())
         }
+        ("Модифицированность", _) => {
+            let b = bridge(ex)?;
+            let bb = b.borrow();
+            VmValue::Bool(bb.run_at(k).is_some_and(|r| r.view().modified))
+        }
         ("ИмяФормы", _) => {
             let b = bridge(ex)?;
             let bb = b.borrow();
@@ -545,6 +555,19 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
                 .and_then(|r| r.view().names.last().cloned())
                 .unwrap_or_default();
             VmValue::from(name.as_str())
+        }
+        ("УникальныйИдентификатор", _) => {
+            let b = bridge(ex)?;
+            let bb = b.borrow();
+            let id = bb
+                .run_at(k)
+                .map(|r| r.instance_id().to_string())
+                .unwrap_or_default();
+            let units: Vec<u16> = id.encode_utf16().collect();
+            match bsl_stdlib::values::parse_uuid(&units) {
+                Some(u) => bsl_stdlib::values::new_uuid(u),
+                None => VmValue::Undefined,
+            }
         }
         ("Параметры", _) => {
             let mut p = onec_client::Structure::new();
@@ -565,6 +588,21 @@ pub(super) fn set(ex: &mut Execution, k: usize, m: MemberId, v: VmValue) -> Call
         let view = bb.frm_mut(k).view_mut();
         view.title = Some(t);
         view.title_by_code = true;
+        return Ok(());
+    }
+    if name == "Модифицированность" {
+        let modified = match v {
+            VmValue::Bool(b) => b,
+            _ => {
+                return Err(HostError::not_implemented(
+                    "ФормаКлиентскогоПриложения",
+                    "Модифицированность (не Булево)",
+                )
+                .into());
+            }
+        };
+        let b = bridge(ex)?;
+        b.borrow_mut().frm_mut(k).view_mut().modified = modified;
         return Ok(());
     }
     if k == 0 {

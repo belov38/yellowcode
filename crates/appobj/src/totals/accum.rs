@@ -100,7 +100,7 @@ fn settings(
     view: &dyn ReadTxn,
     def: &ObjDef,
     kind: Kind,
-) -> Result<Option<DateTime>, HostError> {
+) -> Result<Calc, HostError> {
     let map = app.store().storage();
     let name = &def.name;
     let t = service(app, def, role::ACCUMULATION_REGISTER_TOTALS_OPTIONS)
@@ -138,6 +138,16 @@ fn settings(
         }
         _ => {}
     }
+    let first = match std_value(info, &row, StdField::MinCalculatedPeriod) {
+        Some(FieldValue::Date(d)) if *d != DateTime::EMPTY => {
+            if *d != month_start(*d) {
+                return Err(refusal(name, "первый рассчитанный период не начало месяца"));
+            }
+            Some(*d)
+        }
+        Some(FieldValue::Date(_) | FieldValue::Null) | None => None,
+        Some(_) => return Err(refusal(name, "первый рассчитанный период не дата")),
+    };
     if let Some(t) = service(app, def, role::ACCUMULATION_REGISTERS_AGGREGATES_OPTIONS) {
         let info = map.table(t);
         let row = settings_row(view, map, def, t)?
@@ -149,7 +159,16 @@ fn settings(
             return Err(refusal(name, "режим агрегатов"));
         }
     }
-    Ok(calculated)
+    Ok(Calc {
+        last: calculated,
+        first,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Calc {
+    last: Option<DateTime>,
+    first: Option<DateTime>,
 }
 
 fn field_by_md(info: &TableInfo, md: Uuid16) -> Option<FieldId> {
@@ -357,6 +376,21 @@ fn month_start(d: DateTime) -> DateTime {
     }
 }
 
+fn previous_month(d: DateTime) -> DateTime {
+    if d.month <= 1 {
+        DateTime {
+            year: d.year.saturating_sub(1),
+            month: 12,
+            ..d
+        }
+    } else {
+        DateTime {
+            month: d.month - 1,
+            ..d
+        }
+    }
+}
+
 fn next_month(d: DateTime) -> DateTime {
     if d.month >= 12 {
         DateTime {
@@ -372,8 +406,8 @@ fn next_month(d: DateTime) -> DateTime {
     }
 }
 
-fn periods(kind: Kind, calc: Option<DateTime>, period: DateTime) -> Vec<DateTime> {
-    let Some(calc) = calc.filter(|_| kind == Kind::Balance) else {
+fn periods(kind: Kind, calc: Calc, period: DateTime) -> Vec<DateTime> {
+    let Some(last) = calc.last.filter(|_| kind == Kind::Balance) else {
         return vec![match kind {
             Kind::Balance => CURRENT_TOTALS_PERIOD,
             Kind::Turnovers => month_start(period),
@@ -381,7 +415,10 @@ fn periods(kind: Kind, calc: Option<DateTime>, period: DateTime) -> Vec<DateTime
     };
     let mut out = vec![CURRENT_TOTALS_PERIOD];
     let mut p = next_month(month_start(period));
-    while p <= calc {
+    if let Some(first) = calc.first {
+        p = p.max(first);
+    }
+    while p <= last {
         out.push(p);
         p = next_month(p);
     }
@@ -468,14 +505,15 @@ pub(super) fn plan(
                     let current = touched.iter().any(|t| {
                         t.period == CURRENT_TOTALS_PERIOD && t.dims == m.dims && t.found.is_some()
                     });
-                    return Err(refusal(
-                        name,
-                        if current {
-                            "нет месячной строки итогов"
-                        } else {
-                            "новое сочетание измерений задним числом"
-                        },
-                    ));
+                    if !current {
+                        return Err(refusal(name, "новое сочетание измерений задним числом"));
+                    }
+                    if layout
+                        .find(view, name, previous_month(p), &m.dims)?
+                        .is_some()
+                    {
+                        return Err(refusal(name, "пропуск месячной строки итогов"));
+                    }
                 }
             }
             if let Some(t) = touched.get_mut(i) {
@@ -489,9 +527,9 @@ pub(super) fn plan(
     let mut out = TotalsPlan::default();
     let mut inserts: Vec<&Touched> = Vec::new();
     for t in &touched {
-        if t.delta.iter().all(Number::is_zero) {
+        if t.delta.iter().all(Number::is_zero) && t.found.is_none() {
             out.commit_refusal
-                .get_or_insert_with(|| format!("итоги {name}: строка итогов без изменения"));
+                .get_or_insert_with(|| format!("итоги {name}: новая строка итогов без изменения"));
         }
         let base = match &t.found {
             Some((_, row)) => layout.resources(name, row)?,

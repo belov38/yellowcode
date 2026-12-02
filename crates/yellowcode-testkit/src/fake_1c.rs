@@ -262,3 +262,18 @@ pub fn report(path: &str) -> (u16, &'static [u8]) {
         _ => metadata(path),
     }
 }
+
+pub const REPORT_FILE: &[u8] = b"%PDF-1.7 fake";
+
+pub fn report_file(path: &str) -> (u16, &'static [u8]) {
+    let p = path.split('?').next().unwrap_or("");
+    match p {
+        "/e1cib/moxel" if path.contains("cmd=write") => (
+            200,
+            b"<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\"><l><name>document.pdf</name>\
+<location>e1cib/tempstorage/0f0f0f0f-0000-4000-8000-000000000001?seanceId=abc</location></l></request>",
+        ),
+        "/e1cib/tempstorage/0f0f0f0f-0000-4000-8000-000000000001" => (200, REPORT_FILE),
+        _ => report(path),
+    }
+}

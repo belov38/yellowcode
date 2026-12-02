@@ -21,6 +21,9 @@ pub struct Config {
 pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
     let base = codec::FileBase::open(&config.base)?;
     let process = open_process(&base)?;
+    process.on_notice(Arc::new(|text: &str| {
+        let _ = writeln!(io::stderr(), "yellowcode: {text}");
+    }));
     let alias = config.alias.clone().unwrap_or_else(|| {
         let p = if config.base.is_dir() {
             config.base.as_path()

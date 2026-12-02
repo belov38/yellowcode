@@ -241,7 +241,7 @@ fn space_fields<'a>(app: &'a Application, item: &Item) -> Option<(bool, Vec<Spac
             }
             Some((true, out))
         }
-        ObjKind::Catalog | ObjKind::Document => Some((
+        ObjKind::Catalog | ObjKind::Document | ObjKind::Task => Some((
             false,
             vec![SpaceField {
                 name: "Ссылка",

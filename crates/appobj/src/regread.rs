@@ -1588,6 +1588,61 @@ impl AccumSet {
         HostError::not_implemented("РегистрНакопленияНаборЗаписей", member)
     }
 
+    fn check_filling(&self, ex: &mut Execution) -> CallResult<bool> {
+        let def = self.app.model().obj(self.obj);
+        if self
+            .app
+            .modules()
+            .of_object(self.obj, md_model::ModuleKind::RecordSetModule)
+            .is_some()
+        {
+            return Err(self
+                .refuse("ПроверитьЗаполнение: модуль набора записей")
+                .into());
+        }
+        if crate::events::has_subscription(
+            &self.app,
+            def,
+            "RecordSet",
+            crate::events::Event::FillCheck,
+        ) {
+            return Err(self
+                .refuse("ПроверитьЗаполнение: подписка на проверку заполнения набора")
+                .into());
+        }
+        let records = self.records.borrow().clone();
+        let mut ok = true;
+        for (n, record) in records.iter().enumerate() {
+            for ((i, name), value) in self.cols.iter().zip(record.values()) {
+                let field = def
+                    .fields
+                    .get(*i)
+                    .ok_or_else(|| internal("a column without a field"))?;
+                if !field.fill_check || crate::events::filled(ex, &value) {
+                    continue;
+                }
+                ok = false;
+                let shown =
+                    crate::types::synonym(&field.synonym, &field.name, &self.app.model().lang_code);
+                let line = (n + 1).to_string();
+                let text = crate::errors::render(
+                    crate::errors::keys::RECORD_VALUE_NOT_FILLED,
+                    &[shown.as_str(), line.as_str()],
+                    ex.lang(),
+                );
+                let key = crate::recordset::empty_accum_key(ex, &self.app, self.obj)?;
+                crate::user_message::send(
+                    ex,
+                    text,
+                    format!("[{n}].{name}"),
+                    String::new(),
+                    Some(key),
+                );
+            }
+        }
+        Ok(ok)
+    }
+
     fn read(&self, ex: &mut Execution) -> CallResult<()> {
         let item = &self.filter.item;
         if !item.used.get() {
@@ -1867,6 +1922,9 @@ impl HostObject for AccumSet {
             }
             Some((true, "Модифицированность")) if args.is_empty() && self.doc.is_some() => {
                 self.written_flag("Модифицированность")
+            }
+            Some((true, "ПроверитьЗаполнение")) if args.is_empty() => {
+                self.check_filling(ex).map(Value::Bool)
             }
             Some((_, ru)) => Err(self.refuse(ru).into()),
             None => Err(self.refuse(&m.0.to_string()).into()),

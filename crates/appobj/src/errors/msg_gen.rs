@@ -262,6 +262,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Line number",
     },
     L5Msg {
+        key: "backend:IDS_RS_VALUE_NOT_FILLED",
+        ru: "Не заполнена колонка \"%1s\" в строке %2s",
+        en: "\"%1s\" is required in row %2s.",
+    },
+    L5Msg {
         key: "backend:IDS_SDBLERR_REFSELFISNTUNIQUE",
         ru: "таблица %s.",
         en: "table %s.",
@@ -1119,6 +1124,7 @@ pub mod keys {
     pub const RECORD_KEY_NOT_UNIQUE: &str = "backend:IDS_DBERROR_UNIQUE";
     pub const RECORD_LINE_NUMBER: &str = "backend:IDS_RECORDLINENO_PRESENT";
     pub const RECORD_OUTSIDE_FILTER: &str = "backend:IDS_FIELD_VALUE_DISABLED_BY_SELECT_CONDITIONS";
+    pub const RECORD_VALUE_NOT_FILLED: &str = "backend:IDS_RS_VALUE_NOT_FILLED";
     pub const REFERENCE_CANT_DELETE: &str = "basic:IDS_REFERENCE_CANTDELETE";
     pub const REFERENCE_CANT_POST: &str = "basic:IDS_REFERENCE_CANTPOSTING";
     pub const REFERENCE_CANT_SAVE: &str = "basic:IDS_REFERENCE_CANTSAVE";

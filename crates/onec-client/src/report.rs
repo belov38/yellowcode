@@ -12,6 +12,8 @@ use crate::xml::{self, XmlError};
 
 pub const SPREADSHEET: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
 
+pub const CHART: &str = "3543ef08-3316-4f7e-9447-0cd0a1cbf1d5";
+
 const REQUEST_NS: &[(&str, &str)] = &[
     ("cfg", "http://v8.1c.ru/8.1/data/enterprise/current-config"),
     ("m", "http://v8.1c.ru/8.2/managed-application/modules"),
@@ -25,6 +27,8 @@ const REQUEST_NS: &[(&str, &str)] = &[
 pub enum ReportError {
     #[error(transparent)]
     Answer(#[from] AnswerError),
+    #[error(transparent)]
+    File(#[from] crate::sheetfile::SheetFileError),
     #[error(transparent)]
     Sheet(#[from] SheetError),
     #[error(transparent)]
@@ -167,6 +171,24 @@ impl FormAttribute {
             .iter()
             .any(|id| id.eq_ignore_ascii_case(SPREADSHEET))
     }
+
+    pub fn is_chart(&self) -> bool {
+        matches!(self.field.ty.ids.as_slice(), [id] if id.eq_ignore_ascii_case(CHART))
+    }
+}
+
+pub fn attribute_name(attributes: &[FormAttribute], position: usize) -> String {
+    attributes
+        .iter()
+        .find(|a| a.position == position)
+        .map_or_else(
+            || format!("#{position}"),
+            |a| a.field.display_name().to_string(),
+        )
+}
+
+pub fn named(attributes: &[FormAttribute], position: usize, name: &str) -> bool {
+    attribute_name(attributes, position).to_lowercase() == name.to_lowercase()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -27,6 +27,7 @@ pub mod record;
 pub mod refs;
 pub mod report;
 pub mod session;
+pub mod sheetfile;
 pub mod spreadsheet;
 pub mod tabular;
 mod tls;
@@ -72,8 +73,9 @@ pub use roxmltree;
 pub use session::{
     CallResult, Credentials, DcsOptions, DcsView, DrillDownOptions, FormCall, InfoOptions,
     InfoView, MetadataOptions, MetadataView, PendingReport, PendingSlot, Poll, ReportOptions,
-    ReportSheet, ReportView, Session, SessionError, Step,
+    ReportSheet, ReportView, Session, SessionError, SheetFileOptions, Step,
 };
+pub use sheetfile::{Paper, SheetFileError, SheetFileType};
 pub use spreadsheet::{Details, Merge, Sheet, SheetError, SheetLimits};
 pub use tabular::{
     AllowedLength, AllowedSign, Column, DateFractions, DateQualifiers, ListItem, NumberQualifiers,
