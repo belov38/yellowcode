@@ -71,6 +71,18 @@ pub fn ref_presentation(ex: &mut Execution, app: &Application, r: RefValue) -> C
     present_row(ex, app, r.obj, Some(r), &row)
 }
 
+pub(crate) fn query_presentation(
+    ex: &mut Execution,
+    app: &Application,
+    r: RefValue,
+) -> CallResult<Str> {
+    let row = read_object_row(ex, app, r)?;
+    if !row.found {
+        return Ok(broken(app, r));
+    }
+    present_row(ex, app, r.obj, None, &row)
+}
+
 pub fn object_presentation(
     ex: &mut Execution,
     app: &Application,

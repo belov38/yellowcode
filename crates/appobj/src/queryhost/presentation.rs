@@ -1,5 +1,6 @@
 use crate::Application;
 use crate::model::ObjKind;
+use crate::values::refs::RefValue;
 use bsl_vm::Execution;
 use ibschema::values::RefId;
 use query_ir::host::PresentationInput;
@@ -24,7 +25,8 @@ pub(super) fn text(app: &Application, ex: &mut Execution, p: &PresentationInput)
                 lang,
             )))
         }
-        ObjKind::Catalog => {
+        ObjKind::ExchangePlan if def.behavior.present_by_code => None,
+        ObjKind::Catalog | ObjKind::ExchangePlan => {
             if crate::present::has_handler(ex, app, obj) {
                 return None;
             }
@@ -44,4 +46,26 @@ pub(super) fn text(app: &Application, ex: &mut Execution, p: &PresentationInput)
         }
         _ => None,
     }
+}
+
+pub(super) fn with_handler(
+    app: &Application,
+    ex: &mut Execution,
+    p: &PresentationInput,
+) -> Option<bsl_vm::CallResult<QStr>> {
+    let QValue::Ref { table, id } = &p.reference else {
+        return None;
+    };
+    let obj = app.model().obj_of_ref_number(*table)?;
+    if app.model().obj(obj).kind != ObjKind::Catalog || !crate::present::has_handler(ex, app, obj) {
+        return None;
+    }
+    let r = RefValue {
+        obj,
+        id: RefId(*id),
+    };
+    Some(
+        crate::present::query_presentation(ex, app, r)
+            .map(|s| QStr::from_str(&s.to_string_lossy())),
+    )
 }

@@ -439,6 +439,7 @@ pub(crate) struct ClientState {
     planners: Vec<((String, usize), String)>,
     clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
     pub(crate) keep_opened: bool,
+    detached: Option<FormRun>,
     pub(crate) kept: Vec<Live>,
     owned: Vec<String>,
 }
@@ -544,7 +545,16 @@ pub(crate) enum Entry<'a> {
         command: planner::StandardCommand,
     },
     Start,
+    ErrorDisplay(&'a ErrorShown),
 }
+
+pub(crate) struct ErrorShown {
+    pub(crate) description: String,
+    pub(crate) module: String,
+    pub(crate) line: u32,
+}
+
+const ERROR_HANDLER: &str = "ОбработкаОтображенияОшибки";
 
 const START_HANDLERS: [&str; 2] = ["ПередНачаломРаботыСистемы", "ПриНачалеРаботыСистемы"];
 
@@ -629,6 +639,50 @@ fn run_start(
     Ok(bsl_vm::Value::Undefined)
 }
 
+fn run_error_display(
+    ex: &mut Execution,
+    state: &mut ClientState,
+    code: &Code,
+    names: &ClientNames,
+    shown: &ErrorShown,
+) -> Result<bsl_vm::Value, Exception> {
+    let Some(inst) = application_instance(ex, state, code, names)? else {
+        return Ok(bsl_vm::Value::Undefined);
+    };
+    let Some((_, m)) = inst.module().method(ERROR_HANDLER) else {
+        return Ok(bsl_vm::Value::Undefined);
+    };
+    let mut info = bsl_vm::ErrorInfo::new(
+        bsl_vm::Str::from(shown.description.as_str()),
+        bsl_vm::CategorySet::of(&[bsl_vm::Category::AllErrors]),
+    );
+    info.module_name = bsl_vm::Str::from(shown.module.as_str());
+    info.line = shown.line;
+    let end = bsl_vm::Place::temp(bsl_vm::Value::Bool(false));
+    let standard = bsl_vm::Place::temp(bsl_vm::Value::Bool(true));
+    let mut args: Vec<Arg> = vec![
+        Arg::Val(bsl_vm::error_info_value(Rc::new(info))),
+        Arg::Place(end.clone()),
+        Arg::Place(standard.clone()),
+    ];
+    args.truncate(m.params.len());
+    ex.call(&inst, ERROR_HANDLER, &mut args)?;
+    queue::drain(ex)?;
+    if matches!(end.get(ex)?, bsl_vm::Value::Bool(true)) {
+        let t = format!(
+            "{ERROR_HANDLER}: ТребуетсяЗавершениеСеанса = Истина is not implemented in the replica"
+        );
+        return Err(stop(ex, &t, false));
+    }
+    if matches!(standard.get(ex)?, bsl_vm::Value::Bool(false)) {
+        let t = format!(
+            "{ERROR_HANDLER}: СтандартнаяОбработка = Ложь is not implemented in the replica"
+        );
+        return Err(stop(ex, &t, false));
+    }
+    Ok(bsl_vm::Value::Undefined)
+}
+
 type Handled = (Session, FormRun, ClientRun, Vec<(String, Value)>);
 
 pub(crate) struct Dialogs {
@@ -657,6 +711,7 @@ fn exec_handler(
             (item, handler.to_string())
         }
         Entry::Start => ("", START_HANDLERS.join(", ")),
+        Entry::ErrorDisplay(_) => ("", ERROR_HANDLER.to_string()),
     };
     let handler = handler.as_str();
     let event = match entry {
@@ -671,7 +726,9 @@ fn exec_handler(
         | Entry::Planner { .. } => {
             ClientNames::new(&run, code.exports.clone(), code.app_vars.clone())
         }
-        Entry::Start => ClientNames::application(&run, code.exports.clone(), code.app_vars.clone()),
+        Entry::Start | Entry::ErrorDisplay(_) => {
+            ClientNames::application(&run, code.exports.clone(), code.app_vars.clone())
+        }
     };
     let globals: Vec<String> = names
         .commons()
@@ -680,8 +737,8 @@ fn exec_handler(
         .collect();
     let module = names.form_module().to_string();
     let compiled = match (entry, run.client_module(), &code.app_text) {
-        (Entry::Start, _, Some(text)) => compile_application(text, &names),
-        (Entry::Start, _, None) => {
+        (Entry::Start | Entry::ErrorDisplay(_), _, Some(text)) => compile_application(text, &names),
+        (Entry::Start | Entry::ErrorDisplay(_), _, None) => {
             let done = ClientRun {
                 command: String::new(),
                 event: None,
@@ -747,6 +804,7 @@ fn exec_handler(
         Entry::Planner { .. } if handler.is_empty() => Vec::new(),
         Entry::Planner { .. } => vec![handler],
         Entry::Start => START_HANDLERS.to_vec(),
+        Entry::ErrorDisplay(_) => vec![ERROR_HANDLER],
     };
     for h in checked {
         if let Some((text, line)) = check::first_unsupported(&rt, &compiled, host.names(), h) {
@@ -814,6 +872,9 @@ fn exec_handler(
         }));
         let r = match entry {
             Entry::Start => run_start(&mut ex, state, &code, &app_names),
+            Entry::ErrorDisplay(shown) => {
+                run_error_display(&mut ex, state, &code, &app_names, shown)
+            }
             Entry::Handler { .. }
             | Entry::Open { .. }
             | Entry::Event(_)
@@ -2064,12 +2125,9 @@ fn marks_modified(run: &FormRun, path: &str) -> bool {
             .flatten()
             .any(|x| fold_name(x) == n)
     };
-    run.attributes().iter().any(|a| {
-        a.main
-            && named(&a.attribute.field, &head)
-            && matches!(&a.value, onec_client::AttrValue::Object { fields, .. }
-                if fields.iter().any(|(f, _)| named(f, &fold_name("Ссылка"))))
-    })
+    run.attributes()
+        .iter()
+        .any(|a| named(&a.attribute.field, &head) && run.stored_data(&a.attribute.field.id))
 }
 
 fn field_target(
@@ -2494,6 +2552,7 @@ pub(crate) fn start_live(
         Ok(r) => r,
         Err(e) => return (session, Err(e.to_string())),
     };
+    state.detached = Some(detached.detached_like());
     let mut dialogs = Dialogs {
         answers: opts.answers.clone(),
         taken: 0,
@@ -2502,6 +2561,37 @@ pub(crate) fn start_live(
         session,
         detached,
         &mut dialogs,
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    let result = match &ran.outcome {
+        ClientOutcome::Done => Ok(()),
+        other => Err(outcome_text(other)),
+    };
+    (session, result)
+}
+
+pub(crate) fn error_display_live(
+    session: Session,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+    shown: &ErrorShown,
+) -> (Session, Result<(), String>) {
+    let Some(run) = state.detached.as_ref().map(FormRun::detached_like) else {
+        return (session, Ok(()));
+    };
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (session, _, ran, _) = exec_handler(
+        session,
+        run,
+        Vec::new(),
+        Entry::ErrorDisplay(shown),
+        &mut dialogs,
+        Vec::new(),
         &opts.idle,
         state,
         opts.coverage.0.clone(),

@@ -95,6 +95,7 @@ pub struct ObjDef {
     pub comment: String,
     pub fields: Vec<FieldDef>,
     pub value: Option<FieldDef>,
+    pub common: Vec<FieldDef>,
     pub tabular: Vec<TabDef>,
     pub enum_values: Vec<EnumValueDef>,
     pub behavior: Behavior,
@@ -146,6 +147,43 @@ impl Ctx<'_> {
             Some(td) => TypeSet::of_diag(self.cfg, td, &lookup, &mut self.diag),
             None => TypeSet::default(),
         }
+    }
+
+    fn common_attributes(&mut self, kind: ObjKind, o: &MdObject) -> Vec<FieldDef> {
+        if !kind.is_reference() || kind == ObjKind::Enum {
+            return Vec::new();
+        }
+        let full = format!("{}.{}", o.kind.as_str(), o.name);
+        let cfg = self.cfg;
+        let mut out = Vec::new();
+        for ca in cfg
+            .objects
+            .iter()
+            .filter(|c| c.kind == MdKind::CommonAttribute)
+        {
+            if crate::recordset::text(ca, "DataSeparation") == Some("Separate")
+                || !crate::recordset::applies(ca, &full)
+            {
+                continue;
+            }
+            let td = match ca.prop("Type") {
+                Some(Value::Type(t)) => Some(t),
+                _ => None,
+            };
+            out.push(FieldDef {
+                md: Some(ca.id),
+                name: ca.name.clone(),
+                synonym: ca.synonym.clone(),
+                std: None,
+                role: FieldRole::Common,
+                types: self.types(td),
+                usage: Usage::ForFolderAndItem,
+                fill_check: crate::recordset::text(ca, "FillChecking") == Some("ShowError"),
+                deny_incomplete: false,
+                indexed: false,
+            });
+        }
+        out
     }
 
     fn field(&mut self, c: &Child, role: FieldRole) -> FieldDef {
@@ -315,6 +353,7 @@ impl AppModel {
             }
             let has = |k| o.module(k).is_some();
             let value = (*kind == ObjKind::Constant).then(|| cx.constant_value(o));
+            let common = cx.common_attributes(*kind, o);
             objects.push(ObjDef {
                 id,
                 kind: *kind,
@@ -332,6 +371,7 @@ impl AppModel {
                 comment: o.comment.clone(),
                 fields,
                 value,
+                common,
                 tabular,
                 enum_values,
                 behavior,
@@ -460,6 +500,7 @@ impl AppModel {
             comment: String::new(),
             fields: Vec::new(),
             value: None,
+            common: Vec::new(),
             tabular: Vec::new(),
             enum_values: Vec::new(),
             behavior: Behavior::default(),

@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 pub const SCENARIO_FORMAT: &str = "form-scenario/1";
@@ -39,6 +42,87 @@ pub struct Action {
     pub params: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StandFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hex: Option<String>,
+}
+
+impl StandFile {
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        match (&self.text, &self.hex) {
+            (Some(t), None) => Some(t.as_bytes().to_vec()),
+            (None, Some(h)) => {
+                let h = h.as_bytes();
+                if h.len() % 2 != 0 {
+                    return None;
+                }
+                h.chunks(2)
+                    .map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok())
+                    .collect()
+            }
+            _ => None,
+        }
+    }
+}
+
+fn stand_path_ok(p: &str) -> bool {
+    !p.is_empty()
+        && p.split('/').all(|c| !matches!(c, "" | "." | ".."))
+        && !p
+            .chars()
+            .any(|c| c.is_whitespace() || "\\:*?\"<>|".contains(c))
+}
+
+pub const STAND_MARK: &str = "<stand>";
+
+pub fn mask_stand(text: &str) -> String {
+    const STOP: &str = "\"'<>|*?";
+    let b: Vec<char> = text.chars().collect();
+    let at = |i: usize, s: &str| s.chars().enumerate().all(|(k, c)| b.get(i + k) == Some(&c));
+    let mut out = String::with_capacity(text.len());
+    let (mut prev, mut i) = (0, 0);
+    while i < b.len() {
+        if !(matches!(b[i], '\\' | '/') && at(i + 1, "stand")) {
+            i += 1;
+            continue;
+        }
+        let end = i + 6;
+        if b.get(end).is_some_and(|c| !matches!(c, '\\' | '/')) {
+            i = end;
+            continue;
+        }
+        let mut start = i;
+        while start > prev && !b[start - 1].is_whitespace() && !STOP.contains(b[start - 1]) {
+            start -= 1;
+        }
+        let drive = b.get(start).is_some_and(|c| c.is_ascii_alphabetic())
+            && b.get(start + 1) == Some(&':')
+            && b.get(start + 2).is_some_and(|c| matches!(c, '\\' | '/'));
+        if !(b[start] == '/' || drive) {
+            i = end;
+            continue;
+        }
+        let mut j = end;
+        while j < b.len() && !b[j].is_whitespace() {
+            j += 1;
+        }
+        out.extend(&b[prev..start]);
+        out.push_str(STAND_MARK);
+        out.extend(b[end..j].iter().map(|&c| if c == '/' { '\\' } else { c }));
+        prev = j;
+        i = j;
+    }
+    out.extend(&b[prev..]);
+    out
 }
 
 pub const ACTIONS: &[&str] = &[
@@ -69,6 +153,7 @@ pub const ACTIONS: &[&str] = &[
     "close_error",
     "close",
     "close_all",
+    "html_click",
 ];
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -82,6 +167,8 @@ pub struct Scenario {
     pub mask: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stand: BTreeMap<String, StandFile>,
 }
 
 pub const CLIENT_DRIVER: &str = "client";
@@ -92,6 +179,7 @@ pub enum ScenarioError {
     Format(String),
     Id(String),
     Action(usize, String),
+    Stand(String),
 }
 
 impl std::fmt::Display for ScenarioError {
@@ -103,6 +191,7 @@ impl std::fmt::Display for ScenarioError {
             ScenarioError::Action(n, k) => {
                 write!(f, "action {n}: the kind {k:?} is not of {SCENARIO_FORMAT}")
             }
+            ScenarioError::Stand(e) => write!(f, "the stand: {e}"),
         }
     }
 }
@@ -122,7 +211,48 @@ impl Scenario {
                 return Err(ScenarioError::Action(k + 1, a.kind.clone()));
             }
         }
+        s.check_stand()?;
         Ok(s)
+    }
+
+    fn check_stand(&self) -> Result<(), ScenarioError> {
+        for (p, f) in &self.stand {
+            if !stand_path_ok(p) {
+                return Err(ScenarioError::Stand(format!("the path {p:?}")));
+            }
+            if f.bytes().is_none() {
+                return Err(ScenarioError::Stand(format!(
+                    "{p:?}: one of text or hex (whole bytes)"
+                )));
+            }
+        }
+        for (k, a) in self.actions.iter().enumerate() {
+            let Some(files) = &a.files else { continue };
+            if files.is_empty() {
+                return Err(ScenarioError::Stand(format!("action {}: no files", k + 1)));
+            }
+            for p in files {
+                let dir = format!("{p}/");
+                if !self.stand.contains_key(p) && !self.stand.keys().any(|q| q.starts_with(&dir)) {
+                    return Err(ScenarioError::Stand(format!(
+                        "action {}: {p:?} is not in the stand",
+                        k + 1
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_stand(&self, root: &Path) -> std::io::Result<()> {
+        for (p, f) in &self.stand {
+            let dst = p.split('/').fold(root.to_path_buf(), |d, c| d.join(c));
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dst, f.bytes().unwrap_or_default())?;
+        }
+        Ok(())
     }
 }
 

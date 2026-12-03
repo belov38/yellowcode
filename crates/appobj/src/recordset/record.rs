@@ -150,8 +150,10 @@ impl Record {
         if opaque(&self.core, col) && !storage {
             return Err(self.opaque_refusal(i).into());
         }
-        let (Source::Field(_), Some(f)) = (col.source, self.core.field(col)) else {
-            return Err(self.refusal(&format!("{}: разделитель", col.name)).into());
+        let separator = matches!(col.source, Source::Separator(_));
+        let f = match self.core.field(col) {
+            Some(f) if !separator || self.core.app.options().read_only_scope.is_none() => f,
+            _ => return Err(self.refusal(&format!("{}: разделитель", col.name)).into()),
         };
         if f.std == Some(StdAttr::LineNumber) {
             return Err(crate::objtab::not_writable(&col.name).into());

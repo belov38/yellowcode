@@ -62,14 +62,21 @@ pub(crate) fn post(
     r: crate::values::refs::RefValue,
 ) -> CallResult<Vec<Value>> {
     match &ctx.document {
-        Some(m) if m.post() => crate::posting::post(ex, ctx.inst, &m.posting, r),
+        Some(m) if m.post() => crate::posting::post(ex, ctx.inst, &m.posting, r, ctx.is_new),
         _ => Ok(Vec::new()),
     }
 }
 
 pub(crate) fn before_write(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
     match &ctx.document {
-        Some(m) => events::writing_document(ex, ctx.inst, Event::BeforeWrite, &m.write, &m.posting),
+        Some(m) => events::writing_document(
+            ex,
+            ctx.inst,
+            Event::BeforeWrite,
+            &m.write,
+            &m.posting,
+            ctx.is_new,
+        ),
         None => events::writing(ex, ctx.inst, Event::BeforeWrite),
     }
 }
@@ -96,7 +103,14 @@ pub(crate) fn check_write(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<
 
 pub(crate) fn on_write(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
     match &ctx.document {
-        Some(m) => events::writing_document(ex, ctx.inst, Event::OnWrite, &m.write, &m.posting),
+        Some(m) => events::writing_document(
+            ex,
+            ctx.inst,
+            Event::OnWrite,
+            &m.write,
+            &m.posting,
+            ctx.is_new,
+        ),
         None => events::writing(ex, ctx.inst, Event::OnWrite),
     }
 }

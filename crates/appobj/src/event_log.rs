@@ -265,3 +265,55 @@ pub(crate) fn object_written(
     }
     Ok(())
 }
+
+pub(crate) fn server_started(app: &Application, time: bsl_prim::BslDate, host: &str) {
+    app.event_sink().write(evlog::Event {
+        time,
+        level: evlog::Level::Information,
+        status: evlog::TxStatus::None,
+        txn: None,
+        user: None,
+        computer: host.to_string(),
+        app: "BackgroundJob".to_string(),
+        connection: 0,
+        session: 4,
+        event: "_$Session$_.Start".to_string(),
+        comment: String::new(),
+        metadata: evlog::Meta::None,
+        data: evlog::data::undefined(),
+        data_presentation: String::new(),
+        server: host.to_string(),
+        main_port: 0,
+        aux_port: 0,
+        separators: Vec::new(),
+    });
+}
+
+pub(crate) fn client_error(
+    app: &Application,
+    time: bsl_prim::BslDate,
+    host: &str,
+    session: u32,
+    comment: &str,
+) {
+    app.event_sink().write(evlog::Event {
+        time,
+        level: evlog::Level::Error,
+        status: evlog::TxStatus::None,
+        txn: None,
+        user: None,
+        computer: host.to_string(),
+        app: "1CV8C".to_string(),
+        connection: 0,
+        session,
+        event: "_$PerformError$_".to_string(),
+        comment: comment.to_string(),
+        metadata: evlog::Meta::None,
+        data: evlog::data::undefined(),
+        data_presentation: String::new(),
+        server: host.to_string(),
+        main_port: 0,
+        aux_port: 0,
+        separators: Vec::new(),
+    });
+}

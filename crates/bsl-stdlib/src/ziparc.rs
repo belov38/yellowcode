@@ -1,0 +1,636 @@
+use crate::bind::{arg_value, is_given, key_error, type_mismatch};
+use crate::collections::{not_implemented, type_name};
+use crate::fs::{fs, fs_error};
+use crate::typedesc::idx;
+use bsl_prim::{BslDate, Str};
+use bsl_vm::{
+    Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, Registry,
+    RetainedMemory, TypeId, TypeIdx, TypeImpl, Value,
+};
+use platform_catalog::catalog;
+use platform_catalog::messages::text_key;
+use std::any::Any;
+use std::cell::RefCell;
+use std::io::{Cursor, Read};
+use std::rc::Rc;
+use std::sync::Arc;
+
+const NOT_OPEN: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_NOT_OPENED";
+const BAD_FORMAT: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_FILE_FORMAT";
+const WRONG_PASSWORD: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_WRONG_PASSWORD";
+const NOT_ITEM: &str = "ext:IDS_EXT_ZIP64_OBJECT_INVALID_ITEM_TO_EXTRACT";
+const ALREADY_OPEN: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_ALREADY_OPENED";
+const BAD_CRC: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_CRC";
+
+const ZIPCRYPTO_HEADER: u64 = 12;
+const FILE_TYPE: u32 = 0o170_000;
+const REGULAR: u32 = 0o100_000;
+const OWNER_WRITE: u32 = 0o200;
+
+fn refuse(what: &str) -> HostError {
+    HostError::not_implemented("ЧтениеZipФайла", what)
+}
+
+fn not_open() -> HostError {
+    HostError::key(NOT_OPEN)
+}
+
+struct Types {
+    reader: TypeIdx,
+    items: TypeIdx,
+    item: TypeIdx,
+    restore: TypeIdx,
+}
+
+fn types() -> Types {
+    Types {
+        reader: idx("ZipFileReader"),
+        items: idx("ZipFileEntries"),
+        item: idx("ZipFileEntry"),
+        restore: idx("ZIPRestoreFilePathsMode"),
+    }
+}
+
+pub(crate) fn register(reg: &mut Registry) {
+    reg.type_impl(
+        types().reader,
+        TypeImpl {
+            ctor: Some(Arc::new(ctor)),
+        },
+    );
+}
+
+struct Item {
+    index: usize,
+    size: u64,
+    compressed: u64,
+    encrypted: bool,
+    modified: BslDate,
+    full: String,
+    attrs: Option<(bool, bool)>,
+}
+
+impl Item {
+    fn full(&self) -> String {
+        self.full.clone()
+    }
+    fn name(&self) -> String {
+        let f = self.full();
+        f.rsplit('\\').next().unwrap_or_default().to_string()
+    }
+    fn path(&self) -> String {
+        let f = self.full();
+        match f.rfind('\\') {
+            Some(i) => f[..=i].to_string(),
+            None => String::new(),
+        }
+    }
+    fn extension(&self) -> String {
+        let n = self.name();
+        n.rfind('.')
+            .map(|i| n[i + 1..].to_string())
+            .unwrap_or_default()
+    }
+    fn stem(&self) -> String {
+        let n = self.name();
+        n.rfind('.').map(|i| n[..i].to_string()).unwrap_or(n)
+    }
+}
+
+struct Archive {
+    bytes: Rc<Vec<u8>>,
+    items: Vec<Rc<Item>>,
+    comment: String,
+    password: Option<String>,
+    path: String,
+}
+
+type State = Rc<RefCell<Option<Rc<Archive>>>>;
+
+struct Reader {
+    archive: State,
+}
+
+fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let r = Reader {
+        archive: Rc::new(RefCell::new(None)),
+    };
+    if args.iter().any(|a| is_given(Some(a))) {
+        r.open(ex, args)?;
+    }
+    Ok(Value::Object(Rc::new(r)))
+}
+
+const DOS_HIDDEN: u32 = 0x02;
+const DOS_READ_ONLY: u32 = 0x01;
+const DOS_ARCHIVE: u32 = 0x20;
+
+fn attributes(system: zip::System, external: u32) -> Option<(bool, bool)> {
+    let mode = external >> 16;
+    let dos = external & 0xFFFF;
+    match system {
+        zip::System::Unix => (mode & FILE_TYPE == REGULAR && mode & OWNER_WRITE != 0 && dos == 0)
+            .then_some((false, false)),
+        zip::System::Dos => {
+            if mode != 0 || dos & !(DOS_HIDDEN | DOS_READ_ONLY | DOS_ARCHIVE) != 0 {
+                return None;
+            }
+            Some((dos & DOS_HIDDEN != 0, dos & DOS_READ_ONLY != 0))
+        }
+        _ => None,
+    }
+}
+
+fn full_name(raw: &str) -> CallResult<String> {
+    let plain = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains([':', '\\']);
+    if let Some(tail) = raw.strip_prefix("../") {
+        if plain(tail) && !tail.contains('/') {
+            return Ok(format!("\\{tail}"));
+        }
+        return Err(refuse("Открыть: имя элемента вне наблюдений").into());
+    }
+    if !raw.split('/').all(plain) {
+        return Err(refuse("Открыть: имя элемента вне наблюдений").into());
+    }
+    Ok(raw.replace('/', "\\"))
+}
+
+fn dos_date(d: zip::DateTime) -> Option<BslDate> {
+    BslDate::from_parts(
+        u32::from(d.year()),
+        u32::from(d.month()),
+        u32::from(d.day()),
+        u32::from(d.hour()),
+        u32::from(d.minute()),
+        u32::from(d.second()),
+    )
+}
+
+fn parse(bytes: &Rc<Vec<u8>>, path: &str) -> CallResult<(Vec<Rc<Item>>, String)> {
+    let bad = || key_error(BAD_FORMAT, Vec::new(), format!(": {path}"));
+    let mut z = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).map_err(|_| bad())?;
+    let comment = String::from_utf8(z.comment().to_vec())
+        .map_err(|_| refuse("Открыть: комментарий архива не в UTF-8"))?;
+    let mut items = Vec::with_capacity(z.len());
+    for i in 0..z.len() {
+        let f = z.by_index_raw(i).map_err(|_| bad())?;
+        let utf8 = std::str::from_utf8(f.name_raw()).ok().map(str::to_string);
+        let name = match (utf8, f.name()) {
+            (Some(s), Ok(n)) if s == *n => s,
+            _ => return Err(refuse("Открыть: имя элемента не в UTF-8").into()),
+        };
+        if f.is_dir() {
+            return Err(refuse("Открыть: элемент-каталог").into());
+        }
+        let attrs = attributes(f.system(), f.external_attributes());
+        let full = full_name(&name)?;
+        let modified = f
+            .last_modified()
+            .and_then(dos_date)
+            .ok_or_else(|| refuse("Открыть: время элемента"))?;
+        let method = f.compression();
+        if f.encrypted()
+            && !matches!(
+                method,
+                zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+            )
+        {
+            return Err(refuse("Открыть: способ шифрования").into());
+        }
+        let compressed = if f.encrypted() {
+            f.compressed_size().saturating_sub(ZIPCRYPTO_HEADER)
+        } else {
+            f.compressed_size()
+        };
+        items.push(Rc::new(Item {
+            index: i,
+            size: f.size(),
+            compressed,
+            encrypted: f.encrypted(),
+            modified,
+            full,
+            attrs,
+        }));
+    }
+    Ok((items, comment))
+}
+
+impl Reader {
+    fn open(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        if args.len() > 2 {
+            return Err(refuse("Открыть: больше двух параметров").into());
+        }
+        let path = match arg_value(ex, args.first())? {
+            Value::String(s) => s.to_string_lossy(),
+            Value::Object(_) => return Err(refuse("Открыть: поток").into()),
+            _ => return Err(type_mismatch(1).into()),
+        };
+        let password = match arg_value(ex, args.get(1))? {
+            Value::Undefined => None,
+            Value::String(s) => Some(s.to_string_lossy()),
+            _ => return Err(type_mismatch(2).into()),
+        };
+        if let Some(a) = self.archive() {
+            if a.path == path {
+                return Err(key_error(ALREADY_OPEN, Vec::new(), format!(": {path}")).into());
+            }
+            return Err(refuse("Открыть: другой архив у открытого").into());
+        }
+        let f = fs(ex, &path)?;
+        let bytes = match f.get().read(&path) {
+            Ok(b) => Rc::new(b),
+            Err(e) if e.kind == bsl_vm::FsErrorKind::DirNotFound => {
+                return Err(fs_error(e).into());
+            }
+            Err(_) => return Err(refuse("Открыть: файл недоступен").into()),
+        };
+        let (items, comment) = parse(&bytes, &path)?;
+        *self.archive.borrow_mut() = Some(Rc::new(Archive {
+            bytes,
+            items,
+            comment,
+            password,
+            path,
+        }));
+        Ok(Value::Undefined)
+    }
+
+    fn archive(&self) -> Option<Rc<Archive>> {
+        self.archive.borrow().clone()
+    }
+
+    fn opened(&self, member: &str) -> CallResult<Rc<Archive>> {
+        self.archive()
+            .ok_or_else(|| refuse(&format!("{member}: архив не открыт")).into())
+    }
+
+    fn call_method(&self, ex: &mut Execution, ru: &str, args: &[Arg]) -> CallResult<Value> {
+        match ru {
+            "Открыть" => self.open(ex, args),
+            "Закрыть" => {
+                if self.archive.borrow_mut().take().is_none() {
+                    return Err(not_open().into());
+                }
+                Ok(Value::Undefined)
+            }
+            "ИзвлечьВсе" => {
+                if args.len() > 2 {
+                    return Err(refuse("ИзвлечьВсе: больше двух параметров").into());
+                }
+                let a = self.opened(ru)?;
+                let dir = dir_arg(ex, args.first(), 1)?;
+                let restore = restore_arg(ex, args.get(1), 2)?;
+                for item in &a.items {
+                    extract(ex, &a, item, &dir, restore, a.password.as_deref())?;
+                }
+                Ok(Value::Undefined)
+            }
+            "Извлечь" => {
+                if args.len() > 4 {
+                    return Err(refuse("Извлечь: больше четырёх параметров").into());
+                }
+                let a = self.opened(ru)?;
+                let v = arg_value(ex, args.first())?;
+                let Some(item) = item_of(&v) else {
+                    let suffix =
+                        format!(" ({})", text_key(NOT_ITEM, ex.lang()).unwrap_or_default());
+                    let mut e = type_mismatch(1);
+                    if let bsl_vm::MsgRef::Key(k) = &mut e.msg {
+                        k.suffix = suffix;
+                    }
+                    return Err(e.into());
+                };
+                if !a.items.iter().any(|i| Rc::ptr_eq(i, &item.item)) {
+                    return Err(refuse("Извлечь: элемент другого архива").into());
+                }
+                let dir = dir_arg(ex, args.get(1), 2)?;
+                let restore = restore_arg(ex, args.get(2), 3)?;
+                let password = match arg_value(ex, args.get(3))? {
+                    Value::Undefined => a.password.clone(),
+                    Value::String(s) => Some(s.to_string_lossy()),
+                    _ => return Err(type_mismatch(4).into()),
+                };
+                extract(ex, &a, &item.item, &dir, restore, password.as_deref())?;
+                Ok(Value::Undefined)
+            }
+            _ => Err(refuse(ru).into()),
+        }
+    }
+}
+
+fn dir_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<String> {
+    match arg_value(ex, a)? {
+        Value::String(s) => Ok(s.to_string_lossy()),
+        _ => Err(type_mismatch(param).into()),
+    }
+}
+
+fn restore_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<bool> {
+    let v = arg_value(ex, a)?;
+    if matches!(v, Value::Undefined) {
+        return Ok(true);
+    }
+    let e = crate::enums::as_enum_value(&v)
+        .filter(|e| e.type_idx() == types().restore)
+        .ok_or_else(|| type_mismatch(param))?;
+    Ok(e.name_en() == "Restore")
+}
+
+fn extract(
+    ex: &mut Execution,
+    a: &Archive,
+    item: &Item,
+    dir: &str,
+    restore: bool,
+    password: Option<&str>,
+) -> CallResult<()> {
+    let mut z = zip::ZipArchive::new(Cursor::new(a.bytes.as_slice()))
+        .map_err(|_| refuse("Извлечь: архив"))?;
+    let wrong = || {
+        if item.path().is_empty() {
+            key_error(WRONG_PASSWORD, Vec::new(), format!(": {}", item.name()))
+        } else {
+            refuse("Извлечь: неверный пароль элемента в каталоге")
+        }
+    };
+    let mut data = Vec::new();
+    if item.encrypted {
+        let Some(p) = password else {
+            return Err(wrong().into());
+        };
+        let mut f = match z.by_index_decrypt(item.index, p.as_bytes()) {
+            Ok(f) => f,
+            Err(zip::result::ZipError::InvalidPassword) => return Err(wrong().into()),
+            Err(_) => return Err(refuse("Извлечь: способ шифрования").into()),
+        };
+        f.read_to_end(&mut data)
+            .map_err(|_| refuse("Извлечь: ошибка данных после пароля"))?;
+    } else {
+        let mut f = z
+            .by_index(item.index)
+            .map_err(|_| refuse("Извлечь: способ сжатия"))?;
+        if let Err(e) = f.read_to_end(&mut data) {
+            if e.to_string().contains("Invalid checksum") && item.path().is_empty() {
+                return Err(key_error(BAD_CRC, Vec::new(), format!(": {}", item.name())).into());
+            }
+            return Err(refuse("Извлечь: ошибка данных элемента").into());
+        }
+    }
+    if item.attrs != Some((false, false)) {
+        return Err(refuse("Извлечь: атрибуты элемента").into());
+    }
+    let base = dir.trim_end_matches(['\\', '/']).to_string();
+    let target_dir = if restore {
+        let p = item.path();
+        if p.trim_end_matches('\\').is_empty() {
+            base.clone()
+        } else {
+            format!("{base}\\{}", p.trim_end_matches('\\'))
+        }
+    } else {
+        base.clone()
+    };
+    let f = fs(ex, &target_dir)?;
+    make_dirs(f.get(), &target_dir)?;
+    let file = format!("{target_dir}\\{}", item.name());
+    f.get().write(&file, &data, false).map_err(fs_error)?;
+    Ok(())
+}
+
+fn make_dirs(fs: &dyn bsl_vm::FileSystem, dir: &str) -> CallResult<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir.to_string();
+    loop {
+        if fs.stat(&cur).map_err(fs_error)?.is_some() {
+            break;
+        }
+        missing.push(cur.clone());
+        match cur.rfind(['\\', '/']) {
+            Some(i) if i > 0 => cur.truncate(i),
+            _ => break,
+        }
+    }
+    for d in missing.iter().rev() {
+        fs.create_dir(d).map_err(fs_error)?;
+    }
+    Ok(())
+}
+
+fn member(t: TypeIdx, m: MemberId) -> Option<(bool, &'static str)> {
+    let info = catalog().types().get(usize::from(t.0))?;
+    let k = usize::try_from(m.0).ok()?;
+    match k.checked_sub(info.properties.len()) {
+        None => info.properties.get(k).map(|p| (false, p.name_ru.as_str())),
+        Some(j) => info.methods.get(j).map(|x| (true, x.name_ru.as_str())),
+    }
+}
+
+impl HostObject for Reader {
+    fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
+        let n = self
+            .archive()
+            .map_or(0, |a| a.bytes.len() as u64 + a.items.len() as u64 * 128);
+        visit.bytes(n)?;
+        Ok(true)
+    }
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(types().reader)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(type_name(ex, types().reader)))
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let t = types();
+        match member(t.reader, m) {
+            Some((false, "Элементы")) => {
+                let Some(a) = self.archive() else {
+                    return Err(not_open().into());
+                };
+                Ok(Value::Object(Rc::new(Items {
+                    archive: a,
+                    state: self.archive.clone(),
+                })))
+            }
+            Some((false, "Комментарий")) => Ok(Value::String(Str::from(
+                self.opened("Комментарий")?.comment.as_str(),
+            ))),
+            _ => Err(not_implemented(t.reader, m).into()),
+        }
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(not_implemented(types().reader, m).into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match member(types().reader, m) {
+            Some((true, ru)) => self.call_method(ex, ru, args),
+            _ => Err(not_implemented(types().reader, m).into()),
+        }
+    }
+}
+
+struct Items {
+    archive: Rc<Archive>,
+    state: State,
+}
+
+impl Items {
+    fn live(&self) -> CallResult<&Archive> {
+        match &*self.state.borrow() {
+            Some(a) if Rc::ptr_eq(a, &self.archive) => Ok(&self.archive),
+            None => Err(not_open().into()),
+            Some(_) => Err(refuse("Элементы: архив открыт заново").into()),
+        }
+    }
+
+    fn item(&self, i: usize) -> Option<Value> {
+        let item = self.archive.items.get(i)?.clone();
+        Some(Value::Object(Rc::new(ItemObj { item })))
+    }
+
+    fn position(&self, ex: &mut Execution, a: Option<&Arg>) -> CallResult<usize> {
+        let v = arg_value(ex, a)?;
+        let Value::Number(n) = &v else {
+            return Err(refuse("Элементы: индекс не число").into());
+        };
+        n.to_i64()
+            .filter(|_| n.is_integer())
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|i| *i < self.archive.items.len())
+            .ok_or_else(|| refuse("Элементы: индекс вне коллекции").into())
+    }
+}
+
+impl HostObject for Items {
+    fn retained_memory(&self, _: &mut dyn RetainedMemory) -> Result<bool, Exception> {
+        Ok(true)
+    }
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(types().items)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(type_name(ex, types().items)))
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(not_implemented(types().items, m).into())
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(not_implemented(types().items, m).into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let t = types().items;
+        let Some((true, ru)) = member(t, m) else {
+            return Err(not_implemented(t, m).into());
+        };
+        let a = self.live()?;
+        match ru {
+            "Количество" => Ok(Value::from(
+                i64::try_from(a.items.len()).unwrap_or(i64::MAX),
+            )),
+            "Получить" => {
+                let i = self.position(ex, args.first())?;
+                self.item(i)
+                    .ok_or_else(|| refuse("Элементы.Получить").into())
+            }
+            "Найти" => {
+                let v = arg_value(ex, args.first())?;
+                let Value::String(s) = v else {
+                    return Err(refuse("Элементы.Найти: не строка").into());
+                };
+                let name = s.to_string_lossy();
+                if let Some(i) = a.items.iter().position(|i| i.name() == name) {
+                    return Ok(self.item(i).unwrap_or(Value::Undefined));
+                }
+                let unobserved = a
+                    .items
+                    .iter()
+                    .any(|i| i.name().to_lowercase() == name.to_lowercase() || i.full() == name);
+                if unobserved {
+                    return Err(refuse("Элементы.Найти: регистр или полное имя").into());
+                }
+                Ok(Value::Undefined)
+            }
+            _ => Err(not_implemented(t, m).into()),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        self.live()?;
+        let i = self.position(ex, Some(&Arg::Val(key.clone())))?;
+        self.item(i).ok_or_else(|| refuse("Элементы[]").into())
+    }
+    fn iter_len(&self, _: &mut Execution) -> Option<usize> {
+        Some(self.archive.items.len())
+    }
+    fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
+        self.live()?;
+        self.item(i).ok_or_else(|| refuse("Элементы: обход").into())
+    }
+}
+
+struct ItemObj {
+    item: Rc<Item>,
+}
+
+fn item_of(v: &Value) -> Option<&ItemObj> {
+    match v {
+        Value::Object(o) => o.as_any().downcast_ref::<ItemObj>(),
+        _ => None,
+    }
+}
+
+impl HostObject for ItemObj {
+    fn retained_memory(&self, _: &mut dyn RetainedMemory) -> Result<bool, Exception> {
+        Ok(true)
+    }
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(types().item)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(type_name(ex, types().item)))
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let t = types().item;
+        let Some((false, ru)) = member(t, m) else {
+            return Err(not_implemented(t, m).into());
+        };
+        let i = &self.item;
+        let s = |x: String| Ok(Value::String(Str::from(x.as_str())));
+        let n = |x: u64| Ok(Value::from(i64::try_from(x).unwrap_or(i64::MAX)));
+        match ru {
+            "Имя" | "ИсходноеИмя" => s(i.name()),
+            "ПолноеИмя" | "ИсходноеПолноеИмя" => s(i.full()),
+            "Путь" | "ИсходныйПуть" => s(i.path()),
+            "Расширение" | "ИсходноеРасширение" => s(i.extension()),
+            "ИмяБезРасширения" | "ИсходноеИмяБезРасширения" => {
+                s(i.stem())
+            }
+            "РазмерНесжатого" => n(i.size),
+            "РазмерСжатого" => n(i.compressed),
+            "Зашифрован" => Ok(Value::Bool(i.encrypted)),
+            "ВремяИзменения" => Ok(Value::Date(i.modified)),
+            "Невидимый" => i
+                .attrs
+                .map(|(hidden, _)| Value::Bool(hidden))
+                .ok_or_else(|| not_implemented(t, m).into()),
+            "ТолькоЧтение" => i
+                .attrs
+                .map(|(_, read_only)| Value::Bool(read_only))
+                .ok_or_else(|| not_implemented(t, m).into()),
+            _ => Err(not_implemented(t, m).into()),
+        }
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(not_implemented(types().item, m).into())
+    }
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(not_implemented(types().item, m).into())
+    }
+}

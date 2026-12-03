@@ -7,6 +7,22 @@ use query_exec::{RunMode, TempTables, run_batch};
 use query_ir::{ParamConst, ParamShape, ParamTypes, ParamValue, ParamValues};
 use std::{any::Any, cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
+fn pending_exception(
+    host: &dyn QueryHost,
+    e: &query_exec::BatchError,
+) -> Option<bsl_vm::Exception> {
+    match e {
+        query_exec::BatchError::Exec(query_exec::ExecError::Host(h))
+            if h.payload
+                .as_ref()
+                .is_some_and(|p| p.is::<crate::PresentationException>()) =>
+        {
+            host.take_exception()
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn member(t: TypeIdx, m: MemberId, method: bool) -> &'static str {
     let info = platform_catalog::catalog().type_info(t);
     let Ok(i) = usize::try_from(m.0) else {
@@ -78,7 +94,7 @@ impl Query {
                             )
                             .into());
                         }
-                        [.., last] if selects(last) => {}
+                        [.., last] if selects(last) || puts(last) => {}
                         _ => {
                             return Err(HostError::not_implemented(
                                 "Запрос",
@@ -103,7 +119,10 @@ impl Query {
                     run_batch(&adapter, &text, &params, &mut TempTables::new(), mode)
                 }
             }
-            .map_err(|e| errors::batch_error(ex, &text, e))?;
+            .map_err(|e| match pending_exception(host, &e) {
+                Some(x) => bsl_vm::CallError::Exc(x),
+                None => errors::batch_error(ex, &text, e),
+            })?;
             let mut values = Vec::new();
             for item in outcome {
                 values.push(crate::result_obj::adapt(

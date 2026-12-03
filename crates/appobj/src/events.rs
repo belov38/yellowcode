@@ -585,7 +585,7 @@ pub(crate) fn cant(
     let tail = if inst.state.borrow().r.is_some() {
         format!(" \"{} ({synonym})\"!", presentation(ex, inst)?)
     } else {
-        format!(": \"{synonym}\"!")
+        format!(": \"{}\"!", new_object_name(app, def))
     };
     let text = |lang| format!("{}{tail}", errors::render(key, &[], lang));
     let mut e = HostError::text(&text(Lang::Ru), &text(Lang::En));
@@ -621,6 +621,7 @@ pub(crate) fn writing_document(
     event: Event,
     mode: &Value,
     posting: &Value,
+    new: bool,
 ) -> CallResult<()> {
     let cancel = Place::temp(Value::Bool(false));
     let mut params = vec![Param::Ref(cancel.clone())];
@@ -644,11 +645,94 @@ pub(crate) fn writing_document(
         }
     }
     if cancelled {
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            &format!("Записать: Отказ в {}", event.names().0),
-        )
-        .into());
+        let posting =
+            bsl_stdlib::enums::as_enum_value(mode).is_some_and(|e| e.name_ru() == "Проведение");
+        let key = if posting {
+            keys::REFERENCE_CANT_POST
+        } else {
+            keys::REFERENCE_CANT_SAVE
+        };
+        return Err(cant_document(ex, inst, key, new)?.into());
+    }
+    Ok(())
+}
+
+fn new_object_name(app: &crate::Application, def: &crate::model::ObjDef) -> String {
+    let lang = &app.model().lang_code;
+    let extended = match app
+        .model()
+        .config
+        .object(def.md)
+        .and_then(|o| o.prop("ExtendedObjectPresentation"))
+    {
+        Some(md_model::Value::LStr(l)) => crate::types::synonym(l, "", lang),
+        _ => String::new(),
+    };
+    if !extended.is_empty() {
+        return extended;
+    }
+    let presentation = crate::types::synonym(&def.object_presentation, "", lang);
+    if !presentation.is_empty() {
+        return presentation;
+    }
+    crate::types::synonym(&def.synonym, &def.name, lang)
+}
+
+fn cant_document(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+    key: &'static str,
+    new: bool,
+) -> CallResult<HostError> {
+    let app = &inst.app;
+    let def = app.model().obj(inst.obj);
+    let tail = if new {
+        format!(": \"{}\"!", new_object_name(app, def))
+    } else {
+        if crate::present::has_handler(ex, app, inst.obj) {
+            return Err(HostError::not_implemented(
+                &inst.type_name(),
+                "представление объекта с обработчиком модуля менеджера в сообщении об отказе",
+            )
+            .into());
+        }
+        let shown = ex.present(&Value::Object(inst.rc()?))?.to_string_lossy();
+        format!(" \"{shown}\"!")
+    };
+    let text = |lang| format!("{}{tail}", errors::render(key, &[], lang));
+    let mut e = HostError::text(&text(Lang::Ru), &text(Lang::En));
+    e.categories = Some(CategorySet::of(&[
+        Category::AllErrors,
+        Category::ScriptRuntimeError,
+        Category::OtherError,
+    ]));
+    Ok(e)
+}
+
+pub(crate) fn undo_posting(
+    ex: &mut Execution,
+    inst: &Rc<ObjectInstance>,
+    privileged: bool,
+    new: bool,
+) -> CallResult<()> {
+    let app = inst.app.clone();
+    let owner = Owner {
+        app: &app,
+        def: app.model().obj(inst.obj),
+        module: inst.module(),
+        source: Value::Object(inst.clone()),
+        category: "Object",
+    };
+    let cancel = Place::temp(Value::Bool(false));
+    if run_with(
+        ex,
+        &owner,
+        Event::UndoPosting,
+        &[Param::Ref(cancel.clone())],
+        Some(&cancel),
+        privileged,
+    )? {
+        return Err(cant_document(ex, inst, keys::REFERENCE_CANT_UNPOST, new)?.into());
     }
     Ok(())
 }
@@ -658,6 +742,7 @@ pub(crate) fn posting(
     inst: &Rc<ObjectInstance>,
     mode: &Value,
     privileged: bool,
+    new: bool,
 ) -> CallResult<()> {
     let app = inst.app.clone();
     let owner = Owner {
@@ -677,52 +762,9 @@ pub(crate) fn posting(
         Some(&cancel),
         privileged,
     )? {
-        let real_time =
-            bsl_stdlib::enums::as_enum_value(mode).is_some_and(|e| e.name_ru() == "Оперативный");
-        if real_time {
-            return Err(cant_post(inst)?.into());
-        }
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            "Записать: Отказ в ОбработкаПроведения",
-        )
-        .into());
+        return Err(cant_document(ex, inst, keys::REFERENCE_CANT_POST, new)?.into());
     }
     Ok(())
-}
-
-fn cant_post(inst: &ObjectInstance) -> CallResult<HostError> {
-    let app = &inst.app;
-    let def = app.model().obj(inst.obj);
-    let extended = match app
-        .model()
-        .config
-        .object(def.md)
-        .and_then(|o| o.prop("ExtendedObjectPresentation"))
-    {
-        Some(md_model::Value::LStr(l)) => crate::types::synonym(l, "", &app.model().lang_code),
-        _ => String::new(),
-    };
-    if extended.is_empty() {
-        return Err(HostError::not_implemented(
-            &inst.type_name(),
-            "Записать: Отказ в ОбработкаПроведения без расширенного представления объекта",
-        )
-        .into());
-    }
-    let text = |lang| {
-        format!(
-            "{}: \"{extended}\"!",
-            errors::render(keys::REFERENCE_CANT_POST, &[], lang)
-        )
-    };
-    let mut e = HostError::text(&text(Lang::Ru), &text(Lang::En));
-    e.categories = Some(CategorySet::of(&[
-        Category::AllErrors,
-        Category::ScriptRuntimeError,
-        Category::OtherError,
-    ]));
-    Ok(e)
 }
 
 fn same_enum_value(now: Option<&Value>, was: &Value) -> bool {

@@ -26,6 +26,7 @@ impl Hash for Sym {
 #[derive(Default)]
 pub struct Interner {
     map: HashMap<Arc<str>, Sym>,
+    spelled: HashMap<Arc<str>, Sym>,
 }
 
 impl Interner {
@@ -44,6 +45,23 @@ impl Interner {
             name: name.into(),
         };
         self.map.insert(folded, sym.clone());
+        sym
+    }
+
+    pub fn spelled(&mut self, name: &str) -> Sym {
+        if let Some(s) = self.spelled.get(name) {
+            return s.clone();
+        }
+        let first = self.sym(name);
+        let sym = if *first.name == *name {
+            first
+        } else {
+            Sym {
+                folded: first.folded,
+                name: name.into(),
+            }
+        };
+        self.spelled.insert(sym.name.clone(), sym.clone());
         sym
     }
 }

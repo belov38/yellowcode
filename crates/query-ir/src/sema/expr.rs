@@ -132,6 +132,14 @@ fn only_refs(scope: Option<&mem::CompileArena>, t: &QType) -> R<QType> {
     })
 }
 
+fn start_inside_brackets(e: &ast::Expr) -> u32 {
+    let mut e = e;
+    while let ExprKind::Paren(inner) = &e.kind {
+        e = inner;
+    }
+    e.span.start
+}
+
 fn as_param(e: &ast::Expr) -> Option<&ast::Param> {
     let mut e = e;
     loop {
@@ -607,7 +615,7 @@ impl<'scope> Analyzer<'scope> {
                 Some(shape) if in_rhs && matches!(&*shape, ParamShape::Table(_)) => {
                     QType::undefined()
                 }
-                Some(shape) if matches!(&*shape, ParamShape::List(_)) => {
+                Some(shape) if matches!(&*shape, ParamShape::List(_) | ParamShape::Structure) => {
                     return Err(match hint {
                         Hint::Cmp(_, op, _) => self.wrong_compare(op),
                         _ => self.message_error(MsgId::SELECT_ERROR_WRONGPARAMETER, at),
@@ -735,15 +743,20 @@ impl<'scope> Analyzer<'scope> {
             if self.is_runtime_undefined(&cur) {
                 return Err(self.wrong_param(mem::Argument::Text(op_text(o.op)), e.span.start));
             }
-            if self.is_runtime_undefined(&rhs.ty) {
-                return Err(self.wrong_param(mem::Argument::Text(op_text(o.op)), o.expr.span.start));
-            }
             let l = Arg {
                 ty: &cur,
                 constant: acc_const,
                 int: None,
                 unit: None,
             };
+            if self.is_runtime_undefined(&rhs.ty) {
+                let at = if rules::arith(o.op, &l, &l).is_ok() {
+                    start_inside_brackets(&o.expr)
+                } else {
+                    e.span.start
+                };
+                return Err(self.wrong_param(mem::Argument::Text(op_text(o.op)), at));
+            }
             let r = Arg {
                 ty: &rhs.ty,
                 constant: rhs_const,
@@ -761,9 +774,10 @@ impl<'scope> Analyzer<'scope> {
                     );
                 }
                 Err(ArithError::Right) => {
-                    return Err(
-                        self.wrong_param(mem::Argument::Text(op_text(o.op)), o.expr.span.start)
-                    );
+                    return Err(self.wrong_param(
+                        mem::Argument::Text(op_text(o.op)),
+                        start_inside_brackets(&o.expr),
+                    ));
                 }
             };
             let ty = self.scalar_type(if cur.null || rhs.ty.null {

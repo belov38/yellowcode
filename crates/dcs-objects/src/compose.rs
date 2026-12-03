@@ -147,9 +147,6 @@ impl HostObject for Composer {
         if en != "Execute" {
             return Err(refuse(COMPOSER, en));
         }
-        if args.iter().skip(3).any(|a| !matches!(a, Arg::Omitted)) {
-            return Err(no("параметры после ДанныеРасшифровки"));
-        }
         let schema = bsl_stdlib::bind::arg_value(ex, args.first())?;
         let settings = bsl_stdlib::bind::arg_value(ex, args.get(1))?;
         if !is(&schema, "DataCompositionSchema") {
@@ -157,6 +154,9 @@ impl HostObject for Composer {
         }
         if !is(&settings, "DataCompositionSettings") {
             return Err(bsl_stdlib::bind::type_mismatch(2).into());
+        }
+        if args.iter().skip(3).any(|a| !matches!(a, Arg::Omitted)) {
+            return Err(no("параметры после ДанныеРасшифровки"));
         }
         if let Some(a) = args.get(2).filter(|a| !matches!(a, Arg::Omitted)) {
             let d = bsl_stdlib::bind::arg_value(ex, Some(a))?;

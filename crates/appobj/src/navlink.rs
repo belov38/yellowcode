@@ -11,12 +11,47 @@ fn refuse(what: &str) -> HostError {
     HostError::not_implemented("ПолучитьНавигационнуюСсылку", what)
 }
 
+fn bad_param(suffix: String) -> HostError {
+    use bsl_stdlib::bind::msg::VALUE_MISMATCH;
+    let mut e = HostError::key(VALUE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: VALUE_MISMATCH,
+        args: vec!["1".to_string()],
+        suffix,
+    });
+    e
+}
+
+fn not_a_link(ex: &Execution, v: &Value) -> HostError {
+    let type_ru = match v {
+        Value::Undefined => return bad_param(String::new()),
+        Value::String(_) => "Строка",
+        Value::Number(_) => "Число",
+        Value::Object(_)
+            if bsl_stdlib::structure_fields(v).is_some() && !bsl_stdlib::is_fixed_structure(v) =>
+        {
+            "Структура"
+        }
+        _ => return refuse("не ссылка"),
+    };
+    if ex.lang() != Lang::Ru {
+        return refuse("не ссылка");
+    }
+    bad_param(format!(
+        " (Нельзя получить навигационную ссылку от значения типа {type_ru})"
+    ))
+}
+
 fn navigation_link(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     let v = arg_value(ex, args, 0)?;
-    let r = as_ref(&v).ok_or_else(|| refuse("не ссылка"))?;
-    if r.is_empty() {
-        return Err(refuse("пустая ссылка").into());
-    }
+    let Some(r) = as_ref(&v) else {
+        if args.len() < 2
+            && let Some(link) = crate::recordset::RecordKey::navigation_link(&v)
+        {
+            return Ok(Value::from(link?.as_str()));
+        }
+        return Err(not_a_link(ex, &v).into());
+    };
     let model = app.model();
     let def = model.obj(r.obj);
     let mut link = format!("e1cib/data/{}.{}", def.kind.name(Lang::Ru), def.name);

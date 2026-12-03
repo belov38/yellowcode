@@ -890,16 +890,34 @@ const ITEM_PROPS: &[(&str, &str)] = &[
     ("Заголовок", ""),
 ];
 
-fn item_tag(kind: &ItemKind) -> Option<&'static str> {
+fn item_tag(kind: &ItemKind) -> Option<(&'static str, Option<&'static str>)> {
+    use ItemKind as K;
     Some(match kind {
-        ItemKind::UsualGroup | ItemKind::Pages | ItemKind::Page | ItemKind::ColumnGroup => {
-            "lf:group"
-        }
-        ItemKind::InputField => "lf:field",
-        ItemKind::LabelDecoration => "lf:decoration",
-        ItemKind::Button => "lf:button",
+        K::UsualGroup
+        | K::Pages
+        | K::Page
+        | K::ColumnGroup
+        | K::ButtonGroup
+        | K::CommandBar
+        | K::Popup => ("lf:group", None),
+        K::InputField => ("lf:field", Some("lf:inputData")),
+        K::LabelField => ("lf:field", Some("lf:textData")),
+        K::CheckBoxField => ("lf:field", Some("lf:checkData")),
+        K::PictureField => ("lf:field", Some("lf:imageData")),
+        K::Table => ("lf:table", None),
+        K::LabelDecoration => ("lf:decoration", None),
+        K::Button => ("lf:button", None),
         _ => return None,
     })
+}
+
+fn observed_attr(tag: &str, attr: &str) -> bool {
+    match tag {
+        "lf:field" => matches!(attr, "visible" | "enabled" | "readOnly"),
+        "lf:button" => matches!(attr, "visible" | "enabled" | "check"),
+        "lf:group" | "lf:table" => attr == "visible",
+        _ => false,
+    }
 }
 
 fn flat_items(items: &[Item], out: &mut Vec<(i32, String, ItemKind)>) {
@@ -1019,7 +1037,7 @@ fn write_elchs(
         let Some((_, name, kind)) = flat.iter().find(|(i, _, _)| i == id) else {
             continue;
         };
-        let tag = item_tag(kind).ok_or_else(|| {
+        let (tag, data) = item_tag(kind).ok_or_else(|| {
             unobserved(format!(
                 "a change of the item {name} of the kind {kind:?} by a call"
             ))
@@ -1029,42 +1047,34 @@ fn write_elchs(
             .find(|(q, _)| q == p)
             .map(|(_, a)| *a)
             .unwrap_or("");
-        parts.push_str(&format!("<lf:elemcs type=\"3\" id=\"{id}\">"));
         if attr.is_empty() {
-            let t = value_text(ex, v)?.unwrap_or_default();
-            parts.push('<');
-            parts.push_str(tag);
-            parts.push('>');
-            if tag == "lf:decoration" {
-                parts.push_str("<lf:title><lf:str>");
-                escape(&t, &mut parts);
-                parts.push_str("</lf:str></lf:title><lf:textData/>");
-            } else if tag == "lf:field" {
-                leaf(&mut parts, "lf:title", &[], &t);
-                parts.push_str("<lf:inputData/>");
-            } else {
+            if tag != "lf:decoration" && tag != "lf:field" {
                 return Err(unobserved(format!(
                     "a title of the item {name} changed by a call"
                 )));
             }
-            parts.push_str(&format!("</{tag}>"));
+        } else if !observed_attr(tag, attr) {
+            return Err(unobserved(format!(
+                "the property {p} of the item {name} changed by a call"
+            )));
+        }
+        parts.push_str(&format!("<lf:elemcs type=\"3\" id=\"{id}\">"));
+        let a = [(attr, bool_text(v))];
+        let attrs: &[(&str, &str)] = if attr.is_empty() { &[] } else { &a };
+        if tag == "lf:decoration" {
+            let t = value_text(ex, v)?.unwrap_or_default();
+            parts.push_str("<lf:decoration><lf:title><lf:str>");
+            escape(&t, &mut parts);
+            parts.push_str("</lf:str></lf:title><lf:textData/></lf:decoration>");
+        } else if let Some(data) = data {
+            open(&mut parts, tag, attrs, false);
+            if attr.is_empty() {
+                let t = value_text(ex, v)?.unwrap_or_default();
+                leaf(&mut parts, "lf:title", &[], &t);
+            }
+            parts.push_str(&format!("<{data}/></{tag}>"));
         } else {
-            if tag == "lf:button" && !matches!(attr, "check" | "enabled")
-                || tag == "lf:group" && attr != "visible"
-                || tag == "lf:decoration"
-            {
-                return Err(unobserved(format!(
-                    "the property {p} of the item {name} changed by a call"
-                )));
-            }
-            let a = [(attr, bool_text(v))];
-            if tag == "lf:field" {
-                open(&mut parts, tag, &a, false);
-                parts.push_str("<lf:inputData/>");
-                parts.push_str(&format!("</{tag}>"));
-            } else {
-                open(&mut parts, tag, &a, true);
-            }
+            open(&mut parts, tag, attrs, true);
         }
         parts.push_str("</lf:elemcs>");
     }

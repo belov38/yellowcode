@@ -21,7 +21,7 @@ mod xdto;
 mod xml;
 
 pub use field::{field_path, new_field, new_parameter};
-pub use node::{mark_settings_unknown, new_conditional_appearance, new_filter, new_settings};
+pub use node::{new_conditional_appearance, new_filter, new_settings};
 pub use xml::{schema_from_xml, settings_from_xml};
 
 use bsl_vm::{Registry, TypeImpl};

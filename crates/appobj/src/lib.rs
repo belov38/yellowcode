@@ -13,6 +13,7 @@ mod access_right;
 mod aggregates;
 pub mod app;
 mod bgjobs;
+mod client_env;
 mod templates;
 pub use templates::TemplateSource;
 pub type TemplateId = brace::Guid;

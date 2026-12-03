@@ -22,6 +22,7 @@ bsl-intl = { path = "../bsl-intl" }
 onec-morph = { path = "../onec-morph" }
 brace = { path = "../brace" }
 zraw = { path = "../zraw" }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [lints.clippy]
 dbg_macro = "warn"

@@ -56,6 +56,7 @@ fn builtins() {
             .chain(super::valuetable::codecs())
             .chain(super::valuetree::codecs())
             .chain(super::boundary::codecs())
+            .chain(super::range::codecs())
             .chain(super::opaque::codecs())
             .chain(crate::mail_message::codecs())
         {

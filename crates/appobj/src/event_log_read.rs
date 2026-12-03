@@ -63,6 +63,7 @@ fn event_presentation(name: &str) -> Option<String> {
         "_$Data$_.Post" => "Данные. Проведение",
         "_$Data$_.Unpost" => "Данные. Отмена проведения",
         "_$Session$_.Start" => "Сеанс. Начало",
+        "_$PerformError$_" => "Ошибка выполнения",
         "_$Transaction$_.Begin" => "Транзакция. Начало",
         "_$Transaction$_.Commit" => "Транзакция. Фиксация",
         "_$Transaction$_.Rollback" => "Транзакция. Отмена",

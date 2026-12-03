@@ -48,6 +48,17 @@ pub(crate) fn register(reg: &mut Registry) {
         "ErrorProcessing",
         Arc::new(move |_| Ok(Value::Object(Rc::new(Manager { ty })))),
     );
+    reg.type_impl(
+        ty,
+        bsl_vm::TypeImpl {
+            ctor: Some(Arc::new(move |_, args| {
+                if !args.is_empty() {
+                    return Err(HostError::not_implemented(TYPE, "Новый: с параметрами").into());
+                }
+                Ok(Value::Object(Rc::new(Manager { ty })))
+            })),
+        },
+    );
 }
 
 pub fn brief_text(info: &ErrorInfo, lang: Lang) -> String {

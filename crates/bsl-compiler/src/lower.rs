@@ -80,9 +80,27 @@ impl<T: Clone + Eq + Hash> Pool<T> {
 }
 
 #[derive(Default)]
+struct SymPool {
+    list: Vec<Sym>,
+    index: HashMap<std::sync::Arc<str>, u32>,
+}
+
+impl SymPool {
+    fn get(&mut self, v: &Sym) -> u32 {
+        if let Some(&i) = self.index.get(&v.name) {
+            return i;
+        }
+        let i = index(self.list.len());
+        self.list.push(v.clone());
+        self.index.insert(v.name.clone(), i);
+        i
+    }
+}
+
+#[derive(Default)]
 struct Pools {
     consts: Pool<Const>,
-    syms: Pool<Sym>,
+    syms: SymPool,
     globals: Pool<GlobalRef>,
     app_methods: Pool<AppMethodSig>,
 }

@@ -21,12 +21,7 @@ pub(crate) fn check(inst: &ObjectInstance, posted: bool, marked: bool) -> CallRe
     if def.behavior.posting == Posting::Deny {
         return Err(posting_disabled().into());
     }
-    if marked {
-        return Err(refuse(inst, "проведение помеченного на удаление"));
-    }
-    if !posted && !inst.state.borrow().is_new {
-        return Err(refuse(inst, "проведение записанного документа"));
-    }
+    let _ = marked;
     if posted && crate::regread::sets_touched(inst)? {
         return Err(refuse(inst, "перепроведение с прочитанными движениями"));
     }
@@ -38,9 +33,6 @@ pub(crate) fn check(inst: &ObjectInstance, posted: bool, marked: bool) -> CallRe
     }
     if def.behavior.register_records_deletion != RecordsDeletion::AutoDeleteOnUnpost {
         return Err(refuse(inst, "удаление движений не AutoDeleteOnUnpost"));
-    }
-    if crate::events::handled(inst, crate::events::Event::OnWrite) {
-        return Err(refuse(inst, "обработчик ПриЗаписи при проведении"));
     }
     no_changed_sets(inst)
 }
@@ -57,6 +49,7 @@ pub(crate) fn post(
     inst: &Rc<ObjectInstance>,
     mode: &Value,
     r: RefValue,
+    new: bool,
 ) -> CallResult<Vec<Value>> {
     let privileged = inst
         .app
@@ -72,7 +65,7 @@ pub(crate) fn post(
         .as_ref()
         .is_some_and(|w| w.was_new);
     crate::regread::posting_begin(inst, &movements, r, repost)?;
-    let handled = crate::events::posting(ex, inst, mode, privileged);
+    let handled = crate::events::posting(ex, inst, mode, privileged, new);
     crate::regread::posting_end(&movements, handled.is_err());
     handled?;
     let written = crate::regread::posting_finish(ex, inst, &movements);
@@ -95,14 +88,16 @@ pub(crate) fn undo_check(
     if def.behavior.register_records_deletion != RecordsDeletion::AutoDeleteOnUnpost {
         return Err(refuse("удаление движений не AutoDeleteOnUnpost"));
     }
-    if crate::events::handled(inst, crate::events::Event::UndoPosting) {
-        return Err(refuse("обработчик ОбработкаУдаленияПроведения"));
-    }
-    if crate::events::handled(inst, handler) {
-        return Err(refuse(&format!(
-            "обработчик {} при отмене проведения",
-            handler.names().0
-        )));
+    if method == "Удалить" {
+        if crate::events::handled(inst, crate::events::Event::UndoPosting) {
+            return Err(refuse("обработчик ОбработкаУдаленияПроведения"));
+        }
+        if crate::events::handled(inst, handler) {
+            return Err(refuse(&format!(
+                "обработчик {} при отмене проведения",
+                handler.names().0
+            )));
+        }
     }
     let model = app.model();
     for md in &def.behavior.register_records {

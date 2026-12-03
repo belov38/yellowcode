@@ -765,6 +765,18 @@ pub(crate) fn document_movements(inst: &ObjectInstance, is_new: bool) -> CallRes
         )
         .into());
     }
+    if m.sets
+        .borrow()
+        .iter()
+        .flatten()
+        .any(|v| super::acc::of(v).is_some_and(|s| s.modified()))
+    {
+        return Err(HostError::not_implemented(
+            &inst.type_name(),
+            "Записать: движения документа: набор регистра бухгалтерии без проведения",
+        )
+        .into());
+    }
     let sets: Vec<Value> = m
         .sets
         .borrow()
@@ -809,6 +821,7 @@ pub(crate) fn sets_touched(inst: &ObjectInstance) -> CallResult<bool> {
     let m = movements_of(&movements)?;
     Ok(m.sets.borrow().iter().flatten().any(|v| {
         set_of(v).is_some_and(|s| s.read.get() || s.state.modified.get() || s.state.selected.get())
+            || super::acc::of(v).is_some_and(|s| s.modified() || s.selected())
     }))
 }
 
@@ -850,11 +863,10 @@ pub(crate) fn any_set_changed(inst: &ObjectInstance) -> CallResult<bool> {
         return Ok(false);
     };
     let m = movements_of(&movements)?;
-    Ok(m.sets
-        .borrow()
-        .iter()
-        .flatten()
-        .any(|v| set_of(v).is_some_and(|s| s.state.modified.get() || s.state.selected.get())))
+    Ok(m.sets.borrow().iter().flatten().any(|v| {
+        set_of(v).is_some_and(|s| s.state.modified.get() || s.state.selected.get())
+            || super::acc::of(v).is_some_and(|s| s.modified() || s.selected())
+    }))
 }
 
 fn set_of(v: &Value) -> Option<&AccumSet> {
@@ -931,6 +943,23 @@ pub(crate) fn movements_after_rollback(
     };
     let m = movements_of(&movements)?;
     let mut states = Vec::new();
+    let accounting: Vec<Value> = m
+        .sets
+        .borrow()
+        .iter()
+        .flatten()
+        .filter(|v| super::acc::of(v).is_some())
+        .cloned()
+        .collect();
+    if !accounting.is_empty() {
+        txn.on_rollback(move || {
+            for v in &accounting {
+                if let Some(s) = super::acc::of(v) {
+                    s.close();
+                }
+            }
+        });
+    }
     for v in m.sets.borrow().iter().flatten() {
         let Some(set) = set_of(v) else { continue };
         let written = sets
@@ -971,9 +1000,22 @@ pub(crate) fn movements_failed_new(inst: &ObjectInstance, txn: &CallTxn) -> Call
         .filter_map(|v| set_of(v).map(|s| s.state.clone()))
         .collect();
     let later = m.after_rollback.clone();
+    let accounting: Vec<Value> = m
+        .sets
+        .borrow()
+        .iter()
+        .flatten()
+        .filter(|v| super::acc::of(v).is_some())
+        .cloned()
+        .collect();
     txn.on_rollback(move || {
         for state in states {
             state.after_rollback.set(AfterRollback::Refused);
+        }
+        for v in &accounting {
+            if let Some(s) = super::acc::of(v) {
+                s.close();
+            }
         }
         later.set(true);
     });
@@ -1011,6 +1053,10 @@ pub(crate) fn posting_begin(
     }
     let value = crate::values::refs::ref_value(app, r)?;
     for v in m.sets.borrow().iter().flatten() {
+        if let Some(set) = super::acc::of(v) {
+            set.begin_posting(r, repost)?;
+            continue;
+        }
         let Some(set) = set_of(v) else { continue };
         set.recorder.set(Some(r));
         *set.filter.item.value.borrow_mut() = value.clone();
@@ -1048,6 +1094,15 @@ pub(crate) fn write_selected(ex: &mut Execution, m: &Movements) -> CallResult<()
     let txn = CallTxn::of_call(ex).ok_or_else(|| internal("the posting outside a call"))?;
     let sets: Vec<Value> = m.sets.borrow().iter().flatten().cloned().collect();
     for v in sets {
+        if let Some(set) = super::acc::of(&v) {
+            if !set.selected() {
+                continue;
+            }
+            super::acc::store(ex, &m.app, &txn, set, r, true)?;
+            set.close();
+            m.written.borrow_mut().push(v.clone());
+            continue;
+        }
         let Some(set) = set_of(&v) else { continue };
         if !set.state.selected.get() {
             continue;
@@ -1075,6 +1130,19 @@ pub(crate) fn posting_finish(
 ) -> CallResult<Vec<Value>> {
     let m = movements_of(movements)?;
     for v in m.sets.borrow().iter().flatten() {
+        if let Some(set) = super::acc::of(v)
+            && set.modified()
+            && !set.selected()
+        {
+            let name = &inst.app.model().obj(set.obj()).name;
+            return Err(HostError::not_implemented(
+                &inst.type_name(),
+                &format!(
+                    "Записать: набор {name} изменён в ОбработкаПроведения без Записывать = Истина"
+                ),
+            )
+            .into());
+        }
         let Some(set) = set_of(v) else { continue };
         if set.state.modified.get() && !set.state.selected.get() {
             let name = &inst.app.model().obj(set.obj).name;

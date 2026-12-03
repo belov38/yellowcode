@@ -14,7 +14,7 @@ use query_ir::{
     Access, AccessPolicy, BindHost, ExecError, FieldSet, HostError, PredefinedName, QStr, QTableId,
     QType, QValue, SessionValues, SourceTable, StorageBinding,
 };
-use std::cell::{Cell, OnceCell, Ref};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::ops::Bound;
 use std::rc::Rc;
 use std::sync::{
@@ -91,6 +91,7 @@ impl QueryHostProvider for CallQueryProvider {
             own: OnceCell::new(),
             touched: Cell::new(false),
             day: crate::aggregates::stats::session_day(ex),
+            pending: RefCell::new(None),
         };
         f(ex, &host);
     }
@@ -219,6 +220,7 @@ struct CallQueryHost<'a> {
     own: OnceCell<Option<Ref<'a, Box<dyn WriteTxn>>>>,
     touched: Cell<bool>,
     day: Option<ibschema::DateTime>,
+    pending: RefCell<Option<bsl_vm::Exception>>,
 }
 fn later(what: &'static str, stage: &'static str) -> ExecError {
     ExecError::Later { what, stage }
@@ -417,8 +419,27 @@ impl QueryHost for CallQueryHost<'_> {
         }
     }
     fn presentation(&self, ex: &mut Execution, p: &PresentationInput) -> Result<QStr, HostError> {
-        super::presentation::text(&self.provider.app, ex, p)
-            .ok_or_else(|| HostError::new("Q7e-PresentationSnapshot / Q7c + P6"))
+        if let Some(s) = super::presentation::text(&self.provider.app, ex, p) {
+            return Ok(s);
+        }
+        match super::presentation::with_handler(&self.provider.app, ex, p) {
+            Some(Ok(s)) => Ok(s),
+            Some(Err(e)) => {
+                let x = match e {
+                    bsl_vm::CallError::Exc(x) => x,
+                    bsl_vm::CallError::Host(h) => ex.error(h),
+                };
+                *self.pending.borrow_mut() = Some(x);
+                let mut error =
+                    HostError::new("ПРЕДСТАВЛЕНИЕ: исключение обработчика представления");
+                error.payload = Some(Arc::new(query::PresentationException));
+                Err(error)
+            }
+            None => Err(HostError::new("Q7e-PresentationSnapshot / Q7c + P6")),
+        }
+    }
+    fn take_exception(&self) -> Option<bsl_vm::Exception> {
+        self.pending.borrow_mut().take()
     }
     fn lock_for_update(&self, tables: &[TableId]) -> Result<(), HostError> {
         self.lock_tables(tables, true)

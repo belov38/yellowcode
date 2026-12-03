@@ -45,6 +45,7 @@ pub(crate) struct Column {
     std: Option<StdAttr>,
     types: TypeSet,
     key: bool,
+    sep: Option<FieldDef>,
 }
 
 fn refusal(def: &ObjDef, suffix: &str, member: &str) -> HostError {
@@ -135,6 +136,7 @@ fn columns(app: &Application, obj: ObjId) -> Result<Vec<Column>, HostError> {
         std: f.std,
         types: f.types.clone(),
         key,
+        sep: None,
     };
     let mut out = Vec::with_capacity(def.fields.len().saturating_add(1));
     for (std, key) in STANDARD {
@@ -162,11 +164,24 @@ fn columns(app: &Application, obj: ObjId) -> Result<Vec<Column>, HostError> {
         }
     }
     for (i, ca) in separators(app, def)? {
+        let types = separator_types(app, def, ca)?;
         out.push(Column {
             name: ca.name.clone(),
             source: Source::Separator(i),
             std: None,
-            types: separator_types(app, def, ca)?,
+            sep: Some(FieldDef {
+                md: None,
+                name: ca.name.clone(),
+                synonym: Default::default(),
+                std: None,
+                role: FieldRole::Common,
+                types: types.clone(),
+                usage: Default::default(),
+                fill_check: false,
+                deny_incomplete: false,
+                indexed: false,
+            }),
+            types,
             key: true,
         });
     }
@@ -236,6 +251,7 @@ pub(crate) fn field_type(
         std: f.std,
         types: f.types.clone(),
         key: false,
+        sep: None,
     };
     column_type(app, ex, obj, &col)
 }
@@ -391,6 +407,9 @@ pub(crate) fn create_key(
     let ty = type_of(app, obj, Category::RecordKey)?;
     let def = app.model().obj(obj);
     let given = arg_value(ex, args, 0)?;
+    if !is_structure(&given) {
+        return Err(crate::meta::type_mismatch(1).into());
+    }
     let Some(entries) = bsl_stdlib::structure_fields(&given) else {
         return Err(refusal(def, "Менеджер", "СоздатьКлючЗаписи: значение не структура").into());
     };
@@ -458,10 +477,10 @@ impl SetCore {
         refusal(self.def(), "НаборЗаписей", member)
     }
 
-    pub(crate) fn field(&self, col: &Column) -> Option<&FieldDef> {
+    pub(crate) fn field<'c>(&'c self, col: &'c Column) -> Option<&'c FieldDef> {
         match col.source {
             Source::Field(i) => self.def().fields.get(i),
-            Source::Separator(_) => None,
+            Source::Separator(_) => col.sep.as_ref(),
         }
     }
 }
@@ -765,6 +784,9 @@ impl HostObject for RecordSet {
             }
             Some((true, "Выгрузить", _)) => store::unload(ex, self, args),
             Some((true, "ВыгрузитьКолонки", _)) => store::unload_columns(ex, self),
+            Some((true, "ВыгрузитьКолонку", _)) => {
+                store::unload_column(ex, self, args)
+            }
             Some((true, "Добавить", _)) => self.add(ex),
             Some((true, "Удалить", _)) => self.delete(ex, args),
             Some((true, "Получить", _)) => {
@@ -921,6 +943,45 @@ pub(crate) struct RecordKey {
 }
 
 impl RecordKey {
+    pub(crate) fn navigation_link(value: &Value) -> Option<Result<String, HostError>> {
+        let key = value.as_object()?.as_any().downcast_ref::<RecordKey>()?;
+        let refuse = |what: &str| HostError::not_implemented("ПолучитьНавигационнуюСсылку", what);
+        let def = key.app.model().obj(key.obj);
+        let [field] = key.fields.as_slice() else {
+            return Some(Err(refuse("ключ записи не из одного поля")));
+        };
+        let Some(fd) = def
+            .fields
+            .iter()
+            .find(|f| f.role == crate::model::FieldRole::Dimension && f.name == field.name)
+        else {
+            return Some(Err(refuse("ключ записи: поле не измерение")));
+        };
+        if !matches!(fd.types.single(), Some(crate::model::TypeAtom::Ref(_))) {
+            return Some(Err(refuse(
+                "ключ записи: измерение не одного ссылочного типа",
+            )));
+        }
+        let id = match &field.value {
+            None => [0u8; 16],
+            Some(v) => match crate::values::refs::as_ref(v) {
+                Some(r) => r.id.0,
+                None => return Some(Err(refuse("ключ записи: значение измерения не ссылка"))),
+            },
+        };
+        let mut link = format!(
+            "e1cib/data/{}.{}?{}=",
+            def.kind.name(platform_catalog::messages::Lang::Ru),
+            def.name,
+            fd.name
+        );
+        for b in id {
+            use std::fmt::Write;
+            let _ = write!(link, "{b:02x}");
+        }
+        Some(Ok(link))
+    }
+
     fn refusal(&self, member: &str) -> HostError {
         refusal(self.app.model().obj(self.obj), "КлючЗаписи", member)
     }

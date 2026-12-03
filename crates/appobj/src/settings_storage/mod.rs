@@ -819,7 +819,7 @@ impl Storage {
         let txn =
             CallTxn::of_call(ex).ok_or_else(|| internal("a write of settings outside a call"))?;
         txn.check().map_err(|e| e.host())?;
-        txn.begin();
+        txn.begin_unlogged();
         let written = txn.with_write(app, |w| -> StoreResult<Result<(), HostError>> {
             let mut handles = Vec::new();
             for item in w.scan(id)? {
@@ -838,6 +838,7 @@ impl Storage {
             }
             Ok(Ok(()))
         });
+        txn.end_unlogged();
         let result = match written {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e.into()),

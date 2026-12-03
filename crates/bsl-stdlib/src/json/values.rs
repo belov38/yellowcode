@@ -548,9 +548,15 @@ impl Read<'_> {
         {
             return Ok(v);
         }
-        let mut args = vec![Arg::Val(Value::String(Str::from_units(prop))), Arg::Val(v)];
+        let mut args = vec![
+            Arg::Val(Value::String(Str::from_units(prop))),
+            Arg::Val(v.clone()),
+        ];
         args.push(Arg::Val(cb.extra.clone()));
-        cb.call(ex, args)
+        match cb.call(ex, args)? {
+            Value::Undefined => Ok(v),
+            restored => Ok(restored),
+        }
     }
 
     fn date_field(&self, ex: &mut Execution, v: Value) -> CallResult<Value> {

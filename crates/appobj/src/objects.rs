@@ -6,7 +6,9 @@ use crate::exchange_params::ExchangeParams;
 use crate::meta::{arg_value, member_name, type_mismatch};
 use crate::model::{ObjId, ObjKind, StdAttr, TypeAtom, Usage};
 use crate::objtab::{ObjTab, TabState, not_writable};
-use crate::read::{ReadRow, field_index, is_std_name, read_fresh, read_tabular, tabular_index};
+use crate::read::{
+    ReadRow, common_index, field_index, is_std_name, read_fresh, read_tabular, tabular_index,
+};
 use crate::txn::CallTxn;
 use crate::types::Category;
 use crate::values::refs::{RefValue, as_ref, empty_ref, ref_value};
@@ -25,6 +27,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 const ATTR_BASE: u32 = 1 << 20;
+const COMMON_BASE: u32 = ATTR_BASE + (1 << 19);
 const TAB_BASE: u32 = 1 << 21;
 const VAR_BASE: u32 = 1 << 22;
 const METHOD_BASE: u32 = 1 << 23;
@@ -55,6 +58,7 @@ pub(crate) struct State {
     pub(crate) movements: Option<Value>,
     pub(crate) module: Option<ModuleInstanceRef>,
     pub(crate) attributes: Vec<Option<Value>>,
+    pub(crate) common: Vec<Option<Value>>,
     pub(crate) new_ref: Option<RefValue>,
     pub(crate) dead: bool,
     pub(crate) written: Option<WriteStamp>,
@@ -82,6 +86,7 @@ pub(crate) struct Snapshot {
     modified: bool,
     data_version: String,
     attributes: Vec<Option<Value>>,
+    common: Vec<Option<Value>>,
     new_ref: Option<RefValue>,
     written: Option<WriteStamp>,
     issued: Option<crate::codes::IssuedInTxn>,
@@ -306,6 +311,7 @@ fn instance(
             movements: None,
             module: None,
             attributes,
+            common: Vec::new(),
             new_ref: None,
             dead: false,
             written: None,
@@ -377,13 +383,22 @@ impl ObjectInstance {
         let v = ex
             .construct_by_name("КомпоновщикНастроекКомпоновкиДанных", &mut [])
             .map_err(CallError::Exc)?;
-        if self.report_prop_ref("MainDataCompositionSchema").is_some() {
-            if self.report_prop_ref("VariantsStorage").is_some() {
-                dcs_objects::mark_settings_unknown(&v, "отчёт со своим хранилищем вариантов");
-                self.state.borrow_mut().composer = Some(v.clone());
-                return Ok(v);
+        let assigned = self.state.borrow().schema.clone();
+        let schema = match assigned {
+            Some(s) => Some(s),
+            None if self.report_prop_ref("MainDataCompositionSchema").is_some() => {
+                Some(self.report_schema(ex)?)
             }
-            let schema = self.report_schema(ex)?;
+            None => None,
+        };
+        if let Some(schema) = schema.filter(|s| !matches!(s, Value::Undefined)) {
+            let source = ex
+                .construct_by_name(
+                    "ИсточникДоступныхНастроекКомпоновкиДанных",
+                    &mut [Arg::Val(schema.clone())],
+                )
+                .map_err(CallError::Exc)?;
+            ex.call_method(&v, "Инициализировать", &mut [Arg::Val(source)], false)?;
             let variants = ex.get_member(&schema, "ВариантыНастроек")?;
             let count = ex.call_method(&variants, "Количество", &mut [], true)?;
             if !bsl_vm::ops::equal(&count, &Value::from(0)) {
@@ -396,6 +411,20 @@ impl ObjectInstance {
         }
         self.state.borrow_mut().composer = Some(v.clone());
         Ok(v)
+    }
+
+    fn set_report_schema(&self, v: Value) -> CallResult<()> {
+        let schema_type = platform_catalog::catalog()
+            .find_type("DataCompositionSchema")
+            .map(TypeId::of_catalog);
+        let is_schema = v
+            .as_object()
+            .is_some_and(|o| Some(HostObject::type_id(o.as_ref())) == schema_type);
+        if !is_schema && !matches!(v, Value::Undefined) {
+            return Err(HostError::key(keys::TYPE_MISMATCH).into());
+        }
+        self.state.borrow_mut().schema = Some(v);
+        Ok(())
     }
 
     fn report_prop_ref(&self, name: &str) -> Option<md_model::MdRef> {
@@ -498,8 +527,10 @@ impl ObjectInstance {
             return None;
         }
         self.document_after_rollback("")?;
-        let name = if (ATTR_BASE..TAB_BASE).contains(&m.0) {
+        let name = if (ATTR_BASE..COMMON_BASE).contains(&m.0) {
             def.fields.get((m.0 - ATTR_BASE) as usize)?.name.clone()
+        } else if (COMMON_BASE..TAB_BASE).contains(&m.0) {
+            def.common.get((m.0 - COMMON_BASE) as usize)?.name.clone()
         } else if (TAB_BASE..VAR_BASE).contains(&m.0) {
             def.tabular.get((m.0 - TAB_BASE) as usize)?.name.clone()
         } else if (VAR_BASE..METHOD_BASE).contains(&m.0) {
@@ -567,6 +598,7 @@ impl ObjectInstance {
             modified: st.modified.get(),
             data_version: st.data_version.clone(),
             attributes: st.attributes.clone(),
+            common: st.common.clone(),
             new_ref: st.new_ref,
             written: st.written.clone(),
             issued: st.issued.clone(),
@@ -580,7 +612,8 @@ impl ObjectInstance {
         st.r = None;
         st.new_ref = None;
         st.row = Rc::new(blank);
-        for slot in st.attributes.iter_mut() {
+        let st = &mut *st;
+        for slot in st.attributes.iter_mut().chain(st.common.iter_mut()) {
             *slot = None;
         }
         for tab in &st.tabular {
@@ -597,6 +630,7 @@ impl ObjectInstance {
         st.modified.set(s.modified);
         st.data_version = s.data_version;
         st.attributes = s.attributes;
+        st.common = s.common;
         st.new_ref = s.new_ref;
         st.written = s.written;
         st.issued = s.issued;
@@ -665,6 +699,70 @@ impl ObjectInstance {
         row.value(ex, &self.app, self.obj, i)
     }
 
+    pub(crate) fn common_attr(&self, ex: &mut Execution, j: usize) -> CallResult<Value> {
+        let state = self.state.borrow();
+        let value = match state.common.get(j) {
+            Some(Some(v)) => Some(v),
+            _ => state.row.common.get(j).and_then(Option::as_ref),
+        };
+        let Some(value) = value else {
+            let def = self.app.model().obj(self.obj);
+            let name = def.common.get(j).map_or("", |f| f.name.as_str());
+            return Err(self
+                .not_implemented(&format!("ОбщийРеквизит.{name}"))
+                .into());
+        };
+        crate::read_budget::reserve(
+            ex,
+            state
+                .row
+                .bytes()
+                .saturating_add(crate::read_budget::value_heap(value)),
+        )?;
+        Ok(value.clone())
+    }
+
+    fn assign_common(&self, ex: &mut Execution, j: usize, v: Value) -> CallResult<()> {
+        let def = self.app.model().obj(self.obj);
+        let field = def
+            .common
+            .get(j)
+            .ok_or_else(|| internal("no such common attribute"))?;
+        let column = self
+            .app
+            .model()
+            .storage_of(self.obj)
+            .and_then(|st| st.common.get(j).copied().flatten());
+        if !matches!(def.kind, ObjKind::Catalog | ObjKind::Document) || column.is_none() {
+            return Err(self
+                .not_implemented(&format!("ОбщийРеквизит.{}", field.name))
+                .into());
+        }
+        let cast = crate::values::typedesc::cast_to_field(&self.app, ex, field, v)?;
+        let bytes = {
+            let state = self.state.borrow();
+            state
+                .common
+                .iter()
+                .flatten()
+                .fold(state.row.bytes(), |sum, value| {
+                    sum.saturating_add(crate::read_budget::value_heap(value))
+                })
+                .saturating_add(crate::read_budget::value_heap(&cast))
+                .saturating_add(crate::read_budget::slots::<Option<Value>>(def.common.len()))
+        };
+        crate::read_budget::reserve(ex, bytes)?;
+        let mut state = self.state.borrow_mut();
+        if state.common.len() < def.common.len() {
+            state.common.resize(def.common.len(), None);
+        }
+        if let Some(slot) = state.common.get_mut(j) {
+            *slot = Some(cast);
+        }
+        state.modified.set(true);
+        Ok(())
+    }
+
     fn section(&self, i: usize) -> CallResult<Value> {
         match self.state.borrow().tabular.get(i) {
             Some(tab) => {
@@ -702,21 +800,28 @@ impl ObjectInstance {
     }
 
     fn indexed(&self, ex: &Execution, key: &Value) -> Result<(MemberId, bool, String), HostError> {
-        let Value::String(name) = key else {
-            return Err(self.not_implemented("[ключ не строка]"));
-        };
-        let name = name.to_string_lossy();
-        if self.app.model().obj(self.obj).kind != ObjKind::Catalog {
+        if !matches!(
+            self.app.model().obj(self.obj).kind,
+            ObjKind::Catalog | ObjKind::Document | ObjKind::DataProcessor
+        ) {
             return Err(self.not_implemented("[индекс]"));
         }
+        let Value::String(name) = key else {
+            return Err(HostError::key("bsl:IDS_RTE_NOTINDEXED").raw());
+        };
+        let name = name.to_string_lossy();
         if let Some((m, MemberKind::Property { writable, .. })) =
             ex.runtime().types().member(self.ty, &name)
         {
             return Ok((m, writable, name));
         }
         match self.find_member(&name) {
-            Some(m) if (ATTR_BASE..VAR_BASE).contains(&m.0) => Ok((m, true, name)),
-            _ => Err(self.not_implemented(&format!("[{name}]"))),
+            Some(m) if (ATTR_BASE..TAB_BASE).contains(&m.0) => Ok((m, true, name)),
+            Some(m) if (TAB_BASE..VAR_BASE).contains(&m.0) => Ok((m, false, name)),
+            Some(m) if (VAR_BASE..METHOD_BASE).contains(&m.0) => {
+                Err(self.not_implemented(&format!("[{name}]")))
+            }
+            _ => Err(Self::no_field(&name)),
         }
     }
 
@@ -979,7 +1084,8 @@ impl ObjectInstance {
         let version = row.version.clone();
         let mut st = self.state.borrow_mut();
         st.row = Rc::new(row);
-        for slot in st.attributes.iter_mut() {
+        let st = &mut *st;
+        for slot in st.attributes.iter_mut().chain(st.common.iter_mut()) {
             *slot = None;
         }
         st.data_version = version;
@@ -1008,7 +1114,8 @@ impl ObjectInstance {
             return Err(self.not_implemented(&format!("Прочитать: {what}")).into());
         }
         let mut st = self.state.borrow_mut();
-        for slot in st.attributes.iter_mut() {
+        let st = &mut *st;
+        for slot in st.attributes.iter_mut().chain(st.common.iter_mut()) {
             *slot = None;
         }
         st.modified.set(false);
@@ -1061,9 +1168,17 @@ impl ObjectInstance {
             }
             values.push((i, v));
         }
-        let heap = values.iter().fold(0u64, |n, (_, v)| {
-            n.saturating_add(crate::read_budget::value_heap(v))
-        });
+        let mut common = Vec::with_capacity(def.common.len());
+        for j in 0..def.common.len() {
+            common.push(self.common_attr(ex, j)?);
+        }
+        let heap = values
+            .iter()
+            .map(|(_, v)| v)
+            .chain(&common)
+            .fold(0u64, |n, v| {
+                n.saturating_add(crate::read_budget::value_heap(v))
+            });
         crate::read_budget::reserve(ex, heap.saturating_add(new.state.borrow().row.bytes()))?;
         {
             let mut st = new.state.borrow_mut();
@@ -1072,6 +1187,7 @@ impl ObjectInstance {
                     *slot = Some(v);
                 }
             }
+            st.common = common.into_iter().map(Some).collect();
             let sources: Vec<Vec<Vec<Value>>> = self
                 .state
                 .borrow()
@@ -1409,6 +1525,16 @@ impl HostObject for ObjectInstance {
                 visit.value(value)?;
             }
         }
+        if st.common.capacity() != 0
+            && visit.allocation(
+                st.common.as_ptr() as usize,
+                crate::read_budget::slots::<Option<Value>>(st.common.capacity()),
+            )?
+        {
+            for value in st.common.iter().flatten() {
+                visit.value(value)?;
+            }
+        }
         for tab in &st.tabular {
             let tab: ObjRef = tab.clone();
             visit.value(&Value::Object(tab))?;
@@ -1435,8 +1561,11 @@ impl HostObject for ObjectInstance {
         if let Some(e) = self.document_property_after_rollback(ex, m) {
             return Err(e.into());
         }
-        if (ATTR_BASE..TAB_BASE).contains(&m.0) {
+        if (ATTR_BASE..COMMON_BASE).contains(&m.0) {
             return self.attr(ex, (m.0 - ATTR_BASE) as usize);
+        }
+        if (COMMON_BASE..TAB_BASE).contains(&m.0) {
+            return self.common_attr(ex, (m.0 - COMMON_BASE) as usize);
         }
         if (TAB_BASE..VAR_BASE).contains(&m.0) {
             return self.section((m.0 - TAB_BASE) as usize);
@@ -1503,14 +1632,20 @@ impl HostObject for ObjectInstance {
             return place.set(ex, v).map_err(CallError::Exc);
         }
         let def = self.app.model().obj(self.obj);
-        if (ATTR_BASE..TAB_BASE).contains(&m.0) {
+        if (COMMON_BASE..TAB_BASE).contains(&m.0) {
+            return self.assign_common(ex, (m.0 - COMMON_BASE) as usize, v);
+        }
+        if (ATTR_BASE..COMMON_BASE).contains(&m.0) {
             let index = (m.0 - ATTR_BASE) as usize;
             let field = def
                 .fields
                 .get(index)
                 .ok_or_else(|| internal("no such object field"))?;
-            let document_attr =
-                def.kind == ObjKind::Document && matches!(field.std, None | Some(StdAttr::Date));
+            let document_attr = def.kind == ObjKind::Document
+                && matches!(
+                    field.std,
+                    None | Some(StdAttr::Date | StdAttr::Posted | StdAttr::DeletionMark)
+                );
             if def.kind == ObjKind::ExchangePlan {
                 return self.assign_node(ex, index, v);
             }
@@ -1559,13 +1694,16 @@ impl HostObject for ObjectInstance {
                 Some(i)
                     if matches!(
                         def.fields.get(i).and_then(|f| f.std),
-                        None | Some(StdAttr::Date)
+                        None | Some(StdAttr::Date | StdAttr::Posted | StdAttr::DeletionMark)
                     ) =>
                 {
                     self.assign(ex, i, v)
                 }
                 _ => Err(self.not_implemented(ru).into()),
             },
+            Some((false, "СхемаКомпоновкиДанных")) if def.kind == ObjKind::Report => {
+                self.set_report_schema(v)
+            }
             Some((_, ru)) => Err(self.not_implemented(ru).into()),
             None => Err(self.not_implemented(&m.0.to_string()).into()),
         }
@@ -1693,6 +1831,9 @@ impl HostObject for ObjectInstance {
         if let Some(i) = tabular_index(def, name).and_then(|i| u32::try_from(i).ok()) {
             return Some(MemberId(TAB_BASE + i));
         }
+        if let Some(i) = common_index(def, name).and_then(|i| u32::try_from(i).ok()) {
+            return Some(MemberId(COMMON_BASE + i));
+        }
         let module = self.module()?;
         if let Some(i) = Self::exported_var(&module, name).and_then(|i| u32::try_from(i).ok()) {
             return Some(MemberId(VAR_BASE + i));
@@ -1756,7 +1897,10 @@ impl HostObject for ObjectInstance {
     }
 
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
-        let (_, writable, name) = self.indexed(ex, key)?;
+        let (m, writable, name) = self.indexed(ex, key)?;
+        if (TAB_BASE..VAR_BASE).contains(&m.0) {
+            return Err(self.not_implemented(&format!("[{name}] = ")).into());
+        }
         let def = self.app.model().obj(self.obj);
         let zero_length = field_index(def, &name).is_none()
             && matches!(

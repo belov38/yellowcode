@@ -50,7 +50,7 @@ pub(crate) fn get(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResu
     if crate::rights::data_read(ex, app, md)? == crate::rights::DataRead::Denied {
         return Err(crate::rights::access_violation().into());
     }
-    read_value(ex, app, obj)
+    read_value(ex, app, obj, true)
 }
 
 fn get_by_manager(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<Value> {
@@ -62,10 +62,10 @@ fn get_by_manager(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResu
         )
         .into());
     }
-    read_value(ex, app, obj)
+    read_value(ex, app, obj, false)
 }
 
-fn read_value(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<Value> {
+fn read_value(ex: &mut Execution, app: &Application, obj: ObjId, get: bool) -> CallResult<Value> {
     let model = app.model();
     let (Some(st), Some(field)) = (model.storage_of(obj), model.obj(obj).value.as_ref()) else {
         return Err(internal("the constant is not bound to a table").into());
@@ -95,11 +95,15 @@ fn read_value(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<V
     let txn = view.txn();
     let mut rows = txn.scan(st.main).map_err(|e| store_call_error(ex, e))?;
     let Some(first) = rows.next() else {
-        return if table.separators.is_empty() {
-            Ok(Value::Undefined)
-        } else {
-            default_value(ex, app, field)
-        };
+        if table.separators.is_empty() {
+            return Ok(Value::Undefined);
+        }
+        if !get {
+            return default_value(ex, app, field);
+        }
+        drop(rows);
+        drop(view);
+        return first_read(ex, app, obj, field);
     };
     let (_, row) = first.map_err(|e| store_call_error(ex, e))?;
     match rows.next() {
@@ -132,6 +136,100 @@ fn read_value(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<V
         budget::stored_row(&row).saturating_add(budget::conversion_peak(cell)),
     )?;
     Ok(from_field(app, field, cell)?)
+}
+
+fn first_read(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    field: &FieldDef,
+) -> CallResult<Value> {
+    let poisoned = app.poisoned_constants().clone();
+    if poisoned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&obj)
+    {
+        return Ok(Value::Undefined);
+    }
+    let value = default_value(ex, app, field)?;
+    let Some(txn) = CallTxn::of_call(ex) else {
+        return Ok(value);
+    };
+    if txn.active() {
+        txn.on_rollback(move || {
+            poisoned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(obj);
+        });
+    }
+    if app.options().read_only_scope.is_some() {
+        return Ok(value);
+    }
+    let Some(st) = app.model().storage_of(obj) else {
+        return Err(internal("the constant is not bound to a table").into());
+    };
+    let Some(vfield) = st.value else {
+        return Err(internal("the table of the constant has no field of the value").into());
+    };
+    let table = app
+        .store()
+        .storage()
+        .try_table(st.main)
+        .ok_or_else(|| internal("no table"))?
+        .clone();
+    let cell = crate::values::field::to_field(app, field, &value)?;
+    txn.check().map_err(|e| e.host())?;
+    txn.begin();
+    let written = txn
+        .with_write(app, |w| -> StoreResult<()> {
+            let held = match w.scan(st.main)?.next() {
+                None => false,
+                Some(row) => row.map(|_| true)?,
+            };
+            if held {
+                return Ok(());
+            }
+            insert_row(w, app, &table, st.main, vfield, cell)
+        })
+        .map_err(|e| e.call_error(ex));
+    match written {
+        Ok(()) => {
+            txn.commit(app).map_err(|e| e.call_error(ex))?;
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = txn.rollback(app);
+            Err(e)
+        }
+    }
+}
+
+fn insert_row(
+    w: &mut dyn ibschema::store::WriteTxn,
+    app: &Application,
+    table: &ibschema::storage::TableInfo,
+    main: ibschema::storage::TableId,
+    vfield: ibschema::storage::FieldId,
+    cell: FieldValue,
+) -> StoreResult<()> {
+    let mut row = crate::predefined::blank_row(app, table, &[]);
+    for (i, fi) in table.fields.iter().enumerate() {
+        if fi
+            .name
+            .trim_start_matches('_')
+            .eq_ignore_ascii_case(RECORD_KEY)
+            && let Some(slot) = row.get_mut(i)
+        {
+            *slot = FieldValue::Binary(vec![RECORD_KEY_VALUE]);
+        }
+    }
+    if let Some(slot) = row.get_mut(usize::from(vfield.0)) {
+        *slot = cell;
+    }
+    w.insert(main, &row)?;
+    Ok(())
 }
 
 fn write_refusal(member: &str, what: &str) -> HostError {
@@ -224,21 +322,7 @@ pub(crate) fn write(
                         w.update(st.main, *h, &row)?;
                     }
                     [] if separated => {
-                        let mut row = crate::predefined::blank_row(app, &table_info, &[]);
-                        for (i, fi) in table_info.fields.iter().enumerate() {
-                            if fi
-                                .name
-                                .trim_start_matches('_')
-                                .eq_ignore_ascii_case(RECORD_KEY)
-                                && let Some(slot) = row.get_mut(i)
-                            {
-                                *slot = FieldValue::Binary(vec![RECORD_KEY_VALUE]);
-                            }
-                        }
-                        if let Some(slot) = row.get_mut(usize::from(vfield.0)) {
-                            *slot = cell.clone();
-                        }
-                        w.insert(st.main, &row)?;
+                        insert_row(w, app, &table_info, st.main, vfield, cell.clone())?;
                     }
                     _ => return Ok(false),
                 }

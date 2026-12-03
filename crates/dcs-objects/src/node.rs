@@ -36,16 +36,6 @@ fn member(t: TypeIdx, m: MemberId, method: bool) -> &'static str {
     }
 }
 
-fn ru_name(t: TypeIdx, en: &str) -> String {
-    let info = platform_catalog::catalog().type_info(t);
-    info.properties
-        .iter()
-        .map(|p| (&p.name_en, &p.name_ru))
-        .chain(info.methods.iter().map(|m| (&m.name_en, &m.name_ru)))
-        .find(|(e, _)| e.as_str() == en)
-        .map_or_else(|| en.to_string(), |(_, r)| r.to_string())
-}
-
 fn type_name(t: TypeIdx) -> &'static str {
     platform_catalog::catalog().type_info(t).name_ru.as_str()
 }
@@ -70,17 +60,6 @@ pub fn new_conditional_appearance() -> Value {
 
 pub fn new_filter() -> Value {
     build("DataCompositionFilter", None).map_or(Value::Undefined, Value::Object)
-}
-
-pub fn mark_settings_unknown(composer: &Value, why: &'static str) -> bool {
-    let Some(settings) = node_of(composer)
-        .filter(|n| n.spec.id == "DataCompositionSettingsComposer")
-        .and_then(|n| n.child("Settings"))
-    else {
-        return false;
-    };
-    settings.put(UNKNOWN, Value::from(why));
-    true
 }
 
 fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
@@ -129,6 +108,8 @@ fn initial(init: &Init, owner: &Rc<Node>) -> Value {
             .unwrap_or(Value::Undefined),
         Init::Child(id) => build(id, Some(owner)).map_or(Value::Undefined, Value::Object),
         Init::Structure => bsl_stdlib::new_structure(vec![]),
+        Init::Types => Value::Undefined,
+        Init::Flag(b) => Value::Bool(*b),
     }
 }
 
@@ -147,28 +128,6 @@ impl Node {
             .iter()
             .find(|(n, _)| *n == en)
             .map(|(_, v)| v.clone())
-    }
-
-    fn unknown_reason(&self) -> Option<String> {
-        match self.get_prop(UNKNOWN) {
-            Some(Value::String(why)) => Some(why.to_string_lossy()),
-            _ => None,
-        }
-    }
-
-    fn unknown(&self, en: &str) -> Option<HostError> {
-        if en == "AdditionalProperties" {
-            return None;
-        }
-        self.unknown_reason().map(|why| {
-            let ru = ru_name(self.ty, en);
-            HostError::not_implemented(type_name(self.ty), &format!("{ru}: {why}"))
-        })
-    }
-
-    fn settings_unknown(&self, en: &str) -> Option<HostError> {
-        let why = self.child("Settings")?.unknown_reason()?;
-        Some(refuse(&format!("{}: {why}", ru_name(self.ty, en))))
     }
 
     fn put(&self, en: &'static str, v: Value) {
@@ -332,18 +291,27 @@ impl HostObject for Node {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let en = member(self.ty, m, false);
-        if let Some(e) = self.unknown(en) {
-            return Err(e.into());
-        }
         if self.user.get() {
             self.user_member(m, en, false)?;
         }
-        if en == "UserSettings"
-            && let Some(e) = self.settings_unknown(en)
+        if self
+            .spec_prop(en)
+            .is_some_and(|p| matches!(p.init, Init::Types))
+            && matches!(self.get_prop(en), Some(Value::Undefined))
         {
-            return Err(e.into());
+            if self.get_prop(crate::xml::TYPES_UNREAD).is_some() {
+                return Err(HostError::not_implemented(
+                    type_name(self.ty),
+                    "ТипЗначения: тип поля из макета не прочитан",
+                )
+                .into());
+            }
+            let td = bsl_stdlib::TypeDescription::new(&[], None, None, None, None, ex.runtime());
+            let v = bsl_stdlib::new_type_description(td);
+            self.put(en, v.clone());
+            return Ok(v);
         }
         if en == "Parent" && self.spec.element {
             return Ok(self.parent_value());
@@ -365,9 +333,6 @@ impl HostObject for Node {
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let en = member(self.ty, m, false);
-        if let Some(e) = self.unknown(en) {
-            return Err(e.into());
-        }
         if self.user.get() {
             self.user_member(m, en, true)?;
         }
@@ -376,6 +341,12 @@ impl HostObject for Node {
                 let v = match p.init {
                     Init::Bool(_) => {
                         Value::Bool(bsl_stdlib::bind::arg_bool(ex, Some(&Arg::Val(v)))?)
+                    }
+                    Init::Flag(_) if !matches!(v, Value::Bool(_)) => {
+                        return Err(HostError::key(PROPERTY_TYPE_MISMATCH).into());
+                    }
+                    Init::Types if bsl_stdlib::type_description_of(&v).is_none() => {
+                        return Err(HostError::key(PROPERTY_TYPE_MISMATCH).into());
                     }
                     _ => v,
                 };
@@ -387,14 +358,6 @@ impl HostObject for Node {
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let en = member(self.ty, m, true);
-        if let Some(e) = self.unknown(en) {
-            return Err(e.into());
-        }
-        if en == "GetSettings"
-            && let Some(e) = self.settings_unknown(en)
-        {
-            return Err(e.into());
-        }
         let me = self
             .me
             .upgrade()
@@ -440,6 +403,18 @@ impl HostObject for Node {
                     }
                     list.remove(i);
                     return Ok(Value::Undefined);
+                }
+                "Find" if self.spec.id == PARAM_VALUES => {
+                    if args.is_empty() {
+                        return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").into());
+                    }
+                    let v = arg_value(ex, args.first())?;
+                    let name = match &v {
+                        Value::String(s) => Some(s.to_string_lossy()),
+                        _ => crate::field::path_of(&v, crate::field::Kind::Parameter),
+                    };
+                    let found = name.and_then(|name| param_in(&self.items(), &name));
+                    return Ok(found.unwrap_or(Value::Undefined));
                 }
                 "Find" if self.spec.find.is_some() => {
                     let key = self.spec.find.unwrap_or_default();
@@ -490,6 +465,9 @@ impl HostObject for Node {
                         }
                         Ok(Value::Undefined)
                     }
+                    None if self.spec.id == "DataCompositionDataParameterValues" => {
+                        Err(HostError::text(PARAM_NOT_FOUND.0, PARAM_NOT_FOUND.1).into())
+                    }
                     None => Err(HostError::not_implemented(
                         type_name(self.ty),
                         "УстановитьЗначениеПараметра: нет параметра",
@@ -506,7 +484,11 @@ impl HostObject for Node {
                 let src = rc_of(&v)
                     .filter(|n| n.spec.id == "DataCompositionSettings")
                     .ok_or_else(|| type_mismatch(1))?;
-                self.put("Settings", Value::Object(src.deep_copy(Some(&me))));
+                let copy = src.deep_copy(Some(&me));
+                if let Some(source) = self.get_prop(SOURCE_PROP) {
+                    add_schema_params(&copy, &source);
+                }
+                self.put("Settings", Value::Object(copy));
                 self.put("UserSettings", Value::Undefined);
                 self.put(LOADED, Value::Bool(true));
                 Ok(Value::Undefined)
@@ -528,9 +510,10 @@ impl HostObject for Node {
                         refuse("Инициализировать: не источник доступных настроек схемы").into(),
                     );
                 }
-                if matches!(self.get_prop(LOADED), Some(Value::Bool(true))) {
-                    return Err(refuse("Инициализировать после ЗагрузитьНастройки").into());
+                if let Some(settings) = self.child("Settings") {
+                    add_schema_params(&settings, &v);
                 }
+                self.put("UserSettings", Value::Undefined);
                 self.put(SOURCE_PROP, v);
                 Ok(Value::Undefined)
             }
@@ -655,8 +638,13 @@ const SOURCE: &str = "DataCompositionAvailableSettingsSource";
 const COMPOSER: &str = "КомпоновщикНастроекКомпоновкиДанных";
 const LOADED: &str = "#loaded";
 const SOURCE_PROP: &str = "#source";
+const PARAM_VALUES: &str = "DataCompositionParameterValueCollection";
+const PROPERTY_TYPE_MISMATCH: &str = "core85:IDS_PROPERTY_TYPE_MISMATCH";
+const PARAM_NOT_FOUND: (&str, &str) = (
+    "Параметр с указанным именем не найден",
+    "Parameter with this name not found",
+);
 const SCHEMA_PROP: &str = "#schema";
-const UNKNOWN: &str = "#unknown";
 const USER_SOURCES: &[(&str, &str)] = &[
     ("DataParameters", "DataCompositionSettingsParameterValue"),
     ("Filter", "DataCompositionFilterItem"),
@@ -693,6 +681,61 @@ pub(crate) fn construct_source(ex: &mut Execution, args: &mut [Arg]) -> CallResu
         n.put(SCHEMA_PROP, schema);
     }
     Ok(v)
+}
+
+fn param_in(items: &[Value], name: &str) -> Option<Value> {
+    let key = bsl_prim::fold_name(name);
+    items
+        .iter()
+        .find(|it| {
+            node_of(it)
+                .and_then(|n| n.get_prop("Parameter"))
+                .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
+                .is_some_and(|p| bsl_prim::fold_name(&p) == key)
+        })
+        .cloned()
+}
+
+fn add_schema_params(settings: &Rc<Node>, source: &Value) {
+    let Some(params) = node_of(source)
+        .and_then(|s| s.child(SCHEMA_PROP))
+        .and_then(|schema| schema.child("Parameters"))
+    else {
+        return;
+    };
+    let Some(items) = settings
+        .child("DataParameters")
+        .and_then(|values| values.child("Items"))
+    else {
+        return;
+    };
+    let old = items.items();
+    let mut out = Vec::with_capacity(old.len());
+    for p in params.items_rc() {
+        let Some(Value::String(name)) = p.get_prop("Name") else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if let Some(it) = param_in(&old, &name) {
+            out.push(it);
+            continue;
+        }
+        let Some(o) = build("DataCompositionSettingsParameterValue", Some(&items)) else {
+            continue;
+        };
+        let v = Value::Object(o);
+        if let Some(n) = node_of(&v) {
+            n.put("Parameter", crate::field::new_parameter(&name));
+            n.put("Value", p.get_prop("Value").unwrap_or(Value::Undefined));
+        }
+        out.push(v);
+    }
+    for it in old {
+        if !out.iter().any(|o| same(o, &it)) {
+            out.push(it);
+        }
+    }
+    *items.items.borrow_mut() = out;
 }
 
 fn user_id(n: &Node) -> Option<String> {

@@ -298,7 +298,11 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "elements") {
                     return r;
                 }
-                match super::elements::elements(cfg, id) {
+                let manual = match exs.execution(app) {
+                    Ok(ex) => super::elements::manual_columns(cfg, ex, id),
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                match super::elements::elements_with(cfg, id, &manual) {
                     Ok(body) => xml(200, body),
                     Err(DescrError::UnknownForm) => xml(400, unknown_form_body(BASE)),
                     Err(DescrError::Unobserved(what)) => {
@@ -313,7 +317,11 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "layouter") {
                     return r;
                 }
-                let elements = match super::elements::elements(cfg, id) {
+                let manual = match exs.execution(app) {
+                    Ok(ex) => super::elements::manual_columns(cfg, ex, id),
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                let elements = match super::elements::elements_with(cfg, id, &manual) {
                     Ok(body) => body,
                     Err(DescrError::UnknownForm) => return xml(400, unknown_form_body(BASE)),
                     Err(DescrError::Unobserved(what)) => {
@@ -336,7 +344,8 @@ impl FormSession {
                     Err(e) => return text(500, e.into_bytes()),
                 };
                 let params = super::fo::params_of_query(cfg, ex, &fop);
-                let hidden = super::fo::hidden(cfg, ex, id, &params);
+                let mut hidden = super::fo::hidden(cfg, ex, id, &params);
+                hidden.extend(super::elements::user_hidden(cfg, id));
                 let titles = super::elements::field_titles(cfg, id);
                 let form = super::hippo::Form {
                     titles: &titles,

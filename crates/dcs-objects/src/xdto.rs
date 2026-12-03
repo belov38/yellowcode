@@ -133,7 +133,8 @@ fn scalar(
     required: bool,
 ) -> Result<Option<XdtoData>, Exception> {
     let default = match init {
-        Init::Bool(b) => matches!(v, Value::Bool(x) if x == b),
+        Init::Bool(b) | Init::Flag(b) => matches!(v, Value::Bool(x) if x == b),
+        Init::Types => matches!(v, Value::Undefined),
         Init::Str(d) => matches!(v, Value::String(x) if x.to_string_lossy() == *d),
         Init::Undef => matches!(v, Value::Undefined),
         Init::Field => crate::field::field_path(v).is_some_and(|p| p.is_empty()),

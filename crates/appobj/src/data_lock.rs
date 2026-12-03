@@ -303,6 +303,18 @@ fn fits(app: &Application, types: &crate::model::TypeSet, v: &Value) -> Option<b
         Value::Number(_) => has(|a| matches!(a, TypeAtom::Number)),
         Value::String(_) => has(|a| matches!(a, TypeAtom::String)),
         Value::Date(_) => has(|a| matches!(a, TypeAtom::Date)),
+        Value::Object(_) if bsl_stdlib::values::range_bounds(v).is_some() => {
+            let (start, end) = bsl_stdlib::values::range_bounds(v)?;
+            for b in [start, end] {
+                if matches!(b, Value::Undefined) {
+                    continue;
+                }
+                if !fits(app, types, &b)? {
+                    return Some(false);
+                }
+            }
+            true
+        }
         Value::Object(_) => match (
             bsl_stdlib::values::uuid_bytes(v),
             crate::values::refs::as_ref(v),
@@ -316,6 +328,14 @@ fn fits(app: &Application, types: &crate::model::TypeSet, v: &Value) -> Option<b
             (None, None) => crate::recordset::accepts_key_value(app, types, v),
         },
         _ => return None,
+    })
+}
+
+fn has_range(item: &Item) -> bool {
+    item.entries.borrow().iter().any(|e| {
+        e.value
+            .as_ref()
+            .is_some_and(|v| bsl_stdlib::values::range_bounds(v).is_some())
     })
 }
 
@@ -732,6 +752,26 @@ impl DataLock {
         }
         let wait = self.app.options().lock_timeout;
         for item in items {
+            if has_range(&item) {
+                let own = txn.lock_owner();
+                let mine = item.mode.get();
+                if self
+                    .app
+                    .locks()
+                    .holders(&item.space.key)
+                    .iter()
+                    .any(|(owner, mode)| {
+                        Some(*owner) != own
+                            && (mine == LockMode::Exclusive || *mode == LockMode::Exclusive)
+                    })
+                {
+                    return Err(HostError::not_implemented(
+                        ITEM,
+                        "Заблокировать: диапазон при блокировке другого сеанса",
+                    )
+                    .into());
+                }
+            }
             if txn
                 .lock(self.app.locks(), &item.space.key, item.mode.get(), wait)
                 .is_err()

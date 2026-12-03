@@ -862,7 +862,7 @@ pub(crate) enum TableData {
     ValueTable,
     ValueTree,
     ValueList,
-    DynamicList { hierarchical: bool },
+    DynamicList { object: usize },
 }
 
 const LIST_COMMANDS: &[(&str, &str)] = &[
@@ -881,10 +881,26 @@ const LIST_COMMANDS: &[(&str, &str)] = &[
     ("GetURL", "0e36114c-5b59-4005-9426-374a6c067e4a"),
     ("CopyToClipboard", "88078230-1f6b-415f-99e4-ad2ff73810cf"),
     ("SearchEverywhere", "7b683784-b474-441a-ba63-3d757bd0ffd4"),
+    ("SetDateInterval", "daa306cd-a78a-4e74-a14c-739daba624cb"),
+    ("Post", "e3dd8850-fc3c-41b1-bbb3-7c66af082608"),
+    ("UndoPosting", "04ac7211-e74f-4776-9749-35a9282b1d52"),
+    ("DeleteRecord", "8d772f97-c0ef-47c0-9cb0-efea28c61341"),
+    ("ChangeHistory", "11761e12-cf32-4826-a175-b23213e3b229"),
+    ("Choose", "8969c93a-23e5-4bef-941d-aaef315858d2"),
 ];
 
-fn list_table_items(name: &str, id: i32, hierarchical: bool) -> TableItems {
+fn list_table_items(
+    cfg: &Configuration,
+    o: &MdObject,
+    name: &str,
+    id: i32,
+    choice: bool,
+    excluded: &[String],
+) -> TableItems {
     let b = |suffix: &str, command: &str, search: bool| -> Option<AutoItem> {
+        if excluded.iter().any(|e| e == command) {
+            return None;
+        }
         let uuid = LIST_COMMANDS
             .iter()
             .find(|(c, _)| *c == command)
@@ -895,21 +911,64 @@ fn list_table_items(name: &str, id: i32, hierarchical: bool) -> TableItems {
             ..AutoItem::button(format!("{name}{suffix}"), "")
         })
     };
-    let mut menu = vec![b("КонтекстноеМенюСоздать", "Create", false)];
+    let hierarchical = o.kind == MdKind::Catalog
+        && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)))
+        && !text_is(o, "HierarchyType", "HierarchyOfItems");
+    let document = o.kind == MdKind::Document;
+    let register = o.kind == MdKind::InformationRegister;
+    let dated =
+        document || (register && !text_is(o, "InformationRegisterPeriodicity", "Nonperiodical"));
+    let mut menu = Vec::new();
+    if choice {
+        menu.push(b("КонтекстноеМенюВыбрать", "Choose", false));
+    }
+    menu.push(b("КонтекстноеМенюСоздать", "Create", false));
     if hierarchical {
         menu.push(b("КонтекстноеМенюСоздатьГруппу", "CreateFolder", false));
     }
     menu.push(b("КонтекстноеМенюСкопировать", "Copy", false));
     menu.push(b("КонтекстноеМенюИзменить", "Change", false));
-    menu.push(b(
-        "КонтекстноеМенюУстановитьПометкуУдаления",
-        "SetDeletionMark",
-        false,
-    ));
+    if register {
+        menu.push(b("КонтекстноеМенюУдалить", "DeleteRecord", false));
+    } else {
+        menu.push(b(
+            "КонтекстноеМенюУстановитьПометкуУдаления",
+            "SetDeletionMark",
+            false,
+        ));
+    }
     if hierarchical {
         menu.push(b("КонтекстноеМенюПеренестиЭлемент", "MoveItem", false));
         menu.push(b("КонтекстноеМенюУровеньВверх", "LevelUp", false));
         menu.push(b("КонтекстноеМенюУровеньВниз", "LevelDown", false));
+    }
+    if dated {
+        menu.push(Some(AutoItem::group(
+            format!("{name}КонтекстноеМенюИнтервал"),
+            "ButtonGroup",
+            "Период данных",
+            b(
+                "КонтекстноеМенюУстановитьИнтервал",
+                "SetDateInterval",
+                false,
+            )
+            .into_iter()
+            .collect(),
+        )));
+    }
+    if document && text_is(o, "Posting", "Allow") {
+        menu.push(Some(AutoItem::group(
+            format!("{name}КонтекстноеМенюПроведение"),
+            "ButtonGroup",
+            "Проведение",
+            [
+                b("КонтекстноеМенюПровести", "Post", false),
+                b("КонтекстноеМенюОтменаПроведения", "UndoPosting", false),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )));
     }
     menu.push(b(
         "КонтекстноеМенюПоискПоТекущемуЗначению",
@@ -918,6 +977,9 @@ fn list_table_items(name: &str, id: i32, hierarchical: bool) -> TableItems {
     ));
     menu.push(b("КонтекстноеМенюНайти", "Find", false));
     menu.push(b("КонтекстноеМенюОтменитьПоиск", "CancelSearch", false));
+    if history(cfg, o) {
+        menu.push(b("КонтекстноеМенюИсторияИзменений", "ChangeHistory", false));
+    }
     menu.push(b(
         "КонтекстноеМенюПолучитьНавигационнуюСсылку",
         "GetURL",
@@ -941,15 +1003,7 @@ fn list_table_items(name: &str, id: i32, hierarchical: bool) -> TableItems {
     );
     copying.untitled = true;
     menu.push(Some(copying));
-    menu.push(Some(
-        AutoItem::group(
-            format!("{name}КонтекстноеМенюСоздатьНаОсновании"),
-            "Popup",
-            "Создать на основании",
-            Vec::new(),
-        )
-        .based_on_menu(),
-    ));
+    menu.push(Some(based_on(cfg, o, &format!("{name}КонтекстноеМеню"))));
     let search = vec![
         b("ПоискПоТекущемуЗначению", "FindByCurrentValue", true),
         b("Найти", "Find", true),
@@ -981,6 +1035,7 @@ pub(crate) struct TableShape {
     pub single_row: bool,
     pub check: bool,
     pub excluded: Vec<String>,
+    pub choice: bool,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -1098,9 +1153,11 @@ fn record_set_items(
     out
 }
 
-pub(crate) fn table_items(name: &str, id: i32, s: &TableShape) -> TableItems {
-    if let TableData::DynamicList { hierarchical } = s.data {
-        return list_table_items(name, id, hierarchical);
+pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
+    if let TableData::DynamicList { object } = s.data
+        && let Some(o) = cfg.objects.get(object)
+    {
+        return list_table_items(cfg, o, name, id, s.choice, &s.excluded);
     }
     let b = |suffix: &str, title: &str, command: &str| -> Option<AutoItem> {
         if s.excluded.iter().any(|e| e == command) {

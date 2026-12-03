@@ -634,7 +634,7 @@ pub(crate) fn write(
         let list = list.ok_or_else(|| {
             unobserved("a dynamic list with a query of its own without its value")
         })?;
-        let l = manual_list(ex, cfg, &desc.items, form_text, name, list)?;
+        let l = manual_list(ex, cfg, &desc.items, form_text, name, Some(list))?;
         return write_manual(out, &attr, &l, table_id(&desc.items, name), name, fid);
     }
     let main = attr
@@ -1180,7 +1180,7 @@ pub(crate) fn manual_list<'a>(
     items: &[form_model::Item],
     form_text: &str,
     name: &str,
-    list: &bsl_vm::Value,
+    list: Option<&bsl_vm::Value>,
 ) -> Result<ManualList<'a>, QueryError> {
     let attr = list_attr(form_text, name);
     let main = attr
@@ -1304,6 +1304,7 @@ pub(crate) fn manual_list<'a>(
         _ => 0,
     };
     let mut params = Vec::new();
+    let mut defaults = Vec::new();
     for i in 0..n {
         let p = ex
             .index_get(&found, &bsl_vm::Value::from(i as i64))
@@ -1312,8 +1313,12 @@ pub(crate) fn manual_list<'a>(
             bsl_vm::Value::String(s) => s.to_string_lossy(),
             _ => continue,
         };
-        let ty = ex.get_member(&p, "ТипЗначения").map_err(code_err)?;
-        let ty = md_type(ex, &ty)?;
+        let vm_ty = ex.get_member(&p, "ТипЗначения").map_err(code_err)?;
+        let ty = md_type(ex, &vm_ty)?;
+        let empty = ex
+            .call_method(&vm_ty, "ПривестиЗначение", &mut [], true)
+            .map_err(code_err)?;
+        defaults.push((pname.clone(), empty));
         if !(ty.types.len() == 1 && ty.types[0].name.to_string().starts_with("cfg:CatalogRef.")) {
             return Err(unobserved(format!(
                 "the parameter {pname} of the query of a dynamic list of a type other than a catalog reference"
@@ -1323,7 +1328,13 @@ pub(crate) fn manual_list<'a>(
     }
     params.sort_by_key(|(n, _)| collation_key(n));
     let names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
-    let values = set_values(ex, list, &names)?;
+    let values = match list {
+        Some(list) => set_values(ex, list, &names)?,
+        None => {
+            defaults.sort_by_key(|(n, _)| collation_key(n));
+            defaults
+        }
+    };
     let mut fixed = Vec::new();
     for (n, v) in &values {
         let x = ex

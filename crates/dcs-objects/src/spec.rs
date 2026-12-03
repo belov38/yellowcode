@@ -9,6 +9,8 @@ pub(crate) enum Init {
     Enum(&'static str, &'static str),
     Child(&'static str),
     Structure,
+    Types,
+    Flag(bool),
 }
 
 pub(crate) struct Prop {
@@ -727,6 +729,24 @@ static SPECS: &[Spec] = &[
             p("Field", Init::Str("")),
             p("Title", Init::Str("")),
             p("PresentationExpression", Init::Str("")),
+            p("ValueType", Init::Types),
+            p(
+                "UseRestriction",
+                Init::Child("DataCompositionSchemaFieldUseRestriction"),
+            ),
+            p(
+                "AttributeUseRestriction",
+                Init::Child("DataCompositionSchemaFieldUseRestriction"),
+            ),
+        ],
+    ),
+    obj(
+        "DataCompositionSchemaFieldUseRestriction",
+        &[
+            p("Field", Init::Flag(false)),
+            p("Condition", Init::Flag(false)),
+            p("Group", Init::Flag(false)),
+            p("Order", Init::Flag(false)),
         ],
     ),
     Spec {
@@ -744,6 +764,11 @@ static SPECS: &[Spec] = &[
             p("Expression", Init::Str("")),
             p("Title", Init::Str("")),
             p("PresentationExpression", Init::Str("")),
+            p("ValueType", Init::Types),
+            p(
+                "UseRestriction",
+                Init::Child("DataCompositionSchemaFieldUseRestriction"),
+            ),
         ],
     ),
     Spec {

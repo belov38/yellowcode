@@ -147,6 +147,7 @@ pub struct CallTxn {
     wrote: Cell<bool>,
     data_logged: Cell<bool>,
     begun_logged: Cell<bool>,
+    unlogged: Cell<bool>,
 }
 
 pub(crate) struct TxnLog {
@@ -259,6 +260,24 @@ impl CallTxn {
         self.explicit.borrow_mut().push(false);
     }
 
+    pub(crate) fn begin_unlogged(&self) {
+        let outermost = self.depth.get() == 0;
+        let log = if outermost {
+            self.log.borrow_mut().take()
+        } else {
+            None
+        };
+        self.begin();
+        if let Some(log) = log {
+            *self.log.borrow_mut() = Some(log);
+        }
+        self.unlogged.set(true);
+    }
+
+    pub(crate) fn end_unlogged(&self) {
+        self.unlogged.set(false);
+    }
+
     pub fn begin_with(&self, control: Option<LockControl>) {
         if self.depth.get() == 0 {
             self.control.set(control);
@@ -297,6 +316,13 @@ impl CallTxn {
             held.get_or_insert_with(|| table.new_owner()).owner()
         };
         table.acquire(owner, key, mode, wait)
+    }
+
+    pub fn lock_owner(&self) -> Option<crate::locks::OwnerId> {
+        self.held
+            .try_borrow()
+            .ok()
+            .and_then(|held| held.as_ref().map(crate::locks::Held::owner))
     }
 
     pub fn holds_locks(&self) -> bool {
@@ -463,12 +489,14 @@ impl CallTxn {
             return Err(TxnError::NotActive);
         }
         self.check()?;
+        if !self.unlogged.get() {
+            self.wrote.set(true);
+        }
         let mut slot = self.writer.try_borrow_mut().map_err(|_| TxnError::InUse)?;
         if slot.is_none() {
             match env.txn_writer() {
                 Ok(w) => {
                     writer_opened();
-                    self.wrote.set(true);
                     *slot = Some(w);
                 }
                 Err(e) => {

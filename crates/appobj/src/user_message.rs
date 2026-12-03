@@ -134,8 +134,8 @@ impl HostObject for Message {
                 self.state.borrow_mut().data = Some(v);
                 Ok(Value::Undefined)
             }
-            Some((true, ru, "Message")) => {
-                let (text, field, has_data) = {
+            Some((true, _, "Message")) => {
+                let (text, field) = {
                     let st = self.state.borrow();
                     let text = match text_of(&st.text) {
                         Value::String(s) => s.to_string_lossy(),
@@ -145,14 +145,9 @@ impl HostObject for Message {
                         Value::String(s) => s.to_string_lossy(),
                         _ => String::new(),
                     };
-                    (text, field, st.data.is_some())
+                    (text, field)
                 };
                 if crate::events::in_fill_check() {
-                    if !has_data {
-                        return Err(self
-                            .refuse(&format!("{ru}: без данных в проверке заполнения"))
-                            .into());
-                    }
                     crate::events::fail_fill_check();
                 }
                 if let Some(job) = crate::session::call_ctx(ex).and_then(|c| c.sess.job.clone()) {

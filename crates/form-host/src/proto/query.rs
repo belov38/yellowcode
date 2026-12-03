@@ -1330,6 +1330,21 @@ fn object_form(spec: &FormSpec, kind: Option<ObjKind>) -> bool {
     })
 }
 
+fn saved_data(text: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    doc.descendants()
+        .filter(|n| n.tag_name().name() == "Attribute")
+        .filter(|n| {
+            n.children().any(|c| {
+                c.tag_name().name() == "SavedData" && c.text().map(str::trim) == Some("true")
+            })
+        })
+        .filter_map(|n| n.attribute("name").map(str::to_string))
+        .collect()
+}
+
 pub(crate) fn presentation(ex: &mut Execution, v: &Value) -> String {
     match ex.call_global("Строка", &mut [Arg::Val(v.clone())]) {
         Ok(Value::String(s)) => s.to_string_lossy(),
@@ -1590,6 +1605,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         out.push_str(&elchs);
         out.push_str("</elchs>");
     }
+    let saved = saved_data(&form_xml_text(cfg, t.form_id).unwrap_or_default());
     let changes = form.form.attribute_changes();
     let (added_props, removed_props) = (changes.added.clone(), changes.removed.clone());
     drop(changes);
@@ -1601,9 +1617,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         let mut attrs = vec![("id", id.as_str())];
         if a.main {
             attrs.push(("main", "true"));
-            if objform {
-                attrs.push(("storedData", "true"));
-            }
+        }
+        if saved.iter().any(|n| crate::names::same(n, &a.name)) || (a.main && objform) {
+            attrs.push(("storedData", "true"));
         }
         leaf(&mut out, "property", &attrs, "");
     }
@@ -1715,7 +1731,15 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         (n == "РежимВыбора" || n == "ChoiceMode")
             && matches!(p, Param::Text { text, .. } if text == "true")
     });
-    write_prms(&mut out, ex, &t, objform, list_form, choice, key.as_ref())?;
+    let keyed = key_parameters(ex, &spec, &form)?;
+    let prms = Prms {
+        objform,
+        list_form,
+        main: main_attr.is_some(),
+        choice,
+        keyed: &keyed,
+    };
+    write_prms(&mut out, ex, &t, &prms, key.as_ref())?;
     let mut cd = String::new();
     let main_kind = main_attr.map(|a| a.ty.kind());
     let ccn = match &main_kind {
@@ -1894,8 +1918,14 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             let Some(value) = form.form.attribute(&name) else {
                 continue;
             };
-            let l =
-                super::dlist::manual_list(ex, cfg, &spec.desc.items, &form_text, &name, &value)?;
+            let l = super::dlist::manual_list(
+                ex,
+                cfg,
+                &spec.desc.items,
+                &form_text,
+                &name,
+                Some(&value),
+            )?;
             let mut part = String::new();
             super::rows::write_dsfd_manual(&mut part, app, ex, &l, table)?;
             out.push_str(&part);
@@ -1984,42 +2014,142 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     ))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the kinds of the forms of the parameters"
-)]
+struct KeyParameter {
+    name: String,
+    value: Value,
+    ty: String,
+}
+
+fn key_parameter_type(name: &str, ty: Option<&form_model::TypeDesc>) -> Result<String, QueryError> {
+    match ty.map(|t| t.types.as_slice()) {
+        Some([t]) if t == "xs:string" => Ok(format!(
+            "<uo:type length=\"{}\">{}</uo:type>",
+            ty.and_then(|t| t.string_len).unwrap_or(0),
+            super::descr::STRING
+        )),
+        Some([t]) if t == "xs:boolean" => {
+            Ok(format!("<uo:type>{}</uo:type>", super::descr::BOOLEAN))
+        }
+        None | Some([]) => Ok("<uo:type/>".to_string()),
+        _ => Err(QueryError::Unobserved(format!(
+            "the key parameter {name} of the form: a type other than a string, a boolean or none"
+        ))),
+    }
+}
+
+fn key_parameters(
+    ex: &mut Execution,
+    spec: &FormSpec,
+    form: &ServerForm,
+) -> Result<Vec<KeyParameter>, QueryError> {
+    let declared = spec.key_parameters();
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let this = Value::Object(form.form.clone());
+    let params = ex
+        .get_member(&this, "Параметры")
+        .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?;
+    let mut out = Vec::with_capacity(declared.len());
+    for (name, ty) in declared {
+        let value = ex
+            .get_member(&params, name)
+            .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?;
+        out.push(KeyParameter {
+            name: name.to_string(),
+            value,
+            ty: key_parameter_type(name, ty)?,
+        });
+    }
+    Ok(out)
+}
+
+struct Prms<'a> {
+    objform: bool,
+    list_form: bool,
+    main: bool,
+    choice: bool,
+    keyed: &'a [KeyParameter],
+}
+
+fn write_keyed_fields(out: &mut String, keyed: &[KeyParameter]) {
+    for (i, k) in keyed.iter().enumerate() {
+        out.push_str(&format!("<uo:field id=\"{i}\" name=\""));
+        escape(&k.name, out);
+        out.push_str("\">");
+        out.push_str(&k.ty);
+        out.push_str("</uo:field>");
+    }
+}
+
+fn write_keyed_values(
+    out: &mut String,
+    ex: &mut Execution,
+    keyed: &[KeyParameter],
+) -> Result<(), QueryError> {
+    for k in keyed {
+        match value_text(ex, &k.value)? {
+            None => out.push_str("<uo:v xsi:nil=\"true\"/>"),
+            Some(s) if s.is_empty() => out.push_str("<uo:v/>"),
+            Some(s) => {
+                out.push_str("<uo:v>");
+                escape(&s, out);
+                out.push_str("</uo:v>");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_prms(
     out: &mut String,
     ex: &mut Execution,
     t: &Target,
-    objform: bool,
-    list_form: bool,
-    choice: bool,
+    p: &Prms<'_>,
     key: Option<&Value>,
 ) -> Result<(), QueryError> {
+    let Prms {
+        objform,
+        list_form,
+        main,
+        choice,
+        keyed,
+    } = *p;
+    let n = keyed.len();
     const HEAD: &str = "<prms><descriptions remoteKey=\"\" trackChanges=\"false\" sinDe=\"0\" seqDe=\"0\" sinUo=\"0\" seqUo=\"0\">\
 <uo:structure name=\"parameters\">";
     const PURPOSE: &str = "name=\"PurposeUseKey\" nameRu=\"КлючНазначенияИспользования\">\
 <uo:type length=\"0\">9b6abf8b-0173-48e5-b0a0-83b21fcf63c5</uo:type></uo:field>";
     if list_form {
         out.push_str(HEAD);
-        out.push_str(
-            "<uo:field id=\"0\" name=\"ChoiceMode\" nameRu=\"РежимВыбора\"><uo:type>5d4125ad-f6e7-4313-be32-f71d0ab60915</uo:type></uo:field>\
-<uo:field id=\"11\" ",
-        );
-        out.push_str(PURPOSE);
+        write_keyed_fields(out, keyed);
         out.push_str(&format!(
-            "</uo:structure></descriptions><type>parameters</type><data><uo:v>{choice}</uo:v><uo:v/></data></prms>"
+            "<uo:field id=\"{n}\" name=\"ChoiceMode\" nameRu=\"РежимВыбора\"><uo:type>5d4125ad-f6e7-4313-be32-f71d0ab60915</uo:type></uo:field>\
+<uo:field id=\"{}\" ",
+            11 + n
         ));
+        out.push_str(PURPOSE);
+        out.push_str("</uo:structure></descriptions><type>parameters</type><data>");
+        write_keyed_values(out, ex, keyed)?;
+        out.push_str(&format!("<uo:v>{choice}</uo:v><uo:v/></data></prms>"));
+        return Ok(());
+    }
+    if !objform && !main && !keyed.is_empty() {
+        out.push_str(HEAD);
+        write_keyed_fields(out, keyed);
+        out.push_str("</uo:structure></descriptions><type>parameters</type><data>");
+        write_keyed_values(out, ex, keyed)?;
+        out.push_str("</data></prms>");
         return Ok(());
     }
     if !objform {
         out.push_str(HEAD);
-        out.push_str("<uo:field id=\"0\" ");
+        write_keyed_fields(out, keyed);
+        out.push_str(&format!("<uo:field id=\"{n}\" "));
         out.push_str(PURPOSE);
-        out.push_str(
-            "</uo:structure></descriptions><type>parameters</type><data><uo:v/></data></prms>",
-        );
+        out.push_str("</uo:structure></descriptions><type>parameters</type><data>");
+        write_keyed_values(out, ex, keyed)?;
+        out.push_str("<uo:v/></data></prms>");
         return Ok(());
     }
     let ref_type = t
@@ -2039,14 +2169,17 @@ fn write_prms(
             Some(md_model::Value::Text(h)) if h == "HierarchyOfItems"
         );
     out.push_str(HEAD);
+    write_keyed_fields(out, keyed);
     out.push_str(&format!(
-        "<uo:field id=\"0\" name=\"Key\" nameRu=\"Ключ\"><uo:type>{ref_type}</uo:type></uo:field>\
-<uo:field id=\"8\" name=\"VersionNumberSwitchToDataHistoryVersion\" nameRu=\"НомерВерсииПереходаНаВерсиюИсторииДанных\"><uo:type/></uo:field>\
+        "<uo:field id=\"{n}\" name=\"Key\" nameRu=\"Ключ\"><uo:type>{ref_type}</uo:type></uo:field>\
+<uo:field id=\"{}\" name=\"VersionNumberSwitchToDataHistoryVersion\" nameRu=\"НомерВерсииПереходаНаВерсиюИсторииДанных\"><uo:type/></uo:field>\
 <uo:field id=\"{}\" ",
-        if groups { 10 } else { 9 }
+        8 + n,
+        if groups { 10 } else { 9 } + n
     ));
     out.push_str(PURPOSE);
     out.push_str("</uo:structure></descriptions><type>parameters</type><data>");
+    write_keyed_values(out, ex, keyed)?;
     let k = match key {
         Some(k) if !matches!(k, Value::Undefined) => value_text(ex, k)?.unwrap_or_default(),
         _ => "00000000-0000-0000-0000-000000000000".to_string(),

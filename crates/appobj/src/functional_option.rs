@@ -50,8 +50,24 @@ fn functional_option(app: &Application, ex: &mut Execution, args: &mut [Arg]) ->
         .of_kind(MdKind::FunctionalOption)
         .find(|o| fold_name(&o.name) == name)
         .ok_or_else(not_found)?;
-    let parameters = matches!(args.get(1), Some(Arg::Val(_) | Arg::Place(_)));
+    let mut parameters = matches!(args.get(1), Some(Arg::Val(_) | Arg::Place(_)));
     call_ctx(ex).ok_or_else(outside_call)?;
+    if parameters && constant_of(app, option).is_some() {
+        let given = arg_value(ex, args, 1)?;
+        let is = |name: &str| {
+            platform_catalog::catalog()
+                .find_type(name)
+                .is_some_and(|t| given.type_id() == bsl_vm::TypeId::of_catalog(t))
+        };
+        if matches!(given, Value::Number(_)) || is("ФиксированнаяСтруктура") || is("Соответствие")
+        {
+            return Err(bsl_stdlib::bind::type_mismatch(2).into());
+        }
+        if !is("Структура") && !matches!(given, Value::Undefined) {
+            return Err(refused("параметры функциональной опции").into());
+        }
+        parameters = false;
+    }
     if parameters {
         let Some((catalog, field)) = attribute_of(app, option) else {
             return Err(refused("параметры функциональной опции").into());

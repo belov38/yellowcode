@@ -686,6 +686,20 @@ impl ObjTabRow {
     }
 }
 
+impl ObjTabRow {
+    fn indexed(&self, key: &Value) -> Result<MemberId, HostError> {
+        let refuse = |what: &str| {
+            HostError::not_implemented(&format!("{}.Строка", self.tab.type_name()), what)
+        };
+        let Value::String(name) = key else {
+            return Err(refuse("[ключ не строка]"));
+        };
+        let name = name.to_string_lossy();
+        self.find_member(&name)
+            .ok_or_else(|| refuse(&format!("[{name}]")))
+    }
+}
+
 impl HostObject for ObjTabRow {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.work(1)?;
@@ -760,6 +774,16 @@ impl HostObject for ObjTabRow {
 
     fn call(&self, _: &mut Execution, _: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         Err(internal("a row has no methods").into())
+    }
+
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let m = self.indexed(key)?;
+        self.get(ex, m)
+    }
+
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let m = self.indexed(key)?;
+        self.set(ex, m, v)
     }
 
     fn find_member(&self, name: &str) -> Option<MemberId> {

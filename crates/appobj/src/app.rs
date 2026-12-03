@@ -46,7 +46,18 @@ pub struct AppOptions {
     pub templates: Option<Arc<dyn crate::TemplateSource>>,
     pub platform_type: Option<String>,
     pub computer_name: Option<String>,
+    pub machine: ServerMachine,
     pub server_name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerMachine {
+    pub bin_dir: Option<String>,
+    pub os_version: Option<String>,
+    pub processor: Option<String>,
+    pub ram_mb: Option<u64>,
+    pub infobase_url: Option<String>,
+    pub com_classes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,6 +109,7 @@ impl Default for AppOptions {
             templates: None,
             platform_type: None,
             computer_name: None,
+            machine: ServerMachine::default(),
             server_name: String::new(),
         }
     }
@@ -311,6 +323,7 @@ pub struct Application {
     numerator: Arc<crate::numerator::Numerator>,
     locks: Arc<crate::locks::LockTable>,
     last_real_time_day: Mutex<Option<(u32, u32, u32)>>,
+    poisoned_constants: Arc<Mutex<std::collections::HashSet<crate::model::ObjId>>>,
     users: OnceLock<InfoBaseUsers>,
     pub(crate) bg_jobs: crate::bgjobs::record::Jobs,
     pub(crate) job_host: Mutex<Option<Weak<dyn crate::bgjobs::JobHost>>>,
@@ -384,6 +397,7 @@ impl Application {
             numerator: Arc::default(),
             locks: Arc::default(),
             last_real_time_day: Mutex::new(None),
+            poisoned_constants: Arc::default(),
             users: OnceLock::new(),
             bg_jobs: Default::default(),
             job_host: Mutex::new(None),
@@ -476,6 +490,12 @@ impl Application {
             .last_real_time_day
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn poisoned_constants(
+        &self,
+    ) -> &Arc<Mutex<std::collections::HashSet<crate::model::ObjId>>> {
+        &self.poisoned_constants
     }
 
     pub(crate) fn note_real_time_day(&self, day: (u32, u32, u32)) {
@@ -579,6 +599,20 @@ impl Application {
         self.types.get()
     }
 
+    pub fn log_server_start(&self, time: bsl_prim::BslDate, host: &str) {
+        crate::event_log::server_started(self, time, host);
+    }
+
+    pub fn log_client_error(
+        &self,
+        time: bsl_prim::BslDate,
+        host: &str,
+        session: u32,
+        comment: &str,
+    ) {
+        crate::event_log::client_error(self, time, host, session, comment);
+    }
+
     pub fn event_sink(&self) -> &Arc<dyn evlog::EventSink> {
         &self.sink
     }
@@ -598,13 +632,21 @@ impl Application {
             .platform_type
             .clone()
             .unwrap_or_else(|| crate::server_env::platform_type().to_string());
+        let machine = self.options.machine.clone();
         bsl_stdlib::values::register_system_info(
             reg,
             Some(Arc::new(move |_, name| match name {
-                "AppVariant" => Some(bsl_vm::Value::from("")),
+                "AppVariant" | "UserAgentInformation" => Some(bsl_vm::Value::from("")),
                 "PlatformType" => {
                     bsl_stdlib::api::system_enum_value("ТипПлатформы", &platform_type)
                 }
+                "OSVersion" => machine.os_version.as_deref().map(bsl_vm::Value::from),
+                "Processor" => machine.processor.as_deref().map(bsl_vm::Value::from),
+                "RAM" => machine.ram_mb.map(|mb| {
+                    bsl_vm::Value::Number(bsl_prim::Number::from_i64(
+                        i64::try_from(mb).unwrap_or(i64::MAX),
+                    ))
+                }),
                 _ => None,
             })),
         );
@@ -646,6 +688,7 @@ impl Application {
         crate::temp_storage::register(reg);
         crate::exclusive::register(self, reg);
         crate::server_env::register(self, reg);
+        crate::client_env::register(reg);
         crate::separation_mode::register(self, reg);
         crate::txn_globals::register(self, reg);
         crate::event_log::register(self, reg);

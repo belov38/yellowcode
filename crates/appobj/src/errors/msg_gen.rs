@@ -182,6 +182,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Record with these key fields exists!",
     },
     L5Msg {
+        key: "backend:IDS_DBERROR_WRITE",
+        ru: "Ошибка записи!",
+        en: "Write error!",
+    },
+    L5Msg {
         key: "backend:IDS_DBOBJECT_NOTFOUND",
         ru: "<Объект не найден>",
         en: "<Object not found>",
@@ -245,6 +250,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_ERR_NOTEXCLUSIVEMODE",
         ru: "Должен быть установлен монопольный режим",
         en: "Exclusive mode must be set",
+    },
+    L5Msg {
+        key: "backend:IDS_ERR_NOT_SET_SELECT_CONDITION_BY_RECORDER",
+        ru: "Не установлен отбор по регистратору",
+        en: "Register filter is not set",
     },
     L5Msg {
         key: "backend:IDS_ERR_NO_CORRESPONDING_RECORD",
@@ -425,6 +435,16 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "basic:IDS_DOCOBJERROR_DATEISEMPTY",
         ru: "Значение поля \"%s\" не может быть пустой датой",
         en: "\"%s\"Field value cannot be an empty date",
+    },
+    L5Msg {
+        key: "basic:IDS_DOCOBJERROR_MARKPOSTED",
+        ru: "Проведенный документ не может быть помечен на удаление!",
+        en: "A posted document cannot be marked for deletion!",
+    },
+    L5Msg {
+        key: "basic:IDS_DOCOBJERROR_POSTMARKED",
+        ru: "Помеченный на удаление документ не может быть проведен!",
+        en: "A document marked for deletion cannot be posted!",
     },
     L5Msg {
         key: "basic:IDS_DOCUMENT_LIST_TYPE_PRESENT",
@@ -625,6 +645,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "basic:IDS_REFERENCE_CANTSAVE",
         ru: "Не удалось записать",
         en: "Failed to save",
+    },
+    L5Msg {
+        key: "basic:IDS_REFERENCE_CANTUNPOSTING",
+        ru: "Не удалось сделать непроведенным",
+        en: "Failed to un-post",
     },
     L5Msg {
         key: "basic:IDS_REFERENCE_CANT_CONSIST_FOLDERS",
@@ -995,7 +1020,9 @@ pub mod keys {
     pub const DOCOBJ_CANT_POST_OPERATIONAL: &str = "basic:IDS_DOCOBJERROR_CANTPOSTOPERATIONAL";
     pub const DOCUMENT_NOT_SELECTED: &str = "basic:IDS_DOCUMENT_NOT_SELECTED";
     pub const DOC_DATE_EMPTY: &str = "basic:IDS_DOCOBJERROR_DATEISEMPTY";
+    pub const DOC_MARK_POSTED: &str = "basic:IDS_DOCOBJERROR_MARKPOSTED";
     pub const DOC_POSTING_DISABLED: &str = "basic:IDS_DOC_POSTING_DISABLED";
+    pub const DOC_POST_MARKED: &str = "basic:IDS_DOCOBJERROR_POSTMARKED";
     pub const ELEMENT_NOT_SELECTED: &str = "basic:IDS_ELEMENT_NOT_SELECTED";
     pub const EMPTY_PERIOD: &str = "backend:IDS_ERROR_EMPTY_PERIOD";
     pub const ENUMERATED_PROPERTY_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_OBJECTPROPERTY";
@@ -1015,6 +1042,7 @@ pub mod keys {
     pub const NON_HIERARCHICAL: &str = "basic:IDS_CANT_PROCEE_FOR_NON_HIERACICAL";
     pub const NOT_EXCLUSIVE_MODE: &str = "backend:IDS_ERR_NOTEXCLUSIVEMODE";
     pub const NO_CORRESPONDING_RECORD: &str = "backend:IDS_ERR_NO_CORRESPONDING_RECORD";
+    pub const NO_RECORDER_FILTER: &str = "backend:IDS_ERR_NOT_SET_SELECT_CONDITION_BY_RECORDER";
     pub const OBJECT_LOCKED: &str = "backend:IDS_ERROR_OBJLOCKED0";
     pub const OBJECT_LOCKED_APPLICATION: &str = "backend:IDS_ERROR_OBJLOCKED6";
     pub const OBJECT_LOCKED_COMPUTER: &str = "backend:IDS_ERROR_OBJLOCKED1";
@@ -1188,6 +1216,7 @@ pub mod keys {
     pub const REFERENCE_CANT_DELETE: &str = "basic:IDS_REFERENCE_CANTDELETE";
     pub const REFERENCE_CANT_POST: &str = "basic:IDS_REFERENCE_CANTPOSTING";
     pub const REFERENCE_CANT_SAVE: &str = "basic:IDS_REFERENCE_CANTSAVE";
+    pub const REFERENCE_CANT_UNPOST: &str = "basic:IDS_REFERENCE_CANTUNPOSTING";
     pub const REF_NOT_UNIQUE: &str = "backend:IDS_DBERROR_REFISNOTUNIQUE";
     pub const REF_NOT_UNIQUE_TABLE: &str = "backend:IDS_SDBLERR_REFSELFISNTUNIQUE";
     pub const SAFE_MODE: &str = "core85:IDS_ERROR_SAFEMODE";
@@ -1205,6 +1234,7 @@ pub mod keys {
     pub const TRANSACTION_POISONED: &str = "backend:IDS_DBERROR_TXNPREERROR";
     pub const TYPE_MISMATCH: &str = "core85:IDS_PROPERTY_TYPE_MISMATCH";
     pub const VALUE_NOT_FILLED: &str = "backend:IDS_VALUE_NOT_FILLED";
+    pub const WRITE_ERROR: &str = "backend:IDS_DBERROR_WRITE";
     pub const WRONG_ATTRIBUTE: &str = "basic:IDS_WRONG_PARAMETER_FLDNAME";
     pub const XML_DATA_CONVERSION: &str = "xml2:IDS_XMLERR_DATACONVERSION";
 }

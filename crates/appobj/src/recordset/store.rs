@@ -31,6 +31,7 @@ struct Plan<'a> {
     dims: Vec<usize>,
     area_prefix: bool,
     periodic: bool,
+    by_second: bool,
     key: Vec<usize>,
     by_recorder: Option<ByRecorder>,
 }
@@ -52,14 +53,21 @@ impl<'a> Plan<'a> {
             return Err(refuse("регистр, подчинённый регистратору"));
         }
         let periodicity = def.behavior.periodicity.unwrap_or_default();
-        if !matches!(periodicity, Periodicity::Nonperiodical | Periodicity::Day) {
+        if !matches!(
+            periodicity,
+            Periodicity::Nonperiodical | Periodicity::Day | Periodicity::Second
+        ) {
             return Err(refuse("периодичность регистра"));
         }
+        let by_second = periodicity == Periodicity::Second;
         let cols = core.cols()?;
-        if cols
+        let separated_cols: Vec<usize> = cols
             .iter()
-            .any(|c| matches!(c.source, Source::Separator(_)))
-        {
+            .enumerate()
+            .filter(|(_, c)| matches!(c.source, Source::Separator(_)))
+            .map(|(i, _)| i)
+            .collect();
+        if !separated_cols.is_empty() && app.options().read_only_scope.is_some() {
             return Err(refuse("разделитель в записях набора"));
         }
         if write && app.options().read_only_scope.is_some() {
@@ -74,24 +82,33 @@ impl<'a> Plan<'a> {
             .storage()
             .try_table(st.main)
             .ok_or_else(|| internal("no main table of the register"))?;
-        if !ti.separators.is_empty() && app.options().area().is_none() {
-            return Err(refuse("данные разделены, область данных не задана"));
-        }
         let mut fields = Vec::with_capacity(cols.len());
         for c in cols.iter() {
-            let Source::Field(i) = c.source else {
-                return Err(internal("a separator column"));
+            let fid = match c.source {
+                Source::Field(i) => st.fields.get(i).copied().flatten(),
+                Source::Separator(i) => {
+                    let ca = app.model().config.objects.get(i).map(|o| o.id);
+                    ti.separators
+                        .iter()
+                        .find(|s| Some(s.common_attribute) == ca)
+                        .map(|s| s.field)
+                }
             };
-            fields.push(
-                st.fields
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| internal("a column without storage"))?,
-            );
+            fields.push(fid.ok_or_else(|| internal("a column without storage"))?);
+        }
+        let all_in_set = ti.separators.iter().all(|s| {
+            separated_cols
+                .iter()
+                .any(|&c| fields.get(c) == Some(&s.field))
+        });
+        if !ti.separators.is_empty() && app.options().area().is_none() && !all_in_set {
+            return Err(refuse("данные разделены, область данных не задана"));
         }
         let periodic = periodicity != Periodicity::Nonperiodical;
         if subordinate {
+            if by_second || !separated_cols.is_empty() {
+                return Err(refuse("набор движений: периодичность или разделитель"));
+            }
             return Plan::by_recorder(core, app, cols, st.main, ti, fields, periodic, &refuse);
         }
         let dims: Vec<usize> = cols
@@ -124,6 +141,17 @@ impl<'a> Plan<'a> {
         let Some((pos, ix)) = found else {
             return Err(refuse("нет уникального индекса измерений"));
         };
+        let mut key = Vec::with_capacity(dims.len() + separated_cols.len());
+        if !separated_cols.is_empty() {
+            for fid in ix.fields.get(..ix.prefix).unwrap_or_default() {
+                let Some(&c) = separated_cols.iter().find(|&&c| fields.get(c) == Some(fid)) else {
+                    return Err(refuse("разделитель индекса не колонка набора"));
+                };
+                key.push(c);
+            }
+        }
+        key.extend(dims.iter().copied());
+        let area_prefix = ix.prefix != 0 && separated_cols.is_empty();
         Ok(Plan {
             core,
             app,
@@ -132,10 +160,11 @@ impl<'a> Plan<'a> {
             ti,
             fields,
             index: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
-            key: dims.clone(),
+            key,
             dims,
-            area_prefix: ix.prefix != 0,
+            area_prefix,
             periodic,
+            by_second,
             by_recorder: None,
         })
     }
@@ -196,6 +225,7 @@ impl<'a> Plan<'a> {
             dims,
             area_prefix: ix.prefix != 0,
             periodic,
+            by_second: false,
             key: vec![recorder],
             by_recorder: Some(ByRecorder {
                 recorder,
@@ -205,7 +235,7 @@ impl<'a> Plan<'a> {
         })
     }
 
-    fn field(&self, col: usize) -> Result<&'a FieldDef, HostError> {
+    fn field(&self, col: usize) -> Result<&FieldDef, HostError> {
         let core: &'a SetCore = self.core;
         self.cols
             .get(col)
@@ -337,7 +367,11 @@ fn record_place(ex: &mut Execution, plan: &Plan<'_>, rec: &Record) -> CallResult
             && let Value::Date(d) = &v
         {
             let p = d.parts();
-            parts.push(format!("{:02}.{:02}.{:04}", p.day, p.month, p.year));
+            let mut text = format!("{:02}.{:02}.{:04}", p.day, p.month, p.year);
+            if plan.by_second {
+                text.push_str(&format!(" {}:{:02}:{:02}", p.hour, p.minute, p.second));
+            }
+            parts.push(text);
             continue;
         }
         parts.push(ex.present(&v)?.to_string_lossy());
@@ -470,6 +504,11 @@ fn cancelled(core: &SetCore) -> HostError {
 
 pub(super) fn read(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {
     let core = &set.core;
+    if no_recorder_filter(ex, set)? {
+        set.replace_records(Vec::new());
+        core.modified.set(false);
+        return Ok(Value::Undefined);
+    }
     let plan = Plan::new(core, "Прочитать", false)?;
     crate::read::admit_data_read(ex)?;
     let filter = set.filter(ex)?;
@@ -645,6 +684,19 @@ pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> Ca
     let core = set.core.clone();
     let app = core.app.clone();
     let replace = replace_mode(ex, &core, args)?;
+    if no_recorder_filter(ex, set)? {
+        let def = core.def();
+        let synonym = crate::types::synonym(&def.synonym, &def.name, &core.app.model().lang_code);
+        let text = |lang| {
+            format!(
+                "{} {} ({}: {synonym})",
+                errors::render(keys::WRITE_ERROR, &[], lang),
+                errors::render(keys::NO_RECORDER_FILTER, &[], lang),
+                errors::render(keys::INFOREG_CLASS, &[], lang)
+            )
+        };
+        return Err(HostError::text(&text(Lang::Ru), &text(Lang::En)).into());
+    }
     let plan = Plan::new(&core, "Записать", true)?;
     admit_user_write(ex, &app, core.obj)?;
     let txn =
@@ -991,6 +1043,14 @@ fn rows_of(
             fill_check(ex, plan, rec, i + 1)?;
         }
         if plan.periodic
+            && plan.by_second
+            && let Some(&col) = plan.dims.first()
+            && matches!(rec.value(col)?, Value::Date(d) if d == bsl_prim::BslDate::EMPTY)
+        {
+            return Err(empty_period(ex, plan, rec, i + 1)?.into());
+        }
+        if plan.periodic
+            && !plan.by_second
             && plan.by_recorder.is_none()
             && let Some(&col) = plan.dims.first()
         {
@@ -1116,6 +1176,53 @@ pub(super) fn unload(ex: &mut Execution, set: &RecordSet, args: &[Arg]) -> CallR
         _ => return Err(type_mismatch(2).into()),
     };
     table(ex, core, &cols, &which, &records)
+}
+
+fn no_recorder_filter(ex: &mut Execution, set: &RecordSet) -> CallResult<bool> {
+    let core = &set.core;
+    if core.movements.get()
+        || core.def().behavior.write_mode != Some(InfoRegWriteMode::RecorderSubordinate)
+    {
+        return Ok(false);
+    }
+    let filter = set.filter(ex)?;
+    let cols = core.cols()?;
+    Ok(!filter.items.iter().any(|it| {
+        it.used_value().is_some()
+            && cols
+                .get(it.col)
+                .and_then(|c| core.field(c))
+                .is_some_and(|f| f.std == Some(StdAttr::Recorder))
+    }))
+}
+
+pub(super) fn unload_column(
+    ex: &mut Execution,
+    set: &RecordSet,
+    args: &[Arg],
+) -> CallResult<Value> {
+    let core = &set.core;
+    let cols = core.cols()?;
+    let Value::String(name) = arg_value(ex, args, 0)? else {
+        return Err(core.refusal("ВыгрузитьКолонку: колонка не строкой").into());
+    };
+    let wanted = fold_name(&name.to_string_lossy());
+    let Some(col) = cols.iter().position(|c| fold_name(&c.name) == wanted) else {
+        return Err(core
+            .refusal("ВыгрузитьКолонку: колонка, которой нет")
+            .into());
+    };
+    let records = set.records();
+    let mut values = Vec::with_capacity(records.len());
+    for rec in &records {
+        ex.charge(1)?;
+        values.push(rec.value(col)?);
+    }
+    let bytes = values.iter().fold(256u64, |n, v| {
+        n.saturating_add(budget::value_heap(v)).saturating_add(16)
+    });
+    budget::reserve(ex, bytes)?;
+    Ok(bsl_stdlib::new_array(values))
 }
 
 pub(super) fn unload_columns(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {

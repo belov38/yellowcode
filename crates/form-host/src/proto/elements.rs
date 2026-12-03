@@ -438,7 +438,6 @@ fn md_tdp(t: &md_model::TypeDescription) -> String {
 
 fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
     let (list, field) = path.split_once('.')?;
-    let (_, main) = cx.lists.iter().find(|(n, _)| n == list)?;
     let root = cx.descr.structure("root")?;
     let list_id = root
         .fields
@@ -446,6 +445,15 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         .find(|f| f.name.as_deref() == Some(list))?
         .id
         .clone();
+    if let Some((_, columns)) = cx.manual.iter().find(|(n, _)| n == list) {
+        let (alias, tdp, id) = columns.iter().find(|(a, _, _)| a == field)?;
+        return Some((
+            vec![list_id, id.to_string()],
+            tdp.clone(),
+            format!("{list}.{alias}"),
+        ));
+    }
+    let (_, main) = cx.lists.iter().find(|(n, _)| n == list)?;
     let t = super::dlist::main_table(cx.cfg, main).ok()?;
     let f = t
         .fields
@@ -481,6 +489,8 @@ struct Ctx<'a> {
     xml: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     generated: bool,
     lists: Vec<(String, String)>,
+    user_hidden: std::collections::BTreeSet<String>,
+    manual: &'a ManualColumns,
 }
 
 impl Ctx<'_> {
@@ -825,6 +835,9 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     if let Some(k) = &kind {
         attrs.push(("kind", k));
     }
+    if cx.user_hidden.contains(&it.name) {
+        attrs.push(("userVisible", "false"));
+    }
     let list_table = tag == "lf:table"
         && it
             .props
@@ -1088,6 +1101,16 @@ fn locate<'c>(
 }
 
 pub(crate) fn elements(cfg: &Configuration, form_id: &str) -> Result<String, DescrError> {
+    elements_with(cfg, form_id, &Vec::new())
+}
+
+pub(crate) type ManualColumns = Vec<(String, Vec<(String, String, u32)>)>;
+
+pub(crate) fn elements_with(
+    cfg: &Configuration,
+    form_id: &str,
+    manual: &ManualColumns,
+) -> Result<String, DescrError> {
     let (id, kind, summary) = locate(cfg, form_id)?;
     let desc = form_desc(cfg, id)
         .ok_or_else(|| DescrError::Unobserved("the description of the form is not read".into()))?;
@@ -1118,8 +1141,47 @@ pub(crate) fn elements(cfg: &Configuration, form_id: &str) -> Result<String, Des
             xml: &item_props(&text),
             generated: super::generated::of_urn(cfg, form_id).is_some(),
             text: &text,
+            manual,
         },
     ))
+}
+
+pub(crate) fn user_hidden(
+    cfg: &Configuration,
+    form_id: &str,
+) -> std::collections::BTreeSet<String> {
+    match locate(cfg, form_id) {
+        Ok((id, _, _)) => {
+            form_desc(cfg, id).map_or_else(Default::default, |d| user_hidden_items(&d.items))
+        }
+        Err(_) => Default::default(),
+    }
+}
+
+fn user_hidden_items(items: &[Item]) -> std::collections::BTreeSet<String> {
+    fn walk(items: &[Item], out: &mut std::collections::BTreeSet<String>) {
+        for it in items {
+            if matches!(it.kind, ItemKind::Table) {
+                continue;
+            }
+            if it.props.user_visible_common == Some(false)
+                && matches!(
+                    it.kind,
+                    ItemKind::InputField
+                        | ItemKind::LabelField
+                        | ItemKind::CheckBoxField
+                        | ItemKind::PictureField
+                        | ItemKind::RadioButtonField
+                )
+            {
+                out.insert(it.name.clone());
+            }
+            walk(&it.children, out);
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    walk(items, &mut out);
+    out
 }
 
 pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, String)> {
@@ -1179,6 +1241,9 @@ pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, S
         let path = it.props.data_path.as_deref()?;
         match path.split_once('.') {
             Some((attr, field)) => {
+                if super::dlist::list_attr(&text, attr).manual_query {
+                    return Some(field.to_string());
+                }
                 let standard = match field {
                     "Code" | "Код" => Some("Код"),
                     "Description" | "Наименование" => Some("Наименование"),
@@ -1241,6 +1306,7 @@ struct Added<'a> {
     xml: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     generated: bool,
     text: &'a str,
+    manual: &'a ManualColumns,
 }
 
 fn count_fields(items: &[Item]) -> usize {
@@ -1280,18 +1346,25 @@ fn table_items(
                 "v8:ValueListType" => Some(TableData::ValueList),
                 "cfg:DynamicList" => {
                     let main = super::dlist::list_attr(text, &a.name).main_table?;
-                    let name = main
-                        .strip_prefix("Catalog.")
-                        .or_else(|| main.strip_prefix("Справочник."))?;
-                    let o = cfg
+                    let (kind, name) = main.split_once('.')?;
+                    let name = name.split('.').next().unwrap_or(name);
+                    let kind = match kind {
+                        "Catalog" | "Справочник" => MdKind::Catalog,
+                        "Document" | "Документ" => MdKind::Document,
+                        "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
+                        _ => return None,
+                    };
+                    let object = cfg
                         .objects
                         .iter()
-                        .find(|o| o.kind == MdKind::Catalog && o.name == name)?;
-                    let folders = matches!(o.prop("Hierarchical"), Some(md_model::Value::Bool(true)))
-                        && !matches!(o.prop("HierarchyType"), Some(md_model::Value::Text(t)) if t == "HierarchyOfItems");
-                    Some(TableData::DynamicList {
-                        hierarchical: folders,
-                    })
+                        .position(|o| o.kind == kind && o.name == name)?;
+                    let o = &cfg.objects[object];
+                    if kind == MdKind::InformationRegister
+                        && matches!(o.prop("WriteMode"), Some(md_model::Value::Text(t)) if t == "RecorderSubordinate")
+                    {
+                        return None;
+                    }
+                    Some(TableData::DynamicList { object })
                 }
                 _ => None,
             }),
@@ -1333,6 +1406,7 @@ fn table_items(
         }
     };
     fn walk(
+        cfg: &Configuration,
         items: &[Item],
         data_of: &dyn Fn(&str) -> Option<TableData>,
         xml: &[(String, bool, Vec<String>)],
@@ -1367,17 +1441,18 @@ fn table_items(
                         .iter()
                         .any(|c| c.props.data_path.as_deref() == Some(check.as_str())),
                     excluded,
+                    choice: it.props.choice_mode == Some(true),
                 };
                 out.push((
                     it.name.clone(),
-                    super::autoitems::table_items(&it.name, it.id, &shape),
+                    super::autoitems::table_items(cfg, &it.name, it.id, &shape),
                 ));
             }
-            walk(&it.children, data_of, xml, out);
+            walk(cfg, &it.children, data_of, xml, out);
         }
     }
     let mut out = Vec::new();
-    walk(&desc.items, &data_of, &xml, &mut out);
+    walk(cfg, &desc.items, &data_of, &xml, &mut out);
     out
 }
 
@@ -1560,6 +1635,7 @@ fn elements_body(
         xml,
         generated,
         text,
+        manual,
     } = added;
     let mut out = String::from(PROLOG);
     out.push_str(
@@ -1620,6 +1696,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
         top += count_fields(&desc.items) as i32;
     }
     let cx = Ctx {
+        user_hidden: user_hidden_items(&desc.items),
         cfg,
         descr,
         commands,
@@ -1638,6 +1715,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
                 ))
             })
             .collect(),
+        manual,
     };
     let mut items = String::new();
     for it in &desc.items {
@@ -1652,5 +1730,49 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
     }
     out.push_str(&items);
     out.push_str("</response>");
+    out
+}
+
+pub(crate) fn manual_columns(
+    cfg: &Configuration,
+    ex: &mut bsl_vm::Execution,
+    form_id: &str,
+) -> ManualColumns {
+    let Ok((id, _, _)) = locate(cfg, form_id) else {
+        return Vec::new();
+    };
+    let Some(desc) = form_desc(cfg, id) else {
+        return Vec::new();
+    };
+    let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    let mut out = Vec::new();
+    for a in desc
+        .attributes
+        .iter()
+        .filter(|a| a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
+    {
+        if !super::dlist::list_attr(&text, &a.name).manual_query {
+            continue;
+        }
+        let Ok(l) = super::dlist::manual_list(ex, cfg, &desc.items, &text, &a.name, None) else {
+            continue;
+        };
+        let mut columns = Vec::new();
+        for (i, c) in l.shown.iter().enumerate() {
+            let Some((_, t)) = l.columns.iter().find(|(n, _)| n == c) else {
+                continue;
+            };
+            let has = |p: &str| t.types.iter().any(|r| r.name.to_string() == p);
+            let own = md_model::TypeDescription {
+                types: t.types.clone(),
+                number: t.number.filter(|_| has("xs:decimal")),
+                string: t.string.filter(|_| has("xs:string")),
+                date: t.date.filter(|_| has("xs:dateTime")),
+                binary: None,
+            };
+            columns.push((c.clone(), md_tdp(&own), u32::try_from(i + 1).unwrap_or(0)));
+        }
+        out.push((a.name.clone(), columns));
+    }
     out
 }

@@ -1,5 +1,7 @@
+mod acc;
 mod accum;
 
+pub(crate) use acc::AccSide;
 pub(crate) use accum::{service, std_value};
 
 use crate::Application;
@@ -128,6 +130,15 @@ pub fn plan(
         return Ok(TotalsPlan::default());
     }
     accum::plan(app, view, def, ch)
+}
+
+pub(crate) fn plan_accounting(
+    app: &Application,
+    view: &dyn ReadTxn,
+    def: &crate::model::ObjDef,
+    sides: &[(usize, AccSide)],
+) -> Result<TotalsPlan, HostError> {
+    acc::plan(app, view, def, sides)
 }
 
 pub fn write(w: &mut dyn WriteTxn, plan: &TotalsPlan) -> StoreResult<()> {

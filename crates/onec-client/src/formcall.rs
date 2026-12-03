@@ -518,6 +518,7 @@ struct Opened {
     title: Option<String>,
     read_only: bool,
     properties: Vec<(String, bool)>,
+    stored: Vec<String>,
 }
 
 fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
@@ -555,11 +556,16 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
             Ok((id, p.attribute("main").and_then(boolean) == Some(true)))
         })
         .collect::<Result<_, FormError>>()?;
+    let stored = ws_children(root, "property")
+        .filter(|p| p.attribute("storedData").and_then(boolean) == Some(true))
+        .filter_map(|p| attr(p, "id"))
+        .collect();
     Ok(Opened {
         fid,
         title,
         read_only,
         properties,
+        stored,
     })
 }
 
@@ -1800,6 +1806,7 @@ impl FormRun {
                 title: None,
                 read_only: false,
                 properties: Vec::new(),
+                stored: Vec::new(),
             },
             d,
             st,
@@ -1854,6 +1861,10 @@ impl FormRun {
 
     pub fn attributes(&self) -> &[FormAttr] {
         &self.st.attrs
+    }
+
+    pub fn stored_data(&self, id: &str) -> bool {
+        self.opened.stored.iter().any(|s| s == id)
     }
 
     pub fn client_module(&self) -> Option<&str> {

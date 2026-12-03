@@ -580,6 +580,7 @@ impl<'a> Side<'a> {
                 self.change(a, &change)
             }
             "pick" => self.pick(a),
+            "select" => self.select(a),
             "clear" => self.change(a, &FieldChange::Clear),
             "check" => self.change(a, &FieldChange::Toggle),
             "activate_item" => self.activate_item(a),
@@ -907,6 +908,46 @@ impl<'a> Side<'a> {
         forms.change(k, item, change)
     }
 
+    fn select(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let item = a.item.as_deref().ok_or("a select without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let view = forms.view(k).ok_or("the form is closed")?;
+        let it = view
+            .item_states
+            .iter()
+            .find(|i| i.name == item)
+            .ok_or_else(|| format!("no item {item}"))?;
+        if it.kind.as_deref() != Some("RadioButtonField") {
+            return Err(format!(
+                "select on the item {item} (no radio button field) is not implemented in the replica"
+            ));
+        }
+        if !it.visible || !it.enabled {
+            return Err(format!("the item {item} is not available"));
+        }
+        let items = it.choice.items();
+        let found = match (&a.choice, a.index) {
+            (Some(c), _) => items.iter().find(|v| &v.presentation == c),
+            (None, Some(i)) => items.get(i as usize),
+            (None, None) => return Err("a select without choice".into()),
+        };
+        let value = found.map(|v| v.value.clone()).ok_or_else(|| {
+            let known: Vec<&str> = items.iter().map(|v| v.presentation.as_str()).collect();
+            format!("the item {item} has no such variant (variants: {known:?})")
+        })?;
+        forms.change(k, item, &FieldChange::Value(value))
+    }
+
     fn pick(&mut self, a: &Action) -> Result<(), String> {
         if self.blocked() {
             return Err("the form is blocked by a modal window".into());
@@ -968,7 +1009,9 @@ impl<'a> Side<'a> {
                 let error = match o.failed {
                     None => None,
                     Some(onec_client::ClientOutcome::Failed { text, module, line }) => {
-                        Some(self.error_window(&format!("{{{module}({line})}}: {text}")))
+                        self.log_client_error(&text, &module, line);
+                        let w = self.error_window(&format!("{{{module}({line})}}: {text}"));
+                        Some(self.error_displayed(w)?)
                     }
                     Some(other) => {
                         forms.close(o.index);
@@ -985,7 +1028,8 @@ impl<'a> Side<'a> {
                 if text.contains("not implemented in the replica") {
                     return Err(text);
                 }
-                Ok(self.error_window(&text))
+                let w = self.error_window(&text);
+                self.error_displayed(w)
             }
         }
     }
@@ -1010,6 +1054,50 @@ impl<'a> Side<'a> {
             question: false,
             name,
         }
+    }
+
+    fn error_displayed(&mut self, w: Window) -> Result<Window, String> {
+        let e = w.error.clone().unwrap_or(J::Null);
+        let description = e.get("description").and_then(J::as_str).unwrap_or("");
+        let module = e.get("module").and_then(J::as_str).unwrap_or("");
+        let line = e
+            .get("line")
+            .and_then(J::as_u64)
+            .and_then(|l| u32::try_from(l).ok())
+            .unwrap_or(0);
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        forms
+            .error_display(description, module, line)
+            .map_err(|t| format!("not implemented in the replica (client): {t}"))?;
+        Ok(w)
+    }
+
+    fn log_client_error(&self, text: &str, module: &str, line: u32) {
+        let source = observe::error_of(&self.r.app, &format!("{{{module}({line})}}: {text}"))
+            .get("source")
+            .and_then(J::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let time = bsl_prim::BslDate::from_parts(1970, 1, 1, 0, 0, 0)
+            .and_then(|d| bsl_prim::Number::parse(&secs.to_string()).map(|n| d.add_seconds(&n)))
+            .unwrap_or(bsl_prim::BslDate::EMPTY);
+        let host = ["COMPUTERNAME", "HOSTNAME"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "localhost".to_owned());
+        self.r.app.log_client_error(
+            time,
+            &host,
+            5,
+            &format!("{text}\n{{{module}({line})}}:{source}"),
+        );
     }
 
     fn error_window(&self, text: &str) -> Window {
@@ -1066,6 +1154,7 @@ pub fn normalize(line: &J, masks: &[J]) -> J {
                             && m.get("field").and_then(J::as_str) == Some("title")
                     });
                     apply_masks(f, masks);
+                    mask_event_log_row(f);
                     if let Some(short) = platform_form_compared(f) {
                         *f = short;
                     }
@@ -1076,7 +1165,44 @@ pub fn normalize(line: &J, masks: &[J]) -> J {
             }
         }
     }
+    mask_stand_in(&mut o);
     o
+}
+
+fn mask_event_log_row(form: &mut J) {
+    let Some(J::Array(items)) = form.get_mut("items") else {
+        return;
+    };
+    for it in items {
+        if it.get("t").and_then(J::as_str) != Some("table")
+            || it.get("name").and_then(J::as_str) != Some("Журнал")
+        {
+            continue;
+        }
+        if let Some(J::Object(row)) = it.get_mut("row")
+            && row.contains_key("Событие")
+            && row.contains_key("Компьютер")
+        {
+            for k in ["Компьютер", "Дата, время"] {
+                if let Some(v) = row.get_mut(k) {
+                    *v = J::from("*");
+                }
+            }
+        }
+    }
+}
+
+fn mask_stand_in(v: &mut J) {
+    match v {
+        J::String(s) => {
+            if s.contains("stand") {
+                *s = crate::scenario::mask_stand(s);
+            }
+        }
+        J::Array(a) => a.iter_mut().for_each(mask_stand_in),
+        J::Object(m) => m.values_mut().for_each(mask_stand_in),
+        _ => {}
+    }
 }
 
 pub fn moment(line: &mut J, today: &str) {

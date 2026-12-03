@@ -14,6 +14,7 @@ use crate::data;
 use crate::names::{member_ru, own, own_index, refuse, same, type_idx};
 
 pub(crate) const FORM: &str = "ФормаКлиентскогоПриложения";
+const WRITE_MEMBER: MemberId = MemberId(u32::MAX);
 const MODIFIED: &str = "Модифицированность";
 
 pub struct ServerFormObject {
@@ -25,6 +26,14 @@ pub struct ServerFormObject {
     dates: RefCell<Vec<(String, form_model::DateParts)>>,
     changed: RefCell<AttributeChanges>,
     main_changed: std::cell::Cell<bool>,
+    write_spec: RefCell<Option<WriteSpec>>,
+    running: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
+}
+
+#[derive(Clone)]
+struct WriteSpec {
+    main: String,
+    events: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -87,6 +96,8 @@ impl ServerFormObject {
             dates: RefCell::new(Vec::new()),
             changed: RefCell::new(AttributeChanges::default()),
             main_changed: std::cell::Cell::new(false),
+            write_spec: RefCell::new(None),
+            running: RefCell::new(None),
             items,
             params,
             props: RefCell::new(vec![
@@ -103,6 +114,43 @@ impl ServerFormObject {
 
     pub(crate) fn main_changed(&self, written: bool) {
         self.main_changed.set(!written);
+    }
+
+    pub(crate) fn set_write_spec(&self, main: &str, events: Vec<(String, String)>) {
+        *self.write_spec.borrow_mut() = Some(WriteSpec {
+            main: main.to_string(),
+            events,
+        });
+    }
+
+    pub(crate) fn set_running(
+        &self,
+        inst: Option<bsl_vm::ModuleInstanceRef>,
+    ) -> Option<bsl_vm::ModuleInstanceRef> {
+        std::mem::replace(&mut *self.running.borrow_mut(), inst)
+    }
+
+    fn write_on_server(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        if !args.is_empty() {
+            return Err(HostError::not_implemented(FORM, "Записать (с параметрами записи)").into());
+        }
+        let spec = self.write_spec.borrow().clone();
+        let inst = self.running.borrow().clone();
+        let (Some(WriteSpec { main, events }), Some(inst)) = (spec, inst) else {
+            return Err(
+                HostError::not_implemented(FORM, "Записать (вне серверного метода формы)").into(),
+            );
+        };
+        let ev = crate::WriteEvents { events: &events };
+        match crate::open::write_form(ex, self, Some(inst), &main, None, &ev)? {
+            crate::WriteOutcome::Written(_) => {
+                self.main_changed(true);
+                Ok(Value::Bool(true))
+            }
+            crate::WriteOutcome::NotFilled | crate::WriteOutcome::Cancelled => {
+                Ok(Value::Bool(false))
+            }
+        }
     }
 
     pub fn attribute(&self, name: &str) -> Option<Value> {
@@ -309,13 +357,25 @@ impl HostObject for ServerFormObject {
         self
     }
     fn find_member(&self, name: &str) -> Option<MemberId> {
-        self.attrs
+        let own_attr = self
+            .attrs
             .borrow()
             .iter()
             .position(|(n, _)| same(n, name))
-            .and_then(own)
+            .and_then(own);
+        own_attr.or_else(|| {
+            (self.write_spec.borrow().is_some() && (same(name, "Записать") || same(name, "Write")))
+                .then_some(WRITE_MEMBER)
+        })
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if m == WRITE_MEMBER {
+            return Some(MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: Some(1),
+            });
+        }
         own_index(m).map(|_| MemberKind::Property {
             readable: true,
             writable: true,
@@ -375,6 +435,9 @@ impl HostObject for ServerFormObject {
         Ok(())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if m == WRITE_MEMBER {
+            return self.write_on_server(ex, args);
+        }
         match member_ru(self.t, m).unwrap_or("") {
             "ИзменитьРеквизиты" => {
                 let added = args::value(ex, args, 0)?;

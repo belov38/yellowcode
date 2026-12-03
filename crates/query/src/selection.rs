@@ -1,7 +1,7 @@
 use crate::{columns, errors, query_obj::member, result_obj::ResultData};
 use bsl_prim::fold_name;
 use bsl_vm::{
-    Arg, CallResult, Execution, HostObject, MemberId, MemberKind, TypeId, TypeIdx, Value,
+    Arg, CallResult, Execution, HostError, HostObject, MemberId, MemberKind, TypeId, TypeIdx, Value,
 };
 use query_exec::{
     totals::RecordType,
@@ -73,9 +73,30 @@ impl Selection {
         })
     }
     fn find_next(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
-        let filter = bsl_stdlib::bind::arg_value(ex, args.first())?;
-        let fields = bsl_stdlib::structure_fields(&filter)
-            .ok_or_else(|| bsl_stdlib::bind::type_mismatch(1))?;
+        let first = bsl_stdlib::bind::arg_value(ex, args.first())?;
+        let fields = match bsl_stdlib::structure_fields(&first) {
+            Some(fields) if args.len() < 2 => fields,
+            _ => {
+                let columns = match bsl_stdlib::bind::arg_value(ex, args.get(1))? {
+                    Value::String(s) => s.to_string_lossy(),
+                    Value::Undefined => String::new(),
+                    _ => return Err(bsl_stdlib::bind::type_mismatch(2).into()),
+                };
+                let names: Vec<&str> = columns
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                let [name] = names.as_slice() else {
+                    return Err(HostError::not_implemented(
+                        "ВыборкаИзРезультатаЗапроса",
+                        "НайтиСледующий: поиск значения не в одной колонке",
+                    )
+                    .into());
+                };
+                vec![((*name).to_string(), first)]
+            }
+        };
         let filter = fields
             .into_iter()
             .map(|(name, value)| {

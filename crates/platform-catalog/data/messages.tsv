@@ -146,6 +146,10 @@ backend:IDS_ERR_BADSPRNAME	Неверное имя разделителя %s	Wro
 backend:IDS_ERR_CONVERSION_ERROR	Ошибка преобразования	Conversion error
 backend:IDS_ERR_DSSAFENOTACTIVE	В данной процедуре/функции не был установлен безопасный режим разделения данных по разделителю %s	Safe mode for data separation by separator %s was not set in this procedure or function
 backend:IDS_ERR_PRIVILEGEDNOTACTIVE	В данной процедуре/ функции не был установлен привилегированный режим	This procedure/function has not set privileged mode
+backend:IDS_ERR_RANGECTOR_DIFFERENTTYPES	Значения границ диапазона имеют различные типы	Different types of range border values
+backend:IDS_ERR_RANGECTOR_LEFT_GREATER_THAN_RIGHT	Левая граница диапазона больше, чем правая	Left range border greater than right border
+backend:IDS_ERR_RANGECTOR_TYPEBEGIN	Неверный тип значения начала диапазона	Invalid range beginning value type
+backend:IDS_ERR_RANGECTOR_UNDEFINEDPARAMS	Неопределены границы диапазона	Undefined range borders
 backend:IDS_ERR_SAFENOTACTIVE	В данной процедуре/ функции не был установлен безопасный режим	Safe mode was not set in this procedure or function
 backend:IDS_ERR_STACKOVERFLOW	Переполнение стека встроенного языка на сервере	1C:Enterprise language stack overflow on the server
 backend:IDS_IBERROR_CANTSETLOCALE	Ошибка установки или изменения национальных настроек информационной базы	Error setting or changing Infobase regional settings
@@ -212,6 +216,7 @@ core85:IDS_REGEX_ERROR	Ошибка при работе с регулярным�
 core85:IDS_TEMPLATE_PARAMS_TOOMANY	Слишком много фактических параметров	Too many actual parameters
 core85:IDS_TEMPLATE_PARAM_WRONG	Ошибка синтаксиса шаблона в позиции 	Template syntax error at position 
 core85:IDS_TYPE_PRESENTATION_VALUEPAIR	Ключ и значение	Key and value
+core85:IDS_VALUE_IS_FILLED_ERROR_DESCR_MUTABLE_TYPE	Проверка мутабельных значений на заполненность не поддерживается	Mutable values filling check is unavailable
 core85:IDS_VS_BADPROPNAME_ERROR	Задано неправильное имя атрибута структуры	Invalid structure attribute name specified
 core85:IDS_VS_UNSERIALIZABLE_VALUE	Переданное значение не может быть помещено в ХранилищеЗначения, поскольку не сериализуется или содержит вложенный несериализуемый элемент	The transferred value cannot be stored in ValueStorage: it is not serialized or includes a nested unserialized item
 core85:IDS_VT_COLUMNCODE_ERROR	Неверное имя колонки	Invalid column name
@@ -249,6 +254,12 @@ ext:IDS_EXT_ERR_DECLENSION_BY_NUMBER_UNIT_UNACCEPTABLE_WITH_SEQUENCE	Перед�
 ext:IDS_EXT_ERR_DECLENSION_PARAM	Ошибка в переданном параметре	Invalid passed parameter
 ext:IDS_EXT_ERR_DECLENSION_VALUE	Значение параметра "%s" не поддерживается	The "%s" parameter value is not supported.
 ext:IDS_EXT_ERR_RANDOM_NUMBERS_PARAMETER_MISMATCH	Значение поля "%s" должно быть целым числом в диапазоне от 0 до 4294967295	The value of field "%s" must be an integer from 0 to 4294967295
+ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_ALREADY_OPENED	Архив уже открыт!	Archive is already open!
+ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_NOT_OPENED	Архив не открыт!	Archive is not open!
+ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_CRC	Ошибка контрольной суммы	Checksum error
+ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_FILE_FORMAT	Некорректный формат файла	Invalid file format
+ext:IDS_EXT_ZIP64_ERROR_DESCR_WRONG_PASSWORD	Некорректный пароль	Invalid password
+ext:IDS_EXT_ZIP64_OBJECT_INVALID_ITEM_TO_EXTRACT	Переданный объект не является элементом ZIP файла	Object passed is not a ZIP file element
 ext:IDS_FILE_NOT_FOUND_EXCEPTION	Файл не найден	The file is not found
 ext:IDS_RTE_COPYFILE_ERROR	Ошибка копирования файлов	Error copying files
 ext:IDS_RTE_DELETEFILES_ERROR	Ошибка удаления файлов	Error deleting files

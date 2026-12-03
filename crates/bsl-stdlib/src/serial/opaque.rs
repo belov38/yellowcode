@@ -1,5 +1,5 @@
 use super::codec::{InternalReader, InternalWriter, ValueCodec};
-use super::internal::text::decode_str;
+use super::internal::text::{decode_str, encode_str};
 use super::kind::parse_guid;
 use crate::collections::{method_name, new_structure, not_implemented, type_name_ru};
 use brace::Node;
@@ -35,6 +35,7 @@ pub(crate) const HTML_TAIL: &str = "</body>\n</html>";
 struct Shapes {
     run_head: Vec<Node>,
     run_tail: Vec<Node>,
+    run_tail_written: Vec<Node>,
     para_tail: Node,
     closing_head: Vec<Node>,
     closing_run: Node,
@@ -52,6 +53,7 @@ fn shapes() -> Option<&'static Shapes> {
         Some(Shapes {
             run_head: list("{1,0,0,0,1.15,1,0}")?,
             run_tail: list("{\"\",{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{0,-1}}")?,
+            run_tail_written: list("{\"\",{8,3,0,1,100},{4,4,{0},4},{4,4,{0},4},{0,-1}}")?,
             para_tail: parsed(
                 "{11,{{{0,{0,\"\",\"\",\"\",\"\",-1,0,0,1.15,1,\"\",0,0}},0},0},-1}",
             )?,
@@ -178,7 +180,33 @@ fn text_of(paras: &[String]) -> String {
 
 struct Stored {
     t: TypeIdx,
+    id: Option<String>,
     paras: Option<Vec<String>>,
+}
+
+fn written_body(id: &str, paras: &[String]) -> Option<Node> {
+    let s = shapes()?;
+    let (_, runs) = paras.split_last()?;
+    let n = Node::int(i64::try_from(paras.len()).ok()?);
+    let mut content = vec![Node::int(0), n.clone(), Node::int(0), n];
+    for (i, text) in runs.iter().enumerate() {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut run = vec![Node::int(1), encode_str(&units)];
+        run.extend(s.run_tail_written.iter().cloned());
+        let mut p = vec![Node::int(1), Node::int(i64::try_from(i).ok()?)];
+        p.extend(s.run_head.get(1..)?.iter().cloned());
+        p.push(Node::List(run));
+        p.push(s.para_tail.clone());
+        content.push(Node::List(p));
+    }
+    let mut closing = vec![Node::int(1), Node::int(i64::try_from(runs.len()).ok()?)];
+    closing.extend(s.closing_head.get(1..)?.iter().cloned());
+    closing.push(s.closing_run.clone());
+    closing.push(s.para_tail.clone());
+    content.push(Node::List(closing));
+    let mut body = vec![Node::int(1), Node::atom(id), Node::List(content)];
+    body.extend(s.doc_tail.iter().cloned());
+    Some(Node::List(body))
 }
 
 impl Stored {
@@ -270,10 +298,20 @@ impl ValueCodec for Opaque {
     fn internal_write(
         &self,
         ex: &mut Execution,
-        _v: &ObjRef,
-        _w: &mut InternalWriter,
+        v: &ObjRef,
+        w: &mut InternalWriter,
     ) -> Result<Option<Vec<Node>>, Exception> {
-        Err(refuse(ex, self.t, "ЗначениеВСтрокуВнутр"))
+        let Some(d) = v.as_any().downcast_ref::<Stored>() else {
+            return Ok(None);
+        };
+        let (Some(id), Some(paras), true) = (&d.id, &d.paras, w.is_storage()) else {
+            return Err(refuse(ex, self.t, "ЗначениеВСтрокуВнутр"));
+        };
+        w.account(ex, d.bytes().saturating_mul(3))?;
+        match written_body(id, paras) {
+            Some(body) => Ok(Some(vec![body])),
+            None => Err(refuse(ex, self.t, "ЗначениеВСтрокуВнутр")),
+        }
     }
 
     fn internal_read(
@@ -285,20 +323,29 @@ impl ValueCodec for Opaque {
         if !self.accepts(items, r) {
             return Err(refuse(ex, self.t, "ЗначениеИзСтрокиВнутр"));
         }
-        let paras = match (self.shape, items) {
+        let (id, paras) = match (self.shape, items) {
             (Shape::FormattedDocument, [Node::List(body)]) => {
                 let p = paragraphs(body);
                 if p.is_none() && !empty_document(body) {
                     return Err(refuse(ex, self.t, "ЗначениеИзСтрокиВнутр"));
                 }
-                p
+                let id = p
+                    .as_ref()
+                    .and_then(|_| body.get(1))
+                    .and_then(Node::as_atom)
+                    .map(str::to_string);
+                (id, p)
             }
-            _ => None,
+            _ => (None, None),
         };
         if let Some(p) = &paras {
             ex.reserve(p.iter().map(|s| s.len() as u64 + 24).sum())?;
         }
-        Ok(Value::Object(Rc::new(Stored { t: self.t, paras })))
+        Ok(Value::Object(Rc::new(Stored {
+            t: self.t,
+            id,
+            paras,
+        })))
     }
 }
 

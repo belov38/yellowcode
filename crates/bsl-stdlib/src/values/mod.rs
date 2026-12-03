@@ -4,6 +4,7 @@ pub(crate) mod moment;
 pub(crate) mod period;
 pub mod placeholder;
 mod random;
+pub(crate) mod range;
 mod regional;
 mod system_info;
 mod uuid;
@@ -11,6 +12,7 @@ pub(crate) mod xml_type;
 
 pub(crate) use binary::{binary_data_arc, binary_data_bytes_direct, new_binary_data_arc};
 pub use binary::{binary_data_bytes, new_binary_data};
+pub use range::range_bounds;
 pub use system_info::{SystemInfoProperties, register_with as register_system_info};
 pub use uuid::{new_uuid, parse_uuid, uuid_bytes, uuid_string};
 pub(crate) use xml_type::{
@@ -58,6 +60,7 @@ pub(crate) fn register(reg: &mut Registry) {
     boundary::register(reg);
     moment::register(reg);
     random::register(reg);
+    range::register(reg);
 }
 
 pub(crate) fn is_empty_value(v: &Value) -> bool {

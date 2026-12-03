@@ -265,7 +265,7 @@ impl Resolver<'_> {
             Build::Evaluate { span } => (IrExprKind::Evaluate(Box::new(pop_expr(vals))), span),
             Build::Member { name, span } => {
                 let object = Box::new(pop_expr(vals));
-                let name = self.interner.sym(&name.name);
+                let name = self.interner.spelled(&name.name);
                 (IrExprKind::Read(Place::Member { object, name }), span)
             }
             Build::Index { span } => {
@@ -281,7 +281,7 @@ impl Resolver<'_> {
             } => {
                 let args = pop_args(vals, n);
                 let object = Box::new(pop_expr(vals));
-                let name = self.interner.sym(&name.name);
+                let name = self.interner.spelled(&name.name);
                 let kind = IrExprKind::CallMember {
                     object,
                     name,
@@ -319,7 +319,7 @@ impl Resolver<'_> {
             }
             Build::RefMember { name } => {
                 let object = Box::new(pop_expr(vals));
-                let name = self.interner.sym(&name.name);
+                let name = self.interner.spelled(&name.name);
                 vals.push(Val::Arg(IrArg::ByRef(Place::Member { object, name })));
                 return;
             }

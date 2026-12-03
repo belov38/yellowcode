@@ -36,7 +36,12 @@ pub trait QueryHost: BindHost {
     fn to_value(&self, ex: &mut Execution, v: &QValue) -> Result<Value, VmHostError>;
     #[allow(clippy::wrong_self_convention)]
     fn from_value(&self, ex: &mut Execution, v: &Value) -> Result<Option<QValue>, VmHostError>;
+    fn take_exception(&self) -> Option<bsl_vm::Exception> {
+        None
+    }
 }
+
+pub struct PresentationException;
 
 pub trait QueryHostProvider: Send + Sync {
     fn with_host(&self, ex: &mut Execution, f: &mut dyn FnMut(&mut Execution, &dyn QueryHost));

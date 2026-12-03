@@ -18,6 +18,7 @@ pub(crate) struct ReadRow {
     pub fields: Vec<Value>,
     pub found: bool,
     pub version: String,
+    pub common: Vec<Option<Value>>,
     raw: Vec<FieldValue>,
     deferred: Vec<bool>,
     owner: Option<(ObjId, RefId)>,
@@ -27,12 +28,14 @@ impl ReadRow {
     pub(crate) fn bytes(&self) -> u64 {
         let base = budget::rc_size::<Self>()
             .saturating_add(budget::slots::<Value>(self.fields.capacity()))
+            .saturating_add(budget::slots::<Option<Value>>(self.common.capacity()))
             .saturating_add(budget::slots::<FieldValue>(self.raw.capacity()))
             .saturating_add(budget::slots::<bool>(self.deferred.capacity()))
             .saturating_add(self.version.capacity() as u64);
         let fields = self
             .fields
             .iter()
+            .chain(self.common.iter().flatten())
             .fold(base, |n, v| n.saturating_add(budget::value_heap(v)));
         self.raw
             .iter()
@@ -357,6 +360,13 @@ pub(crate) fn field_index(def: &ObjDef, name: &str) -> Option<usize> {
     })
 }
 
+pub(crate) fn common_index(def: &ObjDef, name: &str) -> Option<usize> {
+    let n = bsl_prim::fold_name(name);
+    def.common
+        .iter()
+        .position(|f| bsl_prim::fold_name(&f.name) == n)
+}
+
 pub(crate) fn tabular_index(def: &ObjDef, name: &str) -> Option<usize> {
     let n = bsl_prim::fold_name(name);
     def.tabular.iter().position(|t| {
@@ -488,6 +498,20 @@ fn load_row(ex: &mut Execution, app: &Application, r: RefValue, live: u64) -> Ca
         raw = Vec::new();
     }
     apply_usage(def, &mut fields);
+    let mut common = Vec::with_capacity(def.common.len());
+    for (j, f) in def.common.iter().enumerate() {
+        let stored = st
+            .common
+            .get(j)
+            .copied()
+            .flatten()
+            .map(|fid| cell(&row, fid))
+            .transpose()?;
+        common.push(match stored {
+            Some(v) if !crate::values::field::is_deferred(f, v) => convert(app, f, v).ok(),
+            _ => None,
+        });
+    }
     let version = row
         .iter()
         .find_map(|v| match v {
@@ -499,6 +523,7 @@ fn load_row(ex: &mut Execution, app: &Application, r: RefValue, live: u64) -> Ca
         fields,
         found: true,
         version,
+        common,
         raw,
         deferred,
         owner: Some((r.obj, r.id)),
@@ -583,10 +608,17 @@ fn defaults(app: &Application, def: &ObjDef, r: RefValue) -> Result<ReadRow, Hos
             _ => default_of(app, f)?,
         });
     }
+    let columns = app.model().storage_of(r.obj).map(|st| st.common.clone());
+    let mut common = Vec::with_capacity(def.common.len());
+    for (j, f) in def.common.iter().enumerate() {
+        let column = columns.as_ref().and_then(|c| c.get(j).copied().flatten());
+        common.push(column.map(|_| default_of(app, f)).transpose()?);
+    }
     Ok(ReadRow {
         deferred: vec![false; fields.len()],
         raw: Vec::new(),
         fields,
+        common,
         found: false,
         version: String::new(),
         owner: None,

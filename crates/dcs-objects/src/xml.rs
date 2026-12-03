@@ -406,6 +406,8 @@ fn xdto_value(ex: &mut Execution, el: roxmltree::Node) -> CallResult<Value> {
     Ok(ex.call_method(&serializer, "ПрочитатьXML", &mut [Arg::Val(reader)], true)?)
 }
 
+pub(crate) const TYPES_UNREAD: &str = "#valueType unread";
+
 pub(crate) fn prop_name_of(container: &str, element: &str) -> Option<&'static str> {
     if let Some((_, _, p)) = RENAMES
         .iter()
@@ -520,7 +522,10 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                     read_into(ex, c, &child)?;
                 }
             }
-            Init::Bool(_) => node.assign(prop.en, Value::Bool(c.text() == "true")),
+            Init::Bool(_) | Init::Flag(_) => {
+                node.assign(prop.en, Value::Bool(c.text() == "true"));
+            }
+            Init::Types => node.assign(TYPES_UNREAD, Value::Bool(true)),
             Init::Field => node.assign(prop.en, crate::field::new_field(&c.text())),
             Init::Param => node.assign(prop.en, crate::field::new_parameter(&c.text())),
             Init::Enum(t, _) => {
@@ -532,6 +537,15 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                 }
             }
             Init::Str(_) => node.assign(prop.en, Value::from(local_string(c).as_str())),
+            Init::Undef
+                if c.nil()
+                    && matches!(
+                        node.key(),
+                        "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+                    ) =>
+            {
+                node.assign(prop.en, Value::Undefined);
+            }
             Init::Undef | Init::Num(_) => {
                 let v = value(ex, c)?;
                 node.assign(prop.en, v);

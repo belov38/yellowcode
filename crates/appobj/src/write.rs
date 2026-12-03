@@ -302,6 +302,14 @@ fn edits(
                 main.push((col, to_field(plan.app, f, v)?));
             }
         }
+        for (j, f) in plan.def.common.iter().enumerate() {
+            let (Some(fid), Some(Some(v))) =
+                (plan.st.common.get(j).copied().flatten(), st.common.get(j))
+            else {
+                continue;
+            };
+            main.push((usize::from(fid.0), to_field(plan.app, f, v)?));
+        }
     }
     let tabs = inst.state.borrow().tabular.clone();
     let mut jobs = Vec::new();
@@ -794,9 +802,6 @@ pub(crate) fn write_document(
 ) -> CallResult<()> {
     inst.live()?;
     let modes = document_modes(ex, inst, args)?;
-    if inst.loading() && modes.op != DocWrite::Write {
-        return Err(load_mode_error().into());
-    }
     let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
         let def = inst.app.model().obj(inst.obj);
         match def.fields.iter().position(|f| f.std == Some(std)) {
@@ -813,6 +818,9 @@ pub(crate) fn write_document(
             .ok_or_else(outside_call)?
             .check()
             .map_err(|e| e.host())?;
+    }
+    if inst.loading() && modes.op != DocWrite::Write {
+        return Err(load_mode_error().into());
     }
     if modes.op == DocWrite::Unpost {
         let marked = flag(ex, StdAttr::DeletionMark)?;
@@ -914,18 +922,39 @@ fn steps(
     let auto_before = params.auto_fill();
     let post = ctx.document.as_ref().is_some_and(|m| m.post());
     let unposts = ctx.document.as_ref().is_some_and(|m| m.unposts());
-    if post {
-        inst.set_posted(true)?;
-    }
     let other_day = if ctx.document.as_ref().is_some_and(DocumentModes::real_time) {
         real_time_date(ex, inst)?
     } else {
         None
     };
+    write_hooks::before_write(ex, ctx)?;
+    if let Some(m) = &ctx.document {
+        let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
+            match plan.def.fields.iter().position(|f| f.std == Some(std)) {
+                Some(i) => Ok(matches!(inst.attr(ex, i)?, Value::Bool(true))),
+                None => Ok(false),
+            }
+        };
+        let marked = flag(ex, StdAttr::DeletionMark)?;
+        if marked && m.post() {
+            return Err(other_error(l5(keys::DOC_POST_MARKED)).into());
+        }
+        if marked && m.op == DocWrite::Write && flag(ex, StdAttr::Posted)? {
+            return Err(other_error(l5(keys::DOC_MARK_POSTED)).into());
+        }
+    }
+    if post {
+        inst.set_posted(true)?;
+    }
     if unposts {
+        crate::events::undo_posting(
+            ex,
+            inst,
+            plan.def.behavior.unpost_in_privileged_mode,
+            is_new,
+        )?;
         inst.set_posted(false)?;
     }
-    write_hooks::before_write(ex, ctx)?;
     if let Some(e) = other_day {
         return Err(e);
     }
@@ -955,7 +984,8 @@ fn steps(
     let edits = edits(ex, plan, inst, id, is_new)?;
     let hints: Vec<Option<&crate::model::FieldDef>> = {
         let mut hints = vec![None; plan.main.fields.len()];
-        for (f, fid) in plan.def.fields.iter().zip(&plan.st.fields) {
+        let fields = plan.def.fields.iter().zip(&plan.st.fields);
+        for (f, fid) in fields.chain(plan.def.common.iter().zip(&plan.st.common)) {
             if let Some(slot) = fid.and_then(|fid| hints.get_mut(usize::from(fid.0))) {
                 *slot = Some(f);
             }
@@ -1105,7 +1135,8 @@ fn steps(
         st.is_new = false;
         st.data_version = row.version.clone();
         st.row = Rc::new(row);
-        for slot in st.attributes.iter_mut() {
+        let st = &mut *st;
+        for slot in st.attributes.iter_mut().chain(st.common.iter_mut()) {
             *slot = None;
         }
         for tab in &st.tabular {
@@ -1122,10 +1153,10 @@ fn steps(
             was_new,
         });
     }
+    write_hooks::on_write(ex, ctx)?;
     let posted = write_hooks::post(ex, ctx, r)?;
     if !posted.is_empty() {
         *movements = posted;
     }
-    write_hooks::on_write(ex, ctx)?;
     Ok(())
 }

@@ -453,7 +453,7 @@ impl<'a> Resolver<'a> {
     fn member_place(&mut self, object: &Expr, name: &Ident) -> Place {
         Place::Member {
             object: Box::new(self.expr(object)),
-            name: self.interner.sym(&name.name),
+            name: self.interner.spelled(&name.name),
         }
     }
 

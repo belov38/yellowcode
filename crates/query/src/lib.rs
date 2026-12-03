@@ -9,7 +9,7 @@
 )]
 #![forbid(unsafe_code)]
 mod host;
-pub use host::{QueryHost, QueryHostProvider, VmExecHost};
+pub use host::{PresentationException, QueryHost, QueryHostProvider, VmExecHost};
 mod errors;
 mod query_obj;
 pub mod schema;

@@ -1107,15 +1107,15 @@ pub(crate) fn set_mark_document(
     };
     let op = Op::Mark(mark);
     if inst.state.borrow().is_new {
-        return Err(refuse(def, op, "новый документ").into());
-    }
-    if inst.loading() {
-        return Err(crate::write::load_mode_error().into());
+        return Err(not_selected().into());
     }
     CallTxn::of_call(ex)
         .ok_or_else(|| internal("a mark outside a call"))?
         .check()
         .map_err(|e| e.host())?;
+    if inst.loading() {
+        return Err(crate::write::load_mode_error().into());
+    }
     if inst.state.borrow().modified.get() {
         return Err(refuse(def, op, "объект модифицирован").into());
     }
@@ -1131,11 +1131,7 @@ pub(crate) fn set_mark_document(
     let written = inst.written_in(&txn);
     let write = match (mark, posted, marked) {
         (true, true, false) => DocWrite::Mark(true),
-        (false, false, true) => DocWrite::Mark(false),
-        (true, false, false) if def.behavior.posting == Posting::Deny => DocWrite::Mark(false),
-        (true, false, false) => {
-            return Err(refuse(def, op, "пометка непроведённого документа").into());
-        }
+        (false, false, true) | (true, false, false) => DocWrite::Mark(false),
         (true, false, true) if !written => return Ok(Value::Undefined),
         (true, false, true) => return Err(refuse(def, op, "повторная пометка документа").into()),
         (true, true, true) => {
@@ -1153,9 +1149,6 @@ pub(crate) fn set_mark_document(
         crate::posting::undo_check(&inst, method, events::Event::OnWrite)?;
         crate::posting::before_write_check(&inst, method, "пометке удаления")?;
     } else {
-        if events::handled(&inst, events::Event::OnWrite) {
-            return Err(refuse(def, op, "обработчик ПриЗаписи").into());
-        }
         crate::posting::before_write_check(&inst, method, "пометке удаления")?;
         crate::posting::untouched_sets(
             &inst,
@@ -1172,7 +1165,13 @@ pub(crate) fn set_mark_document(
     let i = mark_field(def)?;
     let before = inst.snapshot();
     let result = inst.assign(ex, i, Value::Bool(mark)).and_then(|()| {
-        let modes = DocumentModes::undoing(write)?;
+        let mut modes = DocumentModes::undoing(write)?;
+        if write == DocWrite::Mark(false) {
+            modes.write = bsl_stdlib::api::system_enum_value("РежимЗаписиДокумента", "Запись")
+                .ok_or_else(|| {
+                    internal("no system enumeration value РежимЗаписиДокумента.Запись")
+                })?;
+        }
         crate::write::write_with(ex, &inst, Some(modes))
     });
     if result.is_err() {

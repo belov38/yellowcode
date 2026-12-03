@@ -368,6 +368,7 @@ dependencies = [
  "onec-morph",
  "platform-catalog",
  "rand 0.9.5",
+ "zip",
  "zraw",
 ]
 
@@ -2937,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.39"
 dependencies = [
  "cf-fixtures",
  "dunce",

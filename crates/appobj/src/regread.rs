@@ -41,6 +41,7 @@ pub(crate) fn serves(kind: ObjKind, ru: &str) -> bool {
             ) || crate::aggregates::serves(ru)
         }
         ObjKind::DocumentJournal => ru == "Выбрать",
+        ObjKind::AccountingRegister => ru == "СоздатьНаборЗаписей",
         _ => false,
     }
 }
@@ -103,10 +104,15 @@ pub(crate) fn manager_call(
     if app.model().obj(obj).kind == ObjKind::AccumulationRegister && crate::aggregates::serves(ru) {
         return crate::aggregates::manager_call(ex, app, obj, ru, args);
     }
+    if app.model().obj(obj).kind == ObjKind::AccountingRegister {
+        Reg::new(app, obj, ru).only_args(args, 0)?;
+        return acc::AccSet::create(ex, app, obj, None, Rc::default());
+    }
     let reg = Reg::new(app, obj, ru);
     read_right(ex, app, &reg, ru)?;
     reg.check_shape_with(
-        reg.def.kind == ObjKind::InformationRegister && ru == "СоздатьМенеджерЗаписи",
+        reg.def.kind == ObjKind::InformationRegister
+            && matches!(ru, "СоздатьМенеджерЗаписи" | "Выбрать"),
     )?;
     let a = |ex: &mut Execution, i| arg_value(ex, args, i);
     match (reg.def.kind, ru) {
@@ -638,6 +644,26 @@ fn info_get(ex: &mut Execution, reg: &Reg, period: &Value, filter: &Value) -> Ca
         return Err(reg.refuse("непериодический регистр").into());
     }
     let at = reg.period(period, "Период")?;
+    let nothing = crate::recordset::is_structure(filter)
+        && bsl_stdlib::structure_fields(filter).is_some_and(|pairs| {
+            pairs.iter().any(|(k, v)| {
+                matches!(v, Value::Undefined | Value::Null)
+                    && reg
+                        .fields(FieldRole::Dimension)
+                        .any(|(_, f)| fold_name(&f.name) == fold_name(k))
+            })
+        });
+    if nothing {
+        let out = ex.construct_by_name("Структура", &mut [])?;
+        for (_, f) in reg.fields(FieldRole::Resource) {
+            let mut a = [
+                Arg::Val(Value::from(f.name.as_str())),
+                Arg::Val(default_of(reg.app, f)?),
+            ];
+            ex.call_method(&out, "Вставить", &mut a, false)?;
+        }
+        return Ok(out);
+    }
     let pairs = reg.filter(filter, |_| true, None)?;
     let vt = if reg.method == "ПолучитьПоследнее" {
         "СрезПоследних"
@@ -710,6 +736,7 @@ fn info_select(
     let dims = names_of(reg.fields(FieldRole::Dimension));
     cols.extend(dims.iter().cloned());
     cols.extend(names_of(reg.fields(FieldRole::Resource)));
+    cols.extend(names_of(reg.fields(FieldRole::Attribute)));
     let mut ord: Vec<String> = period.iter().cloned().collect();
     ord.extend(dims);
     let text = format!(
@@ -1179,6 +1206,7 @@ struct RecordManager {
     touched: RefCell<Vec<bool>>,
     failed_in_poison: Cell<bool>,
     read_once: Cell<bool>,
+    written: Cell<bool>,
 }
 
 impl RecordManager {
@@ -1209,6 +1237,7 @@ impl RecordManager {
             touched: RefCell::new(vec![false; n]),
             failed_in_poison: Cell::new(false),
             read_once: Cell::new(false),
+            written: Cell::new(false),
         })))
     }
 
@@ -1376,9 +1405,13 @@ impl RecordManager {
             |what: &str| -> bsl_vm::CallError { self.refuse(&format!("{member}: {what}")).into() };
         let app = self.app.clone();
         let def = self.def();
+        let mut replace = true;
         if write {
             match arg_value(ex, args, 0)? {
                 Value::Undefined | Value::Bool(true) => {}
+                Value::Bool(false) if !self.read_once.get() && !self.written.get() => {
+                    replace = false
+                }
                 _ => return Err(refuse("замещение не Истина")),
             }
         }
@@ -1434,7 +1467,11 @@ impl RecordManager {
                 )?;
             }
         }
-        crate::recordset::write_set(ex, &set, true)
+        crate::recordset::write_set(ex, &set, replace)?;
+        if write {
+            self.written.set(true);
+        }
+        Ok(())
     }
 }
 
@@ -2175,6 +2212,7 @@ impl HostObject for AccumFilterItem {
     }
 }
 
+pub(crate) mod acc;
 mod accum;
 
 pub(crate) use accum::{
@@ -2246,6 +2284,18 @@ impl Movements {
                 None => crate::values::refs::empty_ref(&self.app, self.doc)?,
             };
             let set = crate::recordset::movements_set(ex, &self.app, obj, recorder)?;
+            if let Some(slot) = self.sets.borrow_mut().get_mut(i) {
+                *slot = Some(set.clone());
+            }
+            return Ok(set);
+        }
+        if def.kind == ObjKind::AccountingRegister {
+            let recorder = match self.r.get() {
+                Some(r) => crate::values::refs::ref_value(&self.app, r)?,
+                None => crate::values::refs::empty_ref(&self.app, self.doc)?,
+            };
+            let set =
+                acc::AccSet::create(ex, &self.app, obj, Some(recorder), self.posting.clone())?;
             if let Some(slot) = self.sets.borrow_mut().get_mut(i) {
                 *slot = Some(set.clone());
             }

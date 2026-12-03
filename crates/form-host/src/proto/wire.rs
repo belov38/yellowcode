@@ -152,8 +152,8 @@ impl Lazy {
                     roles: Vec::new(),
                     no_users: true,
                 },
-                number: self.seances.max(1),
-                app: AppKind::Cli,
+                number: self.seances.max(1) + 4,
+                app: AppKind::ThinClient,
                 computer: "replica".into(),
                 started_at: bsl_prim::BslDate::EMPTY,
             };

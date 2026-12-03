@@ -156,6 +156,75 @@ impl OpenedForm {
     }
 }
 
+const PRMS_STRING: &str = "9b6abf8b-0173-48e5-b0a0-83b21fcf63c5";
+const PRMS_BOOLEAN: &str = "5d4125ad-f6e7-4313-be32-f71d0ab60915";
+
+impl OpenedForm {
+    pub fn parameters(&self) -> Vec<(String, Option<Value>)> {
+        let Some(prms) = self.prms.as_deref() else {
+            return Vec::new();
+        };
+        let text = format!("<r {}>{prms}</r>", namespaces(&self.namespaces));
+        let Ok(doc) = Document::parse(&text) else {
+            return Vec::new();
+        };
+        let uo = |n: &Node, local: &str| {
+            n.is_element()
+                && n.tag_name().namespace() == Some(NS_UO)
+                && n.tag_name().name() == local
+        };
+        let fields: Vec<(String, String)> = doc
+            .descendants()
+            .filter(|n| uo(n, "field"))
+            .map(|f| {
+                let name = attr(f, "nameRu")
+                    .or_else(|| attr(f, "name"))
+                    .unwrap_or_default()
+                    .to_string();
+                let ty = f
+                    .children()
+                    .find(|c| uo(c, "type"))
+                    .and_then(|t| t.text())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                (name, ty)
+            })
+            .collect();
+        let Some(data) = doc
+            .descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "data")
+        else {
+            return Vec::new();
+        };
+        let values: Vec<Node> = data.children().filter(|n| uo(n, "v")).collect();
+        fields
+            .into_iter()
+            .zip(values)
+            .map(|((name, ty), v)| {
+                let nil = v
+                    .attributes()
+                    .any(|a| a.name() == "nil" && a.value() == "true");
+                let text = v.text().unwrap_or("");
+                let value = if nil {
+                    Some(Value::Undefined)
+                } else if ty.eq_ignore_ascii_case(PRMS_STRING) {
+                    Some(Value::String(text.to_string()))
+                } else if ty.eq_ignore_ascii_case(PRMS_BOOLEAN) {
+                    match text {
+                        "true" => Some(Value::Bool(true)),
+                        "false" => Some(Value::Bool(false)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (name, value)
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormAttribute {
     pub position: usize,

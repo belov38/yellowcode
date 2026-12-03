@@ -40,6 +40,7 @@ pub struct FormSpec {
     pub desc: FormDesc,
     pub parameters: Vec<String>,
     parameter_types: Vec<(String, TypeDesc)>,
+    key_parameters: Vec<String>,
     list_queries: Vec<(String, String, bool)>,
     additional_columns: Vec<(String, String, Vec<String>)>,
     planner_settings: Vec<(String, String)>,
@@ -199,6 +200,20 @@ fn owner_kind(word: &str) -> Option<MdKind> {
 }
 
 impl FormSpec {
+    pub(crate) fn key_parameters(&self) -> Vec<(&str, Option<&TypeDesc>)> {
+        self.key_parameters
+            .iter()
+            .map(|n| {
+                let ty = self
+                    .parameter_types
+                    .iter()
+                    .find(|(p, _)| p == n)
+                    .map(|(_, t)| t);
+                (n.as_str(), ty)
+            })
+            .collect()
+    }
+
     pub fn of(app: &Application, name: &str) -> Result<FormSpec, OpenError> {
         let cfg = &app.model().config;
         let parts: Vec<&str> = name.split('.').collect();
@@ -286,6 +301,15 @@ impl FormSpec {
         let parameters = summary
             .map(|s| s.parameters.iter().map(|p| p.name.clone()).collect())
             .unwrap_or_default();
+        let key_parameters = summary
+            .map(|s| {
+                s.parameters
+                    .iter()
+                    .filter(|p| p.key)
+                    .map(|p| p.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let module = match app.modules().module_ref(&module_name) {
             Some(r) => Some(
                 app.modules()
@@ -300,6 +324,7 @@ impl FormSpec {
             desc,
             parameters,
             parameter_types,
+            key_parameters,
             list_queries,
             additional_columns,
             planner_settings,
@@ -695,6 +720,9 @@ pub fn open_on_server(
         None => ex.construct_by_name("УникальныйИдентификатор", &mut [])?,
     };
     let form = ServerFormObject::new(attrs, items, parameters, title, uuid);
+    if let Some(m) = main {
+        form.set_write_spec(&m.name, spec.desc.events.clone());
+    }
     form.set_date_parts(
         spec.desc
             .attributes
@@ -781,85 +809,7 @@ impl ServerForm {
         mode: Option<&str>,
         ev: &WriteEvents,
     ) -> Result<WriteOutcome, Exception> {
-        let data = self.form.attribute(main).unwrap_or_default();
-        let object = data::from_form(ex, &data)?.unwrap_or_default();
-        if mode.is_some() {
-            timed_now(ex, &object)?;
-        }
-        let inst = self.instance.clone();
-        let checked = mode.is_none_or(|m| m == "Posting");
-        let mut filled = !checked
-            || matches!(
-                ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
-                Value::Bool(true)
-            );
-        if checked && let (Some(inst), Some(h)) = (&inst, ev.handler("FillCheckProcessingAtServer"))
-        {
-            let checked = ex.construct_by_name("Массив", &mut [])?;
-            let out = call_handler(ex, inst, h, vec![Value::Bool(false), checked])?;
-            if matches!(out.first(), Some(Value::Bool(true))) {
-                filled = false;
-            }
-        }
-        if !filled {
-            return Ok(WriteOutcome::NotFilled);
-        }
-        let params = ex.construct_by_name("Структура", &mut [])?;
-        let doc_mode = match mode {
-            Some(m) => {
-                let name = match m {
-                    "Posting" => "Проведение",
-                    "UndoPosting" => "ОтменаПроведения",
-                    _ => "Запись",
-                };
-                let v = bsl_stdlib::api::system_enum_value("РежимЗаписиДокумента", name)
-                    .ok_or_else(|| {
-                        ex.error(bsl_vm::HostError::text(
-                            "Нет значения РежимЗаписиДокумента",
-                            "no value of DocumentWriteMode",
-                        ))
-                    })?;
-                ex.call_method(
-                    &params,
-                    "Вставить",
-                    &mut [Arg::Val(Value::from("РежимЗаписи")), Arg::Val(v.clone())],
-                    false,
-                )?;
-                Some(v)
-            }
-            None => None,
-        };
-        if let (Some(inst), Some(h)) = (&inst, ev.handler("BeforeWriteAtServer")) {
-            let out = call_handler(
-                ex,
-                inst,
-                h,
-                vec![Value::Bool(false), object.clone(), params.clone()],
-            )?;
-            if matches!(out.first(), Some(Value::Bool(true))) {
-                return Ok(WriteOutcome::Cancelled);
-            }
-        }
-        match doc_mode {
-            Some(m) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
-            None => ex.call_method(&object, "Записать", &mut [], false)?,
-        };
-        if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {
-            let out = call_handler(
-                ex,
-                inst,
-                h,
-                vec![Value::Bool(false), object.clone(), params.clone()],
-            )?;
-            if matches!(out.first(), Some(Value::Bool(true))) {
-                return Ok(WriteOutcome::Cancelled);
-            }
-        }
-        data::fill_form(ex, &object, &data)?;
-        if let (Some(inst), Some(h)) = (&inst, ev.handler("AfterWriteAtServer")) {
-            call_handler(ex, inst, h, vec![object.clone(), params])?;
-        }
-        Ok(WriteOutcome::Written(object))
+        write_form(ex, &self.form, self.instance.clone(), main, mode, ev)
     }
 
     pub fn call(
@@ -869,8 +819,101 @@ impl ServerForm {
         args: &mut [Arg],
     ) -> Result<Value, Exception> {
         match &self.instance {
-            Some(inst) => ex.call(inst, method, args),
+            Some(inst) => {
+                let before = self.form.set_running(Some(inst.clone()));
+                let r = ex.call(inst, method, args);
+                self.form.set_running(before);
+                r
+            }
             None => ex.call_global(method, args),
         }
     }
+}
+
+pub(crate) fn write_form(
+    ex: &mut Execution,
+    form: &ServerFormObject,
+    inst: Option<ModuleInstanceRef>,
+    main: &str,
+    mode: Option<&str>,
+    ev: &WriteEvents,
+) -> Result<WriteOutcome, Exception> {
+    let data = form.attribute(main).unwrap_or_default();
+    let object = data::from_form(ex, &data)?.unwrap_or_default();
+    if mode.is_some() {
+        timed_now(ex, &object)?;
+    }
+    let checked = mode.is_none_or(|m| m == "Posting");
+    let mut filled = !checked
+        || matches!(
+            ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
+            Value::Bool(true)
+        );
+    if checked && let (Some(inst), Some(h)) = (&inst, ev.handler("FillCheckProcessingAtServer")) {
+        let checked = ex.construct_by_name("Массив", &mut [])?;
+        let out = call_handler(ex, inst, h, vec![Value::Bool(false), checked])?;
+        if matches!(out.first(), Some(Value::Bool(true))) {
+            filled = false;
+        }
+    }
+    if !filled {
+        return Ok(WriteOutcome::NotFilled);
+    }
+    let params = ex.construct_by_name("Структура", &mut [])?;
+    let doc_mode = match mode {
+        Some(m) => {
+            let name = match m {
+                "Posting" => "Проведение",
+                "UndoPosting" => "ОтменаПроведения",
+                _ => "Запись",
+            };
+            let v = bsl_stdlib::api::system_enum_value("РежимЗаписиДокумента", name).ok_or_else(
+                || {
+                    ex.error(bsl_vm::HostError::text(
+                        "Нет значения РежимЗаписиДокумента",
+                        "no value of DocumentWriteMode",
+                    ))
+                },
+            )?;
+            ex.call_method(
+                &params,
+                "Вставить",
+                &mut [Arg::Val(Value::from("РежимЗаписи")), Arg::Val(v.clone())],
+                false,
+            )?;
+            Some(v)
+        }
+        None => None,
+    };
+    if let (Some(inst), Some(h)) = (&inst, ev.handler("BeforeWriteAtServer")) {
+        let out = call_handler(
+            ex,
+            inst,
+            h,
+            vec![Value::Bool(false), object.clone(), params.clone()],
+        )?;
+        if matches!(out.first(), Some(Value::Bool(true))) {
+            return Ok(WriteOutcome::Cancelled);
+        }
+    }
+    match doc_mode {
+        Some(m) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
+        None => ex.call_method(&object, "Записать", &mut [], false)?,
+    };
+    if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {
+        let out = call_handler(
+            ex,
+            inst,
+            h,
+            vec![Value::Bool(false), object.clone(), params.clone()],
+        )?;
+        if matches!(out.first(), Some(Value::Bool(true))) {
+            return Ok(WriteOutcome::Cancelled);
+        }
+    }
+    data::fill_form(ex, &object, &data)?;
+    if let (Some(inst), Some(h)) = (&inst, ev.handler("AfterWriteAtServer")) {
+        call_handler(ex, inst, h, vec![object.clone(), params])?;
+    }
+    Ok(WriteOutcome::Written(object))
 }

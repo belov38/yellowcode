@@ -1,4 +1,4 @@
-use super::{Column, FIELD_BASE, SetCore, Source, column_type};
+use super::{Column, FIELD_BASE, SetCore, column_type};
 use crate::meta::{arg_value, member_name, no_field};
 use crate::model::{FieldRole, InfoRegWriteMode, StdAttr};
 use crate::read_budget;
@@ -30,6 +30,9 @@ fn filter_columns(core: &SetCore, cols: &[Column]) -> Vec<usize> {
             let Some(f) = core.field(c) else {
                 return false;
             };
+            if matches!(c.source, super::Source::Separator(_)) {
+                return !subordinate;
+            }
             if subordinate {
                 f.std == Some(StdAttr::Recorder)
             } else {
@@ -114,12 +117,12 @@ impl FilterItem {
         let col = cols
             .get(self.col)
             .ok_or_else(|| internal("no column of the filter"))?;
-        let single = self.core.field(col).filter(|f| f.types.single().is_some());
-        let Some(f) = single else {
-            return Err(self
-                .refusal("Значение: элемент не устанавливали, составной тип")
-                .into());
+        let Some(f) = self.core.field(col) else {
+            return Err(internal("a filter without a field").into());
         };
+        if f.types.single().is_none() {
+            return Ok(Value::Undefined);
+        }
         crate::values::typedesc::cast_to_field(&self.core.app, ex, f, Value::Undefined)
     }
 
@@ -167,6 +170,7 @@ impl HostObject for FilterItem {
                 Some(v) => Ok(v),
                 None => self.unset_value(ex),
             },
+            Some((false, "ПутьКДанным", _)) => Ok(Value::from(self.name.as_str())),
             Some((false, "ТипЗначения", _)) => {
                 let cols = self.core.cols()?;
                 let col = cols
@@ -189,6 +193,7 @@ impl HostObject for FilterItem {
                 let mut st = self.state.borrow_mut();
                 st.value = Some(cast);
                 st.value_assigned = true;
+                st.use_given = true;
                 Ok(())
             }
             Some((false, "Использование", _)) => match v {
@@ -237,7 +242,6 @@ impl Filter {
             .into_iter()
             .filter_map(|i| {
                 let col = cols.get(i)?;
-                debug_assert!(matches!(col.source, Source::Field(_)));
                 Some(Rc::new(FilterItem {
                     core: core.clone(),
                     ty: item_ty,

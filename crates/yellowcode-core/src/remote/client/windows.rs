@@ -577,8 +577,22 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
             }
         }
         ("Параметры", _) => {
+            let given = {
+                let b = bridge(ex)?;
+                let bb = b.borrow();
+                bb.run_at(k)
+                    .map(|r| r.opened_form().parameters())
+                    .unwrap_or_default()
+            };
             let mut p = onec_client::Structure::new();
-            let _ = p.insert("КлючНазначенияИспользования", Value::String(String::new()));
+            if given.is_empty() {
+                let _ = p.insert("КлючНазначенияИспользования", Value::String(String::new()));
+            }
+            for (name, v) in given {
+                if let Some(v) = v {
+                    let _ = p.insert(&name, v);
+                }
+            }
             let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
             super::values::to_vm(ex, &Value::Structure(p), ty)
         }

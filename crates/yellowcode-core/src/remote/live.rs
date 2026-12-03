@@ -71,6 +71,24 @@ impl LiveForms {
         r
     }
 
+    pub fn error_display(
+        &mut self,
+        description: &str,
+        module: &str,
+        line: u32,
+    ) -> Result<(), String> {
+        let shown = super::client::ErrorShown {
+            description: description.to_string(),
+            module: module.to_string(),
+            line,
+        };
+        let session = self.take().map_err(|e| e.to_string())?;
+        let (session, r) =
+            super::client::error_display_live(session, &self.opts, &mut self.state, &shown);
+        self.session = Some(session);
+        r
+    }
+
     pub fn session_mut(&mut self) -> Option<&mut Session> {
         self.session.as_mut()
     }
