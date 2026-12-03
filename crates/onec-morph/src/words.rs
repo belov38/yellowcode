@@ -79,7 +79,7 @@ fn variant_key(e: &Entry, form: &str) -> (std::cmp::Reverse<usize>, usize, bool,
     )
 }
 
-fn word_forms(d: &Dict, w: &str, case: usize) -> Option<Vec<String>> {
+pub(crate) fn word_forms(d: &Dict, w: &str, case: usize) -> Option<Vec<String>> {
     let entries = word_entries(d, &upper(w));
     if entries.is_empty() {
         return None;
@@ -262,26 +262,31 @@ fn phrase_forms(d: &Dict, text: &str, case: usize) -> Result<Vec<String>, Error>
     Ok(if out.is_empty() { fallback } else { out })
 }
 
-fn name_like(d: &Dict, text: &str) -> Option<String> {
+enum NotWords {
+    Refused(String),
+    Name,
+}
+
+fn name_like(d: &Dict, text: &str) -> Option<NotWords> {
     for w in text.split_whitespace() {
         let first = w.chars().next()?;
         if !first.is_alphabetic() {
-            return Some(format!("token {w}"));
+            return Some(NotWords::Refused(format!("token {w}")));
         }
-        if w.chars().any(|c| !(c.is_alphabetic() || c == '-')) {
-            return Some(format!("punctuation in {w}"));
+        if w.chars()
+            .any(|c| !(c.is_alphabetic() || c == '-' || c == '.'))
+        {
+            return Some(NotWords::Refused(format!("punctuation in {w}")));
         }
         let up = upper(w);
-        if w.contains('-') && d.entries(&up).is_empty() && !d.is_genitive(&up) {
-            return Some(format!("hyphenated word {w}"));
+        if w.contains('.') {
+            return Some(NotWords::Name);
         }
-        if first.is_uppercase() {
-            if d.is_name(&up) {
-                return Some(format!("name {w}"));
-            }
-            if d.entries(&up).is_empty() {
-                return Some(format!("unknown capitalized {w}"));
-            }
+        if w.contains('-') && d.entries(&up).is_empty() && !d.is_genitive(&up) {
+            return Some(NotWords::Name);
+        }
+        if first.is_uppercase() && (d.is_name(&up) || d.entries(&up).is_empty()) {
+            return Some(NotWords::Name);
         }
     }
     None
@@ -295,9 +300,6 @@ pub fn string_declensions(
 ) -> Result<Vec<String>, Error> {
     let pd = crate::params::parse(description)?;
     let pf = crate::params::parse(format)?;
-    if pd.gender {
-        return Err(refused("gender of a personal name (ПЛ)"));
-    }
     let Some(case) = pf.case else {
         return Ok(vec![text.to_string()]);
     };
@@ -308,8 +310,16 @@ pub fn string_declensions(
     if core.is_empty() {
         return Err(refused("blank string"));
     }
-    if let Some(why) = name_like(d, core) {
-        return Err(refused(why));
+    let name = match (pd.gender, name_like(d, core)) {
+        (_, Some(NotWords::Refused(why))) => return Err(refused(why)),
+        (Some(_), _) | (None, Some(NotWords::Name)) => true,
+        (None, None) => false,
+    };
+    if name {
+        if core != text {
+            return Err(refused("white space around a name"));
+        }
+        return crate::names::name_forms(d, text, pd.gender, case);
     }
     let lead = &text[..text.len() - text.trim_start().len()];
     let trail = &text[text.trim_end().len()..];

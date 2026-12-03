@@ -27,6 +27,9 @@ pub(crate) struct XmlReaderState {
     deferred: Option<XmlError>,
     ahead_checked: bool,
     broken: bool,
+    attr: Option<usize>,
+    open_attrs: Vec<Vec<XmlAttr>>,
+    end_attrs: Vec<XmlAttr>,
 }
 
 const AHEAD_CHARS: usize = 4096;
@@ -51,6 +54,9 @@ impl XmlReaderState {
             deferred,
             ahead_checked: false,
             broken: false,
+            attr: None,
+            open_attrs: Vec::new(),
+            end_attrs: Vec::new(),
         }
     }
 
@@ -83,7 +89,17 @@ impl XmlReaderState {
         let failure = match ahead {
             Some(e) => Some(e),
             None => match self.r.next() {
-                Ok(Some(e)) => return Ok(Some(e)),
+                Ok(Some(e)) => {
+                    self.attr = None;
+                    match &e {
+                        XmlEvent::Start { attrs, .. } => self.open_attrs.push(attrs.clone()),
+                        XmlEvent::End { .. } => {
+                            self.end_attrs = self.open_attrs.pop().unwrap_or_default();
+                        }
+                        _ => {}
+                    }
+                    return Ok(Some(e));
+                }
                 Ok(None) => match self.deferred.take() {
                     Some(d) => Some(d),
                     None => return Ok(None),
@@ -95,6 +111,7 @@ impl XmlReaderState {
             Some(e) => {
                 self.broken = true;
                 self.cur = None;
+                self.attr = None;
                 Err(parse_error(ex, &e).into())
             }
             None => Ok(None),
@@ -107,6 +124,7 @@ impl XmlReaderState {
             match self.next_event(ex)? {
                 None => {
                     self.cur = None;
+                    self.attr = None;
                     return Ok(false);
                 }
                 Some(XmlEvent::Whitespace(_)) if self.ignore_whitespace => {}
@@ -212,6 +230,30 @@ impl XmlReaderState {
                 total = add(total, data.capacity());
             }
         }
+        for attrs in self
+            .open_attrs
+            .iter()
+            .chain(std::iter::once(&self.end_attrs))
+        {
+            total = add(
+                total,
+                attrs
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<XmlAttr>()),
+            );
+            charge(attrs.len() as u64)?;
+            for a in attrs {
+                for text in [&a.qname, &a.prefix, &a.local, &a.ns, &a.value] {
+                    total = add(total, text.capacity());
+                }
+            }
+        }
+        total = add(
+            total,
+            self.open_attrs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<XmlAttr>>()),
+        );
         if let Some((ns, local)) = &self.stray {
             total = add(total, ns.capacity());
             total = add(total, local.capacity());
@@ -234,7 +276,45 @@ impl XmlReaderState {
         self.r.lookup_namespace(prefix)
     }
 
+    fn walk_attributes(&self) -> Vec<&XmlAttr> {
+        let attrs: &[XmlAttr] = match &self.cur {
+            Some(XmlEvent::Start { attrs, .. }) => attrs,
+            Some(XmlEvent::End { .. }) => &self.end_attrs,
+            _ => &[],
+        };
+        let mut walk: Vec<&XmlAttr> = attrs.iter().filter(|a| is_declaration(a)).collect();
+        walk.extend(attrs.iter().filter(|a| !is_declaration(a)));
+        walk
+    }
+
+    pub(crate) fn read_attribute(&mut self) -> bool {
+        let next = self.attr.map_or(0, |i| i + 1);
+        if next < self.walk_attributes().len() {
+            self.attr = Some(next);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn on_attribute(&self) -> bool {
+        self.attr.is_some()
+    }
+
+    fn cursor_attribute(&self) -> Option<(&str, &str, &str, &str, &str)> {
+        let a = *self.walk_attributes().get(self.attr?)?;
+        if is_declaration(a) {
+            let local = a.qname.strip_prefix("xmlns:").unwrap_or("xmlns");
+            let prefix = if a.qname == "xmlns" { "" } else { "xmlns" };
+            return Some((&a.qname, prefix, local, XMLNS_NS, &a.value));
+        }
+        Some((&a.qname, &a.prefix, &a.local, &a.ns, &a.value))
+    }
+
     pub(crate) fn node_type(&self) -> &'static str {
+        if self.attr.is_some() {
+            return "Attribute";
+        }
         match &self.cur {
             None => "None",
             Some(XmlEvent::Declaration { .. }) => "XMLDeclaration",
@@ -380,6 +460,9 @@ impl XmlReaderState {
     }
 
     fn name(&self) -> String {
+        if let Some((name, ..)) = self.cursor_attribute() {
+            return name.to_string();
+        }
         match &self.cur {
             Some(XmlEvent::Start { qname, .. } | XmlEvent::End { qname, .. }) => qname.clone(),
             Some(XmlEvent::Pi { target, .. }) => target.clone(),
@@ -393,6 +476,9 @@ impl XmlReaderState {
     }
 
     fn value(&self) -> String {
+        if let Some((.., value)) = self.cursor_attribute() {
+            return value.to_string();
+        }
         match &self.cur {
             Some(
                 XmlEvent::Text(s)
@@ -560,13 +646,18 @@ impl HostObject for XmlReaderObject {
         let st = self.st.try_borrow().map_err(|_| no_source())?;
         let st = st.as_ref();
         let text = |s: &str| Ok(Value::String(Str::from(s)));
+        let on_attr = st.and_then(XmlReaderState::cursor_attribute);
         let (ns, prefix, local) = match st.and_then(|s| s.node()) {
+            _ if on_attr.is_some() => on_attr.map_or(("", "", ""), |(_, p, l, n, _)| (n, p, l)),
             Some(XmlEvent::Start {
                 ns, prefix, local, ..
             })
             | Some(XmlEvent::End {
                 ns, prefix, local, ..
             }) => (ns.as_str(), prefix.as_str(), local.as_str()),
+            Some(XmlEvent::Text(_) | XmlEvent::Whitespace(_) | XmlEvent::CData(_)) => {
+                ("", "", "#text")
+            }
             _ => ("", "", ""),
         };
         let kind = st.map_or("None", XmlReaderState::node_type);
@@ -583,10 +674,11 @@ impl HostObject for XmlReaderObject {
                 ex.charge(v.len() as u64 / 64)?;
                 text(&v)
             }
-            "HasValue" => Ok(Value::Bool(kind == "Text")),
+            "HasValue" => Ok(Value::Bool(matches!(kind, "Text" | "Attribute"))),
             "HasName" => Ok(Value::Bool(matches!(
                 kind,
-                "StartElement"
+                "Attribute"
+                    | "StartElement"
                     | "EndElement"
                     | "ProcessingInstruction"
                     | "XMLDeclaration"
@@ -630,17 +722,25 @@ impl HostObject for XmlReaderObject {
         let args: &[Arg] = args;
         match name {
             "SetString" => {
-                let s = arg_str(ex, args.first())?;
+                let Value::String(s) = arg_value(ex, args.first())? else {
+                    return Err(type_mismatch(1).into());
+                };
                 reserve_units(ex, s.len(), 4)?;
                 self.open_text(s.to_string_lossy(), None)?;
             }
             "OpenFile" => self.open_file(ex, args)?,
             "OpenStream" => self.open_stream(ex, args)?,
             "Read" => return Ok(Value::Bool(self.with_state(|s| s.read(ex))?)),
+            "ReadAttribute" => {
+                return Ok(Value::Bool(self.with_state(|s| Ok(s.read_attribute()))?));
+            }
             "MoveToContent" => {
                 let ws = !matches!(arg_value(ex, args.first())?, Value::Undefined)
                     && crate::bind::arg_bool(ex, args.first())?;
                 let kind = self.with_state(|s| {
+                    if s.on_attribute() {
+                        s.read(ex)?;
+                    }
                     s.move_to_content(ex, ws)?;
                     Ok(s.node_type())
                 })?;

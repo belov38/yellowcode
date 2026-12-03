@@ -527,6 +527,11 @@ fn notify_forms(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue> {
 
 pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmValue> {
     let name = name_of(m);
+    if k == 0 && name == "ВладелецФормы" && bridge(ex)?.borrow().owner_lost {
+        let t = "ВладелецФормы: the owner of a form the client code of a command opened is not kept after that \
+                 command (not observed on 1C)";
+        return Err(CallError::Exc(stop(ex, t, false)));
+    }
     let f = vm(ex, k);
     Ok(match (name, f) {
         ("ВладелецФормы", Some(f)) => f.owner.clone(),

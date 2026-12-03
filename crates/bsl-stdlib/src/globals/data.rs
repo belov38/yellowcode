@@ -25,6 +25,12 @@ pub(super) fn register(reg: &mut Registry) {
     ] {
         global(reg, ru, en, |ex, a| {
             let v = arg_value(ex, a.first())?;
+            if let Value::Object(o) = &v
+                && bsl_vm::HostObject::type_id(o.as_ref())
+                    == bsl_vm::TypeId::of_catalog(crate::collections::types().array)
+            {
+                return Err(type_mismatch(1).into());
+            }
             let Some(b) = binary_data_bytes(&v).map(<[u8]>::to_vec) else {
                 return Ok(Value::Undefined);
             };

@@ -962,8 +962,19 @@ fn delete_with(
         posted,
         unrecord,
     };
+    let data = crate::values::refs::ref_value(&app, r)?;
+    let presentation = ex.present(&data)?.to_string_lossy();
     txn.begin();
-    let ended = match walk.delete(ex, &inst, r, &version, loading) {
+    let ended = match walk.delete(ex, &inst, r, &version, loading).and_then(|()| {
+        crate::event_log::data_event(
+            ex,
+            &app,
+            "_$Data$_.Delete",
+            inst.obj,
+            Some(data),
+            Some(presentation),
+        )
+    }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             let _ = txn.rollback(&*app);
@@ -1003,6 +1014,10 @@ pub(crate) fn set_mark(
     if is_new {
         return Err(not_selected().into());
     }
+    CallTxn::of_call(ex)
+        .ok_or_else(|| internal("a mark outside a call"))?
+        .check()
+        .map_err(|e| e.host())?;
     if modified {
         return Err(refuse(def, op, "объект модифицирован").into());
     }
@@ -1097,6 +1112,10 @@ pub(crate) fn set_mark_document(
     if inst.loading() {
         return Err(crate::write::load_mode_error().into());
     }
+    CallTxn::of_call(ex)
+        .ok_or_else(|| internal("a mark outside a call"))?
+        .check()
+        .map_err(|e| e.host())?;
     if inst.state.borrow().modified.get() {
         return Err(refuse(def, op, "объект модифицирован").into());
     }

@@ -388,12 +388,14 @@ impl<'p> Gen<'p> {
                 vec![
                     Task::Op(Op::SetMember(sym)),
                     Task::Expr(value),
+                    Task::Op(Op::CheckMember(sym)),
                     Task::Expr(object),
                 ]
             }
             Place::Index { object, index } => vec![
                 Task::Op(Op::SetIndex),
                 Task::Expr(value),
+                Task::Op(Op::CheckIndex),
                 Task::Expr(index),
                 Task::Expr(object),
             ],
@@ -447,7 +449,7 @@ impl<'p> Gen<'p> {
         self.run(vec![
             Task::Op(store),
             Task::Op(Op::StoreLocal(bound)),
-            Task::Op(Op::Pos),
+            Task::Op(Op::ForBound),
             Task::Expr(to),
             Task::Expr(from),
         ]);

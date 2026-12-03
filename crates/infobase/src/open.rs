@@ -10,7 +10,7 @@ use crate::seed::seed;
 use crate::store1cd::Store1cd;
 use ibschema::dbnames::DbNames;
 use ibschema::logical::LogicalSchema;
-use ibschema::rules::{self, RulesOptions};
+use ibschema::rules::{self, Built, RulesOptions};
 use ibschema::storage::{StorageMap, TableId};
 use ibschema::store::{Store, WriterGate};
 use mdconf::ConfigurationExt;
@@ -31,6 +31,21 @@ const MIN_WRITABLE_COMPAT: u32 = 80311;
 
 const PINNED_WHY: &str =
     "the object of a pinned table that differs from the rules is read only as a whole";
+
+const ACCOUNTING_READ_ONLY_WHY: &str = "the accounting register has tables in a form the rules do not build (a \
+     shortened totals key, EDHash or a NOT NULL ext dimension value): read only as a whole";
+
+fn read_only_objects(built: &Built, actual: &LogicalSchema, map: &StorageMap) -> Vec<TableId> {
+    let names = crate::config::read_only_tables(built, actual);
+    built
+        .objects
+        .iter()
+        .filter(|o| o.tables.iter().any(|t| names.contains(&t.logical)))
+        .flat_map(|o| o.tables.iter())
+        .filter(|t| !t.logical.contains('.'))
+        .filter_map(|t| map.table_by_name(&t.logical))
+        .collect()
+}
 
 const EXTENSIONS_WHY: &str = "extensions";
 
@@ -422,6 +437,7 @@ impl Infobase {
         let mut write_refusal = None;
         let mut pinned = Vec::new();
         let mut closed = Vec::new();
+        let mut read_only = Vec::new();
         let kept_schema = MaybeCharged::Legacy(Arc::clone(&schema));
         let main_schema = Arc::clone(&schema);
         let mut composable = false;
@@ -466,6 +482,7 @@ impl Infobase {
                             raw.db(),
                         )?;
                     }
+                    read_only = read_only_objects(&built, &actual, &map);
                     composable = diff.is_empty() && built.skipped.is_empty();
                     if !diff.is_empty() {
                         if !pinned_open {
@@ -597,7 +614,8 @@ impl Infobase {
             )?
             .refusing_writes(&unobserved, EXTENSIONS_UNOBSERVED_WHY)
             .refusing_writes(&refused, EXTENSIONS_WHY)
-            .refusing_writes(&closed, PINNED_WHY),
+            .refusing_writes(&closed, PINNED_WHY)
+            .refusing_writes(&read_only, ACCOUNTING_READ_ONLY_WHY),
         );
         let map = Arc::clone(store.map());
         Ok(Infobase {
@@ -704,6 +722,7 @@ impl Infobase {
         let mut composable = false;
 
         let mut write_refusal = None;
+        let mut read_only = Vec::new();
         let plain_map = |grow: &dyn Fn(u64, bool) -> Result<()>| -> Result<StorageMap> {
             grow(model::PER_MAP_BYTE.saturating_mul(schema_len), true)?;
             Ok(StorageMap::from_schema(Arc::clone(&schema))?)
@@ -757,6 +776,7 @@ impl Infobase {
                     } else {
                         return Err(Error::SchemaMismatch(diff));
                     };
+                    read_only = read_only_objects(&built, &schema, &map);
                     composable = diff.is_empty() && built.skipped.is_empty();
                     if !diff.is_empty() {
                         write_refusal
@@ -901,7 +921,8 @@ impl Infobase {
                 write_refusal.clone(),
                 &moved,
             )?
-            .refusing_writes(&moved, EXTENSIONS_WHY),
+            .refusing_writes(&moved, EXTENSIONS_WHY)
+            .refusing_writes(&read_only, ACCOUNTING_READ_ONLY_WHY),
         );
         let map = Arc::clone(store.map());
         lease.shrink(readers).map_err(memory)?;

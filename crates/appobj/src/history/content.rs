@@ -53,6 +53,7 @@ pub(crate) struct Header {
     pub utc_ticks: u64,
     pub txn: [u8; 16],
     pub changed_by_extension: bool,
+    pub no_tail: bool,
 }
 
 fn varint(out: &mut Vec<u8>, mut n: u64) {
@@ -94,7 +95,9 @@ fn header(h: &Header) -> Vec<u8> {
     if h.changed_by_extension {
         number(&mut out, 11, 1);
     }
-    number(&mut out, 14, 0);
+    if !h.no_tail {
+        number(&mut out, 14, 0);
+    }
     out
 }
 
@@ -325,12 +328,13 @@ pub(crate) fn queued(content: &[u8]) -> Result<Queued<'_>, &'static str> {
     if node != Some(empty_node.as_slice()) {
         return Err("узел в строке очереди");
     }
+    let change = parts(tail)?.change;
+    let tail_of_header = tail_of_header.or((change == Change::Deleted).then_some(()));
     let (Some(Some(version)), Some(Some(user)), Some(utc_ticks), Some(Some(txn)), Some(())) =
         (version, user, ticks, txn, tail_of_header)
     else {
         return Err("заголовок строки очереди неполон");
     };
-    let change = parts(tail)?.change;
     Ok(Queued {
         version,
         user,

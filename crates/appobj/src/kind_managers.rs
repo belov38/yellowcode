@@ -128,7 +128,75 @@ impl KindManager {
     }
 }
 
+struct SessionKindManager {
+    app: std::sync::Weak<Application>,
+    spec: &'static Spec,
+    ty: TypeIdx,
+}
+
+impl bsl_vm::SessionObject for SessionKindManager {
+    fn retained_memory(&self, _: &mut dyn bsl_vm::RetainedMemory) -> Result<(), bsl_vm::Exception> {
+        Ok(())
+    }
+    fn create(
+        &self,
+        ex: &mut Execution,
+        _: &mut bsl_vm::SessionImports,
+    ) -> Result<Value, bsl_vm::Exception> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(ex.error(HostError::not_implemented(
+                self.spec.manager,
+                "менеджер закрытого приложения",
+            )));
+        };
+        Ok(Value::Object(Rc::new(KindManager {
+            app,
+            spec: self.spec,
+            ty: self.ty,
+        })))
+    }
+    fn fill(
+        &self,
+        ex: &mut Execution,
+        _: &Value,
+        children: Vec<Value>,
+    ) -> Result<(), bsl_vm::Exception> {
+        if children.is_empty() {
+            Ok(())
+        } else {
+            Err(ex.out_of_memory())
+        }
+    }
+    fn clear(&self, _: &Value) {}
+    fn restore_bytes(&self, _: usize) -> u64 {
+        bsl_stdlib::collections::retained_rc_size::<KindManager>()
+    }
+}
+
 impl HostObject for KindManager {
+    fn session_edges(&self, _: &mut dyn bsl_vm::SessionEdges) -> bool {
+        true
+    }
+    fn session_transfer_supported(&self) -> bool {
+        true
+    }
+    fn retained_memory(
+        &self,
+        _: &mut dyn bsl_vm::RetainedMemory,
+    ) -> Result<bool, bsl_vm::Exception> {
+        Ok(true)
+    }
+    fn session_transfer(
+        &self,
+        out: &mut dyn bsl_vm::SessionExport,
+    ) -> Result<Option<Box<dyn bsl_vm::SessionObject>>, bsl_vm::Exception> {
+        out.reserve(std::mem::size_of::<SessionKindManager>() as u64)?;
+        Ok(Some(Box::new(SessionKindManager {
+            app: Arc::downgrade(&self.app),
+            spec: self.spec,
+            ty: self.ty,
+        })))
+    }
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.ty)
     }

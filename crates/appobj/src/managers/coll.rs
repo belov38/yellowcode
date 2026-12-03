@@ -69,6 +69,29 @@ impl CollMgr {
 }
 
 impl HostObject for CollMgr {
+    fn session_edges(&self, _: &mut dyn bsl_vm::SessionEdges) -> bool {
+        true
+    }
+    fn session_transfer_supported(&self) -> bool {
+        true
+    }
+    fn retained_memory(
+        &self,
+        _: &mut dyn bsl_vm::RetainedMemory,
+    ) -> Result<bool, bsl_vm::Exception> {
+        Ok(true)
+    }
+    fn session_transfer(
+        &self,
+        out: &mut dyn bsl_vm::SessionExport,
+    ) -> Result<Option<Box<dyn bsl_vm::SessionObject>>, bsl_vm::Exception> {
+        super::SessionMgr::export(
+            &self.app,
+            super::MgrKey::Collection(self.kind),
+            bsl_stdlib::collections::retained_rc_size::<Self>(),
+            out,
+        )
+    }
     fn type_id(&self) -> TypeId {
         self.ty
     }
@@ -107,6 +130,9 @@ impl HostObject for CollMgr {
             }
             ("УдалитьРегистрациюИзменений", ObjKind::ExchangePlan) => {
                 return crate::changes::manager_call(ex, &self.app, false, args);
+            }
+            ("ИзменениеЗарегистрировано", ObjKind::ExchangePlan) => {
+                return crate::changes::registered_call(ex, &self.app, args);
             }
             ("СоздатьЗаписьСообщения", ObjKind::ExchangePlan) => {
                 return crate::exchange_msg::create_writer(&self.app);

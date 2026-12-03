@@ -2,16 +2,24 @@ use crate::model::{Posting, RecordsDeletion, RecordsWriting};
 use crate::objects::ObjectInstance;
 use crate::values::refs::RefValue;
 use bsl_vm::{CallResult, Execution, HostError, Value};
+use platform_catalog::messages::Lang;
 use std::rc::Rc;
 
 fn refuse(inst: &ObjectInstance, what: &str) -> bsl_vm::CallError {
     HostError::not_implemented(&inst.type_name(), &format!("Записать: {what}")).into()
 }
 
+pub(crate) fn posting_disabled() -> HostError {
+    HostError::text(
+        &crate::errors::render(crate::errors::keys::DOC_POSTING_DISABLED, &[], Lang::Ru),
+        &crate::errors::render(crate::errors::keys::DOC_POSTING_DISABLED, &[], Lang::En),
+    )
+}
+
 pub(crate) fn check(inst: &ObjectInstance, posted: bool, marked: bool) -> CallResult<()> {
     let def = inst.app.model().obj(inst.obj);
     if def.behavior.posting == Posting::Deny {
-        return Err(refuse(inst, "проведение документа с запретом проведения"));
+        return Err(posting_disabled().into());
     }
     if marked {
         return Err(refuse(inst, "проведение помеченного на удаление"));
@@ -131,7 +139,7 @@ pub(crate) fn unpost_check(inst: &ObjectInstance, posted: bool, marked: bool) ->
     let def = inst.app.model().obj(inst.obj);
     let refuse = |what: &str| refuse_in(inst, "Записать", what);
     if def.behavior.posting == Posting::Deny {
-        return Err(refuse("отмена проведения документа с запретом проведения"));
+        return Err(posting_disabled().into());
     }
     if inst.state.borrow().is_new {
         return Err(refuse("отмена проведения нового документа"));

@@ -217,12 +217,15 @@ fn new_entry(ty: &'static str, text: &str) -> Rc<Props> {
             ("Расшифровка", Some(Value::Undefined), Takes::Any),
             ("ПриоритетЦвета", Some(Value::Bool(false)), Takes::Same),
             ("Цвет", None, Takes::Of("Цвет")),
+            ("Значение", None, Takes::Any),
         ]
     } else {
         vec![
             ("Текст", Some(Value::from(text)), Takes::Same),
             ("ФорматЗначенийВПодписях", None, Takes::Of("Строка")),
             ("Цвет", None, Takes::Of("Цвет")),
+            ("Значение", None, Takes::Any),
+            ("Расшифровка", None, Takes::Any),
         ]
     };
     Props::new(ty, ty, slots, Vec::new())
@@ -335,6 +338,7 @@ struct State {
     values: RefCell<Vec<ChartCell>>,
     edit_mode: RefCell<Value>,
     refresh: Cell<bool>,
+    chart_type: RefCell<Option<Value>>,
     demo: Cell<bool>,
 }
 
@@ -430,6 +434,7 @@ pub(crate) fn new_chart() -> Value {
         values: RefCell::new(Vec::new()),
         edit_mode: RefCell::new(enum_value("РежимРедактированияЗначенийДиаграммы", "Авто")),
         refresh: Cell::new(true),
+        chart_type: RefCell::new(None),
         demo: Cell::new(true),
     });
     Value::Object(Rc::new(Chart { st }) as ObjRef)
@@ -458,6 +463,10 @@ impl HostObject for Chart {
                 st.edit_mode.borrow().clone()
             }
             "Обновление" => Value::Bool(st.refresh.get()),
+            "ТипДиаграммы" => match st.chart_type.borrow().clone() {
+                Some(v) => v,
+                None => return Err(refuse(CHART, "ТипДиаграммы").into()),
+            },
             name => return Err(refuse(CHART, name).into()),
         })
     }
@@ -469,6 +478,11 @@ impl HostObject for Chart {
                 *self.st.edit_mode.borrow_mut() = v
             }
             ("Обновление", Value::Bool(b)) => self.st.refresh.set(b),
+            ("ТипДиаграммы", v)
+                if v.type_id() == Value::type_id(&enum_value("ТипДиаграммы", "Гистограмма")) =>
+            {
+                *self.st.chart_type.borrow_mut() = Some(v)
+            }
             (name, _) => return Err(refuse(CHART, name).into()),
         }
         Ok(())

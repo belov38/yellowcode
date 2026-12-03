@@ -1,4 +1,3 @@
-mod admission;
 mod call;
 mod presentation;
 pub use call::CallQueryProvider;

@@ -274,6 +274,25 @@ fn default_of(ex: &mut Execution, types: &Value) -> Result<Value, CallError> {
     )?)
 }
 
+impl ServerFormObject {
+    fn path_to_value(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+        head: &str,
+        rest: &str,
+    ) -> CallResult<Value> {
+        let mut v = self.attribute(head).ok_or_else(|| no_attribute(name))?;
+        for step in rest.split('.') {
+            v = ex.get_member(&v, step).map_err(|_| no_attribute(name))?;
+        }
+        if data::is_form_data(&v) {
+            return Err(HostError::not_implemented("РеквизитФормыВЗначение", name).into());
+        }
+        Ok(v)
+    }
+}
+
 fn no_attribute(name: &str) -> CallError {
     HostError::text(
         &format!("Реквизит формы не найден ({name})"),
@@ -365,6 +384,9 @@ impl HostObject for ServerFormObject {
             }
             "РеквизитФормыВЗначение" => {
                 let name = args::text(ex, args, 0)?;
+                if let Some((head, rest)) = name.split_once('.') {
+                    return self.path_to_value(ex, &name, head, rest);
+                }
                 let v = self.attribute(&name).ok_or_else(|| no_attribute(&name))?;
                 match data::from_form(ex, &v)? {
                     Some(v) => Ok(v),

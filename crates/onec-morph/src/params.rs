@@ -31,12 +31,18 @@ pub enum Kind {
     Ordinal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gender {
+    Masculine,
+    Feminine,
+}
+
 #[derive(Debug, Default)]
 pub struct Params {
     pub case: Option<usize>,
     pub presentation: Option<Presentation>,
     pub kind: Option<Kind>,
-    pub gender: bool,
+    pub gender: Option<Gender>,
     pub locale: bool,
 }
 
@@ -81,10 +87,13 @@ pub fn parse(s: Option<&str>) -> Result<Params, Error> {
                     _ => return Err(unsupported("ЧС")),
                 });
             }
-            "ПЛ" | "GN" => match v {
-                "Мужской" | "Masculine" | "Женский" | "Feminine" => p.gender = true,
-                _ => return Err(unsupported("ПЛ")),
-            },
+            "ПЛ" | "GN" => {
+                p.gender = Some(match v {
+                    "Мужской" | "Masculine" => Gender::Masculine,
+                    "Женский" | "Feminine" => Gender::Feminine,
+                    _ => return Err(unsupported("ПЛ")),
+                });
+            }
             "Л" | "L" => match v {
                 "ru_RU" => p.locale = true,
                 "" | "en_US" => return Err(unsupported("Л")),

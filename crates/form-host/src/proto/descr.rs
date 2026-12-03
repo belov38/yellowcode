@@ -22,6 +22,13 @@ const CATALOG_M12: &str = UUID;
 const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 const DATA_VERSION_ID: &str = "0:d76ce62e-8a83-411b-a657-26aefb7346c8";
 pub(crate) const SOURCE_LINE_ID: &str = "0:ea567876-4490-492c-9f16-52943bd0db4c";
+const RECORD_TYPE: &str = "5a49abd5-936d-4f46-8499-9cb204efe378";
+const COMPARISON_TYPE: &str = "b1b064f3-ae38-49bf-8c6d-390c65fd94af";
+const RECORD_KEY: &str = "60ea359f-3a6e-48bb-8e71-d2a457572918";
+const FILTER_ITEM: &str = "49010936-bd5c-494c-b1e0-b2d01c5424f1";
+const SOURCE_RECORD_KEY_ID: &str = "0:bb84ad53-8e32-47c9-a4b1-b979acdc342b";
+pub(crate) const RECORD_SET_LINE: &str = "-4";
+const SECTION_LINE: &str = "-2";
 
 #[derive(Default)]
 pub(crate) struct FieldType {
@@ -97,7 +104,7 @@ pub(crate) struct Structure {
 pub(crate) struct Collection {
     pub(crate) name: String,
     pub(crate) item: String,
-    pub(crate) line_no: bool,
+    pub(crate) line_no: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -407,7 +414,7 @@ fn own_fields(
         d.collections.push(Collection {
             name: name.clone(),
             item,
-            line_no: true,
+            line_no: Some(SECTION_LINE),
         });
         fields.push(Field {
             id: format!("0:{}", ts.id),
@@ -434,6 +441,7 @@ fn object_structure(
     cfg: &Configuration,
     o: &MdObject,
     path: &str,
+    movements: bool,
     d: &mut Descr,
 ) -> Result<(), DescrError> {
     let own_ref = || {
@@ -559,6 +567,9 @@ fn object_structure(
                 false,
                 FieldType::of(&[BOOLEAN]),
             ));
+            if movements {
+                fields.push(register_records(cfg, o, path, &own_ref()?, d)?);
+            }
             fields.extend(own_fields(cfg, o, path, 9, d)?);
             fields.push(data_version());
         }
@@ -592,6 +603,233 @@ fn object_structure(
         fields,
     });
     Ok(())
+}
+
+fn register_records(
+    cfg: &Configuration,
+    o: &MdObject,
+    path: &str,
+    doc_ref: &FieldType,
+    d: &mut Descr,
+) -> Result<Field, DescrError> {
+    let doc_ids: Vec<&str> = doc_ref.ids.iter().map(String::as_str).collect();
+    let set_path = format!("{path}.RegisterRecords");
+    let mut sets = Vec::new();
+    let names = match o.prop("RegisterRecords") {
+        Some(Value::RefList(l)) => l.iter().map(|r| r.name.clone()).collect(),
+        _ => Vec::new(),
+    };
+    for full in names {
+        let unknown = || DescrError::Unobserved(format!("the record set of {full}"));
+        let (kind, name) = full.split_once('.').ok_or_else(unknown)?;
+        let kind = match kind {
+            "AccumulationRegister" => MdKind::AccumulationRegister,
+            "InformationRegister" => MdKind::InformationRegister,
+            _ => return Err(unknown()),
+        };
+        let r = cfg.find(kind, name).ok_or_else(unknown)?;
+        let mut items = vec![
+            std_field(
+                RECORD_SET_LINE,
+                "LineNumber",
+                "НомерСтроки",
+                false,
+                FieldType::number(9, 0, true),
+            ),
+            std_field(
+                "-3",
+                "Recorder",
+                "Регистратор",
+                false,
+                FieldType::of(&doc_ids),
+            ),
+            std_field(
+                "-5",
+                "Active",
+                "Активность",
+                false,
+                FieldType::of(&[BOOLEAN]),
+            ),
+        ];
+        match (
+            kind,
+            text_prop(r, "RegisterType"),
+            text_prop(r, "InformationRegisterPeriodicity"),
+        ) {
+            (MdKind::AccumulationRegister, Some("Balance"), _) => {
+                items.push(std_field(
+                    "-2",
+                    "Period",
+                    "Период",
+                    false,
+                    FieldType::of(&[DATE]),
+                ));
+                items.push(std_field(
+                    "-9",
+                    "RecordType",
+                    "ВидДвижения",
+                    false,
+                    FieldType::of(&[RECORD_TYPE]),
+                ));
+            }
+            (MdKind::InformationRegister, _, Some("Day")) => items.push(std_field(
+                "-2",
+                "Period",
+                "Период",
+                false,
+                FieldType {
+                    date: Some(DateFractions::Date),
+                    ..FieldType::of(&[DATE])
+                },
+            )),
+            _ => return Err(unknown()),
+        }
+        for tag in [ChildTag::Dimension, ChildTag::Resource, ChildTag::Attribute] {
+            for c in r.children.iter().filter(|c| c.tag == tag) {
+                let t = c.type_desc().ok_or_else(|| {
+                    DescrError::Unobserved(format!("the field {} of {full} without a type", c.name))
+                })?;
+                items.push(Field {
+                    id: format!("0:{}", c.id),
+                    name: Some(c.name.clone()),
+                    name_ru: None,
+                    read_only: false,
+                    ty: FieldKind::Value(type_of(cfg, t)?),
+                });
+            }
+        }
+        items.push(std_field(
+            SOURCE_LINE_ID,
+            "SourceLineNumber",
+            "ИсходныйНомерСтроки",
+            true,
+            FieldType::number(0, 0, false),
+        ));
+        let set = format!("{set_path}.{name}");
+        let filter = format!("{set}.Filter");
+        let recorder = format!("{filter}.Recorder");
+        let mut value_ids = vec![VALUE_LIST];
+        value_ids.extend(doc_ids.iter().copied());
+        let item = |id: &str, en: &str, ru: &str, read_only: bool, ty: FieldType| {
+            std_field(&format!("{id}:{FILTER_ITEM}"), en, ru, read_only, ty)
+        };
+        d.structures.push(Structure {
+            name: recorder.clone(),
+            fields: vec![
+                std_field("-2", "Value", "Значение", false, FieldType::of(&value_ids)),
+                std_field(
+                    "-3",
+                    "Use",
+                    "Использование",
+                    false,
+                    FieldType::of(&[BOOLEAN]),
+                ),
+                std_field(
+                    "-4",
+                    "ValueFrom",
+                    "ЗначениеС",
+                    false,
+                    FieldType::of(&doc_ids),
+                ),
+                std_field(
+                    "-5",
+                    "ValueTo",
+                    "ЗначениеПо",
+                    false,
+                    FieldType::of(&doc_ids),
+                ),
+                std_field(
+                    "-6",
+                    "ComparisonType",
+                    "ВидСравнения",
+                    false,
+                    FieldType::of(&[COMPARISON_TYPE]),
+                ),
+            ],
+        });
+        d.structures.push(Structure {
+            name: format!("{filter}.item"),
+            fields: vec![
+                item(
+                    "-3",
+                    "Use",
+                    "Использование",
+                    false,
+                    FieldType::of(&[BOOLEAN]),
+                ),
+                item("-7", "Name", "Имя", true, FieldType::string(0)),
+                item(
+                    "-6",
+                    "ComparisonType",
+                    "ВидСравнения",
+                    false,
+                    FieldType::of(&[COMPARISON_TYPE]),
+                ),
+                item("-2", "Value", "Значение", false, FieldType::default()),
+                item("-4", "ValueFrom", "ЗначениеС", false, FieldType::default()),
+                item("-5", "ValueTo", "ЗначениеПо", false, FieldType::default()),
+                std_field(
+                    SOURCE_RECORD_KEY_ID,
+                    "SourceRecordKey",
+                    "ИсходныйКлючЗаписи",
+                    true,
+                    FieldType::of(&[RECORD_KEY]),
+                ),
+            ],
+        });
+        d.structures.push(Structure {
+            name: format!("{set}.item"),
+            fields: items,
+        });
+        d.structures.push(Structure {
+            name: filter.clone(),
+            fields: vec![Field {
+                id: "-3".into(),
+                name: Some("Recorder".into()),
+                name_ru: Some("Регистратор".into()),
+                read_only: false,
+                ty: FieldKind::Object(recorder),
+            }],
+        });
+        d.collections.push(Collection {
+            name: filter.clone(),
+            item: format!("{filter}.item"),
+            line_no: None,
+        });
+        d.structures.push(Structure {
+            name: set.clone(),
+            fields: vec![Field {
+                id: "-60001".into(),
+                name: Some("Filter".into()),
+                name_ru: Some("Отбор".into()),
+                read_only: true,
+                ty: FieldKind::Object(filter),
+            }],
+        });
+        d.collections.push(Collection {
+            name: set.clone(),
+            item: format!("{set}.item"),
+            line_no: Some(RECORD_SET_LINE),
+        });
+        sets.push(Field {
+            id: format!("0:{}", r.id),
+            name: Some(name.to_string()),
+            name_ru: None,
+            read_only: false,
+            ty: FieldKind::Object(set),
+        });
+    }
+    d.structures.push(Structure {
+        name: set_path.clone(),
+        fields: sets,
+    });
+    Ok(Field {
+        id: "-8".into(),
+        name: Some("RegisterRecords".into()),
+        name_ru: Some("Движения".into()),
+        read_only: true,
+        ty: FieldKind::Object(set_path),
+    })
 }
 
 fn object_of<'a>(cfg: &'a Configuration, qname: &str) -> Option<&'a MdObject> {
@@ -649,7 +887,7 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
             "a generated form of kind {kind}"
         )));
     }
-    object_structure(cfg, o, "root.Объект", &mut d)?;
+    object_structure(cfg, o, "root.Объект", false, &mut d)?;
     root.push(Field {
         id: "1".into(),
         name: Some("Объект".into()),
@@ -679,7 +917,8 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
         let ty = match a.ty.types.as_slice() {
             [t] if object_of(cfg, t).is_some() => {
                 let o = object_of(cfg, t).ok_or(DescrError::UnknownForm)?;
-                object_structure(cfg, o, &path, &mut d)?;
+                let movements = text.contains(&format!("<DataPath>{}.RegisterRecords", a.name));
+                object_structure(cfg, o, &path, movements, &mut d)?;
                 FieldKind::Object(path)
             }
             [t] if t == "v8:ValueTable" || t == "v8:ValueTree" => {
@@ -705,7 +944,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 let c = Collection {
                     name: path.clone(),
                     item,
-                    line_no: false,
+                    line_no: None,
                 };
                 if t == "v8:ValueTree" {
                     d.trees.push(c);
@@ -854,11 +1093,33 @@ pub(crate) fn form_xml_text(cfg: &Configuration, id: brace::Guid) -> Option<Stri
     Some(text.trim_start_matches('\u{feff}').to_string())
 }
 
+fn collection(out: &mut String, c: &Collection) {
+    let mut a = vec![
+        ("name", c.name.as_str()),
+        ("maxCount", "-1"),
+        ("itemType", c.item.as_str()),
+    ];
+    if let Some(id) = c.line_no {
+        a.push(("lineNoFieldId", id));
+    }
+    leaf(out, "uo:collection", &a, "");
+}
+
 fn render(d: &Descr, editable: bool) -> String {
     let mut out = String::new();
     response_open(&mut out);
     out.push_str(&format!("<descr xmlns:uo=\"{NS_UO}\">"));
+    let paired = |name: &str| d.collections.iter().find(|c| c.name == name);
     for s in &d.structures {
+        let pair = paired(&s.name);
+        if pair.is_some() {
+            open(
+                &mut out,
+                "uo:structureAndCollection",
+                &[("name", &s.name)],
+                false,
+            );
+        }
         open(&mut out, "uo:structure", &[("name", &s.name)], false);
         for f in &s.fields {
             let mut attrs: Vec<(&str, &str)> = vec![("id", &f.id)];
@@ -887,17 +1148,15 @@ fn render(d: &Descr, editable: bool) -> String {
             end(&mut out, "uo:field");
         }
         end(&mut out, "uo:structure");
+        if let Some(c) = pair {
+            collection(&mut out, c);
+            end(&mut out, "uo:structureAndCollection");
+        }
     }
     for c in &d.collections {
-        let mut a = vec![
-            ("name", c.name.as_str()),
-            ("maxCount", "-1"),
-            ("itemType", c.item.as_str()),
-        ];
-        if c.line_no {
-            a.push(("lineNoFieldId", "-2"));
+        if !d.structures.iter().any(|s| s.name == c.name) {
+            collection(&mut out, c);
         }
-        leaf(&mut out, "uo:collection", &a, "");
     }
     for c in &d.trees {
         leaf(

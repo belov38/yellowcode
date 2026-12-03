@@ -7,6 +7,7 @@ use serde_json::{Map, Value as J, json};
 use crate::proto::wire::InprocWire;
 use crate::scenario::{Action, Scenario};
 
+pub mod clock;
 mod link;
 mod observe;
 
@@ -52,6 +53,12 @@ impl Window {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Platform {
+    Reread,
+    Mark(bool),
+}
+
 struct Side<'a> {
     r: &'a Replica,
     forms: Option<yellowcode_core::remote::live::LiveForms>,
@@ -61,6 +68,8 @@ struct Side<'a> {
     pub(crate) home_errors: Vec<String>,
     pending_error: Option<Window>,
     focus: Option<(usize, String)>,
+    platform: Option<(usize, Platform)>,
+    blind: Option<usize>,
     answers: Vec<String>,
     later_questions: Vec<Window>,
     row_ids: bool,
@@ -123,29 +132,57 @@ fn answers_of(a: &Action) -> Vec<String> {
         },
         "close_all" => {
             let n = a.answer.unwrap_or(0) + 1;
-            vec![n.to_string(); a.max.unwrap_or(8) as usize]
+            vec![format!("close_all:{n}"); a.max.unwrap_or(8) as usize]
         }
         _ => Vec::new(),
     }
 }
 
 fn question_window(text: &str, title: &str, buttons: &[String]) -> Window {
+    dialog_window("MessageBox", Some(text), title, buttons)
+}
+
+fn choice_window(title: &str, buttons: &[String]) -> Window {
+    dialog_window("ValueListChoice", None, title, buttons)
+}
+
+fn asked_window(kind: &str, text: &str, title: &str, buttons: &[String]) -> Window {
+    if is_choice(kind) {
+        choice_window(title, buttons)
+    } else {
+        question_window(text, title, buttons)
+    }
+}
+
+fn is_choice(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ВыбратьЭлемент" | "ВыбратьЭлементАсинх" | "ПоказатьВыборЭлемента"
+    )
+}
+
+const BLIND: &str = "exception: Недоступный пользователю элемент управления не может выполнять интерактивные действия.";
+
+fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]) -> Window {
     let title = if title.is_empty() {
         ERROR_CAPTION
     } else {
         title
     };
-    let mut items = vec![
-        json!({"d": 5, "enabled": true, "kind": "Надпись", "name": "Message", "readonly": true,
-        "t": "decoration", "title": text.replace("\r\n", " ").replace('\n', " "), "visible": true}),
-    ];
+    let mut items: Vec<J> = text
+        .map(|text| {
+            json!({"d": 5, "enabled": true, "kind": "Надпись", "name": "Message", "readonly": true,
+            "t": "decoration", "title": text.replace("\r\n", " ").replace('\n', " "), "visible": true})
+        })
+        .into_iter()
+        .collect();
     for (i, b) in buttons.iter().enumerate() {
         items.push(
             json!({"check": false, "d": 3, "enabled": true, "kind": "Обычная кнопка",
             "name": format!("Button{i}"), "t": "button", "title": b, "visible": true}),
         );
     }
-    let f = json!({"name": "MessageBox", "title": title, "blocked": false, "current": "Button0", "enabled": true,
+    let f = json!({"name": name, "title": title, "blocked": false, "current": "Button0", "enabled": true,
         "modified": false, "readonly": false, "items": items});
     Window {
         caption: title.to_string(),
@@ -156,7 +193,7 @@ fn question_window(text: &str, title: &str, buttons: &[String]) -> Window {
         error: None,
         modal: false,
         question: true,
-        name: "MessageBox".into(),
+        name: name.into(),
     }
 }
 
@@ -260,6 +297,8 @@ impl<'a> Side<'a> {
             home_errors: Vec::new(),
             pending_error: None,
             focus: None,
+            platform: None,
+            blind: None,
             answers: Vec::new(),
             later_questions: Vec::new(),
             row_ids: false,
@@ -319,7 +358,12 @@ impl<'a> Side<'a> {
             Some(s) if !refs.is_empty() => s.presentations(&refs).ok(),
             _ => None,
         };
-        let mut form = observe::form(&self.r.app, &view, pres.as_ref());
+        let mut form = observe::form(&self.r.app, &view, pres.as_ref(), self.row_ids);
+        if self.blind == Some(k) {
+            let blocked = json!({"blocked": true, "current": null, "enabled": null, "items": [], "modified": null,
+                "name": form["name"].clone(), "readonly": null, "title": form["title"].clone()});
+            return (vec![blocked], messages_of(&view));
+        }
         if let Some((f, item)) = &self.focus
             && *f == k
             && let Some(o) = form.as_object_mut()
@@ -400,10 +444,34 @@ impl<'a> Side<'a> {
         self.opened.first().is_some_and(|w| w.question)
     }
 
+    fn blind_failure(&mut self, k: usize) -> String {
+        let title = match self.opened.iter().position(|w| w.live == Some(k)) {
+            Some(at) => {
+                let w = self.opened.remove(at);
+                let (forms, _) = self.form_json(&w);
+                self.opened.insert(at, w);
+                forms
+                    .first()
+                    .and_then(|f| f["title"].as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            None => String::new(),
+        };
+        format!("{BLIND} ({title})")
+    }
+
     fn close_window(&mut self, at: usize) {
         let w = self.opened.remove(at);
         if self.focus.as_ref().is_some_and(|(k, _)| Some(*k) == w.live) {
             self.focus = None;
+        }
+        if self
+            .platform
+            .as_ref()
+            .is_some_and(|(k, _)| Some(*k) == w.live)
+        {
+            self.platform = None;
         }
         if let (Some(k), Some(f)) = (w.live, self.forms.as_mut()) {
             f.close(k);
@@ -411,6 +479,9 @@ impl<'a> Side<'a> {
     }
 
     fn act(&mut self, a: &Action) -> Result<(), String> {
+        if let Some(k) = self.blind {
+            return Err(self.blind_failure(k));
+        }
         match a.kind.as_str() {
             "open" => {
                 let target = match (a.link.as_deref(), a.form.as_deref()) {
@@ -451,6 +522,7 @@ impl<'a> Side<'a> {
                     return Err("no question to answer".into());
                 }
                 self.opened.remove(0);
+                self.answer_platform(answers_of(a).first())?;
                 if !self.later_questions.is_empty() {
                     let next = self.later_questions.remove(0);
                     self.opened.insert(0, next);
@@ -468,12 +540,31 @@ impl<'a> Side<'a> {
                 Ok(())
             }
             "close_all" => {
+                if self.opened.first().is_some_and(|w| w.question) {
+                    self.answer_platform(answers_of(a).first())?;
+                }
                 self.later_questions.clear();
                 let max = a.max.unwrap_or(8) as usize;
+                let mut at = 0;
                 for _ in 0..self.opened.len().min(max) {
-                    self.close_window(0);
+                    let held = match (
+                        self.opened.get(at).and_then(|w| w.live),
+                        self.forms.as_ref(),
+                    ) {
+                        (Some(k), Some(f)) => f.text_left(k),
+                        _ => false,
+                    };
+                    if held {
+                        at += 1;
+                    } else if at < self.opened.len() {
+                        self.close_window(at);
+                    }
                 }
-                Ok(())
+                if at == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("windows left after {max}"))
+                }
             }
             "click" => self.click(a),
             "set" => {
@@ -488,6 +579,7 @@ impl<'a> Side<'a> {
                 };
                 self.change(a, &change)
             }
+            "pick" => self.pick(a),
             "clear" => self.change(a, &FieldChange::Clear),
             "check" => self.change(a, &FieldChange::Toggle),
             "activate_item" => self.activate_item(a),
@@ -498,6 +590,43 @@ impl<'a> Side<'a> {
                 "the action {other} is not implemented in the replica"
             )),
         }
+    }
+
+    fn create_based_on(&mut self, k: usize, target: &str) -> Result<(), String> {
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let view = forms.view(k).ok_or("the form is closed")?;
+        let object = view
+            .attributes
+            .iter()
+            .find(|a| a.main && matches!(a.value, onec_client::AttrValue::Object { .. }))
+            .ok_or("the creation on the basis from a form without an object (a list) is not implemented in the replica")?;
+        let reference = Some(object)
+            .and_then(|a| match &a.value {
+                onec_client::AttrValue::Object { fields, .. } => {
+                    fields
+                        .iter()
+                        .find_map(|(f, c)| match (f.name.as_deref(), c) {
+                            (Some("Ref"), onec_client::Cell::Value(onec_client::Value::Ref(r))) => {
+                                Some(r.clone())
+                            }
+                            _ => None,
+                        })
+                }
+                _ => None,
+            })
+            .filter(|r| !r.is_empty())
+            .ok_or("the creation on the basis of a new object is not implemented in the replica")?;
+        let target = onec_client::FormTarget::Form(format!("{target}.ФормаОбъекта"));
+        let params = [("Основание".to_string(), onec_client::Value::Ref(reference))];
+        let w = self.open_target(target, &params)?;
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(())
     }
 
     fn open_link(&mut self, link: &str) -> Result<(), String> {
@@ -533,6 +662,24 @@ impl<'a> Side<'a> {
             return Err(format!("the item {item} is no calendar field"));
         }
         Ok(it.clone())
+    }
+
+    fn answer_platform(&mut self, answer: Option<&String>) -> Result<(), String> {
+        let Some((k, act)) = self.platform.take() else {
+            return Ok(());
+        };
+        let answer = answer.map(|a| a.strip_prefix("close_all:").unwrap_or(a));
+        if !matches!(answer, Some("1" | "Да")) {
+            return Ok(());
+        }
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        match act {
+            Platform::Reread => forms.reread(k),
+            Platform::Mark(new) => forms.set_deletion_mark(k, new),
+        }
     }
 
     fn available_item(&mut self, a: &Action) -> Result<(usize, String), String> {
@@ -610,14 +757,35 @@ impl<'a> Side<'a> {
             .find(item)
             .and_then(|i| i.props.command_name.clone())
             .or_else(|| observe::auto_command(item));
-        let command = command
-            .ok_or_else(|| format!("the item {item} has no command known to the replica"))?;
+        let command = match command {
+            Some(c) => c,
+            None => {
+                if let Some(target) = crate::proto::autoitems::based_on_target(
+                    &self.r.app.model().config,
+                    &name,
+                    item,
+                ) {
+                    return self.create_based_on(k, &target);
+                }
+                return Err(format!(
+                    "the item {item} has no command known to the replica"
+                ));
+            }
+        };
         if let Some(c) = command.strip_prefix("Form.Command.") {
             let before = forms.view(k).map_or(0, |v| v.clients.len());
             forms.set_answers(std::mem::take(&mut self.answers));
             let r = forms.command(k, c);
             forms.set_answers(Vec::new());
-            let mut asked: Vec<Window> = forms
+            let adopted = forms.take_adopted();
+            for o in adopted {
+                let w = self.live_window(o.index);
+                self.opened.insert(0, w);
+            }
+            let Some(forms) = self.forms.as_mut() else {
+                return Err("the session of the client did not start".into());
+            };
+            let events: Vec<(String, String, String, Vec<String>)> = forms
                 .view(k)
                 .map(|v| {
                     v.clients
@@ -626,16 +794,27 @@ impl<'a> Side<'a> {
                         .flat_map(|c| c.events.iter())
                         .filter_map(|e| match e {
                             onec_client::ClientEvent::Dialog {
+                                kind,
                                 text,
                                 title,
                                 buttons,
                                 ..
-                            } if !buttons.is_empty() => Some(question_window(text, title, buttons)),
+                            } if !buttons.is_empty() => {
+                                Some((kind.clone(), text.clone(), title.clone(), buttons.clone()))
+                            }
                             _ => None,
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut asked = Vec::new();
+            for (kind, text, title, buttons) in events {
+                if !self.row_ids && is_choice(&kind) {
+                    self.blind = Some(k);
+                    continue;
+                }
+                asked.push(asked_window(&kind, &text, &title, &buttons));
+            }
             if !asked.is_empty() {
                 self.opened.insert(0, asked.remove(0));
             }
@@ -671,6 +850,41 @@ impl<'a> Side<'a> {
                 self.close_window(at);
                 Ok(())
             }
+            Some("SetDeletionMark") => {
+                if forms.view(k).is_some_and(|v| v.modified) {
+                    return Err(
+                        "the deletion mark of a modified form is not implemented in the replica"
+                            .into(),
+                    );
+                }
+                let (marked, shown) = forms.deletion_mark(k)?;
+                let text = if marked {
+                    format!("Снять с \"{shown}\" пометку на удаление?")
+                } else {
+                    format!("Пометить \"{shown}\" на удаление?")
+                };
+                self.opened.insert(
+                    0,
+                    question_window(&text, ERROR_CAPTION, &["Да".to_string(), "Нет".to_string()]),
+                );
+                self.platform = Some((k, Platform::Mark(!marked)));
+                Ok(())
+            }
+            Some("Reread") => {
+                if !forms.view(k).is_some_and(|v| v.modified) {
+                    return forms.reread(k);
+                }
+                self.opened.insert(
+                    0,
+                    question_window(
+                        "Данные изменены. Перечитать данные?",
+                        ERROR_CAPTION,
+                        &["Да".to_string(), "Нет".to_string()],
+                    ),
+                );
+                self.platform = Some((k, Platform::Reread));
+                Ok(())
+            }
             _ => Err(format!(
                 "the command {command} is not implemented in the replica"
             )),
@@ -691,6 +905,24 @@ impl<'a> Side<'a> {
             .as_mut()
             .ok_or("the session of the client did not start")?;
         forms.change(k, item, change)
+    }
+
+    fn pick(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let item = a.item.as_deref().ok_or("a pick without item")?;
+        let text = a.text.as_deref().ok_or("a pick without text")?;
+        let choice = a.choice.as_deref().ok_or("a pick without choice")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        forms.pick(k, item, text, choice)
     }
 
     fn activate_item(&mut self, a: &Action) -> Result<(), String> {
@@ -745,26 +977,8 @@ impl<'a> Side<'a> {
                         ));
                     }
                 };
-                let forms = self
-                    .forms
-                    .as_mut()
-                    .ok_or("the session of the client did not start")?;
-                let view = forms.view(o.index).unwrap_or_default();
-                let name = observe::russian_name(&view);
-                let modal = observe::opening_mode(&self.r.app.model().config, &name).as_deref()
-                    == Some("LockWholeInterface");
                 self.pending_error = error;
-                Ok(Window {
-                    caption: String::new(),
-                    main: false,
-                    home: false,
-                    forms: Vec::new(),
-                    live: Some(o.index),
-                    error: None,
-                    modal,
-                    question: false,
-                    name,
-                })
+                Ok(self.live_window(o.index))
             }
             Err(e) => {
                 let text = e.to_string();
@@ -773,6 +987,28 @@ impl<'a> Side<'a> {
                 }
                 Ok(self.error_window(&text))
             }
+        }
+    }
+
+    fn live_window(&self, index: usize) -> Window {
+        let view = self
+            .forms
+            .as_ref()
+            .and_then(|f| f.view(index))
+            .unwrap_or_default();
+        let name = observe::russian_name(&view);
+        let modal = observe::opening_mode(&self.r.app.model().config, &name).as_deref()
+            == Some("LockWholeInterface");
+        Window {
+            caption: String::new(),
+            main: false,
+            home: false,
+            forms: Vec::new(),
+            live: Some(index),
+            error: None,
+            modal,
+            question: false,
+            name,
         }
     }
 
@@ -846,7 +1082,7 @@ pub fn normalize(line: &J, masks: &[J]) -> J {
 pub fn moment(line: &mut J, today: &str) {
     match line {
         J::String(s) => {
-            if !s.contains(today) {
+            if today.is_empty() || !s.contains(today) {
                 return;
             }
             let mut out = String::new();

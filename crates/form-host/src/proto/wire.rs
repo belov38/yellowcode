@@ -211,6 +211,20 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 None => refused(&req.method, &req.path),
             }
         }
+        ("POST", "/e1cib/logForm", Some("querySearchResult")) => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            match super::choice::search(app, ex, &req.body) {
+                Ok(body) => xml(200, body),
+                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: logForm?cmd=querySearchResult: {e:?}")
+                        .into_bytes(),
+                ),
+            }
+        }
         _ if FormSession::serves(&req.method, &req.path) => {
             st.forms
                 .answer(app, &mut st.lazy, &req.method, &req.path, &req.body)
@@ -231,6 +245,24 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 Err(QueryError::Request(t) | QueryError::Unobserved(t)) => text(
                     501,
                     format!("not implemented in the replica: modules/call: {t}").into_bytes(),
+                ),
+            }
+        }
+        ("POST", "/e1cib/misc", Some(cmd @ ("deleteMark" | "delete"))) => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            let r = if cmd == "deleteMark" {
+                super::call::mark_now(ex, &req.body)
+            } else {
+                super::call::mark(ex, &req.body)
+            };
+            match r {
+                Ok(body) => xml(200, body),
+                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: misc?cmd={cmd}: {e:?}").into_bytes(),
                 ),
             }
         }

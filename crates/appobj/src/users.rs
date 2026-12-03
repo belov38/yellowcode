@@ -406,6 +406,21 @@ impl HostObject for InfoBaseUser {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let Value::String(name) = key else {
+            return Err(HostError::key("bsl:IDS_RTE_NOTINDEXED").raw().into());
+        };
+        let name = name.to_string_lossy();
+        let info = catalog().type_info(self.types.user);
+        let k = catalog()
+            .find_property(self.types.user, &name)
+            .and_then(|p| info.properties.iter().position(|q| std::ptr::eq(q, p)))
+            .and_then(|k| u32::try_from(k).ok());
+        match k {
+            Some(k) => self.get(ex, MemberId(k)),
+            None => Err(crate::meta::no_field(&name).into()),
+        }
+    }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         let Some((false, ru, en)) = member_name(catalog(), self.types.user, m) else {
             return Err(internal("unknown property of an infobase user").into());

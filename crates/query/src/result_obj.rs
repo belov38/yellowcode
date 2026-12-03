@@ -191,6 +191,11 @@ impl ResultObject {
         crate::unload::unload(ex, &self.data, walk)
     }
 }
+pub(crate) fn is_result(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| o.as_any().is::<ResultObject>())
+}
+
 pub(crate) fn from_data(data: Rc<ResultData>) -> CallResult<Value> {
     Ok(Value::Object(Rc::new(ResultObject {
         ty: columns::idx("QueryResult")?,

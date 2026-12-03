@@ -111,7 +111,13 @@ impl HostObject for ServerValue {
             _ => Err(CallError::Exc(not_here(ex, &self.what, "?"))),
         }
     }
-    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        if let Some(Value::Ref(r)) = &self.value
+            && !r.is_empty()
+            && let Some(t) = presented(ex, r)
+        {
+            return Ok(Some(Str::from(t.as_str())));
+        }
         Ok(Some(Str::from(self.what.as_str())))
     }
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
@@ -158,6 +164,22 @@ fn keyed(parts: &[&[u8]]) -> [u8; 16] {
     out[..8].copy_from_slice(&a);
     out[8..].copy_from_slice(&b);
     out
+}
+
+fn presented(ex: &mut Execution, r: &onec_client::Ref) -> Option<String> {
+    let d = super::host_data(ex)?;
+    let mut b = d.bridge.borrow_mut();
+    if let Some(t) = b.run.presented(r) {
+        return Some(t.to_string());
+    }
+    let mut refs = b.run.data_refs();
+    if !refs.contains(r) {
+        refs.push(r.clone());
+    }
+    let super::Bridge { session, run, .. } = &mut *b;
+    let p = session.presentations(&refs).ok()?;
+    run.remember(&p);
+    run.presented(r).map(str::to_string)
 }
 
 fn what_of(v: &Value) -> String {

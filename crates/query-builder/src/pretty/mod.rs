@@ -133,6 +133,9 @@ impl L {
             } else {
                 self.raw(".");
                 self.raw(&part.text);
+                if part.text.is_empty() {
+                    self.raw(" ");
+                }
             }
         }
     }

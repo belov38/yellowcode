@@ -16,6 +16,7 @@ pub use sha2::{Digest, Sha256};
 pub struct FileBase {
     base: Arc<infobase::Infobase>,
     config: Arc<mdconf::Configuration>,
+    dir: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,9 +131,15 @@ impl FileBase {
         let config = base
             .configuration()
             .ok_or_else(|| "the base has no configuration".to_owned())?;
+        let dir = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent().map(Path::to_path_buf).unwrap_or_default()
+        };
         Ok(FileBase {
             base: Arc::new(base),
             config,
+            dir,
         })
     }
 
@@ -160,6 +167,27 @@ impl FileBase {
                 .with_locale(&locale)
                 .with_time_zone(&crate::remote::client_time_zone()),
         )
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn params_file(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let file = self
+            .base
+            .raw()
+            .folder_file("PARAMS", name)
+            .map_err(|e| format!("PARAMS/{name}: {e}"))?;
+        let Some(file) = file else {
+            return Ok(None);
+        };
+        if file.data.starts_with(&[0xEF, 0xBB, 0xBF]) || file.data.starts_with(b"{") {
+            return Ok(Some(file.data));
+        }
+        infobase::raw::inflate_raw(&file.data)
+            .map(Some)
+            .map_err(|e| format!("PARAMS/{name}: {e}"))
     }
 
     pub fn locale(&self) -> String {

@@ -1,7 +1,7 @@
 use super::enum_of;
 use crate::bind::{
-    arg_date, arg_number, arg_str, arg_value, global, intl_error, is_given, session_locale,
-    type_mismatch,
+    arg_date, arg_number, arg_number_or_mismatch, arg_str, arg_value, global, intl_error, is_given,
+    session_locale, type_mismatch,
 };
 use crate::collections::new_array;
 use bsl_intl::declension::{DeclError, Request, declensions_by_number};
@@ -114,7 +114,7 @@ fn format_fn(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
 }
 
 fn words_fn(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
-    let n = arg_number(ex, a.first(), 1)?;
+    let n = arg_number_or_mismatch(ex, a.first(), 1)?;
     let fmt = opt_str(ex, a.get(1))?;
     let subject = opt_str(ex, a.get(2))?;
     let loc = locale_or_err(ex)?;
@@ -197,7 +197,7 @@ fn other(mut e: HostError) -> HostError {
 
 fn declensions_fn(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
     let phrase = arg_str(ex, a.first())?;
-    let n = arg_number(ex, a.get(1), 2)?;
+    let n = arg_number_or_mismatch(ex, a.get(1), 2)?;
     let units = opt_str(ex, a.get(2))?;
     let description = opt_str(ex, a.get(3))?;
     let fmt = opt_str(ex, a.get(4))?;

@@ -386,6 +386,50 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     }
 }
 
+fn verify_access_rights(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let refused_here = |what: &str| {
+        HostError::not_implemented(
+            "Глобальный контекст",
+            &format!("ВыполнитьПроверкуПравДоступа: {what}"),
+        )
+    };
+    if given(args, 2) {
+        return Err(refused_here("стандартный реквизит").into());
+    }
+    let Value::String(name) = arg_value(ex, args, 0)? else {
+        return Err(refused_here("право не строка").into());
+    };
+    let name = name.to_string_lossy();
+    let Some(right) = known_right(&name) else {
+        return Err(refused_here(&format!("неизвестное право {name}")).into());
+    };
+    let object = arg_value(ex, args, 1)?;
+    let Some((key, owner)) = key_with_app(&object) else {
+        return Err(refused_here("объект не из Метаданные").into());
+    };
+    if vocabulary_kind(owner.model(), key).and_then(|kind| applies(kind, right)) == Some(false) {
+        return Err(refused_here(&format!(
+            "право {name} неприменимо к виду «{}»",
+            kind_label(owner, key)
+        ))
+        .into());
+    }
+    let mut two = [
+        Arg::Val(Value::String(bsl_prim::Str::from(name.as_str()))),
+        Arg::Val(object),
+    ];
+    match access_right(ex, &mut two)? {
+        Value::Bool(true) => Ok(Value::Undefined),
+        Value::Bool(false) => Err(crate::rights::access_violation().into()),
+        _ => Err(internal("ПравоДоступа answered no Boolean").into()),
+    }
+}
+
 pub(crate) fn register(reg: &mut Registry) {
     reg.global_fn("ПравоДоступа", "AccessRight", Arc::new(access_right));
+    reg.global_fn(
+        "ВыполнитьПроверкуПравДоступа",
+        "VerifyAccessRights",
+        Arc::new(verify_access_rights),
+    );
 }

@@ -439,10 +439,12 @@ pub enum QueryingMethod {
     AccumSetRead,
     JournalSelect,
     CriterionFind,
+    CatalogChoiceData,
+    FindMarkedForDeletion,
 }
 
 impl QueryingMethod {
-    pub const ALL: [QueryingMethod; 13] = [
+    pub const ALL: [QueryingMethod; 15] = [
         QueryingMethod::InfoSliceLast,
         QueryingMethod::InfoSliceFirst,
         QueryingMethod::InfoGetLast,
@@ -456,6 +458,8 @@ impl QueryingMethod {
         QueryingMethod::AccumSetRead,
         QueryingMethod::JournalSelect,
         QueryingMethod::CriterionFind,
+        QueryingMethod::CatalogChoiceData,
+        QueryingMethod::FindMarkedForDeletion,
     ];
 
     pub fn names(self) -> (&'static str, &'static str) {
@@ -475,6 +479,10 @@ impl QueryingMethod {
             QueryingMethod::AccumSetRead => ("РегистрНакопленияНаборЗаписей", "Прочитать"),
             QueryingMethod::JournalSelect => ("ЖурналДокументовМенеджер", "Выбрать"),
             QueryingMethod::CriterionFind => ("КритерийОтбораМенеджер", "Найти"),
+            QueryingMethod::CatalogChoiceData => ("СправочникМенеджер", "ПолучитьДанныеВыбора"),
+            QueryingMethod::FindMarkedForDeletion => {
+                ("Глобальный контекст", "НайтиПомеченныеНаУдаление")
+            }
         }
     }
 
@@ -538,6 +546,20 @@ impl Stmt {
         }
         Ok(ex.call_method(&q, "Выполнить", &mut [], true)?)
     }
+}
+
+pub(crate) fn catalog_choice_data(
+    ex: &mut Execution,
+    text: &str,
+    params: Vec<(String, Value)>,
+) -> CallResult<Value> {
+    let mut st = Stmt::new(QueryingMethod::CatalogChoiceData);
+    st.params = params;
+    st.run(ex, text)
+}
+
+pub(crate) fn find_marked_query(ex: &mut Execution, text: &str) -> CallResult<Value> {
+    Stmt::new(QueryingMethod::FindMarkedForDeletion).run(ex, text)
 }
 
 fn unload(ex: &mut Execution, result: &Value) -> CallResult<Value> {
@@ -1749,6 +1771,35 @@ impl AccumSet {
         Ok(Value::Object(r))
     }
 
+    fn add_of_kind(&self, ex: &mut Execution, method: &str) -> CallResult<Value> {
+        let def = self.app.model().obj(self.obj);
+        let Some(col) = self.cols.iter().position(|(i, _)| {
+            def.fields
+                .get(*i)
+                .is_some_and(|f| f.std == Some(StdAttr::RecordType))
+        }) else {
+            return Err(HostError::key(bsl_stdlib::bind::msg::METHOD_NOT_FOUND)
+                .with_arg(method)
+                .into());
+        };
+        let name = if method == "ДобавитьПриход" {
+            "Приход"
+        } else {
+            "Расход"
+        };
+        let kind = bsl_stdlib::api::system_enum_value("ВидДвиженияНакопления", name)
+            .ok_or_else(|| internal("ВидДвиженияНакопления"))?;
+        let mut values = accum::AccumRecord::blank(ex, self)?;
+        if let Some(slot) = values.get_mut(col) {
+            *slot = kind;
+        }
+        let record = accum::AccumRecord::new(ex, self, values, true)?;
+        self.records.borrow_mut().push(record.clone());
+        self.state.changed();
+        let r: Rc<dyn HostObject> = record;
+        Ok(Value::Object(r))
+    }
+
     fn remove(&self, key: &Value) -> CallResult<()> {
         if self.state.unposted.get() == accum::Unposted::Refused {
             return Err(self
@@ -1785,7 +1836,9 @@ impl AccumSet {
             }
             _ => {}
         }
-        if self.state.by_document.get() && !self.state.modified.get() {
+        if (self.state.by_document.get() || self.state.self_written.get())
+            && !self.state.modified.get()
+        {
             return Ok(Value::Bool(false));
         }
         Err(self
@@ -1905,6 +1958,11 @@ impl HostObject for AccumSet {
             )),
             Some((true, "Добавить")) if args.is_empty() && self.doc.is_some() => {
                 self.add(ex)
+            }
+            Some((true, kind @ ("ДобавитьПриход" | "ДобавитьРасход")))
+                if args.is_empty() && self.doc.is_some() =>
+            {
+                self.add_of_kind(ex, kind)
             }
             Some((true, "Очистить")) if args.is_empty() && self.doc.is_some() => {
                 self.records.borrow_mut().clear();
@@ -2179,9 +2237,22 @@ impl Movements {
             .registers
             .get(i)
             .ok_or_else(|| internal("a register"))?;
-        if self.app.model().obj(obj).kind != ObjKind::AccumulationRegister {
-            let name = &self.app.model().obj(obj).name;
-            return Err(HostError::not_implemented("КоллекцияДвижений", name).into());
+        let def = self.app.model().obj(obj);
+        if def.kind == ObjKind::InformationRegister
+            && def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate)
+        {
+            let recorder = match self.r.get() {
+                Some(r) => crate::values::refs::ref_value(&self.app, r)?,
+                None => crate::values::refs::empty_ref(&self.app, self.doc)?,
+            };
+            let set = crate::recordset::movements_set(ex, &self.app, obj, recorder)?;
+            if let Some(slot) = self.sets.borrow_mut().get_mut(i) {
+                *slot = Some(set.clone());
+            }
+            return Ok(set);
+        }
+        if def.kind != ObjKind::AccumulationRegister {
+            return Err(HostError::not_implemented("КоллекцияДвижений", &def.name).into());
         }
         let recorder = match self.r.get() {
             Some(r) => Recorder::Of(r),

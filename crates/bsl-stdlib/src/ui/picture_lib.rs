@@ -14,11 +14,25 @@ const PLATFORM: u32 = 1 << 31;
 
 type Entry = (String, [u8; 16]);
 
-pub struct PictureNames(Arc<[Entry]>);
+pub struct PictureNames(Arc<[Entry]>, Arc<[Entry]>);
 
 impl PictureNames {
     pub fn new(pictures: impl IntoIterator<Item = (String, [u8; 16])>) -> PictureNames {
         PictureNames(
+            pictures
+                .into_iter()
+                .map(|(name, g)| (fold_name(&name), g))
+                .collect(),
+            Arc::from([]),
+        )
+    }
+
+    pub fn with_platform(
+        self,
+        pictures: impl IntoIterator<Item = (String, [u8; 16])>,
+    ) -> PictureNames {
+        PictureNames(
+            self.0,
             pictures
                 .into_iter()
                 .map(|(name, g)| (fold_name(&name), g))
@@ -36,12 +50,14 @@ pub fn picture_library(names: &PictureNames) -> Option<Value> {
     Some(Value::Object(Rc::new(Library {
         t,
         names: names.0.clone(),
+        platform: names.1.clone(),
     })))
 }
 
 struct Library {
     t: TypeIdx,
     names: Arc<[Entry]>,
+    platform: Arc<[Entry]>,
 }
 
 impl Library {
@@ -52,6 +68,22 @@ impl Library {
             .get(k as usize)
             .map_or_else(|| k.to_string(), |v| v.name_ru.clone())
     }
+
+    fn platform_guid(&self, k: u32) -> Option<[u8; 16]> {
+        let v = catalog().type_info(self.t).values.get(k as usize)?;
+        let named = |n: &str| {
+            let f = fold_name(n);
+            self.names.iter().any(|(c, _)| *c == f)
+        };
+        if named(&v.name_ru) || named(&v.name_en) {
+            return None;
+        }
+        let en = fold_name(&v.name_en);
+        self.platform
+            .iter()
+            .find(|(n, _)| *n == en)
+            .map(|(_, g)| *g)
+    }
 }
 
 impl HostObject for Library {
@@ -59,6 +91,10 @@ impl HostObject for Library {
         visit.allocation(
             Arc::as_ptr(&self.names).cast::<()>() as usize,
             crate::session::shared_bytes(&*self.names),
+        )?;
+        visit.allocation(
+            Arc::as_ptr(&self.platform).cast::<()>() as usize,
+            crate::session::shared_bytes(&*self.platform),
         )?;
         Ok(true)
     }
@@ -92,6 +128,9 @@ impl HostObject for Library {
 
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         if m.0 & PLATFORM != 0 {
+            if let Some(g) = self.platform_guid(m.0 & !PLATFORM) {
+                return Ok(library_picture(g));
+            }
             let name = self.platform_name(m.0 & !PLATFORM);
             return Err(
                 HostError::not_implemented(&catalog().type_info(self.t).name_ru, &name).into(),
@@ -112,6 +151,26 @@ impl HostObject for Library {
             HostError::not_implemented(&catalog().type_info(self.t).name_ru, &m.0.to_string())
                 .into(),
         )
+    }
+
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let Value::String(name) = key else {
+            return Err(HostError::key("bsl:IDS_RTE_NOTINDEXED").raw().into());
+        };
+        ex.charge(name.len() as u64 / 32 + 1)?;
+        let name = name.to_string_lossy();
+        if name.is_empty() {
+            return Err(
+                HostError::not_implemented(&catalog().type_info(self.t).name_ru, "[\"\"]").into(),
+            );
+        }
+        match self.find_member(&name) {
+            Some(m) => self.get(ex, m),
+            None => Err(HostError::key(crate::bind::msg::PROP_NOT_FOUND)
+                .with_arg(name)
+                .raw()
+                .into()),
+        }
     }
 
     fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {

@@ -198,5 +198,6 @@ fn command(c: &XNode) -> Command {
         title: c.child("Title").map(lstr),
         picture: c.child("Picture").and_then(picture),
         representation: c.text_of("Representation").map(str::to_string),
+        modifies_saved_data: c.text_of("ModifiesSavedData") == Some("true"),
     }
 }

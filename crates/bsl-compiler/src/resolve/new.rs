@@ -11,7 +11,15 @@ fn required(s: &Signature) -> usize {
         .map_or(0, |i| i + 1)
 }
 
+const OBSERVED_MAX: &[(&str, usize)] = &[("КвалификаторыДаты", 1), ("Диапазон", 2)];
+
 fn constructible(info: &TypeInfo, argc: usize, observed: bool) -> bool {
+    if OBSERVED_MAX
+        .iter()
+        .any(|(name, max)| argc > *max && info.name_ru == *name)
+    {
+        return false;
+    }
     if argc == 0 {
         info.server_compile
             .filter(|_| observed)

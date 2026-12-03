@@ -23,6 +23,7 @@ pub struct AggError;
 pub enum ArithError {
     Operand,
     Mix,
+    Right,
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +236,7 @@ pub fn arith(op: BinOp, l: &Arg<'_>, r: &Arg<'_>) -> Result<QType, ArithError> {
     match op {
         BinOp::And | BinOp::Or => Ok(QType::boolean()),
         BinOp::Add => match (lk, rk) {
+            (Num | Str(_), Bad) => Err(ArithError::Right),
             (Bad, _) | (_, Bad) => Err(ArithError::Operand),
             (Str(_), Num) | (Num, Str(_)) if l.constant && r.constant => Err(ArithError::Mix),
             (Str(_), Num) | (Num, Str(_)) => Err(ArithError::Operand),
@@ -245,6 +247,7 @@ pub fn arith(op: BinOp, l: &Arg<'_>, r: &Arg<'_>) -> Result<QType, ArithError> {
         },
         BinOp::Sub | BinOp::Mul | BinOp::Div => match (lk, rk) {
             (Num | Empty, Num | Empty) => Ok(number(0, 0, false)),
+            (Num, Bad) => Err(ArithError::Right),
             _ => Err(ArithError::Operand),
         },
     }

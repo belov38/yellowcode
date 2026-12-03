@@ -1,6 +1,7 @@
 mod ca_content;
 mod children;
 mod coll;
+mod fo_content;
 mod http;
 mod object;
 mod objprops;

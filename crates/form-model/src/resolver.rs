@@ -327,6 +327,37 @@ fn standard<'a>(object: &'a MdObject, name: &str) -> Option<ResolvedView<'a>> {
         title: (!title.is_empty()).then_some(TitleView::Russian(title)),
     })
 }
+pub(crate) fn record_set_field<'a>(
+    register: &'a MdObject,
+    field: &str,
+) -> Option<ResolvedView<'a>> {
+    let fixed = |ty: TypeView<'static>, title: &'static str| ResolvedView {
+        ty,
+        title: Some(TitleView::Russian(title)),
+    };
+    match field {
+        "LineNumber" | "НомерСтроки" => Some(fixed(TypeView::number(9, 0), "N")),
+        "RecordType" | "ВидДвижения" if register.kind == MdKind::AccumulationRegister => {
+            Some(fixed(
+                TypeView::scalar("ent:AccumulationRecordType"),
+                "Вид движения",
+            ))
+        }
+        "Active" | "Активность" => {
+            Some(fixed(TypeView::scalar("xs:boolean"), "Активность"))
+        }
+        "Period" | "Период" | "Recorder" | "Регистратор" => {
+            standard(register, field)
+        }
+        _ => register
+            .attributes()
+            .chain(register.dimensions())
+            .chain(register.resources())
+            .find(|child| child.name == field)
+            .and_then(child_resolved),
+    }
+}
+
 fn child_resolved(child: &mdconf::Child) -> Option<ResolvedView<'_>> {
     Some(ResolvedView {
         ty: TypeView::declared(child.type_desc()?),

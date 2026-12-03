@@ -362,6 +362,7 @@ pub(crate) fn runs_host_code(op: Op) -> bool {
         | Op::Neg
         | Op::Pos
         | Op::Not
+        | Op::ForBound
         | Op::Add
         | Op::Sub
         | Op::Mul
@@ -385,8 +386,10 @@ pub(crate) fn runs_host_code(op: Op) -> bool {
         | Op::StoreContext(_)
         | Op::GetMember(_)
         | Op::SetMember(_)
+        | Op::CheckMember(_)
         | Op::GetIndex
         | Op::SetIndex
+        | Op::CheckIndex
         | Op::RefLocal(_)
         | Op::RefModVar(_)
         | Op::RefOuter(_)
@@ -597,6 +600,13 @@ fn run_ops(
                     let b = ops::to_bool(ex, &a)?;
                     push!(Value::Bool(!b));
                 }
+                Op::ForBound => {
+                    let v = pop!();
+                    if matches!(v, Value::String(_)) {
+                        return Err(ex.error(HostError::key("IDS_RTE_CMPTYPES")));
+                    }
+                    push!(v);
+                }
                 Op::ToBool => {
                     let a = pop!();
                     let b = ops::to_bool(ex, &a)?;
@@ -726,6 +736,8 @@ fn run_ops(
                 Op::NewDynamic { argc } => member::new_dynamic(ex, sp_base, argc)?,
                 Op::GetMember(i) => member::get_member(ex, &module, sp_base, i)?,
                 Op::SetMember(i) => member::set_member(ex, &module, sp_base, i)?,
+                Op::CheckMember(i) => member::check_member(ex, &module, sp_base, i)?,
+                Op::CheckIndex => member::check_index(ex, sp_base)?,
                 Op::GetIndex => member::get_index(ex, sp_base)?,
                 Op::SetIndex => member::set_index(ex, sp_base)?,
                 Op::RefMember(i) => member::ref_member(ex, &module, sp_base, i)?,

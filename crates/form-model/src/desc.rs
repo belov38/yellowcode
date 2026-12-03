@@ -104,6 +104,7 @@ pub struct Command {
     pub title: Option<LStr>,
     pub picture: Option<PictureRef>,
     pub representation: Option<String>,
+    pub modifies_saved_data: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]

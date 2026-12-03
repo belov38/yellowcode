@@ -10,6 +10,7 @@ use std::rc::Rc;
 pub(crate) const SETTINGS: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
 const DCSCOR: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
 const XS: &str = "http://www.w3.org/2001/XMLSchema";
+const V8UI: &str = "http://v8.1c.ru/8.1/data/ui";
 
 const ROOT_NAMESPACES: &[(&str, &str)] = &[
     ("dcscor", DCSCOR),
@@ -38,6 +39,7 @@ const ITEM_TYPES: &[(&str, &str)] = &[
     ),
     ("DataCompositionAppearanceField", "AppearanceField"),
     ("DataCompositionGroup", "StructureItemGroup"),
+    ("DataCompositionChart", "StructureItemChart"),
     ("DataCompositionGroupField", "GroupItemField"),
     ("DataCompositionAutoGroupField", "GroupItemAuto"),
     (
@@ -170,6 +172,16 @@ fn value_data(
         });
     }
     if let Some(e) = bsl_stdlib::enums::as_enum_value(v)
+        && crate::compose::is(v, "ChartType")
+    {
+        return Ok(XdtoData::Value {
+            projection: None,
+            ty: q(V8UI, "ChartType"),
+            lexical: e.name_en().to_owned(),
+            value: Value::from(e.name_en()),
+        });
+    }
+    if let Some(e) = bsl_stdlib::enums::as_enum_value(v)
         && let Some(d) = declared.filter(|d| d.ns != XS)
     {
         return Ok(XdtoData::Value {
@@ -195,6 +207,14 @@ fn write(
     node: &Rc<Node>,
     ty: &QName,
 ) -> Result<Option<XdtoData>, Exception> {
+    if let Some(Value::String(skipped)) = node.prop_value(crate::xml::SKIPPED)
+        && !skipped.is_empty()
+    {
+        return Err(ex.error(bsl_vm::HostError::not_implemented(
+            "НастройкиКомпоновкиДанных",
+            &format!("XDTO: элементы структуры {}", skipped.to_string_lossy()),
+        )));
+    }
     let props = props_of(s.model(), ty);
     let mut out: Vec<(String, Vec<XdtoData>)> = Vec::new();
     let key = node.key();
@@ -205,6 +225,14 @@ fn write(
             let params = node.spec_methods().contains(&"SetParameterValue");
             for it in coll {
                 let Some(t) = item_type(it.key()) else {
+                    if it.key().starts_with("DataCompositionChart")
+                        || it.key() == "DataCompositionGroup"
+                    {
+                        return Err(ex.error(bsl_vm::HostError::not_implemented(
+                            "НастройкиКомпоновкиДанных",
+                            &format!("XDTO: элемент структуры {}", it.key()),
+                        )));
+                    }
                     continue;
                 };
                 if params
@@ -222,6 +250,20 @@ fn write(
                         props: Vec::new(),
                     });
                 }
+            }
+            if !list.is_empty() {
+                out.push((name, list));
+            }
+            continue;
+        }
+        if key == "DataCompositionChart" && (name == "point" || name == "series") {
+            let coll = if name == "point" { "Points" } else { "Series" };
+            let mut list = Vec::new();
+            for it in node.child(coll).map(|c| c.items_rc()).unwrap_or_default() {
+                list.push(write(ex, s, &it, &pty)?.unwrap_or(XdtoData::Object {
+                    ty: pty.clone(),
+                    props: Vec::new(),
+                }));
             }
             if !list.is_empty() {
                 out.push((name, list));

@@ -1,3 +1,7 @@
+use super::pictures;
+pub use super::pictures::Picture;
+use super::sections;
+pub use super::sections::Section;
 use super::texts;
 use super::wire::{esc, hex};
 use ibschema::storage::StorageMap;
@@ -21,7 +25,7 @@ const OBJECT_PROPERTY: &str = "a637f77f-3840-441d-a1c3-699c8c5cb7e0";
 const MANAGER_PROPERTY: &str = "d1b64a2c-8078-4982-8190-8f81aefda192";
 const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
 
-pub(crate) const REF_SETS: [(MdKind, &str, &str, &str); 2] = [
+const REF_GROUPS: [(MdKind, &str, &str, &str); 7] = [
     (
         MdKind::Catalog,
         "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
@@ -29,52 +33,103 @@ pub(crate) const REF_SETS: [(MdKind, &str, &str, &str); 2] = [
         "СправочникСсылка",
     ),
     (
+        MdKind::ExchangePlan,
+        "0a52f9de-73ea-4507-81e8-66217bead73a",
+        "ExchangePlanRef",
+        "ПланОбменаСсылка",
+    ),
+    (
         MdKind::Document,
         "38bfd075-3e63-4aaa-a93e-94521380d579",
         "DocumentRef",
         "ДокументСсылка",
     ),
+    (
+        MdKind::ChartOfCharacteristicTypes,
+        "99892482-ed55-4fb5-a7f7-20888820a758",
+        "ChartOfCharacteristicTypesRef",
+        "ПланВидовХарактеристикСсылка",
+    ),
+    (
+        MdKind::ChartOfAccounts,
+        "ac606d60-0209-4159-8e4c-794bc091ce38",
+        "ChartOfAccountsRef",
+        "ПланСчетовСсылка",
+    ),
+    (
+        MdKind::BusinessProcess,
+        "214fa4d8-6ba4-4748-a5e1-6332b5887780",
+        "BusinessProcessRef",
+        "БизнесПроцессСсылка",
+    ),
+    (
+        MdKind::Task,
+        "6291e9b3-8df5-44e1-b6b2-d9fe008016c0",
+        "TaskRef",
+        "ЗадачаСсылка",
+    ),
 ];
-pub(crate) const EMPTY_SETS: [(&str, &str); 10] = [
-    ("474c3bf6-08b5-4ddc-a2ad-989cedf11583", "EnumRef"),
+const ROUTE_POINTS: (&str, &str, &str) = (
+    "11e5f865-1501-40c6-b4d4-022095a296a5",
+    "BusinessProcessRoutePointRef",
+    "ТочкаМаршрутаБизнесПроцессаСсылка",
+);
+pub(crate) const CALL_REF_KINDS: [(MdKind, &str); 2] = [
+    (MdKind::Catalog, "CatalogRef"),
+    (MdKind::Document, "DocumentRef"),
+];
+const TAIL_SETS: [(&str, &str, Option<MdKind>); 10] = [
+    (
+        "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
+        "EnumRef",
+        Some(MdKind::Enum),
+    ),
     (
         "cc48cafe-e438-41a6-a8fc-b4e5abc0f313",
         "ConstantValueManager",
+        None,
     ),
-    ("0a52f9de-73ea-4507-81e8-66217bead73a", "ExchangePlanRef"),
-    ("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63", "AnyRef"),
-    ("214fa4d8-6ba4-4748-a5e1-6332b5887780", "BusinessProcessRef"),
+    (
+        "0a52f9de-73ea-4507-81e8-66217bead73a",
+        "ExchangePlanRef",
+        Some(MdKind::ExchangePlan),
+    ),
+    ("280f5f0e-9c8a-49cc-bf6d-4d296cc17a63", "AnyRef", None),
+    (
+        "214fa4d8-6ba4-4748-a5e1-6332b5887780",
+        "BusinessProcessRef",
+        Some(MdKind::BusinessProcess),
+    ),
     (
         "11e5f865-1501-40c6-b4d4-022095a296a5",
         "BusinessProcessRoutePointRef",
+        Some(MdKind::BusinessProcess),
     ),
     (
         "99892482-ed55-4fb5-a7f7-20888820a758",
         "ChartOfCharacteristicTypesRef",
+        Some(MdKind::ChartOfCharacteristicTypes),
     ),
-    ("6291e9b3-8df5-44e1-b6b2-d9fe008016c0", "TaskRef"),
-    ("ac606d60-0209-4159-8e4c-794bc091ce38", "ChartOfAccountsRef"),
+    (
+        "6291e9b3-8df5-44e1-b6b2-d9fe008016c0",
+        "TaskRef",
+        Some(MdKind::Task),
+    ),
+    (
+        "ac606d60-0209-4159-8e4c-794bc091ce38",
+        "ChartOfAccountsRef",
+        Some(MdKind::ChartOfAccounts),
+    ),
     (
         "593cd424-0877-470d-91f9-b90a982059b4",
         "ChartOfCalculationTypesRef",
+        Some(MdKind::ChartOfCalculationTypes),
     ),
 ];
-const UNSERVED: [MdKind; 15] = [
-    MdKind::Enum,
-    MdKind::Constant,
-    MdKind::ExchangePlan,
-    MdKind::ChartOfCharacteristicTypes,
-    MdKind::ChartOfAccounts,
+const UNSERVED: [MdKind; 3] = [
     MdKind::ChartOfCalculationTypes,
-    MdKind::BusinessProcess,
-    MdKind::Task,
-    MdKind::InformationRegister,
-    MdKind::AccumulationRegister,
     MdKind::AccountingRegister,
     MdKind::CalculationRegister,
-    MdKind::FunctionalOption,
-    MdKind::CommonCommand,
-    MdKind::DocumentJournal,
 ];
 
 pub struct ClientModule {
@@ -105,27 +160,30 @@ pub struct Model {
     pub servers: Vec<ServerModule>,
     pub ref_types: HashMap<String, String>,
     pub sections: Vec<Section>,
+    pub hiding_options: Vec<(String, Vec<String>)>,
+    pub options: Vec<String>,
+    pub pictures: Vec<Picture>,
+    pub pictures_xml: String,
+    pub interface: Interface,
+    pub modality: u8,
     pub module_ids: HashMap<String, String>,
 }
 
-pub struct Section {
-    pub id: String,
-    pub name: String,
-    pub shown: String,
-    pub navigator_xml: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interface {
+    Taxi,
+    TaxiEnableVersion82,
+    Version82,
 }
 
-const NAVIGATOR_GROUP: &str = "77ea1b8f-dd79-4717-9dba-5628e7f348cf";
-const NAVIGATOR_GROUP_PICTURE: &str = "v8res://mngcore/GroupLists.zip";
-
-fn text(v: Option<&Value>) -> Option<&str> {
+pub(crate) fn text(v: Option<&Value>) -> Option<&str> {
     match v {
         Some(Value::Text(t)) => Some(t),
         _ => None,
     }
 }
 
-fn flag(o: &MdObject, name: &str) -> bool {
+pub(crate) fn flag(o: &MdObject, name: &str) -> bool {
     matches!(o.prop(name), Some(Value::Bool(true)))
 }
 
@@ -137,7 +195,7 @@ fn config_text<'a>(c: &'a Configuration, name: &str) -> Option<&'a str> {
     text(config_prop(c, name))
 }
 
-fn local(s: &LocalString, lang: &str) -> Option<String> {
+pub(crate) fn local(s: &LocalString, lang: &str) -> Option<String> {
     s.0.iter()
         .find(|(l, _)| l == lang)
         .or_else(|| s.0.first())
@@ -173,6 +231,33 @@ fn compat(c: &Configuration) -> Result<u32, Refusal> {
     }
 }
 
+pub fn data_separator(c: &Configuration) -> Option<&str> {
+    c.of_kind(MdKind::CommonAttribute)
+        .find(|o| text(o.prop("DataSeparation")) == Some("Separate"))
+        .map(|o| o.name.as_str())
+}
+
+fn interface(c: &Configuration) -> Result<Interface, Refusal> {
+    match config_text(c, "InterfaceCompatibilityMode").unwrap_or("Taxi") {
+        "Taxi" => Ok(Interface::Taxi),
+        "TaxiEnableVersion8_2" => Ok(Interface::TaxiEnableVersion82),
+        "Version8_2" => Ok(Interface::Version82),
+        "Version8_5" => Err(Refusal(
+            "InterfaceCompatibilityMode = Version8_5 (the system form sysForm:G5HomePlaceholder at the start)".into(),
+        )),
+        other => Err(Refusal(format!("InterfaceCompatibilityMode = {other}"))),
+    }
+}
+
+fn modality(c: &Configuration) -> Result<u8, Refusal> {
+    match config_text(c, "ModalityUseMode").unwrap_or("DontUse") {
+        "Use" => Ok(0),
+        "UseWithWarnings" => Ok(1),
+        "DontUse" => Ok(2),
+        other => Err(Refusal(format!("ModalityUseMode = {other}"))),
+    }
+}
+
 impl Model {
     pub fn build(c: &Configuration, storage: &StorageMap) -> Result<Model, Refusal> {
         for kind in UNSERVED {
@@ -183,18 +268,26 @@ impl Model {
                 )));
             }
         }
+        if let Some(name) = data_separator(c) {
+            return Err(Refusal(format!(
+                "the data separation (the common attribute {name}) in the event log of the thin client"
+            )));
+        }
         if config_text(c, "ScriptVariant").is_some_and(|v| v != "Russian") {
             return Err(Refusal("a script variant other than Russian".into()));
         }
-        for (prop, observed) in [
-            ("ModalityUseMode", "DontUse"),
-            ("InterfaceCompatibilityMode", "Taxi"),
+        let interface = interface(c)?;
+        for (part, ci) in [
+            ("Ext/CommandInterface.xml", &c.parts.command_interface),
+            ("Ext/MainSectionCommandInterface.xml", &c.parts.main_section),
         ] {
-            if let Some(v) = config_text(c, prop).filter(|v| *v != observed) {
-                return Err(Refusal(format!("{prop} = {v}")));
+            if ci.as_ref().is_some_and(|ci| !sections::empty_interface(ci)) {
+                return Err(Refusal(format!(
+                    "the command interface of the configuration ({part})"
+                )));
             }
         }
-        placed_in_sections(c)?;
+        let modality = modality(c)?;
         let config_id = c.id.to_string();
         let name = config_text(c, "Name").unwrap_or_default().to_owned();
         let (lang, langs) = languages(c)?;
@@ -209,10 +302,27 @@ impl Model {
             .unwrap_or_default());
         let (defs_xml, clients, servers) = modules(c, &config_id)?;
         let module_ids = server_module_ids(c, &config_id);
-        let cmi_xml = cmi_xml(c, &config_id, &lang)?;
-        let sections = sections(c, &lang)?;
+        let sections = sections::sections(c, &lang)?;
+        let pictures = pictures::pictures(c)?;
+        for s in &sections {
+            if let Some(p) = &s.picture
+                && !pictures.iter().any(|x| &x.name == p)
+            {
+                return Err(Refusal(format!(
+                    "the picture {p} of the subsystem {}",
+                    s.name
+                )));
+            }
+        }
+        let pictures_xml = pictures::info_xml(&pictures);
+        let cmi_xml = cmi_xml(&config_id, &sections, interface);
+        let hiding_options = sections::hiding_options(c)?;
+        let options = c
+            .of_kind(MdKind::FunctionalOption)
+            .map(|o| o.name.clone())
+            .collect();
         let mut ref_types = HashMap::new();
-        for (kind, _, set, _) in REF_SETS {
+        for (kind, set) in CALL_REF_KINDS {
             for o in c.of_kind(kind) {
                 if let Some(t) = o.generated_types.iter().find(|t| t.category == "Ref") {
                     ref_types.insert(t.type_id.to_string(), format!("{set}.{}", o.name));
@@ -224,6 +334,7 @@ impl Model {
             types_xml.as_bytes(),
             defs_xml.as_bytes(),
             cmi_xml.as_bytes(),
+            pictures_xml.as_bytes(),
         ] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part);
@@ -232,12 +343,29 @@ impl Model {
             h.update((m.source.len() as u64).to_le_bytes());
             h.update(&m.source);
         }
+        for p in &pictures {
+            h.update((p.png.len() as u64).to_le_bytes());
+            h.update(&p.png);
+        }
         let forms = form_host::proto::session::forms_token(c);
         h.update((forms.len() as u64).to_le_bytes());
         h.update(forms.as_bytes());
+        let nothing_hidden = std::collections::HashSet::new();
         for section in &sections {
-            h.update((section.navigator_xml.len() as u64).to_le_bytes());
-            h.update(section.navigator_xml.as_bytes());
+            let xml = section
+                .navigator_xml(&nothing_hidden)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            h.update((xml.len() as u64).to_le_bytes());
+            h.update(xml.as_bytes());
+        }
+        for (name, objects) in &hiding_options {
+            h.update((name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            for o in objects {
+                h.update(o.as_bytes());
+            }
         }
         let mut confver_bytes = [0u8; 16];
         for (to, from) in confver_bytes.iter_mut().zip(h.finalize()) {
@@ -261,6 +389,12 @@ impl Model {
             servers,
             ref_types,
             sections,
+            hiding_options,
+            options,
+            pictures,
+            pictures_xml,
+            interface,
+            modality,
             module_ids,
         })
     }
@@ -283,38 +417,7 @@ impl Model {
     }
 }
 
-fn placed_in_sections(c: &Configuration) -> Result<(), Refusal> {
-    let mut content = Vec::new();
-    for s in c
-        .objects
-        .iter()
-        .filter(|o| o.kind == MdKind::Subsystem && flag(o, "IncludeInCommandInterface"))
-    {
-        match s.prop("Content") {
-            Some(Value::RefList(refs)) => content.extend(refs.iter()),
-            None => {}
-            Some(_) => {
-                return Err(Refusal(format!(
-                    "the content of the subsystem {} in another form",
-                    s.name
-                )));
-            }
-        }
-    }
-    for (kind, ..) in REF_SETS {
-        for o in c.of_kind(kind) {
-            let full = format!("{kind:?}.{}", o.name);
-            if !content.iter().any(|r| r.id == Some(o.id) || r.name == full) {
-                return Err(Refusal(format!(
-                    "{full} outside the subsystems of the command interface (its commands in the root section)"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn fold(name: &str) -> String {
+pub(crate) fn fold(name: &str) -> String {
     name.chars()
         .map(|c| {
             let mut l = c.to_lowercase();
@@ -324,96 +427,6 @@ fn fold(name: &str) -> String {
             }
         })
         .collect()
-}
-
-fn command_words(kind: MdKind) -> Option<(&'static str, &'static str)> {
-    match kind {
-        MdKind::Catalog => Some(("Catalog", "Справочник")),
-        MdKind::Document => Some(("Document", "Документ")),
-        _ => None,
-    }
-}
-
-fn sections(c: &Configuration, lang: &str) -> Result<Vec<Section>, Refusal> {
-    let mut out = Vec::new();
-    for s in c
-        .objects
-        .iter()
-        .filter(|o| o.kind == MdKind::Subsystem && flag(o, "IncludeInCommandInterface"))
-    {
-        let refs = match s.prop("Content") {
-            Some(Value::RefList(refs)) => refs.as_slice(),
-            _ => &[],
-        };
-        let mut commands = Vec::new();
-        for r in refs {
-            let Some(o) = c.objects.iter().find(|o| {
-                r.id == Some(o.id)
-                    || command_words(o.kind)
-                        .is_some_and(|_| r.name == format!("{:?}.{}", o.kind, o.name))
-            }) else {
-                return Err(Refusal(format!(
-                    "the content {} of the subsystem {}",
-                    r.name, s.name
-                )));
-            };
-            let Some((en, ru)) = command_words(o.kind) else {
-                return Err(Refusal(format!(
-                    "{:?}.{} in the content of the subsystem {}",
-                    o.kind, o.name, s.name
-                )));
-            };
-            for prop in ["ListPresentation", "ExtendedListPresentation"] {
-                if let Some(Value::LStr(t)) = o.prop(prop)
-                    && local(t, lang).is_some()
-                {
-                    return Err(Refusal(format!("{prop} of {en}.{}", o.name)));
-                }
-            }
-            if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
-                return Err(Refusal(format!(
-                    "{en}.{} without its standard commands",
-                    o.name
-                )));
-            }
-            let shown = local(&o.synonym, lang).unwrap_or_else(|| o.name.clone());
-            commands.push((
-                fold(&shown),
-                shown,
-                o.id.to_string(),
-                en,
-                ru,
-                o.name.clone(),
-            ));
-        }
-        commands.sort();
-        let mut list = String::new();
-        for (_, shown, id, en, ru, name) in &commands {
-            let shown = esc(shown);
-            let name = esc(name);
-            list.push_str(&format!(
-                "<cmi:command id=\"0:{id}\" nameInt=\"{en}.{name}.OpenList\" nameRus=\"{ru}.{name}.ОткрытьСписок\" \
-md=\"{name}\" url=\"e1cib/command/{ru}.{name}.ОткрытьСписок\" include=\"true\"><cmi:text>{shown}</cmi:text>\
-<cmi:tooltip>{shown}</cmi:tooltip></cmi:command>"
-            ));
-        }
-        let group = esc(texts::text(texts::NAVIGATOR_GROUP));
-        let navigator_xml = format!(
-            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" \
-xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
-<cmi:group id=\"{NAVIGATOR_GROUP}\" cat=\"navigator\" order=\"1\"><cmi:text>{group}</cmi:text><cmi:tooltip>{group}</cmi:tooltip>\
-<cmi:pic tx=\"0\" ty=\"0\" url=\"{NAVIGATOR_GROUP_PICTURE}\"/>{list}</cmi:group></response>"
-        );
-        out.push(Section {
-            id: s.id.to_string(),
-            name: s.name.clone(),
-            shown: local(&s.synonym, lang).unwrap_or_else(|| s.name.clone()),
-            navigator_xml,
-        });
-    }
-    Ok(out)
 }
 
 fn languages(c: &Configuration) -> Result<(String, String), Refusal> {
@@ -448,6 +461,71 @@ fn languages(c: &Configuration) -> Result<(String, String), Refusal> {
     Ok((code, langs))
 }
 
+fn type_of<'o>(o: &'o MdObject, category: &str) -> Result<&'o md_model::GeneratedType, Refusal> {
+    o.generated_types
+        .iter()
+        .find(|t| t.category == category)
+        .ok_or_else(|| {
+            Refusal(format!(
+                "{}.{} without its type {category}",
+                o.kind.as_str(),
+                o.name
+            ))
+        })
+}
+
+fn table_of(o: &MdObject, storage: &StorageMap, reference: bool) -> Result<u32, Refusal> {
+    let s = storage
+        .object(o.id)
+        .ok_or_else(|| Refusal(format!("{} without its table in the base", o.name)))?;
+    let n = if reference {
+        storage.ref_number(s.main)
+    } else {
+        Some(storage.table(s.main).number).filter(|n| *n != 0)
+    };
+    n.ok_or_else(|| Refusal(format!("{} without its table in the base", o.name)))
+}
+
+fn route_points_table(o: &MdObject, storage: &StorageMap) -> Result<u32, Refusal> {
+    storage
+        .object(o.id)
+        .into_iter()
+        .flat_map(|s| s.service.iter())
+        .map(|(_, t)| storage.table(*t))
+        .find(|t| t.phys.starts_with("_BPrPoints"))
+        .map(|t| t.number)
+        .filter(|n| *n != 0)
+        .ok_or_else(|| {
+            Refusal(format!(
+                "the route points of {} without their table",
+                o.name
+            ))
+        })
+}
+
+fn dimension_type(register: &MdObject, d: &md_model::Child) -> Result<String, Refusal> {
+    let refused = || {
+        Refusal(format!(
+            "the type of the dimension {} of InformationRegister.{}",
+            d.name, register.name
+        ))
+    };
+    let t = d.type_desc().ok_or_else(refused)?;
+    let [one] = t.types.as_slice() else {
+        return Err(refused());
+    };
+    let name = one.name.legacy_qname().ok_or_else(refused)?;
+    let reference = name
+        .strip_prefix("cfg:")
+        .and_then(|n| n.split_once('.'))
+        .is_some_and(|(set, _)| set.ends_with("Ref") && !one.set);
+    if name == "xs:string" || reference {
+        Ok(name)
+    } else {
+        Err(refused())
+    }
+}
+
 fn types_xml(c: &Configuration, storage: &StorageMap) -> Result<String, Refusal> {
     let mut r = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
@@ -455,46 +533,176 @@ xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
 xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\"><app:enums en=\"\" ru=\"\"/>",
+namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
     );
+    let enums: Vec<&MdObject> = c.of_kind(MdKind::Enum).collect();
+    if enums.is_empty() {
+        r.push_str("<app:enums en=\"\" ru=\"\"/>");
+    } else {
+        r.push_str("<app:enums clsid=\"474c3bf6-08b5-4ddc-a2ad-989cedf11583\" name=\"cfg:EnumRef\" en=\"EnumRef\" ru=\"ПеречислениеСсылка\">");
+        for o in enums {
+            if o.enum_values().next().is_none() {
+                return Err(Refusal(format!("Enum.{} without values", o.name)));
+            }
+            r.push_str(&format!(
+                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\">",
+                type_of(o, "Ref")?.type_id,
+                table_of(o, storage, false)?,
+                esc(&o.name)
+            ));
+            for v in o.enum_values() {
+                r.push_str(&format!(
+                    "<app:val uuid=\"{}\" code=\"{}\" color=\"auto\"/>",
+                    v.id,
+                    esc(&v.name)
+                ));
+            }
+            r.push_str("</app:type>");
+        }
+        r.push_str("</app:enums>");
+    }
     let mut empty_refs = String::new();
-    for (kind, clsid, en, ru) in REF_SETS {
+    for (kind, clsid, en, ru) in REF_GROUPS {
         let objects: Vec<&MdObject> = c.of_kind(kind).collect();
         if objects.is_empty() {
-            empty_refs.push_str(&format!(
-                "<app:typeSet clsid=\"{clsid}\" name=\"cfg:{en}\"/>"
-            ));
+            if matches!(kind, MdKind::Catalog | MdKind::Document) {
+                empty_refs.push_str(&format!(
+                    "<app:typeSet clsid=\"{clsid}\" name=\"cfg:{en}\"/>"
+                ));
+            }
             continue;
+        }
+        if kind == MdKind::BusinessProcess {
+            let (clsid, en, ru) = ROUTE_POINTS;
+            r.push_str(&format!(
+                "<app:refs clsid=\"{clsid}\" name=\"cfg:{en}\" en=\"{en}\" ru=\"{ru}\">"
+            ));
+            for o in &objects {
+                r.push_str(&format!(
+                    "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\" bppoint=\"true\"/>",
+                    type_of(o, "RoutePointRef")?.type_id,
+                    route_points_table(o, storage)?,
+                    esc(&o.name)
+                ));
+            }
+            r.push_str("</app:refs>");
         }
         r.push_str(&format!(
             "<app:refs clsid=\"{clsid}\" name=\"cfg:{en}\" en=\"{en}\" ru=\"{ru}\">"
         ));
         for o in objects {
-            let ty = o
-                .generated_types
-                .iter()
-                .find(|t| t.category == "Ref")
-                .ok_or_else(|| Refusal(format!("{} without its reference type", o.name)))?;
-            let table = storage
-                .object(o.id)
-                .and_then(|s| storage.ref_number(s.main))
-                .ok_or_else(|| Refusal(format!("{} without its table in the base", o.name)))?;
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" table=\"{table}\" code=\"{}\"/>",
-                ty.type_id,
+                "<app:type clsid=\"{}\" table=\"{}\" code=\"{}\"/>",
+                type_of(o, "Ref")?.type_id,
+                table_of(o, storage, true)?,
                 esc(&o.name)
             ));
         }
         r.push_str("</app:refs>");
     }
-    r.push_str("<app:infoRegs en=\"\" ru=\"\"/>");
-    r.push_str(&empty_refs);
-    for (clsid, name) in EMPTY_SETS {
-        r.push_str(&format!(
-            "<app:typeSet clsid=\"{clsid}\" name=\"cfg:{name}\"/>"
-        ));
+    let registers: Vec<&MdObject> = c.of_kind(MdKind::AccumulationRegister).collect();
+    if !registers.is_empty() {
+        r.push_str(
+            "<app:regs en=\"AccumulationRegisterRecordKey\" ru=\"РегистрНакопленияКлючЗаписи\">",
+        );
+        for o in registers {
+            let full = format!("AccumulationRegister.{}", o.name);
+            let recorders: Vec<&MdObject> = c
+                .of_kind(MdKind::Document)
+                .filter(|d| {
+                    matches!(d.prop("RegisterRecords"), Some(Value::RefList(r))
+                        if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
+                })
+                .collect();
+            let [recorder] = recorders.as_slice() else {
+                return Err(Refusal(format!(
+                    "{full} with {} recorders",
+                    recorders.len()
+                )));
+            };
+            r.push_str(&format!(
+                "<app:type clsid=\"{}\" code=\"{}\" recorder=\"cfg:DocumentRef.{}\"/>",
+                type_of(o, "RecordKey")?.type_id,
+                esc(&o.name),
+                esc(&recorder.name)
+            ));
+        }
+        r.push_str("</app:regs>");
     }
-    r.push_str("<app:constValueKeys en=\"\" ru=\"\"/></response>");
+    let registers: Vec<&MdObject> = c.of_kind(MdKind::InformationRegister).collect();
+    if registers.is_empty() {
+        r.push_str("<app:infoRegs en=\"\" ru=\"\"/>");
+    } else {
+        r.push_str("<app:infoRegs clsid=\"07a69271-b204-40d7-842e-a5ce48c0c9bc\" name=\"cfg:InformationRegisterRecordSet\" en=\"InformationRegisterRecordKey\" ru=\"РегистрСведенийКлючЗаписи\">");
+        for o in registers {
+            let full = format!("InformationRegister.{}", o.name);
+            if text(o.prop("WriteMode")).is_some_and(|m| m != "Independent") {
+                return Err(Refusal(format!("{full} subordinate to a recorder")));
+            }
+            for p in ["RecordPresentation", "ExtendedRecordPresentation"] {
+                if matches!(o.prop(p), Some(Value::LStr(t)) if !t.0.iter().all(|(_, x)| x.is_empty()))
+                {
+                    return Err(Refusal(format!("{p} of {full}")));
+                }
+            }
+            if o.dimensions().next().is_none() {
+                return Err(Refusal(format!("{full} without dimensions")));
+            }
+            let period = if text(o.prop("InformationRegisterPeriodicity"))
+                .is_some_and(|p| p != "Nonperiodical")
+            {
+                " period=\"true\""
+            } else {
+                ""
+            };
+            r.push_str(&format!(
+                "<app:type clsid=\"{}\" code=\"{name}\"{period} present=\"{name}\">",
+                type_of(o, "RecordKey")?.type_id,
+                name = esc(&o.name)
+            ));
+            for d in o.dimensions() {
+                r.push_str(&format!(
+                    "<app:dim name=\"{}\" type=\"{}\"/>",
+                    esc(&d.name),
+                    esc(&dimension_type(o, d)?)
+                ));
+            }
+            r.push_str("</app:type>");
+        }
+        r.push_str("</app:infoRegs>");
+    }
+    r.push_str(&empty_refs);
+    for (clsid, name, kind) in TAIL_SETS {
+        if kind.is_none_or(|k| c.of_kind(k).next().is_none()) {
+            r.push_str(&format!(
+                "<app:typeSet clsid=\"{clsid}\" name=\"cfg:{name}\"/>"
+            ));
+        }
+        if name == "BusinessProcessRef" {
+            for o in c.of_kind(MdKind::ChartOfCharacteristicTypes) {
+                r.push_str(&format!(
+                    "<app:typeSet clsid=\"{}\" name=\"cfg:Characteristic.{}\"/>",
+                    type_of(o, "Characteristic")?.type_id,
+                    esc(&o.name)
+                ));
+            }
+        }
+    }
+    let constants: Vec<&MdObject> = c.of_kind(MdKind::Constant).collect();
+    if constants.is_empty() {
+        r.push_str("<app:constValueKeys en=\"\" ru=\"\"/>");
+    } else {
+        r.push_str("<app:constValueKeys en=\"ConstantValueKey\" ru=\"КонстантаКлючЗначения\">");
+        for o in constants {
+            r.push_str(&format!(
+                "<app:type clsid=\"{}\" code=\"{}\"/>",
+                type_of(o, "ValueKey")?.type_id,
+                esc(&o.name)
+            ));
+        }
+        r.push_str("</app:constValueKeys>");
+    }
+    r.push_str("</response>");
     Ok(r)
 }
 
@@ -652,28 +860,27 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     Ok((r, clients, servers))
 }
 
-fn cmi_xml(c: &Configuration, config_id: &str, lang: &str) -> Result<String, Refusal> {
-    let main = esc(texts::text(texts::ROOT_SECTION));
+fn cmi_xml(config_id: &str, sections: &[Section], interface: Interface) -> String {
+    let main = esc(texts::text(if interface == Interface::Version82 {
+        texts::DESKTOP
+    } else {
+        texts::ROOT_SECTION
+    }));
     let desktop = esc(texts::text(texts::DESKTOP));
-    let mut sections = String::new();
+    let mut items = String::new();
     let mut urls = format!(
         "<data><np fragment=\"{config_id}\" subTheme=\"0:{config_id}\"/><url>e1cib/navigationpoint/startpage</url>\
 <presentation>{desktop}</presentation><shortPresentation>{desktop}</shortPresentation></data>"
     );
-    for s in c.objects.iter().filter(|o| o.kind == MdKind::Subsystem) {
-        if !s.subsystems.is_empty() {
-            return Err(Refusal(format!("the nested subsystems of {}", s.name)));
-        }
-        if !flag(s, "IncludeInCommandInterface") {
-            continue;
-        }
-        if matches!(s.prop("Picture"), Some(Value::Xml(x)) if !x.children.is_empty() || x.text.as_deref().is_some_and(|t| !t.trim().is_empty()))
-        {
-            return Err(Refusal(format!("the picture of the subsystem {}", s.name)));
-        }
-        let shown = esc(&local(&s.synonym, lang).unwrap_or_else(|| s.name.clone()));
-        sections.push_str(&format!(
-            "<section id=\"{}\" name=\"Подсистема.{}\" include=\"true\"><text>{shown}</text><tooltip>{shown}</tooltip></section>",
+    for s in sections {
+        let shown = esc(&s.shown);
+        let pic = s
+            .picture
+            .as_ref()
+            .map(|p| format!("<pic t=\"false\" ref=\"v8ui:{}\"/>", esc(p)))
+            .unwrap_or_default();
+        items.push_str(&format!(
+            "<section id=\"{}\" name=\"Подсистема.{}\" include=\"true\"><text>{shown}</text><tooltip>{shown}</tooltip>{pic}</section>",
             s.id,
             esc(&s.name)
         ));
@@ -684,7 +891,7 @@ fn cmi_xml(c: &Configuration, config_id: &str, lang: &str) -> Result<String, Ref
             id = s.id
         ));
     }
-    Ok(format!(
+    format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
@@ -693,9 +900,9 @@ standard=\"true\" defGroupCat=\"navigator\"><listFilter>false</listFilter><usage
 <modifiesData>false</modifiesData><createGroupCommand>false</createGroupCommand></defaultNPHandleInfo>\
 <toplevelSubsystems xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">\
 <section id=\"{config_id}\" name=\"Конфигурация\" include=\"true\"><text>{main}</text><tooltip>{main}</tooltip>\
-<pic url=\"v8res://backend/_mainSection.zip\"/>{sections}</section></toplevelSubsystems>\
+<pic url=\"v8res://backend/_mainSection.zip\"/>{items}</section></toplevelSubsystems>\
 <urls xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{urls}</urls>\
 <panels xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\"/>\
 <commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"/></response>"
-    ))
+    )
 }

@@ -177,7 +177,7 @@ enum Cell {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Restore {
     AsRead,
-    Retype(&'static str),
+    Retype(&'static str, &'static str),
 }
 
 struct ColumnPlan<'a> {
@@ -188,12 +188,13 @@ struct ColumnPlan<'a> {
     expect: Expect,
 }
 
-fn scalar_name(t: TypeId) -> Option<&'static str> {
+fn scalar_name(t: TypeId) -> Option<(&'static str, &'static str)> {
     match t {
-        TypeId::NUMBER => Some("decimal"),
-        TypeId::STRING => Some("string"),
-        TypeId::BOOL => Some("boolean"),
-        TypeId::DATE => Some("dateTime"),
+        TypeId::NUMBER => Some((XS, "decimal")),
+        TypeId::STRING => Some((XS, "string")),
+        TypeId::BOOL => Some((XS, "boolean")),
+        TypeId::DATE => Some((XS, "dateTime")),
+        _ if t == TypeId::of_catalog(crate::collections::types().uuid) => Some((CORE, "UUID")),
         _ => None,
     }
 }
@@ -293,7 +294,7 @@ fn check_cell(
         Cell::Scalar {
             explicit: false, ..
         } => match scalar_name(t) {
-            Some(name) => Restore::Retype(name),
+            Some((ns, name)) => Restore::Retype(ns, name),
             None => return Err(unsupported(ex)),
         },
         Cell::Scalar { ty, explicit: true } if ty == t => Restore::AsRead,
@@ -302,8 +303,8 @@ fn check_cell(
         Cell::Codec(c) if c == t => Restore::AsRead,
         _ => return Err(ctx.mismatch(ex)),
     };
-    if let Restore::Retype(name) = restore {
-        retype(ex, ctx, data, name)?;
+    if let Restore::Retype(ns, name) = restore {
+        retype(ex, ctx, data, ns, name)?;
     }
     Ok(restore)
 }
@@ -312,6 +313,7 @@ fn retype(
     ex: &mut Execution,
     ctx: &mut XdtoCtx,
     data: &XdtoData,
+    ns: &str,
     name: &str,
 ) -> Result<XdtoData, Exception> {
     let source = match data {
@@ -326,7 +328,39 @@ fn retype(
         .and_then(|n| n.checked_add(1024))
         .ok_or_else(|| ex.out_of_memory())?;
     ctx.json_admit_extra(ex, bytes, |_| Ok(()))?;
-    ctx.scalar_from_text(ex, &QName::new(XS, name), source)
+    if ns == CORE && name == "UUID" {
+        let units: Vec<u16> = source.encode_utf16().collect();
+        if crate::values::parse_uuid(&units).is_none() {
+            return Err(uuid_lexical_error(ex, ctx, source));
+        }
+    }
+    ctx.scalar_from_text(ex, &QName::new(ns, name), source)
+}
+
+fn uuid_lexical_error(ex: &mut Execution, ctx: &mut XdtoCtx, text: &str) -> Exception {
+    use crate::bind::msg;
+    use crate::xdto::{headed, text_for};
+    let ty = QName::new(CORE, "UUID");
+    let context = text_for(
+        ex,
+        msg::XDTO_VALUE_CONTEXT,
+        &[
+            text_for(ex, msg::XDTO_NODE_VALUE, &[]),
+            text.to_string(),
+            ty.clark(),
+        ],
+    );
+    let name =
+        crate::collections::type_name(ex, crate::collections::types().uuid).to_string_lossy();
+    let line = text_for(
+        ex,
+        msg::XDTO_TYPE_MAPPING_LEXICAL,
+        &[text.to_string(), name],
+    );
+    let e = headed(msg::XDTO_SERIALIZATION, &context).caused_by(bsl_vm::Cause::Host(Box::new(
+        headed(msg::XDTO_TYPE_MAPPING, &line),
+    )));
+    ctx.fail(e)
 }
 
 fn index_members(ex: &mut Execution, indexes: &[XdtoData]) -> Result<usize, Exception> {
@@ -584,8 +618,8 @@ fn restore(
         for (position, (cell, column)) in cells.iter().zip(&plan.columns).enumerate() {
             let value = match check_kind(ex, ctx, cell, column.expect)? {
                 Restore::AsRead => ctx.from_data(ex, cell)?,
-                Restore::Retype(name) => {
-                    let data = retype(ex, ctx, cell, name)?;
+                Restore::Retype(ns, name) => {
+                    let data = retype(ex, ctx, cell, ns, name)?;
                     ctx.from_data(ex, &data)?
                 }
             };
@@ -614,7 +648,7 @@ fn check_kind(
                 explicit: false, ..
             }),
         ) => scalar_name(t)
-            .map(Restore::Retype)
+            .map(|(ns, name)| Restore::Retype(ns, name))
             .ok_or_else(|| unsupported(ex)),
         (_, Some(_)) => Ok(Restore::AsRead),
         (_, None) => Err(ctx.mismatch(ex)),

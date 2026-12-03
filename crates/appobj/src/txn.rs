@@ -142,9 +142,30 @@ pub struct CallTxn {
     refused_commit: RefCell<Option<String>>,
     options_changed: Cell<bool>,
     serial: Cell<u64>,
+    log: RefCell<Option<TxnLog>>,
+    log_serial: Cell<u64>,
+    wrote: Cell<bool>,
+    data_logged: Cell<bool>,
+    begun_logged: Cell<bool>,
+}
+
+pub(crate) struct TxnLog {
+    pub(crate) sink: Arc<dyn evlog::EventSink>,
+    pub(crate) base: evlog::Event,
 }
 
 static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl TxnLog {
+    fn event(&self, name: &str) -> evlog::Event {
+        evlog::Event {
+            event: name.to_string(),
+            level: evlog::Level::Information,
+            server: String::new(),
+            ..self.base.clone()
+        }
+    }
+}
 
 impl Drop for CallTxn {
     fn drop(&mut self) {
@@ -160,6 +181,20 @@ impl Drop for CallTxn {
 impl CallTxn {
     pub fn of_call(ex: &mut Execution) -> Option<Rc<CallTxn>> {
         call_ctx(ex).map(|c| c.txn.clone())
+    }
+
+    pub(crate) fn set_log(&self, log: TxnLog) {
+        *self.log.borrow_mut() = Some(log);
+    }
+
+    pub(crate) fn log_token(&self) -> Option<evlog::TxnToken> {
+        self.data_logged.set(true);
+        self.event_token()
+    }
+
+    pub(crate) fn event_token(&self) -> Option<evlog::TxnToken> {
+        (self.depth.get() > 0 && self.log.borrow().is_some())
+            .then(|| evlog::TxnToken(self.log_serial.get()))
     }
 
     pub fn active(&self) -> bool {
@@ -209,6 +244,16 @@ impl CallTxn {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     .saturating_add(1),
             );
+            self.log_serial.set(self.serial.get());
+            self.wrote.set(false);
+            self.data_logged.set(false);
+            if let Some(log) = &*self.log.borrow() {
+                self.begun_logged.set(true);
+                log.sink.begin_txn(
+                    evlog::TxnToken(self.serial.get()),
+                    log.event("_$Transaction$_.Begin"),
+                );
+            }
         }
         self.depth.set(depth.saturating_add(1));
         self.explicit.borrow_mut().push(false);
@@ -423,6 +468,7 @@ impl CallTxn {
             match env.txn_writer() {
                 Ok(w) => {
                     writer_opened();
+                    self.wrote.set(true);
                     *slot = Some(w);
                 }
                 Err(e) => {
@@ -504,6 +550,23 @@ impl CallTxn {
     }
 
     fn ended(&self, rolled_back: bool) {
+        if let Some(log) = &*self.log.borrow()
+            && self.begun_logged.replace(false)
+        {
+            let token = evlog::TxnToken(self.log_serial.get());
+            if self.wrote.get() && !self.data_logged.get() {
+                log.sink.write(evlog::Event {
+                    txn: Some(token),
+                    ..log.event(crate::event_log::UNOBSERVED_WRITE)
+                });
+            }
+            let (status, name) = if rolled_back {
+                (evlog::TxStatus::RolledBack, "_$Transaction$_.Rollback")
+            } else {
+                (evlog::TxStatus::Committed, "_$Transaction$_.Commit")
+            };
+            log.sink.end_txn(token, status, log.event(name));
+        }
         if rolled_back {
             self.run_undo();
         } else {

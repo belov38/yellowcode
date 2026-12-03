@@ -1,11 +1,14 @@
+mod evlog;
 mod forms;
 mod model;
+mod pictures;
 mod raised;
+mod sections;
 mod texts;
 mod values;
 mod wire;
 
-pub use model::{Model, Refusal};
+pub use model::{Interface, Model, Refusal};
 pub use texts::{ALL as PLATFORM_TEXTS, MAIN_SECTION_ZIP};
 
 use crate::process::{NativeContext, ProcessError, RuntimeProcess, SessionHandle};
@@ -116,6 +119,7 @@ struct Seance {
     shown: Shown,
     turn: Arc<Turn>,
     forms: Option<forms::FormsWorker>,
+    options: Option<Options>,
 }
 
 struct Pending {
@@ -341,8 +345,10 @@ impl ThinServer {
                 None => refused("стартовые параметры (misc?cmd=startInfo) вне сеанса"),
             },
             ("POST", "/e1cib/misc") if cmd == Some("writeLogEvent") => match live {
-                Some(_) => self.log_event(req),
-                None => refused("событие журнала регистрации вне сеанса"),
+                Some(l) => {
+                    evlog::write_log_event(&self.process, &self.context(), l.handle, &req.body)
+                }
+                None => refused("запись журнала регистрации вне сеанса"),
             },
             ("POST", "/e1cib/misc") if cmd == Some("refs") => match live {
                 Some(l) => self.refs(req, l.handle),
@@ -370,7 +376,7 @@ impl ThinServer {
             ("GET", "/e1cib/cmi/cmiStartData") => {
                 cached(xml(self.model.cmi_xml.clone()), "private")
             }
-            ("GET", "/e1cib/cmi/commands") => self.commands(req),
+            ("GET", "/e1cib/cmi/commands") => self.commands(req, live),
             ("GET", "/e1cib/about") => self.about(req, live),
             ("POST", "/e1cib/additionalAuthSettings") => auth_settings(),
             ("GET", "/e1cib/favorites") => xml(EMPTY_RESPONSE),
@@ -386,6 +392,15 @@ impl ThinServer {
             }
             ("GET", p) if p.starts_with("/e1cib/cmi/handlerEx/") => {
                 self.handler(p.trim_start_matches("/e1cib/cmi/handlerEx/"))
+            }
+            ("GET", p) if p.starts_with("/e1cib/cmi/command/") => {
+                self.command(p.trim_start_matches("/e1cib/cmi/command/"))
+            }
+            ("GET", "/e1cib/pictureCollection/info") => {
+                cached(xml(self.model.pictures_xml.clone()), "private")
+            }
+            ("GET", p) if p.starts_with("/e1cib/pictureCollection/item/") => {
+                self.picture(p.trim_start_matches("/e1cib/pictureCollection/item/"))
             }
             (m, p) => refused(&format!(
                 "{m} {p}{}",
@@ -513,7 +528,18 @@ impl ThinServer {
                     .record
                     .as_ref()
                     .and_then(|r| cred::open_cred_req3(blob, &cred::stored_key(&r.upper_hash)));
-                let (Some(rc), Ok(rs), Ok(pad)) = (rc, random::<32>(), random::<16>()) else {
+                let Some(rc) = rc else {
+                    let name = p.name.clone();
+                    drop(pending);
+                    if let Err(e) = self
+                        .process
+                        .log_authentication_error(&name, appobj::AppKind::ThinClient)
+                    {
+                        return exception(e.status(), &e.to_string());
+                    }
+                    return self.cred_answer(sid, &[]);
+                };
+                let (Ok(rs), Ok(pad)) = (random::<32>(), random::<16>()) else {
                     drop(pending);
                     return self.cred_answer(sid, &[]);
                 };
@@ -608,7 +634,7 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
 <app:userRunMode>2</app:userRunMode><app:configRunMode>1</app:configRunMode>\
 <app:compatibilityMode>{c}</app:compatibilityMode><app:compatibilityModeLive>{c}</app:compatibilityModeLive>\
 <app:interfaceCompatibilityMode>0</app:interfaceCompatibilityMode><app:userSeparatorsEmpty>true</app:userSeparatorsEmpty>\
-<app:training>false</app:training><app:modalityUseMode>2</app:modalityUseMode>\
+<app:training>false</app:training><app:modalityUseMode>{modality}</app:modalityUseMode>\
 <app:rigthClientsStart>127</app:rigthClientsStart><app:syncCallsUseMode>2</app:syncCallsUseMode>\
 <app:interactiveSecurity>1</app:interactiveSecurity><app:defaultPaperWidth>210</app:defaultPaperWidth>\
 <app:defaultPaperHeight>297</app:defaultPaperHeight><app:beginningOfCentury>1950</app:beginningOfCentury>\
@@ -623,6 +649,7 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
             m.types_hash,
             cv = m.confver,
             c = m.compat,
+            modality = m.modality,
         );
         self.lock().insert(
             seance.clone(),
@@ -632,6 +659,7 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
                 shown,
                 turn: Arc::default(),
                 forms: None,
+                options: None,
             },
         );
         let mut r = xml(body);
@@ -652,6 +680,11 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
         let zero = "00000000-0000-0000-0000-000000000000";
         let server_type = server_type(std::env::consts::OS);
         let version = live.version;
+        let fo_version = match self.session_options(live) {
+            Ok(o) => o.version,
+            Err(r) => return r,
+        };
+        let interface = interface_attributes(m.interface);
         let body = format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -659,13 +692,11 @@ xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:us=\"http://v8.1
 xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
 hasConfigExt=\"false\" mainWindowMode=\"Normal\" infoBaseInstanceID=\"{}\" confName=\"{name}\" commConfName=\"{shown}\" \
-commConfURL=\"\" commProvName=\"{}\" commProvURL=\"\" subsystemsPanelVer=\"{zero}\" foVer=\"{FO_VERSION}\" \
+commConfURL=\"\" commProvName=\"{}\" commProvURL=\"\" subsystemsPanelVer=\"{zero}\" foVer=\"{fo_version}\" \
 mainWindowOptionsVer=\"{zero}\" notifyWindowOptionsVer=\"{zero}\" stateWindowOptionsVer=\"{zero}\" \
 desktopSpliterPosVer=\"{zero}\" desktopFormsWindowSettingsVerHash=\"{EMPTY_MD5}\" enableOutput=\"true\" \
 allowAllFunctionsMode=\"true\" allowSaveUserData=\"true\" clientSettings=\"272\" debugServerHTTP=\"\" \
-allowFullTextSearch=\"true\" taxi=\"true\" clientInterfaceVariant=\"Taxi\" clientInterfaceTheme=\"Light\" \
-clientInterfaceThemeFromAuto=\"Light\" clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\" \
-newInterfaceByDefault=\"true\" largeFont=\"true\" searchFormPresent=\"false\" allowMWMNormal=\"true\" \
+allowFullTextSearch=\"true\" {interface} searchFormPresent=\"false\" allowMWMNormal=\"true\" \
 allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreenWorkplace=\"true\" allowMWMKiosk=\"true\">\
 <app:navStartPoint fragment=\"{id}\" subTheme=\"0:{id}\"/><app:desktop state=\"1\" availFormCount=\"0\"/>\
 <app:styleEntries/><app:fullConfName>{}</app:fullConfName><app:extensionLicensingText/>\
@@ -704,7 +735,7 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
         xml(body)
     }
 
-    fn commands(&self, req: &RequestData) -> ResponseData {
+    fn commands(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
         match query(req, "fragment") {
             Some(f) if f == self.model.config_id => {
                 let mut r = empty(204);
@@ -715,27 +746,135 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
                 r
             }
             Some(f) => match (self.model.section(f), query(req, "categories")) {
-                (Some(s), Some("5")) => cached(xml(s.navigator_xml.clone()), "private"),
+                (Some(s), Some("5")) => {
+                    let hidden = if self.model.hiding_options.is_empty() {
+                        std::collections::HashSet::new()
+                    } else {
+                        match live.map(|l| self.session_options(l)) {
+                            Some(Ok(o)) => o.hidden,
+                            Some(Err(r)) => return r,
+                            None => {
+                                return refused(&format!(
+                                    "команды раздела {} с функциональными опциями вне сеанса",
+                                    s.name
+                                ));
+                            }
+                        }
+                    };
+                    match s.navigator_xml(&hidden) {
+                        Ok(Some(x)) => cached(xml(x), "private"),
+                        Ok(None) => refused(&format!(
+                            "раздел {} без видимых команд (cmi/commands)",
+                            s.name
+                        )),
+                        Err(path) => refused(&format!(
+                            "{path} без видимых своих команд над вложенными (cmi/commands)"
+                        )),
+                    }
+                }
                 (Some(s), c) => refused(&format!(
                     "команды раздела {} категорий {} (cmi/commands)",
                     s.name,
                     c.unwrap_or_default()
                 )),
-                (None, _) => refused(&format!("команды раздела {f} (cmi/commands)")),
+                (None, _) => refused(&format!("команды раздела {} (cmi/commands)", self.named(f))),
             },
             None => refused("команды раздела без fragment (cmi/commands)"),
         }
     }
 
+    fn session_options(&self, live: &Live<'_>) -> Result<Options, ResponseData> {
+        if let Some(o) = self.lock().get(live.id).and_then(|s| s.options.clone()) {
+            return Ok(o);
+        }
+        let o = self.options(live.handle)?;
+        if let Some(s) = self.lock().get_mut(live.id) {
+            s.options = Some(o.clone());
+        }
+        Ok(o)
+    }
+
+    fn options(&self, handle: SessionHandle) -> Result<Options, ResponseData> {
+        if self.model.options.is_empty() {
+            return Ok(Options {
+                version: FO_VERSION.to_owned(),
+                hidden: std::collections::HashSet::new(),
+            });
+        }
+        let names = self.model.options.clone();
+        let read = self.process.client_call(&self.context(), handle, |_, ex| {
+            let mut out = Vec::with_capacity(names.len());
+            for name in &names {
+                let mut args = [bsl_vm::Arg::Val(bsl_vm::Value::from(name.as_str()))];
+                out.push(
+                    match ex.call_global("ПолучитьФункциональнуюОпцию", &mut args)
+                    {
+                        Ok(bsl_vm::Value::Bool(b)) => OptionValue::Bool(b),
+                        Ok(v) => OptionValue::Other(ex.present(&v)?.to_string_lossy()),
+                        Err(e @ bsl_vm::Exception::Fatal(_)) => return Err(e.into()),
+                        Err(bsl_vm::Exception::Catchable(info)) => {
+                            OptionValue::Unread(crate::service::ws::soap::exception_text(&info))
+                        }
+                    },
+                );
+            }
+            Ok(out)
+        });
+        let values = match read {
+            Ok(v) => v,
+            Err(e) => return Err(exception(e.status(), &e.to_string())),
+        };
+        let mut text = String::new();
+        let mut hidden = std::collections::HashSet::new();
+        for (name, value) in names.iter().zip(&values) {
+            if let Some((_, objects)) = self.model.hiding_options.iter().find(|(n, _)| n == name) {
+                match value {
+                    OptionValue::Bool(true) => {}
+                    OptionValue::Bool(false) => hidden.extend(objects.iter().cloned()),
+                    OptionValue::Other(t) => {
+                        return Err(refused(&format!(
+                            "значение функциональной опции {name} не Булево ({t})"
+                        )));
+                    }
+                    OptionValue::Unread(e) => {
+                        return Err(refused(&format!(
+                            "функциональная опция {name} не прочитана ({e})"
+                        )));
+                    }
+                }
+            }
+            match value {
+                OptionValue::Bool(b) => text.push_str(&format!("{name}={b}\n")),
+                OptionValue::Other(t) => text.push_str(&format!("{name}:{t}\n")),
+                OptionValue::Unread(_) => {}
+            }
+        }
+        let version = if text.is_empty() {
+            FO_VERSION.to_owned()
+        } else {
+            let digest = <w::Sha256 as w::Digest>::digest(text.as_bytes());
+            let mut b = [0u8; 16];
+            for (to, from) in b.iter_mut().zip(digest) {
+                *to = from;
+            }
+            wire::guid(&b)
+        };
+        Ok(Options { version, hidden })
+    }
+
     fn point(&self, link: &str) -> ResponseData {
-        match self.model.section_of_point(link) {
-            Some(s) => cached(
+        let fragment = if link == "e1cib/navigationpoint/startpage" {
+            Some(self.model.config_id.as_str())
+        } else {
+            self.model.section_of_point(link).map(|s| s.id.as_str())
+        };
+        match fragment {
+            Some(id) => cached(
                 xml(format!(
                     "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-fragment=\"{id}\" subTheme=\"0:{id}\"/>",
-                    id = s.id
+fragment=\"{id}\" subTheme=\"0:{id}\"/>"
                 )),
                 "private",
             ),
@@ -762,11 +901,72 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                     "private",
                 )
             }
-            None => refused(&format!("обработчик {of} (cmi/handlerEx)")),
+            None => refused(&format!("обработчик {} (cmi/handlerEx)", self.named(of))),
+        }
+    }
+
+    fn command(&self, of: &str) -> ResponseData {
+        let id = of.strip_prefix("0:").unwrap_or_default();
+        if id.eq_ignore_ascii_case(&self.model.config_id) {
+            let desktop = texts::text(texts::DESKTOP);
+            return cached(
+                xml(sections::command_answer(
+                    &self.model.config_id,
+                    "",
+                    "",
+                    "",
+                    "",
+                    desktop,
+                    "",
+                )),
+                "private",
+            );
+        }
+        match self.model.section(id) {
+            Some(s) if !id.is_empty() => cached(xml(s.command_xml()), "private"),
+            _ => refused(&format!("команда {} (cmi/command)", self.named(of))),
+        }
+    }
+
+    fn named(&self, what: &str) -> String {
+        let config = &self.process.application().model().config;
+        let mut names = Vec::new();
+        for (at, _) in what.char_indices() {
+            if let Some(g) = what.get(at..at + 36).filter(|g| wire::is_guid(g))
+                && let Some(o) = object_by_id(&config.objects, g)
+            {
+                names.push(format!("{}.{}", o.kind.as_str(), o.name));
+            }
+        }
+        if names.is_empty() {
+            what.to_owned()
+        } else {
+            format!("{what} ({})", names.join(", "))
+        }
+    }
+
+    fn picture(&self, of: &str) -> ResponseData {
+        match of.strip_prefix("0:").and_then(|id| {
+            self.model
+                .pictures
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(id))
+        }) {
+            Some(p) => cached(xml(pictures::item_xml(p)), "private"),
+            None => refused(&format!("картинка {of} (pictureCollection/item)")),
         }
     }
 
     fn forms(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
+        let starting = self.lock().get(live.id).is_some_and(|s| s.forms.is_none());
+        let fover = if starting {
+            match self.session_options(live) {
+                Ok(o) => o.version,
+                Err(r) => return r,
+            }
+        } else {
+            String::new()
+        };
         let jobs = {
             let mut sessions = self.lock();
             let Some(seance) = sessions.get_mut(live.id) else {
@@ -775,7 +975,7 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             if seance.forms.is_none() {
                 let tokens = form_host::proto::host::Tokens {
                     confver: self.model.confver.clone(),
-                    fover: FO_VERSION.to_owned(),
+                    fover: fover.clone(),
                 };
                 let first = match random::<8>() {
                     Ok(b) => u64::from_le_bytes(b),
@@ -912,7 +1112,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         };
         match text {
             Some(t) => cached(answer(200, Some("text/plain; charset=utf-8"), t), "private"),
-            None => refused(&format!("текст модуля {id}")),
+            None => refused(&format!("текст модуля {}", self.named(id))),
         }
     }
 
@@ -1046,19 +1246,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         }
     }
 
-    fn log_event(&self, req: &RequestData) -> ResponseData {
-        match wire::log_event(&req.body) {
-            Some((event, severity)) if event == "_$PerformError$_" && severity == "3" => empty(200),
-            Some((event, severity)) => refused(&format!(
-                "событие журнала регистрации клиента {event} с важностью {severity}"
-            )),
-            None => exception(
-                400,
-                "the body of writeLogEvent is not <response> with eventID and severity",
-            ),
-        }
-    }
-
     fn refs(&self, req: &RequestData, handle: SessionHandle) -> ResponseData {
         let groups = match w::parse_refs_request(&req.body) {
             Ok(g) => g,
@@ -1124,14 +1311,33 @@ pub fn open_process(
     let computer = ["COMPUTERNAME", "HOSTNAME"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "localhost".to_owned());
+    let (event_sink, level) = evlog::open_sink(base)?;
+    let config = base.configuration();
+    if event_sink.enabled()
+        && let Some(name) = model::data_separator(&config)
+    {
+        return Err(format!(
+            "the data separation (the common attribute {name}) in the event log of the base is not served"
+        ));
+    }
     let open = appobj::AppOpen {
         store: base.store(),
-        config: base.configuration(),
+        config,
         catalog: platform_catalog::catalog(),
-        event_sink: Arc::new(evlog::NullSink),
+        event_sink,
         options: appobj::AppOptions {
             locale: base.locale(),
+            event_log_level: Some(level),
             computer_name: Some(computer.clone()),
             ..appobj::AppOptions::default()
         },
@@ -1143,9 +1349,13 @@ pub fn open_process(
         computer,
         schedule_jobs: None,
     };
-    RuntimeProcess::open(open, users, config)
+    let process = RuntimeProcess::open(open, users, config)
         .map(Arc::new)
-        .map_err(|e| format!("cannot open the application: {e}"))
+        .map_err(|e| format!("cannot open the application: {e}"))?;
+    process
+        .log_start()
+        .map_err(|e| format!("cannot start the process: {e}"))?;
+    Ok(process)
 }
 
 enum Called {
@@ -1214,6 +1424,46 @@ fn server_type(os: &str) -> &'static str {
         "windows" => "Windows_x86_64",
         "macos" => "MacOS_aarch64",
         _ => "Linux_x86_64",
+    }
+}
+
+enum OptionValue {
+    Bool(bool),
+    Other(String),
+    Unread(String),
+}
+
+fn object_by_id<'o>(objects: &'o [md_model::MdObject], id: &str) -> Option<&'o md_model::MdObject> {
+    objects.iter().find_map(|o| {
+        if o.id.to_string().eq_ignore_ascii_case(id) {
+            Some(o)
+        } else {
+            object_by_id(&o.subsystems, id)
+        }
+    })
+}
+
+#[derive(Clone)]
+struct Options {
+    version: String,
+    hidden: std::collections::HashSet<String>,
+}
+
+fn interface_attributes(interface: Interface) -> &'static str {
+    match interface {
+        Interface::Taxi => {
+            "taxi=\"true\" clientInterfaceVariant=\"Taxi\" clientInterfaceTheme=\"Light\" clientInterfaceThemeFromAuto=\"Light\" \
+clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\" newInterfaceByDefault=\"true\" largeFont=\"true\""
+        }
+        Interface::TaxiEnableVersion82 => {
+            "taxi=\"true\" clientInterfaceVariant=\"Taxi\" clientInterfaceTheme=\"Light\" clientInterfaceThemeFromAuto=\"Light\" \
+clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\" enableChoiceInterface=\"true\" \
+newInterfaceByDefault=\"true\" largeFont=\"true\""
+        }
+        Interface::Version82 => {
+            "clientInterfaceVariant=\"Version8_2\" clientInterfaceTheme=\"Light\" clientInterfaceThemeFromAuto=\"Light\" \
+clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\""
+        }
     }
 }
 

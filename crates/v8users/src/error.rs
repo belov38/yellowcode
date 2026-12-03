@@ -30,6 +30,8 @@ pub enum Error {
     PasswordCase,
     #[error("role set numbers are exhausted (ROLESID u32::MAX given out)")]
     RoleSetNumbersExhausted,
+    #[error("not observed: {0}")]
+    NotObserved(&'static str),
     #[error("{0}")]
     Source(String),
 }

@@ -46,6 +46,7 @@ pub struct AppOptions {
     pub templates: Option<Arc<dyn crate::TemplateSource>>,
     pub platform_type: Option<String>,
     pub computer_name: Option<String>,
+    pub server_name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,6 +98,7 @@ impl Default for AppOptions {
             templates: None,
             platform_type: None,
             computer_name: None,
+            server_name: String::new(),
         }
     }
 }
@@ -302,6 +304,7 @@ pub struct Application {
     md: Mutex<Weak<crate::meta::MdCtx>>,
     write_epoch: AtomicU64,
     exclusive: Arc<crate::exclusive::ExclusiveState>,
+    edit_locks: Arc<crate::object_locks::EditLocks>,
     query: OnceLock<std::result::Result<Arc<QueryCtx>, String>>,
     streams: Arc<AtomicUsize>,
     predefined: crate::predefined::Predefined,
@@ -374,6 +377,7 @@ impl Application {
             md: Mutex::new(Weak::new()),
             write_epoch: AtomicU64::new(0),
             exclusive: Default::default(),
+            edit_locks: Default::default(),
             query: OnceLock::new(),
             streams: Arc::new(AtomicUsize::new(0)),
             predefined: crate::predefined::Predefined::default(),
@@ -563,6 +567,14 @@ impl Application {
         self.users.get()
     }
 
+    pub fn release_form_locks(&self, session: u32, form: [u8; 16]) {
+        self.edit_locks.release_form(session, form);
+    }
+
+    pub(crate) fn edit_locks(&self) -> &Arc<crate::object_locks::EditLocks> {
+        &self.edit_locks
+    }
+
     pub fn types(&self) -> Option<&AppTypes> {
         self.types.get()
     }
@@ -628,6 +640,7 @@ impl Application {
         crate::access_right::register(reg);
         crate::functional_option::register(self, reg);
         crate::navlink::register(self, reg);
+        crate::find_refs::register(self, reg);
         crate::users::register(self, reg)?;
         crate::session_info::register(self, reg);
         crate::temp_storage::register(reg);
@@ -740,6 +753,7 @@ impl Application {
     }
 
     pub fn begin_call(&self, ex: &mut Execution, mut sess: SessionState, opts: CallOptions) {
+        self.edit_locks.call_begins(sess.number());
         let shared = std::mem::take(&mut sess.params);
         let reuse = std::mem::take(&mut sess.reuse);
         let mut params: Vec<ParamSlot> = shared
@@ -756,6 +770,7 @@ impl Application {
         );
         ex.attach_reuse(reuse);
         let txn = Rc::new(crate::txn::CallTxn::default());
+        let log_txn = txn.clone();
         ex.set_host_data(Box::new(CallContext {
             query: crate::queryhost::QueryCallState::new(self.me.clone(), txn.clone()),
             txn,
@@ -771,6 +786,14 @@ impl Application {
             temp: Default::default(),
             sent: Vec::new(),
         }));
+        if let Ok(base) =
+            crate::event_log::new_event(self, ex, evlog::Level::Information, String::new())
+        {
+            log_txn.set_log(crate::txn::TxnLog {
+                sink: self.sink.clone(),
+                base,
+            });
+        }
     }
 
     pub fn end_call(&self, ex: &mut Execution) -> (SessionState, CallOutcome) {
@@ -796,6 +819,7 @@ impl Application {
             ..
         } = ctx;
         crate::temp_storage::end_call(temp, &mut sess);
+        self.edit_locks.call_ends(sess.number());
         let rolled_back = txn.finish(self);
         sess.params = params
             .iter()

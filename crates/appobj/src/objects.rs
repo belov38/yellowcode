@@ -95,6 +95,13 @@ pub struct ObjectInstance {
     me: Weak<ObjectInstance>,
     pub(crate) state: RefCell<State>,
     pub(crate) code_holder: Arc<crate::numerator::HolderMark>,
+    lock_id: u64,
+}
+
+impl Drop for ObjectInstance {
+    fn drop(&mut self) {
+        self.app.edit_locks().object_ends(self.lock_id);
+    }
 }
 
 pub(crate) fn not_selected() -> HostError {
@@ -279,7 +286,9 @@ fn instance(
     if folder && let Some(slot) = folder_field.and_then(|i| attributes.get_mut(i)) {
         *slot = Some(Value::Bool(true));
     }
+    let lock_id = arc.edit_locks().object_id();
     let inst = Rc::new_cyclic(|me| ObjectInstance {
+        lock_id,
         app: arc,
         obj: r.obj,
         ty,
@@ -368,8 +377,40 @@ impl ObjectInstance {
         let v = ex
             .construct_by_name("КомпоновщикНастроекКомпоновкиДанных", &mut [])
             .map_err(CallError::Exc)?;
+        if self.report_prop_ref("MainDataCompositionSchema").is_some() {
+            if self.report_prop_ref("VariantsStorage").is_some() {
+                dcs_objects::mark_settings_unknown(&v, "отчёт со своим хранилищем вариантов");
+                self.state.borrow_mut().composer = Some(v.clone());
+                return Ok(v);
+            }
+            let schema = self.report_schema(ex)?;
+            let variants = ex.get_member(&schema, "ВариантыНастроек")?;
+            let count = ex.call_method(&variants, "Количество", &mut [], true)?;
+            if !bsl_vm::ops::equal(&count, &Value::from(0)) {
+                let first = ex
+                    .index_get(&variants, &Value::from(0))
+                    .map_err(CallError::Exc)?;
+                let settings = ex.get_member(&first, "Настройки")?;
+                ex.call_method(&v, "ЗагрузитьНастройки", &mut [Arg::Val(settings)], false)?;
+            }
+        }
         self.state.borrow_mut().composer = Some(v.clone());
         Ok(v)
+    }
+
+    fn report_prop_ref(&self, name: &str) -> Option<md_model::MdRef> {
+        let md = self.app.model().obj(self.obj).md;
+        self.app
+            .model()
+            .config
+            .objects
+            .iter()
+            .find(|o| o.id == md)
+            .and_then(|o| o.props.iter().find(|p| p.name == name))
+            .and_then(|p| match &p.value {
+                md_model::Value::Ref(r) if r.id.is_some() || !r.name.is_empty() => Some(r.clone()),
+                _ => None,
+            })
     }
 
     fn report_schema(&self, ex: &mut Execution) -> CallResult<Value> {
@@ -1120,6 +1161,9 @@ impl ObjectInstance {
     fn document_ref_fill(&self, ex: &mut Execution, r: RefValue) -> CallResult<()> {
         for i in self.ref_fill_fields(r) {
             if as_ref(&self.attr(ex, i)?) != Some(r) {
+                if self.chooses_items_only(i) && self.ref_is_folder(ex, r)? {
+                    continue;
+                }
                 let model = self.app.model();
                 let name = model
                     .obj(self.obj)
@@ -1132,6 +1176,40 @@ impl ObjectInstance {
             }
         }
         Ok(())
+    }
+
+    fn chooses_items_only(&self, i: usize) -> bool {
+        let model = self.app.model();
+        let def = model.obj(self.obj);
+        let Some(id) = def.fields.get(i).and_then(|f| f.md) else {
+            return false;
+        };
+        model
+            .config
+            .object(def.md)
+            .and_then(|md| md.children.iter().find(|c| c.id == id))
+            .and_then(|c| c.props.iter().find(|p| p.name == "ChoiceFoldersAndItems"))
+            .is_some_and(|p| matches!(&p.value, md_model::Value::Text(t) if t == "Items"))
+    }
+
+    fn ref_is_folder(&self, ex: &mut Execution, r: RefValue) -> CallResult<bool> {
+        let model = self.app.model();
+        let def = model.obj(r.obj);
+        if !def.behavior.hierarchy_folders {
+            return Ok(false);
+        }
+        let Some(i) = def
+            .fields
+            .iter()
+            .position(|f| f.std == Some(StdAttr::IsFolder))
+        else {
+            return Ok(false);
+        };
+        let row = crate::read::read_object_row(ex, &self.app, r)?;
+        Ok(matches!(
+            row.value(ex, &self.app, r.obj, i)?,
+            Value::Bool(true)
+        ))
     }
 
     fn fill_from_structure(&self, ex: &mut Execution, data: &Value) -> CallResult<()> {
@@ -1552,6 +1630,20 @@ impl HostObject for ObjectInstance {
             }
             Some((true, "Заполнить")) => self.fill(ex, args),
             Some((true, "ЭтоНовый")) => Ok(Value::Bool(self.state.borrow().is_new)),
+            Some((true, "Заблокировать")) if (catalog || document) && args.is_empty() =>
+            {
+                let r = self.state.borrow().r;
+                crate::object_locks::lock_object(ex, &self.app, r, self.lock_id)
+            }
+            Some((true, "Заблокирован")) if (catalog || document) && args.is_empty() => {
+                let r = self.state.borrow().r;
+                crate::object_locks::object_locked(ex, &self.app, r, self.lock_id)
+            }
+            Some((true, "Разблокировать")) if (catalog || document) && args.is_empty() =>
+            {
+                let r = self.state.borrow().r;
+                crate::object_locks::unlock_object(ex, &self.app, r, self.lock_id)
+            }
             Some((true, "Модифицированность")) => {
                 Ok(Value::Bool(self.state.borrow().modified.get()))
             }

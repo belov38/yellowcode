@@ -9,15 +9,19 @@
 )]
 #![forbid(unsafe_code)]
 
+mod compose;
+mod details;
 mod field;
 mod node;
+mod output;
+mod process;
 mod spec;
 mod storage;
 mod xdto;
 mod xml;
 
 pub use field::{field_path, new_field, new_parameter};
-pub use node::{new_conditional_appearance, new_filter, new_settings};
+pub use node::{mark_settings_unknown, new_conditional_appearance, new_filter, new_settings};
 pub use xml::{schema_from_xml, settings_from_xml};
 
 use bsl_vm::{Registry, TypeImpl};
@@ -44,6 +48,26 @@ pub fn register(reg: &mut Registry) {
     if let Some(t) = c.find_type("DataCompositionSettings") {
         let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::SettingsCodec));
         bsl_stdlib::register_codec(t, Arc::new(storage::SettingsStorage));
+    }
+    for (id, ctor) in [
+        (
+            "DataCompositionTemplateComposer",
+            Arc::new(compose::construct_composer) as bsl_vm::CtorFn,
+        ),
+        ("DataCompositionProcessor", Arc::new(process::construct)),
+        (
+            "DataCompositionResultSpreadsheetDocumentOutputProcessor",
+            Arc::new(output::construct),
+        ),
+        ("DataCompositionDetailsData", Arc::new(details::construct)),
+        (
+            "DataCompositionAvailableSettingsSource",
+            Arc::new(node::construct_source),
+        ),
+    ] {
+        if let Some(t) = c.find_type(id) {
+            reg.type_impl(t, TypeImpl { ctor: Some(ctor) });
+        }
     }
     for id in spec::CONSTRUCTIBLE {
         if let Some(t) = c.find_type(id) {

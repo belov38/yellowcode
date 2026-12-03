@@ -78,6 +78,8 @@ struct Shape {
     pictures: &'static str,
     normalize_keys: bool,
     main_field: String,
+    manual: bool,
+    own_columns: Vec<String>,
 }
 
 fn pattern_of_type(
@@ -592,6 +594,8 @@ fn shape(
         pictures,
         normalize_keys: normalize,
         main_field,
+        manual: false,
+        own_columns: Vec::new(),
     })
 }
 
@@ -620,8 +624,18 @@ fn read_all(ex: &mut Execution, cfg: &Configuration, s: &Shape) -> Result<Vec<Ro
     let result = ex
         .call_method(&q, "Выполнить", &mut [], true)
         .map_err(code)?;
+    read_result(ex, cfg, s, &result)
+}
+
+fn read_result(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    result: &Value,
+) -> Result<Vec<Row>, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
     let table = ex
-        .call_method(&result, "Выгрузить", &mut [], true)
+        .call_method(result, "Выгрузить", &mut [], true)
         .map_err(code)?;
     let n = match ex
         .call_method(&table, "Количество", &mut [], true)
@@ -931,6 +945,7 @@ pub(crate) struct ListRef {
     pub(crate) main: String,
     pub(crate) used: Vec<ListField>,
     pub(crate) picture: bool,
+    pub(crate) manual: bool,
 }
 
 struct Portion<'r> {
@@ -967,6 +982,13 @@ fn write_part(
         if s.catalog && s.hierarchical {
             let mut fu: Vec<(String, &str)> = Vec::new();
             for f in s.fields.iter().filter(|f| !f.service) {
+                if s.manual {
+                    if f.en == f.ru {
+                        let own = s.own_columns.contains(&f.ru);
+                        fu.push((f.ru.clone(), if own { "0" } else { "2" }));
+                    }
+                    continue;
+                }
                 if f.en == f.ru {
                     fu.push((f.ru.clone(), "0"));
                 } else {
@@ -1118,8 +1140,11 @@ fn write_portion(
             refs.push((id.clone(), pr));
         }
     }
+    if s.manual {
+        refs.sort();
+    }
     let mut items: Vec<(String, Vec<(String, String)>)> = vec![(t.key_type.clone(), refs)];
-    if s.catalog {
+    if s.catalog && !s.manual {
         for r in p.backward.iter().chain(p.forward.iter()) {
             for f in &s.fields {
                 let Cell::Ref { clsid } = &f.cell else {
@@ -1201,6 +1226,18 @@ pub(crate) fn write_dsfd(
     let mut s = shape(cfg, &t, &l.used, l.picture)?;
     s.tables = ref_tables(app);
     let all = read_all(ex, cfg, &s)?;
+    first_portion(out, ex, cfg, &s, &t, &all, l.table)
+}
+
+fn first_portion(
+    out: &mut String,
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    t: &MainTable,
+    all: &[Row],
+    table: i32,
+) -> Result<(), QueryError> {
     let level: Vec<&Row> = all
         .iter()
         .filter(|r| !s.hierarchical || r.parent.is_none())
@@ -1226,7 +1263,7 @@ pub(crate) fn write_dsfd(
         level: "-1",
         parent: None,
     };
-    let id = l.table.to_string();
+    let id = table.to_string();
     open(out, "dsfd", &[("id", &id)], false);
     let mut a: Vec<(&str, &str)> = vec![
         (
@@ -1239,7 +1276,7 @@ pub(crate) fn write_dsfd(
         a.push(("notFound", "true"));
     }
     open(out, "answer", &a, false);
-    write_portion(out, ex, cfg, &s, &t, &p, true)?;
+    write_portion(out, ex, cfg, s, t, &p, true)?;
     leaf(
         out,
         "normalizeKeys",
@@ -1322,6 +1359,11 @@ pub(crate) fn dlist_answer(
     l: &ListRef,
     ask: &ListAsk,
 ) -> Result<String, QueryError> {
+    if l.manual {
+        return Err(unobserved(
+            "dlist of a list with a query of its own (the rows after the first portion: scrolling, refresh)",
+        ));
+    }
     if ask.settings_changed {
         return Err(unobserved(
             "dlist with changed settings of the list (filter, order)",
@@ -1433,4 +1475,158 @@ pub(crate) fn dlist_answer(
     );
     out.push_str("</response>");
     Ok(out)
+}
+
+fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Shape, QueryError> {
+    let key = l.table.key_type.clone();
+    let col_type = |c: &str| {
+        l.columns
+            .iter()
+            .find(|(n, _)| n == c)
+            .map(|(_, t)| t)
+            .ok_or_else(|| unobserved(format!("the type of the column {c} of a dynamic list")))
+    };
+    let id_of = |c: &str| -> u32 {
+        l.shown
+            .iter()
+            .position(|x| x == c)
+            .map_or(0, |i| u32::try_from(i + 1).unwrap_or(0))
+    };
+    let folder_always = l.always.contains(&"IsFolder");
+    let ref_cell = || Cell::Ref { clsid: key.clone() };
+    let mut fields = Vec::new();
+    if l.ref_selected {
+        let shown = l.shown.iter().any(|x| x == "Ссылка");
+        let mut f = service(
+            "Ссылка",
+            "Ссылка",
+            ref_pattern(&key)?,
+            Some("Ссылка"),
+            ref_cell(),
+        );
+        if shown {
+            f.service = false;
+            f.id = id_of("Ссылка");
+        }
+        fields.push(f);
+    } else {
+        fields.push(service(
+            "Ref",
+            "Ссылка",
+            ref_pattern(&key)?,
+            Some("Ссылка"),
+            ref_cell(),
+        ));
+    }
+    fields.push(service(
+        "DeletionMark",
+        "ПометкаУдаления",
+        simple(CODE_BOOL),
+        Some("ПометкаУдаления"),
+        Cell::Bool,
+    ));
+    fields.push(service(
+        "Parent",
+        "Родитель",
+        ref_pattern(&key)?,
+        Some("Родитель"),
+        ref_cell(),
+    ));
+    let mut folder = service(
+        "IsFolder",
+        "ЭтоГруппа",
+        simple(CODE_BOOL),
+        Some("ЭтоГруппа"),
+        Cell::Bool,
+    );
+    if folder_always {
+        folder.service = false;
+        folder.id = u32::try_from(l.shown.len() + 1).unwrap_or(0);
+    }
+    fields.push(folder);
+    let mut rest: Vec<&str> = l
+        .shown
+        .iter()
+        .map(String::as_str)
+        .filter(|c| *c != "Ссылка" && *c != l.description)
+        .collect();
+    rest.sort_by_key(|n| bsl_prim::fold_name(n).replace('ё', "е"));
+    let mut order: Vec<&str> = Vec::new();
+    if l.shown.contains(&l.description) {
+        order.push(&l.description);
+    }
+    order.extend(rest);
+    for c in order {
+        let td = col_type(c)?;
+        fields.push(RowField {
+            id: id_of(c),
+            en: c.to_string(),
+            ru: c.to_string(),
+            pattern: pattern_of_type(cfg, td)?,
+            service: false,
+            column: Some(c.to_string()),
+            cell: cell_of_type(cfg, td)?,
+        });
+    }
+    if l.picture {
+        fields.push(service(
+            "StandardRowPicture",
+            "СтандартнаяКартинкаСтроки",
+            simple(CODE_NUM),
+            None,
+            Cell::Picture,
+        ));
+    }
+    let first = u32::try_from(l.shown.len() + l.always.len() + 1).unwrap_or(1);
+    for (id, f) in (first..).zip(fields.iter_mut().filter(|f| f.service)) {
+        f.id = id;
+    }
+    let mut select: Vec<(String, String)> = Vec::new();
+    for f in &fields {
+        if let Some(c) = &f.column {
+            select.push((c.clone(), c.clone()));
+        }
+    }
+    let mut part_attrs = vec![
+        ("key", "Ссылка".to_string()),
+        ("folder", "ЭтоГруппа".to_string()),
+        ("parent", "Родитель".to_string()),
+    ];
+    if l.picture {
+        part_attrs.push(("image", "StandardRowPicture".to_string()));
+    }
+    part_attrs.push(("marked", "ПометкаУдаления".to_string()));
+    Ok(Shape {
+        tables: Vec::new(),
+        fields,
+        part_attrs,
+        key_column: Some("Ссылка".to_string()),
+        hierarchical: true,
+        catalog: true,
+        select,
+        from: String::new(),
+        order: String::new(),
+        from_end: false,
+        picture: l.picture,
+        pictures: PICTURES_CATALOG,
+        normalize_keys: false,
+        main_field: l.order.clone(),
+        manual: true,
+        own_columns: l.own.clone(),
+    })
+}
+
+pub(crate) fn write_dsfd_manual(
+    out: &mut String,
+    app: &Application,
+    ex: &mut Execution,
+    l: &super::dlist::ManualList,
+    table: i32,
+) -> Result<(), QueryError> {
+    let cfg: &Configuration = &app.model().config;
+    let mut s = shape_manual(cfg, l)?;
+    s.tables = ref_tables(app);
+    let result = super::dlist::run_query(ex, &super::dlist::rows_query(l), &l.values)?;
+    let all = read_result(ex, cfg, &s, &result)?;
+    first_portion(out, ex, cfg, &s, &l.table, &all, table)
 }

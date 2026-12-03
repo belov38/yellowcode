@@ -42,6 +42,8 @@ pub struct FormItem {
     pub choice: ValueList,
     pub row_filter: Option<Value>,
     pub created: bool,
+    pub choice_folders: bool,
+    pub command: Option<String>,
 }
 
 impl FormItem {
@@ -62,6 +64,8 @@ impl FormItem {
             choice: ValueList::default(),
             row_filter: None,
             created: false,
+            choice_folders: false,
+            command: None,
         }
     }
 
@@ -459,6 +463,8 @@ pub(super) struct Given {
     title: Option<String>,
     choice: Option<ValueList>,
     row_filter: Option<Option<Value>>,
+    choice_folders: Option<bool>,
+    command: Option<String>,
 }
 
 fn flag(n: Node, name: &str) -> Option<bool> {
@@ -482,6 +488,9 @@ fn given(n: Node) -> Given {
                 Ok(v) => Some(v),
             })
     });
+    let choice_folders = lf_child(n, "inputData")
+        .and_then(|d| d.attribute("choice"))
+        .map(|c| c == "Folders");
     Given {
         kind: n.attribute("kind").map(str::to_string),
         data_path: lf_child(n, "propName").and_then(|p| p.text().map(str::to_string)),
@@ -492,6 +501,8 @@ fn given(n: Node) -> Given {
         title: lf_child(n, "title").map(title_of),
         choice,
         row_filter,
+        choice_folders,
+        command: lf_child(n, "command").and_then(|c| c.text().map(str::to_string)),
     }
 }
 
@@ -663,6 +674,12 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     }
     if let Some(f) = &g.row_filter {
         item.row_filter = f.clone();
+    }
+    if let Some(f) = g.choice_folders {
+        item.choice_folders = f;
+    }
+    if let Some(c) = &g.command {
+        item.command = Some(c.clone());
     }
 }
 

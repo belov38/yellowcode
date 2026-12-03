@@ -171,16 +171,20 @@ pub(super) fn register(reg: &mut Registry) {
         "ПолучитьИнформациюЭкрановКлиента",
         Arc::new(|_ex, _args| Ok(bsl_stdlib::new_array(Vec::new()))),
     );
-    let go = "ПерейтиПоНавигационнойСсылке";
-    if let Some(m) = platform_catalog::catalog().find_global_method(go) {
-        let en = m.info.name_en.clone();
-        reg.global_fn(
-            go,
-            &en,
-            Arc::new(move |_ex, _args| {
-                Err(bsl_vm::HostError::not_implemented("Глобальный контекст", go).into())
-            }),
-        );
+    for name in [
+        "ПерейтиПоНавигационнойСсылке",
+        "ПолучитьНавигационнуюСсылку",
+    ] {
+        if let Some(m) = platform_catalog::catalog().find_global_method(name) {
+            let en = m.info.name_en.clone();
+            reg.global_fn(
+                name,
+                &en,
+                Arc::new(move |_ex, _args| {
+                    Err(bsl_vm::HostError::not_implemented("Глобальный контекст", name).into())
+                }),
+            );
+        }
     }
     let launch = "ПараметрЗапуска";
     if let Some(p) = platform_catalog::catalog().find_global_property(launch) {

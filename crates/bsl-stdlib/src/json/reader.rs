@@ -233,7 +233,9 @@ impl HostObject for JsonReader {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match method_name(types().reader, m) {
             Some("SetString") => {
-                let s = arg_str(ex, args.first())?;
+                let Value::String(s) = crate::bind::arg_value(ex, args.first())? else {
+                    return Err(crate::bind::type_mismatch(1).into());
+                };
                 self.open(ex, &s)?;
                 Ok(Value::Undefined)
             }

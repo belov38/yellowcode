@@ -217,11 +217,10 @@ impl HostObject for StyleManager {
     }
 
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
-        let name = match key {
-            Value::String(s) => s.to_string_lossy(),
-            Value::Number(_) => return Err(HostError::key(NOT_INDEXED).raw().into()),
-            other => ex.present(other)?.to_string_lossy(),
+        let Value::String(s) = key else {
+            return Err(HostError::key(NOT_INDEXED).raw().into());
         };
+        let name = s.to_string_lossy();
         match self.find_member_guarded(ex, &name)? {
             Some(m) => self.member(ex, m),
             None => Err(no_field(&name).into()),

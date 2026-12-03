@@ -23,9 +23,13 @@ pub use open::{
     form_names, open_on_server,
 };
 
-pub fn register(reg: &mut bsl_vm::Registry) {
+pub fn register_form_data(reg: &mut bsl_vm::Registry) {
     data::register(reg);
     attribute::register(reg);
+}
+
+pub fn register(reg: &mut bsl_vm::Registry) {
+    register_form_data(reg);
     chart::register(reg);
     yellowcode_core::remote::planner::register(reg, || {
         std::rc::Rc::new(yellowcode_core::remote::planner::VmLeaves)

@@ -167,8 +167,10 @@ fn names_slots(op: bsl_compiler::bytecode::Op, slots: &[u32]) -> bool {
         | Op::StoreContext(_)
         | Op::GetMember(_)
         | Op::SetMember(_)
+        | Op::CheckMember(_)
         | Op::GetIndex
         | Op::SetIndex
+        | Op::CheckIndex
         | Op::RefModVar(_)
         | Op::RefMember(_)
         | Op::RefIndex
@@ -185,6 +187,7 @@ fn names_slots(op: bsl_compiler::bytecode::Op, slots: &[u32]) -> bool {
         | Op::ReturnValue
         | Op::Neg
         | Op::Pos
+        | Op::ForBound
         | Op::Not
         | Op::Add
         | Op::Sub

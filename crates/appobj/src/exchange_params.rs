@@ -119,6 +119,7 @@ impl HostObject for ExchangeParams {
                     self.load.set(b);
                     Ok(())
                 }
+                Value::Undefined => Err(crate::session::type_mismatch().into()),
                 _ => Err(Self::not_implemented("Загрузка: значение не Булево").into()),
             },
             Some("Sender") => {

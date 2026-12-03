@@ -31,6 +31,7 @@ use std::sync::Arc;
 pub(crate) struct SetState {
     pub(super) modified: Cell<bool>,
     pub(super) by_document: Cell<bool>,
+    pub(super) self_written: Cell<bool>,
     pub(super) selected: Cell<bool>,
     pub(super) unposted: Cell<Unposted>,
     pub(super) after_rollback: Cell<AfterRollback>,
@@ -56,11 +57,13 @@ impl SetState {
     pub(super) fn changed(&self) {
         self.modified.set(true);
         self.by_document.set(false);
+        self.self_written.set(false);
     }
 
     pub(super) fn read(&self) {
         self.modified.set(false);
         self.by_document.set(false);
+        self.self_written.set(false);
     }
 }
 
@@ -70,7 +73,7 @@ pub(crate) struct AccumRecord {
     ty: TypeId,
     cols: Rc<Vec<(usize, String)>>,
     cells: RefCell<Vec<Value>>,
-    new: bool,
+    new: Cell<bool>,
     recorder: Option<RefValue>,
     state: Rc<SetState>,
 }
@@ -93,7 +96,7 @@ impl AccumRecord {
             ty: type_of(&set.app, set.obj, Category::Record)?,
             cols: set.cols.clone(),
             cells: RefCell::new(values),
-            new,
+            new: Cell::new(new),
             recorder: if set.doc.is_some() {
                 set.recorder.get()
             } else {
@@ -115,9 +118,11 @@ impl AccumRecord {
             out.push(match f.std {
                 Some(StdAttr::Period) => Value::Date(BslDate::EMPTY),
                 Some(StdAttr::Active) => Value::Bool(true),
-                Some(StdAttr::Recorder | StdAttr::LineNumber | StdAttr::RecordType) => {
-                    Value::Undefined
+                Some(StdAttr::RecordType) => {
+                    bsl_stdlib::api::system_enum_value("ВидДвиженияНакопления", "Приход")
+                        .unwrap_or(Value::Undefined)
                 }
+                Some(StdAttr::Recorder) if f.types.single().is_none() => Value::Undefined,
                 _ => default_of(&set.app, f)?,
             });
         }
@@ -125,7 +130,27 @@ impl AccumRecord {
     }
 
     pub(super) fn is_new(&self) -> bool {
-        self.new
+        self.new.get()
+    }
+
+    fn stamp(
+        &self,
+        def: &crate::model::ObjDef,
+        cols: &[(usize, String)],
+        line: usize,
+        recorder: &Value,
+    ) {
+        let mut cells = self.cells.borrow_mut();
+        for ((i, _), cell) in cols.iter().zip(cells.iter_mut()) {
+            match def.fields.get(*i).and_then(|f| f.std) {
+                Some(StdAttr::Recorder) => *cell = recorder.clone(),
+                Some(StdAttr::LineNumber) => {
+                    *cell = Value::from(i64::try_from(line).unwrap_or(i64::MAX))
+                }
+                _ => {}
+            }
+        }
+        self.new.set(false);
     }
 
     pub(super) fn values(&self) -> Vec<Value> {
@@ -178,7 +203,7 @@ impl AccumRecord {
             .cloned()
             .ok_or_else(|| internal("a cell of a record"))?;
         let unread = match f.std {
-            Some(StdAttr::Recorder | StdAttr::LineNumber) => self.new,
+            Some(StdAttr::Recorder) => self.new.get() && f.types.single().is_none(),
             Some(StdAttr::RecordType) => matches!(v, Value::Undefined),
             _ => false,
         };
@@ -492,7 +517,13 @@ fn store(
         (true, false) => Kept::New,
         (false, _) => Kept::Prefix,
     };
-    replace(ex, app, txn, &lay, rows, r, kept)
+    replace(ex, app, txn, &lay, rows, r, kept)?;
+    let def = app.model().obj(set.obj);
+    let recorder = crate::values::refs::ref_value(app, r)?;
+    for (n, record) in set.records.borrow().iter().enumerate() {
+        record.stamp(def, &set.cols, n + 1, &recorder);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -656,10 +687,7 @@ fn movements_recorder(set: &AccumSet) -> CallResult<RefValue> {
     if !item.used.get() || as_ref(&item.value.borrow()) != Some(r) {
         return Err(refuse_write("отбор изменён").into());
     }
-    if !set.read.get() {
-        return Err(refuse_write("набор не прочитан").into());
-    }
-    if set.read_for.get() != Some(r) {
+    if set.read.get() && set.read_for.get() != Some(r) {
         return Err(refuse_write("набор прочитан по другому отбору").into());
     }
     Ok(r)
@@ -709,6 +737,7 @@ pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> Cal
     };
     if matches!(ended, Ok(Commit::Committed | Commit::Inner)) {
         set.state.read();
+        set.state.self_written.set(set.doc.is_some());
         if set.doc.is_none() {
             let state = set.state.clone();
             txn.on_rollback(move || state.after_rollback.set(AfterRollback::Refused));
@@ -729,6 +758,13 @@ pub(crate) fn document_movements(inst: &ObjectInstance, is_new: bool) -> CallRes
     else {
         return Err(internal("the movements of a document").into());
     };
+    if info_pending(m) {
+        return Err(HostError::not_implemented(
+            &inst.type_name(),
+            "Записать: движения документа: набор регистра сведений",
+        )
+        .into());
+    }
     let sets: Vec<Value> = m
         .sets
         .borrow()
@@ -837,6 +873,14 @@ pub(crate) fn write_movements(
         store(ex, app, txn, set, r, false)?;
     }
     Ok(())
+}
+
+fn info_pending(m: &Movements) -> bool {
+    m.sets.borrow().iter().flatten().any(|v| {
+        v.as_object()
+            .and_then(|o| o.as_any().downcast_ref::<crate::recordset::RecordSet>())
+            .is_some_and(|s| s.core.write_flag.get() || s.core.modified.get())
+    })
 }
 
 pub(crate) fn movements_written(
@@ -991,6 +1035,13 @@ pub(crate) fn posting_end(movements: &Value, last: bool) {
 }
 
 pub(crate) fn write_selected(ex: &mut Execution, m: &Movements) -> CallResult<()> {
+    if info_pending(m) {
+        return Err(HostError::not_implemented(
+            "КоллекцияДвижений",
+            "Записать: набор регистра сведений",
+        )
+        .into());
+    }
     let Some(r) = m.r.get() else {
         return Err(internal("the posting of a document without its reference").into());
     };

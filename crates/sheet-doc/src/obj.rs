@@ -13,6 +13,8 @@ const DOC: &str = "SpreadsheetDocument";
 const RANGE: &str = "SpreadsheetDocumentRange";
 const PARAMS: &str = "SpreadsheetDocumentTemplateParameters";
 const AREAS: &str = "SpreadsheetDocumentAreaCollection";
+const DRAWINGS: &str = "SpreadsheetDocumentDrawingCollection";
+const DRAWING: &str = "SpreadsheetDocumentDrawing";
 
 const KEY_BASE: u32 = 0x1000_0000;
 
@@ -105,6 +107,7 @@ pub(crate) struct Doc {
     ty: TypeIdx,
     pub(crate) sheet: RefCell<Sheet>,
     props: RefCell<Vec<(&'static str, Value)>>,
+    pub(crate) drawings: RefCell<Vec<Rc<Drawing>>>,
 }
 
 pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
@@ -114,6 +117,7 @@ pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
         ty,
         sheet: RefCell::new(sheet),
         props: RefCell::new(doc_defaults()),
+        drawings: RefCell::new(Vec::new()),
     }))
 }
 
@@ -294,6 +298,13 @@ impl HostObject for Doc {
             "Template" => Ok(Value::Bool(self.sheet.borrow().template_mode)),
             "Parameters" => Ok(Value::Object(Rc::new(Params::new(self.rc()?)))),
             "Areas" => Ok(Value::Object(Rc::new(Areas::new(self.rc()?)))),
+            "Drawings" => {
+                let ty = catalog_type(DRAWINGS).ok_or_else(|| refuse(DOC, en))?;
+                Ok(Value::Object(Rc::new(Drawings {
+                    ty,
+                    doc: self.rc()?,
+                })))
+            }
             _ => self.prop(en).ok_or_else(|| refuse(DOC, en)),
         }
     }
@@ -315,6 +326,9 @@ impl HostObject for Doc {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let en = member(self.ty, m, true);
         match en {
+            "GetArea" | "Put" | "Join" if !self.drawings.borrow().is_empty() => {
+                Err(refuse(DOC, &format!("{en} (документ с рисунками)")))
+            }
             "GetArea" => {
                 let (area, _) = self.area_of(ex, args)?;
                 let piece = self.sheet.borrow().extract(&area);
@@ -331,6 +345,7 @@ impl HostObject for Doc {
             "Join" => self.output(ex, args, true),
             "Clear" => {
                 self.sheet.borrow_mut().clear();
+                self.drawings.borrow_mut().clear();
                 Ok(Value::Undefined)
             }
             _ => Err(refuse(DOC, en)),
@@ -894,6 +909,148 @@ impl HostObject for Areas {
     fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
         self.item(i)
             .ok_or_else(|| HostError::key(msg::RANGE).into())
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(None)
+    }
+}
+
+pub(crate) struct Drawings {
+    ty: TypeIdx,
+    doc: Rc<Doc>,
+}
+
+impl Drawings {
+    fn item(&self, i: usize) -> Option<Value> {
+        self.doc
+            .drawings
+            .borrow()
+            .get(i)
+            .map(|d| Value::Object(d.clone()))
+    }
+
+    fn by_key(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        let i = match key {
+            Value::Number(_) => {
+                let n = arg_i64(ex, Some(&Arg::Val(key.clone())), 1)?;
+                usize::try_from(n).ok()
+            }
+            _ => return Err(refuse(DRAWINGS, "Получить (по имени)")),
+        };
+        i.and_then(|i| self.item(i))
+            .ok_or_else(|| HostError::key(msg::RANGE).into())
+    }
+}
+
+impl HostObject for Drawings {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(refuse(DRAWINGS, member(self.ty, m, false)))
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(refuse(DRAWINGS, member(self.ty, m, false)))
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let en = member(self.ty, m, true);
+        match en {
+            "Count" => Ok(num(
+                u32::try_from(self.doc.drawings.borrow().len()).unwrap_or(u32::MAX)
+            )),
+            "Get" => {
+                let key = arg_value(ex, args.first())?;
+                self.by_key(ex, &key)
+            }
+            "Add" => {
+                let kind = arg_value(ex, args.first())?;
+                if enum_name(&kind) != Some("Chart") {
+                    return Err(refuse(DRAWINGS, "Добавить (рисунок не диаграмма)"));
+                }
+                let object = ex.construct_by_name("Диаграмма", &mut [])?;
+                let ty = catalog_type(DRAWING).ok_or_else(|| refuse(DRAWINGS, en))?;
+                let d = Rc::new(Drawing {
+                    ty,
+                    kind,
+                    object,
+                    props: RefCell::new(Vec::new()),
+                });
+                self.doc.drawings.borrow_mut().push(d.clone());
+                Ok(Value::Object(d))
+            }
+            _ => Err(refuse(DRAWINGS, en)),
+        }
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        self.by_key(ex, key)
+    }
+    fn iter_len(&self, _: &mut Execution) -> Option<usize> {
+        Some(self.doc.drawings.borrow().len())
+    }
+    fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
+        self.item(i)
+            .ok_or_else(|| HostError::key(msg::RANGE).into())
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(None)
+    }
+}
+
+pub(crate) struct Drawing {
+    ty: TypeIdx,
+    kind: Value,
+    object: Value,
+    props: RefCell<Vec<(&'static str, Value)>>,
+}
+
+const DRAWING_PROPS: &[&str] = &["Name", "Left", "Top", "Width", "Height", "Details"];
+
+impl HostObject for Drawing {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let en = member(self.ty, m, false);
+        match en {
+            "DrawingType" => Ok(self.kind.clone()),
+            "Object" => Ok(self.object.clone()),
+            _ => self
+                .props
+                .borrow()
+                .iter()
+                .find(|(n, _)| *n == en)
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| refuse(DRAWING, en)),
+        }
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let en = member(self.ty, m, false);
+        let Some(name) = DRAWING_PROPS.iter().find(|n| **n == en) else {
+            return Err(refuse(DRAWING, en));
+        };
+        let ok = match *name {
+            "Name" => matches!(v, Value::String(_)),
+            "Details" => true,
+            _ => matches!(v, Value::Number(_)),
+        };
+        if !ok {
+            return Err(refuse(DRAWING, &format!("{en} (значение другого типа)")));
+        }
+        let mut props = self.props.borrow_mut();
+        match props.iter_mut().find(|(n, _)| *n == *name) {
+            Some(slot) => slot.1 = v,
+            None => props.push((name, v)),
+        }
+        Ok(())
+    }
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(refuse(DRAWING, member(self.ty, m, true)))
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
         Ok(None)

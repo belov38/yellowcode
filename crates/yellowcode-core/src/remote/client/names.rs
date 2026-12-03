@@ -44,7 +44,7 @@ pub(crate) fn reuse_of(cached: Option<u8>) -> bsl_compiler::Reuse {
 }
 
 pub(crate) fn exports_of(module: &str, text: &str) -> Vec<AppMethodSig> {
-    let src = SourceText::from_str(module, text);
+    let src = SourceText::from_module_str(module, text);
     let builtins = bsl_compiler::CatalogBuiltins(platform_catalog::catalog());
     let out = bsl_syntax::parse(
         &src,
@@ -173,7 +173,7 @@ pub(crate) fn extensions_of(run: &FormRun) -> Vec<&'static str> {
 }
 
 pub(crate) fn application_vars(text: &str) -> HashSet<String> {
-    let src = SourceText::from_str(APPLICATION_MODULE, text);
+    let src = SourceText::from_module_str(APPLICATION_MODULE, text);
     bsl_compiler::application_variables(&src, ApplicationModule::Managed, ExecContext::ThinClient)
         .into_iter()
         .map(|v| fold_name(&v.name).to_string())

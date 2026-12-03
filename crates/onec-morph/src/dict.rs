@@ -137,6 +137,7 @@ pub struct Dict {
     prefixes: Vec<String>,
     pub(crate) ordinal: HashMap<String, [String; 4]>,
     pub(crate) fractional: HashMap<usize, String>,
+    pub(crate) anthro: crate::names::Anthro,
 }
 
 const CP1251_HIGH: [char; 128] = [
@@ -180,11 +181,11 @@ pub(crate) fn to_cp1251(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn broken(file: &str, line: &[u8]) -> Error {
+pub(crate) fn broken(file: &str, line: &[u8]) -> Error {
     Error::Dictionary(format!("{file}: malformed line {:?}", from_cp1251(line)))
 }
 
-fn text_lines(text: &[u8]) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn text_lines(text: &[u8]) -> impl Iterator<Item = String> + '_ {
     text.split(|&b| b == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
         .filter(|l| !l.is_empty())
@@ -307,7 +308,9 @@ impl Dict {
                 .ok_or_else(|| broken("words_presentations_numerals_fractional", ln.as_bytes()))?;
             fractional.insert(k, one.to_string());
         }
+        let anthro = crate::names::Anthro::load(read)?;
         let dict = Dict {
+            anthro,
             morph,
             nom_s,
             nom_p,
@@ -342,6 +345,15 @@ impl Dict {
                 prev = key_of(line);
             }
         }
+        for t in &self.names {
+            let mut prev: &[u8] = &[];
+            for line in t.all_lines() {
+                if key_of(line) < prev {
+                    return Err(Error::Dictionary(format!("{}: lines not sorted", t.name)));
+                }
+                prev = key_of(line);
+            }
+        }
         Ok(())
     }
 
@@ -353,7 +365,8 @@ impl Dict {
             .sum();
         let small = self.morph.len() * 160
             + (self.uncountable.len() + self.units_special.len() + self.prefixes.len()) * 64
-            + (self.ordinal.len() + self.fractional.len()) * 256;
+            + (self.ordinal.len() + self.fractional.len()) * 256
+            + self.anthro.resident_bytes();
         u64::try_from(tables + small).unwrap_or(u64::MAX)
     }
 
@@ -366,6 +379,14 @@ impl Dict {
 
     pub fn is_name(&self, up: &str) -> bool {
         to_cp1251(up).is_some_and(|k| self.names.iter().any(|t| t.contains(&k)))
+    }
+
+    pub(crate) fn first_name(&self, up: &str) -> (bool, bool) {
+        let Some(k) = to_cp1251(up) else {
+            return (false, false);
+        };
+        let [m, f, ..] = &self.names;
+        (m.contains(&k), f.contains(&k))
     }
 
     pub fn entries(&self, up: &str) -> Vec<Entry> {

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dict;
+mod names;
 mod number;
 mod params;
 mod words;

@@ -277,6 +277,29 @@ fn method_kind(code: &bsl_compiler::MethodCode) -> MemberKind {
 }
 
 impl HostObject for ObjMgr {
+    fn session_edges(&self, _: &mut dyn bsl_vm::SessionEdges) -> bool {
+        true
+    }
+    fn session_transfer_supported(&self) -> bool {
+        true
+    }
+    fn retained_memory(
+        &self,
+        _: &mut dyn bsl_vm::RetainedMemory,
+    ) -> Result<bool, bsl_vm::Exception> {
+        Ok(true)
+    }
+    fn session_transfer(
+        &self,
+        out: &mut dyn bsl_vm::SessionExport,
+    ) -> Result<Option<Box<dyn bsl_vm::SessionObject>>, bsl_vm::Exception> {
+        super::SessionMgr::export(
+            &self.app,
+            super::MgrKey::Object(self.obj),
+            bsl_stdlib::collections::retained_rc_size::<Self>(),
+            out,
+        )
+    }
     fn type_id(&self) -> TypeId {
         self.ty
     }
@@ -450,6 +473,9 @@ impl HostObject for ObjMgr {
                 crate::recordset::create_key(ex, &self.app, self.obj, &empty)
             }
             "ПолучитьМакет" => crate::templates::get(ex, &self.app, self.obj, args),
+            "ПолучитьДанныеВыбора" => {
+                crate::choice_data::get(ex, &self.app, self.obj, args)
+            }
             "ПустаяСсылка" => Ok(empty_ref(&self.app, self.obj)?),
             "ЭтотУзел" => crate::select::this_node(ex, &self.app, self.obj),
             "Получить" if self.kind() == ObjKind::InformationRegister => {
@@ -562,9 +588,20 @@ impl HostObject for ObjMgr {
         Some(method_kind(code))
     }
 
-    fn index_get(&self, _: &mut Execution, key: &Value) -> CallResult<Value> {
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         if !self.is_enum() {
-            return Err(super::not_indexed().into());
+            let Value::String(name) = key else {
+                return Err(super::not_indexed().into());
+            };
+            let name = name.to_string_lossy();
+            return match self.kind() {
+                ObjKind::Catalog => match self.value_member(&name) {
+                    Some(m) => self.get(ex, m),
+                    None => Err(crate::meta::no_field(&name).into()),
+                },
+                ObjKind::Document => Err(crate::meta::no_field(&name).into()),
+                _ => Err(super::not_indexed().into()),
+            };
         }
         let i = match key {
             Value::String(name) => {

@@ -1,0 +1,118 @@
+use roxmltree::Document;
+
+use crate::answer::NS_WS;
+use crate::object::ObjectError;
+use crate::session::{Session, SessionError};
+use crate::value::{NS_CONFIG, Ref};
+use crate::xml::{self, escape_attr};
+
+const TABLE: &str = "517176aa-fa82-48ec-a728-487a8ef8c8c2";
+
+fn ref_type(r: &Ref) -> String {
+    let ty = r.type_name();
+    match ty.known_prefix() {
+        Some(p) => format!("{p}:{}", ty.local()),
+        None => format!("cfg:{}", ty.local()),
+    }
+}
+
+pub(crate) fn mark_now_body(r: &Ref) -> String {
+    format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CONFIG}\" \
+         xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+         xsi:type=\"{}\">{}</request>",
+        escape_attr(&ref_type(r)),
+        r.uuid()
+    )
+}
+
+pub(crate) fn mark_body(r: &Ref, new: bool) -> String {
+    format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CONFIG}\" \
+         xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><form>00000000-0000-0000-0000-000000000000</form>\
+         <table>{TABLE}</table><current xsi:type=\"{}\">{}</current><mark>true</mark><newMark>{new}</newMark>\
+         <needBlock>false</needBlock></request>",
+        escape_attr(&ref_type(r)),
+        r.uuid()
+    )
+}
+
+fn mark_now_answer(status: u16, body: &[u8]) -> Result<bool, ObjectError> {
+    let text = xml::value_text(body);
+    let bad =
+        |why: &str| ObjectError::WriteAnswer(format!("misc/deleteMark: HTTP {status}: {why}"));
+    if status != 200 {
+        return Err(bad("not 200"));
+    }
+    let doc = Document::parse(&text).map_err(|e| bad(&e.to_string()))?;
+    match doc.root_element().text().map(str::trim) {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(bad("no boolean")),
+    }
+}
+
+fn mark_answer(status: u16, body: &[u8]) -> Result<Result<String, String>, ObjectError> {
+    let text = xml::value_text(body);
+    let doc = Document::parse(&text)
+        .map_err(|e| ObjectError::WriteAnswer(format!("misc/delete: {e}")))?;
+    let root = doc.root_element();
+    if xml::is_exception(body) {
+        let descr = root
+            .descendants()
+            .find(|n| n.tag_name().name() == "descr")
+            .and_then(|n| n.text())
+            .unwrap_or("")
+            .to_string();
+        return Ok(Err(descr));
+    }
+    if status != 200 || root.tag_name().name() != "request" {
+        return Err(ObjectError::WriteAnswer(format!(
+            "misc/delete: HTTP {status}, <{}> is not the answer of a mark",
+            root.tag_name().name()
+        )));
+    }
+    Ok(Ok(root
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "item")
+        .and_then(|n| n.text())
+        .unwrap_or("")
+        .to_string()))
+}
+
+impl Session {
+    pub fn deletion_mark(&mut self, r: &Ref) -> Result<bool, SessionError> {
+        let req = crate::body::zstd_compress(mark_now_body(r).as_bytes());
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step_once(
+            "misc/deleteMark",
+            "POST",
+            "/e1cib/misc?cmd=deleteMark",
+            &h,
+            &req,
+            &[200],
+        )?;
+        let decoded = Self::decoded(&resp)?;
+        Ok(mark_now_answer(resp.status, &decoded)?)
+    }
+
+    pub fn set_deletion_mark(
+        &mut self,
+        r: &Ref,
+        new: bool,
+    ) -> Result<Result<String, String>, SessionError> {
+        let req = crate::body::zstd_compress(mark_body(r, new).as_bytes());
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step_once(
+            "misc/delete",
+            "POST",
+            "/e1cib/misc?cmd=delete",
+            &h,
+            &req,
+            &[200, 400, 500],
+        )?;
+        let decoded = Self::decoded(&resp)?;
+        Ok(mark_answer(resp.status, &decoded)?)
+    }
+}

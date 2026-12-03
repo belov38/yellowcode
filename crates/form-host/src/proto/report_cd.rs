@@ -1,0 +1,167 @@
+use super::query::QueryError;
+use appobj::Application;
+use md_model::MdKind;
+
+const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+fn refuse(what: impl Into<String>) -> QueryError {
+    QueryError::Unobserved(format!("the class report: {}", what.into()))
+}
+
+fn prefix(ns: Option<&str>) -> Result<&'static str, QueryError> {
+    Ok(match ns {
+        Some("http://v8.1c.ru/8.1/data/core") => "v8:",
+        Some("http://www.w3.org/2001/XMLSchema") => "xs:",
+        Some(XSI) => "xsi:",
+        Some("http://v8.1c.ru/8.1/data-composition-system/schema") | None => "",
+        Some(other) => return Err(refuse(format!("the namespace {other}"))),
+    })
+}
+
+fn escape(text: &str, out: &mut String) {
+    for c in text.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn content(node: roxmltree::Node, out: &mut String) -> Result<(), QueryError> {
+    let elements: Vec<_> = node.children().filter(|c| c.is_element()).collect();
+    if elements.is_empty() {
+        escape(node.text().unwrap_or(""), out);
+        return Ok(());
+    }
+    for c in elements {
+        element(c, c.tag_name().name(), out)?;
+    }
+    Ok(())
+}
+
+fn element(node: roxmltree::Node, name: &str, out: &mut String) -> Result<(), QueryError> {
+    let tag = format!("{}{name}", prefix(node.tag_name().namespace())?);
+    out.push('<');
+    out.push_str(&tag);
+    for a in node.attributes() {
+        out.push(' ');
+        out.push_str(prefix(a.namespace())?);
+        out.push_str(a.name());
+        out.push_str("=\"");
+        escape(a.value(), out);
+        out.push('"');
+    }
+    out.push('>');
+    content(node, out)?;
+    out.push_str("</");
+    out.push_str(&tag);
+    out.push('>');
+    Ok(())
+}
+
+fn russian(node: roxmltree::Node) -> Option<String> {
+    node.children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "item")
+        .find(|i| {
+            i.children()
+                .any(|l| l.tag_name().name() == "lang" && l.text() == Some("ru"))
+        })
+        .and_then(|i| {
+            i.children()
+                .find(|c| c.tag_name().name() == "content")
+                .map(|c| c.text().unwrap_or("").to_string())
+        })
+}
+
+pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError> {
+    let cfg = &app.model().config;
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::Report && o.name == report)
+        .ok_or_else(|| refuse(format!("no report {report}")))?;
+    let id = o
+        .props
+        .iter()
+        .find(|p| p.name == "MainDataCompositionSchema")
+        .and_then(|p| match &p.value {
+            md_model::Value::Ref(r) => r.id,
+            _ => None,
+        })
+        .ok_or_else(|| refuse("a report without a main schema"))?;
+    let body = app
+        .options()
+        .templates
+        .as_ref()
+        .ok_or_else(|| refuse("the bodies of the templates"))?
+        .read(id, false)
+        .map_err(refuse)?
+        .ok_or_else(|| refuse("the body of the main schema"))?;
+    let xml = body
+        .files
+        .iter()
+        .find(|(n, _)| n == "Template.xml")
+        .map(|(_, b)| b.clone())
+        .ok_or_else(|| refuse("the main schema without Template.xml"))?;
+    params(&xml)
+}
+
+pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
+    let text = std::str::from_utf8(xml).map_err(|_| refuse("the schema is not UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let doc = roxmltree::Document::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
+    let mut out =
+        String::from("<ccd xsi:type=\"DCSAvailableSettingsInfoCache\"><item><setupObject/>");
+    let parameters: Vec<_> = doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "parameter")
+        .collect();
+    if parameters.is_empty() {
+        out.push_str("<item/>");
+    } else {
+        out.push_str("<item>");
+        for p in parameters {
+            let child = |name: &str| {
+                p.children()
+                    .find(|c| c.is_element() && c.tag_name().name() == name)
+            };
+            for c in p.children().filter(|c| c.is_element()) {
+                let n = c.tag_name().name();
+                if !matches!(
+                    n,
+                    "name" | "title" | "valueType" | "value" | "useRestriction" | "expression"
+                ) {
+                    return Err(refuse(format!("a parameter with {n}")));
+                }
+            }
+            let name = child("name")
+                .and_then(|n| n.text())
+                .ok_or_else(|| refuse("a parameter without a name"))?;
+            let title = child("title")
+                .and_then(russian)
+                .ok_or_else(|| refuse(format!("the parameter {name} without a Russian title")))?;
+            let ty = child("valueType")
+                .ok_or_else(|| refuse(format!("the parameter {name} without valueType")))?;
+            let value = child("value")
+                .ok_or_else(|| refuse(format!("the parameter {name} without value")))?;
+            out.push_str("<parameter><dataPathInt>");
+            escape(name, &mut out);
+            out.push_str("</dataPathInt><dataPathRus/><title>");
+            escape(&title, &mut out);
+            out.push_str("</title>");
+            element(ty, "valueType", &mut out)?;
+            element(value, "defaultValue", &mut out)?;
+            if child("useRestriction").and_then(|u| u.text()) == Some("true") {
+                out.push_str("<visible>false</visible>");
+            }
+            out.push_str("</parameter>");
+        }
+        out.push_str("</item>");
+    }
+    out.push_str("</item></ccd>");
+    Ok(out)
+}

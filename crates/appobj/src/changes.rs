@@ -633,6 +633,21 @@ fn constant_has_row(ex: &mut Execution, app: &Application, obj: ObjId) -> CallRe
     }
 }
 
+pub(crate) fn registered_call(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    args: &[Arg],
+) -> CallResult<Value> {
+    const METHOD: &str = "ИзменениеЗарегистрировано";
+    let node_v = crate::meta::arg_value(ex, args, 0)?;
+    node_arg(ex, app, METHOD, &node_v)?;
+    Err(HostError::not_implemented(
+        "ПланыОбменаМенеджер",
+        &format!("{METHOD}: проверка регистрации"),
+    )
+    .into())
+}
+
 pub(crate) fn manager_call(
     ex: &mut Execution,
     app: &Arc<Application>,
@@ -650,7 +665,9 @@ pub(crate) fn manager_call(
         ))
         .into());
     }
-    if !crate::session::call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
+    let privileged = ex.effective_flags().privileged;
+    let in_call = crate::session::call_ctx(ex).map(|c| c.sess.user().no_users);
+    if !(in_call == Some(true) || (privileged && in_call.is_some())) {
         return Err(HostError::not_implemented("P6", "application write security provider").into());
     }
     let node_v = crate::meta::arg_value(ex, args, 0)?;

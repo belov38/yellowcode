@@ -585,6 +585,13 @@ impl HostObject for Structure {
         Ok(self.fields.borrow().entries[i].value.clone())
     }
 
+    fn index_check(&self, ex: &mut Execution, key: &Value) -> CallResult<()> {
+        if self.fixed {
+            return Ok(());
+        }
+        self.slot(ex, key).map(|_| ())
+    }
+
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
         ex.with_reuse_check(|ex| {
             if self.fixed {

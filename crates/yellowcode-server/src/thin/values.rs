@@ -22,9 +22,9 @@ fn applied_name(ex: &Execution, t: TypeId) -> Option<String> {
 }
 
 fn is_reference(name: &str) -> bool {
-    super::model::REF_SETS
+    super::model::CALL_REF_KINDS
         .iter()
-        .any(|(_, _, set, _)| name.strip_prefix(set).is_some_and(|r| r.starts_with('.')))
+        .any(|(_, set)| name.strip_prefix(set).is_some_and(|r| r.starts_with('.')))
 }
 
 fn type_name(ex: &mut Execution, v: &Value) -> String {

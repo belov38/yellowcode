@@ -732,8 +732,11 @@ impl<'scope> Analyzer<'scope> {
         for o in rest {
             let mut rhs = self.operand_value(&o.expr, ctx, Hint::Arith)?;
             let rhs_const = is_const(&rhs);
-            if self.is_runtime_undefined(&cur) || self.is_runtime_undefined(&rhs.ty) {
+            if self.is_runtime_undefined(&cur) {
                 return Err(self.wrong_param(mem::Argument::Text(op_text(o.op)), e.span.start));
+            }
+            if self.is_runtime_undefined(&rhs.ty) {
+                return Err(self.wrong_param(mem::Argument::Text(op_text(o.op)), o.expr.span.start));
             }
             let l = Arg {
                 ty: &cur,
@@ -755,6 +758,11 @@ impl<'scope> Analyzer<'scope> {
                 Err(ArithError::Mix) => {
                     return Err(
                         self.wrong_param(mem::Argument::Text(op_text(o.op)), o.op_span.start)
+                    );
+                }
+                Err(ArithError::Right) => {
+                    return Err(
+                        self.wrong_param(mem::Argument::Text(op_text(o.op)), o.expr.span.start)
                     );
                 }
             };

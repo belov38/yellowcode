@@ -439,6 +439,14 @@ fn write_field(
     counters: &mut (u64, u64),
 ) -> Result<(), QueryError> {
     match ty {
+        FieldKind::Object(path) if d.collection(path).is_some() && d.structure(path).is_some() => {
+            if before.is_some() {
+                return Err(unobserved(format!(
+                    "the record set {path} in the answer of a call"
+                )));
+            }
+            super::query::write_record_set(out, ex, d, path, v)
+        }
         FieldKind::Object(path) if d.collection(path).is_some() => {
             let c = coll_of(v, path)?;
             if c.is_tree() {
@@ -706,21 +714,131 @@ fn config_xml_type(ex: &mut Execution, v: &Value) -> Result<Option<String>, Quer
     }
 }
 
-fn write_ret(out: &mut String, ex: &mut Execution, v: &Value) -> Result<(), QueryError> {
+fn write_ret(
+    out: &mut String,
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+) -> Result<(), QueryError> {
+    if matches!(v, Value::Undefined) {
+        return Ok(());
+    }
+    write_typed(out, ex, cfg, "m:ret", v, 2)
+}
+
+const RET_DEPTH: usize = 64;
+
+fn write_typed(
+    out: &mut String,
+    ex: &mut Execution,
+    cfg: &Configuration,
+    tag: &str,
+    v: &Value,
+    depth: usize,
+) -> Result<(), QueryError> {
+    if depth > RET_DEPTH {
+        return Err(unobserved("a return value nested this deep"));
+    }
+    match v {
+        Value::Undefined => {
+            open(out, tag, &[("xsi:nil", "true")], true);
+            return Ok(());
+        }
+        Value::Null => {
+            open(out, tag, &[("xsi:type", "v8:Null")], true);
+            return Ok(());
+        }
+        _ => {}
+    }
+    if let Some(items) = bsl_stdlib::array_items(v) {
+        let ty = if bsl_stdlib::is_fixed_array(v) {
+            "v8:FixedArray"
+        } else {
+            "v8:Array"
+        };
+        open(out, tag, &[("xsi:type", ty)], items.is_empty());
+        if !items.is_empty() {
+            for x in &items {
+                write_typed(out, ex, cfg, "v8:Value", x, depth + 1)?;
+            }
+            out.push_str(&format!("</{tag}>"));
+        }
+        return Ok(());
+    }
+    if let Some(fields) = bsl_stdlib::structure_fields(v) {
+        let ty = if bsl_stdlib::is_fixed_structure(v) {
+            "v8:FixedStructure"
+        } else {
+            "v8:Structure"
+        };
+        open(out, tag, &[("xsi:type", ty)], fields.is_empty());
+        if !fields.is_empty() {
+            for (k, x) in &fields {
+                open(out, "v8:Property", &[("name", k)], false);
+                write_typed(out, ex, cfg, "v8:Value", x, depth + 2)?;
+                out.push_str("</v8:Property>");
+            }
+            out.push_str(&format!("</{tag}>"));
+        }
+        return Ok(());
+    }
+    if super::query::is_of(v, "Картинка") {
+        let name = library_picture(ex, cfg, v)?;
+        let p = format!("d{depth}p1");
+        open(
+            out,
+            tag,
+            &[
+                (&format!("xmlns:{p}"), "http://v8.1c.ru/8.1/data/ui"),
+                ("xsi:type", &format!("{p}:Picture")),
+                ("t", "false"),
+                ("ref", &format!("{p}:{name}")),
+            ],
+            true,
+        );
+        return Ok(());
+    }
     let ty = match v {
-        Value::Undefined => return Ok(()),
         Value::String(_) => "xs:string".to_string(),
         Value::Number(_) => "xs:decimal".to_string(),
         Value::Bool(_) => "xs:boolean".to_string(),
         Value::Date(_) => "xs:dateTime".to_string(),
+        _ if bsl_stdlib::values::uuid_bytes(v).is_some() => "v8:UUID".to_string(),
         _ => config_xml_type(ex, v)?
             .ok_or_else(|| unobserved("a return value of a call of this type"))?,
     };
     let t = value_text(ex, v)?.unwrap_or_default();
-    open(out, "m:ret", &[("xsi:type", &ty)], false);
-    escape(&t, out);
-    out.push_str("</m:ret>");
+    open(out, tag, &[("xsi:type", &ty)], t.is_empty());
+    if !t.is_empty() {
+        escape(&t, out);
+        out.push_str(&format!("</{tag}>"));
+    }
     Ok(())
+}
+
+fn library_picture(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+) -> Result<String, QueryError> {
+    let refuse = |what: &str| unobserved(format!("a return value (Картинка): {what}"));
+    let text = match ex
+        .call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())])
+        .map_err(|e| refuse(&crate::proto::exc_text(&e)))?
+    {
+        Value::String(s) => s.to_string_lossy(),
+        _ => return Err(refuse("no internal text")),
+    };
+    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let guid = flat
+        .split_once("{4,1,{0,")
+        .and_then(|(_, r)| r.split_once('}'))
+        .map(|(g, _)| g.trim().to_lowercase())
+        .ok_or_else(|| refuse("not a picture of the library"))?;
+    cfg.of_kind(MdKind::CommonPicture)
+        .find(|o| o.id.to_string() == guid)
+        .map(|o| o.name.clone())
+        .ok_or_else(|| refuse(&format!("no common picture {guid}")))
 }
 
 fn write_params(out: &mut String, prm: Node) {
@@ -1235,7 +1353,7 @@ pub(crate) fn call(
         .attribute("name")
         .ok_or_else(|| QueryError::Request("call: no method name".into()))?
         .to_string();
-    if method != WRITE && method != SET_FO_PARAMS && !o.declares(&method, true) {
+    if method != WRITE && method != READ && method != SET_FO_PARAMS && !o.declares(&method, true) {
         return Err(QueryError::Request(format!(
             "call: {method} is not a server method of the form"
         )));
@@ -1323,6 +1441,9 @@ pub(crate) fn call(
         let params = fo_params_of(ex, &args)?;
         o.form.form.set_fo_params(params);
         Value::Undefined
+    } else if method == READ {
+        reread(ex, o)?;
+        Value::Undefined
     } else {
         o.form
             .call(ex, &method, &mut args)
@@ -1350,7 +1471,11 @@ pub(crate) fn call(
         &[("xmlns:m", NS_MODULES), ("name", &method)],
         false,
     );
-    write_ret(&mut out, ex, &ret)?;
+    if method == READ {
+        out.push_str("<m:ret xsi:nil=\"true\"/>");
+    } else {
+        write_ret(&mut out, ex, cfg, &ret)?;
+    }
     write_params(&mut out, prm);
     out.push_str("</prm>");
     write_elchs(&mut out, ex, &flat, &items_before, &items_after)?;
@@ -1388,6 +1513,46 @@ pub(crate) fn call(
 }
 
 const SET_FO_PARAMS: &str = "form::setFuncOptionsParams";
+const FORCE_LOCK: &str = "form::forceLockProperties";
+
+const READ: &str = "controller::read";
+
+fn reread(ex: &mut Execution, o: &Opened) -> Result<(), QueryError> {
+    let main = o
+        .main
+        .clone()
+        .ok_or_else(|| unobserved("controller::read of a form without a main attribute"))?;
+    let data = o
+        .form
+        .form
+        .attribute(&main)
+        .ok_or_else(|| unobserved(format!("the attribute {main}")))?;
+    let object = crate::data::from_form(ex, &data)
+        .map_err(code)?
+        .ok_or_else(|| unobserved("controller::read: the main attribute is no object"))?;
+    let reference = ex.get_member(&object, "Ссылка").map_err(code)?;
+    if matches!(
+        ex.call_method(&reference, "Пустая", &mut [], true)
+            .map_err(code)?,
+        Value::Bool(true)
+    ) {
+        return Err(unobserved("controller::read of a new object"));
+    }
+    let read = ex
+        .call_method(&reference, "ПолучитьОбъект", &mut [], true)
+        .map_err(code)?;
+    if matches!(read, Value::Undefined | Value::Null) {
+        return Err(unobserved("controller::read of an object not in the base"));
+    }
+    crate::data::fill_form(ex, &read, &data).map_err(code)?;
+    o.form.form.main_changed(true);
+    if let Some((_, h)) = o.events.iter().find(|(e, _)| e == "OnReadAtServer") {
+        o.form
+            .call(ex, h, &mut [Arg::Val(read)])
+            .map_err(|e| raised(o, &e))?;
+    }
+    Ok(())
+}
 
 fn fo_pairs(vals: &[Value]) -> Result<Vec<(Value, Value)>, QueryError> {
     let count = |v: Option<&Value>| match v {
@@ -1429,6 +1594,7 @@ fn fo_params_of(ex: &mut Execution, args: &[Arg]) -> Result<Value, QueryError> {
 }
 
 pub(crate) fn call_without_context(
+    app: &Application,
     ex: &mut Execution,
     o: &Opened,
     body: &[u8],
@@ -1441,7 +1607,7 @@ pub(crate) fn call_without_context(
         .attribute("name")
         .ok_or_else(|| QueryError::Request("callWOContext: no method name".into()))?
         .to_string();
-    if !o.declares(&method, false) {
+    if method != FORCE_LOCK && !o.declares(&method, false) {
         return Err(QueryError::Request(format!(
             "callWOContext: {method} is not a server method of the form without its context"
         )));
@@ -1453,10 +1619,13 @@ pub(crate) fn call_without_context(
     {
         args.push(Arg::Val(param_value(ex, p)?));
     }
-    let ret = o
-        .form
-        .call(ex, &method, &mut args)
-        .map_err(|e| raised(o, &e))?;
+    let ret = if method == FORCE_LOCK {
+        Value::Number(bsl_prim::Number::from(0i64))
+    } else {
+        o.form
+            .call(ex, &method, &mut args)
+            .map_err(|e| raised(o, &e))?
+    };
     let mut out = String::from(super::xml::PROLOG);
     out.push_str(
         "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -1466,7 +1635,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" name=\"",
     );
     escape(&method, &mut out);
     out.push_str("\">");
-    write_ret(&mut out, ex, &ret)?;
+    write_ret(&mut out, ex, &app.model().config, &ret)?;
     write_params(&mut out, g);
     out.push_str("</response>");
     Ok(out)
@@ -1570,9 +1739,96 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" name=\"",
     );
     escape(&method, &mut out);
     out.push_str("\">");
-    write_ret(&mut out, ex, &ret)?;
+    write_ret(&mut out, ex, cfg, &ret)?;
     write_params(&mut out, r);
     out.push_str("</response>");
+    Ok(out)
+}
+
+const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+
+fn reference_of(ex: &mut Execution, n: Node) -> Result<Value, QueryError> {
+    let ty = n
+        .attribute((NS_XSI, "type"))
+        .ok_or_else(|| QueryError::Request("a reference without xsi:type".into()))?;
+    let (prefix, local) = ty.split_once(':').unwrap_or(("", ty));
+    let ns = n.lookup_namespace_uri((!prefix.is_empty()).then_some(prefix));
+    if ns != Some(NS_CONFIG) {
+        return Err(unobserved(format!("a reference of the type {ty}")));
+    }
+    let t = config_type(ex, &format!("cfg:{local}"))?
+        .ok_or_else(|| unobserved(format!("a reference of the type {ty}")))?;
+    ex.call_global(
+        "XMLЗначение",
+        &mut [Arg::Val(t), Arg::Val(Value::from(text_of(n).as_str()))],
+    )
+    .map_err(code)
+}
+
+pub(crate) fn mark_now(ex: &mut Execution, body: &[u8]) -> Result<String, QueryError> {
+    let text = parse(body)?;
+    let doc = roxmltree::Document::parse(&text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let r = reference_of(ex, doc.root_element())?;
+    let mark = matches!(
+        ex.get_member(&r, "ПометкаУдаления").map_err(code)?,
+        Value::Bool(true)
+    );
+    Ok(format!(
+        "{}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"xs:boolean\">{mark}</response>",
+        super::xml::PROLOG
+    ))
+}
+
+pub(crate) fn mark(ex: &mut Execution, body: &[u8]) -> Result<String, QueryError> {
+    let text = parse(body)?;
+    let doc = roxmltree::Document::parse(&text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let root = doc.root_element();
+    let flag = |name: &str| child(root, name).map(text_of);
+    if flag("mark").as_deref() != Some("true") {
+        return Err(unobserved(
+            "misc?cmd=delete of an object (a delete, not a mark)",
+        ));
+    }
+    if flag("needBlock").as_deref() != Some("false") {
+        return Err(unobserved("misc?cmd=delete with a lock"));
+    }
+    let new = match flag("newMark").as_deref() {
+        Some("true") => true,
+        Some("false") => false,
+        other => {
+            return Err(QueryError::Request(format!(
+                "misc?cmd=delete: newMark {other:?}"
+            )));
+        }
+    };
+    let current = child(root, "current")
+        .ok_or_else(|| QueryError::Request("misc?cmd=delete: no current".into()))?;
+    let r = reference_of(ex, current)?;
+    let object = ex
+        .call_method(&r, "ПолучитьОбъект", &mut [], true)
+        .map_err(code)?;
+    if matches!(object, Value::Undefined | Value::Null) {
+        return Err(unobserved("misc?cmd=delete of an object not in the base"));
+    }
+    ex.call_method(
+        &object,
+        "УстановитьПометкуУдаления",
+        &mut [Arg::Val(Value::Bool(new))],
+        false,
+    )
+    .map_err(code)?;
+    let link = ex
+        .call_global("ПолучитьНавигационнуюСсылку", &mut [Arg::Val(r)])
+        .map_err(code)?;
+    let mut out = String::from(super::xml::PROLOG);
+    out.push_str(
+        "<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    let link = value_text(ex, &link)?.unwrap_or_default();
+    leaf(&mut out, "item", &[], &link);
+    out.push_str("</request>");
     Ok(out)
 }
 

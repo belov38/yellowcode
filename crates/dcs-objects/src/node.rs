@@ -5,7 +5,7 @@ use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, ObjRef, TypeId, TypeIdx, Value,
 };
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 pub(crate) struct Node {
@@ -15,6 +15,7 @@ pub(crate) struct Node {
     props: RefCell<Vec<(&'static str, Value)>>,
     items: RefCell<Vec<Value>>,
     parent: RefCell<Weak<Node>>,
+    user: Cell<bool>,
 }
 
 fn catalog_type(id: &str) -> Option<TypeIdx> {
@@ -33,6 +34,16 @@ fn member(t: TypeIdx, m: MemberId, method: bool) -> &'static str {
     } else {
         info.properties.get(i).map_or("", |p| p.name_en.as_str())
     }
+}
+
+fn ru_name(t: TypeIdx, en: &str) -> String {
+    let info = platform_catalog::catalog().type_info(t);
+    info.properties
+        .iter()
+        .map(|p| (&p.name_en, &p.name_ru))
+        .chain(info.methods.iter().map(|m| (&m.name_en, &m.name_ru)))
+        .find(|(e, _)| e.as_str() == en)
+        .map_or_else(|| en.to_string(), |(_, r)| r.to_string())
 }
 
 fn type_name(t: TypeIdx) -> &'static str {
@@ -61,6 +72,17 @@ pub fn new_filter() -> Value {
     build("DataCompositionFilter", None).map_or(Value::Undefined, Value::Object)
 }
 
+pub fn mark_settings_unknown(composer: &Value, why: &'static str) -> bool {
+    let Some(settings) = node_of(composer)
+        .filter(|n| n.spec.id == "DataCompositionSettingsComposer")
+        .and_then(|n| n.child("Settings"))
+    else {
+        return false;
+    };
+    settings.put(UNKNOWN, Value::from(why));
+    true
+}
+
 fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
     let spec = spec::find(id)?;
     let ty = catalog_type(spec.id)?;
@@ -71,6 +93,7 @@ fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
         props: RefCell::new(Vec::new()),
         items: RefCell::new(Vec::new()),
         parent: RefCell::new(parent.map_or_else(Weak::new, Rc::downgrade)),
+        user: Cell::new(false),
     });
     let mut props = Vec::with_capacity(spec.props.len());
     for p in spec.props {
@@ -124,6 +147,28 @@ impl Node {
             .iter()
             .find(|(n, _)| *n == en)
             .map(|(_, v)| v.clone())
+    }
+
+    fn unknown_reason(&self) -> Option<String> {
+        match self.get_prop(UNKNOWN) {
+            Some(Value::String(why)) => Some(why.to_string_lossy()),
+            _ => None,
+        }
+    }
+
+    fn unknown(&self, en: &str) -> Option<HostError> {
+        if en == "AdditionalProperties" {
+            return None;
+        }
+        self.unknown_reason().map(|why| {
+            let ru = ru_name(self.ty, en);
+            HostError::not_implemented(type_name(self.ty), &format!("{ru}: {why}"))
+        })
+    }
+
+    fn settings_unknown(&self, en: &str) -> Option<HostError> {
+        let why = self.child("Settings")?.unknown_reason()?;
+        Some(refuse(&format!("{}: {why}", ru_name(self.ty, en))))
     }
 
     fn put(&self, en: &'static str, v: Value) {
@@ -247,6 +292,7 @@ impl Node {
             props: RefCell::new(Vec::new()),
             items: RefCell::new(Vec::new()),
             parent: RefCell::new(parent.map_or_else(Weak::new, Rc::downgrade)),
+            user: Cell::new(false),
         });
         let props: Vec<(&'static str, Value)> = self
             .props
@@ -288,14 +334,43 @@ impl HostObject for Node {
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         let en = member(self.ty, m, false);
+        if let Some(e) = self.unknown(en) {
+            return Err(e.into());
+        }
+        if self.user.get() {
+            self.user_member(m, en, false)?;
+        }
+        if en == "UserSettings"
+            && let Some(e) = self.settings_unknown(en)
+        {
+            return Err(e.into());
+        }
         if en == "Parent" && self.spec.element {
             return Ok(self.parent_value());
+        }
+        if en == "UserSettings" && matches!(self.get_prop(en), Some(Value::Undefined)) {
+            let me = self
+                .me
+                .upgrade()
+                .ok_or_else(|| HostError::not_implemented(type_name(self.ty), en))?;
+            let settings = self
+                .child("Settings")
+                .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+            let user = Value::Object(user_settings(&settings, &me)?);
+            self.put("UserSettings", user.clone());
+            return Ok(user);
         }
         self.get_prop(en)
             .ok_or_else(|| HostError::not_implemented(type_name(self.ty), en).into())
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let en = member(self.ty, m, false);
+        if let Some(e) = self.unknown(en) {
+            return Err(e.into());
+        }
+        if self.user.get() {
+            self.user_member(m, en, true)?;
+        }
         match self.spec.props.iter().find(|p| p.en == en) {
             Some(p) => {
                 let v = match p.init {
@@ -312,10 +387,23 @@ impl HostObject for Node {
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let en = member(self.ty, m, true);
+        if let Some(e) = self.unknown(en) {
+            return Err(e.into());
+        }
+        if en == "GetSettings"
+            && let Some(e) = self.settings_unknown(en)
+        {
+            return Err(e.into());
+        }
         let me = self
             .me
             .upgrade()
             .ok_or_else(|| HostError::not_implemented(type_name(self.ty), en))?;
+        if self.spec.id == USER_ITEMS
+            && matches!(en, "Add" | "Insert" | "Delete" | "Clear" | "Move")
+        {
+            return Err(HostError::not_implemented(type_name(self.ty), en).into());
+        }
         if self.spec.items.is_some() {
             match en {
                 "Count" => {
@@ -419,11 +507,42 @@ impl HostObject for Node {
                     .filter(|n| n.spec.id == "DataCompositionSettings")
                     .ok_or_else(|| type_mismatch(1))?;
                 self.put("Settings", Value::Object(src.deep_copy(Some(&me))));
+                self.put("UserSettings", Value::Undefined);
+                self.put(LOADED, Value::Bool(true));
                 Ok(Value::Undefined)
             }
             "GetSettings" => {
-                let cur = self.get_prop("Settings").and_then(|v| rc_of(&v));
-                Ok(cur.map_or(Value::Undefined, |n| Value::Object(n.deep_copy(None))))
+                let Some(cur) = self.get_prop("Settings").and_then(|v| rc_of(&v)) else {
+                    return Ok(Value::Undefined);
+                };
+                let copy = cur.deep_copy(None);
+                if let Some(user) = self.child("UserSettings") {
+                    apply_user_settings(&copy, &user)?;
+                }
+                Ok(Value::Object(copy))
+            }
+            "Initialize" => {
+                let v = arg_value(ex, args.first())?;
+                if !rc_of(&v).is_some_and(|n| n.spec.id == SOURCE) {
+                    return Err(
+                        refuse("Инициализировать: не источник доступных настроек схемы").into(),
+                    );
+                }
+                if matches!(self.get_prop(LOADED), Some(Value::Bool(true))) {
+                    return Err(refuse("Инициализировать после ЗагрузитьНастройки").into());
+                }
+                self.put(SOURCE_PROP, v);
+                Ok(Value::Undefined)
+            }
+            "LoadUserSettings" => {
+                let v = arg_value(ex, args.first())?;
+                if self.get_prop("UserSettings").is_some_and(|u| same(&u, &v)) {
+                    return Ok(Value::Undefined);
+                }
+                Err(refuse(
+                    "ЗагрузитьПользовательскиеНастройки: не свои пользовательские настройки",
+                )
+                .into())
             }
             _ => Err(HostError::not_implemented(type_name(self.ty), en).into()),
         }
@@ -451,9 +570,11 @@ impl HostObject for Node {
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
         if self.spec.items.is_some()
+            || self.user.get()
             || matches!(
                 self.spec.id,
                 "DataCompositionSettings"
+                    | "DataCompositionUserSettings"
                     | "DataCompositionSettingsComposer"
                     | "DataCompositionSchema"
             )
@@ -527,4 +648,179 @@ impl Node {
 
 pub(crate) fn rc_of_obj(o: &ObjRef) -> Option<Rc<Node>> {
     o.as_any().downcast_ref::<Node>()?.me.upgrade()
+}
+
+const USER_ITEMS: &str = "DataCompositionUserSettingsItemCollection";
+const SOURCE: &str = "DataCompositionAvailableSettingsSource";
+const COMPOSER: &str = "КомпоновщикНастроекКомпоновкиДанных";
+const LOADED: &str = "#loaded";
+const SOURCE_PROP: &str = "#source";
+const SCHEMA_PROP: &str = "#schema";
+const UNKNOWN: &str = "#unknown";
+const USER_SOURCES: &[(&str, &str)] = &[
+    ("DataParameters", "DataCompositionSettingsParameterValue"),
+    ("Filter", "DataCompositionFilterItem"),
+    (
+        "ConditionalAppearance",
+        "DataCompositionConditionalAppearanceItem",
+    ),
+];
+
+fn refuse(why: &str) -> HostError {
+    HostError::not_implemented(COMPOSER, why)
+}
+
+fn prop_names(t: TypeIdx, m: MemberId) -> (&'static str, &'static str) {
+    let info = platform_catalog::catalog().type_info(t);
+    usize::try_from(m.0)
+        .ok()
+        .and_then(|i| info.properties.get(i))
+        .map_or(("", ""), |p| (p.name_ru.as_str(), p.name_en.as_str()))
+}
+
+pub(crate) fn construct_source(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    let schema = arg_value(ex, args.first())?;
+    if !rc_of(&schema).is_some_and(|n| n.spec.id == "DataCompositionSchema") {
+        return Err(HostError::not_implemented(
+            "ИсточникДоступныхНастроекКомпоновкиДанных",
+            "Новый: не схема компоновки данных",
+        )
+        .into());
+    }
+    let o = build(SOURCE, None).ok_or_else(|| HostError::not_implemented(SOURCE, "Новый"))?;
+    let v = Value::Object(o);
+    if let Some(n) = node_of(&v) {
+        n.put(SCHEMA_PROP, schema);
+    }
+    Ok(v)
+}
+
+fn user_id(n: &Node) -> Option<String> {
+    match n.get_prop("UserSettingID") {
+        Some(Value::String(s)) => Some(s.to_string_lossy()).filter(|s| !s.is_empty()),
+        _ => None,
+    }
+}
+
+fn user_setting_sources(settings: &Node) -> Vec<Rc<Node>> {
+    let mut out = Vec::new();
+    for (prop, kind) in USER_SOURCES {
+        let Some(coll) = settings.child(prop).and_then(|c| c.child("Items")) else {
+            continue;
+        };
+        out.extend(
+            coll.items_rc()
+                .into_iter()
+                .filter(|n| n.spec.id == *kind && user_id(n).is_some()),
+        );
+    }
+    out
+}
+
+fn with_user_setting_id(n: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
+    if user_id(n).is_some() {
+        out.push(n.clone());
+    }
+    let children: Vec<Rc<Node>> = n
+        .props
+        .borrow()
+        .iter()
+        .filter_map(|(_, v)| rc_of(v))
+        .chain(n.items_rc())
+        .collect();
+    for c in &children {
+        with_user_setting_id(c, out);
+    }
+}
+
+fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node>> {
+    let sources = user_setting_sources(settings);
+    let mut all = Vec::new();
+    with_user_setting_id(settings, &mut all);
+    if let Some(other) = all
+        .iter()
+        .find(|n| !sources.iter().any(|s| Rc::ptr_eq(s, n)))
+    {
+        return Err(refuse(&format!(
+            "ЗагрузитьНастройки: пользовательская настройка {}",
+            type_name(other.ty)
+        ))
+        .into());
+    }
+    let user = build("DataCompositionUserSettings", Some(composer))
+        .and_then(|o| rc_of_obj(&o))
+        .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+    let coll = user
+        .child("Items")
+        .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+    let auto = catalog_type("DataCompositionSettingsItemViewMode")
+        .and_then(|t| bsl_stdlib::enums::enum_value(t, "Auto"))
+        .unwrap_or(Value::Undefined);
+    for s in &sources {
+        let copy = s.deep_copy(Some(&coll));
+        copy.user.set(true);
+        copy.put("ViewMode", auto.clone());
+        coll.items.borrow_mut().push(Value::Object(copy));
+    }
+    Ok(user)
+}
+
+fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
+    let targets = user_setting_sources(copy);
+    let items = user
+        .child("Items")
+        .map(|c| c.items_rc())
+        .unwrap_or_default();
+    for u in &items {
+        let id = user_id(u);
+        let Some(t) = targets.iter().find(|t| id.is_some() && user_id(t) == id) else {
+            continue;
+        };
+        let value = match t.spec.id {
+            "DataCompositionFilterItem" => "RightValue",
+            "DataCompositionSettingsParameterValue" => "Value",
+            _ => {
+                let used = |n: &Node| matches!(n.get_prop("Use"), Some(Value::Bool(true)));
+                if used(u) != used(t) {
+                    return Err(refuse(
+                        "ПолучитьНастройки: Использование пользовательской настройки условного оформления",
+                    )
+                    .into());
+                }
+                continue;
+            }
+        };
+        for en in ["Use", value] {
+            if let Some(v) = u.get_prop(en) {
+                t.put(en, v);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Node {
+    fn user_member(&self, m: MemberId, en: &str, write: bool) -> CallResult<()> {
+        match en {
+            "LeftValue" | "UserSettingPresentation" if !write => {
+                let (ru, en_name) = prop_names(self.ty, m);
+                Err(HostError::text(
+                    &format!(
+                        "Свойство \"{ru}\" не поддерживается элементом коллекции пользовательских настроек компоновки данных."
+                    ),
+                    &format!(
+                        "The data composition user settings collection item does not support the \"{en_name}\" property"
+                    ),
+                )
+                .into())
+            }
+            "Use" | "RightValue" | "Value" => Ok(()),
+            "UserSettingID" | "ViewMode" | "ComparisonType" | "Parameter" if !write => Ok(()),
+            _ => Err(HostError::not_implemented(
+                type_name(self.ty),
+                &format!("{en}: элемент пользовательских настроек"),
+            )
+            .into()),
+        }
+    }
 }

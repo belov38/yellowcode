@@ -12,6 +12,8 @@ xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\"";
 pub(crate) struct ListAttr {
     pub(crate) manual_query: bool,
     pub(crate) main_table: Option<String>,
+    pub(crate) query_text: Option<String>,
+    pub(crate) use_always: Vec<String>,
     pub(crate) list_settings: Vec<Setting>,
 }
 
@@ -34,6 +36,20 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
     else {
         return out;
     };
+    if let Some(u) = a.children().find(|c| c.tag_name().name() == "UseAlways") {
+        out.use_always = u
+            .children()
+            .filter(|c| c.tag_name().name() == "Field")
+            .filter_map(|c| c.text())
+            .map(|t| {
+                let t = t.trim();
+                t.strip_prefix(name)
+                    .and_then(|r| r.strip_prefix('.'))
+                    .unwrap_or(t)
+                    .to_string()
+            })
+            .collect();
+    }
     let Some(s) = a.children().find(|c| c.tag_name().name() == "Settings") else {
         return out;
     };
@@ -44,6 +60,11 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
             .map(str::trim)
     };
     out.manual_query = child("ManualQuery") == Some("true");
+    out.query_text = s
+        .children()
+        .find(|c| c.tag_name().name() == "QueryText")
+        .and_then(|c| c.text())
+        .map(str::to_string);
     out.main_table = child("MainTable")
         .filter(|t| !t.is_empty())
         .map(str::to_string);
@@ -593,18 +614,28 @@ fn source_data(fid: &str, opening: &str) -> String {
     base64_lines(text.as_bytes())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parts of the opening of one form"
+)]
 pub(crate) fn write(
     out: &mut String,
+    ex: &mut bsl_vm::Execution,
     cfg: &Configuration,
     desc: &form_model::FormDesc,
     form_text: &str,
     name: &str,
     fid: &str,
+    list: Option<&bsl_vm::Value>,
     generated: bool,
 ) -> Result<(), QueryError> {
     let attr = list_attr(form_text, name);
     if attr.manual_query {
-        return Err(unobserved("a dynamic list with its own query"));
+        let list = list.ok_or_else(|| {
+            unobserved("a dynamic list with a query of its own without its value")
+        })?;
+        let l = manual_list(ex, cfg, &desc.items, form_text, name, list)?;
+        return write_manual(out, &attr, &l, table_id(&desc.items, name), name, fid);
     }
     let main = attr
         .main_table
@@ -645,74 +676,14 @@ pub(crate) fn write(
     if super::rows::has_row_picture(form_text, name) {
         out.push_str("<dl:DataPaths><dl:id>10000000</dl:id></dl:DataPaths>");
     }
-    out.push_str("<dl:SettingsComposer>");
-    out.push_str(&format!("<dcsset:settings{UI_NS}>"));
-    if attr.list_settings.iter().any(|s| s.name == "order") {
-        for s in &attr.list_settings {
-            out.push_str(&with_order(s, t.order));
-        }
-    } else {
-        out.push_str(&format!(
-            "<dcsset:order>{}</dcsset:order>",
-            order_item(t.order)
-        ));
-        for s in &attr.list_settings {
-            out.push_str(&s.xml);
-        }
-    }
-    out.push_str("</dcsset:settings>");
-    let opening = super::session::uuid_of(format!("dl-source:{fid}:{name}").as_bytes());
-    out.push_str(&format!(
-        "<dcsset:source behaviour=\"2\"><dcsset:sourceID xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind>\
-<dl:formUUID>{fid}</dl:formUUID><dl:data>{}</dl:data><dl:availableSettingsCache xsi:type=\"DCSAvailableSettingsInfoCache\">\
-<item><setupObject/><item/></item></dl:availableSettingsCache></dcsset:sourceID></dcsset:source>",
-        source_data(fid, &opening)
-    ));
-    let user: Vec<&Setting> = attr
-        .list_settings
-        .iter()
-        .filter(|s| s.user_id.is_some())
-        .collect();
-    if user.is_empty()
-        && !attr
-            .list_settings
-            .iter()
-            .any(|s| s.name == "itemsUserSettingID")
-    {
-        out.push_str(&format!("<dcsset:userSettings{UI_NS}/>"));
-    } else {
-        out.push_str(&format!("<dcsset:userSettings{UI_NS}>"));
-        for s in &user {
-            let ty = match s.name.as_str() {
-                "filter" => "Filter",
-                "order" => "Order",
-                "conditionalAppearance" => "ConditionalAppearance",
-                other => {
-                    return Err(unobserved(format!(
-                        "a user setting of the list settings {other}"
-                    )));
-                }
-            };
-            let items = items_of(&with_order(s, t.order));
-            out.push_str(&format!(
-                "<dcsset:item xsi:type=\"dcsset:{ty}\">{items}<dcsset:userSettingID>{}</dcsset:userSettingID></dcsset:item>",
-                s.user_id.as_deref().unwrap_or("")
-            ));
-        }
-        if let Some(s) = attr
-            .list_settings
-            .iter()
-            .find(|s| s.name == "itemsUserSettingID")
-        {
-            out.push_str(&format!(
-                "<dcsset:item xsi:type=\"dcsset:SettingStructure\"><dcsset:userSettingID>{}</dcsset:userSettingID></dcsset:item>",
-                items_text(&s.xml)
-            ));
-        }
-        out.push_str("</dcsset:userSettings>");
-    }
-    out.push_str(&format!("<dcsset:fixedSettings{UI_NS}/>"));
-    out.push_str("</dl:SettingsComposer>");
+    out.push_str(&composer(
+        &attr,
+        t.order,
+        fid,
+        name,
+        "<item/>",
+        &format!("<dcsset:fixedSettings{UI_NS}/>"),
+    )?);
     out.push_str("<dl:AdditionalData>");
     out.push_str(&base64_lines(&additional_data(&t, &used, table)));
     out.push_str("</dl:AdditionalData>");
@@ -726,6 +697,245 @@ pub(crate) fn write(
     Ok(())
 }
 
+fn write_manual(
+    out: &mut String,
+    attr: &ListAttr,
+    l: &ManualList,
+    table: Option<i32>,
+    name: &str,
+    fid: &str,
+) -> Result<(), QueryError> {
+    let t = &l.table;
+    let a: Vec<(&str, String)> = vec![
+        (
+            "xmlns:dcscor",
+            "http://v8.1c.ru/8.1/data-composition-system/core".into(),
+        ),
+        ("xmlns:dcsset", NS_DCS_SETTINGS.into()),
+        (
+            "xmlns:dl",
+            "http://v8.1c.ru/8.2/managed-application/dynamic-list".into(),
+        ),
+        ("FormUUID", fid.to_string()),
+        ("MainTable", t.object.id.to_string()),
+        ("KeyType", t.key_type.clone()),
+        ("MainTableCategory", "1".into()),
+        ("ManualQuery", "true".into()),
+        ("HierAvailable", "true".into()),
+    ];
+    let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    open(out, "uo:v", &a, false);
+    for (id, f) in (1..).zip(
+        l.shown
+            .iter()
+            .map(String::as_str)
+            .chain(l.always.iter().copied()),
+    ) {
+        let id = format!("{id}");
+        leaf(out, "dl:UsedField", &[("ID", &id), ("Name", f)], "");
+    }
+    if l.picture {
+        out.push_str("<dl:DataPaths><dl:id>10000000</dl:id></dl:DataPaths>");
+    }
+    let mut cache = String::from("<item>");
+    if l.virtual_table {
+        cache.push_str(
+            "<parameter><dataPathInt>Period</dataPathInt><dataPathRus>Период</dataPathRus><title>Период</title>\
+<valueType><v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime</v8:DateFractions>\
+</v8:DateQualifiers></valueType><defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue></parameter>",
+        );
+    }
+    for (p, ty) in &l.params {
+        let tn = ty.types[0].name.to_string();
+        cache.push_str("<parameter><dataPathInt>");
+        escape(p, &mut cache);
+        cache.push_str("</dataPathInt><dataPathRus/><title>");
+        escape(&title_of(p), &mut cache);
+        cache.push_str(&format!(
+            "</title><valueType><v8:Type>{tn}</v8:Type></valueType><defaultValue xsi:type=\"{tn}\">\
+00000000-0000-0000-0000-000000000000</defaultValue><visible>false</visible></parameter>"
+        ));
+    }
+    cache.push_str("</item>");
+    let mut fixed = format!("<dcsset:fixedSettings{UI_NS}>");
+    if !l.fixed.is_empty() {
+        fixed.push_str("<dcsset:dataParameters>");
+        for (p, tn, id) in &l.fixed {
+            fixed.push_str(
+                "<dcscor:item xsi:type=\"dcsset:SettingsParameterValue\"><dcscor:parameter>",
+            );
+            escape(p, &mut fixed);
+            fixed.push_str(&format!(
+                "</dcscor:parameter><dcscor:value xsi:type=\"{tn}\">{id}</dcscor:value></dcscor:item>"
+            ));
+        }
+        fixed.push_str("</dcsset:dataParameters>");
+    }
+    fixed.push_str("</dcsset:fixedSettings>");
+    out.push_str(&composer(attr, &l.order, fid, name, &cache, &fixed)?);
+    out.push_str("<dl:AdditionalData>");
+    out.push_str(&base64_lines(&manual_additional_data(l, table)));
+    out.push_str("</dl:AdditionalData>");
+    out.push_str("<dl:EmptyParentValue xsi:nil=\"true\"/>");
+    out.push_str("<dl:ChangesVersion>32</dl:ChangesVersion>");
+    out.push_str("</uo:v>");
+    Ok(())
+}
+
+fn manual_additional_data(l: &ManualList, table: Option<i32>) -> Vec<u8> {
+    use brace::binary::{Atom, BinNode};
+    let s = |v: &str| BinNode::Atom(Atom::str(v));
+    let i = |v: i128| BinNode::Atom(Atom::int(v));
+    let lst = BinNode::List;
+    let mut names: Vec<BinNode> = Vec::new();
+    let mut count = 0;
+    let own = |c: &str| !(l.folder_selected && c == "ЭтоГруппа");
+    let mut shown: Vec<&str> = l
+        .shown
+        .iter()
+        .map(String::as_str)
+        .filter(|c| own(c))
+        .collect();
+    shown.sort_by_key(|n| collation_key(n));
+    for c in &shown {
+        count += 1;
+        names.push(s(c));
+        names.push(i(0));
+    }
+    let mut standard: Vec<(&str, &str)> = MANUAL_SERVICE
+        .iter()
+        .copied()
+        .filter(|(en, _)| !(*en == "Ref" && l.ref_selected))
+        .collect();
+    standard.sort_by_key(|(en, _)| *en);
+    for (en, ru) in standard {
+        count += 1;
+        names.push(s(en));
+        names.push(s(ru));
+    }
+    let mut other: Vec<&str> = l
+        .columns
+        .iter()
+        .map(|(c, _)| c.as_str())
+        .filter(|c| own(c) && !l.shown.iter().any(|x| x == c))
+        .collect();
+    other.sort_by_key(|n| collation_key(n));
+    for c in other {
+        count += 1;
+        names.push(s(c));
+        names.push(i(0));
+    }
+    if !l.params.is_empty() {
+        count += 1;
+        names.push(s("DataParameters"));
+        names.push(s("ПараметрыДанных"));
+    }
+    let mut list = vec![i(count)];
+    list.extend(names);
+    let table_part = match table {
+        Some(id) => lst(vec![
+            i(1),
+            i(i128::from(id)),
+            lst(vec![
+                i(1),
+                lst(vec![
+                    lst(vec![i(0)]),
+                    lst(vec![
+                        i(0),
+                        lst(vec![]),
+                        i(0),
+                        lst(vec![]),
+                        i(0),
+                        lst(vec![]),
+                    ]),
+                ]),
+            ]),
+        ]),
+        None => lst(vec![i(0)]),
+    };
+    brace::binary::encode_all(&[lst(vec![i(1), lst(list), table_part, i(0)])])
+}
+
+fn composer(
+    attr: &ListAttr,
+    order: &str,
+    fid: &str,
+    name: &str,
+    cache: &str,
+    fixed: &str,
+) -> Result<String, QueryError> {
+    let mut c = String::new();
+    c.push_str("<dl:SettingsComposer>");
+    c.push_str(&format!("<dcsset:settings{UI_NS}>"));
+    if attr.list_settings.iter().any(|s| s.name == "order") {
+        for s in &attr.list_settings {
+            c.push_str(&with_order(s, order));
+        }
+    } else {
+        c.push_str(&format!(
+            "<dcsset:order>{}</dcsset:order>",
+            order_item(order)
+        ));
+        for s in &attr.list_settings {
+            c.push_str(&s.xml);
+        }
+    }
+    c.push_str("</dcsset:settings>");
+    let opening = super::session::uuid_of(format!("dl-source:{fid}:{name}").as_bytes());
+    c.push_str(&format!(
+        "<dcsset:source behaviour=\"2\"><dcsset:sourceID xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind>\
+<dl:formUUID>{fid}</dl:formUUID><dl:data>{}</dl:data><dl:availableSettingsCache xsi:type=\"DCSAvailableSettingsInfoCache\">\
+<item><setupObject/>{cache}</item></dl:availableSettingsCache></dcsset:sourceID></dcsset:source>",
+        source_data(fid, &opening)
+    ));
+    let user: Vec<&Setting> = attr
+        .list_settings
+        .iter()
+        .filter(|s| s.user_id.is_some())
+        .collect();
+    if user.is_empty()
+        && !attr
+            .list_settings
+            .iter()
+            .any(|s| s.name == "itemsUserSettingID")
+    {
+        c.push_str(&format!("<dcsset:userSettings{UI_NS}/>"));
+    } else {
+        c.push_str(&format!("<dcsset:userSettings{UI_NS}>"));
+        for s in &user {
+            let ty = match s.name.as_str() {
+                "filter" => "Filter",
+                "order" => "Order",
+                "conditionalAppearance" => "ConditionalAppearance",
+                other => {
+                    return Err(unobserved(format!(
+                        "a user setting of the list settings {other}"
+                    )));
+                }
+            };
+            let items = items_of(&with_order(s, order));
+            c.push_str(&format!(
+                "<dcsset:item xsi:type=\"dcsset:{ty}\">{items}<dcsset:userSettingID>{}</dcsset:userSettingID></dcsset:item>",
+                s.user_id.as_deref().unwrap_or("")
+            ));
+        }
+        if let Some(s) = attr
+            .list_settings
+            .iter()
+            .find(|s| s.name == "itemsUserSettingID")
+        {
+            c.push_str(&format!(
+                "<dcsset:item xsi:type=\"dcsset:SettingStructure\"><dcsset:userSettingID>{}</dcsset:userSettingID></dcsset:item>",
+                items_text(&s.xml)
+            ));
+        }
+        c.push_str("</dcsset:userSettings>");
+    }
+    c.push_str(fixed);
+    c.push_str("</dl:SettingsComposer>");
+    Ok(c)
+}
+
 fn items_text(xml: &str) -> String {
     let Some(k) = xml.find('>') else {
         return String::new();
@@ -737,4 +947,491 @@ fn items_text(xml: &str) -> String {
         return String::new();
     }
     xml[k + 1..e].to_string()
+}
+
+pub(crate) struct ManualList<'a> {
+    pub(crate) table: MainTable<'a>,
+    pub(crate) alias: String,
+    pub(crate) query: String,
+    pub(crate) columns: Vec<(String, md_model::TypeDescription)>,
+    pub(crate) shown: Vec<String>,
+    pub(crate) always: Vec<&'static str>,
+    pub(crate) folder_selected: bool,
+    pub(crate) ref_selected: bool,
+    pub(crate) picture: bool,
+    pub(crate) order: String,
+    pub(crate) description: String,
+    pub(crate) own: Vec<String>,
+    pub(crate) virtual_table: bool,
+    pub(crate) params: Vec<(String, md_model::TypeDescription)>,
+    pub(crate) values: Vec<(String, bsl_vm::Value)>,
+    pub(crate) fixed: Vec<(String, String, String)>,
+}
+
+pub(crate) const MANUAL_SERVICE: [(&str, &str); 4] = [
+    ("Ref", "Ссылка"),
+    ("DeletionMark", "ПометкаУдаления"),
+    ("Parent", "Родитель"),
+    ("IsFolder", "ЭтоГруппа"),
+];
+
+fn words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !(ch.is_alphanumeric() || ch == '_' || ch.is_whitespace()) {
+            out.push(ch.to_string());
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn same_word(a: &str, b: &str) -> bool {
+    bsl_prim::fold_name(a) == bsl_prim::fold_name(b)
+}
+
+fn column_of(tokens: &[String], alias: &str, field: &str) -> Option<String> {
+    let n = tokens.len();
+    for i in 0..n.saturating_sub(2) {
+        if same_word(&tokens[i], alias) && tokens[i + 1] == "." && same_word(&tokens[i + 2], field)
+        {
+            return match (tokens.get(i + 3), tokens.get(i + 4)) {
+                (Some(k), Some(x)) if same_word(k, "КАК") => Some(x.clone()),
+                _ => Some(field.to_string()),
+            };
+        }
+    }
+    None
+}
+
+pub(crate) fn title_of(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().enumerate() {
+        if i > 0 && ch.is_uppercase() {
+            out.push(' ');
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn md_type(
+    ex: &mut bsl_vm::Execution,
+    v: &bsl_vm::Value,
+) -> Result<md_model::TypeDescription, QueryError> {
+    use bsl_stdlib::typedesc::{AllowedLength, AllowedSign, DateParts};
+    let td = bsl_stdlib::typedesc::type_description_of(v)
+        .ok_or_else(|| unobserved("a type of a query column that is not an ОписаниеТипов"))?;
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let mut types = Vec::new();
+    for t in td.types() {
+        let x = ex
+            .call_global("XMLТип", &mut [bsl_vm::Arg::Val(bsl_vm::Value::Type(*t))])
+            .map_err(code)?;
+        let text = |ex: &mut bsl_vm::Execution, m: &str| -> Result<String, QueryError> {
+            match ex.get_member(&x, m).map_err(code)? {
+                bsl_vm::Value::String(s) => Ok(s.to_string_lossy()),
+                _ => Err(unobserved("a type of a query column without its XML name")),
+            }
+        };
+        let (local, mut uri) = (text(ex, "ИмяТипа")?, text(ex, "URIПространстваИмен")?);
+        if uri == "http://v8.1c.ru/data" && local == "Null" {
+            continue;
+        }
+        if uri.is_empty()
+            && ["CatalogRef.", "DocumentRef.", "EnumRef."]
+                .iter()
+                .any(|p| local.starts_with(p))
+        {
+            uri = "http://v8.1c.ru/8.1/data/enterprise/current-config".to_string();
+        }
+        if !(uri == "http://www.w3.org/2001/XMLSchema"
+            || uri == "http://v8.1c.ru/8.1/data/enterprise/current-config")
+        {
+            return Err(unobserved(format!(
+                "the type {{{uri}}}{local} of a query column"
+            )));
+        }
+        let name = md_model::XmlTypeName {
+            namespace: match md_model::FixedNamespace::from_uri(&uri) {
+                Some(ns) => md_model::TypeNamespace::Fixed(ns),
+                None => md_model::TypeNamespace::Uri(uri.clone()),
+            },
+            local,
+        };
+        types.push(md_model::TypeRef {
+            name,
+            set: false,
+            type_id: None,
+        });
+    }
+    let n = td.number();
+    let s = td.string();
+    Ok(md_model::TypeDescription {
+        types,
+        number: Some(md_model::NumberQualifiers {
+            digits: n.digits,
+            fraction: n.fraction,
+            nonnegative: n.sign == AllowedSign::Nonnegative,
+        }),
+        string: Some(md_model::StringQualifiers {
+            length: s.length,
+            fixed: s.allowed == AllowedLength::Fixed,
+        }),
+        date: Some(match td.date().parts {
+            DateParts::Date => md_model::DateFractions::Date,
+            DateParts::Time => md_model::DateFractions::Time,
+            DateParts::DateTime => md_model::DateFractions::DateTime,
+        }),
+        binary: None,
+    })
+}
+
+fn set_values(
+    ex: &mut bsl_vm::Execution,
+    list: &bsl_vm::Value,
+    names: &[&str],
+) -> Result<Vec<(String, bsl_vm::Value)>, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let params = ex.get_member(list, "Параметры").map_err(code)?;
+    let mut out = Vec::new();
+    for name in names {
+        let it = ex
+            .call_method(
+                &params,
+                "НайтиЗначениеПараметра",
+                &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(*name))],
+                true,
+            )
+            .map_err(code)?;
+        if matches!(it, bsl_vm::Value::Undefined)
+            || !matches!(
+                ex.get_member(&it, "Использование").map_err(code)?,
+                bsl_vm::Value::Bool(true)
+            )
+        {
+            continue;
+        }
+        let v = ex.get_member(&it, "Значение").map_err(code)?;
+        out.push(((*name).to_string(), v));
+    }
+    out.sort_by_key(|(n, _)| collation_key(n));
+    Ok(out)
+}
+
+pub(crate) fn rows_query(l: &ManualList) -> String {
+    let mut add = Vec::new();
+    for (en, ru) in MANUAL_SERVICE {
+        let selected = match en {
+            "Ref" => l.ref_selected,
+            "IsFolder" => l.folder_selected,
+            _ => false,
+        };
+        if !selected {
+            add.push(format!("{}.{ru} КАК {ru}", l.alias));
+        }
+    }
+    let text = l.query.trim_start();
+    let rest = &text["ВЫБРАТЬ".len()..];
+    let a = &l.alias;
+    format!(
+        "ВЫБРАТЬ {},{rest}\nУПОРЯДОЧИТЬ ПО {a}.ЭтоГруппа УБЫВ, {a}.Наименование, {a}.Ссылка",
+        add.join(", ")
+    )
+}
+
+pub(crate) fn run_query(
+    ex: &mut bsl_vm::Execution,
+    text: &str,
+    values: &[(String, bsl_vm::Value)],
+) -> Result<bsl_vm::Value, QueryError> {
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let q = ex
+        .construct_by_name("Запрос", &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(text))])
+        .map_err(code)?;
+    for (n, v) in values {
+        ex.call_method(
+            &q,
+            "УстановитьПараметр",
+            &mut [
+                bsl_vm::Arg::Val(bsl_vm::Value::from(n.as_str())),
+                bsl_vm::Arg::Val(v.clone()),
+            ],
+            false,
+        )
+        .map_err(code)?;
+    }
+    ex.call_method(&q, "Выполнить", &mut [], true).map_err(code)
+}
+
+pub(crate) fn manual_list<'a>(
+    ex: &mut bsl_vm::Execution,
+    cfg: &'a Configuration,
+    items: &[form_model::Item],
+    form_text: &str,
+    name: &str,
+    list: &bsl_vm::Value,
+) -> Result<ManualList<'a>, QueryError> {
+    let attr = list_attr(form_text, name);
+    let main = attr
+        .main_table
+        .as_deref()
+        .ok_or_else(|| unobserved("a dynamic list with a query of its own without a main table"))?;
+    let table = main_table(cfg, main)?;
+    if table.object.kind != MdKind::Catalog
+        || !table.hierarchical
+        || matches!(table.object.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty())
+    {
+        return Err(unobserved(format!(
+            "a dynamic list with a query of its own whose main table is {main} (only a hierarchical catalog \
+             without owners is given)"
+        )));
+    }
+    let query = attr.query_text.clone().unwrap_or_default();
+    let tokens = words(&query);
+    if !tokens.first().is_some_and(|w| same_word(w, "ВЫБРАТЬ")) {
+        return Err(unobserved(
+            "a dynamic list whose query does not start with ВЫБРАТЬ",
+        ));
+    }
+    for w in [
+        "ПЕРВЫЕ",
+        "РАЗЛИЧНЫЕ",
+        "РАЗРЕШЕННЫЕ",
+        "ОБЪЕДИНИТЬ",
+        "СГРУППИРОВАТЬ",
+        "ПОМЕСТИТЬ",
+        "ИТОГИ",
+        "УПОРЯДОЧИТЬ",
+        "ИМЕЮЩИЕ",
+        ";",
+    ] {
+        if tokens.iter().any(|t| same_word(t, w)) {
+            return Err(unobserved(format!("a dynamic list whose query has {w}")));
+        }
+    }
+    let full = format!("Справочник.{}", table.object.name);
+    let full_words = words(&full);
+    let mut aliases = Vec::new();
+    for i in 0..tokens.len().saturating_sub(4) {
+        if same_word(&tokens[i], &full_words[0])
+            && tokens[i + 1] == "."
+            && same_word(&tokens[i + 2], &full_words[2])
+            && same_word(&tokens[i + 3], "КАК")
+        {
+            aliases.push(tokens[i + 4].clone());
+        }
+    }
+    let [alias] = aliases.as_slice() else {
+        return Err(unobserved(format!(
+            "a dynamic list whose query reads its main table {full} not once under an alias"
+        )));
+    };
+    let alias = alias.clone();
+    let from = tokens
+        .iter()
+        .position(|t| same_word(t, "ИЗ"))
+        .unwrap_or(tokens.len());
+    let select = &tokens[..from];
+    let description = column_of(select, &alias, "Наименование").ok_or_else(|| {
+        unobserved("a dynamic list whose query does not select the description of its catalog")
+    })?;
+    let ref_col = column_of(select, &alias, "Ссылка");
+    let folder_col = column_of(select, &alias, "ЭтоГруппа");
+    if column_of(select, &alias, "ПометкаУдаления").is_some()
+        || column_of(select, &alias, "Родитель").is_some()
+        || ref_col.as_deref().is_some_and(|c| c != "Ссылка")
+        || folder_col.as_deref().is_some_and(|c| c != "ЭтоГруппа")
+    {
+        return Err(unobserved(
+            "a dynamic list whose query selects a service field of its main table under another name",
+        ));
+    }
+    let virtual_table = tokens.windows(3).any(|w| {
+        w[0] == "."
+            && [
+                "Остатки",
+                "Обороты",
+                "ОстаткиИОбороты",
+                "СрезПоследних",
+                "СрезПервых",
+            ]
+            .iter()
+            .any(|v| same_word(&w[1], v))
+            && w[2] == "("
+    });
+    let always: Vec<&'static str> = attr
+        .use_always
+        .iter()
+        .map(|f| match f.as_str() {
+            "IsFolder" => Ok("IsFolder"),
+            other => Err(unobserved(format!(
+                "the field {other} of a dynamic list used always"
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    let folder_selected = folder_col.is_some();
+    if folder_selected && !always.contains(&"IsFolder") {
+        return Err(unobserved(
+            "a dynamic list whose query selects ЭтоГруппа that is not used always",
+        ));
+    }
+    let code_err = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let q = ex
+        .construct_by_name(
+            "Запрос",
+            &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(query.as_str()))],
+        )
+        .map_err(code_err)?;
+    let found = ex
+        .call_method(&q, "НайтиПараметры", &mut [], true)
+        .map_err(code_err)?;
+    let n = match ex
+        .call_method(&found, "Количество", &mut [], true)
+        .map_err(code_err)?
+    {
+        bsl_vm::Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    let mut params = Vec::new();
+    for i in 0..n {
+        let p = ex
+            .index_get(&found, &bsl_vm::Value::from(i as i64))
+            .map_err(code_err)?;
+        let pname = match ex.get_member(&p, "Имя").map_err(code_err)? {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => continue,
+        };
+        let ty = ex.get_member(&p, "ТипЗначения").map_err(code_err)?;
+        let ty = md_type(ex, &ty)?;
+        if !(ty.types.len() == 1 && ty.types[0].name.to_string().starts_with("cfg:CatalogRef.")) {
+            return Err(unobserved(format!(
+                "the parameter {pname} of the query of a dynamic list of a type other than a catalog reference"
+            )));
+        }
+        params.push((pname, ty));
+    }
+    params.sort_by_key(|(n, _)| collation_key(n));
+    let names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
+    let values = set_values(ex, list, &names)?;
+    let mut fixed = Vec::new();
+    for (n, v) in &values {
+        let x = ex
+            .call_global("XMLТипЗнч", &mut [bsl_vm::Arg::Val(v.clone())])
+            .map_err(code_err)?;
+        let tname = match ex.get_member(&x, "ИмяТипа").map_err(code_err)? {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        if !tname.starts_with("CatalogRef.") {
+            return Err(unobserved(format!(
+                "the value of the parameter {n} of a dynamic list that is not a catalog reference"
+            )));
+        }
+        let text = match ex
+            .call_global("XMLСтрока", &mut [bsl_vm::Arg::Val(v.clone())])
+            .map_err(code_err)?
+        {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        fixed.push((n.clone(), format!("cfg:{tname}"), text));
+    }
+    for (n, _) in &params {
+        if !values.iter().any(|(v, _)| same_word(v, n)) {
+            return Err(unobserved(format!(
+                "the parameter {n} of the query of a dynamic list the code did not set"
+            )));
+        }
+    }
+    let own: Vec<String> = table
+        .object
+        .children
+        .iter()
+        .filter(|c| c.tag == ChildTag::Attribute)
+        .filter_map(|c| column_of(select, &alias, &c.name))
+        .collect();
+    let mut l = ManualList {
+        table,
+        alias,
+        query,
+        columns: Vec::new(),
+        shown: Vec::new(),
+        always,
+        folder_selected,
+        ref_selected: ref_col.is_some(),
+        picture: super::rows::has_row_picture(form_text, name),
+        order: description.clone(),
+        description,
+        own,
+        virtual_table,
+        params,
+        values,
+        fixed,
+    };
+    let result = run_query(ex, &rows_query(&l), &l.values)?;
+    let cols = ex.get_member(&result, "Колонки").map_err(code_err)?;
+    let n = match ex
+        .call_method(&cols, "Количество", &mut [], true)
+        .map_err(code_err)?
+    {
+        bsl_vm::Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    let added = MANUAL_SERVICE.len() - usize::from(l.ref_selected) - usize::from(l.folder_selected);
+    for i in added..n {
+        let c = ex
+            .call_method(
+                &cols,
+                "Получить",
+                &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(i as i64))],
+                true,
+            )
+            .map_err(code_err)?;
+        let cname = match ex.get_member(&c, "Имя").map_err(code_err)? {
+            bsl_vm::Value::String(s) => s.to_string_lossy(),
+            _ => continue,
+        };
+        let ty = ex.get_member(&c, "ТипЗначения").map_err(code_err)?;
+        let ty = md_type(ex, &ty)?;
+        l.columns.push((cname, ty));
+    }
+    fn walk(items: &[form_model::Item], out: &mut Vec<String>) {
+        for it in items {
+            if let Some(p) = &it.props.data_path {
+                out.push(p.clone());
+            }
+            walk(&it.children, out);
+        }
+    }
+    let mut paths = Vec::new();
+    walk(items, &mut paths);
+    for p in paths {
+        let Some(rest) = p.strip_prefix(name).and_then(|r| r.strip_prefix('.')) else {
+            continue;
+        };
+        let field = rest.split('.').next().unwrap_or(rest);
+        if rest != field {
+            return Err(unobserved(format!("the field {rest} of a dynamic list")));
+        }
+        let Some((c, _)) = l.columns.iter().find(|(c, _)| same_word(c, field)) else {
+            return Err(unobserved(format!(
+                "the field {field} of a dynamic list with a query of its own that is not a column of its query"
+            )));
+        };
+        if !l.shown.contains(c) {
+            l.shown.push(c.clone());
+        }
+    }
+    Ok(l)
 }

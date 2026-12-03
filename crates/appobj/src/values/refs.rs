@@ -199,7 +199,63 @@ impl SharedObject for SharedRef {
     }
 }
 
+struct SessionRef {
+    app: std::sync::Weak<Application>,
+    r: RefValue,
+}
+
+impl bsl_vm::SessionObject for SessionRef {
+    fn retained_memory(&self, _: &mut dyn bsl_vm::RetainedMemory) -> Result<(), bsl_vm::Exception> {
+        Ok(())
+    }
+    fn create(
+        &self,
+        ex: &mut Execution,
+        _: &mut bsl_vm::SessionImports,
+    ) -> Result<Value, bsl_vm::Exception> {
+        let app = self.app.upgrade().ok_or_else(|| {
+            ex.error(HostError::text(
+                "internal: the application of a reference is gone",
+                "internal: the application of a reference is gone",
+            ))
+        })?;
+        ref_value(&app, self.r).map_err(|e| ex.error(e))
+    }
+    fn fill(
+        &self,
+        ex: &mut Execution,
+        _: &Value,
+        children: Vec<Value>,
+    ) -> Result<(), bsl_vm::Exception> {
+        if children.is_empty() {
+            Ok(())
+        } else {
+            Err(ex.out_of_memory())
+        }
+    }
+    fn clear(&self, _: &Value) {}
+    fn restore_bytes(&self, _: usize) -> u64 {
+        bsl_stdlib::collections::retained_rc_size::<RefObject>()
+    }
+}
+
 impl HostObject for RefObject {
+    fn session_edges(&self, _: &mut dyn bsl_vm::SessionEdges) -> bool {
+        true
+    }
+    fn session_transfer_supported(&self) -> bool {
+        true
+    }
+    fn session_transfer(
+        &self,
+        out: &mut dyn bsl_vm::SessionExport,
+    ) -> Result<Option<Box<dyn bsl_vm::SessionObject>>, bsl_vm::Exception> {
+        out.reserve(std::mem::size_of::<SessionRef>() as u64)?;
+        Ok(Some(Box::new(SessionRef {
+            app: Arc::downgrade(&self.app),
+            r: self.r,
+        })))
+    }
     fn reuse_reference_key(&self) -> Option<[u8; 16]> {
         (!self.is_enum()).then_some(self.r.id.0)
     }

@@ -265,6 +265,22 @@ fn type_id(cfg: &Configuration, name: &str) -> Option<String> {
 
 const REF_KINDS: &[(MdKind, &str, &str, &str, &str, &str)] = &[
     (
+        MdKind::ChartOfCharacteristicTypes,
+        "refs",
+        "99892482-ed55-4fb5-a7f7-20888820a758",
+        "cfg:ChartOfCharacteristicTypesRef",
+        "ChartOfCharacteristicTypesRef",
+        "ПланВидовХарактеристикСсылка",
+    ),
+    (
+        MdKind::ExchangePlan,
+        "refs",
+        "0a52f9de-73ea-4507-81e8-66217bead73a",
+        "cfg:ExchangePlanRef",
+        "ExchangePlanRef",
+        "ПланОбменаСсылка",
+    ),
+    (
         MdKind::Catalog,
         "refs",
         "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
@@ -475,6 +491,16 @@ pub fn types_body(cfg: &Configuration) -> String {
             end(&mut out, "app:type");
         }
         end(&mut out, "app:infoRegs");
+    }
+    for o in of(MdKind::ChartOfCharacteristicTypes) {
+        let name = format!("Characteristic.{}", o.name);
+        let id = type_id(cfg, &name).unwrap_or_default();
+        leaf(
+            &mut out,
+            "app:typeSet",
+            &[("clsid", &id), ("name", &format!("cfg:{name}"))],
+            "",
+        );
     }
     for (clsid, name, kind) in TYPE_SETS {
         if kind.is_some_and(|k| of(k).next().is_some()) {
@@ -778,7 +804,7 @@ pub fn defs_body(cfg: &Configuration) -> String {
 
 fn thin_client_text(text: &str) -> (String, Vec<bool>) {
     use bsl_syntax::{ExecContext, PreprocSymbols, SourceText, TokenKind};
-    let src = SourceText::from_str("", text);
+    let src = SourceText::from_module_str("", text);
     let lexed = bsl_syntax::tokenize(&src);
     let pp = bsl_syntax::preprocess(
         &src,
@@ -846,24 +872,28 @@ fn thin_client_text(text: &str) -> (String, Vec<bool>) {
     (out, flags)
 }
 
-fn source_lines(text: &str) -> Vec<(&str, &str)> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let (mut start, mut i) = (0, 0);
-    while i < bytes.len() {
-        let len = match (bytes[i], bytes.get(i + 1)) {
-            (b'\r', Some(b'\n')) => 2,
-            (b'\r' | b'\n', _) => 1,
-            _ => {
-                i += 1;
-                continue;
-            }
+fn source_lines(text: &str) -> Vec<(String, String)> {
+    let src = bsl_syntax::SourceText::from_module_str("", text);
+    let units = src.units();
+    let count = src.line_count();
+    let mut out = Vec::with_capacity(count as usize);
+    let mut start = 0usize;
+    for n in 1..=count {
+        let line = src.line_units(n);
+        let end = start + line.len();
+        let next = if n == count {
+            units.len()
+        } else {
+            (end + 1..=units.len())
+                .find(|&k| u32::try_from(k).is_ok_and(|k| src.pos(k).line == n + 1))
+                .unwrap_or(units.len())
         };
-        out.push((&text[start..i], &text[i..i + len]));
-        i += len;
-        start = i;
+        out.push((
+            String::from_utf16_lossy(line),
+            String::from_utf16_lossy(units.get(end..next).unwrap_or_default()),
+        ));
+        start = next;
     }
-    out.push((&text[start..], ""));
     out
 }
 
@@ -882,8 +912,8 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (i, (line, end)) in source_lines(text).into_iter().enumerate() {
         if blanked.get(i).copied().unwrap_or(false) {
-            out.push_str(line);
-            out.push_str(end);
+            out.push_str(&line);
+            out.push_str(&end);
             continue;
         }
         let t = line.trim().trim_start_matches('\u{feff}').to_lowercase();
@@ -904,9 +934,9 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
         let variables_kept = variables && pending.take() == Some(true);
         let directive_kept = t.starts_with('&') && pending == Some(true);
         if keep || directive_kept || variables_kept {
-            out.push_str(line);
+            out.push_str(&line);
         }
-        out.push_str(end);
+        out.push_str(&end);
         if t.starts_with("конецпроцедуры")
             || t.starts_with("конецфункции")
             || t.starts_with("endprocedure")

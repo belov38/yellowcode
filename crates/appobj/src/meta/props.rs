@@ -105,6 +105,16 @@ pub(crate) fn obj_get(
     {
         return super::ca_content::content(cx, i);
     }
+    if let MdPath::Other(i) = path
+        && f == "состав"
+        && model
+            .config
+            .objects
+            .get(i)
+            .is_some_and(|o| o.kind == md_model::MdKind::FunctionalOption)
+    {
+        return super::fo_content::content(cx, i);
+    }
     if let MdPath::Object(o) = path
         && f == "состав"
         && model.obj(o).kind == crate::model::ObjKind::ExchangePlan

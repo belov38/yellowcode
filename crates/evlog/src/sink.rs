@@ -11,6 +11,9 @@ pub trait EventSink: Send + Sync {
     fn events(&self) -> Option<Vec<Event>> {
         None
     }
+    fn enabled(&self) -> bool {
+        true
+    }
 }
 
 pub struct NullSink;
@@ -19,6 +22,9 @@ impl EventSink for NullSink {
     fn write(&self, _e: Event) {}
     fn begin_txn(&self, _token: TxnToken, _e: Event) {}
     fn end_txn(&self, _token: TxnToken, _status: TxStatus, _e: Event) {}
+    fn enabled(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]

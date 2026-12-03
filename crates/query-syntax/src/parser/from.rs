@@ -142,9 +142,9 @@ impl<'t> Parser<'t> {
                     && n.span.text(self.text) == "#"
                     && n.span.start == self.tok().span.end
             };
-            if !(self.at_punct(Punct::Dot)
-                && (glued_hash || matches!(self.nth(1).kind, TokKind::Word { .. })))
-            {
+            let glued_word = matches!(self.nth(1).kind, TokKind::Word { .. })
+                && self.nth(1).span.start == self.tok().span.end;
+            if !(self.at_punct(Punct::Dot) && (glued_hash || glued_word)) {
                 break;
             }
             self.hash_cont = glued_hash;
@@ -152,6 +152,20 @@ impl<'t> Parser<'t> {
             self.hash_cont = false;
             dot?;
             crate::resource::push(self.memory, &mut parts, self.hash_name()?)?;
+        }
+        if self.at_punct(Punct::Dot)
+            && matches!(self.nth(1).kind, TokKind::Word { .. } | TokKind::Eof)
+        {
+            let dot = self.bump()?;
+            let empty = crate::ast::Ident {
+                text: crate::resource::text(self.memory, "")?,
+                span: crate::source::Span {
+                    start: dot.span.end,
+                    end: dot.span.end,
+                },
+            };
+            crate::resource::push(self.memory, &mut parts, empty)?;
+            return Ok(crate::ast::Path { parts });
         }
         if self.at_punct(Punct::Dot)
             && matches!(self.nth(1).kind, TokKind::Error(_))

@@ -1,5 +1,6 @@
-mod autoitems;
+pub(crate) mod autoitems;
 mod call;
+mod choice;
 mod created;
 pub mod descr;
 mod dlist;
@@ -9,6 +10,7 @@ mod generated;
 mod hippo;
 pub mod host;
 pub mod query;
+mod report_cd;
 mod rows;
 pub mod session;
 pub mod wire;

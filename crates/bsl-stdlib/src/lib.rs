@@ -40,6 +40,7 @@ pub use collections::{
 };
 pub use fs::MemFs;
 pub use globals::data::encoding_from_value;
+pub use globals::tz::server_local_now;
 pub use serial::codec::{InternalReader, InternalWriter, ValueCodec, register_codec};
 pub use serial::storage::{
     new_value_storage, value_storage_bytes, value_storage_from_bytes, value_storage_of_cell,

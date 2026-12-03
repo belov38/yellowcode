@@ -159,8 +159,11 @@ pub(crate) fn write(
         return Err(write_refusal(member, "приложение только для чтения (read_scope)").into());
     }
     crate::separation_mode::guard_conditional_constant(app, ex, &def.name)?;
-    if !crate::session::call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
-        return Err(HostError::not_implemented("P6", "application write security provider").into());
+    match crate::write::data_write(ex, app, def.md, &["Update"])? {
+        crate::write::DataWrite::Denied => return Err(crate::rights::access_violation().into()),
+        crate::write::DataWrite::NoUsers
+        | crate::write::DataWrite::Privileged
+        | crate::write::DataWrite::Allowed => {}
     }
     let table = app
         .store()
@@ -255,7 +258,7 @@ pub(crate) fn write(
         {
             return Err(cancelled(app, obj).into());
         }
-        Ok(())
+        crate::event_log::data_event(ex, app, "_$Data$_.Update", obj, None, None)
     })();
     let ended = match result {
         Ok(()) => crate::fo_version::commit(ex, app, &txn),

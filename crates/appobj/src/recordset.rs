@@ -309,6 +309,8 @@ pub(crate) fn manager_get(
         cols: None,
         modified: Cell::new(false),
         by_manager: Cell::new(false),
+        movements: Cell::new(false),
+        write_flag: Cell::new(false),
     };
     let cols = core.cols()?;
     let dims: Vec<usize> = cols
@@ -436,6 +438,8 @@ pub(crate) struct SetCore {
     cols: Option<Rc<Vec<Column>>>,
     pub(crate) modified: Cell<bool>,
     pub(crate) by_manager: Cell<bool>,
+    pub(crate) movements: Cell<bool>,
+    pub(crate) write_flag: Cell<bool>,
 }
 
 impl SetCore {
@@ -470,6 +474,34 @@ pub(crate) fn off_bound() -> HostError {
     HostError::key(bsl_stdlib::bind::msg::RANGE)
 }
 
+pub(crate) fn movements_set(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+    recorder: Value,
+) -> CallResult<Value> {
+    let set = create_set(ex, app, obj)?;
+    let Some(rs) = set
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<RecordSet>())
+    else {
+        return Err(internal("a record set").into());
+    };
+    rs.core.movements.set(true);
+    let filter = rs.filter(ex)?;
+    let cols = rs.core.cols()?;
+    let item = filter
+        .items
+        .iter()
+        .find(|it| {
+            cols.get(it.col)
+                .is_some_and(|c| c.std == Some(StdAttr::Recorder))
+        })
+        .ok_or_else(|| internal("the filter by the recorder"))?;
+    item.fix(recorder);
+    Ok(set)
+}
+
 pub(crate) fn write_set(ex: &mut Execution, set: &Value, replace: bool) -> CallResult<()> {
     let Value::Object(o) = set else {
         return Err(internal("not a record set").into());
@@ -498,6 +530,8 @@ pub(crate) fn create_set(
         cols: columns(app, obj).ok().map(Rc::new),
         modified: Cell::new(false),
         by_manager: Cell::new(false),
+        movements: Cell::new(false),
+        write_flag: Cell::new(false),
     });
     let set = Rc::new_cyclic(|me| RecordSet {
         core,
@@ -694,12 +728,22 @@ impl HostObject for RecordSet {
                 let me: ObjRef = self.rc()?;
                 Ok(Value::Object(me))
             }
+            Some((false, "Записывать", _)) if self.core.movements.get() => {
+                Ok(Value::Bool(self.core.write_flag.get()))
+            }
             _ => Err(self.refusal(&member_ru(ex, self.ty, m)).into()),
         }
     }
 
-    fn set(&self, ex: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
-        Err(self.refusal(&member_ru(ex, self.ty, m)).into())
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        match (member(ex, self.ty, m), v) {
+            (Some((false, "Записывать", _)), Value::Bool(b)) if self.core.movements.get() =>
+            {
+                self.core.write_flag.set(b);
+                Ok(())
+            }
+            _ => Err(self.refusal(&member_ru(ex, self.ty, m)).into()),
+        }
     }
 
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {

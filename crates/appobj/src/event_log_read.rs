@@ -246,10 +246,7 @@ fn transaction_text(all: &[Event], e: &Event) -> String {
 
 fn row(app: &Application, all: &[Event], e: &Event) -> Result<Vec<Value>, HostError> {
     if e.status == TxStatus::Unfinished {
-        return Err(refusal(
-            UNLOAD,
-            "событие транзакционного режима в транзакции",
-        ));
+        return Err(refusal(UNLOAD, "событие незавершённой транзакции"));
     }
     let event_pres = event_presentation(&e.event)
         .ok_or_else(|| refusal(UNLOAD, &format!("событие {}", e.event)))?;
@@ -562,6 +559,11 @@ fn filter_values(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallRes
         _ => return Err(type_mismatch(1).into()),
     };
     let all = events(app, FILTER_VALUES)?;
+    for e in &all {
+        if event_presentation(&e.event).is_none() {
+            return Err(refusal(FILTER_VALUES, &format!("событие {}", e.event)).into());
+        }
+    }
     let mut fields: Vec<(&str, Value)> = Vec::new();
     for name in names {
         let mut pairs: Vec<(Value, Value)> = Vec::new();

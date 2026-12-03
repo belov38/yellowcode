@@ -119,6 +119,7 @@ pub fn parse_module_members(body: &[u8]) -> Result<Vec<String>, XmlError> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallValues {
     pub ret: Option<Value>,
+    pub raw_ret: Option<RawValue>,
     pub params: Vec<Value>,
     pub not_returned: Vec<usize>,
 }
@@ -165,12 +166,16 @@ fn call_values(doc: &Document<'_>) -> Result<CallValues, XmlError> {
             continue;
         }
         match n.tag_name().name() {
-            "ret" if out.ret.is_some() => {
+            "ret" if out.ret.is_some() || out.raw_ret.is_some() => {
                 return Err(XmlError::Parse(
                     "several m:ret in a call result".to_string(),
                 ));
             }
-            "ret" => out.ret = Some(value_of(n)?),
+            "ret" => match value_of(n) {
+                Ok(v) => out.ret = Some(v),
+                Err(_) if library_pictures_only(n) => out.raw_ret = Some(raw_value_of(n)),
+                Err(e) => return Err(e),
+            },
             "param" if n.attributes().len() == 0 && !n.has_children() => {
                 out.not_returned.push(out.params.len());
                 out.params.push(Value::Undefined);
@@ -283,7 +288,7 @@ fn value_in(n: Node, depth: usize, implied: Option<&TypeName>) -> Result<Value, 
     value_of_type(n, &ty, depth)
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RawValue {
     Value(Value),
     Structure {
@@ -295,6 +300,57 @@ pub enum RawValue {
         items: Vec<RawValue>,
     },
     Other(String),
+}
+
+fn library_pictures_only(n: Node) -> bool {
+    let mut found = false;
+    pictures_at(n, 0, &mut found) && found
+}
+
+fn pictures_at(n: Node, depth: usize, found: &mut bool) -> bool {
+    if value_of(n).is_ok() {
+        return true;
+    }
+    if depth >= RAW_DEPTH {
+        return false;
+    }
+    let written = n.attribute((NS_XSI, "type")).unwrap_or("");
+    let Some(ty) = resolve_qname(n, written) else {
+        return false;
+    };
+    if ty.ns() == crate::tabular::NS_UI && ty.local() == "Picture" {
+        *found = true;
+        return depth > 0
+            && !n.has_children()
+            && n.attribute("t") == Some("false")
+            && n.attribute("ref").is_some()
+            && n.attributes().len() == 3;
+    }
+    if ty.ns() != NS_CORE
+        || !matches!(
+            ty.local(),
+            "Structure" | "FixedStructure" | "Array" | "FixedArray"
+        )
+    {
+        return false;
+    }
+    let structure = ty.local().ends_with("Structure");
+    let core = |c: &Node, name: &str| {
+        c.is_element() && c.tag_name().namespace() == Some(NS_CORE) && c.tag_name().name() == name
+    };
+    let blank = |c: &Node| c.is_text() && c.text().unwrap_or("").trim().is_empty();
+    n.children().filter(|c| !blank(c)).all(|c| {
+        if !structure {
+            return core(&c, "Value") && pictures_at(c, depth + 1, found);
+        }
+        let values: Vec<Node> = c.children().filter(|v| !blank(v)).collect();
+        core(&c, "Property")
+            && c.attribute("name").is_some()
+            && values.len() == 1
+            && values
+                .first()
+                .is_some_and(|v| core(v, "Value") && pictures_at(*v, depth + 1, found))
+    })
 }
 
 const RAW_DEPTH: usize = 64;

@@ -775,6 +775,12 @@ pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
         };
         fields.push((n, fv));
     }
+    if !fields.iter().any(|(n, _)| same(n, MOVEMENTS))
+        && !metadata_names(ex, v, "Движения").is_empty()
+        && let Ok(m) = ex.get_member(v, MOVEMENTS)
+    {
+        fields.push((MOVEMENTS.to_string(), m));
+    }
     if let Some(id) = report_type_id(ex, v) {
         if !fields.iter().any(|(n, _)| same(n, REPORT_COMPOSER)) {
             let c = ex.get_member(v, REPORT_COMPOSER)?;
@@ -784,6 +790,8 @@ pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
     }
     Ok(Value::Object(new_struct(fields, Some(v.clone()))))
 }
+
+const MOVEMENTS: &str = "Движения";
 
 const REPORT_COMPOSER: &str = "КомпоновщикНастроек";
 const REPORT_TYPE_ID: &str = "ИдентификаторТипаОтчета";
@@ -944,6 +952,13 @@ pub fn from_metadata(
     Ok(Value::Object(s))
 }
 
+pub(crate) fn is_form_data(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        let a = o.as_any();
+        a.is::<FormStruct>() || a.is::<FormColl>() || a.is::<FormRow>()
+    })
+}
+
 pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Exception> {
     let Value::Object(o) = v else {
         return Ok(None);
@@ -1015,6 +1030,9 @@ pub fn fill_form(ex: &mut Execution, v: &Value, target: &Value) -> Result<bool, 
     let Value::Object(t) = target else {
         return Ok(false);
     };
+    if !t.as_any().is::<FormStruct>() && !t.as_any().is::<FormColl>() {
+        return Ok(false);
+    }
     let made = to_form(ex, v)?;
     let Value::Object(m) = &made else {
         return Ok(false);

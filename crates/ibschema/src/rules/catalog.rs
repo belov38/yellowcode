@@ -1,4 +1,4 @@
-use md_model::{Child, ChildTag, Value};
+use md_model::{Child, ChildTag, MdKind, Value};
 
 use super::common::{self, common_group, separators_group};
 use super::ctx::{Ctx, Props, md_name};
@@ -100,16 +100,30 @@ pub(crate) fn catalog(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRo
     if owners && code {
         let toks = [F(f::OWNER_ID), F(f::CODE), F(f::ID)];
         b.rule(cx, names, "OwnerCode", true, &toks, None)?;
+    } else if owners && !descr {
+        let toks = [F(f::OWNER_ID), F(f::ID)];
+        b.rule(cx, names, "OwnerCode", true, &toks, None)?;
     }
     if owners && descr {
         let toks = [F(f::OWNER_ID), F(f::DESCRIPTION), F(f::ID)];
         b.rule(cx, names, "OwnerDescr", true, &toks, None)?;
     }
+    if cx.folders && !folders_on_top(cx) && owners {
+        return Err(Error::Unsupported(format!(
+            "{}: an owned hierarchy with the folders not on top, not observed",
+            cx.full_name
+        )));
+    }
+    let folder = if folders_on_top(cx) {
+        F(f::FOLDER)
+    } else {
+        Tok::List(Vec::new())
+    };
     let parent = |last| {
         [
             F(f::OWNER_ID),
             F(f::PARENT_ID),
-            F(f::FOLDER),
+            folder.clone(),
             F(last),
             F(f::ID),
         ]
@@ -145,6 +159,11 @@ pub(crate) fn catalog(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRo
         exchange::Key::Ref,
     )?);
     Ok(out)
+}
+
+fn folders_on_top(cx: &Ctx) -> bool {
+    !matches!(cx.obj.value("FoldersOnTop"), Some(Value::Bool(false)))
+        && cx.obj.text("FoldersOnTop") != Some("false")
 }
 
 pub(super) fn presentation_field(cx: &Ctx) -> Option<&'static str> {
@@ -212,7 +231,20 @@ fn field_indexes(b: &mut TableBuilder, cx: &Ctx, names: &mut Names, numbered: bo
             tail.extend(present.map(str::to_string));
         }
         tail.push(f::ID.to_string());
-        if ao {
+        if ao && present.is_none() {
+            let observed = cx.kind == MdKind::Catalog
+                && own_id.is_some()
+                && ao_attrs.len() == 1
+                && cx.owners.is_empty()
+                && !cx.hier;
+            if !observed {
+                return Err(Error::Unsupported(format!(
+                    "{}: an attribute indexed with additional order without a code and a description, not \
+                     observed for this object",
+                    cx.full_name
+                )));
+            }
+        } else if ao {
             tail.push(f::MARKED.to_string());
             for (ao_id, fld) in &ao_attrs {
                 if own_id != Some(*ao_id) {
@@ -227,7 +259,8 @@ fn field_indexes(b: &mut TableBuilder, cx: &Ctx, names: &mut Names, numbered: bo
         if cx.hier && own_indexing {
             let mut fields: Vec<String> = owner.iter().cloned().collect();
             fields.push(f::PARENT_ID.to_string());
-            if b.table.field(f::FOLDER).is_some() {
+            let catalog_without = cx.kind == MdKind::Catalog && !folders_on_top(cx);
+            if b.table.field(f::FOLDER).is_some() && !catalog_without {
                 fields.push(f::FOLDER.to_string());
             }
             fields.extend(tail.clone());
@@ -376,6 +409,18 @@ fn sections(cx: &Ctx, names: &mut Names, owner: &str) -> Result<Vec<(Table, Tabl
             b.item(fl, a.id, at);
         }
         for a in attrs.iter().filter(|a| indexed_in(cx, a)) {
+            if add_order(a) {
+                if matches!(cx.kind, MdKind::Catalog | MdKind::Document)
+                    && !cx.md.filter_items.contains(&a.id)
+                {
+                    continue;
+                }
+                return Err(Error::Unsupported(format!(
+                    "{}.{}: an attribute of a tabular section indexed with additional order",
+                    cx.full_name,
+                    cx.child_name(a)
+                )));
+            }
             let tmpl = if names.get(a.id, "ByField").is_some() {
                 "ByField{n}"
             } else {

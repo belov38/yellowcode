@@ -1,5 +1,5 @@
 use super::idx;
-use crate::bind::{arg_i64, arg_value, type_mismatch, value_mismatch};
+use crate::bind::{arg_number_or_mismatch, arg_value, type_mismatch, value_mismatch};
 use crate::collections::{not_implemented, property_name};
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostObject, MemberId, Registry, SharedObject,
@@ -171,11 +171,21 @@ impl SharedObject for Qualifier {
         Ok(self.value())
     }
 }
+fn absent(ex: &mut Execution, args: &[Arg], pos: usize) -> CallResult<bool> {
+    let Some(a) = args.get(pos) else {
+        return Ok(true);
+    };
+    if matches!(arg_value(ex, Some(a))?, Value::Undefined) {
+        return Err(type_mismatch(pos + 1).into());
+    }
+    Ok(false)
+}
+
 fn integer(ex: &mut Execution, args: &[Arg], pos: usize, max: u32) -> CallResult<u32> {
-    if matches!(arg_value(ex, args.get(pos))?, Value::Undefined) {
+    if absent(ex, args, pos)? {
         return Ok(0);
     }
-    let n = arg_i64(ex, args.get(pos), pos + 1)?;
+    let n = arg_number_or_mismatch(ex, args.get(pos), pos + 1)?.trunc_to_i64_saturating();
     u32::try_from(n)
         .ok()
         .filter(|n| *n <= max)
@@ -187,10 +197,10 @@ fn enum_name(
     pos: usize,
     ty: &str,
 ) -> CallResult<Option<&'static str>> {
-    let v = arg_value(ex, args.get(pos))?;
-    if matches!(v, Value::Undefined) {
+    if absent(ex, args, pos)? {
         return Ok(None);
     }
+    let v = arg_value(ex, args.get(pos))?;
     let e = crate::enums::as_enum_value(&v)
         .filter(|e| e.type_idx() == idx(ty))
         .ok_or_else(|| type_mismatch(pos + 1))?;

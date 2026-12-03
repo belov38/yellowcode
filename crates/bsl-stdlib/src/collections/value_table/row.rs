@@ -327,10 +327,16 @@ impl HostObject for TableRow {
         })
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        if !matches!(key, Value::Number(_) | Value::String(_)) {
+            return Err(super::super::not_indexed().into());
+        }
         let column = self.state.columns.cell_column(ex, key)?;
         self.read(ex, &column, 0)
     }
     fn index_set(&self, ex: &mut Execution, key: &Value, value: Value) -> CallResult<()> {
+        if !matches!(key, Value::Number(_) | Value::String(_)) {
+            return Err(super::super::not_indexed().into());
+        }
         let column = self.state.columns.cell_column(ex, key)?;
         self.write(ex, column, value)
     }

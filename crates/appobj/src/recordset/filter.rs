@@ -79,6 +79,13 @@ impl FilterItem {
             .unwrap_or(true)
     }
 
+    pub(crate) fn fix(&self, value: Value) {
+        let mut st = self.state.borrow_mut();
+        st.value = Some(value);
+        st.used = true;
+        st.use_given = true;
+    }
+
     pub(crate) fn used_value(&self) -> Option<Value> {
         let st = self.state.borrow();
         if st.used { st.value.clone() } else { None }

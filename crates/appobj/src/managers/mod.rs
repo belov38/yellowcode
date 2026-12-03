@@ -67,6 +67,61 @@ pub fn of_object(
     })
 }
 
+pub(crate) struct SessionMgr {
+    app: std::sync::Weak<Application>,
+    key: MgrKey,
+    restore_bytes: u64,
+}
+
+impl SessionMgr {
+    pub(crate) fn export(
+        app: &Arc<Application>,
+        key: MgrKey,
+        restore_bytes: u64,
+        out: &mut dyn bsl_vm::SessionExport,
+    ) -> Result<Option<Box<dyn bsl_vm::SessionObject>>, Exception> {
+        out.reserve(std::mem::size_of::<SessionMgr>() as u64)?;
+        Ok(Some(Box::new(SessionMgr {
+            app: Arc::downgrade(app),
+            key,
+            restore_bytes,
+        })))
+    }
+}
+
+impl bsl_vm::SessionObject for SessionMgr {
+    fn retained_memory(&self, _: &mut dyn bsl_vm::RetainedMemory) -> Result<(), Exception> {
+        Ok(())
+    }
+    fn create(
+        &self,
+        ex: &mut Execution,
+        _: &mut bsl_vm::SessionImports,
+    ) -> Result<Value, Exception> {
+        let Some(app) = self.app.upgrade() else {
+            return Err(ex.error(HostError::not_implemented(
+                "МенеджерПовторногоИспользования",
+                "менеджер закрытого приложения",
+            )));
+        };
+        match self.key {
+            MgrKey::Collection(kind) => collection(&app, ex, kind),
+            MgrKey::Object(obj) => of_object(&app, ex, obj),
+        }
+    }
+    fn fill(&self, ex: &mut Execution, _: &Value, children: Vec<Value>) -> Result<(), Exception> {
+        if children.is_empty() {
+            Ok(())
+        } else {
+            Err(ex.out_of_memory())
+        }
+    }
+    fn clear(&self, _: &Value) {}
+    fn restore_bytes(&self, _: usize) -> u64 {
+        self.restore_bytes
+    }
+}
+
 fn cached(
     ex: &mut Execution,
     key: MgrKey,

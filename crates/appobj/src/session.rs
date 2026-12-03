@@ -106,6 +106,7 @@ pub struct SessionState {
     pub(crate) job: Option<std::sync::Arc<crate::bgjobs::record::JobRecord>>,
     pub(crate) temp: crate::temp_storage::TempStorage,
     pub(crate) presence: Option<crate::exclusive::SessionPresence>,
+    pub(crate) edit_locks: Option<crate::object_locks::SessionLocks>,
 }
 
 impl std::fmt::Debug for SessionState {
@@ -132,6 +133,7 @@ impl SessionState {
             job: None,
             temp: crate::temp_storage::TempStorage::default(),
             presence: None,
+            edit_locks: None,
         }
     }
 

@@ -1,5 +1,7 @@
 use super::enum_of;
-use crate::bind::{arg_bool, arg_i64, arg_number, arg_str, arg_value, global, is_given, lib_error};
+use crate::bind::{
+    arg_i64, arg_number, arg_str, arg_value, global, is_given, lib_error, type_mismatch,
+};
 use bsl_lib::numfn::{self, MathFn};
 use bsl_prim::{Number, RoundMode};
 use bsl_vm::{Arg, CallResult, Category, CategorySet, Execution, HostError, Registry, Value};
@@ -116,8 +118,15 @@ fn round(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
 }
 
 fn word(ex: &mut Execution, a: &[Arg], i: usize) -> CallResult<u32> {
-    let n = arg_number(ex, a.get(i), i + 1)?;
+    let n = bit_number(ex, a, i)?;
     Ok(numfn::to_u32(&n).map_err(lib_error)?)
+}
+
+fn bit_number(ex: &mut Execution, a: &[Arg], i: usize) -> CallResult<Number> {
+    match arg_value(ex, a.get(i))? {
+        Value::Number(n) => Ok(n),
+        _ => Err(type_mismatch(i + 1).into()),
+    }
 }
 
 fn word_value(v: u32) -> Value {
@@ -154,19 +163,23 @@ fn bitwise(reg: &mut Registry) {
     for (ru, en, f) in shifts {
         global(reg, ru, en, move |ex, a| {
             let x = word(ex, a, 0)?;
-            let n = arg_number(ex, a.get(1), 2)?;
+            let n = bit_number(ex, a, 1)?;
             Ok(word_value(f(x, &n).map_err(lib_error)?))
         });
     }
     global(reg, "ПроверитьБит", "CheckBit", |ex, a| {
         let x = word(ex, a, 0)?;
-        let n = arg_number(ex, a.get(1), 2)?;
+        let n = bit_number(ex, a, 1)?;
         Ok(Value::Bool(numfn::check_bit(x, &n).map_err(lib_error)?))
     });
     global(reg, "УстановитьБит", "SetBit", |ex, a| {
         let x = word(ex, a, 0)?;
-        let n = arg_number(ex, a.get(1), 2)?;
-        let v = arg_bool(ex, a.get(2))?;
+        let n = bit_number(ex, a, 1)?;
+        let v = match arg_value(ex, a.get(2))? {
+            Value::Bool(b) => b,
+            Value::String(_) | Value::Undefined => return Err(type_mismatch(3).into()),
+            v => bsl_vm::ops::to_bool(ex, &v)?,
+        };
         Ok(word_value(numfn::set_bit(x, &n, v).map_err(lib_error)?))
     });
     global(

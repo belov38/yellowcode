@@ -11,6 +11,7 @@ pub const COMPRESS_DEFLATE: Text = ("mngcore:IDS_TRAFFIC_CMPS_LEVEL_DEFLATE", "�
 pub const COMPRESS_NONE: Text = ("mngcore:IDS_TRAFFIC_CMPS_LEVEL_NONE", "без сжатия");
 
 pub const NAVIGATOR_GROUP: Text = ("mngcore:IDS_CMD_USUAL", "Обычное");
+pub const TOOLS_GROUP: Text = ("frame:IDS_CATEGORY_TOOLS", "Сервис");
 
 pub const AUTH_FAILED: Text = (
     "vrscore:IDS_ERR_PAYMENTREQUIRED",
@@ -26,10 +27,11 @@ pub const REQUEST_FAILED: Text = (
     "Ошибка при выполнении запроса %s к ресурсу %s:",
 );
 
-pub const ALL: [Text; 11] = [
+pub const ALL: [Text; 12] = [
     ROOT_SECTION,
     DESKTOP,
     NAVIGATOR_GROUP,
+    TOOLS_GROUP,
     LICENSE_NOT_CHECKED,
     COMPRESS_ZSTD,
     COMPRESS_DEFLATE,

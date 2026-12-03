@@ -7,7 +7,7 @@ use crate::events::{self, Event, Owner, Param};
 use crate::meta::{arg_value, type_mismatch};
 use crate::model::{FieldDef, FieldRole, InfoRegWriteMode, Periodicity, StdAttr};
 use crate::read_budget as budget;
-use crate::session::{call_ctx, internal};
+use crate::session::internal;
 use crate::txn::{CallTxn, Commit};
 use crate::values::field::{from_field, to_field};
 use bsl_prim::fold_name;
@@ -31,6 +31,15 @@ struct Plan<'a> {
     dims: Vec<usize>,
     area_prefix: bool,
     periodic: bool,
+    key: Vec<usize>,
+    by_recorder: Option<ByRecorder>,
+}
+
+#[derive(Clone, Copy)]
+struct ByRecorder {
+    recorder: usize,
+    line: usize,
+    period: Option<usize>,
 }
 
 impl<'a> Plan<'a> {
@@ -38,7 +47,8 @@ impl<'a> Plan<'a> {
         let app: &'a Application = &core.app;
         let def = core.def();
         let refuse = |why: &str| core.refusal(&format!("{what}: {why}"));
-        if def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate) {
+        let subordinate = def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate);
+        if subordinate && !core.movements.get() {
             return Err(refuse("регистр, подчинённый регистратору"));
         }
         let periodicity = def.behavior.periodicity.unwrap_or_default();
@@ -81,6 +91,9 @@ impl<'a> Plan<'a> {
             );
         }
         let periodic = periodicity != Periodicity::Nonperiodical;
+        if subordinate {
+            return Plan::by_recorder(core, app, cols, st.main, ti, fields, periodic, &refuse);
+        }
         let dims: Vec<usize> = cols
             .iter()
             .enumerate()
@@ -119,9 +132,76 @@ impl<'a> Plan<'a> {
             ti,
             fields,
             index: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
+            key: dims.clone(),
             dims,
             area_prefix: ix.prefix != 0,
             periodic,
+            by_recorder: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn by_recorder(
+        core: &'a SetCore,
+        app: &'a Application,
+        cols: Rc<Vec<Column>>,
+        table: TableId,
+        ti: &'a TableInfo,
+        fields: Vec<FieldId>,
+        periodic: bool,
+        refuse: &dyn Fn(&str) -> HostError,
+    ) -> Result<Plan<'a>, HostError> {
+        let std_col = |a: StdAttr| {
+            cols.iter()
+                .position(|c| core.field(c).is_some_and(|f| f.std == Some(a)))
+        };
+        let (Some(recorder), Some(line)) =
+            (std_col(StdAttr::Recorder), std_col(StdAttr::LineNumber))
+        else {
+            return Err(refuse("нет регистратора или номера строки"));
+        };
+        let period = if periodic {
+            std_col(StdAttr::Period)
+        } else {
+            None
+        };
+        let mut dims: Vec<usize> = period.into_iter().collect();
+        dims.extend(cols.iter().enumerate().filter_map(|(i, c)| {
+            core.field(c)
+                .is_some_and(|f| f.std.is_none() && f.role == FieldRole::Dimension)
+                .then_some(i)
+        }));
+        let (Some(rf), Some(lf)) = (fields.get(recorder).copied(), fields.get(line).copied())
+        else {
+            return Err(internal("a column without storage"));
+        };
+        let found = ti.indexes.iter().enumerate().find(|(_, ix)| {
+            ix.unique
+                && ix
+                    .fields
+                    .get(ix.prefix..)
+                    .is_some_and(|f| f.starts_with(&[rf, lf]))
+        });
+        let Some((pos, ix)) = found else {
+            return Err(refuse("нет уникального индекса регистратора"));
+        };
+        Ok(Plan {
+            core,
+            app,
+            cols,
+            table,
+            ti,
+            fields,
+            index: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
+            dims,
+            area_prefix: ix.prefix != 0,
+            periodic,
+            key: vec![recorder],
+            by_recorder: Some(ByRecorder {
+                recorder,
+                line,
+                period,
+            }),
         })
     }
 
@@ -158,7 +238,7 @@ impl<'a> Plan<'a> {
             rest: Vec::new(),
         };
         let mut gap = false;
-        for &col in &self.dims {
+        for &col in &self.key {
             let used = filter
                 .items
                 .iter()
@@ -184,7 +264,7 @@ impl<'a> Plan<'a> {
 
     fn row_key(&self, row: &Row) -> Result<Vec<FieldValue>, HostError> {
         let mut key = self.area()?;
-        for &col in &self.dims {
+        for &col in &self.key {
             let fid = self.fields.get(col).ok_or_else(|| internal("no field"))?;
             key.push(
                 row.get(usize::from(fid.0))
@@ -345,6 +425,29 @@ fn empty_field(
         )
     };
     Ok(other_error(text(Lang::Ru), text(Lang::En)))
+}
+
+fn empty_period(
+    ex: &mut Execution,
+    plan: &Plan<'_>,
+    rec: &Record,
+    line: usize,
+) -> CallResult<HostError> {
+    let place = record_place(ex, plan, rec)?;
+    let text = |lang| {
+        format!(
+            "{} {}: {place} {}",
+            errors::render(keys::RECORD_INVALID, &[], lang),
+            errors::render(keys::EMPTY_PERIOD, &[], lang),
+            record_source(plan, Some(line), None, lang)
+        )
+    };
+    let mut e = HostError::text(&text(Lang::Ru), &text(Lang::En));
+    e.categories = Some(CategorySet::of(&[
+        Category::AllErrors,
+        Category::StoredDataError,
+    ]));
+    Ok(e)
 }
 
 fn cancelled(core: &SetCore) -> HostError {
@@ -521,20 +624,37 @@ fn no_record(
     Ok(other_error(text(Lang::Ru), text(Lang::En)))
 }
 
+fn admit_user_write(
+    ex: &mut Execution,
+    app: &Application,
+    obj: crate::model::ObjId,
+) -> CallResult<()> {
+    let def = app.model().obj(obj);
+    match crate::write::data_write(ex, app, def.md, &["Update"]) {
+        Ok(crate::write::DataWrite::NoUsers | crate::write::DataWrite::Privileged) => Ok(()),
+        _ if def.kind != crate::model::ObjKind::InformationRegister => {
+            Err(HostError::not_implemented("P6", "application write security provider").into())
+        }
+        Ok(crate::write::DataWrite::Allowed) => Ok(()),
+        Ok(crate::write::DataWrite::Denied) => Err(crate::rights::access_violation().into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> CallResult<Value> {
     let core = set.core.clone();
     let app = core.app.clone();
     let replace = replace_mode(ex, &core, args)?;
     let plan = Plan::new(&core, "Записать", true)?;
-    if !call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
-        return Err(HostError::not_implemented("P6", "application write security provider").into());
-    }
+    admit_user_write(ex, &app, core.obj)?;
     let txn =
         CallTxn::of_call(ex).ok_or_else(|| internal("the write of a record set outside a call"))?;
     txn.check().map_err(|e| e.host())?;
     let modified = core.modified.get();
     txn.begin();
-    let ended = match steps(ex, &plan, &txn, set, replace) {
+    let ended = match steps(ex, &plan, &txn, set, replace).and_then(|()| {
+        crate::event_log::data_event(ex, &app, "_$Data$_.Update", core.obj, None, None)
+    }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             let _ = txn.rollback(&*app);
@@ -580,6 +700,14 @@ fn steps(
     }
     let filter = set.filter(ex)?;
     let records = set.records();
+    if let Some(by) = plan.by_recorder {
+        if mode != Mode::Replace {
+            return Err(core
+                .refusal("Записать: без замещения набора по регистратору")
+                .into());
+        }
+        by_recorder(ex, plan, by, &filter, &records)?;
+    }
     let rows = rows_of(
         ex,
         plan,
@@ -604,16 +732,17 @@ fn steps(
         crate::changes::Registration::for_write(app, core.obj, &exchange, auto_before)?;
     let queue = crate::history::Queue::for_write(ex, app, txn, core.obj)?;
     let mut removed: Vec<Row> = Vec::new();
+    let mut replaced: Vec<Row> = Vec::new();
     let stored = txn.with_write(app, |w| -> StoreResult<Stored> {
         if mode == Mode::Replace {
             let found = plan
                 .rows(&*w, &scope.key)?
                 .filter(|item| !matches!(item, Ok((_, row)) if !scope.holds(row)))
                 .collect::<StoreResult<Vec<(RowHandle, Row)>>>()?;
-            if let Some(q) = queue.as_ref().filter(|_| !found.is_empty()) {
-                q.replaced();
-            }
             for (h, row) in found {
+                if queue.is_some() {
+                    replaced.push(row.clone());
+                }
                 w.delete(plan.table, h)?;
                 if registration.is_some() {
                     removed.push(row);
@@ -666,8 +795,24 @@ fn steps(
             }
         }
         if let Some(q) = queue.as_ref().filter(|_| mode != Mode::Delete) {
+            let same_key = |a: &Row, b: &Row| {
+                plan.dims.iter().all(|&col| {
+                    plan.fields
+                        .get(col)
+                        .is_some_and(|fid| a.get(usize::from(fid.0)) == b.get(usize::from(fid.0)))
+                })
+            };
             for row in &rows {
-                q.record(w, row)?;
+                match replaced.iter().find(|old| same_key(old, row)) {
+                    Some(old) if old == row => {}
+                    Some(_) => q.record_changed(w, row)?,
+                    None => q.record(w, row)?,
+                }
+            }
+            for old in &replaced {
+                if !rows.iter().any(|row| same_key(old, row)) {
+                    q.record_deleted(w, old)?;
+                }
             }
         }
         Ok(Stored::Done)
@@ -784,6 +929,47 @@ fn fill_check(ex: &mut Execution, plan: &Plan<'_>, rec: &Record, line: usize) ->
     Ok(())
 }
 
+fn by_recorder(
+    ex: &mut Execution,
+    plan: &Plan<'_>,
+    by: ByRecorder,
+    filter: &Filter,
+    records: &[Rc<Record>],
+) -> CallResult<()> {
+    let recorder = filter
+        .items
+        .iter()
+        .find(|it| it.col == by.recorder)
+        .and_then(|it| it.used_value())
+        .ok_or_else(|| {
+            plan.core
+                .refusal("Записать: отбор по регистратору не используется")
+        })?;
+    if crate::values::refs::as_ref(&recorder).is_none_or(|r| r.is_empty()) {
+        return Err(plan
+            .core
+            .refusal("Записать: набор движений нового документа")
+            .into());
+    }
+    for (i, rec) in records.iter().enumerate() {
+        let line = i64::try_from(i + 1).map_err(|_| internal("a line number"))?;
+        rec.put(by.line, Value::from(line));
+        rec.put(by.recorder, recorder.clone());
+        if let Some(col) = by.period {
+            match rec.value(col)? {
+                Value::Date(d) if d != bsl_prim::BslDate::EMPTY => {
+                    let p = d.parts();
+                    let day = bsl_prim::BslDate::from_parts(p.year, p.month, p.day, 0, 0, 0)
+                        .ok_or_else(|| internal("a day"))?;
+                    rec.put(col, Value::Date(day));
+                }
+                _ => return Err(empty_period(ex, plan, rec, i + 1)?.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn rows_of(
     ex: &mut Execution,
     plan: &Plan<'_>,
@@ -805,6 +991,7 @@ fn rows_of(
             fill_check(ex, plan, rec, i + 1)?;
         }
         if plan.periodic
+            && plan.by_recorder.is_none()
             && let Some(&col) = plan.dims.first()
         {
             match rec.value(col)? {

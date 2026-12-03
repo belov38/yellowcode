@@ -160,6 +160,12 @@ pub mod data {
         )
     }
 
+    pub fn coded(code: i64, items: Vec<Node>) -> Node {
+        let mut inner = vec![Node::int(code)];
+        inner.extend(items);
+        tagged("P", Node::list(inner))
+    }
+
     pub fn props(items: Vec<Node>) -> Node {
         let mut inner = vec![Node::int(items.len() as i64)];
         inner.extend(items);

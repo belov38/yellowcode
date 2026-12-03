@@ -1026,6 +1026,34 @@ impl<R: RandomSource> Session<R> {
         Ok(Some(body))
     }
 
+    pub fn choice_by_string(
+        &mut self,
+        ty: &crate::value::TypeName,
+        folders: bool,
+        text: &str,
+    ) -> Result<Vec<crate::choice::Hit>, SessionError> {
+        let ids = refs::type_ids(&self.session_types("choice data")?)?;
+        let clsid = ids.get(ty).ok_or_else(|| {
+            SessionError::Protocol(format!("querySearchResult: the type {ty} is not in types"))
+        })?;
+        let req = body::zstd_compress(&crate::choice::build_request(
+            &clsid.to_string(),
+            folders,
+            text,
+            10,
+        ));
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step(
+            "querySearchResult",
+            "POST",
+            "/e1cib/logForm?cmd=querySearchResult",
+            &h,
+            &req,
+            &[200],
+        )?;
+        Ok(crate::choice::parse_answer(&Self::decoded(&resp)?)?)
+    }
+
     pub fn presentations(&mut self, refs: &[Ref]) -> Result<Presentations, SessionError> {
         let ids = if refs.iter().any(|r| !r.is_empty()) {
             refs::type_ids(&self.session_types("references")?)?

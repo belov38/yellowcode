@@ -23,6 +23,33 @@ fn name(module: &CompiledModule, i: u32) -> Result<std::sync::Arc<str>, Exceptio
         .ok_or_else(|| internal("name out of range"))
 }
 
+fn peek(ex: &Execution, sp_base: usize, depth: usize) -> Result<Value, Exception> {
+    let stack = &ex.exec.stack;
+    stack
+        .len()
+        .checked_sub(depth + 1)
+        .filter(|&i| i >= sp_base)
+        .and_then(|i| stack.get(i))
+        .cloned()
+        .ok_or_else(|| internal("stack underflow"))
+}
+
+pub(super) fn check_member(
+    ex: &mut Execution,
+    module: &CompiledModule,
+    sp_base: usize,
+    i: u32,
+) -> Result<(), Exception> {
+    let obj = peek(ex, sp_base, 0)?;
+    ex.member_place(&obj, &name(module, i)?)
+}
+
+pub(super) fn check_index(ex: &mut Execution, sp_base: usize) -> Result<(), Exception> {
+    let key = peek(ex, sp_base, 0)?;
+    let obj = peek(ex, sp_base, 1)?;
+    ex.index_place(&obj, &key)
+}
+
 pub(super) fn get_member(
     ex: &mut Execution,
     module: &CompiledModule,

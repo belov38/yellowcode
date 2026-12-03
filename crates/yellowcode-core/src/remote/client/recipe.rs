@@ -144,7 +144,7 @@ fn find_in(
 impl<'a> Code<'a> {
     fn parse(module: &str, text: &str, server: &'a [ServerMethod]) -> Code<'a> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let src = SourceText::from_str(module, text);
+        let src = SourceText::from_module_str(module, text);
         let builtins = bsl_compiler::CatalogBuiltins(platform_catalog::catalog());
         let out = bsl_syntax::parse(
             &src,

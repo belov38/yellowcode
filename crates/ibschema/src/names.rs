@@ -70,6 +70,7 @@ std_fields! {
     DisplacedCkDisplCk = DISPLACED_CK_DISPL_CK, "DisplacedCKDisplCK", "CalculationType";
     PredefinedDisplCkTableLine = PREDEFINED_DISPL_CK_TABLE_LINE, "PredefinedDisplCKTableLine", "Predefined";
     Period = PERIOD, "Period", "Period";
+    PeriodAdjustment = PERIOD_ADJUSTMENT, "PeriodAdjustment", "PeriodAdjustment";
     Recorder = RECORDER, "Recorder", "Recorder";
     Active = ACTIVE, "Active", "Active";
     RecordKind = RECORD_KIND, "RecordKind", "RecordType";

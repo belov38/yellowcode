@@ -60,16 +60,23 @@ impl HostObject for Message {
             None => Err(not_implemented(&m.0.to_string())),
         }
     }
-    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let Some((false, ru, en)) = member(m) else {
             return Err(not_implemented(&m.0.to_string()));
         };
         let Some(en) = TEXTS.iter().chain(VALUES.iter()).find(|n| **n == en) else {
             return Err(not_implemented(ru));
         };
-        if TEXTS.contains(en) && !matches!(v, Value::String(_)) {
-            return Err(not_implemented(&format!("{ru}: значение не строка")));
-        }
+        let v = if TEXTS.contains(en) {
+            let s = ex.present(&v)?;
+            if *en == "Field" && s.to_string_lossy().contains(' ') {
+                Value::String(Str::from(s.to_string_lossy().replace(' ', "").as_str()))
+            } else {
+                Value::String(s)
+            }
+        } else {
+            v
+        };
         let mut props = self.props.borrow_mut();
         props.retain(|(n, _)| n != en);
         props.push((en, v));

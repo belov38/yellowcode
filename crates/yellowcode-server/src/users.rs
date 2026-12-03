@@ -97,14 +97,18 @@ pub struct UserDirectory {
     writer: Option<Arc<dyn UserRowWriter>>,
     refused: Mutex<HashSet<Vec<u8>>>,
     told: Mutex<HashSet<Vec<u8>>>,
+    cards: std::sync::atomic::AtomicBool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rehash {
     Kept,
-    Rewritten(Algorithm),
+    Rewritten(Algorithm, Option<UserCard>),
     Refused,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserCard(pub v8users::evcard::Node);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RehashError {
@@ -146,7 +150,10 @@ impl RehashError {
 
 impl From<v8users::Error> for RehashError {
     fn from(e: v8users::Error) -> Self {
-        RehashError::Record(e)
+        match e {
+            v8users::Error::NotObserved(what) => RehashError::NotObserved(what),
+            e => RehashError::Record(e),
+        }
     }
 }
 
@@ -221,7 +228,7 @@ fn refresh(entry: &mut Entry, data: &UserData) -> Result<(), RehashError> {
     Ok(())
 }
 
-type Write = (Vec<u8>, onecd::DateTime);
+type Write = (Vec<u8>, onecd::DateTime, Option<UserCard>);
 
 fn rewritten(
     stored: &[u8],
@@ -229,6 +236,7 @@ fn rewritten(
     name: &str,
     base: Algorithm,
     password: &str,
+    cards: bool,
     now_local: impl FnOnce() -> Option<BslDate>,
 ) -> Result<(UserData, Option<Write>), RehashError> {
     let data = UserData::parse(&v8users::data::decode(stored)?.text)?;
@@ -256,12 +264,17 @@ fn rewritten(
         BslDate::from_ticks(now.ticks() - i64::from(now.frac_ticks())).ok_or(RehashError::Clock)?;
     let new = v8users::rehash::rehash(&data, base, password, &salt, now)?
         .ok_or(RehashError::Algorithm)?;
+    let card = match v8users::evcard::event_data(&new, true) {
+        Ok(card) => Some(UserCard(card)),
+        Err(e) if cards => return Err(e.into()),
+        Err(_) => None,
+    };
     let bytes = v8users::data::encode(&new.to_text(), &v8users::new_key())?;
     let changed = ibschema::values::datetime_from_ticks(
         u64::try_from(now.ticks()).map_err(|_| RehashError::Clock)?,
     )
     .map_err(|_| RehashError::Clock)?;
-    Ok((new, Some((bytes, changed))))
+    Ok((new, Some((bytes, changed, card))))
 }
 
 impl UserDirectory {
@@ -380,7 +393,12 @@ impl UserDirectory {
             writer: None,
             refused: Mutex::new(HashSet::new()),
             told: Mutex::new(HashSet::new()),
+            cards: std::sync::atomic::AtomicBool::new(true),
         })
+    }
+
+    pub fn with_cards(&self, cards: bool) {
+        self.cards.store(cards, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn with_writer(mut self, writer: Arc<dyn UserRowWriter>) -> Self {
@@ -556,18 +574,21 @@ impl UserDirectory {
         let Some((base, uuid, name, id_cell)) = needed(&self.read())? else {
             return Ok(Rehash::Kept);
         };
+        let cards = self.cards.load(std::sync::atomic::Ordering::SeqCst);
         let mut now_local = Some(now_local);
         let mut outcome = Err(RehashError::Gone);
         let found = writer
             .rewrite(&id_cell, wait, &mut |stored| {
-                let step = rewritten(stored, &uuid, &name, base, password, || {
+                let step = rewritten(stored, &uuid, &name, base, password, cards, || {
                     now_local.take().and_then(|f| f())
                 });
                 match step {
                     Ok((data, write)) => {
-                        let done = match write {
-                            Some(_) => Rehash::Rewritten(base),
-                            None => Rehash::Kept,
+                        let (done, write) = match write {
+                            Some((bytes, changed, card)) => {
+                                (Rehash::Rewritten(base, card), Some((bytes, changed)))
+                            }
+                            None => (Rehash::Kept, None),
                         };
                         outcome = Ok((data, done));
                         write

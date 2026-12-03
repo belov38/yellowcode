@@ -401,7 +401,7 @@ pub(crate) fn value_text(ex: &mut Execution, v: &Value) -> Result<Option<String>
     }))
 }
 
-fn is_of(v: &Value, name: &str) -> bool {
+pub(crate) fn is_of(v: &Value, name: &str) -> bool {
     platform_catalog::catalog()
         .find_type(name)
         .is_some_and(|t| v.type_id() == bsl_vm::TypeId::of_catalog(t))
@@ -455,6 +455,45 @@ fn formatted_markup(ex: &mut Execution, v: &Value) -> Result<String, QueryError>
 }
 
 const FD: &str = "http://v8.1c.ru/8.2/data/formatted-document-internal";
+
+fn write_empty_sheet(out: &mut String, ex: &mut Execution) -> Result<(), QueryError> {
+    let mut uuid = || {
+        ex.construct_by_name("УникальныйИдентификатор", &mut [])
+            .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))
+    };
+    let (session, document) = (uuid()?, uuid()?);
+    let text = bsl_stdlib::values::uuid_bytes(&session)
+        .map(|b| guid_text(&b).to_uppercase())
+        .unwrap_or_default();
+    let bytes = bsl_stdlib::values::uuid_bytes(&document).unwrap_or_default();
+    let mut key = String::with_capacity(104);
+    for b in text.bytes().chain(bytes) {
+        key.push_str(&format!("{b:02X}"));
+    }
+    out.push_str(
+        "<uo:v xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:sd=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
+xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\"><sd:distributedKey>",
+    );
+    out.push_str(&key);
+    out.push_str(
+        "</sd:distributedKey><sd:columns><sd:size>0</sd:size></sd:columns><sd:rowsItem><sd:index>0</sd:index><sd:row>\
+<sd:empty>true</sd:empty></sd:row></sd:rowsItem><sd:defaultFormatIndex>1</sd:defaultFormatIndex><sd:vgRows>0</sd:vgRows>\
+<sd:format><sd:width>72</sd:width></sd:format></uo:v>",
+    );
+    Ok(())
+}
+
+fn guid_text(b: &[u8; 16]) -> String {
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
 
 fn write_document(out: &mut String, id: &str, paras: &[String]) {
     const STYLE: &str = "<styl><lineHeight xsi:type=\"xs:decimal\">1.15</lineHeight><txtAlign>Left</txtAlign></styl>";
@@ -580,6 +619,10 @@ pub(crate) fn write_value(
         }
         return Ok(());
     }
+    if crate::opaque::type_name(v) == Some("mxl:SpreadsheetDocument") {
+        write_empty_sheet(out, ex)?;
+        return Ok(());
+    }
     if crate::chart::is_chart(v) {
         out.push_str("<uo:v/>");
         return Ok(());
@@ -624,6 +667,10 @@ pub(crate) fn write_structure(
             continue;
         };
         match &f.ty {
+            FieldKind::Object(sub) if d.collection(sub).is_some() && d.structure(sub).is_some() => {
+                let v = field_of(ex, s, name)?;
+                write_record_set(out, ex, d, sub, &v)?;
+            }
             FieldKind::Object(sub) if d.collection(sub).is_some() => {
                 let v = field_of(ex, s, name)?;
                 write_collection(out, ex, d, sub, &v)?;
@@ -658,6 +705,121 @@ pub(crate) fn write_structure(
         }
     }
     out.push_str("</uo:v>");
+    Ok(())
+}
+
+fn typed_ref(ex: &mut Execution, v: &Value, empty: bool) -> Result<String, QueryError> {
+    let name = ex
+        .runtime()
+        .types()
+        .app_type(v.type_id())
+        .map(|i| i.name_en.clone())
+        .ok_or_else(|| QueryError::Unobserved("the recorder of a record set".into()))?;
+    let text = if empty {
+        "00000000-0000-0000-0000-000000000000".to_string()
+    } else {
+        value_text(ex, v)?.unwrap_or_default()
+    };
+    let mut out = format!("<uo:v xsi:type=\"cfg:{name}\">");
+    escape(&text, &mut out);
+    out.push_str("</uo:v>");
+    Ok(out)
+}
+
+pub(crate) fn write_record_set(
+    out: &mut String,
+    ex: &mut Execution,
+    d: &Descr,
+    path: &str,
+    rs: &Value,
+) -> Result<(), QueryError> {
+    let coll = d
+        .collection(path)
+        .ok_or_else(|| QueryError::Unobserved(format!("collection {path}")))?;
+    let item = d
+        .structure(&coll.item)
+        .ok_or_else(|| QueryError::Unobserved(format!("structure {}", coll.item)))?;
+    let filter = field_of(ex, rs, "Отбор")?;
+    let recorder = field_of(ex, &filter, "Регистратор")?;
+    let value = field_of(ex, &recorder, "Значение")?;
+    let typed = typed_ref(ex, &value, false)?;
+    let typed_empty = typed_ref(ex, &value, true)?;
+    let empty = "<uo:v>00000000-0000-0000-0000-000000000000</uo:v>";
+    out.push_str("<uo:v><uo:structure><uo:v><uo:structure><uo:v>");
+    out.push_str(&typed);
+    out.push_str(&format!(
+        "<uo:v>true</uo:v>{empty}{empty}<uo:v>Equal</uo:v></uo:v></uo:structure>"
+    ));
+    out.push_str(
+        "<uo:collection count=\"1\" lastId=\"1\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"1\">\
+         <uo:item index=\"0\" id=\"1\"><uo:v>true</uo:v><uo:v>Регистратор</uo:v><uo:v>Equal</uo:v>",
+    );
+    out.push_str(&typed);
+    out.push_str(&typed_empty);
+    out.push_str(&typed_empty);
+    out.push_str("<uo:v>-3</uo:v></uo:item></uo:collection></uo:v></uo:structure>");
+    let count = match ex
+        .call_method(rs, "Количество", &mut [], true)
+        .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?
+    {
+        Value::Number(n) => n.to_i64().unwrap_or(0),
+        _ => 0,
+    };
+    let mut rows = Vec::new();
+    for i in 0..count {
+        rows.push(
+            ex.index_get(rs, &Value::from(i))
+                .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?,
+        );
+    }
+    if rows.is_empty() {
+        out.push_str(
+            "<uo:collection count=\"0\" lastId=\"-1\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"\"/></uo:v>",
+        );
+        return Ok(());
+    }
+    let ids: Vec<String> = (0..rows.len()).map(|i| i.to_string()).collect();
+    out.push_str(&format!(
+        "<uo:collection count=\"{}\" lastId=\"{}\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"{}\">",
+        rows.len(),
+        rows.len() - 1,
+        ids.join(" ")
+    ));
+    let cell =
+        |ex: &mut Execution, row: &Value, k: usize, name: &str| -> Result<Value, QueryError> {
+            match name {
+                "НомерСтроки" | "ИсходныйНомерСтроки" => {
+                    Ok(Value::from(k as i64 + 1))
+                }
+                _ => field_of(ex, row, name),
+            }
+        };
+    let mut totals = vec![bsl_prim::Number::from_i64(0); item.fields.len()];
+    for (k, row) in rows.iter().enumerate() {
+        out.push_str(&format!("<uo:item index=\"{k}\" id=\"{k}\">"));
+        for (j, f) in item.fields.iter().enumerate() {
+            let name = f.name_ru.as_deref().or(f.name.as_deref()).unwrap_or("");
+            let v = cell(ex, row, k, name)?;
+            if let Value::Number(n) = &v
+                && name != "НомерСтроки"
+            {
+                totals[j] = totals[j].add(n);
+            }
+            write_value(out, ex, &v)?;
+        }
+        out.push_str("</uo:item>");
+    }
+    for (j, f) in item.fields.iter().enumerate() {
+        let FieldKind::Value(t) = &f.ty else { continue };
+        if t.ids.len() != 1 || t.number.is_none() {
+            continue;
+        }
+        out.push_str(&format!(
+            "<uo:column id=\"{}\" total=\"{}\"/>",
+            f.id, totals[j]
+        ));
+    }
+    out.push_str("</uo:collection></uo:v>");
     Ok(())
 }
 
@@ -1458,12 +1620,16 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
     for c in t.summary.map(|s| s.commands.as_slice()).unwrap_or(&[]) {
         let id = format!("{}:{COMMAND_CLASS}", c.id);
-        open(
-            &mut out,
-            "command",
-            &[("id", &id), ("name", &c.name)],
-            false,
-        );
+        let modifies = spec
+            .desc
+            .commands
+            .iter()
+            .any(|x| x.name == c.name && x.modifies_saved_data);
+        let mut attrs = vec![("id", id.as_str()), ("name", c.name.as_str())];
+        if modifies {
+            attrs.push(("modifiesData", "true"));
+        }
+        open(&mut out, "command", &attrs, false);
         out.push_str("<lf:handlers>");
         leaf(
             &mut out,
@@ -1488,13 +1654,16 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             continue;
         }
         if matches!(&f.ty, FieldKind::Value(ty) if ty.ids == [DYNAMIC_LIST]) {
+            let list = form.form.attribute(&name);
             super::dlist::write(
                 &mut out,
+                ex,
                 cfg,
                 &spec.desc,
                 &form_text,
                 &name,
                 &fid,
+                list.as_ref(),
                 t.generated.is_some(),
             )?;
             continue;
@@ -1558,6 +1727,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         Some(form_model::TypeKind::Other(q)) if q.starts_with("cfg:DataProcessorObject.") => {
             Some("processing")
         }
+        Some(form_model::TypeKind::Other(q)) if q.starts_with("cfg:ReportObject.") => {
+            Some("report")
+        }
         Some(k) => {
             return Err(QueryError::Unobserved(format!(
                 "the class of a form with the main attribute {k:?}"
@@ -1573,7 +1745,13 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 "<kpn>Ref</kpn><aff><lf:id>{main}</lf:id><lf:id>-2</lf:id></aff>"
             ));
         }
-        if list_form {
+        if ccn == "report"
+            && let Some(form_model::TypeKind::Other(q)) = &main_kind
+        {
+            let report = q.strip_prefix("cfg:ReportObject.").unwrap_or_default();
+            cd.push_str(&super::report_cd::ccd(app, report)?);
+        }
+        if list_form || ccn == "report" {
             cd.push_str("<rwrm xsi:type=\"lf:FormWindowViewMode\">InMainWindow</rwrm>");
         }
         cd.push_str("</m>");
@@ -1710,6 +1888,24 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         let name = f.name.clone().unwrap_or_default();
         let attr = super::dlist::list_attr(&form_text, &name);
         if attr.manual_query {
+            let Some(table) = super::dlist::table_id(&spec.desc.items, &name) else {
+                continue;
+            };
+            let Some(value) = form.form.attribute(&name) else {
+                continue;
+            };
+            let l =
+                super::dlist::manual_list(ex, cfg, &spec.desc.items, &form_text, &name, &value)?;
+            let mut part = String::new();
+            super::rows::write_dsfd_manual(&mut part, app, ex, &l, table)?;
+            out.push_str(&part);
+            lists.push(super::rows::ListRef {
+                table,
+                main: l.table.object.name.clone(),
+                used: Vec::new(),
+                picture: l.picture,
+                manual: true,
+            });
             continue;
         }
         let Some(main) = attr.main_table.as_deref() else {
@@ -1730,6 +1926,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             main: main.to_string(),
             used,
             picture,
+            manual: false,
         };
         let mut part = String::new();
         match super::rows::write_dsfd(&mut part, app, ex, &l) {
@@ -1900,7 +2097,13 @@ fn table_classes(
                     continue;
                 }
                 match descr.collection(&rooted) {
-                    Some(c) if c.line_no => format!(
+                    Some(c) if c.line_no == Some(super::descr::RECORD_SET_LINE) => format!(
+                        "<ccn>universalCollection</ccn><rif>{}</rif><activeFieldId>-5</activeFieldId>\
+                         <ornf>{}</ornf>",
+                        super::descr::RECORD_SET_LINE,
+                        super::descr::SOURCE_LINE_ID
+                    ),
+                    Some(c) if c.line_no.is_some() => format!(
                         "<ccn>universalCollection</ccn><rif>-2</rif><ornf>{}</ornf>",
                         super::descr::SOURCE_LINE_ID
                     ),

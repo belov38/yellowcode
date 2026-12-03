@@ -399,12 +399,7 @@ fn kind_word(o: &MdObject) -> &'static str {
 }
 
 fn based_on(cfg: &Configuration, o: &MdObject, prefix: &str) -> AutoItem {
-    let me = full_name_en(o);
-    let children = cfg
-        .objects
-        .iter()
-        .filter(|x| matches!(x.kind, MdKind::Document | MdKind::Catalog))
-        .filter(|x| refs(x, "BasedOn").iter().any(|r| r == &me))
+    let children = based_on_objects(cfg, o)
         .map(|x| {
             let title = format!(
                 "{}: создать на основании",
@@ -423,6 +418,29 @@ fn based_on(cfg: &Configuration, o: &MdObject, prefix: &str) -> AutoItem {
         children,
     )
     .based_on_menu()
+}
+
+fn based_on_objects<'c>(
+    cfg: &'c Configuration,
+    o: &MdObject,
+) -> impl Iterator<Item = &'c MdObject> {
+    let me = full_name_en(o);
+    cfg.objects
+        .iter()
+        .filter(|x| matches!(x.kind, MdKind::Document | MdKind::Catalog))
+        .filter(move |x| refs(x, "BasedOn").iter().any(|r| r == &me))
+}
+
+pub(crate) fn based_on_target(cfg: &Configuration, form: &str, item: &str) -> Option<String> {
+    let (kind, name) = form.split(".Форма.").next()?.split_once('.')?;
+    let kind = appobj::model::ObjKind::from_word(kind)?.md_kind();
+    let o = cfg
+        .objects
+        .iter()
+        .find(|x| x.kind == kind && x.name == name)?;
+    based_on_objects(cfg, o)
+        .find(|x| format!("Форма{}{}СоздатьНаОсновании", kind_word(x), x.name) == item)
+        .map(|x| format!("{}.{}", kind_word(x), x.name))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -840,6 +858,7 @@ impl TableItems {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum TableData {
     Section,
+    RecordSet,
     ValueTable,
     ValueTree,
     ValueList,
@@ -987,6 +1006,98 @@ const TABLE_COMMANDS: &[(&str, &str)] = &[
     ("OutputList", "49602716-fea6-497f-8047-726404038857"),
 ];
 
+type Button<'a> = &'a dyn Fn(&str, &str, &str) -> Option<AutoItem>;
+type Group<'a> = &'a dyn Fn(&str, &str, Vec<Option<AutoItem>>) -> Option<AutoItem>;
+
+fn record_set_items(
+    s: &TableShape,
+    b: Button<'_>,
+    g: Group<'_>,
+    menu_moves: Vec<Option<AutoItem>>,
+    copying: Option<AutoItem>,
+) -> TableItems {
+    let mut out = TableItems::default();
+    if s.menu {
+        out.context_menu = [
+            b("КонтекстноеМенюДобавить", "Добавить", "Add"),
+            b("КонтекстноеМенюСкопировать", "Скопировать", "Copy"),
+            b("КонтекстноеМенюИзменить", "Изменить", "Change"),
+            b("КонтекстноеМенюУдалить", "Удалить", "Delete"),
+            g("КонтекстноеМенюПереместить", "Переместить", menu_moves),
+            copying,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+    }
+    let bar = |n: &str, titled: bool| -> Vec<AutoItem> {
+        let t = |x: &'static str| if titled { x } else { "" };
+        let moves = if s.change_row_order {
+            vec![
+                b(
+                    &format!("ПереместитьВверх{n}"),
+                    t("Переместить вверх"),
+                    "MoveUp",
+                ),
+                b(
+                    &format!("ПереместитьВниз{n}"),
+                    t("Переместить вниз"),
+                    "MoveDown",
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        [
+            b(&format!("Добавить{n}"), t("Добавить"), "Add"),
+            b(&format!("Скопировать{n}"), t("Скопировать"), "Copy"),
+            b(&format!("Изменить{n}"), t("Изменить"), "Change"),
+            b(&format!("Удалить{n}"), t("Удалить"), "Delete"),
+            b(
+                &format!("ЗакончитьРедактирование{n}"),
+                t("Закончить редактирование"),
+                "EndEdit",
+            ),
+            b(&format!("Найти{n}"), t("Расширенный поиск"), "Find"),
+            b(
+                &format!("ОтменитьПоиск{n}"),
+                t("Отменить поиск"),
+                "CancelSearch",
+            ),
+            g(&format!("Переместить{n}"), "Переместить", moves),
+            g(
+                &format!("Сортировка{n}"),
+                "Сортировка",
+                vec![
+                    b(
+                        &format!("СортироватьСписокПоВозрастанию{n}"),
+                        t("Сортировать по возрастанию"),
+                        "SortListAsc",
+                    ),
+                    b(
+                        &format!("СортироватьСписокПоУбыванию{n}"),
+                        t("Сортировать по убыванию"),
+                        "SortListDesc",
+                    ),
+                    b(
+                        &format!("ВывестиСписок{n}"),
+                        t("Вывести список..."),
+                        "OutputList",
+                    ),
+                ],
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    if s.bar {
+        out.bar = bar("", true);
+    }
+    out.search_control = bar("1", false);
+    out
+}
+
 pub(crate) fn table_items(name: &str, id: i32, s: &TableShape) -> TableItems {
     if let TableData::DynamicList { hierarchical } = s.data {
         return list_table_items(name, id, hierarchical);
@@ -1068,6 +1179,9 @@ pub(crate) fn table_items(name: &str, id: i32, s: &TableShape) -> TableItems {
             ),
         ],
     );
+    if s.data == TableData::RecordSet {
+        return record_set_items(s, &b, &g, moves("КонтекстноеМеню"), copying);
+    }
     let mut menu: Vec<Option<AutoItem>> = Vec::new();
     if s.change_row_set {
         menu.push(b("КонтекстноеМенюДобавить", "Добавить", "Add"));

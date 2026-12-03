@@ -19,6 +19,15 @@ const MODES: &[(&str, &[&str])] = &[
     ),
 ];
 
+pub(crate) const CLOSE_ALL: &str = "close_all:";
+
+fn closing(a: &str) -> (bool, String) {
+    match a.strip_prefix(CLOSE_ALL) {
+        Some(rest) => (true, rest.to_string()),
+        None => (false, a.to_string()),
+    }
+}
+
 fn is_cancel(a: &str) -> bool {
     matches!(fold_name(a.trim()).as_ref(), "cancel" | "отмена")
 }
@@ -165,6 +174,7 @@ fn question_or_wait(
             (Some(v), "default")
         }
         Some(Got::Answer { text: a, by }) => {
+            let a = closing(&a).1;
             let n = a.trim().parse::<usize>().ok();
             let folded = fold_name(a.trim());
             let hit = buttons.iter().enumerate().find(|(i, (_, labels))| {
@@ -193,6 +203,73 @@ fn question_or_wait(
     let titles = names.iter().map(|n| (*n).to_string()).collect();
     journal_question(ex, kind, &text, shown, by, titles, title);
     Ok(value)
+}
+
+fn choose(
+    ex: &mut Execution,
+    req: bsl_stdlib::collections::ChoiceRequest<'_>,
+) -> CallResult<Value> {
+    let kind = req.method;
+    let (first, callback) = if kind == "ПоказатьВыборЭлемента" {
+        (1, Some(super::platform::callback_arg(ex, req.args, 0)?))
+    } else {
+        (0, None)
+    };
+    let title = text(ex, req.args, first)?;
+    let current = arg(ex, req.args, first + 1)?;
+    let names: Vec<String> = req.items.iter().map(|(_, t)| t.to_string_lossy()).collect();
+    let options = format!("{}, Отмена", names.join(", "));
+    let waits = kind == "ВыбратьЭлементАсинх"
+        && host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(&title));
+    let (value, by) = match got_unless(ex, kind, &title, &options, waits)? {
+        None => (None, "waits"),
+        Some(Got::Timeout) => (Some(Value::Undefined), "timeout"),
+        Some(Got::Default) => (Some(current), "default"),
+        Some(Got::Answer { text: a, by }) if closing(&a).0 => (Some(Value::Undefined), by),
+        Some(Got::Answer { text: a, by }) => {
+            let n = a.trim().parse::<usize>().ok();
+            let folded = fold_name(a.trim());
+            let hit =
+                req.items.iter().enumerate().find(|(i, (_, t))| {
+                    n == Some(i + 1) || fold_name(&t.to_string_lossy()) == folded
+                });
+            match hit {
+                Some((_, (item, _))) => (Some(item.clone()), by),
+                None if is_cancel(&a) || is_timeout(&a) => (Some(Value::Undefined), by),
+                None => {
+                    let t = format!(
+                        "{kind}: «{title}»: the answer {a:?} ({by}) is not an element of the list ({options}): give another one"
+                    );
+                    return Err(CallError::Exc(needs_answer(ex, &t)));
+                }
+            }
+        }
+    };
+    let shown = match &value {
+        Some(Value::Undefined) => "(cancelled)".to_string(),
+        Some(v) => {
+            let presented = ex.get_member(v, "Представление")?;
+            ex.present(&presented)?.to_string_lossy()
+        }
+        None => String::new(),
+    };
+    journal_question(ex, kind, &title, shown, by, names, title.clone());
+    match (kind, value) {
+        ("ВыбратьЭлементАсинх", v) => {
+            let p = ex.new_promise();
+            if let Some(v) = v {
+                super::queue::settle_later(ex, p.clone(), Ok(v));
+            }
+            Ok(p)
+        }
+        ("ПоказатьВыборЭлемента", v) => {
+            if let (Some(cb), Some(v)) = (callback, v) {
+                later(ex, cb, v);
+            }
+            Ok(Value::Undefined)
+        }
+        (_, v) => Ok(v.unwrap_or(Value::Undefined)),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -249,7 +326,14 @@ fn input(
     current: Value,
     prompt: &str,
 ) -> CallResult<Option<Value>> {
-    let (value, by) = match got(ex, kind, prompt, input.what())? {
+    let got = match got(ex, kind, prompt, input.what())? {
+        Got::Answer { text, by } => Got::Answer {
+            text: closing(&text).1,
+            by,
+        },
+        other => other,
+    };
+    let (value, by) = match got {
         Got::Timeout => (None, "timeout"),
         Got::Default => (Some(current), "default"),
         Got::Answer { text: a, by } if is_cancel(&a) || is_timeout(&a) => (None, by),
@@ -312,6 +396,7 @@ fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
 }
 
 pub(super) fn register(reg: &mut Registry) {
+    reg.set_data(bsl_stdlib::collections::ValueListChoice(Arc::new(choose)));
     add(
         reg,
         "Вопрос",

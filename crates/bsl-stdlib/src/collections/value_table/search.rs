@@ -9,6 +9,50 @@ fn number_work(value: &Value) -> u64 {
     }
 }
 
+#[derive(Default)]
+struct ScanWork {
+    base: u64,
+    carry: u64,
+}
+
+impl ScanWork {
+    const CHUNK: u64 = 64 * 64;
+
+    fn add(&mut self, n: u64) {
+        self.base = self.base.saturating_add(n);
+    }
+
+    fn due(&self) -> bool {
+        self.base >= Self::CHUNK
+    }
+
+    fn overflows(&self, n: u64) -> bool {
+        self.base > 0 && self.base.saturating_add(n) > Self::CHUNK
+    }
+
+    fn charge(&mut self, ex: &mut Execution) -> Result<(), bsl_vm::Exception> {
+        let total = self.base.saturating_add(self.carry);
+        self.base = 0;
+        self.carry = total % 64;
+        if total >= 64 {
+            ex.charge(total / 64)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn compare_units(value: &Value, needle: &Value) -> u64 {
+    let strings = match (value, needle) {
+        (Value::String(a), Value::String(b)) => {
+            let n = a.len().min(b.len()) as u64;
+            if n > 64 { n / 64 } else { 0 }
+        }
+        _ => 0,
+    };
+    strings.saturating_add(number_work(value).saturating_add(number_work(needle)) / 64)
+}
+
 fn column_not_in_collection() -> HostError {
     super::super::columns::column_not_in_collection_at(1)
 }
@@ -244,6 +288,100 @@ impl TableState {
         Ok(Array::new_value(result, false))
     }
 
+    fn scan_scalar(
+        &self,
+        ex: &mut Execution,
+        columns: &[Rc<ColumnRecord>],
+        pairs: &[(Str, Value)],
+        result: &mut Vec<Rc<RowRecord>>,
+        rev: u64,
+        schema: u64,
+    ) -> CallResult<()> {
+        let mut lazy = vec_with_capacity(ex, columns.len() as u64)?;
+        for column in columns {
+            lazy.push(is_unread(ex, column, &Value::Undefined));
+        }
+        let mut work = ScanWork::default();
+        let (mut row_i, mut field_j, mut row_matches) = (0usize, 0usize, true);
+        let (mut counted, mut paid) = (false, 0u64);
+        let mut looked: Option<Option<usize>> = None;
+        loop {
+            let mut advance = 0u64;
+            let done = {
+                let rows = self.rows.borrow();
+                'rows: while let Some(row) = rows.get(row_i) {
+                    let cells = row.cells.borrow();
+                    while let (Some((column, (_, needle))), Some(unread)) = (
+                        columns.get(field_j).zip(pairs.get(field_j)),
+                        lazy.get(field_j),
+                    ) {
+                        if !counted {
+                            let lookup = (cells.0.len() as u64).saturating_add(1);
+                            if work.overflows(lookup) {
+                                break 'rows;
+                            }
+                            if lookup > ScanWork::CHUNK {
+                                advance = lookup.div_ceil(64);
+                                break 'rows;
+                            }
+                            work.add(lookup);
+                            counted = true;
+                        }
+                        let at = match looked {
+                            Some(at) => at.filter(|i| {
+                                cells.0.get(*i).is_some_and(|(key, _)| *key == column.id)
+                            }),
+                            None => cells.0.iter().position(|(key, _)| *key == column.id),
+                        };
+                        looked = Some(at);
+                        let value = at
+                            .and_then(|i| cells.0.get(i))
+                            .map_or(&Value::Undefined, |(_, value)| value);
+                        let units = compare_units(value, needle);
+                        if units > paid {
+                            advance = units;
+                            break 'rows;
+                        }
+                        let equal = same_value(value, needle)
+                            && !(*unread && matches!(value, Value::Undefined));
+                        field_j += 1;
+                        (counted, paid, looked) = (false, 0, None);
+                        if !equal {
+                            row_matches = false;
+                            break;
+                        }
+                    }
+                    if !row_matches || field_j >= columns.len() {
+                        if row_matches {
+                            result.push(row.clone());
+                        }
+                        row_i += 1;
+                        field_j = 0;
+                        row_matches = true;
+                        work.add(1);
+                    }
+                    if work.due() {
+                        break;
+                    }
+                }
+                row_i >= rows.len()
+            };
+            work.charge(ex)?;
+            if advance > 0 {
+                ex.charge(advance)?;
+                if counted {
+                    paid = advance;
+                } else {
+                    counted = true;
+                }
+            }
+            self.check_revision(rev, schema)?;
+            if done && advance == 0 {
+                return Ok(());
+            }
+        }
+    }
+
     pub(super) fn matching_records(
         &self,
         ex: &mut Execution,
@@ -277,20 +415,60 @@ impl TableState {
             (count as u64).saturating_mul(std::mem::size_of::<Rc<RowRecord>>() as u64),
         );
         ex.reserve(live)?;
-        ex.charge(count as u64)?;
         let mut result = vec_with_capacity(ex, count as u64)?;
+        if pairs
+            .iter()
+            .all(|(_, needle)| !matches!(needle, Value::Object(_)))
+        {
+            ex.reserve(live.saturating_add(columns.len() as u64))?;
+            self.scan_scalar(ex, &columns, &pairs, &mut result, rev, schema)?;
+            return Ok((result, live));
+        }
+        let mut work = ScanWork::default();
         for i in 0..count {
             let row = self.rows.borrow()[i].clone();
+            work.add(1);
             let mut matches = true;
             for (column, (_, needle)) in columns.iter().zip(&pairs) {
-                let value = self.search_cell(ex, &row, column.id, live)?;
+                let width = row.cells.borrow().0.len() as u64;
+                work.add(width.saturating_add(1));
+                work.charge(ex)?;
+                self.check_revision(rev, schema)?;
+                let (found, bytes) = {
+                    let cells = row.cells.borrow();
+                    let found = cells.0.iter().position(|(key, _)| *key == column.id);
+                    let bytes = found
+                        .and_then(|i| cells.0.get(i))
+                        .map_or(0, |(_, value)| scalar_clone_bytes(value));
+                    (found, bytes)
+                };
+                let value = match found {
+                    None => Value::Undefined,
+                    Some(at) => {
+                        ex.reserve(live.saturating_add(bytes))?;
+                        if bytes >= 256 {
+                            ex.charge(bytes / 256)?;
+                        }
+                        self.check_revision(rev, schema)?;
+                        let cells = row.cells.borrow();
+                        cells
+                            .0
+                            .get(at)
+                            .filter(|(key, _)| *key == column.id)
+                            .or_else(|| cells.0.iter().find(|(key, _)| *key == column.id))
+                            .map_or(Value::Undefined, |(_, value)| value.clone())
+                    }
+                };
                 guard_equal(
                     ex,
                     &value,
                     needle,
                     live.saturating_add(scalar_clone_bytes(&value)),
                 )?;
-                ex.charge(number_work(&value).saturating_add(number_work(needle)) / 64 + 1)?;
+                let numbers = number_work(&value).saturating_add(number_work(needle)) / 64;
+                if numbers > 0 {
+                    ex.charge(numbers)?;
+                }
                 let equal = same_value(&value, needle) && !is_unread(ex, column, &value);
                 self.check_revision(rev, schema)?;
                 if !equal {
@@ -302,6 +480,7 @@ impl TableState {
                 result.push(row);
             }
         }
+        work.charge(ex)?;
         self.check_revision(rev, schema)?;
         Ok((result, live))
     }

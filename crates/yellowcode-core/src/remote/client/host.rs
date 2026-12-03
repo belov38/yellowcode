@@ -17,7 +17,7 @@ use onec_client::{
 };
 
 use super::names::{ClientNames, CommonModule};
-use super::values::{arg_value, from_vm, to_vm};
+use super::values::{arg_value, from_vm, raw_to_vm, to_vm};
 use super::{Shared, flush_messages, host_data, stop};
 
 pub(crate) struct ClientHost {
@@ -106,7 +106,7 @@ impl ClientHost {
             app: &self.names,
             extension: None,
         };
-        bsl_compiler::compile(&SourceText::from_str(&m.full, text), &o).map_err(|e| {
+        bsl_compiler::compile(&SourceText::from_module_str(&m.full, text), &o).map_err(|e| {
             let t = format!(
                 "the client common module {} does not compile: {} (line {})",
                 m.code,
@@ -419,7 +419,10 @@ impl HostObject for ServerModuleValue {
                     .borrow_mut()
                     .events
                     .push(event(values.ret.clone(), None));
-                if session_reuse && let Some(d) = host_data(ex) {
+                if session_reuse
+                    && values.raw_ret.is_none()
+                    && let Some(d) = host_data(ex)
+                {
                     d.server_reuse.push((
                         self.module.code.clone(),
                         name.clone(),
@@ -434,6 +437,9 @@ impl HostObject for ServerModuleValue {
                     if let Arg::Place(p) = a {
                         p.clone().set(ex, to_vm(ex, v, ty))?;
                     }
+                }
+                if let Some(raw) = &values.raw_ret {
+                    return Ok(raw_to_vm(ex, raw, ty));
                 }
                 Ok(values
                     .ret

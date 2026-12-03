@@ -7,8 +7,8 @@ use crate::collections::{method_name, not_implemented, property_name};
 use crate::enums::type_by_id;
 use bsl_prim::Str;
 use bsl_vm::{
-    Arg, CallResult, Exception, Execution, HostObject, MemberId, Registry, Runtime, SharedObject,
-    SharedValue, TypeId, TypeIdx, TypeImpl, Value,
+    Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, Registry, Runtime,
+    SharedObject, SharedValue, TypeId, TypeIdx, TypeImpl, Value,
 };
 pub use cast::cast_value;
 pub(crate) use cast::{lazy_instance, new_instance};
@@ -324,6 +324,11 @@ fn type_list(ex: &mut Execution, v: &Value, param: usize) -> CallResult<Vec<Type
 }
 
 fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    if args.len() > 7 {
+        return Err(
+            HostError::not_implemented("ОписаниеТипов", "Новый: больше семи параметров").into(),
+        );
+    }
     let first = arg_value(ex, args.first())?;
     let base = type_description_of(&first);
     let mut types = type_list(ex, &first, 1)?;
@@ -344,20 +349,19 @@ fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     td.types.retain(|t| *t != TypeId::UNDEFINED);
     order::sort(&mut td.types, ex.runtime());
     td.types.dedup();
-    for offset in 0..4 {
-        let v = arg_value(ex, args.get(start + offset))?;
+    for (index, arg) in args.iter().enumerate().skip(start) {
+        let v = arg_value(ex, Some(arg))?;
         if matches!(v, Value::Undefined) {
             continue;
         }
         let Some(q) = Qualifier::of(&v) else {
-            return Err(type_mismatch(start + offset + 1).into());
+            return Err(type_mismatch(index + 1).into());
         };
-        match (offset, q) {
-            (0, Qualifier::Number(n)) => td.number = Some(*n),
-            (1, Qualifier::String(s)) => td.string = Some(*s),
-            (2, Qualifier::Date(d)) => td.date = Some(*d),
-            (3, Qualifier::Binary(b)) => td.binary = Some(*b),
-            _ => return Err(type_mismatch(start + offset + 1).into()),
+        match q {
+            Qualifier::Number(n) => td.number = Some(*n),
+            Qualifier::String(s) => td.string = Some(*s),
+            Qualifier::Date(d) => td.date = Some(*d),
+            Qualifier::Binary(b) => td.binary = Some(*b),
         }
     }
     td.normalize();

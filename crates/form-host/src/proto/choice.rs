@@ -1,0 +1,109 @@
+use appobj::Application;
+use appobj::choice_data::{Pick, by_string, not_standard};
+use appobj::model::ObjKind;
+use bsl_vm::Execution;
+use md_model::MdKind;
+
+use super::query::QueryError;
+use super::xml::escape;
+
+fn unobserved(what: impl Into<String>) -> QueryError {
+    QueryError::Unobserved(what.into())
+}
+
+fn text_of(n: roxmltree::Node) -> String {
+    n.text().unwrap_or("").to_string()
+}
+
+pub(crate) fn search(
+    app: &Application,
+    ex: &mut Execution,
+    body: &[u8],
+) -> Result<String, QueryError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| QueryError::Request("the body is not UTF-8".into()))?
+        .trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let r = doc.root_element();
+    let child = |name: &str| {
+        r.children()
+            .find(|c| c.is_element() && c.tag_name().name() == name)
+    };
+    let ty = child("type")
+        .map(text_of)
+        .ok_or_else(|| QueryError::Request("querySearchResult: no type".into()))?;
+    let search = child("text").map(text_of).unwrap_or_default();
+    let count: usize = child("queryValuesCount")
+        .map(text_of)
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| QueryError::Request("querySearchResult: no queryValuesCount".into()))?;
+    if child("choiceParams").is_some_and(|p| p.children().any(|c| c.is_element())) {
+        return Err(unobserved("querySearchResult with choice parameters"));
+    }
+    if child("fillFmtdPres").map(text_of).as_deref() != Some("true")
+        || child("pres").map(text_of).as_deref() != Some("false")
+    {
+        return Err(unobserved(
+            "querySearchResult without the formatted presentations",
+        ));
+    }
+    let pick = match child("items").map(text_of).as_deref() {
+        None => Pick::FoldersAndItems,
+        Some("Folders") => Pick::Folders,
+        Some(other) => return Err(unobserved(format!("querySearchResult items {other}"))),
+    };
+    let cfg = &app.model().config;
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| {
+            o.kind == MdKind::Catalog
+                && o.generated_types
+                    .iter()
+                    .any(|g| g.category == "Ref" && g.type_id.to_string() == ty)
+        })
+        .ok_or_else(|| unobserved(format!("querySearchResult of the type {ty}")))?;
+    let obj = app
+        .model()
+        .find(ObjKind::Catalog, &o.name)
+        .ok_or_else(|| unobserved(format!("querySearchResult of the catalog {}", o.name)))?;
+    if let Some(why) =
+        not_standard(ex, app, obj).map_err(|e| unobserved(format!("the choice data: {e:?}")))?
+    {
+        return Err(unobserved(format!(
+            "querySearchResult of {}: {why}",
+            o.name
+        )));
+    }
+    let hits = by_string(ex, app, obj, &search, pick, &[], count)
+        .map_err(|e| unobserved(format!("the choice data: {e:?}")))?;
+    let mut out = String::from(super::xml::PROLOG);
+    out.push_str(
+        "<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    if !hits.is_empty() {
+        out.push_str(&format!(
+            "<values><v8:valueType/><v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",
+            hits.len() - 1
+        ));
+        for (k, h) in hits.iter().enumerate() {
+            let id = super::query::value_text(ex, &h.value)?.unwrap_or_default();
+            out.push_str(&format!(
+                "<v8:item><v8:value xsi:type=\"cfg:CatalogRef.{}\">",
+                o.name
+            ));
+            escape(&id, &mut out);
+            out.push_str(&format!(
+                "</v8:value><v8:id xsi:type=\"xs:decimal\">{k}</v8:id>\
+<v8:formatPresentationSpecified>true</v8:formatPresentationSpecified><v8:formatPresentation>"
+            ));
+            escape(&h.markup, &mut out);
+            out.push_str("</v8:formatPresentation></v8:item>");
+        }
+        out.push_str("</values>");
+    }
+    out.push_str("<searchCompleted>true</searchCompleted></request>");
+    Ok(out)
+}

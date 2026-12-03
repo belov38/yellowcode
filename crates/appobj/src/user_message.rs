@@ -37,6 +37,34 @@ impl Message {
     }
 }
 
+fn string_property(ex: &mut Execution, en: &str, v: &Value) -> CallResult<Str> {
+    let s = ex.present(v)?;
+    if en != "Field" {
+        return Ok(s);
+    }
+    let text = s.to_string_lossy();
+    Ok(if text.contains(' ') {
+        Str::from(text.replace(' ', "").as_str())
+    } else {
+        s
+    })
+}
+
+fn data_key(m: &Message, ru: &str, v: Value) -> CallResult<Value> {
+    if matches!(v, Value::Undefined) || crate::values::refs::as_ref(&v).is_some() {
+        return Ok(v);
+    }
+    let record_key = v.as_object().is_some_and(|o| {
+        o.as_any()
+            .downcast_ref::<crate::recordset::RecordKey>()
+            .is_some()
+    });
+    if record_key {
+        return Err(m.refuse(&format!("{ru}: ключ записи")).into());
+    }
+    Err(crate::session::type_mismatch().into())
+}
+
 fn text_of(v: &Option<Value>) -> Value {
     v.clone().unwrap_or_else(|| Value::String(Str::from("")))
 }
@@ -79,22 +107,22 @@ impl HostObject for Message {
         }
     }
 
-    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let name = self.name(m);
-        let string = |v: Value, ru: &str| -> CallResult<Value> {
-            match v {
-                Value::String(_) => Ok(v),
-                _ => Err(self.refuse(&format!("{ru}: значение не строка")).into()),
+        let converted = match name {
+            Some((false, _, en @ ("Text" | "Field" | "DataPath"))) => {
+                Some(Value::String(string_property(ex, en, &v)?))
             }
+            _ => None,
         };
         let mut st = self.state.borrow_mut();
-        match name {
-            Some((false, ru, "Text")) => st.text = Some(string(v, ru)?),
-            Some((false, ru, "Field")) => st.field = Some(string(v, ru)?),
-            Some((false, ru, "DataPath")) => st.data_path = Some(string(v, ru)?),
-            Some((false, _, "DataKey")) => st.data_key = Some(v),
-            Some((_, ru, _)) => return Err(self.refuse(ru).into()),
-            None => return Err(self.refuse(&m.0.to_string()).into()),
+        match (name, converted) {
+            (Some((false, _, "Text")), Some(s)) => st.text = Some(s),
+            (Some((false, _, "Field")), Some(s)) => st.field = Some(s),
+            (Some((false, _, "DataPath")), Some(s)) => st.data_path = Some(s),
+            (Some((false, ru, "DataKey")), _) => st.data_key = Some(data_key(self, ru, v)?),
+            (Some((_, ru, _)), _) => return Err(self.refuse(ru).into()),
+            (None, _) => return Err(self.refuse(&m.0.to_string()).into()),
         }
         Ok(())
     }

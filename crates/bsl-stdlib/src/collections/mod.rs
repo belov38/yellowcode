@@ -17,7 +17,7 @@ pub use value_table::ValueTable;
 pub use value_tree::ValueTree;
 mod xdto;
 pub(crate) use value_list::ValueList;
-pub use value_list::{new_value_list, value_list_items};
+pub use value_list::{ChoiceFn, ChoiceRequest, ValueListChoice, new_value_list, value_list_items};
 
 pub(crate) use array::new_fixed_array;
 pub use array::{array_items, is_fixed_array, new_array, new_fixed_array_of};
@@ -267,6 +267,10 @@ pub(crate) fn vec_with_capacity<T>(ex: &mut Execution, n: u64) -> Result<Vec<T>,
 
 pub(crate) fn position(n: &bsl_prim::Number) -> Option<usize> {
     usize::try_from(n.trunc_to_i64_saturating()).ok()
+}
+
+pub(crate) fn not_indexed() -> HostError {
+    HostError::key("bsl:IDS_RTE_NOTINDEXED").raw()
 }
 
 pub(crate) fn no_field(ex: &mut Execution, key: &Value) -> bsl_vm::CallResult<HostError> {

@@ -69,12 +69,21 @@ impl Record {
                 Slot::Stored(None)
             } else {
                 match core.field(col) {
+                    Some(f) if core.movements.get() && f.std == Some(StdAttr::Active) => {
+                        Slot::Value(Value::Bool(true))
+                    }
                     Some(f) => Slot::Value(crate::values::field::default_of(&core.app, f)?),
                     None => Slot::Value(Value::Undefined),
                 }
             });
         }
         Record::new(ex, core, cols, cells)
+    }
+
+    pub(crate) fn put(&self, i: usize, v: Value) {
+        if let Some(slot) = self.cells.borrow_mut().get_mut(i) {
+            *slot = Slot::Value(v);
+        }
     }
 
     fn refusal(&self, member: &str) -> HostError {
@@ -134,7 +143,11 @@ impl Record {
             .cols
             .get(i)
             .ok_or_else(|| internal("no such column of a record"))?;
-        if opaque(&self.core, col) {
+        let storage = self.core.field(col).is_some_and(|f| {
+            matches!(f.types.single(), Some(TypeAtom::ValueStorage))
+                && bsl_stdlib::value_storage_bytes(&v).is_some()
+        });
+        if opaque(&self.core, col) && !storage {
             return Err(self.opaque_refusal(i).into());
         }
         let (Source::Field(_), Some(f)) = (col.source, self.core.field(col)) else {
@@ -143,7 +156,11 @@ impl Record {
         if f.std == Some(StdAttr::LineNumber) {
             return Err(crate::objtab::not_writable(&col.name).into());
         }
-        let cast = crate::values::typedesc::cast_to_field(&self.core.app, ex, f, v)?;
+        let cast = if storage {
+            v
+        } else {
+            crate::values::typedesc::cast_to_field(&self.core.app, ex, f, v)?
+        };
         let bytes = self.bytes().saturating_add(read_budget::value_heap(&cast));
         read_budget::reserve(ex, bytes)?;
         if let Some(slot) = self.cells.borrow_mut().get_mut(i) {

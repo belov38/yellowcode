@@ -196,6 +196,7 @@ fn op_text(m: &CompiledModule, c: &MethodCode, op: Op) -> String {
         Op::StoreContext(i) => format!("StoreContext {i} ; {}", sym(i)),
         Op::GetMember(i) => format!("GetMember {i} ; {}", sym(i)),
         Op::SetMember(i) => format!("SetMember {i} ; {}", sym(i)),
+        Op::CheckMember(i) => format!("CheckMember {i} ; {}", sym(i)),
         Op::RefMember(i) => format!("RefMember {i} ; {}", sym(i)),
         Op::CallLocal { method, argc, want } => {
             let name = m
@@ -240,6 +241,7 @@ fn op_text(m: &CompiledModule, c: &MethodCode, op: Op) -> String {
         | Op::Dup
         | Op::GetIndex
         | Op::SetIndex
+        | Op::CheckIndex
         | Op::RefIndex
         | Op::Omitted
         | Op::Return
@@ -247,6 +249,7 @@ fn op_text(m: &CompiledModule, c: &MethodCode, op: Op) -> String {
         | Op::Neg
         | Op::Pos
         | Op::Not
+        | Op::ForBound
         | Op::Add
         | Op::Sub
         | Op::Mul

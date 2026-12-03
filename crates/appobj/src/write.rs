@@ -529,7 +529,9 @@ fn admit_write(
     let asked = match data_write(ex, app, def.md, &["Update"])? {
         DataWrite::NoUsers => return Ok(()),
         DataWrite::Privileged
-            if def.kind == ObjKind::Catalog && op.is_none() && !inst.loading() =>
+            if matches!(def.kind, ObjKind::Catalog | ObjKind::ExchangePlan)
+                && op.is_none()
+                && !inst.loading() =>
         {
             return Ok(());
         }
@@ -803,6 +805,15 @@ pub(crate) fn write_document(
         }
     };
     let posted = flag(ex, StdAttr::Posted)?;
+    if modes.op == DocWrite::Unpost || modes.post() {
+        if inst.app.model().obj(inst.obj).behavior.posting == crate::model::Posting::Deny {
+            return Err(crate::posting::posting_disabled().into());
+        }
+        CallTxn::of_call(ex)
+            .ok_or_else(outside_call)?
+            .check()
+            .map_err(|e| e.host())?;
+    }
     if modes.op == DocWrite::Unpost {
         let marked = flag(ex, StdAttr::DeletionMark)?;
         crate::posting::unpost_check(inst, posted, marked)?;
@@ -843,7 +854,14 @@ pub(crate) fn write_with(
         loading,
         document,
     };
-    let ended = match steps(ex, &plan, &txn, &ctx, &mut taken, &mut movements) {
+    let ended = match steps(ex, &plan, &txn, &ctx, &mut taken, &mut movements).and_then(|()| {
+        let r = inst.state.borrow().r;
+        let presentation = ex
+            .present(&Value::Object(inst.clone()))
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        crate::event_log::object_written(ex, &app, inst.obj, r, presentation, is_new, unposting)
+    }) {
         Ok(()) => crate::fo_version::commit(ex, &app, &txn),
         Err(e) => {
             let _ = txn.rollback(&*app);

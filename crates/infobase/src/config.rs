@@ -242,6 +242,162 @@ fn one_table(t: &Table) -> Vec<u8> {
     .to_text()
 }
 
+pub fn legacy_equivalent(ours: &Table, actual: &Table) -> bool {
+    table_equivalence(ours, actual).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Equivalence {
+    Same,
+    ReadOnly,
+}
+
+pub fn table_equivalence(ours: &Table, actual: &Table) -> Option<Equivalence> {
+    let mut a = actual.clone();
+    legacy_slice_last_index(ours, &mut a);
+    if same_but_order(ours, &a) {
+        return Some(Equivalence::Same);
+    }
+    let read_only = shortened_totals_key(ours, &mut a)
+        | ext_dimension_hash(ours, &mut a)
+        | not_null_ext_dimension_value(ours, &mut a);
+    (read_only && same_but_order(ours, &a)).then_some(Equivalence::ReadOnly)
+}
+
+pub fn read_only_tables(built: &Built, actual: &LogicalSchema) -> Vec<String> {
+    built
+        .objects
+        .iter()
+        .flat_map(|o| o.tables.iter())
+        .map(|t| t.logical.as_str())
+        .filter(|n| !n.contains('.'))
+        .filter_map(|n| Some((built.schema.table(n)?, actual.table(n)?)))
+        .filter(|(o, a)| one_table(o) != one_table(a))
+        .filter(|(o, a)| table_equivalence(o, a) == Some(Equivalence::ReadOnly))
+        .map(|(o, _)| o.name.clone())
+        .collect()
+}
+
+fn same_but_order(ours: &Table, actual: &Table) -> bool {
+    let (mut o, mut a) = (ours.clone(), actual.clone());
+    sort_fields(&mut o);
+    sort_fields(&mut a);
+    one_table(&o) == one_table(&a)
+}
+
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn shortened_totals_key(ours: &Table, actual: &mut Table) -> bool {
+    use ibschema::names::{field as f, purpose};
+    if !numbered(&actual.name, purpose::ACC_RG_AT) {
+        return false;
+    }
+    let by_period = |t: &Table| t.indexes.iter().position(|i| i.name == "ByPeriod");
+    let (Some(oi), Some(ai)) = (by_period(ours), by_period(actual)) else {
+        return false;
+    };
+    let (Some(o), Some(a)) = (ours.indexes.get(oi), actual.indexes.get(ai)) else {
+        return false;
+    };
+    let split = |v: &[String]| match v.split_last() {
+        Some((last, head)) if last == f::SPLITTER => (head.to_vec(), true),
+        _ => (v.to_vec(), false),
+    };
+    let ((of, os), (af, as_)) = (split(&o.fields), split(&a.fields));
+    let Some(last_value) = of.iter().rposition(|x| x.starts_with(f::VALUE)) else {
+        return false;
+    };
+    let shortened = o.unique
+        && !a.unique
+        && os == as_
+        && af.len() < of.len()
+        && af.len() > last_value
+        && of.starts_with(&af)
+        && (a.clustered, a.flag2, a.n3, &a.list, a.n4, a.n5)
+            == (o.clustered, o.flag2, o.n3, &o.list, o.n4, o.n5);
+    if shortened && let Some(slot) = actual.indexes.get_mut(ai) {
+        *slot = o.clone();
+    }
+    shortened
+}
+
+fn ext_dimension_hash(ours: &Table, actual: &mut Table) -> bool {
+    use ibschema::logical::TypeCode;
+    if !numbered(&actual.name, ibschema::names::purpose::ACC_RG) {
+        return false;
+    }
+    let hash = |fl: &ibschema::logical::Field| {
+        matches!(fl.name.as_str(), "EDHash" | "EDHashDt" | "EDHashCt")
+            && !fl.nullable
+            && matches!(fl.types.as_slice(), [t] if t.code == TypeCode::N && t.length == 10 && t.precision == 0)
+            && ours.field(&fl.name).is_none()
+    };
+    let tail = actual.fields.iter().rev().take_while(|fl| hash(fl)).count();
+    if tail == 0 || actual.fields.iter().filter(|fl| hash(fl)).count() != tail {
+        return false;
+    }
+    actual.fields.truncate(actual.fields.len() - tail);
+    true
+}
+
+fn not_null_ext_dimension_value(ours: &Table, actual: &mut Table) -> bool {
+    use ibschema::names::{field as f, purpose};
+    if !numbered(&actual.name, purpose::ACC_RG_ED) {
+        return false;
+    }
+    let built_null = ours.field(f::VALUE).is_some_and(|fl| fl.nullable);
+    match actual.fields.iter_mut().find(|fl| fl.name == f::VALUE) {
+        Some(fl) if built_null && !fl.nullable => {
+            fl.nullable = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn legacy_slice_last_index(ours: &Table, actual: &mut Table) {
+    use ibschema::names::{field as f, purpose};
+    let numbered = actual
+        .name
+        .strip_prefix(purpose::INFO_RG_SL)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if !numbered {
+        return;
+    }
+    let by_dims = |t: &Table| t.indexes.iter().position(|i| i.name == purpose::BY_DIMS);
+    let (Some(oi), Some(ai)) = (by_dims(ours), by_dims(actual)) else {
+        return;
+    };
+    let (Some(o), Some(a)) = (ours.indexes.get(oi), actual.indexes.get(ai)) else {
+        return;
+    };
+    let Some((last, dims)) = o.fields.split_last() else {
+        return;
+    };
+    let legacy = o.unique
+        && o.clustered
+        && last == f::PERIOD
+        && !dims.is_empty()
+        && a.unique
+        && !a.clustered
+        && a.fields == dims
+        && (a.flag2, a.n3, &a.list, a.n4, a.n5) == (o.flag2, o.n3, &o.list, o.n4, o.n5);
+    if legacy && let Some(slot) = actual.indexes.get_mut(ai) {
+        *slot = o.clone();
+    }
+}
+
+fn sort_fields(t: &mut Table) {
+    t.fields.sort_by(|a, b| a.name.cmp(&b.name));
+    t.indexes.sort_by(|a, b| a.name.cmp(&b.name));
+    for n in &mut t.nested {
+        sort_fields(n);
+    }
+}
+
 pub fn schema_diff(ours: &LogicalSchema, actual: &LogicalSchema) -> Vec<TableDiff> {
     let mut out = Vec::new();
     for t in &actual.tables {
@@ -249,7 +405,7 @@ pub fn schema_diff(ours: &LogicalSchema, actual: &LogicalSchema) -> Vec<TableDif
             None => out.push(TableDiff::Missing(t.name.clone())),
             Some(o) => {
                 let (a, b) = (one_table(o), one_table(t));
-                if a != b {
+                if a != b && !legacy_equivalent(o, t) {
                     out.push(TableDiff::Differs(t.name.clone(), a, b));
                 }
             }

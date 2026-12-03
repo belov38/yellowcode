@@ -108,6 +108,15 @@ impl DataObject {
 
     fn set_prop(&self, ex: &mut Execution, i: usize, v: &Value) -> CallResult<()> {
         let ep = self.eps[i].clone();
+        if matches!(v, Value::Undefined) && !ep.prop.nillable {
+            let body = match ex.lang() {
+                platform_catalog::messages::Lang::Ru => {
+                    "Свойство не может содержать неопределенное значение"
+                }
+                platform_catalog::messages::Lang::En => "Property cannot contain undefined value",
+            };
+            return Err(super::headed(msg::XDTO_TYPE_MISMATCH, body).into());
+        }
         let item = to_item(ex, &self.factory, &ep, v)?;
         let mut props = self.props.borrow_mut();
         let pos = props.iter().position(|(n, _)| n == &ep.prop.name);

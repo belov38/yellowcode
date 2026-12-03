@@ -85,6 +85,11 @@ pub(crate) fn session_zone(ex: &Execution) -> Option<Zone<'static>> {
     zone_named(ex.session_time_zone()).or_else(|| server_zone(ex))
 }
 
+pub fn server_local_now(env: &dyn bsl_vm::SessionEnv) -> BslDate {
+    let now = env.now_utc().trunc_seconds();
+    to_local_in(zone_named(env.time_zone()).as_ref(), now)
+}
+
 pub(crate) fn to_local_in(zone: Option<&Zone<'_>>, utc: BslDate) -> BslDate {
     zone.map_or(utc, |z| z.to_local(utc))
 }

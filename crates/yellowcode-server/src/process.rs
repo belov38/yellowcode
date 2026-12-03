@@ -190,10 +190,13 @@ impl RuntimeProcess {
         extend: impl FnOnce(&mut Registry),
     ) -> Result<Self, ProcessError> {
         catch_unwind(AssertUnwindSafe(|| {
+            let mut open = open;
+            open.options.server_name = config.computer.clone();
             let catalog = open.catalog;
             let services = crate::service::ServiceTable::from_config(&open.config)?;
             let ws = crate::service::ws::WsTable::from_config(&open.config);
             let app = Application::open(open).map_err(|_| ProcessError::Open)?;
+            directory.with_cards(app.event_sink().enabled());
             app.install_users(directory.cards(), directory.name_key())
                 .map_err(|_| ProcessError::Open)?;
             let mut registry = Registry::new(catalog);
@@ -201,6 +204,7 @@ impl RuntimeProcess {
             app.register(&mut registry)
                 .map_err(|_| ProcessError::Open)?;
             crate::service::objects::register(&mut registry);
+            form_host::register_form_data(&mut registry);
             extend(&mut registry);
             let runtime = Runtime::new(catalog, registry, app.host());
             let numbers = Arc::new(AtomicU32::new(5));
@@ -276,7 +280,7 @@ impl RuntimeProcess {
             .map_err(|_| ProcessError::Unauthorized)
     }
 
-    fn rehash(&self, credentials: Credentials<'_>, login: Login) {
+    fn rehash(&self, credentials: Credentials<'_>, login: Login, number: u32, app: AppKind) {
         let result = catch_unwind(AssertUnwindSafe(|| match login {
             Login::Rehashed => self
                 .directory
@@ -291,6 +295,12 @@ impl RuntimeProcess {
                 .refuse_rehash(credentials, "the record ibsrv writes after a login by /ws"),
         }));
         let refusal = match result {
+            Ok(Ok(crate::users::Rehash::Rewritten(_, Some(card)))) => {
+                let mut e = self.record(app, number, None, "_$User$_.Update");
+                e.data = card.0;
+                self.app.event_sink().write(e);
+                return;
+            }
             Ok(Ok(_)) => return,
             Ok(Err(e)) => e.to_string(),
             Err(_) => "internal error".to_owned(),
@@ -313,6 +323,100 @@ impl RuntimeProcess {
         if !self.lock().accepting {
             return Err(ProcessError::Stopped);
         }
+        Ok(())
+    }
+
+    fn next_number(&self) -> Result<u32, ProcessError> {
+        let sessions = self.lock();
+        if !sessions.accepting {
+            return Err(ProcessError::Stopped);
+        }
+        let number = self.numbers.fetch_add(1, Ordering::SeqCst);
+        if number == u32::MAX {
+            return Err(ProcessError::Internal);
+        }
+        Ok(number)
+    }
+
+    fn local_now(&self) -> bsl_vm::BslDate {
+        bsl_stdlib::server_local_now(&*self.config.env)
+    }
+
+    fn record(
+        &self,
+        app: AppKind,
+        number: u32,
+        user: Option<evlog::UserRef>,
+        event: &str,
+    ) -> evlog::Event {
+        evlog::Event {
+            time: self.local_now(),
+            level: evlog::Level::Information,
+            status: evlog::TxStatus::None,
+            txn: None,
+            user,
+            computer: self.config.computer.clone(),
+            app: appobj::log_events::app_name(app).to_owned(),
+            connection: number,
+            session: number,
+            event: event.to_owned(),
+            comment: String::new(),
+            metadata: evlog::Meta::None,
+            data: evlog::data::undefined(),
+            data_presentation: String::new(),
+            server: self.config.computer.clone(),
+            main_port: 0,
+            aux_port: 0,
+            separators: Vec::new(),
+        }
+    }
+
+    pub fn log_start(&self) -> Result<(), ProcessError> {
+        let number = self.next_number()?;
+        let e = self.record(
+            AppKind::BackgroundJob,
+            number,
+            Some(evlog::UserRef::nobody()),
+            "_$Session$_.Start",
+        );
+        self.app.event_sink().write(e);
+        Ok(())
+    }
+
+    pub fn log_authentication_error(&self, name: &str, app: AppKind) -> Result<(), ProcessError> {
+        let number = self.next_number()?;
+        let mut e = self.record(app, number, None, "_$Session$_.AuthenticationError");
+        e.data = evlog::data::authentication(name, "АутентификацияСтандартная");
+        self.app.event_sink().write(e);
+        Ok(())
+    }
+
+    pub fn log_client_event(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+        event: &str,
+        level: evlog::Level,
+        comment: &str,
+    ) -> Result<(), ProcessError> {
+        self.admit_context(context)?;
+        let (user, number) = {
+            let sessions = self.lock();
+            let slot = sessions.slots.get(&handle).ok_or(ProcessError::Gone)?;
+            (slot.user.clone(), slot.number)
+        };
+        let mut e = self.record(
+            AppKind::ThinClient,
+            number,
+            Some(evlog::UserRef {
+                uuid: user.uuid,
+                name: user.name,
+            }),
+            event,
+        );
+        e.level = level;
+        e.comment = comment.to_owned();
+        self.app.event_sink().write(e);
         Ok(())
     }
 
@@ -340,20 +444,10 @@ impl RuntimeProcess {
         login: Login,
     ) -> Result<SessionHandle, ProcessError> {
         let user = self.admit(context, credentials)?;
+        let number = self.next_number()?;
         if let Some(credentials) = credentials {
-            self.rehash(credentials, login);
+            self.rehash(credentials, login, number, app);
         }
-        let number = {
-            let sessions = self.lock();
-            if !sessions.accepting {
-                return Err(ProcessError::Stopped);
-            }
-            let number = self.numbers.fetch_add(1, Ordering::SeqCst);
-            if number == u32::MAX {
-                return Err(ProcessError::Internal);
-            }
-            number
-        };
         let handle = SessionHandle(opaque_id()?);
         let mut execution = None;
         let started = catch_unwind(AssertUnwindSafe(|| {
@@ -1031,33 +1125,16 @@ impl SessionHooks for SessionEvents<'_> {
             return Ok(());
         }
         for event in ["_$Session$_.Start", "_$Session$_.Authentication"] {
-            self.process.app.event_sink().write(evlog::Event {
-                time: self.process.config.env.now_utc(),
-                level: evlog::Level::Information,
-                status: evlog::TxStatus::None,
-                txn: None,
-                user: Some(evlog::UserRef {
-                    uuid: state.user().uuid,
-                    name: state.user().name.clone(),
-                }),
-                computer: state.computer().into(),
-                app: "HTTPServiceConnection".into(),
-                connection: state.number(),
-                session: state.number(),
-                event: event.into(),
-                comment: String::new(),
-                metadata: evlog::Meta::None,
-                data: if event == "_$Session$_.Authentication" {
-                    evlog::data::authentication(&state.user().name, "АутентификацияОС")
-                } else {
-                    evlog::data::undefined()
-                },
-                data_presentation: String::new(),
-                server: self.process.config.computer.clone(),
-                main_port: 0,
-                aux_port: 0,
-                separators: Vec::new(),
-            });
+            let mut e = appobj::log_events::session_event(
+                &self.process.app,
+                state,
+                self.process.local_now(),
+                event,
+            );
+            if event == "_$Session$_.Authentication" {
+                e.data = evlog::data::authentication(&state.user().name, "АутентификацияОС");
+            }
+            self.process.app.event_sink().write(e);
         }
         Ok(())
     }

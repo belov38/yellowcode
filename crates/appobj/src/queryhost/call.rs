@@ -124,6 +124,9 @@ impl AccessPolicy for SessionView {
         let Some(obj) = config.object(table.object) else {
             return Err(rights_later("P6-UnknownObject"));
         };
+        if obj.kind == md_model::MdKind::Enum {
+            return Ok(Access::Unrestricted);
+        }
         if !read.is_applicable(obj.kind) {
             return Err(rights_later("P6-ReadNotApplicable"));
         }
@@ -276,6 +279,13 @@ impl CallQueryHost<'_> {
         {
             return Some(bsl_vm::TypeId::of_catalog(*idx));
         }
+        if let [query_ir::Other::RoutePoint(atom)] = t.others.as_slice()
+            && *t == QType::other(query_ir::Other::RoutePoint(*atom))
+        {
+            let app = &self.provider.app;
+            let obj = app.model().by_uuid(self.schema().ref_info(*atom).object)?;
+            return app.types()?.type_of(obj, Category::RoutePointRef);
+        }
         let [atom] = t.refs.as_slice() else {
             return None;
         };
@@ -315,13 +325,8 @@ impl QueryHost for CallQueryHost<'_> {
     ) -> Result<(), ExecError> {
         self.ready()?;
         crate::aggregates::stats::admit(&self.provider.app, self.txn, self.day, batch)?;
-        if batch.stmts.len() > 1
-            && self.provider.app.options().read_only_scope.is_none()
-            && !super::admission::scalar_batch(batch, temp, &self.provider.ctx.schema)
-            && self.own_writer().is_none()
-        {
-            return Err(later("Q7e-BatchSnapshot", "P4 native/ruling"));
-        }
+        let _ = temp;
+        self.own_writer();
         Ok(())
     }
     fn schema(&self) -> &query_ir::schema::SchemaOwner {

@@ -2,8 +2,9 @@ use onec_client::{FormTarget, FormView, Session, SessionError};
 
 pub use super::client::FieldChange;
 use super::client::{
-    ClientOptions, ClientState, Coverage, Live, StartMode, change_live, command_live, open_live,
-    page_live, planner_live, start_live, write_live,
+    ClientOptions, ClientState, Coverage, Live, StartMode, change_live, command_live,
+    mark_now_live, open_live, page_live, planner_live, reread_live, set_mark_live, start_live,
+    write_live,
 };
 
 pub struct Opened {
@@ -17,6 +18,8 @@ pub struct LiveForms {
     forms: Vec<Option<Live>>,
     opts: ClientOptions,
     state: ClientState,
+    left: Vec<usize>,
+    adopted: Vec<Opened>,
 }
 
 impl LiveForms {
@@ -42,6 +45,8 @@ impl LiveForms {
                 documents: false,
             },
             state: ClientState::new(StartMode::Off, String::new()),
+            left: Vec::new(),
+            adopted: Vec::new(),
         }
     }
 
@@ -131,9 +136,23 @@ impl LiveForms {
             documents: false,
         };
         let mut state = std::mem::take(&mut self.state);
+        state.keep_opened = true;
         let r = self.with_live(k, |s, l| command_live(s, l, name, &opts, &mut state));
+        state.keep_opened = false;
+        for live in std::mem::take(&mut state.kept) {
+            self.adopted.push(Opened {
+                index: self.forms.len(),
+                shown: live.shown,
+                failed: None,
+            });
+            self.forms.push(Some(live));
+        }
         self.state = state;
         r
+    }
+
+    pub fn take_adopted(&mut self) -> Vec<Opened> {
+        std::mem::take(&mut self.adopted)
     }
 
     pub fn change(&mut self, k: usize, item: &str, change: &FieldChange) -> Result<(), String> {
@@ -150,7 +169,29 @@ impl LiveForms {
         };
         let mut state = std::mem::take(&mut self.state);
         let r = self.with_live(k, |s, l| change_live(s, l, item, change, &opts, &mut state));
+        let left = std::mem::take(&mut state.text_left);
         self.state = state;
+        self.mark_left(k, left);
+        r
+    }
+
+    fn mark_left(&mut self, k: usize, left: bool) {
+        self.left.retain(|x| *x != k);
+        if left {
+            self.left.push(k);
+        }
+    }
+
+    pub fn text_left(&self, k: usize) -> bool {
+        self.left.contains(&k)
+    }
+
+    pub fn pick(&mut self, k: usize, item: &str, text: &str, choice: &str) -> Result<(), String> {
+        let mut left = false;
+        let r = self.with_live(k, |s, l| {
+            super::client::pick_live(s, l, item, text, choice, &mut left)
+        });
+        self.mark_left(k, left);
         r
     }
 
@@ -201,6 +242,20 @@ impl LiveForms {
         self.with_live(k, |s, l| write_live(s, l, document))
     }
 
+    pub fn deletion_mark(&mut self, k: usize) -> Result<(bool, String), String> {
+        let mut out = None;
+        self.with_live(k, |s, l| mark_now_live(s, l, &mut out))?;
+        out.ok_or_else(|| "no deletion mark was read".to_string())
+    }
+
+    pub fn set_deletion_mark(&mut self, k: usize, new: bool) -> Result<(), String> {
+        self.with_live(k, |s, l| set_mark_live(s, l, new))
+    }
+
+    pub fn reread(&mut self, k: usize) -> Result<(), String> {
+        self.with_live(k, reread_live)
+    }
+
     pub fn view(&self, k: usize) -> Option<FormView> {
         self.forms.get(k)?.as_ref().map(|l| {
             let mut v = l.run.snapshot_with(&l.pending);
@@ -213,6 +268,7 @@ impl LiveForms {
     }
 
     pub fn close(&mut self, k: usize) {
+        self.left.retain(|x| *x != k);
         let Some(live) = self.forms.get_mut(k).and_then(Option::take) else {
             return;
         };

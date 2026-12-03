@@ -7,6 +7,7 @@
 pub mod answer;
 pub mod auth;
 pub mod body;
+pub mod choice;
 pub mod cred;
 pub mod dcs;
 pub mod dlist;
@@ -18,6 +19,7 @@ pub mod formdescr;
 pub mod forms;
 pub mod info;
 mod json;
+pub mod mark;
 pub mod metadata;
 pub mod modules;
 pub mod native;

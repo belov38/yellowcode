@@ -352,7 +352,12 @@ impl XmlReader {
             return if self.seen_content {
                 self.err("Start tag expected, '<' not found")
             } else {
-                self.err("Extra content at the end of the document")
+                Err(XmlError {
+                    message: "Extra content at the end of the document".into(),
+                    line: 1,
+                    col: 1,
+                    fatal: true,
+                })
             };
         }
         self.done = true;

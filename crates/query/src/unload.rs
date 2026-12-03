@@ -1,5 +1,5 @@
 use crate::{columns, errors, result_obj::ResultData};
-use bsl_vm::{Arg, CallResult, Execution, Value};
+use bsl_vm::{Arg, CallResult, Execution, TypeId, Value};
 use query_exec::{
     totals::RowRef,
     walk::{self, TreeRow, Unloaded, Walk},
@@ -70,6 +70,18 @@ fn add_columns(ex: &mut Execution, data: &ResultData, out: &Value) -> CallResult
     for (i, name) in data.names.iter().enumerate() {
         let col = ex.index_get(&data.columns, &Value::from(i as i64))?;
         let mut td = ex.get_member(&col, "ValueType")?;
+        if let Some(d) = bsl_stdlib::type_description_of(&td)
+            && d.types() == [TypeId::of_catalog(columns::idx("QueryResult")?)]
+        {
+            td = bsl_stdlib::new_type_description(bsl_stdlib::TypeDescription::from_type_array(
+                &[TypeId::of_catalog(columns::idx("ValueTable")?)],
+                None,
+                None,
+                None,
+                None,
+                ex.runtime(),
+            ));
+        }
         if data.type_code_columns.get(i) == Some(&true) {
             let d = bsl_stdlib::type_description_of(&td)
                 .ok_or_else(|| errors::internal("query column type description"))?;
@@ -94,6 +106,11 @@ fn add_columns(ex: &mut Execution, data: &ResultData, out: &Value) -> CallResult
 fn fill(ex: &mut Execution, data: &ResultData, row: &Value, source: RowRef) -> CallResult<()> {
     for i in 0..data.names.len() {
         let value = data.cell(source, i)?;
+        let value = if crate::result_obj::is_result(&value) {
+            ex.call_method(&value, "Unload", &mut [], true)?
+        } else {
+            value
+        };
         let value = if data.type_code_columns.get(i) == Some(&true)
             && bsl_stdlib::values::binary_data_bytes(&value).is_some()
         {

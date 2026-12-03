@@ -808,6 +808,7 @@ impl HostObject for DataLock {
 }
 
 pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
+    crate::object_locks::register(app, reg);
     let Some(ids) = ids() else {
         return;
     };

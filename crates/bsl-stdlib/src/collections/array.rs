@@ -2,7 +2,9 @@ use super::{
     creation_number, method_name, no_field, not_implemented, position, release_cleared,
     release_dropped, reserve_values, same_value, type_name, types, vec_with_capacity,
 };
-use crate::bind::{arg_number, arg_value, msg, to_number, type_mismatch, value_mismatch};
+use crate::bind::{
+    arg_number_or_mismatch, arg_value, msg, to_number, type_mismatch, value_mismatch,
+};
 use bsl_prim::Str;
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, TypeId, TypeIdx, Value,
@@ -151,6 +153,9 @@ impl Array {
 
     fn slot(&self, ex: &mut Execution, key: &Value) -> CallResult<usize> {
         let Value::Number(n) = key else {
+            if !matches!(key, Value::String(_)) {
+                return Err(super::not_indexed().into());
+            }
             return Err(no_field(ex, key)?.into());
         };
         match position(n) {
@@ -169,7 +174,7 @@ impl Array {
     }
 
     fn insert(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<()> {
-        let n = arg_number(ex, args.first(), 1)?;
+        let n = arg_number_or_mismatch(ex, args.first(), 1)?;
         let Some(i) = position(&n) else {
             return Err(value_mismatch(1).into());
         };
@@ -304,6 +309,13 @@ impl HostObject for Array {
         Ok(self.items.borrow()[i].clone())
     }
 
+    fn index_check(&self, ex: &mut Execution, key: &Value) -> CallResult<()> {
+        if self.fixed {
+            return Ok(());
+        }
+        self.slot(ex, key).map(|_| ())
+    }
+
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
         ex.with_reuse_check(|ex| {
             if self.fixed {
@@ -393,7 +405,7 @@ pub(super) fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         if matches!(v, Value::Object(_)) {
             return Err(type_mismatch(k + 1).into());
         }
-        let n = to_number(ex, &v)?;
+        let n = to_number(ex, &v).map_err(|_| type_mismatch(k + 1))?;
         match position(&n) {
             Some(d) if d > 0 => dims.push(d as u64),
             _ => return Err(value_mismatch(k + 1).into()),

@@ -14,7 +14,10 @@ use super::{
     columns::{ColumnRecord, Columns, PreparedSchemaChange, SchemaChange, SchemaRows},
     creation_number, method_name, not_implemented, position, property_name, release,
     reserve_values, type_name,
-    value_list::{arg_i64_cached, arg_value_cached, guarded_cast, scalar_clone_bytes},
+    value_list::{
+        arg_i64_cached, arg_i64_or_mismatch, arg_value_cached, guarded_cast, index_or_mismatch,
+        scalar_clone_bytes,
+    },
     vec_with_capacity,
 };
 use crate::{
@@ -203,7 +206,7 @@ impl TableState {
         self.handle(ex, record)
     }
     fn numeric(&self, ex: &mut Execution, arg: Option<&Arg>, insert: bool) -> CallResult<usize> {
-        let n = arg_i64_cached(ex, arg, 0)?;
+        let n = arg_i64_or_mismatch(ex, arg, 0, 1)?;
         usize::try_from(n)
             .ok()
             .filter(|i| *i < self.len() || (insert && *i == self.len()))
@@ -232,6 +235,16 @@ impl TableState {
         }
         self.row_index(ex, value)?
             .ok_or_else(|| value_mismatch(1).into())
+    }
+    fn delete_selector(&self, ex: &mut Execution, value: &Value) -> CallResult<usize> {
+        match value {
+            Value::String(_) | Value::Bool(_) => {
+                let n = index_or_mismatch(ex, value, 2)?;
+                self.selector(ex, &Value::Number(n))
+            }
+            Value::Undefined => Err(type_mismatch(2).into()),
+            _ => self.selector(ex, value),
+        }
     }
     fn add(
         self: &Rc<Self>,
@@ -615,7 +628,12 @@ impl HostObject for ValueTable {
                     None
                 };
                 state.check_revision(rev, schema)?;
-                let i = state.selector(ex, &value)?;
+                let is_delete = offset.is_none();
+                let i = if is_delete {
+                    state.delete_selector(ex, &value)?
+                } else {
+                    state.selector(ex, &value)?
+                };
                 let dest = offset
                     .map(|n| {
                         (i as i64)
@@ -651,6 +669,9 @@ impl HostObject for ValueTable {
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         let Value::Number(n) = key else {
+            if !matches!(key, Value::String(_)) {
+                return Err(super::not_indexed().into());
+            }
             return Err(super::columns::missing_field(ex, key)?.into());
         };
         let i = position(n).ok_or_else(|| HostError::key(msg::INDEX_OFFBOUND))?;

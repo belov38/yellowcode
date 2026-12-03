@@ -291,6 +291,15 @@ pub fn arg_number(ex: &mut Execution, a: Option<&Arg>, _param: usize) -> CallRes
     to_number(ex, &v)
 }
 
+pub fn arg_number_or_mismatch(
+    ex: &mut Execution,
+    a: Option<&Arg>,
+    param: usize,
+) -> CallResult<Number> {
+    let v = arg_value(ex, a)?;
+    to_number(ex, &v).map_err(|_| type_mismatch(param).into())
+}
+
 pub fn arg_date(ex: &mut Execution, a: Option<&Arg>) -> CallResult<BslDate> {
     match arg_value(ex, a)? {
         Value::Date(d) => Ok(d),

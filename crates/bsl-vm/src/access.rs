@@ -25,6 +25,7 @@ const CTOR_MEMBER: &str = "Новый";
 enum Access {
     Get,
     Set,
+    Locate,
 }
 
 impl Execution {
@@ -96,6 +97,20 @@ impl Execution {
         let r = o.set(self, m, v).map(|()| Value::Undefined);
         let shown = self.member_in_variant(obj.type_id(), name, false);
         self.finish(r, CallKind::SetAttr, &shown).map(|_| ())
+    }
+
+    pub fn member_place(&mut self, obj: &Value, name: &str) -> Result<(), Exception> {
+        let o = self.receiver(obj, name)?;
+        self.field(o, obj.type_id(), name, Access::Locate)
+            .map(|_| ())
+    }
+
+    pub fn index_place(&mut self, obj: &Value, key: &Value) -> Result<(), Exception> {
+        let Value::Object(o) = obj else {
+            return Err(self.vm_error(NOT_INDEXED, None));
+        };
+        let r = o.index_check(self, key).map(|()| Value::Undefined);
+        self.finish(r, CallKind::Vm, "").map(|_| ())
     }
 
     pub fn prepare_member_write<T>(

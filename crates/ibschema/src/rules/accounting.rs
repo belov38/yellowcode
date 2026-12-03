@@ -7,7 +7,7 @@ use super::document::table_of;
 use super::exchange;
 use super::fields::{self, RefForm};
 use super::in_object;
-use super::index::{Tok, indexed};
+use super::index::{Tok, add_order, indexed};
 use super::types::{Class, classes as classes_of, logical_types, main_target};
 use super::{Names, TableBuilder, TableRole};
 use crate::error::{Error, Result};
@@ -15,12 +15,26 @@ use crate::logical::{Field, KeyKind, Table, TableKind};
 use crate::names::{Side, StdField, field as f, purpose, role};
 
 fn flagged(c: &Child) -> bool {
-    let set = |name: &str| match c.value(name) {
+    match c.value("AccountingFlag") {
         Some(Value::Text(t)) => !t.is_empty(),
-        Some(Value::Ref(_) | Value::RefList(_)) => !c.refs(name).is_empty(),
+        Some(Value::Ref(_) | Value::RefList(_)) => !c.refs("AccountingFlag").is_empty(),
         _ => false,
-    };
-    set("AccountingFlag") || set("ExtDimensionAccountingFlag")
+    }
+}
+
+fn values_in_main_table(cx: &Ctx) -> bool {
+    let compat = cx.cfg.compatibility_mode().0;
+    compat == 0 || compat >= 80315
+}
+
+fn period_adjustment(b: &mut TableBuilder, cx: &Ctx) {
+    let length = cx.obj.num("PeriodAdjustmentLength", 0);
+    if length > 0 {
+        b.std(
+            StdField::PeriodAdjustment,
+            fields::numeric(f::PERIOD_ADJUSTMENT, length, 0),
+        );
+    }
 }
 
 fn chart<'a>(cx: &Ctx<'a>) -> Result<&'a MdObject> {
@@ -125,12 +139,12 @@ pub(crate) fn chart_of_accounts(cx: &Ctx, names: &mut Names) -> Result<Vec<(Tabl
     b.std(StdField::Kind, fields::numeric(f::KIND, 1, 0));
     b.std(StdField::OffBalance, fields::boolean(f::OFF_BALANCE));
     attributes(&mut b, cx, names, false)?;
+    common_group(&mut b, cx, names)?;
     for fl in flags_of(cx, ChildTag::AccountingFlag) {
         let at = cx.child_name(fl);
         let field = fields::item(cx, fl, &at, false, false, names)?;
         b.item(field, fl.id, at);
     }
-    common_group(&mut b, cx, names)?;
 
     let (par, id) = (F(f::PARENT_ID), F(f::ID));
     let pid = [F(f::PREDEFINED_ID)];
@@ -225,6 +239,7 @@ pub(crate) fn register(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableR
 
     let mut b = table_of(cx, names, purpose::ACC_RG, role::MAIN, KeyKind::Plain)?;
     b.std(StdField::Period, fields::period());
+    period_adjustment(&mut b, cx);
     b.std(StdField::Recorder, fields::recorder(cx, names)?);
     b.std(StdField::LineNo, fields::line_no(None, 9));
     b.std(StdField::Active, fields::active());
@@ -241,10 +256,12 @@ pub(crate) fn register(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableR
         null_all: false,
         sided: &main_sided,
     };
-    item_columns(&mut b, cx, names, &dims, &how)?;
+    let dim_cols = item_columns(&mut b, cx, names, &dims, &how)?;
     item_columns(&mut b, cx, names, &res, &how)?;
     attributes(&mut b, cx, names, false)?;
-    for i in 1..=ed {
+    common_group(&mut b, cx, names)?;
+    let values = if values_in_main_table(cx) { ed } else { 0 };
+    for i in 1..=values {
         let sides: &[(StdField, StdField)] = if corr {
             &[
                 (StdField::ValueDt, StdField::KindDt),
@@ -258,9 +275,9 @@ pub(crate) fn register(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableR
             b.std(*k, kind_field(cx, names, &k.numbered(i), true)?);
         }
     }
-    common_group(&mut b, cx, names)?;
 
-    let key = [p.clone(), rec.clone(), ln.clone()];
+    let pa = F(f::PERIOD_ADJUSTMENT);
+    let key = [p.clone(), pa.clone(), rec.clone(), ln.clone()];
     b.rule(cx, names, "ByPeriod", true, &key, None)?;
     b.rule(
         cx,
@@ -270,19 +287,70 @@ pub(crate) fn register(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableR
         &[rec.clone(), ln.clone()],
         None,
     )?;
-    let account_rules: &[(&str, &str)] = if corr {
+    let mut cols = dim_cols.iter();
+    let mut indexed_cols: Vec<(&Child, Vec<String>)> = Vec::new();
+    for &d in &dims {
+        let n = if main_sided(d) { 2 } else { 1 };
+        let own: Vec<String> = cols.by_ref().take(n).cloned().collect();
+        if add_order(d) {
+            return Err(Error::Unsupported(format!(
+                "{}: the dimension {} is indexed with additional order, not observed for an accounting register",
+                cx.full_name,
+                cx.child_name(d)
+            )));
+        }
+        if indexed(d) {
+            indexed_cols.push((d, own));
+        }
+    }
+    let side_of = |own: &[String], k: usize| -> Vec<String> {
+        own.get(k)
+            .or_else(|| own.first())
+            .into_iter()
+            .cloned()
+            .collect()
+    };
+    let account_rules: &[(&str, &str, usize)] = if corr {
         &[
-            ("ByAccountDt", f::ACCOUNT_DT),
-            ("ByAccountCt", f::ACCOUNT_CT),
+            ("ByAccountDt", f::ACCOUNT_DT, 0),
+            ("ByAccountCt", f::ACCOUNT_CT, 1),
         ]
     } else {
-        &[("ByAccount", f::ACCOUNT)]
+        &[("ByAccount", f::ACCOUNT, 0)]
     };
-    for (name, acc) in account_rules {
-        let toks = [F(acc), p.clone(), rec.clone(), ln.clone()];
+    for (name, acc, side) in account_rules {
+        let keyed: Vec<String> = indexed_cols
+            .iter()
+            .flat_map(|(_, own)| side_of(own, *side))
+            .collect();
+        let toks = [
+            F(acc),
+            Tok::List(keyed),
+            p.clone(),
+            pa.clone(),
+            rec.clone(),
+            ln.clone(),
+        ];
         b.rule(cx, names, name, true, &toks, None)?;
     }
-    let toks = [Tok::Attr, p.clone(), rec, ln];
+    for (d, own) in &indexed_cols {
+        if own.len() == 2 {
+            return Err(Error::Unsupported(format!(
+                "{}: the indexes of the indexed non-balance dimension {} take a number DBNames does not keep",
+                cx.full_name,
+                cx.child_name(d)
+            )));
+        }
+        let toks = [
+            Tok::List(own.clone()),
+            p.clone(),
+            pa.clone(),
+            rec.clone(),
+            ln.clone(),
+        ];
+        b.rule(cx, names, "ByDim{n}", true, &toks, Some(*d))?;
+    }
+    let toks = [Tok::Attr, p.clone(), pa, rec, ln];
     let indexed_items = cx
         .obj
         .attributes()
@@ -418,8 +486,8 @@ fn totals_between_accounts(cx: &Ctx, names: &mut Names) -> Result<(Table, TableR
         sided: &sided,
     };
     item_columns(&mut b, cx, names, &res, &res_cols)?;
-    separators_group(&mut b, cx, names)?;
     splitter(&mut b, cx);
+    separators_group(&mut b, cx, names)?;
     let (p, dt, ct, sp) = (
         F(f::PERIOD),
         F(f::ACCOUNT_DT),
@@ -455,6 +523,7 @@ fn ext_dimension_values(
     )?;
     b.role.query_name = format!("{}.ExtDimensions", cx.full_name);
     b.std(StdField::Period, fields::period());
+    period_adjustment(&mut b, cx);
     b.std(StdField::Recorder, fields::recorder(cx, names)?);
     b.std(StdField::LineNo, fields::line_no(None, 9));
     if cx.corr {
@@ -464,9 +533,10 @@ fn ext_dimension_values(
     b.std(StdField::Value, ed_value_field(cx, f::VALUE, classes)?);
     separators_group(&mut b, cx, names)?;
     let (p, rec, ln) = (F(f::PERIOD), F(f::RECORDER), F(f::LINE_NO));
-    let (kind, corr) = (F(f::KIND), F(f::CORRESPOND));
+    let (kind, corr, pa) = (F(f::KIND), F(f::CORRESPOND), F(f::PERIOD_ADJUSTMENT));
     let toks = [
         p.clone(),
+        pa.clone(),
         rec.clone(),
         ln.clone(),
         kind.clone(),
@@ -475,7 +545,12 @@ fn ext_dimension_values(
     b.rule(cx, names, "ByPeriod", true, &toks, None)?;
     let toks = [rec.clone(), ln.clone(), corr.clone()];
     b.rule(cx, names, "ByRecorder", false, &toks, None)?;
-    let toks = [F(f::VALUE), kind, p, rec, ln, corr];
-    b.rule(cx, names, "ByExtDim", true, &toks, None)?;
+    if values_in_main_table(cx) {
+        let toks = [F(f::VALUE), kind, p, rec, ln, corr, pa];
+        b.rule(cx, names, "ByExtDim", true, &toks, None)?;
+    } else {
+        let toks = [F(f::VALUE), p, pa];
+        b.rule(cx, names, "ByExtDim", false, &toks, None)?;
+    }
     Ok(b.finish())
 }

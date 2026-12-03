@@ -38,6 +38,22 @@ impl TypeResolver for MdResolver<'_> {
     fn resolve(&self, owner: &str, path: &[&str]) -> Option<Resolved> {
         let request = crate::ResolverOwner::parse(owner, path)?;
         let object = self.cfg.find(request.kind, request.name)?;
+        if let ["RegisterRecords", register, field] = path {
+            let mdconf::Value::RefList(refs) = object.prop("RegisterRecords")? else {
+                return None;
+            };
+            let full = refs
+                .iter()
+                .find(|r| r.name.split_once('.').is_some_and(|(_, n)| n == *register))?;
+            let kind = match full.name.split_once('.')?.0 {
+                "AccumulationRegister" => mdconf::MdKind::AccumulationRegister,
+                "InformationRegister" => mdconf::MdKind::InformationRegister,
+                _ => return None,
+            };
+            let r = self.cfg.find(kind, register)?;
+            return crate::resolver::record_set_field(r, field)
+                .map(crate::ResolvedView::into_owned);
+        }
         request
             .resolve_selected(object, path)
             .map(crate::ResolvedView::into_owned)

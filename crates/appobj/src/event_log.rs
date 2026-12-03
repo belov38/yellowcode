@@ -107,27 +107,31 @@ fn write_event(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResul
         Some(_) => false,
         None => return Err(type_mismatch(6).into()),
     };
-    let in_transaction =
-        transactional && crate::txn::CallTxn::of_call(ex).is_some_and(|t| t.active());
+    let token = if transactional {
+        crate::txn::CallTxn::of_call(ex).and_then(|t| t.event_token())
+    } else {
+        None
+    };
     let text = [&event, &comment, &data_presentation]
         .iter()
         .fold(1024u64, |n, s| {
             n.saturating_add((s.len() as u64).saturating_mul(2))
         });
     read_budget::reserve(ex, text)?;
-    let e = new_event(ex, level, event)?;
+    let e = new_event(app, ex, level, event)?;
     app.event_sink().write(evlog::Event {
         comment,
         metadata,
         data,
         data_presentation,
-        txn: in_transaction.then_some(evlog::TxnToken(0)),
+        txn: token,
         ..e
     });
     Ok(Value::Undefined)
 }
 
 pub(crate) fn new_event(
+    app: &Application,
     ex: &mut Execution,
     level: evlog::Level,
     event: String,
@@ -139,16 +143,15 @@ pub(crate) fn new_event(
     let (user, number, computer, app_name) = match call_ctx(ex) {
         Some(c) => {
             let u = c.sess.user();
-            let user = (!u.no_users).then(|| evlog::UserRef {
-                uuid: u.uuid,
-                name: u.name.clone(),
+            let user = Some(if u.no_users {
+                evlog::UserRef::nobody()
+            } else {
+                evlog::UserRef {
+                    uuid: u.uuid,
+                    name: u.name.clone(),
+                }
             });
-            let app_name = match c.sess.app() {
-                crate::session::AppKind::HttpService => "HTTPServiceConnection",
-                crate::session::AppKind::BackgroundJob => "BackgroundJob",
-                crate::session::AppKind::ThinClient => "1CV8C",
-                crate::session::AppKind::Cli => "",
-            };
+            let app_name = crate::log_events::app_name(c.sess.app());
             (
                 user,
                 c.sess.number(),
@@ -173,7 +176,7 @@ pub(crate) fn new_event(
         metadata: evlog::Meta::None,
         data: evlog::data::undefined(),
         data_presentation: String::new(),
-        server: String::new(),
+        server: app.options().server_name.clone(),
         main_port: 0,
         aux_port: 0,
         separators: Vec::new(),
@@ -193,4 +196,72 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
         "WriteLogEvent",
         Arc::new(move |ex, args| write_event(&on_write, ex, args)),
     );
+}
+
+pub(crate) const UNOBSERVED_WRITE: &str = "_$Data$_.NotObserved";
+
+pub(crate) fn data_event(
+    ex: &mut Execution,
+    app: &Application,
+    event: &str,
+    obj: crate::model::ObjId,
+    data: Option<Value>,
+    presentation: Option<String>,
+) -> CallResult<()> {
+    let def = app.model().obj(obj);
+    let metadata = evlog::Meta::One(evlog::MetaRef {
+        uuid: def.md,
+        name: format!("{}.{}", def.kind.name(Lang::Ru), def.name),
+    });
+    let (node, presentation) = match &data {
+        Some(v) => (
+            crate::event_log_read::data_node(app, v)?,
+            match presentation {
+                Some(p) => p,
+                None => ex.present(v)?.to_string_lossy(),
+            },
+        ),
+        None => (evlog::data::undefined(), String::new()),
+    };
+    let token = crate::txn::CallTxn::of_call(ex).and_then(|t| t.log_token());
+    let e = new_event(app, ex, evlog::Level::Information, event.to_string())?;
+    app.event_sink().write(evlog::Event {
+        metadata,
+        data: node,
+        data_presentation: presentation,
+        txn: token,
+        ..e
+    });
+    Ok(())
+}
+
+pub(crate) fn object_written(
+    ex: &mut Execution,
+    app: &Application,
+    obj: crate::model::ObjId,
+    r: Option<crate::values::refs::RefValue>,
+    presentation: String,
+    is_new: bool,
+    op: Option<crate::write_hooks::DocWrite>,
+) -> CallResult<()> {
+    use crate::write_hooks::DocWrite;
+    let data = match r {
+        Some(r) => Some(crate::values::refs::ref_value(app, r)?),
+        None => None,
+    };
+    let written = if is_new {
+        "_$Data$_.New"
+    } else {
+        "_$Data$_.Update"
+    };
+    let names: &[&str] = match op {
+        None | Some(DocWrite::Write) => &[written],
+        Some(DocWrite::Post) => &[written, "_$Data$_.Post"],
+        Some(DocWrite::Unpost) => &["_$Data$_.Update", "_$Data$_.Unpost"],
+        Some(DocWrite::Mark(_)) => &["_$Data$_.MarkDocument"],
+    };
+    for name in names {
+        data_event(ex, app, name, obj, data.clone(), Some(presentation.clone()))?;
+    }
+    Ok(())
 }

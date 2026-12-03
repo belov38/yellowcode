@@ -2,7 +2,9 @@ mod cache;
 mod result;
 
 use super::{enum_arg, reserve_units, str_value};
-use crate::bind::{arg_bool, arg_i64, arg_str, global, is_given, key_error, value_mismatch};
+use crate::bind::{
+    arg_bool, arg_i64, arg_value, global, is_given, key_error, type_mismatch, value_mismatch,
+};
 use crate::collections::new_array;
 use bsl_prim::Str;
 use bsl_vm::{Arg, CallError, CallResult, Execution, Registry, Value};
@@ -142,8 +144,8 @@ fn input(ex: &mut Execution, regex: &mut Regex, text: &Str, pattern: &Str) -> Ca
 }
 
 fn like(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let text = arg_str(ex, args.first())?;
-    let pattern = arg_str(ex, args.get(1))?;
+    let text = strict_str(ex, args.first(), 1)?;
+    let pattern = strict_str(ex, args.get(1), 2)?;
     let flags = flags(ex, args, 2)?;
     if pattern.is_empty() {
         return Ok(Value::Bool(text.is_empty()));
@@ -163,8 +165,8 @@ fn like(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
 }
 
 fn find(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let text = arg_str(ex, args.first())?;
-    let pattern = arg_str(ex, args.get(1))?;
+    let text = strict_str(ex, args.first(), 1)?;
+    let pattern = strict_str(ex, args.get(1), 2)?;
     let reverse = enum_arg(ex, args.get(2), "НаправлениеПоиска", 3)? == Some("СКонца");
     let start = if is_given(args.get(3)) {
         let start = arg_i64(ex, args.get(3), 4)?;
@@ -234,8 +236,8 @@ fn find(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
 }
 
 fn find_all(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let text = arg_str(ex, args.first())?;
-    let pattern = arg_str(ex, args.get(1))?;
+    let text = strict_str(ex, args.first(), 1)?;
+    let pattern = strict_str(ex, args.get(1), 2)?;
     let flags = flags(ex, args, 2)?;
     let mut values = Vec::new();
     if pattern.is_empty() {
@@ -268,9 +270,9 @@ fn find_all(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
 }
 
 fn replace(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let text = arg_str(ex, args.first())?;
-    let pattern = arg_str(ex, args.get(1))?;
-    let replacement = arg_str(ex, args.get(2))?;
+    let text = strict_str(ex, args.first(), 1)?;
+    let pattern = strict_str(ex, args.get(1), 2)?;
+    let replacement = strict_str(ex, args.get(2), 3)?;
     let flags = flags(ex, args, 3)?;
     if pattern.is_empty() {
         let length = text.len().saturating_add(
@@ -315,4 +317,11 @@ fn replace(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     replacement_cancel(ex)?;
     output.truncate(written);
     Ok(str_value(output))
+}
+
+fn strict_str(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<Str> {
+    match arg_value(ex, a)? {
+        Value::String(s) => Ok(s),
+        _ => Err(type_mismatch(param).into()),
+    }
 }

@@ -75,6 +75,7 @@ pub(crate) struct Bridge {
     items: items::ItemsHost,
     ui: ui::Ui,
     main_closed: bool,
+    pub(crate) owner_lost: bool,
 }
 
 pub(crate) type Pending = Vec<(String, Value)>;
@@ -255,7 +256,7 @@ fn compile_form(
         extension: None,
     };
     let src = text.strip_prefix('\u{feff}').unwrap_or(text);
-    bsl_compiler::compile(&SourceText::from_str(module, src), &o).map_err(|e| {
+    bsl_compiler::compile(&SourceText::from_module_str(module, src), &o).map_err(|e| {
         (
             format!(
                 "the client module of the form does not compile: {}",
@@ -425,6 +426,7 @@ pub(crate) type ServerReuse = Vec<(String, String, Vec<Value>, Option<Value>)>;
 
 #[derive(Default)]
 pub(crate) struct ClientState {
+    pub(crate) text_left: bool,
     start: StartMode,
     code: Option<Rc<Code>>,
     app: Option<bsl_vm::ModuleInstanceRef>,
@@ -436,6 +438,9 @@ pub(crate) struct ClientState {
     app_title: String,
     planners: Vec<((String, usize), String)>,
     clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
+    pub(crate) keep_opened: bool,
+    pub(crate) kept: Vec<Live>,
+    owned: Vec<String>,
 }
 
 struct ClientEnv {
@@ -556,7 +561,11 @@ fn compile_application(
         app: names,
         extension: None,
     };
-    bsl_compiler::compile(&SourceText::from_str(names::APPLICATION_MODULE, text), &o).map_err(|e| {
+    bsl_compiler::compile(
+        &SourceText::from_module_str(names::APPLICATION_MODULE, text),
+        &o,
+    )
+    .map_err(|e| {
         (
             format!(
                 "the application module does not compile: {}",
@@ -744,6 +753,7 @@ fn exec_handler(
             return (session, run, refused(text, line), initial);
         }
     }
+    let owner_lost = state.owned.iter().any(|id| id == run.instance_id());
     let bridge: Shared = Rc::new(RefCell::new(Bridge {
         session,
         run,
@@ -760,6 +770,7 @@ fn exec_handler(
             ..ui::Ui::default()
         },
         main_closed: false,
+        owner_lost,
     }));
     let own = bsl_testhost::StandEnv::bench_default().with_time_zone(&ui::client_time_zone());
     let env: Arc<dyn bsl_vm::SessionEnv> = match &state.clock {
@@ -769,6 +780,7 @@ fn exec_handler(
         }),
         None => Arc::new(own),
     };
+    let mut windowed: Vec<(bool, bool)> = Vec::new();
     let result = {
         let mut ex = rt.execution(
             env,
@@ -898,6 +910,17 @@ fn exec_handler(
             state.compiled = d.compiled;
             state.app_title = d.app_title;
             state.planners = d.planners;
+            windowed = d
+                .ui_forms
+                .iter()
+                .map(|f| {
+                    (
+                        matches!(f.on_close, bsl_vm::Value::Undefined)
+                            && matches!(f.mode, bsl_vm::Value::Undefined),
+                        !matches!(f.owner, bsl_vm::Value::Undefined),
+                    )
+                })
+                .collect();
         }
         r
     };
@@ -910,7 +933,45 @@ fn exec_handler(
     dialogs.answers = std::mem::take(&mut b.ui.answers);
     dialogs.taken = b.ui.taken;
     let opened = std::mem::take(&mut b.ui.forms);
-    for (i, f) in opened.iter().enumerate() {
+    let left = |i: usize, f: &ui::Opened| {
+        let own_window = windowed.get(i).is_some_and(|w| w.0);
+        (f.open && !f.closed, own_window)
+    };
+    let mut keep = state.keep_opened && result.is_ok() && b.stop.is_none();
+    if keep
+        && let Some(f) = opened
+            .iter()
+            .enumerate()
+            .find(|(i, f)| left(*i, f) == (true, false))
+            .map(|(_, f)| f)
+    {
+        b.stop = Some(Stop::Refused {
+            text: format!(
+                "{}: a form the code opened with a callback of its close or a mode of its window and left open is \
+                 not kept as a window (not observed on 1C)",
+                f.name
+            ),
+            module: None,
+            line: None,
+        });
+        keep = false;
+    }
+    let mut closing = Vec::new();
+    for (i, f) in opened.into_iter().enumerate() {
+        if keep && left(i, &f) == (true, true) {
+            if windowed.get(i).is_some_and(|w| w.1) {
+                state.owned.push(f.run.instance_id().to_string());
+            }
+            let modified = f.run.view().modified;
+            state.kept.push(Live {
+                run: f.run,
+                pending: f.pending,
+                shown: true,
+                failed: None,
+                modified,
+            });
+            continue;
+        }
         if !f.closed {
             b.events.push(ClientEvent::Form {
                 what: if f.open { "left open" } else { "not shown" }.to_string(),
@@ -919,10 +980,9 @@ fn exec_handler(
                 detail: None,
             });
         }
+        closing.push(f.run);
     }
-    let views = b
-        .session
-        .forms_close(opened.into_iter().map(|f| f.run).collect());
+    let views = b.session.forms_close(closing);
     let outcome = outcome_of(result, b.stop.clone(), &b.ui.unsupported);
     let mut pending_set: Vec<SetValue> = b
         .pending
@@ -1381,6 +1441,31 @@ pub(crate) fn command_live(
             return (session, live, Err(e.to_string()));
         }
     };
+    if run.modifies_data(name) {
+        let referenced = run.main_reference().is_some_and(|r| !r.is_empty());
+        let untouched =
+            !modified && pending.is_empty() && run.view().calls.iter().all(|c| c.set.is_empty());
+        let locked = if !referenced {
+            Ok(())
+        } else if untouched {
+            session.form_lock(&mut run).map_err(|e| e.to_string())
+        } else {
+            Err(format!(
+                "{name}: the lock of the object of a form changed before a command that modifies its data is not implemented in the replica"
+            ))
+        };
+        if let Err(e) = locked {
+            let live = Live {
+                run,
+                pending,
+                shown,
+                failed,
+                modified,
+            };
+            return (session, live, Err(e));
+        }
+        run.view_mut().modified = true;
+    }
     let result = match plan {
         Plan::Server {
             method,
@@ -1433,6 +1518,9 @@ pub(crate) fn command_live(
             );
             (session, run) = (s, r);
             pending = left;
+            for kept in &mut state.kept {
+                observe_items(&mut session, &mut kept.run, opts.observe);
+            }
             let out = outcome_refusal(&ran.outcome);
             let v = run.view_mut();
             v.clients.push(ran);
@@ -1465,6 +1553,98 @@ pub enum FieldChange {
     Value(onec_client::Value),
 }
 
+enum Searched {
+    Taken(onec_client::Value),
+    Left,
+}
+
+fn search_text(
+    session: &mut Session,
+    run: &FormRun,
+    item: &str,
+    change: &FieldChange,
+) -> Result<Option<Searched>, String> {
+    let FieldChange::Text(text) = change else {
+        return Ok(None);
+    };
+    let view = run.snapshot();
+    let Some(it) = view.item_states.iter().find(|i| i.name == item) else {
+        return Ok(None);
+    };
+    let Some(data) = it.data_path.clone() else {
+        return Ok(None);
+    };
+    let Some(ty) = run.catalog_ref_type(&data) else {
+        return Ok(None);
+    };
+    let typed = run.typed(&onec_client::Assign {
+        name: data,
+        input: onec_client::Input::Text(text.clone()),
+    });
+    if typed.is_ok() {
+        return Ok(None);
+    }
+    let hits = session
+        .choice_by_string(&ty, it.choice_folders, text)
+        .map_err(|e| format!("the choice data of {item}: {e}"))?;
+    Ok(Some(match hits.as_slice() {
+        [one] => Searched::Taken(one.value.clone()),
+        _ => Searched::Left,
+    }))
+}
+
+pub(crate) fn pick_live(
+    mut session: Session,
+    mut live: Live,
+    item: &str,
+    text: &str,
+    choice: &str,
+    left: &mut bool,
+) -> (Session, Live, Result<(), String>) {
+    let id = live
+        .run
+        .snapshot()
+        .item_states
+        .iter()
+        .find(|i| i.name == item)
+        .map(|i| i.id);
+    if let Some(id) = id {
+        live.run.current_mut().item = Some(id);
+    }
+    let r = (|| {
+        let view = live.run.snapshot();
+        let it = view
+            .item_states
+            .iter()
+            .find(|i| i.name == item)
+            .ok_or_else(|| format!("no item {item}"))?;
+        let ty = it
+            .data_path
+            .as_deref()
+            .and_then(|d| live.run.catalog_ref_type(d))
+            .ok_or_else(|| {
+                format!(
+                    "pick in {item}: not a field of one reference to a catalog (not implemented)"
+                )
+            })?;
+        let hits = session
+            .choice_by_string(&ty, it.choice_folders, text)
+            .map_err(|e| format!("the choice data of {item}: {e}"))?;
+        *left = hits.len() != 1;
+        if hits
+            .iter()
+            .any(|h| onec_client::choice::plain(&h.markup) == choice)
+        {
+            Err(format!(
+                "pick in {item}: the choice of a value of the list is not implemented in the replica"
+            ))
+        } else {
+            Err("В элементе управления отсутствует указанное значение.".to_string())
+        }
+    })();
+    (session, live, r)
+}
+
 pub(crate) fn change_live(
     mut session: Session,
     live: Live,
@@ -1480,8 +1660,35 @@ pub(crate) fn change_live(
         failed,
         mut modified,
     } = live;
-    let target = field_target(&run, &pending, item, change);
+    let found;
+    let given = match search_text(&mut session, &run, item, change) {
+        Ok(None) => Ok(change),
+        Ok(Some(Searched::Taken(v))) => {
+            found = FieldChange::Value(v);
+            Ok(&found)
+        }
+        Ok(Some(Searched::Left)) => Err(None),
+        Err(e) => Err(Some(e)),
+    };
+    let left = matches!(given, Err(None));
+    let target = match given {
+        Ok(c) => field_target(&run, &pending, item, c),
+        Err(e) => Err(e.unwrap_or_default()),
+    };
     let result = match target {
+        Err(_) if left => {
+            state.text_left = true;
+            let id = run
+                .snapshot()
+                .item_states
+                .iter()
+                .find(|i| i.name == item)
+                .map(|i| i.id);
+            if let Some(id) = id {
+                run.current_mut().item = Some(id);
+            }
+            Ok(())
+        }
         Err(e) => Err(e),
         Ok((id, path, value)) => {
             if marks_modified(&run, &path) {
@@ -1959,6 +2166,92 @@ pub(crate) fn write_live(
         },
         result,
     )
+}
+
+pub(crate) fn reread_live(mut session: Session, live: Live) -> (Session, Live, Result<(), String>) {
+    let Live {
+        mut run,
+        mut pending,
+        shown,
+        failed,
+        mut modified,
+    } = live;
+    let change = with_pending(&run, &pending, &ObjectChange::default());
+    let result = match session.form_read_call(&mut run, &change) {
+        Ok(at) => {
+            pending.clear();
+            run.view_mut().runs.push(Ran::Call(at));
+            match run.view().calls.get(at).map(|c| &c.outcome) {
+                Some(CallOutcome::Done { .. }) => {
+                    modified = false;
+                    run.view_mut().modified = false;
+                    Ok(())
+                }
+                Some(CallOutcome::Failed { text, .. }) => Err(text.clone()),
+                Some(CallOutcome::Unknown(t)) => Err(t.clone()),
+                None => Err("the call is not recorded".into()),
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    (
+        session,
+        Live {
+            run,
+            pending,
+            shown,
+            failed,
+            modified,
+        },
+        result,
+    )
+}
+
+pub(crate) fn mark_now_live(
+    mut session: Session,
+    live: Live,
+    out: &mut Option<(bool, String)>,
+) -> (Session, Live, Result<(), String>) {
+    let Some(r) = live.run.main_reference().filter(|r| !r.is_empty()) else {
+        return (
+            session,
+            live,
+            Err("the form has no reference of an object (a new object is not marked)".into()),
+        );
+    };
+    let result = session
+        .deletion_mark(&r)
+        .and_then(|m| Ok((m, session.presentations(std::slice::from_ref(&r))?)))
+        .map_err(|e| e.to_string())
+        .and_then(|(m, p)| match p.get(&r) {
+            Some(onec_client::refs::Presentation::Valid(t)) => {
+                *out = Some((m, t.clone()));
+                Ok(())
+            }
+            other => Err(format!(
+                "no presentation of the object of the form: {other:?}"
+            )),
+        });
+    (session, live, result)
+}
+
+pub(crate) fn set_mark_live(
+    mut session: Session,
+    live: Live,
+    new: bool,
+) -> (Session, Live, Result<(), String>) {
+    let Some(r) = live.run.main_reference().filter(|r| !r.is_empty()) else {
+        return (
+            session,
+            live,
+            Err("the form has no reference of an object (a new object is not marked)".into()),
+        );
+    };
+    match session.set_deletion_mark(&r, new) {
+        Ok(Ok(_link)) => reread_live(session, live),
+        Ok(Err(text)) => (session, live, Err(text)),
+        Err(e) => (session, live, Err(e.to_string())),
+    }
 }
 
 fn observe_items(session: &mut Session, run: &mut onec_client::FormRun, observe: bool) {

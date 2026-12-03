@@ -114,6 +114,10 @@ pub trait HostObject: Any {
         Err(HostError::key(NOT_INDEXED).raw().into())
     }
 
+    fn index_check(&self, _ex: &mut Execution, _key: &Value) -> CallResult<()> {
+        Ok(())
+    }
+
     fn index_set(&self, _ex: &mut Execution, _key: &Value, _v: Value) -> CallResult<()> {
         Err(HostError::key(NOT_INDEXED).raw().into())
     }

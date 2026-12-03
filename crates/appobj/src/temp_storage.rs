@@ -94,9 +94,19 @@ pub(crate) struct CallTemp {
 pub(crate) fn end_call(call: CallTemp, sess: &mut SessionState) {
     for (key, (owner, value)) in call.live {
         let Some(owner) = owner else { continue };
-        if let Some(shared) = SharedValue::from_value(&value) {
-            sess.temp.owned.insert(key, (owner, shared));
-        }
+        let shared = SharedValue::from_value(&value)
+            .unwrap_or_else(|| SharedValue::Object(std::sync::Arc::new(Untransferred)));
+        sess.temp.owned.insert(key, (owner, shared));
+    }
+}
+
+struct Untransferred;
+
+impl bsl_vm::SharedObject for Untransferred {
+    fn to_value(&self, ex: &mut Execution) -> Result<Value, bsl_vm::Exception> {
+        Err(ex.error(refusal(
+            "ПолучитьИзВременногоХранилища: объект без передачи между вызовами",
+        )))
     }
 }
 
@@ -192,9 +202,6 @@ fn put(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             None => return Err(refusal(&format!("{M}: тип адреса")).into()),
         },
     };
-    if owner.is_some() && SharedValue::from_value_in(ex, &data)?.is_none() {
-        return Err(refusal(&format!("{M}: значение без формы передачи между вызовами")).into());
-    }
     let c = call_temp(ex)?;
     c.sess.temp.owned.remove(&key);
     c.temp.live.insert(key, (owner, data));

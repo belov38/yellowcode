@@ -565,7 +565,22 @@ impl<'t> Parser<'t> {
     }
 
     fn path_expr(&mut self) -> PResult<Expr> {
-        let path = self.path()?;
+        let mut parts = crate::resource::list(self.memory, [self.word_ident()?])?;
+        while self.at_punct(Punct::Dot) && matches!(self.nth(1).kind, TokKind::Word { .. }) {
+            if self.nth(1).span.start != self.tok().span.end {
+                self.bump()?;
+                self.expect_punct(Punct::LParen)?;
+            }
+            self.bump()?;
+            crate::resource::push(self.memory, &mut parts, self.word_ident()?)?;
+        }
+        if self.at_punct(Punct::Dot)
+            && matches!(self.nth(1).kind, TokKind::Error(_))
+            && self.nth(1).span.text(self.text).starts_with('[')
+        {
+            self.bump()?;
+        }
+        let path = Path { parts };
         let span = path.span();
         Ok(Expr {
             kind: ExprKind::Path(path),

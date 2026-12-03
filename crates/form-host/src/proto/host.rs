@@ -229,7 +229,7 @@ impl FormSession {
                 let r = if cmd == "call" {
                     super::call::call(app, ex, o, &mut counters, body)
                 } else {
-                    super::call::call_without_context(ex, o, body)
+                    super::call::call_without_context(app, ex, o, body)
                 };
                 o.counters = counters;
                 self.keep_messages(app, exs);

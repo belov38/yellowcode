@@ -4,6 +4,7 @@ use bsl_vm::{Arg, CallResult, Execution, HostError, TypeId, Value};
 use std::rc::Rc;
 
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+const V8UI: &str = "http://v8.1c.ru/8.1/data/ui";
 const XS: &str = "http://www.w3.org/2001/XMLSchema";
 const DCSCOR: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
 const V8: &str = "http://v8.1c.ru/8.1/data/core";
@@ -199,6 +200,34 @@ const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
         "DataCompositionGroup",
     ),
     (
+        "DataCompositionSettings",
+        "item",
+        "StructureItemChart",
+        "Structure",
+        "DataCompositionChart",
+    ),
+    (
+        "DataCompositionGroup",
+        "item",
+        "StructureItemChart",
+        "Structure",
+        "DataCompositionChart",
+    ),
+    (
+        "DataCompositionChart",
+        "point",
+        "",
+        "Points",
+        "DataCompositionChartGroup",
+    ),
+    (
+        "DataCompositionChart",
+        "series",
+        "",
+        "Series",
+        "DataCompositionChartGroup",
+    ),
+    (
         "DataCompositionGroupFields",
         "item",
         "GroupItemField",
@@ -223,12 +252,15 @@ const RENAMES: &[(&str, &str, &str)] = &[
         "Fields",
     ),
     ("DataCompositionGroup", "groupItems", "GroupFields"),
+    ("DataCompositionChartGroup", "groupItems", "GroupFields"),
     ("*", "periodAdditionType", "AdditionType"),
     ("*", "periodAdditionBegin", "BeginOfPeriod"),
     ("*", "periodAdditionEnd", "EndOfPeriod"),
     ("*", "autoFillFields", "AutoFillAvailableFields"),
     ("*", "availableAsField", "IncludeInAvailableFields"),
 ];
+
+pub(crate) const SKIPPED: &str = "\u{0}skipped structure items";
 
 fn fail(what: &str) -> bsl_vm::CallError {
     HostError::not_implemented("СхемаКомпоновкиДанных", what).into()
@@ -325,6 +357,10 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
         (XS, "boolean") => Ok(Value::Bool(text == "true")),
         (XS, "decimal") => Ok(bsl_stdlib::from_xml_string(ex, TypeId::NUMBER, &text)?),
         (XS, "dateTime") => Ok(bsl_stdlib::from_xml_string(ex, TypeId::DATE, &text)?),
+        (V8UI, "ChartType") => Ok(platform_catalog::catalog()
+            .find_type("ChartType")
+            .and_then(|t| bsl_stdlib::enums::enum_value(t, &text))
+            .unwrap_or(Value::Undefined)),
         _ => Ok(el.object_value(ex).unwrap_or(Value::Undefined)),
     }
 }
@@ -458,6 +494,18 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                 item.assign("Use", Value::Bool(true));
                 read_into(ex, c, &item)?;
             }
+            continue;
+        }
+        if name == "item" && xsi.starts_with("StructureItem") {
+            let mut v = match node.prop_value(SKIPPED) {
+                Some(Value::String(s)) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            if !v.is_empty() {
+                v.push_str(", ");
+            }
+            v.push_str(xsi);
+            node.assign(SKIPPED, Value::from(v.as_str()));
             continue;
         }
         let Some(en) = prop_name_of(key, name) else {

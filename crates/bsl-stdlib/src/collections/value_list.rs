@@ -4,7 +4,7 @@ use super::{
 };
 use crate::bind::{is_given, msg, to_number, type_mismatch, value_mismatch};
 use crate::typedesc::{AllowedLength, TypeDescription, cast_value, idx, new_type_description};
-use bsl_prim::Str;
+use bsl_prim::{Number, Str};
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, TypeId, Value,
 };
@@ -15,6 +15,18 @@ use std::{
 };
 
 type Policy = Rc<RefCell<Option<TypeDescription>>>;
+
+#[derive(Clone)]
+pub struct ValueListChoice(pub ChoiceFn);
+
+pub type ChoiceFn =
+    std::sync::Arc<dyn Fn(&mut Execution, ChoiceRequest<'_>) -> CallResult<Value> + Send + Sync>;
+
+pub struct ChoiceRequest<'a> {
+    pub method: &'static str,
+    pub args: &'a mut [Arg],
+    pub items: Vec<(Value, Str)>,
+}
 
 fn retained_policy(
     policy: &Policy,
@@ -351,6 +363,34 @@ pub(super) fn arg_i64_cached(ex: &mut Execution, arg: Option<&Arg>, live: u64) -
         ex.reserve(live.saturating_add(bytes))?;
     }
     Ok(to_number(ex, &value)?.trunc_to_i64_saturating())
+}
+pub(super) fn arg_i64_or_mismatch(
+    ex: &mut Execution,
+    arg: Option<&Arg>,
+    live: u64,
+    param: usize,
+) -> CallResult<i64> {
+    let value = arg_value_cached(ex, arg, live)?;
+    if let Value::Number(n) = value {
+        return Ok(n.trunc_to_i64_saturating());
+    }
+    if let Value::String(s) = &value {
+        let bytes = text_conversion_bytes(ex, s, 1, true)?;
+        ex.reserve(live.saturating_add(bytes))?;
+    }
+    let n = to_number(ex, &value).map_err(|_| type_mismatch(param))?;
+    Ok(n.trunc_to_i64_saturating())
+}
+pub(super) fn index_or_mismatch(
+    ex: &mut Execution,
+    value: &Value,
+    param: usize,
+) -> CallResult<Number> {
+    if let Value::String(s) = value {
+        let bytes = text_conversion_bytes(ex, s, 1, true)?;
+        ex.reserve(bytes)?;
+    }
+    Ok(to_number(ex, value).map_err(|_| type_mismatch(param))?)
 }
 fn guarded_present(ex: &mut Execution, value: &Value, live: u64) -> Result<Str, Exception> {
     crate::present::present_for_collection(
@@ -799,7 +839,11 @@ impl ValueList {
         let (presentation, presentation_bytes) = arg_presentation(ex, args.get(1), live)?;
         live = live.saturating_add(presentation_bytes);
         let check = if is_given(args.get(2)) {
-            arg_bool_cached(ex, args.get(2), live)?
+            match arg_value_cached(ex, args.get(2), live)? {
+                Value::Bool(b) => b,
+                Value::Number(n) => !n.is_zero(),
+                _ => return Err(type_mismatch(if insert { 4 } else { 3 }).into()),
+            }
         } else {
             false
         };
@@ -1228,7 +1272,10 @@ impl HostObject for ValueList {
                     release(old.into_iter().map(|item| Value::Object(item)).collect());
                 }
                 Some("Delete") => {
-                    let v = arg_value(ex, args.first())?;
+                    let mut v = arg_value(ex, args.first())?;
+                    if matches!(v, Value::String(_) | Value::Bool(_)) {
+                        v = Value::Number(index_or_mismatch(ex, &v, 1)?);
+                    }
                     let i = self.selector(ex, &v)?;
                     ex.charge((self.len() - i) as u64)?;
                     let old = self.items.borrow_mut().remove(i);
@@ -1237,7 +1284,7 @@ impl HostObject for ValueList {
                 }
                 Some("Move") => {
                     let v = arg_value(ex, args.first())?;
-                    let offset = arg_i64_cached(ex, args.get(1), scalar_clone_bytes(&v))?;
+                    let offset = arg_i64_or_mismatch(ex, args.get(1), scalar_clone_bytes(&v), 2)?;
                     let i = self.selector(ex, &v)?;
                     let dest = (i as i64)
                         .checked_add(offset)
@@ -1285,6 +1332,45 @@ impl HostObject for ValueList {
                 Some("Copy") => return self.copy(ex),
                 Some("SortByValue") => self.sort(ex, args, false)?,
                 Some("SortByPresentation") => self.sort(ex, args, true)?,
+                Some(name @ ("ChooseItem" | "ChooseItemAsync" | "ShowChooseItem")) => {
+                    let Some(choice) = ex.registry_data::<ValueListChoice>() else {
+                        return Err(not_implemented(idx("ValueList"), m).into());
+                    };
+                    let method = match name {
+                        "ChooseItem" => "ВыбратьЭлемент",
+                        "ChooseItemAsync" => "ВыбратьЭлементАсинх",
+                        _ => "ПоказатьВыборЭлемента",
+                    };
+                    let snapshot = self.snapshot(ex)?;
+                    let mut items = vec_with_capacity(ex, snapshot.len() as u64)?;
+                    let mut live = (snapshot.len() as u64).saturating_mul(
+                        (std::mem::size_of::<(Value, Str)>()
+                            + std::mem::size_of::<Rc<ValueListItem>>())
+                            as u64,
+                    );
+                    ex.reserve(live)?;
+                    for item in snapshot {
+                        let (value, presentation) = {
+                            let data = item.data.borrow();
+                            ex.reserve(live.saturating_add(scalar_clone_bytes(&data.value)))?;
+                            (clone_value(ex, &data.value)?, data.presentation.clone())
+                        };
+                        let text = item_text(ex, &value, &presentation, live)?;
+                        if presentation.is_empty() {
+                            live = live.saturating_add((text.len() as u64).saturating_mul(2));
+                            ex.reserve(live)?;
+                        }
+                        items.push((Value::Object(item), text));
+                    }
+                    return (choice.0)(
+                        ex,
+                        ChoiceRequest {
+                            method,
+                            args,
+                            items,
+                        },
+                    );
+                }
                 _ => return Err(not_implemented(idx("ValueList"), m).into()),
             }
             Ok(Value::Undefined)
@@ -1292,6 +1378,9 @@ impl HostObject for ValueList {
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         let Value::Number(n) = key else {
+            if !matches!(key, Value::String(_)) {
+                return Err(super::not_indexed().into());
+            }
             let text = guarded_present(ex, key, 0)?;
             let len = text.len() as u64;
             ex.charge(len / 32 + 1)?;
@@ -1308,7 +1397,10 @@ impl HostObject for ValueList {
             None => Err(HostError::key(msg::INDEX_OFFBOUND).into()),
         }
     }
-    fn index_set(&self, _: &mut Execution, _: &Value, _: Value) -> CallResult<()> {
+    fn index_set(&self, ex: &mut Execution, key: &Value, _: Value) -> CallResult<()> {
+        if !matches!(key, Value::Number(_)) {
+            return self.index_get(ex, key).map(|_| ());
+        }
         Err(HostError::key(msg::INDEXED_READONLY).into())
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {

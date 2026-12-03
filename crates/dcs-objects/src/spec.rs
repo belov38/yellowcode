@@ -180,6 +180,9 @@ pub(crate) const OUTPUT_PARAMS: &[&str] = &[
     "АвтоКомпоновкаРезультатаПриИзмененииНастроек",
 ];
 
+pub(crate) const CHART_OUTPUT_PARAMS: &[&str] = &["ТипДиаграммы", "ВыводитьЗаголовок", "Заголовок"];
+pub(crate) const CHART_GROUP_OUTPUT_PARAMS: &[&str] = &["КоличествоЗаписей", "ПроцентЗаписей"];
+
 static SPECS: &[Spec] = &[
     obj(
         "DataCompositionSettings",
@@ -458,7 +461,7 @@ static SPECS: &[Spec] = &[
         ],
         ..coll(
             "DataCompositionSettingStructureItemCollection",
-            &["DataCompositionGroup"],
+            &["DataCompositionGroup", "DataCompositionChart"],
             None,
         )
     },
@@ -518,13 +521,117 @@ static SPECS: &[Spec] = &[
         "DataCompositionAutoGroupField",
         &[p("Use", Init::Bool(true))],
     ),
+    elem(
+        "DataCompositionChart",
+        &[
+            p("Use", Init::Bool(true)),
+            p("Name", Init::Str("")),
+            p("ID", Init::Str("")),
+            p("UserSettingID", Init::Str("")),
+            p("UserSettingPresentation", Init::Str("")),
+            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            p(
+                "Points",
+                Init::Child("DataCompositionChartStructureItemCollection"),
+            ),
+            p(
+                "Series",
+                Init::Child("DataCompositionChartStructureItemCollection"),
+            ),
+            p("Selection", Init::Child("DataCompositionSelectedFields")),
+            p(
+                "ConditionalAppearance",
+                Init::Child("DataCompositionConditionalAppearance"),
+            ),
+            p(
+                "OutputParameters",
+                Init::Child("DataCompositionChartOutputParameterValues"),
+            ),
+        ],
+    ),
     Spec {
-        methods: &["LoadSettings", "GetSettings"],
-        ..obj(
-            "DataCompositionSettingsComposer",
-            &[p("Settings", Init::Child("DataCompositionSettings"))],
+        props: &[
+            p("UserSettingID", Init::Str("")),
+            p("UserSettingPresentation", Init::Str("")),
+            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+        ],
+        ..coll(
+            "DataCompositionChartStructureItemCollection",
+            &["DataCompositionChartGroup"],
+            Some("DataCompositionChartGroup"),
         )
     },
+    elem(
+        "DataCompositionChartGroup",
+        &[
+            p("Use", Init::Bool(true)),
+            p("Name", Init::Str("")),
+            p("ID", Init::Str("")),
+            p("UserSettingID", Init::Str("")),
+            p("UserSettingPresentation", Init::Str("")),
+            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            p(
+                "State",
+                Init::Enum("DataCompositionSettingsItemState", "Enabled"),
+            ),
+            p("GroupFields", Init::Child("DataCompositionGroupFields")),
+            p("Filter", Init::Child("DataCompositionFilter")),
+            p("Order", Init::Child("DataCompositionOrder")),
+            p("Selection", Init::Child("DataCompositionSelectedFields")),
+            p(
+                "ConditionalAppearance",
+                Init::Child("DataCompositionConditionalAppearance"),
+            ),
+            p(
+                "OutputParameters",
+                Init::Child("DataCompositionChartGroupOutputParameterValues"),
+            ),
+            p(
+                "Structure",
+                Init::Child("DataCompositionChartStructureItemCollection"),
+            ),
+        ],
+    ),
+    Spec {
+        methods: PARAM_METHODS,
+        predefined: CHART_OUTPUT_PARAMS,
+        ..obj(
+            "DataCompositionChartOutputParameterValues",
+            &[p("Items", Init::Child("AppearanceValueCollection"))],
+        )
+    },
+    Spec {
+        methods: PARAM_METHODS,
+        predefined: CHART_GROUP_OUTPUT_PARAMS,
+        ..obj(
+            "DataCompositionChartGroupOutputParameterValues",
+            &[p("Items", Init::Child("AppearanceValueCollection"))],
+        )
+    },
+    Spec {
+        methods: &[
+            "LoadSettings",
+            "GetSettings",
+            "Initialize",
+            "LoadUserSettings",
+        ],
+        ..obj(
+            "DataCompositionSettingsComposer",
+            &[
+                p("Settings", Init::Child("DataCompositionSettings")),
+                p("UserSettings", Init::Child("DataCompositionUserSettings")),
+            ],
+        )
+    },
+    obj(
+        "DataCompositionUserSettings",
+        &[p(
+            "Items",
+            Init::Child("DataCompositionUserSettingsItemCollection"),
+        )],
+    ),
+    coll("DataCompositionUserSettingsItemCollection", &[], None),
+    obj("DataCompositionAvailableSettingsSource", &[]),
     obj(
         "DataCompositionSchema",
         &[

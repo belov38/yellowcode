@@ -157,6 +157,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Lock conflict during the transaction:",
     },
     L5Msg {
+        key: "backend:IDS_DBERROR_RECORDLOCKING",
+        ru: "Не удалось заблокировать запись. Действие (изменение, удаление или блокировка записи) не выполнено.",
+        en: "Cannot lock the record. The operation (adding, deleting, or locking a record) is canceled.",
+    },
+    L5Msg {
         key: "backend:IDS_DBERROR_REFISNOTUNIQUE",
         ru: "Ошибка при попытке вставки записи с неуникальным значением ссылки.",
         en: "Cannot insert a record with a nonunique reference value.",
@@ -195,6 +200,41 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_ERROR_EMPTY_FIELD",
         ru: "Значение поля \"&\" не может быть пустым!",
         en: "\"&\" field value cannot be empty!",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_EMPTY_PERIOD",
+        ru: "Период не может быть пустым!",
+        en: "Period cannot be empty!",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_OBJLOCKED0",
+        ru: "Ошибка блокировки объекта. Объект уже заблокирован:",
+        en: "Object lock error. Object already locked:",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_OBJLOCKED1",
+        ru: "компьютер: ",
+        en: "computer: ",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_OBJLOCKED2",
+        ru: "пользователь: ",
+        en: "user: ",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_OBJLOCKED3",
+        ru: "сеанс: ",
+        en: "session: ",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_OBJLOCKED4",
+        ru: "начат: %s в %s",
+        en: "started: %s at %s",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_OBJLOCKED6",
+        ru: "приложение: ",
+        en: "application:",
     },
     L5Msg {
         key: "backend:IDS_ERR_INVALID_PROPERTY_NAME",
@@ -425,6 +465,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "basic:IDS_DOCUMENT_TABULARPART_TYPE_PRESENT",
         ru: "Документ табличная часть",
         en: "Document Tabular section",
+    },
+    L5Msg {
+        key: "basic:IDS_DOC_POSTING_DISABLED",
+        ru: "Для данного документа возможность проведения отключена.",
+        en: "Posting disabled for this document.",
     },
     L5Msg {
         key: "basic:IDS_ELEMENT_NOT_SELECTED",
@@ -950,7 +995,9 @@ pub mod keys {
     pub const DOCOBJ_CANT_POST_OPERATIONAL: &str = "basic:IDS_DOCOBJERROR_CANTPOSTOPERATIONAL";
     pub const DOCUMENT_NOT_SELECTED: &str = "basic:IDS_DOCUMENT_NOT_SELECTED";
     pub const DOC_DATE_EMPTY: &str = "basic:IDS_DOCOBJERROR_DATEISEMPTY";
+    pub const DOC_POSTING_DISABLED: &str = "basic:IDS_DOC_POSTING_DISABLED";
     pub const ELEMENT_NOT_SELECTED: &str = "basic:IDS_ELEMENT_NOT_SELECTED";
+    pub const EMPTY_PERIOD: &str = "backend:IDS_ERROR_EMPTY_PERIOD";
     pub const ENUMERATED_PROPERTY_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_OBJECTPROPERTY";
     pub const EVENTLOG_COLUMN_NAME: &str = "backend:IDS_CONTEXT_EVENTLOG_COLUMNNAME_ERROR";
     pub const FIELD_EMPTY: &str = "backend:IDS_ERROR_EMPTY_FIELD";
@@ -968,6 +1015,12 @@ pub mod keys {
     pub const NON_HIERARCHICAL: &str = "basic:IDS_CANT_PROCEE_FOR_NON_HIERACICAL";
     pub const NOT_EXCLUSIVE_MODE: &str = "backend:IDS_ERR_NOTEXCLUSIVEMODE";
     pub const NO_CORRESPONDING_RECORD: &str = "backend:IDS_ERR_NO_CORRESPONDING_RECORD";
+    pub const OBJECT_LOCKED: &str = "backend:IDS_ERROR_OBJLOCKED0";
+    pub const OBJECT_LOCKED_APPLICATION: &str = "backend:IDS_ERROR_OBJLOCKED6";
+    pub const OBJECT_LOCKED_COMPUTER: &str = "backend:IDS_ERROR_OBJLOCKED1";
+    pub const OBJECT_LOCKED_SESSION: &str = "backend:IDS_ERROR_OBJLOCKED3";
+    pub const OBJECT_LOCKED_STARTED: &str = "backend:IDS_ERROR_OBJLOCKED4";
+    pub const OBJECT_LOCKED_USER: &str = "backend:IDS_ERROR_OBJLOCKED2";
     pub const OBJECT_VERSION_MISMATCH: &str = "backend:IDS_DBOBJERROR_VERSION";
     pub const OWNER_EMPTY: &str = "basic:IDS_REFOBJERROR_EMPTYOWNER";
     pub const PARAMETER_TYPE_MISMATCH: &str = "core85:IDS_PARAMETER_N_TYPE_MISMATCH";
@@ -1129,6 +1182,7 @@ pub mod keys {
     pub const RECORD_INVALID: &str = "backend:IDS_DBERROR_TEST_VALID";
     pub const RECORD_KEY_NOT_UNIQUE: &str = "backend:IDS_DBERROR_UNIQUE";
     pub const RECORD_LINE_NUMBER: &str = "backend:IDS_RECORDLINENO_PRESENT";
+    pub const RECORD_LOCKING: &str = "backend:IDS_DBERROR_RECORDLOCKING";
     pub const RECORD_OUTSIDE_FILTER: &str = "backend:IDS_FIELD_VALUE_DISABLED_BY_SELECT_CONDITIONS";
     pub const RECORD_VALUE_NOT_FILLED: &str = "backend:IDS_RS_VALUE_NOT_FILLED";
     pub const REFERENCE_CANT_DELETE: &str = "basic:IDS_REFERENCE_CANTDELETE";

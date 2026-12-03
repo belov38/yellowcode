@@ -995,7 +995,13 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         leaf(out, "lf:usualData", &a, "");
     }
     if matches!(it.kind, ItemKind::InputField) && !cx.generated {
-        out.push_str("<lf:inputData extendedEditMultipleValues=\"false\" clearEvents=\"true\"/>");
+        if cx.prop(&it.name, "ChoiceFoldersAndItems") == Some("Folders") {
+            out.push_str("<lf:inputData choice=\"Folders\" extendedEditMultipleValues=\"false\" clearEvents=\"true\"/>");
+        } else {
+            out.push_str(
+                "<lf:inputData extendedEditMultipleValues=\"false\" clearEvents=\"true\"/>",
+            );
+        }
     }
     end(out, tag);
 }
@@ -1303,6 +1309,12 @@ fn table_items(
                         .iter()
                         .find(|o| (o.kind, o.name.as_str()) == (kind, name))
                 })?;
+                if let Some(register) = section.strip_prefix("RegisterRecords.") {
+                    let shown = object.kind == MdKind::Document
+                        && matches!(object.prop("RegisterRecords"), Some(md_model::Value::RefList(l))
+                            if l.iter().any(|r| r.name.split_once('.').is_some_and(|(_, n)| n == register)));
+                    return shown.then_some(TableData::RecordSet);
+                }
                 let child = object.children.iter().find(|c| c.name == section)?;
                 match child.tag {
                     md_model::ChildTag::TabularSection => Some(TableData::Section),

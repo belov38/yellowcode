@@ -297,6 +297,15 @@ pub fn read_commands(body: &[u8]) -> Result<Vec<(String, Vec<String>)>, FormErro
     Ok(out)
 }
 
+pub fn read_modifying(body: &[u8]) -> Result<Vec<String>, FormError> {
+    let text = xml::value_text(body);
+    let doc = Document::parse(&text).map_err(|e| shape(QUERY, e.to_string()))?;
+    Ok(ws_children(doc.root_element(), "command")
+        .filter(|c| attr(*c, "modifiesData").as_deref() == Some("true"))
+        .filter_map(|c| attr(c, "name"))
+        .collect())
+}
+
 pub fn read_methods(body: &[u8]) -> Result<(Vec<ServerMethod>, Option<ModuleId>), FormError> {
     let ids = match parse_form_module_ids(body) {
         Ok(ids) => ids,
@@ -1752,6 +1761,8 @@ pub struct FormRun {
     module_name: Option<String>,
     modules: Vec<ModuleDef>,
     items: Option<items::Items>,
+    modifying: Vec<String>,
+    presented: std::collections::HashMap<crate::value::Ref, String>,
     early_elchs: Vec<(bool, items::ElemChange)>,
     conf: String,
     lists: Vec<crate::dlist::FormListRows>,
@@ -1800,6 +1811,8 @@ impl FormRun {
             module_name: None,
             modules,
             items: None,
+            modifying: Vec::new(),
+            presented: Default::default(),
             early_elchs: Vec::new(),
             conf: conf.to_string(),
             lists: Vec::new(),
@@ -1921,6 +1934,63 @@ impl FormRun {
                 "{}: this value is not set before a command whose handler runs on the client (not implemented)",
                 a.name
             ))),
+        }
+    }
+
+    pub fn catalog_ref_type(&self, name: &str) -> Option<crate::value::TypeName> {
+        let (_, _, field) = target_of(name, &self.st, self.d.data.as_ref()).ok()?;
+        let t = crate::object::implied_type(&field.ty, &self.types)?;
+        (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("CatalogRef.")).then_some(t)
+    }
+
+    pub fn modifies_data(&self, name: &str) -> bool {
+        self.modifying.iter().any(|c| c == name)
+    }
+
+    pub fn data_refs(&self) -> Vec<crate::value::Ref> {
+        fn cell(c: &Cell) -> Option<&Value> {
+            match c {
+                Cell::Value(v) => Some(v),
+                _ => None,
+            }
+        }
+        let mut values: Vec<&Value> = Vec::new();
+        for a in &self.view.attributes {
+            match &a.value {
+                AttrValue::Cell(c) => values.extend(cell(c)),
+                AttrValue::Object { fields, tables } => {
+                    values.extend(fields.iter().filter_map(|(_, c)| cell(c)));
+                    for (_, _, rows) in tables {
+                        values.extend(rows.iter().flatten().filter_map(cell));
+                    }
+                }
+                AttrValue::Rows { rows, .. } => {
+                    values.extend(rows.iter().flatten().filter_map(cell));
+                }
+                _ => {}
+            }
+        }
+        crate::refs::collect(values)
+    }
+
+    pub fn presented(&self, r: &crate::value::Ref) -> Option<&str> {
+        self.presented.get(r).map(String::as_str)
+    }
+
+    pub fn remember(&mut self, p: &crate::refs::Presentations) {
+        for (r, t) in p.items() {
+            if let crate::refs::Presentation::Valid(t) | crate::refs::Presentation::NotFound(t) = t
+            {
+                self.presented.insert(r.clone(), t.clone());
+            }
+        }
+    }
+
+    pub fn main_reference(&self) -> Option<crate::value::Ref> {
+        let main = self.st.attrs.iter().find(|a| a.main)?;
+        match self.value_of(&format!("{}.Ссылка", main.attribute.field.display_name()))? {
+            Value::Ref(r) => Some(r),
+            _ => None,
         }
     }
 
@@ -2275,6 +2345,7 @@ impl<R: RandomSource> Session<R> {
         });
         let mut warnings: Vec<String> = added_warning.into_iter().collect();
         let names = read_commands(answer)?;
+        let modifying = read_modifying(answer)?;
         let needs_client = names.iter().any(|(_, h)| match h.as_slice() {
             [one] => find_method(&methods, one).is_none(),
             _ => false,
@@ -2361,6 +2432,8 @@ impl<R: RandomSource> Session<R> {
             module_name,
             modules,
             items: None,
+            modifying,
+            presented: Default::default(),
             early_elchs,
             conf: conf.to_string(),
             lists,
@@ -2370,6 +2443,34 @@ impl<R: RandomSource> Session<R> {
             states: Vec::new(),
             view,
         })
+    }
+
+    pub fn form_lock(&mut self, run: &mut FormRun) -> Result<(), SessionError> {
+        let r = run
+            .main_reference()
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| refused("the lock of a form without the reference of an object"))?;
+        let method = ServerMethod {
+            name: "form::forceLockProperties".into(),
+            function: true,
+            params: 6,
+            required: 6,
+            place: MethodPlace::ServerWithoutContext,
+        };
+        let params = [
+            Value::Bool(true),
+            Value::String(run.opened.fid.clone()),
+            Value::Bool(false),
+            Value::String("obj".into()),
+            Value::Ref(r),
+            Value::String("AAAAAQAAAAA=".into()),
+        ];
+        let at =
+            self.form_method_call(run, &ObjectChange::default(), &method, &params, None, false)?;
+        match run.view.calls.get(at).map(|c| &c.outcome) {
+            Some(CallOutcome::Done { .. }) => Ok(()),
+            other => Err(refused(format!("form::forceLockProperties: {other:?}")).into()),
+        }
     }
 
     pub fn form_method_call(
@@ -2417,6 +2518,21 @@ impl<R: RandomSource> Session<R> {
         shown.push(Value::String(String::new()));
         let raw = crate::write::params_xml(document_mode);
         self.call_with(run, change, &method, &shown, Some(&raw), None, false)
+    }
+
+    pub fn form_read_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+    ) -> Result<usize, SessionError> {
+        let method = ServerMethod {
+            name: "controller::read".into(),
+            function: false,
+            params: 0,
+            required: 0,
+            place: MethodPlace::Server,
+        };
+        self.call_with(run, change, &method, &[], Some(""), None, false)
     }
 
     #[allow(clippy::too_many_arguments)]

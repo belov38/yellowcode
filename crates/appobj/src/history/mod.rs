@@ -67,11 +67,12 @@ impl Stamp {
             Value::Date(d) => d,
             _ => utc,
         };
-        let session = crate::session::call_ctx(ex).map_or(0, |c| c.sess.number());
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut txn = [0u8; 16];
         let (head, tail) = txn.split_at_mut(8);
         head.copy_from_slice(&u64::try_from(local.ticks()).unwrap_or(0).to_le_bytes());
-        tail.copy_from_slice(&u64::from(session).to_le_bytes());
+        tail.copy_from_slice(&serial.to_le_bytes());
         Ok(Stamp {
             user: RefId::from_uuid(evlog::UserRef::nobody().uuid).0,
             utc_ticks: u64::try_from(utc.ticks()).unwrap_or(0),
@@ -89,6 +90,7 @@ impl Stamp {
             utc_ticks: self.utc_ticks,
             txn: self.txn,
             changed_by_extension,
+            no_tail: false,
         }
     }
 }
@@ -497,6 +499,28 @@ impl<'a> Queue<'a> {
         body: &Body<'_>,
         changed_by_extension: bool,
     ) -> StoreResult<()> {
+        self.put_with(
+            w,
+            data,
+            header_key,
+            change,
+            body,
+            changed_by_extension,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_with(
+        &self,
+        w: &mut dyn WriteTxn,
+        data: [u8; 20],
+        header_key: Vec<u8>,
+        change: Change,
+        body: &Body<'_>,
+        changed_by_extension: bool,
+        no_tail: bool,
+    ) -> StoreResult<()> {
         let pos = match self.position(&*w, &data)? {
             Ok(p) => p,
             Err(what) => {
@@ -505,12 +529,9 @@ impl<'a> Queue<'a> {
             }
         };
         let t = &self.tables;
-        let bytes = content::encode(
-            &self.stamp.header(header_key, changed_by_extension),
-            &self.md,
-            change,
-            body,
-        );
+        let mut header = self.stamp.header(header_key, changed_by_extension);
+        header.no_tail = no_tail;
+        let bytes = content::encode(&header, &self.md, change, body);
         let mut row: Row = vec![FieldValue::Null; t.q.fields.len()];
         for (at, v) in [
             (t.q_md, self.md_cell.clone()),
@@ -662,6 +683,32 @@ impl<'a> Queue<'a> {
     }
 
     pub(crate) fn record(&self, w: &mut dyn WriteTxn, row: &Row) -> StoreResult<()> {
+        self.record_as(w, row, Change::New)
+    }
+
+    pub(crate) fn record_changed(&self, w: &mut dyn WriteTxn, row: &Row) -> StoreResult<()> {
+        self.record_as(w, row, Change::Changed)
+    }
+
+    pub(crate) fn record_deleted(&self, w: &mut dyn WriteTxn, row: &Row) -> StoreResult<()> {
+        let key = match self.key(row) {
+            Ok(k) => k,
+            Err(what) => {
+                self.refuse(&what);
+                return Ok(());
+            }
+        };
+        let data = dataid::record_id(&key);
+        let body = Body {
+            fields: &[],
+            tabs: &[],
+            values: &[],
+            lines: &[],
+        };
+        self.put_with(w, data, data.to_vec(), Change::Deleted, &body, false, true)
+    }
+
+    fn record_as(&self, w: &mut dyn WriteTxn, row: &Row, change: Change) -> StoreResult<()> {
         let described = match self.fields(&*w)? {
             Ok(f) => f,
             Err(what) => {
@@ -695,14 +742,7 @@ impl<'a> Queue<'a> {
             values: &values,
             lines: &[],
         };
-        self.put(
-            w,
-            data,
-            data.to_vec(),
-            Change::New,
-            &body,
-            changed_by_extension,
-        )
+        self.put(w, data, data.to_vec(), change, &body, changed_by_extension)
     }
 
     pub(crate) fn replaced(&self) {

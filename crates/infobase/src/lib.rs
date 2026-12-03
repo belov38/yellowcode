@@ -13,6 +13,7 @@ pub mod config;
 pub mod create;
 pub mod data;
 pub mod dump;
+pub mod edhash;
 pub mod error;
 pub mod extensions;
 pub mod folder;

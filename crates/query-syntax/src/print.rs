@@ -196,6 +196,9 @@ impl T {
             } else {
                 self.raw(".");
                 self.raw(&part.text);
+                if part.text.is_empty() {
+                    self.raw(" ");
+                }
             }
         }
     }
@@ -890,6 +893,9 @@ impl W {
                 self.0.push('.');
             }
             self.0.push_str(&part.text);
+            if i > 0 && part.text.is_empty() {
+                self.0.push(' ');
+            }
         }
     }
     fn string(&mut self, s: &str) {

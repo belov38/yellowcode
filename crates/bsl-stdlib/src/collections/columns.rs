@@ -1015,7 +1015,7 @@ impl HostObject for Columns {
                 };
                 i
             }
-            _ => return Err(missing_field(ex, key)?.into()),
+            _ => return Err(super::not_indexed().into()),
         };
         self.at(ex, i)
     }
