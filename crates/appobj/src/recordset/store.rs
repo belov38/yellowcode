@@ -278,7 +278,9 @@ impl<'a> Plan<'a> {
                 Some(v) if !gap => scope.key.push(to_field(self.app, self.field(col)?, &v)?),
                 Some(v) => {
                     let cell = to_field(self.app, self.field(col)?, &v)?;
-                    if matches!(cell, FieldValue::String(_)) {
+                    if let FieldValue::String(s) = &cell
+                        && !s.is_ascii()
+                    {
                         return Err(self
                             .core
                             .refusal(&format!("{what}: отбор по строке не по первым измерениям")));
@@ -334,10 +336,18 @@ struct Scope {
 
 impl Scope {
     fn holds(&self, row: &Row) -> bool {
-        self.rest
-            .iter()
-            .all(|(i, v)| row.get(*i).is_some_and(|c| same(c, v)))
+        self.rest.iter().all(|(i, v)| {
+            row.get(*i).is_some_and(|c| match (c, v) {
+                (FieldValue::String(a), FieldValue::String(b)) => same_text(a, b),
+                _ => same(c, v),
+            })
+        })
     }
+}
+
+fn same_text(a: &str, b: &str) -> bool {
+    a.trim_end_matches(' ')
+        .eq_ignore_ascii_case(b.trim_end_matches(' '))
 }
 
 fn same(a: &FieldValue, b: &FieldValue) -> bool {

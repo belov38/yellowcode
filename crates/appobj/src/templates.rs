@@ -1,5 +1,6 @@
 use crate::Application;
-use crate::model::{ObjId, ObjKind};
+use crate::meta::MdKey;
+use crate::model::{MdPath, ObjId, ObjKind};
 use bsl_prim::fold_name;
 use bsl_stdlib::bind::{arg_value, type_mismatch};
 use bsl_vm::{Arg, CallResult, Execution, HostError, Registry, Value};
@@ -19,11 +20,47 @@ fn refuse(member: &str, why: &str) -> HostError {
     HostError::not_implemented(member, why)
 }
 
-fn name_arg(ex: &mut Execution, a: Option<&Arg>, member: &str) -> CallResult<String> {
-    match arg_value(ex, a)? {
-        Value::String(s) => Ok(s.to_string_lossy()),
-        Value::Object(_) => Err(refuse(member, "объект метаданных как имя").into()),
-        _ => Err(type_mismatch(1).into()),
+enum Given {
+    Name(String),
+    Template(ObjId, usize),
+    Invalid,
+}
+
+fn template_arg(
+    ex: &mut Execution,
+    app: &Application,
+    owner: Option<ObjId>,
+    a: Option<&Arg>,
+    member: &str,
+) -> CallResult<Given> {
+    let v = arg_value(ex, a)?;
+    match &v {
+        Value::String(s) => return Ok(Given::Name(s.to_string_lossy())),
+        Value::Object(_) => {}
+        _ => return Err(type_mismatch(1).into()),
+    }
+    let unobserved = || -> CallResult<Given> {
+        Err(refuse(member, "объект метаданных как имя").into())
+    };
+    let Some((key, of)) = crate::meta::key_with_app(&v) else {
+        return unobserved();
+    };
+    if !std::ptr::eq(Arc::as_ptr(of), app) {
+        return unobserved();
+    }
+    let common_template = |i: usize| {
+        app.model()
+            .config
+            .objects
+            .get(i)
+            .is_some_and(|o| o.kind == MdKind::CommonTemplate)
+    };
+    match (key, owner) {
+        (MdKey::Path(MdPath::Template(o, i)), Some(_)) => Ok(Given::Template(o, i)),
+        (MdKey::Path(MdPath::Template(..)), None) => Ok(Given::Invalid),
+        (MdKey::Path(MdPath::Object(o)), Some(owner)) if o == owner => Ok(Given::Invalid),
+        (MdKey::Path(MdPath::Other(i)), Some(_)) if common_template(i) => Ok(Given::Invalid),
+        _ => unobserved(),
     }
 }
 
@@ -54,16 +91,26 @@ pub(crate) fn get(
     if matches!(arg_value(ex, args.first())?, Value::Undefined) {
         return by_undefined(ex, app, owner, MEMBER);
     }
-    let name = name_arg(ex, args.first(), MEMBER)?;
-    let key = fold_name(&name);
-    let id = source(app, owner)
-        .and_then(|o| {
-            o.templates
-                .iter()
-                .find(|t| t.kind == SubKind::Template && fold_name(&t.name) == key)
-        })
-        .map(|t| t.id)
-        .ok_or_else(no_template)?;
+    let id = match template_arg(ex, app, Some(owner), args.first(), MEMBER)? {
+        Given::Name(name) => {
+            let key = fold_name(&name);
+            source(app, owner)
+                .and_then(|o| {
+                    o.templates
+                        .iter()
+                        .find(|t| t.kind == SubKind::Template && fold_name(&t.name) == key)
+                })
+                .map(|t| t.id)
+                .ok_or_else(no_template)?
+        }
+        Given::Template(o, _) if o != owner => return Ok(Value::Undefined),
+        Given::Template(o, i) => source(app, o)
+            .and_then(|src| src.templates.get(i))
+            .filter(|t| t.kind == SubKind::Template)
+            .map(|t| t.id)
+            .ok_or_else(no_template)?,
+        Given::Invalid => return Err(no_template().into()),
+    };
     body(ex, app, id, false, MEMBER)
 }
 
@@ -92,7 +139,10 @@ fn by_undefined(
 
 fn get_common(ex: &mut Execution, app: &Application, args: &mut [Arg]) -> CallResult<Value> {
     const MEMBER: &str = "ПолучитьОбщийМакет";
-    let name = name_arg(ex, args.first(), MEMBER)?;
+    let name = match template_arg(ex, app, None, args.first(), MEMBER)? {
+        Given::Name(name) => name,
+        Given::Template(..) | Given::Invalid => return Err(no_template().into()),
+    };
     let key = fold_name(&name);
     let id = app
         .model()
@@ -198,10 +248,12 @@ fn html_page(t: &Template) -> Option<String> {
 
 const TEMPLATE_FILES_ID: &str = "8eb4fad1-1fa6-403e-970f-2c12dbb43e23";
 
-fn template_document_text(page: &str, id: brace::Guid) -> Option<String> {
+fn template_document_text(page: &str, id: brace::Guid, closed: bool) -> Option<String> {
     let lower = page.to_ascii_lowercase();
     let at = lower.find("</head>")?;
-    let base = format!("<base href=\"v8config://v8cfgHelp/mdobject/id{id}/{TEMPLATE_FILES_ID}\">");
+    let end = if closed { "</base>" } else { "" };
+    let base =
+        format!("<base href=\"v8config://v8cfgHelp/mdobject/id{id}/{TEMPLATE_FILES_ID}\">{end}");
     let text = format!("{}{base}{}", &page[..at], &page[at..]);
     Some(text.replace(
         "src=\"_files/",
@@ -211,17 +263,27 @@ fn template_document_text(page: &str, id: brace::Guid) -> Option<String> {
 
 fn html_shell(t: &Template, id: brace::Guid, member: &str) -> CallResult<Value> {
     let page = html_page(t).ok_or_else(|| refuse(member, "HTML-документ без страницы"))?;
-    let text = template_document_text(&page, id)
+    let text = template_document_text(&page, id, false)
         .ok_or_else(|| refuse(member, "HTML-документ без head"))?;
+    let source = if page.contains("src=\"_files/") {
+        None
+    } else {
+        template_document_text(&page, id, true)
+    };
     let ty = platform_catalog::catalog()
         .find_type("HTMLDocumentShell")
         .ok_or_else(|| refuse(member, "ОболочкаHTMLДокумента"))?;
-    Ok(Value::Object(std::rc::Rc::new(HtmlShell { ty, text })))
+    Ok(Value::Object(std::rc::Rc::new(HtmlShell {
+        ty,
+        text,
+        source,
+    })))
 }
 
 struct HtmlShell {
     ty: platform_catalog::TypeIdx,
     text: String,
+    source: Option<String>,
 }
 
 impl bsl_vm::HostObject for HtmlShell {
@@ -260,6 +322,14 @@ impl bsl_vm::HostObject for HtmlShell {
                 let builder = ex.construct(builder_ty, &mut [])?;
                 Ok(ex.call_method(&builder, "Прочитать", &mut [Arg::Val(reader)], true)?)
             }
+            "ПолучитьТекст" if args.is_empty() => match &self.source {
+                Some(t) => Ok(Value::from(t.as_str())),
+                None => Err(refuse(
+                    "ОболочкаHTMLДокумента.ПолучитьТекст",
+                    "страница с картинками _files",
+                )
+                .into()),
+            },
             _ => Err(refuse("ОболочкаHTMLДокумента", name).into()),
         }
     }

@@ -250,6 +250,8 @@ const ITEM_EVENTS: &[(&str, &str)] = &[
     ),
 ];
 
+const TABLE_EVENTS: &[(&str, &str)] = &[("OnEditEnd", "01d80ddd-dce5-4db3-beb5-f63c97cb05b9")];
+
 const COMMAND_CLASS: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
 
 fn event_id(name: &str, kind: Option<MdKind>) -> Option<&'static str> {
@@ -1006,7 +1008,11 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         }
     }
     for (event, handler) in &it.props.events {
-        let Some((_, id)) = ITEM_EVENTS.iter().find(|(n, _)| n == event) else {
+        let own = match tag {
+            "lf:table" => TABLE_EVENTS,
+            _ => &[],
+        };
+        let Some((_, id)) = ITEM_EVENTS.iter().chain(own).find(|(n, _)| n == event) else {
             continue;
         };
         open(out, "lf:event", &[("id", id)], false);
@@ -1091,62 +1097,99 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
 }
 
 fn radio_lists(text: &str) -> std::collections::HashMap<String, String> {
+    enum Variant {
+        Enum(String, String),
+        Text(String, String),
+    }
     let mut out = std::collections::HashMap::new();
     let Ok(doc) = roxmltree::Document::parse(text) else {
         return out;
     };
-    let local = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    fn local(n: &roxmltree::Node, name: &str) -> bool {
+        n.is_element() && n.tag_name().name() == name
+    }
+    fn child<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &str) -> Option<roxmltree::Node<'a, 'i>> {
+        n.children().find(|c| local(c, name))
+    }
+    fn xsi_type(n: roxmltree::Node) -> String {
+        n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+            .unwrap_or("")
+            .to_string()
+    }
     for f in doc.descendants().filter(|n| local(n, "RadioButtonField")) {
-        let (Some(name), Some(list)) = (
-            f.attribute("name"),
-            f.children().find(|c| local(c, "ChoiceList")),
-        ) else {
+        let (Some(name), Some(list)) = (f.attribute("name"), child(f, "ChoiceList")) else {
             continue;
         };
         let mut values = Vec::new();
         let observed = list.children().filter(|c| c.is_element()).all(|item| {
-            let own = item
-                .children()
-                .find(|c| local(c, "Presentation"))
-                .is_none_or(|p| !p.has_children());
-            let Some(v) = item.children().find(|c| local(c, "Value")) else {
+            if child(item, "Presentation").is_some_and(|p| p.has_children()) {
+                return false;
+            }
+            let Some(v) = child(item, "Value") else {
                 return false;
             };
-            let empty = v
-                .children()
-                .find(|c| local(c, "Presentation"))
-                .is_none_or(|p| !p.has_children());
-            let r = v.children().find(|c| local(c, "Value")).and_then(|r| {
-                let design = r
-                    .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
-                    .is_some_and(|t| t.ends_with(":DesignTimeRef"));
-                let t = r.text()?.trim();
-                let (e, value) = t.strip_prefix("Enum.")?.split_once(".EnumValue.")?;
-                design.then(|| (e.to_string(), value.to_string()))
+            let Some(r) = child(v, "Value") else {
+                return false;
+            };
+            let shown = child(v, "Presentation").and_then(|p| {
+                p.children()
+                    .filter(|c| local(c, "item"))
+                    .find(|c| child(*c, "lang").and_then(|l| l.text()) == Some("ru"))
+                    .and_then(|c| child(c, "content"))
+                    .map(|c| c.text().unwrap_or("").to_string())
             });
-            match r {
-                Some(r) if own && empty => {
-                    values.push(r);
+            let t = r.text().unwrap_or("").trim();
+            let ty = xsi_type(r);
+            let variant = if ty.ends_with(":DesignTimeRef") && shown.is_none() {
+                t.strip_prefix("Enum.")
+                    .and_then(|x| x.split_once(".EnumValue."))
+                    .map(|(e, v)| Variant::Enum(e.to_string(), v.to_string()))
+            } else if ty == "xs:string" {
+                shown.map(|p| Variant::Text(r.text().unwrap_or("").to_string(), p))
+            } else {
+                None
+            };
+            match variant {
+                Some(v) => {
+                    values.push(v);
                     true
                 }
-                _ => false,
+                None => false,
             }
         });
         if !observed || values.is_empty() {
             continue;
         }
-        let mut x = String::from("<lf:radioData><lf:valList><v8:valueType/>");
+        let mut x = String::from("<lf:radioData");
+        if let Some(c) = child(f, "ColumnsCount").and_then(|c| c.text()) {
+            x.push_str(" colsCount=\"");
+            super::xml::escape(c.trim(), &mut x);
+            x.push('"');
+        }
+        x.push_str("><lf:valList><v8:valueType/>");
         x.push_str(&format!(
             "<v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",
             values.len() - 1
         ));
-        for (k, (e, v)) in values.iter().enumerate() {
-            x.push_str("<v8:item><v8:value xsi:type=\"cfg:EnumRef.");
-            super::xml::escape(e, &mut x);
-            x.push_str("\">");
-            super::xml::escape(v, &mut x);
+        for (k, v) in values.iter().enumerate() {
+            match v {
+                Variant::Enum(e, v) => {
+                    x.push_str("<v8:item><v8:value xsi:type=\"cfg:EnumRef.");
+                    super::xml::escape(e, &mut x);
+                    x.push_str("\">");
+                    super::xml::escape(v, &mut x);
+                    x.push_str("</v8:value>");
+                }
+                Variant::Text(v, p) => {
+                    x.push_str("<v8:item><v8:value xsi:type=\"xs:string\">");
+                    super::xml::escape(v, &mut x);
+                    x.push_str("</v8:value><v8:presentation>");
+                    super::xml::escape(p, &mut x);
+                    x.push_str("</v8:presentation>");
+                }
+            }
             x.push_str(&format!(
-                "</v8:value><v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
+                "<v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
             ));
         }
         x.push_str("</lf:valList></lf:radioData>");
@@ -1284,7 +1327,7 @@ pub(crate) fn elements_with(
         .unwrap_or_default();
     let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
     let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
-    let auto = auto_items(cfg, id, &desc, &text);
+    let auto = auto_items(cfg, id, &desc, &text)?;
     let tables = table_items(cfg, &desc, &text);
     Ok(elements_body(
         cfg,
@@ -1449,7 +1492,7 @@ pub(crate) fn auto_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, St
         return out;
     };
     let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
-    if let Some(auto) = auto_items(cfg, id, &desc, &text) {
+    if let Ok(Some(auto)) = auto_items(cfg, id, &desc, &text) {
         flat(&auto, &mut out);
     }
     for (_, t) in table_items(cfg, &desc, &text) {
@@ -1646,7 +1689,7 @@ fn auto_items(
     id: brace::Guid,
     desc: &FormDesc,
     text: &str,
-) -> Option<Vec<super::autoitems::AutoItem>> {
+) -> Result<Option<Vec<super::autoitems::AutoItem>>, DescrError> {
     let owner = cfg
         .objects
         .iter()
@@ -1669,16 +1712,45 @@ fn auto_items(
                     .iter()
                     .any(|a| a.main && a.ty.types.iter().any(|t| t == &object_type))
             });
-            match own_object {
+            refuse_common(cfg, &added, own_object.is_some())?;
+            Ok(match own_object {
                 Some(o) => {
                     super::autoitems::object_form_bar(cfg, o, !bar.children.is_empty(), &added)
                 }
                 None => list_bar(cfg, desc, bar, &added)
                     .or_else(|| processor_bar(cfg, desc, bar, &added)),
-            }
+            })
         }
-        _ => None,
+        _ => {
+            refuse_common(cfg, &added, false)?;
+            Ok(None)
+        }
     }
+}
+
+fn refuse_common(
+    cfg: &Configuration,
+    added: &[super::autoitems::AddedCommand],
+    object_bar: bool,
+) -> Result<(), DescrError> {
+    for a in added {
+        let Some(name) = a.command.strip_prefix(super::autoitems::COMMON_COMMAND) else {
+            continue;
+        };
+        let why = if a.group != super::autoitems::IMPORTANT_GROUP {
+            format!("the group {}", a.group)
+        } else if !object_bar {
+            "the bar of a form that is not an object form".to_string()
+        } else if super::fo::covering(cfg, &a.command).is_empty() {
+            "no functional option".to_string()
+        } else {
+            continue;
+        };
+        return Err(DescrError::Unobserved(format!(
+            "the common command {name} added to the command bar of the form ({why})"
+        )));
+    }
+    Ok(())
 }
 
 fn list_bar(
@@ -1728,7 +1800,7 @@ fn processor_bar(
         .then(|| super::autoitems::processor_form_bar(cfg, !bar.children.is_empty(), added))
 }
 
-fn added_commands(text: &str) -> Vec<super::autoitems::AddedCommand> {
+pub(crate) fn added_commands(text: &str) -> Vec<super::autoitems::AddedCommand> {
     let Ok(doc) = roxmltree::Document::parse(text) else {
         return Vec::new();
     };

@@ -76,6 +76,8 @@ fn scalar(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResult<Opt
                 QValue::Uuid(b)
             } else if let Some(b) = bsl_stdlib::values::binary_data_bytes(v) {
                 QValue::Binary(b.to_vec().into())
+            } else if let Some(b) = bsl_stdlib::value_storage_bytes(v) {
+                QValue::Storage(b.into())
             } else {
                 return Ok(host.from_value(ex, v)?);
             }

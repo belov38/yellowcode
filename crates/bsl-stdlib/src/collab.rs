@@ -60,7 +60,7 @@ impl HostObject for Unregistered {
                     Value::String(_) | Value::Undefined | Value::Number(_) => {
                         Err(type_mismatch(1).into())
                     }
-                    v if is_uuid(&v) => Err(type_mismatch(1).into()),
+                    v if is_uuid(&v) || is_catalog_ref(ex, &v) => Err(type_mismatch(1).into()),
                     _ => Err(HostError::not_implemented(PROPERTY, name).into()),
                 }
             }
@@ -92,6 +92,15 @@ impl HostObject for Unregistered {
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         Some(other.as_any().downcast_ref::<Unregistered>().is_some())
     }
+}
+
+fn is_catalog_ref(ex: &Execution, v: &Value) -> bool {
+    matches!(v, Value::Object(_))
+        && ex
+            .runtime()
+            .types()
+            .name(v.type_id(), bsl_vm::Lang::Ru)
+            .starts_with("СправочникСсылка.")
 }
 
 fn is_uuid(v: &Value) -> bool {

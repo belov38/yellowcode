@@ -62,28 +62,31 @@ fn add(reg: &mut Registry, ru: &str, f: bsl_vm::GlobalFn) {
 
 fn predefined_value(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     let path = text_of(ex, args, 0)?;
+    match predefined_of(ex, &path) {
+        Some(v) => Ok(v),
+        None => Err(super::refused(ex, "ПредопределенноеЗначение", &path).into()),
+    }
+}
+
+fn predefined_of(ex: &mut Execution, path: &str) -> Option<Value> {
     let parts: Vec<&str> = path.split('.').collect();
-    let refuse = || -> bsl_vm::CallError {
-        HostError::not_implemented("ПредопределенноеЗначение", &path).into()
-    };
     let (Some(kind), Some(name), Some(value), 3) =
         (parts.first(), parts.get(1), parts.get(2), parts.len())
     else {
-        return Err(refuse());
+        return None;
     };
     if !matches!(bsl_prim::fold_name(kind).as_str(), "перечисление" | "enum") {
-        return Err(refuse());
+        return None;
     }
     let value = if bsl_prim::fold_name(value) == "пустаяссылка" {
         ""
     } else {
         value
     };
-    let ty =
-        onec_client::value::TypeName::parse(&format!("cfg:EnumRef.{name}")).ok_or_else(refuse)?;
-    let e = onec_client::EnumRef::new(ty, value).map_err(|_| refuse())?;
-    let server = host_data(ex).map(|d| d.types.server).ok_or_else(refuse)?;
-    Ok(super::values::to_vm(
+    let ty = onec_client::value::TypeName::parse(&format!("cfg:EnumRef.{name}"))?;
+    let e = onec_client::EnumRef::new(ty, value).ok()?;
+    let server = host_data(ex).map(|d| d.types.server)?;
+    Some(super::values::to_vm(
         ex,
         &onec_client::Value::EnumRef(e),
         server,
@@ -171,17 +174,39 @@ pub(super) fn register(reg: &mut Registry) {
         "ПолучитьИнформациюЭкрановКлиента",
         Arc::new(|_ex, _args| Ok(bsl_stdlib::new_array(Vec::new()))),
     );
-    for name in [
-        "ПерейтиПоНавигационнойСсылке",
-        "ПолучитьНавигационнуюСсылку",
-    ] {
+    if let Some(m) = platform_catalog::catalog().find_global_method("ПерейтиПоНавигационнойСсылке")
+    {
+        let en = m.info.name_en.clone();
+        reg.global_fn(
+            "ПерейтиПоНавигационнойСсылке",
+            &en,
+            Arc::new(|ex, args| {
+                let link = text_of(ex, args, 0)?;
+                match app_link_form(&link) {
+                    Some(form) => {
+                        super::windows::open_form_named(ex, &form)?;
+                        Ok(Value::Undefined)
+                    }
+                    None => Err(bsl_vm::CallError::Exc(super::stop(
+                        ex,
+                        &format!(
+                            "ПерейтиПоНавигационнойСсылке({link}): this link is not implemented on this client"
+                        ),
+                        false,
+                    ))),
+                }
+            }),
+        );
+    }
+    let name = "ПолучитьНавигационнуюСсылку";
+    {
         if let Some(m) = platform_catalog::catalog().find_global_method(name) {
             let en = m.info.name_en.clone();
             reg.global_fn(
                 name,
                 &en,
-                Arc::new(move |_ex, _args| {
-                    Err(bsl_vm::HostError::not_implemented("Глобальный контекст", name).into())
+                Arc::new(move |ex, _args| {
+                    Err(super::refused(ex, "Глобальный контекст", name).into())
                 }),
             );
         }
@@ -435,4 +460,11 @@ impl HostObject for Pictures {
     fn call(&self, _ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
         Err(HostError::text("Нет метода", "No method").into())
     }
+}
+
+fn app_link_form(link: &str) -> Option<String> {
+    let name = link.strip_prefix("e1cib/app/")?;
+    let (kind, object) = name.split_once('.')?;
+    let simple = !object.is_empty() && !object.contains(['.', '?', '/', '#']);
+    (kind == "Обработка" && simple).then(|| format!("{name}.Форма"))
 }

@@ -30,24 +30,39 @@ pub(super) struct Filter {
 }
 
 impl Filter {
-    pub(super) fn of(v: &Value) -> Result<Filter, String> {
+    pub(super) fn of(
+        v: &Value,
+        text: &mut dyn FnMut(Value) -> CallResult<String>,
+    ) -> CallResult<Result<Filter, String>> {
         let Some(pairs) = bsl_stdlib::structure_fields(v) else {
-            return Err("отбор не структура".into());
+            return Ok(Err("отбор не структура".into()));
         };
         let mut f = Filter::default();
         for (name, value) in pairs {
-            let Value::String(s) = value else {
-                return Err(format!("отбор по {name}: значение не строка"));
+            let field = fold_name(&name);
+            if !matches!(
+                field.as_str(),
+                "ключобъекта"
+                    | "objectkey"
+                    | "ключнастроек"
+                    | "settingskey"
+                    | "пользователь"
+                    | "user"
+            ) {
+                return Ok(Err(format!("поле отбора {name}")));
+            }
+            let s = match value {
+                Value::Undefined => continue,
+                Value::String(s) => s.to_string_lossy(),
+                v => text(v)?,
             };
-            let s = s.to_string_lossy();
-            match fold_name(&name).as_str() {
+            match field.as_str() {
                 "ключобъекта" | "objectkey" => f.object = Some(fold_name(&s)),
                 "ключнастроек" | "settingskey" => f.settings = Some(s),
-                "пользователь" | "user" => f.user = Some(s),
-                _ => return Err(format!("поле отбора {name}")),
+                _ => f.user = Some(s),
             }
         }
-        Ok(f)
+        Ok(Ok(f))
     }
 
     pub(super) fn of_defaults(v: &Value) -> Result<String, String> {

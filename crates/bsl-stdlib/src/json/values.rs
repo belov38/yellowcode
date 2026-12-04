@@ -196,6 +196,7 @@ struct Write<'a> {
     stack: Vec<Frame>,
     live: u64,
     sizes: Vec<u64>,
+    dates: bool,
 }
 
 fn unsupported() -> HostError {
@@ -281,6 +282,7 @@ impl Write<'_> {
                 self.account(ex, 5)?;
                 crate::json::json_writer(ex, self.wv)?.bool(*b).map_err(le)
             }
+            Value::Date(_) if !self.dates => Err(unsupported().into()),
             Value::Date(d) => {
                 self.account(ex, 64)?;
                 let text = write_date(
@@ -327,6 +329,7 @@ impl Write<'_> {
                     true,
                 )
             }
+            Snapshot::Map(_) if !self.dates => return Err(unsupported().into()),
             Snapshot::Map(pairs) => (
                 pairs.len(),
                 Frame::Object {
@@ -423,9 +426,41 @@ fn write_json(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
         stack: Vec::new(),
         live: 0,
         sizes: Vec::new(),
+        dates: true,
     };
     w.run(ex, value)?;
     Ok(Value::Undefined)
+}
+
+fn write_json_value(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
+    let value = arg_value(ex, a.first())?;
+    let line_break = crate::enums::enum_value(super::types().line_break, "Windows")
+        .ok_or_else(|| HostError::not_implemented("ПереносСтрокJSON", "Windows"))?;
+    let settings = ex
+        .construct_by_name(
+            "JSONWriterSettings",
+            &mut [Arg::Val(line_break), Arg::Val(Value::from(""))],
+        )
+        .map_err(bsl_vm::CallError::Exc)?;
+    let wv = ex
+        .construct_by_name("JSONWriter", &mut [])
+        .map_err(bsl_vm::CallError::Exc)?;
+    ex.call_method(&wv, "SetString", &mut [Arg::Val(settings)], false)
+        .map_err(bsl_vm::CallError::Exc)?;
+    let mut w = Write {
+        wv: &wv,
+        format: DateFormat::Iso,
+        variant: DateVariant::Local,
+        cb: None,
+        guard: DepthGuard::new(),
+        stack: Vec::new(),
+        live: 0,
+        sizes: Vec::new(),
+        dates: false,
+    };
+    w.run(ex, value)?;
+    ex.call_method(&wv, "Close", &mut [], true)
+        .map_err(bsl_vm::CallError::Exc)
 }
 
 enum Build {
@@ -749,5 +784,11 @@ pub(super) fn register(reg: &mut Registry) {
         },
     );
     global(reg, "ЗаписатьJSON", "WriteJSON", write_json);
+    global(
+        reg,
+        "ЗаписатьЗначениеJSON",
+        "WriteJSONValue",
+        write_json_value,
+    );
     global(reg, "ПрочитатьJSON", "ReadJSON", read_json);
 }

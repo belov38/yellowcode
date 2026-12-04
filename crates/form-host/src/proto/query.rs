@@ -224,7 +224,11 @@ fn module_source(m: Option<&md_model::Module>) -> &[u8] {
 }
 
 fn by_name(cfg: &Configuration, key: &str) -> Result<String, QueryError> {
-    let Some(id) = key.strip_prefix("urn:form:md:0:") else {
+    let (id, role) = if let Some(id) = key.strip_prefix("urn:form:md:0:") {
+        (id, "ФормаОбъекта")
+    } else if let Some(id) = key.strip_prefix(&format!("urn:form:md:{CHOICE_KIND}:")) {
+        (id, "ФормаВыбора")
+    } else {
         return Ok(key.to_string());
     };
     cfg.objects
@@ -232,9 +236,61 @@ fn by_name(cfg: &Configuration, key: &str) -> Result<String, QueryError> {
         .find(|o| o.id.to_string() == id)
         .and_then(|o| {
             let kind = ObjKind::of_md(o.kind)?;
-            Some(format!("{}.{}.ФормаОбъекта", kind.name(Lang::Ru), o.name))
+            Some(format!("{}.{}.{role}", kind.name(Lang::Ru), o.name))
         })
         .ok_or_else(|| QueryError::Request(format!("no form {key}")))
+}
+
+const CHOICE_KIND: &str = "5";
+
+pub(crate) fn form_of_type(
+    cfg: &Configuration,
+    type_id: &str,
+    kind: &str,
+) -> Result<String, QueryError> {
+    if kind != CHOICE_KIND {
+        return Err(QueryError::Unobserved(format!(
+            "logForm/id of the form of the kind {kind} of a type"
+        )));
+    }
+    let name = cfg
+        .index
+        .types
+        .iter()
+        .find(|(id, _)| id.to_string().eq_ignore_ascii_case(type_id))
+        .map(|(_, n)| n.as_str())
+        .ok_or_else(|| QueryError::Request(format!("logForm/id: no type {type_id}")))?;
+    let (word, object) = name
+        .split_once('.')
+        .ok_or_else(|| QueryError::Unobserved(format!("logForm/id of the type {name}")))?;
+    let md = match word {
+        "CatalogRef" => MdKind::Catalog,
+        "DocumentRef" => MdKind::Document,
+        "ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+        "ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+        "ChartOfCalculationTypesRef" => MdKind::ChartOfCalculationTypes,
+        "ExchangePlanRef" => MdKind::ExchangePlan,
+        "BusinessProcessRef" => MdKind::BusinessProcess,
+        "TaskRef" => MdKind::Task,
+        _ => {
+            return Err(QueryError::Unobserved(format!(
+                "logForm/id of the type {name}"
+            )));
+        }
+    };
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == md && o.name == object)
+        .ok_or_else(|| QueryError::Request(format!("logForm/id: no object of {name}")))?;
+    let mut out = String::from(super::xml::PROLOG);
+    out.push_str(
+        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    out.push_str(&format!("urn:form:md:{CHOICE_KIND}:{}</response>", o.id));
+    Ok(out)
 }
 
 fn target<'a>(cfg: &'a Configuration, key: &str) -> Result<Target<'a>, QueryError> {
@@ -716,13 +772,13 @@ pub(crate) fn write_structure(
                 let v = field_of(ex, s, name)?;
                 write_xdto(out, ex, &v)?;
             }
-            FieldKind::Value(_) => {
+            FieldKind::Value(ty) => {
                 let v = if name == "ВерсияДанных" {
                     Value::from(version.unwrap_or(""))
                 } else {
                     field_of(ex, s, name)?
                 };
-                write_value(out, ex, &v)?;
+                write_field_value(out, ex, ty, &v)?;
             }
         }
     }
@@ -746,6 +802,35 @@ fn typed_ref(ex: &mut Execution, v: &Value, empty: bool) -> Result<String, Query
     escape(&text, &mut out);
     out.push_str("</uo:v>");
     Ok(out)
+}
+
+pub(crate) fn write_field_value(
+    out: &mut String,
+    ex: &mut Execution,
+    ty: &super::descr::FieldType,
+    v: &Value,
+) -> Result<(), QueryError> {
+    if ty.ids.len() > 1
+        && let Some(text) = config_ref_text(ex, v)?
+        && text != "00000000-0000-0000-0000-000000000000"
+    {
+        out.push_str(&typed_ref(ex, v, false)?);
+        return Ok(());
+    }
+    write_value(out, ex, v)
+}
+
+fn config_ref_text(ex: &mut Execution, v: &Value) -> Result<Option<String>, QueryError> {
+    let is_ref = ex
+        .runtime()
+        .types()
+        .app_type(v.type_id())
+        .and_then(|i| i.name_en.split_once('.'))
+        .is_some_and(|(kind, _)| kind.ends_with("Ref"));
+    if !is_ref {
+        return Ok(None);
+    }
+    value_text(ex, v)
 }
 
 pub(crate) fn write_record_set(
@@ -872,7 +957,10 @@ pub(crate) fn write_cells(
     for f in &item.fields {
         let name = f.name_ru.as_deref().or(f.name.as_deref()).unwrap_or("");
         let v = cell_of(row, name, index, path)?;
-        write_value(out, ex, &v)?;
+        match &f.ty {
+            FieldKind::Value(ty) => write_field_value(out, ex, ty, &v)?,
+            FieldKind::Object(_) => write_value(out, ex, &v)?,
+        }
     }
     Ok(())
 }
@@ -1238,6 +1326,18 @@ fn param_value(ex: &mut Execution, ty: &str, text: &str) -> Result<Value, QueryE
         "xs" => "http://www.w3.org/2001/XMLSchema",
         "cfg" => "",
         "v8" => "http://v8.1c.ru/8.1/data/core",
+        "ent" if local == "FoldersAndItemsUse" => {
+            let name = match text {
+                "Items" => "Элементы",
+                "Folders" => "Группы",
+                "FoldersAndItems" => "ГруппыИЭлементы",
+                _ => {
+                    return Err(QueryError::Unobserved(format!("a parameter {ty} {text}")));
+                }
+            };
+            return bsl_stdlib::api::system_enum_value("ИспользованиеГруппИЭлементов", name)
+                .ok_or_else(|| QueryError::Unobserved(format!("a parameter of the type {ty}")));
+        }
         _ => {
             return Err(QueryError::Unobserved(format!(
                 "a parameter of the type {ty}"
@@ -1533,7 +1633,13 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     );
     el(&mut out, "id", &form_id);
     if t.default.is_some() && t.generated.is_none() {
-        let k = if objform { 0 } else { 8 };
+        let k = if t.default == Some("ФормаВыбора") {
+            5
+        } else if objform {
+            0
+        } else {
+            8
+        };
         el(
             &mut out,
             "altId",
@@ -1732,7 +1838,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 let version = if main { version.as_deref() } else { None };
                 write_structure(&mut out, ex, &descr, path, &v, version)?
             }
-            FieldKind::Value(_) => write_value(&mut out, ex, &v)?,
+            FieldKind::Value(ty) => write_field_value(&mut out, ex, ty, &v)?,
         }
     }
     for (name, ty) in &added {
@@ -1743,7 +1849,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         if ty.ids == [VALUE_LIST] {
             write_xdto(&mut out, ex, &v)?;
         } else {
-            write_value(&mut out, ex, &v)?;
+            write_field_value(&mut out, ex, ty, &v)?;
         }
     }
     out.push_str("</props>");

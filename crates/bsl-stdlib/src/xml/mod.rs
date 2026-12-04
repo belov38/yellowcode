@@ -1,4 +1,5 @@
 mod dom;
+mod fi_codec;
 mod html;
 mod reader;
 mod schema;
@@ -24,6 +25,7 @@ pub(crate) struct Types {
     pub writer: TypeIdx,
     pub settings: TypeIdx,
     pub reader: TypeIdx,
+    pub fi_reader: TypeIdx,
     pub node_type: TypeIdx,
     pub assignment: TypeIdx,
 }
@@ -40,6 +42,7 @@ pub(crate) fn types() -> &'static Types {
             writer: t("XMLWriter"),
             settings: t("XMLWriterSettings"),
             reader: t("XMLReader"),
+            fi_reader: t("FastInfosetReader"),
             node_type: t("XMLNodeType"),
             assignment: t("XMLTypeAssignment"),
         }

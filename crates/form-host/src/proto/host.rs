@@ -117,6 +117,8 @@ fn failed(e: QueryError, what: &str, cancelled: &str) -> Response {
     }
 }
 
+const FORM_OF_TYPE: &str = "/e1cib/logForm/id/";
+
 impl FormSession {
     pub fn new(tokens: Tokens) -> FormSession {
         FormSession {
@@ -141,7 +143,7 @@ impl FormSession {
         matches!(
             (method, route),
             ("GET" | "POST", "/e1cib/logForm") | ("POST", "/e1cib/dlist" | "/e1cib/messages")
-        )
+        ) || (method == "GET" && route.starts_with(FORM_OF_TYPE))
     }
 
     fn unopened(&self, id: &str, cmd: &str) -> Option<Response> {
@@ -177,6 +179,13 @@ impl FormSession {
     ) -> Response {
         let cfg: &Configuration = &app.model().config;
         let route = path.split('?').next().unwrap_or("");
+        if let Some(rest) = route.strip_prefix(FORM_OF_TYPE).filter(|_| method == "GET") {
+            let (ty, kind) = rest.split_once('/').unwrap_or((rest, ""));
+            return match super::query::form_of_type(cfg, ty, kind) {
+                Ok(body) => xml(200, body),
+                Err(e) => failed(e, "logForm/id", "Отказ при открытии формы"),
+            };
+        }
         match (method, route, query(path, "cmd")) {
             ("POST", "/e1cib/logForm", Some("query")) => {
                 let seq = match self.next.as_mut() {
@@ -299,7 +308,14 @@ impl FormSession {
                     return r;
                 }
                 let manual = match exs.execution(app) {
-                    Ok(ex) => super::elements::manual_columns(cfg, ex, id),
+                    Ok(ex) => {
+                        if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
+                            return not_implemented(&format!(
+                                "elements of {c} in the command bar of the form with the functional option {o} on"
+                            ));
+                        }
+                        super::elements::manual_columns(cfg, ex, id)
+                    }
                     Err(e) => return text(500, e.into_bytes()),
                 };
                 match super::elements::elements_with(cfg, id, &manual) {
@@ -318,7 +334,14 @@ impl FormSession {
                     return r;
                 }
                 let manual = match exs.execution(app) {
-                    Ok(ex) => super::elements::manual_columns(cfg, ex, id),
+                    Ok(ex) => {
+                        if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
+                            return not_implemented(&format!(
+                                "elements of {c} in the command bar of the form with the functional option {o} on"
+                            ));
+                        }
+                        super::elements::manual_columns(cfg, ex, id)
+                    }
                     Err(e) => return text(500, e.into_bytes()),
                 };
                 let elements = match super::elements::elements_with(cfg, id, &manual) {

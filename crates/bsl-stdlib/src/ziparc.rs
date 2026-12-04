@@ -272,9 +272,15 @@ impl Reader {
             Value::Undefined | Value::Number(_) if self.t.archive && ctor => {
                 return Err(mismatch_why(ex, 1, BAD_FILE_NAME).into());
             }
-            _ if self.t.archive => return Err(refuse("Открыть: имя файла не строка").into()),
-            _ => return Err(type_mismatch(1).into()),
+            Value::Undefined if ctor => return Err(mismatch_why(ex, 1, BAD_FILE_NAME).into()),
+            _ => return Err(refuse("Открыть: имя файла не строка").into()),
         };
+        if path.is_empty() {
+            if ctor && !self.t.archive {
+                return Err(key_error(BAD_FILE_NAME, Vec::new(), String::new()).into());
+            }
+            return Err(refuse("Открыть: пустое имя файла").into());
+        }
         if self.t.archive {
             let kind = arg_value(ex, args.get(2))?;
             let zip = crate::enums::as_enum_value(&kind)

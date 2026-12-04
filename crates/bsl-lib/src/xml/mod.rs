@@ -1,6 +1,7 @@
 mod decode;
 mod reader;
 mod writer;
+pub mod xpath;
 
 pub use decode::{decode_xml_bytes, decode_xml_bytes_partial};
 pub use reader::{XmlAttr, XmlError, XmlEvent, XmlReader};

@@ -1456,12 +1456,7 @@ impl ObjectInstance {
                     .find(|p| p.name == name)
                     .map(|p| &p.value)
             };
-            let on = match prop("FillFromFillingValue") {
-                Some(md_model::Value::Bool(b)) => *b,
-                Some(md_model::Value::Text(t)) => t == "true",
-                _ => false,
-            };
-            if !on || self.hidden(i) {
+            if self.hidden(i) {
                 continue;
             }
             let fill = match prop("FillValue") {
@@ -1490,6 +1485,21 @@ impl ObjectInstance {
                 {
                     continue;
                 }
+                Some(md_model::Value::Typed(md_model::TypedValue::DesignTimeRef(t)))
+                    if t.starts_with("Enum.") =>
+                {
+                    match enum_fill_value(&self.app, t)? {
+                        Some(v) => v,
+                        None => {
+                            return Err(self
+                                .not_implemented(&format!(
+                                    "Заполнить: значение заполнения {}",
+                                    f.name
+                                ))
+                                .into());
+                        }
+                    }
+                }
                 Some(_) => {
                     return Err(self
                         .not_implemented(&format!("Заполнить: значение заполнения {}", f.name))
@@ -1503,6 +1513,38 @@ impl ObjectInstance {
         }
         Ok(())
     }
+}
+
+fn enum_fill_value(app: &Application, text: &str) -> Result<Option<Value>, HostError> {
+    let mut parts = text.split('.');
+    let (Some("Enum"), Some(name), Some("EnumValue"), Some(value), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Ok(None);
+    };
+    let Some(obj) = app.model().find(ObjKind::Enum, name) else {
+        return Ok(None);
+    };
+    let def = app.model().obj(obj);
+    let Some(v) = def
+        .enum_values
+        .iter()
+        .find(|v| bsl_prim::fold_name(&v.name) == bsl_prim::fold_name(value))
+    else {
+        return Ok(None);
+    };
+    ref_value(
+        app,
+        RefValue {
+            obj,
+            id: RefId::from_uuid(v.md),
+        },
+    )
+    .map(Some)
 }
 
 fn is_empty_value(v: &Value) -> bool {

@@ -133,6 +133,7 @@ pub(crate) struct Ui {
     pub(crate) forms: Vec<Opened>,
     pub(crate) in_form: Vec<InFormStep>,
     pub(crate) unsupported: Vec<String>,
+    pub(crate) refused: Vec<String>,
 }
 
 impl Ui {

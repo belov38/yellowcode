@@ -1,6 +1,12 @@
 use crate::paths;
 use crate::{DumpSink, Part, PartStatus, Result};
-use md_model::{Configuration, MdObject, Module, ModuleKind, SubObject};
+use md_model::{Configuration, MdObject, Module, ModuleKind, Prop, SubObject, Value};
+
+pub fn is_ordinary_form(props: &[Prop]) -> bool {
+    props
+        .iter()
+        .any(|p| p.name == "FormType" && matches!(&p.value, Value::Text(t) if t == "Ordinary"))
+}
 
 pub const CONFIG_MODULES: [(&str, ModuleKind, &str); 4] = [
     (
@@ -43,7 +49,7 @@ fn dump_form(
     f: &SubObject,
     sink: &mut DumpSink,
 ) -> Result<()> {
-    if let Some(m) = &f.module {
+    if let Some(m) = f.module.as_ref().filter(|_| !is_ordinary_form(&f.props)) {
         let rel = format!("{}/Ext/Form/Module.bsl", paths::sub_dir(cfg, owner, f));
         put(sink, rel, m)?;
     }
@@ -97,6 +103,9 @@ pub fn dump(cfg: &Configuration, sink: &mut DumpSink) -> Result<PartStatus> {
         let dir = paths::object_dir(cfg, o);
         for m in &o.modules {
             let rel = if m.kind == ModuleKind::FormModule {
+                if is_ordinary_form(&o.props) {
+                    continue;
+                }
                 format!("{dir}/Ext/Form/Module.bsl")
             } else if let Some(f) = file_of_kind(m.kind) {
                 format!("{dir}/Ext/{f}")

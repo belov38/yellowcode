@@ -1,5 +1,7 @@
-use crate::error::{Error, Result};
 use onecd::Numeric;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotObserved(pub &'static str);
 
 #[derive(Debug, Clone, Copy)]
 pub enum EdHashValue<'a> {
@@ -12,7 +14,7 @@ pub enum EdHashValue<'a> {
     Date,
 }
 
-pub fn ed_hash<'a>(values: impl IntoIterator<Item = EdHashValue<'a>>) -> Result<i32> {
+pub fn ed_hash<'a>(values: impl IntoIterator<Item = EdHashValue<'a>>) -> Result<i32, NotObserved> {
     let mut h: u32 = 0;
     for v in values {
         h = h.wrapping_mul(5).wrapping_add(value_hash(v)?);
@@ -20,7 +22,7 @@ pub fn ed_hash<'a>(values: impl IntoIterator<Item = EdHashValue<'a>>) -> Result<
     Ok(h as i32)
 }
 
-fn value_hash(v: EdHashValue<'_>) -> Result<u32> {
+fn value_hash(v: EdHashValue<'_>) -> Result<u32, NotObserved> {
     Ok(match v {
         EdHashValue::Undefined => 0x7FFF_FFFF,
         EdHashValue::Null => 0x7FFF_FFFE,
@@ -38,19 +40,17 @@ fn value_hash(v: EdHashValue<'_>) -> Result<u32> {
                 .wrapping_add(d.wrapping_mul(25))
         }
         EdHashValue::Date => {
-            return Err(Error::UnsupportedStatic(
-                "EDHash of a date value (not observed)",
-            ));
+            return Err(NotObserved("EDHash of a date value (not observed)"));
         }
     })
 }
 
-fn number_hash(n: &Numeric) -> Result<u32> {
+fn number_hash(n: &Numeric) -> Result<u32, NotObserved> {
     let digits = n.digits();
     let int_len = digits.len().saturating_sub(n.scale() as usize);
     let (int, frac) = digits.split_at(int_len);
     if frac.iter().any(|&d| d != 0) {
-        return Err(Error::UnsupportedStatic(
+        return Err(NotObserved(
             "EDHash of a number with a fraction (not observed)",
         ));
     }

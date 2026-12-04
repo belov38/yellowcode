@@ -669,6 +669,7 @@ fn param_value(ex: &mut Execution, n: Node) -> Result<Value, QueryError> {
     let t = text_of(n);
     Ok(match n.attribute((NS_XSI, "type")).unwrap_or("") {
         "v8:Array" => array_param(ex, n, 1)?,
+        "v8:Structure" => structure_param(ex, n, 1)?,
         "xs:string" => Value::from(t.as_str()),
         "xs:boolean" => Value::Bool(t == "true"),
         "xs:decimal" => xml_value(ex, "Число", &t)?,
@@ -691,11 +692,16 @@ fn param_value(ex: &mut Execution, n: Node) -> Result<Value, QueryError> {
 
 fn param_arg(ex: &mut Execution, n: Node) -> Result<Arg, QueryError> {
     let v = param_value(ex, n)?;
-    Ok(if n.attribute((NS_XSI, "type")) == Some("v8:Array") {
-        Arg::Place(Place::temp(v))
-    } else {
-        Arg::Val(v)
-    })
+    Ok(
+        if matches!(
+            n.attribute((NS_XSI, "type")),
+            Some("v8:Array" | "v8:Structure")
+        ) {
+            Arg::Place(Place::temp(v))
+        } else {
+            Arg::Val(v)
+        },
+    )
 }
 
 fn array_param(ex: &mut Execution, n: Node, depth: usize) -> Result<Value, QueryError> {
@@ -710,26 +716,64 @@ fn array_param(ex: &mut Execution, n: Node, depth: usize) -> Result<Value, Query
                 c.tag_name().name()
             )));
         }
-        let v = if is_nil(c) {
-            Value::Undefined
-        } else {
-            match c.attribute((NS_XSI, "type")) {
-                None => Value::from(text_of(c).as_str()),
-                Some("v8:Null") => Value::Null,
-                Some("v8:UUID") => xml_value(ex, "УникальныйИдентификатор", &text_of(c))?,
-                Some("v8:Array") => array_param(ex, c, depth + 1)?,
-                Some(
-                    t @ ("v8:FixedArray" | "v8:Structure" | "v8:FixedStructure" | "v8:Map"
-                    | "v8:FixedMap"),
-                ) => {
-                    return Err(unobserved(format!("a parameter of the type {t} of a call")));
-                }
-                Some(_) => param_value(ex, c)?,
-            }
-        };
-        items.push(v);
+        items.push(collection_value(ex, c, depth)?);
     }
     Ok(bsl_stdlib::new_array(items))
+}
+
+fn collection_value(ex: &mut Execution, c: Node, depth: usize) -> Result<Value, QueryError> {
+    if is_nil(c) {
+        return Ok(Value::Undefined);
+    }
+    Ok(match c.attribute((NS_XSI, "type")) {
+        None => Value::from(text_of(c).as_str()),
+        Some("v8:Null") => Value::Null,
+        Some("v8:UUID") => xml_value(ex, "УникальныйИдентификатор", &text_of(c))?,
+        Some("v8:Array") => array_param(ex, c, depth + 1)?,
+        Some("v8:Structure") => structure_param(ex, c, depth + 1)?,
+        Some(t @ ("v8:FixedArray" | "v8:FixedStructure" | "v8:Map" | "v8:FixedMap")) => {
+            return Err(unobserved(format!("a parameter of the type {t} of a call")));
+        }
+        Some(_) => param_value(ex, c)?,
+    })
+}
+
+fn structure_param(ex: &mut Execution, n: Node, depth: usize) -> Result<Value, QueryError> {
+    if depth > RET_DEPTH {
+        return Err(unobserved("a parameter structure nested this deep"));
+    }
+    let mut fields: Vec<(String, Value)> = Vec::new();
+    for p in n.children().filter(|c| c.is_element()) {
+        if p.tag_name().name() != "Property" {
+            return Err(QueryError::Request(format!(
+                "an element {} in a structure parameter",
+                p.tag_name().name()
+            )));
+        }
+        let Some(name) = p.attribute("name").filter(|k| is_name(k)) else {
+            return Ok(bsl_stdlib::new_structure(Vec::new()));
+        };
+        let v = match p
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "Value")
+        {
+            Some(c) => collection_value(ex, c, depth)?,
+            None => Value::Undefined,
+        };
+        fields.push((name.to_string(), v));
+    }
+    Ok(bsl_stdlib::new_structure(
+        fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect(),
+    ))
+}
+
+fn is_name(k: &str) -> bool {
+    let mut c = k.chars();
+    c.next().is_some_and(|f| f.is_alphabetic() || f == '_')
+        && c.all(|x| x.is_alphanumeric() || x == '_')
 }
 
 fn config_type(ex: &mut Execution, xsi: &str) -> Result<Option<Value>, QueryError> {
@@ -902,7 +946,7 @@ fn write_params(
         .enumerate()
     {
         let ty = p.attribute((NS_XSI, "type")).unwrap_or("");
-        if ty == "v8:Array" {
+        if ty == "v8:Array" || ty == "v8:Structure" {
             let v = match args.get(k) {
                 Some(Arg::Place(pl)) => pl.temp_value().unwrap_or(Value::Undefined),
                 Some(Arg::Val(v)) => v.clone(),
@@ -980,7 +1024,8 @@ fn observed_attr(tag: &str, attr: &str) -> bool {
     match tag {
         "lf:field" => matches!(attr, "visible" | "enabled" | "readOnly"),
         "lf:button" => matches!(attr, "visible" | "enabled" | "check"),
-        "lf:group" | "lf:table" => attr == "visible",
+        "lf:group" => matches!(attr, "visible" | "enabled"),
+        "lf:table" => attr == "visible",
         _ => false,
     }
 }

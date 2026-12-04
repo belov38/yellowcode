@@ -25,13 +25,10 @@ pub(super) fn register(reg: &mut Registry) {
     ] {
         global(reg, ru, en, |ex, a| {
             let v = arg_value(ex, a.first())?;
-            if let Value::Object(o) = &v
-                && bsl_vm::HostObject::type_id(o.as_ref())
-                    == bsl_vm::TypeId::of_catalog(crate::collections::types().array)
-            {
-                return Err(type_mismatch(1).into());
-            }
             let Some(b) = binary_data_bytes(&v).map(<[u8]>::to_vec) else {
+                if matches!(v, Value::Object(_)) {
+                    return Err(type_mismatch(1).into());
+                }
                 return Ok(Value::Undefined);
             };
             reserve_units(ex, b.len(), 3)?;
@@ -131,9 +128,8 @@ pub(crate) fn hex_arg(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Vec<u8>
         return Err(with_other(type_mismatch(1), true).into());
     };
     let is_digit = |u: &u16| char::from_u32(u32::from(*u)).is_some_and(|c| c.is_ascii_hexdigit());
-    let n = s.units().iter().take_while(|u| is_digit(u)).count();
-    let digits = &s.units()[..n];
-    hex::hex_bytes(digits).map_err(|e| with_other(lib_error(e), false).into())
+    let digits: Vec<u16> = s.units().iter().copied().filter(is_digit).collect();
+    hex::hex_bytes(&digits).map_err(|e| with_other(lib_error(e), false).into())
 }
 
 pub(super) fn binary_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<Vec<u8>> {

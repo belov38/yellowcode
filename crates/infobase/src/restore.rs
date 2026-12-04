@@ -230,6 +230,37 @@ fn expect(actual: Option<Event>, expected: Event) -> Result<()> {
     }
 }
 
+fn copy_system_rows<R: Read>(
+    reader: &mut DtReader<R>,
+    head: &TableHead,
+    table: &str,
+    batches: &mut Batches<'_>,
+    run: &mut Run<'_, '_>,
+    notes: &mut Notes<'_, '_>,
+) -> Result<u64> {
+    run.table = table.into();
+    run.progress(notes, Phase::Read);
+    let descriptor = system_descriptors()?
+        .into_iter()
+        .find(|d| d.name == table)
+        .ok_or_else(|| bad("seed policy table"))?;
+    let plan = Plan::new(&descriptor, head)?;
+    let mut count = 0u64;
+    loop {
+        match reader.next_event()? {
+            Some(Event::TableEnd) => return Ok(count),
+            Some(Event::Row(row)) => {
+                check_row(head, &row)?;
+                let tx = batches.unit(plan.estimate(&row), table)?;
+                let row = plan.row(row)?;
+                tx.table(table)?.insert(&row)?;
+                count += 1;
+            }
+            _ => return Err(bad("missing system table end")),
+        }
+    }
+}
+
 fn check_row(head: &TableHead, row: &[ColumnValue]) -> Result<()> {
     if row.len() != head.columns.len() {
         return Err(bad("row width"));
@@ -354,9 +385,11 @@ fn descriptors(
     users: &TableDescr,
     configured: bool,
     plans: &[TablePlan],
+    compromised: bool,
 ) -> Result<Vec<TableDescr>> {
     let mut all: Vec<TableDescr> = system_descriptors()?
         .into_iter()
+        .filter(|d| compromised || d.name != "V8CMSDPWDS")
         .map(|d| {
             if d.name == "V8USERS" {
                 users.clone()
@@ -995,6 +1028,7 @@ struct Expected {
     extension: Option<extensions::Verified>,
     compat: i64,
     counts: Vec<u64>,
+    compromised: bool,
     files: u64,
     rows: u64,
     dbnames: memory_budget::Charged<Vec<u8>>,
@@ -1110,16 +1144,19 @@ fn read_preamble<R: Read>(reader: &mut DtReader<R>) -> Result<i64> {
         Some(Event::CompatibilityMode(mode)) if COMPAT.contains(&mode) => mode,
         _ => return Err(bad("compatibility mode outside 8.3.11-8.5.1")),
     };
-    for name in ["IndexCompatibility", "UseMVCC"] {
-        expect(
-            reader.next_event()?,
-            Event::CustomFlag {
-                name: name.into(),
-                value: BinNode::Atom(brace::binary::Atom::int(1)),
-            },
-        )?;
+    expect(reader.next_event()?, custom_flag("IndexCompatibility", 1))?;
+    match reader.next_event()? {
+        Some(e) if e == custom_flag("UseMVCC", 1) || e == custom_flag("UseMVCC", 0) => {}
+        _ => return Err(bad("element order, layout or value")),
     }
     Ok(compat)
+}
+
+fn custom_flag(name: &str, value: i128) -> Event {
+    Event::CustomFlag {
+        name: name.into(),
+        value: BinNode::Atom(brace::binary::Atom::int(value)),
+    }
 }
 
 fn folder_header_limits(limits: &RestoreLimits, row_limits: ReadLimits) -> (u64, ReadLimits) {
@@ -1395,13 +1432,24 @@ fn read_schema<R: Read>(
     reader: &mut DtReader<R>,
     limits: &RestoreLimits,
     row_limits: ReadLimits,
+    compromised: &mut dyn FnMut(&mut DtReader<R>, &TableHead) -> Result<()>,
 ) -> Result<LogicalSchema> {
-    reader.set_read_limits(ReadLimits {
+    let schema_limits = ReadLimits {
         atom_bytes: SCHEMA_TEXT_MAX as u64,
         retained_bytes: SCHEMA_TEXT_MAX as u64,
         nodes: limits.schema_nodes,
-    });
-    let schema = match reader.next_event() {
+    };
+    reader.set_read_limits(schema_limits);
+    let mut next = reader.next_event();
+    let head =
+        TableHead::system(&Source::CompromisedPasswords).ok_or_else(|| bad("system head"))?;
+    if matches!(&next, Ok(Some(Event::TableStart(h))) if *h == head) {
+        reader.set_read_limits(row_limits);
+        compromised(reader, &head)?;
+        reader.set_read_limits(schema_limits);
+        next = reader.next_event();
+    }
+    let schema = match next {
         Ok(Some(Event::DataBaseStart(schema))) => schema,
         Ok(_) => return Err(bad("expected one DataBase")),
         Err(dtfile::Error::Limit { what: "nodes", .. }) => {
@@ -1674,37 +1722,33 @@ fn stream<R: Read>(
         prepared.write(&users, &users_descr, &mut batches, &facts, run.opts)?;
     drop(facts);
     counts.push(stored_users);
-    for (source, table) in [
-        (Source::PasswordPolicies, "V8USERPWDPLCS"),
-        (Source::CompromisedPasswords, "V8CMSDPWDS"),
-    ] {
-        let head = TableHead::system(&source).ok_or_else(|| bad("system head"))?;
-        expect(reader.next_event()?, Event::TableStart(head.clone()))?;
-        run.table = table.into();
-        run.progress(notes, Phase::Read);
-        let descriptor = system_descriptors()?
-            .into_iter()
-            .find(|d| d.name == table)
-            .ok_or_else(|| bad("seed policy table"))?;
-        let plan = Plan::new(&descriptor, &head)?;
-        let mut count = 0u64;
-        loop {
-            match reader.next_event()? {
-                Some(Event::TableEnd) => break,
-                Some(Event::Row(row)) => {
-                    check_row(&head, &row)?;
-                    let tx = batches.unit(plan.estimate(&row), table)?;
-                    let row = plan.row(row)?;
-                    tx.table(table)?.insert(&row)?;
-                    count += 1;
-                }
-                _ => return Err(bad("missing system table end")),
-            }
-        }
-        counts.push(count);
+    let policies =
+        TableHead::system(&Source::PasswordPolicies).ok_or_else(|| bad("system head"))?;
+    expect(reader.next_event()?, Event::TableStart(policies.clone()))?;
+    counts.push(copy_system_rows(
+        reader,
+        &policies,
+        "V8USERPWDPLCS",
+        &mut batches,
+        run,
+        notes,
+    )?);
+    let mut compromised = None;
+    let schema = read_schema(reader, &limits, row_limits, &mut |reader, head| {
+        compromised = Some(copy_system_rows(
+            reader,
+            head,
+            "V8CMSDPWDS",
+            &mut batches,
+            run,
+            notes,
+        )?);
+        Ok(())
+    })?;
+    counts.push(compromised.unwrap_or(0));
+    if compromised.is_none() {
+        batches.unit(0, "V8CMSDPWDS")?.drop_table("V8CMSDPWDS")?;
     }
-
-    let schema = read_schema(reader, &limits, row_limits)?;
     let text = schema.to_text();
     if text.len() > SCHEMA_TEXT_MAX {
         return Err(bad("schema byte limit"));
@@ -1805,6 +1849,7 @@ fn stream<R: Read>(
         matching_keys,
         users_descr,
         plans,
+        compromised: compromised.is_some(),
     };
     run.table.clear();
     run.progress(notes, Phase::Metadata);
@@ -2109,6 +2154,7 @@ fn final_checks(path: &Path, expected: &Expected, opts: &RestoreOptions<'_>) -> 
         &expected.users_descr,
         configured,
         &expected.plans,
+        expected.compromised,
     )?;
     if let Some(extension) = &expected.extension {
         expected_descrs.extend(extension.descriptors.iter().cloned());
@@ -2155,6 +2201,10 @@ fn final_checks(path: &Path, expected: &Expected, opts: &RestoreOptions<'_>) -> 
         actual_counts.push(count);
     }
     for name in ["V8USERS", "V8USERPWDPLCS", "V8CMSDPWDS"] {
+        if name == "V8CMSDPWDS" && !expected.compromised {
+            actual_counts.push(0);
+            continue;
+        }
         actual_counts.push(rows_of(name)?);
     }
     for head in &heads {

@@ -191,6 +191,13 @@ impl UsersManager {
                 }))
             }
             Value::String(_) => Ok(Value::Undefined),
+            Value::Undefined => Ok(self.user_object(SessionUser {
+                name: String::new(),
+                full_name: String::new(),
+                ..user
+            })),
+            Value::Number(_) | Value::Bool(_) | Value::Date(_) => Ok(Value::Undefined),
+            v if crate::values::refs::as_ref(&v).is_some() => Ok(Value::Undefined),
             _ => Err(refuse(": параметр не Строка").into()),
         }
     }

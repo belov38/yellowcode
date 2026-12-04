@@ -57,12 +57,27 @@ fn module_text(cx: &LoadCtx, name: &str) -> Result<Option<Vec<u8>>> {
         .map(<[u8]>::to_vec))
 }
 
+pub(crate) fn ordinary_form_module(items: &[(String, Vec<u8>)]) -> Option<Module> {
+    let (_, source) = items.iter().find(|(name, _)| name == "module")?;
+    if !items.iter().any(|(name, _)| name == "form")
+        || !is_plain_module_text(source)
+        || source.len() <= BOM.len()
+    {
+        return None;
+    }
+    Some(Module {
+        kind: ModuleKind::FormModule,
+        source: source.clone(),
+    })
+}
+
 fn form_module(cx: &LoadCtx, id: Guid, diag: &mut Diagnostics) -> Result<Option<Module>> {
     let Some(d) = entry(cx, &format!("{id}.0"))? else {
         return Ok(None);
     };
     let doc = match &*d {
         EntryData::Brace(doc) => doc,
+        EntryData::Nested(items) => return Ok(ordinary_form_module(items)),
         EntryData::Bytes(raw) => {
             let m = lenient_form_module(raw);
             if m.is_some() {

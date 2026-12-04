@@ -75,6 +75,9 @@ pub(crate) fn check_owner(
     }
     let v = inst.attr(ex, i)?;
     let Some(owner) = as_ref(&v).filter(|r| !r.is_empty()) else {
+        if ctx.loading {
+            return Ok(());
+        }
         return Err(other_error(field_message(keys::OWNER_EMPTY, &[], StdAttr::Owner)).into());
     };
     let owner_def = layout.app.model().obj(owner.obj);

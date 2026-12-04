@@ -344,6 +344,9 @@ xdto:IDS_XDTO_VALIDATION_CONTEXT_TYPE	тип: %s	type: %s
 xdto:IDS_XDTO_VALIDATION_ERROR	Ошибка проверки модели XDTO: %s\t%s\n%s	XDTO model validation error %s\t%s\n%s
 xdto:IDS_XDTO_VALIDATION_FACET_7_1	Значение фасета '%s' больше значения фасета '%s' данного типа	'%s' facet value is greater than '%s' facet value of this type
 xdto:IDS_XDTO_VALIDATION_VALUETYPE_5_1_3	Тип '%s' не может иметь фасет '%s'	'%s' type cannot have '%s' facet
+xml2:IDS_FISDECODE_ERROR_2	Не обнаружен корневой элемент	The root element is not found
+xml2:IDS_FISDECODE_ERROR_23	Входной поток не является Fast Infoset документом или содержит неподдерживаемые компоненты	The input stream is not a Fast Infoset document or contains unsupported components
+xml2:IDS_FISDECODE_ERROR_24	Индекс словаря находится за границей диапазона	Dictionary index is out of range
 xml2:IDS_XMLERR_BADXMLCHARACTER_FORMAT	Текст XML содержит недопустимый символ в позиции %d :	XML text contains invalid character in %d position:
 xml2:IDS_XMLERR_BADXMLNAME	Недопустимое имя XML	Invalid XML name
 xml2:IDS_XMLERR_DATACONVERSION	Ошибка преобразования данных XML	Error transforming XML data

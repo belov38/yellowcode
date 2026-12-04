@@ -143,11 +143,13 @@ impl Record {
             .cols
             .get(i)
             .ok_or_else(|| internal("no such column of a record"))?;
-        let storage = self.core.field(col).is_some_and(|f| {
-            matches!(f.types.single(), Some(TypeAtom::ValueStorage))
-                && bsl_stdlib::value_storage_bytes(&v).is_some()
-        });
-        if opaque(&self.core, col) && !storage {
+        let storage_field = self
+            .core
+            .field(col)
+            .is_some_and(|f| matches!(f.types.single(), Some(TypeAtom::ValueStorage)));
+        let storage = storage_field && bsl_stdlib::value_storage_bytes(&v).is_some();
+        let undefined = storage_field && matches!(v, Value::Undefined);
+        if opaque(&self.core, col) && !storage && !undefined {
             return Err(self.opaque_refusal(i).into());
         }
         let separator = matches!(col.source, Source::Separator(_));

@@ -125,6 +125,10 @@ pub(crate) fn cast_to_field(
 ) -> CallResult<Value> {
     let refuse =
         |what: &str| HostError::not_implemented("Реквизит", &format!("{}: {what}", f.name)).into();
+    if matches!(f.types.single(), Some(TypeAtom::ValueStorage)) && matches!(value, Value::Undefined)
+    {
+        return Ok(crate::values::field::empty_storage());
+    }
     if f.types
         .atoms
         .iter()

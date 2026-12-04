@@ -5,7 +5,7 @@ use mdconf::Configuration;
 use serde_json::json;
 
 use super::metadata::Format;
-use super::modules::{ModuleRef, modules, resolve_module};
+use super::modules::{ImageModule, ModuleRef, image_modules, modules, resolve_module};
 use super::scope::{Scope, ScopeArgs};
 use crate::viewer::names::{fold_path_name, module_name};
 use crate::viewer::out::Lang;
@@ -221,6 +221,7 @@ fn show_module(
 
 fn list_modules(
     cfg: &Configuration,
+    images: &[ImageModule],
     scope: &ScopeArgs,
     format: Format,
     out: &mut dyn Write,
@@ -232,6 +233,9 @@ fn list_modules(
             for r in &refs {
                 writeln!(out, "{}", r.path)?;
             }
+            for m in images {
+                writeln!(out, "{}\tno source text", m.path)?;
+            }
         }
         Format::Json => {
             let rows: Vec<_> = refs
@@ -242,8 +246,18 @@ fn list_modules(
                         "owner": r.owner,
                         "module": module_name(r.kind, Lang::En),
                         "lines": line_spans(&r.module.text()).len(),
+                        "text": true,
                     })
                 })
+                .chain(images.iter().map(|m| {
+                    json!({
+                        "path": m.path,
+                        "owner": m.owner,
+                        "module": module_name(m.kind, Lang::En),
+                        "lines": null,
+                        "text": false,
+                    })
+                }))
                 .collect();
             write_json(out, &json!({"schemaVersion": 1, "modules": rows}))?;
         }
@@ -280,20 +294,21 @@ pub fn run_with_memory_limit(
     out: &mut dyn Write,
 ) -> crate::Result<()> {
     let memory = source::OpenMemory::resolve(limit)?;
-    let open = |path: &PathBuf| {
-        source::open_with_memory(
-            path,
-            &super::load_options(super::Reads::Modules),
-            &memory,
-            &mut |_| Ok(()),
-        )
-    };
     match command {
         Command::List {
             source,
             scope,
             format,
-        } => list_modules(&open(&source)?, &scope, format, out),
+        } => {
+            let (cfg, images) = source::open_with_entries_and_memory(
+                &source,
+                &super::load_options(super::Reads::Modules),
+                None,
+                &memory,
+                |cfg, src| image_modules(cfg, src, &Scope::resolve(cfg, &scope)?),
+            )?;
+            list_modules(&cfg, &images, &scope, format, out)
+        }
         Command::Show {
             source,
             module,

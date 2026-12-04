@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use yellowcode_core::remote::live::FieldChange;
+use yellowcode_core::remote::live::{FieldChange, FormOwner, RowAction};
 
 use appobj::Application;
 use serde_json::{Map, Value as J, json};
@@ -33,6 +33,7 @@ struct Window {
     live: Option<usize>,
     error: Option<J>,
     modal: bool,
+    lock_owner: bool,
     question: bool,
     name: String,
 }
@@ -47,6 +48,7 @@ impl Window {
             live: None,
             error: None,
             modal: false,
+            lock_owner: false,
             question: false,
             name: String::new(),
         }
@@ -187,6 +189,34 @@ fn answers_of(a: &Action) -> Vec<String> {
     }
 }
 
+fn window_locks(
+    opened: &[(Option<usize>, bool, bool)],
+    owner: impl Fn(usize) -> FormOwner,
+) -> (Vec<usize>, bool) {
+    let mut locked = Vec::new();
+    let mut home = false;
+    for (i, &(live, modal, lock_owner)) in opened.iter().enumerate() {
+        let Some(k) = live else {
+            continue;
+        };
+        if modal {
+            locked.extend(i + 1..opened.len());
+            home = true;
+        } else if lock_owner {
+            match owner(k) {
+                FormOwner::Form(o) => {
+                    locked.extend(opened.iter().position(|x| x.0 == Some(o)));
+                }
+                FormOwner::Scenario => home = true,
+                _ => {}
+            }
+        }
+    }
+    locked.sort_unstable();
+    locked.dedup();
+    (locked, home)
+}
+
 fn blocked_form(form: &J) -> J {
     json!({"blocked": true, "current": null, "enabled": null, "items": [], "modified": null,
         "name": form["name"].clone(), "readonly": null, "title": form["title"].clone()})
@@ -254,6 +284,7 @@ fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]
         live: None,
         error: None,
         modal: false,
+        lock_owner: false,
         question: true,
         name: name.into(),
     }
@@ -482,12 +513,24 @@ impl<'a> Side<'a> {
                 block_forms(w);
             }
         }
+        let (locked, home_locked) = window_locks(
+            &opened
+                .iter()
+                .map(|w| (w.live, w.modal, w.lock_owner))
+                .collect::<Vec<_>>(),
+            |k| self.forms.as_ref().map_or(FormOwner::Other, |f| f.owner(k)),
+        );
+        for j in locked {
+            if let Some(x) = windows.get_mut(j) {
+                block_forms(x);
+            }
+        }
         self.opened = opened;
         let main = Window::plain(&self.main.caption, true, false);
         windows.push(self.window_json(&main, &mut messages));
         if !self.home.forms.is_empty() {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
-            if question || under_error {
+            if question || under_error || home_locked {
                 block_forms(&mut home);
             }
             windows.push(home);
@@ -661,10 +704,7 @@ impl<'a> Side<'a> {
                 forms.set_answers(std::mem::take(&mut self.answers));
                 let r = forms.command_link(link);
                 forms.set_answers(Vec::new());
-                for o in forms.take_adopted() {
-                    let w = self.live_window(o.index);
-                    self.opened.insert(0, w);
-                }
+                self.adopt_windows()?;
                 r
             }
             "close" => {
@@ -767,6 +807,7 @@ impl<'a> Side<'a> {
             "clear" => self.change(a, &FieldChange::Clear),
             "check" => self.change(a, &FieldChange::Toggle),
             "activate_item" => self.activate_item(a),
+            "row" | "table_change" | "table_end_edit" | "table_choose" => self.table_row(a),
             "html_click" => self.html_click(a),
             "calendar_next" => self.calendar_field(a),
             "start_choice" if self.under_error() => self.start_choice_under_error(a),
@@ -1017,11 +1058,7 @@ impl<'a> Side<'a> {
             forms.set_answers(std::mem::take(&mut self.answers));
             let r = forms.command(k, c);
             forms.set_answers(Vec::new());
-            let adopted = forms.take_adopted();
-            for o in adopted {
-                let w = self.live_window(o.index);
-                self.opened.insert(0, w);
-            }
+            self.adopt_windows()?;
             self.show_asked(k, before);
             return r;
         }
@@ -1157,6 +1194,12 @@ impl<'a> Side<'a> {
             return Err(format!("the item {item} is not available"));
         }
         let items = it.choice.items();
+        if items.is_empty() {
+            return Err(format!(
+                "the replica does not write the kind of choice list of the radio button field {item} (values other \
+than an enumeration without presentations or strings with presentations)"
+            ));
+        }
         let shown = |v: &onec_client::ListItem| -> String {
             if !v.presentation.is_empty() {
                 return v.presentation.clone();
@@ -1221,11 +1264,38 @@ impl<'a> Side<'a> {
         forms.set_answers(std::mem::take(&mut self.answers));
         let r = forms.html_click(k, item, a.link.as_deref(), a.index);
         forms.set_answers(Vec::new());
-        for o in forms.take_adopted() {
-            let w = self.live_window(o.index);
-            self.opened.insert(0, w);
-        }
+        self.adopt_windows()?;
         r
+    }
+
+    fn table_row(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let table = a.item.as_deref().ok_or("an action on a row without item")?;
+        let action = match a.kind.as_str() {
+            "row" => match (a.index, &a.row) {
+                (Some(n), _) => RowAction::Activate(n as usize),
+                (None, Some(_)) => {
+                    return Err(
+                        "a row by the texts of its cells is not implemented in the replica".into(),
+                    );
+                }
+                (None, None) => return Err("row without index".into()),
+            },
+            "table_change" => RowAction::StartEdit,
+            "table_choose" => RowAction::Choose,
+            _ => RowAction::EndEdit,
+        };
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        forms.row(k, table, action)
     }
 
     fn activate_item(&mut self, a: &Action) -> Result<(), String> {
@@ -1296,6 +1366,29 @@ impl<'a> Side<'a> {
         }
     }
 
+    fn adopt_windows(&mut self) -> Result<(), String> {
+        let adopted = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?
+            .take_adopted();
+        for o in adopted {
+            let w = self.live_window(o.index);
+            let owner = self.forms.as_ref().map(|f| f.owner(o.index));
+            let owned = matches!(owner, Some(FormOwner::Form(_)));
+            let lock_owner = w.lock_owner;
+            let name = w.name.clone();
+            self.opened.insert(0, w);
+            if lock_owner && !owned {
+                return Err(format!(
+                    "not implemented in the replica: the form {name} the code opened with the window mode \
+                     БлокироватьОкноВладельца without an owner form (not observed)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn live_window(&self, index: usize) -> Window {
         let view = self
             .forms
@@ -1303,8 +1396,8 @@ impl<'a> Side<'a> {
             .and_then(|f| f.view(index))
             .unwrap_or_default();
         let name = observe::russian_name(&view);
-        let modal = observe::opening_mode(&self.r.app.model().config, &name).as_deref()
-            == Some("LockWholeInterface");
+        let mode = observe::opening_mode(&self.r.app.model().config, &name);
+        let modal = mode.as_deref() == Some("LockWholeInterface");
         Window {
             caption: String::new(),
             main: false,
@@ -1313,6 +1406,7 @@ impl<'a> Side<'a> {
             live: Some(index),
             error: None,
             modal,
+            lock_owner: mode.as_deref() == Some("LockOwner"),
             question: false,
             name,
         }
@@ -1381,6 +1475,7 @@ impl<'a> Side<'a> {
             live: None,
             error: Some(error),
             modal: false,
+            lock_owner: false,
             question: false,
             name: "ErrorWindow".into(),
         }

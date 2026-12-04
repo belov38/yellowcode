@@ -174,7 +174,22 @@ fn text_arg(
     match arg_value(ex, args, at)? {
         Value::Undefined => Ok(None),
         Value::String(s) => Ok(Some(s.to_string_lossy())),
+        v if observed_kind(&v) => text_of(ex, v).map(Some),
         _ => Err(refusal(&format!("{member}: {what}")).into()),
+    }
+}
+
+pub(super) fn observed_kind(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Number(_) | Value::Date(_) | Value::Bool(_) | Value::Null
+    ) || crate::values::refs::as_ref(v).is_some()
+}
+
+fn text_of(ex: &mut Execution, v: Value) -> CallResult<String> {
+    match ex.call_global("Строка", &mut [Arg::Val(v)])? {
+        Value::String(s) => Ok(s.to_string_lossy()),
+        _ => Err(internal("Строка").into()),
     }
 }
 
@@ -185,15 +200,7 @@ fn key_arg(
     member: &str,
     what: &str,
 ) -> CallResult<Option<String>> {
-    match arg_value(ex, args, at)? {
-        Value::Undefined => Ok(None),
-        Value::String(s) => Ok(Some(s.to_string_lossy())),
-        n @ Value::Number(_) => match ex.call_global("Строка", &mut [Arg::Val(n)])? {
-            Value::String(s) => Ok(Some(s.to_string_lossy())),
-            _ => Err(internal("Строка").into()),
-        },
-        _ => Err(refusal(&format!("{member}: {what}")).into()),
-    }
+    text_arg(ex, args, at, member, what)
 }
 
 fn key_of(row: &[FieldValue], at: usize) -> Result<String, HostError> {
@@ -524,7 +531,7 @@ impl Storage {
     fn load(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Загрузить";
         self.admit_read(ex)?;
-        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
+        let object = fold_name(&key_arg(ex, args, 0, MEMBER, "ключ объекта")?.unwrap_or_default());
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
         let description = match arg_value(ex, args, 2)? {
             Value::Undefined => None,
@@ -533,9 +540,6 @@ impl Storage {
         };
         let user = user_arg(ex, args, 3, MEMBER)?.unwrap_or_default();
         self.table(MEMBER)?;
-        let Some(object) = object else {
-            return Ok(Value::Undefined);
-        };
         let Some(record) = self.find(ex, MEMBER, &object, &settings, &user)? else {
             return Ok(Value::Undefined);
         };
@@ -576,9 +580,7 @@ impl Storage {
     fn save(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Сохранить";
         self.admit_write(ex, MEMBER)?;
-        let Some(object) = key_arg(ex, args, 0, MEMBER, "ключ объекта")? else {
-            return Err(refusal("Сохранить: ключ объекта Неопределено").into());
-        };
+        let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.unwrap_or_default();
         if object.chars().count() > OBJECT_KEY_LEN {
             return Err(too_long(&object, key_too_long).into());
         }
@@ -743,7 +745,17 @@ impl Storage {
         self.admit_read(ex)?;
         let filter = match arg_value(ex, args, 0)? {
             Value::Undefined => select::Filter::default(),
-            v => select::Filter::of(&v).map_err(|why| refusal(&format!("{MEMBER}: {why}")))?,
+            v => {
+                let mut text = |v: Value| {
+                    if observed_kind(&v) {
+                        text_of(ex, v)
+                    } else {
+                        Err(refusal(&format!("{MEMBER}: отбор значением другого вида")).into())
+                    }
+                };
+                select::Filter::of(&v, &mut text)?
+                    .map_err(|why| refusal(&format!("{MEMBER}: {why}")))?
+            }
         };
         let mut found = self.records(ex, MEMBER, false, |k| filter.takes(k))?;
         found.sort_by_key(Record::order);

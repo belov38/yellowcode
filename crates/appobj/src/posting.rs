@@ -131,9 +131,6 @@ pub(crate) fn undo_check(
     if inst.loading() {
         return Err(refuse("ОбменДанными.Загрузка документа"));
     }
-    if inst.state.borrow().modified.get() {
-        return Err(refuse("объект изменён до отмены проведения"));
-    }
     untouched_sets(inst, "до отмены проведения")
         .map_err(|_| refuse("движения документа прочитаны или изменены до отмены проведения"))
 }

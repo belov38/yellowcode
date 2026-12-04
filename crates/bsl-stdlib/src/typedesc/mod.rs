@@ -28,6 +28,7 @@ pub struct TypeDescription {
     string: Option<StringQualifiers>,
     date: Option<DateQualifiers>,
     binary: Option<BinaryQualifiers>,
+    sets: Vec<String>,
 }
 impl TypeDescription {
     pub(crate) fn session_copy(&self) -> Result<Self, std::collections::TryReserveError> {
@@ -38,10 +39,22 @@ impl TypeDescription {
             string: self.string,
             date: self.date,
             binary: self.binary,
+            sets: self.sets.clone(),
         })
     }
+
+    pub(crate) fn with_sets(mut self, sets: Vec<String>) -> Self {
+        self.sets = sets;
+        self
+    }
+
+    pub(crate) fn sets(&self) -> &[String] {
+        &self.sets
+    }
     pub(crate) fn backing_bytes(&self) -> u64 {
-        (self.types.capacity() as u64).saturating_mul(std::mem::size_of::<TypeId>() as u64)
+        (self.types.capacity() as u64)
+            .saturating_mul(std::mem::size_of::<TypeId>() as u64)
+            .saturating_add(self.sets.iter().map(|s| s.capacity() as u64).sum::<u64>())
     }
     pub fn new(
         types: &[TypeId],
@@ -65,6 +78,7 @@ impl TypeDescription {
             string,
             date,
             binary,
+            sets: Vec::new(),
         };
         td.normalize();
         td
@@ -349,6 +363,7 @@ fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let mut td =
         base.unwrap_or_else(|| TypeDescription::new(&[], None, None, None, None, ex.runtime()));
     td.types = types;
+    td.sets = Vec::new();
     td.types.retain(|t| *t != TypeId::UNDEFINED);
     order::sort(&mut td.types, ex.runtime());
     td.types.dedup();

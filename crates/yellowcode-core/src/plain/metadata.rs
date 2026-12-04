@@ -582,11 +582,15 @@ fn populate_object_tree_modules(
     Ok(())
 }
 
+fn present_entries(src: &dyn mdconf::EntrySource) -> Result<HashSet<String>> {
+    Ok(src.list_owned()?.iter().map(|m| m.name.clone()).collect())
+}
+
 fn populate_tree_modules(src: &dyn mdconf::EntrySource, cfg: &mut Configuration) -> Result<()> {
     if cfg.objects.is_empty() {
         return Ok(());
     }
-    let present: HashSet<String> = src.list()?.into_iter().map(|m| m.name).collect();
+    let present = present_entries(src)?;
     for o in &mut cfg.objects {
         populate_object_tree_modules(src, &present, o)?;
     }
@@ -813,8 +817,7 @@ fn open_for_show(
             |cfg, src| {
                 if path::resolve(cfg, object).is_ok() {
                     if matches!(format, Format::Json) {
-                        let present: HashSet<String> =
-                            src.list()?.into_iter().map(|m| m.name).collect();
+                        let present = present_entries(src)?;
                         for o in &mut cfg.objects {
                             if o.kind == target_kind && fold_path_name(&o.name) == target_name {
                                 populate_object_tree_modules(src, &present, o)?;
@@ -855,7 +858,7 @@ fn root_alone(
     kind: viewer::source::SourceKind,
     src: &dyn mdconf::EntrySource,
 ) -> Result<Configuration> {
-    if kind == viewer::source::SourceKind::Infobase && src.list()?.is_empty() {
+    if kind == viewer::source::SourceKind::Infobase && src.list_owned()?.is_empty() {
         return Ok(Configuration::default());
     }
     Ok(mdconf::root_facts::configuration_root(src)?)

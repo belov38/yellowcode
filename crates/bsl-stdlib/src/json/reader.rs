@@ -152,6 +152,27 @@ impl JsonReader {
         self.open(ex, &Str::from_vec(units))
     }
 
+    fn open_stream(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        let first = arg_value(ex, args.first())?;
+        let Some(stream) = crate::binary::stream_of(&first) else {
+            return Err(crate::bind::type_mismatch(1).into());
+        };
+        let ev = arg_value(ex, args.get(1))?;
+        let (enc, _) = encoding_from_value(ex, &ev, 2)?;
+        let start = ex
+            .call_method(&first, "CurrentPosition", &mut [], true)
+            .map_err(bsl_vm::CallError::Exc)?;
+        let bytes = crate::binary::read_stream(ex, &stream, u64::MAX)?;
+        if matches!(ex.get_member(&first, "CanSeek"), Ok(Value::Bool(true))) {
+            ex.call_method(&first, "Seek", &mut [Arg::Val(start)], true)
+                .map_err(bsl_vm::CallError::Exc)?;
+        }
+        reserve_units(ex, bytes.len(), 3)?;
+        let units = codec::bytes_to_string(&bytes, enc);
+        drop(bytes);
+        self.open(ex, &Str::from_vec(units))
+    }
+
     fn read(&self) -> CallResult<bool> {
         let mut s = state(self)?;
         s.consumed = false;
@@ -241,6 +262,10 @@ impl HostObject for JsonReader {
             }
             Some("OpenFile") => {
                 self.open_file(ex, args)?;
+                Ok(Value::Undefined)
+            }
+            Some("OpenStream") => {
+                self.open_stream(ex, args)?;
                 Ok(Value::Undefined)
             }
             Some("Read") => Ok(Value::Bool(self.read()?)),

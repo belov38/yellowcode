@@ -1691,6 +1691,29 @@ impl<R: RandomSource> Session<R> {
             .ok_or_else(|| SessionError::Protocol("cmi/url: no id of the command".into()))
     }
 
+    pub fn form_of_type(&mut self, type_id: &str, kind: u32) -> Result<String, SessionError> {
+        let conf = self.config_version()?;
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "logForm/id",
+            "GET",
+            &format!("/e1cib/logForm/id/{type_id}/{kind}?confver={conf}"),
+            &h,
+            &[],
+            &[200],
+        )?;
+        let body = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&body);
+        let text = text.trim_start_matches('\u{feff}');
+        let doc = roxmltree::Document::parse(text)
+            .map_err(|e| SessionError::Protocol(format!("logForm/id: {e}")))?;
+        doc.root_element()
+            .text()
+            .map(|t| t.trim().to_string())
+            .filter(|t| t.starts_with("urn:form:"))
+            .ok_or_else(|| SessionError::Protocol("logForm/id: no id of a form".into()))
+    }
+
     pub fn command_handler(&mut self, id: &str) -> Result<CommandHandler, SessionError> {
         let conf = self.config_version()?;
         let sysver = self.version.clone();

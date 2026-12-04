@@ -64,6 +64,36 @@ fn options(cfg: &Configuration) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+pub(crate) fn covering(cfg: &Configuration, full: &str) -> Vec<String> {
+    options(cfg)
+        .into_iter()
+        .filter(|(_, c)| c.iter().any(|x| x == full))
+        .map(|(n, _)| n)
+        .collect()
+}
+
+pub(crate) fn common_on(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    form_id: &str,
+) -> Option<(String, String)> {
+    let (id, _) = form_owner(cfg, form_id)?;
+    let text = super::descr::form_xml_text(cfg, id)?;
+    let commands = super::elements::added_commands(&text)
+        .into_iter()
+        .map(|a| a.command)
+        .filter(|c| c.starts_with(super::autoitems::COMMON_COMMAND));
+    for c in commands {
+        if let Some(o) = covering(cfg, &c)
+            .into_iter()
+            .find(|o| on(ex, o, &Value::Undefined))
+        {
+            return Some((c, o));
+        }
+    }
+    None
+}
+
 pub(crate) fn hidden(
     cfg: &Configuration,
     ex: &mut Execution,

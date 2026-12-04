@@ -355,6 +355,15 @@ impl Serializer {
 
     fn xml_string(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         let v = arg_value(ex, args.first())?;
+        match &v {
+            Value::Undefined => return Err(missing_mapping(ex, TypeId::UNDEFINED).into()),
+            Value::Type(t) if *t == TypeId::STRING => {
+                return Ok(Value::from(
+                    QName::new(super::XS, "string").clark().as_str(),
+                ));
+            }
+            _ => {}
+        }
         match crate::convert::xml_string(ex, args) {
             Err(bsl_vm::CallError::Host(e))
                 if matches!(v, Value::Object(_))
@@ -545,7 +554,12 @@ impl HostObject for Serializer {
             Some("CanReadXML") => self.can_read(ex, args),
             Some("GetXMLType") => self.get_type(ex, args),
             Some("XMLString") => self.xml_string(ex, args),
-            Some("XMLValue") => crate::convert::xml_value(ex, args),
+            Some("XMLValue") => {
+                if matches!(arg_value(ex, args.first())?, Value::Type(TypeId::UNDEFINED)) {
+                    return Err(missing_mapping(ex, TypeId::UNDEFINED).into());
+                }
+                crate::convert::xml_value(ex, args)
+            }
             Some("XMLType") => crate::values::xml_type(ex, args),
             Some("XMLTypeOf") => crate::values::xml_type_of_value(ex, args),
             Some("FromXMLType") => crate::values::from_xml_type(ex, args),
@@ -573,4 +587,10 @@ pub(super) fn register(reg: &mut Registry) {
             Ok(serializer_value(v, f))
         }),
     );
+}
+
+fn missing_mapping(ex: &Execution, t: TypeId) -> bsl_vm::HostError {
+    let name = ex.runtime().types().name(t, ex.script_variant());
+    let detail = super::text_for(ex, msg::XDTO_MAPPING_MISSING, &[name.to_string()]);
+    super::headed(msg::XDTO_TYPE_MAPPING, &detail)
 }

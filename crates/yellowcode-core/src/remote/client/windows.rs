@@ -267,6 +267,11 @@ enum Open {
     Modal,
 }
 
+pub(crate) fn open_form_named(ex: &mut Execution, name: &str) -> CallResult<VmValue> {
+    let mut args = [Arg::Val(VmValue::from(name))];
+    open_form(ex, &mut args, Open::Show)
+}
+
 fn open_form(ex: &mut Execution, args: &mut [Arg], how: Open) -> CallResult<VmValue> {
     let name_v = arg(ex, args, 0)?;
     let VmValue::String(name) = &name_v else {
@@ -469,7 +474,8 @@ fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallRes
     }
     let modified = b.borrow().run_at(k).is_some_and(|r| r.view().modified);
     if user && modified && flag_value(&standard) {
-        return Err(HostError::not_implemented(
+        return Err(super::refused(
+            ex,
             "ФормаКлиентскогоПриложения",
             "the question of the platform on the close of a modified form by the user",
         )
@@ -634,7 +640,8 @@ pub(super) fn set(ex: &mut Execution, k: usize, m: MemberId, v: VmValue) -> Call
         let modified = match v {
             VmValue::Bool(b) => b,
             _ => {
-                return Err(HostError::not_implemented(
+                return Err(super::refused(
+                    ex,
                     "ФормаКлиентскогоПриложения",
                     "Модифицированность (не Булево)",
                 )
@@ -786,7 +793,7 @@ fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<(
     if !matches!(&reset, VmValue::Undefined)
         && !matches!(&reset, VmValue::String(s) if s.is_empty())
     {
-        return Err(HostError::not_implemented(method, "параметры для сброса").into());
+        return Err(super::refused(ex, method, "параметры для сброса").into());
     }
     let given = arg(ex, args, 0)?;
     let set = match super::values::from_vm(ex, &given) {
@@ -795,7 +802,7 @@ fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<(
         Ok(_) => {
             return Err(HostError::text("Неверный тип параметра", "Invalid parameter type").into());
         }
-        Err(e) => return Err(HostError::not_implemented(method, &e).into()),
+        Err(e) => return Err(super::refused(ex, method, &e).into()),
     };
     let params = fo_params(&set);
     let server = onec_client::ServerMethod {

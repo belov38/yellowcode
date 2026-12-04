@@ -192,7 +192,7 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) -> Result<()>
         name_en: "MetadataObject".into(),
         presentation_ru: ru.into(),
         presentation_en: en.into(),
-        guid: type_guid("MetadataObject"),
+        guid: METADATA_OBJECT_GUID,
         xdto: None,
         template: None,
         default_value: None,
@@ -235,6 +235,10 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) -> Result<()>
     );
     Ok(())
 }
+
+const METADATA_OBJECT_GUID: [u8; 16] = [
+    0x9f, 0xb5, 0x8e, 0xea, 0x17, 0xf2, 0x42, 0x00, 0xb1, 0x05, 0xb2, 0x88, 0xd6, 0x2f, 0x43, 0x03,
+];
 
 fn type_guid(name_en: &str) -> [u8; 16] {
     let d = Sha256::digest(name_en.as_bytes());

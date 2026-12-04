@@ -68,6 +68,9 @@ pub mod msg {
     pub const XML_VERSION: &str = "xml2:IDS_XMLERR_UNKNOWN_XML_VERSION";
     pub const XML_PARSE: &str = "xml2:IDS_XMLREADER_ERR_PARSE";
     pub const XML_NO_SOURCE: &str = "xml2:IDS_XMLREADER_ERR_NOSOURCE";
+    pub const FI_NOT_DOCUMENT: &str = "xml2:IDS_FISDECODE_ERROR_23";
+    pub const FI_INDEX_RANGE: &str = "xml2:IDS_FISDECODE_ERROR_24";
+    pub const FI_NO_ROOT: &str = "xml2:IDS_FISDECODE_ERROR_2";
     pub const XML_ERROR: &str = "xml2:IDS_XML_ERROR";
     pub const XML_FATAL: &str = "xml2:IDS_XML_FATALERROR";
     pub const XML_WRITE_ORDER: &str = "xml2:IDS_XMLWRITER_ERR_BAD_WRITE_ORDER";
@@ -187,6 +190,9 @@ pub const MESSAGE_KEYS: &[&str] = &[
     msg::XML_VERSION,
     msg::XML_PARSE,
     msg::XML_NO_SOURCE,
+    msg::FI_NOT_DOCUMENT,
+    msg::FI_INDEX_RANGE,
+    msg::FI_NO_ROOT,
     msg::XML_ERROR,
     msg::XML_FATAL,
     msg::XML_WRITE_ORDER,

@@ -1,11 +1,12 @@
 use onec_client::{FormTarget, FormView, Session, SessionError};
 
-pub use super::client::FieldChange;
 use super::client::{
     ClientOptions, ClientState, Coverage, Live, StartMode, change_live, close_live,
-    command_link_live, command_live, html_click_live, mark_now_live, open_live, page_live,
-    planner_live, reread_live, set_mark_live, start_live, write_live,
+    command_link_live, command_live, document_complete_live, html_click_live, mark_now_live,
+    open_live, page_live, planner_live, reread_live, row_live, set_mark_live, start_live,
+    write_live,
 };
+pub use super::client::{FieldChange, FormOwner, RowAction};
 
 pub struct Opened {
     pub index: usize,
@@ -20,6 +21,7 @@ pub struct LiveForms {
     state: ClientState,
     left: Vec<usize>,
     adopted: Vec<Opened>,
+    owners: Vec<FormOwner>,
 }
 
 impl LiveForms {
@@ -48,6 +50,7 @@ impl LiveForms {
             state: ClientState::new(StartMode::Off, String::new()),
             left: Vec::new(),
             adopted: Vec::new(),
+            owners: Vec::new(),
         }
     }
 
@@ -130,6 +133,7 @@ impl LiveForms {
             failed: live.failed.clone(),
         };
         self.forms.push(Some(live));
+        self.owners.push(FormOwner::Scenario);
         Ok(opened)
     }
 
@@ -169,14 +173,7 @@ impl LiveForms {
         state.keep_opened = true;
         let r = self.with_live(k, |s, l| command_live(s, l, name, &opts, &mut state));
         state.keep_opened = false;
-        for live in std::mem::take(&mut state.kept) {
-            self.adopted.push(Opened {
-                index: self.forms.len(),
-                shown: live.shown,
-                failed: None,
-            });
-            self.forms.push(Some(live));
-        }
+        self.adopt(&mut state, &opts, Some(k));
         self.state = state;
         r
     }
@@ -205,14 +202,7 @@ impl LiveForms {
             html_click_live(s, l, item, link, index, &opts, &mut state)
         });
         state.keep_opened = false;
-        for live in std::mem::take(&mut state.kept) {
-            self.adopted.push(Opened {
-                index: self.forms.len(),
-                shown: live.shown,
-                failed: None,
-            });
-            self.forms.push(Some(live));
-        }
+        self.adopt(&mut state, &opts, Some(k));
         self.state = state;
         r
     }
@@ -241,16 +231,40 @@ impl LiveForms {
         let (session, r) = command_link_live(session, link, &opts, &mut state);
         self.session = Some(session);
         state.keep_opened = false;
-        for live in std::mem::take(&mut state.kept) {
+        self.adopt(&mut state, &opts, None);
+        self.state = state;
+        r
+    }
+
+    fn adopt(&mut self, state: &mut ClientState, opts: &ClientOptions, run: Option<usize>) {
+        let base = self.forms.len();
+        let owners = std::mem::take(&mut state.kept_owners);
+        for (m, live) in std::mem::take(&mut state.kept).into_iter().enumerate() {
+            let owner = match owners.get(m).copied().unwrap_or(FormOwner::Other) {
+                FormOwner::Run => run.map_or(FormOwner::Other, FormOwner::Form),
+                FormOwner::Kept(p) => FormOwner::Form(base + p),
+                o => o,
+            };
+            let live = match self.session.take() {
+                Some(s) => {
+                    let (s, l) = document_complete_live(s, live, opts, state);
+                    self.session = Some(s);
+                    l
+                }
+                None => live,
+            };
             self.adopted.push(Opened {
                 index: self.forms.len(),
                 shown: live.shown,
-                failed: None,
+                failed: live.failed.clone(),
             });
             self.forms.push(Some(live));
+            self.owners.push(owner);
         }
-        self.state = state;
-        r
+    }
+
+    pub fn owner(&self, k: usize) -> FormOwner {
+        self.owners.get(k).copied().unwrap_or_default()
     }
 
     pub fn take_adopted(&mut self) -> Vec<Opened> {
@@ -346,6 +360,24 @@ impl LiveForms {
 
     pub fn write_document(&mut self, k: usize, mode: &'static str) -> Result<(), String> {
         self.with_live(k, |s, l| write_live(s, l, true, Some(mode)))
+    }
+
+    pub fn row(&mut self, k: usize, table: &str, action: RowAction) -> Result<(), String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let r = self.with_live(k, |s, l| row_live(s, l, table, action, &opts, &mut state));
+        self.state = state;
+        r
     }
 
     pub fn deletion_mark(&mut self, k: usize) -> Result<(bool, String), String> {

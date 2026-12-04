@@ -77,6 +77,127 @@ pub fn modules<'a>(cfg: &'a Configuration, scope: &Scope) -> Vec<ModuleRef<'a>> 
     l.out
 }
 
+pub struct ImageModule {
+    pub path: String,
+    pub owner: String,
+    pub kind: mdconf::ModuleKind,
+    pub file: String,
+    pub image: Vec<u8>,
+}
+
+fn image_entry(src: &dyn mdconf::EntrySource, name: &str) -> crate::Result<Option<Vec<u8>>> {
+    let Some(stored) = src.stored_owned(name)? else {
+        return Ok(None);
+    };
+    let Some(raw) = zraw::try_inflate(&stored, zraw::DEFAULT_LIMIT) else {
+        return Ok(None);
+    };
+    if !v8cont::is_container(&raw) {
+        return Ok(None);
+    }
+    let Ok(container) = v8cont::Container::open(&raw[..]) else {
+        return Ok(None);
+    };
+    let has = |entry: &str| container.entries().iter().any(|e| e.name == entry);
+    Ok((has("image") && !has("text")).then_some(raw))
+}
+
+struct ImageLister<'s> {
+    cfg: &'s Configuration,
+    scope: &'s Scope,
+    src: &'s dyn mdconf::EntrySource,
+    present: std::collections::HashSet<String>,
+    out: Vec<ImageModule>,
+}
+
+impl ImageLister<'_> {
+    fn slot(
+        &mut self,
+        owner: &str,
+        kind: mdconf::ModuleKind,
+        entry: String,
+        bsl: impl FnOnce() -> String,
+    ) -> crate::Result<()> {
+        if !self.present.contains(&entry) || !self.scope.contains(owner) {
+            return Ok(());
+        }
+        if let Some(image) = image_entry(self.src, &entry)? {
+            let bsl = bsl();
+            self.out.push(ImageModule {
+                path: format!("{owner}.{}", module_name(kind, Lang::En)),
+                owner: owner.to_string(),
+                kind,
+                file: format!("{}.bin", bsl.strip_suffix(".bsl").unwrap_or(&bsl)),
+                image,
+            });
+        }
+        Ok(())
+    }
+
+    fn object(&mut self, path: &str, o: &MdObject) -> crate::Result<()> {
+        let cfg = self.cfg;
+        let dir = || mdconf::xml_out::paths::object_dir(cfg, o);
+        for (suffix, file) in mdconf::startup::modules(o.kind.as_str()) {
+            let Some(kind) = mdconf::startup::module_kind(file) else {
+                continue;
+            };
+            if !o.modules.iter().any(|m| m.kind == kind) {
+                let entry = format!("{}.{suffix}", o.id);
+                self.slot(path, kind, entry, || format!("{}/Ext/{file}", dir()))?;
+            }
+        }
+        for c in o
+            .children
+            .iter()
+            .filter(|c| c.tag == mdconf::ChildTag::Command)
+        {
+            if c.module.is_none() {
+                let owner = format!("{path}.{}.{}", child_tag_en(c.tag), c.name);
+                let file = || format!("{}/Commands/{}/Ext/CommandModule.bsl", dir(), c.name);
+                let entry = format!("{}.2", c.id);
+                self.slot(&owner, mdconf::ModuleKind::CommandModule, entry, file)?;
+            }
+        }
+        for r in o.recalculations.iter().filter(|r| r.module.is_none()) {
+            let owner = format!("{path}.{RECALC_EN}.{}", r.name);
+            let file = || {
+                let dir = mdconf::xml_out::paths::recalc_dir(cfg, o, r);
+                format!("{dir}/Ext/RecordSetModule.bsl")
+            };
+            let entry = format!("{}.0", r.id);
+            self.slot(&owner, mdconf::ModuleKind::RecordSetModule, entry, file)?;
+        }
+        for s in &o.subsystems {
+            self.object(&format!("{path}.Subsystem.{}", s.name), s)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn image_modules(
+    cfg: &Configuration,
+    src: &dyn mdconf::EntrySource,
+    scope: &Scope,
+) -> crate::Result<Vec<ImageModule>> {
+    let mut l = ImageLister {
+        cfg,
+        scope,
+        src,
+        present: src.list_owned()?.iter().map(|m| m.name.clone()).collect(),
+        out: Vec::new(),
+    };
+    for (suffix, kind, file) in mdconf::xml_out::CONFIG_MODULES {
+        if !cfg.modules.iter().any(|m| m.kind == kind) {
+            let entry = format!("{}.{suffix}", cfg.header_id);
+            l.slot("Configuration", kind, entry, || format!("Ext/{file}"))?;
+        }
+    }
+    for o in &cfg.objects {
+        l.object(&format!("{}.{}", o.kind.as_str(), o.name), o)?;
+    }
+    Ok(l.out)
+}
+
 fn list_paths(refs: &[ModuleRef<'_>]) -> String {
     refs.iter()
         .map(|r| r.path.as_str())

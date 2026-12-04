@@ -48,6 +48,10 @@ fn new_picture(data: Option<Arc<[u8]>>, transparent: bool) -> Value {
     }))
 }
 
+pub(super) fn library_ref(v: &Value) -> Option<LibraryRef> {
+    v.as_object()?.as_any().downcast_ref::<Picture>()?.library
+}
+
 pub(super) fn library_picture(r: LibraryRef) -> Value {
     Value::Object(Rc::new(Picture {
         data: None,

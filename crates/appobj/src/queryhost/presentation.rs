@@ -26,7 +26,12 @@ pub(super) fn text(app: &Application, ex: &mut Execution, p: &PresentationInput)
             )))
         }
         ObjKind::ExchangePlan if def.behavior.present_by_code => None,
-        ObjKind::Catalog | ObjKind::ExchangePlan => {
+        ObjKind::ChartOfCharacteristicTypes
+            if def.behavior.present_by_code || def.behavior.code_length == 0 =>
+        {
+            None
+        }
+        ObjKind::Catalog | ObjKind::ExchangePlan | ObjKind::ChartOfCharacteristicTypes => {
             if crate::present::has_handler(ex, app, obj) {
                 return None;
             }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use bsl_prim::Str;
 use bsl_vm::{
-    Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, TypeImpl,
-    UserMessage, Value,
+    Arg, CallResult, Execution, HostObject, MemberId, Registry, TypeId, TypeImpl, UserMessage,
+    Value,
 };
 use platform_catalog::TypeIdx;
 
@@ -42,8 +42,8 @@ impl Message {
     }
 }
 
-fn not_implemented(member: &str) -> bsl_vm::CallError {
-    HostError::not_implemented("СообщениеПользователю", member).into()
+fn not_implemented(ex: &mut Execution, member: &str) -> bsl_vm::CallError {
+    super::refused(ex, "СообщениеПользователю", member).into()
 }
 
 impl HostObject for Message {
@@ -53,19 +53,19 @@ impl HostObject for Message {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         match member(m) {
             Some((false, _, en)) => Ok(self.value(en)),
-            Some((_, ru, _)) => Err(not_implemented(ru)),
-            None => Err(not_implemented(&m.0.to_string())),
+            Some((_, ru, _)) => Err(not_implemented(ex, ru)),
+            None => Err(not_implemented(ex, &m.0.to_string())),
         }
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let Some((false, ru, en)) = member(m) else {
-            return Err(not_implemented(&m.0.to_string()));
+            return Err(not_implemented(ex, &m.0.to_string()));
         };
         let Some(en) = TEXTS.iter().chain(VALUES.iter()).find(|n| **n == en) else {
-            return Err(not_implemented(ru));
+            return Err(not_implemented(ex, ru));
         };
         let v = if TEXTS.contains(en) {
             let s = ex.present(&v)?;
@@ -100,8 +100,8 @@ impl HostObject for Message {
                 *self.data.borrow_mut() = Some(v);
                 Ok(Value::Undefined)
             }
-            Some((_, ru, _)) => Err(not_implemented(ru)),
-            None => Err(not_implemented(&m.0.to_string())),
+            Some((_, ru, _)) => Err(not_implemented(ex, ru)),
+            None => Err(not_implemented(ex, &m.0.to_string())),
         }
     }
 }

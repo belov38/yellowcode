@@ -9,7 +9,8 @@ use crate::globals::reserve_units;
 use bsl_lib::xml::{XmlAttr, XmlError, XmlEvent, XmlReader, decode_xml_bytes_partial};
 use bsl_prim::Str;
 use bsl_vm::{
-    Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, TypeImpl, Value,
+    Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, TypeIdx,
+    TypeImpl, Value,
 };
 use std::any::Any;
 use std::cell::{Cell, RefCell, RefMut};
@@ -119,6 +120,10 @@ impl XmlReaderState {
     }
 
     pub(crate) fn read(&mut self, ex: &mut Execution) -> CallResult<bool> {
+        self.read_nodes(ex, false)
+    }
+
+    fn read_nodes(&mut self, ex: &mut Execution, comments: bool) -> CallResult<bool> {
         loop {
             self.before = self.r.position();
             match self.next_event(ex)? {
@@ -128,7 +133,8 @@ impl XmlReaderState {
                     return Ok(false);
                 }
                 Some(XmlEvent::Whitespace(_)) if self.ignore_whitespace => {}
-                Some(XmlEvent::Declaration { .. } | XmlEvent::Comment(_)) => {}
+                Some(XmlEvent::Comment(_)) if !comments => {}
+                Some(XmlEvent::Declaration { .. }) => {}
                 Some(e) => {
                     self.cur = Some(e);
                     return Ok(true);
@@ -511,7 +517,9 @@ impl XmlReaderState {
 }
 
 pub(crate) struct XmlReaderObject {
+    ty: TypeIdx,
     st: RefCell<Option<XmlReaderState>>,
+    rootless: Cell<bool>,
     ignore_whitespace: Cell<bool>,
 }
 
@@ -557,9 +565,63 @@ pub(crate) fn reader_live_bytes(
 }
 
 impl XmlReaderObject {
+    fn fast(&self) -> bool {
+        self.ty == types().fi_reader
+    }
+
     fn open_text(&self, text: String, deferred: Option<XmlError>) -> CallResult<()> {
         let st = XmlReaderState::new(text, deferred, self.ignore_whitespace.get());
         *self.st.try_borrow_mut().map_err(|_| no_source())? = Some(st);
+        self.rootless.set(false);
+        Ok(())
+    }
+
+    fn open_fast_infoset(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        if args.is_empty() {
+            return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").raw().into());
+        }
+        let v = arg_value(ex, args.first())?;
+        let Some(bytes) = crate::values::binary_data_bytes(&v) else {
+            return Err(type_mismatch(1).into());
+        };
+        let mut refused = None;
+        let mut total = 0u64;
+        let decoded = super::fi_codec::decode(bytes, &mut |n| {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            total = total.saturating_add(n);
+            match ex
+                .charge(n / 64)
+                .and_then(|()| ex.reserve(total.saturating_mul(2)))
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    refused = Some(e);
+                    false
+                }
+            }
+        });
+        let doc = match decoded {
+            Ok(d) => d,
+            Err(super::fi_codec::FiError::Budget) => {
+                return Err(match refused {
+                    Some(e) => e.into(),
+                    None => no_source().into(),
+                });
+            }
+            Err(super::fi_codec::FiError::NotFastInfoset) => {
+                return Err(xml_error(msg::FI_NOT_DOCUMENT).into());
+            }
+            Err(super::fi_codec::FiError::Unsupported(what)) => {
+                return Err(HostError::not_implemented(
+                    "ЧтениеFastInfoset",
+                    &format!("УстановитьДвоичныеДанные: {what}"),
+                )
+                .into());
+            }
+        };
+        reserve_units(ex, doc.text.len(), 4)?;
+        self.open_text(doc.text, None)?;
+        self.rootless.set(!doc.has_root);
         Ok(())
     }
 
@@ -624,7 +686,7 @@ fn attribute_at<'a>(
 
 impl HostObject for XmlReaderObject {
     fn type_id(&self) -> TypeId {
-        TypeId::of_catalog(types().reader)
+        TypeId::of_catalog(self.ty)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -632,11 +694,11 @@ impl HostObject for XmlReaderObject {
     }
 
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
-        Ok(Some(crate::collections::type_name(ex, types().reader)))
+        Ok(Some(crate::collections::type_name(ex, self.ty)))
     }
 
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
-        let t = types().reader;
+        let t = self.ty;
         let Some(name) = property_name(t, m) else {
             return Err(not_implemented(t, m).into());
         };
@@ -661,9 +723,36 @@ impl HostObject for XmlReaderObject {
             _ => ("", "", ""),
         };
         let kind = st.map_or("None", XmlReaderState::node_type);
+        let nameless = self.fast()
+            && on_attr.is_none()
+            && matches!(
+                st.and_then(|s| s.node()),
+                Some(
+                    XmlEvent::Text(_)
+                        | XmlEvent::Whitespace(_)
+                        | XmlEvent::CData(_)
+                        | XmlEvent::Comment(_)
+                )
+            );
+        let local = if nameless { "" } else { local };
         match name {
             "NodeType" => {
+                let kind = if self.fast()
+                    && on_attr.is_none()
+                    && matches!(st.and_then(|s| s.node()), Some(XmlEvent::CData(_)))
+                {
+                    "CDATASection"
+                } else {
+                    kind
+                };
                 enum_value(types().node_type, kind).ok_or_else(|| not_implemented(t, m).into())
+            }
+            "Name" if nameless => text(""),
+            "Name"
+                if self.fast()
+                    && matches!(st.and_then(|s| s.node()), Some(XmlEvent::End { .. })) =>
+            {
+                text(local)
             }
             "Name" => text(&st.map(XmlReaderState::name).unwrap_or_default()),
             "LocalName" => text(local),
@@ -694,7 +783,7 @@ impl HostObject for XmlReaderObject {
     }
 
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
-        let t = types().reader;
+        let t = self.ty;
         match property_name(t, m) {
             Some("IgnoreWhitespace") => {
                 let on = bsl_vm::ops::to_bool(ex, &v)?;
@@ -715,11 +804,27 @@ impl HostObject for XmlReaderObject {
     }
 
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
-        let t = types().reader;
+        let t = self.ty;
         let Some(name) = method_name(t, m) else {
             return Err(not_implemented(t, m).into());
         };
         let args: &[Arg] = args;
+        if self.fast() {
+            match name {
+                "SetBinaryData" => {
+                    self.open_fast_infoset(ex, args)?;
+                    return Ok(Value::Undefined);
+                }
+                "OpenFile" | "OpenStream" => return Err(not_implemented(t, m).into()),
+                "Read" if matches!(self.st.try_borrow().as_deref(), Ok(None)) => {
+                    return Err(xml_error(msg::FI_INDEX_RANGE).into());
+                }
+                "Read" if self.rootless.get() => {
+                    return Err(xml_error(msg::FI_NO_ROOT).into());
+                }
+                _ => {}
+            }
+        }
         match name {
             "SetString" => {
                 let Value::String(s) = arg_value(ex, args.first())? else {
@@ -730,7 +835,12 @@ impl HostObject for XmlReaderObject {
             }
             "OpenFile" => self.open_file(ex, args)?,
             "OpenStream" => self.open_stream(ex, args)?,
-            "Read" => return Ok(Value::Bool(self.with_state(|s| s.read(ex))?)),
+            "Read" => {
+                let comments = self.fast();
+                return Ok(Value::Bool(
+                    self.with_state(|s| s.read_nodes(ex, comments))?,
+                ));
+            }
             "ReadAttribute" => {
                 return Ok(Value::Bool(self.with_state(|s| Ok(s.read_attribute()))?));
             }
@@ -752,6 +862,7 @@ impl HostObject for XmlReaderObject {
                 if let Ok(mut g) = self.st.try_borrow_mut() {
                     *g = None;
                 }
+                self.rootless.set(false);
             }
             "AttributeCount" => {
                 let n = self.with_state(|s| Ok(s.all_attributes().len()))?;
@@ -786,21 +897,25 @@ impl HostObject for XmlReaderObject {
     }
 }
 
-fn ctor(_ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+fn new_reader(ty: TypeIdx, args: &[Arg]) -> CallResult<Value> {
     if !args.is_empty() {
-        return Err(ctor_not_implemented(types().reader).into());
+        return Err(ctor_not_implemented(ty).into());
     }
     Ok(Value::Object(Rc::new(XmlReaderObject {
+        ty,
         st: RefCell::new(None),
-        ignore_whitespace: Cell::new(true),
+        rootless: Cell::new(false),
+        ignore_whitespace: Cell::new(ty == types().reader),
     })))
 }
 
 pub(super) fn register(reg: &mut Registry) {
-    reg.type_impl(
-        types().reader,
-        TypeImpl {
-            ctor: Some(Arc::new(ctor)),
-        },
-    );
+    for ty in [types().reader, types().fi_reader] {
+        reg.type_impl(
+            ty,
+            TypeImpl {
+                ctor: Some(Arc::new(move |_ex, args| new_reader(ty, args))),
+            },
+        );
+    }
 }

@@ -2,7 +2,7 @@ use super::color::{Color, ColorKind, web_hex};
 use super::font::font_data;
 use super::style;
 use super::{NS_UI, SharedOf, data_text, types};
-use crate::bind::{arg_value, value_mismatch};
+use crate::bind::{arg_value, type_mismatch, value_mismatch};
 use crate::collections::{ctor_not_implemented, not_implemented};
 use crate::serial::codec::{InternalReader, InternalWriter, ValueCodec};
 use crate::serial::internal::text::{decode_str, encode_str};
@@ -101,6 +101,14 @@ fn push_part(
                 out.push_str(&f.markup);
                 return Ok(Some(()));
             }
+            if let Some(r) = super::picture::library_ref(v) {
+                let Some(img) = image_tag(r) else {
+                    return Ok(None);
+                };
+                ex.reserve((out.len() + img.len()) as u64 * 3)?;
+                out.push_str(&img);
+                return Ok(Some(()));
+            }
             let Some(items) = crate::collections::array_items(v) else {
                 return Ok(None);
             };
@@ -110,7 +118,9 @@ fn push_part(
             for item in &items {
                 match item {
                     Value::String(_) | Value::Object(_) => {}
-                    Value::Number(_) if single && depth == 0 => {
+                    Value::Number(_) | Value::Undefined | Value::Bool(_)
+                        if single && depth == 0 =>
+                    {
                         return Err(value_mismatch(1).into());
                     }
                     _ => return Ok(None),
@@ -122,6 +132,15 @@ fn push_part(
             Ok(Some(()))
         }
         _ => Ok(None),
+    }
+}
+
+fn image_tag(r: super::picture::LibraryRef) -> Option<String> {
+    match r {
+        super::picture::LibraryRef::Guid(g) => {
+            Some(format!("<img 0:{}/>", crate::serial::kind::guid_text(&g)))
+        }
+        super::picture::LibraryRef::Id(_) => None,
     }
 }
 
@@ -209,6 +228,9 @@ fn described_form(ex: &mut Execution, vals: &[Value]) -> CallResult<Value> {
         tags.extend(font_tags);
         kinds.push('f');
     }
+    if crate::collections::array_items(&color).is_some() {
+        return Err(type_mismatch(2).into());
+    }
     if !matches!(color, Value::Undefined) {
         tags.push(text_color_tag(ex, &color).ok_or_else(unsupported)?);
         kinds.push('c');
@@ -229,6 +251,12 @@ fn described_form(ex: &mut Execution, vals: &[Value]) -> CallResult<Value> {
         return Err(unsupported());
     }
     let first = at(0);
+    if let (['l'], Some(r)) = (kinds.as_slice(), super::picture::library_ref(&first)) {
+        let img = image_tag(r).ok_or_else(unsupported)?;
+        let tag = tags.first().ok_or_else(unsupported)?;
+        ex.reserve((tag.len() + img.len() + 5) as u64 * 3)?;
+        return Ok(new_formatted(format!("<{tag}>{img}</>")));
+    }
     if tags.is_empty() {
         let mut markup = String::new();
         if push_part(ex, &first, vals.len() == 1, 0, &mut markup)?.is_none() {

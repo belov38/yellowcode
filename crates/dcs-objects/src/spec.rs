@@ -19,6 +19,14 @@ pub(crate) struct Prop {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum Preset {
+    Num(i64),
+    Str(&'static str),
+    Bool(bool),
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Items {
     pub elems: &'static [&'static str],
     pub default: Option<&'static str>,
@@ -32,6 +40,8 @@ pub(crate) struct Spec {
     pub element: bool,
     pub methods: &'static [&'static str],
     pub predefined: &'static [&'static str],
+    pub presets: &'static [Preset],
+    pub preset_item: &'static str,
     pub find: Option<&'static str>,
 }
 
@@ -55,6 +65,8 @@ const fn coll(
         element: false,
         methods: &[],
         predefined: &[],
+        presets: &[],
+        preset_item: "",
         find: None,
     }
 }
@@ -68,6 +80,8 @@ const fn obj(id: &'static str, props: &'static [Prop]) -> Spec {
         element: false,
         methods: &[],
         predefined: &[],
+        presets: &[],
+        preset_item: "",
         find: None,
     }
 }
@@ -81,9 +95,23 @@ const fn elem(id: &'static str, props: &'static [Prop]) -> Spec {
         element: true,
         methods: &[],
         predefined: &[],
+        presets: &[],
+        preset_item: "",
         find: None,
     }
 }
+
+pub(crate) const NAMED_ITEMS: &[&str] = &[
+    "DataCompositionSchemaParameters",
+    "DataCompositionSchemaDataSets",
+    "DataCompositionSchemaDataSources",
+    "DataCompositionSettingsVariants",
+];
+
+pub(crate) const STRING_ONLY: &[&str] = &[
+    "DataCompositionSchemaDataSetFieldFolder",
+    "DataCompositionSchemaNestedDataSet",
+];
 
 pub(crate) const CONSTRUCTIBLE: &[&str] = &[
     "DataCompositionSettings",
@@ -152,6 +180,79 @@ pub(crate) const APPEARANCE_PARAMS: &[&str] = &[
     "РежимПодсветки",
     "НаправлениеСортировки",
 ];
+const PN: Preset = Preset::Num(0);
+const PS: Preset = Preset::Str("");
+const PT: Preset = Preset::Bool(true);
+const PF: Preset = Preset::Bool(false);
+const PU: Preset = Preset::Unknown;
+
+pub(crate) const FIELD_APPEARANCE_PRESETS: &[Preset] = &[
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PN,
+    PN,
+    PU,
+    PU,
+    PU,
+    PN,
+    PS,
+    PF,
+    PF,
+    PN,
+    PN,
+    PF,
+    PN,
+    PN,
+    PN,
+    PS,
+    PT,
+    PT,
+    PF,
+    PT,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PF,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    PU,
+    Preset::Str(", "),
+    PN,
+    PN,
+    PN,
+    PN,
+    PU,
+    PU,
+    PU,
+    PU,
+];
+
+pub(crate) const EDIT_PARAMS: &[&str] = &[
+    "Маска",
+    "СвязиПараметровВыбора",
+    "ПараметрыВыбора",
+    "СвязьПоТипу",
+    "ФормаВыбора",
+    "ФорматРедактирования",
+    "БыстрыйВыбор",
+    "ВыборГруппИЭлементов",
+];
+pub(crate) const EDIT_PRESETS: &[Preset] = &[PS, PU, PU, PU, PS, PS, PF, PU];
+
 pub(crate) const OUTPUT_PARAMS: &[&str] = &[
     "МакетОформления",
     "РасположениеИтогов",
@@ -184,6 +285,40 @@ pub(crate) const OUTPUT_PARAMS: &[&str] = &[
 
 pub(crate) const CHART_OUTPUT_PARAMS: &[&str] = &["ТипДиаграммы", "ВыводитьЗаголовок", "Заголовок"];
 pub(crate) const CHART_GROUP_OUTPUT_PARAMS: &[&str] = &["КоличествоЗаписей", "ПроцентЗаписей"];
+
+pub(crate) const TABLE_OUTPUT_PARAMS: &[&str] = &[
+    "МакетОформления",
+    "РасположениеИтогов",
+    "РасположениеПолейГруппировки",
+    "РасположениеГруппировки",
+    "РасположениеРеквизитов",
+    "РасположениеРесурсов",
+    "ГоризонтальноеРасположениеОбщихИтогов",
+    "ВертикальноеРасположениеОбщихИтогов",
+    "ТипЗаголовкаПолей",
+    "ВыводитьЗаголовок",
+    "Заголовок",
+    "АвтоПозицияРесурсов",
+    "ВыводитьСортировку",
+];
+pub(crate) const TABLE_GROUP_OUTPUT_PARAMS: &[&str] = &[
+    "МакетОформления",
+    "КоличествоЗаписей",
+    "ПроцентЗаписей",
+    "РасположениеИтогов",
+    "РасположениеПолейГруппировки",
+    "РасположениеГруппировки",
+    "РасположениеРеквизитов",
+    "РасположениеРесурсов",
+    "РасположениеОбщихИтогов",
+    "ТипЗаголовкаПолей",
+    "ВыводитьЗаголовок",
+    "Заголовок",
+    "ВыводитьОтбор",
+    "АвтоПозицияРесурсов",
+    "ВариантИспользованияГруппировки",
+    "ВыводитьСортировку",
+];
 
 static SPECS: &[Spec] = &[
     obj(
@@ -463,8 +598,99 @@ static SPECS: &[Spec] = &[
         ],
         ..coll(
             "DataCompositionSettingStructureItemCollection",
-            &["DataCompositionGroup", "DataCompositionChart"],
+            &[
+                "DataCompositionGroup",
+                "DataCompositionChart",
+                "DataCompositionTable",
+            ],
             None,
+        )
+    },
+    elem(
+        "DataCompositionTable",
+        &[
+            p("Use", Init::Bool(true)),
+            p("Name", Init::Str("")),
+            p("ID", Init::Str("")),
+            p("UserSettingID", Init::Str("")),
+            p("UserSettingPresentation", Init::Str("")),
+            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            p(
+                "Columns",
+                Init::Child("DataCompositionTableStructureItemCollection"),
+            ),
+            p(
+                "Rows",
+                Init::Child("DataCompositionTableStructureItemCollection"),
+            ),
+            p("Selection", Init::Child("DataCompositionSelectedFields")),
+            p(
+                "ConditionalAppearance",
+                Init::Child("DataCompositionConditionalAppearance"),
+            ),
+            p(
+                "OutputParameters",
+                Init::Child("DataCompositionTableOutputParameterValues"),
+            ),
+        ],
+    ),
+    Spec {
+        props: &[
+            p("UserSettingID", Init::Str("")),
+            p("UserSettingPresentation", Init::Str("")),
+            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+        ],
+        ..coll(
+            "DataCompositionTableStructureItemCollection",
+            &["DataCompositionTableGroup"],
+            Some("DataCompositionTableGroup"),
+        )
+    },
+    elem(
+        "DataCompositionTableGroup",
+        &[
+            p("Use", Init::Bool(true)),
+            p("Name", Init::Str("")),
+            p("ID", Init::Str("")),
+            p("UserSettingID", Init::Str("")),
+            p("UserSettingPresentation", Init::Str("")),
+            p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
+            p(
+                "State",
+                Init::Enum("DataCompositionSettingsItemState", "Enabled"),
+            ),
+            p("GroupFields", Init::Child("DataCompositionGroupFields")),
+            p("Filter", Init::Child("DataCompositionFilter")),
+            p("Order", Init::Child("DataCompositionOrder")),
+            p("Selection", Init::Child("DataCompositionSelectedFields")),
+            p(
+                "ConditionalAppearance",
+                Init::Child("DataCompositionConditionalAppearance"),
+            ),
+            p(
+                "OutputParameters",
+                Init::Child("DataCompositionTableGroupOutputParameterValues"),
+            ),
+            p(
+                "Structure",
+                Init::Child("DataCompositionTableStructureItemCollection"),
+            ),
+        ],
+    ),
+    Spec {
+        methods: PARAM_METHODS,
+        predefined: TABLE_OUTPUT_PARAMS,
+        ..obj(
+            "DataCompositionTableOutputParameterValues",
+            &[p("Items", Init::Child("AppearanceValueCollection"))],
+        )
+    },
+    Spec {
+        methods: PARAM_METHODS,
+        predefined: TABLE_GROUP_OUTPUT_PARAMS,
+        ..obj(
+            "DataCompositionTableGroupOutputParameterValues",
+            &[p("Items", Init::Child("AppearanceValueCollection"))],
         )
     },
     elem(
@@ -718,10 +944,33 @@ static SPECS: &[Spec] = &[
         find: Some("DataPath"),
         ..coll(
             "DataCompositionSchemaDataSetFields",
-            &["DataCompositionSchemaDataSetField"],
+            &[
+                "DataCompositionSchemaDataSetField",
+                "DataCompositionSchemaDataSetFieldFolder",
+                "DataCompositionSchemaNestedDataSet",
+            ],
             None,
         )
     },
+    obj(
+        "DataCompositionSchemaDataSetFieldFolder",
+        &[
+            p("DataPath", Init::Str("")),
+            p("Title", Init::Str("")),
+            p(
+                "UseRestriction",
+                Init::Child("DataCompositionSchemaFieldUseRestriction"),
+            ),
+        ],
+    ),
+    obj(
+        "DataCompositionSchemaNestedDataSet",
+        &[
+            p("DataPath", Init::Str("")),
+            p("Field", Init::Str("")),
+            p("Title", Init::Str("")),
+        ],
+    ),
     obj(
         "DataCompositionSchemaDataSetField",
         &[
@@ -738,8 +987,41 @@ static SPECS: &[Spec] = &[
                 "AttributeUseRestriction",
                 Init::Child("DataCompositionSchemaFieldUseRestriction"),
             ),
+            p("Appearance", Init::Child("FieldAppearance")),
+            p(
+                "EditParameters",
+                Init::Child("DataCompositionEditParameters"),
+            ),
         ],
     ),
+    Spec {
+        key: "FieldAppearance",
+        methods: PARAM_METHODS,
+        predefined: APPEARANCE_PARAMS,
+        presets: FIELD_APPEARANCE_PRESETS,
+        preset_item: "DataCompositionSettingsParameterValue",
+        ..obj(
+            "DataCompositionAppearance",
+            &[p("Items", Init::Child("FieldAppearanceValueCollection"))],
+        )
+    },
+    Spec {
+        key: "FieldAppearanceValueCollection",
+        ..coll(
+            "DataCompositionParameterValueCollection",
+            &["DataCompositionSettingsParameterValue"],
+            Some("DataCompositionSettingsParameterValue"),
+        )
+    },
+    Spec {
+        methods: PARAM_METHODS,
+        predefined: EDIT_PARAMS,
+        presets: EDIT_PRESETS,
+        ..obj(
+            "DataCompositionEditParameters",
+            &[p("Items", Init::Child("AppearanceValueCollection"))],
+        )
+    },
     obj(
         "DataCompositionSchemaFieldUseRestriction",
         &[
@@ -768,6 +1050,11 @@ static SPECS: &[Spec] = &[
             p(
                 "UseRestriction",
                 Init::Child("DataCompositionSchemaFieldUseRestriction"),
+            ),
+            p("Appearance", Init::Child("FieldAppearance")),
+            p(
+                "EditParameters",
+                Init::Child("DataCompositionEditParameters"),
             ),
         ],
     ),

@@ -124,6 +124,7 @@ dependencies = [
  "md-model",
  "mdschema",
  "memory-budget",
+ "onecd",
  "platform-catalog",
  "query",
  "query-exec",
@@ -2938,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.40"
+version = "0.1.0-alpha.41"
 dependencies = [
  "cf-fixtures",
  "dunce",

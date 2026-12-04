@@ -755,14 +755,32 @@ pub(crate) fn object_form_bar(
     } else if o.kind == MdKind::Catalog {
         out.push(AutoItem::hidden(format!("{p}ИсторияИзменений")));
     }
+    let mut important = important(cfg, o);
+    important.extend(common_important(added));
     out.extend(menus_and_tail(
-        important(cfg, o),
+        important,
         based_on(cfg, o, "Форма"),
         group_menus(cfg, Some(o), added),
         own,
     ));
     commands(&mut out, Main::Object);
     Some(out)
+}
+
+pub(crate) const IMPORTANT_GROUP: &str = "FormCommandBarImportant";
+
+pub(crate) const COMMON_COMMAND: &str = "CommonCommand.";
+
+fn common_important(added: &[AddedCommand]) -> Vec<AutoItem> {
+    let mut own: Vec<&AddedCommand> = added
+        .iter()
+        .filter(|a| a.group == IMPORTANT_GROUP && a.command.starts_with(COMMON_COMMAND))
+        .collect();
+    own.sort_by_key(|a| a.index);
+    own.iter()
+        .filter_map(|a| a.command.strip_prefix(COMMON_COMMAND))
+        .map(|name| AutoItem::button(format!("ФормаОбщаяКоманда{name}"), ""))
+        .collect()
 }
 
 pub(crate) fn free_list_form_bar(

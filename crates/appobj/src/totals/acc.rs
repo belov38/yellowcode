@@ -137,15 +137,38 @@ struct Layout {
     res: Vec<(FieldId, u32, u32, [FieldId; 3])>,
     index: IndexId,
     key: Vec<FieldId>,
+    full: Vec<FieldId>,
+    area: Vec<(FieldId, FieldValue)>,
+}
+
+fn area_of(
+    app: &Application,
+    info: &TableInfo,
+    name: &str,
+) -> Result<Vec<(FieldId, FieldValue)>, HostError> {
+    if info.separators.is_empty() {
+        return Ok(Vec::new());
+    }
+    let values = app
+        .options()
+        .area()
+        .ok_or_else(|| refusal(name, "разделённая таблица итогов без области данных"))?
+        .area(info)
+        .map_err(|_| refusal(name, "область данных таблицы итогов"))?;
+    Ok(info
+        .separators
+        .iter()
+        .map(|s| s.field)
+        .zip(values)
+        .collect())
 }
 
 impl Layout {
-    fn new(map: &StorageMap, def: &ObjDef, table: TableId, k: usize) -> Result<Layout, HostError> {
+    fn new(app: &Application, def: &ObjDef, table: TableId, k: usize) -> Result<Layout, HostError> {
         let name = &def.name;
+        let map = app.store().storage();
         let info = map.table(table);
-        if !info.separators.is_empty() {
-            return Err(refusal(name, "разделённая таблица итогов"));
-        }
+        let area = area_of(app, info, name)?;
         let by_std = |s: StdField| {
             info.field_by_std(s)
                 .ok_or_else(|| refusal(name, &format!("таблица итогов без поля {}", s.logical())))
@@ -214,29 +237,48 @@ impl Layout {
             }
         }
         let split = usize::from(splitter.is_some());
-        let known = 2 + split + dims.len() + values.len() + res.len() * 4;
+        let known = 2 + split + area.len() + dims.len() + values.len() + res.len() * 4;
         if info.fields.len() != known {
             return Err(refusal(name, "в таблице итогов другие поля"));
         }
         let keyed = |f: &FieldId| {
-            *f == account
+            area.iter().any(|(a, _)| a == f)
+                || *f == account
                 || *f == period
                 || Some(*f) == splitter
                 || dims.contains(f)
                 || values.contains(f)
         };
-        let index = info.indexes.iter().enumerate().find(|(_, ix)| {
+        let mut full: Vec<FieldId> = area.iter().map(|(f, _)| *f).collect();
+        full.extend([account, period]);
+        full.extend(splitter);
+        full.extend(&dims);
+        full.extend(&values);
+        let unique = info.indexes.iter().enumerate().find(|(_, ix)| {
             ix.unique
                 && !ix.absent
-                && ix.prefix == 0
-                && ix.fields.len() == 2 + split + dims.len() + values.len()
+                && ix.prefix == area.len()
+                && ix.fields.len() == full.len()
                 && ix.fields.iter().all(keyed)
         });
-        let Some((i, ix)) = index else {
-            return Err(refusal(
-                name,
-                "нет уникального индекса итогов (укороченный ключ, срез A5)",
-            ));
+        let shortened = || {
+            info.indexes
+                .iter()
+                .enumerate()
+                .filter(|(_, ix)| {
+                    !ix.unique
+                        && !ix.absent
+                        && ix.prefix == area.len()
+                        && ix.fields.iter().all(keyed)
+                        && ix.fields.contains(&account)
+                        && ix.fields.contains(&period)
+                        && splitter.is_none_or(|s| ix.fields.contains(&s))
+                        && values.iter().all(|v| ix.fields.contains(v))
+                })
+                .max_by_key(|(_, ix)| ix.fields.len())
+        };
+        let Some((i, ix)) = unique.or_else(shortened) else {
+            return Err(refusal(name, "нет индекса итогов по ключу"));
         };
         Ok(Layout {
             table,
@@ -250,6 +292,8 @@ impl Layout {
                 .map(IndexId::Named)
                 .map_err(|_| refusal(name, "номер индекса итогов"))?,
             key: ix.fields.clone(),
+            full,
+            area,
         })
     }
 
@@ -276,12 +320,16 @@ impl Layout {
         if let Some(f) = self.splitter {
             Self::put(&mut row, f, FieldValue::Number(Numeric::from_i64(0)));
         }
+        for (f, v) in &self.area {
+            Self::put(&mut row, *f, v.clone());
+        }
         row
     }
 
     fn width(&self) -> usize {
         let mut fields = vec![self.account, self.period];
         fields.extend(self.splitter);
+        fields.extend(self.area.iter().map(|(f, _)| *f));
         fields.extend(&self.dims);
         fields.extend(&self.values);
         for (f, _, _, t) in &self.res {
@@ -330,6 +378,13 @@ impl Layout {
             if !same {
                 return Err(refusal(name, "строка итогов с ключом, равным по индексу"));
             }
+            if !self
+                .full
+                .iter()
+                .all(|f| row.get(usize::from(f.0)) == probe.get(usize::from(f.0)))
+            {
+                continue;
+            }
             if found.is_some() {
                 return Err(refusal(name, "две строки итогов одного ключа"));
             }
@@ -371,7 +426,7 @@ impl Rows<'_> {
         let same = |p: &Pending| {
             p.table == lay.table
                 && lay
-                    .key
+                    .full
                     .iter()
                     .all(|f| p.row.get(usize::from(f.0)) == probe.get(usize::from(f.0)))
         };
@@ -472,7 +527,7 @@ impl Layout {
         for r in rows {
             let (_, row) = r.map_err(|e| store_error(&e))?;
             let same = self
-                .key
+                .full
                 .iter()
                 .filter(|f| **f != self.period && Some(**f) != self.splitter)
                 .all(|f| row.get(usize::from(f.0)) == probe.get(usize::from(f.0)));
@@ -489,19 +544,22 @@ impl Layout {
 struct Between {
     fields: Vec<(FieldId, FieldId, bool)>,
     period: FieldId,
+    area: Vec<(FieldId, FieldValue)>,
 }
 
 impl Between {
     fn new(
-        map: &StorageMap,
+        app: &Application,
         def: &ObjDef,
         table: TableId,
         main: TableId,
     ) -> Result<Between, HostError> {
         let name = &def.name;
+        let map = app.store().storage();
         let info = map.table(table);
         let minfo = map.table(main);
-        if !info.separators.is_empty() || info.field_by_std(StdField::Splitter).is_some() {
+        let area = area_of(app, info, name)?;
+        if info.field_by_std(StdField::Splitter).is_some() {
             return Err(refusal(
                 name,
                 "разделитель в таблице оборотов между счетами",
@@ -513,7 +571,7 @@ impl Between {
         let mut fields = Vec::new();
         for (i, f) in info.fields.iter().enumerate() {
             let id = FieldId(u16::try_from(i).map_err(|_| refusal(name, "поле оборотов"))?);
-            if id == period {
+            if id == period || area.iter().any(|(a, _)| *a == id) {
                 continue;
             }
             let from = minfo
@@ -530,7 +588,11 @@ impl Between {
                     .any(|d| d.md == f.md && d.role == FieldRole::Resource);
             fields.push((id, from, resource));
         }
-        Ok(Between { fields, period })
+        Ok(Between {
+            fields,
+            period,
+            area,
+        })
     }
 }
 
@@ -597,7 +659,7 @@ pub fn plan(
                 let n = u32::try_from(k).map_err(|_| refusal(name, "число субконто"))?;
                 let table = service(app, def, &role::totals_by_accounts(n))
                     .ok_or_else(|| refusal(name, &format!("нет таблицы итогов AT{k}")))?;
-                layouts.push((k, Layout::new(map, def, table, k)?));
+                layouts.push((k, Layout::new(app, def, table, k)?));
             }
             let lay = layouts
                 .iter()
@@ -672,7 +734,7 @@ pub fn plan(
     {
         let table = service(app, def, role::TOTALS_BETWEEN_ACCOUNTS)
             .ok_or_else(|| refusal(name, "нет таблицы оборотов между счетами"))?;
-        let ct = Between::new(map, def, table, main)?;
+        let ct = Between::new(app, def, table, main)?;
         let info = map.table(table);
         let mut new_rows: Vec<Row> = Vec::new();
         for (undo, record) in records {
@@ -686,6 +748,9 @@ pub fn plan(
                 _ => return Err(refusal(name, "оборот без периода")),
             };
             Layout::put(&mut row, ct.period, FieldValue::Date(period));
+            for (f, v) in &ct.area {
+                Layout::put(&mut row, *f, v.clone());
+            }
             for (to, from, resource) in &ct.fields {
                 let v = match record.get(usize::from(from.0)) {
                     Some(FieldValue::Number(n)) if undo && *resource => {
@@ -738,12 +803,15 @@ pub fn plan(
                 continue;
             }
             let stored = {
-                let p = vec![FieldValue::Date(period)];
+                let mut p: Vec<FieldValue> = ct.area.iter().map(|(_, v)| v.clone()).collect();
+                p.push(FieldValue::Date(period));
                 let ix = info
                     .indexes
                     .iter()
                     .position(|ix| {
-                        ix.fields.first() == Some(&ct.period) && !ix.absent && ix.prefix == 0
+                        ix.fields.get(ix.prefix) == Some(&ct.period)
+                            && !ix.absent
+                            && ix.prefix == ct.area.len()
                     })
                     .and_then(|i| u16::try_from(i).ok())
                     .map(IndexId::Named)

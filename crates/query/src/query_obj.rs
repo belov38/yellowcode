@@ -75,6 +75,7 @@ impl Query {
             host.prepare_execution(ex)
                 .map_err(|e| errors::batch_error(ex, &text, query_exec::BatchError::Exec(e)))?;
             let params = Params::new(ex, host, &fields)?;
+            let mut destroys_last = false;
             if matches!(manager, Value::Undefined) && mode == RunMode::One {
                 let batch =
                     query_ir::compile_batch(&text, query_syntax::ParseMode::Query, host.schema())
@@ -95,13 +96,7 @@ impl Query {
                             .into());
                         }
                         [.., last] if selects(last) || puts(last) => {}
-                        _ => {
-                            return Err(HostError::not_implemented(
-                                "Запрос",
-                                "Выполнить: пакет без менеджера временных таблиц, последний запрос не выборка",
-                            )
-                            .into());
-                        }
+                        _ => destroys_last = true,
                     }
                 }
             }
@@ -123,6 +118,13 @@ impl Query {
                 Some(x) => bsl_vm::CallError::Exc(x),
                 None => errors::batch_error(ex, &text, e),
             })?;
+            if destroys_last {
+                return Err(HostError::not_implemented(
+                    "Запрос",
+                    "Выполнить: пакет без менеджера временных таблиц, последний запрос не выборка",
+                )
+                .into());
+            }
             let mut values = Vec::new();
             for item in outcome {
                 values.push(crate::result_obj::adapt(

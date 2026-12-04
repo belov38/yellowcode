@@ -730,6 +730,19 @@ impl XdtoCtx {
             self.leave();
             return result;
         }
+        if let Some(name) = o
+            .as_any()
+            .downcast_ref::<crate::values::xml_expanded_name::XmlExpandedName>()
+        {
+            let lexical = name.clark();
+            self.account(ex, lexical.len() as u64)?;
+            return Ok(XdtoData::Value {
+                projection: None,
+                ty: xs("QName"),
+                lexical,
+                value: Value::Object(o.clone()),
+            });
+        }
         let Some(idx) = platform_type(ex, t) else {
             return Err(self.mismatch(ex));
         };

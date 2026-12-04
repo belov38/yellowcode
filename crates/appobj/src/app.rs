@@ -318,6 +318,7 @@ pub struct Application {
     exclusive: Arc<crate::exclusive::ExclusiveState>,
     session_lock: Arc<crate::session_lock::SessionLockState>,
     edit_locks: Arc<crate::object_locks::EditLocks>,
+    event_usages: crate::event_use::EventUsages,
     query: OnceLock<std::result::Result<Arc<QueryCtx>, String>>,
     streams: Arc<AtomicUsize>,
     predefined: crate::predefined::Predefined,
@@ -390,6 +391,7 @@ impl Application {
             me: me.clone(),
             md: Mutex::new(Weak::new()),
             write_epoch: AtomicU64::new(0),
+            event_usages: Default::default(),
             exclusive: Default::default(),
             session_lock: Default::default(),
             edit_locks: Default::default(),
@@ -609,6 +611,10 @@ impl Application {
         &self.edit_locks
     }
 
+    pub(crate) fn event_usages(&self) -> &crate::event_use::EventUsages {
+        &self.event_usages
+    }
+
     pub fn types(&self) -> Option<&AppTypes> {
         self.types.get()
     }
@@ -709,6 +715,7 @@ impl Application {
         crate::txn_globals::register(self, reg);
         crate::event_log::register(self, reg);
         crate::event_log_read::register(self, reg);
+        crate::event_use::register(self, reg);
         crate::delete::register(self, reg);
         crate::data_lock::register(self, reg);
         crate::settings_storage::register(self, reg);

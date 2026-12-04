@@ -548,7 +548,9 @@ fn prepass_inner(
     }
     drop(extension_purposes);
 
-    let schema = read_schema(&mut reader, &limits, row_limits)?;
+    let schema = read_schema(&mut reader, &limits, row_limits, &mut |reader, head| {
+        skip_rows(reader, head)
+    })?;
     let walk = schema.walk();
     if walk.len() > TABLES_MAX {
         return Err(bad("schema table limit"));
@@ -764,12 +766,9 @@ fn skip_users<R: Read>(reader: &mut DtReader<R>, next: Option<Event>) -> Result<
         return Err(bad("element order, layout or value"));
     }
     skip_rows(reader, &users)?;
-    for source in [Source::PasswordPolicies, Source::CompromisedPasswords] {
-        let head = TableHead::system(&source).ok_or_else(|| bad("system head"))?;
-        expect(reader.next_event()?, Event::TableStart(head.clone()))?;
-        skip_rows(reader, &head)?;
-    }
-    Ok(())
+    let head = TableHead::system(&Source::PasswordPolicies).ok_or_else(|| bad("system head"))?;
+    expect(reader.next_event()?, Event::TableStart(head.clone()))?;
+    skip_rows(reader, &head)
 }
 
 fn skip_rows<R: Read>(reader: &mut DtReader<R>, head: &TableHead) -> Result<()> {

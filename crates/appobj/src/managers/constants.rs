@@ -291,8 +291,10 @@ pub(crate) fn write(
         Some(r) => r.changes.key_constant(def.md)?,
         None => Vec::new(),
     };
+    let outer = txn.active();
     txn.begin();
     let mut nodes = Vec::new();
+    let mut created = false;
     let result = (|| -> CallResult<()> {
         if crate::data_lock::lock_for_write(app, &txn, def).is_err() {
             return Err(crate::data_lock::conflict().into());
@@ -323,6 +325,7 @@ pub(crate) fn write(
                     }
                     [] if separated => {
                         insert_row(w, app, &table_info, st.main, vfield, cell.clone())?;
+                        created = true;
                     }
                     _ => return Ok(false),
                 }
@@ -335,6 +338,15 @@ pub(crate) fn write(
             .map_err(|e| e.call_error(ex))?;
         if !found {
             return Err(write_refusal(member, "в таблице константы не одна строка").into());
+        }
+        if created && outer {
+            let poisoned = app.poisoned_constants().clone();
+            txn.on_rollback(move || {
+                poisoned
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(obj);
+            });
         }
         crate::commit_guard::guard(app, &txn, obj);
         if let Some(m) = manager
@@ -355,6 +367,12 @@ pub(crate) fn write(
         && let Some(r) = &registration
     {
         r.done(&nodes);
+    }
+    if matches!(ended, Ok(Commit::Committed)) {
+        app.poisoned_constants()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&obj);
     }
     ended.map(drop)
 }
@@ -608,11 +626,19 @@ impl HostObject for ValueManager {
 
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         match self.member(ex, m) {
-            Some((false, "Значение")) => self
-                .value
-                .borrow()
-                .clone()
-                .ok_or_else(|| self.refuse("Значение: не прочитано и не присвоено").into()),
+            Some((false, "Значение")) => {
+                if let Some(v) = self.value.borrow().clone() {
+                    return Ok(v);
+                }
+                let field = self
+                    .app
+                    .model()
+                    .obj(self.obj)
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| internal("a constant without a value field"))?;
+                Ok(crate::values::field::default_of(&self.app, field)?)
+            }
             Some((false, "ОбменДанными")) => {
                 let e: ObjRef = self.exchange()?;
                 Ok(Value::Object(e))

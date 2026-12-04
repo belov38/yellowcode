@@ -81,11 +81,26 @@ fn metadata(app: &Application, v: &Value) -> Result<evlog::Meta, HostError> {
     }
 }
 
-fn write_event(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
-    let event = match arg_value(ex, args, 0)? {
+fn event_name(ex: &mut Execution, v: &Value) -> CallResult<String> {
+    const NAME: &str = "ЗаписьЖурналаРегистрации";
+    let name = match v {
         Value::String(s) => s.to_string_lossy(),
-        _ => return Err(type_mismatch(1).into()),
+        Value::Undefined | Value::Null => return Err(crate::select::value_mismatch(1).into()),
+        Value::Number(_) | Value::Bool(_) | Value::Object(_) => ex.present(v)?.to_string_lossy(),
+        _ => return Err(refusal(NAME, "имя события этого типа").into()),
     };
+    if name.chars().all(char::is_whitespace) {
+        return Err(crate::select::value_mismatch(1).into());
+    }
+    if name.contains("_$") && name.contains("$_") {
+        return Err(refusal(NAME, "имя системного события").into());
+    }
+    Ok(name)
+}
+
+fn write_event(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+    let name = arg_value(ex, args, 0)?;
+    let event = event_name(ex, &name)?;
     let level = level(&arg_value(ex, args, 1)?).ok_or_else(|| type_mismatch(2))?;
     let metadata = metadata(app, &arg_value(ex, args, 2)?)?;
     let value = arg_value(ex, args, 3)?;

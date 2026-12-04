@@ -996,6 +996,11 @@ fn write_dt_selected(
     report.users = write_table(txn, &mut writer, &metadata.users, true)?;
     for source in [Source::PasswordPolicies, Source::CompromisedPasswords] {
         let head = TableHead::system(&source).ok_or_else(|| bad("system table", "no layout"))?;
+        if source == Source::CompromisedPasswords
+            && matches!(txn.table(&head.phys_name), Err(e) if absent(&e))
+        {
+            continue;
+        }
         write_table(txn, &mut writer, &head, true)?;
     }
     writer.begin_database(&metadata.schema)?;

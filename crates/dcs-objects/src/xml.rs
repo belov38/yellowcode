@@ -88,6 +88,20 @@ const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
         "DataCompositionSchemaDataSetField",
     ),
     (
+        "*DataSet",
+        "field",
+        "DataSetFieldFolder",
+        "Fields",
+        "DataCompositionSchemaDataSetFieldFolder",
+    ),
+    (
+        "*DataSet",
+        "field",
+        "DataSetFieldNestedDataSet",
+        "Fields",
+        "DataCompositionSchemaNestedDataSet",
+    ),
+    (
         "DataCompositionFilter",
         "item",
         "FilterItemComparison",
@@ -214,6 +228,34 @@ const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
         "DataCompositionChart",
     ),
     (
+        "DataCompositionSettings",
+        "item",
+        "StructureItemTable",
+        "Structure",
+        "DataCompositionTable",
+    ),
+    (
+        "DataCompositionGroup",
+        "item",
+        "StructureItemTable",
+        "Structure",
+        "DataCompositionTable",
+    ),
+    (
+        "DataCompositionTable",
+        "column",
+        "",
+        "Columns",
+        "DataCompositionTableGroup",
+    ),
+    (
+        "DataCompositionTable",
+        "row",
+        "",
+        "Rows",
+        "DataCompositionTableGroup",
+    ),
+    (
         "DataCompositionChart",
         "point",
         "",
@@ -253,11 +295,22 @@ const RENAMES: &[(&str, &str, &str)] = &[
     ),
     ("DataCompositionGroup", "groupItems", "GroupFields"),
     ("DataCompositionChartGroup", "groupItems", "GroupFields"),
+    ("DataCompositionTableGroup", "groupItems", "GroupFields"),
     ("*", "periodAdditionType", "AdditionType"),
     ("*", "periodAdditionBegin", "BeginOfPeriod"),
     ("*", "periodAdditionEnd", "EndOfPeriod"),
     ("*", "autoFillFields", "AutoFillAvailableFields"),
     ("*", "availableAsField", "IncludeInAvailableFields"),
+    (
+        "DataCompositionSchemaDataSetField",
+        "inputParameters",
+        "EditParameters",
+    ),
+    (
+        "DataCompositionSchemaCalculatedField",
+        "inputParameters",
+        "EditParameters",
+    ),
 ];
 
 pub(crate) const SKIPPED: &str = "\u{0}skipped structure items";
@@ -550,6 +603,11 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             }
             Init::Undef | Init::Num(_) => {
                 let v = value(ex, c)?;
+                if matches!(v, Value::Undefined)
+                    && node.prop_value(crate::node::VALUE_UNKNOWN).is_some()
+                {
+                    continue;
+                }
                 node.assign(prop.en, v);
             }
             Init::Structure => {}

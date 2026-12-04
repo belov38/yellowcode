@@ -340,7 +340,11 @@ impl<R: Read> DtReader<R> {
                 self.db.clear();
                 self.started = 0;
                 let place = |e| Error::Schema(schema_note(e, &format!("DBSchema at {at}")));
-                let schema = LogicalSchema::from_bin(&node).map_err(place)?;
+                let schema = LogicalSchema::from_bin(&node)
+                    .or_else(|strict| {
+                        LogicalSchema::from_bin_legacy_indexes(&node).map_err(|_| strict)
+                    })
+                    .map_err(place)?;
                 self.db = TableHead::database(&schema).map_err(|e| match e {
                     Error::Schema(e) => place(e),
                     other => other,

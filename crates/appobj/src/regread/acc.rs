@@ -114,7 +114,11 @@ fn layout(app: &Application, obj: ObjId) -> Result<Layout, HostError> {
         .objects
         .iter()
         .filter(|o| o.kind == MdKind::CommonAttribute)
-        .any(|ca| crate::recordset::applies(ca, &full));
+        .filter(|ca| crate::recordset::applies(ca, &full))
+        .any(|ca| {
+            crate::recordset::text(ca, "DataSeparation") != Some("Separate")
+                || app.options().area().is_none()
+        });
     if common {
         return Err(refuse_set("общий реквизит"));
     }
@@ -957,6 +961,21 @@ struct Chart {
     main: ibschema::storage::TableId,
     number: u32,
     ext: ibschema::storage::TableId,
+    area_main: Vec<ibschema::fields::FieldValue>,
+    area_ext: Vec<ibschema::fields::FieldValue>,
+}
+
+fn area_of(
+    app: &Application,
+    info: &ibschema::storage::TableInfo,
+    what: &str,
+) -> Result<Vec<ibschema::fields::FieldValue>, HostError> {
+    if info.separators.is_empty() {
+        return Ok(Vec::new());
+    }
+    let area = app.options().area().ok_or_else(|| refuse_write(what))?;
+    area.area(info)
+        .map_err(|_| internal("invalid bound data area"))
 }
 
 fn rules(
@@ -1028,9 +1047,18 @@ fn chart_tables(app: &Application, coa: ObjId) -> Result<Chart, HostError> {
         .object(model.obj(coa).md)
         .and_then(|o| o.list(ibschema::storage::StdList::ExtDimensionTypes))
         .ok_or_else(|| refuse_write("план счетов без видов субконто"))?;
-    let info = app.store().storage().table(st.main);
-    if info.key_index.as_ref().is_some_and(|k| k.prefix != 0) {
-        return Err(refuse_write("разделённый план счетов"));
+    let map = app.store().storage();
+    let area_main = area_of(app, map.table(st.main), "разделённый план счетов")?;
+    let area_ext = area_of(app, map.table(ext), "разделённый план счетов")?;
+    for (t, area) in [(st.main, &area_main), (ext, &area_ext)] {
+        if map
+            .table(t)
+            .key_index
+            .as_ref()
+            .is_some_and(|k| k.prefix != area.len())
+        {
+            return Err(refuse_write("разделённый план счетов"));
+        }
     }
     Ok(Chart {
         main: st.main,
@@ -1038,6 +1066,8 @@ fn chart_tables(app: &Application, coa: ObjId) -> Result<Chart, HostError> {
             .ref_number
             .ok_or_else(|| internal("the chart of accounts without a number"))?,
         ext,
+        area_main,
+        area_ext,
     })
 }
 
@@ -1053,10 +1083,12 @@ fn read_account(
     use ibschema::storage::IndexId;
     use ibschema::store::Direction;
     use std::ops::Bound;
-    let key = vec![FV::Ref {
+    let account = FV::Ref {
         table: chart.number,
         id,
-    }];
+    };
+    let mut key = chart.area_main.clone();
+    key.push(account.clone());
     let info = map.table(chart.main);
     let Some(item) = rd
         .range(
@@ -1096,6 +1128,8 @@ fn read_account(
         }));
     };
     let mut kinds = Vec::new();
+    let mut key = chart.area_ext.clone();
+    key.push(account);
     for item in rd.range(
         chart.ext,
         IndexId::Id,
@@ -1126,6 +1160,168 @@ struct Prepared {
     cells: Vec<Value>,
     filled: Vec<bool>,
     ext: [Vec<(ibschema::fields::FieldValue, Value, String)>; 2],
+}
+
+fn ed_hash_side(name: &str) -> Option<Option<bool>> {
+    match name {
+        "EDHashDt" => Some(Some(true)),
+        "EDHashCt" => Some(Some(false)),
+        "EDHash" => Some(None),
+        _ => None,
+    }
+}
+
+struct EdHashKey<'a> {
+    info: &'a ibschema::storage::TableInfo,
+    def: &'a ObjDef,
+    rules: &'a [Rule],
+    corr: bool,
+}
+
+impl EdHashKey<'_> {
+    fn field(&self, rule: &Rule, side: Side) -> Option<usize> {
+        let md = self.def.fields.get(rule.field)?.md;
+        let s = match (self.corr && !rule.balance, side) {
+            (false, _) => None,
+            (true, Side::Dt) => Some(ibschema::names::Side::Dr),
+            (true, Side::Ct) => Some(ibschema::names::Side::Cr),
+        };
+        self.info
+            .fields
+            .iter()
+            .position(|f| md.is_some() && f.md == md && f.std.is_none() && f.side == s)
+    }
+
+    fn hash(
+        &self,
+        row: &ibschema::Row,
+        side: Side,
+        account: Option<&AccountData>,
+    ) -> Result<i32, HostError> {
+        use ibschema::fields::FieldValue as FV;
+        use ibschema::names::StdField;
+        let dims: Vec<&Rule> = self
+            .rules
+            .iter()
+            .filter(|r| {
+                self.def
+                    .fields
+                    .get(r.field)
+                    .is_some_and(|f| f.role == FieldRole::Dimension)
+            })
+            .collect();
+        let mut plain: Vec<usize> = Vec::new();
+        for balance in [true, false] {
+            for r in dims
+                .iter()
+                .filter(|r| r.flag.is_none() && r.balance == balance)
+            {
+                plain.push(
+                    self.field(r, side)
+                        .ok_or_else(|| refuse_write("EDHash: поле измерения"))?,
+                );
+            }
+        }
+        let value_std = match (self.corr, side) {
+            (true, Side::Dt) => StdField::ValueDt,
+            (true, Side::Ct) => StdField::ValueCt,
+            (false, _) => StdField::Value,
+        };
+        let value_fields: Vec<usize> = self
+            .info
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.std == Some(value_std))
+            .map(|(i, _)| i)
+            .collect();
+        let mut kinds: Vec<(&[u8; 16], usize)> = Vec::new();
+        for (i, (kind, _)) in account
+            .map(|d| d.kinds.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+        {
+            let FV::Ref { id, .. } = kind else {
+                return Err(refuse_write("EDHash: вид субконто не ссылка"));
+            };
+            let f = value_fields
+                .get(i)
+                .copied()
+                .ok_or_else(|| refuse_write("EDHash: поле значения субконто"))?;
+            kinds.push((&id.0, f));
+        }
+        let mut flagged: Vec<Option<usize>> = Vec::new();
+        for r in dims.iter().filter(|r| r.flag.is_some()) {
+            let on = account.is_some_and(|d| {
+                r.flag
+                    .is_some_and(|flag| d.flags.iter().any(|(g, v)| *g == flag && *v))
+            });
+            flagged.push(if on {
+                Some(
+                    self.field(r, side)
+                        .ok_or_else(|| refuse_write("EDHash: поле измерения"))?,
+                )
+            } else {
+                None
+            });
+        }
+        let places: Vec<Option<usize>> = plain
+            .iter()
+            .map(|p| Some(*p))
+            .chain(kinds.iter().map(|(_, f)| Some(*f)))
+            .chain(flagged.iter().copied())
+            .collect();
+        for place in places.iter().flatten() {
+            let fixed = self.info.fields.get(*place).is_some_and(|f| {
+                self.info.columns.get(f.columns.clone()).is_some_and(|c| {
+                    c.iter()
+                        .any(|c| matches!(c.ty, ibschema::columns::ColType::NC(_)))
+                })
+            });
+            if fixed {
+                return Err(refuse_write("EDHash: строка фиксированной длины"));
+            }
+        }
+        let at = |place: Option<usize>| place.and_then(|i| row.get(i));
+        key_hash(
+            &plain.into_iter().map(|p| at(Some(p))).collect::<Vec<_>>(),
+            kinds.into_iter().map(|(k, f)| (k, at(Some(f)))).collect(),
+            &flagged.into_iter().map(at).collect::<Vec<_>>(),
+        )
+    }
+}
+
+fn key_hash(
+    plain: &[Option<&ibschema::fields::FieldValue>],
+    mut kinds: Vec<(&[u8; 16], Option<&ibschema::fields::FieldValue>)>,
+    flagged: &[Option<&ibschema::fields::FieldValue>],
+) -> Result<i32, HostError> {
+    use crate::edhash::EdHashValue as H;
+    use ibschema::fields::FieldValue as FV;
+    kinds.sort_by(|a, b| a.0.cmp(b.0));
+    let mut values = Vec::with_capacity(plain.len() + kinds.len() + flagged.len());
+    let all = plain
+        .iter()
+        .copied()
+        .chain(kinds.iter().map(|(_, v)| *v))
+        .chain(flagged.iter().copied());
+    for v in all {
+        values.push(match v {
+            Some(FV::Undefined) => H::Undefined,
+            Some(FV::Null) | None => H::Null,
+            Some(FV::Bool(b)) => H::Bool(*b),
+            Some(FV::Number(n)) => H::Number(n),
+            Some(FV::String(s)) => H::Str(s),
+            Some(FV::Ref { table, id }) => H::Ref {
+                table: *table,
+                rrref: &id.0,
+            },
+            Some(FV::Date(_)) => return Err(refuse_write("EDHash: дата")),
+            Some(_) => return Err(refuse_write("EDHash: значение другого типа")),
+        });
+    }
+    crate::edhash::ed_hash(values).map_err(|_| refuse_write("EDHash: число с дробной частью"))
 }
 
 fn side_index(side: Side) -> usize {
@@ -1337,12 +1533,7 @@ pub(crate) fn store(
     let info = map
         .try_table(st.main)
         .ok_or_else(|| internal("no main table of the register"))?;
-    if !info.separators.is_empty() {
-        return Err(refuse_write("разделённые данные").into());
-    }
-    if info.fields.iter().any(|f| f.name.starts_with("EDHash")) {
-        return Err(refuse_write("поле EDHash (срез A5)").into());
-    }
+    let area = area_of(app, info, "разделённые данные")?;
     let coa = chart(app, def).ok_or_else(|| refuse_write("регистр без плана счетов"))?;
     let chart = chart_tables(app, coa)?;
     let rules = rules(app, def, coa, map.table(chart.main))?;
@@ -1357,7 +1548,11 @@ pub(crate) fn store(
     let by_recorder = info
         .indexes
         .iter()
-        .position(|ix| ix.unique && ix.prefix == 0 && ix.fields.first() == Some(&recorder_field))
+        .position(|ix| {
+            ix.unique
+                && ix.prefix == area.len()
+                && ix.fields.get(ix.prefix) == Some(&recorder_field)
+        })
         .and_then(|p| u16::try_from(p).ok())
         .map(IndexId::Named)
         .ok_or_else(|| refuse_write("нет уникального индекса регистратора"))?;
@@ -1375,17 +1570,22 @@ pub(crate) fn store(
         None => None,
         Some(t) => {
             let einfo = map.table(t);
+            let ed_area = area_of(app, einfo, "разделённые данные")?;
             let f = einfo
                 .field_by_std(StdField::Recorder)
                 .ok_or_else(|| internal("the values of ext dimensions without a recorder"))?;
             let ix = einfo
                 .indexes
                 .iter()
-                .position(|ix| !ix.absent && ix.prefix == 0 && ix.fields.first() == Some(&f))
+                .position(|ix| {
+                    !ix.absent && ix.prefix == ed_area.len() && ix.fields.get(ix.prefix) == Some(&f)
+                })
                 .and_then(|p| u16::try_from(p).ok())
                 .map(IndexId::Named)
                 .ok_or_else(|| refuse_write("нет индекса регистратора значений субконто"))?;
-            Some((t, ix))
+            let mut key = ed_area.clone();
+            key.push(recorder.clone());
+            Some((t, ix, key, ed_area))
         }
     };
     let records: Vec<Rc<AccRecord>> = set.records.borrow().clone();
@@ -1448,7 +1648,8 @@ pub(crate) fn store(
     let written = txn.with_write(
         &**app,
         |w| -> ibschema::store::StoreResult<Result<Written, HostError>> {
-            let key = vec![recorder.clone()];
+            let mut key = area.clone();
+            key.push(recorder.clone());
             let mut accounts: Vec<(ibschema::values::RefId, Option<AccountData>)> = Vec::new();
             let mut old_main = Vec::new();
             for x in w.range(
@@ -1461,15 +1662,15 @@ pub(crate) fn store(
                 old_main.push(x?);
             }
             let mut old_ed = Vec::new();
-            if let Some((t, ix)) = ed_by_recorder {
+            if let Some((t, ix, ed_key, _)) = &ed_by_recorder {
                 for x in w.range(
-                    t,
-                    ix,
-                    Bound::Included(&key),
-                    Bound::Included(&key),
+                    *t,
+                    *ix,
+                    Bound::Included(ed_key),
+                    Bound::Included(ed_key),
                     Direction::Forward,
                 )? {
-                    old_ed.push((t, x?.0));
+                    old_ed.push((*t, x?.0));
                 }
             }
             let stored = Stored {
@@ -1635,6 +1836,16 @@ pub(crate) fn store(
                 let mut row = crate::predefined::blank_row(app, info, &[]);
                 let mut seen: Vec<(StdField, usize)> = Vec::new();
                 for (fi, fld) in info.fields.iter().enumerate() {
+                    if let Some(i) = info
+                        .separators
+                        .iter()
+                        .position(|x| usize::from(x.field.0) == fi)
+                    {
+                        if let (Some(slot), Some(v)) = (row.get_mut(fi), area.get(i)) {
+                            *slot = v.clone();
+                        }
+                        continue;
+                    }
                     let v = match (fld.std, fld.md) {
                         (Some(StdField::Period), _) => {
                             match std_col(StdAttr::Period).and_then(|c| p.cells.get(c)) {
@@ -1775,10 +1986,40 @@ pub(crate) fn store(
                                 }
                             }
                         }
+                        (None, None) if ed_hash_side(&fld.name).is_some() => FV::Null,
                         _ => return Ok(Err(refuse_write(&format!("поле {}", fld.name)))),
                     };
                     if let Some(slot) = row.get_mut(fi) {
                         *slot = v;
+                    }
+                }
+                for (fi, fld) in info.fields.iter().enumerate() {
+                    let Some(dt) = ed_hash_side(&fld.name) else {
+                        continue;
+                    };
+                    let side = match dt {
+                        Some(true) => Side::Dt,
+                        Some(false) => Side::Ct,
+                        None => first,
+                    };
+                    let account = plan
+                        .iter()
+                        .find(|(x, _)| *x == side)
+                        .and_then(|(_, a)| data_of(a));
+                    let hashed = EdHashKey {
+                        info,
+                        def,
+                        rules: &rules,
+                        corr,
+                    }
+                    .hash(&row, side, account);
+                    match hashed {
+                        Ok(h) => {
+                            if let Some(slot) = row.get_mut(fi) {
+                                *slot = FV::Number(ibschema::Numeric::from_i64(i64::from(h)));
+                            }
+                        }
+                        Err(e) => return Ok(Err(e)),
                     }
                 }
                 if let Some(t) = ed {
@@ -1792,7 +2033,22 @@ pub(crate) fn store(
                             .unwrap_or(&[]);
                         for (kind, _) in &d.kinds {
                             let mut er = crate::predefined::blank_row(app, einfo, &[]);
+                            let ed_area = ed_by_recorder
+                                .as_ref()
+                                .map(|(_, _, _, a)| a.as_slice())
+                                .unwrap_or(&[]);
                             for (fi, fld) in einfo.fields.iter().enumerate() {
+                                if let Some(i) = einfo
+                                    .separators
+                                    .iter()
+                                    .position(|x| usize::from(x.field.0) == fi)
+                                {
+                                    if let (Some(slot), Some(v)) = (er.get_mut(fi), ed_area.get(i))
+                                    {
+                                        *slot = v.clone();
+                                    }
+                                    continue;
+                                }
                                 let v = match fld.std {
                                     Some(StdField::Period) => row
                                         .get(usize::from(
@@ -2057,21 +2313,27 @@ pub(crate) fn has_records(
         .iter()
         .find(|f| f.std == Some(StdAttr::Recorder))
         .ok_or_else(|| internal("a register without a recorder"))?;
+    let area = area_of(app, info, "разделённые данные")?;
     let recorder_field = info
         .field_by_std(StdField::Recorder)
         .ok_or_else(|| internal("a register without a recorder"))?;
     let by_recorder = info
         .indexes
         .iter()
-        .position(|ix| ix.unique && ix.prefix == 0 && ix.fields.first() == Some(&recorder_field))
+        .position(|ix| {
+            ix.unique
+                && ix.prefix == area.len()
+                && ix.fields.get(ix.prefix) == Some(&recorder_field)
+        })
         .and_then(|p| u16::try_from(p).ok())
         .map(IndexId::Named)
         .ok_or_else(|| refuse_write("нет уникального индекса регистратора"))?;
-    let key = vec![crate::values::field::to_field(
+    let mut key = area;
+    key.push(crate::values::field::to_field(
         app,
         recorder_def,
         &crate::values::refs::ref_value(app, r)?,
-    )?];
+    )?);
     let mut view = txn.view(&**app).map_err(|e| e.call_error(ex))?;
     let found = view
         .txn()

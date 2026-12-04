@@ -10,7 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::metadata::Format;
 use super::module::write_json;
-use super::modules::resolve_module;
+use super::modules::{ImageModule, image_modules, resolve_module};
 use super::scope::{Scope, ScopeArgs};
 use crate::viewer::names::{child_tag_en, fold_path_name, sub_kind_en};
 use crate::viewer::path::{self, RECALC_EN};
@@ -21,6 +21,8 @@ pub struct ExportedFile {
     pub file: String,
     pub bytes: u64,
     pub part: &'static str,
+    #[serde(rename = "withoutText", skip_serializing_if = "std::ops::Not::not")]
+    pub without_text: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -267,7 +269,10 @@ fn check_output_dir(out: &Path) -> crate::Result<()> {
     }
 }
 
-fn list_files(dir: &Path) -> crate::Result<Vec<ExportedFile>> {
+fn list_files(
+    dir: &Path,
+    images: &std::collections::HashSet<String>,
+) -> crate::Result<Vec<ExportedFile>> {
     let mut found = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
     while let Some((path, prefix)) = stack.pop() {
@@ -281,7 +286,8 @@ fn list_files(dir: &Path) -> crate::Result<Vec<ExportedFile>> {
             if meta.is_dir() {
                 stack.push((entry.path(), format!("{rel}/")));
             } else {
-                let part = if rel.ends_with(".bsl") {
+                let without_text = images.contains(&rel);
+                let part = if rel.ends_with(".bsl") || without_text {
                     "modules"
                 } else {
                     "templates"
@@ -290,6 +296,7 @@ fn list_files(dir: &Path) -> crate::Result<Vec<ExportedFile>> {
                     file: rel,
                     bytes: meta.len(),
                     part,
+                    without_text,
                 });
             }
         }
@@ -299,11 +306,12 @@ fn list_files(dir: &Path) -> crate::Result<Vec<ExportedFile>> {
 }
 
 pub fn export(cfg: Configuration, scope: &Scope, out: &Path) -> crate::Result<Exported> {
-    export_with_modules(cfg, scope, &[], &[], out)
+    export_with_modules(cfg, &[], scope, &[], &[], out)
 }
 
 pub fn export_with_modules(
     mut cfg: Configuration,
+    images: &[ImageModule],
     scope: &Scope,
     modules: &[(String, ModuleKind)],
     elements: &[String],
@@ -319,7 +327,23 @@ pub fn export_with_modules(
         out,
         &DumpOptions::only(&[Part::Modules, Part::Templates]),
     )?;
-    let files = list_files(out)?;
+    for (file, source) in ordinary_form_modules(&cfg) {
+        write_new(out, &file, source)?;
+    }
+    let mut image_files = std::collections::HashSet::new();
+    for m in images {
+        let cut = modules.iter().any(|(owner, _)| *owner == m.owner)
+            && !modules
+                .iter()
+                .any(|(owner, kind)| *owner == m.owner && *kind == m.kind);
+        if !scope.contains(&m.owner) || cut {
+            continue;
+        }
+        let file: String = m.file.nfc().collect();
+        write_new(out, &file, &m.image)?;
+        image_files.insert(file);
+    }
+    let files = list_files(out, &image_files)?;
     let modules = files.iter().filter(|f| f.part == "modules").count();
     let templates = files.len() - modules;
     Ok(Exported {
@@ -327,6 +351,45 @@ pub fn export_with_modules(
         modules,
         templates,
     })
+}
+
+fn ordinary_form_modules(cfg: &Configuration) -> Vec<(String, &[u8])> {
+    use mdconf::xml_out::{is_ordinary_form, paths};
+    let mut out = Vec::new();
+    for o in &cfg.objects {
+        if is_ordinary_form(&o.props) {
+            for m in o
+                .modules
+                .iter()
+                .filter(|m| m.kind == ModuleKind::FormModule)
+            {
+                out.push((
+                    format!("{}/Ext/Form/Module.bsl", paths::object_dir(cfg, o)),
+                    &m.source[..],
+                ));
+            }
+        }
+        for f in o.forms.iter().filter(|f| is_ordinary_form(&f.props)) {
+            if let Some(m) = &f.module {
+                out.push((
+                    format!("{}/Ext/Form/Module.bsl", paths::sub_dir(cfg, o, f)),
+                    &m.source[..],
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn write_new(out: &Path, rel: &str, bytes: &[u8]) -> crate::Result<()> {
+    let path = rel.split('/').fold(out.to_path_buf(), |p, s| p.join(s));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut file =
+        std::fs::File::create_new(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 pub const MANIFEST: &str = "manifest.json";
@@ -388,7 +451,11 @@ struct SplitPaths {
     elements: Vec<String>,
 }
 
-fn split_module_addresses(cfg: &Configuration, args: &ScopeArgs) -> crate::Result<SplitPaths> {
+fn split_module_addresses(
+    cfg: &Configuration,
+    images: &[ImageModule],
+    args: &ScopeArgs,
+) -> crate::Result<SplitPaths> {
     let mut paths = Vec::new();
     let mut elements = Vec::new();
     let mut modules = Vec::new();
@@ -403,10 +470,16 @@ fn split_module_addresses(cfg: &Configuration, args: &ScopeArgs) -> crate::Resul
                     paths.push(m.owner.clone());
                     modules.push((m.owner, m.kind));
                 }
-                Err(m) if m.to_string().starts_with("no module ") => {
-                    return Err(format!("{e}; {m}").into());
+                Err(m) => {
+                    if let Some(image) = image_address(cfg, images, p) {
+                        paths.push(image.owner.clone());
+                        modules.push((image.owner.clone(), image.kind));
+                    } else if m.to_string().starts_with("no module ") {
+                        return Err(format!("{e}; {m}").into());
+                    } else {
+                        return Err(e.into());
+                    }
                 }
-                Err(_) => return Err(e.into()),
             },
         }
     }
@@ -425,6 +498,30 @@ fn split_module_addresses(cfg: &Configuration, args: &ScopeArgs) -> crate::Resul
     })
 }
 
+fn image_address<'i>(
+    cfg: &Configuration,
+    images: &'i [ImageModule],
+    address: &str,
+) -> Option<&'i ImageModule> {
+    use crate::viewer::names::module_name;
+    use crate::viewer::out::Lang;
+    let (prefix, last) = address.rsplit_once('.')?;
+    let owner = if fold_path_name(prefix) == fold_path_name("Configuration")
+        || fold_path_name(prefix) == fold_path_name("Конфигурация")
+    {
+        "Configuration".to_string()
+    } else {
+        path::canonical(cfg, &path::resolve(cfg, prefix).ok()?)
+    };
+    let last = fold_path_name(last);
+    images.iter().find(|m| {
+        m.owner == owner
+            && [Lang::En, Lang::Ru]
+                .into_iter()
+                .any(|lang| fold_path_name(&module_name(m.kind, lang)) == last)
+    })
+}
+
 pub fn run_with_memory_limit(
     src: PathBuf,
     scope: ScopeArgs,
@@ -437,6 +534,15 @@ pub fn run_with_memory_limit(
     check_output_dir(&output)?;
     let memory = source::OpenMemory::resolve(limit)?;
     let options = LoadOptions::default();
+    let mut images = Vec::new();
+    let mut open = |options: &LoadOptions| {
+        let (cfg, found) =
+            source::open_with_entries_and_memory(&src, options, None, &memory, |cfg, entries| {
+                image_modules(cfg, entries, &Scope::all())
+            })?;
+        images = found;
+        Ok(cfg)
+    };
     let cfg = if scope.kinds.is_empty() && scope.subsystems.is_empty() && !scope.paths.is_empty() {
         let paths: Vec<&str> = scope.paths.iter().map(String::as_str).collect();
         super::load_objects(
@@ -444,19 +550,26 @@ pub fn run_with_memory_limit(
             true,
             &options,
             &|cfg| {
-                split_module_addresses(cfg, &scope)
+                split_module_addresses(cfg, &[], &scope)
                     .and_then(|split| Scope::resolve(cfg, &split.args).map(|_| ()))
                     .is_ok()
             },
-            &mut |options| source::open_with_memory(&src, options, &memory, &mut |_| Ok(())),
+            &mut open,
         )?
     } else {
-        source::open_with_memory(&src, &options, &memory, &mut |_| Ok(()))?
+        open(&options)?
     };
-    let split = split_module_addresses(&cfg, &scope)?;
+    let split = split_module_addresses(&cfg, &images, &scope)?;
     let resolved = Scope::resolve(&cfg, &split.args)?;
-    let exported = export_with_modules(cfg, &resolved, &split.modules, &split.elements, &output)
-        .map_err(|e| format!("export to {} is incomplete: {e}", output.display()))?;
+    let exported = export_with_modules(
+        cfg,
+        &images,
+        &resolved,
+        &split.modules,
+        &split.elements,
+        &output,
+    )
+    .map_err(|e| format!("export to {} is incomplete: {e}", output.display()))?;
     write_manifest(&output, &src, &scope, &exported)?;
     if exported.files.is_empty() {
         writeln!(err, "yellowcode: nothing to export in the scope")?;

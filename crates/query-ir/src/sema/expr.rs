@@ -107,6 +107,19 @@ fn uuid_compare_mismatch(mode: AnalyzeMode, a: &QType, b: &QType) -> bool {
     clash(a, b) || clash(b, a)
 }
 
+fn uuid_ref_param_mismatch(
+    mode: AnalyzeMode,
+    (l_ast, l): (&ast::Expr, &QType),
+    (r_ast, r): (&ast::Expr, &QType),
+) -> bool {
+    let only_uuid = |t: &QType| t.atom_count() == 1 && t.others.as_slice() == [Other::Uuid];
+    let ref_param = |e: &ast::Expr, t: &QType| {
+        as_param(e).is_some() && t.atom_count() == 1 && t.refs.len() == 1
+    };
+    mode == AnalyzeMode::Execute
+        && (only_uuid(l) && ref_param(r_ast, r) || only_uuid(r) && ref_param(l_ast, l))
+}
+
 fn number0() -> QType {
     QType::num(NUM0)
 }
@@ -319,6 +332,7 @@ impl<'scope> Analyzer<'scope> {
                     || sys_enum_mismatch(self.opts.mode, &l.ty, &r.ty)
                     || type_compare_mismatch(self.opts.mode, &l.ty, &r.ty)
                     || uuid_compare_mismatch(self.opts.mode, &l.ty, &r.ty)
+                    || uuid_ref_param_mismatch(self.opts.mode, (l_ast, &l.ty), (r_ast, &r.ty))
                 {
                     return Err(self.wrong_compare(op_span.start));
                 }
@@ -964,24 +978,29 @@ impl<'scope> Analyzer<'scope> {
                     if !self.comparable(&x) {
                         return Err(self.wrong_compare(kw));
                     }
+                    let uuid_left = !hierarchy
+                        && matches!(l_exprs.as_slice(), [l]
+                            if l.ty.atom_count() == 1 && l.ty.others.as_slice() == [Other::Uuid]);
                     let undefined_value = match as_param(ax) {
                         Some(p)
-                            if self.opts.mode == AnalyzeMode::Execute && x.ty.is_undefined() =>
+                            if uuid_left
+                                && self.opts.mode == AnalyzeMode::Execute
+                                && x.ty.is_undefined() =>
                         {
                             let name = mem::OwnedString::new(self.memory, &p.name.text)?;
-                            matches!(
-                                self.params.shape(&name)?.as_deref(),
-                                Some(ParamShape::Value(t)) if t.is_undefined()
-                            )
+                            let shape = self.params.shape(&name)?;
+                            match shape.as_deref() {
+                                Some(ParamShape::Value(t)) => t.is_undefined(),
+                                Some(ParamShape::List(t)) if t.is_undefined() => {
+                                    drop(shape);
+                                    self.undefined_list(&name)?
+                                }
+                                _ => false,
+                            }
                         }
                         _ => false,
                     };
-                    if !hierarchy
-                        && undefined_value
-                        && let [l] = l_exprs.as_slice()
-                        && l.ty.atom_count() == 1
-                        && l.ty.others.as_slice() == [Other::Uuid]
-                    {
+                    if undefined_value {
                         return Err(self.wrong_compare(kw));
                     }
                     nullable |= x.ty.null;
@@ -1324,6 +1343,15 @@ impl<'scope> Analyzer<'scope> {
             && matches!(&expr.kind, TKind::Func { f: Func::Substring, args }
                 if matches!(args.get(2).map(|a| &a.kind), Some(TKind::Param(_))));
         by_param || rules::comparable(&expr.ty)
+    }
+
+    fn undefined_list(&mut self, name: &str) -> R<bool> {
+        let constant = self.params.constant(name)?;
+        let all_undefined = matches!(constant.as_deref(), Some(ParamConst::List(v))
+            if !v.is_empty() && v.iter().all(|x| matches!(x, QValue::Undefined)));
+        drop(constant);
+        self.note_value_dep(name)?;
+        Ok(all_undefined)
     }
 
     fn param_int(&mut self, f: Func, i: usize, x: &TExpr) -> R<Option<i64>> {

@@ -40,6 +40,7 @@ const ITEM_TYPES: &[(&str, &str)] = &[
     ("DataCompositionAppearanceField", "AppearanceField"),
     ("DataCompositionGroup", "StructureItemGroup"),
     ("DataCompositionChart", "StructureItemChart"),
+    ("DataCompositionTable", "StructureItemTable"),
     ("DataCompositionGroupField", "GroupItemField"),
     ("DataCompositionAutoGroupField", "GroupItemAuto"),
     (
@@ -227,6 +228,7 @@ fn write(
             for it in coll {
                 let Some(t) = item_type(it.key()) else {
                     if it.key().starts_with("DataCompositionChart")
+                        || it.key().starts_with("DataCompositionTable")
                         || it.key() == "DataCompositionGroup"
                     {
                         return Err(ex.error(bsl_vm::HostError::not_implemented(
@@ -257,8 +259,14 @@ fn write(
             }
             continue;
         }
-        if key == "DataCompositionChart" && (name == "point" || name == "series") {
-            let coll = if name == "point" { "Points" } else { "Series" };
+        let table_part = key == "DataCompositionTable" && (name == "column" || name == "row");
+        if (key == "DataCompositionChart" && (name == "point" || name == "series")) || table_part {
+            let coll = match name.as_str() {
+                "point" => "Points",
+                "series" => "Series",
+                "column" => "Columns",
+                _ => "Rows",
+            };
             let mut list = Vec::new();
             for it in node.child(coll).map(|c| c.items_rc()).unwrap_or_default() {
                 list.push(write(ex, s, &it, &pty)?.unwrap_or(XdtoData::Object {
@@ -304,7 +312,27 @@ fn write(
                 if en == "Use" && matches!(v, Value::Bool(true)) {
                     continue;
                 }
-                if let Some(d) = scalar(ex, s, &v, &pty, init, required)? {
+                let group_field = key == "DataCompositionGroupField"
+                    && matches!(
+                        name.as_str(),
+                        "groupType"
+                            | "periodAdditionType"
+                            | "periodAdditionBegin"
+                            | "periodAdditionEnd"
+                    );
+                let v = match v {
+                    Value::Undefined
+                        if group_field
+                            && matches!(
+                                name.as_str(),
+                                "periodAdditionBegin" | "periodAdditionEnd"
+                            ) =>
+                    {
+                        Value::Date(bsl_prim::BslDate::EMPTY)
+                    }
+                    v => v,
+                };
+                if let Some(d) = scalar(ex, s, &v, &pty, init, required || group_field)? {
                     out.push((name, vec![d]));
                 }
             }

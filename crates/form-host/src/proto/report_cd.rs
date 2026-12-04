@@ -83,7 +83,7 @@ pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError>
         .iter()
         .find(|o| o.kind == MdKind::Report && o.name == report)
         .ok_or_else(|| refuse(format!("no report {report}")))?;
-    let id = o
+    let Some(id) = o
         .props
         .iter()
         .find(|p| p.name == "MainDataCompositionSchema")
@@ -91,7 +91,9 @@ pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError>
             md_model::Value::Ref(r) => r.id,
             _ => None,
         })
-        .ok_or_else(|| refuse("a report without a main schema"))?;
+    else {
+        return Ok(EMPTY.to_string());
+    };
     let body = app
         .options()
         .templates
@@ -108,6 +110,9 @@ pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError>
         .ok_or_else(|| refuse("the main schema without Template.xml"))?;
     params(&xml)
 }
+
+const EMPTY: &str =
+    "<ccd xsi:type=\"DCSAvailableSettingsInfoCache\"><item><setupObject/><item/></item></ccd>";
 
 pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
     let text = std::str::from_utf8(xml).map_err(|_| refuse("the schema is not UTF-8"))?;

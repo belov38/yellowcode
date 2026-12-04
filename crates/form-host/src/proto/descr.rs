@@ -905,6 +905,124 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
     Ok(d)
 }
 
+fn added_columns(
+    cfg: &Configuration,
+    text: &str,
+    form: brace::Guid,
+    attr: &str,
+    path: &str,
+    d: &mut Descr,
+) -> Result<(), DescrError> {
+    for (table, column, ty) in additional_columns(text) {
+        let Some(section) = table
+            .strip_prefix(&format!("{attr}."))
+            .filter(|t| !t.contains('.'))
+        else {
+            continue;
+        };
+        let item = format!("{path}.{section}.item");
+        let Some(st) = d.structures.iter_mut().find(|s| s.name == item) else {
+            return Err(DescrError::Unobserved(format!(
+                "an additional column {column} of {table}, not a tabular section"
+            )));
+        };
+        let ty = form_type(cfg, &ty)?;
+        let at = st
+            .fields
+            .iter()
+            .position(|f| f.id == SOURCE_LINE_ID)
+            .unwrap_or(st.fields.len());
+        st.fields.insert(
+            at,
+            Field {
+                id: format!("1:{}", column_uuid(form, &table, &column)),
+                name: Some(column),
+                name_ru: None,
+                read_only: false,
+                ty: FieldKind::Value(ty),
+            },
+        );
+    }
+    Ok(())
+}
+
+fn additional_columns(text: &str) -> Vec<(String, String, form_model::TypeDesc)> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let local = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    let child_text = |n: roxmltree::Node, path: &[&str]| -> Option<String> {
+        let mut cur = n;
+        for p in path {
+            cur = cur.children().find(|c| local(c, p))?;
+        }
+        cur.text().map(|t| t.trim().to_string())
+    };
+    let mut out = Vec::new();
+    for t in doc.descendants().filter(|n| local(n, "AdditionalColumns")) {
+        let Some(table) = t.attribute("table") else {
+            continue;
+        };
+        for c in t.children().filter(|n| local(n, "Column")) {
+            let (Some(name), Some(ty)) =
+                (c.attribute("name"), c.children().find(|n| local(n, "Type")))
+            else {
+                continue;
+            };
+            let types = ty
+                .children()
+                .filter(|n| local(n, "Type"))
+                .filter_map(|n| n.text().map(|t| t.trim().to_string()))
+                .collect();
+            let num = |path: &[&str]| child_text(ty, path).and_then(|t| t.parse::<u32>().ok());
+            let number = num(&["NumberQualifiers", "Digits"])
+                .map(|d| (d, num(&["NumberQualifiers", "FractionDigits"]).unwrap_or(0)));
+            let date =
+                child_text(ty, &["DateQualifiers", "DateFractions"]).map(|f| match f.as_str() {
+                    "Date" => form_model::DateParts::Date,
+                    "Time" => form_model::DateParts::Time,
+                    _ => form_model::DateParts::DateTime,
+                });
+            out.push((
+                table.to_string(),
+                name.to_string(),
+                form_model::TypeDesc {
+                    types,
+                    string_len: num(&["StringQualifiers", "Length"]),
+                    number,
+                    date,
+                },
+            ));
+        }
+    }
+    out
+}
+
+fn column_uuid(form: brace::Guid, table: &str, column: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("{form}|{table}|{column}").as_bytes());
+    let b = &h[..16];
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        (b[6] & 0x0f) | 0x50,
+        b[7],
+        (b[8] & 0x3f) | 0x80,
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
 fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr, DescrError> {
     let mut root = Vec::new();
     let text = form_xml_text(cfg, f)
@@ -919,6 +1037,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 let o = object_of(cfg, t).ok_or(DescrError::UnknownForm)?;
                 let movements = text.contains(&format!("<DataPath>{}.RegisterRecords", a.name));
                 object_structure(cfg, o, &path, movements, &mut d)?;
+                added_columns(cfg, &text, f, &a.name, &path, &mut d)?;
                 FieldKind::Object(path)
             }
             [t] if t == "v8:ValueTable" || t == "v8:ValueTree" => {

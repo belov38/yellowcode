@@ -403,7 +403,11 @@ fn in_search_control(it: &FormItem, items: &[FormItem]) -> bool {
     false
 }
 
-fn path_synonym(owner: Option<&md_model::MdObject>, path: &str) -> Option<String> {
+fn path_synonym(
+    cfg: &Configuration,
+    owner: Option<&md_model::MdObject>,
+    path: &str,
+) -> Option<String> {
     let owner = owner?;
     let mut steps = path.split('.');
     let _main = steps.next()?;
@@ -417,7 +421,13 @@ fn path_synonym(owner: Option<&md_model::MdObject>, path: &str) -> Option<String
     let mut last = None;
     let steps: Vec<&str> = steps.collect();
     for (i, s) in steps.iter().enumerate() {
-        let Some(c) = children.iter().find(|c| c.name == *s) else {
+        let found = children.iter().find(|c| c.name == *s).or_else(|| {
+            referenced(cfg, last?)?
+                .children
+                .iter()
+                .find(|c| c.tag == md_model::ChildTag::Attribute && c.name == *s)
+        });
+        let Some(c) = found else {
             let column = s.strip_prefix("Total").filter(|_| i + 1 == steps.len())?;
             let c = children.iter().find(|c| c.name == column)?;
             return Some(format!(
@@ -429,6 +439,24 @@ fn path_synonym(owner: Option<&md_model::MdObject>, path: &str) -> Option<String
         children = &c.children;
     }
     last.and_then(|c| local_ru(&c.synonym))
+}
+
+fn referenced<'c>(cfg: &'c Configuration, c: &md_model::Child) -> Option<&'c md_model::MdObject> {
+    let md_model::Value::Type(t) = c.prop("Type")? else {
+        return None;
+    };
+    let [r] = t.types.as_slice() else {
+        return None;
+    };
+    let (word, name) = r.name.local.split_once('.')?;
+    let kind = match word {
+        "CatalogRef" => MdKind::Catalog,
+        "DocumentRef" => MdKind::Document,
+        _ => return None,
+    };
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)
 }
 
 fn constant_synonym(cfg: &Configuration, desc: &FormDesc, path: &str) -> Option<String> {
@@ -632,7 +660,7 @@ fn default_title(
                 .or_else(|| column_title(desc, path))
                 .or_else(|| constant_synonym(cfg, desc, path))
                 .or_else(|| record_field_synonym(cfg, owner, path))
-                .or_else(|| path_synonym(owner, path))
+                .or_else(|| path_synonym(cfg, owner, path))
                 .unwrap_or_else(|| name.to_string())
         }
         ItemKind::Button => {
@@ -672,6 +700,10 @@ const FORM_COMMANDS: &[(&str, &str)] = &[
     ("GetURL", "Получить ссылку..."),
     ("ListSettings", "Настроить список..."),
     ("OutputList", "Вывести список..."),
+    ("SaveValues", "Сохранить параметры..."),
+    ("RestoreValues", "Восстановить параметры..."),
+    ("ChangeHistory", "История изменений"),
+    ("Cancel", "Отмена"),
 ];
 
 fn form_command_title(cmd: &str) -> Option<String> {
@@ -981,6 +1013,7 @@ struct Cx<'a> {
     view: &'a FormView,
     client: bool,
     groups: std::collections::HashMap<String, (Option<String>, bool)>,
+    collapsed: std::collections::HashSet<String>,
 }
 
 fn group_props(text: &str) -> std::collections::HashMap<String, (Option<String>, bool)> {
@@ -1000,6 +1033,35 @@ fn group_props(text: &str) -> std::collections::HashMap<String, (Option<String>,
         out.insert(name.to_string(), (behavior, child("BackColor").is_some()));
     }
     out
+}
+
+fn collapsed_groups(text: &str) -> std::collections::HashSet<String> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Default::default();
+    };
+    doc.descendants()
+        .filter(|n| n.has_tag_name("UsualGroup"))
+        .filter(|g| {
+            g.children().any(|c| {
+                c.is_element() && c.tag_name().name() == "Collapsed" && c.text() == Some("true")
+            })
+        })
+        .filter_map(|g| g.attribute("name").map(str::to_string))
+        .collect()
+}
+
+fn in_collapsed(cx: &Cx<'_>, it: &FormItem) -> bool {
+    let mut parent = it.parent;
+    while let Some(id) = parent {
+        let Some(p) = cx.items.iter().find(|i| i.id == id) else {
+            return false;
+        };
+        if cx.collapsed.contains(&p.name) {
+            return true;
+        }
+        parent = p.parent;
+    }
+    false
 }
 
 fn form_text(cfg: &Configuration, name: &str) -> Option<String> {
@@ -1171,6 +1233,13 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             "searchStringRepresentationRef" | "viewStatusRepresentationRef"
         );
         let off = off_layout || no_window;
+        let folded = in_collapsed(cx, it);
+        let hidden = (!it.visible || folded)
+            && !in_table
+            && !matches!(
+                kind,
+                "Кнопка командной панели" | "Гиперссылка командной панели" | "Страница"
+            );
         let seen_string = it.tag == "searchStringRepresentationRef" && search_string_seen(cx, it);
         let title = match &it.title {
             _ if it.tag == "searchControlRef" => search_control_title(cx, it),
@@ -1205,14 +1274,14 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         o.insert("kind".into(), json!(kind));
         o.insert(
             "visible".into(),
-            json!(!off && it.visible && shown_page(cx, it)),
+            json!(!off && !folded && it.visible && shown_page(cx, it)),
         );
         o.insert(
             "enabled".into(),
             if seen_string {
                 J::Null
             } else {
-                json!(!off && enabled(cx, it, d_item))
+                json!(!off && !hidden && enabled(cx, it, d_item))
             },
         );
         match t {
@@ -1226,18 +1295,24 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 let no_element = d_item.is_some_and(|d| {
                     matches!(d.kind, ItemKind::UsualGroup) && !group_has_element(cx, d)
                 });
-                o.insert("readonly".into(), json!(it.read_only || no_element));
+                o.insert(
+                    "readonly".into(),
+                    json!(it.read_only || no_element || hidden),
+                );
                 let page = (it.kind.as_deref() == Some("Pages"))
                     .then(|| current_page(cx, it))
                     .flatten();
                 o.insert("page".into(), json!(page));
             }
             "table" => {
-                o.insert("readonly".into(), json!(it.read_only));
+                o.insert("readonly".into(), json!(it.read_only || hidden));
                 o.insert("row".into(), J::Null);
             }
             "field" => {
-                o.insert("readonly".into(), json!(off_layout || it.read_only));
+                o.insert(
+                    "readonly".into(),
+                    json!(off_layout || hidden || it.read_only),
+                );
                 let formatted = !cx.client && it.kind.as_deref() == Some("FormattedDocumentField");
                 o.insert(
                     "text".into(),
@@ -1254,7 +1329,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             _ => {
                 o.insert(
                     "readonly".into(),
-                    json!(off || it.read_only || t == "decoration"),
+                    json!(off || hidden || it.read_only || t == "decoration"),
                 );
             }
         }
@@ -1287,6 +1362,7 @@ pub(super) fn form(
         let kind = ObjKind::from_word(w)?.md_kind();
         cfg.objects.iter().find(|o| o.kind == kind && o.name == n)
     });
+    let text = form_text(cfg, &name);
     let cx = Cx {
         presenter: Presenter { cfg, refs },
         desc,
@@ -1294,9 +1370,8 @@ pub(super) fn form(
         items: &view.item_states,
         view,
         client,
-        groups: form_text(cfg, &name)
-            .map(|t| group_props(&t))
-            .unwrap_or_default(),
+        groups: text.as_deref().map(group_props).unwrap_or_default(),
+        collapsed: text.as_deref().map(collapsed_groups).unwrap_or_default(),
     };
     let mut out = Vec::new();
     walk(&cx, &mut out, None, 0, false);

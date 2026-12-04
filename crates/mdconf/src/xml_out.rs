@@ -1,6 +1,7 @@
 mod dump;
 
 pub use dump::{dump, dump_to_memory};
+pub use md_xmlout::codec::modules::{CONFIG_MODULES, is_ordinary_form};
 pub use md_xmlout::{
     DEFAULT_MEMORY_DUMP_BYTES, SyncOptions, SyncReport, managed_client_interface_xml,
     managed_command_interface_xml, managed_configdump_xml, managed_configuration_xml,

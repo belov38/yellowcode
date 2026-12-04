@@ -9,6 +9,7 @@ pub(crate) mod range;
 mod regional;
 mod system_info;
 mod uuid;
+pub(crate) mod xml_expanded_name;
 pub(crate) mod xml_type;
 
 pub(crate) use binary::{binary_data_arc, binary_data_bytes_direct, new_binary_data_arc};
@@ -57,6 +58,7 @@ pub(crate) fn register(reg: &mut Registry) {
     );
     system_info::register(reg);
     xml_type::register(reg);
+    xml_expanded_name::register(reg);
     period::register(reg);
     regional::register(reg);
     boundary::register(reg);

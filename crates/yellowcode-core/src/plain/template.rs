@@ -604,12 +604,12 @@ fn list_templates_direct(
     kinds_filter: &[MdKind],
     types: &[TypeFilter],
 ) -> crate::Result<Vec<(String, Option<TemplateType>)>> {
-    let list = src.list()?;
+    let list = src.list_owned()?;
     if source_kind == source::SourceKind::Infobase && list.is_empty() {
         return Ok(Vec::new());
     }
     let root_cfg = mdconf::root_facts::configuration_root(src)?;
-    let present: HashSet<String> = list.into_iter().map(|m| m.name).collect();
+    let present: HashSet<String> = list.iter().map(|m| m.name.clone()).collect();
     let cfg_entry = root_cfg.id.to_string();
     let Some(cfg_doc) = decode_brace(src, &present, &cfg_entry) else {
         return Err(format!("{cfg_entry}: not a brace document").into());

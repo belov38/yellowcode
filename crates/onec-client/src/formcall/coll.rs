@@ -612,6 +612,15 @@ impl FormRun {
         self.coll_table(c).map(|t| t.columns).unwrap_or_default()
     }
 
+    pub fn coll_catalog_ref_type(&self, c: Coll, column: &str) -> Option<crate::value::TypeName> {
+        let f = self
+            .coll_columns(c)
+            .into_iter()
+            .find(|f| crate::write::named(f, column))?;
+        let t = crate::object::implied_type(&f.ty, &self.types)?;
+        (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("CatalogRef.")).then_some(t)
+    }
+
     pub fn coll_path(&self, c: Coll) -> String {
         let head = self.st.attrs[c.0.attr()]
             .attribute
