@@ -134,13 +134,10 @@ fn value_mismatch(param: usize) -> CallError {
     e.into()
 }
 
-fn text_arg(ex: &mut Execution, args: &[Arg], method: &str) -> CallResult<Str> {
+fn text_arg(ex: &mut Execution, args: &[Arg]) -> CallResult<Str> {
     match arg_value(ex, args.first())? {
         Value::String(s) => Ok(s),
-        _ => Err(refusal(
-            method,
-            "первый аргумент не строка (нативных данных нет)",
-        )),
+        _ => Err(bsl_stdlib::bind::type_mismatch(1).into()),
     }
 }
 
@@ -168,7 +165,7 @@ fn find(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             ),
         ));
     }
-    let text = text_arg(ex, args, FIND_RU)?;
+    let text = text_arg(ex, args)?;
     let start = if n > 1 {
         match arg_value(ex, args.get(1))? {
             Value::Number(x) if x.is_integer() => x.trunc_to_i64_saturating(),
@@ -190,10 +187,7 @@ fn find(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         return Err(value_mismatch(2));
     }
     if start > len {
-        return Err(refusal(
-            FIND_RU,
-            "позиция начала на единицу больше длины строки (нативных данных нет)",
-        ));
+        return Ok(Value::Number(Number::from_i64(0)));
     }
     let Some(plain) = args.get_mut(..n.min(2)) else {
         return Err(internal("arguments of the manager of XML strings").into());
@@ -223,7 +217,7 @@ fn remove(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             &format!("аргументов {n}, нативно известны формы (Строка) и (Строка, Версия)"),
         ));
     }
-    text_arg(ex, args, REMOVE_RU)?;
+    text_arg(ex, args)?;
     if n == 2 {
         version_arg(ex, args, 1, REMOVE_RU)?;
     }

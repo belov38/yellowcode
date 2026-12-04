@@ -964,6 +964,26 @@ impl<'scope> Analyzer<'scope> {
                     if !self.comparable(&x) {
                         return Err(self.wrong_compare(kw));
                     }
+                    let undefined_value = match as_param(ax) {
+                        Some(p)
+                            if self.opts.mode == AnalyzeMode::Execute && x.ty.is_undefined() =>
+                        {
+                            let name = mem::OwnedString::new(self.memory, &p.name.text)?;
+                            matches!(
+                                self.params.shape(&name)?.as_deref(),
+                                Some(ParamShape::Value(t)) if t.is_undefined()
+                            )
+                        }
+                        _ => false,
+                    };
+                    if !hierarchy
+                        && undefined_value
+                        && let [l] = l_exprs.as_slice()
+                        && l.ty.atom_count() == 1
+                        && l.ty.others.as_slice() == [Other::Uuid]
+                    {
+                        return Err(self.wrong_compare(kw));
+                    }
                     nullable |= x.ty.null;
                     if as_param(ax).is_none() {
                         let ty = mem::type_copy(self.memory, &x.ty)?.without_null();

@@ -541,7 +541,9 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                 if c.nil()
                     && matches!(
                         node.key(),
-                        "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+                        "DataCompositionSettingsParameterValue"
+                            | "DataCompositionParameterValue"
+                            | "DataCompositionSchemaParameter"
                     ) =>
             {
                 node.assign(prop.en, Value::Undefined);

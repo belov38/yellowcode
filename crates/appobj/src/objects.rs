@@ -110,9 +110,13 @@ impl Drop for ObjectInstance {
 }
 
 pub(crate) fn not_selected() -> HostError {
-    let mut e = match errors::msg(keys::ELEMENT_NOT_SELECTED) {
+    not_selected_as(keys::ELEMENT_NOT_SELECTED)
+}
+
+fn not_selected_as(key: &'static str) -> HostError {
+    let mut e = match errors::msg(key) {
         Some(m) => HostError::text(m.ru, m.en),
-        None => internal(keys::ELEMENT_NOT_SELECTED),
+        None => internal(key),
     };
     e.categories = Some(CategorySet::of(&[
         ErrCat::AllErrors,
@@ -137,6 +141,9 @@ fn internal(text: &str) -> HostError {
 
 pub fn get_object(ex: &mut Execution, app: &Application, r: RefValue) -> CallResult<Value> {
     if r.is_empty() {
+        if app.model().obj(r.obj).kind == ObjKind::ExchangePlan {
+            return Err(not_selected_as(keys::OBJECT_NOT_CHOSEN).into());
+        }
         return Err(not_selected().into());
     }
     Ok(match stored_instance(ex, app, r)? {

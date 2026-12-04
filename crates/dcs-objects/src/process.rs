@@ -26,6 +26,7 @@ pub(crate) struct Computed {
 pub(crate) struct Processor {
     ty: TypeIdx,
     pub(crate) state: RefCell<Option<(Value, Rc<Computed>)>>,
+    pub(crate) vc: RefCell<Option<Value>>,
 }
 
 pub(crate) fn construct(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
@@ -33,6 +34,7 @@ pub(crate) fn construct(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
     Ok(Value::Object(Rc::new(Processor {
         ty,
         state: RefCell::new(None),
+        vc: RefCell::new(None),
     })))
 }
 
@@ -86,6 +88,12 @@ impl HostObject for Processor {
             Some(a) => bsl_stdlib::bind::arg_value(ex, Some(a))?,
             None => Value::Undefined,
         };
+        if t.plan.vc {
+            *self.state.borrow_mut() = None;
+            *self.vc.borrow_mut() = Some(template.clone());
+            return Ok(Value::Undefined);
+        }
+        *self.vc.borrow_mut() = None;
         let charts = compute(ex, &t.plan)?;
         *self.state.borrow_mut() = Some((template.clone(), Rc::new(Computed { charts, details })));
         Ok(Value::Undefined)

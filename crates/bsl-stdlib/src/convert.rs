@@ -50,9 +50,13 @@ fn date_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
 }
 
 fn date_part(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Number> {
+    if matches!(a, None | Some(Arg::Omitted)) {
+        return Err(raw(msg::CONVERT_2DATE));
+    }
     match arg_value(ex, a)? {
         Value::Number(n) => Ok(n),
         Value::String(s) => parse_number(ex, s.units()).ok_or_else(|| raw(msg::CONVERT_2DATE)),
+        Value::Undefined => Err(raw(msg::CONVERT_2NUMERIC)),
         _ => Err(raw(msg::CONVERT_2DATE)),
     }
 }

@@ -17,6 +17,7 @@ mod output;
 mod process;
 mod spec;
 mod storage;
+mod vc_output;
 mod xdto;
 mod xml;
 
@@ -60,6 +61,10 @@ pub fn register(reg: &mut Registry) {
             Arc::new(output::construct),
         ),
         ("DataCompositionDetailsData", Arc::new(details::construct)),
+        (
+            "ПроцессорВыводаРезультатаКомпоновкиДанныхВКоллекциюЗначений",
+            Arc::new(vc_output::construct),
+        ),
         (
             "DataCompositionAvailableSettingsSource",
             Arc::new(node::construct_source),

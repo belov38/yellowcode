@@ -194,6 +194,20 @@ pub(crate) struct MainTable<'a> {
     pub(crate) hierarchical: bool,
 }
 
+impl MainTable<'_> {
+    pub(crate) fn missing(&self, field: &str) -> bool {
+        !self
+            .fields
+            .iter()
+            .any(|f| f.ru == field || f.en == Some(field))
+            && !self
+                .standard
+                .iter()
+                .any(|(en, ru)| *en == field || *ru == field)
+            && !self.object.children.iter().any(|c| c.name == field)
+    }
+}
+
 pub(crate) fn text_prop<'a>(o: &'a MdObject, name: &str) -> Option<&'a str> {
     match o.prop(name)? {
         MdValue::Text(t) => Some(t.as_str()),
@@ -223,6 +237,8 @@ pub(crate) fn generated(o: &MdObject, category: &str) -> Option<String> {
         .find(|g| g.category == category)
         .map(|g| g.type_id.to_string())
 }
+
+pub(crate) const REF_FIELD: u32 = 9000;
 
 pub(crate) fn main_table<'a>(
     cfg: &'a Configuration,
@@ -295,6 +311,7 @@ pub(crate) fn main_table<'a>(
             standard.push(("PredefinedDataName", "ИмяПредопределенныхДанных"));
             standard.push(("Ref", "Ссылка"));
             standard.sort_by_key(|(en, _)| *en);
+            fields.push(std(REF_FIELD, "Ref", "Ссылка"));
             fields.extend(attrs(
                 if hierarchical { 9 } else { 7 },
                 &[ChildTag::Attribute],
@@ -329,6 +346,7 @@ pub(crate) fn main_table<'a>(
             ]);
             standard.sort_by_key(|(en, _)| *en);
             fields.extend(attrs(8, &[ChildTag::Attribute]));
+            fields.push(std(REF_FIELD, "Ref", "Ссылка"));
             MainTable {
                 object: o,
                 fields,
@@ -391,6 +409,9 @@ pub(crate) fn used_fields(
             continue;
         };
         let field = rest.split('.').next().unwrap_or(rest);
+        if t.missing(field) {
+            continue;
+        }
         let f = t
             .fields
             .iter()

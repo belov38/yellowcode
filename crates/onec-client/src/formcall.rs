@@ -1859,6 +1859,10 @@ impl FormRun {
         &mut self.view
     }
 
+    pub fn multiple_values(&self, item: &str) -> Option<&str> {
+        self.items.as_ref()?.multiple_values(item)
+    }
+
     pub fn attributes(&self) -> &[FormAttr] {
         &self.st.attrs
     }

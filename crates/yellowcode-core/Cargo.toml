@@ -27,6 +27,7 @@ x-qbuilder = { path = "../x-qbuilder" }
 brace = { path = "../brace" }
 code-console = { path = "../code-console" }
 bsl-compiler = { path = "../bsl-compiler" }
+bsl-lib = { path = "../bsl-lib" }
 bsl-prim = { path = "../bsl-prim", default-features = false }
 bsl-syntax = { path = "../bsl-syntax" }
 bsl-testhost = { path = "../bsl-testhost" }

@@ -1,7 +1,7 @@
 use crate::Application;
 use crate::managers::constants;
 use crate::meta::arg_value;
-use crate::model::{ObjId, ObjKind, StdAttr, TypeAtom};
+use crate::model::{FieldRole, InfoRegWriteMode, ObjId, ObjKind, Periodicity, StdAttr, TypeAtom};
 use crate::rights::{DataRead, data_read};
 use crate::select::{SelectSpec, select};
 use crate::session::call_ctx;
@@ -67,6 +67,14 @@ fn functional_option(app: &Application, ex: &mut Execution, args: &mut [Arg]) ->
             return Err(refused("параметры функциональной опции").into());
         }
         parameters = false;
+    }
+    if let Some((reg, resource)) = register_of(app, option) {
+        let given = if parameters {
+            Some(arg_value(ex, args, 1)?)
+        } else {
+            None
+        };
+        return register_value(app, ex, reg, &resource, given);
     }
     if parameters {
         let Some((catalog, field)) = attribute_of(app, option) else {
@@ -247,6 +255,138 @@ fn attribute_value(
     };
     admit_catalog(ex, app, catalog)?;
     ex.get_member(value, &name).map_err(Into::into)
+}
+
+fn register_of(app: &Application, option: &MdObject) -> Option<(ObjId, String)> {
+    let Some(MdValue::Ref(place)) = option.prop("Location") else {
+        return None;
+    };
+    let words: Vec<&str> = place.name.split('.').collect();
+    let [word, register, "Resource", resource] = words.as_slice() else {
+        return None;
+    };
+    let model = app.model();
+    let reg = model.find(ObjKind::from_word(word)?, register)?;
+    let def = model.obj(reg);
+    if def.kind != ObjKind::InformationRegister {
+        return None;
+    }
+    let field = def.fields.iter().find(|f| {
+        f.role == FieldRole::Resource
+            && match (place.id, f.md) {
+                (Some(id), Some(md)) => id == md,
+                _ => fold_name(&f.name) == fold_name(resource),
+            }
+    })?;
+    Some((reg, field.name.clone()))
+}
+
+fn register_parameters(app: &Application, reg: ObjId) -> Option<Vec<(String, String)>> {
+    let model = app.model();
+    let def = model.obj(reg);
+    let mut out = Vec::new();
+    for p in model.config.of_kind(MdKind::FunctionalOptionsParameter) {
+        let Some(MdValue::RefList(list)) = p.prop("Use") else {
+            continue;
+        };
+        for r in list {
+            let words: Vec<&str> = r.name.split('.').collect();
+            let names_reg = match words.as_slice() {
+                [kind, name, ..] => {
+                    ObjKind::from_word(kind).and_then(|k| model.find(k, name)) == Some(reg)
+                }
+                _ => false,
+            };
+            if !names_reg {
+                continue;
+            }
+            let [_, _, "Dimension", dim] = words.as_slice() else {
+                return None;
+            };
+            let field = def
+                .fields
+                .iter()
+                .find(|f| f.role == FieldRole::Dimension && fold_name(&f.name) == fold_name(dim))?;
+            out.push((fold_name(&p.name), field.name.clone()));
+        }
+    }
+    Some(out)
+}
+
+fn register_value(
+    app: &Application,
+    ex: &mut Execution,
+    reg: ObjId,
+    resource: &str,
+    given: Option<Value>,
+) -> CallResult<Value> {
+    let model = app.model();
+    let def = model.obj(reg);
+    if !matches!(
+        def.behavior.periodicity,
+        None | Some(Periodicity::Nonperiodical)
+    ) || def.behavior.write_mode == Some(InfoRegWriteMode::RecorderSubordinate)
+    {
+        return Err(refused("регистр периодический или подчинённый регистратору").into());
+    }
+    if def
+        .fields
+        .iter()
+        .find(|f| f.name == resource)
+        .is_none_or(|f| f.types.single() != Some(&TypeAtom::Bool))
+    {
+        return Err(refused("ресурс не Булево").into());
+    }
+    let params = register_parameters(app, reg)
+        .ok_or_else(|| refused("параметр функциональных опций не на измерении"))?;
+    let mut filter: Vec<(String, Value)> = Vec::new();
+    match given {
+        None | Some(Value::Undefined) => {}
+        Some(v) => {
+            let is = |name: &str| {
+                platform_catalog::catalog()
+                    .find_type(name)
+                    .is_some_and(|t| v.type_id() == bsl_vm::TypeId::of_catalog(t))
+            };
+            if is("ФиксированнаяСтруктура") {
+                return Err(bsl_stdlib::bind::type_mismatch(2).into());
+            }
+            if !is("Структура") {
+                return Err(refused("параметры функциональной опции").into());
+            }
+            for (key, value) in bsl_stdlib::structure_fields(&v).unwrap_or_default() {
+                if let Some((_, dim)) = params.iter().find(|(p, _)| *p == fold_name(&key)) {
+                    filter.push((dim.clone(), value));
+                }
+            }
+        }
+    }
+    if data_read(ex, app, def.md)? == DataRead::Denied {
+        return Err(refused("регистр без права Чтение").into());
+    }
+    let selection = select(ex, app, reg, SelectSpec::default())?;
+    let mut any = false;
+    while matches!(
+        ex.call_method(&selection, "Следующий", &mut [], true)?,
+        Value::Bool(true)
+    ) {
+        let mut matches = true;
+        for (dim, value) in &filter {
+            let got = ex.get_member(&selection, dim)?;
+            if !bsl_vm::ops::equal(&got, value) {
+                matches = false;
+                break;
+            }
+        }
+        if !matches {
+            continue;
+        }
+        match ex.get_member(&selection, resource)? {
+            Value::Bool(b) => any |= b,
+            _ => return Err(refused("ресурс не Булево").into()),
+        }
+    }
+    Ok(Value::Bool(any))
 }
 
 fn is_boolean(app: &Application, constant: ObjId) -> bool {

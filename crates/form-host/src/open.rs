@@ -375,6 +375,11 @@ fn create_method(kind: ObjKind) -> Option<&'static str> {
     })
 }
 
+enum Seed {
+    Fill(Value),
+    Copy(Value),
+}
+
 fn initial(
     ex: &mut Execution,
     ty: &TypeDesc,
@@ -382,7 +387,7 @@ fn initial(
     main_table: Option<&str>,
     key: Option<&Value>,
     query: Option<&(String, String, bool)>,
-    fill: Option<&Value>,
+    fill: Option<&Seed>,
 ) -> Result<Value, Exception> {
     use form_model::TypeKind as K;
     Ok(match ty.kind() {
@@ -406,6 +411,9 @@ fn initial(
                     Some(k) if !matches!(k, Value::Undefined) => {
                         ex.call_method(k, "ПолучитьОбъект", &mut [], true)?
                     }
+                    _ if let Some(Seed::Copy(source)) = fill.filter(|_| kind.is_reference()) => {
+                        ex.call_method(source, "Скопировать", &mut [], true)?
+                    }
                     _ => {
                         let made = match create_method(kind) {
                             Some(method) => manager(ex, kind, name)
@@ -420,7 +428,8 @@ fn initial(
                                         ex.call_global("НачалоДня", &mut [Arg::Val(today)])?;
                                     ex.set_member(&o, "Дата", day)?;
                                 }
-                                if let Some(data) = fill.filter(|_| kind.is_reference()) {
+                                if let Some(Seed::Fill(data)) = fill.filter(|_| kind.is_reference())
+                                {
                                     ex.call_method(
                                         &o,
                                         "Заполнить",
@@ -558,7 +567,7 @@ fn call_handler(
         .collect())
 }
 
-fn fill_data(params: &OpenParams) -> Option<Value> {
+fn fill_data(params: &OpenParams) -> Option<Seed> {
     let given = |name: &str| {
         params
             .params
@@ -567,14 +576,14 @@ fn fill_data(params: &OpenParams) -> Option<Value> {
             .map(|(_, v)| v.clone())
             .filter(|v| !matches!(v, Value::Undefined))
     };
-    if given("ЗначениеКопирования").is_some() {
-        return None;
+    if let Some(source) = given("ЗначениеКопирования") {
+        return Some(Seed::Copy(source));
     }
-    Some(
+    Some(Seed::Fill(
         given("Основание")
             .or_else(|| given("ЗначенияЗаполнения"))
             .unwrap_or(Value::Undefined),
-    )
+    ))
 }
 
 pub fn open_on_server(

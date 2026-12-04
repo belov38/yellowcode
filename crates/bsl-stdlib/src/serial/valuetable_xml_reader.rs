@@ -178,6 +178,14 @@ enum Cell {
 enum Restore {
     AsRead,
     Retype(&'static str, &'static str),
+    Default,
+}
+
+fn default_observed(expect: Expect) -> bool {
+    matches!(expect, Expect::One(t) if t == TypeId::NUMBER
+        || t == TypeId::STRING
+        || t == TypeId::BOOL
+        || t == TypeId::of_catalog(crate::collections::types().uuid))
 }
 
 struct ColumnPlan<'a> {
@@ -290,6 +298,7 @@ fn check_cell(
         return Ok(Restore::AsRead);
     };
     let restore = match cell {
+        Cell::Nil if t == TypeId::NUMBER => Restore::Default,
         Cell::Nil => return Err(ctx.mismatch(ex)),
         Cell::Scalar {
             explicit: false, ..
@@ -333,6 +342,9 @@ fn retype(
         if crate::values::parse_uuid(&units).is_none() {
             return Err(uuid_lexical_error(ex, ctx, source));
         }
+    }
+    if ns == XS && name == "boolean" && source.trim() != source.as_str() {
+        return Err(ctx.conversion_error(ex, source, &QName::new(ns, name)));
     }
     ctx.scalar_from_text(ex, &QName::new(ns, name), source)
 }
@@ -505,8 +517,19 @@ fn validate<'a>(
             }
             continue;
         }
-        if cells.len() != plans.len() {
-            return Err(ctx.mismatch(ex));
+        if plans[cells.len().min(plans.len())..]
+            .iter()
+            .any(|plan| !default_observed(plan.expect))
+        {
+            return Err(unsupported(ex));
+        }
+        if cells.get(plans.len()..).unwrap_or(&[]).iter().any(|cell| {
+            !matches!(
+                classify(cell),
+                Some(Cell::Nil | Cell::Scalar { .. } | Cell::Null | Cell::Type)
+            )
+        }) {
+            return Err(unsupported(ex));
         }
         for (cell, plan) in cells.iter().zip(&plans) {
             check_cell(ex, ctx, cell, plan.expect)?;
@@ -562,8 +585,13 @@ fn restore(
     ctx.json_admit_extra(ex, entries, |_| Ok(()))?;
     let scratch = ctx.read_scratch_outside_roots(ex)?;
     table.serial_reserve_entries(ex, columns, rows, indexes, result, scratch)?;
+    let mut value_types: Vec<Value> = Vec::new();
+    value_types
+        .try_reserve_exact(columns)
+        .map_err(|_| ex.out_of_memory())?;
     for (id, column) in plan.columns.iter().enumerate() {
         let value_type = ctx.from_data(ex, column.value_type)?;
+        value_types.push(value_type.clone());
         let description = value_type
             .as_object()
             .and_then(|o| o.as_any().downcast_ref::<TypeDescription>())
@@ -608,15 +636,26 @@ fn restore(
     for (id, row) in plan.rows.iter().enumerate() {
         ctx.json_admit_extra(ex, row_bytes, |_| Ok(()))?;
         let id = u64::try_from(id).map_err(|_| ex.out_of_memory())?;
-        table.serial_restore_row(ex, id, columns != 0)?;
         if columns == 0 {
+            table.serial_restore_row(ex, id, false)?;
             continue;
         }
         let cells = object(row, "ValueTableRow")
             .map(|p| items(p, "Value"))
             .ok_or_else(|| ctx.mismatch(ex))?;
+        table.serial_restore_row(ex, id, true)?;
+        for (position, value_type) in value_types.iter().enumerate().skip(cells.len()) {
+            let description = value_type
+                .as_object()
+                .and_then(|o| o.as_any().downcast_ref::<TypeDescription>())
+                .ok_or_else(|| ctx.mismatch(ex))?;
+            let value = crate::typedesc::cast_value(ex, description, Value::Undefined)?;
+            ctx.json_admit_extra(ex, 0, |visit| visit.value(&value))?;
+            table.serial_restore_cell(ex, position, value)?;
+        }
         for (position, (cell, column)) in cells.iter().zip(&plan.columns).enumerate() {
             let value = match check_kind(ex, ctx, cell, column.expect)? {
+                Restore::Default => Value::Number(bsl_prim::Number::zero()),
                 Restore::AsRead => ctx.from_data(ex, cell)?,
                 Restore::Retype(ns, name) => {
                     let data = retype(ex, ctx, cell, ns, name)?;
@@ -642,6 +681,7 @@ fn check_kind(
     expect: Expect,
 ) -> Result<Restore, Exception> {
     match (expect, classify(data)) {
+        (Expect::One(t), Some(Cell::Nil)) if t == TypeId::NUMBER => Ok(Restore::Default),
         (
             Expect::One(t),
             Some(Cell::Scalar {

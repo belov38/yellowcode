@@ -2981,6 +2981,7 @@ fn request(command: Command, stdin_terminal: bool) -> Result<Request, String> {
                         UnansweredArg::Default => Unanswered::Default,
                         UnansweredArg::Timeout => Unanswered::Timeout,
                     },
+                    ..Default::default()
                 },
                 idle: IdleOptions {
                     idle: match idle {

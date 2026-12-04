@@ -116,6 +116,9 @@ pub(super) fn register(reg: &mut Registry) {
         |ex, a| {
             let path = arg_str(ex, a.first())?.to_string_lossy();
             let f = fs(ex, &path)?;
+            if path.is_empty() {
+                return Err(super::error::bad_scheme(ex).into());
+            }
             f.get().create_dir(&path).map_err(fs_error)?;
             Ok(Value::Undefined)
         },
@@ -164,12 +167,48 @@ pub(super) fn register(reg: &mut Registry) {
         "MoveFile",
         |ex, a| transfer(ex, a, true),
     );
+    global(reg, "ОбъединитьФайлы", "MergeFiles", merge_files);
+}
+
+fn merge_files(ex: &mut Execution, a: &mut [bsl_vm::Arg]) -> CallResult<Value> {
+    let refuse = |what: &str| -> bsl_vm::CallError {
+        bsl_vm::HostError::not_implemented(
+            "Глобальный контекст",
+            &format!("ОбъединитьФайлы: {what}"),
+        )
+        .into()
+    };
+    let parts = crate::bind::arg_value(ex, a.first())?;
+    let target = crate::bind::arg_value(ex, a.get(1))?;
+    let Value::String(target) = target else {
+        return Err(refuse("имя результирующего файла не строка"));
+    };
+    match crate::collections::array_items(&parts) {
+        Some(items) if items.is_empty() => {
+            fs(ex, &target.to_string_lossy())?;
+            Err(crate::bind::with_other(
+                bsl_vm::HostError::key(crate::bind::msg::FILE_OPERATION),
+                false,
+            )
+            .into())
+        }
+        Some(_) => Err(refuse("объединение частей")),
+        None => Err(refuse("шаблон поиска")),
+    }
 }
 
 fn transfer(ex: &mut Execution, a: &mut [bsl_vm::Arg], remove_source: bool) -> CallResult<Value> {
     let src = arg_str(ex, a.first())?.to_string_lossy();
     let dst = arg_str(ex, a.get(1))?.to_string_lossy();
     let f = fs(ex, &src)?;
+    if src.is_empty() {
+        return Err(if remove_source {
+            super::error::move_bad_scheme(ex)
+        } else {
+            super::error::copy_bad_scheme(ex)
+        }
+        .into());
+    }
     let fsys = f.get();
     let missing = || FsError {
         kind: FsErrorKind::NotFound,

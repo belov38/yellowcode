@@ -21,43 +21,81 @@ const WRONG_PASSWORD: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_WRONG_PASSWORD";
 const NOT_ITEM: &str = "ext:IDS_EXT_ZIP64_OBJECT_INVALID_ITEM_TO_EXTRACT";
 const ALREADY_OPEN: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_ALREADY_OPENED";
 const BAD_CRC: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_CRC";
+const BAD_FILE_NAME: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_OBJECT_INVALID_FILE_NAME";
+const BAD_PARAM: &str = "ext:IDS_EXT_ZIP64_OBJECT_INVALID_PARAM";
 
 const ZIPCRYPTO_HEADER: u64 = 12;
 const FILE_TYPE: u32 = 0o170_000;
 const REGULAR: u32 = 0o100_000;
 const OWNER_WRITE: u32 = 0o200;
 
+thread_local! {
+    static ARCHIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn enter(t: Types) {
+    ARCHIVE.with(|a| a.set(t.archive));
+}
+
 fn refuse(what: &str) -> HostError {
-    HostError::not_implemented("ЧтениеZipФайла", what)
+    let ty = if ARCHIVE.with(std::cell::Cell::get) {
+        "ЧтениеФайлаАрхива"
+    } else {
+        "ЧтениеZipФайла"
+    };
+    HostError::not_implemented(ty, what)
 }
 
 fn not_open() -> HostError {
     HostError::key(NOT_OPEN)
 }
 
+#[derive(Clone, Copy)]
 struct Types {
     reader: TypeIdx,
     items: TypeIdx,
     item: TypeIdx,
     restore: TypeIdx,
+    archive: bool,
 }
 
-fn types() -> Types {
+fn zip_types() -> Types {
     Types {
         reader: idx("ZipFileReader"),
         items: idx("ZipFileEntries"),
         item: idx("ZipFileEntry"),
         restore: idx("ZIPRestoreFilePathsMode"),
+        archive: false,
+    }
+}
+
+fn archive_types() -> Types {
+    Types {
+        reader: idx("ArchiveFileReader"),
+        items: idx("ArchiveFileEntries"),
+        item: idx("ArchiveFileEntry"),
+        restore: idx("ArchiveFileRestoreFilePathsMode"),
+        archive: true,
     }
 }
 
 pub(crate) fn register(reg: &mut Registry) {
-    reg.type_impl(
-        types().reader,
-        TypeImpl {
-            ctor: Some(Arc::new(ctor)),
-        },
-    );
+    for t in [zip_types(), archive_types()] {
+        reg.type_impl(
+            t.reader,
+            TypeImpl {
+                ctor: Some(Arc::new(move |ex, args| ctor(ex, args, t))),
+            },
+        );
+    }
+}
+
+fn mismatch_why(ex: &Execution, param: usize, key: &'static str) -> HostError {
+    let mut e = type_mismatch(param);
+    if let bsl_vm::MsgRef::Key(k) = &mut e.msg {
+        k.suffix = format!(" ({})", text_key(key, ex.lang()).unwrap_or_default());
+    }
+    e
 }
 
 struct Item {
@@ -109,14 +147,17 @@ type State = Rc<RefCell<Option<Rc<Archive>>>>;
 
 struct Reader {
     archive: State,
+    t: Types,
 }
 
-fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+fn ctor(ex: &mut Execution, args: &mut [Arg], t: Types) -> CallResult<Value> {
+    enter(t);
     let r = Reader {
         archive: Rc::new(RefCell::new(None)),
+        t,
     };
     if args.iter().any(|a| is_given(Some(a))) {
-        r.open(ex, args)?;
+        r.open(ex, args, true)?;
     }
     Ok(Value::Object(Rc::new(r)))
 }
@@ -216,18 +257,36 @@ fn parse(bytes: &Rc<Vec<u8>>, path: &str) -> CallResult<(Vec<Rc<Item>>, String)>
 }
 
 impl Reader {
-    fn open(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
-        if args.len() > 2 {
-            return Err(refuse("Открыть: больше двух параметров").into());
+    fn open(&self, ex: &mut Execution, args: &[Arg], ctor: bool) -> CallResult<Value> {
+        let most = if self.t.archive { 3 } else { 2 };
+        if args.len() > most {
+            return Err(refuse("Открыть: больше параметров, чем наблюдалось").into());
         }
         let path = match arg_value(ex, args.first())? {
             Value::String(s) => s.to_string_lossy(),
-            Value::Object(_) => return Err(refuse("Открыть: поток").into()),
+            ref v @ Value::Object(_)
+                if !self.t.archive || crate::binary::stream_of(v).is_some() =>
+            {
+                return Err(refuse("Открыть: поток").into());
+            }
+            Value::Undefined | Value::Number(_) if self.t.archive && ctor => {
+                return Err(mismatch_why(ex, 1, BAD_FILE_NAME).into());
+            }
+            _ if self.t.archive => return Err(refuse("Открыть: имя файла не строка").into()),
             _ => return Err(type_mismatch(1).into()),
         };
+        if self.t.archive {
+            let kind = arg_value(ex, args.get(2))?;
+            let zip = crate::enums::as_enum_value(&kind)
+                .is_some_and(|e| e.type_idx() == idx("ArchiveFileType") && e.name_en() == "ZIP");
+            if !matches!(kind, Value::Undefined) && !zip {
+                return Err(refuse("Открыть: тип архива кроме ZIP").into());
+            }
+        }
         let password = match arg_value(ex, args.get(1))? {
             Value::Undefined => None,
             Value::String(s) => Some(s.to_string_lossy()),
+            _ if self.t.archive => return Err(refuse("Открыть: пароль не строка").into()),
             _ => return Err(type_mismatch(2).into()),
         };
         if let Some(a) = self.archive() {
@@ -266,7 +325,7 @@ impl Reader {
 
     fn call_method(&self, ex: &mut Execution, ru: &str, args: &[Arg]) -> CallResult<Value> {
         match ru {
-            "Открыть" => self.open(ex, args),
+            "Открыть" => self.open(ex, args, false),
             "Закрыть" => {
                 if self.archive.borrow_mut().take().is_none() {
                     return Err(not_open().into());
@@ -278,8 +337,8 @@ impl Reader {
                     return Err(refuse("ИзвлечьВсе: больше двух параметров").into());
                 }
                 let a = self.opened(ru)?;
-                let dir = dir_arg(ex, args.first(), 1)?;
-                let restore = restore_arg(ex, args.get(1), 2)?;
+                let dir = dir_arg(ex, args.first(), 1, self.t, ru)?;
+                let restore = restore_arg(ex, args.get(1), 2, self.t, ru)?;
                 for item in &a.items {
                     extract(ex, &a, item, &dir, restore, a.password.as_deref())?;
                 }
@@ -303,11 +362,14 @@ impl Reader {
                 if !a.items.iter().any(|i| Rc::ptr_eq(i, &item.item)) {
                     return Err(refuse("Извлечь: элемент другого архива").into());
                 }
-                let dir = dir_arg(ex, args.get(1), 2)?;
-                let restore = restore_arg(ex, args.get(2), 3)?;
+                let dir = dir_arg(ex, args.get(1), 2, self.t, ru)?;
+                let restore = restore_arg(ex, args.get(2), 3, self.t, ru)?;
                 let password = match arg_value(ex, args.get(3))? {
                     Value::Undefined => a.password.clone(),
                     Value::String(s) => Some(s.to_string_lossy()),
+                    _ if self.t.archive => {
+                        return Err(refuse("Извлечь: пароль не строка").into());
+                    }
                     _ => return Err(type_mismatch(4).into()),
                 };
                 extract(ex, &a, &item.item, &dir, restore, password.as_deref())?;
@@ -318,20 +380,40 @@ impl Reader {
     }
 }
 
-fn dir_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<String> {
+fn dir_arg(
+    ex: &mut Execution,
+    a: Option<&Arg>,
+    param: usize,
+    t: Types,
+    member: &str,
+) -> CallResult<String> {
     match arg_value(ex, a)? {
         Value::String(s) => Ok(s.to_string_lossy()),
+        _ if t.archive => Err(refuse(&format!("{member}: каталог не строка")).into()),
         _ => Err(type_mismatch(param).into()),
     }
 }
 
-fn restore_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<bool> {
+fn restore_arg(
+    ex: &mut Execution,
+    a: Option<&Arg>,
+    param: usize,
+    t: Types,
+    member: &str,
+) -> CallResult<bool> {
     let v = arg_value(ex, a)?;
     if matches!(v, Value::Undefined) {
         return Ok(true);
     }
+    if t.archive && crate::enums::as_enum_value(&v).is_none_or(|e| e.type_idx() != t.restore) {
+        return Err(if matches!(v, Value::Bool(_)) {
+            mismatch_why(ex, param, BAD_PARAM).into()
+        } else {
+            refuse(&format!("{member}: режим восстановления вне наблюдений")).into()
+        });
+    }
     let e = crate::enums::as_enum_value(&v)
-        .filter(|e| e.type_idx() == types().restore)
+        .filter(|e| e.type_idx() == t.restore)
         .ok_or_else(|| type_mismatch(param))?;
     Ok(e.name_en() == "Restore")
 }
@@ -434,16 +516,17 @@ impl HostObject for Reader {
         Ok(true)
     }
     fn type_id(&self) -> TypeId {
-        TypeId::of_catalog(types().reader)
+        TypeId::of_catalog(self.t.reader)
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
-        Ok(Some(type_name(ex, types().reader)))
+        Ok(Some(type_name(ex, self.t.reader)))
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
-        let t = types();
+        enter(self.t);
+        let t = self.t;
         match member(t.reader, m) {
             Some((false, "Элементы")) => {
                 let Some(a) = self.archive() else {
@@ -452,6 +535,7 @@ impl HostObject for Reader {
                 Ok(Value::Object(Rc::new(Items {
                     archive: a,
                     state: self.archive.clone(),
+                    t: self.t,
                 })))
             }
             Some((false, "Комментарий")) => Ok(Value::String(Str::from(
@@ -461,12 +545,13 @@ impl HostObject for Reader {
         }
     }
     fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
-        Err(not_implemented(types().reader, m).into())
+        Err(not_implemented(self.t.reader, m).into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
-        match member(types().reader, m) {
+        enter(self.t);
+        match member(self.t.reader, m) {
             Some((true, ru)) => self.call_method(ex, ru, args),
-            _ => Err(not_implemented(types().reader, m).into()),
+            _ => Err(not_implemented(self.t.reader, m).into()),
         }
     }
 }
@@ -474,6 +559,7 @@ impl HostObject for Reader {
 struct Items {
     archive: Rc<Archive>,
     state: State,
+    t: Types,
 }
 
 impl Items {
@@ -487,7 +573,7 @@ impl Items {
 
     fn item(&self, i: usize) -> Option<Value> {
         let item = self.archive.items.get(i)?.clone();
-        Some(Value::Object(Rc::new(ItemObj { item })))
+        Some(Value::Object(Rc::new(ItemObj { item, t: self.t })))
     }
 
     fn position(&self, ex: &mut Execution, a: Option<&Arg>) -> CallResult<usize> {
@@ -508,22 +594,24 @@ impl HostObject for Items {
         Ok(true)
     }
     fn type_id(&self) -> TypeId {
-        TypeId::of_catalog(types().items)
+        TypeId::of_catalog(self.t.items)
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
-        Ok(Some(type_name(ex, types().items)))
+        Ok(Some(type_name(ex, self.t.items)))
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
-        Err(not_implemented(types().items, m).into())
+        enter(self.t);
+        Err(not_implemented(self.t.items, m).into())
     }
     fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
-        Err(not_implemented(types().items, m).into())
+        Err(not_implemented(self.t.items, m).into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
-        let t = types().items;
+        enter(self.t);
+        let t = self.t.items;
         let Some((true, ru)) = member(t, m) else {
             return Err(not_implemented(t, m).into());
         };
@@ -559,6 +647,7 @@ impl HostObject for Items {
         }
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        enter(self.t);
         self.live()?;
         let i = self.position(ex, Some(&Arg::Val(key.clone())))?;
         self.item(i).ok_or_else(|| refuse("Элементы[]").into())
@@ -567,6 +656,7 @@ impl HostObject for Items {
         Some(self.archive.items.len())
     }
     fn iter_get(&self, _: &mut Execution, i: usize) -> CallResult<Value> {
+        enter(self.t);
         self.live()?;
         self.item(i).ok_or_else(|| refuse("Элементы: обход").into())
     }
@@ -574,6 +664,7 @@ impl HostObject for Items {
 
 struct ItemObj {
     item: Rc<Item>,
+    t: Types,
 }
 
 fn item_of(v: &Value) -> Option<&ItemObj> {
@@ -588,16 +679,17 @@ impl HostObject for ItemObj {
         Ok(true)
     }
     fn type_id(&self) -> TypeId {
-        TypeId::of_catalog(types().item)
+        TypeId::of_catalog(self.t.item)
     }
     fn as_any(&self) -> &dyn Any {
         self
     }
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
-        Ok(Some(type_name(ex, types().item)))
+        Ok(Some(type_name(ex, self.t.item)))
     }
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
-        let t = types().item;
+        enter(self.t);
+        let t = self.t.item;
         let Some((false, ru)) = member(t, m) else {
             return Err(not_implemented(t, m).into());
         };
@@ -628,9 +720,10 @@ impl HostObject for ItemObj {
         }
     }
     fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
-        Err(not_implemented(types().item, m).into())
+        Err(not_implemented(self.t.item, m).into())
     }
     fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
-        Err(not_implemented(types().item, m).into())
+        enter(self.t);
+        Err(not_implemented(self.t.item, m).into())
     }
 }

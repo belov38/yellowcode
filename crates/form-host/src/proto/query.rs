@@ -102,7 +102,7 @@ fn read_request(body: &[u8]) -> Result<Request, QueryError> {
     let root = doc.root_element();
     let key = root
         .children()
-        .find(|n| n.has_tag_name("key") || n.tag_name().name() == "key")
+        .find(|n| matches!(n.tag_name().name(), "key" | "id"))
         .and_then(|n| n.text())
         .ok_or_else(|| QueryError::Request("no key".into()))?
         .to_string();
@@ -153,7 +153,8 @@ fn kind_words(kind: ObjKind) -> (&'static str, &'static str) {
 }
 
 pub(crate) fn native_scope(cfg: &Configuration, body: &[u8]) -> Result<(), QueryError> {
-    let req = read_request(body)?;
+    let mut req = read_request(body)?;
+    req.key = by_name(cfg, &req.key)?;
     let parts: Vec<&str> = req.key.split('.').collect();
     let catalog = |word: &str, name: &str| {
         ObjKind::from_word(word).is_some_and(|k| {
@@ -167,7 +168,12 @@ pub(crate) fn native_scope(cfg: &Configuration, body: &[u8]) -> Result<(), Query
     if let Some((name, _)) = req.params.iter().find(|(n, _)| {
         !matches!(
             n.as_str(),
-            "Ключ" | "Key" | "ЗначенияЗаполнения" | "FillingValues"
+            "Ключ"
+                | "Key"
+                | "ЗначенияЗаполнения"
+                | "FillingValues"
+                | "ЗначениеКопирования"
+                | "ЭтоГруппа"
         )
     }) {
         return Err(QueryError::Unobserved(format!(
@@ -217,7 +223,23 @@ fn module_source(m: Option<&md_model::Module>) -> &[u8] {
     m.map(|m| m.source.as_slice()).unwrap_or(&[])
 }
 
+fn by_name(cfg: &Configuration, key: &str) -> Result<String, QueryError> {
+    let Some(id) = key.strip_prefix("urn:form:md:0:") else {
+        return Ok(key.to_string());
+    };
+    cfg.objects
+        .iter()
+        .find(|o| o.id.to_string() == id)
+        .and_then(|o| {
+            let kind = ObjKind::of_md(o.kind)?;
+            Some(format!("{}.{}.ФормаОбъекта", kind.name(Lang::Ru), o.name))
+        })
+        .ok_or_else(|| QueryError::Request(format!("no form {key}")))
+}
+
 fn target<'a>(cfg: &'a Configuration, key: &str) -> Result<Target<'a>, QueryError> {
+    let named = by_name(cfg, key)?;
+    let key = named.as_str();
     let parts: Vec<&str> = key.split('.').collect();
     let find = |word: &str, name: &str| {
         let kind = ObjKind::from_word(word)?;

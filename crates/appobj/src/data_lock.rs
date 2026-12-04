@@ -339,6 +339,49 @@ fn has_range(item: &Item) -> bool {
     })
 }
 
+fn check_source(ex: &mut Execution, item: &Item) -> CallResult<()> {
+    let columns: Vec<String> = item
+        .entries
+        .borrow()
+        .iter()
+        .filter_map(|e| e.column.clone())
+        .collect();
+    let Some(first) = columns.first() else {
+        return Ok(());
+    };
+    let source = item.source.borrow().clone();
+    if matches!(source, Value::Undefined) {
+        let args = [first.as_str()];
+        return Err(HostError::text(
+            &errors::render(keys::DATALOCK_SOURCE_FIELD_NOT_FOUND, &args, Lang::Ru),
+            &errors::render(keys::DATALOCK_SOURCE_FIELD_NOT_FOUND, &args, Lang::En),
+        )
+        .into());
+    }
+    let Ok(table_columns) = ex.get_member(&source, "Колонки") else {
+        return Ok(());
+    };
+    for c in &columns {
+        let found = ex.call_method(
+            &table_columns,
+            "Найти",
+            &mut [Arg::Val(Value::from(c.as_str()))],
+            true,
+        )?;
+        if matches!(found, Value::Undefined) {
+            let rows = ex.call_method(&source, "Количество", &mut [], true)?;
+            if !bsl_vm::ops::equal(&rows, &Value::from(0)) {
+                return Err(HostError::not_implemented(
+                    ITEM,
+                    &format!("Заблокировать: в таблице источника нет колонки {c}"),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_fields(app: &Application, item: &Item) -> CallResult<()> {
     let Some((fields, open)) = space_fields(app, item) else {
         return Ok(());
@@ -748,6 +791,7 @@ impl DataLock {
         txn.check().map_err(|e| e.host())?;
         let items: Vec<Rc<Item>> = self.items.borrow().clone();
         for item in &items {
+            check_source(ex, item)?;
             check_fields(&self.app, item)?;
         }
         let wait = self.app.options().lock_timeout;

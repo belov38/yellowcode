@@ -2,6 +2,7 @@ mod match_key;
 pub(crate) mod memory;
 mod session;
 mod validate;
+pub(crate) mod watch;
 pub use session::ReuseStore;
 pub(crate) use session::{attach, detach};
 
@@ -58,6 +59,8 @@ pub(crate) struct RequestReuse {
     intrinsic: Option<Value>,
     retained: u64,
     mutable: bool,
+    watched: bool,
+    dirty: Rc<std::cell::Cell<bool>>,
     epoch: Rc<()>,
     retire_limit: Option<u64>,
 }
@@ -88,6 +91,22 @@ pub(crate) struct Pending {
     key: Key,
     epoch: Rc<()>,
     session: bool,
+    _census: PendingCensus,
+}
+
+struct PendingCensus(Rc<std::cell::Cell<bool>>);
+
+impl PendingCensus {
+    fn new(dirty: &Rc<std::cell::Cell<bool>>) -> Self {
+        dirty.set(true);
+        Self(dirty.clone())
+    }
+}
+
+impl Drop for PendingCensus {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
 }
 
 pub(crate) enum Lookup {
@@ -444,6 +463,7 @@ pub(crate) fn lookup(
         key,
         epoch: ex.request_reuse.epoch.clone(),
         session: matches!(module.kind, ModuleKind::Common(flags) if flags.reuse == Reuse::DuringSession),
+        _census: PendingCensus::new(&ex.request_reuse.dirty),
     }))
 }
 
@@ -535,6 +555,7 @@ pub(crate) fn publish(
         }
         ex.retained_check = Some(reconcile);
         graph.apply(ex);
+        ex.request_reuse.dirty.set(true);
     }
     Ok(())
 }
@@ -571,6 +592,9 @@ pub(crate) fn reconcile(ex: &mut Execution) -> Result<(), Exception> {
     {
         return Ok(());
     }
+    if !expired && ex.request_reuse.watched && !ex.request_reuse.dirty.get() {
+        return shadow_check(ex);
+    }
     let (measured, work) = memory::measure(ex, None, false);
     if let Err(error) = ex.charge(work) {
         clear(ex);
@@ -589,6 +613,34 @@ pub(crate) fn reconcile(ex: &mut Execution) -> Result<(), Exception> {
             clear(ex);
             Err(error)
         }
+    }
+}
+
+fn shadow_enabled() -> bool {
+    thread_local! {
+        static ENABLED: bool = cfg!(debug_assertions) || std::env::var_os("YC_REUSE_SHADOW").is_some();
+    }
+    ENABLED.with(|enabled| *enabled)
+}
+
+fn shadow_check(ex: &Execution) -> Result<(), Exception> {
+    if !shadow_enabled() {
+        return Ok(());
+    }
+    let difference = match memory::shadow(ex) {
+        (Ok(Some(graph)), _) => graph.disagreement(ex),
+        (Ok(None), _) => Some("the full census cannot prove the graph".to_owned()),
+        (Err(Exception::Fatal(error)), _) if error.kind == crate::FatalKind::Memory => {
+            Some("the full census exceeds the memory limit".to_owned())
+        }
+        (Err(_), _) => None,
+    };
+    match difference {
+        Some(difference) => Err(crate::exec::fatal(
+            crate::FatalKind::Internal,
+            format!("request cache: a skipped census differs from a full one: {difference}"),
+        )),
+        None => Ok(()),
     }
 }
 
@@ -624,6 +676,7 @@ impl Execution {
         let graph = measured?.ok_or_else(|| self.out_of_memory())?;
         self.request_reuse.intrinsic = next;
         graph.apply(self);
+        self.request_reuse.dirty.set(true);
         self.retained_check = Some(reconcile);
         Ok(())
     }

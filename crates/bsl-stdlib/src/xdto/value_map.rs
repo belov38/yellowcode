@@ -152,6 +152,15 @@ fn codec_of_type(t: TypeIdx) -> Option<Arc<dyn XdtoCodec>> {
         .cloned()
 }
 
+fn is_foreign_codec(t: TypeIdx) -> bool {
+    builtins();
+    !table()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserved_types
+        .contains(&t.0)
+}
+
 pub(crate) fn has_codec(q: &QName) -> bool {
     codec_of_name(q).is_some()
 }
@@ -187,6 +196,8 @@ pub struct XdtoCtx {
     wire_read: bool,
     xml_write: bool,
     xml_table_writer: Option<Value>,
+    xml_late_writer: Option<Value>,
+    foreign_calls: u64,
     json_write: bool,
     json_prefix_bytes: u64,
     xml_read: bool,
@@ -217,6 +228,8 @@ impl XdtoCtx {
             wire_read: false,
             xml_write: false,
             xml_table_writer: None,
+            xml_late_writer: None,
+            foreign_calls: 0,
             json_write: false,
             json_prefix_bytes: 0,
             xml_read: false,
@@ -243,6 +256,18 @@ impl XdtoCtx {
     pub(crate) fn xml_prefix(&mut self, bytes: u64, writer: &Value) {
         self.json_prefix_bytes = bytes;
         self.xml_table_writer = Some(writer.clone());
+    }
+
+    pub(crate) fn xml_late_writer(&mut self, writer: &Value) {
+        self.xml_late_writer = Some(writer.clone());
+    }
+
+    pub(crate) fn foreign_calls(&self) -> u64 {
+        self.foreign_calls
+    }
+
+    pub(crate) fn wrote_table(&self) -> bool {
+        self.xml_table_writer.is_some()
     }
 
     pub(crate) fn refresh_xml_prefix(&mut self, ex: &mut Execution) -> Result<(), Exception> {
@@ -652,6 +677,7 @@ impl XdtoCtx {
     fn object_data(&mut self, ex: &mut Execution, o: &ObjRef) -> Result<XdtoData, Exception> {
         let t = HostObject::type_id(&**o);
         if ex.runtime().types().app_type(t).is_some() {
+            self.foreign_calls = self.foreign_calls.saturating_add(1);
             self.enter(ex, false)?;
             let result = self.applied_data(ex, o, t);
             self.leave();
@@ -684,6 +710,12 @@ impl XdtoCtx {
         if self.xml_write
             && let Some(table) = o.as_any().downcast_ref::<crate::collections::ValueTable>()
         {
+            if self.xml_table_writer.is_none()
+                && let Some(writer) = self.xml_late_writer.take()
+            {
+                self.xml_table_writer = Some(writer);
+                self.refresh_xml_prefix(ex)?;
+            }
             if self.json_prefix_bytes == 0 {
                 return Err(self.mismatch(ex));
             }
@@ -698,9 +730,15 @@ impl XdtoCtx {
             self.leave();
             return result;
         }
-        let Some(codec) = platform_type(ex, t).and_then(codec_of_type) else {
+        let Some(idx) = platform_type(ex, t) else {
             return Err(self.mismatch(ex));
         };
+        let Some(codec) = codec_of_type(idx) else {
+            return Err(self.mismatch(ex));
+        };
+        if is_foreign_codec(idx) {
+            self.foreign_calls = self.foreign_calls.saturating_add(1);
+        }
         self.enter(ex, false)?;
         let r = codec.to_xdto(ex, o, self);
         self.leave();

@@ -161,6 +161,13 @@ fn listed(it: &FormItem, items: &[FormItem]) -> bool {
     if it.tag == "extTooltipRef" {
         return false;
     }
+    if it
+        .command
+        .as_deref()
+        .is_some_and(|c| c.ends_with(SEARCH_HISTORY))
+    {
+        return false;
+    }
     if !it.predefined {
         return true;
     }
@@ -282,10 +289,64 @@ const LIST_COMMAND_TITLES: &[(&str, &str)] = &[
     ("8d772f97-c0ef-47c0-9cb0-efea28c61341", "Удалить"),
 ];
 
+const FORMATTED_DOCUMENT_TITLES: &[(&str, &str)] = &[
+    ("ВырезатьВБуферОбмена", "Вырезать"),
+    ("КопироватьВБуферОбмена", "Копировать"),
+    ("ВставитьИзБуфераОбмена", "Вставить"),
+    ("НайтиВезде", "Искать везде"),
+    ("Отменить", "Отменить"),
+    ("Вернуть", "Вернуть"),
+    ("Шрифт1", "Шрифт"),
+    ("УвеличитьРазмерШрифта", "Увеличить размер шрифта"),
+    ("УменьшитьРазмерШрифта", "Уменьшить размер шрифта"),
+    ("Полужирный", "Полужирный"),
+    ("Наклонный", "Курсив"),
+    ("Подчеркивание", "Подчеркивание"),
+    ("Зачеркивание", "Перечеркивание"),
+    ("ЦветФона", "Цвет фона"),
+    ("ЦветТекста", "Цвет текста"),
+    ("Гиперссылка", "Вставить гиперссылку"),
+    ("Картинка", "Вставить картинку"),
+    ("Символ", "Вставить символ"),
+    ("МаркированныйСписок", "Маркированный список"),
+    ("НумерованныйСписок", "Нумерованный список"),
+    ("ВыровнятьВлево", "Влево"),
+    ("ВыровнятьПоЦентру", "По центру"),
+    ("ВыровнятьВправо", "Вправо"),
+    ("ВыровнятьПоШирине", "По ширине"),
+    ("УвеличитьОтступ", "Увеличить отступ"),
+    ("УменьшитьОтступ", "Уменьшить отступ"),
+    ("МеждустрочныйИнтервал", "Междустрочный интервал"),
+];
+
+fn formatted_document_checked(it: &FormItem) -> bool {
+    it.tag == "button"
+        && it
+            .command
+            .as_deref()
+            .and_then(|c| c.split_once(':'))
+            .and_then(|(_, u)| crate::proto::autoitems::formatted_document_command(u))
+            == Some("ВыровнятьВлево")
+}
+
+fn formatted_document_title(it: &FormItem) -> Option<String> {
+    if it.tag != "button" {
+        return None;
+    }
+    let uuid = it.command.as_deref()?.split_once(':')?.1;
+    let name = crate::proto::autoitems::formatted_document_command(uuid)?;
+    FORMATTED_DOCUMENT_TITLES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, t)| (*t).to_string())
+}
+
 const FIND: &str = "c0519548-2a9a-44de-a25e-faf01e089d4d";
 
+const SEARCH_HISTORY: &str = "d96b0c03-b209-4d01-a3fc-17a14f873b64";
+
 fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
-    if it.tag != "button" || !in_context_menu(it, cx.items) {
+    if it.tag != "button" || !(in_context_menu(it, cx.items) || in_search_control(it, cx.items)) {
         return None;
     }
     let table = table_of(cx, it)?.1;
@@ -1102,7 +1163,9 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             && layout.is_some_and(|l| {
                 matches!(it.tag.as_str(), "field" | "searchControlRef") && !l.shows(&it.name)
             });
-        let under_search = it.tag == "button" && in_search_control(it, cx.items);
+        let under_search = it.tag == "button"
+            && in_search_control(it, cx.items)
+            && !dynamic_list(cx, table_of(cx, it).and_then(|(_, t)| t));
         let no_window = matches!(
             it.tag.as_str(),
             "searchStringRepresentationRef" | "viewStatusRepresentationRef"
@@ -1115,6 +1178,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             _ if it.tag == "searchStringRepresentationRef" => String::new(),
             _ if off_layout || under_search || user_hidden(d_item) => String::new(),
             Some(t) => t.clone(),
+            None if let Some(t) = formatted_document_title(it) => t,
             None if let Some(t) = list_command_title(cx, it) => t,
             None if it.tag == "group"
                 && in_context_menu(it, cx.items)
@@ -1153,7 +1217,10 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         );
         match t {
             "button" => {
-                o.insert("check".into(), json!(it.check));
+                o.insert(
+                    "check".into(),
+                    json!(it.check || (!cx.client && formatted_document_checked(it))),
+                );
             }
             "group" => {
                 let no_element = d_item.is_some_and(|d| {
@@ -1171,9 +1238,14 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             }
             "field" => {
                 o.insert("readonly".into(), json!(off_layout || it.read_only));
+                let formatted = !cx.client && it.kind.as_deref() == Some("FormattedDocumentField");
                 o.insert(
                     "text".into(),
-                    field_text(&cx.presenter, cx.view, d_item, it, in_table),
+                    if formatted {
+                        json!("")
+                    } else {
+                        field_text(&cx.presenter, cx.view, d_item, it, in_table)
+                    },
                 );
             }
             _ if seen_string => {
@@ -1394,6 +1466,10 @@ pub(super) fn auto_command(item: &str) -> Option<String> {
         "ФормаЗаписать" => "Write",
         "ФормаЗаписатьИЗакрыть" => "WriteAndClose",
         "ФормаЗакрыть" => "Close",
+        "ФормаСкопировать" => "Copy",
+        "ФормаПровести" => "Post",
+        "ФормаПровестиИЗакрыть" => "PostAndClose",
+        "ФормаОтменаПроведения" => "UndoPosting",
         "ФормаПеречитать" => "Reread",
         "ФормаУстановитьПометкуУдаления" => "SetDeletionMark",
         _ => return None,

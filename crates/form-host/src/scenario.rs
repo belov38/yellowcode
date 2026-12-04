@@ -154,7 +154,12 @@ pub const ACTIONS: &[&str] = &[
     "close",
     "close_all",
     "html_click",
+    "global_search",
+    "drop_files",
+    "nav",
 ];
+
+pub const LIVE_ACTIONS: &[&str] = &["global_search", "drop_files"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Scenario {
@@ -227,6 +232,12 @@ impl Scenario {
             }
         }
         for (k, a) in self.actions.iter().enumerate() {
+            if a.kind == "drop_files" && a.files.is_none() {
+                return Err(ScenarioError::Stand(format!(
+                    "action {}: drop_files without files",
+                    k + 1
+                )));
+            }
             let Some(files) = &a.files else { continue };
             if files.is_empty() {
                 return Err(ScenarioError::Stand(format!("action {}: no files", k + 1)));

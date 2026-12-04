@@ -113,6 +113,18 @@ fn admit_data(ex: &mut Execution, ctx: &mut XdtoCtx, data: &XdtoData) -> Result<
     Ok(())
 }
 
+fn measure_table(
+    ex: &mut Execution,
+    ctx: &mut XdtoCtx,
+    source: &ObjRef,
+    rest: &dyn Fn(&mut dyn bsl_vm::RetainedMemory) -> Result<(), Exception>,
+) -> Result<u64, Exception> {
+    ex.measure_retained_lenient(ctx.read_scratch(0), |visit| {
+        visit.value(&Value::Object(source.clone()))?;
+        rest(visit)
+    })
+}
+
 pub(crate) fn xml_data(
     ex: &mut Execution,
     table: &ValueTable,
@@ -182,6 +194,20 @@ pub(crate) fn xml_data(
             props.push(("column".into(), names));
             indexes.push(object("ValueTableIndex", props));
         }
+        let held_values = |visit: &mut dyn bsl_vm::RetainedMemory| -> Result<(), Exception> {
+            for col in &snapshot.columns {
+                visit.value(&col.value_type)?;
+            }
+            for row in &snapshot.rows {
+                for value in &row.cells {
+                    visit.value(value)?;
+                }
+            }
+            Ok(())
+        };
+        let mut measured = measure_table(ex, ctx, source, &held_values)?;
+        table.serial_check_revision(ex, snapshot.revision)?;
+        ctx.account(ex, measured)?;
         let mut rows = vector(ex, ctx, snapshot.rows.len())?;
         for row in &snapshot.rows {
             let mut cells = vector(ex, ctx, row.cells.len())?;
@@ -201,37 +227,18 @@ pub(crate) fn xml_data(
                     return Err(ctx.mismatch(ex));
                 }
                 ctx.refresh_xml_prefix(ex)?;
-                let retained = ex.measure_retained_lenient(ctx.read_scratch(0), |visit| {
-                    visit.value(&Value::Object(source.clone()))?;
-                    for col in &snapshot.columns {
-                        visit.value(&col.value_type)?;
-                    }
-                    for row in &snapshot.rows {
-                        for value in &row.cells {
-                            visit.value(value)?;
-                        }
-                    }
-                    Ok(())
-                })?;
                 table.serial_check_revision(ex, snapshot.revision)?;
-                ctx.account(ex, retained)?;
                 admit_value(ex, ctx, value)?;
+                let calls = ctx.foreign_calls();
                 let data = ctx.to_data(ex, value)?;
                 ctx.refresh_xml_prefix(ex)?;
-                let retained = ex.measure_retained_lenient(ctx.read_scratch(0), |visit| {
-                    visit.value(&Value::Object(source.clone()))?;
-                    for col in &snapshot.columns {
-                        visit.value(&col.value_type)?;
-                    }
-                    for row in &snapshot.rows {
-                        for value in &row.cells {
-                            visit.value(value)?;
-                        }
-                    }
-                    Ok(())
-                })?;
                 table.serial_check_revision(ex, snapshot.revision)?;
-                ctx.account(ex, retained)?;
+                if ctx.foreign_calls() != calls {
+                    let retained = measure_table(ex, ctx, source, &held_values)?;
+                    table.serial_check_revision(ex, snapshot.revision)?;
+                    ctx.account(ex, retained.saturating_sub(measured))?;
+                    measured = measured.max(retained);
+                }
                 admit_data(ex, ctx, &data)?;
                 if let [expected] = description.types() {
                     let expected = crate::xdto::type_qname(ex, *expected);

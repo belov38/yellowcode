@@ -7,11 +7,11 @@ use super::{
 };
 use crate::bind::{arg_str, arg_value, msg, type_mismatch, value_mismatch};
 use bsl_prim::{Str, fold_name};
+use bsl_vm::WatchedCell;
 use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, MemberKind, TypeId, TypeIdx, Value,
 };
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -188,7 +188,7 @@ impl Fields {
 }
 
 pub(crate) struct Structure {
-    fields: RefCell<Fields>,
+    fields: WatchedCell<Fields>,
     fixed: bool,
     hash: i32,
 }
@@ -218,7 +218,7 @@ impl Structure {
 
     pub(crate) fn new_value(fields: Fields, fixed: bool) -> Value {
         Value::Object(Rc::new(Structure {
-            fields: RefCell::new(fields),
+            fields: WatchedCell::new(fields),
             fixed,
             hash: creation_number(),
         }))
@@ -460,13 +460,14 @@ impl HostObject for Structure {
             names_bytes,
         })))
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(
         &self,
         visit: &mut dyn bsl_vm::RetainedMemory,
     ) -> Result<bool, bsl_vm::Exception> {
-        if !self.fixed {
-            visit.mutable();
-        }
+        visit.watched(self.fields.watch());
         let fields = self.fields.borrow();
         visit.bytes(
             (fields.entries.capacity() as u64)
@@ -668,7 +669,7 @@ impl bsl_vm::SessionObject for SessionStructure {
         _: &mut bsl_vm::SessionImports,
     ) -> Result<Value, bsl_vm::Exception> {
         Ok(Value::Object(Rc::new(Structure {
-            fields: RefCell::new(Fields::default()),
+            fields: WatchedCell::new(Fields::default()),
             fixed: self.fixed,
             hash: self.hash,
         })))
@@ -771,10 +772,9 @@ pub(super) fn fields_of_args(
     let first = arg_value(ex, args.first())?;
     match &first {
         Value::String(keys) => from_keys(ex, keys, args.get(1..).unwrap_or_default()),
-        _ if Structure::of(&first).is_some() => match Structure::of(&first) {
-            Some(s) if copyable(s) => Ok(s.fields()),
-            _ => Err(type_mismatch(1).into()),
-        },
+        _ if Structure::of(&first).is_some_and(copyable) => Ok(Structure::of(&first)
+            .map(Structure::fields)
+            .unwrap_or_default()),
         _ if fixed => Err(type_mismatch(1).into()),
         Value::Undefined | Value::Null => Ok(Fields::default()),
         other => {

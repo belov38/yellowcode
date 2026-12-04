@@ -1,5 +1,5 @@
 use crate::Application;
-use crate::model::ObjId;
+use crate::model::{ObjId, ObjKind};
 use bsl_prim::fold_name;
 use bsl_stdlib::bind::{arg_value, type_mismatch};
 use bsl_vm::{Arg, CallResult, Execution, HostError, Registry, Value};
@@ -51,6 +51,9 @@ pub(crate) fn get(
     args: &mut [Arg],
 ) -> CallResult<Value> {
     const MEMBER: &str = "ПолучитьМакет";
+    if matches!(arg_value(ex, args.first())?, Value::Undefined) {
+        return by_undefined(ex, app, owner, MEMBER);
+    }
     let name = name_arg(ex, args.first(), MEMBER)?;
     let key = fold_name(&name);
     let id = source(app, owner)
@@ -62,6 +65,29 @@ pub(crate) fn get(
         .map(|t| t.id)
         .ok_or_else(no_template)?;
     body(ex, app, id, false, MEMBER)
+}
+
+fn by_undefined(
+    ex: &mut Execution,
+    app: &Application,
+    owner: ObjId,
+    member: &str,
+) -> CallResult<Value> {
+    match app.model().obj(owner).kind {
+        ObjKind::Catalog | ObjKind::Document => Ok(Value::Undefined),
+        ObjKind::DataProcessor | ObjKind::Report => {
+            let id = source(app, owner)
+                .and_then(|o| o.templates.iter().find(|t| t.kind == SubKind::Template))
+                .map(|t| t.id)
+                .ok_or_else(|| refuse(member, "Неопределено: объект без макетов"))?;
+            body(ex, app, id, false, member)
+        }
+        kind => Err(refuse(
+            member,
+            &format!("Неопределено у {}", kind.name(bsl_vm::Lang::Ru)),
+        )
+        .into()),
+    }
 }
 
 fn get_common(ex: &mut Execution, app: &Application, args: &mut [Arg]) -> CallResult<Value> {
@@ -114,7 +140,7 @@ pub(crate) fn body(
                     .strip_prefix(b"\xEF\xBB\xBF".as_slice())
                     .unwrap_or(bytes),
             )
-            .into_owned();
+            .replace("\r\n", "\n");
             let ty = platform_catalog::catalog()
                 .find_type("TextDocument")
                 .ok_or_else(|| refuse(member, "ТекстовыйДокумент"))?;
@@ -145,8 +171,97 @@ pub(crate) fn body(
             sheet_doc::from_template_xml(&text)
                 .map_err(|e| refuse(member, &format!("табличный документ: {e:?}")).into())
         }
-        Some(TemplateType::HTMLDocument) => Err(refuse(member, "HTML-документ").into()),
+        Some(TemplateType::HTMLDocument) => html_shell(&t, id, member),
         other => Err(refuse(member, &format!("макет вида {other:?}")).into()),
+    }
+}
+
+fn html_page(t: &Template) -> Option<String> {
+    let xml = String::from_utf8_lossy(file(t, "Template.xml")?).into_owned();
+    let page = xml
+        .split("<Page>")
+        .nth(1)?
+        .split("</Page>")
+        .next()?
+        .trim()
+        .to_string();
+    let bytes = file(t, &format!("{page}.html"))?;
+    Some(
+        String::from_utf8_lossy(
+            bytes
+                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                .unwrap_or(bytes),
+        )
+        .into_owned(),
+    )
+}
+
+const TEMPLATE_FILES_ID: &str = "8eb4fad1-1fa6-403e-970f-2c12dbb43e23";
+
+fn template_document_text(page: &str, id: brace::Guid) -> Option<String> {
+    let lower = page.to_ascii_lowercase();
+    let at = lower.find("</head>")?;
+    let base = format!("<base href=\"v8config://v8cfgHelp/mdobject/id{id}/{TEMPLATE_FILES_ID}\">");
+    let text = format!("{}{base}{}", &page[..at], &page[at..]);
+    Some(text.replace(
+        "src=\"_files/",
+        &format!("src=\"{TEMPLATE_FILES_ID}_files/"),
+    ))
+}
+
+fn html_shell(t: &Template, id: brace::Guid, member: &str) -> CallResult<Value> {
+    let page = html_page(t).ok_or_else(|| refuse(member, "HTML-документ без страницы"))?;
+    let text = template_document_text(&page, id)
+        .ok_or_else(|| refuse(member, "HTML-документ без head"))?;
+    let ty = platform_catalog::catalog()
+        .find_type("HTMLDocumentShell")
+        .ok_or_else(|| refuse(member, "ОболочкаHTMLДокумента"))?;
+    Ok(Value::Object(std::rc::Rc::new(HtmlShell { ty, text })))
+}
+
+struct HtmlShell {
+    ty: platform_catalog::TypeIdx,
+    text: String,
+}
+
+impl bsl_vm::HostObject for HtmlShell {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        bsl_vm::TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: bsl_vm::MemberId) -> CallResult<Value> {
+        let name = bsl_stdlib::collab::member_ru(self.ty, m).map_or("?", |(_, n)| n);
+        Err(refuse("ОболочкаHTMLДокумента", name).into())
+    }
+    fn set(&self, _: &mut Execution, m: bsl_vm::MemberId, _: Value) -> CallResult<()> {
+        let name = bsl_stdlib::collab::member_ru(self.ty, m).map_or("?", |(_, n)| n);
+        Err(refuse("ОболочкаHTMLДокумента", name).into())
+    }
+    fn call(&self, ex: &mut Execution, m: bsl_vm::MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let name = bsl_stdlib::collab::member_ru(self.ty, m).map_or("?", |(_, n)| n);
+        match name {
+            "ПолучитьДокументHTML" if args.is_empty() => {
+                let cat = platform_catalog::catalog();
+                let reader_ty = cat
+                    .find_type("HTMLReader")
+                    .ok_or_else(|| refuse("ОболочкаHTMLДокумента", "ЧтениеHTML"))?;
+                let builder_ty = cat
+                    .find_type("DOMBuilder")
+                    .ok_or_else(|| refuse("ОболочкаHTMLДокумента", "ПостроительDOM"))?;
+                let reader = ex.construct(reader_ty, &mut [])?;
+                ex.call_method(
+                    &reader,
+                    "УстановитьСтроку",
+                    &mut [Arg::Val(Value::from(self.text.as_str()))],
+                    false,
+                )?;
+                let builder = ex.construct(builder_ty, &mut [])?;
+                Ok(ex.call_method(&builder, "Прочитать", &mut [Arg::Val(reader)], true)?)
+            }
+            _ => Err(refuse("ОболочкаHTMLДокумента", name).into()),
+        }
     }
 }
 

@@ -8,6 +8,8 @@ use std::any::Any;
 use std::rc::Rc;
 
 const COMPOSER: &str = "DataCompositionTemplateComposer";
+const GENERATOR: &str = "ГенераторМакетаКомпоновкиДанных";
+const VC_GENERATOR: &str = "ГенераторМакетаКомпоновкиДанныхДляКоллекцииЗначений";
 const TEMPLATE: &str = "DataCompositionTemplate";
 const DATA_SETS: &str = "DataCompositionTemplateDataSets";
 const DATA_SET: &str = "DataCompositionTemplateDataSetQuery";
@@ -118,6 +120,7 @@ pub(crate) struct Plan {
     pub resources: Vec<Resource>,
     pub charts: Vec<ChartPlan>,
     pub data_params: Vec<(String, Value)>,
+    pub vc: bool,
 }
 
 pub(crate) fn construct_composer(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
@@ -155,8 +158,30 @@ impl HostObject for Composer {
         if !is(&settings, "DataCompositionSettings") {
             return Err(bsl_stdlib::bind::type_mismatch(2).into());
         }
-        if args.iter().skip(3).any(|a| !matches!(a, Arg::Omitted)) {
+        let generator = match args.get(4).filter(|a| !matches!(a, Arg::Omitted)) {
+            None => None,
+            Some(a) => match bsl_stdlib::bind::arg_value(ex, Some(a))? {
+                Value::Type(t) => Some(t),
+                _ => return Err(bsl_stdlib::bind::type_mismatch(5).into()),
+            },
+        };
+        let vc = match generator {
+            None => false,
+            Some(t) if Some(t) == type_named(VC_GENERATOR) => true,
+            Some(t) if Some(t) == type_named(GENERATOR) => false,
+            Some(_) => return Err(no("тип генератора макета")),
+        };
+        if args
+            .iter()
+            .enumerate()
+            .any(|(i, a)| (i == 3 || i > 4) && !matches!(a, Arg::Omitted))
+        {
             return Err(no("параметры после ДанныеРасшифровки"));
+        }
+        if vc {
+            let plan = vc_plan(ex, &schema, &settings)?;
+            let ty = catalog_type(TEMPLATE).ok_or_else(|| refuse(TEMPLATE, "Новый"))?;
+            return Ok(Value::Object(Rc::new(Template { ty, plan })));
         }
         if let Some(a) = args.get(2).filter(|a| !matches!(a, Arg::Omitted)) {
             let d = bsl_stdlib::bind::arg_value(ex, Some(a))?;
@@ -355,6 +380,77 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         resources,
         charts,
         data_params,
+        vc: false,
+    })
+}
+
+fn type_named(name: &str) -> Option<TypeId> {
+    catalog_type(name).map(TypeId::of_catalog)
+}
+
+fn selects(ex: &mut Execution, v: &Value) -> CallResult<bool> {
+    if !elements(ex, v, "Выбор")?.is_empty() {
+        return Ok(true);
+    }
+    for item in items_of(ex, v, "Структура")? {
+        if !is(&item, "DataCompositionGroup") {
+            return Err(no(
+                "генератор коллекции значений: элемент структуры не группировка",
+            ));
+        }
+        if selects(ex, &item)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn vc_plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan> {
+    skipped(settings)?;
+    if selects(ex, settings)? {
+        return Err(no("генератор коллекции значений: выбранные поля"));
+    }
+    let mut data: Vec<(String, Value)> = Vec::new();
+    for item in elements(ex, settings, "ПараметрыДанных")? {
+        if used(ex, &item)? {
+            let p = get(ex, &item, "Параметр")?;
+            let name = path_of(&p, Kind::Parameter).unwrap_or_default();
+            data.push((name, get(ex, &item, "Значение")?));
+        }
+    }
+    let mut params: Vec<(String, Value)> = Vec::new();
+    for p in items_of(ex, schema, "Параметры")? {
+        let name = text(ex, &p, "Имя")?;
+        let v = match data.iter().position(|(n, _)| fold(n) == fold(&name)) {
+            Some(i) => data.remove(i).1,
+            None => get(ex, &p, "Значение")?,
+        };
+        params.push((name, v));
+    }
+    params.extend(data);
+    let mut n = 0usize;
+    for item in elements(ex, settings, "Отбор")? {
+        if !is(&item, "DataCompositionFilterItem") {
+            return Err(no("генератор коллекции значений: группа отбора"));
+        }
+        if !used(ex, &item)? {
+            continue;
+        }
+        n += 1;
+        let name = if n == 1 {
+            "П".to_string()
+        } else {
+            format!("П{n}")
+        };
+        params.push((name, get(ex, &item, "ПравоеЗначение")?));
+    }
+    Ok(Plan {
+        query: String::new(),
+        params,
+        resources: Vec::new(),
+        charts: Vec::new(),
+        data_params: Vec::new(),
+        vc: true,
     })
 }
 
@@ -838,6 +934,10 @@ impl HostObject for Template {
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         let en = member(self.ty, m, false);
         match en {
+            "DataSets" if self.plan.vc => {
+                let ty = catalog_type(DATA_SETS).ok_or_else(|| refuse(TEMPLATE, en))?;
+                Ok(list(ty, DATA_SETS, Vec::new()))
+            }
             "DataSets" => {
                 let ty = catalog_type(DATA_SETS).ok_or_else(|| refuse(TEMPLATE, en))?;
                 let set = catalog_type(DATA_SET).ok_or_else(|| refuse(TEMPLATE, en))?;

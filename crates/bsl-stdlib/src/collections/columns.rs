@@ -669,14 +669,13 @@ impl Columns {
         } else {
             args
         };
-        let mut id = self.schema.next_id.get();
+        let id = self.schema.next_id.get();
         let base = self
             .schema
             .owned_bytes(ex)?
             .saturating_add(rows.as_ref().map_or(0, |r| r.owned_bytes()));
         let name_value = arg_value_cached(ex, args.first(), base)?;
-        let auto = matches!(name_value, Value::Undefined);
-        let name = if auto {
+        let name = if matches!(name_value, Value::Undefined) {
             Str::new()
         } else {
             text(ex, name_value, base)?
@@ -714,33 +713,13 @@ impl Columns {
             indexes.check(revision)?;
         }
         self.schema.check(revision)?;
-        let name = if auto {
-            loop {
-                ex.reserve(live.saturating_add(256))?;
-                let prefix = if ex.script_variant() == bsl_vm::Lang::Ru {
-                    "Колонка"
-                } else {
-                    "Column"
-                };
-                let name = Str::from(format!("{prefix}{}", u64::from(id) + 1));
-                let folded = fold(ex, &name, live.saturating_add(64))?;
-                if self.schema.find(ex, &folded)?.is_none() {
-                    break name;
-                }
-                id = id
-                    .checked_add(1)
-                    .filter(|n| *n < u32::MAX - COLUMN_BASE)
-                    .ok_or_else(|| ex.out_of_memory())?;
-            }
-        } else {
-            name
-        };
         ex.charge(name.len() as u64 / 32 + 1)?;
-        if !is_name(name.units()) {
+        let unnamed = name.is_empty();
+        if !unnamed && !is_name(name.units()) {
             return Err(HostError::key(BAD_NAME).into());
         }
         let folded = fold(ex, &name, live)?;
-        if self.schema.find(ex, &folded)?.is_some() {
+        if !unnamed && self.schema.find(ex, &folded)?.is_some() {
             return Err(HostError::key(BAD_NAME).into());
         }
         let next_id = id

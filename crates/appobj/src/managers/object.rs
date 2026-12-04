@@ -595,10 +595,12 @@ impl HostObject for ObjMgr {
             };
             let name = name.to_string_lossy();
             return match self.kind() {
-                ObjKind::Catalog => match self.value_member(&name) {
-                    Some(m) => self.get(ex, m),
-                    None => Err(crate::meta::no_field(&name).into()),
-                },
+                ObjKind::Catalog | ObjKind::ChartOfCharacteristicTypes => {
+                    match self.value_member(&name) {
+                        Some(m) => self.get(ex, m),
+                        None => Err(crate::meta::no_field(&name).into()),
+                    }
+                }
                 ObjKind::Document => Err(crate::meta::no_field(&name).into()),
                 _ => Err(super::not_indexed().into()),
             };

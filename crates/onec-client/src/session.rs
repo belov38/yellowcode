@@ -1664,6 +1664,85 @@ impl<R: RandomSource> Session<R> {
         })
     }
 
+    pub fn command_by_url(&mut self, link: &str) -> Result<String, SessionError> {
+        let conf = self.config_version()?;
+        let sysver = self.version.clone();
+        let path: Vec<String> = link.split('/').map(percent_encode).collect();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "cmi/url",
+            "GET",
+            &format!(
+                "/e1cib/cmi/url/{}?sysver={sysver}&confver={conf}&fover={FOVER}",
+                path.join("/")
+            ),
+            &h,
+            &[],
+            &[200],
+        )?;
+        let body = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&body);
+        let text = text.trim_start_matches('\u{feff}');
+        let doc = roxmltree::Document::parse(text)
+            .map_err(|e| SessionError::Protocol(format!("cmi/url: {e}")))?;
+        doc.root_element()
+            .attribute("id")
+            .map(str::to_string)
+            .ok_or_else(|| SessionError::Protocol("cmi/url: no id of the command".into()))
+    }
+
+    pub fn command_handler(&mut self, id: &str) -> Result<CommandHandler, SessionError> {
+        let conf = self.config_version()?;
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "cmi/handlerEx",
+            "GET",
+            &format!(
+                "/e1cib/cmi/handlerEx/{}?sysver={sysver}&confver={conf}&fover={FOVER}",
+                percent_encode(id)
+            ),
+            &h,
+            &[],
+            &[200],
+        )?;
+        let body = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&body);
+        let text = text.trim_start_matches('\u{feff}');
+        let doc = roxmltree::Document::parse(text)
+            .map_err(|e| SessionError::Protocol(format!("cmi/handlerEx: {e}")))?;
+        fn child<'a, 'i>(
+            n: roxmltree::Node<'a, 'i>,
+            name: &str,
+        ) -> Option<roxmltree::Node<'a, 'i>> {
+            n.children()
+                .find(|c| c.is_element() && c.tag_name().name() == name)
+        }
+        let root = doc.root_element();
+        let info = child(root, "moduleInfo");
+        let handler = child(root, "nameRu")
+            .and_then(|n| n.text())
+            .unwrap_or("")
+            .to_string();
+        let client = child(root, "moduleInfoEx")
+            .and_then(|e| child(e, "clnModule"))
+            .map(|n| n.text().unwrap_or("").to_string());
+        let (Some(client), false) = (client, handler.is_empty()) else {
+            return Err(SessionError::Protocol(
+                "cmi/handlerEx: no client module or no handler of the command".into(),
+            ));
+        };
+        Ok(CommandHandler {
+            id: id.to_string(),
+            handler,
+            module: info
+                .and_then(|n| n.attribute("moduleName"))
+                .unwrap_or("")
+                .to_string(),
+            client,
+        })
+    }
+
     pub fn module_source(&mut self, id: &ModuleId) -> Result<ModuleSource, SessionError> {
         let conf = self
             .info
@@ -2690,6 +2769,14 @@ fn percent_encode(s: &str) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandHandler {
+    pub id: String,
+    pub handler: String,
+    pub module: String,
+    pub client: String,
 }
 
 pub fn login_query_paper(

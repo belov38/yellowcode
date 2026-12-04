@@ -148,12 +148,19 @@ impl Serializer {
         json_write: bool,
         json_prefix: u64,
         xml_table_writer: Option<&Value>,
-    ) -> CallResult<(XdtoData, u64)> {
+    ) -> CallResult<(XdtoData, u64, bool)> {
         let mut ctx = XdtoCtx::new(f.clone(), param);
         ctx.xml_write(xml_write);
         ctx.json_write(json_write, json_prefix);
         if let Some(writer) = xml_table_writer {
-            ctx.xml_prefix(json_prefix, writer);
+            let table = v
+                .as_object()
+                .is_some_and(|o| o.as_any().is::<crate::collections::ValueTable>());
+            if table {
+                ctx.xml_prefix(json_prefix, writer);
+            } else {
+                ctx.xml_late_writer(writer);
+            }
         }
         match ctx.to_data(ex, v) {
             Ok(d) => {
@@ -164,12 +171,13 @@ impl Serializer {
                     let e = ctx.mismatch(ex);
                     return Err(ctx.call_error(e));
                 }
-                let live = if xml_table_writer.is_some() {
+                let wrote_table = ctx.wrote_table();
+                let live = if wrote_table {
                     ctx.output_scratch()
                 } else {
                     ctx.read_scratch(0).saturating_sub(json_prefix)
                 };
-                Ok((d, live))
+                Ok((d, live, wrote_table))
             }
             Err(e) => Err(ctx.call_error(e)),
         }
@@ -237,7 +245,7 @@ impl Serializer {
             }
         };
         let f = self.write_factory(ex, &item, 2)?;
-        let (d, live) = self.data(ex, &f, &item, 2, true, false, prefix, table.then_some(&wv))?;
+        let (d, live, table) = self.data(ex, &f, &item, 2, true, false, prefix, Some(&wv))?;
         let mut st = xml_writer(ex, &wv)?;
         if table {
             let current = st.retained_prefix_bytes(ex)?;
@@ -269,7 +277,7 @@ impl Serializer {
         } else {
             0
         };
-        let (d, live) = self.data(ex, &self.f, &item, 2, false, platform, prefix, None)?;
+        let (d, live, _) = self.data(ex, &self.f, &item, 2, false, platform, prefix, None)?;
         let live = if platform {
             crate::serial::valuelist_json::data_envelope(ex, &item, &d, live, prefix)?
         } else {
@@ -333,7 +341,7 @@ impl Serializer {
     fn write_xdto(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let v = arg_value(ex, args.first())?;
         let f = self.write_factory(ex, &v, 1)?;
-        let (d, _) = match self.data(ex, &f, &v, 1, false, false, 0, None) {
+        let (d, _, _) = match self.data(ex, &f, &v, 1, false, false, 0, None) {
             Err(bsl_vm::CallError::Host(e)) if matches!(&e.msg, bsl_vm::MsgRef::Key(k) if k.key == msg::TYPE_MISMATCH) =>
             {
                 let name = type_qname(ex, v.type_id()).name;
@@ -343,6 +351,21 @@ impl Serializer {
             result => result?,
         };
         Ok(data_to_value(ex, &f, d)?)
+    }
+
+    fn xml_string(&self, ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+        let v = arg_value(ex, args.first())?;
+        match crate::convert::xml_string(ex, args) {
+            Err(bsl_vm::CallError::Host(e))
+                if matches!(v, Value::Object(_))
+                    && matches!(&e.msg, bsl_vm::MsgRef::Key(k) if k.key == msg::XML_CONVERSION) =>
+            {
+                let name = ex.runtime().types().name(v.type_id(), ex.script_variant());
+                let detail = super::text_for(ex, msg::XDTO_MAPPING_MISSING, &[name.to_string()]);
+                Err(super::headed(msg::XDTO_TYPE_MAPPING, &detail).into())
+            }
+            result => result,
+        }
     }
 
     fn read_xdto(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
@@ -521,7 +544,7 @@ impl HostObject for Serializer {
             Some("ReadXDTO") => self.read_xdto(ex, args),
             Some("CanReadXML") => self.can_read(ex, args),
             Some("GetXMLType") => self.get_type(ex, args),
-            Some("XMLString") => crate::convert::xml_string(ex, args),
+            Some("XMLString") => self.xml_string(ex, args),
             Some("XMLValue") => crate::convert::xml_value(ex, args),
             Some("XMLType") => crate::values::xml_type(ex, args),
             Some("XMLTypeOf") => crate::values::xml_type_of_value(ex, args),

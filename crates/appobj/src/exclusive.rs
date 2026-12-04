@@ -17,6 +17,10 @@ pub(crate) struct ExclusiveState {
 }
 
 impl ExclusiveState {
+    pub(crate) fn live(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
+    }
+
     fn holder(&self) -> Option<u64> {
         *self.holder.lock().unwrap_or_else(|e| e.into_inner())
     }

@@ -1,7 +1,7 @@
 mod acc;
 mod accum;
 
-pub(crate) use acc::AccSide;
+pub(crate) use acc::{AccSide, Movements as AccMovements};
 pub(crate) use accum::{service, std_value};
 
 use crate::Application;
@@ -136,9 +136,11 @@ pub(crate) fn plan_accounting(
     app: &Application,
     view: &dyn ReadTxn,
     def: &crate::model::ObjDef,
-    sides: &[(usize, AccSide)],
+    main: TableId,
+    removed: AccMovements<'_>,
+    added: AccMovements<'_>,
 ) -> Result<TotalsPlan, HostError> {
-    acc::plan(app, view, def, sides)
+    acc::plan(app, view, def, main, removed, added)
 }
 
 pub fn write(w: &mut dyn WriteTxn, plan: &TotalsPlan) -> StoreResult<()> {

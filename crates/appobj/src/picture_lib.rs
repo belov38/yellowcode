@@ -18,7 +18,8 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
                 .of_kind(MdKind::CommonPicture)
                 .map(|o| (o.name.clone(), *o.id.as_bytes())),
         )
-        .with_platform(platform_pictures()),
+        .with_platform(platform_pictures())
+        .with_platform_ids(platform_picture_ids()),
     );
     if picture_library(&names).is_none() {
         return;
@@ -32,6 +33,32 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
             })
         }),
     );
+}
+
+fn std_picture_rows() -> Vec<(String, String)> {
+    let Some((_, table)) = mdschema::static_schema()
+        .tables()
+        .iter()
+        .find(|(file, _)| *file == "std_pictures.json")
+    else {
+        return Vec::new();
+    };
+    let Some(rows) = table.get("std_pictures").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|(key, name)| Some((key.to_string(), name.as_str()?.to_string())))
+        .collect()
+}
+
+fn platform_picture_ids() -> Vec<(String, i32)> {
+    std_picture_rows()
+        .into_iter()
+        .filter_map(|(key, name)| {
+            let id: i32 = key.parse().ok()?;
+            (id < 0).then_some((name, id))
+        })
+        .collect()
 }
 
 fn platform_pictures() -> Vec<(String, [u8; 16])> {

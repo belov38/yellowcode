@@ -30,6 +30,8 @@ struct Entry<'a> {
     ti: &'a TableInfo,
     by_doc: IndexId,
     document: usize,
+    seps: Vec<(usize, usize)>,
+    area: Vec<FieldValue>,
     std: Vec<(usize, StdField)>,
     columns: Vec<(FieldId, Source)>,
 }
@@ -92,8 +94,34 @@ impl<'a> Journals<'a> {
             let ti = map
                 .try_table(journal.main)
                 .ok_or_else(|| internal("no table of the journal"))?;
-            if !ti.separators.is_empty() {
-                return Err(refusal(&name, "разделённый журнал"));
+            let mut seps = Vec::with_capacity(ti.separators.len());
+            for s in &ti.separators {
+                let own = doc
+                    .separators
+                    .iter()
+                    .find(|d| {
+                        !s.common_attribute.is_nil() && d.common_attribute == s.common_attribute
+                    })
+                    .ok_or_else(|| {
+                        refusal(&name, "разделитель журнала без разделителя документа")
+                    })?;
+                seps.push((usize::from(s.field.0), usize::from(own.field.0)));
+            }
+            let area = if seps.is_empty() {
+                Vec::new()
+            } else {
+                let scope = app
+                    .options()
+                    .area()
+                    .ok_or_else(|| refusal(&name, "разделённый журнал вне области данных"))?;
+                scope
+                    .area(ti)
+                    .map_err(|_| internal("invalid bound area of a journal"))?
+            };
+            if area.len() != seps.len() {
+                return Err(internal(
+                    "the separators of a journal do not match its area",
+                ));
             }
             let col = |f: StdField| {
                 ti.field_by_std(f)
@@ -117,11 +145,11 @@ impl<'a> Journals<'a> {
                 .iter()
                 .position(|ix| {
                     ix.unique
-                        && ix.prefix == 0
-                        && ix.fields.len() == 1
+                        && ix.prefix == seps.len()
+                        && ix.fields.len() == seps.len() + 1
                         && ix
                             .fields
-                            .first()
+                            .get(seps.len())
                             .is_some_and(|f| usize::from(f.0) == document)
                 })
                 .and_then(|k| u16::try_from(k).ok())
@@ -180,6 +208,8 @@ impl<'a> Journals<'a> {
                 ti,
                 by_doc,
                 document,
+                seps,
+                area,
                 std,
                 columns,
             });
@@ -195,11 +225,13 @@ impl<'a> Journals<'a> {
         self.entries.is_empty()
     }
 
-    fn key(&self, id: RefId) -> Vec<FieldValue> {
-        vec![FieldValue::Ref {
+    fn key(&self, e: &Entry<'_>, id: RefId) -> Vec<FieldValue> {
+        let mut key = e.area.clone();
+        key.push(FieldValue::Ref {
             table: self.number,
             id,
-        }]
+        });
+        key
     }
 
     fn row_of(&self, e: &Entry<'_>, id: RefId, doc_row: &Row) -> Result<Row, String> {
@@ -214,6 +246,15 @@ impl<'a> Journals<'a> {
                 table: self.number,
                 id,
             };
+        }
+        for (at, from) in &e.seps {
+            let v = doc_row
+                .get(*from)
+                .cloned()
+                .ok_or_else(|| "короткая строка документа".to_string())?;
+            if let Some(slot) = row.get_mut(*at) {
+                *slot = v;
+            }
         }
         for (at, std) in &e.std {
             let v = cell(self.doc.field_by_std(*std))?;
@@ -247,7 +288,7 @@ impl<'a> Journals<'a> {
         e: &Entry<'_>,
         id: RefId,
     ) -> StoreResult<Option<(RowHandle, Row)>> {
-        let key = self.key(id);
+        let key = self.key(e, id);
         let mut rows = w.range(
             e.table,
             e.by_doc,

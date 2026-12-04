@@ -121,6 +121,7 @@ pub fn parse_ref(text: &str) -> Result<Ref, String> {
 }
 
 pub(crate) fn open_request_of(key: &str, r: Option<&Ref>, processor: Option<&str>) -> String {
+    let tag = key_tag(key);
     let ext = processor.map_or(String::new(), |p| {
         format!("<extProc xsi:type=\"xs:string\">{}</extProc>", escape(p))
     });
@@ -134,10 +135,18 @@ pub(crate) fn open_request_of(key: &str, r: Option<&Ref>, processor: Option<&str
     format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
          xmlns:cfg=\"{NS_CONFIG}\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" xmlns:v8=\"{NS_CORE}\" \
-         xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key>{prms}<mw>0</mw>\
+         xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><{tag}>{}</{tag}>{prms}<mw>0</mw>\
          <mh>0</mh><pres>false</pres>{ext}<trdata>false</trdata></request>",
         escape(key),
     )
+}
+
+fn key_tag(key: &str) -> &'static str {
+    if key.starts_with("urn:form:") {
+        "id"
+    } else {
+        "key"
+    }
 }
 
 pub(crate) fn open_request_with(
@@ -160,7 +169,10 @@ pub(crate) fn open_request_with(
     }
     Ok(match base.find("</prms>") {
         Some(at) => format!("{}{extra}{}", &base[..at], &base[at..]),
-        None => base.replacen("</key>", &format!("</key><prms>{extra}</prms>"), 1),
+        None => {
+            let end = format!("</{}>", key_tag(key));
+            base.replacen(&end, &format!("{end}<prms>{extra}</prms>"), 1)
+        }
     })
 }
 

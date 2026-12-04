@@ -8,12 +8,12 @@ const PROP_MODULE: &str = "d5963243-262e-4398-b4d7-fb16d06484f6";
 const PROP_FORM_MODULE: &str = "32e087ab-1491-49b6-aba7-43571b41ac2b";
 const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
 
-const NS_WS: &str = "http://v8.1c.ru/8.2/mngsrv/ws";
+pub(crate) const NS_WS: &str = "http://v8.1c.ru/8.2/mngsrv/ws";
 const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
-const NS_CFG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
-const NS_V8: &str = "http://v8.1c.ru/8.1/data/core";
-const NS_XS: &str = "http://www.w3.org/2001/XMLSchema";
-const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub(crate) const NS_CFG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+pub(crate) const NS_V8: &str = "http://v8.1c.ru/8.1/data/core";
+pub(crate) const NS_XS: &str = "http://www.w3.org/2001/XMLSchema";
+pub(crate) const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 pub fn token(seed: &[u8]) -> String {
     let h = Sha256::digest(seed);
@@ -703,7 +703,7 @@ pub struct ModuleDef {
     pub text: Vec<u8>,
 }
 
-fn module_id(owner: &str, property: &str, ext: Option<&str>, text: &[u8]) -> String {
+pub(crate) fn module_id(owner: &str, property: &str, ext: Option<&str>, text: &[u8]) -> String {
     let ext = ext.map(|e| format!(";ext='{e}'")).unwrap_or_default();
     format!(
         "urn:module:md:{owner}@property='{property}'{ext};version='{}'",

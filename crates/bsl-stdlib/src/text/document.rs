@@ -1,4 +1,4 @@
-use super::{CRLF, Default, encoding_arg, read_file, text_arg, text_types};
+use super::{CRLF, Default, encoding_arg, text_arg, text_types};
 use crate::bind::{arg_i64, arg_str, arg_value, is_given, msg, with_other};
 use crate::collections::{
     ctor_not_implemented, method_name, not_implemented, property_name, property_ru,
@@ -286,7 +286,7 @@ impl TextDocument {
         let path = arg_str(ex, args.first())?.to_string_lossy();
         let v = arg_value(ex, args.get(1))?;
         let (enc, _) = encoding_arg(ex, &v, 2, Default::System)?;
-        let bytes = read_file(ex, &path)?;
+        let bytes = super::read_document_file(ex, &path)?;
         reserve_units(ex, bytes.len(), 3)?;
         let text = codec::bytes_to_string(&bytes, enc);
         self.d.borrow_mut().set_text(text);

@@ -248,6 +248,20 @@ pub fn run_env_context(
     opts: ExecOptions,
     context: ExecContext,
 ) -> String {
+    run_in(&runtime(), src, env, opts, context)
+}
+
+pub fn run_rt(rt: &Runtime, src: &str) -> String {
+    run_in(rt, src, env(), ExecOptions::default(), ExecContext::Server)
+}
+
+fn run_in(
+    rt: &Runtime,
+    src: &str,
+    env: Arc<dyn SessionEnv>,
+    opts: ExecOptions,
+    context: ExecContext,
+) -> String {
     let o = CompileOptions {
         module_name: "",
         kind: if context.is_client() {
@@ -265,7 +279,7 @@ pub fn run_env_context(
         Ok(m) => m,
         Err(e) => return format!("compile error: {e:?}"),
     };
-    let mut ex = runtime().execution(env, opts);
+    let mut ex = rt.execution(env, opts);
     let inst = ex.bare_instance(module, ModuleContext::None);
     match ex.run_body_with_locals(&inst) {
         Ok(locals) => {

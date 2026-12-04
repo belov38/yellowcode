@@ -25,6 +25,12 @@ pub(crate) fn check(inst: &ObjectInstance, posted: bool, marked: bool) -> CallRe
     if posted && crate::regread::sets_touched(inst)? {
         return Err(refuse(inst, "перепроведение с прочитанными движениями"));
     }
+    if crate::regread::info_sets_held(inst)? {
+        return Err(refuse(
+            inst,
+            "набор регистра сведений с записями до проведения",
+        ));
+    }
     if def.behavior.register_records_writing != RecordsWriting::WriteSelected {
         return Err(refuse(
             inst,
@@ -105,8 +111,21 @@ pub(crate) fn undo_check(
             .by_uuid(*md)
             .map(|o| model.obj(o).kind)
             .unwrap_or(crate::model::ObjKind::Catalog);
-        if reg != crate::model::ObjKind::AccumulationRegister {
-            return Err(refuse("движения документа не в регистре накопления"));
+        match reg {
+            crate::model::ObjKind::AccumulationRegister
+            | crate::model::ObjKind::AccountingRegister => {}
+            crate::model::ObjKind::InformationRegister => {
+                let obj = model
+                    .by_uuid(*md)
+                    .ok_or_else(|| refuse("регистр движений"))?;
+                let d = model.obj(obj);
+                if d.behavior.write_mode
+                    != Some(crate::model::InfoRegWriteMode::RecorderSubordinate)
+                {
+                    return Err(refuse("движения в независимом регистре сведений"));
+                }
+            }
+            _ => return Err(refuse("движения документа не в регистре накопления")),
         }
     }
     if inst.loading() {

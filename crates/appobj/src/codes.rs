@@ -185,6 +185,7 @@ pub(crate) struct Series {
     pub key: SeriesKey,
     owner: Option<FieldValue>,
     parent: Option<FieldValue>,
+    period: Option<FieldValue>,
 }
 
 impl Layout<'_> {
@@ -198,9 +199,11 @@ impl Layout<'_> {
                 obj: self.obj,
                 owner: RefId::NIL,
                 parent: RefId::NIL,
+                period: None,
             },
             owner: None,
             parent: None,
+            period: None,
         };
         if by_owner && let Some(i) = self.owner {
             let v = inst.attr(ex, i)?;
@@ -222,6 +225,10 @@ impl Layout<'_> {
     ) -> Result<(IndexId, Vec<Vec<FieldValue>>), HostError> {
         let mut want: Vec<StdField> = Vec::new();
         let mut tail: Vec<FieldValue> = Vec::new();
+        if let Some(p) = &series.period {
+            want.push(StdField::NumberPrefix);
+            tail.push(p.clone());
+        }
         if let Some(o) = &series.owner {
             want.push(StdField::OwnerId);
             tail.push(o.clone());
@@ -918,34 +925,87 @@ fn number_of_document(inst: &ObjectInstance, layout: &Layout<'_>) -> CallResult<
     if b.number_type != CodeType::String {
         return Err(number_refusal(inst, "номер типа Число").into());
     }
-    if b.number_periodicity != NumberPeriodicity::Nonperiodical {
-        return Err(number_refusal(inst, "периодичность номера").into());
-    }
-    let md = layout.app.model().config.object(def.md);
-    if md.is_some_and(
-        |o| matches!(o.prop("NumberAllowedLength"), Some(md_model::Value::Text(t)) if t == "Fixed"),
+    if !matches!(
+        b.number_periodicity,
+        NumberPeriodicity::Nonperiodical | NumberPeriodicity::Year
     ) {
-        return Err(number_refusal(inst, "номер фиксированной длины").into());
+        return Err(number_refusal(inst, "периодичность номера").into());
     }
     if b.numerator.is_some() {
         return Err(number_refusal(inst, "общий нумератор").into());
     }
-    if events::handled(inst, Event::NewNumber) {
-        return Err(number_refusal(inst, "обработчик ПриУстановкеНовогоНомера").into());
-    }
     Ok(Some(i))
 }
 
-fn number_series(layout: &Layout<'_>) -> Series {
-    Series {
+fn fixed_length(layout: &Layout<'_>) -> bool {
+    layout.app.model().config.object(layout.def.md).is_some_and(
+        |o| matches!(o.prop("NumberAllowedLength"), Some(md_model::Value::Text(t)) if t == "Fixed"),
+    )
+}
+
+fn number_series(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+    layout: &Layout<'_>,
+) -> CallResult<Series> {
+    let period = number_period(ex, inst, layout)?;
+    Ok(Series {
         key: SeriesKey {
             obj: layout.obj,
             owner: RefId::NIL,
             parent: RefId::NIL,
+            period,
         },
         owner: None,
         parent: None,
+        period: period.map(FieldValue::Date),
+    })
+}
+
+fn number_period(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+    layout: &Layout<'_>,
+) -> CallResult<Option<ibschema::DateTime>> {
+    if layout.def.behavior.number_periodicity != NumberPeriodicity::Year {
+        return Ok(None);
     }
+    let Some(i) = layout
+        .def
+        .fields
+        .iter()
+        .position(|f| f.std == Some(StdAttr::Date))
+    else {
+        return Err(number_refusal(inst, "у документа нет даты").into());
+    };
+    let date = inst.attr(ex, i)?;
+    let stored = to_field(layout.app, layout.field(i)?, &date)?;
+    let FieldValue::Date(d) = stored else {
+        return Err(internal("the date of a document is not a date").into());
+    };
+    if d == ibschema::DateTime::EMPTY {
+        return Ok(Some(d));
+    }
+    Ok(Some(ibschema::DateTime {
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        ..d
+    }))
+}
+
+pub(crate) fn number_prefix_cell(
+    ex: &mut Execution,
+    inst: &ObjectInstance,
+    main: &TableInfo,
+) -> CallResult<Option<(usize, FieldValue)>> {
+    let Some(col) = main.field_by_std(StdField::NumberPrefix) else {
+        return Ok(None);
+    };
+    let layout = Layout::of(&inst.app, inst.obj)?;
+    Ok(number_period(ex, inst, &layout)?.map(|p| (usize::from(col.0), FieldValue::Date(p))))
 }
 
 fn set_new_number(
@@ -955,7 +1015,7 @@ fn set_new_number(
     i: usize,
 ) -> CallResult<()> {
     let app = layout.app;
-    let series = number_series(layout);
+    let series = number_series(ex, inst, layout)?;
     let numerator = app.numerator().clone();
     if let Some(refused) = number_after_rollback(ex, inst) {
         return Err(refused.into());
@@ -995,7 +1055,21 @@ fn set_new_number(
             number_refusal(inst, "второй номер объекта в одной транзакции не наблюдён").into(),
         );
     }
+    let event = {
+        let args = NewCodeArgs::new("");
+        events::run(ex, inst, Event::NewNumber, &args.params(), None)?;
+        args.result()
+    };
+    if !event.standard {
+        return Err(
+            number_refusal(inst, "ПриУстановкеНовогоНомера без стандартной обработки").into(),
+        );
+    }
+    let prefix = event.prefix;
     let len = layout.def.behavior.number_length as usize;
+    if prefix.chars().count() >= len {
+        return Err(number_refusal(inst, "префикс не короче номера").into());
+    }
     let collating = Collating::of(app);
     let ctx = IssueCtx {
         call: this_call(ex),
@@ -1006,10 +1080,10 @@ fn set_new_number(
             ctx,
             series.key,
             len,
-            "",
+            &prefix,
             || {
                 Ok(
-                    match layout.largest(ex, &series, "", false, StdField::Number)? {
+                    match layout.largest(ex, &series, &prefix, false, StdField::Number)? {
                         Largest::Text(t) => t,
                         Largest::Number(_) => None,
                     },
@@ -1027,7 +1101,7 @@ fn set_new_number(
         txn: Rc::downgrade(&txn),
         id,
         series: series.key,
-        prefix: String::new(),
+        prefix,
         code: value.clone(),
         depth: txn.depth(),
         loading,
@@ -1147,13 +1221,21 @@ pub(crate) fn check_unique_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> Cal
         return Ok(());
     };
     let value = inst.attr(ex, i)?;
+    if fixed_length(&layout)
+        && let Value::String(s) = &value
+        && numerator::trimmed(&s.to_string_lossy()).chars().count()
+            != layout.def.behavior.number_length as usize
+    {
+        return Err(number_refusal(inst, "номер фиксированной длины другой длины").into());
+    }
     let stored = to_field(&inst.app, layout.field(i)?, &value)?;
     let own = if ctx.is_new {
         None
     } else {
         inst.state.borrow().r.map(|r| r.id)
     };
-    if layout.taken(ex, &number_series(&layout), &stored, own, StdField::Number)? {
+    let series = number_series(ex, inst, &layout)?;
+    if layout.taken(ex, &series, &stored, own, StdField::Number)? {
         return Err(number_refusal(inst, "номер уже занят другим документом").into());
     }
     Ok(())

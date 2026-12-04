@@ -1,4 +1,4 @@
-use super::picture::library_picture;
+use super::picture::{LibraryRef, library_picture};
 use crate::enums::type_by_id;
 use bsl_prim::fold_name;
 use bsl_vm::{
@@ -14,7 +14,9 @@ const PLATFORM: u32 = 1 << 31;
 
 type Entry = (String, [u8; 16]);
 
-pub struct PictureNames(Arc<[Entry]>, Arc<[Entry]>);
+type PlatformEntry = (String, LibraryRef);
+
+pub struct PictureNames(Arc<[Entry]>, Arc<[PlatformEntry]>);
 
 impl PictureNames {
     pub fn new(pictures: impl IntoIterator<Item = (String, [u8; 16])>) -> PictureNames {
@@ -31,13 +33,32 @@ impl PictureNames {
         self,
         pictures: impl IntoIterator<Item = (String, [u8; 16])>,
     ) -> PictureNames {
-        PictureNames(
-            self.0,
-            pictures
-                .into_iter()
-                .map(|(name, g)| (fold_name(&name), g))
-                .collect(),
-        )
+        let given: Vec<PlatformEntry> = pictures
+            .into_iter()
+            .map(|(name, g)| (fold_name(&name), LibraryRef::Guid(g)))
+            .collect();
+        let mut platform: Vec<PlatformEntry> = self
+            .1
+            .iter()
+            .filter(|(n, _)| !given.iter().any(|(g, _)| g == n))
+            .cloned()
+            .collect();
+        platform.extend(given);
+        PictureNames(self.0, platform.into())
+    }
+
+    pub fn with_platform_ids(
+        self,
+        pictures: impl IntoIterator<Item = (String, i32)>,
+    ) -> PictureNames {
+        let mut platform: Vec<PlatformEntry> = self.1.to_vec();
+        for (name, id) in pictures {
+            let folded = fold_name(&name);
+            if !platform.iter().any(|(n, _)| *n == folded) {
+                platform.push((folded, LibraryRef::Id(id)));
+            }
+        }
+        PictureNames(self.0, platform.into())
     }
 }
 
@@ -57,7 +78,7 @@ pub fn picture_library(names: &PictureNames) -> Option<Value> {
 struct Library {
     t: TypeIdx,
     names: Arc<[Entry]>,
-    platform: Arc<[Entry]>,
+    platform: Arc<[PlatformEntry]>,
 }
 
 impl Library {
@@ -69,7 +90,7 @@ impl Library {
             .map_or_else(|| k.to_string(), |v| v.name_ru.clone())
     }
 
-    fn platform_guid(&self, k: u32) -> Option<[u8; 16]> {
+    fn platform_guid(&self, k: u32) -> Option<LibraryRef> {
         let v = catalog().type_info(self.t).values.get(k as usize)?;
         let named = |n: &str| {
             let f = fold_name(n);
@@ -137,7 +158,7 @@ impl HostObject for Library {
             );
         }
         match self.names.get(m.0 as usize) {
-            Some((_, g)) => Ok(library_picture(*g)),
+            Some((_, g)) => Ok(library_picture(LibraryRef::Guid(*g))),
             None => Err(HostError::not_implemented(
                 &catalog().type_info(self.t).name_ru,
                 &m.0.to_string(),

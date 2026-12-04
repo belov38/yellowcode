@@ -1,3 +1,4 @@
+use crate::bind::{arg_value, type_mismatch};
 use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, TypeIdx, Value,
 };
@@ -36,7 +37,7 @@ impl HostObject for Unregistered {
         let name = member_ru(self.ty, m).map_or("?", |(_, n)| n);
         Err(HostError::not_implemented(PROPERTY, name).into())
     }
-    fn call(&self, _: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let Some((true, name)) = member_ru(self.ty, m) else {
             return Err(HostError::not_implemented(PROPERTY, "?").into());
         };
@@ -44,12 +45,68 @@ impl HostObject for Unregistered {
             "ИспользованиеДоступно" | "ИнформационнаяБазаЗарегистрирована" if args.is_empty() => {
                 Ok(Value::Bool(false))
             }
+            "ПолучитьДанныеРегистрацииИнформационнойБазы" if args.is_empty() => {
+                Ok(Value::Undefined)
+            }
+            "УстановитьДанныеРегистрацииИнформационнойБазы" if args.len() == 1 => {
+                match arg_value(ex, args.first())? {
+                    Value::Undefined => Ok(Value::Undefined),
+                    Value::String(_) => Err(type_mismatch(1).into()),
+                    _ => Err(HostError::not_implemented(PROPERTY, name).into()),
+                }
+            }
+            "ПолучитьПользователя" if args.len() == 1 => {
+                match arg_value(ex, args.first())? {
+                    Value::String(_) | Value::Undefined | Value::Number(_) => {
+                        Err(type_mismatch(1).into())
+                    }
+                    v if is_uuid(&v) => Err(type_mismatch(1).into()),
+                    _ => Err(HostError::not_implemented(PROPERTY, name).into()),
+                }
+            }
+            "ПолучитьИнтеграцию" if args.len() == 1 => {
+                match arg_value(ex, args.first())? {
+                    Value::Undefined => Err(type_mismatch(1).into()),
+                    Value::String(_) | Value::Number(_) => not_registered(ex, name),
+                    v if is_uuid(&v) => not_registered(ex, name),
+                    _ => Err(HostError::not_implemented(PROPERTY, name).into()),
+                }
+            }
+            "ПолучитьИнтеграции"
+            | "СоздатьИнтеграцию"
+            | "ИдентификаторТекущегоПользователя"
+            | "ПолучитьТипыВнешнихСистем"
+                if args.is_empty() =>
+            {
+                not_registered(ex, name)
+            }
+            "ПолучитьИдентификаторПользователя" if args.len() == 1 => {
+                match arg_value(ex, args.first())? {
+                    v if is_uuid(&v) => not_registered(ex, name),
+                    _ => Err(HostError::not_implemented(PROPERTY, name).into()),
+                }
+            }
             _ => Err(HostError::not_implemented(PROPERTY, name).into()),
         }
     }
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         Some(other.as_any().downcast_ref::<Unregistered>().is_some())
     }
+}
+
+fn is_uuid(v: &Value) -> bool {
+    crate::values::uuid_bytes(v).is_some()
+}
+
+fn not_registered(ex: &Execution, name: &str) -> CallResult<Value> {
+    if matches!(ex.env().interface_language(), bsl_vm::Lang::En) {
+        return Err(HostError::not_implemented(PROPERTY, name).into());
+    }
+    let e = HostError::text(
+        "Система взаимодействия не зарегистрирована",
+        "Система взаимодействия не зарегистрирована",
+    );
+    Err(crate::bind::with_other(e, false).into())
 }
 
 pub fn register(reg: &mut Registry) {

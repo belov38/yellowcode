@@ -204,6 +204,20 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 None => refused(&req.method, &req.path),
             }
         }
+        ("GET", r, _) if r.starts_with("/e1cib/cmi/url/") => {
+            let link = percent_decode(r.trim_start_matches("/e1cib/cmi/url/"));
+            match super::cmi::url_body(cfg, &link) {
+                Some(t) => xml(200, t),
+                None => refused(&req.method, &req.path),
+            }
+        }
+        ("GET", r, _) if r.starts_with("/e1cib/cmi/handlerEx/") => {
+            let id = percent_decode(r.trim_start_matches("/e1cib/cmi/handlerEx/"));
+            match super::cmi::handler_body(cfg, &id) {
+                Some(t) => xml(200, t),
+                None => refused(&req.method, &req.path),
+            }
+        }
         ("GET", "/e1cib/modules/src", _) => {
             let id = percent_decode(query(&req.path, "id").unwrap_or(""));
             match session::module_src(cfg, &id) {

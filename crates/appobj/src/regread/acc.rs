@@ -1135,6 +1135,166 @@ fn side_index(side: Side) -> usize {
     }
 }
 
+type Written = (
+    Vec<(usize, crate::totals::AccSide)>,
+    Vec<ibschema::Row>,
+    Vec<(usize, crate::totals::AccSide)>,
+    Vec<ibschema::Row>,
+);
+
+struct Stored<'a> {
+    def: &'a ObjDef,
+    info: &'a ibschema::storage::TableInfo,
+    rules: &'a [Rule],
+    corr: bool,
+}
+
+impl Stored<'_> {
+    fn get<'r>(
+        &self,
+        row: &'r ibschema::Row,
+        std: ibschema::names::StdField,
+    ) -> Option<&'r ibschema::fields::FieldValue> {
+        self.info
+            .field_by_std(std)
+            .and_then(|f| row.get(usize::from(f.0)))
+    }
+
+    fn accounts(
+        &self,
+        row: &ibschema::Row,
+    ) -> Result<Vec<(Side, Option<ibschema::fields::FieldValue>)>, HostError> {
+        use ibschema::fields::FieldValue as FV;
+        use ibschema::names::StdField;
+        let account = |s: StdField| match self.get(row, s) {
+            Some(FV::Ref { id, .. }) if *id == ibschema::values::RefId::NIL => Ok(None),
+            Some(v @ FV::Ref { .. }) => Ok(Some(v.clone())),
+            _ => Err(refuse_write("счёт записи, которая снимается")),
+        };
+        if self.corr {
+            return Ok(vec![
+                (Side::Dt, account(StdField::AccountDt)?),
+                (Side::Ct, account(StdField::AccountCt)?),
+            ]);
+        }
+        let side = match self.get(row, StdField::Correspond) {
+            Some(FV::Number(n)) if n.eq_value(&ibschema::Numeric::from_i64(0)) => Side::Dt,
+            Some(FV::Number(n)) if n.eq_value(&ibschema::Numeric::from_i64(1)) => Side::Ct,
+            _ => return Err(refuse_write("вид движения записи, которая снимается")),
+        };
+        Ok(vec![(side, account(StdField::Account)?)])
+    }
+
+    fn side(
+        &self,
+        row: &ibschema::Row,
+        side: Side,
+        account: ibschema::fields::FieldValue,
+        d: &AccountData,
+    ) -> Result<(usize, crate::totals::AccSide), HostError> {
+        use ibschema::fields::FieldValue as FV;
+        use ibschema::names::StdField;
+        let column = |md: Option<crate::model::Uuid16>, s: Option<ibschema::names::Side>| {
+            self.info
+                .fields
+                .iter()
+                .position(|f| md.is_some() && f.md == md && f.std.is_none() && f.side == s)
+                .and_then(|i| row.get(i))
+        };
+        let mut dims = Vec::new();
+        let mut res = Vec::new();
+        for rule in self.rules {
+            let Some(f) = self.def.fields.get(rule.field) else {
+                continue;
+            };
+            let s = match (self.corr && !rule.balance, side) {
+                (false, _) => None,
+                (true, Side::Dt) => Some(ibschema::names::Side::Dr),
+                (true, Side::Ct) => Some(ibschema::names::Side::Cr),
+            };
+            let on = rule
+                .flag
+                .is_none_or(|flag| d.flags.iter().any(|(g, v)| *g == flag && *v));
+            match f.role {
+                FieldRole::Dimension => dims.push(if on {
+                    column(f.md, s)
+                        .cloned()
+                        .ok_or_else(|| refuse_write(&format!("поле {}", f.name)))?
+                } else {
+                    FV::Null
+                }),
+                FieldRole::Resource if !on => res.push(None),
+                FieldRole::Resource => match column(f.md, s) {
+                    Some(FV::Number(n)) if side == Side::Dt => res.push(Some(n.clone())),
+                    Some(FV::Number(n)) => res.push(Some(
+                        query_ir::convert::number_from_q(&query_ir::convert::number_to_q(n).neg())
+                            .ok_or_else(|| refuse_write(&format!("ресурс {}", f.name)))?,
+                    )),
+                    _ => {
+                        return Err(refuse_write(&format!(
+                            "ресурс {} записи, которая снимается",
+                            f.name
+                        )));
+                    }
+                },
+                _ => {}
+            }
+        }
+        let (vs, ks) = match (self.corr, side) {
+            (true, Side::Dt) => (StdField::ValueDt, StdField::KindDt),
+            (true, Side::Ct) => (StdField::ValueCt, StdField::KindCt),
+            (false, _) => (StdField::Value, StdField::Kind),
+        };
+        let of = |std: StdField| -> Vec<FV> {
+            self.info
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.std == Some(std))
+                .map(|(i, _)| row.get(i).cloned().unwrap_or(FV::Null))
+                .collect()
+        };
+        let (stored_values, stored_kinds) = (of(vs), of(ks));
+        let changed = stored_kinds.len() < d.kinds.len()
+            || d.kinds
+                .iter()
+                .zip(&stored_kinds)
+                .any(|((kind, _), stored)| kind != stored)
+            || stored_kinds
+                .iter()
+                .skip(d.kinds.len())
+                .any(|k| *k != FV::Null);
+        if changed {
+            return Err(refuse_write(
+                "виды субконто счёта записи, которая снимается, изменились",
+            ));
+        }
+        let mut values = Vec::with_capacity(d.kinds.len());
+        let mut turnover_values = Vec::with_capacity(d.kinds.len());
+        for (i, (_, only)) in d.kinds.iter().enumerate() {
+            let v = stored_values.get(i).cloned().unwrap_or(FV::Null);
+            values.push(if *only { FV::Null } else { v.clone() });
+            turnover_values.push(v);
+        }
+        let period = match self.get(row, StdField::Period) {
+            Some(FV::Date(p)) => *p,
+            _ => return Err(refuse_write("период записи, которая снимается")),
+        };
+        Ok((
+            d.kinds.len(),
+            crate::totals::AccSide {
+                account,
+                dims,
+                values,
+                res,
+                period,
+                debit: side == Side::Dt,
+                turnover_values,
+            },
+        ))
+    }
+}
+
 pub(crate) fn store(
     ex: &mut Execution,
     app: &Arc<Application>,
@@ -1211,6 +1371,23 @@ pub(crate) fn store(
         .iter()
         .find(|(p, _)| p == role::EXT_DIMENSIONS_VALUES)
         .map(|(_, t)| *t);
+    let ed_by_recorder = match ed {
+        None => None,
+        Some(t) => {
+            let einfo = map.table(t);
+            let f = einfo
+                .field_by_std(StdField::Recorder)
+                .ok_or_else(|| internal("the values of ext dimensions without a recorder"))?;
+            let ix = einfo
+                .indexes
+                .iter()
+                .position(|ix| !ix.absent && ix.prefix == 0 && ix.fields.first() == Some(&f))
+                .and_then(|p| u16::try_from(p).ok())
+                .map(IndexId::Named)
+                .ok_or_else(|| refuse_write("нет индекса регистратора значений субконто"))?;
+            Some((t, ix))
+        }
+    };
     let records: Vec<Rc<AccRecord>> = set.records.borrow().clone();
     let mut prepared = Vec::with_capacity(records.len());
     for record in &records {
@@ -1270,25 +1447,73 @@ pub(crate) fn store(
     let corr = set.layout.correspondence;
     let written = txn.with_write(
         &**app,
-        |w| -> ibschema::store::StoreResult<
-            Result<Vec<(usize, crate::totals::AccSide)>, HostError>,
-        > {
+        |w| -> ibschema::store::StoreResult<Result<Written, HostError>> {
             let key = vec![recorder.clone()];
-            if w.range(
+            let mut accounts: Vec<(ibschema::values::RefId, Option<AccountData>)> = Vec::new();
+            let mut old_main = Vec::new();
+            for x in w.range(
                 st.main,
                 by_recorder,
                 Bound::Included(&key),
                 Bound::Included(&key),
                 Direction::Forward,
-            )?
-            .next()
-            .is_some()
-            {
-                return Ok(Err(refuse_write(
-                    "регистратор с записанными движениями (срез A4)",
-                )));
+            )? {
+                old_main.push(x?);
             }
-            let mut accounts: Vec<(ibschema::values::RefId, Option<AccountData>)> = Vec::new();
+            let mut old_ed = Vec::new();
+            if let Some((t, ix)) = ed_by_recorder {
+                for x in w.range(
+                    t,
+                    ix,
+                    Bound::Included(&key),
+                    Bound::Included(&key),
+                    Direction::Forward,
+                )? {
+                    old_ed.push((t, x?.0));
+                }
+            }
+            let stored = Stored {
+                def,
+                info,
+                rules: &rules,
+                corr: set.layout.correspondence,
+            };
+            let mut removed = Vec::new();
+            for (_, row) in &old_main {
+                let plan = match stored.accounts(row) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(Err(e)),
+                };
+                for (side, a) in plan {
+                    let Some(a @ FV::Ref { id, .. }) = a else {
+                        continue;
+                    };
+                    if !accounts.iter().any(|(x, _)| *x == id) {
+                        let data = read_account(w, map, &chart, &rules, id)?;
+                        accounts.push((id, data));
+                    }
+                    let Some(d) = accounts
+                        .iter()
+                        .find(|(x, _)| *x == id)
+                        .and_then(|(_, d)| d.as_ref())
+                    else {
+                        return Ok(Err(refuse_write(
+                            "счёт записи, которая снимается, не найден в плане счетов",
+                        )));
+                    };
+                    match stored.side(row, side, a, d) {
+                        Ok(s) => removed.push(s),
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+            }
+            for (h, _) in &old_main {
+                w.delete(st.main, *h)?;
+            }
+            for (t, h) in &old_ed {
+                w.delete(*t, *h)?;
+            }
+            let removed_rows: Vec<ibschema::Row> = old_main.into_iter().map(|(_, r)| r).collect();
             let mut main_rows = Vec::new();
             let mut ed_rows = Vec::new();
             let mut sides = Vec::new();
@@ -1699,29 +1924,37 @@ pub(crate) fn store(
                             _ => {}
                         }
                     }
-                    let values: Result<Vec<FV>, HostError> = d
-                        .kinds
-                        .iter()
-                        .map(|(kind, only)| {
-                            if *only {
-                                return Ok(FV::Null);
-                            }
-                            let entries = p
-                                .ext
-                                .get(side_index(*side))
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]);
-                            let value = entries
-                                .iter()
-                                .find(|(k, _, _)| k == kind)
-                                .map(|(_, v, _)| v.clone())
-                                .unwrap_or(Value::Undefined);
-                            crate::values::field::to_field(app, recorder_def, &value)
-                        })
-                        .collect::<Result<_, HostError>>();
-                    let values = match values {
-                        Ok(v) => v,
-                        Err(e) => return Ok(Err(e)),
+                    let of_kinds = |all: bool| -> Result<Vec<FV>, HostError> {
+                        d.kinds
+                            .iter()
+                            .map(|(kind, only)| {
+                                if *only && !all {
+                                    return Ok(FV::Null);
+                                }
+                                let entries = p
+                                    .ext
+                                    .get(side_index(*side))
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let value = entries
+                                    .iter()
+                                    .find(|(k, _, _)| k == kind)
+                                    .map(|(_, v, _)| v.clone())
+                                    .unwrap_or(Value::Undefined);
+                                crate::values::field::to_field(app, recorder_def, &value)
+                            })
+                            .collect::<Result<_, HostError>>()
+                    };
+                    let (values, turnover_values) = match (of_kinds(false), of_kinds(true)) {
+                        (Ok(v), Ok(t)) => (v, t),
+                        (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+                    };
+                    let period = match info
+                        .field_by_std(StdField::Period)
+                        .and_then(|f| row.get(usize::from(f.0)))
+                    {
+                        Some(FV::Date(d)) => *d,
+                        _ => return Ok(Err(refuse_write("пустой период записи"))),
                     };
                     sides.push((
                         d.kinds.len(),
@@ -1730,6 +1963,9 @@ pub(crate) fn store(
                             dims,
                             values,
                             res,
+                            period,
+                            debit: *side == Side::Dt,
+                            turnover_values,
                         },
                     ));
                 }
@@ -1744,13 +1980,26 @@ pub(crate) fn store(
             for (t, row) in &ed_rows {
                 w.insert(*t, row)?;
             }
-            Ok(Ok(sides))
+            Ok(Ok((removed, removed_rows, sides, main_rows)))
         },
     );
-    let sides = written.map_err(|e| e.call_error(ex))??;
+    let (removed, removed_rows, sides, main_rows) = written.map_err(|e| e.call_error(ex))??;
     let plan = txn
         .with_write(&**app, |w| {
-            Ok(crate::totals::plan_accounting(app, &*w, def, &sides))
+            Ok(crate::totals::plan_accounting(
+                app,
+                &*w,
+                def,
+                st.main,
+                crate::totals::AccMovements {
+                    sides: &removed,
+                    records: &removed_rows,
+                },
+                crate::totals::AccMovements {
+                    sides: &sides,
+                    records: &main_rows,
+                },
+            ))
         })
         .map_err(|e| e.call_error(ex))??;
     crate::totals::apply(txn, app, &plan).map_err(|e| e.call_error(ex))?;
@@ -1783,6 +2032,77 @@ fn write_manager(ex: &mut Execution, set: &AccSet, args: &[Arg]) -> CallResult<(
     Ok(())
 }
 
+pub(crate) fn has_records(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    txn: &Rc<crate::txn::CallTxn>,
+    reg: ObjId,
+    r: RefValue,
+) -> CallResult<bool> {
+    use ibschema::names::StdField;
+    use ibschema::storage::IndexId;
+    use ibschema::store::Direction;
+    use std::ops::Bound;
+    let model = app.model();
+    let def = model.obj(reg);
+    let st = model
+        .storage_of(reg)
+        .ok_or_else(|| internal("the register has no storage"))?;
+    let map = app.store().storage();
+    let info = map
+        .try_table(st.main)
+        .ok_or_else(|| internal("no main table of the register"))?;
+    let recorder_def = def
+        .fields
+        .iter()
+        .find(|f| f.std == Some(StdAttr::Recorder))
+        .ok_or_else(|| internal("a register without a recorder"))?;
+    let recorder_field = info
+        .field_by_std(StdField::Recorder)
+        .ok_or_else(|| internal("a register without a recorder"))?;
+    let by_recorder = info
+        .indexes
+        .iter()
+        .position(|ix| ix.unique && ix.prefix == 0 && ix.fields.first() == Some(&recorder_field))
+        .and_then(|p| u16::try_from(p).ok())
+        .map(IndexId::Named)
+        .ok_or_else(|| refuse_write("нет уникального индекса регистратора"))?;
+    let key = vec![crate::values::field::to_field(
+        app,
+        recorder_def,
+        &crate::values::refs::ref_value(app, r)?,
+    )?];
+    let mut view = txn.view(&**app).map_err(|e| e.call_error(ex))?;
+    let found = view
+        .txn()
+        .range(
+            st.main,
+            by_recorder,
+            Bound::Included(key.as_slice()),
+            Bound::Included(key.as_slice()),
+            Direction::Forward,
+        )
+        .and_then(|mut rows| rows.next().transpose().map(|r| r.is_some()));
+    found.map_err(|e| crate::read::store_error(&e).into())
+}
+
+pub(crate) fn remove_records(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    txn: &Rc<crate::txn::CallTxn>,
+    reg: ObjId,
+    r: RefValue,
+) -> CallResult<()> {
+    if !has_records(ex, app, txn, reg, r)? {
+        return Ok(());
+    }
+    let recorder = crate::values::refs::ref_value(app, r)?;
+    let v = AccSet::create(ex, app, reg, None, Rc::new(Cell::new(false)))?;
+    let set = of(&v).ok_or_else(|| internal("an accounting set"))?;
+    *set.filter.item.value.borrow_mut() = recorder;
+    store(ex, app, txn, set, r, true)
+}
+
 pub(crate) fn of(v: &Value) -> Option<&AccSet> {
     v.as_object()?.as_any().downcast_ref::<AccSet>()
 }
@@ -1800,10 +2120,7 @@ impl AccSet {
         self.state.selected.get()
     }
 
-    pub(crate) fn begin_posting(&self, r: RefValue, repost: bool) -> CallResult<()> {
-        if repost {
-            return Err(refuse_write("перепроведение (срез A4)").into());
-        }
+    pub(crate) fn begin_posting(&self, r: RefValue) -> CallResult<()> {
         if self.state.done.get() {
             return Err(refuse_write("набор после записи не наблюдён").into());
         }

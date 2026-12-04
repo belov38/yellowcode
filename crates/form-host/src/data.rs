@@ -250,7 +250,7 @@ impl FormColl {
     pub(crate) fn row(&self, i: usize) -> Option<Rc<FormRow>> {
         self.rows.borrow().get(i).cloned()
     }
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         let old = std::mem::take(&mut *self.rows.borrow_mut());
         drop(old);
     }

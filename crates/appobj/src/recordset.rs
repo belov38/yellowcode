@@ -507,6 +507,17 @@ pub(crate) fn movements_set(
         return Err(internal("a record set").into());
     };
     rs.core.movements.set(true);
+    fix_recorder(ex, &set, recorder)?;
+    Ok(set)
+}
+
+pub(crate) fn fix_recorder(ex: &mut Execution, set: &Value, recorder: Value) -> CallResult<()> {
+    let Some(rs) = set
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<RecordSet>())
+    else {
+        return Err(internal("a record set").into());
+    };
     let filter = rs.filter(ex)?;
     let cols = rs.core.cols()?;
     let item = filter
@@ -518,7 +529,37 @@ pub(crate) fn movements_set(
         })
         .ok_or_else(|| internal("the filter by the recorder"))?;
     item.fix(recorder);
-    Ok(set)
+    Ok(())
+}
+
+pub(crate) fn movements_flags(v: &Value) -> Option<(ObjId, bool, bool, bool)> {
+    let rs = v.as_object()?.as_any().downcast_ref::<RecordSet>()?;
+    Some((
+        rs.core.obj,
+        rs.core.write_flag.get(),
+        rs.core.modified.get(),
+        !rs.records().is_empty(),
+    ))
+}
+
+pub(crate) fn movements_written(v: &Value) {
+    if let Some(rs) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<RecordSet>())
+    {
+        rs.core.write_flag.set(false);
+        rs.core.modified.set(false);
+    }
+}
+
+pub(crate) fn remove_by_recorder(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+    recorder: Value,
+) -> CallResult<()> {
+    let set = movements_set(ex, app, obj, recorder)?;
+    write_set(ex, &set, true)
 }
 
 pub(crate) fn write_set(ex: &mut Execution, set: &Value, replace: bool) -> CallResult<()> {

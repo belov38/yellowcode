@@ -75,6 +75,9 @@ impl HostObject for CollMgr {
     fn session_transfer_supported(&self) -> bool {
         true
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(
         &self,
         _: &mut dyn bsl_vm::RetainedMemory,

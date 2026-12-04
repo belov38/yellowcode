@@ -22,6 +22,35 @@ pub struct Answers {
     pub queue: Vec<String>,
     pub by_text: Vec<(String, String)>,
     pub unanswered: Unanswered,
+    pub files: FileDialogs,
+    pub profile: ClientProfile,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum FileDialogs {
+    #[default]
+    Unsupported,
+    Refused,
+    Chosen(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientProfile {
+    pub path_separator: String,
+    pub file_extension: bool,
+    pub crypto_extension: bool,
+    pub crypto_provider: bool,
+}
+
+impl Default for ClientProfile {
+    fn default() -> ClientProfile {
+        ClientProfile {
+            path_separator: "\\".to_string(),
+            file_extension: true,
+            crypto_extension: true,
+            crypto_provider: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,7 +271,6 @@ const IMPOSSIBLE: &[&str] = &[
 
 const IMPOSSIBLE_TYPES: &[&str] = &[
     "COMОбъект",
-    "ДиалогВыбораФайла",
     "МенеджерКриптографии",
     "ОписаниеПередаваемогоФайла",
 ];

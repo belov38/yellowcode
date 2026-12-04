@@ -474,6 +474,7 @@ fn flag(n: Node, name: &str) -> Option<bool> {
 fn given(n: Node) -> Given {
     let choice = lf_child(n, "inputData")
         .and_then(|d| lf_child(d, "valList"))
+        .or_else(|| lf_child(n, "radioData").and_then(|d| lf_child(d, "valList")))
         .and_then(|l| match xml::typed_value(l, Some(&list_type())) {
             Ok(Value::ValueList(v)) => Some(v),
             _ => None,
@@ -576,6 +577,7 @@ pub(super) fn elchs_of(root: Node) -> Vec<ElemChange> {
 pub(super) struct Items {
     pub(super) list: Vec<FormItem>,
     journal: Vec<(i64, ItemProp)>,
+    multiple: Vec<(String, String)>,
 }
 
 const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
@@ -594,6 +596,7 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         return Err(format!("the root is <{}>", root.tag_name().name()));
     }
     let mut list = Vec::new();
+    let mut multiple = Vec::new();
     for n in root.descendants() {
         if !(n.is_element()
             && n.tag_name().namespace() == Some(NS_LF)
@@ -629,6 +632,12 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
                 break;
             }
         }
+        if let Some(c) = lf_child(n, "inputData")
+            .and_then(|d| lf_child(d, "multipleValueDataPathName"))
+            .and_then(|c| c.text())
+        {
+            multiple.push((name.to_string(), c.to_string()));
+        }
         let mut item = FormItem::new(id, name.to_string(), local(&n).to_string());
         item.parent = parent;
         item.predefined = predefined;
@@ -644,7 +653,17 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     Ok(Items {
         list,
         journal: Vec::new(),
+        multiple,
     })
+}
+
+impl Items {
+    pub(super) fn multiple_values(&self, item: &str) -> Option<&str> {
+        self.multiple
+            .iter()
+            .find(|(i, _)| i == item)
+            .map(|(_, c)| c.as_str())
+    }
 }
 
 fn apply_given(item: &mut FormItem, g: &Given) {

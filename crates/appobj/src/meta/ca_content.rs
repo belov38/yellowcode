@@ -13,13 +13,25 @@ use std::any::Any;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const OBSERVED: [ObjKind; 5] = [
-    ObjKind::Catalog,
-    ObjKind::Document,
-    ObjKind::Constant,
-    ObjKind::InformationRegister,
-    ObjKind::AccumulationRegister,
-];
+fn member(kind: ObjKind, separator: bool) -> bool {
+    match kind {
+        ObjKind::Catalog
+        | ObjKind::Document
+        | ObjKind::ChartOfCharacteristicTypes
+        | ObjKind::ChartOfAccounts
+        | ObjKind::ChartOfCalculationTypes
+        | ObjKind::ExchangePlan
+        | ObjKind::InformationRegister
+        | ObjKind::AccumulationRegister
+        | ObjKind::AccountingRegister
+        | ObjKind::CalculationRegister
+        | ObjKind::BusinessProcess
+        | ObjKind::Task => true,
+        ObjKind::Constant => separator,
+        ObjKind::Sequence | ObjKind::DocumentJournal => !separator,
+        ObjKind::Enum | ObjKind::DataProcessor | ObjKind::Report => false,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Item {
@@ -61,12 +73,12 @@ pub(super) fn content(cx: &Arc<MdCtx>, at: usize) -> CallResult<Value> {
     let Some(ca) = model.config.objects.get(at) else {
         return Err(not_implemented("Состав").into());
     };
+    let separator =
+        matches!(ca.prop("DataSeparation"), Some(md_model::Value::Text(t)) if t == "Separate");
     let mut items = Vec::new();
-    let mut other_kinds = false;
     for (i, def) in model.objects.iter().enumerate() {
         let Ok(id) = u32::try_from(i) else { break };
-        if !OBSERVED.contains(&def.kind) {
-            other_kinds = true;
+        if !member(def.kind, separator) {
             continue;
         }
         let Some(md) = cx
@@ -77,16 +89,26 @@ pub(super) fn content(cx: &Arc<MdCtx>, at: usize) -> CallResult<Value> {
             continue;
         };
         let (usage, conditional) = usage_of(ca, &format!("{}.{}", md.kind.as_str(), md.name));
-        items.push(Item {
-            obj: ObjId(id),
-            usage,
-            conditional,
-        });
+        items.push((
+            md.id,
+            Item {
+                obj: ObjId(id),
+                usage,
+                conditional,
+            },
+        ));
     }
+    items.sort_by_key(|(guid, _)| *guid);
+    let jobs = separator
+        && model
+            .config
+            .objects
+            .iter()
+            .any(|o| o.kind == md_model::MdKind::ScheduledJob);
     Ok(Value::Object(Rc::new(Content {
         cx: cx.clone(),
-        items,
-        other_kinds,
+        items: items.into_iter().map(|(_, item)| item).collect(),
+        jobs,
         ty,
         item_ty,
     })))
@@ -95,7 +117,7 @@ pub(super) fn content(cx: &Arc<MdCtx>, at: usize) -> CallResult<Value> {
 struct Content {
     cx: Arc<MdCtx>,
     items: Vec<Item>,
-    other_kinds: bool,
+    jobs: bool,
     ty: TypeIdx,
     item_ty: TypeIdx,
 }
@@ -138,9 +160,6 @@ impl Content {
                 }
             }
         };
-        if !OBSERVED.contains(&model.obj(obj).kind) {
-            return Err(Self::refuse("вид объекта").into());
-        }
         Ok(self.items.iter().find(|i| i.obj == obj).copied())
     }
 
@@ -155,8 +174,8 @@ impl Content {
     fn call_method(&self, ex: &mut Execution, ru: &str, args: &[Arg]) -> CallResult<Value> {
         match fold(ru).as_str() {
             "количество" => {
-                if self.other_kinds {
-                    return Err(Self::refuse("Количество: вид объекта").into());
+                if self.jobs {
+                    return Err(Self::refuse("Количество: регламентные задания разделителя").into());
                 }
                 Ok(Value::from(
                     i64::try_from(self.items.len()).unwrap_or(i64::MAX),
@@ -219,10 +238,20 @@ impl HostObject for Content {
         })
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {
-        Some(self.items.len())
+        Some(if self.jobs {
+            self.items.len().max(1)
+        } else {
+            self.items.len()
+        })
     }
-    fn iter_get(&self, _: &mut Execution, _: usize) -> CallResult<Value> {
-        Err(Self::refuse("обход").into())
+    fn iter_get(&self, _: &mut Execution, at: usize) -> CallResult<Value> {
+        if self.jobs {
+            return Err(Self::refuse("обход: регламентные задания разделителя").into());
+        }
+        self.items
+            .get(at)
+            .map(|item| self.item_value(*item))
+            .ok_or_else(|| Self::refuse("обход").into())
     }
 }
 

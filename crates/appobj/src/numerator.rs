@@ -144,6 +144,7 @@ pub(crate) struct SeriesKey {
     pub obj: ObjId,
     pub owner: RefId,
     pub parent: RefId,
+    pub period: Option<ibschema::DateTime>,
 }
 
 pub(crate) fn trimmed(code: &str) -> &str {

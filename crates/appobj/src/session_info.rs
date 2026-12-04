@@ -27,6 +27,10 @@ impl HostObject for SessionInfo {
             Some("SessionStarted") => session_started(ex),
             Some("SessionNumber" | "ConnectionNumber") => number(ex, &mut []),
             Some("ComputerName") if self.app == AppKind::HttpService => Ok(Value::from("")),
+            Some("User") if call_ctx(ex).is_some_and(|c| c.sess.user().no_users) => {
+                let users = ex.global_property("ПользователиИнформационнойБазы")?;
+                Ok(ex.call_method(&users, "ТекущийПользователь", &mut [], true)?)
+            }
             Some("ApplicationName") => match self.app {
                 AppKind::HttpService => Ok(Value::from("HTTPServiceConnection")),
                 AppKind::BackgroundJob => Ok(Value::from("BackgroundJob")),
@@ -195,6 +199,28 @@ pub(crate) fn register(app: &Application, reg: &mut Registry) {
     let Some(ty) = catalog().find_type("InfoBaseSession") else {
         return;
     };
+    let app_ref = app.me();
+    reg.global_fn(
+        "ПолучитьСеансыИнформационнойБазы",
+        "GetInfoBaseSessions",
+        Arc::new(move |ex, _| {
+            let privileged = ex.effective_flags().privileged;
+            let ctx = call_ctx(ex).ok_or_else(outside_call)?;
+            let kind = ctx.sess.app();
+            if !ctx.sess.user().no_users && !privileged {
+                return Err(
+                    refused("ПолучитьСеансыИнформационнойБазы", "сеанс с пользователями").into(),
+                );
+            }
+            if app_ref.upgrade().is_none_or(|a| a.live_sessions() != 1) {
+                return Err(
+                    refused("ПолучитьСеансыИнформационнойБазы", "другие сеансы процесса").into(),
+                );
+            }
+            let current = Value::Object(Rc::new(SessionInfo { ty, app: kind }));
+            Ok(bsl_stdlib::new_array(vec![current]))
+        }),
+    );
     reg.global_fn(
         "ПолучитьТекущийСеансИнформационнойБазы",
         "GetCurrentInfoBaseSession",

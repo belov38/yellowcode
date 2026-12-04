@@ -16,6 +16,7 @@ pub(crate) struct AutoItem {
     pub search: bool,
     pub untitled: bool,
     pub hidden: bool,
+    pub compact: bool,
 }
 
 const BASED_ON_GROUPS: &str = "0:dc2ade0f-383e-4c78-85f2-c0dabc0e2dc0";
@@ -243,6 +244,174 @@ fn commands(items: &mut [AutoItem], main: Main) {
     }
 }
 
+pub(crate) const FORMATTED_DOCUMENT_GROUPS: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
+
+type FormattedCommand = (
+    Option<(&'static str, &'static str)>,
+    &'static str,
+    &'static str,
+);
+
+const FORMATTED_DOCUMENT_COMMANDS: &[FormattedCommand] = &[
+    (
+        Some(("Редактирование", "Редактирование")),
+        "ВырезатьВБуферОбмена",
+        "83670388-2e45-439e-9968-587eca6c7f8d",
+    ),
+    (
+        Some(("Редактирование", "Редактирование")),
+        "КопироватьВБуферОбмена",
+        "7a294bdc-b86b-4b73-abc4-df9c811f61ef",
+    ),
+    (
+        Some(("Редактирование", "Редактирование")),
+        "ВставитьИзБуфераОбмена",
+        "905692d2-c3e7-4433-8f10-8d2ce35f652b",
+    ),
+    (
+        Some(("Редактирование", "Редактирование")),
+        "НайтиВезде",
+        "6e2f7ea0-a346-4c78-96d9-a0f512000910",
+    ),
+    (None, "Отменить", "f5814962-2bef-43dd-b633-a193d4b0970e"),
+    (None, "Вернуть", "6f1ea963-0807-4de8-b544-b5666f500b05"),
+    (
+        Some(("Шрифт", "Шрифт")),
+        "Шрифт1",
+        "a8f6b59e-b712-4d3e-a974-55a3be4eb295",
+    ),
+    (
+        Some(("Шрифт", "Шрифт")),
+        "УвеличитьРазмерШрифта",
+        "0bdc43a3-79f0-48d6-bce4-1142542e1a59",
+    ),
+    (
+        Some(("Шрифт", "Шрифт")),
+        "УменьшитьРазмерШрифта",
+        "ec647dcc-2be7-486c-9046-d8b371f9909e",
+    ),
+    (
+        Some(("АтрибутыШрифта", "Атрибуты шрифта")),
+        "Полужирный",
+        "f20eefc2-f819-4ab1-be67-87b3ca2e26e6",
+    ),
+    (
+        Some(("АтрибутыШрифта", "Атрибуты шрифта")),
+        "Наклонный",
+        "a8631f01-318a-4da2-80a9-9075c7524463",
+    ),
+    (
+        Some(("АтрибутыШрифта", "Атрибуты шрифта")),
+        "Подчеркивание",
+        "85bd789b-0047-46f9-9b2e-845907fc1b1d",
+    ),
+    (
+        Some(("АтрибутыШрифта", "Атрибуты шрифта")),
+        "Зачеркивание",
+        "db1cd9b3-bdf4-43f5-abd6-c2e4bd85d709",
+    ),
+    (
+        Some(("Цвета", "Цвета")),
+        "ЦветФона",
+        "17724105-6e59-4d52-8a42-cf0fb4838037",
+    ),
+    (
+        Some(("Цвета", "Цвета")),
+        "ЦветТекста",
+        "71007f7d-1995-44aa-9125-9926e70a35b5",
+    ),
+    (
+        Some(("Вставить", "Вставить")),
+        "Гиперссылка",
+        "6d83186a-5838-40a5-95e7-8990193adf0a",
+    ),
+    (
+        Some(("Вставить", "Вставить")),
+        "Картинка",
+        "9d8a3915-de52-4227-91cd-2fce22e09972",
+    ),
+    (
+        Some(("Вставить", "Вставить")),
+        "Символ",
+        "871100d5-049d-4b22-a46a-fabf54bd64c3",
+    ),
+    (
+        Some(("Списки", "Списки")),
+        "МаркированныйСписок",
+        "a0033f06-56f7-4855-b901-7ac66fe1bb99",
+    ),
+    (
+        Some(("Списки", "Списки")),
+        "НумерованныйСписок",
+        "2b5d0007-b74c-4786-a904-37e64bda8414",
+    ),
+    (
+        Some(("Выравнивание", "Выравнивание")),
+        "ВыровнятьВлево",
+        "87ecfbdd-8e2b-4ba2-a315-0897020f382f",
+    ),
+    (
+        Some(("Выравнивание", "Выравнивание")),
+        "ВыровнятьПоЦентру",
+        "ab0ebc39-68ee-4034-b2f4-43eee55bd651",
+    ),
+    (
+        Some(("Выравнивание", "Выравнивание")),
+        "ВыровнятьВправо",
+        "e428af27-c4f7-4577-b80e-95a79f94322d",
+    ),
+    (
+        Some(("Выравнивание", "Выравнивание")),
+        "ВыровнятьПоШирине",
+        "56ae90b6-588f-406e-919c-cc5cc7f86297",
+    ),
+    (
+        Some(("Отступ", "Отступ")),
+        "УвеличитьОтступ",
+        "d0a4d953-115b-4059-a6cb-6e67f903a4f3",
+    ),
+    (
+        Some(("Отступ", "Отступ")),
+        "УменьшитьОтступ",
+        "39f6b9f1-7aa1-4a03-a01b-e127d51bc228",
+    ),
+    (
+        None,
+        "МеждустрочныйИнтервал",
+        "408f351e-0536-46be-8916-a891db9bfbe6",
+    ),
+];
+
+pub(crate) fn formatted_document_command(uuid: &str) -> Option<&'static str> {
+    FORMATTED_DOCUMENT_COMMANDS
+        .iter()
+        .find(|(_, _, u)| *u == uuid)
+        .map(|(_, name, _)| *name)
+}
+
+pub(crate) fn formatted_document_bar(field: &str, field_id: i32) -> Vec<AutoItem> {
+    let mut out: Vec<AutoItem> = Vec::new();
+    for (group, cmd, uuid) in FORMATTED_DOCUMENT_COMMANDS {
+        let mut b = AutoItem::button(format!("{field}{cmd}"), "");
+        b.command = Some(format!("{field_id}:{uuid}"));
+        match group {
+            None => out.push(b),
+            Some((name, title)) => {
+                let name = format!("{field}{name}");
+                match out.last_mut().filter(|g| g.name == name) {
+                    Some(g) => g.children.push(b),
+                    None => {
+                        let mut g = AutoItem::group(name, "ButtonGroup", title, vec![b]);
+                        g.compact = true;
+                        out.push(g);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 impl AutoItem {
     pub(crate) fn button(name: String, title: &str) -> AutoItem {
         AutoItem {
@@ -260,6 +429,7 @@ impl AutoItem {
             search: false,
             untitled: false,
             hidden: false,
+            compact: false,
         }
     }
     pub(crate) fn group(
@@ -283,6 +453,7 @@ impl AutoItem {
             search: false,
             untitled: false,
             hidden: false,
+            compact: false,
         }
     }
     fn hidden(name: String) -> AutoItem {

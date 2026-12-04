@@ -1,6 +1,7 @@
 pub(crate) mod autoitems;
 mod call;
 mod choice;
+mod cmi;
 mod created;
 pub mod descr;
 mod dlist;

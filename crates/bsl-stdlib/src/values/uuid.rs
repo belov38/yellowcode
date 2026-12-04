@@ -33,6 +33,9 @@ impl HostObject for Uuid {
         out.reserve(16)?;
         Ok(Some(Box::new(SessionUuid(self.bytes))))
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(&self, _: &mut dyn bsl_vm::RetainedMemory) -> Result<bool, Exception> {
         Ok(true)
     }

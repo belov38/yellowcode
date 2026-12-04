@@ -494,6 +494,11 @@ pub(super) const EVENTS: &[(&str, &str, &str)] = &[
         "ОбработкаНавигационнойСсылки",
     ),
     (
+        "e6e68c5f-dc83-43c1-b6ca-438be00b77c1",
+        "MultipleValueOpening",
+        "ОткрытиеМножественногоЗначения",
+    ),
+    (
         "e73d6384-49d2-4885-a752-a674d6ff7742",
         "FillCheckProcessingAtServer",
         "ОбработкаПроверкиЗаполненияНаСервере",

@@ -158,6 +158,9 @@ impl HostObject for TypeDescription {
             self.session_copy().map_err(|_| out.memory_error())?,
         ))))
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(
         &self,
         visit: &mut dyn bsl_vm::RetainedMemory,

@@ -2,7 +2,8 @@ use crate::spec::{self, Init, Spec};
 use bsl_prim::Str;
 use bsl_stdlib::bind::{arg_i64, arg_value, msg, type_mismatch};
 use bsl_vm::{
-    Arg, CallResult, Execution, HostError, HostObject, MemberId, ObjRef, TypeId, TypeIdx, Value,
+    Arg, CallError, CallResult, Execution, HostError, HostObject, MemberId, ObjRef, TypeId,
+    TypeIdx, Value,
 };
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -534,6 +535,23 @@ impl HostObject for Node {
         if self.spec.items.is_none() {
             return Err(HostError::key(msg::INDEX_OFFBOUND).raw().into());
         }
+        if let Value::String(name) = key
+            && self.spec.id == "DataCompositionSettingsVariants"
+        {
+            let want = bsl_prim::fold_name(&name.to_string_lossy());
+            return self
+                .items()
+                .into_iter()
+                .find(|it| {
+                    node_of(it).and_then(|n| n.get_prop("Name")).is_some_and(
+                        |v| matches!(&v, Value::String(s) if bsl_prim::fold_name(&s.to_string_lossy()) == want),
+                    )
+                })
+                .ok_or_else(|| {
+                    HostError::not_implemented(type_name(self.ty), "[Имя]: нет варианта с таким именем")
+                        .into()
+                });
+        }
         let i = self.index_arg(ex, Some(&Arg::Val(key.clone())))?;
         self.items
             .borrow()
@@ -639,6 +657,10 @@ const COMPOSER: &str = "КомпоновщикНастроекКомпоновк
 const LOADED: &str = "#loaded";
 const SOURCE_PROP: &str = "#source";
 const PARAM_VALUES: &str = "DataCompositionParameterValueCollection";
+const WRONG_SOURCE: (&str, &str) = (
+    "Неправильные параметры источника доступных настроек",
+    "Wrong parameters of available settings source",
+);
 const PROPERTY_TYPE_MISMATCH: &str = "core85:IDS_PROPERTY_TYPE_MISMATCH";
 const PARAM_NOT_FOUND: (&str, &str) = (
     "Параметр с указанным именем не найден",
@@ -667,7 +689,20 @@ fn prop_names(t: TypeIdx, m: MemberId) -> (&'static str, &'static str) {
 }
 
 pub(crate) fn construct_source(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let schema = arg_value(ex, args.first())?;
+    let mut schema = arg_value(ex, args.first())?;
+    if matches!(schema, Value::Undefined) {
+        return Err(HostError::text(WRONG_SOURCE.0, WRONG_SOURCE.1).into());
+    }
+    if let Value::String(s) = &schema
+        && s.to_string_lossy().starts_with("e1cib/tempstorage/")
+    {
+        schema = ex
+            .call_global(
+                "ПолучитьИзВременногоХранилища",
+                &mut [Arg::Val(schema.clone())],
+            )
+            .map_err(CallError::Exc)?;
+    }
     if !rc_of(&schema).is_some_and(|n| n.spec.id == "DataCompositionSchema") {
         return Err(HostError::not_implemented(
             "ИсточникДоступныхНастроекКомпоновкиДанных",

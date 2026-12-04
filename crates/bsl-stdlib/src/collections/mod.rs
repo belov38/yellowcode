@@ -220,6 +220,10 @@ fn release_in(values: Vec<Value>, observed: bool) {
                 stack.push(key);
             } else if let Some(boundary) = any.downcast_ref::<crate::values::boundary::Boundary>() {
                 stack.push(boundary.take());
+            } else if let Some(proxy) =
+                any.downcast_ref::<crate::values::internet_proxy::InternetProxy>()
+            {
+                stack.push(proxy.take_bypass());
             }
             if stack.len() > start {
                 if depth < MAX_LEVELS {

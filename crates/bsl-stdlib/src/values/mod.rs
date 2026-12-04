@@ -1,5 +1,6 @@
 mod binary;
 pub(crate) mod boundary;
+pub(crate) mod internet_proxy;
 pub(crate) mod moment;
 pub(crate) mod period;
 pub mod placeholder;
@@ -37,6 +38,7 @@ pub(crate) fn codecs() -> Vec<(TypeIdx, Arc<dyn ValueCodec>)> {
         ),
     ];
     v.extend(period::codecs());
+    v.extend(internet_proxy::codec());
     v
 }
 
@@ -60,6 +62,7 @@ pub(crate) fn register(reg: &mut Registry) {
     boundary::register(reg);
     moment::register(reg);
     random::register(reg);
+    internet_proxy::register(reg);
     range::register(reg);
 }
 

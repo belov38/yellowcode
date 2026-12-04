@@ -110,6 +110,18 @@ pub(crate) fn text_arg(
     Ok(arg_str(ex, a)?.units().to_vec())
 }
 
+pub(crate) fn read_document_file(ex: &mut Execution, path: &str) -> CallResult<Vec<u8>> {
+    if path.is_empty() {
+        fs(ex, path)?;
+        return Err(fs_error(bsl_vm::FsError {
+            kind: bsl_vm::FsErrorKind::DirNotFound,
+            path: String::new(),
+        })
+        .into());
+    }
+    read_file(ex, path)
+}
+
 pub(crate) fn read_file(ex: &mut Execution, path: &str) -> CallResult<Vec<u8>> {
     let f = fs(ex, path)?;
     if let Some(st) = f.get().stat(path).map_err(fs_error)? {

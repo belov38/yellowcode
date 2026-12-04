@@ -142,6 +142,10 @@ const ITEM_EVENTS: &[(&str, &str)] = &[
         "e73d6384-49d2-4885-a752-a674d6ff7742",
     ),
     ("InsideDragCheck", "42e99a57-7fb6-4457-a5c9-7087fb362737"),
+    (
+        "MultipleValueOpening",
+        "e6e68c5f-dc83-43c1-b6ca-438be00b77c1",
+    ),
     ("MultipleValuesAdd", "9d59f117-9183-4044-be98-829c9cd48754"),
     (
         "MultipleValuesDelete",
@@ -489,8 +493,11 @@ struct Ctx<'a> {
     xml: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     generated: bool,
     lists: Vec<(String, String)>,
+    own_query: Vec<String>,
+    radio: std::collections::HashMap<String, String>,
     user_hidden: std::collections::BTreeSet<String>,
     manual: &'a ManualColumns,
+    formatted: std::collections::HashMap<String, i32>,
 }
 
 impl Ctx<'_> {
@@ -501,6 +508,21 @@ impl Ctx<'_> {
             .find(|(t, _)| t == tag)
             .map(|(_, v)| v.as_str())
     }
+}
+
+fn formatted_fields(items: &[Item]) -> std::collections::HashMap<String, i32> {
+    fn walk(items: &[Item], out: &mut std::collections::HashMap<String, i32>) {
+        for it in items {
+            if it.kind.xml() == "FormattedDocumentField" {
+                out.insert(it.name.clone(), it.id);
+            }
+            walk(&it.children, out);
+            walk(&it.parts, out);
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    walk(items, &mut out);
+    out
 }
 
 fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, String)>> {
@@ -672,6 +694,9 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
         "",
     );
     out.push_str("</lf:predefined>");
+    if a.compact {
+        out.push_str("<lf:buttonsData><lf:repres>Compact</lf:repres></lf:buttonsData>");
+    }
     if a.cmd_groups.is_some() || a.picture.is_some() {
         out.push_str("<lf:subMenuData>");
         match a.picture {
@@ -773,7 +798,28 @@ fn form_prop(text: &str, name: &str) -> Option<String> {
         .map(|t| t.trim().to_string())
 }
 
+fn missing_field(cx: &Ctx, it: &Item) -> bool {
+    let Some(p) = it.props.data_path.as_deref() else {
+        return false;
+    };
+    if p.starts_with('~') {
+        return true;
+    }
+    let Some((list, field)) = p.split_once('.') else {
+        return false;
+    };
+    let field = field.split('.').next().unwrap_or(field);
+    cx.lists.iter().any(|(n, main)| {
+        n == list
+            && !cx.own_query.iter().any(|q| q == list)
+            && super::dlist::main_table(cx.cfg, main).is_ok_and(|t| t.missing(field))
+    })
+}
+
 fn not_made(cx: &Ctx, it: &Item) -> bool {
+    if missing_field(cx, it) {
+        return true;
+    }
     if !matches!(it.kind, ItemKind::Button) {
         return false;
     }
@@ -990,6 +1036,24 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         write_item(out, cx, p);
         out.push_str("</lf:predefined>");
     }
+    if matches!(it.kind, ItemKind::CommandBar)
+        && let Some(field) = cx
+            .prop(&it.name, "CommandSource")
+            .and_then(|s| s.strip_prefix("Item."))
+        && let Some(field_id) = cx.formatted.get(field)
+    {
+        out.push_str("<lf:menuData>");
+        leaf(
+            out,
+            "lf:cmdGroups",
+            &[],
+            &format!("{field_id}:{}", super::autoitems::FORMATTED_DOCUMENT_GROUPS),
+        );
+        out.push_str("</lf:menuData>");
+        for a in super::autoitems::formatted_document_bar(field, *field_id) {
+            write_auto(out, cx, &a);
+        }
+    }
     for c in &it.children {
         write_item(out, cx, c);
     }
@@ -1007,8 +1071,15 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
         leaf(out, "lf:usualData", &a, "");
     }
+    if matches!(it.kind, ItemKind::RadioButtonField)
+        && let Some(list) = cx.radio.get(&it.name)
+    {
+        out.push_str(list);
+    }
     if matches!(it.kind, ItemKind::InputField) && !cx.generated {
-        if cx.prop(&it.name, "ChoiceFoldersAndItems") == Some("Folders") {
+        if let Some(multiple) = multiple_values(cx, &it.name) {
+            out.push_str(&multiple);
+        } else if cx.prop(&it.name, "ChoiceFoldersAndItems") == Some("Folders") {
             out.push_str("<lf:inputData choice=\"Folders\" extendedEditMultipleValues=\"false\" clearEvents=\"true\"/>");
         } else {
             out.push_str(
@@ -1017,6 +1088,94 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         }
     }
     end(out, tag);
+}
+
+fn radio_lists(text: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return out;
+    };
+    let local = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    for f in doc.descendants().filter(|n| local(n, "RadioButtonField")) {
+        let (Some(name), Some(list)) = (
+            f.attribute("name"),
+            f.children().find(|c| local(c, "ChoiceList")),
+        ) else {
+            continue;
+        };
+        let mut values = Vec::new();
+        let observed = list.children().filter(|c| c.is_element()).all(|item| {
+            let own = item
+                .children()
+                .find(|c| local(c, "Presentation"))
+                .is_none_or(|p| !p.has_children());
+            let Some(v) = item.children().find(|c| local(c, "Value")) else {
+                return false;
+            };
+            let empty = v
+                .children()
+                .find(|c| local(c, "Presentation"))
+                .is_none_or(|p| !p.has_children());
+            let r = v.children().find(|c| local(c, "Value")).and_then(|r| {
+                let design = r
+                    .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                    .is_some_and(|t| t.ends_with(":DesignTimeRef"));
+                let t = r.text()?.trim();
+                let (e, value) = t.strip_prefix("Enum.")?.split_once(".EnumValue.")?;
+                design.then(|| (e.to_string(), value.to_string()))
+            });
+            match r {
+                Some(r) if own && empty => {
+                    values.push(r);
+                    true
+                }
+                _ => false,
+            }
+        });
+        if !observed || values.is_empty() {
+            continue;
+        }
+        let mut x = String::from("<lf:radioData><lf:valList><v8:valueType/>");
+        x.push_str(&format!(
+            "<v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",
+            values.len() - 1
+        ));
+        for (k, (e, v)) in values.iter().enumerate() {
+            x.push_str("<v8:item><v8:value xsi:type=\"cfg:EnumRef.");
+            super::xml::escape(e, &mut x);
+            x.push_str("\">");
+            super::xml::escape(v, &mut x);
+            x.push_str(&format!(
+                "</v8:value><v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
+            ));
+        }
+        x.push_str("</lf:valList></lf:radioData>");
+        out.insert(name.to_string(), x);
+    }
+    out
+}
+
+fn multiple_values(cx: &Ctx, name: &str) -> Option<String> {
+    if cx.prop(name, "ExtendedEditMultipleValues") != Some("true") {
+        return None;
+    }
+    let path = cx.prop(name, "MultipleValueDataPath")?;
+    let id = path_ids(cx.descr, path)?.pop()?;
+    let column = path_names(cx.descr, path)?
+        .rsplit('.')
+        .next()?
+        .to_uppercase();
+    let mut out = String::from("<lf:inputData");
+    if cx.prop(name, "MultipleValuesHyperlink") == Some("true") {
+        out.push_str(" multipleValuesHyperlink=\"true\"");
+    }
+    out.push_str(" clearEvents=\"true\"><lf:multipleValueDataPath>");
+    out.push_str(&format!(
+        "<lf:id>{id}</lf:id></lf:multipleValueDataPath><lf:multipleValueDataPathName>"
+    ));
+    escape(&column, &mut out);
+    out.push_str("</lf:multipleValueDataPathName></lf:inputData>");
+    Some(out)
 }
 
 fn write_section_table(out: &mut String, cx: &Ctx, it: &Item, t: &super::autoitems::TableItems) {
@@ -1715,7 +1874,15 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
                 ))
             })
             .collect(),
+        own_query: desc
+            .attributes
+            .iter()
+            .filter(|a| super::dlist::list_attr(text, &a.name).manual_query)
+            .map(|a| a.name.clone())
+            .collect(),
         manual,
+        formatted: formatted_fields(&desc.items),
+        radio: radio_lists(text),
     };
     let mut items = String::new();
     for it in &desc.items {

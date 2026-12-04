@@ -114,9 +114,12 @@ impl TableState {
             retained_value_bytes(&keys)
         });
         ex.reserve(live)?;
-        let Value::String(ref key_names) = keys else {
-            return Err(type_mismatch(1).into());
+        let key_names = match (&keys, args.first()) {
+            (Value::String(s), _) => s.clone(),
+            (Value::Undefined, _) | (_, None | Some(Arg::Omitted)) => Str::new(),
+            _ => return Err(type_mismatch(1).into()),
         };
+        let key_names = &key_names;
         let sums = arg_value_cached(ex, args.get(1), live)?;
         live = live.saturating_add(if matches!(args.get(1), Some(Arg::Val(_))) {
             scalar_clone_bytes(&sums)

@@ -54,6 +54,13 @@ pub(super) fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     }
     let path = arg_str(ex, args.first())?.to_string_lossy();
     let f = fs(ex, &path)?;
+    if path.is_empty() {
+        return Err(fs_error(bsl_vm::FsError {
+            kind: bsl_vm::FsErrorKind::DirNotFound,
+            path: String::new(),
+        })
+        .into());
+    }
     if let Some(st) = f.get().stat(&path).map_err(fs_error)? {
         crate::binary::guard_bytes(ex, st.size)?;
     }

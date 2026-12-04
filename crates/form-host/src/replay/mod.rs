@@ -72,6 +72,7 @@ struct Side<'a> {
     blind: Option<usize>,
     answers: Vec<String>,
     later_questions: Vec<Window>,
+    closing: Option<usize>,
     row_ids: bool,
 }
 
@@ -103,9 +104,14 @@ pub fn replay_over(
         eprintln!("{}: the home page: {e}", s.id);
     }
     out.push(side.line(0, "start", None));
+    let stand = Stand::write(s);
     for (k, a) in s.actions.iter().enumerate() {
         let started = std::time::Instant::now();
         side.answers = s.actions.get(k + 1).map(answers_of).unwrap_or_default();
+        if let Some(f) = side.forms.as_mut() {
+            let chosen = stand.chosen(a, f.path_separator());
+            f.set_files(chosen);
+        }
         let fail = side.act(a).err();
         let mut line = side.line(k as u32 + 1, &a.kind, fail);
         if let Some(o) = line.as_object_mut() {
@@ -123,6 +129,49 @@ pub fn replay_over(
     out
 }
 
+struct Stand {
+    root: Option<std::path::PathBuf>,
+}
+
+impl Stand {
+    fn write(s: &Scenario) -> Stand {
+        if s.stand.is_empty() {
+            return Stand { root: None };
+        }
+        static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir()
+            .join(format!("form-stand-{}-{n}", std::process::id()))
+            .join("stand");
+        match s.write_stand(&root) {
+            Ok(()) => Stand { root: Some(root) },
+            Err(e) => {
+                eprintln!("{}: the stand is not written: {e}", s.id);
+                Stand { root: None }
+            }
+        }
+    }
+
+    fn chosen(&self, a: &Action, sep: &str) -> Option<Vec<String>> {
+        let (root, files) = (self.root.as_ref()?, a.files.as_ref()?);
+        let root = root.to_string_lossy();
+        Some(
+            files
+                .iter()
+                .map(|p| format!("{root}{sep}{}", p.replace('/', sep)))
+                .collect(),
+        )
+    }
+}
+
+impl Drop for Stand {
+    fn drop(&mut self) {
+        if let Some(dir) = self.root.as_ref().and_then(|r| r.parent()) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 fn answers_of(a: &Action) -> Vec<String> {
     match a.kind.as_str() {
         "answer" => match (&a.button, a.index) {
@@ -135,6 +184,19 @@ fn answers_of(a: &Action) -> Vec<String> {
             vec![format!("close_all:{n}"); a.max.unwrap_or(8) as usize]
         }
         _ => Vec::new(),
+    }
+}
+
+fn blocked_form(form: &J) -> J {
+    json!({"blocked": true, "current": null, "enabled": null, "items": [], "modified": null,
+        "name": form["name"].clone(), "readonly": null, "title": form["title"].clone()})
+}
+
+fn block_forms(w: &mut J) {
+    if let Some(J::Array(fs)) = w.get_mut("forms") {
+        for f in fs.iter_mut() {
+            *f = blocked_form(f);
+        }
     }
 }
 
@@ -300,6 +362,7 @@ impl<'a> Side<'a> {
             platform: None,
             blind: None,
             answers: Vec::new(),
+            closing: None,
             later_questions: Vec::new(),
             row_ids: false,
         };
@@ -360,9 +423,7 @@ impl<'a> Side<'a> {
         };
         let mut form = observe::form(&self.r.app, &view, pres.as_ref(), self.row_ids);
         if self.blind == Some(k) {
-            let blocked = json!({"blocked": true, "current": null, "enabled": null, "items": [], "modified": null,
-                "name": form["name"].clone(), "readonly": null, "title": form["title"].clone()});
-            return (vec![blocked], messages_of(&view));
+            return (vec![blocked_form(&form)], messages_of(&view));
         }
         if let Some((f, item)) = &self.focus
             && *f == k
@@ -412,11 +473,24 @@ impl<'a> Side<'a> {
                 .unwrap_or(J::Null),
             _ => J::Null,
         };
+        let question = opened
+            .first()
+            .is_some_and(|w| w.question && w.name == "MessageBox");
+        let under_error = opened.first().is_some_and(|w| w.error.is_some());
+        if question {
+            for w in windows.iter_mut().skip(1) {
+                block_forms(w);
+            }
+        }
         self.opened = opened;
         let main = Window::plain(&self.main.caption, true, false);
         windows.push(self.window_json(&main, &mut messages));
         if !self.home.forms.is_empty() {
-            windows.push(json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false}));
+            let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
+            if question || under_error {
+                block_forms(&mut home);
+            }
+            windows.push(home);
         }
         json!({
             "n": n, "do": kind, "fail": fail, "settled": true, "error": error, "messages": messages,
@@ -461,6 +535,82 @@ impl<'a> Side<'a> {
         format!("{BLIND} ({title})")
     }
 
+    fn show_asked(&mut self, k: usize, before: usize) {
+        let Some(forms) = self.forms.as_ref() else {
+            return;
+        };
+        let events: Vec<(String, String, String, Vec<String>)> = forms
+            .view(k)
+            .map(|v| {
+                v.clients
+                    .iter()
+                    .skip(before)
+                    .flat_map(|c| c.events.iter())
+                    .filter_map(|e| match e {
+                        onec_client::ClientEvent::Dialog {
+                            kind,
+                            text,
+                            title,
+                            buttons,
+                            ..
+                        } if !buttons.is_empty() => {
+                            Some((kind.clone(), text.clone(), title.clone(), buttons.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut asked = Vec::new();
+        for (kind, text, title, buttons) in events {
+            if !self.row_ids && is_choice(&kind) {
+                self.blind = Some(k);
+                continue;
+            }
+            asked.push(asked_window(&kind, &text, &title, &buttons));
+        }
+        if !asked.is_empty() {
+            self.opened.insert(0, asked.remove(0));
+        }
+        self.later_questions = asked;
+    }
+
+    fn user_close(&mut self, at: usize, answers: Vec<String>, all: bool) -> Result<bool, String> {
+        let live = self.opened.get(at).and_then(|w| w.live);
+        let (Some(k), false) = (live, self.row_ids) else {
+            self.close_window(at);
+            return Ok(true);
+        };
+        let Some(forms) = self.forms.as_mut() else {
+            return Err("the session of the client did not start".into());
+        };
+        let before = forms.view(k).map_or(0, |v| v.clients.len());
+        forms.set_answers(answers);
+        let r = forms.close_by_user(k, all);
+        forms.set_answers(Vec::new());
+        let raised = all
+            && r.is_err()
+            && forms.view(k).is_some_and(|v| {
+                v.clients
+                    .last()
+                    .is_some_and(|c| matches!(c.outcome, onec_client::ClientOutcome::Failed { .. }))
+            });
+        if raised {
+            self.close_window(at);
+            return Ok(true);
+        }
+        let closed = r?;
+        let shown = self.opened.len();
+        self.show_asked(k, before);
+        let asked = self.opened.len() > shown;
+        if closed && asked {
+            self.closing = Some(k);
+        } else if closed {
+            self.close_window(at);
+        }
+        Ok(closed)
+    }
+
     fn close_window(&mut self, at: usize) {
         let w = self.opened.remove(at);
         if self.focus.as_ref().is_some_and(|(k, _)| Some(*k) == w.live) {
@@ -499,6 +649,24 @@ impl<'a> Side<'a> {
                 }
                 Ok(())
             }
+            "command" => {
+                if self.blocked() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                let link = a.link.as_deref().ok_or("command without link")?;
+                let forms = self
+                    .forms
+                    .as_mut()
+                    .ok_or("the session of the client did not start")?;
+                forms.set_answers(std::mem::take(&mut self.answers));
+                let r = forms.command_link(link);
+                forms.set_answers(Vec::new());
+                for o in forms.take_adopted() {
+                    let w = self.live_window(o.index);
+                    self.opened.insert(0, w);
+                }
+                r
+            }
             "close" => {
                 if self.under_question() {
                     return Err("the form is blocked by a modal window".into());
@@ -511,11 +679,15 @@ impl<'a> Side<'a> {
                 if errors != at {
                     return Err("the form is blocked by a modal window".into());
                 }
-                self.close_window(at);
-                for _ in 0..errors {
-                    self.close_window(0);
+                if errors > 0 {
+                    self.close_window(at);
+                    for _ in 0..errors {
+                        self.close_window(0);
+                    }
+                    return Ok(());
                 }
-                Ok(())
+                let answers = std::mem::take(&mut self.answers);
+                self.user_close(at, answers, false).map(|_| ())
             }
             "answer" => {
                 if !self.opened.first().is_some_and(|w| w.question) {
@@ -526,6 +698,10 @@ impl<'a> Side<'a> {
                 if !self.later_questions.is_empty() {
                     let next = self.later_questions.remove(0);
                     self.opened.insert(0, next);
+                } else if let Some(k) = self.closing.take()
+                    && let Some(at) = self.opened.iter().position(|w| w.live == Some(k))
+                {
+                    self.close_window(at);
                 }
                 Ok(())
             }
@@ -557,7 +733,14 @@ impl<'a> Side<'a> {
                     if held {
                         at += 1;
                     } else if at < self.opened.len() {
-                        self.close_window(at);
+                        self.user_close(at, answers_of(a), true)?;
+                        if let Some(k) = self.closing.take() {
+                            self.later_questions.clear();
+                            self.opened.retain(|w| !w.question);
+                            if let Some(at) = self.opened.iter().position(|w| w.live == Some(k)) {
+                                self.close_window(at);
+                            }
+                        }
                     }
                 }
                 if at == 0 {
@@ -584,6 +767,7 @@ impl<'a> Side<'a> {
             "clear" => self.change(a, &FieldChange::Clear),
             "check" => self.change(a, &FieldChange::Toggle),
             "activate_item" => self.activate_item(a),
+            "html_click" => self.html_click(a),
             "calendar_next" => self.calendar_field(a),
             "start_choice" if self.under_error() => self.start_choice_under_error(a),
             "start_choice" => self.calendar_field(a),
@@ -591,6 +775,61 @@ impl<'a> Side<'a> {
                 "the action {other} is not implemented in the replica"
             )),
         }
+    }
+
+    fn copy(&mut self, k: usize, name: &str) -> Result<(), String> {
+        let cfg = &self.r.app.model().config;
+        let object = name
+            .split_once('.')
+            .and_then(|(word, rest)| {
+                let kind = appobj::model::ObjKind::from_word(word)?;
+                let n = rest.split('.').next()?;
+                cfg.objects
+                    .iter()
+                    .find(|o| o.kind == kind.md_kind() && o.name == n)
+            })
+            .ok_or_else(|| {
+                format!("the copy of the object of {name} is not implemented in the replica")
+            })?;
+        let alt = format!("urn:form:md:0:{}", object.id);
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let view = forms.view(k).ok_or("the form is closed")?;
+        let field = |want: &str| {
+            view.attributes
+                .iter()
+                .find(|a| a.main)
+                .and_then(|a| match &a.value {
+                    onec_client::AttrValue::Object { fields, .. } => {
+                        fields.iter().find_map(|(f, c)| match c {
+                            onec_client::Cell::Value(v) if f.name.as_deref() == Some(want) => {
+                                Some(v.clone())
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                })
+        };
+        let reference = match field("Ref") {
+            Some(onec_client::Value::Ref(r)) if !r.is_empty() => r,
+            _ => return Err("the copy of a new object is not implemented in the replica".into()),
+        };
+        let mut params = vec![(
+            "ЗначениеКопирования".to_string(),
+            onec_client::Value::Ref(reference),
+        )];
+        if let Some(v @ onec_client::Value::Bool(_)) = field("IsFolder") {
+            params.push(("ЭтоГруппа".to_string(), v));
+        }
+        let w = self.open_target(onec_client::FormTarget::Form(alt), &params)?;
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(())
     }
 
     fn create_based_on(&mut self, k: usize, target: &str) -> Result<(), String> {
@@ -783,43 +1022,7 @@ impl<'a> Side<'a> {
                 let w = self.live_window(o.index);
                 self.opened.insert(0, w);
             }
-            let Some(forms) = self.forms.as_mut() else {
-                return Err("the session of the client did not start".into());
-            };
-            let events: Vec<(String, String, String, Vec<String>)> = forms
-                .view(k)
-                .map(|v| {
-                    v.clients
-                        .iter()
-                        .skip(before)
-                        .flat_map(|c| c.events.iter())
-                        .filter_map(|e| match e {
-                            onec_client::ClientEvent::Dialog {
-                                kind,
-                                text,
-                                title,
-                                buttons,
-                                ..
-                            } if !buttons.is_empty() => {
-                                Some((kind.clone(), text.clone(), title.clone(), buttons.clone()))
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut asked = Vec::new();
-            for (kind, text, title, buttons) in events {
-                if !self.row_ids && is_choice(&kind) {
-                    self.blind = Some(k);
-                    continue;
-                }
-                asked.push(asked_window(&kind, &text, &title, &buttons));
-            }
-            if !asked.is_empty() {
-                self.opened.insert(0, asked.remove(0));
-            }
-            self.later_questions = asked;
+            self.show_asked(k, before);
             return r;
         }
         if let Some((kind, object)) = command
@@ -847,9 +1050,27 @@ impl<'a> Side<'a> {
                 self.close_window(at);
                 Ok(())
             }
-            Some("Close") => {
-                self.close_window(at);
+            Some("Copy") => self.copy(k, &name),
+            Some(c @ ("Post" | "PostAndClose" | "UndoPosting")) => {
+                if !observe::writable(&name)? {
+                    return Err(format!(
+                        "the command {command} of {name} is not a command of a document"
+                    ));
+                }
+                let mode = if c == "UndoPosting" {
+                    "UndoPosting"
+                } else {
+                    "Posting"
+                };
+                forms.write_document(k, mode)?;
+                if c == "PostAndClose" {
+                    self.close_window(at);
+                }
                 Ok(())
+            }
+            Some("Close") => {
+                let answers = std::mem::take(&mut self.answers);
+                self.user_close(at, answers, false).map(|_| ())
             }
             Some("SetDeletionMark") => {
                 if forms.view(k).is_some_and(|v| v.modified) {
@@ -936,13 +1157,22 @@ impl<'a> Side<'a> {
             return Err(format!("the item {item} is not available"));
         }
         let items = it.choice.items();
+        let shown = |v: &onec_client::ListItem| -> String {
+            if !v.presentation.is_empty() {
+                return v.presentation.clone();
+            }
+            match &v.value {
+                onec_client::Value::EnumRef(e) => enum_synonym(self.r, e),
+                _ => String::new(),
+            }
+        };
         let found = match (&a.choice, a.index) {
-            (Some(c), _) => items.iter().find(|v| &v.presentation == c),
+            (Some(c), _) => items.iter().find(|v| &shown(v) == c),
             (None, Some(i)) => items.get(i as usize),
             (None, None) => return Err("a select without choice".into()),
         };
         let value = found.map(|v| v.value.clone()).ok_or_else(|| {
-            let known: Vec<&str> = items.iter().map(|v| v.presentation.as_str()).collect();
+            let known: Vec<String> = items.iter().map(&shown).collect();
             format!("the item {item} has no such variant (variants: {known:?})")
         })?;
         forms.change(k, item, &FieldChange::Value(value))
@@ -964,6 +1194,38 @@ impl<'a> Side<'a> {
             .as_mut()
             .ok_or("the session of the client did not start")?;
         forms.pick(k, item, text, choice)
+    }
+
+    fn html_click(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let item = a.item.as_deref().ok_or("html_click without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let view = forms.view(k).ok_or("the form is closed")?;
+        let it = view
+            .item_states
+            .iter()
+            .find(|i| i.name == item)
+            .ok_or_else(|| format!("no item {item}"))?;
+        if !it.visible || !it.enabled {
+            return Err(format!("the item {item} is not available"));
+        }
+        forms.set_answers(std::mem::take(&mut self.answers));
+        let r = forms.html_click(k, item, a.link.as_deref(), a.index);
+        forms.set_answers(Vec::new());
+        for o in forms.take_adopted() {
+            let w = self.live_window(o.index);
+            self.opened.insert(0, w);
+        }
+        r
     }
 
     fn activate_item(&mut self, a: &Action) -> Result<(), String> {
@@ -1125,6 +1387,29 @@ impl<'a> Side<'a> {
     }
 }
 
+fn enum_synonym(r: &Replica, e: &onec_client::EnumRef) -> String {
+    let cfg = &r.app.model().config;
+    let ty = e.type_name().local();
+    let enum_name = ty.strip_prefix("EnumRef.").unwrap_or(ty);
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == md_model::MdKind::Enum && o.name == enum_name)
+        .and_then(|o| {
+            o.children
+                .iter()
+                .find(|c| c.tag == md_model::ChildTag::EnumValue && c.name == e.name())
+        })
+        .and_then(|v| {
+            v.synonym
+                .0
+                .iter()
+                .find(|(l, _)| l == "ru")
+                .or_else(|| v.synonym.0.first())
+                .map(|(_, t)| t.clone())
+        })
+        .unwrap_or_else(|| e.name().to_string())
+}
+
 pub fn normalize(line: &J, masks: &[J]) -> J {
     let mut o = line.clone();
     let Some(m) = o.as_object_mut() else {
@@ -1144,15 +1429,8 @@ pub fn normalize(line: &J, masks: &[J]) -> J {
     m.insert("fail".into(), J::Bool(failed));
     if let Some(J::Array(ws)) = m.get_mut("windows") {
         for w in ws {
-            let mut title_masked = false;
             if let Some(J::Array(fs)) = w.get_mut("forms") {
                 for f in fs {
-                    let name = f.get("name").and_then(J::as_str).unwrap_or_default();
-                    title_masked |= masks.iter().any(|m| {
-                        m.get("form").and_then(J::as_str) == Some(name)
-                            && m.get("item").is_none_or(J::is_null)
-                            && m.get("field").and_then(J::as_str) == Some("title")
-                    });
                     apply_masks(f, masks);
                     mask_event_log_row(f);
                     if let Some(short) = platform_form_compared(f) {
@@ -1160,12 +1438,28 @@ pub fn normalize(line: &J, masks: &[J]) -> J {
                     }
                 }
             }
-            if title_masked && let Some(c) = w.get_mut("caption") {
-                *c = J::from("*");
-            }
         }
     }
     mask_stand_in(&mut o);
+    o
+}
+
+pub fn compared_line(line: &J) -> J {
+    let mut o = line.clone();
+    if let Some(J::Array(ws)) = o.get_mut("windows") {
+        for w in ws {
+            if let Some(J::Array(fs)) = w.get_mut("forms") {
+                for f in fs {
+                    mask_event_log_row(f);
+                    if f.get("items").is_some()
+                        && let Some(short) = platform_form_compared(f)
+                    {
+                        *f = short;
+                    }
+                }
+            }
+        }
+    }
     o
 }
 

@@ -290,7 +290,7 @@ fn shape(
     let is_used = |en: &str| used.iter().find(|f| f.en == Some(en));
     let rest = |fields: &mut Vec<RowField>, skip: &[&str]| -> Result<(), QueryError> {
         for f in used {
-            if f.en.is_some_and(|e| skip.contains(&e)) {
+            if f.en.is_some_and(|e| skip.contains(&e) || e == "Ref") {
                 continue;
             }
             if f.en.is_some() {
@@ -562,7 +562,19 @@ fn shape(
     if picture {
         fields.push(pic());
     }
-    let first = used.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+    if let Some(r) = is_used("Ref")
+        && let Some(f) = fields.iter_mut().find(|f| f.en == "Ref" && f.service)
+    {
+        f.service = false;
+        f.id = r.id;
+    }
+    let first = used
+        .iter()
+        .map(|f| f.id)
+        .filter(|id| *id != super::dlist::REF_FIELD)
+        .max()
+        .unwrap_or(0)
+        + 1;
     for (id, f) in (first..).zip(fields.iter_mut().filter(|f| f.service)) {
         f.id = id;
     }

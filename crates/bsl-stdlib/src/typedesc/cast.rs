@@ -206,6 +206,7 @@ pub(crate) fn instance_kind(ex: &mut Execution, t: TypeId) -> Option<InstanceKin
         "СтандартныйПериод" => InstanceKind::Constructed("СтандартныйПериод"),
         "Запрос" => InstanceKind::Constructed("Запрос"),
         "ТекстовыйДокумент" => InstanceKind::Constructed("ТекстовыйДокумент"),
+        "Картинка" => InstanceKind::Constructed("Картинка"),
         "ТабличныйДокумент" => InstanceKind::Constructed("ТабличныйДокумент"),
         "ЧтениеXML" => InstanceKind::Constructed("ЧтениеXML"),
         "ЗаписьXML" => InstanceKind::Constructed("ЗаписьXML"),

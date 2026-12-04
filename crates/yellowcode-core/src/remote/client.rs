@@ -2,8 +2,10 @@ mod check;
 mod collections;
 mod dialogs;
 mod event;
+mod files;
 mod form;
 mod host;
+mod html_dom;
 mod items;
 mod names;
 mod notify;
@@ -17,7 +19,7 @@ mod user_message;
 mod values;
 mod windows;
 
-pub use ui::{Answers, StartMode, Unanswered};
+pub use ui::{Answers, FileDialogs, StartMode, Unanswered};
 pub(crate) use ui::{ClientOptions, Coverage, InFormAction, InFormStep};
 
 pub use items::{SelectedRow, Selection};
@@ -157,6 +159,8 @@ pub(crate) struct Types {
     module: TypeId,
     picture: TypeId,
     app: TypeId,
+    dom: TypeId,
+    cmd_params: TypeId,
     items: items::ItemTypes,
     coll: collections::CollTypes,
 }
@@ -176,10 +180,12 @@ pub(crate) struct HostData {
     attr_values: Vec<((usize, usize), String, bsl_vm::Value)>,
     item_values: Vec<((usize, i64), &'static str, bsl_vm::Value)>,
     planners: Vec<((String, usize), String)>,
+    field_doms: html_dom::FieldDoms,
     compiled: Vec<(String, Arc<bsl_compiler::CompiledModule>)>,
     types: Types,
     queue: queue::Queue,
     globals: Vec<String>,
+    clear_rows: Option<String>,
 }
 
 pub(crate) fn host_data(ex: &mut Execution) -> Option<&mut HostData> {
@@ -310,6 +316,7 @@ fn registry() -> (Registry, Types) {
     dialogs::register(&mut reg);
     windows::register(&mut reg);
     ui::register(&mut reg);
+    files::register(&mut reg);
     queue::register(&mut reg);
     let mut app = |ru: &str, en: &str| {
         reg.register_app_type(bsl_vm::AppTypeInfo {
@@ -330,6 +337,8 @@ fn registry() -> (Registry, Types) {
         module: app("ОбщийМодульСервера", "ServerCommonModule"),
         picture: app("КартинкаКлиента", "ClientPicture"),
         app: app("КлиентскоеПриложениеКлиента", "ClientApplicationOfClient"),
+        dom: app("ДокументПоляHTMLКлиента", "ClientHTMLFieldDocument"),
+        cmd_params: app("ПараметрыВыполненияКоманды", "CommandExecuteParameters"),
         items: items::ItemTypes {
             all: app("ЭлементыФормыКлиента", "ClientFormItems"),
             item: app("ЭлементФормыКлиента", "ClientFormItem"),
@@ -437,11 +446,13 @@ pub(crate) struct ClientState {
     client_id: [u8; 16],
     app_title: String,
     planners: Vec<((String, usize), String)>,
+    field_doms: html_dom::FieldDoms,
     clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
     pub(crate) keep_opened: bool,
     detached: Option<FormRun>,
     pub(crate) kept: Vec<Live>,
     owned: Vec<String>,
+    clear_rows: Option<String>,
 }
 
 struct ClientEnv {
@@ -536,6 +547,7 @@ pub(crate) enum Entry<'a> {
         item: &'a str,
         id: i64,
         handler: &'a str,
+        click: Option<usize>,
     },
     Planner {
         item: &'a str,
@@ -545,7 +557,9 @@ pub(crate) enum Entry<'a> {
         command: planner::StandardCommand,
     },
     Start,
+    Close(bool),
     ErrorDisplay(&'a ErrorShown),
+    Command(&'a CommandRun),
 }
 
 pub(crate) struct ErrorShown {
@@ -554,9 +568,141 @@ pub(crate) struct ErrorShown {
     pub(crate) line: u32,
 }
 
+pub(crate) struct CommandRun {
+    pub(crate) module: String,
+    pub(crate) text: String,
+    pub(crate) handler: String,
+    pub(crate) link: String,
+}
+
 const ERROR_HANDLER: &str = "ОбработкаОтображенияОшибки";
 
 const START_HANDLERS: [&str; 2] = ["ПередНачаломРаботыСистемы", "ПриНачалеРаботыСистемы"];
+
+fn compile_command(
+    c: &CommandRun,
+    names: &ClientNames,
+) -> Result<Arc<bsl_compiler::CompiledModule>, (String, Option<u32>)> {
+    let o = CompileOptions {
+        module_name: &c.module,
+        kind: ModuleKind::Command,
+        context: ExecContext::ThinClient,
+        compat: CompatMode::DontUse,
+        catalog: platform_catalog::catalog(),
+        app: names,
+        extension: None,
+    };
+    bsl_compiler::compile(&SourceText::from_module_str(&c.module, &c.text), &o).map_err(|e| {
+        (
+            format!(
+                "the module of the command does not compile: {}",
+                e.render(bsl_compiler::Lang::Ru)
+            ),
+            Some(e.line),
+        )
+    })
+}
+
+fn run_command(
+    ex: &mut Execution,
+    compiled: &Arc<bsl_compiler::CompiledModule>,
+    c: &CommandRun,
+    types: Types,
+) -> Result<bsl_vm::Value, Exception> {
+    let inst = ex.instantiate(compiled, ModuleContext::None)?;
+    let params = inst
+        .module()
+        .method(&c.handler)
+        .map_or(0, |(_, m)| m.params.len());
+    let mut args: Vec<Arg> = vec![
+        Arg::Val(bsl_vm::Value::Undefined),
+        Arg::Val(bsl_vm::Value::Object(Rc::new(CommandParams {
+            ty: types.cmd_params,
+            link: c.link.clone(),
+        }))),
+    ];
+    args.truncate(params);
+    let v = ex.call(&inst, &c.handler, &mut args)?;
+    queue::drain(ex)?;
+    Ok(v)
+}
+
+struct CommandParams {
+    ty: TypeId,
+    link: String,
+}
+
+const COMMAND_PARAMS: &[(&str, &str)] = &[
+    ("Источник", "Source"),
+    ("Уникальность", "Uniqueness"),
+    ("Окно", "Window"),
+    ("НавигационнаяСсылка", "URL"),
+];
+
+impl bsl_vm::HostObject for CommandParams {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<bsl_vm::MemberId>, Exception> {
+        let n = fold_name(name);
+        match COMMAND_PARAMS
+            .iter()
+            .position(|(ru, en)| fold_name(ru) == n || fold_name(en) == n)
+        {
+            Some(i) => Ok(Some(bsl_vm::MemberId(u32::try_from(i).unwrap_or(u32::MAX)))),
+            None => Err(stop(
+                ex,
+                &format!(
+                    "ПараметрыВыполненияКоманды.{name}: not supported on this client (not implemented)"
+                ),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, _: bsl_vm::MemberId) -> Option<bsl_vm::MemberKind> {
+        Some(bsl_vm::MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
+    }
+    fn get(&self, _: &mut Execution, m: bsl_vm::MemberId) -> bsl_vm::CallResult<bsl_vm::Value> {
+        Ok(match m.0 {
+            3 => bsl_vm::Value::from(self.link.as_str()),
+            _ => bsl_vm::Value::Undefined,
+        })
+    }
+    fn set(
+        &self,
+        ex: &mut Execution,
+        _: bsl_vm::MemberId,
+        _: bsl_vm::Value,
+    ) -> bsl_vm::CallResult<()> {
+        Err(bsl_vm::CallError::Exc(stop(
+            ex,
+            "ПараметрыВыполненияКоманды written: not implemented",
+            false,
+        )))
+    }
+    fn call(
+        &self,
+        ex: &mut Execution,
+        _: bsl_vm::MemberId,
+        _: &mut [Arg],
+    ) -> bsl_vm::CallResult<bsl_vm::Value> {
+        Err(bsl_vm::CallError::Exc(stop(
+            ex,
+            "a method of ПараметрыВыполненияКоманды: not implemented",
+            false,
+        )))
+    }
+}
 
 fn compile_application(
     text: &str,
@@ -711,7 +857,9 @@ fn exec_handler(
             (item, handler.to_string())
         }
         Entry::Start => ("", START_HANDLERS.join(", ")),
+        Entry::Close(_) => ("", "ПередЗакрытием".to_string()),
         Entry::ErrorDisplay(_) => ("", ERROR_HANDLER.to_string()),
+        Entry::Command(c) => ("", c.handler.clone()),
     };
     let handler = handler.as_str();
     let event = match entry {
@@ -723,10 +871,9 @@ fn exec_handler(
         | Entry::Open { .. }
         | Entry::Event(_)
         | Entry::Item { .. }
-        | Entry::Planner { .. } => {
-            ClientNames::new(&run, code.exports.clone(), code.app_vars.clone())
-        }
-        Entry::Start | Entry::ErrorDisplay(_) => {
+        | Entry::Planner { .. }
+        | Entry::Close(_) => ClientNames::new(&run, code.exports.clone(), code.app_vars.clone()),
+        Entry::Start | Entry::ErrorDisplay(_) | Entry::Command(_) => {
             ClientNames::application(&run, code.exports.clone(), code.app_vars.clone())
         }
     };
@@ -737,6 +884,7 @@ fn exec_handler(
         .collect();
     let module = names.form_module().to_string();
     let compiled = match (entry, run.client_module(), &code.app_text) {
+        (Entry::Command(c), _, _) => compile_command(c, &names),
         (Entry::Start | Entry::ErrorDisplay(_), _, Some(text)) => compile_application(text, &names),
         (Entry::Start | Entry::ErrorDisplay(_), _, None) => {
             let done = ClientRun {
@@ -755,7 +903,8 @@ fn exec_handler(
             | Entry::Open { .. }
             | Entry::Event(_)
             | Entry::Item { .. }
-            | Entry::Planner { .. },
+            | Entry::Planner { .. }
+            | Entry::Close(_),
             Some(text),
             _,
         ) => compile_form(
@@ -768,7 +917,8 @@ fn exec_handler(
             | Entry::Open { .. }
             | Entry::Event(_)
             | Entry::Item { .. }
-            | Entry::Planner { .. },
+            | Entry::Planner { .. }
+            | Entry::Close(_),
             None,
             _,
         ) => Err((
@@ -804,6 +954,8 @@ fn exec_handler(
         Entry::Planner { .. } if handler.is_empty() => Vec::new(),
         Entry::Planner { .. } => vec![handler],
         Entry::Start => START_HANDLERS.to_vec(),
+        Entry::Command(c) => vec![c.handler.as_str()],
+        Entry::Close(_) => Vec::new(),
         Entry::ErrorDisplay(_) => vec![ERROR_HANDLER],
     };
     for h in checked {
@@ -862,6 +1014,7 @@ fn exec_handler(
             attr_values: Vec::new(),
             item_values: Vec::new(),
             planners: std::mem::take(&mut state.planners),
+            field_doms: std::mem::take(&mut state.field_doms),
             connection: state.connection.clone(),
             client_id: state.client_id,
             app_title: std::mem::take(&mut state.app_title),
@@ -869,12 +1022,28 @@ fn exec_handler(
             types,
             queue: queue::Queue::new(idle.clone()),
             globals,
+            clear_rows: state.clear_rows.take(),
         }));
         let r = match entry {
             Entry::Start => run_start(&mut ex, state, &code, &app_names),
+            Entry::Close(all) => ex
+                .instantiate(&compiled, ModuleContext::Form(form))
+                .and_then(|inst| {
+                    if let Some(d) = host_data(&mut ex) {
+                        d.forms.push((0, inst.clone()));
+                    }
+                    let closed = match windows::close_by_user(&mut ex, all) {
+                        Ok(c) => c,
+                        Err(bsl_vm::CallError::Exc(e)) => return Err(e),
+                        Err(bsl_vm::CallError::Host(e)) => return Err(ex.error(e)),
+                    };
+                    queue::drain(&mut ex)?;
+                    Ok(bsl_vm::Value::Bool(closed))
+                }),
             Entry::ErrorDisplay(shown) => {
                 run_error_display(&mut ex, state, &code, &app_names, shown)
             }
+            Entry::Command(c) => run_command(&mut ex, &compiled, c, types),
             Entry::Handler { .. }
             | Entry::Open { .. }
             | Entry::Event(_)
@@ -903,6 +1072,7 @@ fn exec_handler(
                         .method(handler)
                         .map_or(0, |(_, m)| m.params.len());
                     let cancel = bsl_vm::Place::temp(bsl_vm::Value::Bool(false));
+                    let standard = bsl_vm::Place::temp(bsl_vm::Value::Bool(true));
                     let opening = matches!(entry, Entry::Open { .. });
                     let mut args: Vec<Arg> = if let Entry::Event(p) = entry {
                         let weak = Rc::downgrade(&bridge);
@@ -926,9 +1096,22 @@ fn exec_handler(
                         (0..params.min(1))
                             .map(|_| Arg::Place(cancel.clone()))
                             .collect()
-                    } else if let Entry::Item { id, .. } = entry {
+                    } else if let Entry::Item { id, click, .. } = entry {
                         let item = items::item_value(&Rc::downgrade(&bridge), 0, types, id);
-                        (0..params.min(1)).map(|_| Arg::Val(item.clone())).collect()
+                        match click {
+                            None => (0..params.min(1)).map(|_| Arg::Val(item.clone())).collect(),
+                            Some(anchor) => {
+                                let data = items::click_data(&mut ex, &bridge, types, id, anchor)?;
+                                vec![
+                                    Arg::Val(item.clone()),
+                                    Arg::Val(data),
+                                    Arg::Place(standard.clone()),
+                                ]
+                                .into_iter()
+                                .take(params)
+                                .collect()
+                            }
+                        }
                     } else {
                         (0..params.min(1))
                             .map(|_| {
@@ -936,7 +1119,24 @@ fn exec_handler(
                             })
                             .collect()
                     };
+                    if let Entry::Item { .. } = entry {
+                        clear_rows(&mut ex)?;
+                    }
                     let v = ex.call(&inst, handler, &mut args)?;
+                    if let Entry::Item { click: Some(_), .. } = entry
+                        && matches!(standard.temp_value(), Some(bsl_vm::Value::Bool(true)))
+                    {
+                        return Err(stop_with(
+                            &mut ex,
+                            &format!("{handler}: СтандартнаяОбработка = Истина (the field follows the link): not implemented"),
+                            StopKind::Refused,
+                        ));
+                    }
+                    if let Entry::Event(p) = entry
+                        && p.event_en == Some("MultipleValuesAdd")
+                    {
+                        add_multiple_values(&mut ex, &bridge, p, &args)?;
+                    }
                     if opening
                         && matches!(cancel.temp_value(), Some(bsl_vm::Value::Bool(true)))
                         && let Some(d) = host_data(&mut ex)
@@ -971,6 +1171,7 @@ fn exec_handler(
             state.compiled = d.compiled;
             state.app_title = d.app_title;
             state.planners = d.planners;
+            state.field_doms = d.field_doms;
             windowed = d
                 .ui_forms
                 .iter()
@@ -1462,6 +1663,48 @@ pub(crate) fn open_live(
         v.runs.push(Ran::Client(i));
     }
     observe_items(&mut session, &mut run, true);
+    if shown && failed.is_none() {
+        let fields: Vec<(String, i64, String)> = run
+            .items()
+            .iter()
+            .filter(|i| i.kind.as_deref() == Some("HTMLDocumentField"))
+            .filter_map(|i| {
+                let h = run.view().handlers.iter().find(|h| {
+                    h.item.as_deref() == Some(i.name.as_str())
+                        && h.event == Some("ДокументСформирован")
+                        && h.place == onec_client::HandlerPlace::Client
+                })?;
+                Some((i.name.clone(), i.id, h.handler.clone()))
+            })
+            .collect();
+        for (item, id, handler) in fields {
+            let carried = std::mem::take(&mut pending);
+            session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+            let (s, r, ran, left) = exec_handler(
+                session,
+                run,
+                carried,
+                Entry::Item {
+                    item: &item,
+                    id,
+                    handler: &handler,
+                    click: None,
+                },
+                &mut dialogs,
+                Vec::new(),
+                &opts.idle,
+                state,
+                opts.coverage.0.clone(),
+            );
+            (session, run) = (s, r);
+            pending = left;
+            failed = (ran.outcome != ClientOutcome::Done).then(|| ran.outcome.clone());
+            push_start(&mut run, ran);
+            if failed.is_some() {
+                break;
+            }
+        }
+    }
     let modified = run.view().modified;
     (
         session,
@@ -1606,6 +1849,73 @@ pub(crate) fn command_live(
     )
 }
 
+pub(crate) fn close_live(
+    mut session: Session,
+    live: Live,
+    all: bool,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, Result<bool, String>) {
+    if live.run.client_module().is_none() {
+        let r = if live.modified && !all {
+            Err("the question of the platform on the close of a modified form by the user is not implemented in the replica".to_string())
+        } else {
+            Ok(true)
+        };
+        return (session, live, r);
+    }
+    let Live {
+        mut run,
+        mut pending,
+        shown,
+        failed,
+        modified,
+    } = live;
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let carried = std::mem::take(&mut pending);
+    session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+    let (s, r, ran, left) = exec_handler(
+        session,
+        run,
+        carried,
+        Entry::Close(all),
+        &mut dialogs,
+        Vec::new(),
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    (session, run) = (s, r);
+    pending = left;
+    let closed = ran
+        .events
+        .iter()
+        .any(|e| matches!(e, ClientEvent::Form { what, form: 0, .. } if what == "closed"));
+    let out = outcome_refusal(&ran.outcome);
+    let v = run.view_mut();
+    v.clients.push(ran);
+    let i = v.clients.len() - 1;
+    v.runs.push(Ran::Client(i));
+    let result = match out {
+        None => Ok(closed),
+        Some(t) => Err(t),
+    };
+    (
+        session,
+        Live {
+            run,
+            pending,
+            shown,
+            failed,
+            modified,
+        },
+        result,
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldChange {
     Text(String),
@@ -1721,6 +2031,37 @@ pub(crate) fn change_live(
         failed,
         mut modified,
     } = live;
+    let multiple = run.multiple_values(item).and_then(|_| {
+        run.snapshot()
+            .item_states
+            .iter()
+            .find(|i| i.name == item)
+            .map(|i| (i.id, i.data_path.clone().unwrap_or_default()))
+    });
+    if let (Some((id, path)), FieldChange::Text(_) | FieldChange::Clear) = (multiple, change) {
+        let result;
+        (session, run, pending, result) = match change {
+            FieldChange::Text(text) => {
+                multiple_values_live(session, run, pending, item, id, &path, text, opts, state)
+            }
+            _ => multiple_values_clear(session, run, pending, item, id, &path, opts, state),
+        };
+        if result.is_ok() && marks_modified(&run, &path) {
+            modified = true;
+            run.view_mut().modified = true;
+        }
+        return (
+            session,
+            Live {
+                run,
+                pending,
+                shown,
+                failed,
+                modified,
+            },
+            result,
+        );
+    }
     let found;
     let given = match search_text(&mut session, &run, item, change) {
         Ok(None) => Ok(change),
@@ -1765,50 +2106,335 @@ pub(crate) fn change_live(
             {
                 run.current_mut().item = Some(next);
             }
-            let handler = run
-                .view()
-                .handlers
-                .iter()
-                .find(|h| h.item.as_deref() == Some(item) && h.event == Some("ПриИзменении"))
-                .cloned();
-            match handler {
+            let r;
+            (session, run, pending, r) =
+                on_change_live(session, run, pending, item, id, opts, state);
+            r
+        }
+    };
+    (
+        session,
+        Live {
+            run,
+            pending,
+            shown,
+            failed,
+            modified,
+        },
+        result,
+    )
+}
+
+fn add_multiple_values(
+    ex: &mut Execution,
+    bridge: &Shared,
+    p: &onec_client::EventPlan,
+    args: &[Arg],
+) -> Result<(), Exception> {
+    let flag = |a: Option<&Arg>| match a {
+        Some(Arg::Place(pl)) => pl.temp_value(),
+        _ => None,
+    };
+    if !matches!(flag(args.get(2)), Some(bsl_vm::Value::Bool(true))) {
+        return Ok(());
+    }
+    let values = flag(args.get(1))
+        .and_then(|v| bsl_stdlib::array_items(&v))
+        .unwrap_or_default();
+    let target = p.item.as_ref().and_then(|(id, _)| {
+        let b = bridge.borrow();
+        let it = b.run.item(*id)?;
+        let column = b.run.multiple_values(&it.name)?.to_string();
+        Some((it.data_path.clone()?, column))
+    });
+    let Some((path, column)) = target else {
+        return Err(ex.error(HostError::text(
+            "the field of several values has no data path",
+            "the field of several values has no data path",
+        )));
+    };
+    let Some(mut rows) = host_data(ex).map(|d| d.main.clone()) else {
+        return Ok(());
+    };
+    for step in path.split('.') {
+        rows = ex.get_member(&rows, step)?;
+    }
+    for v in values {
+        let row = ex.call_method(&rows, "Добавить", &mut [], true)?;
+        ex.set_member(&row, &column, v)?;
+    }
+    Ok(())
+}
+
+fn clear_rows(ex: &mut Execution) -> Result<(), Exception> {
+    let Some((path, mut rows)) =
+        host_data(ex).and_then(|d| Some((d.clear_rows.take()?, d.main.clone())))
+    else {
+        return Ok(());
+    };
+    for step in path.split('.') {
+        rows = ex.get_member(&rows, step)?;
+    }
+    ex.call_method(&rows, "Очистить", &mut [], false)?;
+    Ok(())
+}
+
+type Changed = (Session, FormRun, Vec<(String, Value)>, Result<(), String>);
+
+fn on_change_live(
+    mut session: Session,
+    mut run: FormRun,
+    mut pending: Vec<(String, Value)>,
+    item: &str,
+    id: i64,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> Changed {
+    let handler = run
+        .view()
+        .handlers
+        .iter()
+        .find(|h| h.item.as_deref() == Some(item) && h.event == Some("ПриИзменении"))
+        .cloned();
+    let result = match handler {
+        None => Ok(()),
+        Some(h) if h.place != onec_client::HandlerPlace::Client => Err(format!(
+            "the handler {} of ПриИзменении of {item} is not run here ({:?})",
+            h.handler, h.place
+        )),
+        Some(h) => {
+            let mut dialogs = Dialogs {
+                answers: opts.answers.clone(),
+                taken: 0,
+            };
+            let carried = std::mem::take(&mut pending);
+            session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+            let (s, r, ran, left) = exec_handler(
+                session,
+                run,
+                carried,
+                Entry::Item {
+                    item,
+                    id,
+                    handler: &h.handler,
+                    click: None,
+                },
+                &mut dialogs,
+                Vec::new(),
+                &opts.idle,
+                state,
+                opts.coverage.0.clone(),
+            );
+            (session, run) = (s, r);
+            pending = left;
+            let out = outcome_refusal(&ran.outcome);
+            push_start(&mut run, ran);
+            out.map_or(Ok(()), Err)
+        }
+    };
+    (session, run, pending, result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multiple_values_live(
+    session: Session,
+    mut run: FormRun,
+    pending: Vec<(String, Value)>,
+    item: &str,
+    id: i64,
+    path: &str,
+    text: &str,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> Changed {
+    let event = "ДобавлениеМножественныхЗначений";
+    let handler = run
+        .view()
+        .handlers
+        .iter()
+        .find(|h| h.item.as_deref() == Some(item) && h.event == Some(event))
+        .cloned();
+    let refused = |t: String| -> Result<(), String> { Err(t) };
+    match handler {
+        None => {
+            let r = refused(format!(
+                "the input of several values into {item} without a handler of {event} is not implemented in the replica"
+            ));
+            return (session, run, pending, r);
+        }
+        Some(h) if h.place != onec_client::HandlerPlace::Client => {
+            let r = refused(format!(
+                "the handler {} of {event} of {item} is not run here ({:?})",
+                h.handler, h.place
+            ));
+            return (session, run, pending, r);
+        }
+        Some(_) => {}
+    }
+    if path.is_empty() {
+        let r = refused(format!(
+            "{item}: the field of several values has no data path"
+        ));
+        return (session, run, pending, r);
+    }
+    let action = onec_client::FormAction::Event {
+        target: format!("{item}.{event}"),
+        page: None,
+        text: None,
+    };
+    let plan = match run.plan(&action, true) {
+        Ok(Plan::Event(mut p)) => {
+            p.text = Some(text.to_string());
+            p
+        }
+        Ok(_) => {
+            let r = refused(format!("{item}.{event} is no event"));
+            return (session, run, pending, r);
+        }
+        Err(e) => {
+            let r = refused(e.to_string());
+            return (session, run, pending, r);
+        }
+    };
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+    let (session, mut run, ran, pending) = exec_handler(
+        session,
+        run,
+        pending,
+        Entry::Event(&plan),
+        &mut dialogs,
+        Vec::new(),
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    let out = outcome_refusal(&ran.outcome);
+    push_start(&mut run, ran);
+    if let Some(t) = out {
+        return (session, run, pending, Err(t));
+    }
+    if let Some(next) = next_input_item(&run, id) {
+        run.current_mut().item = Some(next);
+    }
+    on_change_live(session, run, pending, item, id, opts, state)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multiple_values_clear(
+    session: Session,
+    mut run: FormRun,
+    pending: Vec<(String, Value)>,
+    item: &str,
+    id: i64,
+    path: &str,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> Changed {
+    let client = run.view().handlers.iter().any(|h| {
+        h.item.as_deref() == Some(item)
+            && h.event == Some("ПриИзменении")
+            && h.place == onec_client::HandlerPlace::Client
+    });
+    if !client {
+        let r = Err(format!(
+            "the clear of the field of several values {item} without a client handler of ПриИзменении is not \
+             implemented in the replica"
+        ));
+        return (session, run, pending, r);
+    }
+    if path.is_empty() {
+        let r = Err(format!(
+            "{item}: the field of several values has no data path"
+        ));
+        return (session, run, pending, r);
+    }
+    if let Some(next) = next_input_item(&run, id) {
+        run.current_mut().item = Some(next);
+    }
+    state.clear_rows = Some(path.to_string());
+    let changed = on_change_live(session, run, pending, item, id, opts, state);
+    state.clear_rows = None;
+    changed
+}
+
+pub(crate) fn html_click_live(
+    mut session: Session,
+    live: Live,
+    item: &str,
+    link: Option<&str>,
+    index: Option<u32>,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, Result<(), String>) {
+    let Live {
+        mut run,
+        mut pending,
+        shown,
+        failed,
+        modified,
+    } = live;
+    let result = (|| {
+        let (id, links) = items::field_links(&state.field_doms, &run, item)?;
+        let anchor = match (link, index) {
+            (Some(t), _) => links.iter().find(|(_, x)| x == t).map(|(n, _)| *n),
+            (None, Some(i)) => links.get(i as usize).map(|(n, _)| *n),
+            (None, None) => return Err("html_click without link or index".to_string()),
+        }
+        .ok_or_else(|| {
+            let known: Vec<&str> = links.iter().map(|(_, t)| t.as_str()).collect();
+            format!("no link {link:?} / {index:?} in the field {item} (links: {known:?})")
+        })?;
+        let h = run
+            .view()
+            .handlers
+            .iter()
+            .find(|h| h.item.as_deref() == Some(item) && h.event == Some("ПриНажатии"))
+            .cloned()
+            .ok_or_else(|| format!("the field {item} has no handler of ПриНажатии: the click follows the link (not implemented)"))?;
+        if h.place != onec_client::HandlerPlace::Client {
+            return Err(format!(
+                "the handler {} of ПриНажатии is not run here ({:?})",
+                h.handler, h.place
+            ));
+        }
+        Ok((id, anchor, h.handler))
+    })();
+    let result = match result {
+        Err(e) => Err(e),
+        Ok((id, anchor, handler)) => {
+            let mut dialogs = Dialogs {
+                answers: opts.answers.clone(),
+                taken: 0,
+            };
+            let carried = std::mem::take(&mut pending);
+            session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+            let (s, r, ran, left) = exec_handler(
+                session,
+                run,
+                carried,
+                Entry::Item {
+                    item,
+                    id,
+                    handler: &handler,
+                    click: Some(anchor),
+                },
+                &mut dialogs,
+                Vec::new(),
+                &opts.idle,
+                state,
+                opts.coverage.0.clone(),
+            );
+            (session, run) = (s, r);
+            pending = left;
+            let out = outcome_refusal(&ran.outcome);
+            push_start(&mut run, ran);
+            match out {
                 None => Ok(()),
-                Some(h) if h.place != onec_client::HandlerPlace::Client => Err(format!(
-                    "the handler {} of ПриИзменении of {item} is not run here ({:?})",
-                    h.handler, h.place
-                )),
-                Some(h) => {
-                    let mut dialogs = Dialogs {
-                        answers: opts.answers.clone(),
-                        taken: 0,
-                    };
-                    let carried = std::mem::take(&mut pending);
-                    session =
-                        start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
-                    let (s, r, ran, left) = exec_handler(
-                        session,
-                        run,
-                        carried,
-                        Entry::Item {
-                            item,
-                            id,
-                            handler: &h.handler,
-                        },
-                        &mut dialogs,
-                        Vec::new(),
-                        &opts.idle,
-                        state,
-                        opts.coverage.0.clone(),
-                    );
-                    (session, run) = (s, r);
-                    pending = left;
-                    let out = outcome_refusal(&ran.outcome);
-                    push_start(&mut run, ran);
-                    match out {
-                        None => Ok(()),
-                        Some(t) => Err(t),
-                    }
-                }
+                Some(t) => Err(t),
             }
         }
     };
@@ -1823,6 +2449,53 @@ pub(crate) fn change_live(
         },
         result,
     )
+}
+
+pub(crate) fn command_link_live(
+    mut session: Session,
+    link: &str,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Result<(), String>) {
+    let handler = match session
+        .command_by_url(link)
+        .and_then(|id| session.command_handler(&id))
+    {
+        Ok(h) => h,
+        Err(e) => return (session, Err(e.to_string())),
+    };
+    let Some(run) = state.detached.as_ref().map(FormRun::detached_like) else {
+        return (
+            session,
+            Err("a command run by its link before the start of the client: not implemented".into()),
+        );
+    };
+    let c = CommandRun {
+        module: handler.module,
+        text: handler.client,
+        handler: handler.handler,
+        link: link.to_string(),
+    };
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (session, _, ran, _) = exec_handler(
+        session,
+        run,
+        Vec::new(),
+        Entry::Command(&c),
+        &mut dialogs,
+        Vec::new(),
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    let result = match &ran.outcome {
+        ClientOutcome::Done => Ok(()),
+        other => Err(outcome_text(other)),
+    };
+    (session, result)
 }
 
 pub(crate) fn planner_command(name: &str) -> Option<planner::StandardCommand> {
@@ -2180,6 +2853,7 @@ pub(crate) fn write_live(
     mut session: Session,
     live: Live,
     document: bool,
+    mode: Option<&'static str>,
 ) -> (Session, Live, Result<(), String>) {
     let Live {
         mut run,
@@ -2190,10 +2864,12 @@ pub(crate) fn write_live(
     } = live;
     let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
     let mode = document.then(|| {
-        onec_client::write::default_document_mode(
-            flag("Объект.Проведен"),
-            flag("Объект.ПометкаУдаления"),
-        )
+        mode.unwrap_or_else(|| {
+            onec_client::write::default_document_mode(
+                flag("Объект.Проведен"),
+                flag("Объект.ПометкаУдаления"),
+            )
+        })
     });
     let change = with_pending(&run, &pending, &ObjectChange::default());
     let result = match session.form_write_call(&mut run, &change, mode) {

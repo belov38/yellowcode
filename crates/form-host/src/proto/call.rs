@@ -1,5 +1,5 @@
 use appobj::Application;
-use bsl_vm::{Arg, Execution, Value};
+use bsl_vm::{Arg, Execution, Place, Value};
 use md_model::{Configuration, MdKind};
 use roxmltree::Node;
 
@@ -276,6 +276,10 @@ fn apply_collection(
                 "remove" => fc.remove_at(num(op, "index")? as usize),
                 "move" => fc.move_row(num(op, "index")? as usize, num(op, "delta")?),
                 "swap" => fc.swap_rows(num(op, "index1")? as usize, num(op, "index2")? as usize),
+                "clear" => {
+                    fc.clear();
+                    true
+                }
                 other => return Err(unobserved(format!("the operation {other} of a collection"))),
             };
             if !ok {
@@ -664,6 +668,7 @@ fn param_value(ex: &mut Execution, n: Node) -> Result<Value, QueryError> {
     }
     let t = text_of(n);
     Ok(match n.attribute((NS_XSI, "type")).unwrap_or("") {
+        "v8:Array" => array_param(ex, n, 1)?,
         "xs:string" => Value::from(t.as_str()),
         "xs:boolean" => Value::Bool(t == "true"),
         "xs:decimal" => xml_value(ex, "Число", &t)?,
@@ -682,6 +687,49 @@ fn param_value(ex: &mut Execution, n: Node) -> Result<Value, QueryError> {
             }
         },
     })
+}
+
+fn param_arg(ex: &mut Execution, n: Node) -> Result<Arg, QueryError> {
+    let v = param_value(ex, n)?;
+    Ok(if n.attribute((NS_XSI, "type")) == Some("v8:Array") {
+        Arg::Place(Place::temp(v))
+    } else {
+        Arg::Val(v)
+    })
+}
+
+fn array_param(ex: &mut Execution, n: Node, depth: usize) -> Result<Value, QueryError> {
+    if depth > RET_DEPTH {
+        return Err(unobserved("a parameter array nested this deep"));
+    }
+    let mut items = Vec::new();
+    for c in n.children().filter(|c| c.is_element()) {
+        if c.tag_name().name() != "Value" {
+            return Err(QueryError::Request(format!(
+                "an element {} in an array parameter",
+                c.tag_name().name()
+            )));
+        }
+        let v = if is_nil(c) {
+            Value::Undefined
+        } else {
+            match c.attribute((NS_XSI, "type")) {
+                None => Value::from(text_of(c).as_str()),
+                Some("v8:Null") => Value::Null,
+                Some("v8:UUID") => xml_value(ex, "УникальныйИдентификатор", &text_of(c))?,
+                Some("v8:Array") => array_param(ex, c, depth + 1)?,
+                Some(
+                    t @ ("v8:FixedArray" | "v8:Structure" | "v8:FixedStructure" | "v8:Map"
+                    | "v8:FixedMap"),
+                ) => {
+                    return Err(unobserved(format!("a parameter of the type {t} of a call")));
+                }
+                Some(_) => param_value(ex, c)?,
+            }
+        };
+        items.push(v);
+    }
+    Ok(bsl_stdlib::new_array(items))
 }
 
 fn config_type(ex: &mut Execution, xsi: &str) -> Result<Option<Value>, QueryError> {
@@ -841,12 +889,28 @@ fn library_picture(
         .ok_or_else(|| refuse(&format!("no common picture {guid}")))
 }
 
-fn write_params(out: &mut String, prm: Node) {
-    for p in prm
+fn write_params(
+    out: &mut String,
+    ex: &mut Execution,
+    cfg: &Configuration,
+    prm: Node,
+    args: &[Arg],
+) -> Result<(), QueryError> {
+    for (k, p) in prm
         .children()
         .filter(|c| c.is_element() && c.tag_name().name() == "param")
+        .enumerate()
     {
         let ty = p.attribute((NS_XSI, "type")).unwrap_or("");
+        if ty == "v8:Array" {
+            let v = match args.get(k) {
+                Some(Arg::Place(pl)) => pl.temp_value().unwrap_or(Value::Undefined),
+                Some(Arg::Val(v)) => v.clone(),
+                _ => Value::Undefined,
+            };
+            write_typed(out, ex, cfg, "m:param", &v, 2)?;
+            continue;
+        }
         let mut a: Vec<(&str, &str)> = Vec::new();
         if !ty.is_empty() {
             a.push(("xsi:type", ty));
@@ -856,6 +920,7 @@ fn write_params(out: &mut String, prm: Node) {
         }
         leaf(out, "m:param", &a, p.text().unwrap_or(""));
     }
+    Ok(())
 }
 
 const REQUEST_NS: &str = "xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -1442,7 +1507,7 @@ pub(crate) fn call(
         .children()
         .filter(|c| c.is_element() && c.tag_name().name() == "param")
     {
-        args.push(Arg::Val(param_value(ex, p)?));
+        args.push(param_arg(ex, p)?);
     }
     let before = snapshot(ex, o)?;
     let items_before = item_state(o, &flat);
@@ -1486,7 +1551,7 @@ pub(crate) fn call(
     } else {
         write_ret(&mut out, ex, cfg, &ret)?;
     }
-    write_params(&mut out, prm);
+    write_params(&mut out, ex, cfg, prm, &args)?;
     out.push_str("</prm>");
     write_elchs(&mut out, ex, &flat, &items_before, &items_after)?;
     if before.fields == after.fields {
@@ -1627,7 +1692,7 @@ pub(crate) fn call_without_context(
         .children()
         .filter(|c| c.is_element() && c.tag_name().name() == "param")
     {
-        args.push(Arg::Val(param_value(ex, p)?));
+        args.push(param_arg(ex, p)?);
     }
     let ret = if method == FORCE_LOCK {
         Value::Number(bsl_prim::Number::from(0i64))
@@ -1646,7 +1711,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" name=\"",
     escape(&method, &mut out);
     out.push_str("\">");
     write_ret(&mut out, ex, &app.model().config, &ret)?;
-    write_params(&mut out, g);
+    write_params(&mut out, ex, &app.model().config, g, &args)?;
     out.push_str("</response>");
     Ok(out)
 }
@@ -1725,7 +1790,7 @@ pub(crate) fn module_call(
         .children()
         .filter(|c| c.is_element() && c.tag_name().name() == "param")
     {
-        args.push(Arg::Val(param_value(ex, p)?));
+        args.push(param_arg(ex, p)?);
     }
     let mref = app
         .modules()
@@ -1750,7 +1815,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" name=\"",
     escape(&method, &mut out);
     out.push_str("\">");
     write_ret(&mut out, ex, cfg, &ret)?;
-    write_params(&mut out, r);
+    write_params(&mut out, ex, cfg, r, &args)?;
     out.push_str("</response>");
     Ok(out)
 }

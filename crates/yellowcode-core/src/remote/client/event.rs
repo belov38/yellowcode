@@ -11,6 +11,7 @@ pub(super) enum Param {
     True,
     False,
     Zero,
+    Values,
 }
 
 pub(super) fn params_of(en: Option<&str>) -> Option<&'static [Param]> {
@@ -31,6 +32,7 @@ pub(super) fn params_of(en: Option<&str>) -> Option<&'static [Param]> {
         "Tuning" => &[Item, Zero, True],
         "OnStartEdit" | "OnEditEnd" => &[Item, False, False],
         "BeforeDeleteRow" => &[Item, False],
+        "MultipleValuesAdd" => &[Item, Values, True],
         _ => return None,
     })
 }
@@ -70,6 +72,9 @@ pub(super) fn args_of(
                 Param::True => VmValue::Bool(true),
                 Param::False => VmValue::Bool(false),
                 Param::Zero => VmValue::Number(Number::from_i64(0)),
+                Param::Values => bsl_stdlib::new_array(vec![VmValue::String(Str::from(
+                    text.unwrap_or_default(),
+                ))]),
             }))
         })
         .collect())

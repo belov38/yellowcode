@@ -385,7 +385,7 @@ fn fewer_fill_parameters(
     args: &mut Vec<Arg>,
     subscription: bool,
 ) -> CallResult<()> {
-    if event != Event::Filling && !(subscription && event == Event::FillCheck) {
+    if event != Event::Filling && !subscription {
         return Ok(());
     }
     let Some((_, method)) = module.module().method(name) else {
@@ -395,7 +395,7 @@ fn fewer_fill_parameters(
     if declared >= args.len() {
         return Ok(());
     }
-    if event == Event::FillCheck {
+    if event != Event::Filling {
         args.truncate(declared);
         return Ok(());
     }

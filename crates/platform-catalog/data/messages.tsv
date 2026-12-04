@@ -199,6 +199,7 @@ core85:IDS_FERROR_DIRNOTFOUND	Каталог не обнаружен	Directory n
 core85:IDS_FERROR_FAILURE	Ошибка при выполнении файловой операции 	File operation error 
 core85:IDS_FERROR_FILENOTFOUND	Файл не обнаружен	File not found
 core85:IDS_FERROR_SHARING	Ошибка совместного доступа к файлу	File shared access error
+core85:IDS_FERR_BADSCHEME	Схема не зарегистрирована	The schema is not registered
 core85:IDS_FERR_ISADIR	Объект является каталогом	The object is a directory
 core85:IDS_FONT_BOLD	полужирный	Bold
 core85:IDS_FONT_ITALIC	наклонный	Italic
@@ -258,8 +259,10 @@ ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_ALREADY_OPENED	Архив уже отк
 ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_NOT_OPENED	Архив не открыт!	Archive is not open!
 ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_CRC	Ошибка контрольной суммы	Checksum error
 ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_FILE_FORMAT	Некорректный формат файла	Invalid file format
+ext:IDS_EXT_ZIP64_ERROR_DESCR_OBJECT_INVALID_FILE_NAME	Некорректное имя файла	Invalid file name
 ext:IDS_EXT_ZIP64_ERROR_DESCR_WRONG_PASSWORD	Некорректный пароль	Invalid password
 ext:IDS_EXT_ZIP64_OBJECT_INVALID_ITEM_TO_EXTRACT	Переданный объект не является элементом ZIP файла	Object passed is not a ZIP file element
+ext:IDS_EXT_ZIP64_OBJECT_INVALID_PARAM	Некорректный параметр	Invalid parameter
 ext:IDS_FILE_NOT_FOUND_EXCEPTION	Файл не найден	The file is not found
 ext:IDS_RTE_COPYFILE_ERROR	Ошибка копирования файлов	Error copying files
 ext:IDS_RTE_DELETEFILES_ERROR	Ошибка удаления файлов	Error deleting files

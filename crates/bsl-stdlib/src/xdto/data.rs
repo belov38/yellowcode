@@ -419,8 +419,37 @@ pub(crate) fn value_to_data(
     } else {
         ty.clone()
     };
-    let text = crate::convert::xml_text(ex, v)?;
+    let text = match (crate::convert::xml_text(ex, v), v) {
+        (Err(bsl_vm::CallError::Host(e)), Value::Object(_)) if matches!(&e.msg, bsl_vm::MsgRef::Key(k) if k.key == msg::XML_CONVERSION) =>
+        {
+            let name = ex.runtime().types().name(v.type_id(), ex.script_variant());
+            let detail = super::text_for(
+                ex,
+                msg::XDTO_TYPE_MAPPING_FORMAT,
+                &[name.to_string(), primitive_root(m, &target).clark()],
+            );
+            return Err(super::headed(msg::XDTO_TYPE_MAPPING, &detail).into());
+        }
+        (text, _) => text?,
+    };
     value_from_text(ex, m, &target, &text, matches!(v, Value::String(_)))
+}
+
+fn primitive_root(m: &Model, ty: &QName) -> QName {
+    let Some(mut at) = builtin_root(m, ty).map(|name| QName::new(super::XS, &name)) else {
+        return ty.clone();
+    };
+    for _ in 0..=super::MAX_BASES {
+        match m.type_def(&at).and_then(|d| d.base()) {
+            Some(base)
+                if base.ns == super::XS && base.name != "anySimpleType" && !super::is_any(base) =>
+            {
+                at = base.clone();
+            }
+            _ => break,
+        }
+    }
+    at
 }
 
 fn eprop_of<'a>(props: &'a [EProp], name: &str) -> Option<&'a EProp> {

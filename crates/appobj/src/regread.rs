@@ -2216,9 +2216,9 @@ pub(crate) mod acc;
 mod accum;
 
 pub(crate) use accum::{
-    any_set_changed, document_movements, movements_after_rollback, movements_failed_new,
-    movements_unposted, movements_written, posting_begin, posting_end, posting_finish,
-    remove_records, sets_touched, write_movements,
+    any_set_changed, document_movements, info_sets_held, movements_after_rollback,
+    movements_failed_new, movements_unposted, movements_written, posting_begin, posting_end,
+    posting_finish, remove_records, sets_touched, write_movements,
 };
 
 pub(crate) struct Movements {

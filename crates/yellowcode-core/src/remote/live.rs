@@ -2,9 +2,9 @@ use onec_client::{FormTarget, FormView, Session, SessionError};
 
 pub use super::client::FieldChange;
 use super::client::{
-    ClientOptions, ClientState, Coverage, Live, StartMode, change_live, command_live,
-    mark_now_live, open_live, page_live, planner_live, reread_live, set_mark_live, start_live,
-    write_live,
+    ClientOptions, ClientState, Coverage, Live, StartMode, change_live, close_live,
+    command_link_live, command_live, html_click_live, mark_now_live, open_live, page_live,
+    planner_live, reread_live, set_mark_live, start_live, write_live,
 };
 
 pub struct Opened {
@@ -33,6 +33,7 @@ impl LiveForms {
             opts: ClientOptions {
                 answers: super::client::Answers {
                     unanswered: super::client::Unanswered::Wait,
+                    files: super::client::FileDialogs::Refused,
                     ..Default::default()
                 },
                 in_form: Vec::new(),
@@ -56,6 +57,17 @@ impl LiveForms {
 
     pub fn set_answers(&mut self, answers: Vec<String>) {
         self.opts.answers.queue = answers;
+    }
+
+    pub fn set_files(&mut self, files: Option<Vec<String>>) {
+        self.opts.answers.files = match files {
+            Some(f) => super::client::FileDialogs::Chosen(f),
+            None => super::client::FileDialogs::Refused,
+        };
+    }
+
+    pub fn path_separator(&self) -> &str {
+        &self.opts.answers.profile.path_separator
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -169,6 +181,78 @@ impl LiveForms {
         r
     }
 
+    pub fn html_click(
+        &mut self,
+        k: usize,
+        item: &str,
+        link: Option<&str>,
+        index: Option<u32>,
+    ) -> Result<(), String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        state.keep_opened = true;
+        let r = self.with_live(k, |s, l| {
+            html_click_live(s, l, item, link, index, &opts, &mut state)
+        });
+        state.keep_opened = false;
+        for live in std::mem::take(&mut state.kept) {
+            self.adopted.push(Opened {
+                index: self.forms.len(),
+                shown: live.shown,
+                failed: None,
+            });
+            self.forms.push(Some(live));
+        }
+        self.state = state;
+        r
+    }
+
+    pub fn command_link(&mut self, link: &str) -> Result<(), String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        state.keep_opened = true;
+        let session = match self.take() {
+            Ok(s) => s,
+            Err(e) => {
+                self.state = state;
+                return Err(e.to_string());
+            }
+        };
+        let (session, r) = command_link_live(session, link, &opts, &mut state);
+        self.session = Some(session);
+        state.keep_opened = false;
+        for live in std::mem::take(&mut state.kept) {
+            self.adopted.push(Opened {
+                index: self.forms.len(),
+                shown: live.shown,
+                failed: None,
+            });
+            self.forms.push(Some(live));
+        }
+        self.state = state;
+        r
+    }
+
     pub fn take_adopted(&mut self) -> Vec<Opened> {
         std::mem::take(&mut self.adopted)
     }
@@ -257,7 +341,11 @@ impl LiveForms {
     }
 
     pub fn write(&mut self, k: usize, document: bool) -> Result<(), String> {
-        self.with_live(k, |s, l| write_live(s, l, document))
+        self.with_live(k, |s, l| write_live(s, l, document, None))
+    }
+
+    pub fn write_document(&mut self, k: usize, mode: &'static str) -> Result<(), String> {
+        self.with_live(k, |s, l| write_live(s, l, true, Some(mode)))
     }
 
     pub fn deletion_mark(&mut self, k: usize) -> Result<(bool, String), String> {
@@ -283,6 +371,35 @@ impl LiveForms {
             }
             v
         })
+    }
+
+    pub fn close_by_user(&mut self, k: usize, all: bool) -> Result<bool, String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let mut closed = false;
+        let r = self.with_live(k, |s, l| {
+            let (s, l, r) = close_live(s, l, all, &opts, &mut state);
+            match r {
+                Ok(c) => {
+                    closed = c;
+                    (s, l, Ok(()))
+                }
+                Err(e) => (s, l, Err(e)),
+            }
+        });
+        self.state = state;
+        r?;
+        Ok(closed)
     }
 
     pub fn close(&mut self, k: usize) {

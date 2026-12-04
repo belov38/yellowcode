@@ -2,10 +2,8 @@ use super::ObjectInstance;
 use crate::model::{ObjKind, StdAttr};
 use crate::read::std_attr_named;
 use crate::read_budget;
-use crate::recordset::{applies, text};
 use bsl_prim::Str;
 use bsl_vm::{CallResult, Execution};
-use md_model::MdKind;
 
 const ATTRIBUTES: &str = "<Имя реквизита>";
 const COMMON_ATTRIBUTES: &str = "<Имя общего реквизита>";
@@ -33,15 +31,13 @@ pub(super) fn names(
     let Some(template) = platform_catalog::catalog().types().get(usize::from(t.0)) else {
         return Ok(None);
     };
-    if has_common_attribute(inst, &def.name) {
-        return Ok(None);
-    }
     let properties = &template.properties;
     let module = inst.module();
     let vars = module.as_ref().map_or(0, |m| m.module().vars.len());
     ex.charge(
         (properties.len() as u64)
             .saturating_add(def.fields.len() as u64)
+            .saturating_add(def.common.len() as u64)
             .saturating_add(vars as u64),
     )?;
     for p in properties.iter().filter(|p| p.writable) {
@@ -78,6 +74,24 @@ pub(super) fn names(
                 .map(|f| f.name.as_str()),
         );
     }
+    if properties
+        .iter()
+        .any(|p| p.writable && p.name_ru == COMMON_ATTRIBUTES)
+    {
+        let columns = inst
+            .app
+            .model()
+            .storage_of(inst.obj)
+            .map(|st| st.common.clone())
+            .unwrap_or_default();
+        names.extend(
+            def.common
+                .iter()
+                .zip(columns)
+                .filter(|(_, column)| column.is_some())
+                .map(|(f, _)| f.name.as_str()),
+        );
+    }
     if let Some(module) = &module {
         names.extend(
             module
@@ -95,15 +109,4 @@ pub(super) fn names(
         });
     read_budget::reserve(ex, retained.saturating_add(bytes))?;
     Ok(Some(names.into_iter().map(Str::from).collect()))
-}
-
-fn has_common_attribute(inst: &ObjectInstance, name: &str) -> bool {
-    let full = format!("{}.{name}", MdKind::Catalog.as_str());
-    inst.app
-        .model()
-        .config
-        .objects
-        .iter()
-        .filter(|o| o.kind == MdKind::CommonAttribute)
-        .any(|ca| applies(ca, &full) && text(ca, "DataSeparation") != Some("Separate"))
 }

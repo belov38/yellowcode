@@ -1019,7 +1019,7 @@ pub(crate) fn set_mark(
         .check()
         .map_err(|e| e.host())?;
     if modified {
-        return Err(refuse(def, op, "объект модифицирован").into());
+        return Err(modified_error().into());
     }
     let r = r.ok_or_else(|| internal("a stored object without a reference"))?;
     let i = mark_field(def)?;
@@ -1117,7 +1117,7 @@ pub(crate) fn set_mark_document(
         return Err(crate::write::load_mode_error().into());
     }
     if inst.state.borrow().modified.get() {
-        return Err(refuse(def, op, "объект модифицирован").into());
+        return Err(modified_error().into());
     }
     let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
         match def.fields.iter().position(|f| f.std == Some(std)) {
@@ -1178,6 +1178,13 @@ pub(crate) fn set_mark_document(
         inst.restore(before);
     }
     result.map(|()| Value::Undefined)
+}
+
+fn modified_error() -> HostError {
+    match crate::errors::msg(crate::errors::keys::OBJECT_MODIFIED) {
+        Some(m) => HostError::text(m.ru, m.en),
+        None => internal(crate::errors::keys::OBJECT_MODIFIED),
+    }
 }
 
 fn refuse_list(what: &str) -> HostError {

@@ -557,6 +557,13 @@ pub(crate) fn remove_records(
     reg: ObjId,
     r: RefValue,
 ) -> CallResult<()> {
+    if app.model().obj(reg).kind == ObjKind::InformationRegister {
+        let recorder = crate::values::refs::ref_value(app, r)?;
+        return crate::recordset::remove_by_recorder(ex, app, reg, recorder);
+    }
+    if app.model().obj(reg).kind == ObjKind::AccountingRegister {
+        return super::acc::remove_records(ex, app, txn, reg, r);
+    }
     let lay = layout(ex, app, reg, true, r)?;
     replace(ex, app, txn, &lay, Vec::new(), r, Kept::Nothing)
 }
@@ -814,6 +821,17 @@ pub(crate) fn document_movements(inst: &ObjectInstance, is_new: bool) -> CallRes
     Ok(sets)
 }
 
+pub(crate) fn info_sets_held(inst: &ObjectInstance) -> CallResult<bool> {
+    let Some(movements) = inst.state.borrow().movements.clone() else {
+        return Ok(false);
+    };
+    let m = movements_of(&movements)?;
+    Ok(m.sets.borrow().iter().flatten().any(|v| {
+        crate::recordset::movements_flags(v)
+            .is_some_and(|(_, selected, modified, held)| selected || modified || held)
+    }))
+}
+
 pub(crate) fn sets_touched(inst: &ObjectInstance) -> CallResult<bool> {
     let Some(movements) = inst.state.borrow().movements.clone() else {
         return Ok(false);
@@ -822,6 +840,8 @@ pub(crate) fn sets_touched(inst: &ObjectInstance) -> CallResult<bool> {
     Ok(m.sets.borrow().iter().flatten().any(|v| {
         set_of(v).is_some_and(|s| s.read.get() || s.state.modified.get() || s.state.selected.get())
             || super::acc::of(v).is_some_and(|s| s.modified() || s.selected())
+            || crate::recordset::movements_flags(v)
+                .is_some_and(|(_, selected, modified, held)| selected || modified || held)
     }))
 }
 
@@ -1054,7 +1074,7 @@ pub(crate) fn posting_begin(
     let value = crate::values::refs::ref_value(app, r)?;
     for v in m.sets.borrow().iter().flatten() {
         if let Some(set) = super::acc::of(v) {
-            set.begin_posting(r, repost)?;
+            set.begin_posting(r)?;
             continue;
         }
         let Some(set) = set_of(v) else { continue };
@@ -1081,19 +1101,36 @@ pub(crate) fn posting_end(movements: &Value, last: bool) {
 }
 
 pub(crate) fn write_selected(ex: &mut Execution, m: &Movements) -> CallResult<()> {
-    if info_pending(m) {
-        return Err(HostError::not_implemented(
-            "КоллекцияДвижений",
-            "Записать: набор регистра сведений",
-        )
-        .into());
-    }
     let Some(r) = m.r.get() else {
         return Err(internal("the posting of a document without its reference").into());
     };
     let txn = CallTxn::of_call(ex).ok_or_else(|| internal("the posting outside a call"))?;
     let sets: Vec<Value> = m.sets.borrow().iter().flatten().cloned().collect();
     for v in sets {
+        if let Some((_, selected, modified, _)) = crate::recordset::movements_flags(&v) {
+            if !selected {
+                if modified {
+                    return Err(HostError::not_implemented(
+                        "КоллекцияДвижений",
+                        "Записать: набор регистра сведений изменён без Записывать = Истина",
+                    )
+                    .into());
+                }
+                continue;
+            }
+            let again = m.written.borrow().iter().any(|w| match (w, &v) {
+                (Value::Object(a), Value::Object(b)) => std::rc::Rc::ptr_eq(a, b),
+                _ => false,
+            });
+            if again {
+                return Err(refuse_write("набор, уже записанный этим проведением").into());
+            }
+            crate::recordset::fix_recorder(ex, &v, crate::values::refs::ref_value(&m.app, r)?)?;
+            crate::recordset::write_set(ex, &v, true)?;
+            crate::recordset::movements_written(&v);
+            m.written.borrow_mut().push(v.clone());
+            continue;
+        }
         if let Some(set) = super::acc::of(&v) {
             if !set.selected() {
                 continue;
@@ -1170,12 +1207,20 @@ pub(crate) fn posting_finish(
         };
         let txn = CallTxn::of_call(ex).ok_or_else(|| internal("the posting outside a call"))?;
         for reg in regs {
-            let wrote = m
-                .written
-                .borrow()
-                .iter()
-                .any(|w| set_of(w).is_some_and(|s| s.obj == reg));
-            if !wrote && has_records(ex, &app, &txn, reg, r)? {
+            if app.model().obj(reg).kind == ObjKind::InformationRegister {
+                continue;
+            }
+            let wrote = m.written.borrow().iter().any(|w| {
+                set_of(w).is_some_and(|s| s.obj == reg)
+                    || super::acc::of(w).is_some_and(|s| s.obj() == reg)
+            });
+            let held = !wrote
+                && if app.model().obj(reg).kind == ObjKind::AccountingRegister {
+                    super::acc::has_records(ex, &app, &txn, reg, r)?
+                } else {
+                    has_records(ex, &app, &txn, reg, r)?
+                };
+            if held {
                 let name = &app.model().obj(reg).name;
                 return Err(HostError::not_implemented(
                     &inst.type_name(),

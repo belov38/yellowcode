@@ -33,6 +33,7 @@ const MEMBERS: &[(&str, &str)] = &[
         "SetFormFunctionalOptionParameters",
     ),
     ("Записать", "Write"),
+    ("ВыбратьИзМенюАсинх", "ChooseFromMenuAsync"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -45,7 +46,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Модифицированность", "Modified"),
 ];
 
-const FIRST_PROPERTY: usize = 8;
+const FIRST_PROPERTY: usize = 9;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -88,6 +89,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
             (false, 0, 2)
         }
         "Записать" => (true, 0, 1),
+        "ВыбратьИзМенюАсинх" => (true, 1, 2),
         _ => (false, 0, 0),
     };
     Some(MemberKind::Method {
@@ -435,16 +437,25 @@ fn modal(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
 }
 
 pub(super) fn close(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<bool> {
+    close_as(ex, k, value, false)
+}
+
+pub(super) fn close_by_user(ex: &mut Execution, all: bool) -> CallResult<bool> {
+    close_as(ex, 0, VmValue::Undefined, !all)
+}
+
+fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallResult<bool> {
     let b = bridge(ex)?;
     if !is_open(&b.borrow(), k) {
         return Ok(false);
     }
     let cancel = flag(false);
+    let standard = flag(true);
     let mut args = [
         Arg::Place(cancel.clone()),
         Arg::Val(VmValue::Bool(false)),
         Arg::Place(Place::temp(VmValue::from(""))),
-        Arg::Place(flag(true)),
+        Arg::Place(standard.clone()),
     ];
     run_event(ex, k, FormEvent::BeforeClose, &mut args)?;
     if flag_value(&cancel) {
@@ -455,6 +466,14 @@ pub(super) fn close(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<
             Some("Отказ in ПередЗакрытием".to_string()),
         );
         return Ok(false);
+    }
+    let modified = b.borrow().run_at(k).is_some_and(|r| r.view().modified);
+    if user && modified && flag_value(&standard) {
+        return Err(HostError::not_implemented(
+            "ФормаКлиентскогоПриложения",
+            "the question of the platform on the close of a modified form by the user",
+        )
+        .into());
     }
     {
         let mut bb = b.borrow_mut();
@@ -669,6 +688,12 @@ pub(super) fn call(
             Ok(VmValue::Undefined)
         }
         "Записать" => write(ex, k, args),
+        "ВыбратьИзМенюАсинх" => Err(stop(
+            ex,
+            "ВыбратьИзМенюАсинх: the menu of a form is not implemented on this client",
+            false,
+        )
+        .into()),
         _ => Ok(VmValue::Undefined),
     }
 }

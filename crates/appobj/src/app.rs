@@ -316,6 +316,7 @@ pub struct Application {
     md: Mutex<Weak<crate::meta::MdCtx>>,
     write_epoch: AtomicU64,
     exclusive: Arc<crate::exclusive::ExclusiveState>,
+    session_lock: Arc<crate::session_lock::SessionLockState>,
     edit_locks: Arc<crate::object_locks::EditLocks>,
     query: OnceLock<std::result::Result<Arc<QueryCtx>, String>>,
     streams: Arc<AtomicUsize>,
@@ -390,6 +391,7 @@ impl Application {
             md: Mutex::new(Weak::new()),
             write_epoch: AtomicU64::new(0),
             exclusive: Default::default(),
+            session_lock: Default::default(),
             edit_locks: Default::default(),
             query: OnceLock::new(),
             streams: Arc::new(AtomicUsize::new(0)),
@@ -591,6 +593,18 @@ impl Application {
         self.edit_locks.release_form(session, form);
     }
 
+    pub(crate) fn me(&self) -> std::sync::Weak<Application> {
+        self.me.clone()
+    }
+
+    pub(crate) fn live_sessions(&self) -> usize {
+        self.exclusive.live()
+    }
+
+    pub(crate) fn session_lock(&self) -> &Arc<crate::session_lock::SessionLockState> {
+        &self.session_lock
+    }
+
     pub(crate) fn edit_locks(&self) -> &Arc<crate::object_locks::EditLocks> {
         &self.edit_locks
     }
@@ -687,8 +701,10 @@ impl Application {
         crate::session_info::register(self, reg);
         crate::temp_storage::register(reg);
         crate::exclusive::register(self, reg);
+        crate::session_lock::register(self, reg);
         crate::server_env::register(self, reg);
         crate::client_env::register(reg);
+        crate::client_types::register(reg);
         crate::separation_mode::register(self, reg);
         crate::txn_globals::register(self, reg);
         crate::event_log::register(self, reg);
@@ -697,6 +713,7 @@ impl Application {
         crate::data_lock::register(self, reg);
         crate::settings_storage::register(self, reg);
         crate::settings_desc::register(reg);
+        crate::report_builder::register(self, reg);
         crate::extensions::register(self, reg);
         crate::predefined::register(self, reg);
         crate::style::register(self, reg);

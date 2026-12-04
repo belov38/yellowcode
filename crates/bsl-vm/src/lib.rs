@@ -49,6 +49,7 @@ pub use place::{Arg, Place};
 pub use promise::{Outcome as PromiseOutcome, Promise, Resumable};
 pub use registry::{AppTypeInfo, CtorFn, GlobalFn, GlobalProp, Presenter, Registry, TypeImpl};
 pub use retained_workspace::{RetainedWorkspace, retained_hash_bytes};
+pub use reuse::watch::{Watch, WatchedCell};
 pub use runtime::{
     CALL_UNIT, ExecOptions, Execution, MESSAGE_CAP_BYTES, MESSAGE_CAP_COUNT, Runtime, StackWeights,
     UserMessage,

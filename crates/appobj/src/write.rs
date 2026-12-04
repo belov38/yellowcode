@@ -981,7 +981,10 @@ fn steps(
     };
     *taken = Some(id);
     write_hooks::check_write(ex, ctx)?;
-    let edits = edits(ex, plan, inst, id, is_new)?;
+    let mut edits = edits(ex, plan, inst, id, is_new)?;
+    edits
+        .main
+        .extend(crate::codes::number_prefix_cell(ex, inst, plan.main)?);
     let hints: Vec<Option<&crate::model::FieldDef>> = {
         let mut hints = vec![None; plan.main.fields.len()];
         let fields = plan.def.fields.iter().zip(&plan.st.fields);

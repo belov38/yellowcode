@@ -150,6 +150,7 @@ fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResul
         .ok_or_else(|| errors::internal("table columns iterator"))?;
     ex.reserve((n as u64).saturating_mul(256))?;
     let mut columns = Vec::with_capacity(n);
+    let mut opaque = Vec::with_capacity(n);
     for i in 0..n {
         ex.charge(1)?;
         let c = co.iter_get(ex, i)?;
@@ -159,7 +160,9 @@ fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResul
         let td = ex.get_member(&c, "ValueType")?;
         let td = bsl_stdlib::type_description_of(&td)
             .ok_or_else(|| errors::internal("column type description"))?;
-        let ty = if td.types().is_empty() {
+        let single_opaque = matches!(td.types(), [t] if type_name(ex, *t) == "MetadataObject");
+        opaque.push(single_opaque);
+        let ty = if td.types().is_empty() || single_opaque {
             None
         } else {
             Some(description_type(ex, host, &td)?)
@@ -190,6 +193,10 @@ fn table_param(ex: &mut Execution, host: &dyn QueryHost, v: &Value) -> CallResul
         let mut cells = Vec::with_capacity(columns.len());
         for j in 0..columns.len() {
             ex.charge(1)?;
+            if opaque.get(j).copied().unwrap_or(false) {
+                cells.push(QValue::Undefined);
+                continue;
+            }
             let v = ex.index_get(&row, &Value::from(j as i64))?;
             cells.push(
                 scalar(ex, host, &v)?

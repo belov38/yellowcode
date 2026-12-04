@@ -1,6 +1,36 @@
 use super::*;
 use crate::{ObjRef, RetainedMemory};
 use std::alloc::Layout;
+use std::cell::Cell;
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type Seen = HashSet<(u8, usize), BuildHasherDefault<IdentityHasher>>;
 
 struct Census<'a> {
     ex: &'a Execution,
@@ -9,7 +39,10 @@ struct Census<'a> {
     retained: u64,
     work: u64,
     mutable: bool,
-    seen: HashSet<(u8, usize)>,
+    flag: Option<Rc<Cell<bool>>>,
+    unwatched: bool,
+    shadow: bool,
+    seen: Seen,
     todo: Vec<ObjRef>,
     pending: Vec<u64>,
 }
@@ -78,11 +111,29 @@ impl Census<'_> {
 impl RetainedMemory for Census<'_> {
     fn work(&mut self, units: u64) -> Result<(), Exception> {
         self.work = self.work.saturating_add(units);
+        if self.shadow {
+            return Ok(());
+        }
         self.ex.check_charge(self.work)
     }
 
     fn mutable(&mut self) {
         self.mutable = true;
+        self.unwatched = true;
+    }
+    fn watched(&mut self, watch: &crate::Watch) {
+        self.mutable = true;
+        if self.shadow {
+            return;
+        }
+        match &self.flag {
+            Some(flag) => {
+                if !watch.mark(flag) {
+                    self.unwatched = true;
+                }
+            }
+            None => self.unwatched = true,
+        }
     }
     fn bytes(&mut self, bytes: u64) -> Result<(), Exception> {
         self.guard(bytes, 0)?;
@@ -117,6 +168,9 @@ impl RetainedMemory for Census<'_> {
             Value::Object(object) => {
                 let identity = Rc::as_ptr(object).cast::<()>() as usize;
                 if self.first(0, identity)? {
+                    if !object.retained_changes_watched() {
+                        self.unwatched = true;
+                    }
                     let layout = Layout::new::<[usize; 2]>()
                         .extend(Layout::for_value(&**object))
                         .map_err(|_| self.ex.out_of_memory())?
@@ -145,15 +199,25 @@ pub(super) struct Graph {
     pub bytes: u64,
     pub mutable: bool,
     pub incoming: u64,
+    pub watched: bool,
     pending: Vec<u64>,
 }
 
 impl Graph {
     pub fn apply(self, ex: &mut Execution) {
+        let changed = self.bytes != ex.request_reuse.retained
+            || !self.pending.iter().copied().eq(ex
+                .exec
+                .frames
+                .iter()
+                .filter_map(|frame| frame.reuse.as_ref())
+                .map(|pending| pending.key.bytes));
         ex.request_reuse.retire_limit =
             memory_limit(ex).map(|limit| limit.saturating_sub(self.bytes));
         ex.request_reuse.retained = self.bytes;
         ex.request_reuse.mutable = self.mutable;
+        ex.request_reuse.watched = self.watched;
+        ex.request_reuse.dirty.set(changed);
         for (pending, bytes) in ex
             .exec
             .frames
@@ -164,6 +228,30 @@ impl Graph {
             pending.key.bytes = bytes;
         }
     }
+
+    pub fn disagreement(&self, ex: &Execution) -> Option<String> {
+        let kept: Vec<u64> = ex
+            .exec
+            .frames
+            .iter()
+            .filter_map(|frame| frame.reuse.as_ref())
+            .map(|pending| pending.key.bytes)
+            .collect();
+        (self.bytes != ex.request_reuse.retained
+            || self.mutable != ex.request_reuse.mutable
+            || self.pending != kept)
+            .then(|| {
+                format!(
+                    "bytes {} against {}, mutable {} against {}, pending {:?} against {:?}",
+                    self.bytes,
+                    ex.request_reuse.retained,
+                    self.mutable,
+                    ex.request_reuse.mutable,
+                    self.pending,
+                    kept
+                )
+            })
+    }
 }
 
 pub(super) fn measure(
@@ -172,6 +260,10 @@ pub(super) fn measure(
     replace: bool,
 ) -> (Result<Option<Graph>, Exception>, u64) {
     measure_all(ex, incoming, replace, None, false, 0)
+}
+
+pub(super) fn shadow(ex: &Execution) -> (Result<Option<Graph>, Exception>, u64) {
+    measure_all_with(ex, None, false, None, false, 0, true)
 }
 
 pub(super) fn measure_prepared(
@@ -201,7 +293,10 @@ pub(super) fn transferable(ex: &Execution, value: &Value) -> (Result<bool, Excep
         retained: 0,
         work: 0,
         mutable: false,
-        seen: HashSet::new(),
+        flag: None,
+        unwatched: false,
+        shadow: false,
+        seen: Seen::default(),
         todo: Vec::new(),
         pending: Vec::new(),
     };
@@ -260,7 +355,10 @@ fn run_census(
             retained: 0,
             work: 0,
             mutable: false,
-            seen: HashSet::new(),
+            flag: None,
+            unwatched: false,
+            shadow: false,
+            seen: Seen::default(),
             todo: Vec::new(),
             pending: Vec::new(),
         };
@@ -300,6 +398,18 @@ fn measure_all(
     session: bool,
     prepared: u64,
 ) -> (Result<Option<Graph>, Exception>, u64) {
+    measure_all_with(ex, incoming, replace, new_pending, session, prepared, false)
+}
+
+fn measure_all_with(
+    ex: &Execution,
+    incoming: Option<(&Key, &Value)>,
+    replace: bool,
+    new_pending: Option<&Key>,
+    session: bool,
+    prepared: u64,
+    shadow: bool,
+) -> (Result<Option<Graph>, Exception>, u64) {
     let entries = &ex.request_reuse.entries;
     let grows = incoming.is_some_and(|(key, _)| !entries.contains_key(key))
         && entries.len() == entries.capacity();
@@ -321,7 +431,10 @@ fn measure_all(
         retained: 0,
         work: 0,
         mutable: false,
-        seen: HashSet::new(),
+        flag: Some(ex.request_reuse.dirty.clone()),
+        unwatched: false,
+        shadow,
+        seen: Seen::default(),
         todo: Vec::new(),
         pending: Vec::new(),
     };
@@ -357,6 +470,7 @@ fn measure_all(
         }
         let cache_bytes = census.retained.saturating_add(table_bytes);
         let mutable = census.mutable;
+        let watched = !census.unwatched;
         let count = ex
             .exec
             .frames
@@ -396,6 +510,7 @@ fn measure_all(
             bytes: cache_bytes,
             mutable,
             incoming: census.retained - before,
+            watched,
             pending: std::mem::take(&mut census.pending),
         }))
     })();

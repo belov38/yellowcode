@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 const DIR_NOT_FOUND: &str = "core85:IDS_FERROR_DIRNOTFOUND";
 const FILE_INFO: &str = "ext:IDS_ERR_FILEINFO";
+const BAD_SCHEME: &str = "core85:IDS_FERR_BADSCHEME";
 
 pub(crate) fn fs_error(e: FsError) -> HostError {
     let (key, suffix) = match e.kind {
@@ -156,6 +157,19 @@ pub(crate) fn move_error(ex: &Execution, src: &str, why: &FsError, is_dir: bool)
         }
     };
     chained(msg::MOVE_FILES, with_other(cause, false))
+}
+
+pub(crate) fn bad_scheme(ex: &Execution) -> HostError {
+    let tail = format!(". {}", text(ex, BAD_SCHEME));
+    with_other(key_error(msg::FILE_BAD_PATH, Vec::new(), tail), false)
+}
+
+pub(crate) fn copy_bad_scheme(ex: &Execution) -> HostError {
+    chained(msg::COPY_FILES, bad_scheme(ex))
+}
+
+pub(crate) fn move_bad_scheme(ex: &Execution) -> HostError {
+    chained(msg::MOVE_FILES, bad_scheme(ex))
 }
 
 pub(crate) fn delete_error(path: &str) -> HostError {

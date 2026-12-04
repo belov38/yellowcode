@@ -148,6 +148,15 @@ pub fn find(
             Direction::FromEnd => len.max(1),
         },
         Some(p) if p >= 1 && p <= len => p,
+        Some(p) if len == 0 && p >= 1 && occurrence.is_none_or(|o| o >= 1) => {
+            if !sub.is_empty() {
+                return Ok(0);
+            }
+            if p == 1 {
+                return Ok(1);
+            }
+            return Err(param_err(4));
+        }
         Some(_) => return Err(param_err(4)),
     };
     let occ = occurrence.unwrap_or(1);

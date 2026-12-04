@@ -49,7 +49,13 @@ fn read_error(r: &InternalReader, e: Exception) -> CallError {
 }
 
 fn from_string(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
-    let s = arg_str(ex, a.first())?;
+    let s = match arg_value(ex, a.first())? {
+        Value::String(s) => s,
+        Value::Undefined | Value::Null | Value::Number(_) => {
+            return Err(crate::bind::type_mismatch(1).into());
+        }
+        _ => arg_str(ex, a.first())?,
+    };
     let mut r = InternalReader::new();
     read_text(ex, s.units(), &mut r).map_err(|e| read_error(&r, e))
 }

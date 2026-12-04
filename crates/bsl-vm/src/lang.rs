@@ -251,6 +251,12 @@ impl HostObject for ErrorInfoObject {
         self
     }
 
+    fn filled_check(&self) -> Option<HostError> {
+        let mut e = HostError::key("core85:IDS_VALUE_IS_FILLED_ERROR_DESCR_MUTABLE_TYPE");
+        e.categories = Some(crate::CategorySet::of(&[Category::OtherError]));
+        Some(e)
+    }
+
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
         if ex.script_variant() != Lang::Ru {
             return Ok(None);

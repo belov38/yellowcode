@@ -197,6 +197,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Error running processor",
     },
     L5Msg {
+        key: "backend:IDS_DBOBJERROR_MODIFIED",
+        ru: "Операция не может быть выполнена, так как данные объекта модифицированы!",
+        en: "Operation cannot be performed because object data have been modified!",
+    },
+    L5Msg {
         key: "backend:IDS_DBOBJERROR_VERSION",
         ru: "Операция не может быть выполнена из-за несоответствия версии или отсутствия записи базы данных (возможно, запись была изменена или удалена)!",
         en: "Operation cannot be performed due to version mismatch or lack of database record (entry may have been modified or deleted)!",
@@ -290,6 +295,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_LOCKMAN_FIELD_NOT_FOUND",
         ru: "У пространства блокировок %s не существует поля с именем %s",
         en: "%s lock namespace does not have a field named %s",
+    },
+    L5Msg {
+        key: "backend:IDS_LOCKMAN_WRONG_DSFIELD_NAME",
+        ru: "Не найдено поле источника данных: %s",
+        en: "Data source field not found: %s",
     },
     L5Msg {
         key: "backend:IDS_LOCKMAN_WRONG_VALUE_TYPE",
@@ -967,6 +977,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Type mismatch",
     },
     L5Msg {
+        key: "frame:IDS_OBJECT_NOT_CHOSEN",
+        ru: "Объект не выбран",
+        en: "Object not selected",
+    },
+    L5Msg {
         key: "frntend:IDS_ERR_PREDEFINEDVALUE_NOTFOUND",
         ru: "Предопределенное значение \"%s\" не найдено.",
         en: "Predefined value \"%s\" not found.",
@@ -1014,6 +1029,7 @@ pub mod keys {
     pub const CONST_CANT_SAVE: &str = "basic:IDS_CONST_OBJ_CANTSAVE";
     pub const DATALOCK_OUTSIDE_TRANSACTION: &str =
         "backend:IDS_DATALOCK_CAN_USE_ONLY_IN_TRANSACTION";
+    pub const DATALOCK_SOURCE_FIELD_NOT_FOUND: &str = "backend:IDS_LOCKMAN_WRONG_DSFIELD_NAME";
     pub const DB_ACCESS: &str = "backend:IDS_DBERROR_ACCESS";
     pub const DB_LOCKING: &str = "backend:IDS_DBERROR_LOCKING";
     pub const DB_OBJECT_NOT_FOUND: &str = "backend:IDS_DBOBJECT_NOTFOUND";
@@ -1049,6 +1065,8 @@ pub mod keys {
     pub const OBJECT_LOCKED_SESSION: &str = "backend:IDS_ERROR_OBJLOCKED3";
     pub const OBJECT_LOCKED_STARTED: &str = "backend:IDS_ERROR_OBJLOCKED4";
     pub const OBJECT_LOCKED_USER: &str = "backend:IDS_ERROR_OBJLOCKED2";
+    pub const OBJECT_MODIFIED: &str = "backend:IDS_DBOBJERROR_MODIFIED";
+    pub const OBJECT_NOT_CHOSEN: &str = "frame:IDS_OBJECT_NOT_CHOSEN";
     pub const OBJECT_VERSION_MISMATCH: &str = "backend:IDS_DBOBJERROR_VERSION";
     pub const OWNER_EMPTY: &str = "basic:IDS_REFOBJERROR_EMPTYOWNER";
     pub const PARAMETER_TYPE_MISMATCH: &str = "core85:IDS_PARAMETER_N_TYPE_MISMATCH";

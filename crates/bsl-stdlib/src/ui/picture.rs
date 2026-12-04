@@ -21,7 +21,13 @@ use std::sync::Arc;
 pub(crate) struct Picture {
     data: Option<Arc<[u8]>>,
     transparent: bool,
-    library: Option<[u8; 16]>,
+    library: Option<LibraryRef>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryRef {
+    Guid([u8; 16]),
+    Id(i32),
 }
 
 pub(super) fn comparison_resources(value: &Value) -> Option<(u64, u64)> {
@@ -32,7 +38,7 @@ pub(super) fn comparison_resources(value: &Value) -> Option<(u64, u64)> {
     ))
 }
 
-type PictureData = (Option<Arc<[u8]>>, bool, Option<[u8; 16]>);
+type PictureData = (Option<Arc<[u8]>>, bool, Option<LibraryRef>);
 
 fn new_picture(data: Option<Arc<[u8]>>, transparent: bool) -> Value {
     Value::Object(Rc::new(Picture {
@@ -42,11 +48,11 @@ fn new_picture(data: Option<Arc<[u8]>>, transparent: bool) -> Value {
     }))
 }
 
-pub(super) fn library_picture(common_picture: [u8; 16]) -> Value {
+pub(super) fn library_picture(r: LibraryRef) -> Value {
     Value::Object(Rc::new(Picture {
         data: None,
         transparent: false,
-        library: Some(common_picture),
+        library: Some(r),
     }))
 }
 
@@ -188,8 +194,12 @@ impl HostObject for Picture {
     }
 
     fn boost_hash(&self) -> Option<i32> {
-        if let Some(g) = &self.library {
-            return Some(bsl_prim::boost_hash::bytes(g));
+        match &self.library {
+            Some(LibraryRef::Guid(g)) => return Some(bsl_prim::boost_hash::bytes(g)),
+            Some(LibraryRef::Id(id)) => {
+                return Some(bsl_prim::boost_hash::bytes(&id.to_le_bytes()));
+            }
+            None => {}
         }
         let h = bsl_prim::boost_hash::bytes(self.data.as_deref().unwrap_or(&[]));
         Some(h ^ i32::from(self.transparent))
@@ -228,7 +238,7 @@ impl ValueCodec for PictureCodec {
             return Ok(None);
         };
         let int = Node::int;
-        if let Some(g) = &p.library {
+        if let Some(r) = &p.library {
             if w.is_storage() {
                 return Err(ex.error(not_implemented_member("ХранилищеЗначения")));
             }
@@ -236,7 +246,10 @@ impl ValueCodec for PictureCodec {
             let body = vec![
                 int(4),
                 int(1),
-                Node::List(vec![int(0), Node::Atom(guid_text(g))]),
+                match r {
+                    LibraryRef::Guid(g) => Node::List(vec![int(0), Node::Atom(guid_text(g))]),
+                    LibraryRef::Id(id) => Node::List(vec![int(i64::from(*id))]),
+                },
                 Node::str(""),
                 int(-1),
                 int(-1),

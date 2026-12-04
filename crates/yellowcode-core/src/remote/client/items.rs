@@ -335,10 +335,12 @@ enum Member {
     Collapse,
     Refresh,
     Refused,
+    Document,
 }
 
 const MEMBERS: &[(&str, &str, Member)] = &[
     ("Имя", "name", Member::Name),
+    ("Документ", "document", Member::Document),
     ("Видимость", "visible", Member::Prop(ItemProp::Visible)),
     ("Доступность", "enabled", Member::Prop(ItemProp::Enabled)),
     (
@@ -588,6 +590,7 @@ impl HostObject for ItemObject {
                 max_args: None,
             },
             Member::Name
+            | Member::Document
             | Member::Parent
             | Member::Children
             | Member::CurrentData
@@ -630,6 +633,12 @@ impl HostObject for ItemObject {
                 Ok(v)
             }
             Member::Name => Ok(VmValue::String(Str::from(item.name.as_str()))),
+            Member::Document => {
+                drop(b);
+                let b = shared(&self.bridge)?;
+                let dom = field_dom(ex, &b, self.form, self.id)?;
+                Ok(dom.document(t.dom))
+            }
             Member::Prop(ItemProp::ChoiceList) => Ok(VmValue::Object(Rc::new(ChoiceList {
                 bridge: self.bridge.clone(),
                 form: self.form,
@@ -1713,4 +1722,97 @@ pub(super) fn apply_selection(
         }
     }
     Ok(())
+}
+
+pub(super) fn field_dom(
+    ex: &mut Execution,
+    bridge: &Shared,
+    form: usize,
+    id: i64,
+) -> CallResult<super::html_dom::FieldDom> {
+    loaded(ex, bridge, form)?;
+    let (key, text) = {
+        let b = bridge.borrow();
+        let run = b.frm(form);
+        let item = run.item(id).cloned();
+        let Some(item) = item.filter(|i| i.kind.as_deref() == Some("HTMLDocumentField")) else {
+            return Err(refuse(
+                ex,
+                "Документ of an item that is not an HTML document field",
+            ));
+        };
+        let text = match item.data_path.as_deref().and_then(|p| run.value_of(p)) {
+            Some(Value::String(s)) => s,
+            Some(Value::Undefined) | None => String::new(),
+            Some(_) => {
+                return Err(refuse(
+                    ex,
+                    "Документ of a field whose value is not a string",
+                ));
+            }
+        };
+        ((b.form_id_at(form).unwrap_or_default(), id), text)
+    };
+    let Some(d) = super::host_data(ex) else {
+        return Err(refuse(ex, "Документ"));
+    };
+    if let Some((_, dom)) = d
+        .field_doms
+        .iter()
+        .find(|(k, dom)| *k == key && dom.text() == text)
+    {
+        return Ok(dom.clone());
+    }
+    let dom = match super::html_dom::FieldDom::parse(&text) {
+        Ok(dom) => dom,
+        Err(e) => return Err(refuse(ex, &format!("Документ: {e}"))),
+    };
+    if let Some(d) = super::host_data(ex) {
+        d.field_doms.retain(|(k, _)| *k != key);
+        d.field_doms.push((key, dom.clone()));
+    }
+    Ok(dom)
+}
+
+pub(super) fn click_data(
+    ex: &mut Execution,
+    bridge: &Shared,
+    types: Types,
+    id: i64,
+    anchor: usize,
+) -> Result<VmValue, Exception> {
+    let dom = field_dom(ex, bridge, 0, id).map_err(|e| match e {
+        CallError::Exc(e) => e,
+        CallError::Host(h) => ex.error(h),
+    })?;
+    Ok(VmValue::Object(Rc::new(super::html_dom::ClickData {
+        dom,
+        ty: types.dom,
+        anchor,
+    })))
+}
+
+pub(crate) fn field_links(
+    doms: &super::html_dom::FieldDoms,
+    run: &FormRun,
+    item: &str,
+) -> Result<(i64, Vec<(usize, String)>), String> {
+    let it = run
+        .items()
+        .iter()
+        .find(|i| i.name == item)
+        .ok_or_else(|| format!("no item {item}"))?;
+    if it.kind.as_deref() != Some("HTMLDocumentField") {
+        return Err(format!("the item {item} is not an HTML document field"));
+    }
+    let text = match it.data_path.as_deref().and_then(|p| run.value_of(p)) {
+        Some(Value::String(s)) => s,
+        _ => String::new(),
+    };
+    let key = (run.view().form_id.clone(), it.id);
+    let dom = match doms.iter().find(|(k, d)| *k == key && d.text() == text) {
+        Some((_, d)) => d.clone(),
+        None => super::html_dom::FieldDom::parse(&text)?,
+    };
+    Ok((it.id, dom.links()))
 }

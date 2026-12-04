@@ -4,12 +4,12 @@ use super::{
 };
 use crate::bind::{arg_value, msg, type_mismatch};
 use bsl_prim::{BoostKey, BoostMap, Str, boost_hash};
+use bsl_vm::WatchedCell;
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, TypeId, TypeIdx, Value,
 };
 use platform_catalog::catalog;
 use std::any::Any;
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -272,8 +272,8 @@ impl Table {
 type Order = Rc<Vec<(Value, Value)>>;
 
 pub(crate) struct Map {
-    table: RefCell<Table>,
-    order: RefCell<Option<Order>>,
+    table: WatchedCell<Table>,
+    order: WatchedCell<Option<Order>>,
     fixed: bool,
     hash: i32,
 }
@@ -318,8 +318,8 @@ impl Map {
 
     pub(crate) fn new_value(table: Table, fixed: bool) -> Value {
         Value::Object(Rc::new(Map {
-            table: RefCell::new(table),
-            order: RefCell::new(None),
+            table: WatchedCell::new(table),
+            order: WatchedCell::new(None),
             fixed,
             hash: creation_number(),
         }))
@@ -439,11 +439,15 @@ impl HostObject for Map {
             next: table.next,
         })))
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(
         &self,
         visit: &mut dyn bsl_vm::RetainedMemory,
     ) -> Result<bool, bsl_vm::Exception> {
-        visit.mutable();
+        visit.watched(self.table.watch());
+        visit.watched(self.order.watch());
         let table = self.table.borrow();
         visit.bytes(
             table
@@ -613,8 +617,8 @@ impl bsl_vm::SessionObject for SessionMap {
         _: &mut bsl_vm::SessionImports,
     ) -> Result<Value, bsl_vm::Exception> {
         Ok(Value::Object(Rc::new(Map {
-            table: RefCell::new(Table::default()),
-            order: RefCell::new(None),
+            table: WatchedCell::new(Table::default()),
+            order: WatchedCell::new(None),
             fixed: self.fixed,
             hash: self.hash,
         })))

@@ -6,15 +6,15 @@ use crate::bind::{
     arg_number_or_mismatch, arg_value, msg, to_number, type_mismatch, value_mismatch,
 };
 use bsl_prim::Str;
+use bsl_vm::WatchedCell;
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, TypeId, TypeIdx, Value,
 };
 use std::any::Any;
-use std::cell::RefCell;
 use std::rc::Rc;
 
 pub(crate) struct Array {
-    items: RefCell<Vec<Value>>,
+    items: WatchedCell<Vec<Value>>,
     fixed: bool,
     hash: i32,
 }
@@ -37,7 +37,7 @@ impl Array {
 
     pub(crate) fn new(items: Vec<Value>, fixed: bool) -> Rc<Array> {
         Rc::new(Array {
-            items: RefCell::new(items),
+            items: WatchedCell::new(items),
             fixed,
             hash: creation_number(),
         })
@@ -226,10 +226,11 @@ impl HostObject for Array {
             hash: self.hash,
         })))
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn retained_memory(&self, visit: &mut dyn bsl_vm::RetainedMemory) -> Result<bool, Exception> {
-        if !self.fixed {
-            visit.mutable();
-        }
+        visit.watched(self.items.watch());
         let items = self.items.borrow();
         visit
             .bytes((items.capacity() as u64).saturating_mul(std::mem::size_of::<Value>() as u64))?;
@@ -362,7 +363,7 @@ impl bsl_vm::SessionObject for SessionArray {
         _: &mut bsl_vm::SessionImports,
     ) -> Result<Value, Exception> {
         Ok(Value::Object(Rc::new(Array {
-            items: RefCell::new(Vec::new()),
+            items: WatchedCell::new(Vec::new()),
             fixed: self.fixed,
             hash: self.hash,
         })))

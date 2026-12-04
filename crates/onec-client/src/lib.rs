@@ -73,9 +73,9 @@ pub use refs::{Presentation, Presentations};
 pub use report::{FormAttribute, OpenedForm, ReportError};
 pub use roxmltree;
 pub use session::{
-    CallResult, Credentials, DcsOptions, DcsView, DrillDownOptions, FormCall, InfoOptions,
-    InfoView, MetadataOptions, MetadataView, PendingReport, PendingSlot, Poll, ReportOptions,
-    ReportSheet, ReportView, Session, SessionError, SheetFileOptions, Step,
+    CallResult, CommandHandler, Credentials, DcsOptions, DcsView, DrillDownOptions, FormCall,
+    InfoOptions, InfoView, MetadataOptions, MetadataView, PendingReport, PendingSlot, Poll,
+    ReportOptions, ReportSheet, ReportView, Session, SessionError, SheetFileOptions, Step,
 };
 pub use sheetfile::{Paper, SheetFileError, SheetFileType};
 pub use spreadsheet::{Details, Merge, Sheet, SheetError, SheetLimits};

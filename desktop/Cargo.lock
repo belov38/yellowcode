@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.39"
+version = "0.1.0-alpha.40"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -6001,6 +6001,7 @@ dependencies = [
  "brace",
  "bsl-compiler",
  "bsl-intl",
+ "bsl-lib",
  "bsl-prim",
  "bsl-stdlib",
  "bsl-syntax",

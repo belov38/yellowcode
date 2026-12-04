@@ -50,6 +50,10 @@ const NOT_ENUM: &str = "bsl:IDS_RTE_NOTENUM";
 pub trait RetainedMemory {
     fn work(&mut self, units: u64) -> Result<(), Exception>;
     fn mutable(&mut self);
+    fn watched(&mut self, watch: &crate::Watch) {
+        let _ = watch;
+        self.mutable();
+    }
     fn bytes(&mut self, bytes: u64) -> Result<(), Exception>;
     fn allocation(&mut self, identity: usize, bytes: u64) -> Result<bool, Exception>;
     fn value(&mut self, value: &Value) -> Result<(), Exception>;
@@ -75,6 +79,9 @@ pub trait HostObject: Any {
     }
     fn retained_memory(&self, _visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         Ok(false)
+    }
+    fn retained_changes_watched(&self) -> bool {
+        false
     }
     fn type_id(&self) -> TypeId;
     fn as_any(&self) -> &dyn Any;
