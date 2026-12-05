@@ -402,6 +402,16 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Operation cannot be performed for non-hierarchical catalog.",
     },
     L5Msg {
+        key: "basic:IDS_CHRC_NOTSUBSET_CHRC_TYPE",
+        ru: "Тип не является подмножеством типа значений плана видов характеристик",
+        en: "Type is not a subset of chart of characteristic types type",
+    },
+    L5Msg {
+        key: "basic:IDS_CHRC_NOT_MULTILEVEL",
+        ru: "План видов характеристик не многоуровневый",
+        en: "Chart of characteristic types does not have multiple levels",
+    },
+    L5Msg {
         key: "basic:IDS_CONST_MANAGER_TYPE_PRESENT",
         ru: "Константа менеджер",
         en: "Constant Manager",
@@ -1025,6 +1035,8 @@ pub mod keys {
     pub const CATALOG_HAS_NO_FOLDERS: &str = "basic:IDS_REFERENCE_CANT_CONSIST_FOLDERS";
     pub const CATALOG_HAS_NO_OWNER: &str = "basic:IDS_REFERENCE_HAVE_NOT_OWNER";
     pub const CATALOG_NOT_MULTILEVEL: &str = "basic:IDS_REFERENCE_NOT_MULTILEVEL";
+    pub const CHART_NOT_MULTILEVEL: &str = "basic:IDS_CHRC_NOT_MULTILEVEL";
+    pub const CHART_TYPE_NOT_SUBSET: &str = "basic:IDS_CHRC_NOTSUBSET_CHRC_TYPE";
     pub const CODE_NOT_UNIQUE: &str = "basic:IDS_REFOBJERROR_CODENOTUNIQUE";
     pub const CONST_CANT_SAVE: &str = "basic:IDS_CONST_OBJ_CANTSAVE";
     pub const DATALOCK_OUTSIDE_TRANSACTION: &str =

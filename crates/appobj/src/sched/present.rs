@@ -141,7 +141,20 @@ fn time(s: i64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
 }
 
-pub(crate) fn text(p: &Plain) -> Result<String, String> {
+pub(crate) fn text_with(p: &Plain, starts: Option<&[i64]>) -> Result<String, String> {
+    if starts.is_some()
+        && (p.begin_date.is_some()
+            || p.end_date.is_some()
+            || p.days_repeat_period > 1
+            || p.weeks_period > 1
+            || p.day_in_month != 0
+            || p.week_day_in_month != 0
+            || !p.week_days.is_empty()
+            || !p.months.is_empty()
+            || p.completion_interval > 0)
+    {
+        return Err("детальные расписания вместе с другими условиями".into());
+    }
     let mut head = Vec::new();
     if let Some(d) = p.begin_date {
         head.push(format!("c {}", date(d)?));
@@ -182,6 +195,13 @@ pub(crate) fn text(p: &Plain) -> Result<String, String> {
     }
     head.push(days);
     let mut day = Vec::new();
+    if let Some(starts) = starts {
+        let times: Vec<String> = starts
+            .iter()
+            .map(|t| format!("с {} один раз в день", time(*t)))
+            .collect();
+        return Ok(format!("{}; {}", head.join(" "), times.join(" и ")));
+    }
     match (p.begin_time, p.end_time) {
         (Some(a), b) => {
             day.push(format!("с {}", time(a)));

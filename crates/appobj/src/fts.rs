@@ -20,6 +20,21 @@ const GET_MODE_ID: u32 = 0xFFFF_FF00;
 const GET_MODE_RU: &str = "ПолучитьРежимПолнотекстовогоПоиска";
 const GET_MODE_EN: &str = "GetFullTextSearchMode";
 
+#[derive(Default)]
+struct State {
+    denied: bool,
+    built: Option<BslDate>,
+}
+
+type Shared = Arc<std::sync::Mutex<State>>;
+
+fn not_allowed() -> HostError {
+    HostError::text(
+        "Использование полнотекстового поиска не разрешено",
+        "Full text search is not allowed",
+    )
+}
+
 fn refusal(owner: &str, what: &str) -> HostError {
     HostError::not_implemented(owner, what)
 }
@@ -56,16 +71,34 @@ pub(crate) fn register(reg: &mut Registry) {
     let en = catalog()
         .find_global_property(MANAGER)
         .map_or_else(|| "FullTextSearch".to_string(), |p| p.name_en.clone());
+    let state: Shared = Arc::default();
     reg.global_prop(
         MANAGER,
         &en,
-        Arc::new(move |_| Ok(Value::Object(Rc::new(Manager { ty: manager, list })))),
+        Arc::new(move |_| {
+            Ok(Value::Object(Rc::new(Manager {
+                ty: manager,
+                list,
+                state: state.clone(),
+            })))
+        }),
     );
 }
 
 struct Manager {
     ty: TypeIdx,
     list: TypeIdx,
+    state: Shared,
+}
+
+impl Manager {
+    fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut st)
+    }
 }
 
 impl Manager {
@@ -135,16 +168,46 @@ impl HostObject for Manager {
 
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         if m.0 == GET_MODE_ID {
-            return system_enum("РежимПолнотекстовогоПоиска", "Разрешить");
+            let mode = if self.with(|s| s.denied) {
+                "Запретить"
+            } else {
+                "Разрешить"
+            };
+            return system_enum("РежимПолнотекстовогоПоиска", mode);
         }
         let Some((true, ru, en)) = member_name(catalog(), self.ty, m) else {
             return Err(no_field(&m.0.to_string()).into());
         };
         let int = |n: i64| Ok(Value::Number(Number::from_i64(n)));
+        let denied = self.with(|s| s.denied);
+        if denied
+            && matches!(
+                en,
+                "IndexTrue" | "UpdateDate" | "UpdateIndex" | "CreateList"
+            )
+        {
+            return Err(not_allowed().into());
+        }
         match en {
-            "IndexTrue" | "IndexUpdateComplete" => Ok(Value::Bool(false)),
-            "UpdateDate" => Ok(Value::Date(BslDate::EMPTY)),
-            "ClearIndex" => Ok(Value::Undefined),
+            "IndexTrue" | "IndexUpdateComplete" => {
+                Ok(Value::Bool(self.with(|s| s.built.is_some())))
+            }
+            "UpdateDate" => Ok(Value::Date(
+                self.with(|s| s.built).unwrap_or(BslDate::EMPTY),
+            )),
+            "CheckIndex" => Ok(Value::Bool(self.with(|s| s.built.is_some()))),
+            "UpdateIndex" => {
+                let Value::Date(now) = ex.call_global("ТекущаяДатаСеанса", &mut [])?
+                else {
+                    return Err(refusal(MANAGER, "ОбновитьИндекс: дата сеанса не датой").into());
+                };
+                self.with(|s| s.built = Some(now));
+                Ok(Value::Undefined)
+            }
+            "ClearIndex" => {
+                self.with(|s| s.built = None);
+                Ok(Value::Undefined)
+            }
             "GetFullTextSearchVersion" => system_enum("ВерсияПолнотекстовогоПоиска", "Версия1"),
             "GetCompositeWordsSeparationMode" => {
                 system_enum("РежимРазделенияСоставныхСлов", "Авто")
@@ -155,10 +218,17 @@ impl HostObject for Manager {
                 let v = arg_value(ex, args, 0)?;
                 if is_enum(&v, "РежимПолнотекстовогоПоиска", "Разрешить")
                 {
-                    Ok(Value::Undefined)
+                    self.with(|s| s.denied = false);
+                } else if is_enum(&v, "РежимПолнотекстовогоПоиска", "Запретить")
+                {
+                    self.with(|s| s.denied = true);
                 } else {
-                    Err(refusal(MANAGER, ru).into())
+                    return Err(refusal(MANAGER, ru).into());
                 }
+                Ok(Value::Undefined)
+            }
+            "CreateList" if self.with(|s| s.built.is_some()) => {
+                Err(refusal(MANAGER, "СоздатьСписок: поиск по построенному индексу").into())
             }
             "CreateList" => self.create_list(ex, args),
             _ => Err(refusal(MANAGER, ru).into()),

@@ -1009,6 +1009,7 @@ fn value_of(cell: &FieldValue) -> Result<Val, String> {
             Err("непустое ХранилищеЗначения в версии".into())
         }
         FieldValue::Storage(_) => Err("пустой блоб ХранилищеЗначения".into()),
+        FieldValue::Uuid(u) => Ok(Val::Uuid(ibschema::values::RefId::from_uuid(*u).0)),
         other => Err(type_name(other).to_string()),
     }
 }

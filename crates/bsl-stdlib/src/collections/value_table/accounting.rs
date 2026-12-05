@@ -20,10 +20,7 @@ fn state(value: &Rc<TableState>, a: &mut impl Charge) -> Result<()> {
     }
     Columns::retained_rc(&value.columns, a)?;
     indexes::Indexes::retained_rc(&value.indexes, a)?;
-    let rows = value
-        .rows
-        .try_borrow()
-        .map_err(|_| crate::collections::RetainedChargeError::Borrowed)?;
+    let rows = a.watched_borrow(&value.rows)?;
     a.vector(&rows)?;
     for row in rows.iter() {
         a.work(1)?;
@@ -35,10 +32,7 @@ fn record(value: &Rc<RowRecord>, a: &mut impl Charge) -> Result<()> {
     if !a.rc(value)? {
         return Ok(());
     }
-    let cells = value
-        .cells
-        .try_borrow()
-        .map_err(|_| crate::collections::RetainedChargeError::Borrowed)?;
+    let cells = a.watched_borrow(&value.cells)?;
     a.vector(&cells.0)?;
     for (_, value) in &cells.0 {
         a.value(value)?;

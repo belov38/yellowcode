@@ -178,19 +178,21 @@ impl HostObject for Composer {
         {
             return Err(no("параметры после ДанныеРасшифровки"));
         }
+        let details = args.get(2).filter(|a| !matches!(a, Arg::Omitted));
         if vc {
+            if details.is_some() {
+                return Err(no("ДанныеРасшифровки с генератором для коллекции значений"));
+            }
             let plan = vc_plan(ex, &schema, &settings)?;
             let ty = catalog_type(TEMPLATE).ok_or_else(|| refuse(TEMPLATE, "Новый"))?;
             return Ok(Value::Object(Rc::new(Template { ty, plan })));
         }
-        if let Some(a) = args.get(2).filter(|a| !matches!(a, Arg::Omitted)) {
-            let d = bsl_stdlib::bind::arg_value(ex, Some(a))?;
-            if !matches!(d, Value::Undefined) && crate::details::of(&d).is_none() {
-                return Err(bsl_stdlib::bind::type_mismatch(3).into());
-            }
-        }
         let plan = plan(ex, &schema, &settings)?;
         let ty = catalog_type(TEMPLATE).ok_or_else(|| refuse(TEMPLATE, "Новый"))?;
+        if let Some(Arg::Place(p)) = details {
+            let d = crate::details::construct(ex, &mut [])?;
+            p.set(ex, d)?;
+        }
         Ok(Value::Object(Rc::new(Template { ty, plan })))
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {

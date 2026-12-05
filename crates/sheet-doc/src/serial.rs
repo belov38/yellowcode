@@ -1,6 +1,7 @@
 use bsl_lib::xdto::QName;
 use bsl_stdlib::{InternalReader, InternalWriter, ValueCodec, XdtoCodec, XdtoCtx, XdtoData};
 use bsl_vm::{Exception, Execution, HostError, ObjRef, Value};
+use std::rc::Rc;
 
 pub(crate) struct Refused;
 
@@ -49,5 +50,9 @@ impl XdtoCodec for Refused {
 
     fn xdto_type(&self) -> QName {
         QName::new(crate::xml::NS, "SpreadsheetDocument")
+    }
+
+    fn root_xml(&self, v: &ObjRef) -> Option<Rc<str>> {
+        v.as_any().downcast_ref::<crate::obj::Doc>()?.source()
     }
 }

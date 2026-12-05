@@ -17,6 +17,7 @@ pub(crate) struct AutoItem {
     pub untitled: bool,
     pub hidden: bool,
     pub compact: bool,
+    pub auto_cmds: bool,
 }
 
 const BASED_ON_GROUPS: &str = "0:dc2ade0f-383e-4c78-85f2-c0dabc0e2dc0";
@@ -430,6 +431,7 @@ impl AutoItem {
             untitled: false,
             hidden: false,
             compact: false,
+            auto_cmds: false,
         }
     }
     pub(crate) fn group(
@@ -454,6 +456,7 @@ impl AutoItem {
             untitled: false,
             hidden: false,
             compact: false,
+            auto_cmds: false,
         }
     }
     fn hidden(name: String) -> AutoItem {
@@ -756,7 +759,7 @@ pub(crate) fn object_form_bar(
         out.push(AutoItem::hidden(format!("{p}ИсторияИзменений")));
     }
     let mut important = important(cfg, o);
-    important.extend(common_important(added));
+    important.extend(common_important(cfg, added));
     out.extend(menus_and_tail(
         important,
         based_on(cfg, o, "Форма"),
@@ -771,7 +774,7 @@ pub(crate) const IMPORTANT_GROUP: &str = "FormCommandBarImportant";
 
 pub(crate) const COMMON_COMMAND: &str = "CommonCommand.";
 
-fn common_important(added: &[AddedCommand]) -> Vec<AutoItem> {
+fn common_important(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
     let mut own: Vec<&AddedCommand> = added
         .iter()
         .filter(|a| a.group == IMPORTANT_GROUP && a.command.starts_with(COMMON_COMMAND))
@@ -779,7 +782,18 @@ fn common_important(added: &[AddedCommand]) -> Vec<AutoItem> {
     own.sort_by_key(|a| a.index);
     own.iter()
         .filter_map(|a| a.command.strip_prefix(COMMON_COMMAND))
-        .map(|name| AutoItem::button(format!("ФормаОбщаяКоманда{name}"), ""))
+        .map(|name| {
+            let id = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == MdKind::CommonCommand && o.name == name)
+                .map(|o| o.id.to_string());
+            AutoItem {
+                command: id.map(|id| format!("0:{id}")),
+                auto_cmds: true,
+                ..AutoItem::button(format!("ФормаОбщаяКоманда{name}"), "")
+            }
+        })
         .collect()
 }
 

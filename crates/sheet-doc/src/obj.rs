@@ -6,7 +6,7 @@ use bsl_vm::{
     TypeIdx, Value,
 };
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::rc::{Rc, Weak};
 
 const DOC: &str = "SpreadsheetDocument";
@@ -108,6 +108,7 @@ pub(crate) struct Doc {
     pub(crate) sheet: RefCell<Sheet>,
     props: RefCell<Vec<(&'static str, Value)>>,
     pub(crate) drawings: RefCell<Vec<Rc<Drawing>>>,
+    source: RefCell<Option<Rc<str>>>,
 }
 
 pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
@@ -118,6 +119,7 @@ pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
         sheet: RefCell::new(sheet),
         props: RefCell::new(doc_defaults()),
         drawings: RefCell::new(Vec::new()),
+        source: RefCell::new(None),
     }))
 }
 
@@ -132,6 +134,23 @@ pub(crate) fn doc_of(v: &Value) -> Option<Rc<Doc>> {
 }
 
 impl Doc {
+    pub(crate) fn sheet_mut(&self) -> RefMut<'_, Sheet> {
+        self.forget_source();
+        self.sheet.borrow_mut()
+    }
+
+    pub(crate) fn forget_source(&self) {
+        self.source.replace(None);
+    }
+
+    pub(crate) fn set_source(&self, text: Rc<str>) {
+        self.source.replace(Some(text));
+    }
+
+    pub(crate) fn source(&self) -> Option<Rc<str>> {
+        self.source.borrow().clone()
+    }
+
     fn rc(&self) -> CallResult<Rc<Doc>> {
         self.me.upgrade().ok_or_else(|| refuse(DOC, ""))
     }
@@ -207,7 +226,7 @@ impl Doc {
             materialize(ex, s)?
         };
         let area = {
-            let mut dest = self.sheet.borrow_mut();
+            let mut dest = self.sheet_mut();
             let (top, left) = if join { dest.cursor } else { (dest.height, 0) };
             let area = dest.place(&piece, top, left, !join);
             let right = area.right.saturating_add(1);
@@ -311,9 +330,10 @@ impl HostObject for Doc {
     fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let en = member(self.ty, m, false);
         if en == "Template" {
-            self.sheet.borrow_mut().template_mode = matches!(v, Value::Bool(true));
+            self.sheet_mut().template_mode = matches!(v, Value::Bool(true));
             return Ok(());
         }
+        self.forget_source();
         let mut props = self.props.borrow_mut();
         match props.iter_mut().find(|(n, _)| *n == en) {
             Some(slot) => {
@@ -344,7 +364,7 @@ impl HostObject for Doc {
             "Put" => self.output(ex, args, false),
             "Join" => self.output(ex, args, true),
             "Clear" => {
-                self.sheet.borrow_mut().clear();
+                self.sheet_mut().clear();
                 self.drawings.borrow_mut().clear();
                 Ok(Value::Undefined)
             }
@@ -409,7 +429,7 @@ impl Range {
     }
 
     fn each(&self, mut f: impl FnMut(&mut Cell)) {
-        let mut sheet = self.doc.sheet.borrow_mut();
+        let mut sheet = self.doc.sheet_mut();
         for (r, c) in sheet.write_targets(&self.area) {
             f(sheet.cell_mut(r, c));
         }
@@ -601,7 +621,7 @@ impl HostObject for Range {
                     return Err(refuse(RANGE, "Имя (пустое)"));
                 }
                 let key = bsl_prim::fold_name(&name);
-                let mut sheet = self.doc.sheet.borrow_mut();
+                let mut sheet = self.doc.sheet_mut();
                 sheet.named.retain(|n| bsl_prim::fold_name(&n.name) != key);
                 sheet.named.push(crate::model::Named {
                     name,
@@ -622,7 +642,7 @@ impl HostObject for Range {
         let en = member(self.ty, m, true);
         match en {
             "Clear" => {
-                let mut sheet = self.doc.sheet.borrow_mut();
+                let mut sheet = self.doc.sheet_mut();
                 for (r, c) in sheet.cells_in(&self.area) {
                     if let Some(row) = sheet.rows.get_mut(&r) {
                         row.cells.remove(&c);
@@ -632,7 +652,7 @@ impl HostObject for Range {
             }
             "Merge" if self.area.kind == Kind::Rect => {
                 let a = &self.area;
-                let mut sheet = self.doc.sheet.borrow_mut();
+                let mut sheet = self.doc.sheet_mut();
                 sheet
                     .merges
                     .retain(|m| !(m.row == Some(a.top) && m.col == Some(a.left)));
@@ -646,7 +666,7 @@ impl HostObject for Range {
             }
             "UndoMerge" => {
                 let a = self.area.clone();
-                let mut sheet = self.doc.sheet.borrow_mut();
+                let mut sheet = self.doc.sheet_mut();
                 sheet.merges.retain(|m| match (m.row, m.col) {
                     (Some(r), Some(c)) => !a.contains(&Area::rect(r, c, r, c)),
                     _ => true,
@@ -727,7 +747,7 @@ impl Params {
             };
             if readable && !obj.lacks_property(&name) {
                 let v = ex.get_member(src, &name)?;
-                self.doc.sheet.borrow_mut().set_param(&name, &v);
+                self.doc.sheet_mut().set_param(&name, &v);
             }
         }
         Ok(())
@@ -750,7 +770,7 @@ impl HostObject for Params {
     fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         match self.by_member(m) {
             Some(name) => {
-                self.doc.sheet.borrow_mut().set_param(&name, &v);
+                self.doc.sheet_mut().set_param(&name, &v);
                 Ok(())
             }
             None => Err(refuse(PARAMS, member(self.ty, m, false))),
@@ -786,7 +806,7 @@ impl HostObject for Params {
                 let key = arg_value(ex, args.first())?;
                 let name = self.by_index(ex, &key, 1)?;
                 let v = arg_value(ex, args.get(1))?;
-                self.doc.sheet.borrow_mut().set_param(&name, &v);
+                self.doc.sheet_mut().set_param(&name, &v);
                 Ok(Value::Undefined)
             }
             "Fill" => {
@@ -803,7 +823,7 @@ impl HostObject for Params {
     }
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
         let name = self.by_index(ex, key, 1)?;
-        self.doc.sheet.borrow_mut().set_param(&name, &v);
+        self.doc.sheet_mut().set_param(&name, &v);
         Ok(())
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
@@ -978,6 +998,7 @@ impl HostObject for Drawings {
                     object,
                     props: RefCell::new(Vec::new()),
                 });
+                self.doc.forget_source();
                 self.doc.drawings.borrow_mut().push(d.clone());
                 Ok(Value::Object(d))
             }

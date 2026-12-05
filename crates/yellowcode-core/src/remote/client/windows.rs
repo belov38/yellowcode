@@ -510,6 +510,9 @@ fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallRes
 fn choose(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<()> {
     let shown = ex.present(&value)?.to_string_lossy();
     journal(ex, "chosen", k, Some(shown));
+    if k == 0 {
+        mark_choice(ex, &value)?;
+    }
     let (owner, closing, me) = match vm(ex, k) {
         Some(f) => (f.owner.clone(), f.close_on_choice, f.object.clone()),
         None => (VmValue::Undefined, true, VmValue::Undefined),
@@ -526,6 +529,19 @@ fn choose(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<()> {
         let mut args = [Arg::Val(value), Arg::Val(me)];
         run_event(ex, o, FormEvent::ChoiceProcessing, &mut args)?;
     }
+    Ok(())
+}
+
+fn mark_choice(ex: &mut Execution, value: &VmValue) -> CallResult<()> {
+    let v = super::values::from_vm(ex, value).map_err(|e| {
+        CallError::Exc(stop(
+            ex,
+            &format!("ОповеститьОВыборе: the value chosen: {e}"),
+            false,
+        ))
+    })?;
+    let b = bridge(ex)?;
+    b.borrow_mut().chosen = Some(v);
     Ok(())
 }
 

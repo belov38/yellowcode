@@ -29,7 +29,23 @@ pub(crate) struct Schedule {
     pub months: Vec<Value>,
     pub weeks_period: Number,
     pub days_repeat_period: Number,
-    pub detailed: Vec<Value>,
+    pub detailed: Vec<Detail>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Detail {
+    Value(Value),
+    Stored(Box<Schedule>),
+}
+
+impl Detail {
+    fn schedule(&self) -> Result<Schedule, String> {
+        match self {
+            Detail::Stored(s) => Ok((**s).clone()),
+            Detail::Value(v) => Schedule::of_value(v)
+                .ok_or_else(|| "ДетальныеРасписанияДня: не РасписаниеРегламентногоЗадания".into()),
+        }
+    }
 }
 
 impl Default for Schedule {
@@ -129,17 +145,11 @@ fn list_of(items: &[Value], n: i64, what: &str) -> Result<Vec<i64>, String> {
     Ok(seen)
 }
 
-fn detailed_window(items: &[Value]) -> Result<(Option<i64>, Option<i64>), String> {
-    let [Value::Object(o)] = items else {
+fn detailed_window(items: &[Detail]) -> Result<(Option<i64>, Option<i64>), String> {
+    let [one] = items else {
         return Err("ДетальныеРасписанияДня: не одно расписание".into());
     };
-    let d = o
-        .as_any()
-        .downcast_ref::<JobSchedule>()
-        .ok_or("ДетальныеРасписанияДня: не РасписаниеРегламентногоЗадания")?
-        .value
-        .borrow()
-        .clone();
+    let d = one.schedule()?;
     let only_times = Schedule {
         begin_time: d.begin_time,
         end_time: d.end_time,
@@ -157,16 +167,45 @@ fn detailed_window(items: &[Value]) -> Result<(Option<i64>, Option<i64>), String
     ))
 }
 
+pub(crate) fn detailed_starts(items: &[Detail]) -> Result<Option<Vec<i64>>, String> {
+    let mut out = Vec::with_capacity(items.len());
+    for d in items {
+        let d = d.schedule()?;
+        let only_start = Schedule {
+            begin_time: d.begin_time,
+            ..Schedule::default()
+        };
+        if d.begin_time == BslDate::EMPTY || format!("{d:?}") != format!("{only_start:?}") {
+            return Ok(None);
+        }
+        match time_only(d.begin_time, "ВремяНачала")? {
+            Some(t) => out.push(t),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
+
 impl Schedule {
     pub(crate) fn plain(&self, shown: bool) -> Result<Plain, String> {
         let mut begin_time = time_only(self.begin_time, "ВремяНачала")?;
         let mut end_time = time_only(self.end_time, "ВремяКонца")?;
         let detailed = !self.detailed.is_empty();
         if detailed {
-            if begin_time.is_some() || end_time.is_some() {
-                return Err("ДетальныеРасписанияДня со временем расписания".into());
+            if let Some(starts) = detailed_starts(&self.detailed)? {
+                if !shown {
+                    return Err("детальные расписания с временем начала".into());
+                }
+                if end_time.is_some() || begin_time.is_some_and(|t| Some(&t) != starts.first()) {
+                    return Err("ДетальныеРасписанияДня со временем расписания".into());
+                }
+                (begin_time, end_time) = (None, None);
+            } else {
+                if begin_time.is_some() || end_time.is_some() {
+                    return Err("ДетальныеРасписанияДня со временем расписания".into());
+                }
+                (begin_time, end_time) = detailed_window(&self.detailed)?;
             }
-            (begin_time, end_time) = detailed_window(&self.detailed)?;
         }
         let period = &self.repeat_period_in_day;
         let repeat_period_in_day = if shown
@@ -287,9 +326,31 @@ impl Schedule {
     }
 
     pub(crate) fn to_internal(&self) -> Result<String, String> {
+        let mut details = Vec::with_capacity(self.detailed.len());
         if !self.detailed.is_empty() {
-            return Err("детальные расписания дня".into());
+            if detailed_starts(&self.detailed)?.is_none() {
+                return Err("детальные расписания дня другого вида".into());
+            }
+            for d in &self.detailed {
+                let d = d.schedule()?;
+                if !d.detailed.is_empty() {
+                    return Err("вложенные детальные расписания".into());
+                }
+                details.push(format!("\r\n{{{}}}", d.fields()?.join(",")));
+            }
         }
+        let mut f = self.fields()?;
+        f.pop();
+        f.push(self.detailed.len().to_string());
+        let inner = if details.is_empty() {
+            f.join(",")
+        } else {
+            format!("{},{}\r\n", f.join(","), details.join(","))
+        };
+        Ok(format!("{{\"#\",{CLASS},\r\n{{{inner}}}\r\n}}"))
+    }
+
+    fn fields(&self) -> Result<Vec<String>, String> {
         let num = |n: &Number, what: &str| -> Result<String, String> {
             n.to_i64()
                 .map(|v| v.to_string())
@@ -325,7 +386,7 @@ impl Schedule {
         f.push(num(&self.weeks_period, "ПериодНедель")?);
         f.push(num(&self.days_repeat_period, "ПериодПовтораДней")?);
         f.push("0".into());
-        Ok(format!("{{\"#\",{CLASS},\r\n{{{}}}\r\n}}", f.join(",")))
+        Ok(f)
     }
 
     pub(crate) fn of_value(v: &Value) -> Option<Schedule> {
@@ -386,11 +447,19 @@ impl Schedule {
         }
         s.weeks_period = Number::from_i64(num(next()?)?);
         s.days_repeat_period = Number::from_i64(num(next()?)?);
-        if top {
-            let k = num(next()?)?;
-            if k != 0 {
-                return Err("расписание: детальные расписания дня".into());
-            }
+        let k = num(next()?)?;
+        if k != 0 && !top {
+            return Err("расписание: вложенные детальные расписания".into());
+        }
+        if usize::try_from(k).ok().is_none_or(|k| k > items.len()) {
+            return Err("расписание: число детальных расписаний".into());
+        }
+        for _ in 0..k {
+            s.detailed
+                .push(Detail::Stored(Box::new(Schedule::from_fields(
+                    next()?,
+                    false,
+                )?)));
         }
         if at != items.len() {
             return Err("расписание: лишние поля".into());
@@ -483,6 +552,23 @@ impl HostObject for JobSchedule {
     }
 
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if matches!(self.name(m), Some((false, _, "DetailedDailySchedules"))) {
+            let mut s = self.value.borrow_mut();
+            let items: Vec<Value> = s
+                .detailed
+                .iter_mut()
+                .map(|d| {
+                    if let Detail::Stored(x) = d {
+                        *d = Detail::Value(JobSchedule::new_value(self.ty, (**x).clone()));
+                    }
+                    match d {
+                        Detail::Value(v) => v.clone(),
+                        Detail::Stored(_) => Value::Undefined,
+                    }
+                })
+                .collect();
+            return Ok(copy_array(&items));
+        }
         let s = self.value.borrow();
         let v = match self.name(m) {
             Some((false, _, "BeginDate")) => Value::Date(s.begin_date),
@@ -499,7 +585,6 @@ impl HostObject for JobSchedule {
             Some((false, _, "DaysRepeatPeriod")) => Value::Number(s.days_repeat_period.clone()),
             Some((false, _, "WeekDays")) => copy_array(&s.week_days),
             Some((false, _, "Months")) => copy_array(&s.months),
-            Some((false, _, "DetailedDailySchedules")) => copy_array(&s.detailed),
             Some((_, ru, _)) => return Err(refusal(TYPE, ru).into()),
             None => return Err(crate::meta::no_field(&m.0.to_string()).into()),
         };
@@ -548,7 +633,13 @@ impl HostObject for JobSchedule {
         let plain = s
             .plain(true)
             .map_err(|why| HostError::not_implemented(TYPE, &format!("Представление: {why}")))?;
-        present::text(&plain)
+        let starts = if s.detailed.is_empty() {
+            None
+        } else {
+            detailed_starts(&s.detailed)
+                .map_err(|why| HostError::not_implemented(TYPE, &format!("Представление: {why}")))?
+        };
+        present::text_with(&plain, starts.as_deref())
             .map(|t| Some(Str::from(t.as_str())))
             .map_err(|why| {
                 HostError::not_implemented(TYPE, &format!("Представление: {why}")).into()
@@ -580,7 +671,9 @@ fn set_typed(s: &mut Schedule, en: &str, ru: &str, v: Value) -> CallResult<()> {
         "DaysRepeatPeriod" => s.days_repeat_period = take_number(v, ru)?,
         "WeekDays" => s.week_days = take_array(&v, ru)?,
         "Months" => s.months = take_array(&v, ru)?,
-        "DetailedDailySchedules" => s.detailed = take_array(&v, ru)?,
+        "DetailedDailySchedules" => {
+            s.detailed = take_array(&v, ru)?.into_iter().map(Detail::Value).collect()
+        }
         _ => return Err(refusal(TYPE, ru).into()),
     }
     Ok(())

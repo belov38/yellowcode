@@ -2,11 +2,11 @@ use onec_client::{FormTarget, FormView, Session, SessionError};
 
 use super::client::{
     ClientOptions, ClientState, Coverage, Live, StartMode, change_live, close_live,
-    command_link_live, command_live, document_complete_live, html_click_live, mark_now_live,
-    open_live, page_live, planner_live, reread_live, row_live, set_mark_live, start_live,
-    write_live,
+    command_link_live, command_live, document_complete_live, html_click_live, list_choose_live,
+    mark_now_live, open_live, page_live, planner_live, reread_live, row_live, set_mark_live,
+    start_choice_live, start_live, write_live,
 };
-pub use super::client::{FieldChange, FormOwner, RowAction};
+pub use super::client::{FieldChange, FormOwner, ListChosen, RowAction};
 
 pub struct Opened {
     pub index: usize,
@@ -22,6 +22,8 @@ pub struct LiveForms {
     left: Vec<usize>,
     adopted: Vec<Opened>,
     owners: Vec<FormOwner>,
+    closed: Vec<usize>,
+    for_choice: Vec<usize>,
 }
 
 impl LiveForms {
@@ -51,6 +53,8 @@ impl LiveForms {
             left: Vec::new(),
             adopted: Vec::new(),
             owners: Vec::new(),
+            closed: Vec::new(),
+            for_choice: Vec::new(),
         }
     }
 
@@ -132,6 +136,12 @@ impl LiveForms {
             shown: live.shown,
             failed: live.failed.clone(),
         };
+        if params.iter().any(|(n, v)| {
+            matches!(n.as_str(), "РежимВыбора" | "ChoiceMode")
+                && *v == onec_client::Value::Bool(true)
+        }) {
+            self.for_choice.push(opened.index);
+        }
         self.forms.push(Some(live));
         self.owners.push(FormOwner::Scenario);
         Ok(opened)
@@ -175,7 +185,75 @@ impl LiveForms {
         state.keep_opened = false;
         self.adopt(&mut state, &opts, Some(k));
         self.state = state;
+        r?;
+        self.deliver_choice(k)
+    }
+
+    pub fn start_choice(&mut self, k: usize, item: &str) -> Result<Opened, String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let mut opened = None;
+        let r = self.with_live(k, |s, l| {
+            let (s, l, r) = start_choice_live(s, l, item, &opts, &mut state);
+            match r {
+                Ok(x) => {
+                    opened = Some(x);
+                    (s, l, Ok(()))
+                }
+                Err(e) => (s, l, Err(e)),
+            }
+        });
+        self.state = state;
+        r?;
+        let (id, live) = opened.ok_or("the choice form was not opened")?;
+        let o = Opened {
+            index: self.forms.len(),
+            shown: live.shown,
+            failed: live.failed.clone(),
+        };
+        self.forms.push(Some(live));
+        self.owners.push(FormOwner::Item { form: k, item: id });
+        Ok(o)
+    }
+
+    fn deliver_choice(&mut self, k: usize) -> Result<(), String> {
+        let Some(value) = self.state.chosen.take() else {
+            return Ok(());
+        };
+        let FormOwner::Item { form, item } = self.owner(k) else {
+            return Ok(());
+        };
+        let name = self
+            .forms
+            .get(form)
+            .and_then(Option::as_ref)
+            .and_then(|l| {
+                l.run
+                    .snapshot()
+                    .item_states
+                    .iter()
+                    .find(|i| i.id == item)
+                    .map(|i| i.name.clone())
+            })
+            .ok_or_else(|| format!("the field {item} that owns the choice form is gone"))?;
+        let r = self.change(form, &name, &FieldChange::Value(value));
+        self.close(k);
+        self.closed.push(k);
         r
+    }
+
+    pub fn take_closed(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.closed)
     }
 
     pub fn html_click(
@@ -378,6 +456,30 @@ impl LiveForms {
         let r = self.with_live(k, |s, l| row_live(s, l, table, action, &opts, &mut state));
         self.state = state;
         r
+    }
+
+    pub fn choose_row(&mut self, k: usize, table: &str) -> Result<ListChosen, String> {
+        let for_choice =
+            !matches!(self.owner(k), FormOwner::Scenario) || self.for_choice.contains(&k);
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let mut out = None;
+        let r = self.with_live(k, |s, l| {
+            list_choose_live(s, l, table, for_choice, &opts, &mut state, &mut out)
+        });
+        self.state = state;
+        r?;
+        Ok(out.unwrap_or(ListChosen::NotList))
     }
 
     pub fn deletion_mark(&mut self, k: usize) -> Result<(bool, String), String> {

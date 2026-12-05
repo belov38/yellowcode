@@ -156,6 +156,7 @@ pub struct StorageMap {
     objects: HashMap<Uuid16, ObjectStorage>,
     fields_by_md: HashMap<Uuid16, (TableId, FieldId)>,
     enums: HashMap<Uuid16, (TableId, u32)>,
+    scheduled_jobs: HashMap<Uuid16, TableId>,
 }
 
 fn bad(at: impl Into<String>, why: impl Into<String>) -> Error {
@@ -407,6 +408,7 @@ impl StorageMap {
             objects: HashMap::new(),
             fields_by_md: HashMap::new(),
             enums: HashMap::new(),
+            scheduled_jobs: HashMap::new(),
         })
     }
 
@@ -432,6 +434,18 @@ impl StorageMap {
         m.nested_splitters();
         m.separators_of(built);
         Ok((m, notes))
+    }
+
+    pub fn set_scheduled_jobs(&mut self, links: Vec<(Uuid16, String)>) {
+        for (md, logical) in links {
+            if let Some(&t) = self.by_name.get(&logical) {
+                self.scheduled_jobs.insert(md, t);
+            }
+        }
+    }
+
+    pub fn scheduled_job_table(&self, md: Uuid16) -> Option<TableId> {
+        self.scheduled_jobs.get(&md).copied()
     }
 
     fn service_tables(&mut self, built: &Built) -> Result<()> {

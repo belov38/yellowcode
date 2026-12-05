@@ -69,6 +69,18 @@ pub(crate) fn config_dependent(cfg: &Configuration, names: &mut Names) -> Result
     Ok(out)
 }
 
+pub(crate) fn scheduled_job_links(cfg: &Configuration, names: &DbNames) -> Vec<(Uuid16, String)> {
+    cfg.objects
+        .iter()
+        .filter(|o| o.kind == MdKind::ScheduledJob)
+        .filter_map(|o| {
+            names
+                .number(o.id, purpose::SCHEDULED_JOBS)
+                .map(|n| (o.id, format!("{}{n}", purpose::SCHEDULED_JOBS)))
+        })
+        .collect()
+}
+
 fn scheduled_job(id: Uuid16, names: &mut Names) -> Result<Table> {
     let number = names.number(id, purpose::SCHEDULED_JOBS)?;
     let mut t = Table::new(

@@ -23,6 +23,7 @@ pub(crate) const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 pub(crate) struct Types {
     pub writer: TypeIdx,
+    pub fi_writer: TypeIdx,
     pub settings: TypeIdx,
     pub reader: TypeIdx,
     pub fi_reader: TypeIdx,
@@ -40,6 +41,7 @@ pub(crate) fn types() -> &'static Types {
         let t = |id: &str| type_by_id(id).unwrap_or_else(|| panic!("catalog type {id}"));
         Types {
             writer: t("XMLWriter"),
+            fi_writer: t("FastInfosetWriter"),
             settings: t("XMLWriterSettings"),
             reader: t("XMLReader"),
             fi_reader: t("FastInfosetReader"),

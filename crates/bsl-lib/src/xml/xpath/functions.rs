@@ -66,7 +66,21 @@ pub(super) fn core<M: Meter>(
                 other => e.string(other)?,
             };
             let ids: Vec<&str> = text.split(is_blank).filter(|s| !s.is_empty()).collect();
-            Value::NodeSet(e.doc.by_id(&ids))
+            if e.doc.root_of(ctx.node) != 0 {
+                let mut work = 0;
+                let found = e.doc.by_id_in_tree(ctx.node, &ids, &mut work);
+                e.charge(work)?;
+                match found {
+                    Some(found) => Value::NodeSet(found),
+                    None => {
+                        return Err(EvalError::XPath(XPathError::Unsupported(
+                            "id() в дереве с xml:id не NCName".into(),
+                        )));
+                    }
+                }
+            } else {
+                Value::NodeSet(e.doc.by_id(&ids))
+            }
         }
         "local-name" | "namespace-uri" | "name" => {
             need(n <= 1)?;

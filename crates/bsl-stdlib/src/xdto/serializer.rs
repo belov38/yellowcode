@@ -2,15 +2,16 @@ use super::data::{Factory, FactoryRef, XdtoData, XdtoWriteFlags, data_to_value};
 use super::factory::{data_of, explicit_arg, factory_ref, is_platform_model, platform_factory};
 use super::io_json::{read_json_mode, read_serializer_json, write_serializer_json};
 use super::io_xml::{ReadMode, read_serializer_xml, write_serializer_xml};
-use super::value_map::{XdtoCtx, type_qname};
+use super::value_map::{XdtoCtx, root_xml_of, type_qname};
 use super::{is_any, types};
 use crate::bind::{arg_value, is_given, msg, type_mismatch};
 use crate::collections::{method_name, not_implemented, property_name};
 use crate::enums::as_enum_value;
-use crate::xml::{xml_reader, xml_writer};
+use crate::xml::{NS_XSI, XmlWriterState, xml_reader, xml_writer};
 use bsl_lib::xdto::{
     Facets, Form, ObjectType, Package, Property, QName, TypeDef, ValueType, Variety,
 };
+use bsl_lib::xml::{XmlEvent, XmlReader};
 use bsl_prim::Str;
 use bsl_vm::host::AppXdtoTypeDef;
 use bsl_vm::{
@@ -44,6 +45,121 @@ fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         Some(f) => Ok(serializer_value(v, f)),
         None => Err(type_mismatch(1).into()),
     }
+}
+
+fn root_xml_nodes(ex: &mut Execution, ty: &QName, text: &str) -> CallResult<Option<Vec<XmlEvent>>> {
+    let len = text.len() as u64;
+    ex.reserve(len.saturating_mul(6))?;
+    let mut r = XmlReader::new(text.to_string());
+    let mut nodes = Vec::new();
+    let mut depth = 0u64;
+    let mut roots = 0u32;
+    let mut leaf_space = false;
+    loop {
+        let ev = match r.next() {
+            Ok(Some(ev)) => ev,
+            Ok(None) => break,
+            Err(_) => return Ok(None),
+        };
+        ex.charge(1)?;
+        let after_start = matches!(nodes.last(), Some(XmlEvent::Start { .. }));
+        match &ev {
+            XmlEvent::Declaration { .. } => continue,
+            XmlEvent::Whitespace(_) => {
+                leaf_space = after_start;
+                continue;
+            }
+            XmlEvent::End { .. } if leaf_space => return Ok(None),
+            XmlEvent::Start { ns, attrs, .. } if depth == 0 => {
+                roots += 1;
+                let declared = |p: &str, uri: &str| {
+                    attrs
+                        .iter()
+                        .any(|a| a.prefix == "xmlns" && a.local == p && a.value == uri)
+                };
+                let only_declarations = attrs
+                    .iter()
+                    .all(|a| a.qname == "xmlns" || a.prefix == "xmlns");
+                let default_ns = attrs
+                    .iter()
+                    .find(|a| a.qname == "xmlns")
+                    .map(|a| a.value.as_str());
+                if roots > 1
+                    || *ns != ty.ns
+                    || default_ns != Some(ty.ns.as_str())
+                    || !only_declarations
+                    || !declared("xsi", NS_XSI)
+                {
+                    return Ok(None);
+                }
+                depth += 1;
+            }
+            XmlEvent::Start { attrs, .. } => {
+                if attrs
+                    .iter()
+                    .any(|a| a.qname == "xmlns" || a.prefix == "xmlns")
+                {
+                    return Ok(None);
+                }
+                depth += 1;
+            }
+            XmlEvent::End { .. } => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return Ok(None),
+            },
+            XmlEvent::Text(s)
+                if (after_start || matches!(nodes.last(), Some(XmlEvent::Text(_))))
+                    && !s.contains('\r') => {}
+            _ => return Ok(None),
+        }
+        leaf_space = false;
+        nodes.push(ev);
+    }
+    let per_node = std::mem::size_of::<XmlEvent>() as u64;
+    ex.reserve(
+        len.saturating_mul(6)
+            .saturating_add((nodes.len() as u64).saturating_mul(per_node)),
+    )?;
+    Ok((roots == 1 && depth == 0).then_some(nodes))
+}
+
+fn write_root_xml(
+    ex: &mut Execution,
+    st: &mut XmlWriterState,
+    ty: &QName,
+    nodes: &[XmlEvent],
+) -> CallResult<()> {
+    let mut depth = 0u64;
+    for ev in nodes {
+        ex.charge(1)?;
+        match ev {
+            XmlEvent::Start {
+                local, ns, attrs, ..
+            } => {
+                if depth == 0 {
+                    st.start_element(ex, &ty.name, Some(&ty.ns))?;
+                    st.namespace(ex, "", &ty.ns)?;
+                    for a in attrs.iter().filter(|a| a.prefix == "xmlns") {
+                        st.namespace(ex, &a.local, &a.value)?;
+                    }
+                    st.attribute_full(ex, "xsi:type", &ty.name)?;
+                } else {
+                    st.start_element(ex, local, (!ns.is_empty()).then_some(ns.as_str()))?;
+                    for a in attrs {
+                        st.attribute_full(ex, &a.qname, &a.value)?;
+                    }
+                }
+                depth += 1;
+            }
+            XmlEvent::End { .. } => {
+                st.end_element(ex)?;
+                depth = depth.saturating_sub(1);
+            }
+            XmlEvent::Text(s) => st.text(ex, s)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 struct WriteArgs {
@@ -233,6 +349,18 @@ impl Serializer {
         let wv = arg_value(ex, args.first())?;
         let item = arg_value(ex, args.get(1))?;
         let a = self.write_args(ex, args, m)?;
+        if a.explicit
+            && a.root.is_none()
+            && let Some((ty, text)) = root_xml_of(ex, &item)
+        {
+            let mut st = xml_writer(ex, &wv)?;
+            if st.depth() == 0 {
+                let nodes = root_xml_nodes(ex, &ty, &text)?
+                    .ok_or_else(|| not_implemented(types().serializer, m))?;
+                write_root_xml(ex, &mut st, &ty, &nodes)?;
+                return Ok(Value::Undefined);
+            }
+        }
         let table = item
             .as_object()
             .is_some_and(|o| o.as_any().is::<crate::collections::ValueTable>());

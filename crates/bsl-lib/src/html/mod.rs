@@ -39,6 +39,7 @@ pub struct Node {
 #[derive(Clone, Debug)]
 pub struct Doc {
     pub nodes: Vec<Node>,
+    pub created: bool,
 }
 
 pub const DOCUMENT: usize = 0;
@@ -79,6 +80,7 @@ impl Doc {
                 parent: None,
                 children: Vec::new(),
             }],
+            created: false,
         }
     }
 
@@ -172,14 +174,23 @@ impl Doc {
         Ok(())
     }
 
-    pub fn create_element(&mut self, name: &str) -> Result<usize, HtmlError> {
-        if !known(name) {
-            return unobserved("имя элемента вне HTML 4.01 или не в нижнем регистре");
-        }
-        Ok(self.push(Kind::Element {
+    pub fn create_element(&mut self, name: &str) -> usize {
+        self.push(Kind::Element {
             name: name.to_string(),
             attrs: Vec::new(),
-        }))
+        })
+    }
+
+    pub fn set_body(&mut self, el: usize) -> Result<(), HtmlError> {
+        let is_body = self.element_name(el).is_some_and(|n| n == "body");
+        if !is_body || self.nodes[el].parent.is_some() || self.body().is_some() {
+            return unobserved("присваивание тела документа");
+        }
+        let Some(html) = self.document_element() else {
+            return unobserved("тело документа без элемента документа");
+        };
+        self.attach(html, el);
+        Ok(())
     }
 
     pub fn create_text(&mut self, text: &str) -> usize {
@@ -393,6 +404,18 @@ pub fn parse(src: &str) -> Result<Doc, HtmlError> {
     };
     p.run()?;
     Ok(p.doc)
+}
+
+pub fn new_document() -> Doc {
+    let mut d = Doc::empty();
+    d.created = true;
+    let dt = d.push(Kind::Doctype {
+        public: Some(DEFAULT_PUBLIC.to_string()),
+    });
+    d.attach(DOCUMENT, dt);
+    let html = d.create_element("html");
+    d.attach(DOCUMENT, html);
+    d
 }
 
 pub fn exhausted() -> Doc {

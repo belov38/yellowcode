@@ -671,6 +671,12 @@ pub(crate) fn write_value(
         write_document(out, id, &[]);
         return Ok(());
     }
+    if bsl_stdlib::formatted_document_made_by_code(v) {
+        return Err(QueryError::Unobserved(
+            "a value of the form data (Форматированный документ): a document made by the code"
+                .into(),
+        ));
+    }
     if is_of(v, "ФорматированныйДокумент") {
         let paras = letter_paragraphs(ex, v)?;
         if paras.iter().rev().skip(1).any(String::is_empty) {
@@ -810,6 +816,19 @@ pub(crate) fn write_field_value(
     ty: &super::descr::FieldType,
     v: &Value,
 ) -> Result<(), QueryError> {
+    if ty.ids.len() > 1
+        && let Value::String(s) = v
+    {
+        let s = s.to_string_lossy();
+        if s.is_empty() {
+            out.push_str("<uo:v xsi:type=\"xs:string\"/>");
+        } else {
+            out.push_str("<uo:v xsi:type=\"xs:string\">");
+            escape(&s, out);
+            out.push_str("</uo:v>");
+        }
+        return Ok(());
+    }
     if ty.ids.len() > 1
         && let Some(text) = config_ref_text(ex, v)?
         && text != "00000000-0000-0000-0000-000000000000"

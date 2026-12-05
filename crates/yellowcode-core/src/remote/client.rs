@@ -77,6 +77,7 @@ pub(crate) struct Bridge {
     items: items::ItemsHost,
     ui: ui::Ui,
     main_closed: bool,
+    pub(crate) chosen: Option<Value>,
     pub(crate) owner_lost: bool,
 }
 
@@ -528,6 +529,7 @@ pub(crate) struct ClientState {
     owned: Vec<String>,
     pub(crate) kept_owners: Vec<FormOwner>,
     clear_rows: Option<String>,
+    pub(crate) chosen: Option<Value>,
 }
 
 struct ClientEnv {
@@ -1128,6 +1130,7 @@ fn exec_handler(
             ..ui::Ui::default()
         },
         main_closed: false,
+        chosen: None,
         owner_lost,
     }));
     let own = bsl_testhost::StandEnv::bench_default().with_time_zone(&ui::client_time_zone());
@@ -1230,7 +1233,16 @@ fn exec_handler(
                                 None => bsl_vm::Value::Undefined,
                             };
                         let page = p.page.as_ref().map(|(id, _)| *id);
-                        match event::args_of(p.event_en, params, &of, page, p.text.as_deref()) {
+                        let row = p
+                            .item
+                            .as_ref()
+                            .and_then(|(id, _)| {
+                                bridge.borrow().run.current().table(*id).and_then(|t| t.row.clone())
+                            })
+                            .map_or(bsl_vm::Value::Undefined, |v| {
+                                values::to_vm(&ex, &v, types.server)
+                            });
+                        match event::args_of(p.event_en, params, &of, page, p.text.as_deref(), &row) {
                             Ok(a) => a,
                             Err(t) => {
                                 return Err(stop_with(
@@ -1357,6 +1369,9 @@ fn exec_handler(
         Err(_) => unreachable_bridge(),
     };
     dialogs.answers = std::mem::take(&mut b.ui.answers);
+    if let Some(v) = b.chosen.take() {
+        state.chosen = Some(v);
+    }
     dialogs.taken = b.ui.taken;
     let opened = std::mem::take(&mut b.ui.forms);
     let left = |i: usize, f: &ui::Opened| {
@@ -1791,6 +1806,10 @@ pub enum FormOwner {
     Form(usize),
     Absent,
     Other,
+    Item {
+        form: usize,
+        item: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1919,6 +1938,17 @@ pub(crate) fn open_live(
         let w = format!("the events of the form were not read: {e}");
         run.view_mut().warnings.push(w);
     }
+    let (session, live) = opened_live(session, run, &mut dialogs, opts, state);
+    (session, Ok(live))
+}
+
+fn opened_live(
+    mut session: Session,
+    mut run: FormRun,
+    dialogs: &mut Dialogs,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live) {
     let mut pending = Vec::new();
     let mut shown = true;
     let mut failed = None;
@@ -1926,13 +1956,13 @@ pub(crate) fn open_live(
         .handler_of(onec_client::FormEvent::OnOpen)
         .map(str::to_string)
     {
-        session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+        session = start_before_handler(session, &mut run, dialogs, &opts.idle, state);
         let (s, r, ran, left) = exec_handler(
             session,
             run,
             Vec::new(),
             Entry::Open { handler: &h },
-            &mut dialogs,
+            dialogs,
             Vec::new(),
             &opts.idle,
             state,
@@ -1953,19 +1983,145 @@ pub(crate) fn open_live(
     observe_items(&mut session, &mut run, true);
     if shown && failed.is_none() {
         (session, run, pending, failed) =
-            document_complete(session, run, pending, &mut dialogs, opts, state);
+            document_complete(session, run, pending, dialogs, opts, state);
     }
     let modified = run.view().modified;
     (
         session,
-        Ok(Live {
+        Live {
             run,
             pending,
             shown,
             failed,
             modified,
-        }),
+        },
     )
+}
+
+pub(crate) fn start_choice_live(
+    mut session: Session,
+    mut live: Live,
+    item: &str,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, Result<(i64, Live), String>) {
+    let found = (|| -> Result<(i64, onec_client::Ref), String> {
+        let run = &live.run;
+        let view = run.snapshot();
+        let it = view
+            .item_states
+            .iter()
+            .find(|i| i.name == item)
+            .ok_or_else(|| format!("no item {item}"))?;
+        if !it.visible || !it.enabled || it.read_only {
+            return Err(format!("the item {item} is not available"));
+        }
+        for event in ["НачалоВыбора", "ОбработкаВыбора", "ВыборЗначения"]
+        {
+            if run
+                .view()
+                .handlers
+                .iter()
+                .any(|h| h.item.as_deref() == Some(item) && h.event == Some(event))
+            {
+                return Err(format!(
+                    "the start of the choice of {item} with its handler of {event} is not implemented in the replica"
+                ));
+            }
+        }
+        if current_line(run, it).is_some() {
+            return Err(format!(
+                "the start of the choice of the column {item} of a table is not implemented in the replica"
+            ));
+        }
+        let data = it
+            .data_path
+            .clone()
+            .ok_or_else(|| format!("the item {item} has no data path"))?;
+        let ty = run.catalog_ref_type(&data).ok_or_else(|| {
+            format!(
+                "the start of the choice of {item}, not a field of one reference to a catalog, is not implemented in \
+                 the replica"
+            )
+        })?;
+        let path = run.path_of(&data).map_err(|e| e.to_string())?;
+        let now = live
+            .pending
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, v)| v.clone())
+            .or_else(|| run.value_of(&data));
+        let current = match now {
+            Some(Value::Ref(r)) if r.type_name() == &ty => r,
+            _ => onec_client::Ref::new(ty, onec_client::Uuid::from_bytes([0; 16]))
+                .map_err(|e| e.to_string())?,
+        };
+        Ok((it.id, current))
+    })();
+    let (id, current) = match found {
+        Ok(f) => f,
+        Err(e) => return (session, live, Err(e)),
+    };
+    let path = live
+        .run
+        .snapshot()
+        .item_states
+        .iter()
+        .find(|i| i.id == id)
+        .and_then(|i| i.data_path.clone())
+        .and_then(|d| live.run.path_of(&d).ok())
+        .unwrap_or_default();
+    let head = fold_name(path.split('.').next().unwrap_or_default());
+    let of_main = live.run.attributes().iter().any(|a| {
+        a.main
+            && [
+                a.attribute.field.name.as_deref(),
+                a.attribute.field.name_ru.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|n| fold_name(n) == head)
+    });
+    let referenced = live.run.main_reference().is_some_and(|r| !r.is_empty());
+    if referenced && !of_main && marks_modified(&live.run, &path) {
+        return (
+            session,
+            live,
+            Err(format!(
+                "{item}: the start of the choice of a field of the saved data besides the main attribute of the form of an object is not implemented in the replica"
+            )),
+        );
+    }
+    if referenced && of_main {
+        let untouched = !live.modified
+            && live.pending.is_empty()
+            && live.run.view().calls.iter().all(|c| c.set.is_empty());
+        if !untouched {
+            return (
+                session,
+                live,
+                Err(format!(
+                    "{item}: the lock of the object of a form changed before the start of the choice is not implemented in the replica"
+                )),
+            );
+        }
+        if let Err(e) = session.form_lock(&mut live.run) {
+            return (session, live, Err(e.to_string()));
+        }
+    }
+    let mut run = match session.form_open_choice(&live.run, &current) {
+        Ok(onec_client::Opening::Opened(run)) => *run,
+        Ok(onec_client::Opening::Refused { text, .. }) => return (session, live, Err(text)),
+        Err(e) => return (session, live, Err(e.to_string())),
+    };
+    session.form_opening_messages(&mut run);
+    live.run.current_mut().item = None;
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (session, choice) = opened_live(session, run, &mut dialogs, opts, state);
+    (session, live, Ok((id, choice)))
 }
 
 pub(crate) fn command_live(
@@ -2974,8 +3130,9 @@ pub(crate) fn page_live(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowAction {
+    Find(Vec<(String, String)>),
     Activate(usize),
     StartEdit,
     EndEdit,
@@ -2999,6 +3156,13 @@ pub(crate) fn row_live(
     } = live;
     let event = match action {
         RowAction::Activate(0) if empty_table(&mut session, &mut run, table) => Ok(None),
+        RowAction::Activate(_) | RowAction::Find(_) if list_table(&run, table).is_some() => {
+            list_select(&mut session, &mut run, table, &action)
+                .map(|()| Some(("ПриАктивизацииСтроки", "OnActivateRow")))
+        }
+        RowAction::Find(_) => Err(format!(
+            "a row of {table} by the texts of its cells (no dynamic list) is not implemented in the replica"
+        )),
         RowAction::Activate(n) => items::apply_selection(
             &mut session,
             &mut run,
@@ -3015,6 +3179,7 @@ pub(crate) fn row_live(
             Some(("ПриАктивизацииСтроки", "OnActivateRow"))
         })
         .map_err(|e| e.to_string()),
+
         RowAction::Choose => {
             let row = run
                 .find_item(table)
@@ -3041,7 +3206,7 @@ pub(crate) fn row_live(
                 });
             if row.is_none() {
                 Err(format!("the table {table} has no current row"))
-            } else if action == RowAction::StartEdit {
+            } else if matches!(action, RowAction::StartEdit) {
                 Ok(Some(("ПриНачалеРедактирования", "OnStartEdit")))
             } else if before_end {
                 Err(format!(
@@ -3060,6 +3225,268 @@ pub(crate) fn row_live(
             (session, run, pending, r) =
                 table_event_live(session, run, pending, table, (ru, en), opts, state);
             r
+        }
+    };
+    (
+        session,
+        Live {
+            run,
+            pending,
+            shown,
+            failed,
+            modified,
+        },
+        result,
+    )
+}
+
+fn list_table(run: &FormRun, table: &str) -> Option<i64> {
+    let id = run.find_item(table).filter(|i| i.tag == "table")?.id;
+    run.list_rows(id).map(|_| id)
+}
+
+fn list_cell_text(run: &FormRun, v: &Value) -> Option<String> {
+    Some(match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "Да" } else { "Нет" }.to_string(),
+        Value::Ref(r) if r.is_empty() => String::new(),
+        Value::Ref(r) => run.presentation_of(r)?,
+        Value::Undefined | Value::Null => String::new(),
+        _ => return None,
+    })
+}
+
+fn text_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while let Some(c) = t.get(j) {
+        match p.get(i) {
+            Some(x) if *x == '?' || x == c => {
+                i += 1;
+                j += 1;
+            }
+            Some('*') => {
+                star = Some(i);
+                mark = j;
+                i += 1;
+            }
+            _ => match star {
+                Some(s) => {
+                    i = s + 1;
+                    mark += 1;
+                    j = mark;
+                }
+                None => return false,
+            },
+        }
+    }
+    p.iter().skip(i).all(|c| *c == '*')
+}
+
+fn list_select(
+    session: &mut Session,
+    run: &mut FormRun,
+    table: &str,
+    action: &RowAction,
+) -> Result<(), String> {
+    session.form_items(run).map_err(|e| e.to_string())?;
+    let id = list_table(run, table).ok_or_else(|| format!("{table}: no dynamic list"))?;
+    let rows = run.list_rows(id).unwrap_or_default();
+    let at = match action {
+        RowAction::Activate(n) => (*n < rows.len()).then_some(*n).ok_or_else(|| {
+            format!(
+                "{table}: no row {} in the first portion of the list ({} rows)",
+                n + 1,
+                rows.len()
+            )
+        })?,
+        RowAction::Find(want) => {
+            let mut fields = Vec::with_capacity(want.len());
+            for (title, pattern) in want {
+                let field = run
+                    .items()
+                    .iter()
+                    .filter(|i| table_of(run, i) == Some(id))
+                    .find(|i| i.title.as_deref() == Some(title.as_str()))
+                    .and_then(|i| i.data_path.as_deref())
+                    .and_then(|p| p.rsplit('.').next())
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{table}: no column titled {title}"))?;
+                fields.push((field, pattern));
+            }
+            let mut found = None;
+            for (k, r) in rows.iter().enumerate() {
+                let mut all = true;
+                for (field, pattern) in &fields {
+                    let Some((_, _, v)) = r
+                        .cells
+                        .iter()
+                        .find(|(ru, en, _)| same(ru, field) || same(en, field))
+                    else {
+                        return Err(format!("{table}: no field {field} in the rows of the list"));
+                    };
+                    let text = match v {
+                        Some(v) => list_cell_text(run, v).ok_or_else(|| {
+                            format!(
+                                "{table}: the text of the field {field} is not made by the replica"
+                            )
+                        })?,
+                        None => {
+                            return Err(format!(
+                                "{table}: the field {field} is not read by the replica"
+                            ));
+                        }
+                    };
+                    if !text_matches(pattern, &text) {
+                        all = false;
+                        break;
+                    }
+                }
+                if all {
+                    found = Some(k);
+                    break;
+                }
+            }
+            found.ok_or_else(|| {
+                format!("{table}: no row of the first portion of the list with these texts")
+            })?
+        }
+        _ => return Err(format!("{table}: not a choice of a row")),
+    };
+    let key = match rows.get(at).and_then(|r| r.key.as_ref()) {
+        Some(Value::Ref(r)) => r.clone(),
+        other => {
+            return Err(format!(
+                "{table}: a row of the list without a reference ({other:?})"
+            ));
+        }
+    };
+    items::apply_selection(
+        session,
+        run,
+        &[Selection {
+            table: table.to_string(),
+            current: true,
+            rows: vec![SelectedRow::Ref(key)],
+        }],
+    )
+    .map_err(|e| e.to_string())?;
+    run.current_mut().item = Some(id);
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListChosen {
+    NotList,
+    Open(onec_client::Ref),
+    Done,
+}
+
+enum ListAct {
+    NotList,
+    Enter(i64, onec_client::Ref, u32, bool),
+    Value,
+    Open(onec_client::Ref),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn list_choose_live(
+    mut session: Session,
+    live: Live,
+    table: &str,
+    for_choice: bool,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+    out: &mut Option<ListChosen>,
+) -> (Session, Live, Result<(), String>) {
+    let Live {
+        mut run,
+        mut pending,
+        shown,
+        failed,
+        modified,
+    } = live;
+    let act = match list_table(&run, table) {
+        None => Ok(ListAct::NotList),
+        Some(id) => match run.current().table(id).and_then(|t| t.row.clone()) {
+            Some(Value::Ref(r)) => {
+                let rows = run.list_rows(id).unwrap_or_default();
+                let choice = for_choice || run.table_choice_mode(id);
+                match rows
+                    .iter()
+                    .find(|x| matches!(&x.key, Some(Value::Ref(k)) if *k == r))
+                {
+                    None => Err(format!(
+                        "{table}: the current row is not in the portion of the list"
+                    )),
+                    Some(row) if row.folder => {
+                        Ok(ListAct::Enter(id, r, run.list_level(id), choice))
+                    }
+                    Some(_) if choice => Ok(ListAct::Value),
+                    Some(_) => Ok(ListAct::Open(r)),
+                }
+            }
+            _ => Err(format!("{table}: the list has no current row")),
+        },
+    };
+    let result = match act {
+        Err(e) => Err(e),
+        Ok(ListAct::NotList) => {
+            *out = Some(ListChosen::NotList);
+            Ok(())
+        }
+        Ok(ListAct::Open(r)) => {
+            *out = Some(ListChosen::Open(r));
+            Ok(())
+        }
+        Ok(ListAct::Enter(id, group, level, choice)) => session
+            .form_list_enter(&mut run, id, &group, level, choice)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                let first = run
+                    .list_rows(id)
+                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|r| r.key);
+                if let Some(Value::Ref(f)) = first {
+                    items::apply_selection(
+                        &mut session,
+                        &mut run,
+                        &[Selection {
+                            table: table.to_string(),
+                            current: true,
+                            rows: vec![SelectedRow::Ref(f)],
+                        }],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                run.current_mut().item = Some(id);
+                *out = Some(ListChosen::Done);
+                Ok(())
+            }),
+        Ok(ListAct::Value) => {
+            let handled = run.view().handlers.iter().any(|h| {
+                h.item.as_deref() == Some(table)
+                    && h.event_en == Some("ValueChoice")
+                    && h.place == onec_client::HandlerPlace::Client
+            });
+            if handled {
+                let r;
+                (session, run, pending, r) = table_event_live(
+                    session,
+                    run,
+                    pending,
+                    table,
+                    ("ВыборЗначения", "ValueChoice"),
+                    opts,
+                    state,
+                );
+                r.map(|()| *out = Some(ListChosen::Done))
+            } else {
+                Err(format!(
+                    "the choice of a row of {table} in a form opened for choice is not implemented in the replica"
+                ))
+            }
         }
     };
     (

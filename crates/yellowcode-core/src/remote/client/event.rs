@@ -12,6 +12,7 @@ pub(super) enum Param {
     False,
     Zero,
     Values,
+    Row,
 }
 
 pub(super) fn params_of(en: Option<&str>) -> Option<&'static [Param]> {
@@ -33,6 +34,7 @@ pub(super) fn params_of(en: Option<&str>) -> Option<&'static [Param]> {
         "OnStartEdit" | "OnEditEnd" => &[Item, False, False],
         "BeforeDeleteRow" => &[Item, False],
         "MultipleValuesAdd" => &[Item, Values, True],
+        "ValueChoice" => &[Item, Row, True],
         _ => return None,
     })
 }
@@ -43,6 +45,7 @@ pub(super) fn args_of(
     item: &dyn Fn(Option<i64>) -> VmValue,
     page: Option<i64>,
     text: Option<&str>,
+    row: &VmValue,
 ) -> Result<Vec<Arg>, String> {
     let params = match params_of(en) {
         Some(p) => p,
@@ -75,6 +78,7 @@ pub(super) fn args_of(
                 Param::Values => bsl_stdlib::new_array(vec![VmValue::String(Str::from(
                     text.unwrap_or_default(),
                 ))]),
+                Param::Row => row.clone(),
             }))
         })
         .collect())

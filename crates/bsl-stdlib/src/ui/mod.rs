@@ -1,4 +1,5 @@
 mod color;
+pub(crate) mod fdoc;
 mod font;
 pub(crate) mod formatted;
 mod frame;
@@ -78,6 +79,7 @@ pub(crate) fn register(reg: &mut Registry) {
     reg.type_impl(t.font, ctor(font::ctor));
     reg.type_impl(t.picture, ctor(picture::ctor));
     reg.type_impl(t.formatted, ctor(formatted::ctor));
+    reg.type_impl(fdoc::type_idx(), ctor(fdoc::ctor));
     reg.type_impl(t.border, ctor(frame::border_ctor));
     reg.type_impl(t.line, ctor(frame::line_ctor));
     reg.system_enum(t.web_colors, manager(t.web_colors, color::web_member));

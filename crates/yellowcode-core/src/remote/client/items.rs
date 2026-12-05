@@ -18,17 +18,19 @@ use super::{Shared, Types, WeakShared, stop};
 pub(super) fn is_form_member(folded: &str) -> bool {
     matches!(
         folded,
-        "элементы" | "items" | "текущийэлемент" | "currentitem"
+        "элементы" | "items" | "текущийэлемент" | "currentitem" | "навигационнаяссылка" | "url"
     )
 }
 
 pub(super) const FORM_ITEMS: MemberId = MemberId(u32::MAX - 1);
 pub(super) const FORM_CURRENT: MemberId = MemberId(u32::MAX - 2);
+pub(super) const FORM_URL: MemberId = MemberId(u32::MAX - 3);
 
 pub(super) fn form_member(name: &str) -> Option<MemberId> {
     match &*fold_name(name) {
         "элементы" | "items" => Some(FORM_ITEMS),
         "текущийэлемент" | "currentitem" => Some(FORM_CURRENT),
+        "навигационнаяссылка" | "url" => Some(FORM_URL),
         _ => None,
     }
 }

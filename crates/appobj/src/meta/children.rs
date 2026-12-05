@@ -23,6 +23,13 @@ pub(super) fn command(cx: &MdCtx, obj: ObjId, index: usize) -> Option<&Child> {
         .filter(|c| c.tag == ChildTag::Command && described(&c.name, &c.props))
 }
 
+pub(super) fn column(cx: &MdCtx, obj: ObjId, index: usize) -> Option<&Child> {
+    owner(cx, obj)?
+        .children
+        .get(index)
+        .filter(|c| c.tag == ChildTag::Column && described(&c.name, &c.props))
+}
+
 pub(super) fn template(cx: &MdCtx, obj: ObjId, index: usize) -> Option<&SubObject> {
     owner(cx, obj)?
         .templates
@@ -34,6 +41,7 @@ pub(super) fn admit(cx: &MdCtx, path: MdPath) -> Result<(), HostError> {
     match path {
         MdPath::Command(o, i) if command(cx, o, i).is_none() => Err(not_implemented("Команда")),
         MdPath::Template(o, i) if template(cx, o, i).is_none() => Err(not_implemented("Макет")),
+        MdPath::Column(o, i) if column(cx, o, i).is_none() => Err(not_implemented("Графа")),
         MdPath::HttpUrlTemplate(..) | MdPath::HttpMethod(..)
             if super::http::child(cx, path).is_none() =>
         {

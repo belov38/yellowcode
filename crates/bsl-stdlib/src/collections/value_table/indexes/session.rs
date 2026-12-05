@@ -164,7 +164,7 @@ impl State {
             );
             let state = Rc::new(IndexState {
                 columns,
-                entries: RefCell::new(entries),
+                entries: bsl_vm::WatchedCell::new(entries),
                 revision: Cell::new(self.revision),
                 next_id: Cell::new(self.next),
                 bytes: Cell::new(bytes),

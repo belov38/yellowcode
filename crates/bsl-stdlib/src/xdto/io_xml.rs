@@ -290,7 +290,12 @@ impl Out<'_> {
         }
         let qn = self.qualified_names(d, depth, &mut gen_n)?;
         if root {
-            if ns != NS_XS && self.w.prefix_of(NS_XS).is_none() {
+            let xs_missing = if ns == NS_XS {
+                self.w.is_fast_infoset() && self.w.prefix_of(NS_XS).is_none_or(str::is_empty)
+            } else {
+                self.w.prefix_of(NS_XS).is_none()
+            };
+            if xs_missing {
                 self.w.namespace(self.ex, "xs", NS_XS)?;
             }
             if self.w.prefix_of(NS_XSI).is_none() {

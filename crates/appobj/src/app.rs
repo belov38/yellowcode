@@ -709,6 +709,7 @@ impl Application {
         crate::exclusive::register(self, reg);
         crate::session_lock::register(self, reg);
         crate::server_env::register(self, reg);
+        crate::misc_globals::register(self, reg);
         crate::client_env::register(reg);
         crate::client_types::register(reg);
         crate::separation_mode::register(self, reg);

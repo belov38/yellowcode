@@ -3,6 +3,7 @@ mod codec;
 mod columns;
 mod compare;
 mod fill;
+pub(crate) use fill::hash_walk;
 mod fixed;
 mod json_map_numbering;
 mod map;

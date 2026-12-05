@@ -468,9 +468,12 @@ pub fn storage_and_config(
         return Ok((StorageMap::from_schema(dbschema)?, None));
     };
     let mut names = DbNames::parse(&ib.dbnames_text()?)?;
+    let jobs = rules::scheduled_job_links(&cfg, &names);
     let built = rules::build(&cfg, &mut names, base, &RulesOptions::default())?;
     verify_built(&built, &dbschema)?;
-    Ok((StorageMap::new(dbschema, &built)?, Some(cfg)))
+    let mut map = StorageMap::new(dbschema, &built)?;
+    map.set_scheduled_jobs(jobs);
+    Ok((map, Some(cfg)))
 }
 
 pub fn present_service_tables(base: &LogicalSchema, names: &DbNames) -> LogicalSchema {
@@ -497,9 +500,11 @@ pub fn storage_and_config_lenient(
         skip_unsupported: true,
     };
     let base = present_service_tables(base, &names);
+    let jobs = rules::scheduled_job_links(&cfg, &names);
     let built = rules::build(&cfg, &mut names, &base, &opts)?;
     let mut notes = check_schema(&built, &dbschema);
-    let (map, left_out) = StorageMap::new_lenient(dbschema, &built)?;
+    let (mut map, left_out) = StorageMap::new_lenient(dbschema, &built)?;
+    map.set_scheduled_jobs(jobs);
     notes.extend(left_out);
     Ok((map, Some(cfg), notes))
 }

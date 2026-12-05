@@ -159,6 +159,24 @@ pub(crate) fn stored_value(
     }
 }
 
+pub(crate) fn value_type_to_field(
+    ex: &mut Execution,
+    f: &FieldDef,
+    v: &Value,
+) -> CallResult<FieldValue> {
+    if bsl_stdlib::type_description_of(v).is_none() {
+        return Err(HostError::not_implemented(
+            "Реквизит",
+            &format!("{}: не описание типов", f.name),
+        )
+        .into());
+    }
+    let storage = bsl_stdlib::new_value_storage(ex, v, None)?;
+    let bytes = bsl_stdlib::value_storage_bytes(&storage)
+        .ok_or_else(|| HostError::not_implemented("Реквизит", &f.name))?;
+    Ok(FieldValue::Binary(bytes.to_vec()))
+}
+
 pub fn to_field(app: &Application, f: &FieldDef, v: &Value) -> Result<FieldValue, HostError> {
     match v {
         Value::Undefined => Ok(FieldValue::Undefined),

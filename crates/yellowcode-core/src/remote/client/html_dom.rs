@@ -145,6 +145,7 @@ enum Member {
     ParentElement,
     ParentNode,
     Style,
+    Body,
 }
 
 const MEMBERS: &[(&str, Member)] = &[
@@ -159,6 +160,7 @@ const MEMBERS: &[(&str, Member)] = &[
     ("parentelement", Member::ParentElement),
     ("parentnode", Member::ParentNode),
     ("style", Member::Style),
+    ("body", Member::Body),
 ];
 
 const STYLE_BASE: u32 = 10_000;
@@ -340,6 +342,16 @@ impl HostObject for DomNode {
         let Some(x) = Self::member(m) else {
             return Err(HostError::text("Нет свойства", "No property").into());
         };
+        if x == Member::Body {
+            let body = (self.idx == DOCUMENT)
+                .then(|| self.dom.doc.borrow().body())
+                .flatten();
+            return match body {
+                Some(b) => Ok(self.dom.node(self.ty, b)),
+                None if self.idx == DOCUMENT => Err(refuse(ex, "body of a document without it")),
+                None => Err(refuse(ex, "body of an element")),
+            };
+        }
         if !self.is_element() && x != Member::GetElementById {
             return Err(refuse(ex, &format!("{x:?} of the document")));
         }
@@ -382,7 +394,7 @@ impl HostObject for DomNode {
                 style: true,
             }))),
             Member::InnerHtml | Member::InnerText => Err(refuse(ex, &format!("reading {x:?}"))),
-            Member::GetElementById | Member::GetAttribute => {
+            Member::GetElementById | Member::GetAttribute | Member::Body => {
                 Err(HostError::text("Нет свойства", "No property").into())
             }
         }

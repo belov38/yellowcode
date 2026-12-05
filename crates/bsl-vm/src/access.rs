@@ -19,6 +19,10 @@ const NOT_INDEXED: &str = "bsl:IDS_RTE_NOTINDEXED";
 const TYPE_NOT_DEFINED: &str = "bsl:IDS_RTE_TYPENOTDEFINED";
 const CTOR_NOT_FOUND: &str = "bsl:IDS_RTE_CTORNOTFOUND";
 
+fn has_no_index(r: &crate::CallResult<Value>) -> bool {
+    matches!(r, Err(CallError::Host(e)) if matches!(&e.msg, crate::error::MsgRef::Key(k) if k.key == NOT_INDEXED))
+}
+
 const CTOR_MEMBER: &str = "Новый";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,6 +142,11 @@ impl Execution {
             return Err(self.vm_error(NOT_INDEXED, None));
         };
         let r = o.index_get(self, key);
+        if let Value::String(name) = key
+            && has_no_index(&r)
+        {
+            return self.get_member(obj, &name.to_string_lossy());
+        }
         self.finish(r, CallKind::Vm, "")
     }
 
@@ -145,7 +154,16 @@ impl Execution {
         let Value::Object(o) = obj else {
             return Err(self.vm_error(NOT_INDEXED, None));
         };
+        let Value::String(name) = key else {
+            let r = o.index_set(self, key, v).map(|()| Value::Undefined);
+            return self.finish(r, CallKind::Vm, "").map(|_| ());
+        };
+        let kept = v.clone();
         let r = o.index_set(self, key, v).map(|()| Value::Undefined);
+        if has_no_index(&r) {
+            return self.set_member(obj, &name.to_string_lossy(), kept);
+        }
+        drop(kept);
         self.finish(r, CallKind::Vm, "").map(|_| ())
     }
 

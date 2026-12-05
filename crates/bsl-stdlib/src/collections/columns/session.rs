@@ -80,7 +80,7 @@ impl RecordState {
             Ok(Rc::new(ColumnRecord {
                 id: self.id,
                 hash: self.hash,
-                data: RefCell::new(ColumnData {
+                data: bsl_vm::WatchedCell::new(ColumnData {
                     name: Str::new(),
                     folded: String::new(),
                     title: Str::new(),
@@ -135,14 +135,14 @@ impl SchemaState {
         imports.backing(ex, Arc::as_ptr(self) as usize, |_| {
             Ok(Rc::new(Columns {
                 schema: Rc::new(Schema {
-                    entries: RefCell::new(Vec::new()),
+                    entries: bsl_vm::WatchedCell::new(Vec::new()),
                     next_id: Cell::new(self.next),
                     revision: Cell::new(self.revision),
                     collection_type: self.collection,
                     column_type: self.column,
                     hash: self.hash,
-                    rows: RefCell::new(None),
-                    indexes: RefCell::new(None),
+                    rows: bsl_vm::WatchedCell::new(None),
+                    indexes: bsl_vm::WatchedCell::new(None),
                     rows_allocation: Cell::new(0),
                     indexes_allocation: Cell::new(0),
                 }),

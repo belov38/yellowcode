@@ -19,7 +19,8 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
                 .map(|o| (o.name.clone(), *o.id.as_bytes())),
         )
         .with_platform(platform_pictures())
-        .with_platform_ids(platform_picture_ids()),
+        .with_platform_ids(platform_picture_ids())
+        .with_data(picture_files(app)),
     );
     if picture_library(&names).is_none() {
         return;
@@ -33,6 +34,25 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
             })
         }),
     );
+}
+
+#[allow(
+    clippy::type_complexity,
+    reason = "the type of `bsl_stdlib::ui::picture_lib::PictureData`, not re-exported"
+)]
+fn picture_files(
+    app: &Arc<Application>,
+) -> Arc<dyn Fn(&[u8; 16]) -> Option<(Arc<[u8]>, bool)> + Send + Sync> {
+    let app = Arc::downgrade(app);
+    Arc::new(move |g: &[u8; 16]| {
+        let app = app.upgrade()?;
+        let picture = app
+            .model()
+            .config
+            .common_picture_by_id(brace::Guid::from_bytes(*g))?;
+        let transparent = picture.load_transparent || picture.transparent_pixel.is_some();
+        Some((Arc::from(picture.data.as_slice()), transparent))
+    })
 }
 
 fn std_picture_rows() -> Vec<(String, String)> {

@@ -46,9 +46,19 @@ fn range() -> HostError {
 }
 
 pub(crate) fn construct(id: &'static str) -> CallResult<Value> {
-    build(id, None)
-        .map(Value::Object)
-        .ok_or_else(|| HostError::not_implemented(id, "Новый").into())
+    let node = build(id, None).ok_or_else(|| HostError::not_implemented(id, "Новый"))?;
+    if let Some(n) = node.as_any().downcast_ref::<Node>() {
+        match id {
+            "DataCompositionSettings" => n.put(AVAILABLE_EMPTY, Value::Bool(true)),
+            "DataCompositionSettingsComposer" => {
+                if let Some(s) = n.child("Settings") {
+                    s.put(AVAILABLE_EMPTY, Value::Bool(true));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Value::Object(node))
 }
 
 pub fn new_settings() -> Value {
@@ -250,6 +260,13 @@ impl Node {
         })
     }
 
+    fn available_empty(&self) -> bool {
+        self.parent
+            .borrow()
+            .upgrade()
+            .is_some_and(|s| s.get_prop(AVAILABLE_EMPTY).is_some())
+    }
+
     fn param_name(ex: &mut Execution, a: Option<&Arg>) -> CallResult<String> {
         let v = arg_value(ex, a)?;
         match &v {
@@ -273,6 +290,7 @@ impl Node {
             .props
             .borrow()
             .iter()
+            .filter(|(n, _)| *n != AVAILABLE_EMPTY)
             .map(|(n, v)| match node_of(v) {
                 Some(child) => (*n, Value::Object(child.deep_copy(Some(&node)))),
                 None => (*n, v.clone()),
@@ -363,6 +381,9 @@ impl HostObject for Node {
         }
         if en == "Parent" && self.spec.element {
             return Ok(self.parent_value());
+        }
+        if en == "Items" && self.spec.id == AVAILABLE_FIELDS && !self.available_empty() {
+            return Err(refuse("ДоступныеПоля: доступные поля по схеме").into());
         }
         if en == "Value" && self.get_prop(VALUE_UNKNOWN).is_some() {
             let name = self
@@ -544,6 +565,67 @@ impl HostObject for Node {
                     .into()),
                 }
             }
+            "SetAvailableValues" => {
+                if args.is_empty() || matches!(args.first(), Some(Arg::Omitted)) {
+                    return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").into());
+                }
+                if args.len() > 1 {
+                    return Err(HostError::key("bsl:IDS_RTE_PARAMS_TOOMANY").into());
+                }
+                let v = arg_value(ex, args.first())?;
+                let stored = match &v {
+                    Value::Undefined => Value::Undefined,
+                    _ => {
+                        let items =
+                            bsl_stdlib::value_list_items(&v).ok_or_else(|| type_mismatch(1))?;
+                        let ty = ex.get_member(&v, "ТипЗначения")?;
+                        let types = ex.call_method(&ty, "Типы", &mut [], true)?;
+                        let n = ex.call_method(&types, "Количество", &mut [], true)?;
+                        if !bsl_vm::ops::equal(&n, &Value::from(0)) {
+                            return Err(refuse(
+                                "УстановитьДоступныеЗначения: список с типом значения",
+                            )
+                            .into());
+                        }
+                        for i in 0..items.len() {
+                            let i = i64::try_from(i).unwrap_or(i64::MAX);
+                            let item = ex.call_method(
+                                &v,
+                                "Получить",
+                                &mut [Arg::Val(Value::from(i))],
+                                true,
+                            )?;
+                            if !matches!(ex.get_member(&item, "Картинка")?, Value::Undefined)
+                            {
+                                return Err(refuse(
+                                    "УстановитьДоступныеЗначения: элемент с картинкой",
+                                )
+                                .into());
+                            }
+                        }
+                        bsl_stdlib::new_value_list(
+                            items.into_iter().map(|(v, p, _)| (v, p, false)).collect(),
+                        )
+                    }
+                };
+                self.put(AVAILABLE_VALUES, stored);
+                Ok(Value::Undefined)
+            }
+            "GetAvailableValues" => {
+                if self.get_prop(AVAILABLE_UNREAD).is_some() {
+                    return Err(refuse(
+                        "ПолучитьДоступныеЗначения: доступные значения из макета не прочитаны",
+                    )
+                    .into());
+                }
+                match self.get_prop(AVAILABLE_VALUES) {
+                    Some(list) => Ok(bsl_stdlib::value_list_items(&list)
+                        .map_or(Value::Undefined, bsl_stdlib::new_value_list)),
+                    None => Ok(Value::Undefined),
+                }
+            }
+            "FindField" if self.available_empty() => Ok(Value::Undefined),
+            "FindField" => Err(refuse("ДоступныеПоля.НайтиПоле: доступные поля по схеме").into()),
             "FindParameterValue" => {
                 if self.spec.id == "DataCompositionEditParameters"
                     && matches!(arg_value(ex, args.first())?, Value::String(_))
@@ -585,6 +667,12 @@ impl HostObject for Node {
                     );
                 }
                 if let Some(settings) = self.child("Settings") {
+                    settings
+                        .props
+                        .borrow_mut()
+                        .retain(|(n, _)| *n != AVAILABLE_EMPTY);
+                }
+                if let Some(settings) = self.child("Settings") {
                     add_schema_params(&settings, &v);
                 }
                 self.put("UserSettings", Value::Undefined);
@@ -606,7 +694,16 @@ impl HostObject for Node {
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         if self.spec.items.is_none() {
-            return Err(HostError::key(msg::INDEX_OFFBOUND).raw().into());
+            let Value::String(name) = key else {
+                return Err(HostError::key(NOT_INDEXED).raw().into());
+            };
+            let me = self
+                .me
+                .upgrade()
+                .ok_or_else(|| HostError::not_implemented(type_name(self.ty), "[Имя]"))?;
+            return ex
+                .get_member(&Value::Object(me), &name.to_string_lossy())
+                .map_err(CallError::Exc);
         }
         if let Value::String(name) = key
             && self.spec.id == "DataCompositionSettingsVariants"
@@ -631,6 +728,20 @@ impl HostObject for Node {
             .get(i)
             .cloned()
             .ok_or_else(|| range().into())
+    }
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let Value::String(name) = key.clone() else {
+            return Err(HostError::key(NOT_INDEXED).raw().into());
+        };
+        if self.spec.items.is_some() {
+            return Err(HostError::key(NOT_INDEXED).raw().into());
+        };
+        let me = self
+            .me
+            .upgrade()
+            .ok_or_else(|| HostError::not_implemented(type_name(self.ty), "[Имя]"))?;
+        ex.set_member(&Value::Object(me), &name.to_string_lossy(), v)
+            .map_err(CallError::Exc)
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {
         self.spec.items.map(|_| self.items.borrow().len())
@@ -730,6 +841,11 @@ const COMPOSER: &str = "КомпоновщикНастроекКомпоновк
 const LOADED: &str = "#loaded";
 const SOURCE_PROP: &str = "#source";
 const PARAM_VALUES: &str = "DataCompositionParameterValueCollection";
+const AVAILABLE_FIELDS: &str = "DataCompositionAvailableFields";
+const AVAILABLE_EMPTY: &str = "\u{0}available fields empty";
+const NOT_INDEXED: &str = "bsl:IDS_RTE_NOTINDEXED";
+pub(crate) const AVAILABLE_VALUES: &str = "\u{0}available values";
+pub(crate) const AVAILABLE_UNREAD: &str = "\u{0}available values unread";
 const NAMED_BASE: u32 = 0x4000_0000;
 pub(crate) const VALUE_UNKNOWN: &str = "\u{0}value unknown";
 const WRONG_SOURCE: (&str, &str) = (

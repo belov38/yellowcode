@@ -198,19 +198,6 @@ pub(super) fn register(reg: &mut Registry) {
             }),
         );
     }
-    let name = "ПолучитьНавигационнуюСсылку";
-    {
-        if let Some(m) = platform_catalog::catalog().find_global_method(name) {
-            let en = m.info.name_en.clone();
-            reg.global_fn(
-                name,
-                &en,
-                Arc::new(move |ex, _args| {
-                    Err(super::refused(ex, "Глобальный контекст", name).into())
-                }),
-            );
-        }
-    }
     let launch = "ПараметрЗапуска";
     if let Some(p) = platform_catalog::catalog().find_global_property(launch) {
         let en = p.name_en.clone();
@@ -370,17 +357,31 @@ impl HostObject for ClientApplication {
 
 struct ManagerOf {
     name: &'static str,
-    methods: &'static [(&'static str, &'static str)],
+    methods: &'static [(&'static str, &'static str, Gives)],
 }
 
-const MANAGERS: [&ManagerOf; 2] = [
+#[derive(Clone, Copy)]
+enum Gives {
+    Nothing,
+    False,
+}
+
+const MANAGERS: [&ManagerOf; 4] = [
     &ManagerOf {
         name: "ПанельЗадачОС",
-        methods: &[("УстановитьКнопки", "SetButtons")],
+        methods: &[("УстановитьКнопки", "SetButtons", Gives::Nothing)],
     },
     &ManagerOf {
         name: "ГлобальныйПоиск",
-        methods: &[("УстановитьОписание", "SetDescription")],
+        methods: &[("УстановитьОписание", "SetDescription", Gives::Nothing)],
+    },
+    &ManagerOf {
+        name: "АгентКлиентскогоПриложения",
+        methods: &[],
+    },
+    &ManagerOf {
+        name: "ПрогрессивноеВебПриложение",
+        methods: &[("Поддерживается", "Supported", Gives::False)],
     },
 ];
 
@@ -401,7 +402,7 @@ impl HostObject for Manager {
         self.of
             .methods
             .iter()
-            .position(|(ru, en)| bsl_prim::fold_name(ru) == n || bsl_prim::fold_name(en) == n)
+            .position(|(ru, en, _)| bsl_prim::fold_name(ru) == n || bsl_prim::fold_name(en) == n)
             .and_then(|i| u32::try_from(i).ok())
             .map(MemberId)
     }
@@ -425,8 +426,15 @@ impl HostObject for Manager {
     fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
         Err(HostError::text("Нет свойства", "No property").into())
     }
-    fn call(&self, _ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
-        Ok(Value::Undefined)
+    fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+        let gives = usize::try_from(m.0)
+            .ok()
+            .and_then(|i| self.of.methods.get(i))
+            .map_or(Gives::Nothing, |(_, _, g)| *g);
+        Ok(match gives {
+            Gives::Nothing => Value::Undefined,
+            Gives::False => Value::Bool(false),
+        })
     }
 }
 

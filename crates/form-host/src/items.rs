@@ -82,9 +82,12 @@ fn ext_of(kind: &ItemKind, list: bool) -> Option<TypeIdx> {
     crate::names::type_en(en)
 }
 
+pub(crate) const UNREAD_ROWS: &str = "\u{1}unread:";
+
 fn own_props(kind: &ItemKind) -> &'static [&'static str] {
     match kind {
         ItemKind::Stub(s) if s == "CalendarField" => &["ВыделенныеДаты"],
+        ItemKind::Table => &["ВыделенныеСтроки"],
         _ => &[],
     }
 }
@@ -527,6 +530,11 @@ impl HostObject for ItemObject {
             if self.prop(own).is_none() {
                 let v = ex.construct_by_name("Массив", &mut [])?;
                 self.props.borrow_mut().push((own.to_string(), v));
+            }
+            if let Some(Value::String(t)) = self.prop(own)
+                && let Some(what) = t.to_string_lossy().strip_prefix(UNREAD_ROWS)
+            {
+                return Err(HostError::not_implemented(own, what).into());
             }
             return Ok(self.prop(own).unwrap_or_default());
         }

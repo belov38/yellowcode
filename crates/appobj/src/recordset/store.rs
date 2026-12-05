@@ -456,7 +456,7 @@ fn empty_field(
     ex: &mut Execution,
     plan: &Plan<'_>,
     rec: &Record,
-    line: usize,
+    line: Option<usize>,
     field: &str,
 ) -> CallResult<HostError> {
     let place = record_place(ex, plan, rec)?;
@@ -465,7 +465,7 @@ fn empty_field(
             "{} {}: {place} {}",
             errors::render(keys::RECORD_INVALID, &[], lang),
             errors::render(keys::FIELD_EMPTY, &[], lang).replacen('&', field, 1),
-            record_source(plan, Some(line), None, lang)
+            record_source(plan, line, None, lang)
         )
     };
     Ok(other_error(text(Lang::Ru), text(Lang::En)))
@@ -970,7 +970,12 @@ fn change_keys(
     Ok(keys)
 }
 
-fn fill_check(ex: &mut Execution, plan: &Plan<'_>, rec: &Record, line: usize) -> CallResult<()> {
+fn fill_check(
+    ex: &mut Execution,
+    plan: &Plan<'_>,
+    rec: &Record,
+    line: Option<usize>,
+) -> CallResult<()> {
     for &col in &plan.dims {
         let Some(f) = plan
             .core
@@ -1032,6 +1037,12 @@ fn by_recorder(
     Ok(())
 }
 
+fn full_filter(plan: &Plan<'_>, filter: &Filter) -> bool {
+    plan.by_recorder.is_none()
+        && !filter.items.is_empty()
+        && filter.items.iter().all(|it| it.used_value().is_some())
+}
+
 fn rows_of(
     ex: &mut Execution,
     plan: &Plan<'_>,
@@ -1046,11 +1057,13 @@ fn rows_of(
             *slot = Some(plan.field(col)?);
         }
     }
+    let full = full_filter(plan, filter);
     let mut rows = Vec::with_capacity(records.len());
     for (i, rec) in records.iter().enumerate() {
         ex.charge(1)?;
+        let line = (!full).then_some(i + 1);
         if !loading && !rec.read.get() {
-            fill_check(ex, plan, rec, i + 1)?;
+            fill_check(ex, plan, rec, line)?;
         }
         if plan.periodic
             && plan.by_second
@@ -1085,7 +1098,7 @@ fn rows_of(
                 &to_field(plan.app, f, &have)?,
             ) {
                 let name = plan.cols.get(item.col).map_or("", |c| c.name.as_str());
-                return Err(outside_filter(ex, plan, rec, lines.then_some(i + 1), name)?.into());
+                return Err(outside_filter(ex, plan, rec, line.filter(|_| lines), name)?.into());
             }
         }
         let mut row = crate::predefined::blank_row(plan.app, plan.ti, &hints);

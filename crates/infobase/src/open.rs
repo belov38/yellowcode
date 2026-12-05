@@ -461,7 +461,7 @@ impl Infobase {
                     let actual = Arc::clone(&schema);
                     let mut diff = check_schema(&built, &actual);
                     let mut left_out = Vec::new();
-                    let map = if diff.is_empty() {
+                    let mut map = if diff.is_empty() {
                         StorageMap::new(schema, &built)?
                     } else if warn {
                         let (map, notes) = StorageMap::new_lenient(schema, &built)?;
@@ -471,6 +471,7 @@ impl Infobase {
                     } else {
                         return Err(Error::SchemaMismatch(diff));
                     };
+                    map.set_scheduled_jobs(rules::scheduled_job_links(&cfg, &dbnames));
                     let pinned_open = opts.warn_write.is_some();
                     if let Some(request) = &opts.warn_write {
                         (pinned, closed) = pin::check_pin(
@@ -650,8 +651,9 @@ impl Infobase {
         }
         let base = present_service_tables(&seed().schema, dbnames);
         let composed = crate::extensions::compose(raw, main, schema, extension, dbnames, &base)?;
-        let map = StorageMap::new(Arc::new(composed.schema), &composed.built)
+        let mut map = StorageMap::new(Arc::new(composed.schema), &composed.built)
             .map_err(|e| format!("the storage map of the model with the extensions: {e}"))?;
+        map.set_scheduled_jobs(rules::scheduled_job_links(&composed.config, dbnames));
         Ok((map, composed.config))
     }
 

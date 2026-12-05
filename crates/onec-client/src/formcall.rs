@@ -31,11 +31,12 @@ mod handlers;
 mod items;
 mod layout;
 mod state;
-pub use coll::Coll;
+pub use coll::{Coll, FragmentAsk};
 pub use event::EventPlan;
 pub use handlers::{EventHandler, HandlerPlace, ReportHint};
 pub use items::{
-    Current, CurrentView, FormItem, ItemEvent, ItemProp, PropValue, TableCurrent, TableView,
+    Current, CurrentView, FormItem, ItemEvent, ItemProp, ListRow, PropValue, TableCurrent,
+    TableView,
 };
 pub use layout::FormLayout;
 use state::{FormState, Kind, Place};
@@ -516,6 +517,8 @@ fn commands_with(
 struct Opened {
     fid: String,
     title: Option<String>,
+    title_by_code: bool,
+    own_title: bool,
     read_only: bool,
     properties: Vec<(String, bool)>,
     stored: Vec<String>,
@@ -541,6 +544,7 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         .filter(|n| n.is_element() && n.tag_name().name() == "title")
         .filter_map(|n| n.text().map(str::to_string))
         .last();
+    let title_by_code = set_title.is_some();
     let title = set_title.or_else(|| dd_title(root));
     let read_only = ws_children(root, "elchs").any(|e| {
         e.descendants().any(|n| {
@@ -563,6 +567,8 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
     Ok(Opened {
         fid,
         title,
+        title_by_code,
+        own_title: false,
         read_only,
         properties,
         stored,
@@ -1772,6 +1778,7 @@ pub struct FormRun {
     early_elchs: Vec<(bool, items::ElemChange)>,
     conf: String,
     lists: Vec<crate::dlist::FormListRows>,
+    list_versions: Vec<(u32, u64)>,
     defs: Vec<u8>,
     events: Option<Vec<(FormEvent, String)>>,
     sheet_answers: Vec<Vec<u8>>,
@@ -1804,6 +1811,8 @@ impl FormRun {
             opened: Opened {
                 fid: String::new(),
                 title: None,
+                title_by_code: false,
+                own_title: false,
                 read_only: false,
                 properties: Vec::new(),
                 stored: Vec::new(),
@@ -1823,6 +1832,7 @@ impl FormRun {
             early_elchs: Vec::new(),
             conf: conf.to_string(),
             lists: Vec::new(),
+            list_versions: Vec::new(),
             defs: defs.to_vec(),
             events: None,
             sheet_answers: Vec::new(),
@@ -1861,6 +1871,17 @@ impl FormRun {
 
     pub fn multiple_values(&self, item: &str) -> Option<&str> {
         self.items.as_ref()?.multiple_values(item)
+    }
+
+    pub fn table_choice_mode(&self, id: i64) -> bool {
+        self.items.as_ref().is_some_and(|i| i.choice_mode(id))
+    }
+
+    pub fn list_level(&self, id: i64) -> u32 {
+        self.lists
+            .iter()
+            .find(|l| l.table == id)
+            .map_or(0, |l| l.depth)
     }
 
     pub fn attributes(&self) -> &[FormAttr] {
@@ -2189,9 +2210,40 @@ impl<R: RandomSource> Session<R> {
         key: &str,
         params: &[(String, Value)],
     ) -> Result<Opening, SessionError> {
+        let req = report::query_request_values(key, params)?;
+        self.form_open_request(from, &req)
+    }
+
+    pub fn form_open_choice(
+        &mut self,
+        from: &FormRun,
+        current: &crate::value::Ref,
+    ) -> Result<Opening, SessionError> {
+        let ty = current.type_name();
+        let local = ty.local();
+        let Some(name) = local.strip_prefix("CatalogRef.") else {
+            return Err(FormError::Refused(format!(
+                "the choice form of the type {local} (not observed)"
+            ))
+            .into());
+        };
+        let types = self.session_types("the type of the choice form")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        let id = self.form_of_type(&type_id, 5)?;
+        let req = report::choice_query_request(&id, current)?;
+        self.form_open_request(from, &req)
+    }
+
+    fn form_open_request(&mut self, from: &FormRun, req: &[u8]) -> Result<Opening, SessionError> {
         let conf = self.config_version()?;
         let types = self.session_types("the types of the values of the form")?;
-        let req = body::zstd_compress(&report::query_request_values(key, params)?);
+        let req = body::zstd_compress(req);
         let h = self.headers("application/xml", true, true);
         let resp = self.step(
             QUERY,
@@ -2418,6 +2470,7 @@ impl<R: RandomSource> Session<R> {
             form_id: form.id.clone(),
             names: form.names.clone(),
             title: opened.title.clone(),
+            title_by_code: opened.title_by_code,
             read_only: opened.read_only,
             attributes: st.attrs.clone(),
             methods,
@@ -2427,6 +2480,7 @@ impl<R: RandomSource> Session<R> {
             ..FormView::default()
         };
         let lists = crate::dlist::form_portions(answer, &crate::dlist::TypeIndex::new(&types));
+        let list_versions = crate::dlist::list_versions(answer);
         let text = xml::value_text(answer);
         let early_elchs = Document::parse(&text)
             .map(|doc| items::elchs_of(doc.root_element()))
@@ -2452,6 +2506,7 @@ impl<R: RandomSource> Session<R> {
             early_elchs,
             conf: conf.to_string(),
             lists,
+            list_versions,
             defs: defs.to_vec(),
             events: None,
             sheet_answers: Vec::new(),
@@ -2701,6 +2756,7 @@ impl<R: RandomSource> Session<R> {
                     }
                     run.answer_items(&text, warnings);
                     if !run.view.title_by_code
+                        && !run.opened.own_title
                         && let Some(t) = Document::parse(&text)
                             .ok()
                             .and_then(|d| dd_title(d.root_element()))

@@ -69,12 +69,22 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
         }
         None => {
             let md = job.md();
-            let form = all
-                .iter()
-                .find(|r| r.md == md && r.predefined)
-                .ok_or_else(|| refuse("Записать: нет строки предопределенного задания объекта"))?;
-            let ti = app.store().storage().table(form.at.table).clone();
-            let mut fields = form.at.fields.clone();
+            let (table, mut fields) = match all.iter().find(|r| r.md == md && r.predefined) {
+                Some(form) => (form.at.table, form.at.fields.clone()),
+                None => {
+                    let t = app
+                        .store()
+                        .storage()
+                        .scheduled_job_table(md)
+                        .ok_or_else(|| refuse("Записать: нет таблицы задания объекта"))?;
+                    let ti = app.store().storage().table(t).clone();
+                    let mut fields = crate::predefined::blank_row(&app, &ti, &[]);
+                    set(&ti, &mut fields, f::METADATA_ID, |old| uuid_like(old, md))
+                        .map_err(|why| refuse(&format!("Записать: {why}")))?;
+                    (t, fields)
+                }
+            };
+            let ti = app.store().storage().table(table).clone();
             let id = job.id();
             set(&ti, &mut fields, f::ID, |old| uuid_like(old, id))
                 .and_then(|()| set(&ti, &mut fields, f::PREDEFINED, |_| FV::Bool(false)))
@@ -93,7 +103,7 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
                 .map_err(|why| refuse(&format!("Записать: {why}")))?;
             let row = fill(&ti, fields, &values, None, now)
                 .map_err(|why| refuse(&format!("Записать: {why}")))?;
-            (form.at.table, None, row)
+            (table, None, row)
         }
     };
     let written = txn.with_write(&*app, |w| match handle {

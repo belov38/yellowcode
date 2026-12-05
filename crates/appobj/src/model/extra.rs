@@ -85,6 +85,7 @@ pub enum MdPath {
     EnumValue(ObjId, usize),
     Form(ObjId, usize),
     Command(ObjId, usize),
+    Column(ObjId, usize),
     Template(ObjId, usize),
     HttpUrlTemplate(usize, usize),
     HttpMethod(usize, usize, usize),
@@ -96,4 +97,5 @@ pub enum MdPath {
     Subsystem(usize),
     Other(usize),
     Configuration,
+    ConfigurationObject,
 }

@@ -301,7 +301,7 @@ fn emit(
         Some((name, "")) if name.contains(':') => st.start_element_full(ex, name)?,
         Some((name, uri)) => st.start_element(ex, name, (!uri.is_empty()).then_some(uri))?,
         None if p.description => st.start_element(ex, &p.name, Some(NS_DATA))?,
-        None if in_data && explicit => st.start_element(ex, &p.name, Some(NS_DATA))?,
+        None if in_data && explicit && !p.nil => st.start_element(ex, &p.name, Some(NS_DATA))?,
         None if in_data => st.start_element_prefixed(ex, &p.name, NS_DATA, &gen_prefix)?,
         None => st.start_element(ex, &p.name, None)?,
     }

@@ -8,7 +8,7 @@ use bsl_vm::{
 };
 use onec_client::{AttrValue, Cell, FormField, FormRun, FormValue, RawValue, Value};
 
-use super::items::{FORM_CURRENT, FORM_ITEMS};
+use super::items::{FORM_CURRENT, FORM_ITEMS, FORM_URL};
 use super::values::{from_vm, raw_to_vm, server_value, to_vm};
 use super::{Shared, Types, WeakShared, collections, items, stop};
 
@@ -193,6 +193,14 @@ impl HostObject for FormObject {
                 ));
             }
             FORM_CURRENT => return items::current_item(ex, &self.bridge, self.types, self.form),
+            FORM_URL => {
+                return Err(super::refused(
+                    ex,
+                    "ФормаКлиентскогоПриложения",
+                    "НавигационнаяСсылка",
+                )
+                .into());
+            }
             _ => {}
         }
         if m.0 >= super::windows::MEMBER_BASE {
@@ -282,6 +290,11 @@ impl HostObject for FormObject {
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
         if m == FORM_CURRENT {
             return items::set_current_item(ex, &self.bridge, &v, self.form);
+        }
+        if m == FORM_URL {
+            return Err(
+                super::refused(ex, "ФормаКлиентскогоПриложения", "НавигационнаяСсылка").into(),
+            );
         }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::set(ex, self.form, m, v);

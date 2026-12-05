@@ -160,6 +160,15 @@ pub(crate) fn info<'a>(cx: &'a MdCtx, p: MdPath) -> Option<Info<'a>> {
                 props: &command.props,
             })
         }
+        MdPath::Column(o, i) => {
+            let column = super::children::column(cx, o, i)?;
+            Some(Info {
+                name: &column.name,
+                synonym: Some(&column.synonym),
+                comment: &column.comment,
+                props: &column.props,
+            })
+        }
         MdPath::HttpUrlTemplate(..) | MdPath::HttpMethod(..) => {
             let child = super::http::child(cx, p)?;
             Some(Info {
@@ -245,7 +254,7 @@ pub(crate) fn info<'a>(cx: &'a MdCtx, p: MdPath) -> Option<Info<'a>> {
                 props: &md.props,
             })
         }
-        MdPath::Configuration => None,
+        MdPath::Configuration | MdPath::ConfigurationObject => None,
     }
 }
 
@@ -257,7 +266,7 @@ pub(crate) fn synonym_text(s: &LocalString, code: &str) -> String {
 
 pub(crate) fn name_of(cx: &MdCtx, p: MdPath) -> String {
     match p {
-        MdPath::Configuration => root_text(cx, "Name"),
+        MdPath::Configuration | MdPath::ConfigurationObject => root_text(cx, "Name"),
         _ => info(cx, p).map_or_else(String::new, |i| i.name.to_string()),
     }
 }
@@ -282,6 +291,17 @@ fn presentation_of(cx: &MdCtx, p: MdPath) -> Result<String, HostError> {
         .and_then(|i| i.synonym.map(|s| synonym_text(s, &cx.model().lang_code)))
         .unwrap_or_default();
     Ok(if syn.is_empty() { name_of(cx, p) } else { syn })
+}
+
+fn configuration_by_name(cx: &MdCtx, full: &str) -> Option<bool> {
+    let (word, rest) = match full.split_once('.') {
+        Some((w, r)) => (w, Some(r)),
+        None => (full, None),
+    };
+    if !matches!(fold(word).as_str(), "конфигурация" | "configuration") {
+        return None;
+    }
+    Some(rest.is_none_or(|r| fold(r) == fold(&root_text(cx, "Name"))))
 }
 
 pub(crate) fn root_text(cx: &MdCtx, name: &str) -> String {
@@ -314,7 +334,9 @@ fn words(cx: &MdCtx, p: MdPath) -> Vec<String> {
         _ => pick("Реквизит", "Attribute"),
     };
     match p {
-        MdPath::Configuration => vec![pick("Конфигурация", "Configuration"), name_of(cx, p)],
+        MdPath::Configuration | MdPath::ConfigurationObject => {
+            vec![pick("Конфигурация", "Configuration"), name_of(cx, p)]
+        }
         MdPath::Object(id) => {
             let def = model.obj(id);
             vec![def.kind.name(lang).to_string(), def.name.clone()]
@@ -350,12 +372,12 @@ fn words(cx: &MdCtx, p: MdPath) -> Vec<String> {
             w.push(name_of(cx, p));
             w
         }
-        MdPath::Command(o, _) | MdPath::Template(o, _) => {
+        MdPath::Command(o, _) | MdPath::Template(o, _) | MdPath::Column(o, _) => {
             let mut w = words(cx, MdPath::Object(o));
-            w.push(if matches!(p, MdPath::Command(..)) {
-                pick("Команда", "Command")
-            } else {
-                pick("Макет", "Template")
+            w.push(match p {
+                MdPath::Command(..) => pick("Команда", "Command"),
+                MdPath::Column(..) => pick("Графа", "Column"),
+                _ => pick("Макет", "Template"),
             });
             w.push(name_of(cx, p));
             w
@@ -447,6 +469,7 @@ fn parent_of(cx: &MdCtx, p: MdPath) -> MdPath {
         | MdPath::EnumValue(o, _)
         | MdPath::Form(o, _)
         | MdPath::Command(o, _)
+        | MdPath::Column(o, _)
         | MdPath::Template(o, _) => MdPath::Object(o),
         MdPath::Field(o, Some(t), _) => MdPath::Tabular(o, t),
         MdPath::WebOperation(s, _) => MdPath::Other(s),
@@ -470,6 +493,7 @@ pub(crate) fn type_idx(cx: &MdCtx, p: MdPath) -> Option<TypeIdx> {
         MdPath::EnumValue(..) => "EnumValue",
         MdPath::Form(..) => "Form",
         MdPath::Command(..) => "Command",
+        MdPath::Column(..) => "Graph",
         MdPath::Template(..) => "Template",
         MdPath::HttpUrlTemplate(..) => "HTTPServiceURLTemplate",
         MdPath::HttpMethod(..) => "HttpServiceMethod",
@@ -484,6 +508,7 @@ pub(crate) fn type_idx(cx: &MdCtx, p: MdPath) -> Option<TypeIdx> {
             super::shared_type(kind).map_or(kind.as_str(), |(catalog_kind, _)| catalog_kind)
         }
         MdPath::Configuration => return None,
+        MdPath::ConfigurationObject => return Some(cx.root.idx),
     };
     cx.catalog.find_type(&format!("MetadataObject: {en}"))
 }
@@ -655,7 +680,15 @@ impl HostObject for MdRoot {
                     let Value::String(s) = &v else {
                         return Err(props::type_mismatch(1).into());
                     };
-                    Ok(match props::resolve_full(&self.cx, &s.to_string_lossy()) {
+                    let name = s.to_string_lossy();
+                    if let Some(found) = configuration_by_name(&self.cx, &name) {
+                        return Ok(if found {
+                            value_of(&self.cx, ex, MdKey::Path(MdPath::ConfigurationObject))
+                        } else {
+                            Value::Undefined
+                        });
+                    }
+                    Ok(match props::resolve_full(&self.cx, &name) {
                         Some(p) => {
                             super::children::admit(&self.cx, p)?;
                             value_of(&self.cx, ex, MdKey::Path(p))
@@ -765,6 +798,15 @@ impl HostObject for MdObj {
         super::children::admit(&self.cx, self.path)?;
         let (t, m) = self.member_source(m).ok_or_else(|| no_field(""))?;
         match member_name(self.cx.catalog, t, m) {
+            Some((false, ru, _)) if self.path == MdPath::ConfigurationObject => {
+                match fold(ru).as_str() {
+                    "имя" => Ok(Value::from(root_text(&self.cx, "Name").as_str())),
+                    "синоним" => props::root_get(&self.cx, ex, "Синоним", "Synonym"),
+                    _ => Err(
+                        not_implemented(&format!("Конфигурация как объект метаданных.{ru}")).into(),
+                    ),
+                }
+            }
             Some((false, ru, en)) => props::obj_get(&self.cx, ex, self.path, ru, en),
             _ => Err(no_field(&m.0.to_string()).into()),
         }
@@ -778,10 +820,18 @@ impl HostObject for MdObj {
     }
     fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         super::children::admit(&self.cx, self.path)?;
+        if self.path == MdPath::ConfigurationObject && m.0 == ROOT_FULL_NAME {
+            return Ok(Value::from(full_name(&self.cx, self.path).as_str()));
+        }
         let (t, m) = self.member_source(m).ok_or_else(|| no_field(""))?;
         let Some((true, ru, _)) = member_name(self.cx.catalog, t, m) else {
             return Err(no_field(&m.0.to_string()).into());
         };
+        if self.path == MdPath::ConfigurationObject && fold(ru) != "полноеимя" {
+            return Err(
+                not_implemented(&format!("Конфигурация как объект метаданных.{ru}")).into(),
+            );
+        }
         match fold(ru).as_str() {
             "полноеимя" => Ok(Value::from(full_name(&self.cx, self.path).as_str())),
             "представление" => {
@@ -805,6 +855,11 @@ impl HostObject for MdObj {
         }
     }
     fn find_member(&self, name: &str) -> Option<MemberId> {
+        if self.path == MdPath::ConfigurationObject
+            && matches!(fold(name).as_str(), "полноеимя" | "fullname")
+        {
+            return Some(MemberId(ROOT_FULL_NAME));
+        }
         let t = self.tidx()?;
         member_of(self.cx.catalog, t, name)
             .or_else(|| {
@@ -817,12 +872,22 @@ impl HostObject for MdObj {
             .map(|(id, _)| id)
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if self.path == MdPath::ConfigurationObject && m.0 == ROOT_FULL_NAME {
+            return Some(MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: Some(0),
+            });
+        }
         let (t, m) = self.member_source(m)?;
         let (_, ru, _) = member_name(self.cx.catalog, t, m)?;
         member_of(self.cx.catalog, t, ru).map(|k| k.1)
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
         super::children::admit(&self.cx, self.path)?;
+        if self.path == MdPath::ConfigurationObject {
+            return Ok(Some(Str::from("")));
+        }
         Ok(Some(Str::from(
             presentation_of(&self.cx, self.path)?.as_str(),
         )))

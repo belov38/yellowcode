@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use yellowcode_core::remote::live::{FieldChange, FormOwner, RowAction};
+use yellowcode_core::remote::live::{FieldChange, FormOwner, ListChosen, RowAction};
 
 use appobj::Application;
 use serde_json::{Map, Value as J, json};
@@ -115,6 +115,7 @@ pub fn replay_over(
             f.set_files(chosen);
         }
         let fail = side.act(a).err();
+        side.drop_closed_windows();
         let mut line = side.line(k as u32 + 1, &a.kind, fail);
         if let Some(o) = line.as_object_mut() {
             o.insert("ms".into(), json!(started.elapsed().as_millis() as u64));
@@ -217,6 +218,8 @@ fn window_locks(
     (locked, home)
 }
 
+const ITEMS_NOT_READ: &str = "the items of the form were not read";
+
 fn blocked_form(form: &J) -> J {
     json!({"blocked": true, "current": null, "enabled": null, "items": [], "modified": null,
         "name": form["name"].clone(), "readonly": null, "title": form["title"].clone()})
@@ -287,6 +290,37 @@ fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]
         lock_owner: false,
         question: true,
         name: name.into(),
+    }
+}
+
+fn no_such_button(w: &Window, answer: Option<&String>) -> Result<(), String> {
+    let Some(a) = answer else {
+        return Ok(());
+    };
+    if w.name != "MessageBox" {
+        return Ok(());
+    }
+    let a = a.strip_prefix("close_all:").unwrap_or(a);
+    let titles: Vec<&str> = w
+        .forms
+        .iter()
+        .flat_map(|f| f["items"].as_array().into_iter().flatten())
+        .filter(|i| i["t"] == "button" && i["visible"] == true)
+        .filter_map(|i| i["title"].as_str())
+        .collect();
+    if titles.is_empty() {
+        return Ok(());
+    }
+    let hit = match a.trim().parse::<usize>() {
+        Ok(n) => n >= 1 && n <= titles.len(),
+        Err(_) => titles
+            .iter()
+            .any(|t| bsl_prim::fold_name(t) == bsl_prim::fold_name(a.trim())),
+    };
+    if hit {
+        Ok(())
+    } else {
+        Err(format!("the window {} has no button {a}", w.name))
     }
 }
 
@@ -486,6 +520,7 @@ impl<'a> Side<'a> {
     }
 
     fn line(&mut self, n: u32, kind: &str, fail: Option<String>) -> J {
+        let fail = fail.or_else(|| self.items_not_read());
         let error = self
             .opened
             .iter()
@@ -538,6 +573,17 @@ impl<'a> Side<'a> {
         json!({
             "n": n, "do": kind, "fail": fail, "settled": true, "error": error, "messages": messages,
             "active": active, "windows": windows,
+        })
+    }
+
+    fn items_not_read(&self) -> Option<String> {
+        let forms = self.forms.as_ref()?;
+        self.opened.iter().find_map(|w| {
+            let view = forms.view(w.live?)?;
+            view.warnings
+                .iter()
+                .find(|x| x.starts_with(ITEMS_NOT_READ))
+                .map(|x| format!("{}: {x}", w.name))
         })
     }
 
@@ -733,6 +779,7 @@ impl<'a> Side<'a> {
                 if !self.opened.first().is_some_and(|w| w.question) {
                     return Err("no question to answer".into());
                 }
+                no_such_button(&self.opened[0], answers_of(a).first())?;
                 self.opened.remove(0);
                 self.answer_platform(answers_of(a).first())?;
                 if !self.later_questions.is_empty() {
@@ -756,6 +803,9 @@ impl<'a> Side<'a> {
                 Ok(())
             }
             "close_all" => {
+                if let Some(w) = self.opened.first().filter(|w| w.question) {
+                    no_such_button(w, answers_of(a).first())?;
+                }
                 if self.opened.first().is_some_and(|w| w.question) {
                     self.answer_platform(answers_of(a).first())?;
                 }
@@ -811,7 +861,7 @@ impl<'a> Side<'a> {
             "html_click" => self.html_click(a),
             "calendar_next" => self.calendar_field(a),
             "start_choice" if self.under_error() => self.start_choice_under_error(a),
-            "start_choice" => self.calendar_field(a),
+            "start_choice" => self.start_choice(a),
             other => Err(format!(
                 "the action {other} is not implemented in the replica"
             )),
@@ -989,6 +1039,49 @@ impl<'a> Side<'a> {
         let (k, item) = self.available_item(a)?;
         self.focus = Some((k, item));
         Ok(())
+    }
+
+    fn start_choice(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let item = a.item.as_deref().ok_or("start_choice without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let view = forms.view(k).ok_or("the form is closed")?;
+        let calendar = view
+            .item_states
+            .iter()
+            .any(|i| i.name == item && i.kind.as_deref() == Some("CalendarField"));
+        if calendar {
+            return self.calendar_field(a);
+        }
+        let o = forms.start_choice(k, item)?;
+        let w = self.live_window(o.index);
+        self.opened.insert(0, w);
+        Ok(())
+    }
+
+    fn drop_closed_windows(&mut self) {
+        let closed = self
+            .forms
+            .as_mut()
+            .map(|f| f.take_closed())
+            .unwrap_or_default();
+        for k in closed {
+            if let Some(at) = self.opened.iter().position(|w| w.live == Some(k)) {
+                let w = self.opened.remove(at);
+                if self.focus.as_ref().is_some_and(|(f, _)| Some(*f) == w.live) {
+                    self.focus = None;
+                }
+            }
+        }
     }
 
     fn calendar_field(&mut self, a: &Action) -> Result<(), String> {
@@ -1277,11 +1370,18 @@ than an enumeration without presentations or strings with presentations)"
         let action = match a.kind.as_str() {
             "row" => match (a.index, &a.row) {
                 (Some(n), _) => RowAction::Activate(n as usize),
-                (None, Some(_)) => {
-                    return Err(
-                        "a row by the texts of its cells is not implemented in the replica".into(),
-                    );
-                }
+                (None, Some(cells)) => RowAction::Find(
+                    cells
+                        .iter()
+                        .map(|(title, v)| {
+                            let text = match v {
+                                J::String(t) => t.clone(),
+                                other => other.to_string(),
+                            };
+                            (title.clone(), text)
+                        })
+                        .collect(),
+                ),
                 (None, None) => return Err("row without index".into()),
             },
             "table_change" => RowAction::StartEdit,
@@ -1295,6 +1395,26 @@ than an enumeration without presentations or strings with presentations)"
             .forms
             .as_mut()
             .ok_or("the session of the client did not start")?;
+        if action == RowAction::Choose {
+            match forms.choose_row(k, table)? {
+                ListChosen::Done => return Ok(()),
+                ListChosen::Open(r) => {
+                    let w = self.open_target(
+                        onec_client::FormTarget::Object {
+                            reference: r,
+                            key: None,
+                        },
+                        &[],
+                    )?;
+                    self.opened.insert(0, w);
+                    if let Some(e) = self.pending_error.take() {
+                        self.opened.insert(0, e);
+                    }
+                    return Ok(());
+                }
+                ListChosen::NotList => {}
+            }
+        }
         forms.row(k, table, action)
     }
 
@@ -1354,6 +1474,15 @@ than an enumeration without presentations or strings with presentations)"
                 };
                 self.pending_error = error;
                 Ok(self.live_window(o.index))
+            }
+            Err(onec_client::SessionError::Step {
+                status: 400,
+                message,
+                ..
+            }) if message.starts_with("-16:") => {
+                let mut w = self.error_window(&message);
+                w.error = Some(J::Null);
+                Ok(w)
             }
             Err(e) => {
                 let text = e.to_string();

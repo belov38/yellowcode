@@ -239,6 +239,64 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 ),
             }
         }
+        ("POST", "/e1cib/files", Some("GetInfoBaseFileURL"))
+        | ("PUT", "/e1cib/files", Some("SaveFilesToArchive")) => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            let r = if req.method == "POST" {
+                super::files::file_url(ex, &req.body)
+            } else {
+                super::files::archive(ex, &req.body)
+            };
+            match r {
+                Ok(body) => Response {
+                    status: 200,
+                    headers: vec![(
+                        "content-type".into(),
+                        "application/xml; charset=utf-8".into(),
+                    )],
+                    body,
+                },
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: {}: {e:?}", req.path).into_bytes(),
+                ),
+            }
+        }
+        ("GET", r, _) if r.starts_with("/e1cib/files/") && req.path.ends_with("&cmd=GetFileEx") => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            match super::files::get_file(ex, &req.path) {
+                Ok(body) => Response {
+                    status: 200,
+                    headers: vec![("content-type".into(), "application/octet-stream".into())],
+                    body,
+                },
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: files GetFileEx: {e:?}").into_bytes(),
+                ),
+            }
+        }
+        ("POST", "/e1cib/files", Some("SaveFileEx")) => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            match super::files::save_file(ex, &req.body) {
+                Ok(body) => Response {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                    body,
+                },
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: files?cmd=SaveFileEx: {e:?}")
+                        .into_bytes(),
+                ),
+            }
+        }
         _ if FormSession::serves(&req.method, &req.path) => {
             st.forms
                 .answer(app, &mut st.lazy, &req.method, &req.path, &req.body)

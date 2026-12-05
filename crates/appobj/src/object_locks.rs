@@ -346,7 +346,7 @@ fn unlock_for_edit(
         return Ok(Value::Undefined);
     }
     let Some(key) = key_of(ex, app, &key_value)? else {
-        return Err(refusal(&format!("{UNLOCK}: значение не ключ")).into());
+        return Err(type_mismatch(1).into());
     };
     let form = form_of(ex, args, 1, UNLOCK)?;
     let session = current(ex)?.session;

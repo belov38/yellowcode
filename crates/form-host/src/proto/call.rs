@@ -4,7 +4,9 @@ use md_model::{Configuration, MdKind};
 use roxmltree::Node;
 
 use super::descr::{BOOLEAN, DATE, Descr, FieldKind, FieldType, NUMBER, STRING};
-use super::query::{Opened, QueryError, cell_of, coll_of, field_of, value_text, write_value};
+use super::query::{
+    Opened, QueryError, cell_of, coll_of, field_of, value_text, write_field_value, write_value,
+};
 use super::xml::{escape, leaf, open};
 use crate::data::FormColl;
 use crate::items::ItemsObject;
@@ -348,7 +350,10 @@ fn row_text(
         for f in &item.fields {
             let name = f.name_ru.as_deref().or(f.name.as_deref()).unwrap_or("");
             let v = cell_of(r, name, k, path)?;
-            write_value(&mut t, ex, &v)?;
+            match &f.ty {
+                FieldKind::Value(ty) => write_field_value(&mut t, ex, ty, &v)?,
+                FieldKind::Object(_) => write_value(&mut t, ex, &v)?,
+            }
         }
         out.push((r.id(), t));
     }
@@ -546,7 +551,7 @@ ChangeState=\"0\"><SettingsComposer/><ChangesVersion>34</ChangesVersion></Dynami
             v,
             yellowcode_core::remote::planner::REQUEST_PREFIXES,
         ),
-        FieldKind::Value(_) => write_value(out, ex, v),
+        FieldKind::Value(t) => write_field_value(out, ex, t, v),
     }
 }
 
@@ -1065,6 +1070,91 @@ fn item_state(o: &Opened, flat: &[(i32, String, ItemKind)]) -> Vec<(i32, &'stati
     out
 }
 
+const SELECTED_ROWS: &str = "ВыделенныеСтроки";
+
+fn apply_selected(
+    o: &Opened,
+    flat: &[(i32, String, ItemKind)],
+    r: Node,
+) -> Result<Vec<(String, Vec<String>)>, QueryError> {
+    let Some(all) = items_of(o) else {
+        return Ok(Vec::new());
+    };
+    let given: Vec<(i32, Node)> = child(r, "dd")
+        .into_iter()
+        .flat_map(|dd| dd.children())
+        .filter(|c| c.is_element() && c.tag_name().name() == "t")
+        .filter_map(|t| Some((t.attribute("id")?.parse().ok()?, t)))
+        .collect();
+    let mut out = Vec::new();
+    for (id, name, kind) in flat {
+        if !matches!(kind, ItemKind::Table) {
+            continue;
+        }
+        let Some(it) = all.by_name(name) else {
+            continue;
+        };
+        let mut rows = Vec::new();
+        let mut unread = None;
+        if let Some(srs) = given
+            .iter()
+            .find(|(i, _)| i == id)
+            .and_then(|(_, t)| child(*t, "srs"))
+        {
+            for v in srs.children().filter(|c| c.is_element()) {
+                let ty = v
+                    .attributes()
+                    .find(|a| a.name() == "type")
+                    .map(|a| a.value())
+                    .unwrap_or("");
+                match (ty == "xs:decimal")
+                    .then(|| bsl_prim::Number::parse(text_of(v).trim()))
+                    .flatten()
+                {
+                    Some(n) => rows.push(Value::Number(n)),
+                    None => unread = Some(format!("a selected row of the type {ty}")),
+                }
+            }
+        }
+        if let Some(what) = unread {
+            let mark = format!("{}{what}", crate::items::UNREAD_ROWS);
+            it.put(SELECTED_ROWS, Value::from(mark.as_str()));
+            continue;
+        }
+        let shown = rows.iter().map(number_text).collect();
+        it.put(SELECTED_ROWS, bsl_stdlib::collections::new_array(rows));
+        out.push((name.clone(), shown));
+    }
+    Ok(out)
+}
+
+fn check_selected(o: &Opened, selected: &[(String, Vec<String>)]) -> Result<(), QueryError> {
+    let Some(all) = items_of(o) else {
+        return Ok(());
+    };
+    for (name, given) in selected {
+        let now = all
+            .by_name(name)
+            .and_then(|it| it.property(SELECTED_ROWS))
+            .and_then(|v| bsl_stdlib::collections::array_items(&v))
+            .unwrap_or_default();
+        let now: Vec<String> = now.iter().map(number_text).collect();
+        if &now != given {
+            return Err(unobserved(format!(
+                "{SELECTED_ROWS} of the table {name} changed by the server code"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn number_text(v: &Value) -> String {
+    match v {
+        Value::Number(n) => n.to_string(),
+        _ => "<not a number>".to_string(),
+    }
+}
+
 fn apply_elchs(
     o: &Opened,
     flat: &[(i32, String, ItemKind)],
@@ -1483,6 +1573,7 @@ pub(crate) fn call(
     if let Some(e) = child(r, "elchs") {
         apply_elchs(o, &flat, e)?;
     }
+    let selected = apply_selected(o, &flat, r)?;
     if let Some(p) = child(r, "pchs") {
         if let Some(seq) = p.attribute("seq").and_then(|v| v.parse::<u64>().ok()) {
             counters.seq = counters.seq.max(seq);
@@ -1569,6 +1660,7 @@ pub(crate) fn call(
             .call(ex, &method, &mut args)
             .map_err(|e| raised(o, &e))?
     };
+    check_selected(o, &selected)?;
     let after = snapshot(ex, o)?;
     let items_after = item_state(o, &flat);
     let fo_params = o.form.form.fo_params();
@@ -2098,7 +2190,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
             FieldKind::Object(path) => {
                 super::query::write_structure(&mut out, ex, d, path, &v, None)?
             }
-            FieldKind::Value(_) => write_value(&mut out, ex, &v)?,
+            FieldKind::Value(t) => write_field_value(&mut out, ex, t, &v)?,
         }
     }
     out.push_str("</props>");

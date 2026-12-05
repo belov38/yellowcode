@@ -111,6 +111,15 @@ pub(crate) const NAMED_ITEMS: &[&str] = &[
 pub(crate) const STRING_ONLY: &[&str] = &[
     "DataCompositionSchemaDataSetFieldFolder",
     "DataCompositionSchemaNestedDataSet",
+    "DataCompositionSchemaDataSource",
+    "DataCompositionSchemaDataSetQuery",
+    "DataCompositionSchemaDataSetObject",
+    "DataCompositionSchemaDataSetUnion",
+    "DataCompositionSchemaDataSetField",
+    "DataCompositionSchemaCalculatedField",
+    "DataCompositionSchemaTotalField",
+    "DataCompositionSchemaParameter",
+    "DataCompositionSettingsVariant",
 ];
 
 pub(crate) const CONSTRUCTIBLE: &[&str] = &[
@@ -345,8 +354,35 @@ static SPECS: &[Spec] = &[
             ),
             p("AdditionalProperties", Init::Structure),
             p("Parent", Init::Undef),
+            p(
+                "SelectionAvailableFields",
+                Init::Child("DataCompositionAvailableFields"),
+            ),
+            p(
+                "FilterAvailableFields",
+                Init::Child("DataCompositionAvailableFields"),
+            ),
+            p(
+                "OrderAvailableFields",
+                Init::Child("DataCompositionAvailableFields"),
+            ),
+            p(
+                "GroupAvailableFields",
+                Init::Child("DataCompositionAvailableFields"),
+            ),
         ],
     ),
+    Spec {
+        methods: &["FindField"],
+        ..obj(
+            "DataCompositionAvailableFields",
+            &[p(
+                "Items",
+                Init::Child("DataCompositionAvailableFieldCollection"),
+            )],
+        )
+    },
+    coll("DataCompositionAvailableFieldCollection", &[], None),
     obj(
         "DataCompositionFilter",
         &[
@@ -1078,21 +1114,25 @@ static SPECS: &[Spec] = &[
             Some("DataCompositionSchemaParameter"),
         )
     },
-    obj(
-        "DataCompositionSchemaParameter",
-        &[
-            p("Name", Init::Str("")),
-            p("Title", Init::Str("")),
-            p("Value", Init::Undef),
-            p("Use", Init::Enum("DataCompositionParameterUse", "Auto")),
-            p("Expression", Init::Str("")),
-            p("IncludeInAvailableFields", Init::Bool(true)),
-            p("ValueListAllowed", Init::Bool(false)),
-            p("DenyIncompleteValues", Init::Bool(false)),
-            p("UseRestriction", Init::Bool(false)),
-            p("FunctionalOptionsParameter", Init::Str("")),
-        ],
-    ),
+    Spec {
+        methods: &["GetAvailableValues", "SetAvailableValues"],
+        ..obj(
+            "DataCompositionSchemaParameter",
+            &[
+                p("Name", Init::Str("")),
+                p("Title", Init::Str("")),
+                p("Value", Init::Undef),
+                p("Use", Init::Enum("DataCompositionParameterUse", "Auto")),
+                p("Expression", Init::Str("")),
+                p("IncludeInAvailableFields", Init::Bool(true)),
+                p("ValueListAllowed", Init::Bool(false)),
+                p("DenyIncompleteValues", Init::Bool(false)),
+                p("UseRestriction", Init::Bool(false)),
+                p("FunctionalOptionsParameter", Init::Str("")),
+                p("ValueType", Init::Types),
+            ],
+        )
+    },
     coll(
         "DataCompositionSettingsVariants",
         &["DataCompositionSettingsVariant"],

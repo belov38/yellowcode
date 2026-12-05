@@ -315,11 +315,34 @@ pub fn query_request_values(key: &str, params: &[(String, Value)]) -> Result<Vec
         }
         prms.push_str("</prms>");
     }
+    let tag = if key.starts_with("urn:form:") {
+        "id"
+    } else {
+        "key"
+    };
     Ok(format!(
-        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request {}><key>{}</key>{prms}<mw>0</mw><mh>0</mh>\
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request {}><{tag}>{}</{tag}>{prms}<mw>0</mw><mh>0</mh>\
          <pres>false</pres><trdata>false</trdata></request>",
         namespaces(&[]),
         xml::escape_text(key)
+    )
+    .into_bytes())
+}
+
+pub fn choice_query_request(id: &str, current: &crate::value::Ref) -> Result<Vec<u8>, ReportError> {
+    Ok(format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" \
+         xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><id>{}</id><prms>\
+         <prm><name>ВыборГруппИЭлементов</name><val xsi:type=\"ent:FoldersAndItemsUse\">Items</val></prm>\
+         <prm><name>ЗакрыватьПриЗакрытииВладельца</name><val xsi:type=\"xs:boolean\">true</val></prm>\
+         <prm><name>РазрешитьВыборКорня</name><val xsi:type=\"xs:boolean\">false</val></prm>\
+         <prm><name>РежимВыбора</name><val xsi:type=\"xs:boolean\">true</val></prm>\
+         <prm><name>ТекущаяСтрока</name>{}</prm></prms><mw>0</mw><mh>0</mh><pres>false</pres><trdata>false</trdata>\
+         </request>",
+        xml::escape_text(id),
+        xml::value_element("val", &Value::Ref(current.clone()))?
     )
     .into_bytes())
 }

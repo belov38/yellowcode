@@ -341,11 +341,9 @@ impl Manager {
             .objects
             .get(i)
             .ok_or_else(|| self.refuse(member))?;
-        if !matches!(o.prop("Predefined"), Some(MdValue::Bool(true))) {
+        if !matches!(o.prop("Predefined"), Some(MdValue::Bool(_))) {
             return Err(self
-                .refuse(&format!(
-                    "{member}: новое задание непредопределенного объекта не наблюдалось"
-                ))
+                .refuse(&format!("{member}: свойство Predefined объекта"))
                 .into());
         }
         let origin = Origin::New {
@@ -366,8 +364,15 @@ fn unseen_place(rows: &[JobRow]) -> Option<&'static str> {
         if same(false) > 1 {
             return Some("порядок двух непредопределенных заданий одного объекта");
         }
-        if same(true) != 1 {
-            return Some("порядок непредопределенного задания без предопределенного");
+        match same(true) {
+            1 => {}
+            0 if rows.iter().all(|o| o.md == r.md) => {}
+            0 => {
+                return Some(
+                    "порядок непредопределенного задания без предопределенного среди заданий других объектов",
+                );
+            }
+            _ => return Some("порядок непредопределенного задания при двух предопределенных"),
         }
     }
     None

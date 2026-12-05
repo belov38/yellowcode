@@ -23,6 +23,28 @@ fn shared(w: &WeakShared) -> CallResult<Shared> {
     })
 }
 
+fn receive(
+    ex: &mut Execution,
+    bridge: &WeakShared,
+    form: usize,
+    coll: Coll,
+    id: i64,
+) -> Result<(), CallError> {
+    let b = shared(bridge)?;
+    let mut b = b.borrow_mut();
+    let Some(ask) = b.frm(form).coll_fragment(coll, id) else {
+        return Ok(());
+    };
+    let Some((session, run, _)) = b.form_parts(form) else {
+        return Ok(());
+    };
+    let answer = session
+        .fragment(&ask)
+        .map_err(|e| CallError::Exc(stop(ex, &e.to_string(), false)))?;
+    run.coll_complete(coll, &answer)
+        .map_err(|e| CallError::Exc(stop(ex, &e, false)))
+}
+
 fn host(t: &str) -> CallError {
     HostError::text(t, t).into()
 }
@@ -383,6 +405,7 @@ impl HostObject for CollObject {
                 let rows = self.rows(ex)?;
                 let mut sum = Number::from_i64(0);
                 for id in rows {
+                    receive(ex, &self.bridge, self.form, self.coll, id)?;
                     let c = b.borrow().frm(self.form).coll_cell(self.coll, id, col);
                     if let Ok(Cell::Value(Value::Number(n))) = c
                         && let Some(n) = Number::parse(n.as_str())
@@ -409,6 +432,7 @@ impl HostObject for CollObject {
                 }
                 let mut found = Vec::new();
                 for id in self.rows(ex)? {
+                    receive(ex, &self.bridge, self.form, self.coll, id)?;
                     let mut all = true;
                     for (ci, v) in &keys {
                         let c = b.borrow().frm(self.form).coll_cell(self.coll, id, *ci);
@@ -552,6 +576,7 @@ impl HostObject for RowObject {
         })
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        receive(ex, &self.bridge, self.form, self.coll, self.id)?;
         let b = shared(&self.bridge)?;
         let c = b
             .borrow()

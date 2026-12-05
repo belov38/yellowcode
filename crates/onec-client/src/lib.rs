@@ -14,6 +14,7 @@ pub mod dlist;
 pub mod drilldown;
 pub mod enums;
 pub mod eventlog;
+pub mod files;
 pub mod formcall;
 pub mod formdescr;
 pub mod forms;

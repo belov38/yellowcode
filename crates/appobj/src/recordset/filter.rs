@@ -96,15 +96,17 @@ impl FilterItem {
 
     fn set_value(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let value = arg_value(ex, args, 0)?;
-        if matches!(value, Value::Undefined) {
-            return Ok(Value::Undefined);
-        }
         let used = match arg_value(ex, args, 1)? {
             Value::Undefined => true,
             Value::Bool(b) => b,
             _ => return Err(self.refusal("Установить: использование не Булево").into()),
         };
-        let cast = self.cast(ex, value)?;
+        let held = self.state.borrow().value.clone();
+        let cast = match (value, held) {
+            (Value::Undefined, Some(held)) => held,
+            (Value::Undefined, None) => self.unset_value(ex)?,
+            (value, _) => self.cast(ex, value)?,
+        };
         let mut st = self.state.borrow_mut();
         st.value = Some(cast);
         st.used = used;

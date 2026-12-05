@@ -3,6 +3,7 @@ mod fill_names;
 use crate::Application;
 use crate::errors::{self, keys};
 use crate::exchange_params::ExchangeParams;
+use crate::history_params::HistoryParams;
 use crate::meta::{arg_value, member_name, type_mismatch};
 use crate::model::{ObjId, ObjKind, StdAttr, TypeAtom, Usage};
 use crate::objtab::{ObjTab, TabState, not_writable};
@@ -55,6 +56,7 @@ pub(crate) struct State {
     pub(crate) data_version: String,
     pub(crate) extra: Option<Value>,
     pub(crate) exchange: Option<Rc<ExchangeParams>>,
+    pub(crate) history: Option<Rc<HistoryParams>>,
     pub(crate) movements: Option<Value>,
     pub(crate) module: Option<ModuleInstanceRef>,
     pub(crate) attributes: Vec<Option<Value>>,
@@ -315,6 +317,7 @@ fn instance(
             data_version,
             extra: None,
             exchange: None,
+            history: None,
             movements: None,
             module: None,
             attributes,
@@ -686,6 +689,9 @@ impl ObjectInstance {
         if self.hidden(i) {
             return Ok(Value::Null);
         }
+        if let Some(v) = self.chart_predefined(i) {
+            return Ok(v);
+        }
         {
             let state = self.state.borrow();
             if let Some(Some(value)) = state.attributes.get(i) {
@@ -740,7 +746,11 @@ impl ObjectInstance {
             .model()
             .storage_of(self.obj)
             .and_then(|st| st.common.get(j).copied().flatten());
-        if !matches!(def.kind, ObjKind::Catalog | ObjKind::Document) || column.is_none() {
+        if !matches!(
+            def.kind,
+            ObjKind::Catalog | ObjKind::Document | ObjKind::ChartOfCharacteristicTypes
+        ) || column.is_none()
+        {
             return Err(self
                 .not_implemented(&format!("ОбщийРеквизит.{}", field.name))
                 .into());
@@ -768,6 +778,24 @@ impl ObjectInstance {
         }
         state.modified.set(true);
         Ok(())
+    }
+
+    fn chart_predefined(&self, i: usize) -> Option<Value> {
+        let def = self.app.model().obj(self.obj);
+        if def.kind != ObjKind::ChartOfCharacteristicTypes
+            || def.fields.get(i)?.std != Some(StdAttr::Predefined)
+        {
+            return None;
+        }
+        let name = def
+            .fields
+            .iter()
+            .position(|f| f.std == Some(StdAttr::PredefinedDataName))?;
+        let state = self.state.borrow();
+        match state.attributes.get(name)? {
+            Some(Value::String(s)) => Some(Value::Bool(!s.is_empty())),
+            _ => None,
+        }
     }
 
     fn section(&self, i: usize) -> CallResult<Value> {
@@ -809,7 +837,10 @@ impl ObjectInstance {
     fn indexed(&self, ex: &Execution, key: &Value) -> Result<(MemberId, bool, String), HostError> {
         if !matches!(
             self.app.model().obj(self.obj).kind,
-            ObjKind::Catalog | ObjKind::Document | ObjKind::DataProcessor
+            ObjKind::Catalog
+                | ObjKind::Document
+                | ObjKind::DataProcessor
+                | ObjKind::ChartOfCharacteristicTypes
         ) {
             return Err(self.not_implemented("[индекс]"));
         }
@@ -925,6 +956,30 @@ impl ObjectInstance {
         Ok(e)
     }
 
+    fn history_params(&self) -> Result<Rc<HistoryParams>, HostError> {
+        if let Some(h) = self.state.borrow().history.clone() {
+            return Ok(h);
+        }
+        let h = HistoryParams::new("СправочникОбъект")?;
+        self.state.borrow_mut().history = Some(h.clone());
+        Ok(h)
+    }
+
+    fn refuse_changed_history_params(&self) -> Result<(), HostError> {
+        let changed = self
+            .state
+            .borrow()
+            .history
+            .as_ref()
+            .is_some_and(|h| h.changed());
+        if changed && crate::history::kept(&self.app, self.obj) {
+            return Err(
+                self.not_implemented("ЗаписьИсторииДанных: изменённые параметры при записи")
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn loading(&self) -> bool {
         self.state
             .borrow()
@@ -991,6 +1046,78 @@ impl ObjectInstance {
         *slot = Some(cast);
         state.modified.set(true);
         Ok(())
+    }
+
+    fn assign_chart(&self, ex: &mut Execution, index: usize, v: Value) -> CallResult<()> {
+        let def = self.app.model().obj(self.obj);
+        let field = def
+            .fields
+            .get(index)
+            .ok_or_else(|| internal("no such object field"))?;
+        match field.std {
+            None
+            | Some(
+                StdAttr::Description
+                | StdAttr::PredefinedDataName
+                | StdAttr::Code
+                | StdAttr::Parent
+                | StdAttr::DeletionMark,
+            ) => self.assign(ex, index, v),
+            Some(StdAttr::ValueType) => self.assign_value_type(ex, index, v),
+            Some(StdAttr::Ref | StdAttr::Predefined | StdAttr::IsFolder) => {
+                Err(not_writable(&field.name).into())
+            }
+            Some(_) => Err(self.not_implemented(&field.name).into()),
+        }
+    }
+
+    fn assign_value_type(&self, ex: &mut Execution, index: usize, v: Value) -> CallResult<()> {
+        let Some(td) = bsl_stdlib::type_description_of(&v) else {
+            return Ok(());
+        };
+        let chart = self.chart_value_types(ex)?;
+        if !td.types().iter().all(|t| chart.contains(*t)) {
+            return Err(crate::write::use_error(keys::CHART_TYPE_NOT_SUBSET).into());
+        }
+        crate::read_budget::reserve(ex, crate::read_budget::value_heap(&v))?;
+        let def = self.app.model().obj(self.obj);
+        let mut state = self.state.borrow_mut();
+        if state.attributes.len() < def.fields.len() {
+            state.attributes.resize(def.fields.len(), None);
+        }
+        let slot = state
+            .attributes
+            .get_mut(index)
+            .ok_or_else(|| internal("no such object attribute"))?;
+        *slot = Some(v);
+        state.modified.set(true);
+        Ok(())
+    }
+
+    fn chart_value_types(&self, ex: &mut Execution) -> CallResult<bsl_stdlib::TypeDescription> {
+        let model = self.app.model();
+        let def = model.obj(self.obj);
+        let Some(md_model::Value::Type(td)) = model
+            .config
+            .objects
+            .iter()
+            .find(|o| o.kind == md_model::MdKind::ChartOfCharacteristicTypes && o.name == def.name)
+            .and_then(|o| o.prop("Type"))
+        else {
+            return Err(self
+                .not_implemented("ТипЗначения: типы значений плана видов характеристик")
+                .into());
+        };
+        let by_type_id = |id| {
+            model.objects.iter().find_map(|o| {
+                o.generated
+                    .iter()
+                    .any(|g| g.category == "Ref" && g.type_id == id)
+                    .then_some(o.id)
+            })
+        };
+        let set = crate::model::TypeSet::of(&model.config, td, &by_type_id);
+        crate::values::typedesc::description_of(&self.app, ex, &set)
     }
 
     fn assign_node(&self, ex: &mut Execution, index: usize, v: Value) -> CallResult<()> {
@@ -1595,6 +1722,10 @@ impl HostObject for ObjectInstance {
             let exchange: ObjRef = exchange.clone();
             visit.value(&Value::Object(exchange))?;
         }
+        if let Some(history) = &st.history {
+            let history: ObjRef = history.clone();
+            visit.value(&Value::Object(history))?;
+        }
         Ok(true)
     }
 
@@ -1658,6 +1789,12 @@ impl HostObject for ObjectInstance {
                 let e: ObjRef = self.exchange()?;
                 Ok(Value::Object(e))
             }
+            Some((false, "ЗаписьИсторииДанных"))
+                if self.app.model().obj(self.obj).kind == ObjKind::Catalog =>
+            {
+                let h: ObjRef = self.history_params()?;
+                Ok(Value::Object(h))
+            }
             Some((false, ru)) => {
                 let def = self.app.model().obj(self.obj);
                 if let Some(i) = tabular_index(def, ru) {
@@ -1699,7 +1836,11 @@ impl HostObject for ObjectInstance {
                 return self.assign_node(ex, index, v);
             }
             let processor_attr = matches!(def.kind, ObjKind::DataProcessor | ObjKind::Report);
-            if def.kind != ObjKind::Catalog && !document_attr && !processor_attr {
+            if def.kind == ObjKind::ChartOfCharacteristicTypes {
+                return self.assign_chart(ex, index, v);
+            }
+            let process_attr = def.kind == ObjKind::BusinessProcess && field.std.is_none();
+            if def.kind != ObjKind::Catalog && !document_attr && !processor_attr && !process_attr {
                 return Err(self.not_implemented(&field.name).into());
             }
             return self.assign(ex, index, v);
@@ -1739,6 +1880,20 @@ impl HostObject for ObjectInstance {
                 Some(i) => self.assign_node(ex, i, v),
                 None => Err(not_writable(ru).into()),
             },
+            Some((false, ru)) if def.kind == ObjKind::ChartOfCharacteristicTypes => {
+                match field_index(def, ru) {
+                    Some(i) => self.assign_chart(ex, i, v),
+                    None => match crate::read::std_attr_named(ru) {
+                        Some(StdAttr::Parent) => {
+                            Err(crate::write::use_error(keys::CHART_NOT_MULTILEVEL).into())
+                        }
+                        Some(StdAttr::Code) => Err(self
+                            .not_implemented(&format!("{ru}: реквизит нулевой длины"))
+                            .into()),
+                        _ => Err(self.not_implemented(ru).into()),
+                    },
+                }
+            }
             Some((false, ru)) if def.kind == ObjKind::Document => match field_index(def, ru) {
                 Some(i)
                     if matches!(
@@ -1795,6 +1950,8 @@ impl HostObject for ObjectInstance {
         let catalog = kind == ObjKind::Catalog;
         let document = kind == ObjKind::Document;
         let node = kind == ObjKind::ExchangePlan;
+        let chart = kind == ObjKind::ChartOfCharacteristicTypes;
+        let process = kind == ObjKind::BusinessProcess;
         match member {
             Some((true, "Записать")) if document => {
                 crate::write::write_document(ex, &self.rc()?, args)?;
@@ -1842,26 +1999,32 @@ impl HostObject for ObjectInstance {
                     .ok_or_else(|| internal("no Метаданные context"))?;
                 Ok(value_of(&cx, ex, MdKey::Path(MdPath::Object(self.obj))))
             }
-            Some((true, "Записать")) if catalog || node => {
+            Some((true, "Записать")) if catalog || node || chart || process => {
+                self.refuse_changed_history_params()?;
                 crate::write::write(ex, &self.rc()?)?;
                 Ok(Value::Undefined)
             }
             Some((true, "Прочитать")) if catalog => self.read_again(ex),
             Some((true, "Уровень")) if catalog => self.level(ex),
-            Some((true, "ПроверитьЗаполнение")) if catalog || document => {
+            Some((true, "ПроверитьЗаполнение")) if catalog || document || chart || process => {
                 Ok(Value::Bool(crate::events::check_filling(ex, &self.rc()?)?))
             }
-            Some((true, "Скопировать")) if catalog || document => self.copy(ex),
+            Some((true, "Скопировать")) if catalog || document || chart || process => {
+                self.copy(ex)
+            }
             Some((true, "УстановитьНовыйКод")) if catalog => {
                 crate::codes::set_new_code_method(ex, &self.rc()?, args)
             }
-            Some((true, "УстановитьСсылкуНового")) if catalog => {
+            Some((true, "УстановитьСсылкуНового")) if catalog || chart => {
                 self.set_new_ref(ex, args)
             }
-            Some((true, "ПолучитьСсылкуНового")) if catalog => {
+            Some((true, "ПолучитьСсылкуНового")) if catalog || chart => {
                 self.get_new_ref()
             }
-            Some((true, ru @ ("Удалить" | "УстановитьПометкуУдаления"))) if catalog => {
+            Some((true, ru @ ("Удалить" | "УстановитьПометкуУдаления"))) if catalog || chart => {
+                crate::write_hooks::delete(ex, self, ru, args)
+            }
+            Some((true, ru @ "УстановитьПометкуУдаления")) if process => {
                 crate::write_hooks::delete(ex, self, ru, args)
             }
             Some((_, ru)) => Err(self.not_implemented(ru).into()),

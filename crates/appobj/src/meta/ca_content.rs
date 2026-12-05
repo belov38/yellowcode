@@ -33,9 +33,15 @@ fn member(kind: ObjKind, separator: bool) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Data(ObjId),
+    Job(usize),
+}
+
 #[derive(Clone, Copy)]
 struct Item {
-    obj: ObjId,
+    obj: Target,
     usage: &'static str,
     conditional: bool,
 }
@@ -92,23 +98,32 @@ pub(super) fn content(cx: &Arc<MdCtx>, at: usize) -> CallResult<Value> {
         items.push((
             md.id,
             Item {
-                obj: ObjId(id),
+                obj: Target::Data(ObjId(id)),
                 usage,
                 conditional,
             },
         ));
     }
+    if separator {
+        for (j, md) in model.config.objects.iter().enumerate() {
+            if md.kind != md_model::MdKind::ScheduledJob {
+                continue;
+            }
+            let (usage, conditional) = usage_of(ca, &format!("{}.{}", md.kind.as_str(), md.name));
+            items.push((
+                md.id,
+                Item {
+                    obj: Target::Job(j),
+                    usage,
+                    conditional,
+                },
+            ));
+        }
+    }
     items.sort_by_key(|(guid, _)| *guid);
-    let jobs = separator
-        && model
-            .config
-            .objects
-            .iter()
-            .any(|o| o.kind == md_model::MdKind::ScheduledJob);
     Ok(Value::Object(Rc::new(Content {
         cx: cx.clone(),
         items: items.into_iter().map(|(_, item)| item).collect(),
-        jobs,
         ty,
         item_ty,
     })))
@@ -117,7 +132,6 @@ pub(super) fn content(cx: &Arc<MdCtx>, at: usize) -> CallResult<Value> {
 struct Content {
     cx: Arc<MdCtx>,
     items: Vec<Item>,
-    jobs: bool,
     ty: TypeIdx,
     item_ty: TypeIdx,
 }
@@ -129,19 +143,28 @@ impl Content {
 
     fn find(&self, v: &Value) -> CallResult<Option<Item>> {
         let model = self.cx.model();
+        let is_job = |j: usize| {
+            model
+                .config
+                .objects
+                .get(j)
+                .is_some_and(|o| o.kind == md_model::MdKind::ScheduledJob)
+        };
         let obj = match v {
             Value::String(s) => {
                 let name = fold(&s.to_string_lossy());
-                let named: Vec<&MdObject> = model
+                let named: Vec<(usize, &MdObject)> = model
                     .config
                     .objects
                     .iter()
-                    .filter(|o| fold(&o.name) == name)
+                    .enumerate()
+                    .filter(|(_, o)| fold(&o.name) == name)
                     .collect();
                 match named.as_slice() {
                     [] => return Ok(None),
-                    [one] => match model.by_uuid(one.id) {
-                        Some(o) => o,
+                    [(j, _)] if is_job(*j) => Target::Job(*j),
+                    [(_, one)] => match model.by_uuid(one.id) {
+                        Some(o) => Target::Data(o),
                         None => return Err(Self::refuse("поиск по имени не объекта данных").into()),
                     },
                     _ => return Err(Self::refuse("поиск по имени нескольких объектов").into()),
@@ -155,7 +178,8 @@ impl Content {
                     return Ok(None);
                 }
                 match key {
-                    MdKey::Path(MdPath::Object(o)) => o,
+                    MdKey::Path(MdPath::Object(o)) => Target::Data(o),
+                    MdKey::Path(MdPath::Other(j)) if is_job(j) => Target::Job(j),
                     _ => return Err(Self::refuse("поиск не объекта данных").into()),
                 }
             }
@@ -173,14 +197,9 @@ impl Content {
 
     fn call_method(&self, ex: &mut Execution, ru: &str, args: &[Arg]) -> CallResult<Value> {
         match fold(ru).as_str() {
-            "количество" => {
-                if self.jobs {
-                    return Err(Self::refuse("Количество: регламентные задания разделителя").into());
-                }
-                Ok(Value::from(
-                    i64::try_from(self.items.len()).unwrap_or(i64::MAX),
-                ))
-            }
+            "количество" => Ok(Value::from(
+                i64::try_from(self.items.len()).unwrap_or(i64::MAX),
+            )),
             "найти" => {
                 let v = arg_value(ex, args, 0)?;
                 Ok(self
@@ -238,16 +257,9 @@ impl HostObject for Content {
         })
     }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {
-        Some(if self.jobs {
-            self.items.len().max(1)
-        } else {
-            self.items.len()
-        })
+        Some(self.items.len())
     }
     fn iter_get(&self, _: &mut Execution, at: usize) -> CallResult<Value> {
-        if self.jobs {
-            return Err(Self::refuse("обход: регламентные задания разделителя").into());
-        }
         self.items
             .get(at)
             .map(|item| self.item_value(*item))
@@ -282,8 +294,17 @@ impl HostObject for ContentItem {
             "метаданные" => Ok(value_of(
                 &self.cx,
                 ex,
-                MdKey::Path(MdPath::Object(self.item.obj)),
+                MdKey::Path(match self.item.obj {
+                    Target::Data(o) => MdPath::Object(o),
+                    Target::Job(j) => MdPath::Other(j),
+                }),
             )),
+            "использование"
+                if matches!(self.item.obj, Target::Job(_))
+                    && !matches!(self.item.usage, "DontUse" | "Auto") =>
+            {
+                Err(not_implemented("Состав.Использование регламентного задания").into())
+            }
             "использование" => catalog()
                 .find_type("ИспользованиеОбщегоРеквизита")
                 .and_then(|t| bsl_stdlib::enums::enum_value(t, self.item.usage))

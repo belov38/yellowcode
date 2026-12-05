@@ -22,6 +22,13 @@ pub(crate) struct Picture {
     data: Option<Arc<[u8]>>,
     transparent: bool,
     library: Option<LibraryRef>,
+    library_source: Option<Arc<super::picture_lib::LibrarySource>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryBytes {
+    Bytes(Arc<[u8]>),
+    Refused(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,13 +45,19 @@ pub(super) fn comparison_resources(value: &Value) -> Option<(u64, u64)> {
     ))
 }
 
-type PictureData = (Option<Arc<[u8]>>, bool, Option<LibraryRef>);
+type PictureData = (
+    Option<Arc<[u8]>>,
+    bool,
+    Option<LibraryRef>,
+    Option<Arc<super::picture_lib::LibrarySource>>,
+);
 
 fn new_picture(data: Option<Arc<[u8]>>, transparent: bool) -> Value {
     Value::Object(Rc::new(Picture {
         data,
         transparent,
         library: None,
+        library_source: None,
     }))
 }
 
@@ -52,11 +65,15 @@ pub(super) fn library_ref(v: &Value) -> Option<LibraryRef> {
     v.as_object()?.as_any().downcast_ref::<Picture>()?.library
 }
 
-pub(super) fn library_picture(r: LibraryRef) -> Value {
+pub(super) fn library_picture(
+    r: LibraryRef,
+    source: Option<Arc<super::picture_lib::LibrarySource>>,
+) -> Value {
     Value::Object(Rc::new(Picture {
         data: None,
         transparent: false,
         library: Some(r),
+        library_source: source,
     }))
 }
 
@@ -167,8 +184,31 @@ impl HostObject for Picture {
 
     fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
         let t = types().picture;
-        if self.library.is_some() {
-            return Err(not_implemented(t, m).into());
+        if let Some(library) = self.library {
+            let name = method_name(t, m);
+            let bytes = match (name, library, &self.library_source) {
+                (Some("GetBinaryData" | "Format"), LibraryRef::Guid(g), Some(source)) => {
+                    Some(source.bytes(ex, &g)?)
+                }
+                _ => None,
+            };
+            return match (name, &bytes) {
+                (Some("GetBinaryData"), Some(LibraryBytes::Bytes(b))) => {
+                    Ok(new_binary_data_arc(b.clone()))
+                }
+                (Some("Format"), Some(LibraryBytes::Bytes(b))) => {
+                    Ok(enum_val(types().picture_format, format_of(b)))
+                }
+                (Some(member @ ("GetBinaryData" | "Format")), Some(LibraryBytes::Refused(why))) => {
+                    let ru = if member == "Format" {
+                        "Формат"
+                    } else {
+                        "ПолучитьДвоичныеДанные"
+                    };
+                    Err(not_implemented_member(&format!("{ru}: {why}")).into())
+                }
+                _ => Err(not_implemented(t, m).into()),
+            };
         }
         match method_name(t, m) {
             Some("Format") => match &self.data {
@@ -210,12 +250,18 @@ impl HostObject for Picture {
     }
 
     fn to_shared(&self) -> Option<SharedValue> {
-        let data: PictureData = (self.data.clone(), self.transparent, self.library);
+        let data: PictureData = (
+            self.data.clone(),
+            self.transparent,
+            self.library,
+            self.library_source.clone(),
+        );
         Some(SharedValue::Object(Arc::new(SharedOf::new(data, |d| {
             Value::Object(Rc::new(Picture {
                 data: d.0.clone(),
                 transparent: d.1,
                 library: d.2,
+                library_source: d.3.clone(),
             }))
         }))))
     }

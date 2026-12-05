@@ -130,7 +130,7 @@ impl TableState {
                 id: id as u64,
                 hash: creation_number(),
                 member: Cell::new(true),
-                cells: RefCell::new(cells),
+                cells: bsl_vm::WatchedCell::new(cells),
                 bytes: Cell::new(0),
                 materialized: Cell::new(row.materialized.get()),
             });
@@ -144,7 +144,7 @@ impl TableState {
         let state = Rc::new(Self {
             columns: copied_columns,
             indexes,
-            rows: RefCell::new(copied_rows),
+            rows: bsl_vm::WatchedCell::new(copied_rows),
             revision: Cell::new(0),
             next_id: Cell::new(next_id),
             records_bytes: Cell::new(total),

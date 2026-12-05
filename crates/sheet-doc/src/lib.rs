@@ -18,6 +18,7 @@ pub mod xml_out;
 pub use xml::XmlError;
 
 use bsl_vm::{Exception, Execution, Registry, TypeImpl, Value};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub fn register(reg: &mut Registry) {
@@ -35,9 +36,10 @@ pub fn register(reg: &mut Registry) {
 
 pub fn from_template_xml(text: &str) -> Result<Value, XmlError> {
     let sheet = xml::read(text)?;
-    obj::new_doc(sheet)
-        .map(|d| Value::Object(d))
-        .ok_or_else(|| XmlError("the catalog has no SpreadsheetDocument".into()))
+    let doc = obj::new_doc(sheet)
+        .ok_or_else(|| XmlError("the catalog has no SpreadsheetDocument".into()))?;
+    doc.set_source(Rc::from(text));
+    Ok(Value::Object(doc))
 }
 
 pub fn sheet_of(v: &Value) -> Option<model::Sheet> {

@@ -95,6 +95,9 @@ pub(crate) fn check_write(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<
         crate::write_checks::check_document_date(ex, ctx)?;
         return crate::codes::check_unique_number(ex, ctx);
     }
+    if ctx.inst.app.model().obj(ctx.inst.obj).kind == crate::model::ObjKind::BusinessProcess {
+        crate::write_checks::check_document_date(ex, ctx)?;
+    }
     let layout = crate::codes::Layout::of(&ctx.inst.app, ctx.inst.obj)?;
     crate::codes::check_unique(ex, ctx)?;
     crate::write_checks::check_owner(ex, ctx, &layout)?;

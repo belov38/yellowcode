@@ -99,6 +99,19 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" clsid=\"580392e6-ba49-42
     xml(400, body)
 }
 
+fn form_unavailable() -> Response {
+    let mut body = String::from(super::xml::PROLOG);
+    body.push_str(
+        "<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"lfexc:LogFormException\" \
+clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-16\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">\
+Форма недоступна для использования</descr><lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/>\
+<category xmlns=\"http://v8.1c.ru/8.1/data/core\">00000000000000000000000000</category></exception>",
+    );
+    xml(400, body)
+}
+
 fn not_implemented(what: &str) -> Response {
     text(
         501,
@@ -212,6 +225,7 @@ impl FormSession {
                         self.forms.push(opened);
                         xml(200, body)
                     }
+                    Err(QueryError::Cancelled) => form_unavailable(),
                     Err(e) => failed(e, "logForm?cmd=query", "Отказ при открытии формы"),
                 }
             }

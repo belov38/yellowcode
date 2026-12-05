@@ -115,6 +115,14 @@ pub(crate) trait Charge {
     fn work(&mut self, units: u64) -> Result<()>;
     fn block(&mut self, kind: u8, identity: usize, bytes: u64) -> Result<bool>;
     fn value(&mut self, value: &Value) -> Result<()>;
+    fn watched(&mut self, _watch: &bsl_vm::Watch) {}
+    fn watched_borrow<'c, T>(
+        &mut self,
+        cell: &'c bsl_vm::WatchedCell<T>,
+    ) -> Result<std::cell::Ref<'c, T>> {
+        self.watched(cell.watch());
+        cell.try_borrow().map_err(|_| RetainedChargeError::Borrowed)
+    }
     fn text(&mut self, value: &Str) -> Result<()> {
         self.work(1)?;
         self.block(
@@ -185,6 +193,9 @@ impl Charge for Projection<'_> {
         self.visit.value(value)?;
         Ok(())
     }
+    fn watched(&mut self, watch: &bsl_vm::Watch) {
+        self.visit.watched(watch);
+    }
     fn text(&mut self, value: &Str) -> Result<()> {
         self.visit.work(1)?;
         self.visit.string(value)?;
@@ -196,11 +207,13 @@ pub(super) fn project(
     actual: &dyn Any,
     visit: &mut dyn bsl_vm::RetainedMemory,
 ) -> std::result::Result<bool, Exception> {
-    visit.mutable();
     let mut a = Projection { visit };
     let result = value_table::retained_object(actual, &mut a)
-        .or_else(|| value_tree::retained_object(actual, &mut a))
-        .or_else(|| columns::retained_object(actual, &mut a));
+        .or_else(|| columns::retained_object(actual, &mut a))
+        .or_else(|| {
+            a.visit.mutable();
+            value_tree::retained_object(actual, &mut a)
+        });
     match result {
         Some(Ok(())) => Ok(true),
         Some(Err(RetainedChargeError::Execution(error))) => Err(error),

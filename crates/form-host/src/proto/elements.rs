@@ -662,7 +662,14 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
         if a.default_button {
             attrs.push(("defButton", "true"));
         }
-        attrs.push(("plcm", "mainCmdsLeft"));
+        attrs.push((
+            "plcm",
+            if a.auto_cmds {
+                "autoCmds"
+            } else {
+                "mainCmdsLeft"
+            },
+        ));
         if a.default_button {
             attrs.push(("buttonImportance", "Main"));
         }
@@ -919,6 +926,9 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     let default_item = cx.prop(&it.name, "DefaultItem") == Some("true");
     if default_item {
         attrs.push(("defItem", "true"));
+    }
+    if list_table && cx.prop(&it.name, "ChoiceMode") == Some("true") {
+        attrs.push(("choiceMode", "true"));
     }
     if list_table {
         if let Some(v) = cx.prop(&it.name, "InitialTreeView") {
@@ -1743,6 +1753,8 @@ fn refuse_common(
             "the bar of a form that is not an object form".to_string()
         } else if super::fo::covering(cfg, &a.command).is_empty() {
             "no functional option".to_string()
+        } else if takes_parameter(cfg, name) {
+            "a parameter of the command".to_string()
         } else {
             continue;
         };
@@ -1751,6 +1763,13 @@ fn refuse_common(
         )));
     }
     Ok(())
+}
+
+fn takes_parameter(cfg: &Configuration, name: &str) -> bool {
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == MdKind::CommonCommand && o.name == name)
+        .is_some_and(|o| matches!(o.prop("CommandParameterType"), Some(md_model::Value::Type(t)) if !t.types.is_empty()))
 }
 
 fn list_bar(

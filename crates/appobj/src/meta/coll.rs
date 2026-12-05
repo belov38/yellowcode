@@ -144,6 +144,20 @@ pub(crate) fn commands_coll(cx: &Arc<MdCtx>, obj: ObjId) -> CallResult<Value> {
     Ok(new_coll(cx, CollTy::Objects, items))
 }
 
+pub(crate) fn columns_coll(cx: &Arc<MdCtx>, obj: ObjId) -> CallResult<Value> {
+    let source = super::children::owner(cx, obj).ok_or_else(|| super::not_implemented("Графы"))?;
+    let mut items = Vec::new();
+    for (i, child) in source.children.iter().enumerate() {
+        if child.tag == md_model::ChildTag::Column {
+            if super::children::column(cx, obj, i).is_none() {
+                return Err(super::not_implemented("Графы").into());
+            }
+            items.push(MdKey::Path(MdPath::Column(obj, i)));
+        }
+    }
+    Ok(new_coll(cx, CollTy::Objects, items))
+}
+
 pub(crate) fn templates_coll(cx: &Arc<MdCtx>, obj: ObjId) -> CallResult<Value> {
     let source = super::children::owner(cx, obj).ok_or_else(|| super::not_implemented("Макеты"))?;
     let mut items = Vec::new();

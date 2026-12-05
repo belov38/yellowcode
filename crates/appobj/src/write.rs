@@ -76,7 +76,11 @@ impl<'a> Plan<'a> {
         };
         if !matches!(
             def.kind,
-            ObjKind::Catalog | ObjKind::Document | ObjKind::ExchangePlan
+            ObjKind::Catalog
+                | ObjKind::Document
+                | ObjKind::ExchangePlan
+                | ObjKind::ChartOfCharacteristicTypes
+                | ObjKind::BusinessProcess
         ) {
             return Err(refuse("вид объекта"));
         }
@@ -299,7 +303,12 @@ fn edits(
                 continue;
             }
             if let Some(Some(v)) = st.attributes.get(i) {
-                main.push((col, to_field(plan.app, f, v)?));
+                let stored = if f.std == Some(StdAttr::ValueType) {
+                    crate::values::field::value_type_to_field(ex, f, v)?
+                } else {
+                    to_field(plan.app, f, v)?
+                };
+                main.push((col, stored));
             }
         }
         for (j, f) in plan.def.common.iter().enumerate() {

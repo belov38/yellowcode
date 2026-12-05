@@ -524,7 +524,13 @@ fn configuration_in(txn: &ReadTxn, profile: LoadProfile) -> Result<Option<mdconf
 struct SnapshotMetadata {
     schema: LogicalSchema,
     compatibility: u32,
+    use_mvcc: bool,
     users: TableHead,
+}
+
+fn use_mvcc(configuration: Option<&mdconf::Configuration>) -> bool {
+    configuration
+        .is_none_or(|c| c.settings.data_lock_control_mode == mdconf::DataLockControlMode::Managed)
 }
 impl SnapshotMetadata {
     fn read(txn: &ReadTxn, selection: UsersSelection) -> Result<Self> {
@@ -577,6 +583,7 @@ impl SnapshotMetadata {
         Ok(Self {
             schema,
             compatibility,
+            use_mvcc: use_mvcc(configuration.as_ref()),
             users,
         })
     }
@@ -986,9 +993,11 @@ fn write_dt_selected(
         },
     )?;
     writer.compatibility_mode(i64::from(metadata.compatibility))?;
-    for name in ["IndexCompatibility", "UseMVCC"] {
-        writer.custom_flag(name, &BinNode::Atom(Atom::int(1)))?;
-    }
+    writer.custom_flag("IndexCompatibility", &BinNode::Atom(Atom::int(1)))?;
+    writer.custom_flag(
+        "UseMVCC",
+        &BinNode::Atom(Atom::int(i128::from(metadata.use_mvcc))),
+    )?;
     let mut report = DumpReport::default();
     for (name, files) in FOLDERS.into_iter().zip(folders) {
         report.files += write_folder(txn, &mut writer, name, files)?;

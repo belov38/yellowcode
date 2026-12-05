@@ -32,6 +32,21 @@ pub(crate) fn new_formatted(markup: String) -> Value {
     Value::Object(Rc::new(Formatted { markup }))
 }
 
+pub(crate) fn plain_text(v: &Value) -> Option<Option<String>> {
+    let f = formatted_of(v)?;
+    let mut chars = f.markup.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' | '>' if chars.peek() == Some(&c) => {
+                chars.next();
+            }
+            '<' => return Some(None),
+            _ => {}
+        }
+    }
+    Some(Some(text_of(&f.markup)))
+}
+
 fn formatted_of(v: &Value) -> Option<&Formatted> {
     v.as_object()?.as_any().downcast_ref::<Formatted>()
 }

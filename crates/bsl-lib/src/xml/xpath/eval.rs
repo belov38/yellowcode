@@ -13,6 +13,37 @@ pub(super) struct Eval<'a, M: Meter> {
     pub meter: &'a mut M,
 }
 
+const CORE: [&str; 28] = [
+    "last",
+    "position",
+    "count",
+    "id",
+    "local-name",
+    "namespace-uri",
+    "name",
+    "string",
+    "concat",
+    "starts-with",
+    "contains",
+    "substring-before",
+    "substring-after",
+    "substring",
+    "string-length",
+    "normalize-space",
+    "translate",
+    "boolean",
+    "not",
+    "true",
+    "false",
+    "lang",
+    "number",
+    "sum",
+    "floor",
+    "ceiling",
+    "round",
+    "escape-uri",
+];
+
 fn error<E>(kind: XPathErrorKind) -> EvalError<E> {
     EvalError::XPath(XPathError::new(kind))
 }
@@ -76,6 +107,13 @@ impl<M: Meter> Eval<'_, M> {
         })
     }
 
+    fn no_fragment(&self, nodes: &[NodeRef]) -> R<(), M::Error> {
+        if nodes.iter().any(|n| self.doc.is_fragment(*n)) {
+            return Err(invalid_type());
+        }
+        Ok(())
+    }
+
     fn adopt(&mut self, v: Value) -> R<Value, M::Error> {
         match &v {
             Value::NodeSet(ns) => {
@@ -123,6 +161,7 @@ impl<M: Meter> Eval<'_, M> {
                 let Value::NodeSet(nodes) = self.expr(primary, ctx)? else {
                     return Err(invalid_type());
                 };
+                self.no_fragment(&nodes)?;
                 Value::NodeSet(self.predicates(nodes, preds, false)?)
             }
             Expr::Path {
@@ -131,10 +170,17 @@ impl<M: Meter> Eval<'_, M> {
                 steps,
             } => {
                 let mut nodes = if *absolute {
-                    vec![self.doc.root()]
+                    if self.doc.has_trees() {
+                        vec![self.doc.root_node(ctx.node)]
+                    } else {
+                        vec![self.doc.root()]
+                    }
                 } else if let Some(s) = start {
                     match self.expr(s, ctx)? {
-                        Value::NodeSet(n) => n,
+                        Value::NodeSet(n) => {
+                            self.no_fragment(&n)?;
+                            n
+                        }
                         _ => return Err(invalid_type()),
                     }
                 } else {
@@ -183,6 +229,8 @@ impl<M: Meter> Eval<'_, M> {
                 let (Value::NodeSet(a), Value::NodeSet(b)) = (a, self.expr(r, ctx)?) else {
                     return Err(invalid_type());
                 };
+                self.no_fragment(&a)?;
+                self.no_fragment(&b)?;
                 Ok(Value::NodeSet(self.merge(a, b)?))
             }
             BinOp::Eq | BinOp::Ne => {
@@ -291,9 +339,37 @@ impl<M: Meter> Eval<'_, M> {
         self.reserve(set_bytes(a.len() + b.len()))?;
         self.charge((a.len() + b.len()) as u64)?;
         a.extend(b);
+        if self.doc.has_trees() && self.roots_differ(&a)? {
+            return self.in_operand_order(a);
+        }
         a.sort_unstable();
         a.dedup();
         Ok(a)
+    }
+
+    fn roots_differ(&mut self, nodes: &[NodeRef]) -> R<bool, M::Error> {
+        self.charge(nodes.len() as u64)?;
+        let Some(first) = nodes.first() else {
+            return Ok(false);
+        };
+        let r = self.doc.root_of(*first);
+        Ok(nodes.iter().any(|n| self.doc.root_of(*n) != r))
+    }
+
+    fn in_operand_order(&mut self, nodes: Vec<NodeRef>) -> R<Vec<NodeRef>, M::Error> {
+        self.charge(nodes.len() as u64)?;
+        self.reserve(set_bytes(nodes.len()))?;
+        let mut seen = std::collections::HashSet::with_capacity(nodes.len());
+        let out: Vec<NodeRef> = nodes.into_iter().filter(|n| seen.insert(*n)).collect();
+        let disordered = out
+            .windows(2)
+            .any(|w| self.doc.root_of(w[0]) == self.doc.root_of(w[1]) && w[0] > w[1]);
+        if disordered {
+            return Err(EvalError::XPath(XPathError::Unsupported(
+                "объединение узлов разных деревьев не в порядке операндов".into(),
+            )));
+        }
+        Ok(out)
     }
 
     fn axis(&mut self, n: NodeRef, axis: Axis) -> R<Vec<NodeRef>, M::Error> {
@@ -355,10 +431,15 @@ impl<M: Meter> Eval<'_, M> {
                     }
                 }
             }
+            Axis::Following | Axis::Preceding if doc.has_trees() && doc.root_of(n) != 0 => {
+                return Err(EvalError::XPath(XPathError::Unsupported(
+                    "ось following/preceding от узла дерева".into(),
+                )));
+            }
             Axis::Following => {
                 let base = self.owner_index(n);
                 let start = doc.subtree_end(base);
-                let len = u32::try_from(doc.len()).unwrap_or(u32::MAX);
+                let len = doc.root_range(n).1;
                 self.charge(u64::from(len.saturating_sub(start)))?;
                 for i in start..len {
                     if doc.arena_kind(i) != Kind::Attribute {
@@ -368,8 +449,9 @@ impl<M: Meter> Eval<'_, M> {
             }
             Axis::Preceding => {
                 let base = self.owner_index(n);
-                self.charge(u64::from(base))?;
-                for i in (1..base).rev() {
+                let first = doc.root_range(n).0 + 1;
+                self.charge(u64::from(base.saturating_sub(first - 1)))?;
+                for i in (first..base).rev() {
                     if doc.arena_kind(i) != Kind::Attribute && !doc.is_ancestor(i, base) {
                         out.push(doc.arena(i));
                     }
@@ -420,6 +502,11 @@ impl<M: Meter> Eval<'_, M> {
     fn step(&mut self, nodes: &[NodeRef], step: &Step) -> R<Vec<NodeRef>, M::Error> {
         if let NodeTest::AnyIn(uri) | NodeTest::Name(uri, _) = &step.test {
             resolved(uri)?;
+        }
+        if self.doc.has_trees() && self.roots_differ(nodes)? {
+            return Err(EvalError::XPath(XPathError::Unsupported(
+                "шаг пути от узлов разных деревьев".into(),
+            )));
         }
         let mut out: Vec<NodeRef> = Vec::new();
         for &n in nodes {
@@ -476,7 +563,7 @@ impl<M: Meter> Eval<'_, M> {
             values.push(self.expr(a, ctx)?);
         }
         let ns = resolved(uri)?;
-        if ns.is_empty() {
+        if ns.is_empty() && CORE.contains(&name) {
             return super::functions::core(self, name, values, ctx);
         }
         match self.ext.call(self.doc, ns, name, values) {

@@ -11,7 +11,7 @@ struct Definition {
 }
 struct IndexState {
     columns: Rc<Columns>,
-    entries: RefCell<Vec<Rc<Definition>>>,
+    entries: bsl_vm::WatchedCell<Vec<Rc<Definition>>>,
     revision: Cell<u64>,
     next_id: Cell<u64>,
     bytes: Cell<u64>,
@@ -63,7 +63,7 @@ impl Indexes {
         ex.reserve(live.saturating_add(Self::allocation_bytes()))?;
         let state = Rc::new(IndexState {
             columns,
-            entries: RefCell::new(Vec::new()),
+            entries: bsl_vm::WatchedCell::new(Vec::new()),
             revision: Cell::new(0),
             next_id: Cell::new(0),
             bytes: Cell::new(Self::allocation_bytes()),
@@ -382,6 +382,9 @@ impl HostObject for Indexes {
     ) -> Result<bool, bsl_vm::Exception> {
         crate::collections::accounting::project(self, visit)
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(idx("CollectionIndexes"))
     }
@@ -458,6 +461,9 @@ impl HostObject for CollectionIndex {
     ) -> Result<bool, bsl_vm::Exception> {
         crate::collections::accounting::project(self, visit)
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(idx("CollectionIndex"))
     }
@@ -528,10 +534,7 @@ fn retained_state(
         return Ok(());
     }
     Columns::retained_rc(&value.columns, a)?;
-    let entries = value
-        .entries
-        .try_borrow()
-        .map_err(|_| crate::collections::RetainedChargeError::Borrowed)?;
+    let entries = a.watched_borrow(&value.entries)?;
     a.vector(&entries)?;
     for record in entries.iter() {
         retained_definition(record, a)?;

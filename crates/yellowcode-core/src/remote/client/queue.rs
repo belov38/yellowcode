@@ -438,17 +438,6 @@ pub(super) fn register(reg: &mut Registry) {
         "ОтключитьОбработчикОжидания",
         Arc::new(|ex, args| detach(ex, None, args)),
     );
-    add(
-        reg,
-        "ПредупреждениеАсинх",
-        Arc::new(|ex, args| {
-            let t = text_arg(ex, args, 0)?;
-            super::platform::output(ex, "ПредупреждениеАсинх", t);
-            let p = ex.new_promise();
-            settle_later(ex, p.clone(), Ok(Value::Undefined));
-            Ok(p)
-        }),
-    );
 }
 
 fn run_idle(ex: &mut Execution, h: &Idle, run: u32) -> Result<(), Exception> {

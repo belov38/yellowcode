@@ -339,6 +339,7 @@ impl<'a> Registration<'a> {
         if auto_before != params.auto_fill() {
             return Err(refusal("Получатели.АвтоЗаполнение изменено в обработчике"));
         }
+        let cleared = params.take_cleared();
         let sender = match params.sender_ref() {
             None => None,
             Some(r) => Some((
@@ -353,6 +354,9 @@ impl<'a> Registration<'a> {
             let plans = auto_plans(app, obj);
             if plans.is_empty() {
                 return Ok(None);
+            }
+            if cleared {
+                return Err(refusal("Получатели.Очистить при авторегистрации"));
             }
             Recipients::Auto {
                 plans: plans

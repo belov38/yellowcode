@@ -71,6 +71,7 @@ pub mod msg {
     pub const FI_NOT_DOCUMENT: &str = "xml2:IDS_FISDECODE_ERROR_23";
     pub const FI_INDEX_RANGE: &str = "xml2:IDS_FISDECODE_ERROR_24";
     pub const FI_NO_ROOT: &str = "xml2:IDS_FISDECODE_ERROR_2";
+    pub const FI_ENDS: &str = "xml2:IDS_FISENCODE_ERROR_20";
     pub const XML_ERROR: &str = "xml2:IDS_XML_ERROR";
     pub const XML_FATAL: &str = "xml2:IDS_XML_FATALERROR";
     pub const XML_WRITE_ORDER: &str = "xml2:IDS_XMLWRITER_ERR_BAD_WRITE_ORDER";
@@ -193,6 +194,7 @@ pub const MESSAGE_KEYS: &[&str] = &[
     msg::FI_NOT_DOCUMENT,
     msg::FI_INDEX_RANGE,
     msg::FI_NO_ROOT,
+    msg::FI_ENDS,
     msg::XML_ERROR,
     msg::XML_FATAL,
     msg::XML_WRITE_ORDER,

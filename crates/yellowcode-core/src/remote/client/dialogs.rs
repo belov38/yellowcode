@@ -141,6 +141,55 @@ fn got_unless(
     got(ex, kind, text, options).map(Some)
 }
 
+const WARNING_TITLE: &str = "1С:Предприятие";
+
+fn warning(ex: &mut Execution, args: &[Arg]) -> CallResult<bool> {
+    const KIND: &str = "ПредупреждениеАсинх";
+    let text = text(ex, args, 0)?;
+    let scenario = host_data(ex)
+        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
+    if !scenario {
+        super::platform::output(ex, KIND, text);
+        return Ok(true);
+    }
+    for (i, what) in [(1, "the timeout"), (2, "the title")] {
+        if !matches!(arg(ex, args, i)?, Value::Undefined) {
+            return Err(CallError::Exc(super::stop(
+                ex,
+                &format!(
+                    "{KIND}: {what} of a warning shown to the user was not observed: not implemented on this client"
+                ),
+                false,
+            )));
+        }
+    }
+    let waits = host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(&text));
+    let (settled, answer, by) = match got_unless(ex, KIND, &text, "OK", waits)? {
+        None => (false, String::new(), "waits"),
+        Some(Got::Timeout) => (true, "OK".to_string(), "timeout"),
+        Some(Got::Default) => (true, "OK".to_string(), "default"),
+        Some(Got::Answer { text: a, by }) => {
+            let a = closing(&a).1;
+            let a = a.trim();
+            if a == "1" || fold_name(a) == fold_name("OK") {
+                (true, "OK".to_string(), by)
+            } else {
+                (false, String::new(), "waits")
+            }
+        }
+    };
+    journal_question(
+        ex,
+        KIND,
+        &text,
+        answer,
+        by,
+        vec!["OK".to_string()],
+        WARNING_TITLE.to_string(),
+    );
+    Ok(settled)
+}
+
 fn question(ex: &mut Execution, kind: &str, args: &[Arg], first: usize) -> CallResult<Value> {
     question_or_wait(ex, kind, args, first).map(|v| v.unwrap_or(Value::Undefined))
 }
@@ -401,6 +450,17 @@ pub(super) fn register(reg: &mut Registry) {
         reg,
         "Вопрос",
         Arc::new(|ex, args| question(ex, "Вопрос", args, 0)),
+    );
+    add(
+        reg,
+        "ПредупреждениеАсинх",
+        Arc::new(|ex, args| {
+            let p = ex.new_promise();
+            if warning(ex, args)? {
+                super::queue::settle_later(ex, p.clone(), Ok(Value::Undefined));
+            }
+            Ok(p)
+        }),
     );
     add(
         reg,

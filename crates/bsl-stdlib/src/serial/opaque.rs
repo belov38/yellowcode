@@ -301,6 +301,16 @@ impl ValueCodec for Opaque {
         v: &ObjRef,
         w: &mut InternalWriter,
     ) -> Result<Option<Vec<Node>>, Exception> {
+        if v.as_any()
+            .downcast_ref::<crate::ui::fdoc::Document>()
+            .is_some()
+        {
+            return Err(refuse(
+                ex,
+                self.t,
+                "ЗначениеВСтрокуВнутр: документ, созданный кодом",
+            ));
+        }
         let Some(d) = v.as_any().downcast_ref::<Stored>() else {
             return Ok(None);
         };

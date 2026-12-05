@@ -150,7 +150,7 @@ impl State {
             let state = Rc::new(TableState {
                 columns,
                 indexes,
-                rows: RefCell::new(Vec::new()),
+                rows: bsl_vm::WatchedCell::new(Vec::new()),
                 revision: Cell::new(self.revision),
                 next_id: Cell::new(self.next),
                 records_bytes: Cell::new(0),
@@ -189,7 +189,7 @@ impl SessionObject for Snapshot {
                     id: record.id,
                     hash: record.hash,
                     member: Cell::new(record.member),
-                    cells: RefCell::new(Cells(Vec::new())),
+                    cells: bsl_vm::WatchedCell::new(Cells(Vec::new())),
                     bytes: Cell::new(0),
                     materialized: Cell::new(record.materialized),
                 }))

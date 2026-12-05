@@ -23,6 +23,7 @@ struct Node {
     parent: u32,
     end: u32,
     scope: u32,
+    own: u32,
     ns: String,
     prefix: String,
     local: String,
@@ -42,8 +43,11 @@ pub struct NodeRef {
 pub struct Document {
     id: u32,
     nodes: Vec<Node>,
+    scopes: Vec<Vec<(String, String)>>,
     axes: Vec<Vec<(String, String)>>,
     ids: HashMap<String, u32>,
+    roots: Vec<(u32, bool)>,
+    trees: u32,
 }
 
 const NODE_BYTES: u64 = std::mem::size_of::<Node>() as u64 + 16;
@@ -54,6 +58,7 @@ fn new_node(kind: Kind, parent: u32, scope: u32) -> Node {
         parent,
         end: 0,
         scope,
+        own: 0,
         ns: String::new(),
         prefix: String::new(),
         local: String::new(),
@@ -84,48 +89,160 @@ fn is_xmlns(a: &XmlAttr) -> bool {
     a.ns == XMLNS_NS || (a.prefix.is_empty() && a.local == "xmlns")
 }
 
+pub type NewAttr = (String, String, String, String);
+
 impl Document {
-    pub fn read<M: Meter>(text: String, meter: &mut M) -> Result<Document, ReadError<M::Error>> {
+    fn empty() -> Document {
         static NEXT: AtomicU32 = AtomicU32::new(1);
-        let mut r = XmlReader::new(text);
-        let mut nodes = vec![new_node(Kind::Root, 0, 0)];
-        let mut scopes: Vec<Vec<(String, String)>> = vec![Vec::new()];
-        let mut axes: Vec<Vec<(String, String)>> = vec![Vec::new()];
-        let mut ids: HashMap<String, u32> = HashMap::new();
-        let mut open: Vec<u32> = vec![0];
-        let mut pending_text: Option<u32> = None;
-        let push = |nodes: &mut Vec<Node>,
-                    mut n: Node,
-                    meter: &mut M|
-         -> Result<u32, ReadError<M::Error>> {
-            let bytes =
-                NODE_BYTES + (n.ns.len() + n.prefix.len() + n.local.len() + n.value.len()) as u64;
-            meter.reserve(bytes).map_err(ReadError::Meter)?;
-            meter.charge(1).map_err(ReadError::Meter)?;
-            let id = index(nodes.len());
-            n.end = id + 1;
-            nodes.push(n);
-            Ok(id)
+        Document {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            nodes: vec![new_node(Kind::Root, 0, 0)],
+            scopes: vec![Vec::new()],
+            axes: vec![Vec::new()],
+            ids: HashMap::new(),
+            roots: Vec::new(),
+            trees: 0,
+        }
+    }
+
+    fn push<M: Meter>(&mut self, parent: u32, mut n: Node, meter: &mut M) -> Result<u32, M::Error> {
+        let bytes =
+            NODE_BYTES + (n.ns.len() + n.prefix.len() + n.local.len() + n.value.len()) as u64;
+        meter.reserve(bytes)?;
+        meter.charge(1)?;
+        let id = index(self.nodes.len());
+        n.end = id + 1;
+        self.nodes.push(n);
+        if parent != id {
+            match self.nodes[id as usize].kind {
+                Kind::Attribute => self.nodes[parent as usize].attributes.push(id),
+                _ => self.nodes[parent as usize].children.push(id),
+            }
+        }
+        Ok(id)
+    }
+
+    fn open_element<M: Meter>(
+        &mut self,
+        parent: u32,
+        name: (String, String, String),
+        declared: Vec<(String, String)>,
+        attrs: Vec<NewAttr>,
+        register_ids: bool,
+        meter: &mut M,
+    ) -> Result<u32, M::Error> {
+        let (ns, prefix, local) = name;
+        let inherited = self.nodes[parent as usize].scope;
+        let own = index(declared.len());
+        let scope = if declared.is_empty() {
+            inherited
+        } else {
+            let parent_list = &self.scopes[inherited as usize];
+            meter.charge((declared.len() + parent_list.len()) as u64)?;
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut list = Vec::with_capacity(declared.len() + parent_list.len());
+            for (p, u) in declared.into_iter().chain(parent_list.iter().cloned()) {
+                if seen.insert(p.clone()) {
+                    list.push((p, u));
+                }
+            }
+            let axis: Vec<(String, String)> = list
+                .iter()
+                .rev()
+                .filter(|(_, u)| !u.is_empty())
+                .cloned()
+                .collect();
+            let bytes: usize = list.iter().map(|(p, u)| 2 * (p.len() + u.len()) + 96).sum();
+            meter.reserve(bytes as u64)?;
+            self.scopes.push(list);
+            self.axes.push(axis);
+            index(self.scopes.len() - 1)
         };
-        while let Some(ev) = r.next().map_err(ReadError::Xml)? {
+        let mut n = new_node(Kind::Element, parent, scope);
+        n.ns = ns;
+        n.prefix = prefix;
+        n.local = local;
+        n.own = own;
+        let id = self.push(parent, n, meter)?;
+        for (ns, prefix, local, value) in attrs {
+            if register_ids && ns == XML_NS && local == "id" && is_ncname(&value) {
+                self.ids.entry(value.clone()).or_insert(id);
+            }
+            let mut at = new_node(Kind::Attribute, id, scope);
+            at.ns = ns;
+            at.prefix = prefix;
+            at.local = local;
+            at.value = value;
+            self.push(id, at, meter)?;
+        }
+        Ok(id)
+    }
+
+    fn close(&mut self, id: u32) {
+        let end = index(self.nodes.len());
+        if let Some(n) = self.nodes.get_mut(id as usize) {
+            n.end = end;
+        }
+    }
+
+    fn add_text<M: Meter>(
+        &mut self,
+        parent: u32,
+        s: String,
+        meter: &mut M,
+    ) -> Result<(), M::Error> {
+        if let Some(&last) = self.nodes[parent as usize].children.last()
+            && self.nodes[last as usize].kind == Kind::Text
+            && last + 1 == index(self.nodes.len())
+        {
+            meter.reserve(s.len() as u64)?;
+            self.nodes[last as usize].value.push_str(&s);
+            return Ok(());
+        }
+        let scope = self.nodes[parent as usize].scope;
+        let mut n = new_node(Kind::Text, parent, scope);
+        n.value = s;
+        self.push(parent, n, meter).map(|_| ())
+    }
+
+    fn add_leaf<M: Meter>(
+        &mut self,
+        parent: u32,
+        kind: Kind,
+        local: String,
+        value: String,
+        meter: &mut M,
+    ) -> Result<(), M::Error> {
+        let scope = self.nodes[parent as usize].scope;
+        let mut n = new_node(kind, parent, scope);
+        n.local = local;
+        n.value = value;
+        self.push(parent, n, meter).map(|_| ())
+    }
+
+    pub fn read<M: Meter>(text: String, meter: &mut M) -> Result<Document, ReadError<M::Error>> {
+        Self::read_limited(text, usize::MAX, meter)
+    }
+
+    pub fn read_limited<M: Meter>(
+        text: String,
+        max_depth: usize,
+        meter: &mut M,
+    ) -> Result<Document, ReadError<M::Error>> {
+        let mut d = Document::empty();
+        let mut r = XmlReader::new(text);
+        let mut open: Vec<u32> = vec![0];
+        loop {
+            let (line, col) = r.position();
+            let Some(ev) = r.next().map_err(ReadError::Xml)? else {
+                break;
+            };
             let parent = open.last().copied().unwrap_or(0);
-            let scope = nodes[parent as usize].scope;
             match ev {
                 XmlEvent::Text(s) | XmlEvent::Whitespace(s) | XmlEvent::CData(s) => {
-                    if parent == 0 {
-                        continue;
+                    if parent != 0 {
+                        d.add_text(parent, s, meter).map_err(ReadError::Meter)?;
                     }
-                    if let Some(t) = pending_text {
-                        meter.reserve(s.len() as u64).map_err(ReadError::Meter)?;
-                        nodes[t as usize].value.push_str(&s);
-                        continue;
-                    }
-                    let mut n = new_node(Kind::Text, parent, scope);
-                    n.value = s;
-                    let id = push(&mut nodes, n, meter)?;
-                    nodes[parent as usize].children.push(id);
-                    pending_text = Some(id);
-                    continue;
                 }
                 XmlEvent::Start {
                     prefix,
@@ -134,97 +251,188 @@ impl Document {
                     attrs,
                     ..
                 } => {
-                    let declared: Vec<(String, String)> = attrs
-                        .iter()
-                        .filter(|a| is_xmlns(a))
-                        .map(|a| {
-                            let p = if a.prefix.is_empty() {
-                                String::new()
-                            } else {
-                                a.local.clone()
-                            };
-                            (p, a.value.clone())
-                        })
-                        .collect();
-                    let scope = if declared.is_empty() {
-                        scope
-                    } else {
-                        let parent = &scopes[scope as usize];
-                        meter
-                            .charge((declared.len() + parent.len()) as u64)
-                            .map_err(ReadError::Meter)?;
-                        let mut seen: HashSet<String> = HashSet::new();
-                        let mut list = Vec::with_capacity(declared.len() + parent.len());
-                        for (p, u) in declared.into_iter().chain(parent.iter().cloned()) {
-                            if seen.insert(p.clone()) {
-                                list.push((p, u));
-                            }
-                        }
-                        let axis: Vec<(String, String)> = list
-                            .iter()
-                            .rev()
-                            .filter(|(_, u)| !u.is_empty())
-                            .cloned()
-                            .collect();
-                        let bytes: usize =
-                            list.iter().map(|(p, u)| 2 * (p.len() + u.len()) + 96).sum();
-                        meter.reserve(bytes as u64).map_err(ReadError::Meter)?;
-                        scopes.push(list);
-                        axes.push(axis);
-                        index(scopes.len() - 1)
-                    };
-                    let mut n = new_node(Kind::Element, parent, scope);
-                    n.ns = ns;
-                    n.prefix = prefix;
-                    n.local = local;
-                    let id = push(&mut nodes, n, meter)?;
-                    nodes[parent as usize].children.push(id);
+                    if open.len() > max_depth {
+                        return Err(ReadError::Xml(XmlError {
+                            message: format!(
+                                "Excessive depth in document: {max_depth}, use XML_PARSE_HUGE option"
+                            ),
+                            line,
+                            col,
+                            fatal: true,
+                        }));
+                    }
+                    let mut declared = Vec::new();
+                    let mut plain = Vec::new();
                     for a in attrs {
                         if is_xmlns(&a) {
-                            continue;
+                            declared.push((
+                                if a.prefix.is_empty() {
+                                    String::new()
+                                } else {
+                                    a.local
+                                },
+                                a.value,
+                            ));
+                        } else {
+                            plain.push((a.ns, a.prefix, a.local, a.value));
                         }
-                        if a.ns == XML_NS && a.local == "id" && is_ncname(&a.value) {
-                            ids.entry(a.value.clone()).or_insert(id);
-                        }
-                        let mut at = new_node(Kind::Attribute, id, scope);
-                        at.ns = a.ns;
-                        at.prefix = a.prefix;
-                        at.local = a.local;
-                        at.value = a.value;
-                        let aid = push(&mut nodes, at, meter)?;
-                        nodes[id as usize].attributes.push(aid);
                     }
+                    let id = d
+                        .open_element(parent, (ns, prefix, local), declared, plain, true, meter)
+                        .map_err(ReadError::Meter)?;
                     open.push(id);
                 }
                 XmlEvent::End { .. } => {
-                    if let Some(e) = open.pop() {
-                        nodes[e as usize].end = index(nodes.len());
+                    if open.len() > 1
+                        && let Some(e) = open.pop()
+                    {
+                        d.close(e);
                     }
                 }
-                XmlEvent::Comment(s) => {
-                    let mut n = new_node(Kind::Comment, parent, scope);
-                    n.value = s;
-                    let id = push(&mut nodes, n, meter)?;
-                    nodes[parent as usize].children.push(id);
-                }
-                XmlEvent::Pi { target, data } => {
-                    let mut n = new_node(Kind::Pi, parent, scope);
-                    n.local = target;
-                    n.value = data;
-                    let id = push(&mut nodes, n, meter)?;
-                    nodes[parent as usize].children.push(id);
-                }
+                XmlEvent::Comment(s) => d
+                    .add_leaf(parent, Kind::Comment, String::new(), s, meter)
+                    .map_err(ReadError::Meter)?,
+                XmlEvent::Pi { target, data } => d
+                    .add_leaf(parent, Kind::Pi, target, data, meter)
+                    .map_err(ReadError::Meter)?,
                 XmlEvent::Declaration { .. } | XmlEvent::Doctype(_) => {}
             }
-            pending_text = None;
         }
-        nodes[0].end = index(nodes.len());
-        Ok(Document {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            nodes,
-            axes,
-            ids,
+        d.close(0);
+        Ok(d)
+    }
+
+    pub fn fragment<M: Meter>(&mut self, meter: &mut M) -> Result<Fragment<'_>, M::Error> {
+        self.new_root(false, meter)
+    }
+
+    pub fn tree<M: Meter>(&mut self, meter: &mut M) -> Result<Fragment<'_>, M::Error> {
+        self.new_root(true, meter)
+    }
+
+    fn new_root<M: Meter>(&mut self, tree: bool, meter: &mut M) -> Result<Fragment<'_>, M::Error> {
+        let id = index(self.nodes.len());
+        let n = new_node(Kind::Root, id, 0);
+        self.push(id, n, meter)?;
+        meter.reserve(8)?;
+        self.roots.push((id, tree));
+        self.trees += u32::from(tree);
+        Ok(Fragment {
+            doc: self,
+            open: vec![id],
         })
+    }
+
+    pub fn is_fragment(&self, r: NodeRef) -> bool {
+        r.ns == 0
+            && r.node != 0
+            && self.n(r).kind == Kind::Root
+            && !self
+                .roots
+                .binary_search_by_key(&r.node, |(i, _)| *i)
+                .is_ok_and(|k| self.roots[k].1)
+    }
+
+    pub fn has_trees(&self) -> bool {
+        self.trees > 0
+    }
+
+    pub fn root_of(&self, r: NodeRef) -> u32 {
+        self.root_range(r).0
+    }
+
+    pub fn root_range(&self, r: NodeRef) -> (u32, u32) {
+        let k = self.roots.partition_point(|(i, _)| *i <= r.node);
+        let start = if k == 0 { 0 } else { self.roots[k - 1].0 };
+        let end = match self.roots.get(k) {
+            Some((i, _)) => *i,
+            None => index(self.nodes.len()),
+        };
+        (start, end)
+    }
+
+    pub fn copy_to_tree<M: Meter>(
+        &mut self,
+        from: NodeRef,
+        meter: &mut M,
+    ) -> Result<NodeRef, M::Error> {
+        enum Ev {
+            Start(
+                (String, String, String),
+                Vec<(String, String)>,
+                Vec<NewAttr>,
+            ),
+            End,
+            Text(String),
+            Comment(String),
+            Pi(String, String),
+        }
+        let mut events: Vec<Ev> = Vec::new();
+        let mut stack: Vec<(u32, bool)> = self.nodes[from.node as usize]
+            .children
+            .iter()
+            .rev()
+            .map(|c| (*c, false))
+            .collect();
+        while let Some((i, closing)) = stack.pop() {
+            meter.charge(1)?;
+            if closing {
+                events.push(Ev::End);
+                continue;
+            }
+            let n = &self.nodes[i as usize];
+            meter.reserve(
+                NODE_BYTES + (n.ns.len() + n.prefix.len() + n.local.len() + n.value.len()) as u64,
+            )?;
+            match n.kind {
+                Kind::Element => {
+                    let attrs = n
+                        .attributes
+                        .iter()
+                        .map(|a| {
+                            let a = &self.nodes[*a as usize];
+                            (
+                                a.ns.clone(),
+                                a.prefix.clone(),
+                                a.local.clone(),
+                                a.value.clone(),
+                            )
+                        })
+                        .collect();
+                    let declared = self.scopes[n.scope as usize][..n.own as usize].to_vec();
+                    events.push(Ev::Start(
+                        (n.ns.clone(), n.prefix.clone(), n.local.clone()),
+                        declared,
+                        attrs,
+                    ));
+                    stack.push((i, true));
+                    stack.extend(n.children.iter().rev().map(|c| (*c, false)));
+                }
+                Kind::Text => events.push(Ev::Text(n.value.clone())),
+                Kind::Comment => events.push(Ev::Comment(n.value.clone())),
+                Kind::Pi => events.push(Ev::Pi(n.local.clone(), n.value.clone())),
+                Kind::Root | Kind::Attribute | Kind::Namespace => {}
+            }
+        }
+        let mut t = self.tree(meter)?;
+        for e in events {
+            match e {
+                Ev::Start(name, declared, attrs) => t.element(name, declared, attrs, meter)?,
+                Ev::End => t.end(),
+                Ev::Text(s) => t.text(s, meter)?,
+                Ev::Comment(s) => t.comment(s, meter)?,
+                Ev::Pi(target, data) => t.pi(target, data, meter)?,
+            }
+        }
+        Ok(t.finish())
+    }
+
+    pub fn declared(&self, element: NodeRef) -> &[(String, String)] {
+        if element.ns != 0 || self.n(element).kind != Kind::Element {
+            return &[];
+        }
+        let n = self.n(element);
+        &self.scopes[n.scope as usize][..n.own as usize]
     }
 
     fn at(&self, node: u32) -> NodeRef {
@@ -237,6 +445,10 @@ impl Document {
 
     pub fn root(&self) -> NodeRef {
         self.at(0)
+    }
+
+    pub fn root_node(&self, r: NodeRef) -> NodeRef {
+        self.at(self.root_of(r))
     }
 
     pub fn owns(&self, r: NodeRef) -> bool {
@@ -419,6 +631,29 @@ impl Document {
         out
     }
 
+    pub fn by_id_in_tree(&self, r: NodeRef, ids: &[&str], work: &mut u64) -> Option<Vec<NodeRef>> {
+        let (start, end) = self.root_range(r);
+        let mut first: HashMap<&str, u32> = HashMap::new();
+        for i in start + 1..end {
+            *work += 1;
+            let n = &self.nodes[i as usize];
+            if n.kind == Kind::Attribute && n.ns == XML_NS && n.local == "id" {
+                if !is_ncname(&n.value) {
+                    return None;
+                }
+                first.entry(n.value.as_str()).or_insert(n.parent);
+            }
+        }
+        let mut out: Vec<NodeRef> = ids
+            .iter()
+            .filter_map(|i| first.get(*i))
+            .map(|&n| self.at(n))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -445,5 +680,65 @@ impl Document {
 
     pub(super) fn arena_index(r: NodeRef) -> u32 {
         r.node
+    }
+}
+
+pub struct Fragment<'d> {
+    doc: &'d mut Document,
+    open: Vec<u32>,
+}
+
+impl Fragment<'_> {
+    fn top(&self) -> u32 {
+        self.open.last().copied().unwrap_or(0)
+    }
+
+    pub fn element<M: Meter>(
+        &mut self,
+        name: (String, String, String),
+        declared: Vec<(String, String)>,
+        attrs: Vec<NewAttr>,
+        meter: &mut M,
+    ) -> Result<(), M::Error> {
+        let id = self
+            .doc
+            .open_element(self.top(), name, declared, attrs, false, meter)?;
+        self.open.push(id);
+        Ok(())
+    }
+
+    pub fn end(&mut self) {
+        if self.open.len() > 1
+            && let Some(e) = self.open.pop()
+        {
+            self.doc.close(e);
+        }
+    }
+
+    pub fn text<M: Meter>(&mut self, s: String, meter: &mut M) -> Result<(), M::Error> {
+        self.doc.add_text(self.top(), s, meter)
+    }
+
+    pub fn comment<M: Meter>(&mut self, s: String, meter: &mut M) -> Result<(), M::Error> {
+        self.doc
+            .add_leaf(self.top(), Kind::Comment, String::new(), s, meter)
+    }
+
+    pub fn pi<M: Meter>(
+        &mut self,
+        target: String,
+        data: String,
+        meter: &mut M,
+    ) -> Result<(), M::Error> {
+        self.doc.add_leaf(self.top(), Kind::Pi, target, data, meter)
+    }
+
+    pub fn finish(mut self) -> NodeRef {
+        while self.open.len() > 1 {
+            self.end();
+        }
+        let root = self.open[0];
+        self.doc.close(root);
+        self.doc.at(root)
     }
 }

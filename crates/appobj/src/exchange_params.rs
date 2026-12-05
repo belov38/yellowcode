@@ -20,6 +20,7 @@ pub(crate) struct ExchangeParams {
     recipients: RefCell<Option<Value>>,
     auto_fill: Rc<Cell<bool>>,
     kept: RefCell<Vec<(u32, RefId)>>,
+    cleared: Rc<Cell<bool>>,
 }
 
 impl ExchangeParams {
@@ -34,6 +35,7 @@ impl ExchangeParams {
             recipients: RefCell::new(None),
             auto_fill: Rc::new(Cell::new(true)),
             kept: RefCell::new(Vec::new()),
+            cleared: Rc::new(Cell::new(false)),
         }))
     }
 
@@ -46,10 +48,22 @@ impl ExchangeParams {
     }
 
     pub(crate) fn kept(&self) -> Vec<(u32, RefId)> {
+        if self.cleared.get() {
+            return Vec::new();
+        }
         self.kept.borrow().clone()
     }
 
+    pub(crate) fn take_cleared(&self) -> bool {
+        let cleared = self.cleared.replace(false);
+        if cleared {
+            self.kept.borrow_mut().clear();
+        }
+        cleared
+    }
+
     pub(crate) fn keep(&self, nodes: Vec<(u32, RefId)>) {
+        self.cleared.set(false);
         *self.kept.borrow_mut() = nodes;
     }
 
@@ -104,6 +118,7 @@ impl HostObject for ExchangeParams {
                 let set = Value::Object(Rc::new(NodeSet {
                     ty,
                     auto_fill: self.auto_fill.clone(),
+                    cleared: self.cleared.clone(),
                 }));
                 *self.recipients.borrow_mut() = Some(set.clone());
                 Ok(set)
@@ -145,6 +160,7 @@ impl HostObject for ExchangeParams {
 struct NodeSet {
     ty: TypeIdx,
     auto_fill: Rc<Cell<bool>>,
+    cleared: Rc<Cell<bool>>,
 }
 
 impl NodeSet {
@@ -194,7 +210,14 @@ impl HostObject for NodeSet {
         Err(HostError::not_implemented(NODE_SET, &m.0.to_string()).into())
     }
 
-    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, _: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if let Some((true, _, "Clear")) = member_name(catalog(), self.ty, m) {
+            if !args.is_empty() {
+                return Err(HostError::key("bsl:IDS_RTE_PARAMS_TOOMANY").raw().into());
+            }
+            self.cleared.set(true);
+            return Ok(Value::Undefined);
+        }
         let name =
             member_name(catalog(), self.ty, m).map_or_else(|| m.0.to_string(), |n| n.1.to_string());
         Err(HostError::not_implemented(NODE_SET, &name).into())

@@ -43,7 +43,6 @@ fn is_unmodeled_collection(f: &str) -> bool {
         f,
         "характеристики"
             | "агрегаты"
-            | "графы"
             | "признакиучета"
             | "признакиучетасубконто"
             | "колонки"
@@ -185,6 +184,14 @@ pub(crate) fn obj_get(
                 coll::templates_coll(cx, o)
             };
         }
+        "графы" => {
+            return match obj.filter(|o| {
+                tab.is_none() && model.obj(*o).kind == crate::model::ObjKind::DocumentJournal
+            }) {
+                Some(o) => coll::columns_coll(cx, o),
+                None => Err(not_implemented(ru).into()),
+            };
+        }
         "операции" if matches!(path, MdPath::Other(s) if model.config.objects.get(s).is_some_and(|o| o.kind == MdKind::WebService)) =>
         {
             let MdPath::Other(s) = path else {
@@ -239,12 +246,25 @@ pub(crate) fn obj_get(
     if matches!(path, MdPath::Command(..)) && matches!(en, "Group" | "Shortcut" | "Picture") {
         return Err(not_implemented(ru).into());
     }
+    if matches!(path, MdPath::Column(..)) && en == "References" {
+        return column_references(cx, prop_of(inf.props, en).map(|p| &p.value), ru);
+    }
+    if matches!(path, MdPath::Column(..))
+        && en == "Indexing"
+        && !matches!(
+            prop_of(inf.props, en).map(|p| &p.value),
+            Some(Mv::Text(t)) if t == "Index" || t == "DontIndex"
+        )
+    {
+        return Err(not_implemented(ru).into());
+    }
     if matches!(path, MdPath::HttpMethod(..)) && matches!(en, "HTTPMethod" | "Handler") {
         return Err(not_implemented(ru).into());
     }
     let kind = match path {
         MdPath::Object(o) => Some(model.obj(o).kind.name(Lang::Ru)),
         MdPath::Command(..) => Some("Команда"),
+        MdPath::Column(..) => Some("Графа"),
         _ => None,
     };
     let Some(p) = prop_of(inf.props, en) else {
@@ -738,6 +758,44 @@ pub(super) fn resolve_ref(cx: &MdCtx, r: &MdRef) -> Option<MdPath> {
         return None;
     }
     resolve_full(cx, &r.name)
+}
+
+fn column_references(cx: &Arc<MdCtx>, value: Option<&Mv>, ru: &str) -> CallResult<Value> {
+    let Some(Mv::RefList(list)) = value else {
+        return Err(not_implemented(ru).into());
+    };
+    let model = cx.model();
+    let attribute = |p: MdPath| match p {
+        MdPath::Field(o, None, i) => {
+            let def = model.obj(o);
+            def.kind == crate::model::ObjKind::Document
+                && def
+                    .fields
+                    .get(i)
+                    .is_some_and(|f| f.std.is_none() && f.role == FieldRole::Attribute)
+        }
+        _ => false,
+    };
+    let by_id = |id: crate::model::Uuid16| {
+        model.objects.iter().enumerate().find_map(|(o, def)| {
+            (def.kind == crate::model::ObjKind::Document)
+                .then(|| def.fields.iter().position(|f| f.md == Some(id)))
+                .flatten()
+                .map(|i| MdPath::Field(ObjId(o as u32), None, i))
+        })
+    };
+    let mut items = Vec::with_capacity(list.len());
+    for r in list {
+        let path = (!r.name.is_empty())
+            .then(|| resolve_full(cx, &r.name))
+            .flatten()
+            .or_else(|| r.id.and_then(by_id));
+        match path {
+            Some(p) if attribute(p) => items.push(MdKey::Path(p)),
+            _ => return Err(not_implemented(ru).into()),
+        }
+    }
+    Ok(coll::new_coll(cx, CollTy::Values, items))
 }
 
 pub(crate) fn resolve_full(cx: &MdCtx, full: &str) -> Option<MdPath> {

@@ -38,6 +38,13 @@ impl CollKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Coll(CollKey);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentAsk {
+    pub key: String,
+    pub path: String,
+    pub ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(super) struct Journal {
     ops: Vec<String>,
@@ -300,9 +307,14 @@ fn cell_xml(c: &Cell, raw: &str, col: &FormField, types: &[MdType]) -> String {
     }
 }
 
+fn not_received(path: &str, id: i64) -> String {
+    format!("the row {id} of {path} is not received from the server")
+}
+
 fn not_known(path: &str) -> String {
     format!(
-        "the rows of {path} are not known after an earlier answer: the client does not change them"
+        "the rows of {path} are not known (after an earlier answer, or not all received from the server): the \
+         client does not change them"
     )
 }
 
@@ -501,8 +513,11 @@ pub(super) fn table_of_key(st: &FormState, d: &Described, key: CollKey) -> Optio
 }
 
 fn row_id(r: &Row) -> Result<i64, String> {
-    r.id.parse()
-        .map_err(|_| format!("a row with the id {:?}", r.id))
+    parse_id(&r.id)
+}
+
+fn parse_id(id: &str) -> Result<i64, String> {
+    id.parse().map_err(|_| format!("a row with the id {id:?}"))
 }
 
 impl FormRun {
@@ -600,6 +615,48 @@ impl FormRun {
         self.collection(attr, Some(ti))
     }
 
+    pub fn coll_fragment(&self, c: Coll, id: i64) -> Option<FragmentAsk> {
+        let CollKey::Table((at, None)) = c.0 else {
+            return None;
+        };
+        let p = self.st.partial(at)?;
+        let id = id.to_string();
+        if !p.missing().contains(&id) {
+            return None;
+        }
+        let attr = &self.st.attrs[at].attribute.field.id;
+        let path = self
+            .opened
+            .properties
+            .iter()
+            .position(|(x, _)| x == attr)
+            .unwrap_or(at);
+        Some(FragmentAsk {
+            key: self.form.remote_key.clone(),
+            path: path.to_string(),
+            ids: p.missing().to_vec(),
+        })
+    }
+
+    pub fn coll_complete(&mut self, c: Coll, answer: &[u8]) -> Result<(), String> {
+        let CollKey::Table((at, None)) = c.0 else {
+            return Err(format!("{}: no rows to ask", self.coll_path(c)));
+        };
+        let columns = self.coll_columns(c);
+        let text = crate::xml::value_text(answer);
+        let doc = roxmltree::Document::parse(&text).map_err(|e| format!("getFragment: {e}"))?;
+        let fragment = super::ws_children(doc.root_element(), "fragment")
+            .next()
+            .ok_or("getFragment: no fragment")?;
+        let collection = uo_children(fragment)
+            .find(|n| n.tag_name().name() == "collection")
+            .ok_or("getFragment: no uo:collection")?;
+        let path = self.coll_path(c);
+        self.st
+            .complete_partial(at, collection, &columns, &self.types)
+            .map_err(|e| format!("getFragment of {path}: {e}"))
+    }
+
     fn coll_table(&self, c: Coll) -> Result<FormTable, String> {
         table_of_key(&self.st, &self.d, c.0).ok_or_else(|| "no such collection".to_string())
     }
@@ -635,14 +692,14 @@ impl FormRun {
 
     pub fn coll_rows(&self, c: Coll, parent: Option<i64>) -> Result<Vec<i64>, String> {
         match c.0 {
-            CollKey::Table(place) => self
-                .st
-                .rows(place)
-                .ok_or_else(|| not_known(&self.coll_path(c)))?
-                .rows
-                .iter()
-                .map(row_id)
-                .collect(),
+            CollKey::Table(place) => match (self.st.rows(place), place) {
+                (Some(rows), _) => rows.rows.iter().map(row_id).collect(),
+                (None, (at, None)) => match self.st.partial(at) {
+                    Some(p) => p.ids.iter().map(|id| parse_id(id)).collect(),
+                    None => Err(not_known(&self.coll_path(c))),
+                },
+                (None, _) => Err(not_known(&self.coll_path(c))),
+            },
             CollKey::Tree(place) => {
                 let t = self
                     .st
@@ -667,10 +724,14 @@ impl FormRun {
 
     pub fn coll_contains(&self, c: Coll, id: i64) -> bool {
         match c.0 {
-            CollKey::Table(place) => self
-                .st
-                .rows(place)
-                .is_some_and(|r| r.rows.iter().any(|x| x.id == id.to_string())),
+            CollKey::Table(place) => {
+                let id = id.to_string();
+                match (self.st.rows(place), place) {
+                    (Some(r), _) => r.rows.iter().any(|x| x.id == id),
+                    (None, (at, None)) => self.st.partial(at).is_some_and(|p| p.ids.contains(&id)),
+                    (None, _) => false,
+                }
+            }
             CollKey::Tree(place) => self
                 .st
                 .tree(place)
@@ -682,10 +743,23 @@ impl FormRun {
         let columns = self.coll_columns(c);
         match c.0 {
             CollKey::Table(place) => {
-                let rows = self
-                    .st
-                    .rows(place)
-                    .ok_or_else(|| not_known(&self.coll_path(c)))?;
+                let rows = match (self.st.rows(place), place) {
+                    (Some(rows), _) => rows,
+                    (None, (at, None)) => {
+                        let p = self
+                            .st
+                            .partial(at)
+                            .ok_or_else(|| not_known(&self.coll_path(c)))?;
+                        if !p.ids.contains(&id.to_string()) {
+                            return Err(format!("no row {id}"));
+                        }
+                        if !p.received.rows.iter().any(|r| r.id == id.to_string()) {
+                            return Err(not_received(&self.coll_path(c), id));
+                        }
+                        &p.received
+                    }
+                    (None, (_, Some(_))) => return Err(not_known(&self.coll_path(c))),
+                };
                 let i = rows
                     .rows
                     .iter()

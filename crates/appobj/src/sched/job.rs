@@ -137,7 +137,7 @@ impl Job {
                     None => self.new_use()?,
                 },
                 user_name: String::new(),
-                description: String::new(),
+                description: self.new_description()?,
                 key: self.new_key()?,
                 restart_count: self.md_int("RestartCountOnFailure")?,
                 restart_period: self.md_int("RestartIntervalOnFailure")?,
@@ -165,6 +165,13 @@ impl Job {
         }
     }
 
+    fn new_description(&self) -> CallResult<String> {
+        match self.md_prop("Description")? {
+            md_model::Value::Text(t) => Ok(t),
+            _ => Err(refusal(TYPE, "Наименование: не строка").into()),
+        }
+    }
+
     fn new_key(&self) -> CallResult<String> {
         match self.md_prop("Key")? {
             md_model::Value::Text(t) => Ok(t),
@@ -173,13 +180,14 @@ impl Job {
     }
 
     fn md_schedule(&self) -> CallResult<Schedule> {
-        Ok(self
+        let o = self
             .md_object()
-            .and_then(|o| o.parts.schedule.as_ref())
-            .ok_or_else(|| refusal(TYPE, "Расписание: у объекта метаданных нет расписания"))
-            .and_then(|m| {
-                Schedule::of_metadata(m).map_err(|why| refusal(TYPE, &format!("Расписание: {why}")))
-            })?)
+            .ok_or_else(|| refusal(TYPE, "Расписание: объект метаданных не найден"))?;
+        match o.parts.schedule.as_ref() {
+            None => Ok(Schedule::default()),
+            Some(m) => Schedule::of_metadata(m)
+                .map_err(|why| refusal(TYPE, &format!("Расписание: {why}")).into()),
+        }
     }
 
     fn metadata(&self, ex: &mut Execution) -> CallResult<Value> {
@@ -312,7 +320,8 @@ impl HostObject for Job {
             ("Use", Some(r)) => Value::Bool(r.use_),
             ("Use", None) => Value::Bool(self.new_use()?),
             ("UserName", Some(r)) => Value::from(r.user_name.as_str()),
-            ("UserName" | "Description", None) => Value::from(""),
+            ("UserName", None) => Value::from(""),
+            ("Description", None) => Value::from(self.new_description()?.as_str()),
             ("Key", None) => Value::from(self.new_key()?.as_str()),
             ("RestartCountOnFailure", Some(r)) => number(r.restart_count),
             ("RestartCountOnFailure", None) => return self.md_number("RestartCountOnFailure"),
@@ -419,7 +428,16 @@ impl HostObject for Job {
         let description = match (self.edit.borrow().description.clone(), self.stored()) {
             (Some(d), _) => d,
             (None, Some(r)) => r.description,
-            (None, None) => String::new(),
+            (None, None) => match self.new_description() {
+                Ok(d) if d.is_empty() => d,
+                _ => {
+                    return Err(refusal(
+                        TYPE,
+                        "Представление: новое задание объекта с наименованием",
+                    )
+                    .into());
+                }
+            },
         };
         match self.md_object() {
             Some(o) => Ok(Some(bsl_prim::Str::from(

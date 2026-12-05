@@ -439,12 +439,16 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
         return Err(refusal(UNLOAD, "английский вариант языка").into());
     }
     let table = arg_value(ex, args, 0)?;
+    let file = match &table {
+        Value::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    };
     let is_table = table.as_object().is_some_and(|o| {
         o.as_any()
             .downcast_ref::<bsl_stdlib::collections::ValueTable>()
             .is_some()
     });
-    if !is_table {
+    if !is_table && file.is_none() {
         return Err(type_mismatch(1).into());
     }
     let mut conds = Vec::new();
@@ -459,6 +463,9 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
                 }
             }
         }
+    }
+    if file.is_some() && !matches!(arg_value(ex, args, 2)?, Value::Undefined) {
+        return Err(refusal(UNLOAD, "колонки при выгрузке в файл").into());
     }
     let wanted: Vec<usize> = match arg_value(ex, args, 2)? {
         Value::Undefined => (0..COLUMNS.len()).collect(),
@@ -500,6 +507,18 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
     if limit > 0 && passed.len() > limit {
         passed = passed.split_off(passed.len() - limit);
     }
+    if let Some(path) = file {
+        let xml = file_xml(app, &passed)?;
+        crate::read_budget::reserve(ex, xml.len() as u64)?;
+        let host = ex.runtime().app().clone();
+        host.check(ex, bsl_vm::GuardedOp::File)?;
+        let fs = host
+            .file_system()
+            .ok_or_else(|| refusal(UNLOAD, "файловая система недоступна"))?;
+        fs.write(&path, &xml, false)
+            .map_err(|_| refusal(UNLOAD, "запись файла не удалась"))?;
+        return Ok(Value::Undefined);
+    }
     let rows: Vec<Vec<Value>> = passed
         .iter()
         .map(|e| row(app, &all, e))
@@ -520,6 +539,97 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
         }
     }
     Ok(Value::Undefined)
+}
+
+fn file_xml(app: &Application, events: &[&Event]) -> Result<Vec<u8>, HostError> {
+    const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<v8e:EventLog xmlns:v8e=\"http://v8.1c.ru/eventLog\" \
+                        xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
+    let mut s = String::from("\u{feff}");
+    s.push_str(HEAD);
+    if events.is_empty() {
+        s.push_str("/>");
+        return Ok(s.into_bytes());
+    }
+    s.push_str(">\r\n");
+    for e in events {
+        if e.status != TxStatus::None || e.txn.is_some() {
+            return Err(refusal(UNLOAD, "файл: событие транзакции"));
+        }
+        if !matches!(data_value(app, &e.data)?, Value::Undefined) {
+            return Err(refusal(UNLOAD, "файл: данные события"));
+        }
+        let event_pres = event_presentation(&e.event)
+            .ok_or_else(|| refusal(UNLOAD, &format!("событие {}", e.event)))?;
+        let app_pres = app_presentation(&e.app)
+            .ok_or_else(|| refusal(UNLOAD, &format!("приложение {}", e.app)))?;
+        let user = e.user.clone().unwrap_or_else(evlog::UserRef::nobody);
+        let (md, md_pres) = match &e.metadata {
+            Meta::None => (String::new(), String::new()),
+            m => {
+                let (_, pres) = metadata_names(app, m)?;
+                let Meta::One(r) = m else {
+                    return Err(refusal(UNLOAD, "несколько объектов метаданных события"));
+                };
+                let model = app.model();
+                let def = model
+                    .objects
+                    .iter()
+                    .find(|d| d.md == r.uuid)
+                    .ok_or_else(|| refusal(UNLOAD, "метаданные события не объект конфигурации"))?;
+                (format!("{}.{}", def.kind.name(Lang::En), def.name), pres)
+            }
+        };
+        let p = e.time.parts();
+        let date = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            p.year, p.month, p.day, p.hour, p.minute, p.second
+        );
+        s.push_str("\t<v8e:Event>\r\n");
+        for (tag, value) in [
+            ("Level", level_name(e.level).to_string()),
+            ("Date", date),
+            ("ApplicationName", e.app.clone()),
+            ("ApplicationPresentation", app_pres.to_string()),
+            ("Event", e.event.clone()),
+            ("EventPresentation", event_pres),
+            ("User", user.uuid.to_string()),
+            ("UserName", user.name.clone()),
+            ("Computer", e.computer.clone()),
+            ("Metadata", md),
+            ("MetadataPresentation", md_pres),
+            ("Comment", e.comment.clone()),
+        ] {
+            element(&mut s, tag, &value);
+        }
+        s.push_str("\t\t<v8e:Data xsi:nil=\"true\"/>\r\n");
+        for (tag, value) in [
+            ("DataPresentation", e.data_presentation.clone()),
+            ("TransactionStatus", status_name(e.status).to_string()),
+            ("TransactionID", String::new()),
+            ("Connection", e.connection.to_string()),
+            ("Session", e.session.to_string()),
+            ("ServerName", e.server.clone()),
+            ("Port", e.main_port.to_string()),
+            ("SyncPort", e.aux_port.to_string()),
+        ] {
+            element(&mut s, tag, &value);
+        }
+        s.push_str("\t</v8e:Event>\r\n");
+    }
+    s.push_str("</v8e:EventLog>");
+    Ok(s.into_bytes())
+}
+
+fn element(s: &mut String, tag: &str, value: &str) {
+    if value.is_empty() {
+        s.push_str(&format!("\t\t<v8e:{tag}/>\r\n"));
+        return;
+    }
+    let text = value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    s.push_str(&format!("\t\t<v8e:{tag}>{text}</v8e:{tag}>\r\n"));
 }
 
 fn column_name_error() -> HostError {

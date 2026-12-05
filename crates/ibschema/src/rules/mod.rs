@@ -520,3 +520,7 @@ fn build_with(
         skipped,
     })
 }
+
+pub fn scheduled_job_links(cfg: &Configuration, names: &DbNames) -> Vec<(Uuid16, String)> {
+    service::scheduled_job_links(cfg, names)
+}

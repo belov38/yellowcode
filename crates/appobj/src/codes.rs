@@ -39,18 +39,37 @@ pub(crate) fn other_error(mut e: HostError) -> HostError {
     e
 }
 
-pub(crate) fn field_message(key: &'static str, args: &[&str], field: StdAttr) -> HostError {
+pub(crate) fn field_message(
+    key: &'static str,
+    args: &[&str],
+    field: StdAttr,
+    def: &ObjDef,
+) -> HostError {
     let (ru, en) = field.names();
+    let declared = |code: &str| {
+        def.fields
+            .iter()
+            .find(|f| f.std == Some(field))
+            .map(|f| crate::meta::synonym_text(&f.synonym, code))
+            .filter(|s| !s.is_empty())
+    };
+    let ru = declared("ru").unwrap_or_else(|| ru.to_string());
+    let en = declared("en").unwrap_or_else(|| en.to_string());
     let with = |lang: Lang, name: &str| {
         let mut all: Vec<&str> = args.to_vec();
         all.push(name);
         errors::render(key, &all, lang)
     };
-    HostError::text(&with(Lang::Ru, ru), &with(Lang::En, en))
+    HostError::text(&with(Lang::Ru, &ru), &with(Lang::En, &en))
 }
 
-fn not_unique(code: &str) -> HostError {
-    other_error(field_message(keys::CODE_NOT_UNIQUE, &[code], StdAttr::Code))
+fn not_unique(code: &str, def: &ObjDef) -> HostError {
+    other_error(field_message(
+        keys::CODE_NOT_UNIQUE,
+        &[code],
+        StdAttr::Code,
+        def,
+    ))
 }
 
 pub(crate) struct Layout<'a> {
@@ -903,7 +922,7 @@ pub(crate) fn check_unique(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult
             Value::Number(n) => n.to_xml_string(),
             _ => String::new(),
         };
-        return Err(not_unique(&shown).into());
+        return Err(not_unique(&shown, layout.def).into());
     }
     Ok(())
 }

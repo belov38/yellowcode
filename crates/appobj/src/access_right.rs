@@ -162,6 +162,25 @@ fn vocabulary_name(en: &'static str) -> &'static str {
     }
 }
 
+const ENUM_RIGHTS: [&str; 16] = [
+    "Изменение",
+    "Чтение",
+    "Просмотр",
+    "Добавление",
+    "Удаление",
+    "Редактирование",
+    "ИнтерактивноеДобавление",
+    "Проведение",
+    "ИнтерактивноеУдаление",
+    "Использование",
+    "Администрирование",
+    "ВводПоСтроке",
+    "ИнтерактивнаяПометкаУдаления",
+    "Получение",
+    "Установка",
+    "Старт",
+];
+
 fn known_right(name: &str) -> Option<&'static str> {
     static BY_NAME: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
     BY_NAME
@@ -336,6 +355,16 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let Some((key, owner)) = key_with_app(&object) else {
         return Err(refused("объект не из Метаданные").into());
     };
+    if let MdKey::Path(MdPath::Object(id)) = key
+        && owner.model().obj(id).kind == crate::model::ObjKind::Enum
+        && ENUM_RIGHTS.iter().any(|r| known_right(r) == Some(right))
+    {
+        match &whom {
+            Whom::Session if user.no_users => return Ok(Value::Bool(true)),
+            Whom::Role(_, of) if Arc::ptr_eq(of, owner) => return Ok(Value::Bool(true)),
+            _ => {}
+        }
+    }
     let verdict = vocabulary_kind(owner.model(), key).and_then(|kind| applies(kind, right));
     let unknown = || {
         refused(&format!(

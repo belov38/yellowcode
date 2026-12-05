@@ -78,7 +78,13 @@ pub(crate) fn check_owner(
         if ctx.loading {
             return Ok(());
         }
-        return Err(other_error(field_message(keys::OWNER_EMPTY, &[], StdAttr::Owner)).into());
+        return Err(other_error(field_message(
+            keys::OWNER_EMPTY,
+            &[],
+            StdAttr::Owner,
+            layout.def,
+        ))
+        .into());
     };
     let owner_def = layout.app.model().obj(owner.obj);
     let use_ = layout.def.behavior.subordination_use;
@@ -168,6 +174,7 @@ pub(crate) fn check_hierarchy(
                         keys::PARENT_MUST_BE_FOLDER,
                         &[],
                         StdAttr::Parent,
+                        def,
                     ))
                     .into());
                 }
@@ -322,7 +329,9 @@ pub(crate) fn check_document_date(ex: &mut Execution, ctx: &WriteCtx<'_>) -> Cal
     if let Value::Date(d) = inst.attr(ex, i)?
         && d == bsl_prim::BslDate::EMPTY
     {
-        return Err(other_error(field_message(keys::DOC_DATE_EMPTY, &[], StdAttr::Date)).into());
+        return Err(
+            other_error(field_message(keys::DOC_DATE_EMPTY, &[], StdAttr::Date, def)).into(),
+        );
     }
     Ok(())
 }

@@ -398,6 +398,28 @@ pub(crate) fn manager_get(
     Ok(bsl_stdlib::new_structure(fields))
 }
 
+fn hex_id(id: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    for b in id {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn url_component(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub(crate) fn create_key(
     ex: &mut Execution,
     app: &Arc<Application>,
@@ -632,6 +654,7 @@ struct SetState {
     filter: Option<Rc<Filter>>,
     extra: Option<Value>,
     exchange: Option<Rc<ExchangeParams>>,
+    history: Option<Rc<crate::history_params::HistoryParams>>,
     module: Option<ModuleInstanceRef>,
 }
 
@@ -682,6 +705,28 @@ impl RecordSet {
         let v = bsl_stdlib::new_structure(Vec::new());
         self.state.borrow_mut().extra = Some(v.clone());
         Ok(v)
+    }
+
+    fn history_params(&self) -> Result<Rc<crate::history_params::HistoryParams>, HostError> {
+        if let Some(h) = self.state.borrow().history.clone() {
+            return Ok(h);
+        }
+        let h = crate::history_params::HistoryParams::new("РегистрСведенийНаборЗаписей")?;
+        self.state.borrow_mut().history = Some(h.clone());
+        Ok(h)
+    }
+
+    fn refuse_changed_history_params(&self) -> Result<(), HostError> {
+        let changed = self
+            .state
+            .borrow()
+            .history
+            .as_ref()
+            .is_some_and(|h| h.changed());
+        if changed && crate::history::kept(&self.core.app, self.core.obj) {
+            return Err(self.refusal("ЗаписьИсторииДанных: изменённые параметры при записи"));
+        }
+        Ok(())
     }
 
     fn exchange(&self) -> Result<Rc<ExchangeParams>, HostError> {
@@ -758,6 +803,10 @@ impl HostObject for RecordSet {
             let exchange: ObjRef = exchange.clone();
             visit.value(&Value::Object(exchange))?;
         }
+        if let Some(history) = &st.history {
+            let history: ObjRef = history.clone();
+            visit.value(&Value::Object(history))?;
+        }
         if let Some(filter) = &st.filter {
             let filter: ObjRef = filter.clone();
             visit.value(&Value::Object(filter))?;
@@ -780,6 +829,10 @@ impl HostObject for RecordSet {
                 let e: ObjRef = self.exchange()?;
                 Ok(Value::Object(e))
             }
+            Some((false, "ЗаписьИсторииДанных", _)) => {
+                let h: ObjRef = self.history_params()?;
+                Ok(Value::Object(h))
+            }
             Some((false, "Отбор", _)) => {
                 let f: ObjRef = self.filter(ex)?;
                 Ok(Value::Object(f))
@@ -801,6 +854,9 @@ impl HostObject for RecordSet {
             {
                 self.core.write_flag.set(b);
                 Ok(())
+            }
+            (Some((false, "ЗаписьИсторииДанных", _)), _) => {
+                Err(crate::objtab::not_writable("ЗаписьИсторииДанных").into())
             }
             _ => Err(self.refusal(&member_ru(ex, self.ty, m)).into()),
         }
@@ -843,7 +899,10 @@ impl HostObject for RecordSet {
                 Ok(Value::Bool(self.core.modified.get()))
             }
             Some((true, "Прочитать", _)) => store::read(ex, self),
-            Some((true, "Записать", _)) => store::write(ex, &self.rc()?, args),
+            Some((true, "Записать", _)) => {
+                self.refuse_changed_history_params()?;
+                store::write(ex, &self.rc()?, args)
+            }
             Some((true, "Загрузить", _)) => store::load(ex, self, args),
             Some((_, ru, _)) => Err(self.refusal(ru).into()),
             None => Err(self.refusal(&m.0.to_string()).into()),
@@ -986,41 +1045,86 @@ pub(crate) struct RecordKey {
 impl RecordKey {
     pub(crate) fn navigation_link(value: &Value) -> Option<Result<String, HostError>> {
         let key = value.as_object()?.as_any().downcast_ref::<RecordKey>()?;
+        Some(key.link())
+    }
+
+    fn link(&self) -> Result<String, HostError> {
+        use std::fmt::Write;
         let refuse = |what: &str| HostError::not_implemented("ПолучитьНавигационнуюСсылку", what);
-        let def = key.app.model().obj(key.obj);
-        let [field] = key.fields.as_slice() else {
-            return Some(Err(refuse("ключ записи не из одного поля")));
-        };
-        let Some(fd) = def
-            .fields
-            .iter()
-            .find(|f| f.role == crate::model::FieldRole::Dimension && f.name == field.name)
-        else {
-            return Some(Err(refuse("ключ записи: поле не измерение")));
-        };
-        if !matches!(fd.types.single(), Some(crate::model::TypeAtom::Ref(_))) {
-            return Some(Err(refuse(
-                "ключ записи: измерение не одного ссылочного типа",
-            )));
+        let model = self.app.model();
+        let def = model.obj(self.obj);
+        let mut link = format!("e1cib/data/{}.{}?", def.kind.name(Lang::Ru), def.name);
+        let mut first = true;
+        for field in &self.fields {
+            let Some(fd) = def
+                .fields
+                .iter()
+                .find(|f| f.role == FieldRole::Dimension && f.name == field.name)
+            else {
+                return Err(refuse("ключ записи: поле не измерение"));
+            };
+            let value = field.value.as_ref().unwrap_or(&Value::Undefined);
+            let text = match fd.types.atoms.as_slice() {
+                [TypeAtom::Ref(_)] => match value {
+                    Value::Undefined => Some(hex_id(&[0u8; 16])),
+                    v => match as_ref(v) {
+                        Some(r) => Some(hex_id(&r.id.0)),
+                        None => return Err(refuse("ключ записи: значение измерения не ссылка")),
+                    },
+                },
+                [TypeAtom::Date] => {
+                    let d = match value {
+                        Value::Undefined => bsl_prim::BslDate::EMPTY,
+                        Value::Date(d) => *d,
+                        _ => return Err(refuse("ключ записи: значение измерения не дата")),
+                    };
+                    if fd.types.date == Some(md_model::DateFractions::Time) {
+                        return Err(refuse("ключ записи: измерение типа время"));
+                    }
+                    let p = d.parts();
+                    Some(format!(
+                        "{:04}{:02}{:02}{:02}{:02}{:02}",
+                        p.year, p.month, p.day, p.hour, p.minute, p.second
+                    ))
+                }
+                [TypeAtom::String] => {
+                    let s = match value {
+                        Value::Undefined => String::new(),
+                        Value::String(s) => s.to_string_lossy(),
+                        _ => return Err(refuse("ключ записи: значение измерения не строка")),
+                    };
+                    (!s.is_empty()).then(|| url_component(&s))
+                }
+                atoms if atoms.len() > 1 && atoms.iter().all(|a| matches!(a, TypeAtom::Ref(_))) => {
+                    match value {
+                        Value::Undefined => None,
+                        v => match as_ref(v) {
+                            Some(r) => {
+                                let target = model.obj(r.obj);
+                                Some(url_component(&format!(
+                                    "{}Ссылка.{}:{}",
+                                    target.kind.name(Lang::Ru),
+                                    target.name,
+                                    hex_id(&r.id.0)
+                                )))
+                            }
+                            None => {
+                                return Err(refuse("ключ записи: составное значение не ссылка"));
+                            }
+                        },
+                    }
+                }
+                _ => return Err(refuse("ключ записи: тип измерения")),
+            };
+            if let Some(text) = text {
+                if !first {
+                    link.push('&');
+                }
+                first = false;
+                let _ = write!(link, "{}={}", fd.name, text);
+            }
         }
-        let id = match &field.value {
-            None => [0u8; 16],
-            Some(v) => match crate::values::refs::as_ref(v) {
-                Some(r) => r.id.0,
-                None => return Some(Err(refuse("ключ записи: значение измерения не ссылка"))),
-            },
-        };
-        let mut link = format!(
-            "e1cib/data/{}.{}?{}=",
-            def.kind.name(platform_catalog::messages::Lang::Ru),
-            def.name,
-            fd.name
-        );
-        for b in id {
-            use std::fmt::Write;
-            let _ = write!(link, "{b:02x}");
-        }
-        Some(Ok(link))
+        Ok(link)
     }
 
     fn refusal(&self, member: &str) -> HostError {

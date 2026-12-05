@@ -44,6 +44,9 @@ pub struct FormItem {
     pub created: bool,
     pub choice_folders: bool,
     pub command: Option<String>,
+    pub placed_nowhere: bool,
+    pub org: Option<String>,
+    pub plcm: Option<String>,
 }
 
 impl FormItem {
@@ -66,6 +69,9 @@ impl FormItem {
             created: false,
             choice_folders: false,
             command: None,
+            placed_nowhere: false,
+            org: None,
+            plcm: None,
         }
     }
 
@@ -182,6 +188,13 @@ pub struct TableCurrent {
     pub column: Option<String>,
     pub selected: Vec<Value>,
     pub expanded: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListRow {
+    pub key: Option<Value>,
+    pub folder: bool,
+    pub cells: Vec<(String, String, Option<Value>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -578,6 +591,7 @@ pub(super) struct Items {
     pub(super) list: Vec<FormItem>,
     journal: Vec<(i64, ItemProp)>,
     multiple: Vec<(String, String)>,
+    choice_tables: Vec<i64>,
 }
 
 const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
@@ -597,6 +611,7 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     }
     let mut list = Vec::new();
     let mut multiple = Vec::new();
+    let mut choice_tables = Vec::new();
     for n in root.descendants() {
         if !(n.is_element()
             && n.tag_name().namespace() == Some(NS_LF)
@@ -638,9 +653,14 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         {
             multiple.push((name.to_string(), c.to_string()));
         }
+        if local(&n) == "table" && n.attribute("choiceMode") == Some("true") {
+            choice_tables.push(id);
+        }
         let mut item = FormItem::new(id, name.to_string(), local(&n).to_string());
         item.parent = parent;
         item.predefined = predefined;
+        item.org = n.attribute("org").map(str::to_string);
+        item.plcm = n.attribute("plcm").map(str::to_string);
         apply_given(&mut item, &given(n));
         if lf_child(n, "command").and_then(|c| c.text()) == Some(HIERARCHICAL_LIST) {
             item.check = true;
@@ -650,14 +670,27 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     if list.is_empty() {
         return Err("no items".to_string());
     }
+    if root.attribute("showCommandBar") == Some("false") {
+        for item in list
+            .iter_mut()
+            .filter(|i| i.tag == "autoCommandBar" && i.parent.is_none())
+        {
+            item.placed_nowhere = true;
+        }
+    }
     Ok(Items {
         list,
         journal: Vec::new(),
         multiple,
+        choice_tables,
     })
 }
 
 impl Items {
+    pub(super) fn choice_mode(&self, id: i64) -> bool {
+        self.choice_tables.contains(&id)
+    }
+
     pub(super) fn multiple_values(&self, item: &str) -> Option<&str> {
         self.multiple
             .iter()
@@ -1008,6 +1041,89 @@ impl FormRun {
         )
     }
 
+    pub fn list_rows(&self, table: i64) -> Option<Vec<ListRow>> {
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let value = |c: Option<&crate::dlist::Cell>| match c {
+            Some(crate::dlist::Cell::Value(v)) => Some(v.clone()),
+            _ => None,
+        };
+        Some(
+            list.rows
+                .iter()
+                .map(|row| ListRow {
+                    key: list.key.and_then(|k| value(row.get(k))),
+                    folder: list
+                        .folder
+                        .is_some_and(|f| matches!(value(row.get(f)), Some(Value::Bool(true)))),
+                    cells: list
+                        .fields
+                        .iter()
+                        .zip(row)
+                        .map(|((ru, en), c)| (ru.clone(), en.clone(), value(Some(c))))
+                        .collect(),
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn list_form(&self, table: i64) -> Option<crate::dlist::ListForm> {
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let path = self
+            .items
+            .as_ref()
+            .and_then(|_| self.items().iter().find(|i| i.id == table))
+            .and_then(|i| i.data_path.clone())?;
+        let attr = self
+            .st
+            .attrs
+            .iter()
+            .find(|a| crate::write::named(&a.attribute.field, &path))?;
+        let data_path: u32 = attr.attribute.field.id.parse().ok()?;
+        let changes_version = self
+            .list_versions
+            .iter()
+            .find(|(id, _)| *id == data_path)?
+            .1;
+        Some(crate::dlist::ListForm {
+            form_id: self.form.id.clone(),
+            fid: self.form.fid.clone(),
+            remote_key: self.form.remote_key.clone(),
+            object: Vec::new(),
+            title: None,
+            table_id: u32::try_from(table).ok()?,
+            data_path,
+            changes_version,
+            hierarchical: true,
+            descr: list.descr.clone(),
+            roles: list.roles.clone(),
+            ref_type: None,
+            period: None,
+            first: crate::dlist::Portion::default(),
+        })
+    }
+
+    pub(crate) fn list_type_index(&self) -> crate::dlist::TypeIndex {
+        crate::dlist::TypeIndex::new(&self.types)
+    }
+
+    pub(crate) fn set_list_portion(&mut self, table: i64, p: &crate::dlist::Portion) {
+        let Some(list) = self.lists.iter_mut().find(|l| l.table == table) else {
+            return;
+        };
+        list.depth += 1;
+        list.rows = p
+            .forward
+            .iter()
+            .chain(p.backward.iter())
+            .flat_map(|part| part.rows.iter().map(|r| r.cells.clone()))
+            .collect();
+        list.refs
+            .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
+                crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
+                _ => None,
+            }));
+    }
+
     pub fn presentation_of(&self, r: &crate::value::Ref) -> Option<String> {
         self.lists
             .iter()
@@ -1102,6 +1218,25 @@ impl FormRun {
         items.apply(&calls, &mut run.view.items, &mut warnings);
         run.view.warnings.append(&mut warnings);
         run.items = Some(items);
+        if !run.view.title_by_code
+            && let Some(t) = form_title(body)
+        {
+            run.view.title = Some(t);
+            run.opened.own_title = true;
+        }
         Ok(())
     }
+}
+
+fn form_title(body: &[u8]) -> Option<String> {
+    let text = xml::value_text(body);
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    let root = doc.root_element();
+    if root.attribute("autoTitle") != Some("false") {
+        return None;
+    }
+    root.children()
+        .find(|c| c.is_element() && c.tag_name().namespace() == Some(NS_LF) && local(c) == "title")
+        .and_then(|c| c.text())
+        .map(str::to_string)
 }

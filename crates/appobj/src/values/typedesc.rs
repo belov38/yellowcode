@@ -65,12 +65,20 @@ pub(crate) fn from_standard(
     ex: &mut Execution,
     set: &TypeSet,
 ) -> CallResult<Value> {
-    if set.atoms.is_empty()
-        || set.atoms.iter().any(|a| {
-            matches!(a, TypeAtom::AnyRef(_))
-                || matches!(a, TypeAtom::Platform(n) if n == "BusinessProcessRoutePointRef")
-        })
+    let route_point =
+        |a: &TypeAtom| matches!(a, TypeAtom::Platform(n) if n == "BusinessProcessRoutePointRef");
+    if let [only] = set.atoms.as_slice()
+        && route_point(only)
     {
+        return all_route_points(app, ex);
+    }
+    let observed = |a: &TypeAtom| match a {
+        TypeAtom::AnyRef(kind) => {
+            matches!(kind, Some(ObjKind::Task | ObjKind::BusinessProcess))
+        }
+        a => !route_point(a),
+    };
+    if set.atoms.is_empty() || !set.atoms.iter().all(observed) {
         return Err(unsupported().into());
     }
     from_set(app, ex, set)

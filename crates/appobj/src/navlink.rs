@@ -45,10 +45,24 @@ fn not_a_link(ex: &Execution, v: &Value) -> HostError {
 fn navigation_link(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     let v = arg_value(ex, args, 0)?;
     let Some(r) = as_ref(&v) else {
-        if args.len() < 2
-            && let Some(link) = crate::recordset::RecordKey::navigation_link(&v)
-        {
-            return Ok(Value::from(link?.as_str()));
+        if let Some(link) = crate::recordset::RecordKey::navigation_link(&v) {
+            let link = link?;
+            if args.len() < 2 {
+                return Ok(Value::from(link.as_str()));
+            }
+            let name = match arg_value(ex, args, 1)? {
+                Value::String(s) => s.to_string_lossy(),
+                Value::Number(_) => return Err(crate::meta::type_mismatch(2).into()),
+                _ => return Err(refuse("ключ записи: имя реквизита не строка").into()),
+            };
+            if name.is_empty() {
+                return Ok(Value::from(link.as_str()));
+            }
+            let link = match link.split_once('?') {
+                Some((path, query)) => format!("{path}.{name}?{query}"),
+                None => format!("{link}.{name}"),
+            };
+            return Ok(Value::from(link.as_str()));
         }
         return Err(not_a_link(ex, &v).into());
     };

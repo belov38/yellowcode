@@ -29,7 +29,7 @@ pub(super) struct RowRecord {
     pub(super) id: u64,
     pub(super) hash: i32,
     pub(super) member: Cell<bool>,
-    pub(super) cells: RefCell<Cells>,
+    pub(super) cells: bsl_vm::WatchedCell<Cells>,
     pub(super) bytes: Cell<u64>,
     pub(super) materialized: Cell<bool>,
 }
@@ -256,6 +256,9 @@ impl HostObject for TableRow {
         visit: &mut dyn bsl_vm::RetainedMemory,
     ) -> Result<bool, bsl_vm::Exception> {
         crate::collections::accounting::project(self, visit)
+    }
+    fn retained_changes_watched(&self) -> bool {
+        true
     }
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(idx("ValueTableRow"))

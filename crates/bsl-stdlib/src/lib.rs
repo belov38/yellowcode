@@ -16,6 +16,7 @@ pub mod enums;
 mod errproc;
 mod fs;
 mod globals;
+mod http_request;
 mod json;
 mod mail;
 mod mail_message;
@@ -51,6 +52,7 @@ pub use typedesc::{
     AllowedLength, AllowedSign, BinaryQualifiers, DateParts, DateQualifiers, NumberQualifiers,
     StringQualifiers, TypeDescription, cast_value, new_type_description, type_description_of,
 };
+pub use ui::fdoc::is_made_by_code as formatted_document_made_by_code;
 pub use ui::{PictureNames, StyleItem, StyleItemKind, StyleItems, picture_library};
 pub use xdto::{
     ReservedXdtoName, ScalarProjection, XdtoCodec, XdtoCtx, XdtoData, register_xdto_codec,
@@ -81,6 +83,7 @@ pub fn register(reg: &mut Registry) {
     xml::register(reg);
     xdto::register(reg);
     ziparc::register(reg);
+    http_request::register(reg);
     values::placeholder::register(reg);
 }
 

@@ -1090,6 +1090,32 @@ impl<R: RandomSource> Session<R> {
         Ok(Presentations::new(items, unrecognized))
     }
 
+    pub fn fragment(
+        &mut self,
+        ask: &crate::formcall::FragmentAsk,
+    ) -> Result<Vec<u8>, SessionError> {
+        let req = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</path><ids>{}</ids></request>",
+            crate::xml::escape_text(&ask.key),
+            crate::xml::escape_text(&ask.path),
+            crate::xml::escape_text(&ask.ids.join(" ")),
+        );
+        let req = body::zstd_compress(req.as_bytes());
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step(
+            "fragment",
+            "POST",
+            "/e1cib/uobjects?cmd=getFragment",
+            &h,
+            &req,
+            &[200],
+        )?;
+        Self::decoded(&resp)
+    }
+
     pub(crate) fn session_types(&mut self, what: &str) -> Result<Vec<MdType>, SessionError> {
         let body = match self.types.clone() {
             Some(b) => b,

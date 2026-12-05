@@ -6,7 +6,7 @@ mod parser;
 mod tree;
 
 pub use parser::{Axis, BinOp, Expr, Namespaces, NodeTest, Step, Uri};
-pub use tree::{Document, Kind, NodeRef, ReadError, XML_NS};
+pub use tree::{Document, Fragment, Kind, NewAttr, NodeRef, ReadError, XML_NS};
 
 pub trait Meter {
     type Error;

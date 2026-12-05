@@ -43,6 +43,10 @@ pub trait XdtoCodec: Send + Sync {
     fn root_namespaces(&self) -> &'static [(&'static str, &'static str)] {
         &[]
     }
+
+    fn root_xml(&self, _v: &ObjRef) -> Option<Rc<str>> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +144,13 @@ pub fn register_xdto_codec(t: TypeIdx, c: Arc<dyn XdtoCodec>) -> Result<(), Rese
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .register(t, c)
+}
+
+pub(crate) fn root_xml_of(ex: &Execution, v: &Value) -> Option<(QName, Rc<str>)> {
+    let o = v.as_object()?;
+    let codec = codec_of_type(platform_type(ex, HostObject::type_id(o.as_ref()))?)?;
+    let text = codec.root_xml(o)?;
+    Some((codec.xdto_type(), text))
 }
 
 fn codec_of_type(t: TypeIdx) -> Option<Arc<dyn XdtoCodec>> {

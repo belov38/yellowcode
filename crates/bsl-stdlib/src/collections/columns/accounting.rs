@@ -16,10 +16,7 @@ fn schema(value: &Rc<Schema>, a: &mut impl Charge) -> Result<()> {
     if !a.rc(value)? {
         return Ok(());
     }
-    let rows = value
-        .rows
-        .try_borrow()
-        .map_err(|_| crate::collections::RetainedChargeError::Borrowed)?;
+    let rows = a.watched_borrow(&value.rows)?;
     if let Some(owner) = &*rows {
         a.block(
             0,
@@ -27,10 +24,7 @@ fn schema(value: &Rc<Schema>, a: &mut impl Charge) -> Result<()> {
             value.rows_allocation.get(),
         )?;
     }
-    let indexes = value
-        .indexes
-        .try_borrow()
-        .map_err(|_| crate::collections::RetainedChargeError::Borrowed)?;
+    let indexes = a.watched_borrow(&value.indexes)?;
     if let Some(owner) = &*indexes {
         a.block(
             0,
@@ -38,10 +32,7 @@ fn schema(value: &Rc<Schema>, a: &mut impl Charge) -> Result<()> {
             value.indexes_allocation.get(),
         )?;
     }
-    let entries = value
-        .entries
-        .try_borrow()
-        .map_err(|_| crate::collections::RetainedChargeError::Borrowed)?;
+    let entries = a.watched_borrow(&value.entries)?;
     a.vector(&entries)?;
     for record in entries.iter() {
         ColumnRecord::retained_rc(record, a)?;
@@ -61,10 +52,7 @@ impl ColumnRecord {
         if !a.rc(value)? {
             return Ok(());
         }
-        let data = value
-            .data
-            .try_borrow()
-            .map_err(|_| crate::collections::RetainedChargeError::Borrowed)?;
+        let data = a.watched_borrow(&value.data)?;
         a.text(&data.name)?;
         a.text(&data.title)?;
         a.string(&data.folded)?;

@@ -6,6 +6,7 @@ mod created;
 pub mod descr;
 mod dlist;
 pub(crate) mod elements;
+mod files;
 mod fo;
 mod generated;
 mod hippo;

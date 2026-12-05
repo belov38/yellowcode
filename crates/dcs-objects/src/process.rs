@@ -88,6 +88,9 @@ impl HostObject for Processor {
             Some(a) => bsl_stdlib::bind::arg_value(ex, Some(a))?,
             None => Value::Undefined,
         };
+        if !matches!(details, Value::Undefined) && crate::details::of(&details).is_none() {
+            return Err(bsl_stdlib::bind::type_mismatch(3).into());
+        }
         if t.plan.vc {
             *self.state.borrow_mut() = None;
             *self.vc.borrow_mut() = Some(template.clone());

@@ -762,6 +762,18 @@ impl AppModel {
                         .iter()
                         .position(|c| c.tag == ChildTag::Command && fold_name(&c.name) == nn)
                         .map(|i| MdPath::Command(id, i))
+                } else if matches!(fold_name(w).as_str(), "графа" | "column")
+                    && o.kind == ObjKind::DocumentJournal
+                {
+                    let nn = fold_name(n);
+                    self.config
+                        .objects
+                        .iter()
+                        .find(|m| m.id == o.md)?
+                        .children
+                        .iter()
+                        .position(|c| c.tag == ChildTag::Column && fold_name(&c.name) == nn)
+                        .map(|i| MdPath::Column(id, i))
                 } else if matches!(fold_name(w).as_str(), "макет" | "template") {
                     let nn = fold_name(n);
                     self.config

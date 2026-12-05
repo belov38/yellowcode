@@ -14,7 +14,7 @@ use bsl_vm::{
 };
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
+    cell::Cell,
     rc::{Rc, Weak},
 };
 
@@ -42,17 +42,17 @@ struct ColumnData {
 pub(super) struct ColumnRecord {
     pub(super) id: u32,
     hash: i32,
-    data: RefCell<ColumnData>,
+    data: bsl_vm::WatchedCell<ColumnData>,
 }
 struct Schema {
-    entries: RefCell<Vec<Rc<ColumnRecord>>>,
+    entries: bsl_vm::WatchedCell<Vec<Rc<ColumnRecord>>>,
     next_id: Cell<u32>,
     revision: Cell<u64>,
     collection_type: TypeIdx,
     column_type: TypeIdx,
     hash: i32,
-    rows: RefCell<Option<Weak<dyn SchemaRows>>>,
-    indexes: RefCell<Option<Weak<dyn SchemaIndexes>>>,
+    rows: bsl_vm::WatchedCell<Option<Weak<dyn SchemaRows>>>,
+    indexes: bsl_vm::WatchedCell<Option<Weak<dyn SchemaIndexes>>>,
     rows_allocation: Cell<u64>,
     indexes_allocation: Cell<u64>,
 }
@@ -507,7 +507,7 @@ impl Columns {
             entries.push(Rc::new(ColumnRecord {
                 id: id as u32,
                 hash: creation_number(),
-                data: RefCell::new(ColumnData {
+                data: bsl_vm::WatchedCell::new(ColumnData {
                     name: data.name.clone(),
                     folded: data.folded.clone(),
                     title: data.title.clone(),
@@ -519,14 +519,14 @@ impl Columns {
         Ok((
             Rc::new(Self {
                 schema: Rc::new(Schema {
-                    entries: RefCell::new(entries),
+                    entries: bsl_vm::WatchedCell::new(entries),
                     next_id: Cell::new(next_id),
                     revision: Cell::new(0),
                     collection_type: self.schema.collection_type,
                     column_type: self.schema.column_type,
                     hash: creation_number(),
-                    rows: RefCell::new(None),
-                    indexes: RefCell::new(None),
+                    rows: bsl_vm::WatchedCell::new(None),
+                    indexes: bsl_vm::WatchedCell::new(None),
                     rows_allocation: Cell::new(0),
                     indexes_allocation: Cell::new(0),
                 }),
@@ -591,14 +591,14 @@ impl Columns {
         ex.reserve(Self::allocation_bytes())?;
         Ok(Rc::new(Self {
             schema: Rc::new(Schema {
-                entries: RefCell::new(Vec::new()),
+                entries: bsl_vm::WatchedCell::new(Vec::new()),
                 next_id: Cell::new(0),
                 revision: Cell::new(0),
                 collection_type,
                 column_type,
                 hash: creation_number(),
-                rows: RefCell::new(None),
-                indexes: RefCell::new(None),
+                rows: bsl_vm::WatchedCell::new(None),
+                indexes: bsl_vm::WatchedCell::new(None),
                 rows_allocation: Cell::new(0),
                 indexes_allocation: Cell::new(0),
             }),
@@ -743,7 +743,7 @@ impl Columns {
         let record = Rc::new(ColumnRecord {
             id,
             hash: creation_number(),
-            data: RefCell::new(ColumnData {
+            data: bsl_vm::WatchedCell::new(ColumnData {
                 name,
                 folded,
                 title,
@@ -810,6 +810,9 @@ impl HostObject for Columns {
         visit: &mut dyn bsl_vm::RetainedMemory,
     ) -> Result<bool, bsl_vm::Exception> {
         crate::collections::accounting::project(self, visit)
+    }
+    fn retained_changes_watched(&self) -> bool {
+        true
     }
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.schema.collection_type)
@@ -1030,6 +1033,9 @@ impl HostObject for Column {
     ) -> Result<bool, bsl_vm::Exception> {
         crate::collections::accounting::project(self, visit)
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.schema.column_type)
     }
@@ -1210,7 +1216,7 @@ impl Columns {
         entries.push(Rc::new(ColumnRecord {
             id: column.id,
             hash: creation_number(),
-            data: RefCell::new(ColumnData {
+            data: bsl_vm::WatchedCell::new(ColumnData {
                 name: column.name,
                 folded,
                 title: column.title,

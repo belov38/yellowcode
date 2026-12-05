@@ -275,6 +275,35 @@ fn check_exclusions(
 
 const LISTED: usize = 32;
 
+pub(crate) fn hash_walk(keys: &[String]) -> Vec<usize> {
+    let hashes: Vec<usize> = keys
+        .iter()
+        .map(|key| {
+            key.to_lowercase()
+                .encode_utf16()
+                .fold(0, |h, unit| (h * 37 + usize::from(unit)) % 64)
+        })
+        .collect();
+    let mut walk: Vec<usize> = Vec::new();
+    let mut buckets = 8;
+    let place = |walk: &mut Vec<usize>, i: usize, buckets: usize| {
+        let at = walk.iter().position(|&j| {
+            hashes.get(j).map(|h| h % buckets) == hashes.get(i).map(|h| h % buckets)
+        });
+        walk.insert(at.unwrap_or(walk.len()), i);
+    };
+    for i in 0..keys.len() {
+        place(&mut walk, i, buckets);
+        while walk.len() > buckets {
+            buckets *= 8;
+            for j in std::mem::take(&mut walk) {
+                place(&mut walk, j, buckets);
+            }
+        }
+    }
+    walk
+}
+
 fn walk_order(ex: &mut Execution, names: &mut Vec<Str>, retained: u64) -> CallResult<()> {
     ex.charge((names.len() as u64).saturating_mul(LISTED as u64 + 1))?;
     let total = names.iter().map(|name| name.len() as u64).sum::<u64>();
@@ -297,32 +326,8 @@ fn walk_order(ex: &mut Execution, names: &mut Vec<Str>, retained: u64) -> CallRe
         }
         distinct.push(name);
     }
-    let hashes: Vec<usize> = distinct
-        .iter()
-        .map(|name| {
-            name.to_string_lossy()
-                .to_lowercase()
-                .encode_utf16()
-                .fold(0, |h, unit| (h * 37 + usize::from(unit)) % 64)
-        })
-        .collect();
-    let mut walk: Vec<usize> = Vec::new();
-    let mut buckets = 8;
-    let place = |walk: &mut Vec<usize>, i: usize, buckets: usize| {
-        let at = walk
-            .iter()
-            .position(|&j| hashes[j] % buckets == hashes[i] % buckets);
-        walk.insert(at.unwrap_or(walk.len()), i);
-    };
-    for i in 0..distinct.len() {
-        place(&mut walk, i, buckets);
-        while walk.len() > buckets {
-            buckets *= 8;
-            for j in std::mem::take(&mut walk) {
-                place(&mut walk, j, buckets);
-            }
-        }
-    }
+    let keys: Vec<String> = distinct.iter().map(|name| name.to_string_lossy()).collect();
+    let walk = hash_walk(&keys);
     let ordered: Vec<Str> = walk.into_iter().map(|i| distinct[i].clone()).collect();
     *names = ordered;
     Ok(())

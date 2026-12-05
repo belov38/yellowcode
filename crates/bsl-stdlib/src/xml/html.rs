@@ -8,7 +8,7 @@ use bsl_vm::{
 };
 use platform_catalog::catalog;
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -58,6 +58,8 @@ struct Types {
     element_list: TypeIdx,
     node_type: TypeIdx,
     walker: TypeIdx,
+    attribute: TypeIdx,
+    attribute_map: TypeIdx,
     by_tag: Vec<(&'static str, TypeIdx)>,
 }
 
@@ -103,6 +105,8 @@ fn types() -> &'static Types {
             element_list: t("DOMElementList"),
             node_type: t("DOMNodeType"),
             walker: t("DOMTreeWalker"),
+            attribute: t("HTMLAttribute"),
+            attribute_map: t("DOMAttributeMap"),
             by_tag,
         }
     })
@@ -139,10 +143,23 @@ impl HostObject for Reader {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let t = types().reader;
         match method_name(t, m) {
-            Some("SetString") if args.len() == 1 => {
+            Some("SetString") if (1..=2).contains(&args.len()) => {
                 let Value::String(s) = arg_value(ex, args.first())? else {
-                    return Err(not_implemented(t, m).into());
+                    return Err(type_mismatch(1).into());
                 };
+                if is_given(args.get(1)) {
+                    match arg_value(ex, args.get(1))? {
+                        Value::String(e) => {
+                            bsl_lib::codec::resolve(
+                                bsl_lib::codec::EncodingName::Named(e.units()),
+                                &bsl_lib::codec::CodePages::STAND,
+                            )
+                            .map_err(crate::bind::lib_error)?;
+                        }
+                        Value::Number(_) => return Err(type_mismatch(2).into()),
+                        _ => return Err(not_implemented(t, m).into()),
+                    }
+                }
                 *self.text.borrow_mut() = Some(s.to_string_lossy());
                 *self.read.borrow_mut() = false;
                 Ok(Value::Undefined)
@@ -233,13 +250,14 @@ impl HostObject for DomWriter {
         }
         let node = arg_value(ex, args.first())?;
         let target = arg_value(ex, args.get(1))?;
-        let (Some(n), Some(w)) = (
-            as_node(&node),
-            target
-                .as_object()
-                .and_then(|o| o.as_any().downcast_ref::<Writer>()),
-        ) else {
-            return Err(not_implemented(t, m).into());
+        let Some(n) = as_node(&node) else {
+            return Err(type_mismatch(1).into());
+        };
+        let Some(w) = target
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<Writer>())
+        else {
+            return Err(type_mismatch(2).into());
         };
         let text = n.doc.borrow().write(n.idx);
         ex.reserve((text.len() as u64).saturating_mul(2))?;
@@ -290,7 +308,7 @@ impl NodeObj {
             Kind::Element { name, .. } => t
                 .by_tag
                 .iter()
-                .find(|(tag, _)| tag == name)
+                .find(|(tag, _)| tag.eq_ignore_ascii_case(name))
                 .map_or(t.element, |(_, ty)| *ty),
             Kind::Text(_) | Kind::CData(_) => t.text,
             Kind::Comment(_) => t.comment,
@@ -410,6 +428,9 @@ impl HostObject for NodeObj {
         let node = &d.nodes[self.idx];
         match property_name(ty, m) {
             Some("NodeName") => Ok(Value::from(d.name(self.idx).as_str())),
+            Some("TagName") if matches!(node.kind, Kind::Element { .. }) => {
+                Ok(Value::from(d.name(self.idx).as_str()))
+            }
             Some("NodeType") => {
                 drop(d);
                 self.node_type()
@@ -431,8 +452,22 @@ impl HostObject for NodeObj {
             }
             Some("Body") if self.idx == DOCUMENT => match d.body() {
                 Some(b) => Ok(node_value(doc, b)),
+                None if d.created
+                    && !d.nodes.iter().any(|n| {
+                        matches!(&n.kind, Kind::Element { name, .. } if name.eq_ignore_ascii_case("body"))
+                    }) =>
+                {
+                    Ok(Value::Undefined)
+                }
                 None => Err(refused("Тело документа без body").into()),
             },
+            Some("OwnerDocument") if self.idx != DOCUMENT => Ok(node_value(doc, DOCUMENT)),
+            Some("Attributes") if matches!(node.kind, Kind::Element { .. }) => {
+                Ok(Value::Object(Rc::new(AttributeMap {
+                    doc: doc.clone(),
+                    idx: self.idx,
+                })))
+            }
             Some("Src") => {
                 drop(d);
                 self.attribute_prop("src", "img")
@@ -461,6 +496,12 @@ impl HostObject for NodeObj {
                     .set_text_content(self.idx, &s.to_string_lossy())
                     .map_err(html_error)
             }
+            (Some("Body"), _) if self.idx == DOCUMENT => {
+                let Some(b) = as_node(&v).filter(|b| Rc::ptr_eq(&b.doc, &self.doc)) else {
+                    return Err(refused("тело не элементом этого документа").into());
+                };
+                self.doc.borrow_mut().set_body(b.idx).map_err(html_error)
+            }
             (Some("Src"), Some("img")) => self.set_attribute_prop(ex, "src", &v),
             (Some("Href"), Some("a")) => self.set_attribute_prop(ex, "href", &v),
             _ => Err(not_implemented(ty, m).into()),
@@ -474,9 +515,41 @@ impl HostObject for NodeObj {
         let name = method_name(ty, m);
         match (name, args.len()) {
             (Some("CreateElement"), 1) if is_doc => {
-                let tag = arg_str(ex, args.first())?.to_string_lossy();
-                let e = doc.borrow_mut().create_element(&tag).map_err(html_error)?;
+                let Value::String(s) = arg_value(ex, args.first())? else {
+                    return Err(type_mismatch(1).into());
+                };
+                let tag = s.to_string_lossy();
+                if tag.contains(':') {
+                    return Err(refused("имя элемента с префиксом").into());
+                }
+                if !super::is_ncname(&tag) {
+                    return Err(bad_xml_symbol());
+                }
+                if tag.eq_ignore_ascii_case("br") && tag != "br" {
+                    return Err(refused("элемент br не в нижнем регистре").into());
+                }
+                let e = doc.borrow_mut().create_element(&tag);
                 Ok(node_value(doc, e))
+            }
+            (Some("CreateAttribute"), 1) if is_doc => {
+                let Value::String(s) = arg_value(ex, args.first())? else {
+                    return Err(refused("имя атрибута не строкой").into());
+                };
+                let name = s.to_string_lossy();
+                if !super::is_ncname(&name) {
+                    return Err(refused("имя атрибута не именем XML").into());
+                }
+                Ok(Value::Object(Rc::new(AttributeObj {
+                    doc: doc.clone(),
+                    name,
+                    value: RefCell::new(String::new()),
+                    set: Cell::new(false),
+                })))
+            }
+            (Some("FindByFilter"), 1) if is_doc => self.find_by_filter(ex, args),
+            (Some("DeleteByFilter"), 1) if is_doc => {
+                self.find_by_filter(ex, args)?;
+                Ok(Value::Undefined)
             }
             (Some("CreateTextNode"), 1) if is_doc => {
                 let text = arg_str(ex, args.first())?.to_string_lossy();
@@ -546,6 +619,184 @@ impl HostObject for NodeObj {
             }
             _ => Err(not_implemented(ty, m).into()),
         }
+    }
+}
+
+fn bad_xml_symbol() -> bsl_vm::CallError {
+    let ru = "Указан неправильный или недопустимый символ XML";
+    HostError::text(ru, ru).into()
+}
+
+enum FilterLeaf {
+    Element(String),
+    Attribute,
+}
+
+fn filter_leaves(root: &bsl_lib::json::Value) -> Option<Vec<FilterLeaf>> {
+    use bsl_lib::json::Value as J;
+    fn member<'a>(o: &'a [(Vec<u16>, J)], key: &str) -> Option<&'a J> {
+        o.iter()
+            .find(|(k, _)| String::from_utf16_lossy(k) == key)
+            .map(|(_, v)| v)
+    }
+    fn text(v: Option<&J>) -> Option<String> {
+        match v? {
+            J::String(s) => String::from_utf16(s).ok(),
+            _ => None,
+        }
+    }
+    let mut leaves = Vec::new();
+    let mut stack = vec![root];
+    while let Some(f) = stack.pop() {
+        let J::Object(o) = f else {
+            return None;
+        };
+        if o.len() != 2 {
+            return None;
+        }
+        let value = member(o, "value")?;
+        match text(member(o, "type"))?.as_str() {
+            "intersection" | "union" => {
+                let J::Array(items) = value else {
+                    return None;
+                };
+                if items.is_empty() {
+                    return None;
+                }
+                stack.extend(items.iter());
+            }
+            kind @ ("elementname" | "attribute") => {
+                let J::Object(v) = value else {
+                    return None;
+                };
+                let s = text(member(v, "value"))?;
+                let op = text(member(v, "operation"))?;
+                if v.len() != 2 {
+                    return None;
+                }
+                match (kind, op.as_str()) {
+                    ("elementname", "equals") => leaves.push(FilterLeaf::Element(s)),
+                    ("attribute", "nameequals" | "valuematchesregex") => {
+                        leaves.push(FilterLeaf::Attribute);
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(leaves)
+}
+
+impl NodeObj {
+    fn find_by_filter(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+        let Value::String(s) = arg_value(ex, args.first())? else {
+            return Err(type_mismatch(1).into());
+        };
+        let text = s.to_string_lossy();
+        ex.reserve((text.len() as u64).saturating_mul(16))?;
+        let leaves = bsl_lib::json::read_value(s.units())
+            .ok()
+            .as_ref()
+            .and_then(filter_leaves)
+            .ok_or_else(|| refused("фильтр узлов документа другого вида"))?;
+        let d = self.doc.borrow();
+        let elements = d.nodes.iter().filter_map(|n| match &n.kind {
+            Kind::Element { name, attrs } => Some((name, attrs)),
+            _ => None,
+        });
+        let mut candidates = false;
+        for (name, attrs) in elements {
+            ex.charge(1)?;
+            candidates |= leaves.iter().any(|l| match l {
+                FilterLeaf::Element(want) => want.to_lowercase() == name.to_lowercase(),
+                FilterLeaf::Attribute => !attrs.is_empty(),
+            });
+        }
+        if candidates {
+            return Err(refused("фильтр узлов на документе с подходящими узлами").into());
+        }
+        Ok(crate::collections::new_array(Vec::new()))
+    }
+}
+
+struct AttributeObj {
+    doc: DocRef,
+    name: String,
+    value: RefCell<String>,
+    set: Cell<bool>,
+}
+
+impl HostObject for AttributeObj {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(types().attribute)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let t = types().attribute;
+        match property_name(t, m) {
+            Some("TextContent") if !self.set.get() => Ok(Value::from(self.value.borrow().as_str())),
+            _ => Err(not_implemented(t, m).into()),
+        }
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let t = types().attribute;
+        match (property_name(t, m), &v) {
+            (Some("TextContent"), Value::String(s)) if !self.set.get() => {
+                let s = s.to_string_lossy();
+                ex.reserve((s.len() as u64).saturating_mul(2))?;
+                *self.value.borrow_mut() = s;
+                Ok(())
+            }
+            _ => Err(not_implemented(t, m).into()),
+        }
+    }
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(not_implemented(types().attribute, m).into())
+    }
+}
+
+struct AttributeMap {
+    doc: DocRef,
+    idx: usize,
+}
+
+impl HostObject for AttributeMap {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(types().attribute_map)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(not_implemented(types().attribute_map, m).into())
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(not_implemented(types().attribute_map, m).into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let t = types().attribute_map;
+        if method_name(t, m) != Some("SetNamedItem") || args.len() != 1 {
+            return Err(not_implemented(t, m).into());
+        }
+        let v = arg_value(ex, args.first())?;
+        let Some(a) = v
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<AttributeObj>())
+            .filter(|a| Rc::ptr_eq(&a.doc, &self.doc) && !a.set.get())
+        else {
+            return Err(refused("именованный элемент не новым атрибутом этого документа").into());
+        };
+        let mut d = self.doc.borrow_mut();
+        if d.attribute(self.idx, &a.name).is_some() {
+            return Err(refused("замена атрибута элемента").into());
+        }
+        d.set_attribute(self.idx, &a.name, &a.value.borrow())
+            .map_err(html_error)?;
+        a.set.set(true);
+        Ok(Value::Undefined)
     }
 }
 
@@ -719,6 +970,18 @@ pub(super) fn register(reg: &mut Registry) {
                     }))),
                     _ => Err(ctor_not_implemented(walker).into()),
                 }
+            })),
+        },
+    );
+    reg.type_impl(
+        t.document,
+        TypeImpl {
+            ctor: Some(Arc::new(|_, args| {
+                no_args(types().document, args)?;
+                Ok(node_value(
+                    &Rc::new(RefCell::new(html::new_document())),
+                    DOCUMENT,
+                ))
             })),
         },
     );

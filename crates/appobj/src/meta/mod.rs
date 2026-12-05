@@ -100,6 +100,11 @@ impl MdKey {
                     put(o.0);
                     put(idx(i));
                 }
+                MdPath::Column(o, i) => {
+                    put(19);
+                    put(o.0);
+                    put(idx(i));
+                }
                 MdPath::HttpUrlTemplate(s, u) => {
                     put(14);
                     put(idx(s));
@@ -127,6 +132,7 @@ impl MdKey {
                     put(idx(k));
                 }
                 MdPath::Configuration => put(9),
+                MdPath::ConfigurationObject => put(19),
             },
             MdKey::Std(o, t, i) => {
                 put(10);

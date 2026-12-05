@@ -17,6 +17,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod edhash;
+
 const SET: &str = "РегистрБухгалтерииНаборЗаписей";
 const RECORD: &str = "РегистрБухгалтерииЗапись";
 const EXT_DIMENSIONS: &str = "РегистрБухгалтерииСубконто";
@@ -122,13 +124,6 @@ fn layout(app: &Application, obj: ObjId) -> Result<Layout, HostError> {
     if common {
         return Err(refuse_set("общий реквизит"));
     }
-    if app
-        .modules()
-        .of_object(obj, md_model::ModuleKind::RecordSetModule)
-        .is_some()
-    {
-        return Err(refuse_set("модуль набора записей"));
-    }
     let correspondence = def.behavior.correspondence;
     let std_order: &[StdAttr] = if correspondence {
         &[
@@ -208,6 +203,7 @@ pub(crate) struct AccState {
     modified: Cell<bool>,
     selected: Cell<bool>,
     done: Cell<bool>,
+    writing: Cell<bool>,
 }
 
 pub(crate) struct AccSet {
@@ -220,6 +216,9 @@ pub(crate) struct AccSet {
     movements: bool,
     posting: Rc<Cell<bool>>,
     state: Rc<AccState>,
+    module: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
+    exchange: RefCell<Option<Rc<crate::exchange_params::ExchangeParams>>>,
+    me: std::rc::Weak<AccSet>,
 }
 
 impl AccSet {
@@ -255,17 +254,46 @@ impl AccSet {
             used: Cell::new(true),
             value: RefCell::new(recorder.unwrap_or(Value::Undefined)),
         });
-        Ok(Value::Object(Rc::new(AccSet {
+        let ty = type_of(app, obj, Category::RecordSet)?;
+        let set = Rc::new_cyclic(|me| AccSet {
             app: app.clone(),
             obj,
-            ty: type_of(app, obj, Category::RecordSet)?,
+            ty,
             filter: Rc::new(AccumFilter { ty: fty, item }),
             layout: Rc::new(layout),
             records: RefCell::new(Vec::new()),
             movements,
             posting,
             state: Rc::default(),
-        })))
+            module: RefCell::new(None),
+            exchange: RefCell::new(None),
+            me: me.clone(),
+        });
+        if let Some(m) = app
+            .modules()
+            .of_object(obj, md_model::ModuleKind::RecordSetModule)
+        {
+            let compiled = app
+                .modules()
+                .compiled_or_fatal(m, ex.lang())
+                .map_err(bsl_vm::CallError::Exc)?;
+            let ctx: bsl_vm::ObjRef = Rc::new(AccSetCtx {
+                set: Rc::downgrade(&set),
+                ty,
+            });
+            let mi = ex
+                .instantiate_weighted(
+                    &compiled,
+                    bsl_vm::ModuleContext::Object(ctx.clone()),
+                    crate::objects::BODY_WEIGHT,
+                )
+                .map_err(bsl_vm::CallError::Exc)?;
+            app.modules()
+                .attach_layers(ex, m, &mi, &bsl_vm::ModuleContext::Object(ctx))
+                .map_err(bsl_vm::CallError::Exc)?;
+            *set.module.borrow_mut() = Some(mi);
+        }
+        Ok(Value::Object(set))
     }
 
     fn usable(&self, name: &str) -> Result<(), HostError> {
@@ -274,10 +302,23 @@ impl AccSet {
                 "{name}: набор после записи не наблюдён"
             )));
         }
-        if self.movements && !self.posting.get() {
+        if self.movements && !self.posting.get() && !self.state.writing.get() {
             return Err(refuse_set(&format!("{name}: набор движений документа")));
         }
         Ok(())
+    }
+
+    fn exchange(&self) -> Result<Rc<crate::exchange_params::ExchangeParams>, HostError> {
+        if let Some(e) = self.exchange.borrow().clone() {
+            return Ok(e);
+        }
+        let e = crate::exchange_params::ExchangeParams::new()?;
+        *self.exchange.borrow_mut() = Some(e.clone());
+        Ok(e)
+    }
+
+    fn loading(&self) -> bool {
+        self.exchange.borrow().as_ref().is_some_and(|e| e.loading())
     }
 
     fn recorder(&self) -> Option<RefValue> {
@@ -410,6 +451,10 @@ impl HostObject for AccSet {
             Some((false, "Отбор")) => {
                 let f: Rc<dyn HostObject> = self.filter.clone();
                 Ok(Value::Object(f))
+            }
+            Some((false, "ОбменДанными")) => {
+                let e: Rc<dyn HostObject> = self.exchange()?;
+                Ok(Value::Object(e))
             }
             Some((_, ru)) => Err(refuse_set(ru).into()),
             None => Err(refuse_set(&m.0.to_string()).into()),
@@ -1297,7 +1342,7 @@ fn key_hash(
     mut kinds: Vec<(&[u8; 16], Option<&ibschema::fields::FieldValue>)>,
     flagged: &[Option<&ibschema::fields::FieldValue>],
 ) -> Result<i32, HostError> {
-    use crate::edhash::EdHashValue as H;
+    use edhash::EdHashValue as H;
     use ibschema::fields::FieldValue as FV;
     kinds.sort_by(|a, b| a.0.cmp(b.0));
     let mut values = Vec::with_capacity(plain.len() + kinds.len() + flagged.len());
@@ -1317,11 +1362,14 @@ fn key_hash(
                 table: *table,
                 rrref: &id.0,
             },
-            Some(FV::Date(_)) => return Err(refuse_write("EDHash: дата")),
+            Some(FV::Date(_)) => H::Date,
             Some(_) => return Err(refuse_write("EDHash: значение другого типа")),
         });
     }
-    crate::edhash::ed_hash(values).map_err(|_| refuse_write("EDHash: число с дробной частью"))
+    edhash::ed_hash(values).map_err(|e| match e {
+        edhash::Unobserved::Date => refuse_write("EDHash: дата"),
+        edhash::Unobserved::Fraction => refuse_write("EDHash: число с дробной частью"),
+    })
 }
 
 fn side_index(side: Side) -> usize {
@@ -1506,8 +1554,10 @@ pub(crate) fn store(
     use std::ops::Bound;
     let model = app.model();
     let def = model.obj(set.obj);
-    if crate::events::has_write_subscriptions(app, def, "RecordSet") {
-        return Err(refuse_write("подписка на события набора").into());
+    for (event, _) in set_subscriptions(app, def) {
+        if event != "BeforeWrite" && event != "OnWrite" {
+            return Err(refuse_write(&format!("подписка на событие набора {event}")).into());
+        }
     }
     if let Some(why) = crate::extensions::write_refusal(app, def, "RecordSet") {
         return Err(refuse_write(&why).into());
@@ -1588,6 +1638,7 @@ pub(crate) fn store(
             Some((t, ix, key, ed_area))
         }
     };
+    set.events(ex, def, crate::events::Event::BeforeWrite)?;
     let records: Vec<Rc<AccRecord>> = set.records.borrow().clone();
     let mut prepared = Vec::with_capacity(records.len());
     for record in &records {
@@ -1645,6 +1696,7 @@ pub(crate) fn store(
         return Err(crate::data_lock::conflict().into());
     }
     let corr = set.layout.correspondence;
+    let loading = set.loading();
     let written = txn.with_write(
         &**app,
         |w| -> ibschema::store::StoreResult<Result<Written, HostError>> {
@@ -1721,7 +1773,15 @@ pub(crate) fn store(
             let mut balance: Vec<(bsl_prim::Number, bsl_prim::Number)> = Vec::new();
             for (n, p) in prepared.iter().enumerate() {
                 let line = n + 1;
-                let bad = |what: &str| Ok(Err(invalid(app, def, what, Some(line))));
+                let bad = |what: &str| {
+                    if loading {
+                        Ok(Err(refuse_write(&format!(
+                            "проверка записи при загрузке: {what}"
+                        ))))
+                    } else {
+                        Ok(Err(invalid(app, def, what, Some(line))))
+                    }
+                };
                 let account_of = |a: StdAttr| -> Option<RefValue> {
                     std_col(a)
                         .and_then(|c| p.cells.get(c))
@@ -1772,7 +1832,7 @@ pub(crate) fn store(
                     let ct = plan.get(1).map_or(&none, |(_, a)| a);
                     match (data_of(dt), data_of(ct)) {
                         (None, None) => return bad("Не заполнены оба счета!"),
-                        (Some(d), None) if !d.off_balance => {
+                        (Some(d), None) if !d.off_balance && !loading => {
                             return bad("Не заполнен счет кредита");
                         }
                         (Some(_), None) => {}
@@ -2228,7 +2288,11 @@ pub(crate) fn store(
                 main_rows.push(row);
             }
             if !corr && balance.iter().any(|(d, c)| !d.sub(c).is_zero()) {
-                return Ok(Err(invalid(app, def, "Нарушен баланс", None)));
+                return Ok(Err(if loading {
+                    refuse_write("проверка записи при загрузке: Нарушен баланс")
+                } else {
+                    invalid(app, def, "Нарушен баланс", None)
+                }));
             }
             for row in &main_rows {
                 w.insert(st.main, row)?;
@@ -2259,6 +2323,7 @@ pub(crate) fn store(
         })
         .map_err(|e| e.call_error(ex))??;
     crate::totals::apply(txn, app, &plan).map_err(|e| e.call_error(ex))?;
+    set.events(ex, def, crate::events::Event::OnWrite)?;
     crate::commit_guard::guard(app, txn, set.obj);
     Ok(())
 }
@@ -2286,6 +2351,141 @@ fn write_manager(ex: &mut Execution, set: &AccSet, args: &[Arg]) -> CallResult<(
     ended.map(|_| ())?;
     set.state.done.set(true);
     Ok(())
+}
+
+fn set_subscriptions(app: &Application, def: &ObjDef) -> Vec<(String, usize)> {
+    let kind = "cfg:AccountingRegisterRecordSet";
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for s in &app.model().subscriptions {
+        let names = s.source.atoms.iter().any(|a| match a {
+            crate::model::TypeAtom::Platform(q) => {
+                q.as_str() == kind
+                    || q.strip_prefix(kind)
+                        .and_then(|r| r.strip_prefix('.'))
+                        .is_some_and(|n| fold_name(n) == fold_name(&def.name))
+            }
+            _ => false,
+        });
+        if !names {
+            continue;
+        }
+        match out.iter_mut().find(|(e, _)| *e == s.event) {
+            Some((_, n)) => *n += 1,
+            None => out.push((s.event.clone(), 1)),
+        }
+    }
+    out
+}
+
+fn cancelled(app: &Application, def: &ObjDef) -> HostError {
+    use platform_catalog::messages::Lang;
+    let synonym = crate::types::synonym(&def.synonym, &def.name, &app.model().lang_code);
+    let text = |lang| {
+        format!(
+            "{}: \"{synonym}\"!",
+            crate::errors::render(crate::errors::keys::INFOREG_CANT_SAVE, &[], lang)
+        )
+    };
+    let mut e = HostError::text(&text(Lang::Ru), &text(Lang::En));
+    e.categories = Some(bsl_vm::CategorySet::of(&[
+        bsl_vm::Category::AllErrors,
+        bsl_vm::Category::StoredDataError,
+        bsl_vm::Category::OtherError,
+    ]));
+    e
+}
+
+impl AccSet {
+    fn events(
+        &self,
+        ex: &mut Execution,
+        def: &ObjDef,
+        event: crate::events::Event,
+    ) -> CallResult<()> {
+        let source = self
+            .me
+            .upgrade()
+            .ok_or_else(|| internal("the record set is gone"))?;
+        let owner = crate::events::Owner {
+            app: &self.app,
+            def,
+            module: self.module.borrow().clone(),
+            source: Value::Object(source),
+            category: "RecordSet",
+        };
+        let cancel = bsl_vm::Place::temp(Value::Bool(false));
+        let replacing = bsl_vm::Place::temp(Value::Bool(true));
+        let params = [
+            crate::events::Param::Ref(cancel.clone()),
+            crate::events::Param::Ref(replacing),
+        ];
+        self.state.writing.set(true);
+        let ran = crate::events::run_for(ex, &owner, event, &params, Some(&cancel));
+        self.state.writing.set(false);
+        if ran? {
+            return Err(cancelled(&self.app, def).into());
+        }
+        Ok(())
+    }
+}
+
+struct AccSetCtx {
+    set: std::rc::Weak<AccSet>,
+    ty: TypeId,
+}
+
+impl AccSetCtx {
+    fn target(&self) -> Result<Rc<AccSet>, HostError> {
+        self.set
+            .upgrade()
+            .ok_or_else(|| internal("the record set is gone"))
+    }
+}
+
+impl HostObject for AccSetCtx {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        self.target()?.get(ex, m)
+    }
+
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        self.target()?.set(ex, m, v)
+    }
+
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        self.target()?.call(ex, m, args)
+    }
+
+    fn iter_len(&self, ex: &mut Execution) -> Option<usize> {
+        self.set.upgrade()?.iter_len(ex)
+    }
+
+    fn iter_get(&self, ex: &mut Execution, i: usize) -> CallResult<Value> {
+        self.target()?.iter_get(ex, i)
+    }
+
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        self.target()?.index_get(ex, key)
+    }
+
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let set = self.set.upgrade()?;
+        let any = other.as_any();
+        Some(
+            any.downcast_ref::<AccSet>()
+                .is_some_and(|o| std::ptr::eq(o, &*set))
+                || any
+                    .downcast_ref::<AccSetCtx>()
+                    .is_some_and(|o| o.set.as_ptr() == self.set.as_ptr()),
+        )
+    }
 }
 
 pub(crate) fn has_records(

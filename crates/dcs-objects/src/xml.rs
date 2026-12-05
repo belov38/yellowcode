@@ -551,6 +551,40 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             }
             continue;
         }
+        if name == "availableValue" && key == "DataCompositionSchemaParameter" {
+            let kids = c.kids();
+            let known = kids
+                .iter()
+                .all(|k| matches!(k.name().as_str(), "value" | "presentation"));
+            let v = kids.iter().find(|k| k.name() == "value");
+            let read = match (known, v) {
+                (true, Some(v)) => {
+                    let x = value(ex, *v)?;
+                    (v.nil() || !matches!(x, Value::Undefined)).then_some(x)
+                }
+                _ => None,
+            };
+            match read {
+                Some(value) => {
+                    let text = kids
+                        .iter()
+                        .find(|k| k.name() == "presentation")
+                        .map(|p| local_string(*p))
+                        .unwrap_or_default();
+                    let mut items = node
+                        .prop_value(crate::node::AVAILABLE_VALUES)
+                        .and_then(|l| bsl_stdlib::value_list_items(&l))
+                        .unwrap_or_default();
+                    items.push((value, text, false));
+                    node.assign(
+                        crate::node::AVAILABLE_VALUES,
+                        bsl_stdlib::new_value_list(items),
+                    );
+                }
+                None => node.assign(crate::node::AVAILABLE_UNREAD, Value::Bool(true)),
+            }
+            continue;
+        }
         if name == "item" && xsi.starts_with("StructureItem") {
             let mut v = match node.prop_value(SKIPPED) {
                 Some(Value::String(s)) => s.to_string_lossy(),

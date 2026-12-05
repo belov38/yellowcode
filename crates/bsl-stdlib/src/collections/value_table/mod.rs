@@ -27,11 +27,7 @@ use crate::{
 use bsl_prim::Str;
 use bsl_vm::{Arg, CallResult, Execution, HostError, HostObject, MemberId, TypeId, Value};
 use row::{Cells, RowRecord, TableRow};
-use std::{
-    any::Any,
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{any::Any, cell::Cell, rc::Rc};
 
 pub struct ValueTable {
     state: Rc<TableState>,
@@ -39,7 +35,7 @@ pub struct ValueTable {
 struct TableState {
     columns: Rc<Columns>,
     indexes: Rc<indexes::Indexes>,
-    rows: RefCell<Vec<Rc<RowRecord>>>,
+    rows: bsl_vm::WatchedCell<Vec<Rc<RowRecord>>>,
     revision: Cell<u64>,
     next_id: Cell<u64>,
     records_bytes: Cell<u64>,
@@ -323,7 +319,7 @@ impl TableState {
             id,
             hash: creation_number(),
             member: Cell::new(true),
-            cells: RefCell::new(cells),
+            cells: bsl_vm::WatchedCell::new(cells),
             bytes: Cell::new(0),
             materialized: Cell::new(source.is_some_and(|values| !values.is_empty())),
         });
@@ -537,7 +533,7 @@ pub(super) fn ctor(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
     let state = Rc::new(TableState {
         columns,
         indexes,
-        rows: RefCell::new(Vec::new()),
+        rows: bsl_vm::WatchedCell::new(Vec::new()),
         revision: Cell::new(0),
         next_id: Cell::new(0),
         records_bytes: Cell::new(0),
@@ -571,6 +567,9 @@ impl HostObject for ValueTable {
         visit: &mut dyn bsl_vm::RetainedMemory,
     ) -> Result<bool, bsl_vm::Exception> {
         crate::collections::accounting::project(self, visit)
+    }
+    fn retained_changes_watched(&self) -> bool {
+        true
     }
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(idx("ValueTable"))

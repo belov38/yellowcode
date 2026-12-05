@@ -272,6 +272,9 @@ impl HostObject for RefObject {
         visit.work(1)?;
         Ok(true)
     }
+    fn retained_changes_watched(&self) -> bool {
+        true
+    }
     fn type_id(&self) -> TypeId {
         self.ty
     }

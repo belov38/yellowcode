@@ -26,7 +26,6 @@ ibschema = { path = "../ibschema" }
 memory-budget = { path = "../memory-budget" }
 md-model = { path = "../md-model" }
 mdschema = { path = "../mdschema" }
-onecd = { path = "../onecd", default-features = false }
 platform-catalog = { path = "../platform-catalog" }
 query = { path = "../query" }
 dcs-objects = { path = "../dcs-objects" }

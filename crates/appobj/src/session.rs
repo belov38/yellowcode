@@ -362,7 +362,44 @@ impl SessionParams {
         r?;
         match self.slot(ex, i)? {
             Some(v) => Ok(v),
-            None => Err(l5(keys::SESSION_PARAM_NOT_INITIALIZED).into()),
+            None => self.separator_default(i),
+        }
+    }
+
+    fn separator_default(&self, i: usize) -> CallResult<Value> {
+        let model = self.app.model();
+        let Some(p) = model.session_params.get(i) else {
+            return Err(l5(keys::SESSION_PARAM_NOT_INITIALIZED).into());
+        };
+        let target = bsl_prim::fold_name(&format!("SessionParameter.{}", p.name));
+        let drives = |prop: &str| {
+            model
+                .config
+                .objects
+                .iter()
+                .filter(|o| o.kind == md_model::MdKind::CommonAttribute)
+                .filter(|o| crate::recordset::text(o, "DataSeparation") == Some("Separate"))
+                .any(|o| {
+                    let name = match o.prop(prop) {
+                        Some(md_model::Value::Text(t)) => Some(t.as_str()),
+                        Some(md_model::Value::Ref(r)) => Some(r.name.as_str()),
+                        _ => None,
+                    };
+                    name.is_some_and(|t| bsl_prim::fold_name(t) == target)
+                })
+        };
+        let (value, usage) = (drives("DataSeparationValue"), drives("DataSeparationUse"));
+        if !value && !usage {
+            return Err(l5(keys::SESSION_PARAM_NOT_INITIALIZED).into());
+        }
+        match p.types.single() {
+            Some(TypeAtom::Number) if value => Ok(Value::Number(bsl_prim::Number::from_i64(0))),
+            Some(TypeAtom::Bool) if usage => Ok(Value::Bool(false)),
+            _ => Err(HostError::not_implemented(
+                "ПараметрыСеанса",
+                &format!("{}: параметр разделителя этого типа без значения", p.name),
+            )
+            .into()),
         }
     }
 

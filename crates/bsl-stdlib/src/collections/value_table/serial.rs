@@ -285,7 +285,7 @@ impl ValueTable {
             id,
             hash: creation_number(),
             member: Cell::new(true),
-            cells: RefCell::new(cells),
+            cells: bsl_vm::WatchedCell::new(cells),
             bytes: Cell::new(0),
             materialized: Cell::new(materialized),
         });

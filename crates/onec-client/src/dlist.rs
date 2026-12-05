@@ -1061,8 +1061,36 @@ pub(crate) struct FormListRows {
     pub(crate) table: i64,
     pub(crate) fields: Vec<(String, String)>,
     pub(crate) key: Option<usize>,
+    pub(crate) folder: Option<usize>,
+    pub(crate) descr: RowDescr,
+    pub(crate) roles: Roles,
+    pub(crate) depth: u32,
     pub(crate) rows: Vec<Vec<Cell>>,
     pub(crate) refs: Vec<(Uuid, String)>,
+}
+
+pub(crate) fn list_versions(body: &[u8]) -> Vec<(u32, u64)> {
+    const A: &str = "logForm/query";
+    let text = body_text(body);
+    let Ok(doc) = parse_doc(A, &text) else {
+        return Vec::new();
+    };
+    let root = doc.root_element();
+    let ids = root
+        .children()
+        .filter(|c| is(*c, NS_WS, "property"))
+        .map(|c| c.attribute("id").and_then(unsigned));
+    let Some(props) = child(root, NS_WS, "props") else {
+        return Vec::new();
+    };
+    ids.zip(props.children().filter(|c| is(*c, NS_UO, "v")))
+        .filter_map(|(id, v)| {
+            let cv = child_text(v, NS_DL, "ChangesVersion")?
+                .parse::<u64>()
+                .ok()?;
+            Some((id?, cv))
+        })
+        .collect()
 }
 
 pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows> {
@@ -1102,6 +1130,10 @@ pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows>
                 .map(|f| (f.name_ru.clone(), f.name.clone()))
                 .collect(),
             key: roles.key.as_deref().and_then(|k| descr.field(k)),
+            folder: roles.folder.as_deref().and_then(|k| descr.field(k)),
+            descr: descr.clone(),
+            roles: roles.clone(),
+            depth: 0,
             rows: parts
                 .iter()
                 .flat_map(|p| p.rows.iter().map(|r| r.cells.clone()))
@@ -1222,6 +1254,7 @@ pub enum Position {
     Top,
     At(Ref),
     Parent(Ref),
+    InGroup(Ref, u32),
     Root(Ref),
     Group(GroupKey),
     GroupAt(GroupKey, Ref),
@@ -1244,6 +1277,7 @@ pub struct DlistQuery<'a> {
     pub settings: Option<(&'a str, u64)>,
     pub period: Option<&'a TablePeriod>,
     pub refresh: bool,
+    pub choice_mode: bool,
 }
 
 fn group_xml(tag: &str, g: &GroupKey) -> String {
@@ -1324,6 +1358,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
     a.push_str(&format!(" page=\"{}\" source=\"1\"", q.page));
     match q.position {
         Position::Parent(_) => a.push_str(" level=\"0\""),
+        Position::InGroup(_, level) => a.push_str(&format!(" level=\"{level}\"")),
         Position::Group(_) | Position::GroupAt(..) => a.push_str(" showTree=\"true\" level=\"0\""),
         Position::After(After::Group(_)) => a.push_str(" showTree=\"true\" level=\"-1\""),
         Position::After(After::Record(_)) => a.push_str(" level=\"-1\""),
@@ -1336,6 +1371,9 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             a.push_str(&format!(" dataDescrDigest=\"{}\"", escape_attr(d)))
         }
         _ => a.push_str(" needDataDescr=\"true\""),
+    }
+    if q.choice_mode {
+        a.push_str(" choiceMode=\"true\"");
     }
     let (state, composer, version) = match q.settings {
         Some((s, v)) => (
@@ -1351,7 +1389,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         f.data_path
     );
     match &q.position {
-        Position::Parent(r) => b.push_str(&ref_xml("parent", r)),
+        Position::Parent(r) | Position::InGroup(r, _) => b.push_str(&ref_xml("parent", r)),
         Position::Group(g) | Position::GroupAt(g, _) => b.push_str(&group_xml("parent", g)),
         Position::After(After::Record(k)) => b.push_str(&record_xml("current", k)),
         Position::After(After::Group(g)) => b.push_str(&group_xml("current", g)),
@@ -1364,7 +1402,11 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             b.push_str(&ref_xml("checkC", r));
         }
         Position::Root(r) => b.push_str(&ref_xml("checkCP", r)),
-        Position::Top | Position::Parent(_) | Position::Group(_) | Position::After(_) => {}
+        Position::Top
+        | Position::Parent(_)
+        | Position::InGroup(..)
+        | Position::Group(_)
+        | Position::After(_) => {}
     }
     format!(
         "{REQUEST_HEAD}<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
@@ -1846,6 +1888,36 @@ impl<R: RandomSource> Session<R> {
         Ok(parse_dlist(&Self::decoded(&resp)?, &q.form.descr, types)?)
     }
 
+    pub fn form_list_enter(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+        parent: &Ref,
+        level: u32,
+        choice: bool,
+    ) -> Result<(), SessionError> {
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 22,
+            position: Position::InGroup(parent.clone(), level),
+            settings: None,
+            period: None,
+            refresh: false,
+            choice_mode: choice,
+        };
+        let portion = self.dlist(&q, &types)?;
+        run.set_list_portion(table, &portion);
+        Ok(())
+    }
+
     pub fn run_list(&mut self, q: &ListQuery) -> Result<ListView, SessionError> {
         let key = form_key(q)?;
         if let Some(t) = q.take {
@@ -1983,6 +2055,7 @@ impl<R: RandomSource> Session<R> {
             settings,
             period: period.as_ref(),
             refresh,
+            choice_mode: false,
         };
         let mut refs = form.first.refs.clone();
         let rows: Vec<Row>;

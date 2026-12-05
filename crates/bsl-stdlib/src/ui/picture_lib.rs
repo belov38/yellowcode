@@ -1,4 +1,4 @@
-use super::picture::{LibraryRef, library_picture};
+use super::picture::{LibraryBytes, LibraryRef, library_picture};
 use crate::enums::type_by_id;
 use bsl_prim::fold_name;
 use bsl_vm::{
@@ -7,8 +7,10 @@ use bsl_vm::{
 };
 use platform_catalog::{TypeIdx, catalog};
 use std::any::Any;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 const PLATFORM: u32 = 1 << 31;
 
@@ -16,7 +18,43 @@ type Entry = (String, [u8; 16]);
 
 type PlatformEntry = (String, LibraryRef);
 
-pub struct PictureNames(Arc<[Entry]>, Arc<[PlatformEntry]>);
+pub type PictureData = Arc<dyn Fn(&[u8; 16]) -> Option<(Arc<[u8]>, bool)> + Send + Sync>;
+
+pub(crate) struct LibrarySource {
+    data: PictureData,
+    done: Mutex<HashMap<[u8; 16], LibraryBytes>>,
+}
+
+impl LibrarySource {
+    pub(crate) fn bytes(&self, ex: &mut Execution, g: &[u8; 16]) -> CallResult<LibraryBytes> {
+        if let Some(b) = self.done.lock().unwrap_or_else(|e| e.into_inner()).get(g) {
+            return Ok(b.clone());
+        }
+        ex.charge(64)?;
+        let b = match (self.data)(g) {
+            None => LibraryBytes::Refused("общая картинка без файла"),
+            Some((_, true)) => LibraryBytes::Refused("прозрачный фон общей картинки"),
+            Some((raw, false)) => {
+                ex.charge(raw.len() as u64 / 64)?;
+                delivered(ex, &raw)?
+            }
+        };
+        if let LibraryBytes::Bytes(d) = &b {
+            ex.reserve(d.len() as u64)?;
+        }
+        self.done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*g, b.clone());
+        Ok(b)
+    }
+}
+
+pub struct PictureNames(
+    Arc<[Entry]>,
+    Arc<[PlatformEntry]>,
+    Option<Arc<LibrarySource>>,
+);
 
 impl PictureNames {
     pub fn new(pictures: impl IntoIterator<Item = (String, [u8; 16])>) -> PictureNames {
@@ -26,6 +64,18 @@ impl PictureNames {
                 .map(|(name, g)| (fold_name(&name), g))
                 .collect(),
             Arc::from([]),
+            None,
+        )
+    }
+
+    pub fn with_data(self, data: PictureData) -> PictureNames {
+        PictureNames(
+            self.0,
+            self.1,
+            Some(Arc::new(LibrarySource {
+                data,
+                done: Mutex::new(HashMap::new()),
+            })),
         )
     }
 
@@ -44,7 +94,7 @@ impl PictureNames {
             .cloned()
             .collect();
         platform.extend(given);
-        PictureNames(self.0, platform.into())
+        PictureNames(self.0, platform.into(), self.2)
     }
 
     pub fn with_platform_ids(
@@ -58,7 +108,7 @@ impl PictureNames {
                 platform.push((folded, LibraryRef::Id(id)));
             }
         }
-        PictureNames(self.0, platform.into())
+        PictureNames(self.0, platform.into(), self.2)
     }
 }
 
@@ -72,6 +122,7 @@ pub fn picture_library(names: &PictureNames) -> Option<Value> {
         t,
         names: names.0.clone(),
         platform: names.1.clone(),
+        data: names.2.clone(),
     })))
 }
 
@@ -79,6 +130,126 @@ struct Library {
     t: TypeIdx,
     names: Arc<[Entry]>,
     platform: Arc<[PlatformEntry]>,
+    data: Option<Arc<LibrarySource>>,
+}
+
+const MAX_VARIANT: u64 = 64 << 20;
+const MAX_MANIFEST: u64 = 1 << 20;
+
+pub(crate) fn delivered(ex: &mut Execution, raw: &[u8]) -> CallResult<LibraryBytes> {
+    if raw.starts_with(b"PK\x03\x04") {
+        return package_variant(ex, raw);
+    }
+    let png = raw.starts_with(b"\x89PNG\r\n\x1a\n");
+    let gif = raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a");
+    let ico = raw.starts_with(&[0, 0, 1, 0]);
+    let svg = raw.windows(4).take(512).any(|w| w == b"<svg");
+    Ok(if png || gif || ico || svg {
+        LibraryBytes::Bytes(Arc::from(raw))
+    } else {
+        LibraryBytes::Refused("формат файла общей картинки")
+    })
+}
+
+fn attributes(text: &str) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        let eq = rest.find('=')?;
+        let key = rest.get(..eq)?.trim();
+        let value_start = rest.get(eq + 1..)?.trim_start();
+        let quoted = value_start.strip_prefix('"')?;
+        let end = quoted.find('"')?;
+        out.push((key, quoted.get(..end)?));
+        rest = quoted.get(end + 1..)?.trim_start();
+    }
+    Some(out)
+}
+
+fn manifest_variants(manifest: &str) -> Option<Vec<Vec<(&str, &str)>>> {
+    if manifest.contains("<!--") {
+        return None;
+    }
+    let mut out = Vec::new();
+    for tag in manifest.split("<PictureVariant").skip(1) {
+        let body = tag.get(..tag.find("/>")?)?;
+        out.push(attributes(body)?);
+    }
+    Some(out)
+}
+
+fn package_variant(ex: &mut Execution, raw: &[u8]) -> CallResult<LibraryBytes> {
+    use std::io::Read;
+    let refused = |why| Ok(LibraryBytes::Refused(why));
+    let Ok(mut z) = zip::ZipArchive::new(std::io::Cursor::new(raw)) else {
+        return refused("набор вариантов общей картинки");
+    };
+    let manifest = {
+        let Ok(f) = z.by_name("manifest.xml") else {
+            return refused("набор вариантов без manifest.xml");
+        };
+        if f.size() > MAX_MANIFEST {
+            return refused("manifest.xml набора больше 1 МиБ");
+        }
+        ex.reserve(f.size().saturating_mul(2))?;
+        let mut s = String::new();
+        if f.take(MAX_MANIFEST + 1).read_to_string(&mut s).is_err() {
+            return refused("manifest.xml набора");
+        }
+        s
+    };
+    let Some(variants) = manifest_variants(&manifest) else {
+        return refused("manifest.xml набора другого вида");
+    };
+    let plain = |v: &[(&str, &str)]| {
+        v.iter()
+            .all(|(k, _)| matches!(*k, "name" | "screenDensity"))
+    };
+    let template = |v: &[(&str, &str)]| {
+        v.iter()
+            .any(|(k, val)| *k == "interfaceVariant" && *val == "version8_5")
+            && v.iter().all(|(k, _)| {
+                matches!(
+                    *k,
+                    "name" | "screenDensity" | "interfaceVariant" | "theme" | "isTemplate"
+                )
+            })
+    };
+    if variants.iter().any(|v| !plain(v) && !template(v)) {
+        return refused("набор вариантов другого вида");
+    }
+    let candidates: Vec<&str> = variants
+        .iter()
+        .filter(|v| {
+            plain(v)
+                && v.iter()
+                    .any(|(k, val)| *k == "screenDensity" && *val == "ldpi")
+        })
+        .filter_map(|v| v.iter().find(|(k, _)| *k == "name").map(|(_, n)| *n))
+        .collect();
+    let [name] = candidates[..] else {
+        return refused("набор вариантов без одного варианта ldpi");
+    };
+    if !name.to_ascii_lowercase().ends_with(".png") {
+        return refused("вариант ldpi набора не PNG");
+    }
+    let Ok(f) = z.by_name(name) else {
+        return refused("набор вариантов без файла варианта");
+    };
+    let size = f.size();
+    if size > MAX_VARIANT {
+        return refused("вариант набора больше 64 МиБ");
+    }
+    ex.charge(size / 64)?;
+    ex.reserve(size)?;
+    let mut b = Vec::new();
+    if f.take(MAX_VARIANT + 1).read_to_end(&mut b).is_err()
+        || b.len() as u64 != size
+        || !b.starts_with(b"\x89PNG\r\n\x1a\n")
+    {
+        return refused("вариант ldpi набора не PNG");
+    }
+    Ok(LibraryBytes::Bytes(Arc::from(b)))
 }
 
 impl Library {
@@ -150,7 +321,7 @@ impl HostObject for Library {
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         if m.0 & PLATFORM != 0 {
             if let Some(g) = self.platform_guid(m.0 & !PLATFORM) {
-                return Ok(library_picture(g));
+                return Ok(library_picture(g, None));
             }
             let name = self.platform_name(m.0 & !PLATFORM);
             return Err(
@@ -158,7 +329,7 @@ impl HostObject for Library {
             );
         }
         match self.names.get(m.0 as usize) {
-            Some((_, g)) => Ok(library_picture(LibraryRef::Guid(*g))),
+            Some((_, g)) => Ok(library_picture(LibraryRef::Guid(*g), self.data.clone())),
             None => Err(HostError::not_implemented(
                 &catalog().type_info(self.t).name_ru,
                 &m.0.to_string(),
