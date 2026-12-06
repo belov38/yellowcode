@@ -55,7 +55,7 @@ pub use entries::{
 pub use error::{Error, Result};
 pub use load::{
     ConfigurationInspection, KeepObject, LoadMeter, LoadOptions, LoadProfile, MeterRefusal,
-    ObjectFilter,
+    ModuleRestorer, ObjectFilter,
 };
 pub use md_model::*;
 pub use mdschema::{Codec, MdKind};

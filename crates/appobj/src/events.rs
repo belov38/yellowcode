@@ -984,6 +984,15 @@ fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResu
         if filled(ex, &value) {
             return Ok(true);
         }
+        if def.kind == crate::model::ObjKind::Task
+            && field.std != Some(crate::model::StdAttr::Description)
+        {
+            return Err(HostError::not_implemented(
+                &inst.type_name(),
+                &format!("ПроверитьЗаполнение: незаполненный реквизит задачи {path}"),
+            )
+            .into());
+        }
         let name = shown(app, &field.synonym, &field.name);
         let text = errors::render(keys::VALUE_NOT_FILLED, &[name.as_str()], ex.lang());
         message(ex, text, field.name.clone());

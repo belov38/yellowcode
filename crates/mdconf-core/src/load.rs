@@ -40,6 +40,11 @@ pub trait LoadMeter: Send + Sync {
     }
 }
 
+pub trait ModuleRestorer: Send + Sync + std::fmt::Debug {
+    fn restore(&self, owner: &str, kind: crate::model::ModuleKind, image: &[u8])
+    -> Option<Vec<u8>>;
+}
+
 #[derive(Clone)]
 pub struct ObjectFilter {
     pub index_kinds: Option<Vec<MdKind>>,
@@ -65,6 +70,7 @@ pub struct LoadOptions {
     pub extra_stages: Stages,
     pub meter: Option<std::sync::Arc<dyn LoadMeter>>,
     pub objects: Option<ObjectFilter>,
+    pub restore_modules: Option<std::sync::Arc<dyn ModuleRestorer>>,
 }
 
 impl std::fmt::Debug for LoadOptions {
@@ -76,6 +82,10 @@ impl std::fmt::Debug for LoadOptions {
             .field("extra_stages", &self.extra_stages)
             .field("meter", &self.meter.as_ref().map(|_| "LoadMeter"))
             .field("objects", &self.objects)
+            .field(
+                "restore_modules",
+                &self.restore_modules.as_ref().map(|_| "ModuleRestorer"),
+            )
             .finish()
     }
 }
@@ -89,6 +99,7 @@ impl Default for LoadOptions {
             extra_stages: Stages::NONE,
             meter: None,
             objects: None,
+            restore_modules: None,
         }
     }
 }

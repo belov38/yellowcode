@@ -1,5 +1,5 @@
 use super::job::{Job, TYPE, Values};
-use super::store::{EMPTY_PARAMETERS, JobRow, column};
+use super::store::{JobRow, column};
 use super::{Read, read_rows, refusal};
 use crate::Application;
 use crate::session::call_ctx;
@@ -21,17 +21,38 @@ fn refuse(what: &str) -> CallError {
     refusal(TYPE, what).into()
 }
 
-fn transaction(ex: &mut Execution, member: &str) -> CallResult<Rc<CallTxn>> {
+fn transaction(
+    ex: &mut Execution,
+    member: &str,
+    plain_use: bool,
+) -> CallResult<(Rc<CallTxn>, bool)> {
     if !call_ctx(ex).is_some_and(|c| c.sess.user().no_users) {
         return Err(refuse(&format!("{member}: сеанс с пользователями")));
     }
     match CallTxn::of_call(ex) {
         Some(txn) if txn.innermost_explicit() => {
             txn.check().map_err(|e| e.call_error(ex))?;
-            Ok(txn)
+            Ok((txn, false))
+        }
+        Some(txn) if plain_use && !txn.active() => {
+            txn.check().map_err(|e| e.call_error(ex))?;
+            Ok((txn, true))
         }
         _ => Err(refuse(&format!("{member}: вне транзакции"))),
     }
+}
+
+fn plain_use(job: &Job) -> bool {
+    let e = job.edit.borrow();
+    job.stored().is_some_and(|r| r.predefined)
+        && e.user_name.is_none()
+        && e.description.is_none()
+        && e.key.is_none()
+        && e.restart_count.is_none()
+        && e.restart_period.is_none()
+        && e.schedule.is_none()
+        && !e.parameters_empty
+        && !job.parameters_assigned()
 }
 
 fn rows(ex: &mut Execution, app: &Arc<Application>, member: &str) -> CallResult<Vec<JobRow>> {
@@ -46,8 +67,14 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
     if job.deleted.get() {
         return Err(refuse("Записать после Удалить: не наблюдалось"));
     }
-    let txn = transaction(ex, MEMBER)?;
+    let plain = plain_use(job);
+    let (txn, own) = transaction(ex, MEMBER, plain)?;
     let app = job.app.clone();
+    if own && app.options().read_only_scope.is_some() {
+        return Err(refuse(
+            "Записать: приложение только для чтения (read_scope)",
+        ));
+    }
     let values = job.values()?;
     let now = now(ex)?;
     let all = rows(ex, &app, MEMBER)?;
@@ -106,15 +133,26 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
             (table, None, row)
         }
     };
+    if own {
+        txn.begin();
+    }
     let written = txn.with_write(&*app, |w| match handle {
         Some(h) => w.update(table, h, &row),
         None => w.insert(table, &row).map(|_| ()),
     });
     if let Err(e) = written {
-        txn.poison();
+        if own {
+            let _ = txn.rollback(&*app);
+        } else {
+            txn.poison();
+        }
         return Err(e.call_error(ex));
     }
-    txn.refuse_commit(COMMIT.to_string());
+    if own {
+        txn.commit(&*app).map_err(|e| e.call_error(ex))?;
+    } else if !plain {
+        txn.refuse_commit(COMMIT.to_string());
+    }
     let id = job.id();
     let fresh = rows(ex, &app, MEMBER)?
         .into_iter()
@@ -133,7 +171,7 @@ pub(crate) fn delete(ex: &mut Execution, job: &Job) -> CallResult<()> {
     let Some(r) = job.stored() else {
         return Err(refuse("Удалить: новое задание не записано"));
     };
-    let txn = transaction(ex, MEMBER)?;
+    let (txn, _) = transaction(ex, MEMBER, false)?;
     if r.predefined {
         return Err(predefined_deletion(&job.values()?.description));
     }
@@ -234,7 +272,7 @@ fn fill(
         number(restart_period)
     })?;
     set(ti, &mut fields, f::PARAMETERS, |old| {
-        bytes_like(old, EMPTY_PARAMETERS.to_vec())
+        bytes_like(old, v.parameters.clone())
     })?;
     set(ti, &mut fields, f::ACTIVATION_CONDITION, |old| {
         bytes_like(old, container)

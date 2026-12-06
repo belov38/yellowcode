@@ -9,6 +9,7 @@ pub mod grep;
 pub mod metadata;
 pub mod module;
 pub mod modules;
+pub mod restored;
 pub mod scope;
 pub mod template;
 

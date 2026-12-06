@@ -21,6 +21,7 @@ pub(crate) struct Point {
 pub(crate) struct Computed {
     pub charts: Vec<Vec<Point>>,
     pub details: Value,
+    pub records: Option<crate::records::Computed>,
 }
 
 pub(crate) struct Processor {
@@ -78,11 +79,12 @@ impl HostObject for Processor {
         let Some(t) = template_of(&template) else {
             return Err(bsl_stdlib::bind::type_mismatch(1).into());
         };
-        if let Some(a) = args.get(1).filter(|a| !matches!(a, Arg::Omitted)) {
-            let v = bsl_stdlib::bind::arg_value(ex, Some(a))?;
-            if !matches!(v, Value::Undefined) {
-                return Err(refuse(PROCESSOR, "Инициализировать: внешние наборы данных"));
-            }
+        let external = match args.get(1).filter(|a| !matches!(a, Arg::Omitted)) {
+            Some(a) => bsl_stdlib::bind::arg_value(ex, Some(a))?,
+            None => Value::Undefined,
+        };
+        if t.plan.records.is_none() && !matches!(external, Value::Undefined) {
+            return Err(refuse(PROCESSOR, "Инициализировать: внешние наборы данных"));
         }
         let details = match args.get(2).filter(|a| !matches!(a, Arg::Omitted)) {
             Some(a) => bsl_stdlib::bind::arg_value(ex, Some(a))?,
@@ -97,8 +99,33 @@ impl HostObject for Processor {
             return Ok(Value::Undefined);
         }
         *self.vc.borrow_mut() = None;
+        if let Some(plan) = &t.plan.records {
+            if matches!(external, Value::Undefined) {
+                return Err(refuse(
+                    PROCESSOR,
+                    "Инициализировать: наборы-объекты без внешних наборов",
+                ));
+            }
+            let records = crate::records::compute(ex, plan, &external)?;
+            *self.state.borrow_mut() = Some((
+                template.clone(),
+                Rc::new(Computed {
+                    charts: Vec::new(),
+                    details,
+                    records: Some(records),
+                }),
+            ));
+            return Ok(Value::Undefined);
+        }
         let charts = compute(ex, &t.plan)?;
-        *self.state.borrow_mut() = Some((template.clone(), Rc::new(Computed { charts, details })));
+        *self.state.borrow_mut() = Some((
+            template.clone(),
+            Rc::new(Computed {
+                charts,
+                details,
+                records: None,
+            }),
+        ));
         Ok(Value::Undefined)
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {

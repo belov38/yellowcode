@@ -889,6 +889,29 @@ pub(crate) fn any_set_changed(inst: &ObjectInstance) -> CallResult<bool> {
     }))
 }
 
+pub(crate) fn movements_modified(movements: &Value) -> Option<bool> {
+    let m = movements
+        .as_object()?
+        .as_any()
+        .downcast_ref::<super::Movements>()?;
+    let mut modified = false;
+    for v in m.sets.borrow().iter().flatten() {
+        modified |= if let Some(s) = set_of(v) {
+            s.state.modified.get()
+        } else if let Some(s) = super::acc::of(v) {
+            s.modified()
+        } else {
+            v.as_object()?
+                .as_any()
+                .downcast_ref::<crate::recordset::RecordSet>()?
+                .core
+                .modified
+                .get()
+        };
+    }
+    Some(modified)
+}
+
 fn set_of(v: &Value) -> Option<&AccumSet> {
     v.as_object()?.as_any().downcast_ref::<AccumSet>()
 }

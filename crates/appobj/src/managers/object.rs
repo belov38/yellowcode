@@ -506,6 +506,57 @@ impl HostObject for ObjMgr {
                     usize::try_from(n.trunc_to_i64_saturating()).map_err(|_| Self::off_bound())?;
                 enums::value_at(&self.app, self.obj, i)?.ok_or_else(|| Self::off_bound().into())
             }
+            "ПолучитьИнициализациюПредопределенныхДанных"
+                if matches!(
+                    self.kind(),
+                    ObjKind::Catalog | ObjKind::ChartOfCharacteristicTypes
+                ) =>
+            {
+                if !matches!(arg_value(ex, args, 0)?, Value::Undefined) {
+                    return Err(HostError::not_implemented(
+                        &self.type_name(),
+                        &format!("{ru}: область"),
+                    )
+                    .into());
+                }
+                Ok(Value::Bool(self.has_predefined()))
+            }
+            "УстановитьИнициализациюПредопределенныхДанных"
+                if matches!(
+                    self.kind(),
+                    ObjKind::Catalog | ObjKind::ChartOfCharacteristicTypes
+                ) =>
+            {
+                let flag = arg_value(ex, args, 0)?;
+                if !matches!(flag, Value::Undefined | Value::Bool(true)) {
+                    return Err(HostError::not_implemented(
+                        &self.type_name(),
+                        &format!("{ru}: значение"),
+                    )
+                    .into());
+                }
+                if !matches!(arg_value(ex, args, 1)?, Value::Undefined) {
+                    return Err(HostError::not_implemented(
+                        &self.type_name(),
+                        &format!("{ru}: область"),
+                    )
+                    .into());
+                }
+                if !self.has_predefined() {
+                    return Ok(Value::Undefined);
+                }
+                match CallTxn::of_call(ex).filter(|t| t.depth() > 0) {
+                    Some(txn) => {
+                        txn.refuse_commit(format!("{ru}: файл predefined.dat"));
+                        Ok(Value::Undefined)
+                    }
+                    None => Err(HostError::not_implemented(
+                        &self.type_name(),
+                        &format!("{ru}: вне транзакции"),
+                    )
+                    .into()),
+                }
+            }
             "ПолучитьОбновлениеПредопределенныхДанных" if self.has_predefined() =>
             {
                 let mode = self.app.predefined().update_mode(&self.app, self.obj)?;

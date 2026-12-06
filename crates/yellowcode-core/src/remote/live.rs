@@ -24,6 +24,7 @@ pub struct LiveForms {
     owners: Vec<FormOwner>,
     closed: Vec<usize>,
     for_choice: Vec<usize>,
+    deferred: Vec<onec_client::FormRun>,
 }
 
 impl LiveForms {
@@ -55,6 +56,7 @@ impl LiveForms {
             owners: Vec::new(),
             closed: Vec::new(),
             for_choice: Vec::new(),
+            deferred: Vec::new(),
         }
     }
 
@@ -181,12 +183,40 @@ impl LiveForms {
         };
         let mut state = std::mem::take(&mut self.state);
         state.keep_opened = true;
+        state.closed_by_code = false;
         let r = self.with_live(k, |s, l| command_live(s, l, name, &opts, &mut state));
         state.keep_opened = false;
+        let closed_by_code = std::mem::take(&mut state.closed_by_code);
         self.adopt(&mut state, &opts, Some(k));
         self.state = state;
         r?;
-        self.deliver_choice(k)
+        let r = self.deliver_choice(k);
+        if closed_by_code {
+            self.closed_by_code(k);
+        }
+        r
+    }
+
+    fn closed_by_code(&mut self, k: usize) {
+        self.left.retain(|x| *x != k);
+        let Some(live) = self.forms.get_mut(k).and_then(Option::take) else {
+            return;
+        };
+        self.deferred.push(live.run);
+        self.closed.push(k);
+    }
+
+    pub fn click(&mut self, k: usize, item: &str, name: &str) -> Result<(), String> {
+        if let Some(run) = self
+            .forms
+            .get_mut(k)
+            .and_then(Option::as_mut)
+            .map(|l| &mut l.run)
+            && let Some(id) = run.clicked_current(item)
+        {
+            run.current_mut().item = Some(id);
+        }
+        self.command(k, name)
     }
 
     pub fn start_choice(&mut self, k: usize, item: &str) -> Result<Opened, String> {
@@ -350,6 +380,49 @@ impl LiveForms {
     }
 
     pub fn change(&mut self, k: usize, item: &str, change: &FieldChange) -> Result<(), String> {
+        if matches!(change, FieldChange::Toggle | FieldChange::Text(_))
+            && let Some(run) = self
+                .forms
+                .get_mut(k)
+                .and_then(Option::as_mut)
+                .map(|l| &mut l.run)
+            && let Some((id, pages)) = run.changed_current(item)
+        {
+            for (group, page) in &pages {
+                if run.current().page(*group) == Some(page.as_str()) {
+                    continue;
+                }
+                let name = run.item(*group).map(|g| g.name.clone()).unwrap_or_default();
+                if run.view().handlers.iter().any(|h| {
+                    h.item.as_deref() == Some(name.as_str())
+                        && h.event_en == Some("OnCurrentPageChange")
+                }) {
+                    return Err(format!(
+                        "the change of {item} shows the page {page} of {name}, which has ПриСменеСтраницы (not implemented)"
+                    ));
+                }
+            }
+            if let FieldChange::Text(text) = change
+                && let Some(path) = run.find_item(item).and_then(|i| i.data_path.clone())
+                && matches!(
+                    run.typed(&onec_client::Assign {
+                        name: path,
+                        input: onec_client::Input::Text(text.clone()),
+                    }),
+                    Ok((_, onec_client::Value::String(_)))
+                )
+            {
+                run.set_typed_text(id, text);
+            }
+            let cur = run.current_mut();
+            cur.item = Some(id);
+            for (group, page) in pages {
+                match cur.pages.iter_mut().find(|(g, _)| *g == group) {
+                    Some(x) => x.1 = page,
+                    None => cur.pages.push((group, page)),
+                }
+            }
+        }
         let opts = ClientOptions {
             answers: self.opts.answers.clone(),
             in_form: Vec::new(),
@@ -496,6 +569,18 @@ impl LiveForms {
         self.with_live(k, reread_live)
     }
 
+    pub fn table_rows(&self, k: usize, table: &str) -> Option<usize> {
+        let run = &self.forms.get(k)?.as_ref()?.run;
+        let item = run.find_item(table).filter(|i| i.tag == "table")?;
+        if let Some(rows) = run.list_rows(item.id) {
+            return Some(rows.len());
+        }
+        match run.value_of(item.data_path.as_deref()?)? {
+            onec_client::Value::ValueList(l) => Some(l.items().len()),
+            _ => None,
+        }
+    }
+
     pub fn view(&self, k: usize) -> Option<FormView> {
         self.forms.get(k)?.as_ref().map(|l| {
             let mut v = l.run.snapshot_with(&l.pending);
@@ -541,8 +626,19 @@ impl LiveForms {
         let Some(live) = self.forms.get_mut(k).and_then(Option::take) else {
             return;
         };
+        let mut runs = std::mem::take(&mut self.deferred);
+        runs.push(live.run);
         if let Some(s) = self.session.as_mut() {
-            let _ = s.form_close(live.run);
+            let _ = s.forms_close_at_once(runs);
+        }
+    }
+}
+
+impl Drop for LiveForms {
+    fn drop(&mut self) {
+        let runs = std::mem::take(&mut self.deferred);
+        if let (false, Some(s)) = (runs.is_empty(), self.session.as_mut()) {
+            let _ = s.forms_close_at_once(runs);
         }
     }
 }

@@ -155,7 +155,7 @@ impl Lazy {
                 number: self.seances.max(1) + 4,
                 app: AppKind::ThinClient,
                 computer: "replica".into(),
-                started_at: bsl_prim::BslDate::EMPTY,
+                started_at: self.env.now_utc(),
             };
             let state = app
                 .start_session(&mut ex, start, &mut appobj::NoHooks)

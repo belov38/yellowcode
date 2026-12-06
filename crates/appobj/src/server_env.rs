@@ -28,6 +28,41 @@ fn platform_type_of(os: &str, arch: &str) -> &'static str {
 
 const LOCALE_CODES: &str = include_str!("server_env_locales.txt");
 
+const LOCALE_NAMES_RU: &str = include_str!("server_env_locale_names.txt");
+
+fn locale_code_presentation(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    const WHAT: &str = "ПредставлениеКодаЛокализации";
+    let refuse = |what: &str| HostError::not_implemented("Глобальный контекст", what);
+    let language = ex.env().locale().split('_').next().unwrap_or_default();
+    if !language.eq_ignore_ascii_case("ru") {
+        return Err(refuse("ПредставлениеКодаЛокализации (язык сеанса не русский)").into());
+    }
+    let v = crate::meta::arg_value(ex, args, 0)?;
+    if let Value::String(s) = &v {
+        let code = s.to_string_lossy();
+        if let Some(name) = LOCALE_CODES
+            .lines()
+            .zip(LOCALE_NAMES_RU.lines())
+            .find_map(|(c, n)| c.eq_ignore_ascii_case(&code).then_some(n))
+        {
+            return Ok(Value::from(name));
+        }
+    } else if !matches!(
+        v,
+        Value::Undefined | Value::Null | Value::Number(_) | Value::Bool(_) | Value::Date(_)
+    ) {
+        return Err(refuse(&format!("{WHAT}: значение другого типа")).into());
+    }
+    let text = bsl_stdlib::present::present(ex, &v)?.to_string_lossy();
+    let (ru, en) = ("Ошибочное имя локализации", "Incorrect localization name");
+    Err(if text.is_empty() {
+        HostError::text(ru, en)
+    } else {
+        HostError::text(&format!("{ru} '{text}'"), &format!("{en} '{text}'"))
+    }
+    .into())
+}
+
 pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
     reg.global_fn(
         "ПолучитьРазделительПути",
@@ -77,6 +112,11 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
             let codes: Vec<Value> = LOCALE_CODES.lines().map(Value::from).collect();
             Ok(bsl_stdlib::new_array(codes))
         }),
+    );
+    reg.global_fn(
+        "ПредставлениеКодаЛокализации",
+        "LocaleCodePresentation",
+        Arc::new(locale_code_presentation),
     );
     register_com_object(reg, &app.options().machine.com_classes);
     let computer = app.options().computer_name.clone();

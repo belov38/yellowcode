@@ -1,6 +1,4 @@
-use crate::config::{
-    MeteredConfigSource, OpenLease, load_configuration_profile, present_service_tables,
-};
+use crate::config::{MeteredConfigSource, OpenLease, present_service_tables};
 use crate::create::{CreateOptions, create_empty};
 use crate::error::{Error, Result};
 use crate::maybe_charged::MaybeCharged;
@@ -76,6 +74,7 @@ pub struct OpenOptions {
     pub schema_check: SchemaCheck,
     pub load_profile: LoadProfile,
     pub warn_write: Option<WarnWrite>,
+    pub restore_modules: Option<Arc<dyn mdconf::ModuleRestorer>>,
 }
 
 impl Default for OpenOptions {
@@ -96,6 +95,7 @@ impl OpenOptions {
             schema_check: SchemaCheck::Strict,
             load_profile: LoadProfile::Full,
             warn_write: None,
+            restore_modules: None,
         }
     }
 }
@@ -445,7 +445,12 @@ impl Infobase {
             write_refusal = Some("raw mode".to_string());
             (StorageMap::from_schema(schema)?, None)
         } else {
-            match load_configuration_profile(&raw, "CONFIG", opts.load_profile)? {
+            match crate::config::load_configuration_restoring(
+                &raw,
+                "CONFIG",
+                opts.load_profile,
+                opts.restore_modules.clone(),
+            )? {
                 None => (StorageMap::from_schema(schema)?, None),
                 Some(cfg) => {
                     let warn = opts.schema_check == SchemaCheck::Warn;

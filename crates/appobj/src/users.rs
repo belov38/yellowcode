@@ -325,6 +325,62 @@ impl Flags {
     }
 }
 
+fn default_property(ex: &mut Execution, ru: &str, en: &str) -> Option<CallResult<Value>> {
+    let enum_value = |t: &str, v: &str| {
+        Some(
+            bsl_stdlib::api::system_enum_value(t, v)
+                .ok_or_else(|| HostError::not_implemented(USER, &format!("{ru}: {t}.{v}")).into()),
+        )
+    };
+    match en {
+        "Email" | "PasswordPolicyName" | "AssignmentRuleKey" | "StoredPasswordValue" => {
+            Some(Ok(Value::from("")))
+        }
+        "StandardAuthentication" | "ShowInList" | "CannotRecoveryPassword" => {
+            Some(Ok(Value::Bool(true)))
+        }
+        "OpenIDAuthentication"
+        | "OpenIDConnectAuthentication"
+        | "QRCodeAuthentication"
+        | "OSAuthentication"
+        | "AccessTokenAuthentication"
+        | "EmailAuthentication"
+        | "CannotChangePassword"
+        | "PasswordDoesNotSatisfyRequirements"
+        | "PasswordIsSet" => Some(Ok(Value::Bool(false))),
+        "PasswordSettingDate" => Some(Ok(Value::Date(bsl_prim::BslDate::EMPTY))),
+        "DefaultInterface" | "Language" => Some(Ok(Value::Undefined)),
+        "WritablePasswordSettingDate" => Some(Err(HostError::key("bsl:IDS_RTE_PROP_NONREADABLE")
+            .with_arg(ru)
+            .raw()
+            .into())),
+        "UnsafeOperationProtection" => Some(
+            ex.construct_by_name("ОписаниеЗащитыОтОпасныхДействий", &mut [])
+                .map_err(Into::into),
+        ),
+        "UserMatchingKeys" => Some(
+            ex.construct_by_name("Соответствие", &mut [])
+                .map_err(Into::into),
+        ),
+        "SecondAuthenticationFactorSettings" => {
+            Some(ex.construct_by_name("Массив", &mut []).map_err(Into::into))
+        }
+        "DataSeparation" => Some(
+            ex.construct_by_name("Структура", &mut [])
+                .map_err(Into::into),
+        ),
+        "SecondAuthenticationFactorSettingsProcessing" => enum_value(
+            "ТипОбработкиНастроекВторогоФактораАутентификации",
+            "НеИспользовать",
+        ),
+        "RunMode" => enum_value("РежимЗапускаКлиентскогоПриложения", "Авто"),
+        "PasswordHashAlgorithmType" => {
+            enum_value("ТипАлгоритмаХешированияПаролейПользователей", "SHA1")
+        }
+        _ => None,
+    }
+}
+
 struct InfoBaseUser {
     types: Types,
     app: Option<Arc<Application>>,
@@ -428,17 +484,28 @@ impl HostObject for InfoBaseUser {
             None => Err(crate::meta::no_field(&name).into()),
         }
     }
-    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let Some((false, ru, en)) = member_name(catalog(), self.types.user, m) else {
             return Err(internal("unknown property of an infobase user").into());
         };
         if let Some(items) = &self.created {
             return match en {
                 "Roles" => self.created_roles(items),
-                _ => Err(
-                    HostError::not_implemented(USER, &format!("{ru}: новый пользователь")).into(),
-                ),
+                "Name" | "FullName" | "OSUser" => Ok(Value::from("")),
+                "UUID" => Ok(bsl_stdlib::values::new_uuid([0; 16])),
+                _ => default_property(ex, ru, en).unwrap_or_else(|| {
+                    Err(
+                        HostError::not_implemented(USER, &format!("{ru}: новый пользователь"))
+                            .into(),
+                    )
+                }),
             };
+        }
+        if self.user.no_users
+            && self.app.is_some()
+            && let Some(v) = default_property(ex, ru, en)
+        {
+            return v;
         }
         match en {
             "Name" => Ok(Value::from(self.user.name.as_str())),
@@ -468,7 +535,9 @@ impl HostObject for InfoBaseUser {
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
         if self.created.is_some() {
-            return Err(HostError::not_implemented(USER, "Строка: новый пользователь").into());
+            return Ok(Some(bsl_prim::Str::from(
+                "Пользователь ИБ не идентифицирован",
+            )));
         }
         Ok(Some(bsl_prim::Str::from(if self.user.no_users {
             ""

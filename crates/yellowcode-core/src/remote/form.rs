@@ -1067,7 +1067,9 @@ fn client_failure(c: &ClientRun) -> Option<String> {
     };
     let h = printable(&c.handler);
     match &c.outcome {
-        ClientOutcome::Failed { text, module, line } => Some(format!(
+        ClientOutcome::Failed {
+            text, module, line, ..
+        } => Some(format!(
             "the client handler {h} of {of} failed: {}{}",
             printable(text),
             at_text(Some(module), Some(*line))
@@ -1231,7 +1233,9 @@ pub(super) fn client_lines(c: &ClientRun, v: &FormView, pres: Option<&Shown>, l:
     );
     l.push(match &c.outcome {
         ClientOutcome::Done => "client: done".to_string(),
-        ClientOutcome::Failed { text, module, line } => format!(
+        ClientOutcome::Failed {
+            text, module, line, ..
+        } => format!(
             "client failed: {}{}",
             printable(text),
             at_text(Some(module), Some(*line))
@@ -1286,6 +1290,7 @@ fn call_lines(c: &Called, pres: Option<&Shown>, l: &mut Vec<String>) {
                 reason,
                 text,
                 changed,
+                ..
             } => {
                 l.push(format!(
                     "failed: {}{}",
@@ -1498,7 +1503,9 @@ pub(super) fn client_json(c: &ClientRun) -> Json {
         .collect();
     let outcome = match &c.outcome {
         ClientOutcome::Done => json!("done"),
-        ClientOutcome::Failed { text, module, line } => {
+        ClientOutcome::Failed {
+            text, module, line, ..
+        } => {
             json!({ "failed": { "text": text, "module": module, "line": line } })
         }
         ClientOutcome::Refused { text, module, line } => {
@@ -1554,6 +1561,7 @@ fn call_json(c: &Called) -> Json {
             reason,
             text,
             changed,
+            ..
         } => {
             put(&mut j, "failed", json!({ "reason": reason, "text": text }));
             put(

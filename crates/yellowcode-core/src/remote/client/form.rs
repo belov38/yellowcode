@@ -258,7 +258,7 @@ impl HostObject for FormObject {
             }
             AttrValue::Period(_) => server_value(t, None, "СтандартныйПериод"),
             AttrValue::Rows { .. } => server_value(t, None, "ДанныеФормыКоллекция"),
-            AttrValue::Sheet => server_value(t, None, "ТабличныйДокумент"),
+            AttrValue::Sheet => super::sheet::sheet_value(&self.bridge, self.form, m.0 as usize, t),
             AttrValue::Other(raw) if super::planner::is_planner_field(&field) => {
                 let earlier = super::planner::kept_raw(ex, &bridge, self.form, m.0 as usize);
                 let raw = earlier.clone().unwrap_or(raw);

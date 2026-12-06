@@ -202,6 +202,8 @@ pub struct Current {
     pub item: Option<i64>,
     pub pages: Vec<(i64, String)>,
     pub tables: Vec<TableCurrent>,
+    pub areas: Vec<(i64, String)>,
+    pub texts: Vec<(i64, String)>,
 }
 
 impl Current {
@@ -244,6 +246,8 @@ enum Part {
         inner: String,
     },
     G(i64),
+    F(i64),
+    Text(i64),
     T {
         id: i64,
         attrs: Vec<(String, String)>,
@@ -313,6 +317,41 @@ impl Dd {
                             .map(raw_of)
                             .collect(),
                     });
+                }
+                "f" if c.attributes().count() == 1
+                    && c.children().filter(|x| x.is_element()).count() == 1
+                    && c.children()
+                        .find(|x| x.is_element())
+                        .is_some_and(|x| local(&x) == "msa") =>
+                {
+                    match (
+                        id_of(c, "id"),
+                        c.children().find(|x| x.is_element()).and_then(|x| x.text()),
+                    ) {
+                        (Some(id), Some(msa)) => {
+                            current.areas.push((id, msa.to_string()));
+                            parts.push(Part::F(id));
+                        }
+                        _ => parts.push(Part::Raw(raw_of(c))),
+                    }
+                }
+                "f" if c.attributes().count() == 1
+                    && c.children().filter(|x| x.is_element()).count() == 1
+                    && c.children()
+                        .find(|x| x.is_element())
+                        .is_some_and(|x| local(&x) == "tfs") =>
+                {
+                    let text = c
+                        .children()
+                        .find(|x| x.is_element())
+                        .map(|x| x.text().unwrap_or("").to_string());
+                    match (id_of(c, "id"), text) {
+                        (Some(id), Some(text)) => {
+                            current.texts.push((id, text));
+                            parts.push(Part::Text(id));
+                        }
+                        _ => parts.push(Part::Raw(raw_of(c))),
+                    }
                 }
                 "g" => match (id_of(c, "id"), c.attribute("cp")) {
                     (Some(id), Some(cp)) => {
@@ -410,18 +449,47 @@ impl Dd {
             .filter(|(g, _)| !self.parts.contains(&Part::G(*g)))
             .collect();
         let page = |(g, cp): &(i64, String)| format!("<g id=\"{g}\" cp=\"{}\"/>", escape_attr(cp));
+        let area = |(id, msa): &(i64, String)| {
+            format!("<f id=\"{id}\"><msa>{}</msa></f>", escape_text(msa))
+        };
+        let new_areas: Vec<&(i64, String)> = cur
+            .areas
+            .iter()
+            .filter(|(id, _)| !self.parts.contains(&Part::F(*id)))
+            .collect();
+        let text =
+            |(id, t): &(i64, String)| format!("<f id=\"{id}\"><tfs>{}</tfs></f>", escape_text(t));
+        let new_texts: Vec<&(i64, String)> = cur
+            .texts
+            .iter()
+            .filter(|(id, _)| !self.parts.contains(&Part::Text(*id)))
+            .collect();
         if !has_m {
             if cur.item.is_some() {
                 out.push_str(&m(&[], ""));
             }
+            out.extend(new_texts.iter().map(|x| text(x)));
             out.extend(new_pages.iter().map(|p| page(p)));
+            out.extend(new_areas.iter().map(|a| area(a)));
         }
         for p in &self.parts {
             match p {
                 Part::Raw(r) => out.push_str(r),
                 Part::M { attrs, inner } => {
                     out.push_str(&m(attrs, inner));
+                    out.extend(new_texts.iter().map(|x| text(x)));
                     out.extend(new_pages.iter().map(|p| page(p)));
+                    out.extend(new_areas.iter().map(|a| area(a)));
+                }
+                Part::F(f) => {
+                    if let Some(x) = cur.areas.iter().find(|(id, _)| id == f) {
+                        out.push_str(&area(x));
+                    }
+                }
+                Part::Text(f) => {
+                    if let Some(x) = cur.texts.iter().find(|(id, _)| id == f) {
+                        out.push_str(&text(x));
+                    }
                 }
                 Part::G(g) => {
                     if let Some(x) = cur.pages.iter().find(|(id, _)| id == g) {
@@ -686,6 +754,37 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     })
 }
 
+pub fn command_bar_alone(items: &[FormItem], layout: Option<&super::FormLayout>) -> Option<i64> {
+    let bar = items.iter().find(|i| {
+        i.tag == "autoCommandBar"
+            && i.parent.is_none()
+            && i.visible
+            && i.enabled
+            && !i.placed_nowhere
+    })?;
+    let parent = |id: i64| items.iter().find(|i| i.id == id).and_then(|i| i.parent);
+    let in_bar = |id: i64| {
+        let mut up = parent(id);
+        while let Some(p) = up {
+            if p == bar.id {
+                return true;
+            }
+            up = parent(p);
+        }
+        false
+    };
+    let shown: Vec<&FormItem> = items
+        .iter()
+        .filter(|i| {
+            let laid_out = i.created
+                || !matches!(i.tag.as_str(), "field" | "searchControlRef")
+                || layout.is_none_or(|l| l.shows(&i.name));
+            i.visible && laid_out && !i.predefined && i.id != bar.id
+        })
+        .collect();
+    (!shown.is_empty() && shown.iter().all(|i| in_bar(i.id))).then_some(bar.id)
+}
+
 impl Items {
     pub(super) fn choice_mode(&self, id: i64) -> bool {
         self.choice_tables.contains(&id)
@@ -752,6 +851,48 @@ impl Items {
 
     pub(super) fn by_name(&self, name: &str) -> Option<&FormItem> {
         self.list.iter().find(|i| same_name(&i.name, name))
+    }
+
+    fn clicked_current(&self, name: &str) -> Option<i64> {
+        let it = self.by_name(name)?;
+        if it.tag != "button" || it.kind.as_deref() != Some("UsualButton") {
+            return None;
+        }
+        let mut at = Some(it);
+        for _ in 0..=self.list.len() {
+            let Some(i) = at else {
+                return Some(it.id);
+            };
+            if !i.visible || !i.enabled {
+                return None;
+            }
+            at = i.parent.and_then(|p| self.get(p));
+        }
+        None
+    }
+
+    fn changed_current(&self, name: &str) -> Option<(i64, Vec<(i64, String)>)> {
+        let it = self.by_name(name)?;
+        if it.tag != "field" {
+            return None;
+        }
+        let mut pages = Vec::new();
+        let mut at = Some(it);
+        for _ in 0..=self.list.len() {
+            let Some(i) = at else {
+                return Some((it.id, pages));
+            };
+            if !i.visible || !i.enabled {
+                return None;
+            }
+            if i.kind.as_deref() == Some("Page")
+                && let Some(group) = i.parent
+            {
+                pages.push((group, i.name.clone()));
+            }
+            at = i.parent.and_then(|p| self.get(p));
+        }
+        None
     }
 
     fn name(&self, id: Option<i64>) -> Option<String> {
@@ -995,6 +1136,14 @@ impl FormRun {
         self.items.as_ref()?.by_name(name)
     }
 
+    pub fn clicked_current(&self, name: &str) -> Option<i64> {
+        self.items.as_ref()?.clicked_current(name)
+    }
+
+    pub fn changed_current(&self, name: &str) -> Option<(i64, Vec<(i64, String)>)> {
+        self.items.as_ref()?.changed_current(name)
+    }
+
     pub fn set_item(&mut self, id: i64, p: ItemProp, v: PropValue) -> Result<bool, String> {
         let items = self
             .items
@@ -1013,6 +1162,87 @@ impl FormRun {
 
     pub fn current_mut(&mut self) -> &mut Current {
         &mut self.st.dd.get_or_insert_with(Dd::default).current
+    }
+
+    pub fn sheet_attribute(&self, name: &str) -> Option<usize> {
+        let at = self
+            .st
+            .attrs
+            .iter()
+            .position(|a| crate::write::same_name(a.attribute.field.display_name(), name))?;
+        self.st
+            .sheet_areas
+            .iter()
+            .any(|(p, _)| *p == at)
+            .then_some(at)
+    }
+
+    pub fn sheet_area(&self, attr: usize, name: &str) -> Result<(String, [u32; 4]), String> {
+        let attr_name = self
+            .st
+            .attrs
+            .get(attr)
+            .map(|a| a.attribute.field.display_name().to_string())
+            .unwrap_or_default();
+        let areas = self
+            .st
+            .sheet_areas
+            .iter()
+            .find(|(p, _)| *p == attr)
+            .map(|(_, a)| a)
+            .ok_or_else(|| {
+                format!("{attr_name}: the named areas of the document are not known after an earlier answer")
+            })?;
+        areas
+            .iter()
+            .find(|a| crate::write::same_name(&a.name, name))
+            .map(|a| (a.name.clone(), a.rect))
+            .ok_or_else(|| {
+                format!("{attr_name}.Область({name}): no named area of the cells of this name")
+            })
+    }
+
+    pub fn sheet_area_at(&self, attr: usize, rect: [u32; 4]) -> Option<String> {
+        self.st
+            .sheet_areas
+            .iter()
+            .find(|(p, _)| *p == attr)?
+            .1
+            .iter()
+            .find(|a| a.rect == rect)
+            .map(|a| a.name.clone())
+    }
+
+    pub fn set_current_area(&mut self, item: i64, rect: [u32; 4]) {
+        let [r0, c0, r1, c1] = rect;
+        let msa = format!("1,3,{c0},{r0},{c1},{r1}");
+        let areas = &mut self.current_mut().areas;
+        match areas.iter_mut().find(|(id, _)| *id == item) {
+            Some(a) => a.1 = msa,
+            None => areas.push((item, msa)),
+        }
+    }
+
+    pub fn set_typed_text(&mut self, item: i64, text: &str) {
+        let texts = &mut self.current_mut().texts;
+        match texts.iter_mut().find(|(id, _)| *id == item) {
+            Some(x) => x.1 = text.to_string(),
+            None => texts.push((item, text.to_string())),
+        }
+    }
+
+    pub fn current_area(&self, item: i64) -> Option<[u32; 4]> {
+        let cur = self.current();
+        let (_, msa) = cur.areas.iter().find(|(id, _)| *id == item)?;
+        let n: Vec<u32> = msa
+            .strip_prefix("1,3,")?
+            .split(',')
+            .map(|x| x.parse().ok())
+            .collect::<Option<_>>()?;
+        match n.as_slice() {
+            [c0, r0, c1, r1] => Some([*r0, *c0, *r1, *c1]),
+            _ => None,
+        }
     }
 
     pub fn list_row(

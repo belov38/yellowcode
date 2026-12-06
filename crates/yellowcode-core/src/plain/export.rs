@@ -10,7 +10,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::metadata::Format;
 use super::module::write_json;
-use super::modules::{ImageModule, image_modules, resolve_module};
+use super::modules::{ImageModule, image_address, image_modules, resolve_module};
 use super::scope::{Scope, ScopeArgs};
 use crate::viewer::names::{child_tag_en, fold_path_name, sub_kind_en};
 use crate::viewer::path::{self, RECALC_EN};
@@ -23,6 +23,22 @@ pub struct ExportedFile {
     pub part: &'static str,
     #[serde(rename = "withoutText", skip_serializing_if = "std::ops::Not::not")]
     pub without_text: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roundtrip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct RestoredTexts {
+    pub texts: HashMap<String, String>,
+    pub refused: HashMap<String, String>,
+}
+
+pub struct RestoreOptions {
+    pub report: Option<super::restored::RoundtripReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -272,6 +288,7 @@ fn check_output_dir(out: &Path) -> crate::Result<()> {
 fn list_files(
     dir: &Path,
     images: &std::collections::HashSet<String>,
+    restored_texts: &RestoredTexts,
 ) -> crate::Result<Vec<ExportedFile>> {
     let mut found = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
@@ -292,11 +309,23 @@ fn list_files(
                 } else {
                     "templates"
                 };
+                let roundtrip = restored_texts.texts.get(&rel).cloned();
+                let refusal = restored_texts.refused.get(&rel).cloned();
+                let restored = if roundtrip.is_some() {
+                    Some(true)
+                } else if refusal.is_some() {
+                    Some(false)
+                } else {
+                    None
+                };
                 found.push(ExportedFile {
                     file: rel,
                     bytes: meta.len(),
                     part,
                     without_text,
+                    restored,
+                    roundtrip,
+                    refusal,
                 });
             }
         }
@@ -306,16 +335,22 @@ fn list_files(
 }
 
 pub fn export(cfg: Configuration, scope: &Scope, out: &Path) -> crate::Result<Exported> {
-    export_with_modules(cfg, &[], scope, &[], &[], out)
+    export_with_modules(cfg, &[], scope, &[], &[], None, out, &mut std::io::sink())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parts of one export: model, images, scope, module filter, restore, output"
+)]
 pub fn export_with_modules(
     mut cfg: Configuration,
     images: &[ImageModule],
     scope: &Scope,
     modules: &[(String, ModuleKind)],
     elements: &[String],
+    restore: Option<&RestoreOptions>,
     out: &Path,
+    err: &mut dyn Write,
 ) -> crate::Result<Exported> {
     check_output_dir(out)?;
     prune(&mut cfg, scope);
@@ -331,6 +366,7 @@ pub fn export_with_modules(
         write_new(out, &file, source)?;
     }
     let mut image_files = std::collections::HashSet::new();
+    let mut restored_texts = RestoredTexts::default();
     for m in images {
         let cut = modules.iter().any(|(owner, _)| *owner == m.owner)
             && !modules
@@ -341,11 +377,33 @@ pub fn export_with_modules(
         }
         let file: String = m.file.nfc().collect();
         write_new(out, &file, &m.image)?;
+        if let Some(options) = restore {
+            let restored = super::restored::image_of_container(&m.image).and_then(|image| {
+                super::restored::restore(&m.path, &image, options.report.as_ref())
+            });
+            match restored {
+                Ok(r) => {
+                    let text = format!("{}.bsl", file.strip_suffix(".bin").unwrap_or(&file));
+                    write_new(out, &text, &r.file_bytes())?;
+                    restored_texts.texts.insert(text, r.status);
+                }
+                Err(e) => {
+                    writeln!(
+                        err,
+                        "yellowcode: {file}: no restored text, the restorer {e}"
+                    )?;
+                    restored_texts.refused.insert(file.clone(), e.kind);
+                }
+            }
+        }
         image_files.insert(file);
     }
-    let files = list_files(out, &image_files)?;
-    let modules = files.iter().filter(|f| f.part == "modules").count();
-    let templates = files.len() - modules;
+    let files = list_files(out, &image_files, &restored_texts)?;
+    let modules = files
+        .iter()
+        .filter(|f| f.part == "modules" && f.restored != Some(true))
+        .count();
+    let templates = files.iter().filter(|f| f.part == "templates").count();
     Ok(Exported {
         files,
         modules,
@@ -498,36 +556,17 @@ fn split_module_addresses(
     })
 }
 
-fn image_address<'i>(
-    cfg: &Configuration,
-    images: &'i [ImageModule],
-    address: &str,
-) -> Option<&'i ImageModule> {
-    use crate::viewer::names::module_name;
-    use crate::viewer::out::Lang;
-    let (prefix, last) = address.rsplit_once('.')?;
-    let owner = if fold_path_name(prefix) == fold_path_name("Configuration")
-        || fold_path_name(prefix) == fold_path_name("Конфигурация")
-    {
-        "Configuration".to_string()
-    } else {
-        path::canonical(cfg, &path::resolve(cfg, prefix).ok()?)
-    };
-    let last = fold_path_name(last);
-    images.iter().find(|m| {
-        m.owner == owner
-            && [Lang::En, Lang::Ru]
-                .into_iter()
-                .any(|lang| fold_path_name(&module_name(m.kind, lang)) == last)
-    })
-}
-
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the options of the `export` command line"
+)]
 pub fn run_with_memory_limit(
     src: PathBuf,
     scope: ScopeArgs,
     output: PathBuf,
     format: Format,
     limit: Option<String>,
+    restore: Option<RestoreOptions>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> crate::Result<()> {
@@ -567,7 +606,9 @@ pub fn run_with_memory_limit(
         &resolved,
         &split.modules,
         &split.elements,
+        restore.as_ref(),
         &output,
+        err,
     )
     .map_err(|e| format!("export to {} is incomplete: {e}", output.display()))?;
     write_manifest(&output, &src, &scope, &exported)?;

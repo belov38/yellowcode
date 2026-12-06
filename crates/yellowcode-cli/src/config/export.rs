@@ -11,7 +11,12 @@ pub(crate) const AFTER_HELP: &str = "\
 `Catalogs/Имя/Templates/Макет/Ext/Template.*`; байты — как хранятся в источнике (BOM, CRLF). Модуль обычной формы пишется туда же, \
 где модуль управляемой (`Forms/Форма/Ext/Form/Module.bsl`), хотя конфигуратор держит его внутри `Form.bin`. Модуль без исходного \
 текста пишется скомпилированным образом рядом, как у конфигуратора (`Ext/ObjectModule.bin`), с `withoutText: true` в манифесте. \
-Каталог `--output` создаётся или \
+С `--restore` рядом с образом пишется текст, восстановленный из него (`Ext/ObjectModule.bsl`, BOM и CRLF); в манифесте у \
+этого файла `restored: true` и `roundtrip` — статус круговой сверки (`equal`, `differ`, `empty`, `refused` по отчёту \
+`--roundtrip-report`, `empty` для образа без кода, иначе `unknown`); такой текст не считается отдельным модулем. Пометка «восстановлено» — только в манифесте: строка-пометка \
+в файле сдвинула бы номера строк и сломала бы круговую сверку. Образ, из которого \
+текст не восстанавливается, остаётся один, с `restored: false` и `refusal` (вид отказа) в манифесте и строкой в stderr; \
+выгрузка при этом успешна. Каталог `--output` создаётся или \
 должен быть пуст; в непустой каталог и поверх файла выгрузка не пишется. Последним пишется `manifest.json` (источник, область, \
 числа и список файлов с размерами): он есть только у полной выгрузки. Если выгрузка оборвалась, stderr говорит об этом, код 1, \
 манифеста нет. Пустая область — успех с пустым списком файлов. Описания объектов (XML) не выгружаются; внешние источники \
@@ -50,6 +55,18 @@ pub(crate) struct Args {
     scope: ScopeFlags,
     #[arg(long, value_enum, default_value = "text", help = "Формат вывода")]
     format: Format,
+    #[arg(
+        long,
+        help = "Для модулей, поставленных без исходного текста, писать рядом с образом текст, восстановленный из него"
+    )]
+    restore: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "restore",
+        help = crate::config::module::REPORT_HELP
+    )]
+    roundtrip_report: Option<PathBuf>,
 }
 
 pub(crate) fn run(
@@ -57,12 +74,23 @@ pub(crate) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> yellowcode_core::Result<()> {
+    let restore = if args.restore {
+        let report = args
+            .roundtrip_report
+            .as_deref()
+            .map(yellowcode_core::plain::restored::RoundtripReport::read)
+            .transpose()?;
+        Some(export::RestoreOptions { report })
+    } else {
+        None
+    };
     export::run_with_memory_limit(
         args.source,
         args.scope.into(),
         args.output,
         args.format,
         args.memory_limit,
+        restore,
         out,
         err,
     )

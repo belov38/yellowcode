@@ -46,15 +46,40 @@ pub(crate) fn is_this_node(cell: Option<&FieldValue>) -> bool {
     matches!(cell, Some(FieldValue::Uuid(u)) if !u.is_nil())
 }
 
+fn area_of(
+    app: &Application,
+    ti: &TableInfo,
+    separated: bool,
+) -> Option<Result<Vec<FieldValue>, HostError>> {
+    if !separated {
+        return None;
+    }
+    let scope = app.options().area()?;
+    Some(
+        scope
+            .area(ti)
+            .map_err(|_| internal("invalid bound data area")),
+    )
+}
+
 pub(crate) struct NodeTable {
     pub(crate) table: TableId,
     pub(crate) number: u32,
     pub(crate) id: usize,
     pub(crate) predefined: usize,
+    key_prefix: Vec<FieldValue>,
 }
 
 impl NodeTable {
     pub(crate) fn of(app: &Application, plan: ObjId) -> Result<NodeTable, HostError> {
+        NodeTable::of_area(app, plan, false)
+    }
+
+    pub(crate) fn of_area(
+        app: &Application,
+        plan: ObjId,
+        separated: bool,
+    ) -> Result<NodeTable, HostError> {
         let st = app
             .model()
             .storage_of(plan)
@@ -67,9 +92,17 @@ impl NodeTable {
             .storage()
             .try_table(st.main)
             .ok_or_else(|| internal("no table of the nodes"))?;
-        if !ti.separators.is_empty() {
-            return Err(refusal("разделённый план обмена"));
-        }
+        let key_prefix = if ti.separators.is_empty() {
+            Vec::new()
+        } else {
+            let area =
+                area_of(app, ti, separated).ok_or_else(|| refusal("разделённый план обмена"))??;
+            if ti.key_index.as_ref().is_some_and(|k| k.prefix != 0) {
+                area
+            } else {
+                Vec::new()
+            }
+        };
         let col = |f: StdField| {
             ti.field_by_std(f)
                 .map(|id| usize::from(id.0))
@@ -80,6 +113,7 @@ impl NodeTable {
             number,
             id: col(StdField::Id)?,
             predefined: col(StdField::PredefinedId)?,
+            key_prefix,
         })
     }
 
@@ -105,12 +139,21 @@ pub(crate) struct ChangeTable<'a> {
     pub(crate) msg: usize,
     by_key: IndexId,
     key_fields: &'a [FieldId],
+    area: Vec<(usize, FieldValue)>,
 }
 
 impl<'a> ChangeTable<'a> {
     pub(crate) fn of(
         app: &'a Application,
         obj: ObjId,
+    ) -> Result<Option<ChangeTable<'a>>, HostError> {
+        ChangeTable::of_area(app, obj, false)
+    }
+
+    pub(crate) fn of_area(
+        app: &'a Application,
+        obj: ObjId,
+        separated: bool,
     ) -> Result<Option<ChangeTable<'a>>, HostError> {
         let Some(st) = app.model().storage_of(obj) else {
             return Ok(None);
@@ -128,20 +171,38 @@ impl<'a> ChangeTable<'a> {
             .storage()
             .try_table(table)
             .ok_or_else(|| internal("no table of changes"))?;
-        if !ti.separators.is_empty() {
-            return Err(refusal("разделённая таблица изменений"));
-        }
+        let area = if ti.separators.is_empty() {
+            Vec::new()
+        } else {
+            let values = area_of(app, ti, separated)
+                .ok_or_else(|| refusal("разделённая таблица изменений"))??;
+            ti.separators
+                .iter()
+                .map(|s| usize::from(s.field.0))
+                .zip(values)
+                .collect()
+        };
         let col = |f: StdField| {
             ti.field_by_std(f)
                 .ok_or_else(|| internal("a column of the table of changes"))
         };
         let node = col(StdField::Node)?;
         let msg = col(StdField::MessageNo)?;
+        let prefix = ti.separators.len();
         let (pos, ix) = ti
             .indexes
             .iter()
             .enumerate()
-            .find(|(_, ix)| ix.unique && ix.prefix == 0 && ix.fields.first() != Some(&node))
+            .find(|(_, ix)| {
+                ix.unique
+                    && ix.prefix == prefix
+                    && ix
+                        .fields
+                        .iter()
+                        .zip(&ti.separators)
+                        .all(|(f, s)| *f == s.field)
+                    && ix.fields.get(prefix) != Some(&node)
+            })
             .ok_or_else(|| refusal("таблица изменений без ключа данных"))?;
         Ok(Some(ChangeTable {
             table,
@@ -150,17 +211,16 @@ impl<'a> ChangeTable<'a> {
             msg: usize::from(msg.0),
             by_key: IndexId::Named(u16::try_from(pos).map_err(|_| internal("index number"))?),
             key_fields: &ix.fields,
+            area,
         }))
     }
 
     pub(crate) fn key_columns(
         &self,
     ) -> impl Iterator<Item = (usize, &'a ibschema::storage::FieldInfo)> + '_ {
-        self.ti
-            .fields
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != self.node && *i != self.msg)
+        self.ti.fields.iter().enumerate().filter(|(i, _)| {
+            *i != self.node && *i != self.msg && !self.area.iter().any(|(c, _)| c == i)
+        })
     }
 
     pub(crate) fn key_ref(
@@ -220,6 +280,11 @@ impl<'a> ChangeTable<'a> {
 
     fn row(&self, node: (u32, RefId), key: &[(usize, FieldValue)]) -> Row {
         let mut row: Row = vec![FieldValue::Null; self.ti.fields.len()];
+        for (i, v) in &self.area {
+            if let Some(slot) = row.get_mut(*i) {
+                *slot = v.clone();
+            }
+        }
         if let Some(slot) = row.get_mut(self.node) {
             *slot = FieldValue::Ref {
                 table: node.0,
@@ -424,6 +489,16 @@ pub(crate) fn node_arg(
     method: &str,
     v: &Value,
 ) -> CallResult<(ObjId, (u32, RefId))> {
+    node_arg_in(ex, app, method, v, false)
+}
+
+fn node_arg_in(
+    ex: &mut Execution,
+    app: &Application,
+    method: &str,
+    v: &Value,
+    separated: bool,
+) -> CallResult<(ObjId, (u32, RefId))> {
     if bsl_stdlib::array_items(v).is_some() {
         return Err(refusal(&format!("{method}: массив узлов")).into());
     }
@@ -436,15 +511,16 @@ pub(crate) fn node_arg(
     if r.id.is_nil() {
         return Err(crate::select::value_mismatch(1).into());
     }
-    let nodes = NodeTable::of(app, r.obj)?;
+    let nodes = NodeTable::of_area(app, r.obj, separated)?;
     let txn = CallTxn::of_call(ex);
     let this = {
         let mut view = crate::read::read_view(ex, txn.as_deref(), app)?;
         let rd = view.txn();
-        let key = [FieldValue::Ref {
+        let mut key = nodes.key_prefix.clone();
+        key.push(FieldValue::Ref {
             table: nodes.number,
             id: r.id,
-        }];
+        });
         let found = rd
             .range(
                 nodes.table,
@@ -519,8 +595,40 @@ fn data_arg(
     Err(refusal(&format!("{method}: данные этого вида")).into())
 }
 
+fn array_arg(
+    app: &Application,
+    method: &str,
+    plan: ObjId,
+    items: &[Value],
+) -> Result<(ObjId, Key), CallError> {
+    let mut found: Option<(ObjId, u32)> = None;
+    let mut ids = Vec::with_capacity(items.len());
+    for v in items {
+        if crate::values::refs::as_ref(v).is_none() {
+            return Err(refusal(&format!("{method}: массив не из ссылок")).into());
+        }
+        let (obj, key) = data_arg(app, method, true, plan, v)?;
+        let Key::Ref(number, id) = key else {
+            return Err(internal("a reference without its key").into());
+        };
+        match found {
+            None => found = Some((obj, number)),
+            Some((o, _)) if o != obj => {
+                return Err(refusal(&format!("{method}: массив ссылок разных объектов")).into());
+            }
+            Some(_) => {}
+        }
+        ids.push(id);
+    }
+    let Some((obj, number)) = found else {
+        return Err(refusal(&format!("{method}: пустой массив")).into());
+    };
+    Ok((obj, Key::Refs(number, ids)))
+}
+
 enum Key {
     Ref(u32, RefId),
+    Refs(u32, Vec<RefId>),
     Constant(crate::model::Uuid16),
     All,
 }
@@ -675,7 +783,7 @@ pub(crate) fn manager_call(
         return Err(HostError::not_implemented("P6", "application write security provider").into());
     }
     let node_v = crate::meta::arg_value(ex, args, 0)?;
-    let (plan, node) = node_arg(ex, app, method, &node_v)?;
+    let (plan, node) = node_arg_in(ex, app, method, &node_v, register)?;
     let data = crate::meta::arg_value(ex, args, 1)?;
     if matches!(data, Value::Undefined) {
         return Err(refusal(&format!("{method}: без данных")).into());
@@ -683,14 +791,22 @@ pub(crate) fn manager_call(
     if !register && matches!(data, Value::Number(_)) {
         return crate::exchange_msg::delete_numbered(ex, app, plan, node, &data);
     }
-    let (obj, key) = data_arg(app, method, register, plan, &data)?;
-    let changes = ChangeTable::of(app, obj)?
+    let (obj, key) = match bsl_stdlib::array_items(&data) {
+        Some(items) if register => array_arg(app, method, plan, &items)?,
+        Some(_) => return Err(refusal(&format!("{method}: массив данных")).into()),
+        None => data_arg(app, method, register, plan, &data)?,
+    };
+    let changes = ChangeTable::of_area(app, obj, register)?
         .ok_or_else(|| internal("an object of the content of a plan without a table of changes"))?;
     if register && matches!(key, Key::Constant(_)) && !constant_has_row(ex, app, obj)? {
         return Err(refusal(&format!("{method}: константа без строки")).into());
     }
     let keys = match key {
         Key::Ref(number, id) => vec![changes.key_ref(number, id)?],
+        Key::Refs(number, ids) => ids
+            .into_iter()
+            .map(|id| changes.key_ref(number, id))
+            .collect::<Result<_, _>>()?,
         Key::Constant(md) => vec![changes.key_constant(md)?],
         Key::All => all_keys(ex, app, method, obj, &changes)?,
     };

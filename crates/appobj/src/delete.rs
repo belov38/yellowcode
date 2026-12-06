@@ -1109,15 +1109,21 @@ pub(crate) fn set_mark_document(
     if inst.state.borrow().is_new {
         return Err(not_selected().into());
     }
+    let movements = inst.state.borrow().movements.clone();
+    let movements_modified = match &movements {
+        Some(m) => crate::regread::movements_modified(m)
+            .ok_or_else(|| refuse(def, op, "набор движений неизвестного вида"))?,
+        None => false,
+    };
+    if inst.state.borrow().modified.get() || movements_modified {
+        return Err(modified_error().into());
+    }
     CallTxn::of_call(ex)
         .ok_or_else(|| internal("a mark outside a call"))?
         .check()
         .map_err(|e| e.host())?;
     if inst.loading() {
         return Err(crate::write::load_mode_error().into());
-    }
-    if inst.state.borrow().modified.get() {
-        return Err(modified_error().into());
     }
     let flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
         match def.fields.iter().position(|f| f.std == Some(std)) {

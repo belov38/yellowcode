@@ -346,6 +346,25 @@ fn lexical_value_at(
         _ => {}
     }
     let kind = builtin_root(m, ty);
+    if kind.as_deref() == Some("hexBinary") {
+        ex.charge(1 + canon.len() as u64 / 64)?;
+        ex.reserve(canon.len() as u64 / 2)?;
+        let hex = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        };
+        let bytes: Option<Vec<u8>> = canon
+            .as_bytes()
+            .chunks(2)
+            .map(|p| match p {
+                [h, l] => Some(hex(*h)? << 4 | hex(*l)?),
+                _ => None,
+            })
+            .collect();
+        return Ok(bytes.map_or_else(|| Value::from(canon), crate::values::new_binary_data));
+    }
     let t = match kind.as_deref() {
         Some(
             "decimal" | "integer" | "int" | "long" | "short" | "byte" | "nonNegativeInteger"
@@ -379,6 +398,11 @@ pub(crate) fn value_from_text(
             check_error(e)
         }
     })?;
+    if builtin_root(m, ty).as_deref() == Some("hexBinary") {
+        canon = text
+            .trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'))
+            .to_string();
+    }
     let value = lexical_value(ex, m, ty, &canon)?;
     if matches!(builtin_root(m, ty).as_deref(), Some("dateTime"))
         && matches!(value, Value::Date(_))
@@ -419,6 +443,14 @@ pub(crate) fn value_to_data(
     } else {
         ty.clone()
     };
+    if let Some(bytes) = crate::values::binary_data_bytes(v)
+        && builtin_root(m, &target).as_deref() == Some("hexBinary")
+    {
+        ex.charge(1 + bytes.len() as u64 / 32)?;
+        ex.reserve(bytes.len() as u64 * 2)?;
+        let text: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        return value_from_text(ex, m, &target, &text, false);
+    }
     let text = match (crate::convert::xml_text(ex, v), v) {
         (Err(bsl_vm::CallError::Host(e)), Value::Object(_)) if matches!(&e.msg, bsl_vm::MsgRef::Key(k) if k.key == msg::XML_CONVERSION) =>
         {

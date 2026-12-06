@@ -5,7 +5,8 @@ use mdconf::Configuration;
 use serde_json::json;
 
 use super::metadata::Format;
-use super::modules::{ImageModule, ModuleRef, image_modules, modules, resolve_module};
+use super::modules::{ImageModule, image_address, image_modules, modules, resolve_module};
+use super::restored::{self, Restored, RoundtripReport};
 use super::scope::{Scope, ScopeArgs};
 use crate::viewer::names::{fold_path_name, module_name};
 use crate::viewer::out::Lang;
@@ -31,6 +32,8 @@ pub enum Command {
         selection: Selection,
         numbers: bool,
         format: Format,
+        restore: bool,
+        roundtrip_report: Option<PathBuf>,
     },
     Outline {
         source: PathBuf,
@@ -109,7 +112,7 @@ fn procedure_start(spans: &[&str], line: usize) -> usize {
 }
 
 fn procedure_range(
-    m: &ModuleRef<'_>,
+    path: &str,
     spans: &[&str],
     name: &str,
     items: &[OutlineItem],
@@ -121,12 +124,11 @@ fn procedure_range(
         .filter(|i| fold_path_name(&i.name) == wanted)
         .collect();
     match found.as_slice() {
-        [] => Err(format!("no procedure or function {name} in {}", m.path).into()),
+        [] => Err(format!("no procedure or function {name} in {path}").into()),
         [item] => {
             let Some(end) = item.end_line else {
                 return Err(format!(
-                    "{name} in {} is cut by a syntax error: {}",
-                    m.path,
+                    "{name} in {path} is cut by a syntax error: {}",
                     syntax_error.unwrap_or("no end of the method")
                 )
                 .into());
@@ -162,7 +164,26 @@ fn show_module(
 ) -> crate::Result<()> {
     let m = resolve_module(cfg, module)?;
     let text = m.module.text();
-    let spans = line_spans(&text);
+    show_text(
+        &m.path, m.kind, &text, None, selection, numbers, format, out,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one printer for both texts; the arguments are the options of `show`"
+)]
+fn show_text(
+    path: &str,
+    kind: mdconf::ModuleKind,
+    text: &str,
+    restored: Option<&str>,
+    selection: &Selection,
+    numbers: bool,
+    format: Format,
+    out: &mut dyn Write,
+) -> crate::Result<()> {
+    let spans = line_spans(text);
     let count = spans.len();
     let (first, last) = match selection {
         Selection::Whole => (usize::from(count > 0), count),
@@ -185,8 +206,8 @@ fn show_module(
             (*first, last.map_or(count, |l| l.min(count)))
         }
         Selection::Procedure(name) => {
-            let (items, error) = outline(&text);
-            procedure_range(&m, &spans, name, &items, error.as_deref())?
+            let (items, error) = outline(text);
+            procedure_range(path, &spans, name, &items, error.as_deref())?
         }
     };
     let selected = if first == 0 {
@@ -196,27 +217,87 @@ fn show_module(
     };
     match format {
         Format::Json => {
-            write_json(
-                out,
-                &json!({
-                    "schemaVersion": 1,
-                    "path": m.path,
-                    "module": module_name(m.kind, Lang::En),
-                    "firstLine": first,
-                    "lastLine": last,
-                    "lineCount": count,
-                    "text": selected.concat(),
-                }),
-            )?;
+            let mut value = json!({
+                "schemaVersion": 1,
+                "path": path,
+                "module": module_name(kind, Lang::En),
+                "firstLine": first,
+                "lastLine": last,
+                "lineCount": count,
+                "text": selected.concat(),
+            });
+            if let (Some(status), Some(map)) = (restored, value.as_object_mut()) {
+                map.insert("restored".into(), true.into());
+                map.insert("roundtrip".into(), status.into());
+            }
+            write_json(out, &value)?;
         }
-        Format::Text if numbers => {
-            for (n, line) in (first..).zip(selected) {
-                write!(out, "{n:>6}\t{line}")?;
+        Format::Text => {
+            if let Some(status) = restored {
+                write!(out, "{}{status}\r\n", restored::MARK)?;
+            }
+            if numbers {
+                for (n, line) in (first..).zip(selected) {
+                    write!(out, "{n:>6}\t{line}")?;
+                }
+            } else {
+                out.write_all(selected.concat().as_bytes())?;
             }
         }
-        Format::Text => out.write_all(selected.concat().as_bytes())?,
     }
     Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the options of `show` and the report"
+)]
+fn show_restored(
+    source: &std::path::Path,
+    module: &str,
+    selection: &Selection,
+    numbers: bool,
+    format: Format,
+    report: Option<&RoundtripReport>,
+    memory: &source::OpenMemory,
+    out: &mut dyn Write,
+) -> crate::Result<()> {
+    let options = super::load_options(super::Reads::Modules);
+    let mut images = Vec::new();
+    let mut open = |options: &mdconf::LoadOptions| {
+        let (cfg, found) =
+            source::open_with_entries_and_memory(source, options, None, memory, |cfg, src| {
+                image_modules(cfg, src, &super::scope::Scope::all())
+            })?;
+        images = found;
+        Ok(cfg)
+    };
+    let cfg = super::load_objects(
+        &[module],
+        false,
+        &options,
+        &|cfg| resolve_module(cfg, module).is_ok(),
+        &mut open,
+    )?;
+    if resolve_module(&cfg, module).is_ok() {
+        return show_module(&cfg, module, selection, numbers, format, out);
+    }
+    let Some(m) = image_address(&cfg, &images, module) else {
+        return resolve_module(&cfg, module).map(|_| ());
+    };
+    let image = restored::image_of_container(&m.image).map_err(|e| format!("{}: {e}", m.path))?;
+    let Restored { text, status } =
+        restored::restore(&m.path, &image, report).map_err(|e| format!("{}: {e}", m.path))?;
+    show_text(
+        &m.path,
+        m.kind,
+        &text,
+        Some(&status),
+        selection,
+        numbers,
+        format,
+        out,
+    )
 }
 
 fn list_modules(
@@ -315,6 +396,32 @@ pub fn run_with_memory_limit(
             selection,
             numbers,
             format,
+            restore: true,
+            roundtrip_report,
+        } => {
+            let report = roundtrip_report
+                .as_deref()
+                .map(RoundtripReport::read)
+                .transpose()?;
+            show_restored(
+                &source,
+                &module,
+                &selection,
+                numbers,
+                format,
+                report.as_ref(),
+                &memory,
+                out,
+            )
+        }
+        Command::Show {
+            source,
+            module,
+            selection,
+            numbers,
+            format,
+            restore: false,
+            roundtrip_report: _,
         } => show_module(
             &open_module(&source, &module, &memory)?,
             &module,

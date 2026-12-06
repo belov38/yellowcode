@@ -42,6 +42,8 @@ pub struct AppOptions {
     pub file_system: Option<Arc<dyn bsl_vm::FileSystem>>,
     pub connection_string: Option<String>,
     pub event_log_level: Option<u32>,
+    pub ibparams: Option<Vec<u8>>,
+    pub password_policies: Option<Vec<Vec<u8>>>,
     pub extension_model: ExtensionModel,
     pub templates: Option<Arc<dyn crate::TemplateSource>>,
     pub platform_type: Option<String>,
@@ -105,6 +107,8 @@ impl Default for AppOptions {
             file_system: None,
             connection_string: None,
             event_log_level: None,
+            ibparams: None,
+            password_policies: None,
             extension_model: ExtensionModel::Unknown,
             templates: None,
             platform_type: None,
@@ -317,6 +321,8 @@ pub struct Application {
     write_epoch: AtomicU64,
     exclusive: Arc<crate::exclusive::ExclusiveState>,
     session_lock: Arc<crate::session_lock::SessionLockState>,
+    auth_settings: Arc<crate::auth_settings::AuthState>,
+    password_policies: crate::password_policies::Policies,
     edit_locks: Arc<crate::object_locks::EditLocks>,
     event_usages: crate::event_use::EventUsages,
     query: OnceLock<std::result::Result<Arc<QueryCtx>, String>>,
@@ -374,6 +380,11 @@ impl Application {
         let modules = Modules::new(names.clone(), cache, compat)
             .with_extensions(&model, &o.options.extensions);
         let uuid1 = Uuid1Gen::new(o.options.uuid_node, Arc::new(SystemClock));
+        let auth_settings = Arc::new(crate::auth_settings::AuthState::of_file(
+            o.options.ibparams.as_deref(),
+        ));
+        let password_policies =
+            crate::password_policies::Policies::of_rows(o.options.password_policies.as_deref());
         Ok(Arc::new_cyclic(|me| Application {
             model,
             store: o.store,
@@ -394,6 +405,8 @@ impl Application {
             event_usages: Default::default(),
             exclusive: Default::default(),
             session_lock: Default::default(),
+            auth_settings,
+            password_policies,
             edit_locks: Default::default(),
             query: OnceLock::new(),
             streams: Arc::new(AtomicUsize::new(0)),
@@ -607,6 +620,14 @@ impl Application {
         &self.session_lock
     }
 
+    pub(crate) fn auth_settings(&self) -> &Arc<crate::auth_settings::AuthState> {
+        &self.auth_settings
+    }
+
+    pub(crate) fn password_policies(&self) -> &crate::password_policies::Policies {
+        &self.password_policies
+    }
+
     pub(crate) fn edit_locks(&self) -> &Arc<crate::object_locks::EditLocks> {
         &self.edit_locks
     }
@@ -700,14 +721,18 @@ impl Application {
         crate::serial::deletion::register(self, reg);
         crate::rights::register(self, reg);
         crate::access_right::register(reg);
+        crate::odata::register(self, reg);
         crate::functional_option::register(self, reg);
         crate::navlink::register(self, reg);
+        crate::home_page::register(self, reg);
         crate::find_refs::register(self, reg);
         crate::users::register(self, reg)?;
         crate::session_info::register(self, reg);
         crate::temp_storage::register(reg);
         crate::exclusive::register(self, reg);
         crate::session_lock::register(self, reg);
+        crate::auth_settings::register(self, reg);
+        crate::password_policies::register(self, reg);
         crate::server_env::register(self, reg);
         crate::misc_globals::register(self, reg);
         crate::client_env::register(reg);

@@ -618,9 +618,16 @@ pub(crate) fn reconcile(ex: &mut Execution) -> Result<(), Exception> {
 
 fn shadow_enabled() -> bool {
     thread_local! {
-        static ENABLED: bool = cfg!(debug_assertions) || std::env::var_os("YC_REUSE_SHADOW").is_some();
+        static ENABLED: bool = shadow_setting(std::env::var_os("YC_REUSE_SHADOW").as_deref(), cfg!(debug_assertions));
     }
     ENABLED.with(|enabled| *enabled)
+}
+
+fn shadow_setting(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
+    match value {
+        Some(v) => v != "0",
+        None => default,
+    }
 }
 
 fn shadow_check(ex: &Execution) -> Result<(), Exception> {

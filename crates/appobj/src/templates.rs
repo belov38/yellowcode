@@ -203,7 +203,7 @@ pub(crate) fn body(
             )?;
             Ok(doc)
         }
-        Some(TemplateType::BinaryData) => {
+        Some(TemplateType::BinaryData | TemplateType::AddIn) => {
             let bytes = file(&t, "Template.bin").unwrap_or(&[]).to_vec();
             Ok(bsl_stdlib::values::new_binary_data(bytes))
         }

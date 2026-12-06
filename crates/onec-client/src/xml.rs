@@ -626,6 +626,34 @@ pub fn parse_exception(body: &[u8]) -> String {
     format!("{reason}: {descr}").trim().to_string()
 }
 
+pub fn exception_causes(body: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(strip_bom(body));
+    let Ok(doc) = Document::parse(&text) else {
+        return Vec::new();
+    };
+    let core = |n: &roxmltree::Node, local: &str| {
+        n.is_element() && n.tag_name().name() == local && n.tag_name().namespace() == Some(NS_CORE)
+    };
+    let Some(mut at) = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "exception")
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while let Some(inner) = at.children().find(|c| core(c, "inner")) {
+        if let Some(d) = inner
+            .children()
+            .find(|c| core(c, "descr"))
+            .and_then(|d| d.text())
+        {
+            out.push(d.trim().to_string());
+        }
+        at = inner;
+    }
+    out
+}
+
 pub fn build_call_request(name: &str, params: &[Value]) -> Result<Vec<u8>, XmlError> {
     if !params.iter().all(fits_depth) {
         return Err(XmlError::TooDeep);

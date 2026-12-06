@@ -279,7 +279,7 @@ impl<'a> Plan<'a> {
                 Some(v) => {
                     let cell = to_field(self.app, self.field(col)?, &v)?;
                     if let FieldValue::String(s) = &cell
-                        && !s.is_ascii()
+                        && !s.chars().all(compared)
                     {
                         return Err(self
                             .core
@@ -346,8 +346,20 @@ impl Scope {
 }
 
 fn same_text(a: &str, b: &str) -> bool {
-    a.trim_end_matches(' ')
-        .eq_ignore_ascii_case(b.trim_end_matches(' '))
+    let (a, b) = (a.trim_end_matches(' '), b.trim_end_matches(' '));
+    a.chars().map(fold).eq(b.chars().map(fold))
+}
+
+fn compared(c: char) -> bool {
+    c.is_ascii() || ('А'..='я').contains(&c) || c == 'Ё' || c == 'ё'
+}
+
+fn fold(c: char) -> char {
+    match c {
+        'А'..='Я' => char::from_u32(u32::from(c) + 0x20).unwrap_or(c),
+        'Ё' => 'ё',
+        _ => c.to_ascii_lowercase(),
+    }
 }
 
 fn same(a: &FieldValue, b: &FieldValue) -> bool {

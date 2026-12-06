@@ -2,7 +2,7 @@ use mdconf::{Child, Configuration, MdObject, Module};
 
 use super::scope::Scope;
 use crate::viewer::module::{module_of, modules_of};
-use crate::viewer::names::{child_tag_en, module_name, sub_kind_en};
+use crate::viewer::names::{child_tag_en, fold_path_name, module_name, sub_kind_en};
 use crate::viewer::out::Lang;
 use crate::viewer::path::{self, RECALC_EN, Target};
 
@@ -196,6 +196,28 @@ pub fn image_modules(
         l.object(&format!("{}.{}", o.kind.as_str(), o.name), o)?;
     }
     Ok(l.out)
+}
+
+pub(crate) fn image_address<'i>(
+    cfg: &Configuration,
+    images: &'i [ImageModule],
+    address: &str,
+) -> Option<&'i ImageModule> {
+    let (prefix, last) = address.rsplit_once('.')?;
+    let owner = if fold_path_name(prefix) == fold_path_name("Configuration")
+        || fold_path_name(prefix) == fold_path_name("Конфигурация")
+    {
+        "Configuration".to_string()
+    } else {
+        path::canonical(cfg, &path::resolve(cfg, prefix).ok()?)
+    };
+    let last = fold_path_name(last);
+    images.iter().find(|m| {
+        m.owner == owner
+            && [Lang::En, Lang::Ru]
+                .into_iter()
+                .any(|lang| fold_path_name(&module_name(m.kind, lang)) == last)
+    })
 }
 
 fn list_paths(refs: &[ModuleRef<'_>]) -> String {

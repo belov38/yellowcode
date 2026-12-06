@@ -7,6 +7,7 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const V8UI: &str = "http://v8.1c.ru/8.1/data/ui";
 const XS: &str = "http://www.w3.org/2001/XMLSchema";
 const DCSCOR: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
+const DCSSET: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
 const V8: &str = "http://v8.1c.ru/8.1/data/core";
 
 const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
@@ -315,6 +316,20 @@ const RENAMES: &[(&str, &str, &str)] = &[
 
 pub(crate) const SKIPPED: &str = "\u{0}skipped structure items";
 
+pub(crate) const TEMPLATES: &str = "\u{0}layout templates";
+
+pub(crate) const TEMPLATES_UNREAD: &str = "\u{0}layout templates unread";
+
+pub(crate) const LINKS: &str = "\u{0}data set links";
+
+const TEMPLATE_ELEMS: &[&str] = &[
+    "template",
+    "fieldTemplate",
+    "groupTemplate",
+    "groupHeaderTemplate",
+    "totalFieldsTemplate",
+];
+
 fn fail(what: &str) -> bsl_vm::CallError {
     HostError::not_implemented("СхемаКомпоновкиДанных", what).into()
 }
@@ -350,6 +365,12 @@ pub(crate) trait Src: Copy {
     fn text(self) -> String;
     fn nil(self) -> bool;
     fn object_value(self, ex: &mut Execution) -> CallResult<Value>;
+    fn raw(self) -> Option<String> {
+        None
+    }
+    fn namespace_of(self, _prefix: &str) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -383,6 +404,12 @@ impl Src for X<'_> {
     fn object_value(self, ex: &mut Execution) -> CallResult<Value> {
         xdto_value(ex, self.0)
     }
+    fn raw(self) -> Option<String> {
+        fragment(self.0).ok()
+    }
+    fn namespace_of(self, prefix: &str) -> Option<String> {
+        self.0.lookup_namespace_uri(Some(prefix)).map(str::to_owned)
+    }
 }
 
 fn local_string<S: Src>(el: S) -> String {
@@ -414,11 +441,46 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
             .find_type("ChartType")
             .and_then(|t| bsl_stdlib::enums::enum_value(t, &text))
             .unwrap_or(Value::Undefined)),
+        (DCSSET, "DataCompositionTextOutputType") => Ok(platform_catalog::catalog()
+            .find_type("ТипВыводаТекстаКомпоновкиДанных")
+            .and_then(|t| bsl_stdlib::enums::enum_value(t, &text))
+            .unwrap_or(Value::Undefined)),
+        (V8UI, "Color") if style_prefix(el, &text).is_some() => {
+            let name = style_prefix(el, &text).unwrap_or_default();
+            let t = platform_catalog::catalog()
+                .find_type("ЦветаСтиля")
+                .ok_or_else(|| fail("ЦветаСтиля"))?;
+            let styles = ex.system_enum(t)?;
+            Ok(ex.get_member(&styles, &name).unwrap_or(Value::Undefined))
+        }
         _ => Ok(el.object_value(ex).unwrap_or(Value::Undefined)),
     }
 }
 
+fn style_prefix<S: Src>(el: S, text: &str) -> Option<String> {
+    let (prefix, name) = text.trim().split_once(':')?;
+    (el.namespace_of(prefix).as_deref() == Some("http://v8.1c.ru/8.1/data/ui/style"))
+        .then(|| name.to_string())
+}
+
 fn xdto_value(ex: &mut Execution, el: roxmltree::Node) -> CallResult<Value> {
+    let text = fragment(el)?;
+    let ty = platform_catalog::catalog()
+        .find_type("XMLReader")
+        .ok_or_else(|| fail("ЧтениеXML"))?;
+    let reader = ex.construct(ty, &mut [])?;
+    ex.call_method(
+        &reader,
+        "УстановитьСтроку",
+        &mut [Arg::Val(Value::from(text.as_str()))],
+        false,
+    )?;
+    ex.call_method(&reader, "Прочитать", &mut [], true)?;
+    let serializer = ex.global_property("СериализаторXDTO")?;
+    Ok(ex.call_method(&serializer, "ПрочитатьXML", &mut [Arg::Val(reader)], true)?)
+}
+
+fn fragment(el: roxmltree::Node) -> CallResult<String> {
     let src = el.document().input_text();
     let fragment = src.get(el.range()).ok_or_else(|| fail("фрагмент XML"))?;
     let name_end = fragment
@@ -438,25 +500,12 @@ fn xdto_value(ex: &mut Execution, el: roxmltree::Node) -> CallResult<Value> {
             decls.push_str(&attr);
         }
     }
-    let text = format!(
+    Ok(format!(
         "{}{}{}",
         fragment.get(..name_end).unwrap_or(""),
         decls,
         fragment.get(name_end..).unwrap_or("")
-    );
-    let ty = platform_catalog::catalog()
-        .find_type("XMLReader")
-        .ok_or_else(|| fail("ЧтениеXML"))?;
-    let reader = ex.construct(ty, &mut [])?;
-    ex.call_method(
-        &reader,
-        "УстановитьСтроку",
-        &mut [Arg::Val(Value::from(text.as_str()))],
-        false,
-    )?;
-    ex.call_method(&reader, "Прочитать", &mut [], true)?;
-    let serializer = ex.global_property("СериализаторXDTO")?;
-    Ok(ex.call_method(&serializer, "ПрочитатьXML", &mut [Arg::Val(reader)], true)?)
+    ))
 }
 
 pub(crate) const TYPES_UNREAD: &str = "#valueType unread";
@@ -582,6 +631,28 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                     );
                 }
                 None => node.assign(crate::node::AVAILABLE_UNREAD, Value::Bool(true)),
+            }
+            continue;
+        }
+        if key == "DataCompositionSelectedField" && name == "lwsTitle" {
+            node.assign("Title", Value::from(local_string(c).as_str()));
+            continue;
+        }
+        if key == "DataCompositionSchema" && name == "dataSetLink" {
+            node.assign(LINKS, Value::Bool(true));
+            continue;
+        }
+        if key == "DataCompositionSchema" && TEMPLATE_ELEMS.contains(&name) {
+            match c.raw() {
+                Some(xml) => {
+                    let mut v = match node.prop_value(TEMPLATES) {
+                        Some(Value::String(s)) => s.to_string_lossy(),
+                        _ => String::new(),
+                    };
+                    v.push_str(&xml);
+                    node.assign(TEMPLATES, Value::from(v.as_str()));
+                }
+                None => node.assign(TEMPLATES_UNREAD, Value::Bool(true)),
             }
             continue;
         }

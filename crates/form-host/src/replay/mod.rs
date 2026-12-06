@@ -35,6 +35,7 @@ struct Window {
     modal: bool,
     lock_owner: bool,
     question: bool,
+    blocks_all: bool,
     name: String,
 }
 
@@ -50,6 +51,7 @@ impl Window {
             modal: false,
             lock_owner: false,
             question: false,
+            blocks_all: false,
             name: String::new(),
         }
     }
@@ -70,6 +72,7 @@ struct Side<'a> {
     pub(crate) home_errors: Vec<String>,
     pending_error: Option<Window>,
     focus: Option<(usize, String)>,
+    empty_row: Option<(usize, String)>,
     platform: Option<(usize, Platform)>,
     blind: Option<usize>,
     answers: Vec<String>,
@@ -289,6 +292,7 @@ fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]
         modal: false,
         lock_owner: false,
         question: true,
+        blocks_all: false,
         name: name.into(),
     }
 }
@@ -424,6 +428,7 @@ impl<'a> Side<'a> {
             home_errors: Vec::new(),
             pending_error: None,
             focus: None,
+            empty_row: None,
             platform: None,
             blind: None,
             answers: Vec::new(),
@@ -543,7 +548,7 @@ impl<'a> Side<'a> {
             .first()
             .is_some_and(|w| w.question && w.name == "MessageBox");
         let under_error = opened.first().is_some_and(|w| w.error.is_some());
-        if question {
+        if question || opened.first().is_some_and(|w| w.blocks_all) {
             for w in windows.iter_mut().skip(1) {
                 block_forms(w);
             }
@@ -622,6 +627,64 @@ impl<'a> Side<'a> {
             None => String::new(),
         };
         format!("{BLIND} ({title})")
+    }
+
+    fn is_usual_button(&mut self, a: &Action) -> bool {
+        let (Ok(at), Some(item)) = (self.window_of(a), a.item.as_deref()) else {
+            return false;
+        };
+        let Some(k) = self.opened[at].live else {
+            return false;
+        };
+        self.forms
+            .as_ref()
+            .and_then(|f| f.view(k))
+            .is_some_and(|v| {
+                v.item_states
+                    .iter()
+                    .any(|i| i.name == item && i.kind.as_deref() == Some("UsualButton"))
+            })
+    }
+
+    fn in_disabled_group(&mut self, a: &Action) -> Result<(), String> {
+        let at = self.window_of(a)?;
+        let item = a.item.as_deref().ok_or("an action without item")?;
+        let Some(k) = self.opened[at].live else {
+            return Ok(());
+        };
+        let Some(view) = self.forms.as_ref().and_then(|f| f.view(k)) else {
+            return Ok(());
+        };
+        let states = &view.item_states;
+        let Some(it) = states.iter().find(|i| i.name == item) else {
+            return Ok(());
+        };
+        let mut parent = it.parent;
+        let mut disabled = false;
+        for _ in 0..states.len() {
+            let Some(g) = parent.and_then(|p| states.iter().find(|i| i.id == p)) else {
+                break;
+            };
+            if !g.enabled {
+                disabled = true;
+                break;
+            }
+            parent = g.parent;
+        }
+        if !disabled {
+            return Ok(());
+        }
+        let w = self.opened.remove(at);
+        let (forms, _) = self.form_json(&w);
+        self.opened.insert(at, w);
+        let title = forms
+            .iter()
+            .flat_map(|f| f["items"].as_array().into_iter().flatten())
+            .find(|i| i["name"] == item)
+            .and_then(|i| i["title"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        Err(format!("{BLIND} ({title})"))
     }
 
     fn show_asked(&mut self, k: usize, before: usize) {
@@ -855,7 +918,10 @@ impl<'a> Side<'a> {
             "pick" => self.pick(a),
             "select" => self.select(a),
             "clear" => self.change(a, &FieldChange::Clear),
-            "check" => self.change(a, &FieldChange::Toggle),
+            "check" => {
+                self.in_disabled_group(a)?;
+                self.change(a, &FieldChange::Toggle)
+            }
             "activate_item" => self.activate_item(a),
             "row" | "table_change" | "table_end_edit" | "table_choose" => self.table_row(a),
             "html_click" => self.html_click(a),
@@ -1102,6 +1168,9 @@ impl<'a> Side<'a> {
         if self.under_error() {
             return self.available_item(a).map(|_| ());
         }
+        if self.is_usual_button(a) {
+            self.in_disabled_group(a)?;
+        }
         let at = self.window_of(a)?;
         let item = a.item.as_deref().ok_or("click without item")?;
         let (k, name) = {
@@ -1148,11 +1217,49 @@ impl<'a> Side<'a> {
         };
         if let Some(c) = command.strip_prefix("Form.Command.") {
             let before = forms.view(k).map_or(0, |v| v.clients.len());
+            let calls_before = forms.view(k).map_or(0, |v| v.calls.len());
             forms.set_answers(std::mem::take(&mut self.answers));
-            let r = forms.command(k, c);
+            let r = forms.click(k, item, c);
             forms.set_answers(Vec::new());
+            let view = forms.view(k);
+            let runs = view.as_ref().and_then(|v| v.clients.get(before..));
+            let raised = match (&r, runs) {
+                (Err(_), Some(runs)) => runs.iter().rev().find_map(|c| match &c.outcome {
+                    onec_client::ClientOutcome::Failed {
+                        text,
+                        module,
+                        line,
+                        cause,
+                    } if server_placed(text) => {
+                        Some((text.clone(), module.clone(), *line, cause.clone()))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let calls = view.as_ref().and_then(|v| v.calls.get(calls_before..));
+            let raised = raised.or_else(|| match (&r, calls) {
+                (Err(_), Some(calls)) => calls.iter().rev().find_map(|c| match &c.outcome {
+                    onec_client::CallOutcome::Failed { text, causes, .. }
+                        if server_placed(text) =>
+                    {
+                        let (module, line) = place_of(text)?;
+                        Some((text.clone(), module, line, causes.first().cloned()))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            });
             self.adopt_windows()?;
             self.show_asked(k, before);
+            if let Some((text, module, line, cause)) = raised {
+                self.log_client_error(&text, &module, line);
+                let w = self.error_window(&raised_text(&text, &module, line), cause.as_deref());
+                let mut w = self.error_displayed(w)?;
+                w.blocks_all = true;
+                self.opened.insert(0, w);
+                return Ok(());
+            }
             return r;
         }
         if let Some((kind, object)) = command
@@ -1391,12 +1498,20 @@ than an enumeration without presentations or strings with presentations)"
         let k = self.opened[at]
             .live
             .ok_or("the window has no form of the configuration")?;
+        if let Some(r) = self.empty_table_row(k, table, &action) {
+            return r;
+        }
         let forms = self
             .forms
             .as_mut()
             .ok_or("the session of the client did not start")?;
+        let form_name = self.opened[at].name.clone();
+        let why = |e: String| match crate::proto::query::list_without_rows(&form_name, table) {
+            Some(w) => format!("the list {table} opened without its rows: {w}"),
+            None => e,
+        };
         if action == RowAction::Choose {
-            match forms.choose_row(k, table)? {
+            match forms.choose_row(k, table).map_err(why)? {
                 ListChosen::Done => return Ok(()),
                 ListChosen::Open(r) => {
                     let w = self.open_target(
@@ -1415,7 +1530,40 @@ than an enumeration without presentations or strings with presentations)"
                 ListChosen::NotList => {}
             }
         }
-        forms.row(k, table, action)
+        forms.row(k, table, action).map_err(why)
+    }
+
+    fn empty_table_row(
+        &mut self,
+        k: usize,
+        table: &str,
+        action: &RowAction,
+    ) -> Option<Result<(), String>> {
+        let empty_row = self.empty_row.take();
+        let forms = self.forms.as_ref()?;
+        if forms.table_rows(k, table) != Some(0) {
+            return None;
+        }
+        match action {
+            RowAction::Activate(0) => {
+                self.empty_row = Some((k, table.to_string()));
+                self.focus = Some((k, table.to_string()));
+                Some(Ok(()))
+            }
+            RowAction::Activate(1) => {
+                self.focus = Some((k, table.to_string()));
+                Some(Err(format!("{table}: no row 2, the table shows no rows")))
+            }
+            RowAction::Choose
+                if empty_row
+                    .as_ref()
+                    .is_some_and(|(f, t)| *f == k && t == table) =>
+            {
+                self.empty_row = empty_row;
+                Some(Ok(()))
+            }
+            _ => None,
+        }
     }
 
     fn activate_item(&mut self, a: &Action) -> Result<(), String> {
@@ -1460,9 +1608,15 @@ than an enumeration without presentations or strings with presentations)"
                 }
                 let error = match o.failed {
                     None => None,
-                    Some(onec_client::ClientOutcome::Failed { text, module, line }) => {
+                    Some(onec_client::ClientOutcome::Failed {
+                        text,
+                        module,
+                        line,
+                        cause,
+                    }) => {
                         self.log_client_error(&text, &module, line);
-                        let w = self.error_window(&format!("{{{module}({line})}}: {text}"));
+                        let w =
+                            self.error_window(&raised_text(&text, &module, line), cause.as_deref());
                         Some(self.error_displayed(w)?)
                     }
                     Some(other) => {
@@ -1480,7 +1634,7 @@ than an enumeration without presentations or strings with presentations)"
                 message,
                 ..
             }) if message.starts_with("-16:") => {
-                let mut w = self.error_window(&message);
+                let mut w = self.error_window(&message, None);
                 w.error = Some(J::Null);
                 Ok(w)
             }
@@ -1489,7 +1643,7 @@ than an enumeration without presentations or strings with presentations)"
                 if text.contains("not implemented in the replica") {
                     return Err(text);
                 }
-                let w = self.error_window(&text);
+                let w = self.error_window(&text, None);
                 self.error_displayed(w)
             }
         }
@@ -1537,6 +1691,7 @@ than an enumeration without presentations or strings with presentations)"
             modal,
             lock_owner: mode.as_deref() == Some("LockOwner"),
             question: false,
+            blocks_all: false,
             name,
         }
     }
@@ -1561,7 +1716,7 @@ than an enumeration without presentations or strings with presentations)"
     }
 
     fn log_client_error(&self, text: &str, module: &str, line: u32) {
-        let source = observe::error_of(&self.r.app, &format!("{{{module}({line})}}: {text}"))
+        let source = observe::error_of(&self.r.app, &format!("{{{module}({line})}}: {text}"), None)
             .get("source")
             .and_then(J::as_str)
             .unwrap_or_default()
@@ -1585,8 +1740,8 @@ than an enumeration without presentations or strings with presentations)"
         );
     }
 
-    fn error_window(&self, text: &str) -> Window {
-        let error = observe::error_of(&self.r.app, text);
+    fn error_window(&self, text: &str, cause: Option<&str>) -> Window {
+        let error = observe::error_of(&self.r.app, text, cause);
         let mut f = Map::new();
         f.insert("name".into(), json!("ErrorWindow"));
         f.insert("title".into(), json!(ERROR_CAPTION));
@@ -1606,8 +1761,29 @@ than an enumeration without presentations or strings with presentations)"
             modal: false,
             lock_owner: false,
             question: false,
+            blocks_all: false,
             name: "ErrorWindow".into(),
         }
+    }
+}
+
+fn place_of(text: &str) -> Option<(String, u32)> {
+    let (place, _) = text.strip_prefix('{')?.split_once("}: ")?;
+    let (module, line) = place.rsplit_once('(')?;
+    Some((module.to_string(), line.strip_suffix(')')?.parse().ok()?))
+}
+
+fn server_placed(text: &str) -> bool {
+    text.strip_prefix('{')
+        .and_then(|r| r.split_once("}: "))
+        .is_some_and(|(place, _)| place.ends_with(')') && place.contains('('))
+}
+
+fn raised_text(text: &str, module: &str, line: u32) -> String {
+    if server_placed(text) {
+        text.to_string()
+    } else {
+        format!("{{{module}({line})}}: {text}")
     }
 }
 

@@ -311,11 +311,45 @@ impl AppModel {
                 .iter()
                 .filter_map(|u| by_uuid.get(u).copied())
                 .collect();
+            let mut journal_docs = Vec::new();
+            let mut journal_number = None;
+            if *kind == ObjKind::DocumentJournal {
+                if let Some(Value::RefList(docs)) = o.prop("RegisteredDocuments") {
+                    for d in docs {
+                        match resolve(d).and_then(|u| by_uuid.get(&u).copied()) {
+                            Some(did)
+                                if src
+                                    .get(did.0 as usize)
+                                    .is_some_and(|(k, _)| *k == ObjKind::Document) =>
+                            {
+                                journal_docs.push(did)
+                            }
+                            _ => diagnostics.push(format!(
+                                "DocumentJournal {}: a registered document is not resolved",
+                                o.name
+                            )),
+                        }
+                    }
+                }
+                let mut numbers = journal_docs.iter().filter_map(|d| {
+                    let (k, doc) = src.get(d.0 as usize)?;
+                    Some(stdattrs::number_type(&behavior::parse(
+                        *k, doc, lock, &resolve,
+                    )))
+                });
+                if let Some(first) = numbers.next()
+                    && numbers.all(|n| n == first)
+                {
+                    journal_number = Some(first);
+                }
+            }
             let sx = stdattrs::StdCtx {
                 kind: *kind,
                 me: id,
                 owners: &owners,
                 recorder_docs: recorder_docs.get(i).map_or(&[], Vec::as_slice),
+                journal_docs: &journal_docs,
+                journal_number,
                 script,
             };
             let mut fields = stdattrs::std_fields(o, &behavior, &sx);

@@ -161,6 +161,52 @@ impl Partial {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NamedArea {
+    pub(super) name: String,
+    pub(super) rect: [u32; 4],
+}
+
+pub(super) fn named_areas(n: Node) -> Vec<NamedArea> {
+    fn child<'a, 'i>(x: Node<'a, 'i>, local: &str) -> Option<Node<'a, 'i>> {
+        x.children()
+            .find(|c| c.is_element() && c.tag_name().name() == local)
+    }
+    fn text(x: Node, local: &str) -> Option<String> {
+        child(x, local)
+            .and_then(|c| c.text())
+            .map(|s| s.trim().to_string())
+    }
+    let mut out = Vec::new();
+    for item in n
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "namedItem")
+    {
+        let cells = item
+            .attribute((NS_XSI, "type"))
+            .is_some_and(|t| t.rsplit(':').next() == Some("NamedItemCells"));
+        let (Some(name), Some(area)) = (text(item, "name"), child(item, "area")) else {
+            continue;
+        };
+        if !cells || text(area, "type").as_deref() != Some("Rectangle") {
+            continue;
+        }
+        let num = |local: &str| text(area, local).and_then(|v| v.parse::<u32>().ok());
+        if let (Some(r0), Some(c0), Some(r1), Some(c1)) = (
+            num("beginRow"),
+            num("beginColumn"),
+            num("endRow"),
+            num("endColumn"),
+        ) {
+            out.push(NamedArea {
+                name,
+                rect: [r0, c0, r1, c1],
+            });
+        }
+    }
+    out
+}
+
 pub(super) type Place = (usize, Option<usize>);
 
 #[derive(Debug, Clone)]
@@ -170,7 +216,9 @@ pub(super) struct FormState {
     pub(super) tables: Vec<(Place, Option<Rows>)>,
     pub(super) trees: Vec<(usize, Option<Tree>)>,
     pub(super) partial: Vec<(usize, Partial)>,
+    pub(super) sheet_areas: Vec<(usize, Vec<NamedArea>)>,
     pub(super) journal: Vec<(CollKey, Journal)>,
+    pub(super) object_slots: Vec<(usize, Vec<String>)>,
     pub(super) sin: u64,
     pub(super) seq: u64,
     pub(super) desc: u64,
@@ -452,6 +500,8 @@ impl FormState {
         let mut tables = Vec::new();
         let mut trees = Vec::new();
         let mut partial = Vec::new();
+        let mut sheet_areas = Vec::new();
+        let mut object_slots = Vec::new();
         for (place, (a, v)) in attrs.iter_mut().zip(values).enumerate() {
             a.value = match v {
                 Some(n) => full_value(
@@ -467,6 +517,20 @@ impl FormState {
                 ),
                 None => AttrValue::Other(String::new()),
             };
+            if let (Kind::Sheet, Some(n)) = (&kinds[place], v) {
+                sheet_areas.push((place, named_areas(*n)));
+            }
+            if let (Kind::Object(id), Some(n)) = (&kinds[place], v)
+                && let Some(d) = data.objects.get(id)
+            {
+                let slots: Vec<String> = uo_children(*n)
+                    .filter(|x| x.tag_name().name() == "v")
+                    .map(raw_of)
+                    .collect();
+                if slots.len() == d.layout.len() {
+                    object_slots.push((place, slots));
+                }
+            }
         }
         FormState {
             attrs,
@@ -474,7 +538,9 @@ impl FormState {
             tables,
             trees,
             partial,
+            sheet_areas,
             journal: Vec::new(),
+            object_slots,
             sin: 0,
             seq: 0,
             desc: 0,
@@ -669,7 +735,7 @@ impl FormState {
                 (Kind::Tree(columns), _) => {
                     self.apply_tree(place, v, &columns, types, warnings, &name)
                 }
-                (Kind::Sheet, _) => {}
+                (Kind::Sheet, _) => self.sheet_areas.retain(|(p, _)| *p != place),
                 (Kind::Object(id), _) => {
                     let Some(d) = data.objects.get(&id) else {
                         continue;
@@ -679,6 +745,12 @@ impl FormState {
                         .collect();
                     let slots = positions(v, inner.len(), WHAT)?;
                     for (p, x) in slots.into_iter().zip(inner) {
+                        if let Some((_, raw)) =
+                            self.object_slots.iter_mut().find(|(q, _)| *q == place)
+                            && let Some(r) = raw.get_mut(p)
+                        {
+                            *r = raw_of(x);
+                        }
                         if let Some(Slot::Field(i)) = d.layout.get(p) {
                             let f = &d.fields[*i];
                             let new = field_cell(x, f, types);

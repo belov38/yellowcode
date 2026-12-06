@@ -57,6 +57,41 @@ fn module_text(cx: &LoadCtx, name: &str) -> Result<Option<Vec<u8>>> {
         .map(<[u8]>::to_vec))
 }
 
+pub(crate) fn separate_module_image(data: &EntryData) -> Option<&[u8]> {
+    let EntryData::Nested(items) = data else {
+        return None;
+    };
+    if items.iter().any(|(name, _)| name == "text") {
+        return None;
+    }
+    items
+        .iter()
+        .find(|(name, _)| name == "image")
+        .map(|(_, bytes)| bytes.as_slice())
+}
+
+fn slot_module(
+    cx: &LoadCtx,
+    name: &str,
+    kind: ModuleKind,
+    owner: impl FnOnce() -> String,
+) -> Result<Option<Module>> {
+    let Some(data) = entry(cx, name)? else {
+        return Ok(None);
+    };
+    if let Some(source) = separate_module_text(&data) {
+        return Ok(Some(Module {
+            kind,
+            source: source.to_vec(),
+        }));
+    }
+    let restored = match (&cx.opts.restore_modules, separate_module_image(&data)) {
+        (Some(restorer), Some(image)) => restorer.restore(&owner(), kind, image),
+        _ => None,
+    };
+    Ok(restored.map(|source| Module { kind, source }))
+}
+
 pub(crate) fn ordinary_form_module(items: &[(String, Vec<u8>)]) -> Option<Module> {
     let (_, source) = items.iter().find(|(name, _)| name == "module")?;
     if !items.iter().any(|(name, _)| name == "form")
@@ -155,33 +190,38 @@ pub(crate) fn lenient_form_module(raw: &[u8]) -> Option<Module> {
     })
 }
 
-fn load_child(cx: &LoadCtx, c: &mut Child) -> Result<()> {
+fn load_child(cx: &LoadCtx, owner: &str, c: &mut Child) -> Result<()> {
     if c.tag == crate::model::ChildTag::Command {
-        c.module = module_text(cx, &format!("{}.2", c.id))?.map(|source| Module {
-            kind: ModuleKind::CommandModule,
-            source,
-        });
+        c.module = slot_module(
+            cx,
+            &format!("{}.2", c.id),
+            ModuleKind::CommandModule,
+            || format!("{owner}.Command.{}", c.name),
+        )?;
     }
     Ok(())
 }
 
 fn load_object(cx: &LoadCtx, o: &mut MdObject, diag: &mut Diagnostics) -> Result<()> {
+    let owner = format!("{}.{}", o.kind.as_str(), o.name);
     for (suf, file) in cx.schema.modules(o.kind.as_str()) {
         let Some(kind) = kind_of_file(file) else {
             continue;
         };
-        if let Some(source) = module_text(cx, &format!("{}.{suf}", o.id))? {
-            o.modules.push(Module { kind, source });
+        if let Some(m) = slot_module(cx, &format!("{}.{suf}", o.id), kind, || owner.clone())? {
+            o.modules.push(m);
         }
     }
     for c in &mut o.children {
-        load_child(cx, c)?;
+        load_child(cx, &owner, c)?;
     }
     for r in &mut o.recalculations {
-        r.module = module_text(cx, &format!("{}.0", r.id))?.map(|source| Module {
-            kind: ModuleKind::RecordSetModule,
-            source,
-        });
+        r.module = slot_module(
+            cx,
+            &format!("{}.0", r.id),
+            ModuleKind::RecordSetModule,
+            || format!("{owner}.Recalculation.{}", r.name),
+        )?;
     }
     if o.kind == crate::MdKind::CommonForm {
         o.modules.extend(form_module(cx, o.id, diag)?);
@@ -211,8 +251,9 @@ fn load_external(
             o.modules.push(Module { kind, source });
         }
     }
+    let owner = format!("{}.{}", o.kind.as_str(), o.name);
     for c in &mut o.children {
-        load_child(cx, c)?;
+        load_child(cx, &owner, c)?;
     }
     for f in &mut o.forms {
         f.module = form_module(cx, f.id, diag)?;
@@ -312,8 +353,9 @@ pub fn load(cx: &LoadCtx, cfg: &mut Configuration) -> Result<()> {
     r?;
     let mut mods = Vec::new();
     for (suf, kind, _) in CONFIG_MODULES {
-        if let Some(source) = module_text(cx, &format!("{}.{suf}", cfg.header_id))? {
-            mods.push(Module { kind, source });
+        let name = format!("{}.{suf}", cfg.header_id);
+        if let Some(m) = slot_module(cx, &name, kind, || "Configuration".to_string())? {
+            mods.push(m);
         }
     }
     cfg.modules = mods;

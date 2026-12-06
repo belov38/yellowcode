@@ -98,7 +98,9 @@ fn kind_of(it: &FormItem) -> Option<(&'static str, &'static str)> {
                 "CheckBoxField" => "Поле флажка",
                 "PictureField" => "Поле картинки",
                 "RadioButtonField" => "Поле переключателя",
-                "SpreadSheetDocumentField" => "Поле табличного документа",
+                "SpreadSheetDocumentField" | "SpreadsheetDocumentField" => {
+                    "Поле табличного документа"
+                }
                 "HTMLDocumentField" => "Поле HTML документа",
                 "ChartField" => "Поле диаграммы",
                 "CalendarField" => "Поле календаря",
@@ -219,7 +221,8 @@ fn platform_common_command(cx: &Cx<'_>, it: &FormItem, d_item: Option<&Item>) ->
 }
 
 fn emptied_group(cx: &Cx<'_>, it: &FormItem) -> bool {
-    if it.kind.as_deref() != Some("UsualGroup") || cx.desc.and_then(|d| d.find(&it.name)).is_none()
+    if !matches!(it.kind.as_deref(), Some("UsualGroup" | "Pages"))
+        || cx.desc.and_then(|d| d.find(&it.name)).is_none()
     {
         return false;
     }
@@ -759,6 +762,8 @@ fn item_command_title(cmd: &str) -> Option<String> {
             "Back" => "Назад",
             "Today" => "Сегодня",
             "Forward" => "Вперёд",
+            "Delete" => "Удалить",
+            "Refresh" => "Обновить",
             _ => return None,
         }
         .to_string(),
@@ -1012,6 +1017,7 @@ fn field_text(
         None if let Some(t) = collection_text(view, path) => json!(t),
         None if let Some(t) = total_text(view, path) => json!(t),
         None if let Some(t) = formatted_value_text(view, path) => json!(t),
+        None if sheet_attribute(view, path) => json!("ТабличныйДокумент"),
         None => match platform_value_text(view, path) {
             Some(t) => json!(t),
             None => json!(format!("<not known: {path}>")),
@@ -1183,6 +1189,17 @@ fn formatted_text(markup: &str) -> String {
     out
 }
 
+fn sheet_attribute(view: &FormView, path: &str) -> bool {
+    view.attributes.iter().any(|a| {
+        matches!(a.value, AttrValue::Sheet)
+            && a.attribute
+                .field
+                .name
+                .as_deref()
+                .is_some_and(|n| crate::names::same(n, path))
+    })
+}
+
 fn platform_value_text(view: &FormView, path: &str) -> Option<String> {
     let a = view
         .attributes
@@ -1268,6 +1285,22 @@ fn in_collapsed(cx: &Cx<'_>, it: &FormItem) -> bool {
             return false;
         };
         if cx.collapsed.contains(&p.name) {
+            return true;
+        }
+        parent = p.parent;
+    }
+    false
+}
+
+fn in_hidden_group(cx: &Cx<'_>, it: &FormItem) -> bool {
+    let mut parent = it.parent;
+    while let Some(id) = parent {
+        let Some(p) = cx.items.iter().find(|i| i.id == id) else {
+            return false;
+        };
+        if matches!(p.kind.as_deref(), Some("UsualGroup" | "Pages"))
+            && (!p.visible || emptied_group(cx, p))
+        {
             return true;
         }
         parent = p.parent;
@@ -1445,12 +1478,17 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         );
         let off = off_layout || no_window;
         let folded = in_collapsed(cx, it) || emptied_group(cx, it);
-        let hidden = (!it.visible || folded)
+        let in_hidden = !in_table
+            && (matches!(t, "field" | "decoration") || it.kind.as_deref() == Some("UsualGroup"))
+            && in_hidden_group(cx, it);
+        let veiled = in_hidden && t != "group";
+        let hidden = ((!it.visible || folded)
             && !in_table
             && !matches!(
                 kind,
                 "Кнопка командной панели" | "Гиперссылка командной панели" | "Страница"
-            );
+            ))
+            || veiled;
         let seen_string = it.tag == "searchStringRepresentationRef" && search_string_seen(cx, it);
         let title = match &it.title {
             _ if it.tag == "searchControlRef" => search_control_title(cx, it),
@@ -1486,14 +1524,14 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         o.insert("kind".into(), json!(kind));
         o.insert(
             "visible".into(),
-            json!(!off && !folded && it.visible && shown_page(cx, it)),
+            json!(!off && !folded && !veiled && it.visible && shown_page(cx, it)),
         );
         o.insert(
             "enabled".into(),
             if seen_string {
                 J::Null
             } else {
-                json!(!off && !hidden && enabled(cx, it, d_item))
+                json!(!off && !hidden && !in_hidden && enabled(cx, it, d_item))
             },
         );
         match t {
@@ -1507,9 +1545,11 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 let no_element = d_item.is_some_and(|d| {
                     matches!(d.kind, ItemKind::UsualGroup) && !group_has_element(cx, d)
                 });
+                let columns_read_only = it.kind.as_deref() == Some("ColumnGroup")
+                    && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
                 o.insert(
                     "readonly".into(),
-                    json!(it.read_only || no_element || hidden),
+                    json!(it.read_only || no_element || hidden || in_hidden || columns_read_only),
                 );
                 let page = (it.kind.as_deref() == Some("Pages"))
                     .then(|| current_page(cx, it))
@@ -1601,7 +1641,7 @@ pub(super) fn form(
     })
 }
 
-pub(super) fn error_of(app: &Application, text: &str) -> J {
+pub(super) fn error_of(app: &Application, text: &str, cause: Option<&str>) -> J {
     let t = text.find('{').map(|i| &text[i..]).unwrap_or(text);
     let parsed = t.strip_prefix('{').and_then(|r| {
         let (place, rest) = r.split_once("}: ")?;
@@ -1612,7 +1652,11 @@ pub(super) fn error_of(app: &Application, text: &str) -> J {
     match parsed {
         Some((module, line, description)) => {
             let source = module_line(app, &module, line);
-            json!({"description": description, "module": module, "line": line, "source": source})
+            let mut e = json!({"description": description, "module": module, "line": line, "source": source});
+            if let Some(c) = cause {
+                e["cause"] = json!(c);
+            }
+            e
         }
         None => {
             json!({"description": text, "module": J::Null, "line": J::Null, "source": J::Null})

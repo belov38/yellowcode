@@ -290,10 +290,20 @@ impl AppHost for ClientHost {
                 Some(Cell::Raw(_)) => super::values::server_value(ty, None, "значение"),
                 None => VmValue::Undefined,
             }),
-            Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text))),
+            Ok(CallOutcome::Failed { text, causes, .. }) => {
+                Err(ex.error(with_causes(HostError::text(&text, &text), &causes)))
+            }
             Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true)),
         }
     }
+}
+
+fn with_causes(e: HostError, causes: &[String]) -> HostError {
+    let Some((first, rest)) = causes.split_first() else {
+        return e;
+    };
+    let cause = with_causes(HostError::text(first, first), rest);
+    e.caused_by(bsl_vm::Cause::Host(Box::new(cause)))
 }
 
 fn reused(

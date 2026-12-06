@@ -191,12 +191,21 @@ pub fn load_configuration_profile(
     table: &str,
     profile: LoadProfile,
 ) -> Result<Option<Configuration>> {
+    load_configuration_restoring(ib, table, profile, None)
+}
+
+pub fn load_configuration_restoring(
+    ib: &RawIb,
+    table: &str,
+    profile: LoadProfile,
+    restore: Option<std::sync::Arc<dyn mdconf::ModuleRestorer>>,
+) -> Result<Option<Configuration>> {
     let src = ConfigSource::read(ib, table)?;
-    load_source_with(&src, src.is_empty(), table, profile)
+    load_source_with(&src, src.is_empty(), table, profile, restore)
 }
 
 fn load_source(src: &dyn EntrySource, empty: bool, table: &str) -> Result<Option<Configuration>> {
-    load_source_with(src, empty, table, LoadProfile::Full)
+    load_source_with(src, empty, table, LoadProfile::Full, None)
 }
 
 fn load_source_with(
@@ -204,6 +213,7 @@ fn load_source_with(
     empty: bool,
     table: &str,
     profile: LoadProfile,
+    restore: Option<std::sync::Arc<dyn mdconf::ModuleRestorer>>,
 ) -> Result<Option<Configuration>> {
     if empty {
         return Ok(None);
@@ -211,6 +221,7 @@ fn load_source_with(
     let opts = LoadOptions {
         keep_source: false,
         profile,
+        restore_modules: restore,
         ..LoadOptions::default()
     };
     let cfg = Configuration::load(src, &opts).map_err(|source| Error::ConfigTable {

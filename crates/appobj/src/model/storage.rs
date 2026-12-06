@@ -26,7 +26,7 @@ pub fn std_fields(a: StdAttr) -> &'static [StdField] {
     use StdAttr as A;
     use StdField as F;
     match a {
-        A::Ref => &[F::Id],
+        A::Ref => &[F::Id, F::Document],
         A::DeletionMark => &[F::Marked],
         A::Predefined => &[],
         A::PredefinedDataName => &[F::PredefinedId],
@@ -52,6 +52,7 @@ pub fn std_fields(a: StdAttr) -> &'static [StdField] {
         A::SentNo => &[F::SentNo],
         A::ReceivedNo => &[F::ReceivedNo],
         A::ThisNode => &[],
+        A::DocumentType => &[],
         A::HeadTask => &[F::HeadTask],
         A::Completed => &[F::Completed],
         A::Started => &[F::Started],

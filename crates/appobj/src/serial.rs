@@ -181,6 +181,9 @@ impl AppSerializer for AppSerializerImpl {
     }
 
     fn xdto_write(&self, ex: &mut Execution, v: &ObjRef) -> Result<Option<AppXdto>, Exception> {
+        if let Some(set) = v.as_any().downcast_ref::<crate::recordset::RecordSet>() {
+            return Ok(record_set_xdto(ex, set)?.ok().map(AppXdto::Object));
+        }
         if let Some(o) = object::catalog_object(&self.app, v) {
             return Ok(
                 object::object_props(ex, &self.app, o, object::Writer::Xdto)?
@@ -209,6 +212,12 @@ impl AppSerializer for AppSerializerImpl {
         v: &ObjRef,
         root: &XdtoName,
     ) -> Result<Option<Vec<bsl_vm::host::AppXdtoTypeDef>>, Exception> {
+        if let Some(set) = v.as_any().downcast_ref::<crate::recordset::RecordSet>() {
+            return match record_set_xdto(ex, set)? {
+                Ok(_) => Ok(record_set_types(&self.app, set, root)),
+                Err(e) => Err(ex.error(e)),
+            };
+        }
         match object::catalog_object(&self.app, v) {
             Some(o) => object::object_types(ex, &self.app, o, root),
             None => Ok(None),
@@ -347,4 +356,219 @@ fn record_set_props(
             value: bsl_vm::AppXdtoValue::Object(Vec::new()),
         },
     ]))
+}
+
+const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+const NS_ENTERPRISE: &str = "http://v8.1c.ru/8.1/data/enterprise";
+
+fn xdto_name(ns: &str, name: &str) -> XdtoName {
+    XdtoName {
+        namespace: ns.into(),
+        name: name.into(),
+    }
+}
+
+fn record_set_types(
+    app: &Application,
+    set: &crate::recordset::RecordSet,
+    root: &XdtoName,
+) -> Option<Vec<bsl_vm::host::AppXdtoTypeDef>> {
+    use bsl_vm::host::{AppXdtoPropDef, AppXdtoTypeDef};
+    let types = app.types()?;
+    let own = types.xdto_name(HostObject::type_id(set))?;
+    if own != *root || root.namespace != NS_CONFIG {
+        return None;
+    }
+    let prop = |name: &str, ty: XdtoName, lower: u32, upper: i64, nillable: bool| AppXdtoPropDef {
+        name: name.into(),
+        ty,
+        lower,
+        upper,
+        nillable,
+    };
+    let mut properties = vec![prop(
+        "Filter",
+        xdto_name(NS_ENTERPRISE, "Filter"),
+        1,
+        1,
+        false,
+    )];
+    let mut more: Vec<AppXdtoTypeDef> = Vec::new();
+    if let Ok(fields) = record_fields(app, set.core.def()) {
+        let def = set.core.def();
+        let record = xdto_name(
+            NS_CONFIG,
+            &format!("InformationRegisterRecord.{}", def.name),
+        );
+        let mut record_props = Vec::new();
+        for f in fields {
+            let (ty, nillable, value) = object::property_type(app, def, &f.name, &f.types).ok()?;
+            if let Some(v) = value
+                && !more.iter().any(|t| format!("{t:?}") == format!("{v:?}"))
+            {
+                more.push(v);
+            }
+            record_props.push(prop(&f.name, ty, 1, 1, nillable));
+        }
+        properties.push(prop("Record", record.clone(), 0, -1, false));
+        more.insert(
+            0,
+            AppXdtoTypeDef::Object {
+                name: record,
+                properties: record_props,
+            },
+        );
+    }
+    let mut out = vec![AppXdtoTypeDef::Object {
+        name: own,
+        properties,
+    }];
+    out.extend(more);
+    Some(out)
+}
+
+fn record_set_xdto(
+    ex: &mut Execution,
+    set: &crate::recordset::RecordSet,
+) -> Result<Result<Vec<bsl_vm::AppXdtoProp>, HostError>, Exception> {
+    let def = set.core.def();
+    let refused = |what: &str| {
+        HostError::not_implemented(
+            &format!("РегистрСведенийНаборЗаписей.{}", def.name),
+            &format!("XDTO: {what}"),
+        )
+    };
+    if def.kind != ObjKind::InformationRegister {
+        return Ok(Err(refused("набор записей этого вида")));
+    }
+    let filter = set.filter(ex).map_err(|e| match e {
+        bsl_vm::CallError::Host(h) => ex.error(h),
+        bsl_vm::CallError::Exc(x) => x,
+    })?;
+    let mut items = Vec::new();
+    for item in &filter.items {
+        if item.use_unknown() {
+            return Ok(Err(refused("Использование элемента отбора не задано")));
+        }
+        let Some(value) = item.used_value() else {
+            continue;
+        };
+        if item.is_standard() {
+            return Ok(Err(refused(&format!("отбор по полю «{}»", item.name()))));
+        }
+        if bsl_stdlib::values::uuid_bytes(&value).is_none() {
+            return Ok(Err(refused(&format!(
+                "значение отбора «{}» не УникальныйИдентификатор",
+                item.name()
+            ))));
+        }
+        let typed = |value: Value| bsl_vm::AppXdtoValue::Value { value, typed: true };
+        items.push(bsl_vm::AppXdtoProp {
+            name: "FilterItem".into(),
+            ns: Some(NS_ENTERPRISE.into()),
+            value: bsl_vm::AppXdtoValue::Object(vec![
+                bsl_vm::AppXdtoProp {
+                    name: "Name".into(),
+                    ns: None,
+                    value: typed(Value::from(item.name())),
+                },
+                bsl_vm::AppXdtoProp {
+                    name: "Value".into(),
+                    ns: None,
+                    value: typed(value),
+                },
+            ]),
+        });
+    }
+    if items.len() != 1 {
+        return Ok(Err(refused("отбор не из одного элемента")));
+    }
+    let mut out = vec![bsl_vm::AppXdtoProp {
+        name: "Filter".into(),
+        ns: None,
+        value: bsl_vm::AppXdtoValue::Object(items),
+    }];
+    let fields = match record_fields(&set.core.app, def) {
+        Ok(f) => f,
+        Err(why) => return Ok(Err(refused(&why))),
+    };
+    let records = set.records();
+    if records.len() > 1 {
+        return Ok(Err(refused("набор из нескольких записей")));
+    }
+    for r in &records {
+        ex.charge(
+            (fields.len() as u64)
+                .saturating_mul(r.cols.len() as u64)
+                .saturating_add(1),
+        )?;
+        let mut props = Vec::with_capacity(fields.len());
+        for f in &fields {
+            let Some(i) = r
+                .cols
+                .iter()
+                .position(|c| set.core.field(c).is_some_and(|d| d.md == f.md))
+            else {
+                return Ok(Err(refused(&format!("нет колонки поля «{}»", f.name))));
+            };
+            let value = match r.value(i) {
+                Ok(v) => v,
+                Err(e) => return Err(ex.error(e)),
+            };
+            if object::composite(&f.types) && !matches!(value, Value::Bool(_)) {
+                return Ok(Err(refused(&format!(
+                    "составное поле «{}» со значением не Булево",
+                    f.name
+                ))));
+            }
+            match object::attribute_value(def, &f.name, &f.types, value, object::Writer::Xdto) {
+                Ok(v) => props.push(bsl_vm::AppXdtoProp {
+                    name: f.name.clone(),
+                    ns: None,
+                    value: v,
+                }),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        out.push(bsl_vm::AppXdtoProp {
+            name: "Record".into(),
+            ns: None,
+            value: bsl_vm::AppXdtoValue::Object(props),
+        });
+    }
+    Ok(Ok(out))
+}
+
+fn record_fields<'d>(
+    app: &Application,
+    def: &'d crate::model::ObjDef,
+) -> Result<Vec<&'d crate::model::FieldDef>, String> {
+    use crate::model::{FieldRole, TypeAtom};
+    let mut out = Vec::with_capacity(def.fields.len());
+    for role in [
+        FieldRole::Dimension,
+        FieldRole::Resource,
+        FieldRole::Attribute,
+    ] {
+        out.extend(def.fields.iter().filter(|f| f.role == role));
+    }
+    if def.fields.len() != out.len() {
+        return Err("поле записи другого вида".into());
+    }
+    for f in &out {
+        if object::composite(&f.types) {
+            continue;
+        }
+        let seen = match f.types.atoms.as_slice() {
+            [TypeAtom::Uuid | TypeAtom::String | TypeAtom::Bool] => true,
+            [TypeAtom::Ref(o)] => {
+                matches!(app.model().obj(*o).kind, ObjKind::Catalog | ObjKind::Enum)
+            }
+            _ => false,
+        };
+        if !seen {
+            return Err(format!("тип поля «{}» в записи", f.name));
+        }
+    }
+    Ok(out)
 }

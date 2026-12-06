@@ -200,6 +200,49 @@ impl Serializer {
         Ok(WriteArgs { root, explicit })
     }
 
+    fn host_root(&self, ex: &Execution, o: &bsl_vm::ObjRef) -> Option<XdtoName> {
+        let root = ex
+            .runtime()
+            .types()
+            .app_type(HostObject::type_id(&**o))
+            .and_then(|a| a.xdto.clone())?;
+        self.model()
+            .type_def(&QName::new(&root.namespace, &root.name))
+            .is_none()
+            .then_some(root)
+    }
+
+    fn host_objects(&self, ex: &Execution, item: &Value) -> Vec<(bsl_vm::ObjRef, XdtoName)> {
+        let Some(o) = item.as_object() else {
+            return Vec::new();
+        };
+        if let Some(root) = self.host_root(ex, o) {
+            return vec![(o.clone(), root)];
+        }
+        if crate::collections::is_fixed_array(item) {
+            return Vec::new();
+        }
+        let Some(items) = crate::collections::array_items(item) else {
+            return Vec::new();
+        };
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for v in &items {
+            match v
+                .as_object()
+                .and_then(|o| Some((o.clone(), self.host_root(ex, o)?)))
+            {
+                Some((o, root)) if root.name.starts_with("InformationRegisterRecordSet.") => {
+                    out.push((o, root));
+                }
+                _ => return Vec::new(),
+            }
+        }
+        out
+    }
+
     fn write_factory(
         &self,
         ex: &mut Execution,
@@ -209,31 +252,28 @@ impl Serializer {
         if !is_platform_model(&self.f.model) {
             return Ok(self.f.clone());
         }
-        let Some(o) = item.as_object() else {
-            return Ok(self.f.clone());
-        };
-        let Some(root) = ex
-            .runtime()
-            .types()
-            .app_type(HostObject::type_id(&**o))
-            .and_then(|a| a.xdto.clone())
-        else {
-            return Ok(self.f.clone());
-        };
-        if self
-            .model()
-            .type_def(&QName::new(&root.namespace, &root.name))
-            .is_some()
-        {
+        let objects = self.host_objects(ex, item);
+        if objects.is_empty() {
             return Ok(self.f.clone());
         }
         let app = ex.runtime().app().clone();
         let Some(serializer) = app.serializer() else {
             return Ok(self.f.clone());
         };
-        let Some(defs) = serializer.xdto_types(ex, o, &root)? else {
-            return Ok(self.f.clone());
-        };
+        let mut defs: Vec<Vec<AppXdtoTypeDef>> = Vec::new();
+        let mut roots: Vec<XdtoName> = Vec::new();
+        for (o, root) in &objects {
+            ex.charge(1)?;
+            let Some(mine) = serializer.xdto_types(ex, o, root)? else {
+                return Ok(self.f.clone());
+            };
+            if roots.contains(root) {
+                continue;
+            }
+            roots.push(root.clone());
+            ex.reserve(package_bytes(&mine))?;
+            defs.push(mine);
+        }
         let types = self
             .model()
             .packages
@@ -241,13 +281,13 @@ impl Serializer {
             .fold(0u64, |n, p| n.saturating_add(p.types.len() as u64));
         ex.charge(types)?;
         ex.reserve(
-            package_bytes(&defs)
+            defs.iter()
+                .fold(0u64, |n, d| n.saturating_add(package_bytes(d)))
                 .saturating_add(types.saturating_mul(std::mem::size_of::<usize>() as u64)),
         )?;
-        let package = host_package(&root, defs).ok_or_else(|| type_mismatch(param))?;
-        Ok(Rc::new(Factory::new(Arc::new(
-            self.model().with(vec![package]),
-        ))))
+        let packages =
+            host_packages(self.model(), &roots, defs).ok_or_else(|| type_mismatch(param))?;
+        Ok(Rc::new(Factory::new(Arc::new(self.model().with(packages)))))
     }
 
     #[allow(
@@ -585,21 +625,47 @@ fn package_bytes(defs: &[AppXdtoTypeDef]) -> u64 {
     })
 }
 
-fn host_package(root: &XdtoName, defs: Vec<AppXdtoTypeDef>) -> Option<Package> {
+fn host_packages(
+    model: &bsl_lib::xdto::Model,
+    roots: &[XdtoName],
+    defs: Vec<Vec<AppXdtoTypeDef>>,
+) -> Option<Vec<Package>> {
     let qname = |n: &XdtoName| QName::new(&n.namespace, &n.name);
-    match defs.first() {
-        Some(AppXdtoTypeDef::Object { name, .. }) if name == root => {}
-        _ => return None,
+    let def_name = |d: &AppXdtoTypeDef| match d {
+        AppXdtoTypeDef::Object { name, .. } | AppXdtoTypeDef::Value { name, .. } => name.clone(),
+    };
+    if roots.len() != defs.len() {
+        return None;
     }
-    let mut types: Vec<TypeDef> = Vec::with_capacity(defs.len());
-    for def in defs {
-        let name = match &def {
-            AppXdtoTypeDef::Object { name, .. } | AppXdtoTypeDef::Value { name, .. } => name,
-        };
-        if name.namespace != root.namespace || types.iter().any(|t| t.name().name == name.name) {
+    for (root, mine) in roots.iter().zip(&defs) {
+        match mine.first() {
+            Some(AppXdtoTypeDef::Object { name, .. }) if name == root => {}
+            _ => return None,
+        }
+        let names: Vec<XdtoName> = mine.iter().map(def_name).collect();
+        if names
+            .iter()
+            .enumerate()
+            .any(|(i, n)| names[..i].contains(n))
+        {
             return None;
         }
-        types.push(match def {
+    }
+    let ns = roots.first()?.namespace.clone();
+    if roots.iter().any(|r| r.namespace != ns) {
+        return None;
+    }
+    let mut types: Vec<TypeDef> = Vec::new();
+    for def in defs.into_iter().flatten() {
+        let name = match &def {
+            AppXdtoTypeDef::Object { name, .. } | AppXdtoTypeDef::Value { name, .. } => {
+                name.clone()
+            }
+        };
+        if name.namespace != ns || model.type_def(&qname(&name)).is_some() {
+            return None;
+        }
+        let typedef = match def {
             AppXdtoTypeDef::Object { name, properties } => TypeDef::Object(ObjectType {
                 name: qname(&name),
                 base: None,
@@ -630,16 +696,21 @@ fn host_package(root: &XdtoName, defs: Vec<AppXdtoTypeDef>) -> Option<Package> {
                 variety: Variety::Atomic,
                 facets: Facets::default(),
             }),
-        });
+        };
+        match types.iter().find(|t| t.name().name == name.name) {
+            Some(seen) if format!("{seen:?}") == format!("{typedef:?}") => {}
+            Some(_) => return None,
+            None => types.push(typedef),
+        }
     }
-    Some(Package {
-        ns: root.namespace.clone(),
+    Some(vec![Package {
+        ns,
         element_qualified: true,
         attribute_qualified: false,
         types,
         anonymous_types: Vec::new(),
         globals: Vec::new(),
-    })
+    }])
 }
 
 impl HostObject for Serializer {

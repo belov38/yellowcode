@@ -392,6 +392,7 @@ pub(crate) fn used_fields(
     t: &MainTable,
     items: &[form_model::Item],
     attr: &str,
+    use_always: &[String],
 ) -> Result<Vec<ListField>, QueryError> {
     fn walk(items: &[form_model::Item], out: &mut Vec<String>) {
         for it in items {
@@ -403,6 +404,15 @@ pub(crate) fn used_fields(
     }
     let mut paths = Vec::new();
     walk(items, &mut paths);
+    for f in use_always {
+        let field = f.split('.').next().unwrap_or(f);
+        if t.missing(field) {
+            return Err(unobserved(format!(
+                "the field {field} of a dynamic list used always that its main table does not have"
+            )));
+        }
+        paths.push(format!("{attr}.{f}"));
+    }
     let mut used: Vec<ListField> = Vec::new();
     for p in paths {
         let Some(rest) = p.strip_prefix(attr).and_then(|r| r.strip_prefix('.')) else {
@@ -663,7 +673,7 @@ pub(crate) fn write(
         .as_deref()
         .ok_or_else(|| unobserved("a dynamic list without a main table"))?;
     let t = main_table(cfg, main)?;
-    let used = used_fields(&t, &desc.items, name)?;
+    let used = used_fields(&t, &desc.items, name, &attr.use_always)?;
     let table = table_id(&desc.items, name);
     let mut a: Vec<(&str, String)> = vec![
         (

@@ -81,6 +81,7 @@ impl<'a> Plan<'a> {
                 | ObjKind::ExchangePlan
                 | ObjKind::ChartOfCharacteristicTypes
                 | ObjKind::BusinessProcess
+                | ObjKind::Task
         ) {
             return Err(refuse("вид объекта"));
         }
@@ -163,7 +164,12 @@ fn node_refusal(app: &Application, inst: &ObjectInstance) -> Option<&'static str
     if crate::history::kept(app, inst.obj) {
         return Some("план обмена с историей данных");
     }
-    if def.fields.iter().any(|f| f.std.is_none()) || !def.tabular.is_empty() {
+    let own = def.fields.iter().any(|f| f.std.is_none()) || !def.tabular.is_empty();
+    let (is_new, section_changed) = {
+        let st = inst.state.borrow();
+        (st.is_new, st.tabular.iter().any(|t| t.touched()))
+    };
+    if own && (is_new || section_changed) {
         return Some("план обмена со своими реквизитами или табличными частями");
     }
     let this_node = def

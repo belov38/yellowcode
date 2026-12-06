@@ -73,13 +73,32 @@ fn event_presentation(name: &str) -> Option<String> {
     Some(known.to_string())
 }
 
-fn app_presentation(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "HTTPServiceConnection" => "Cоединение c HTTP-сервисом",
-        "BackgroundJob" => "Фоновое задание",
-        "1CV8C" => "Тонкий клиент",
-        _ => return None,
-    })
+const APP_PRESENTATIONS: [(&str, &str); 18] = [
+    ("1CV8", "Толстый клиент"),
+    ("1CV8C", "Тонкий клиент"),
+    ("AgentStandardCall", "Стандартный вызов"),
+    ("BackgroundJob", "Фоновое задание"),
+    ("COMConnection", "COM-соединение"),
+    ("COMConsole", "COM-администратор"),
+    ("Debugger", "Отладчик"),
+    ("Designer", "Конфигуратор"),
+    ("JobScheduler", "Планировщик заданий"),
+    ("OpenIDProvider", "Провайдер OpenID"),
+    ("RAS", "Сервер администрирования"),
+    ("SrvrConsole", "Консоль кластера"),
+    ("SystemBackgroundJob", "Системное фоновое задание"),
+    ("WebClient", "Веб-клиент"),
+    ("WebSocket", "WebSocket"),
+    ("WSConnection", "WS-соединение"),
+    ("HTTPServiceConnection", "Cоединение c HTTP-сервисом"),
+    ("MobileClient", "Мобильный клиент"),
+];
+
+pub(crate) fn app_presentation(name: &str) -> Option<&'static str> {
+    APP_PRESENTATIONS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, p)| *p)
 }
 
 fn kind_presentation(kind: ObjKind) -> Option<&'static str> {
@@ -508,7 +527,7 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
         passed = passed.split_off(passed.len() - limit);
     }
     if let Some(path) = file {
-        let xml = file_xml(app, &passed)?;
+        let xml = file_xml(app, &all, &passed)?;
         crate::read_budget::reserve(ex, xml.len() as u64)?;
         let host = ex.runtime().app().clone();
         host.check(ex, bsl_vm::GuardedOp::File)?;
@@ -541,7 +560,7 @@ fn unload(app: &Application, ex: &mut Execution, args: &[Arg]) -> CallResult<Val
     Ok(Value::Undefined)
 }
 
-fn file_xml(app: &Application, events: &[&Event]) -> Result<Vec<u8>, HostError> {
+fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u8>, HostError> {
     const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<v8e:EventLog xmlns:v8e=\"http://v8.1c.ru/eventLog\" \
                         xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"";
     let mut s = String::from("\u{feff}");
@@ -552,9 +571,6 @@ fn file_xml(app: &Application, events: &[&Event]) -> Result<Vec<u8>, HostError> 
     }
     s.push_str(">\r\n");
     for e in events {
-        if e.status != TxStatus::None || e.txn.is_some() {
-            return Err(refusal(UNLOAD, "файл: событие транзакции"));
-        }
         if !matches!(data_value(app, &e.data)?, Value::Undefined) {
             return Err(refusal(UNLOAD, "файл: данные события"));
         }
@@ -605,7 +621,7 @@ fn file_xml(app: &Application, events: &[&Event]) -> Result<Vec<u8>, HostError> 
         for (tag, value) in [
             ("DataPresentation", e.data_presentation.clone()),
             ("TransactionStatus", status_name(e.status).to_string()),
-            ("TransactionID", String::new()),
+            ("TransactionID", transaction_text(all, e)),
             ("Connection", e.connection.to_string()),
             ("Session", e.session.to_string()),
             ("ServerName", e.server.clone()),

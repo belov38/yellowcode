@@ -278,8 +278,8 @@ fn tag_of(it: &Item) -> (&'static str, Option<String>) {
         | K::LabelField
         | K::CheckBoxField
         | K::PictureField
-        | K::RadioButtonField
-        | K::SpreadSheetDocumentField => ("lf:field", Some(it.kind.xml().to_string())),
+        | K::RadioButtonField => ("lf:field", Some(it.kind.xml().to_string())),
+        K::SpreadSheetDocumentField => ("lf:field", Some("SpreadsheetDocumentField".to_string())),
         K::UsualGroup
         | K::Pages
         | K::Page
@@ -500,6 +500,8 @@ struct Ctx<'a> {
     user_hidden: std::collections::BTreeSet<String>,
     manual: &'a ManualColumns,
     formatted: std::collections::HashMap<String, i32>,
+    form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
+    source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
 }
 
 impl Ctx<'_> {
@@ -773,9 +775,14 @@ fn write_form_bar(out: &mut String, cx: &Ctx, bar: &Item, auto: &[super::autoite
         &[("id", &id), ("name", &bar.name), ("kind", "AutoCommandBar")],
         false,
     );
+    write_filled(out, cx, &bar.children, auto);
+    end(out, "lf:autoCommandBar");
+}
+
+fn write_filled(out: &mut String, cx: &Ctx, own: &[Item], auto: &[super::autoitems::AutoItem]) {
     for a in auto {
         if a.name.is_empty() {
-            for c in &bar.children {
+            for c in own {
                 write_item(out, cx, c);
             }
         } else {
@@ -783,11 +790,10 @@ fn write_form_bar(out: &mut String, cx: &Ctx, bar: &Item, auto: &[super::autoite
         }
     }
     if !auto.iter().any(|a| a.name.is_empty()) {
-        for c in &bar.children {
+        for c in own {
             write_item(out, cx, c);
         }
     }
-    end(out, "lf:autoCommandBar");
 }
 
 fn max_id(items: &[Item]) -> i32 {
@@ -1052,6 +1058,19 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         write_item(out, cx, p);
         out.push_str("</lf:predefined>");
     }
+    if let Some((_, auto)) = cx.form_group.filter(|(g, _)| *g == it.name) {
+        out.push_str("<lf:buttonsData>");
+        leaf(
+            out,
+            "lf:cmdGroups",
+            &[],
+            &format!("0:{}", super::autoitems::FORM_GROUPS),
+        );
+        out.push_str("</lf:buttonsData>");
+        for a in auto {
+            write_auto(out, cx, a);
+        }
+    }
     if matches!(it.kind, ItemKind::CommandBar)
         && let Some(field) = cx
             .prop(&it.name, "CommandSource")
@@ -1070,8 +1089,13 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             write_auto(out, cx, &a);
         }
     }
-    for c in &it.children {
-        write_item(out, cx, c);
+    match cx.source_bar.filter(|(b, _)| *b == it.name) {
+        Some((_, auto)) => write_filled(out, cx, &it.children, auto),
+        None => {
+            for c in &it.children {
+                write_item(out, cx, c);
+            }
+        }
     }
     if matches!(it.kind, ItemKind::UsualGroup) {
         let mut a = Vec::new();
@@ -1338,6 +1362,8 @@ pub(crate) fn elements_with(
     let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
     let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
     let auto = auto_items(cfg, id, &desc, &text)?;
+    let group = form_group_items(cfg, &desc, &text)?;
+    let source = source_bar_items(cfg, &desc, &text, shown_bar)?;
     let tables = table_items(cfg, &desc, &text);
     Ok(elements_body(
         cfg,
@@ -1354,6 +1380,8 @@ pub(crate) fn elements_with(
             generated: super::generated::of_urn(cfg, form_id).is_some(),
             text: &text,
             manual,
+            form_group: group.as_ref(),
+            source_bar: source.as_ref(),
         },
     ))
 }
@@ -1505,6 +1533,13 @@ pub(crate) fn auto_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, St
     if let Ok(Some(auto)) = auto_items(cfg, id, &desc, &text) {
         flat(&auto, &mut out);
     }
+    if let Ok(Some((_, auto))) = form_group_items(cfg, &desc, &text) {
+        flat(&auto, &mut out);
+    }
+    let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
+    if let Ok(Some((_, auto))) = source_bar_items(cfg, &desc, &text, shown_bar) {
+        flat(&auto, &mut out);
+    }
     for (_, t) in table_items(cfg, &desc, &text) {
         out.extend(t.all().map(|a| (a.name.clone(), a.title.clone())));
     }
@@ -1519,6 +1554,8 @@ struct Added<'a> {
     generated: bool,
     text: &'a str,
     manual: &'a ManualColumns,
+    form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
+    source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
 }
 
 fn count_fields(items: &[Item]) -> usize {
@@ -1723,18 +1760,168 @@ fn auto_items(
                     .any(|a| a.main && a.ty.types.iter().any(|t| t == &object_type))
             });
             refuse_common(cfg, &added, own_object.is_some())?;
+            let own = !bar.children.is_empty();
             Ok(match own_object {
-                Some(o) => {
-                    super::autoitems::object_form_bar(cfg, o, !bar.children.is_empty(), &added)
-                }
-                None => list_bar(cfg, desc, bar, &added)
-                    .or_else(|| processor_bar(cfg, desc, bar, &added)),
+                Some(o) => super::autoitems::object_form_bar(cfg, o, own, &added),
+                None => match list_bar(cfg, desc, own, &added)
+                    .or_else(|| processor_bar(cfg, desc, bar, &added))
+                {
+                    Some(a) => Some(a),
+                    None if !desc.attributes.iter().any(|a| a.main) => {
+                        Some(no_main_bar(cfg, bar, text, &added)?)
+                    }
+                    None => None,
+                },
             })
         }
         _ => {
             refuse_common(cfg, &added, false)?;
             Ok(None)
         }
+    }
+}
+
+fn form_group_items(
+    cfg: &Configuration,
+    desc: &FormDesc,
+    text: &str,
+) -> Result<Option<(String, Vec<super::autoitems::AutoItem>)>, DescrError> {
+    let Some(bar) = desc
+        .auto_command_bar
+        .as_ref()
+        .filter(|b| b.props.autofill == Some(false))
+    else {
+        return Ok(None);
+    };
+    let xml = item_props(text);
+    let prop = |name: &str, tag: &str| {
+        xml.get(name)
+            .and_then(|p| p.iter().find(|(t, _)| t == tag))
+            .map(|(_, v)| v.clone())
+    };
+    fn walk<'i>(items: &'i [Item], depth: usize, out: &mut Vec<(&'i Item, usize)>) {
+        for it in items {
+            out.push((it, depth));
+            walk(&it.children, depth + 1, out);
+        }
+    }
+    let mut all = Vec::new();
+    walk(&bar.children, 0, &mut all);
+    let groups: Vec<&(&Item, usize)> = all
+        .iter()
+        .filter(|(it, _)| prop(&it.name, "CommandSource").as_deref() == Some("Form"))
+        .collect();
+    let Some((group, depth)) = groups.first().map(|g| **g) else {
+        return Ok(None);
+    };
+    let refuse = |why: &str| {
+        Err(DescrError::Unobserved(format!(
+            "the group {} of the command bar whose command source is the form ({why})",
+            group.name
+        )))
+    };
+    if groups.len() > 1 {
+        return refuse("two such groups");
+    }
+    if !matches!(group.kind, ItemKind::ButtonGroup) || depth > 0 {
+        return refuse("not a button group right in the bar");
+    }
+    if !group.children.is_empty() {
+        return refuse("items of its own");
+    }
+    let added = added_commands(text);
+    let Some(items) = list_bar(cfg, desc, false, &added) else {
+        return refuse("a form whose main attribute is not a dynamic list");
+    };
+    let explicit = explicit_standard(&bar.children, &xml);
+    match super::autoitems::form_group(items, &explicit) {
+        Ok(items) => Ok(Some((group.name.clone(), items))),
+        Err(c) => refuse(&format!("a button of the standard command {c} in the bar")),
+    }
+}
+
+fn explicit_standard(
+    items: &[Item],
+    xml: &std::collections::HashMap<String, Vec<(String, String)>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for it in items {
+        if let Some(c) = xml
+            .get(&it.name)
+            .and_then(|p| p.iter().find(|(t, _)| t == "CommandName"))
+            .and_then(|(_, c)| c.strip_prefix("Form.StandardCommand."))
+        {
+            out.push(c.to_string());
+        }
+        out.extend(explicit_standard(&it.children, xml));
+    }
+    out
+}
+
+fn no_main_bar(
+    cfg: &Configuration,
+    bar: &Item,
+    text: &str,
+    added: &[super::autoitems::AddedCommand],
+) -> Result<Vec<super::autoitems::AutoItem>, DescrError> {
+    let explicit = explicit_standard(&bar.children, &item_props(text));
+    let items = super::autoitems::processor_form_bar(cfg, !bar.children.is_empty(), added);
+    super::autoitems::without_explicit(items, &explicit).map_err(|c| {
+        DescrError::Unobserved(format!(
+            "a button of the standard command {c} in the command bar of a form without a main attribute"
+        ))
+    })
+}
+
+fn source_bar_items(
+    cfg: &Configuration,
+    desc: &FormDesc,
+    text: &str,
+    shown_bar: bool,
+) -> Result<Option<(String, Vec<super::autoitems::AutoItem>)>, DescrError> {
+    let xml = item_props(text);
+    fn walk<'i>(items: &'i [Item], out: &mut Vec<&'i Item>) {
+        for it in items {
+            out.push(it);
+            walk(&it.children, out);
+            walk(&it.parts, out);
+        }
+    }
+    let mut all = Vec::new();
+    walk(&desc.items, &mut all);
+    let bars: Vec<&Item> = all
+        .into_iter()
+        .filter(|it| matches!(it.kind, ItemKind::CommandBar))
+        .filter(|it| {
+            xml.get(&it.name)
+                .is_some_and(|p| p.iter().any(|(t, v)| t == "CommandSource" && v == "Form"))
+        })
+        .collect();
+    let Some(bar) = bars.first() else {
+        return Ok(None);
+    };
+    let refuse = |why: &str| {
+        Err(DescrError::Unobserved(format!(
+            "the command bar {} whose command source is the form ({why})",
+            bar.name
+        )))
+    };
+    if bars.len() > 1 {
+        return refuse("two such bars");
+    }
+    if shown_bar {
+        return refuse("the command bar of the form shown too");
+    }
+    if bar.props.autofill == Some(false) {
+        return refuse("not filled");
+    }
+    let added = added_commands(text);
+    let Some(items) = processor_bar(cfg, desc, bar, &added) else {
+        return refuse("a form not of a data processor");
+    };
+    match super::autoitems::without_explicit(items, &explicit_standard(&bar.children, &xml)) {
+        Ok(items) => Ok(Some((bar.name.clone(), items))),
+        Err(c) => refuse(&format!("a button of the standard command {c}")),
     }
 }
 
@@ -1775,14 +1962,13 @@ fn takes_parameter(cfg: &Configuration, name: &str) -> bool {
 fn list_bar(
     cfg: &Configuration,
     desc: &FormDesc,
-    bar: &Item,
+    own: bool,
     added: &[super::autoitems::AddedCommand],
 ) -> Option<Vec<super::autoitems::AutoItem>> {
     let main = desc.attributes.iter().find(|a| a.main)?;
     if !main.ty.types.iter().any(|t| t == "cfg:DynamicList") {
         return None;
     }
-    let own = !bar.children.is_empty();
     let Some(table) = main.main_table.as_deref() else {
         return Some(super::autoitems::free_list_form_bar(cfg, own, added));
     };
@@ -1886,6 +2072,8 @@ fn elements_body(
         generated,
         text,
         manual,
+        form_group,
+        source_bar,
     } = added;
     let mut out = String::from(PROLOG);
     out.push_str(
@@ -1974,18 +2162,30 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
         manual,
         formatted: formatted_fields(&desc.items),
         radio: radio_lists(text),
+        form_group,
+        source_bar,
     };
     let mut items = String::new();
     for it in &desc.items {
         write_item(&mut items, &cx, it);
     }
-    write_navigator(&mut out, &cx);
-    if let Some(bar) = desc.auto_command_bar.as_ref().filter(|_| shown_bar) {
-        match auto {
-            Some(a) => write_form_bar(&mut out, &cx, bar, a),
-            None => write_item(&mut out, &cx, bar),
+    let mut bar_text = String::new();
+    let write_bar = |bar_text: &mut String| {
+        if let Some(bar) = desc.auto_command_bar.as_ref().filter(|_| shown_bar) {
+            match auto {
+                Some(a) => write_form_bar(bar_text, &cx, bar, a),
+                None => write_item(bar_text, &cx, bar),
+            }
         }
+    };
+    if form_group.is_some() {
+        write_bar(&mut bar_text);
     }
+    write_navigator(&mut out, &cx);
+    if form_group.is_none() {
+        write_bar(&mut bar_text);
+    }
+    out.push_str(&bar_text);
     out.push_str(&items);
     out.push_str("</response>");
     out

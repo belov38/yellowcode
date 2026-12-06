@@ -18,6 +18,7 @@ pub(crate) struct JobRow {
     pub restart_count: i64,
     pub restart_period: i64,
     pub parameters_empty: bool,
+    pub parameters: Vec<u8>,
     pub schedule: Result<Schedule, String>,
     pub version: i64,
     pub at: Stored,
@@ -143,6 +144,9 @@ pub(crate) fn read_all(app: &Application, txn: &dyn ReadTxn) -> Result<Vec<JobRo
                 restart_count: int(row.get(count))?,
                 restart_period: int(row.get(period))?,
                 parameters_empty: bytes(row.get(params)) == Some(&EMPTY_PARAMETERS[..]),
+                parameters: bytes(row.get(params))
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default(),
                 schedule,
                 version: int(row.get(version))?,
                 at: Stored {

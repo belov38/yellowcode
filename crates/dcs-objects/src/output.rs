@@ -119,7 +119,10 @@ impl HostObject for Output {
                 let Some(t) = template_of(&template) else {
                     return Err(refuse(OUTPUT, "Вывести: макет"));
                 };
-                write(ex, &doc, &t.plan, &computed)?;
+                match (&t.plan.records, &computed.records) {
+                    (Some(plan), Some(records)) => crate::records::write(ex, &doc, plan, records)?,
+                    _ => write(ex, &doc, &t.plan, &computed)?,
+                }
                 Ok(doc)
             }
             _ => Err(refuse(OUTPUT, en)),

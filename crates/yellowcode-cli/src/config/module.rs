@@ -54,7 +54,10 @@ const SHOW_EXAMPLES: &str = "\
   yellowcode config module show configuration.cf Справочник.Пользователи.Форма.ФормаЭлемента.МодульФормы --lines 100:160
 
   # Общий модуль целиком
-  yellowcode config module show backup.dt ОбщийМодуль.Пользователи > Пользователи.bsl";
+  yellowcode config module show backup.dt ОбщийМодуль.Пользователи > Пользователи.bsl
+
+  # Модуль, поставленный без исходного текста, восстановленным из образа, со статусом сверки из отчёта
+  yellowcode config module show backup.dt ОбщийМодуль.Пользователи --restore --roundtrip-report report.json";
 
 const OUTLINE_EXAMPLES: &str = "\
 Примеры:
@@ -71,6 +74,12 @@ const SOURCE_HELP: &str = "Конфигурация: CF, DT, файл 1Cv8.1CD �
 const MEMORY_LIMIT_HELP: &str =
     "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него";
 const FORMAT_HELP: &str = "Формат вывода";
+const RESTORE_HELP: &str = "Модуль, поставленный без исходного текста, показать восстановленным из скомпилированного образа: \
+первая строка — `// Восстановлено из образа yellowcode; сверка: <статус>` (вне нумерации строк), в JSON — `restored` и \
+`roundtrip`. Статус: `equal`, `differ`, `empty`, `refused` по отчёту сверки, `empty` для образа без кода, иначе `unknown`. \
+Образ, из которого текст не восстанавливается, — ошибка, код 1. Модуль с текстом показывается как обычно";
+pub(crate) const REPORT_HELP: &str = "Отчёт круговой сверки (`tools/bsl-image/roundtrip.py`, JSON): статус берётся по sha256 образа; \
+запись другого образа не применяется";
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -80,7 +89,8 @@ pub(crate) enum Command {
             "Путь из списка принимают `yellowcode config module show` и `yellowcode config module outline`. Модули объектов внешних источников \
 данных не перечисляются и по путям модулей не адресуются. Модули, поставленные без исходного текста (в конфигурации только \
 скомпилированный образ), идут после модулей с текстом; в строке после пути — табуляция и `no source text`, в JSON — `text: false` \
-и `lines: null`; `show` и `outline` их не печатают, `yellowcode config export` пишет их образ. Модуль обычной формы \
+и `lines: null`; `show` печатает их только с `--restore` (текст, восстановленный из образа), `outline` не печатает, \
+`yellowcode config export` пишет их образ. Модуль обычной формы \
 перечисляется как модуль управляемой.\n\n",
             list_examples!()
         )
@@ -130,6 +140,15 @@ pub(crate) enum Command {
         numbers: bool,
         #[arg(long, value_enum, default_value = "text", help = FORMAT_HELP)]
         format: Format,
+        #[arg(long, help = RESTORE_HELP)]
+        restore: bool,
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "restore",
+            help = REPORT_HELP
+        )]
+        roundtrip_report: Option<PathBuf>,
     },
     #[command(
         about = "Процедуры и функции модуля с номерами строк",
@@ -172,6 +191,8 @@ fn split(command: Command) -> (module::Command, Option<String>) {
             procedure,
             numbers,
             format,
+            restore,
+            roundtrip_report,
         } => {
             let selection = match (lines, procedure) {
                 (Some(lines), _) => lines,
@@ -185,6 +206,8 @@ fn split(command: Command) -> (module::Command, Option<String>) {
                     selection,
                     numbers,
                     format,
+                    restore,
+                    roundtrip_report,
                 },
                 memory_limit,
             )

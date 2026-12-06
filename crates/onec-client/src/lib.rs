@@ -57,7 +57,7 @@ pub use formcall::{
     FormCommand, FormError, FormEvent, FormItem, FormLayout, FormModule, FormRequest, FormRun,
     FormStep, FormTarget, FormValue, FormView, HandlerPlace, ItemEvent, ItemProp, MethodPlace,
     Opening, Period, Plan, PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent,
-    TableView, read_form_events,
+    TableView, command_bar_alone, read_form_events,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};

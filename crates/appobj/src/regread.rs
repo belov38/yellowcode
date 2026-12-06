@@ -113,6 +113,7 @@ pub(crate) fn manager_call(
     reg.check_shape_with(
         reg.def.kind == ObjKind::InformationRegister
             && matches!(ru, "СоздатьМенеджерЗаписи" | "Выбрать"),
+        reg.def.kind == ObjKind::InformationRegister && ru == "СоздатьМенеджерЗаписи",
     )?;
     let a = |ex: &mut Execution, i| arg_value(ex, args, i);
     match (reg.def.kind, ru) {
@@ -216,10 +217,10 @@ impl<'a> Reg<'a> {
     }
 
     fn check_shape(&self) -> CallResult<()> {
-        self.check_shape_with(false)
+        self.check_shape_with(false, false)
     }
 
-    fn check_shape_with(&self, attributes: bool) -> CallResult<()> {
+    fn check_shape_with(&self, attributes: bool, separated: bool) -> CallResult<()> {
         if self.app.model().script != md_model::ScriptVariant::Russian {
             return Err(self.refuse("английский вариант встроенного языка").into());
         }
@@ -233,8 +234,9 @@ impl<'a> Reg<'a> {
         let transparent = |ca: &md_model::MdObject| {
             self.def.kind == ObjKind::InformationRegister
                 && crate::recordset::text(ca, "DataSeparation") == Some("Separate")
-                && crate::recordset::text(ca, "SeparatedDataUse")
-                    != Some("IndependentlyAndSimultaneously")
+                && (separated
+                    || crate::recordset::text(ca, "SeparatedDataUse")
+                        != Some("IndependentlyAndSimultaneously"))
         };
         let common = self
             .app
@@ -1207,6 +1209,7 @@ struct RecordManager {
     failed_in_poison: Cell<bool>,
     read_once: Cell<bool>,
     written: Cell<bool>,
+    seps: Vec<(String, Value)>,
 }
 
 impl RecordManager {
@@ -1226,6 +1229,7 @@ impl RecordManager {
         }
         crate::read_budget::reserve(ex, 256u64.saturating_add(64 * fields.len() as u64))?;
         let n = fields.len();
+        let seps = Self::separators(ex, reg)?;
         Ok(Value::Object(Rc::new(RecordManager {
             app: reg.app.clone(),
             obj: reg.obj,
@@ -1238,7 +1242,77 @@ impl RecordManager {
             failed_in_poison: Cell::new(false),
             read_once: Cell::new(false),
             written: Cell::new(false),
+            seps,
         })))
+    }
+
+    fn separators(ex: &mut Execution, reg: &Reg) -> CallResult<Vec<(String, Value)>> {
+        let full = format!("{}.{}", MdKind::InformationRegister.as_str(), reg.def.name);
+        let names: Vec<String> = reg
+            .app
+            .model()
+            .config
+            .objects
+            .iter()
+            .filter(|o| {
+                o.kind == MdKind::CommonAttribute
+                    && applies(o, &full)
+                    && crate::recordset::text(o, "DataSeparation") == Some("Separate")
+                    && crate::recordset::text(o, "SeparatedDataUse")
+                        == Some("IndependentlyAndSimultaneously")
+            })
+            .map(|o| o.name.clone())
+            .collect();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(scope) = reg.app.options().area() {
+            let st = reg
+                .app
+                .model()
+                .storage_of(reg.obj)
+                .ok_or_else(|| internal("the register has no storage"))?;
+            let ti = reg
+                .app
+                .store()
+                .storage()
+                .try_table(st.main)
+                .ok_or_else(|| internal("no main table of the register"))?;
+            let values = scope
+                .area(ti)
+                .map_err(|_| internal("the area of the register"))?;
+            let zero = ibschema::fields::FieldValue::Number(ibschema::Numeric::from_i64(0));
+            if values.iter().any(|v| !matches!((v, &zero), (ibschema::fields::FieldValue::Number(a), ibschema::fields::FieldValue::Number(b)) if a.eq_value(b))) {
+                return Err(reg.refuse("общий реквизит").into());
+            }
+        }
+        let set = crate::recordset::create_set(ex, reg.app, reg.obj)?;
+        let filter = ex.get_member(&set, "Отбор")?;
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let item = ex.get_member(&filter, &name)?;
+            let v = ex.get_member(&item, "Значение")?;
+            out.push((name, v));
+        }
+        Ok(out)
+    }
+
+    fn sep_of(&self, ex: &Execution, m: MemberId) -> Option<usize> {
+        if m.0 >= FIELD_BASE {
+            let s = (m.0 - FIELD_BASE) as usize;
+            return s
+                .checked_sub(self.fields.len())
+                .filter(|k| *k < self.seps.len());
+        }
+        match template_member(ex, self.ty, m) {
+            Some((false, ru)) => self.sep(ru),
+            _ => None,
+        }
+    }
+
+    fn sep(&self, name: &str) -> Option<usize> {
+        let wanted = fold_name(name);
+        self.seps.iter().position(|(n, _)| fold_name(n) == wanted)
     }
 
     fn def(&self) -> &ObjDef {
@@ -1327,7 +1401,11 @@ impl RecordManager {
             None
         } else {
             let mut st = Stmt::new(QueryingMethod::InfoRecordRead);
-            let cond = st.equalities(&reg, "Т.", &pairs)?;
+            let mut cond = st.equalities(&reg, "Т.", &pairs)?;
+            for (name, v) in &self.seps {
+                let p = st.param(v.clone());
+                cond.push(format!("Т.{name} = {p}"));
+            }
             let text = format!(
                 "ВЫБРАТЬ {} ИЗ {} КАК Т{}",
                 select_list(&names),
@@ -1441,8 +1519,16 @@ impl RecordManager {
             let mut a = [Arg::Val(values.get(s).cloned().unwrap_or(Value::Undefined))];
             ex.call_method(&item, "Установить", &mut a, false)?;
         }
+        for (name, v) in &self.seps {
+            let item = ex.get_member(&filter, name)?;
+            let mut a = [Arg::Val(v.clone())];
+            ex.call_method(&item, "Установить", &mut a, false)?;
+        }
         if write {
             let rec = ex.call_method(&set, "Добавить", &mut [], true)?;
+            for (name, v) in &self.seps {
+                ex.set_member(&rec, name, v.clone())?;
+            }
             let touched = self.touched.borrow().clone();
             for (s, &i) in self.fields.iter().enumerate() {
                 let f = def.fields.get(i).ok_or_else(|| internal("a field"))?;
@@ -1496,6 +1582,13 @@ impl HostObject for RecordManager {
 
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         self.after_failed_read(ex, m)?;
+        if let Some(k) = self.sep_of(ex, m) {
+            return self
+                .seps
+                .get(k)
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| internal("a separator").into());
+        }
         match self.slot_of(ex, m) {
             Some(s) => self
                 .values
@@ -1509,6 +1602,9 @@ impl HostObject for RecordManager {
 
     fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         self.after_failed_read(ex, m)?;
+        if let Some((name, _)) = self.sep_of(ex, m).and_then(|k| self.seps.get(k)) {
+            return Err(self.refuse(&format!("{name} (запись): разделитель")).into());
+        }
         let Some(s) = self.slot_of(ex, m) else {
             return Err(self
                 .refuse(&format!("{} (запись)", self.member_ru(ex, m)))
@@ -1553,13 +1649,15 @@ impl HostObject for RecordManager {
     }
 
     fn find_member(&self, name: &str) -> Option<MemberId> {
-        let s = self.slot(name)?;
+        let s = self
+            .slot(name)
+            .or_else(|| self.sep(name).map(|k| self.fields.len() + k))?;
         FIELD_BASE.checked_add(u32::try_from(s).ok()?).map(MemberId)
     }
 
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
         let s = usize::try_from(m.0.checked_sub(FIELD_BASE)?).ok()?;
-        (s < self.fields.len()).then_some(MemberKind::Property {
+        (s < self.fields.len() + self.seps.len()).then_some(MemberKind::Property {
             readable: true,
             writable: true,
         })
@@ -2217,8 +2315,8 @@ mod accum;
 
 pub(crate) use accum::{
     any_set_changed, document_movements, info_sets_held, movements_after_rollback,
-    movements_failed_new, movements_unposted, movements_written, posting_begin, posting_end,
-    posting_finish, remove_records, sets_touched, write_movements,
+    movements_failed_new, movements_modified, movements_unposted, movements_written, posting_begin,
+    posting_end, posting_finish, remove_records, sets_touched, write_movements,
 };
 
 pub(crate) struct Movements {

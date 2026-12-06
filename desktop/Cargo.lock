@@ -321,6 +321,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bsl-image"
+version = "0.1.0"
+dependencies = [
+ "brace",
+]
+
+[[package]]
 name = "bsl-intl"
 version = "0.1.0"
 dependencies = [
@@ -2938,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.42"
+version = "0.1.0-alpha.43"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -6000,6 +6007,7 @@ dependencies = [
  "base64 0.22.1",
  "brace",
  "bsl-compiler",
+ "bsl-image",
  "bsl-intl",
  "bsl-lib",
  "bsl-prim",

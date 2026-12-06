@@ -18,10 +18,20 @@ pub struct Config {
     pub alias: Option<String>,
     pub idle: Duration,
     pub max_connections: usize,
+    pub restore_modules: Option<Arc<yellowcode_core::plain::restored::ReplicaRestorer>>,
 }
 
 pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
-    let base = codec::FileBase::open(&config.base)?;
+    let restorer = config
+        .restore_modules
+        .clone()
+        .map(|r| r as Arc<dyn mdconf::ModuleRestorer>);
+    let base = codec::FileBase::open_restoring(&config.base, restorer)?;
+    if let Some(restorer) = &config.restore_modules {
+        for line in restorer.warnings() {
+            writeln!(err, "yellowcode: warning: {line}").map_err(|e| e.to_string())?;
+        }
+    }
     let process = open_process(&base)?;
     process.on_notice(Arc::new(|text: &str| {
         let _ = writeln!(io::stderr(), "yellowcode: {text}");

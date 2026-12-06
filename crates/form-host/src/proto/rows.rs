@@ -44,6 +44,7 @@ fn guid(v: &str) -> Result<BinNode, QueryError> {
 #[derive(Debug, Clone)]
 enum Cell {
     Ref { clsid: String },
+    AnyRef { clsids: Vec<String> },
     Bool,
     Str,
     Num,
@@ -313,10 +314,23 @@ fn shape(
         )
     };
     let (part_attrs, key_column, catalog, from_end, pictures, normalize, main_field, order);
+    let owners: Vec<String> = match o.prop("Owners") {
+        Some(MdValue::RefList(l)) if o.kind == MdKind::Catalog => l
+            .iter()
+            .map(|r| {
+                let name = r.name.replacen("Catalog.", "CatalogRef.", 1);
+                ref_clsid(cfg, &name)
+                    .ok_or_else(|| unobserved(format!("the owner {} of a catalog", r.name)))
+            })
+            .collect::<Result<_, _>>()?,
+        _ => Vec::new(),
+    };
+    if !owners.is_empty() && t.hierarchical {
+        return Err(unobserved(
+            "the rows of a list of a hierarchical catalog with owners",
+        ));
+    }
     if o.kind == MdKind::Catalog {
-        if matches!(o.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty()) {
-            return Err(unobserved("the rows of a list of a catalog with owners"));
-        }
         fields.push(service(
             "Ref",
             "Ссылка",
@@ -333,6 +347,20 @@ fn shape(
             Some("ПометкаУдаления"),
             Cell::Bool,
         ));
+        if !owners.is_empty() {
+            fields.push(service(
+                "Owner",
+                "Владелец",
+                owners
+                    .iter()
+                    .map(|c| Ok(BinNode::List(vec![int(CODE_REF), guid(c)?])))
+                    .collect::<Result<_, QueryError>>()?,
+                Some("Владелец"),
+                Cell::AnyRef {
+                    clsids: owners.clone(),
+                },
+            ));
+        }
     }
     match o.kind {
         MdKind::Catalog if !t.hierarchical => {
@@ -360,6 +388,9 @@ fn shape(
             rest(&mut fields, &["Description", "Code"])?;
             main_field = t.order.to_string();
             let mut a = vec![("key", "Ссылка".to_string())];
+            if !owners.is_empty() {
+                a.push(("owner", "Владелец".to_string()));
+            }
             if picture {
                 a.push(("image", "StandardRowPicture".to_string()));
             }
@@ -774,6 +805,24 @@ fn date_ticks(v: &Value) -> i128 {
     }
 }
 
+fn value_clsid(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    clsids: &[String],
+    v: &Value,
+) -> Result<String, QueryError> {
+    let named = ex
+        .call_global("XMLТипЗнч", &mut [Arg::Val(v.clone())])
+        .and_then(|t| ex.get_member(&t, "ИмяТипа"))
+        .map_err(|e| QueryError::Code(super::exc_text(&e)))?;
+    match named {
+        Value::String(n) => ref_clsid(cfg, &n.to_string_lossy()),
+        _ => None,
+    }
+    .filter(|c| clsids.contains(c))
+    .ok_or_else(|| unobserved("a value of a type the field does not take in a list"))
+}
+
 fn plain_cell(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -810,6 +859,10 @@ fn plain_cell(
                 RowNode::Node(int(table_of_clsid(s, clsid)?)),
                 RowNode::Glued(value),
             ]));
+        }
+        Cell::AnyRef { clsids } => {
+            let clsid = value_clsid(ex, cfg, clsids, v)?;
+            return plain_cell(ex, cfg, s, &Cell::Ref { clsid }, v);
         }
         Cell::Picture | Cell::InfoKey { .. } => {
             return Err(unobserved("a computed cell as a value"));
@@ -1159,9 +1212,9 @@ fn write_portion(
     if s.catalog && !s.manual {
         for r in p.backward.iter().chain(p.forward.iter()) {
             for f in &s.fields {
-                let Cell::Ref { clsid } = &f.cell else {
+                if !matches!(f.cell, Cell::Ref { .. } | Cell::AnyRef { .. }) {
                     continue;
-                };
+                }
                 let Some(c) = f.column.as_deref() else {
                     continue;
                 };
@@ -1172,6 +1225,16 @@ fn write_portion(
                     continue;
                 };
                 let v = v.clone();
+                let clsid = &match &f.cell {
+                    Cell::Ref { clsid } => clsid.clone(),
+                    Cell::AnyRef { clsids } => {
+                        if matches!(&v, Value::Undefined | Value::Null) {
+                            continue;
+                        }
+                        value_clsid(ex, cfg, clsids, &v)?
+                    }
+                    _ => continue,
+                };
                 let Some(id) = ref_uuid(ex, cfg, clsid, &v)? else {
                     continue;
                 };

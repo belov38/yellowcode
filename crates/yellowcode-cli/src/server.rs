@@ -43,6 +43,11 @@ HTTP-сервисы и веб-сервисы: Basic-аутентификация
   curl -b cookies http://127.0.0.1:8314/hs/api/status
   curl -b cookies -H \"IBSession: finish\" http://127.0.0.1:8314/hs/api/status
 
+Конфигурация, поставленная без исходных текстов модулей: с --restore-modules сервер исполняет модули без текста по
+текстам, восстановленным из их образов. Такой текст доказан только сверкой (статус equal отчёта --roundtrip-report);
+о модулях со статусом не equal и не empty и о модулях, текст которых из образа не восстановился (их в модели нет), сервер
+пишет предупреждения в stderr при открытии базы.
+
 Журнал запросов (метод, адрес без параметров, код ответа, без тел и паролей) — в stderr. Если клиент висит на форме,
 в журнале будет строка с кодом 501: формы пока не поддержаны.")]
 pub(crate) struct Args {
@@ -64,9 +69,32 @@ pub(crate) struct Args {
         help = "Наибольшее число одновременных соединений"
     )]
     connections: usize,
+    #[arg(
+        long,
+        help = "Модули, поставленные без исходного текста, исполнять по текстам, восстановленным из образов"
+    )]
+    restore_modules: bool,
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "restore_modules",
+        help = crate::config::module::REPORT_HELP
+    )]
+    roundtrip_report: Option<PathBuf>,
 }
 
 pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()> {
+    use yellowcode_core::plain::restored::{ReplicaRestorer, RoundtripReport};
+    let restore_modules = if args.restore_modules {
+        let report = args
+            .roundtrip_report
+            .as_deref()
+            .map(RoundtripReport::read)
+            .transpose()?;
+        Some(std::sync::Arc::new(ReplicaRestorer::new(report)))
+    } else {
+        None
+    };
     yellowcode_http::thin::run(
         yellowcode_http::thin::Config {
             base: args.base,
@@ -74,6 +102,7 @@ pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()
             alias: args.alias,
             idle: Duration::from_secs(args.idle.max(1)),
             max_connections: args.connections.max(1),
+            restore_modules,
         },
         err,
     )

@@ -440,7 +440,9 @@ impl ConfigScan {
         );
         if own {
             Some(ctx)
-        } else if client && flags.server && flags.server_call {
+        } else if flags.server
+            && (client && flags.server_call || ctx == ExecContext::ExternalConnection)
+        {
             Some(ExecContext::Server)
         } else {
             None

@@ -1140,6 +1140,7 @@ pub(crate) fn update_mode_of(v: &bsl_vm::Value) -> Option<i64> {
 
 pub(crate) fn register(app: &Arc<Application>, reg: &mut bsl_vm::Registry) {
     let app_for_init = app.clone();
+    let app_full = app.clone();
     let app = app.clone();
     reg.global_fn(
         "ПредопределенноеЗначение",
@@ -1152,6 +1153,14 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut bsl_vm::Registry) {
             Ok(predefined_value(&app, ex, &s.to_string_lossy())?)
         }),
     );
+    reg.global_fn(
+        "ПолучитьПолноеИмяПредопределенногоЗначения",
+        "GetPredefinedValueFullName",
+        Arc::new(move |ex, args| {
+            let v = crate::meta::arg_value(ex, args, 0)?;
+            Ok(predefined_full_name(&app_full, ex, &v)?)
+        }),
+    );
     let app = app_for_init;
     reg.global_fn(
         "ИнициализироватьПредопределенныеДанные",
@@ -1160,6 +1169,42 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut bsl_vm::Registry) {
             crate::read::admit_data_read(ex)?;
             initialize_all(&app)?;
             Ok(bsl_vm::Value::Undefined)
+        }),
+    );
+    reg.global_fn(
+        "ПолучитьОбновлениеПредопределенныхДанныхИнформационнойБазы",
+        "GetInfoBasePredefinedData",
+        Arc::new(|_, args| {
+            if !args.is_empty() {
+                return Err(HostError::key("bsl:IDS_RTE_PARAMS_TOOMANY").raw().into());
+            }
+            update_mode_value(0).ok_or_else(|| internal("ОбновлениеПредопределенныхДанных").into())
+        }),
+    );
+    reg.global_fn(
+        "УстановитьОбновлениеПредопределенныхДанныхИнформационнойБазы",
+        "SetInfoBasePredefinedDataUpdate",
+        Arc::new(|ex, args| {
+            const NAME: &str = "УстановитьОбновлениеПредопределенныхДанныхИнформационнойБазы";
+            let v = crate::meta::arg_value(ex, args, 0)?;
+            if update_mode_of(&v) != Some(0) {
+                return Err(HostError::not_implemented(
+                    "Глобальный контекст",
+                    &format!("{NAME}: значение"),
+                )
+                .into());
+            }
+            match crate::txn::CallTxn::of_call(ex).filter(|t| t.depth() > 0) {
+                Some(txn) => {
+                    txn.refuse_commit(format!("{NAME}: файл predefined.dat"));
+                    Ok(bsl_vm::Value::Undefined)
+                }
+                None => Err(HostError::not_implemented(
+                    "Глобальный контекст",
+                    &format!("{NAME}: вне транзакции"),
+                )
+                .into()),
+            }
         }),
     );
 }
@@ -1237,4 +1282,59 @@ fn predefined_value(
         other,
     )?;
     crate::values::refs::ref_value(app, r)
+}
+
+const GLOBAL: &str = "Глобальный контекст";
+const FULL_NAME: &str = "ПолучитьПолноеИмяПредопределенногоЗначения";
+
+fn predefined_full_name(
+    app: &Application,
+    ex: &mut bsl_vm::Execution,
+    v: &bsl_vm::Value,
+) -> Result<bsl_vm::Value, HostError> {
+    use bsl_vm::Value;
+    let refuse = |what: &str| HostError::not_implemented(GLOBAL, &format!("{FULL_NAME}: {what}"));
+    if let Some(e) = bsl_stdlib::enums::as_enum_value(v) {
+        let ty = platform_catalog::catalog().type_info(e.type_idx());
+        return Ok(Value::from(
+            format!("{}.{}", ty.name_ru, e.name_ru()).as_str(),
+        ));
+    }
+    if let Some(r) = crate::values::refs::as_ref(v) {
+        let own = v
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<crate::values::refs::RefObject>())
+            .is_some_and(|o| o.belongs_to(app));
+        if !own {
+            return Err(refuse("ссылка другого приложения"));
+        }
+        let def = app.model().obj(r.obj);
+        let item = match def.kind {
+            ObjKind::Enum if r.is_empty() => "ПустаяСсылка".to_string(),
+            ObjKind::Enum => def
+                .enum_values
+                .iter()
+                .find(|ev| RefId::from_uuid(ev.md) == r.id)
+                .map(|ev| ev.name.clone())
+                .ok_or_else(|| refuse("значение перечисления"))?,
+            ObjKind::Catalog if r.is_empty() => "ПустаяСсылка".to_string(),
+            ObjKind::Catalog => {
+                let name = ex
+                    .get_member(v, "ИмяПредопределенныхДанных")
+                    .map_err(|_| refuse("ссылка справочника"))?;
+                match name {
+                    Value::String(s) if !s.is_empty() => s.to_string_lossy(),
+                    _ => return Err(refuse("не предопределённый элемент")),
+                }
+            }
+            _ => return Err(refuse("ссылка другого вида")),
+        };
+        return Ok(Value::from(full_name(def, &item).as_str()));
+    }
+    match v {
+        Value::Undefined | Value::String(_) | Value::Number(_) | Value::Bool(_) => {
+            Err(l5(keys::PREDEFINED_VALUE_NOT_FOUND, &[""]))
+        }
+        _ => Err(refuse("значение другого типа")),
+    }
 }

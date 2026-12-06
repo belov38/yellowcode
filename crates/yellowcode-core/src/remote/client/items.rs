@@ -338,6 +338,7 @@ enum Member {
     Refresh,
     Refused,
     Document,
+    CurrentArea,
 }
 
 const MEMBERS: &[(&str, &str, Member)] = &[
@@ -363,6 +364,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("ТекущиеДанные", "currentdata", Member::CurrentData),
     ("ВыделенныеСтроки", "selectedrows", Member::Selected),
     ("ТекущийЭлемент", "currentitem", Member::CurrentItem),
+    ("ТекущаяОбласть", "currentarea", Member::CurrentArea),
     ("Родитель", "parent", Member::Parent),
     ("ПодчиненныеЭлементы", "childitems", Member::Children),
     ("ДанныеСтроки", "rowdata", Member::RowData),
@@ -635,6 +637,23 @@ impl HostObject for ItemObject {
                 Ok(v)
             }
             Member::Name => Ok(VmValue::String(Str::from(item.name.as_str()))),
+            Member::CurrentArea => {
+                let found = {
+                    let run = b.borrow();
+                    let run = run.frm(self.form);
+                    let attr = item
+                        .data_path
+                        .as_deref()
+                        .and_then(|p| run.sheet_attribute(p));
+                    let rect = run.current_area(self.id);
+                    attr.zip(rect)
+                        .and_then(|(a, r)| run.sheet_area_at(a, r).map(|n| (a, n, r)))
+                };
+                match found {
+                    Some((a, n, r)) => Ok(super::sheet::area_value(self.form, a, n, r, t.server)),
+                    None => Err(self.refuse(ex, "ТекущаяОбласть not set by the code")),
+                }
+            }
             Member::Document => {
                 drop(b);
                 let b = shared(&self.bridge)?;
@@ -792,6 +811,24 @@ impl HostObject for ItemObject {
                 .map_err(|e| HostError::text(&e, &e).into())
         };
         match x {
+            Member::CurrentArea => {
+                let field = item
+                    .data_path
+                    .as_deref()
+                    .and_then(|p| b.borrow().frm(self.form).sheet_attribute(p));
+                match (field, super::sheet::area_of(&v)) {
+                    (Some(a), Some((form, attr, rect))) if form == self.form && attr == a => {
+                        b.borrow_mut()
+                            .frm_mut(self.form)
+                            .set_current_area(self.id, rect);
+                        Ok(())
+                    }
+                    _ => Err(self.refuse(
+                        ex,
+                        "ТекущаяОбласть: not a named area of the document of this field",
+                    )),
+                }
+            }
             Member::Prop(
                 p @ (ItemProp::Visible | ItemProp::Enabled | ItemProp::ReadOnly | ItemProp::Check),
             ) => {
@@ -943,7 +980,33 @@ impl HostObject for ItemObject {
                 let key = kept(ex, &key, "ДанныеСтроки")?;
                 let coll = self.collection(b.borrow().frm(self.form), &item);
                 let Some(c) = coll else {
-                    return Err(self.refuse(ex, "ДанныеСтроки of a table that shows no collection"));
+                    let (listed, found) = {
+                        let guard = b.borrow();
+                        let run = guard.frm(self.form);
+                        (
+                            run.list_rows(self.id).is_some(),
+                            run.list_row(self.id, &key).is_some(),
+                        )
+                    };
+                    if !listed {
+                        return Err(
+                            self.refuse(ex, "ДанныеСтроки of a table that shows no collection")
+                        );
+                    }
+                    if !found {
+                        return Err(self.refuse(
+                            ex,
+                            "ДанныеСтроки of a row of a dynamic list out of the portion the form opened with",
+                        ));
+                    }
+                    return Ok(VmValue::Object(Rc::new(ListRow {
+                        bridge: self.bridge.clone(),
+                        form: self.form,
+                        types: t,
+                        table: self.id,
+                        name: item.name.clone(),
+                        key,
+                    })));
                 };
                 let found =
                     row_id(&key).filter(|id| b.borrow().frm(self.form).coll_contains(c, *id));

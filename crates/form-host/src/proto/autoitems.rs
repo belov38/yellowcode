@@ -247,6 +247,8 @@ fn commands(items: &mut [AutoItem], main: Main) {
 
 pub(crate) const FORMATTED_DOCUMENT_GROUPS: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
 
+pub(crate) const FORM_GROUPS: &str = FORMATTED_DOCUMENT_GROUPS;
+
 type FormattedCommand = (
     Option<(&'static str, &'static str)>,
     &'static str,
@@ -990,6 +992,42 @@ pub(crate) fn list_form_bar(
         }
     }
     Some(out)
+}
+
+const EXPLICIT_STANDARD: &[(&str, &str)] = &[
+    ("Create", "ФормаСоздать"),
+    ("Copy", "ФормаСкопировать"),
+    ("Help", "ФормаСправка"),
+    ("CustomizeForm", "ФормаИзменитьФорму"),
+];
+
+pub(crate) fn without_explicit(
+    items: Vec<AutoItem>,
+    explicit: &[String],
+) -> Result<Vec<AutoItem>, String> {
+    let mut drop = Vec::new();
+    for c in explicit {
+        match EXPLICIT_STANDARD.iter().find(|(n, _)| n == c) {
+            Some((_, name)) => drop.push(*name),
+            None => return Err(c.clone()),
+        }
+    }
+    Ok(items
+        .into_iter()
+        .filter(|a| !drop.contains(&a.name.as_str()))
+        .collect())
+}
+
+pub(crate) fn form_group(bar: Vec<AutoItem>, explicit: &[String]) -> Result<Vec<AutoItem>, String> {
+    Ok(without_explicit(bar, explicit)?
+        .into_iter()
+        .map(|mut a| {
+            if a.name == "ФормаНайти" {
+                a.title = "Найти...".to_string();
+            }
+            a
+        })
+        .collect())
 }
 
 fn menus_and_tail(

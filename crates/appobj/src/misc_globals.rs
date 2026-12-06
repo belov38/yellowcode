@@ -176,9 +176,6 @@ fn access_parameters(
     if !ctx.sess.user().no_users {
         return Err(refused(ACCESS, "сеанс с пользователями").into());
     }
-    if ex.effective_flags().privileged {
-        return Err(refused(ACCESS, "привилегированный режим").into());
-    }
     if !matches!(arg_value(ex, args, 3)?, Value::Undefined) {
         return Err(refused(ACCESS, "четвёртый параметр").into());
     }

@@ -108,6 +108,25 @@ fn run_mode(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
     }
 }
 
+fn client_connection_speed(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
+    let what = match call_ctx(ex).ok_or_else(outside_call)?.sess.app() {
+        AppKind::HttpService => {
+            return bsl_stdlib::api::system_enum_value("ClientConnectionSpeed", "Normal")
+                .ok_or_else(|| {
+                    HostError::not_implemented(
+                        "Глобальный контекст",
+                        "ПолучитьСкоростьКлиентскогоСоединения",
+                    )
+                    .into()
+                });
+        }
+        AppKind::BackgroundJob => "ПолучитьСкоростьКлиентскогоСоединения (фоновое задание)",
+        AppKind::Cli => "ПолучитьСкоростьКлиентскогоСоединения (CLI)",
+        AppKind::ThinClient => "ПолучитьСкоростьКлиентскогоСоединения (тонкий клиент)",
+    };
+    Err(HostError::not_implemented("Глобальный контекст", what).into())
+}
+
 fn session_started(ex: &mut Execution) -> CallResult<Value> {
     let started = call_ctx(ex).ok_or_else(outside_call)?.sess.started_at();
     if started == bsl_prim::BslDate::EMPTY {
@@ -164,6 +183,11 @@ fn get_safe_mode_disabled(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value
 pub(crate) fn register(app: &Application, reg: &mut Registry) {
     reg.global_fn("ТекущийРежимЗапуска", "CurrentRunMode", Arc::new(run_mode));
     reg.global_fn(
+        "ПолучитьСкоростьКлиентскогоСоединения",
+        "GetClientConnectionSpeed",
+        Arc::new(client_connection_speed),
+    );
+    reg.global_fn(
         "УстановитьОтключениеБезопасногоРежима",
         "SetSafeModeDisabled",
         Arc::new(set_safe_mode_disabled),
@@ -184,6 +208,20 @@ pub(crate) fn register(app: &Application, reg: &mut Registry) {
                 "СтрокаСоединенияИнформационнойБазы",
             )
             .into()),
+        }),
+    );
+    reg.global_fn(
+        "ПредставлениеПриложения",
+        "ApplicationPresentation",
+        Arc::new(|ex, args| {
+            let v = bsl_stdlib::bind::arg_value(ex, args.first())?;
+            let Value::String(name) = &v else {
+                return Err(bsl_stdlib::bind::type_mismatch(1).into());
+            };
+            Ok(
+                crate::event_log_read::app_presentation(&name.to_string_lossy())
+                    .map_or(v.clone(), Value::from),
+            )
         }),
     );
     reg.global_fn(

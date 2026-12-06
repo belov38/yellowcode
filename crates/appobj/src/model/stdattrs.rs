@@ -63,6 +63,7 @@ std_attrs_table! {
     RegistrationPeriod => "ПериодРегистрации", "RegistrationPeriod";
     ReversingEntry => "Сторно", "ReversingEntry";
     ActualActionPeriod => "ФактическийПериодДействия", "ActualActionPeriod";
+    DocumentType => "Тип", "Type";
 }
 
 impl StdAttr {
@@ -211,8 +212,15 @@ pub fn std_attrs(kind: ObjKind, b: &Behavior) -> Vec<StdAttr> {
             ]);
         }
         ObjKind::Sequence => v.extend([S::Period, S::Recorder]),
-        ObjKind::DocumentJournal | ObjKind::Constant | ObjKind::DataProcessor | ObjKind::Report => {
-        }
+        ObjKind::DocumentJournal => v.extend([
+            S::DocumentType,
+            S::Ref,
+            S::Date,
+            S::Posted,
+            S::DeletionMark,
+            S::Number,
+        ]),
+        ObjKind::Constant | ObjKind::DataProcessor | ObjKind::Report => {}
     }
     v
 }
@@ -231,6 +239,8 @@ pub(crate) struct StdCtx<'a> {
     pub me: ObjId,
     pub owners: &'a [ObjId],
     pub recorder_docs: &'a [ObjId],
+    pub journal_docs: &'a [ObjId],
+    pub journal_number: Option<TypeSet>,
     pub script: ScriptVariant,
 }
 
@@ -238,6 +248,14 @@ fn std_type(a: StdAttr, b: &Behavior, cx: &StdCtx<'_>) -> TypeSet {
     use StdAttr as S;
     let one = |x: TypeAtom| TypeSet::of_atom(x);
     match a {
+        S::Ref if cx.kind == ObjKind::DocumentJournal => TypeSet {
+            atoms: cx.journal_docs.iter().map(|d| TypeAtom::Ref(*d)).collect(),
+            ..TypeSet::default()
+        },
+        S::Number if cx.kind == ObjKind::DocumentJournal => {
+            cx.journal_number.clone().unwrap_or_default()
+        }
+        S::DocumentType => one(TypeAtom::Platform("Type".into())),
         S::Ref | S::Parent => one(TypeAtom::Ref(cx.me)),
         S::ThisNode => one(TypeAtom::Bool),
         S::DeletionMark
@@ -257,10 +275,7 @@ fn std_type(a: StdAttr, b: &Behavior, cx: &StdCtx<'_>) -> TypeSet {
             CodeType::Number => TypeSet::number(b.code_length, 0, true),
         },
         S::Description => TypeSet::string(b.description_length, false),
-        S::Number => match b.number_type {
-            CodeType::String => TypeSet::string(b.number_length, false),
-            CodeType::Number => TypeSet::number(b.number_length, 0, true),
-        },
+        S::Number => number_type(b),
         S::Owner => TypeSet {
             atoms: cx.owners.iter().map(|o| TypeAtom::Ref(*o)).collect(),
             ..TypeSet::default()
@@ -304,6 +319,13 @@ fn std_type(a: StdAttr, b: &Behavior, cx: &StdCtx<'_>) -> TypeSet {
             one(TypeAtom::AnyRef(Some(ObjKind::ChartOfAccounts)))
         }
         S::CalculationType => one(TypeAtom::AnyRef(Some(ObjKind::ChartOfCalculationTypes))),
+    }
+}
+
+pub(crate) fn number_type(b: &Behavior) -> TypeSet {
+    match b.number_type {
+        CodeType::String => TypeSet::string(b.number_length, false),
+        CodeType::Number => TypeSet::number(b.number_length, 0, true),
     }
 }
 

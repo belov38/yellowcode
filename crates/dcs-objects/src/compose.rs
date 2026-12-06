@@ -30,7 +30,7 @@ pub(crate) fn refuse(id: &str, what: &str) -> CallError {
     HostError::not_implemented(type_name(id), what).into()
 }
 
-fn no(what: &str) -> CallError {
+pub(crate) fn no(what: &str) -> CallError {
     refuse(COMPOSER, &format!("Выполнить: {what}"))
 }
 
@@ -70,18 +70,18 @@ pub(crate) fn elements(ex: &mut Execution, v: &Value, name: &str) -> CallResult<
     items_of(ex, &c, "Элементы")
 }
 
-fn get(ex: &mut Execution, v: &Value, name: &str) -> CallResult<Value> {
+pub(crate) fn get(ex: &mut Execution, v: &Value, name: &str) -> CallResult<Value> {
     Ok(ex.get_member(v, name)?)
 }
 
-fn text(ex: &mut Execution, v: &Value, name: &str) -> CallResult<String> {
+pub(crate) fn text(ex: &mut Execution, v: &Value, name: &str) -> CallResult<String> {
     Ok(match get(ex, v, name)? {
         Value::String(s) => s.to_string_lossy(),
         other => ex.present(&other)?.to_string_lossy(),
     })
 }
 
-fn used(ex: &mut Execution, v: &Value) -> CallResult<bool> {
+pub(crate) fn used(ex: &mut Execution, v: &Value) -> CallResult<bool> {
     Ok(matches!(get(ex, v, "Использование")?, Value::Bool(true)))
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn enum_name(v: &Value) -> Option<&'static str> {
         .map(|e| e.name_en())
 }
 
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     bsl_prim::fold_name(s)
 }
 
@@ -121,6 +121,7 @@ pub(crate) struct Plan {
     pub charts: Vec<ChartPlan>,
     pub data_params: Vec<(String, Value)>,
     pub vc: bool,
+    pub records: Option<crate::records::RecordsPlan>,
 }
 
 pub(crate) fn construct_composer(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
@@ -208,6 +209,22 @@ struct SetField {
 
 fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan> {
     let sets = items_of(ex, schema, "НаборыДанных")?;
+    if !sets.is_empty()
+        && sets
+            .iter()
+            .all(|s| is(s, "DataCompositionSchemaDataSetObject"))
+    {
+        let records = crate::records::plan(ex, schema, settings, &sets)?;
+        return Ok(Plan {
+            query: String::new(),
+            params: Vec::new(),
+            resources: Vec::new(),
+            charts: Vec::new(),
+            data_params: Vec::new(),
+            vc: false,
+            records: Some(records),
+        });
+    }
     let [set] = sets.as_slice() else {
         return Err(no("не один набор данных"));
     };
@@ -383,6 +400,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         charts,
         data_params,
         vc: false,
+        records: None,
     })
 }
 
@@ -453,6 +471,7 @@ fn vc_plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<P
         charts: Vec::new(),
         data_params: Vec::new(),
         vc: true,
+        records: None,
     })
 }
 
@@ -487,7 +506,7 @@ fn resource_of(
     Ok(resources.len() - 1)
 }
 
-fn skipped(v: &Value) -> CallResult<()> {
+pub(crate) fn skipped(v: &Value) -> CallResult<()> {
     let Value::Object(o) = v else { return Ok(()) };
     let Some(node) = crate::node::rc_of_obj(o) else {
         return Ok(());
@@ -501,12 +520,16 @@ fn skipped(v: &Value) -> CallResult<()> {
 }
 
 #[derive(Clone, Debug)]
-enum OrderItem {
+pub(crate) enum OrderItem {
     Auto,
     Field(String, bool),
 }
 
-fn order_items_of(ex: &mut Execution, v: &Value, name: &str) -> CallResult<Vec<OrderItem>> {
+pub(crate) fn order_items_of(
+    ex: &mut Execution,
+    v: &Value,
+    name: &str,
+) -> CallResult<Vec<OrderItem>> {
     let order = get(ex, v, name)?;
     order_items(ex, &order)
 }
@@ -614,7 +637,7 @@ fn point_format(ex: &mut Execution, point: &Value) -> CallResult<Option<String>>
     Ok(format)
 }
 
-fn filled(v: &Value) -> bool {
+pub(crate) fn filled(v: &Value) -> bool {
     match v {
         Value::Undefined | Value::Null => false,
         Value::Date(d) => *d != BslDate::EMPTY,
@@ -936,6 +959,7 @@ impl HostObject for Template {
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         let en = member(self.ty, m, false);
         match en {
+            _ if self.plan.records.is_some() => Err(refuse(TEMPLATE, en)),
             "DataSets" if self.plan.vc => {
                 let ty = catalog_type(DATA_SETS).ok_or_else(|| refuse(TEMPLATE, en))?;
                 Ok(list(ty, DATA_SETS, Vec::new()))

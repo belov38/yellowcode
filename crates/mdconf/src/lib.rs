@@ -48,6 +48,7 @@ pub use md_model::*;
 pub use mdconf_core::{
     CompatibilityMode, ConfigSettings, ConfigurationInspection, DataLockControlMode, Error,
     KeepObject, LoadMeter, LoadOptions, LoadProfile, ManagedRootError, MeterRefusal,
-    ObjectAutonumerationMode, ObjectFilter, Result, RootErrorKind, RootInfo, ScriptVariant,
+    ModuleRestorer, ObjectAutonumerationMode, ObjectFilter, Result, RootErrorKind, RootInfo,
+    ScriptVariant,
 };
 pub use mdschema::{Codec, ManagedSchemaError, MdKind};

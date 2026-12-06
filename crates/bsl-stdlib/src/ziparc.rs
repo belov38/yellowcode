@@ -106,6 +106,7 @@ struct Item {
     modified: BslDate,
     full: String,
     attrs: Option<(bool, bool)>,
+    plain: bool,
 }
 
 impl Item {
@@ -165,6 +166,7 @@ fn ctor(ex: &mut Execution, args: &mut [Arg], t: Types) -> CallResult<Value> {
 const DOS_HIDDEN: u32 = 0x02;
 const DOS_READ_ONLY: u32 = 0x01;
 const DOS_ARCHIVE: u32 = 0x20;
+const DOS_ARCHIVE_NOT_INDEXED: u32 = 0x2020;
 
 fn attributes(system: zip::System, external: u32) -> Option<(bool, bool)> {
     let mode = external >> 16;
@@ -224,6 +226,9 @@ fn parse(bytes: &Rc<Vec<u8>>, path: &str) -> CallResult<(Vec<Rc<Item>>, String)>
             return Err(refuse("Открыть: элемент-каталог").into());
         }
         let attrs = attributes(f.system(), f.external_attributes());
+        let plain = attrs == Some((false, false))
+            || (f.system() == zip::System::Dos
+                && f.external_attributes() == DOS_ARCHIVE_NOT_INDEXED);
         let full = full_name(&name)?;
         let modified = f
             .last_modified()
@@ -251,6 +256,7 @@ fn parse(bytes: &Rc<Vec<u8>>, path: &str) -> CallResult<(Vec<Rc<Item>>, String)>
             modified,
             full,
             attrs,
+            plain,
         }));
     }
     Ok((items, comment))
@@ -464,7 +470,7 @@ fn extract(
             return Err(refuse("Извлечь: ошибка данных элемента").into());
         }
     }
-    if item.attrs != Some((false, false)) {
+    if !item.plain {
         return Err(refuse("Извлечь: атрибуты элемента").into());
     }
     let base = dir.trim_end_matches(['\\', '/']).to_string();

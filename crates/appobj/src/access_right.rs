@@ -318,6 +318,16 @@ fn kind_label(app: &Application, key: MdKey) -> String {
     }
 }
 
+fn type_mismatch_2() -> HostError {
+    let mut e = HostError::key(bsl_stdlib::bind::msg::TYPE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: bsl_stdlib::bind::msg::TYPE_MISMATCH,
+        args: vec!["2".to_string()],
+        suffix: String::new(),
+    });
+    e
+}
+
 fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let whom = if given(args, 2) {
         third_parameter(&arg_value(ex, args, 2)?).map_err(refused)?
@@ -329,9 +339,22 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         return Err(refused("стандартный реквизит").into());
     }
     let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
-    if ex.effective_flags().privileged && (!user.no_users || third) {
+    let object = arg_value(ex, args, 1)?;
+    let named = matches!(arg_value(ex, args, 0)?, Value::String(_));
+    if user.no_users
+        && named
+        && (!given(args, 2) || matches!(whom, Whom::Role(..)))
+        && key_with_app(&object).is_none()
+        && (matches!(
+            object,
+            Value::Undefined | Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_)
+        ) || crate::recordset::is_structure(&object))
+    {
+        return Err(type_mismatch_2().into());
+    }
+    if ex.effective_flags().privileged && (!user.no_users || matches!(whom, Whom::User(..))) {
         return Err(refused(if user.no_users {
-            "привилегированный режим с третьим параметром"
+            "привилегированный режим с пользователем третьим параметром"
         } else {
             "привилегированный режим сеанса с пользователями"
         })
@@ -351,7 +374,6 @@ fn access_right(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         )
         .into());
     };
-    let object = arg_value(ex, args, 1)?;
     let Some((key, owner)) = key_with_app(&object) else {
         return Err(refused("объект не из Метаданные").into());
     };

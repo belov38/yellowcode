@@ -104,7 +104,17 @@ impl UserRowWriter for UserRows {
 
 impl FileBase {
     pub fn open(path: &Path) -> Result<FileBase, String> {
-        let options = infobase::OpenOptions::mode(infobase::OpenMode::ReadWrite);
+        Self::open_restoring(path, None)
+    }
+
+    pub fn open_restoring(
+        path: &Path,
+        restore: Option<Arc<dyn mdconf::ModuleRestorer>>,
+    ) -> Result<FileBase, String> {
+        let options = infobase::OpenOptions {
+            restore_modules: restore,
+            ..infobase::OpenOptions::mode(infobase::OpenMode::ReadWrite)
+        };
         let base = infobase::Infobase::open(path, options).map_err(|e| match e {
             infobase::Error::SchemaMismatch(_) => {
                 "the schema of the base differs from the rules of its configuration".to_owned()

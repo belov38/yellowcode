@@ -43,6 +43,7 @@ pub(crate) struct Values {
     pub restart_count: i64,
     pub restart_period: i64,
     pub schedule: Schedule,
+    pub parameters: Vec<u8>,
 }
 
 pub(crate) struct Job {
@@ -105,16 +106,33 @@ impl Job {
         }
     }
 
+    pub(super) fn parameters_assigned(&self) -> bool {
+        let Some(live) = self.live_parameters.borrow().clone() else {
+            return false;
+        };
+        let stored = self.stored().map(|r| r.parameters);
+        let ours =
+            bsl_stdlib::array_items(&live).and_then(|items| super::params::to_bytes(&items).ok());
+        ours.is_none() || ours != stored
+    }
+
     pub(super) fn values(&self) -> CallResult<Values> {
         let mut e = self.edit.borrow().clone();
         if let Some(live) = self.live_schedule.borrow().as_ref() {
             e.schedule = Schedule::of_value(live);
         }
-        if let Some(live) = self.live_parameters.borrow().as_ref()
-            && bsl_stdlib::array_items(live).is_some_and(|items| !items.is_empty())
-        {
-            return Err(refusal(TYPE, "Параметры: непустой массив (запись)").into());
-        }
+        let parameters = match self.live_parameters.borrow().as_ref() {
+            Some(live) => {
+                let items = bsl_stdlib::array_items(live)
+                    .ok_or_else(|| refusal(TYPE, "Параметры: не массив (запись)"))?;
+                super::params::to_bytes(&items)
+                    .map_err(|what| refusal(TYPE, &format!("Параметры: {what} (запись)")))?
+            }
+            None => match self.stored() {
+                Some(r) => r.parameters.clone(),
+                None => super::store::EMPTY_PARAMETERS.to_vec(),
+            },
+        };
         let base = match self.stored() {
             Some(r) => Values {
                 use_: r.use_,
@@ -123,6 +141,7 @@ impl Job {
                 key: r.key.clone(),
                 restart_count: r.restart_count,
                 restart_period: r.restart_period,
+                parameters: Vec::new(),
                 schedule: match &e.schedule {
                     Some(s) => s.clone(),
                     None => r
@@ -141,6 +160,7 @@ impl Job {
                 key: self.new_key()?,
                 restart_count: self.md_int("RestartCountOnFailure")?,
                 restart_period: self.md_int("RestartIntervalOnFailure")?,
+                parameters: Vec::new(),
                 schedule: match &e.schedule {
                     Some(s) => s.clone(),
                     None => self.md_schedule()?,
@@ -155,6 +175,7 @@ impl Job {
             restart_count: e.restart_count.unwrap_or(base.restart_count),
             restart_period: e.restart_period.unwrap_or(base.restart_period),
             schedule: base.schedule,
+            parameters,
         })
     }
 
@@ -330,9 +351,13 @@ impl HostObject for Job {
                 return self.md_number("RestartIntervalOnFailure");
             }
             ("Parameters", Some(r))
-                if !r.parameters_empty && !self.edit.borrow().parameters_empty =>
+                if !r.parameters_empty && self.live_parameters.borrow().is_none() =>
             {
-                return Err(refusal(TYPE, "Параметры: форма хранения не наблюдалась").into());
+                let values = super::params::from_bytes(&r.parameters)
+                    .ok_or_else(|| refusal(TYPE, "Параметры: форма хранения не наблюдалась"))?;
+                let live = bsl_stdlib::new_array(values);
+                *self.live_parameters.borrow_mut() = Some(live.clone());
+                live
             }
             ("Parameters", _) => {
                 let mut live = self.live_parameters.borrow_mut();
@@ -345,7 +370,7 @@ impl HostObject for Job {
         })
     }
 
-    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let Some((false, ru, en)) = member_name(catalog(), self.ty, m) else {
             return Err(match member_name(catalog(), self.ty, m) {
                 Some((_, ru, _)) => refusal(TYPE, &format!("{ru} (запись)")).into(),
@@ -376,7 +401,20 @@ impl HostObject for Job {
             },
             "UserName" => e.user_name = Some(text(v)?),
             "Description" => e.description = Some(text(v)?),
-            "Key" => e.key = Some(text(v)?),
+            "Key" => {
+                let key = match v {
+                    Value::Undefined | Value::Null => String::new(),
+                    Value::String(s) => s.to_string_lossy(),
+                    v @ (Value::Number(_) | Value::Bool(_) | Value::Date(_)) => {
+                        ex.present(&v)?.to_string_lossy()
+                    }
+                    v if bsl_stdlib::values::uuid_bytes(&v).is_some() => {
+                        ex.present(&v)?.to_string_lossy()
+                    }
+                    _ => return Err(bad()),
+                };
+                e.key = Some(key);
+            }
             "RestartCountOnFailure" => e.restart_count = Some(count(v)?),
             "RestartIntervalOnFailure" => e.restart_period = Some(count(v)?),
             "Schedule" => {
@@ -384,12 +422,9 @@ impl HostObject for Job {
                 *self.live_schedule.borrow_mut() = Some(v);
             }
             "Parameters" => match bsl_stdlib::array_items(&v) {
-                Some(items) if items.is_empty() => {
-                    e.parameters_empty = true;
+                Some(items) => {
+                    e.parameters_empty = items.is_empty();
                     *self.live_parameters.borrow_mut() = Some(v.clone());
-                }
-                Some(_) => {
-                    return Err(refusal(TYPE, &format!("{ru}: непустой массив (запись)")).into());
                 }
                 None => return Err(bad()),
             },

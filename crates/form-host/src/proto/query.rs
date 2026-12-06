@@ -1553,6 +1553,37 @@ fn form_synonym(o: &MdObject, id: brace::Guid) -> Option<String> {
         })
 }
 
+static LISTS_WITHOUT_ROWS: std::sync::Mutex<Vec<(String, String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn note_list_without_rows(form: &str, table: &str, why: &str) {
+    if let Ok(mut l) = LISTS_WITHOUT_ROWS.lock() {
+        l.retain(|(f, t, _)| !(f == form && t == table));
+        l.push((form.to_string(), table.to_string(), why.to_string()));
+    }
+}
+
+pub fn list_without_rows(form: &str, table: &str) -> Option<String> {
+    LISTS_WITHOUT_ROWS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(f, t, _)| f == form && t == table)
+        .map(|(_, _, w)| w.clone())
+}
+
+fn item_name(items: &[form_model::Item], id: i32) -> Option<String> {
+    for it in items {
+        if it.id == id {
+            return Some(it.name.clone());
+        }
+        if let Some(n) = item_name(&it.children, id) {
+            return Some(n);
+        }
+    }
+    None
+}
+
 pub(crate) fn query(
     app: &Application,
     ex: &mut Execution,
@@ -2091,11 +2122,20 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         let Some(table) = super::dlist::table_id(&spec.desc.items, &name) else {
             continue;
         };
-        let Ok(mt) = super::dlist::main_table(cfg, main) else {
-            continue;
+        let table_name = item_name(&spec.desc.items, table).unwrap_or_default();
+        let mt = match super::dlist::main_table(cfg, main) {
+            Ok(mt) => mt,
+            Err(e) => {
+                note_list_without_rows(&full_ru, &table_name, &format!("{e:?}"));
+                continue;
+            }
         };
-        let Ok(used) = super::dlist::used_fields(&mt, &spec.desc.items, &name) else {
-            continue;
+        let used = match super::dlist::used_fields(&mt, &spec.desc.items, &name, &attr.use_always) {
+            Ok(u) => u,
+            Err(e) => {
+                note_list_without_rows(&full_ru, &table_name, &format!("{e:?}"));
+                continue;
+            }
         };
         let picture = super::rows::has_row_picture(&form_text, &name);
         let l = super::rows::ListRef {
@@ -2108,7 +2148,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         let mut part = String::new();
         match super::rows::write_dsfd(&mut part, app, ex, &l) {
             Ok(()) => out.push_str(&part),
-            Err(QueryError::Unobserved(_)) => {}
+            Err(QueryError::Unobserved(why)) => note_list_without_rows(&full_ru, &table_name, &why),
             Err(e) => return Err(e),
         }
         lists.push(l);

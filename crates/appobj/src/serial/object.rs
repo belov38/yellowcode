@@ -199,7 +199,7 @@ fn field_of(def: &ObjDef, a: StdAttr) -> Option<usize> {
     def.fields.iter().position(|f| f.std == Some(a))
 }
 
-fn composite(t: &TypeSet) -> bool {
+pub(super) fn composite(t: &TypeSet) -> bool {
     !matches!(t.atoms.as_slice(), [a] if !matches!(a, TypeAtom::AnyRef(_)))
 }
 
@@ -218,7 +218,7 @@ fn plain(value: Value) -> AppXdtoValue {
     }
 }
 
-fn attribute_value(
+pub(super) fn attribute_value(
     def: &ObjDef,
     name: &str,
     t: &TypeSet,
@@ -356,7 +356,7 @@ pub(super) fn object_props(
     Ok(Ok(out))
 }
 
-fn property_type(
+pub(super) fn property_type(
     app: &Application,
     def: &ObjDef,
     name: &str,

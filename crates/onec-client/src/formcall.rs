@@ -36,7 +36,7 @@ pub use event::EventPlan;
 pub use handlers::{EventHandler, HandlerPlace, ReportHint};
 pub use items::{
     Current, CurrentView, FormItem, ItemEvent, ItemProp, ListRow, PropValue, TableCurrent,
-    TableView,
+    TableView, command_bar_alone,
 };
 pub use layout::FormLayout;
 use state::{FormState, Kind, Place};
@@ -201,6 +201,7 @@ pub enum CallOutcome {
         reason: Option<String>,
         text: String,
         changed: Vec<Changed>,
+        causes: Vec<String>,
     },
     Unknown(String),
 }
@@ -777,11 +778,8 @@ fn state_of(
 
 type Target<'a> = (usize, Option<(usize, &'a FormField)>, &'a FormField);
 
-fn target_of<'a>(
-    name: &str,
-    st: &'a FormState,
-    data: Option<&'a FormData>,
-) -> Result<Target<'a>, FormError> {
+fn target_of<'a>(name: &str, st: &'a FormState, d: &'a Described) -> Result<Target<'a>, FormError> {
+    let data = d.data.as_ref();
     let attrs = &st.attrs;
     let main = attrs.iter().position(|a| a.main);
     let in_main = |field: &str| -> Result<Target<'a>, FormError> {
@@ -811,6 +809,12 @@ fn target_of<'a>(
         if main.is_some_and(|m| named(&attrs[m].attribute.field, head)) {
             return in_main(field);
         }
+        if let Some(at) = attrs.iter().position(|a| named(&a.attribute.field, head))
+            && let Kind::Object(id) = &st.kinds[at]
+            && let Some(od) = d.objects.get(id)
+        {
+            return object_field(name, at, od, field, st);
+        }
         return Err(refused(format!(
             "{name}: only the fields of the main attribute are set by a path"
         )));
@@ -836,6 +840,41 @@ fn target_of<'a>(
     }
     in_main(name)
 }
+
+fn object_field<'a>(
+    name: &str,
+    at: usize,
+    od: &'a FormData,
+    field: &str,
+    st: &FormState,
+) -> Result<Target<'a>, FormError> {
+    let Some(p) = od
+        .layout
+        .iter()
+        .position(|s| matches!(s, Slot::Field(i) if named(&od.fields[*i], field)))
+    else {
+        return Err(refused(format!("{name}: no such field of the attribute")));
+    };
+    let Slot::Field(i) = od.layout[p] else {
+        unreachable!("the place of a field")
+    };
+    let f = &od.fields[i];
+    let observed = matches!(f.ty.ids.as_slice(), [one] if one == BOOLEAN_ID || one == STRING_ID);
+    if !observed {
+        return Err(refused(format!(
+            "{name}: a field of this type of a constants set is not set (not implemented)"
+        )));
+    }
+    if !st.object_slots.iter().any(|(q, _)| *q == at) {
+        return Err(refused(format!(
+            "{name}: the value of the attribute is not known whole"
+        )));
+    }
+    Ok((at, Some((p, f)), f))
+}
+
+const BOOLEAN_ID: &str = "5d4125ad-f6e7-4313-be32-f71d0ab60915";
+const STRING_ID: &str = "9b6abf8b-0173-48e5-b0a0-83b21fcf63c5";
 
 fn is_period(f: &FormField) -> bool {
     matches!(f.ty.ids.as_slice(), [one] if one.eq_ignore_ascii_case(state::PERIOD))
@@ -976,9 +1015,10 @@ fn pchs_of(
     let mut own: Vec<(usize, String)> = Vec::new();
     let mut main: Vec<(usize, String)> = Vec::new();
     let mut main_at = None;
+    let mut objects: Vec<(usize, Vec<(usize, String)>)> = Vec::new();
     let mut applied = Vec::new();
     for a in &change.set {
-        let (at, in_main, field) = target_of(&a.name, st, data)?;
+        let (at, in_main, field) = target_of(&a.name, st, d)?;
         settable(field, &a.name).map_err(|e| match e {
             ObjectError::Change(m) => refused(m),
             e => refused(e.to_string()),
@@ -993,7 +1033,11 @@ fn pchs_of(
             ),
             None => field.display_name().to_string(),
         };
+        let object = matches!(st.kinds[at], Kind::Object(_));
         let twice = match in_main {
+            Some((p, _)) if object => objects
+                .iter()
+                .any(|(q, fs)| *q == at && fs.iter().any(|(r, _)| *r == p)),
             Some((p, _)) => {
                 main_at = Some(at);
                 main.iter().any(|(q, _)| *q == p)
@@ -1004,6 +1048,10 @@ fn pchs_of(
             return Err(refused(format!("{}: the attribute is set twice", a.name)));
         }
         match in_main {
+            Some((p, _)) if object => match objects.iter_mut().find(|(q, _)| *q == at) {
+                Some((_, fs)) => fs.push((p, x)),
+                None => objects.push((at, vec![(p, x)])),
+            },
             Some((p, _)) => main.push((p, x)),
             None => own.push((at, x)),
         }
@@ -1094,6 +1142,18 @@ fn pchs_of(
         }
     }
     let mut values: Vec<(usize, String)> = own;
+    for (at, fs) in objects {
+        let Some((_, slots)) = st.object_slots.iter().find(|(q, _)| *q == at) else {
+            return Err(refused("the value of the attribute is not known whole"));
+        };
+        let mut slots = slots.clone();
+        for (p, x) in fs {
+            if let Some(s) = slots.get_mut(p) {
+                *s = x;
+            }
+        }
+        values.push((at, format!("<uo:v>{}</uo:v>", slots.concat())));
+    }
     if let Some(at) = main_at {
         main.sort_by_key(|(p, _)| *p);
         let places: Vec<String> = main.iter().map(|(p, _)| p.to_string()).collect();
@@ -1162,6 +1222,7 @@ enum Answer {
     Failed {
         reason: Option<String>,
         text: String,
+        causes: Vec<String>,
     },
 }
 
@@ -1202,7 +1263,12 @@ fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
                 .unwrap_or(text),
             None => text,
         };
-        return Ok(Answer::Failed { reason, text });
+        let causes = xml::exception_causes(body);
+        return Ok(Answer::Failed {
+            reason,
+            text,
+            causes,
+        });
     }
     if status != 200 {
         return Err(shape(CALL, format!("HTTP {status} without an exception")));
@@ -1650,6 +1716,7 @@ pub enum ClientOutcome {
         text: String,
         module: String,
         line: u32,
+        cause: Option<String>,
     },
     Refused {
         text: String,
@@ -1961,7 +2028,7 @@ impl FormRun {
 
     pub fn typed(&self, a: &Assign) -> Result<(String, Value), FormError> {
         let path = self.path_of(&a.name)?;
-        let (_, _, field) = target_of(&a.name, &self.st, self.d.data.as_ref())?;
+        let (_, _, field) = target_of(&a.name, &self.st, &self.d)?;
         let (v, _) = form_value(&a.input, field, &self.types)
             .map_err(|e| refused(format!("{}: {e}", a.name)))?;
         match v {
@@ -1974,7 +2041,7 @@ impl FormRun {
     }
 
     pub fn catalog_ref_type(&self, name: &str) -> Option<crate::value::TypeName> {
-        let (_, _, field) = target_of(name, &self.st, self.d.data.as_ref()).ok()?;
+        let (_, _, field) = target_of(name, &self.st, &self.d).ok()?;
         let t = crate::object::implied_type(&field.ty, &self.types)?;
         (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("CatalogRef.")).then_some(t)
     }
@@ -2031,7 +2098,7 @@ impl FormRun {
     }
 
     pub fn value_of(&self, name: &str) -> Option<Value> {
-        let (at, in_main, _) = target_of(name, &self.st, self.d.data.as_ref()).ok()?;
+        let (at, in_main, _) = target_of(name, &self.st, &self.d).ok()?;
         match value_now(&self.st, at, in_main.map(|(_, f)| f))? {
             FormValue::Cell(Cell::Value(v)) => Some(v),
             _ => None,
@@ -2041,7 +2108,7 @@ impl FormRun {
     pub fn snapshot_with(&self, changes: &[(String, Value)]) -> FormView {
         let mut v = self.snapshot();
         for (name, value) in changes {
-            let Ok((at, in_main, _)) = target_of(name, &self.st, self.d.data.as_ref()) else {
+            let Ok((at, in_main, _)) = target_of(name, &self.st, &self.d) else {
                 continue;
             };
             let Some(a) = v.attributes.get_mut(at) else {
@@ -2061,7 +2128,7 @@ impl FormRun {
     }
 
     pub fn path_of(&self, name: &str) -> Result<String, FormError> {
-        let (at, in_main, field) = target_of(name, &self.st, self.d.data.as_ref())?;
+        let (at, in_main, field) = target_of(name, &self.st, &self.d)?;
         Ok(match in_main {
             Some((_, f)) => format!(
                 "{}.{}",
@@ -2256,7 +2323,7 @@ impl<R: RandomSource> Session<R> {
         let answer = Self::decoded(&resp)?;
         if resp.status == 400 {
             return match read_answer(resp.status, &answer)? {
-                Answer::Failed { reason, text } => Ok(Opening::Refused { reason, text }),
+                Answer::Failed { reason, text, .. } => Ok(Opening::Refused { reason, text }),
                 Answer::Done { .. } => Err(shape(QUERY, "HTTP 400 without an exception").into()),
             };
         }
@@ -2356,6 +2423,33 @@ impl<R: RandomSource> Session<R> {
                 .push(format!("the form was not closed: {e}"));
         }
         run.view
+    }
+
+    pub fn forms_close_at_once(&mut self, runs: Vec<FormRun>) -> Vec<FormView> {
+        let mut runs = runs;
+        for r in &mut runs {
+            r.close_items();
+        }
+        let fids: Vec<&str> = runs
+            .iter()
+            .filter(|r| !r.is_detached())
+            .map(|r| r.opened.fid.as_str())
+            .collect();
+        let failed = if fids.is_empty() {
+            None
+        } else {
+            self.close_forms(&fids).err().map(|e| e.to_string())
+        };
+        runs.into_iter()
+            .map(|mut r| {
+                if let Some(e) = failed.as_ref().filter(|_| !r.is_detached()) {
+                    r.view
+                        .warnings
+                        .push(format!("the form was not closed: {e}"));
+                }
+                r.view
+            })
+            .collect()
     }
 
     pub fn form_abort(&mut self, run: FormRun, e: SessionError) -> SessionError {
@@ -2767,7 +2861,11 @@ impl<R: RandomSource> Session<R> {
                 }
                 CallOutcome::Done { ret, changed }
             }
-            Ok(Answer::Failed { reason, text }) => {
+            Ok(Answer::Failed {
+                reason,
+                text,
+                causes,
+            }) => {
                 let changed = if method.place == MethodPlace::Server {
                     match self.synch(&run.form.remote_key, run.st.desc, d, types) {
                         Ok(mut after) => {
@@ -2792,6 +2890,7 @@ impl<R: RandomSource> Session<R> {
                     reason,
                     text,
                     changed,
+                    causes,
                 }
             }
         }

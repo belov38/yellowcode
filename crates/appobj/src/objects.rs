@@ -1839,7 +1839,8 @@ impl HostObject for ObjectInstance {
             if def.kind == ObjKind::ChartOfCharacteristicTypes {
                 return self.assign_chart(ex, index, v);
             }
-            let process_attr = def.kind == ObjKind::BusinessProcess && field.std.is_none();
+            let process_attr =
+                matches!(def.kind, ObjKind::BusinessProcess | ObjKind::Task) && field.std.is_none();
             if def.kind != ObjKind::Catalog && !document_attr && !processor_attr && !process_attr {
                 return Err(self.not_implemented(&field.name).into());
             }
@@ -1952,6 +1953,7 @@ impl HostObject for ObjectInstance {
         let node = kind == ObjKind::ExchangePlan;
         let chart = kind == ObjKind::ChartOfCharacteristicTypes;
         let process = kind == ObjKind::BusinessProcess;
+        let task = kind == ObjKind::Task;
         match member {
             Some((true, "Записать")) if document => {
                 crate::write::write_document(ex, &self.rc()?, args)?;
@@ -1999,14 +2001,16 @@ impl HostObject for ObjectInstance {
                     .ok_or_else(|| internal("no Метаданные context"))?;
                 Ok(value_of(&cx, ex, MdKey::Path(MdPath::Object(self.obj))))
             }
-            Some((true, "Записать")) if catalog || node || chart || process => {
+            Some((true, "Записать")) if catalog || node || chart || process || task => {
                 self.refuse_changed_history_params()?;
                 crate::write::write(ex, &self.rc()?)?;
                 Ok(Value::Undefined)
             }
             Some((true, "Прочитать")) if catalog => self.read_again(ex),
             Some((true, "Уровень")) if catalog => self.level(ex),
-            Some((true, "ПроверитьЗаполнение")) if catalog || document || chart || process => {
+            Some((true, "ПроверитьЗаполнение"))
+                if catalog || document || chart || process || task || node =>
+            {
                 Ok(Value::Bool(crate::events::check_filling(ex, &self.rc()?)?))
             }
             Some((true, "Скопировать")) if catalog || document || chart || process => {
@@ -2024,7 +2028,7 @@ impl HostObject for ObjectInstance {
             Some((true, ru @ ("Удалить" | "УстановитьПометкуУдаления"))) if catalog || chart => {
                 crate::write_hooks::delete(ex, self, ru, args)
             }
-            Some((true, ru @ "УстановитьПометкуУдаления")) if process => {
+            Some((true, ru @ "УстановитьПометкуУдаления")) if process || task => {
                 crate::write_hooks::delete(ex, self, ru, args)
             }
             Some((_, ru)) => Err(self.not_implemented(ru).into()),

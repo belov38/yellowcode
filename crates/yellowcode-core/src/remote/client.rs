@@ -13,6 +13,7 @@ mod planner;
 mod platform;
 mod queue;
 mod recipe;
+mod sheet;
 mod ui;
 pub(crate) use ui::client_time_zone;
 mod user_message;
@@ -452,6 +453,7 @@ fn outcome_of(
                 text: i.description.to_string_lossy(),
                 module: i.module_name.to_string_lossy(),
                 line: i.line,
+                cause: i.cause.as_ref().map(|c| c.description.to_string_lossy()),
             },
         },
         (Err(Exception::Fatal(f)), None) => ClientOutcome::Refused {
@@ -530,6 +532,7 @@ pub(crate) struct ClientState {
     pub(crate) kept_owners: Vec<FormOwner>,
     clear_rows: Option<String>,
     pub(crate) chosen: Option<Value>,
+    pub(crate) closed_by_code: bool,
 }
 
 struct ClientEnv {
@@ -1372,6 +1375,7 @@ fn exec_handler(
     if let Some(v) = b.chosen.take() {
         state.chosen = Some(v);
     }
+    state.closed_by_code = b.main_closed;
     dialogs.taken = b.ui.taken;
     let opened = std::mem::take(&mut b.ui.forms);
     let left = |i: usize, f: &ui::Opened| {
@@ -1981,6 +1985,12 @@ fn opened_live(
         v.runs.push(Ran::Client(i));
     }
     observe_items(&mut session, &mut run, true);
+    let view = run.snapshot();
+    if run.current().item.is_none()
+        && let Some(bar) = onec_client::command_bar_alone(&view.item_states, view.layout.as_ref())
+    {
+        run.current_mut().item = Some(bar);
+    }
     if shown && failed.is_none() {
         (session, run, pending, failed) =
             document_complete(session, run, pending, dialogs, opts, state);
@@ -4321,7 +4331,9 @@ fn outcome_text(o: &ClientOutcome) -> String {
         ClientOutcome::NeedsAnswer { text, module, line } => {
             format!("needs an answer: {text}{}", place_text(module, line))
         }
-        ClientOutcome::Failed { text, module, line } => format!(
+        ClientOutcome::Failed {
+            text, module, line, ..
+        } => format!(
             "failed: {text}{}",
             place_text(&Some(module.clone()), &Some(*line))
         ),
