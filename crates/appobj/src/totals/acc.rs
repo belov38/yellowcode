@@ -624,6 +624,21 @@ pub fn plan(
     if removed.is_empty() && added.is_empty() {
         return Ok(TotalsPlan::default());
     }
+    if let Some(p) = super::off::plan(
+        app,
+        view,
+        def,
+        role::ACCOUNT_REGISTER_TOTALS_OPTIONS,
+        def.behavior.correspondence.then_some("корреспонденция"),
+        removed.sides.iter().map(|(_, s)| s.period),
+        added.sides.iter().map(|(_, s)| s.period),
+        &|what| refusal(name, what),
+    )? {
+        return Ok(p);
+    }
+    if let Some(f) = crate::regread::acc::ext_flagged(app, def) {
+        return Err(refusal(name, &format!("признак учёта субконто поля {f}")));
+    }
     let calculated = settings(app, view, def)?;
     let map = app.store().storage();
     let mut layouts: Vec<(usize, Layout)> = Vec::new();

@@ -964,6 +964,24 @@ impl HostObject for ExtDims {
             .ok_or_else(|| self.refuse("[]: вид не вставлен").into())
     }
 
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        let r = self.kind(key, "[] (запись)")?;
+        budget::reserve(ex, budget::value_heap(&v))?;
+        match self.find(r) {
+            Some(i) => {
+                if let Some(e) = self.entries.borrow_mut().get_mut(i) {
+                    e.1 = v;
+                }
+            }
+            None => {
+                budget::reserve(ex, budget::value_heap(key))?;
+                self.entries.borrow_mut().push((key.clone(), v));
+            }
+        }
+        self.state.modified.set(true);
+        Ok(())
+    }
+
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.work(1)?;
         visit.mutable();
@@ -1023,6 +1041,19 @@ fn area_of(
         .map_err(|_| internal("invalid bound data area"))
 }
 
+pub(crate) fn ext_flagged(app: &Application, def: &ObjDef) -> Option<String> {
+    let md = md_of(app, def)?;
+    def.fields.iter().find_map(|f| {
+        let (Some(id), None) = (f.md, f.std) else {
+            return None;
+        };
+        let child = md.children.iter().find(|c| c.id == id)?;
+        matches!(child.prop("ExtDimensionAccountingFlag"),
+            Some(md_model::Value::Ref(r)) if r.id.is_some() || !r.name.is_empty())
+        .then(|| f.name.clone())
+    })
+}
+
 fn rules(
     app: &Application,
     def: &ObjDef,
@@ -1044,12 +1075,6 @@ fn rules(
             }
             _ => None,
         };
-        if reference("ExtDimensionAccountingFlag").is_some() {
-            return Err(refuse_write(&format!(
-                "признак учёта субконто поля {}",
-                f.name
-            )));
-        }
         let flag = match reference("AccountingFlag") {
             None => None,
             Some(r) => {
@@ -2580,6 +2605,10 @@ impl AccSet {
 
     pub(crate) fn selected(&self) -> bool {
         self.state.selected.get()
+    }
+
+    pub(crate) fn select(&self) {
+        self.state.selected.set(true);
     }
 
     pub(crate) fn begin_posting(&self, r: RefValue) -> CallResult<()> {

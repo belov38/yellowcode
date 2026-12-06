@@ -562,6 +562,7 @@ fn issue(
     let ctx = IssueCtx {
         call: this_call(ex),
         pool: true,
+        number: None,
     };
     release_dead(ex, &numerator, series.key);
     let issued = if numeric {
@@ -956,6 +957,27 @@ fn number_of_document(inst: &ObjectInstance, layout: &Layout<'_>) -> CallResult<
     Ok(Some(i))
 }
 
+pub(crate) fn empty_fixed_number(app: &Application, obj: ObjId) -> Option<(usize, String)> {
+    let model = app.model();
+    let def = model.obj(obj);
+    if !matches!(
+        def.kind,
+        crate::model::ObjKind::Document | crate::model::ObjKind::Task
+    ) || def.behavior.number_type != CodeType::String
+        || def.behavior.number_length == 0
+    {
+        return None;
+    }
+    let fixed = model.config.object(def.md).is_some_and(
+        |o| matches!(o.prop("NumberAllowedLength"), Some(md_model::Value::Text(t)) if t == "Fixed"),
+    );
+    let i = def
+        .fields
+        .iter()
+        .position(|f| f.std == Some(StdAttr::Number))?;
+    fixed.then(|| (i, " ".repeat(def.behavior.number_length as usize)))
+}
+
 fn fixed_length(layout: &Layout<'_>) -> bool {
     layout.app.model().config.object(layout.def.md).is_some_and(
         |o| matches!(o.prop("NumberAllowedLength"), Some(md_model::Value::Text(t)) if t == "Fixed"),
@@ -1093,6 +1115,7 @@ fn set_new_number(
     let ctx = IssueCtx {
         call: this_call(ex),
         pool: true,
+        number: Some(open_txn(ex).map(|(_, id)| id)),
     };
     let issued = numerator
         .issue_string_in::<bsl_vm::CallError>(
@@ -1177,6 +1200,62 @@ pub(crate) fn assign_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResul
         return Ok(());
     }
     set_new_number(ex, inst, &layout, i)
+}
+
+pub(crate) fn assign_task_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
+    let inst = ctx.inst;
+    inst.code_holder.note_write();
+    if ctx.loading {
+        return Ok(());
+    }
+    let layout = Layout::of(&inst.app, inst.obj)?;
+    let def = layout.def;
+    let field = |a: StdAttr| def.fields.iter().position(|f| f.std == Some(a));
+    if !def.behavior.autonumbering {
+        return Ok(());
+    }
+    let Some(i) = field(StdAttr::Number) else {
+        return Ok(());
+    };
+    if !blank_value(&inst.attr(ex, i)?) {
+        return Ok(());
+    }
+    let own_prefix = layout.app.model().config.object(def.md).is_some_and(
+        |o| matches!(o.prop("TaskNumberAutoPrefix"), Some(md_model::Value::Text(t)) if t == "DontUse"),
+    );
+    if !own_prefix {
+        return Err(number_refusal(inst, "префикс номера задачи по бизнес-процессу").into());
+    }
+    let Some(i) = number_of_document(inst, &layout)? else {
+        return Ok(());
+    };
+    set_new_number(ex, inst, &layout, i)
+}
+
+pub(crate) fn check_task_date(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
+    let inst = ctx.inst;
+    if ctx.loading {
+        return Ok(());
+    }
+    let def = inst.app.model().obj(inst.obj);
+    let Some(d) = def.fields.iter().position(|f| f.std == Some(StdAttr::Date)) else {
+        return Ok(());
+    };
+    if matches!(inst.attr(ex, d)?, Value::Date(v) if v == bsl_prim::BslDate::EMPTY) {
+        return Err(HostError::not_implemented(
+            &inst.type_name(),
+            "Записать: задача с пустой датой",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_unique_task_number(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<()> {
+    if !ctx.is_new {
+        return Ok(());
+    }
+    check_unique_number(ex, ctx)
 }
 
 fn number_after_rollback(ex: &mut Execution, inst: &ObjectInstance) -> Option<HostError> {

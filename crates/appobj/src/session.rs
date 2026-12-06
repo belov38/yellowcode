@@ -419,6 +419,24 @@ impl SessionParams {
             .map(drop)
     }
 
+    fn check_set(&self, ex: &mut Execution, i: usize) -> CallResult<()> {
+        if ex.effective_flags().privileged {
+            return Ok(());
+        }
+        let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
+        let user = c.sess.user().clone();
+        let key = crate::meta::MdKey::Path(crate::meta::MdPath::SessionParam(i));
+        match crate::access_right::session_has_right(&self.app, &user, key, "Set") {
+            Some(true) => Ok(()),
+            Some(false) => Err(crate::rights::access_violation().into()),
+            None => Err(HostError::not_implemented(
+                "ПараметрыСеанса",
+                &format!("{}: право Установка", self.name_of(i)),
+            )
+            .into()),
+        }
+    }
+
     fn write(&self, ex: &mut Execution, i: usize, v: Value) -> CallResult<()> {
         let ok = self
             .app
@@ -429,6 +447,7 @@ impl SessionParams {
         if !ok {
             return Err(type_mismatch().into());
         }
+        self.check_set(ex, i)?;
         crate::separation_mode::guard_session_param(&self.app, ex, &self.name_of(i))?;
         let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
         if let Some(s) = c.params.get_mut(i) {
@@ -477,6 +496,9 @@ impl SessionParams {
                     indexes.extend(self.index_of(&s.to_string_lossy()));
                 }
             }
+        }
+        for &i in &indexes {
+            self.check_set(ex, i)?;
         }
         let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
         for i in indexes {

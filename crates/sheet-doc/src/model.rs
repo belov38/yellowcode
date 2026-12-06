@@ -40,6 +40,63 @@ impl Format {
         local_text_of(e).into_iter().next().map(|(_, c)| c)
     }
 
+    pub fn contains_value(&self) -> bool {
+        self.text("containsValue").as_deref() == Some("true")
+    }
+
+    pub fn value_type(&self) -> Option<ValueType> {
+        let xml = wrap(self.raw("valueType")?);
+        let doc = roxmltree::Document::parse(&xml).ok()?;
+        let e = doc.root_element().first_element_child()?;
+        let mut out = ValueType::default();
+        let num = |n: roxmltree::Node, name: &str| -> Option<u32> {
+            n.children()
+                .find(|c| c.tag_name().name() == name)?
+                .text()?
+                .trim()
+                .parse()
+                .ok()
+        };
+        for c in e.children().filter(roxmltree::Node::is_element) {
+            match c.tag_name().name() {
+                "Type" => match c.text()?.trim() {
+                    "xs:dateTime" => out.date = true,
+                    "xs:decimal" => out.number = true,
+                    "xs:string" => out.string = true,
+                    _ => return None,
+                },
+                "NumberQualifiers" => {
+                    let sign = c
+                        .children()
+                        .find(|x| x.tag_name().name() == "AllowedSign")?
+                        .text()?
+                        .trim()
+                        .to_owned();
+                    out.number_q = Some((
+                        num(c, "Digits")?,
+                        num(c, "FractionDigits")?,
+                        match sign.as_str() {
+                            "Nonnegative" => true,
+                            "Any" => false,
+                            _ => return None,
+                        },
+                    ));
+                }
+                "DateQualifiers" => {
+                    out.date_parts = Some(
+                        c.children()
+                            .find(|x| x.tag_name().name() == "DateFractions")?
+                            .text()?
+                            .trim()
+                            .to_owned(),
+                    );
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     pub fn font(&self) -> Option<&str> {
         self.items.iter().find_map(|(n, i)| match i {
             FormatItem::Font(s) if n == "font" => Some(s.as_str()),
@@ -57,6 +114,15 @@ impl Format {
     pub fn remove(&mut self, name: &str) {
         self.items.retain(|(n, _)| n != name);
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValueType {
+    pub date: bool,
+    pub number: bool,
+    pub string: bool,
+    pub number_q: Option<(u32, u32, bool)>,
+    pub date_parts: Option<String>,
 }
 
 pub(crate) const NAMESPACES: &str = "xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
@@ -95,6 +161,8 @@ pub struct Cell {
     pub details: Value,
     pub shown: Option<String>,
     pub raw_value: Option<String>,
+    pub zero_format: bool,
+    pub value: Option<Value>,
     pub props: Vec<(&'static str, Value)>,
 }
 

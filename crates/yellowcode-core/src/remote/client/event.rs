@@ -33,8 +33,10 @@ pub(super) fn params_of(en: Option<&str>) -> Option<&'static [Param]> {
         "Tuning" => &[Item, Zero, True],
         "OnStartEdit" | "OnEditEnd" => &[Item, False, False],
         "BeforeDeleteRow" => &[Item, False],
+        "BeforeAddRow" => &[Item, False, False, Undefined, False],
         "MultipleValuesAdd" => &[Item, Values, True],
         "ValueChoice" => &[Item, Row, True],
+        "Selection" => &[Item, Row, Undefined, True],
         _ => return None,
     })
 }

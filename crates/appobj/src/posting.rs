@@ -31,14 +31,23 @@ pub(crate) fn check(inst: &ObjectInstance, posted: bool, marked: bool) -> CallRe
             "набор регистра сведений с записями до проведения",
         ));
     }
-    if def.behavior.register_records_writing != RecordsWriting::WriteSelected {
-        return Err(refuse(
-            inst,
-            "запись движений при проведении не WriteSelected",
-        ));
+    match def.behavior.register_records_writing {
+        RecordsWriting::WriteSelected => {}
+        RecordsWriting::WriteModified if inst.state.borrow().is_new => {}
+        RecordsWriting::WriteModified if posted => {
+            return Err(refuse(inst, "перепроведение при WriteModified"));
+        }
+        RecordsWriting::WriteModified => {
+            return Err(refuse(
+                inst,
+                "проведение записанного документа при WriteModified",
+            ));
+        }
     }
-    if def.behavior.register_records_deletion != RecordsDeletion::AutoDeleteOnUnpost {
-        return Err(refuse(inst, "удаление движений не AutoDeleteOnUnpost"));
+    match def.behavior.register_records_deletion {
+        RecordsDeletion::AutoDeleteOnUnpost => {}
+        RecordsDeletion::AutoDelete if inst.state.borrow().is_new => {}
+        _ => return Err(refuse(inst, "удаление движений не AutoDeleteOnUnpost")),
     }
     no_changed_sets(inst)
 }

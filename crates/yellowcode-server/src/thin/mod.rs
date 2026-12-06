@@ -8,7 +8,7 @@ mod texts;
 mod values;
 mod wire;
 
-pub use model::{Interface, Model, Refusal};
+pub use model::{Interface, Model, Refusal, Window};
 pub use texts::{ALL as PLATFORM_TEXTS, MAIN_SECTION_ZIP};
 
 use crate::process::{NativeContext, ProcessError, RuntimeProcess, SessionHandle};
@@ -339,7 +339,10 @@ impl ThinServer {
                 cached(r, "private")
             }
             ("POST", "/e1cib/login") => self.login(req),
-            ("GET", "/e1cib/types") => cached(xml(self.model.types_xml.clone()), "public"),
+            ("GET", "/e1cib/types") => match &self.model.types_xml {
+                Ok(t) => cached(xml(t.clone()), "public"),
+                Err(r) => refused(&format!("типы конфигурации (types): {r}")),
+            },
             ("POST", "/e1cib/misc") if cmd == Some("startInfo") => match live {
                 Some(l) => self.start_info(req, l),
                 None => refused("стартовые параметры (misc?cmd=startInfo) вне сеанса"),
@@ -373,10 +376,14 @@ impl ThinServer {
                 r
             }
             ("POST", "/e1cib/userSettings") if cmd == Some("saveArray") => empty(200),
-            ("GET", "/e1cib/cmi/cmiStartData") => {
-                cached(xml(self.model.cmi_xml.clone()), "private")
+            ("GET", p)
+                if p.starts_with("/e1cib/cmi/") || p.starts_with("/e1cib/pictureCollection/") =>
+            {
+                match &self.model.window {
+                    Ok(w) => self.window_request(req, live, p, w),
+                    Err(r) => refused(&format!("главное окно ({p}): {r}")),
+                }
             }
-            ("GET", "/e1cib/cmi/commands") => self.commands(req, live),
             ("GET", "/e1cib/about") => self.about(req, live),
             ("POST", "/e1cib/additionalAuthSettings") => auth_settings(),
             ("GET", "/e1cib/favorites") => xml(EMPTY_RESPONSE),
@@ -387,24 +394,41 @@ impl ThinServer {
                 Some(l) => self.forms(req, l),
                 None => refused(&format!("формы вне сеанса ({m} {p})")),
             },
-            ("GET", p) if p.starts_with("/e1cib/cmi/point/") => {
-                self.point(p.trim_start_matches("/e1cib/cmi/point/"))
-            }
-            ("GET", p) if p.starts_with("/e1cib/cmi/handlerEx/") => {
-                self.handler(p.trim_start_matches("/e1cib/cmi/handlerEx/"))
-            }
-            ("GET", p) if p.starts_with("/e1cib/cmi/command/") => {
-                self.command(p.trim_start_matches("/e1cib/cmi/command/"))
-            }
-            ("GET", "/e1cib/pictureCollection/info") => {
-                cached(xml(self.model.pictures_xml.clone()), "private")
-            }
-            ("GET", p) if p.starts_with("/e1cib/pictureCollection/item/") => {
-                self.picture(p.trim_start_matches("/e1cib/pictureCollection/item/"))
-            }
             (m, p) => refused(&format!(
                 "{m} {p}{}",
                 cmd.map(|c| format!("?cmd={c}")).unwrap_or_default()
+            )),
+        }
+    }
+
+    fn window_request(
+        &self,
+        req: &RequestData,
+        live: Option<&Live<'_>>,
+        path: &str,
+        w: &Window,
+    ) -> ResponseData {
+        match path {
+            "/e1cib/cmi/cmiStartData" => cached(xml(w.cmi_xml.clone()), "private"),
+            "/e1cib/cmi/commands" => self.commands(req, live),
+            "/e1cib/pictureCollection/info" => cached(xml(w.pictures_xml.clone()), "private"),
+            p if p.starts_with("/e1cib/cmi/point/") => {
+                self.point(p.trim_start_matches("/e1cib/cmi/point/"))
+            }
+            p if p.starts_with("/e1cib/cmi/handlerEx/") => {
+                self.handler(p.trim_start_matches("/e1cib/cmi/handlerEx/"))
+            }
+            p if p.starts_with("/e1cib/cmi/command/") => {
+                self.command(p.trim_start_matches("/e1cib/cmi/command/"))
+            }
+            p if p.starts_with("/e1cib/pictureCollection/item/") => {
+                self.picture(p.trim_start_matches("/e1cib/pictureCollection/item/"))
+            }
+            p => refused(&format!(
+                "GET {p}{}",
+                query(req, "cmd")
+                    .map(|c| format!("?cmd={c}"))
+                    .unwrap_or_default()
             )),
         }
     }
@@ -747,7 +771,15 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
             }
             Some(f) => match (self.model.section(f), query(req, "categories")) {
                 (Some(s), Some("5")) => {
-                    let hidden = if self.model.hiding_options.is_empty() {
+                    if let Err(r) = &self.model.hiding_options {
+                        return refused(&format!("команды раздела {} (cmi/commands): {r}", s.name));
+                    }
+                    let hidden = if self
+                        .model
+                        .hiding_options
+                        .as_ref()
+                        .is_ok_and(|h| h.is_empty())
+                    {
                         std::collections::HashSet::new()
                     } else {
                         match live.map(|l| self.session_options(l)) {
@@ -801,6 +833,10 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
                 hidden: std::collections::HashSet::new(),
             });
         }
+        let hiding: &[(String, Vec<String>)] = match &self.model.hiding_options {
+            Ok(h) => h,
+            Err(_) => &[],
+        };
         let names = self.model.options.clone();
         let read = self.process.client_call(&self.context(), handle, |_, ex| {
             let mut out = Vec::with_capacity(names.len());
@@ -827,7 +863,7 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
         let mut text = String::new();
         let mut hidden = std::collections::HashSet::new();
         for (name, value) in names.iter().zip(&values) {
-            if let Some((_, objects)) = self.model.hiding_options.iter().find(|(n, _)| n == name) {
+            if let Some((_, objects)) = hiding.iter().find(|(n, _)| n == name) {
                 match value {
                     OptionValue::Bool(true) => {}
                     OptionValue::Bool(false) => hidden.extend(objects.iter().cloned()),
@@ -948,8 +984,9 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
     fn picture(&self, of: &str) -> ResponseData {
         match of.strip_prefix("0:").and_then(|id| {
             self.model
-                .pictures
+                .window
                 .iter()
+                .flat_map(|w| &w.pictures)
                 .find(|p| p.id.eq_ignore_ascii_case(id))
         }) {
             Some(p) => cached(xml(pictures::item_xml(p)), "private"),
@@ -1302,8 +1339,26 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 }
 
+pub fn connection_string(computer: &str, alias: &str) -> Option<String> {
+    if computer.contains('"') || alias.contains('"') {
+        return None;
+    }
+    Some(format!("Srvr=\"{computer}\";Ref=\"{alias}\";"))
+}
+
+pub fn app_options(locale: String, level: u32, computer: &str, alias: &str) -> appobj::AppOptions {
+    appobj::AppOptions {
+        locale,
+        event_log_level: Some(level),
+        computer_name: Some(computer.to_owned()),
+        connection_string: connection_string(computer, alias),
+        ..appobj::AppOptions::default()
+    }
+}
+
 pub fn open_process(
     base: &yellowcode_core::service::thin::FileBase,
+    alias: &str,
 ) -> Result<Arc<RuntimeProcess>, String> {
     let users = crate::users::UserDirectory::load(base.database())
         .map_err(|e| format!("cannot read the users of the base: {e}"))?
@@ -1335,12 +1390,7 @@ pub fn open_process(
         config,
         catalog: platform_catalog::catalog(),
         event_sink,
-        options: appobj::AppOptions {
-            locale: base.locale(),
-            event_log_level: Some(level),
-            computer_name: Some(computer.clone()),
-            ..appobj::AppOptions::default()
-        },
+        options: app_options(base.locale(), level, &computer, alias),
     };
     let config = crate::process::ProcessConfig {
         env: base.session_env(),

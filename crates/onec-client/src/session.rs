@@ -23,7 +23,7 @@ pub const VERSION: &str = "8.5.1.1529";
 
 const BUILD_MISMATCH: u16 = 409;
 
-const FOVER: &str = "d98c1dd4-008f-04b2-e980-0998ecf8427e";
+pub(crate) const FOVER: &str = "d98c1dd4-008f-04b2-e980-0998ecf8427e";
 const ZERO_VER: &str = "00000000-0000-0000-0000-000000000000";
 const CLANG: &str = "ru";
 
@@ -70,6 +70,7 @@ pub enum SessionError {
         step: &'static str,
         status: u16,
         message: String,
+        causes: Vec<String>,
     },
     #[error(transparent)]
     List(#[from] crate::dlist::ListError),
@@ -748,6 +749,7 @@ impl<R: RandomSource> Session<R> {
                 step: name,
                 status: resp.status,
                 message: xml::parse_exception(&decoded),
+                causes: xml::exception_causes(&decoded),
             });
         }
         Ok(decoded)
@@ -761,15 +763,19 @@ impl<R: RandomSource> Session<R> {
         if !accept.contains(&resp.status) {
             let decoded =
                 body::decode(&resp.body, resp.header("content-encoding")).unwrap_or_default();
-            let message = if decoded.is_empty() {
-                String::new()
+            let (message, causes) = if decoded.is_empty() {
+                (String::new(), Vec::new())
             } else {
-                xml::parse_exception(&decoded)
+                (
+                    xml::parse_exception(&decoded),
+                    xml::exception_causes(&decoded),
+                )
             };
             return Err(SessionError::Step {
                 step: name,
                 status: resp.status,
                 message,
+                causes,
             });
         }
         Ok(resp)
@@ -1690,7 +1696,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         })
     }
 
-    pub fn command_by_url(&mut self, link: &str) -> Result<String, SessionError> {
+    pub fn command_by_url(&mut self, link: &str) -> Result<CommandLink, SessionError> {
         let conf = self.config_version()?;
         let sysver = self.version.clone();
         let path: Vec<String> = link.split('/').map(percent_encode).collect();
@@ -1709,12 +1715,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         let body = Self::decoded(&resp)?;
         let text = String::from_utf8_lossy(&body);
         let text = text.trim_start_matches('\u{feff}');
-        let doc = roxmltree::Document::parse(text)
-            .map_err(|e| SessionError::Protocol(format!("cmi/url: {e}")))?;
-        doc.root_element()
-            .attribute("id")
-            .map(str::to_string)
-            .ok_or_else(|| SessionError::Protocol("cmi/url: no id of the command".into()))
+        command_link(text)
     }
 
     pub fn form_of_type(&mut self, type_id: &str, kind: u32) -> Result<String, SessionError> {
@@ -1776,6 +1777,10 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         let client = child(root, "moduleInfoEx")
             .and_then(|e| child(e, "clnModule"))
             .map(|n| n.text().unwrap_or("").to_string());
+        let server = child(root, "moduleInfoEx")
+            .and_then(|e| child(e, "mtd"))
+            .map(command_server_methods)
+            .unwrap_or_default();
         let (Some(client), false) = (client, handler.is_empty()) else {
             return Err(SessionError::Protocol(
                 "cmi/handlerEx: no client module or no handler of the command".into(),
@@ -1789,7 +1794,29 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
                 .unwrap_or("")
                 .to_string(),
             client,
+            server,
         })
+    }
+
+    pub fn command_module_call(
+        &mut self,
+        id: &str,
+        method: &str,
+        params: &[Value],
+    ) -> Result<(CallValues, Vec<crate::write::UserMessage>), SessionError> {
+        let call_body = body::zstd_compress(&command_call_request(method, params)?);
+        let answer = self.call_sent(
+            "cmi/command",
+            &format!("/e1cib/cmi/command/{}", percent_encode(id)),
+            &call_body,
+            true,
+        )?;
+        let values = xml::parse_call_answer(&answer).map_err(|e| SessionError::Sent {
+            step: "cmi/command",
+            error: e.to_string(),
+        })?;
+        let messages = self.user_messages().unwrap_or_default();
+        Ok((values, messages))
     }
 
     pub fn module_source(&mut self, id: &ModuleId) -> Result<ModuleSource, SessionError> {
@@ -2821,11 +2848,73 @@ fn percent_encode(s: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandLink {
+    pub id: String,
+    pub param: Vec<String>,
+}
+
+pub(crate) fn command_link(text: &str) -> Result<CommandLink, SessionError> {
+    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| SessionError::Protocol(format!("cmi/url: {e}")))?;
+    let root = doc.root_element();
+    let id = root
+        .attribute("id")
+        .map(str::to_string)
+        .ok_or_else(|| SessionError::Protocol("cmi/url: no id of the command".into()))?;
+    let param = root
+        .children()
+        .filter(|c| c.has_tag_name("param"))
+        .flat_map(|p| p.children().filter(|t| t.has_tag_name("Type")))
+        .filter_map(|t| t.text())
+        .map(|t| t.trim().to_string())
+        .collect();
+    Ok(CommandLink { id, param })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandHandler {
     pub id: String,
     pub handler: String,
     pub module: String,
     pub client: String,
+    pub server: Vec<crate::formcall::ServerMethod>,
+}
+
+pub(crate) fn command_call_request(method: &str, params: &[Value]) -> Result<Vec<u8>, XmlError> {
+    let body = String::from_utf8(xml::build_call_request(method, params)?)
+        .map_err(|e| XmlError::Parse(format!("the call is not UTF-8: {e}")))?;
+    let m = "xmlns:m=\"http://v8.1c.ru/8.2/managed-application/modules\"";
+    Ok(body
+        .replacen(
+            m,
+            &format!("{m} xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\""),
+            1,
+        )
+        .into_bytes())
+}
+
+pub(crate) fn command_server_methods(mtd: roxmltree::Node) -> Vec<crate::formcall::ServerMethod> {
+    mtd.children()
+        .filter(|c| c.is_element())
+        .filter_map(|c| {
+            let function = match c.tag_name().name() {
+                "func" => true,
+                "proc" => false,
+                _ => return None,
+            };
+            let params = c
+                .attribute("params")
+                .and_then(|p| p.parse::<u32>().ok())
+                .unwrap_or(0);
+            Some(crate::formcall::ServerMethod {
+                name: c.attribute("name")?.to_string(),
+                function,
+                params,
+                required: params,
+                place: crate::formcall::MethodPlace::Server,
+            })
+        })
+        .collect()
 }
 
 pub fn login_query_paper(

@@ -73,7 +73,10 @@ pub struct FormColl {
     ids: Rc<Cell<i64>>,
     tree: bool,
     parent: Option<Weak<FormRow>>,
+    section: Cell<bool>,
 }
+
+const LINE_NUMBER: MemberId = MemberId(u32::MAX);
 
 pub struct FormRow {
     t: TypeIdx,
@@ -118,6 +121,7 @@ fn coll_in(
         ids,
         tree,
         parent,
+        section: Cell::new(false),
     })
 }
 
@@ -237,9 +241,13 @@ impl FormColl {
             ids: self.ids.clone(),
             tree: true,
             parent: None,
+            section: Cell::new(false),
         });
         *self.view.borrow_mut() = Some(v.clone());
         v
+    }
+    pub(crate) fn mark_section(&self) {
+        self.section.set(true);
     }
     pub(crate) fn rows(&self) -> Vec<Rc<FormRow>> {
         self.rows.borrow().clone()
@@ -611,6 +619,21 @@ impl HostObject for FormColl {
     }
 }
 
+impl FormRow {
+    fn line_number(&self) -> Option<i64> {
+        let owner = self.owner.upgrade()?;
+        if !owner.section.get() {
+            return None;
+        }
+        let at = owner
+            .rows
+            .borrow()
+            .iter()
+            .position(|r| std::ptr::eq(Rc::as_ptr(r), self))?;
+        i64::try_from(at).ok().map(|i| i + 1)
+    }
+}
+
 impl HostObject for FormRow {
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.t)
@@ -628,12 +651,26 @@ impl HostObject for FormRow {
         ))
     }
     fn find_member(&self, name: &str) -> Option<MemberId> {
+        if self.line_number().is_some() && same(name, "НомерСтроки") {
+            return Some(LINE_NUMBER);
+        }
         fields_member(&self.fields, name)
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if m == LINE_NUMBER {
+            return Some(MemberKind::Property {
+                readable: true,
+                writable: false,
+            });
+        }
         own_index(m).map(|_| FIELD)
     }
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if m == LINE_NUMBER
+            && let Some(n) = self.line_number()
+        {
+            return Ok(Value::from(n));
+        }
         fields_get(&self.fields, self.t, m)
     }
     fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
@@ -657,6 +694,11 @@ impl HostObject for FormRow {
     }
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
         let name = key_name(ex, key)?;
+        if same(&name, "НомерСтроки")
+            && let Some(n) = self.line_number()
+        {
+            return Ok(Value::from(n));
+        }
         self.fields.value(&name).ok_or_else(|| {
             HostError::key("bsl:IDS_RTE_PROP_NOTFOUND")
                 .with_arg(&name)
@@ -665,6 +707,9 @@ impl HostObject for FormRow {
     }
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
         let name = key_name(ex, key)?;
+        if same(&name, "НомерСтроки") && self.line_number().is_some() {
+            return Err(HostError::not_implemented(ROW, "[\"НомерСтроки\"] (запись)").into());
+        }
         match self.fields.find(&name) {
             Some(i) => {
                 self.fields.set(i, v);
@@ -837,6 +882,7 @@ fn section_to_form(
         },
     };
     let c = new_coll_with(columns.clone(), false);
+    c.mark_section();
     fill_coll(ex, &c, o, &names(&columns))?;
     Ok(Value::Object(c))
 }
@@ -941,10 +987,9 @@ pub fn from_metadata(
                     }
                 }
             }
-            fields.push((
-                n.to_string_lossy(),
-                Value::Object(new_coll_with(columns, false)),
-            ));
+            let section = new_coll_with(columns, false);
+            section.mark_section();
+            fields.push((n.to_string_lossy(), Value::Object(section)));
         }
     }
     let s = new_struct(fields, None);

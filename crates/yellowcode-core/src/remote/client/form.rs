@@ -102,6 +102,24 @@ fn cell_to_vm(ex: &Execution, c: &Cell, ty: TypeId) -> VmValue {
 
 const FORM_METHOD: u32 = u32::MAX - 100;
 
+const EXPORT_BASE: u32 = 1 << 24;
+
+fn export_of(ex: &mut Execution, form: usize, name: &str) -> Option<MemberId> {
+    let inst = super::host_data(ex)?
+        .forms
+        .iter()
+        .find(|(k, _)| *k == form)
+        .map(|(_, inst)| inst.clone())?;
+    let (i, m) = inst.module().method(name)?;
+    if !m.export || m.callable_only {
+        return None;
+    }
+    let function = u32::from(matches!(m.kind, bsl_syntax::ast::MethodKind::Function));
+    i.checked_mul(2)
+        .and_then(|x| x.checked_add(EXPORT_BASE + function))
+        .map(MemberId)
+}
+
 fn form_method_of(m: MemberId) -> Option<usize> {
     let k = usize::try_from(FORM_METHOD.checked_sub(m.0)?).ok()?;
     (k < 2).then_some(k)
@@ -162,12 +180,22 @@ impl HostObject for FormObject {
         ex: &mut Execution,
         name: &str,
     ) -> Result<Option<MemberId>, Exception> {
-        match self.find_member(name) {
+        match self
+            .find_member(name)
+            .or_else(|| export_of(ex, self.form, name))
+        {
             Some(m) => Ok(Some(m)),
             None => Err(unsupported(ex, &format!("ЭтаФорма.{name}"))),
         }
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if (EXPORT_BASE..FORM_METHOD - 100).contains(&m.0) {
+            return Some(MemberKind::Method {
+                is_function: m.0 & 1 == 1,
+                min_args: 0,
+                max_args: None,
+            });
+        }
         if form_method_of(m).is_some() {
             return Some(MemberKind::Method {
                 is_function: false,
@@ -274,6 +302,9 @@ impl HostObject for FormObject {
                     made
                 }
             }
+            AttrValue::Other(raw) if super::listvalue::is_dynamic_list(&raw) => {
+                super::listvalue::list_value(t, &name, &raw)
+            }
             AttrValue::Other(raw) => {
                 let read = bridge.borrow().frm(self.form).raw_value(&raw);
                 match read {
@@ -327,6 +358,28 @@ impl HostObject for FormObject {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
         if let Some(k) = form_method_of(m) {
             return super::queue::form_call(ex, self.form, k, args);
+        }
+        if (EXPORT_BASE..FORM_METHOD - 100).contains(&m.0) {
+            let i = ((m.0 - EXPORT_BASE) >> 1) as usize;
+            let inst = super::host_data(ex).and_then(|d| {
+                d.forms
+                    .iter()
+                    .find(|(k, _)| *k == self.form)
+                    .map(|(_, inst)| inst.clone())
+            });
+            let name = inst.as_ref().and_then(|inst| {
+                inst.module()
+                    .methods
+                    .get(i)
+                    .map(|x| x.name.name.to_string())
+            });
+            if let (Some(inst), Some(name)) = (inst, name) {
+                return Ok(ex.call(&inst, &name, args)?);
+            }
+            return Err(CallError::Exc(unsupported(
+                ex,
+                "ЭтаФорма (an exported method)",
+            )));
         }
         if m.0 >= super::windows::MEMBER_BASE {
             return super::windows::call(ex, self.form, m, args);

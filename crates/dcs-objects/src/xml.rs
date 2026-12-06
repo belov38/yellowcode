@@ -342,7 +342,18 @@ pub fn schema_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
     }
     let node = Node::new_rc("DataCompositionSchema").ok_or_else(|| fail("тип"))?;
     read_into(ex, X(root), &node)?;
+    default_of_first_variant(&node);
     Ok(node.into_value())
+}
+
+fn default_of_first_variant(schema: &Rc<Node>) {
+    let first = schema
+        .child("SettingVariants")
+        .and_then(|v| v.items_rc().into_iter().next())
+        .and_then(|v| v.child("Settings"));
+    if let Some(settings) = first {
+        schema.assign("DefaultSettings", settings.into_value());
+    }
 }
 
 pub fn settings_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {

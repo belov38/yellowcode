@@ -150,6 +150,11 @@ pub(super) fn register(reg: &mut Registry) {
     );
     add(
         reg,
+        "ОбработкаПрерыванияПользователя",
+        Arc::new(|_ex, _args| Ok(Value::Undefined)),
+    );
+    add(
+        reg,
         "ОчиститьСообщения",
         Arc::new(|ex, _args| {
             output(ex, "ОчиститьСообщения", String::new());
@@ -219,8 +224,23 @@ pub(super) fn register(reg: &mut Registry) {
         reg,
         "УстановитьКраткийЗаголовокПриложения",
         Arc::new(|ex, args| {
-            text_of(ex, args, 0)?;
+            let t = text_of(ex, args, 0)?;
+            if let Some(d) = host_data(ex) {
+                d.short_title = t;
+            }
             Ok(Value::Undefined)
+        }),
+    );
+    add(
+        reg,
+        "ПолучитьКраткийЗаголовокПриложения",
+        Arc::new(|ex, _args| {
+            Ok(Value::String(
+                host_data(ex)
+                    .map_or_else(String::new, |d| d.short_title.clone())
+                    .as_str()
+                    .into(),
+            ))
         }),
     );
     for manager in MANAGERS {
@@ -236,6 +256,7 @@ pub(super) fn register(reg: &mut Registry) {
             );
         }
     }
+    super::clipboard::register(reg);
     let library = "БиблиотекаКартинок";
     if let Some(p) = platform_catalog::catalog().find_global_property(library) {
         let en = p.name_en.clone();

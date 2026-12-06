@@ -347,7 +347,19 @@ impl Serializer {
         xml: bool,
         json_input: Option<(Value, u64)>,
     ) -> CallResult<Value> {
-        let mut ctx = XdtoCtx::new(self.f.clone(), 1);
+        self.value_over(ex, self.f.clone(), d, wire, xml, json_input)
+    }
+
+    fn value_over(
+        &self,
+        ex: &mut Execution,
+        f: FactoryRef,
+        d: &XdtoData,
+        wire: bool,
+        xml: bool,
+        json_input: Option<(Value, u64)>,
+    ) -> CallResult<Value> {
+        let mut ctx = XdtoCtx::new(f, 1);
         if wire {
             ctx.wire_read();
         }
@@ -479,7 +491,31 @@ impl Serializer {
         let expect = self.expected(ex, args.get(1))?;
         let platform = is_platform_model(&self.f.model);
         let mut st = xml_reader(ex, &rv)?;
-        let d = read_serializer_xml(ex, self.model(), &mut st, expect.as_ref(), platform)?;
+        let mut roots: Vec<(XdtoName, Vec<AppXdtoTypeDef>)> = Vec::new();
+        let mut extended: Option<Arc<bsl_lib::xdto::Model>> = None;
+        let d = if platform {
+            let base = self.model();
+            let mut extend = |ex: &mut Execution, _: &bsl_lib::xdto::Model, q: &QName| {
+                let m = read_model(ex, base, &mut roots, q)?;
+                if let Some(m) = &m {
+                    extended = Some(m.clone());
+                }
+                Ok(m)
+            };
+            read_serializer_xml(
+                ex,
+                base,
+                &mut st,
+                expect.as_ref(),
+                platform,
+                Some(&mut extend),
+            )?
+        } else {
+            read_serializer_xml(ex, self.model(), &mut st, expect.as_ref(), platform, None)?
+        };
+        if let Some(m) = extended {
+            return self.value_over(ex, Rc::new(Factory::new(m)), &d, true, true, None);
+        }
         if platform
             && crate::serial::valuetable_xml_reader::is_root(&d)
             && !super::value_map::has_codec(&super::value_map::core("ValueTable"))
@@ -623,6 +659,45 @@ fn package_bytes(defs: &[AppXdtoTypeDef]) -> u64 {
                 .saturating_add(std::mem::size_of::<TypeDef>() as u64),
         })
     })
+}
+
+fn read_model(
+    ex: &mut Execution,
+    base: &bsl_lib::xdto::Model,
+    roots: &mut Vec<(XdtoName, Vec<AppXdtoTypeDef>)>,
+    q: &QName,
+) -> CallResult<Option<Arc<bsl_lib::xdto::Model>>> {
+    let Some(t) = super::value_map::applied_type_from_qname(ex, &q.ns, &q.name) else {
+        return Ok(None);
+    };
+    let app = ex.runtime().app().clone();
+    let Some(serializer) = app.serializer() else {
+        return Ok(None);
+    };
+    let root = XdtoName {
+        namespace: q.ns.clone(),
+        name: q.name.clone(),
+    };
+    if roots.iter().any(|(r, _)| *r == root) {
+        return Ok(None);
+    }
+    ex.charge(1)?;
+    let Some(mine) = serializer.xdto_types_of(ex, t, &root)? else {
+        return Ok(None);
+    };
+    ex.reserve(package_bytes(&mine))?;
+    roots.push((root, mine));
+    let types = base
+        .packages
+        .iter()
+        .fold(0u64, |n, p| n.saturating_add(p.types.len() as u64));
+    ex.charge(types)?;
+    let names: Vec<XdtoName> = roots.iter().map(|(r, _)| r.clone()).collect();
+    let defs: Vec<Vec<AppXdtoTypeDef>> = roots.iter().map(|(_, d)| d.clone()).collect();
+    let Some(packages) = host_packages(base, &names, defs) else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(base.with(packages))))
 }
 
 fn host_packages(

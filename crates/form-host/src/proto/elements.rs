@@ -6,6 +6,8 @@ use md_model::SubKind;
 use super::descr::{Descr, DescrError, Field, FieldKind, descr_of, form_desc};
 use super::xml::{PROLOG, end, escape, leaf, open};
 
+const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
 pub(crate) const FORM_EVENTS: &[(&str, &str)] = &[
     ("AfterWrite", "047d4d09-961c-4bdc-8519-eef10674c35b"),
     ("AfterWriteAtServer", "213d1900-dcad-4616-9f20-3f077156a40f"),
@@ -250,7 +252,10 @@ const ITEM_EVENTS: &[(&str, &str)] = &[
     ),
 ];
 
-const TABLE_EVENTS: &[(&str, &str)] = &[("OnEditEnd", "01d80ddd-dce5-4db3-beb5-f63c97cb05b9")];
+const TABLE_EVENTS: &[(&str, &str)] = &[
+    ("OnEditEnd", "01d80ddd-dce5-4db3-beb5-f63c97cb05b9"),
+    ("Selection", "1282f000-23b6-4887-87f4-9e8e79db3d32"),
+];
 
 const COMMAND_CLASS: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
 
@@ -497,9 +502,11 @@ struct Ctx<'a> {
     lists: Vec<(String, String)>,
     own_query: Vec<String>,
     radio: std::collections::HashMap<String, String>,
+    links: std::collections::HashMap<String, Vec<ChoiceLink>>,
     user_hidden: std::collections::BTreeSet<String>,
     manual: &'a ManualColumns,
     formatted: std::collections::HashMap<String, i32>,
+    free_additions: std::collections::HashMap<String, i32>,
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
 }
@@ -529,6 +536,41 @@ fn formatted_fields(items: &[Item]) -> std::collections::HashMap<String, i32> {
     out
 }
 
+fn free_additions(
+    items: &[Item],
+    xml: &std::collections::HashMap<String, Vec<(String, String)>>,
+) -> std::collections::HashMap<String, i32> {
+    fn ids(items: &[Item], out: &mut std::collections::HashMap<String, i32>) {
+        for it in items {
+            out.insert(it.name.clone(), it.id);
+            ids(&it.children, out);
+            ids(&it.parts, out);
+        }
+    }
+    fn free(items: &[Item], out: &mut Vec<String>) {
+        for it in items {
+            if matches!(it.kind, ItemKind::SearchStringAddition) {
+                out.push(it.name.clone());
+            }
+            if !matches!(it.kind, ItemKind::Table) {
+                free(&it.children, out);
+            }
+        }
+    }
+    let mut by_name = std::collections::HashMap::new();
+    ids(items, &mut by_name);
+    let mut names = Vec::new();
+    free(items, &mut names);
+    names
+        .into_iter()
+        .filter_map(|n| {
+            let source = xml.get(&n)?.iter().find(|(t, _)| t == "AdditionSource")?;
+            let table = *by_name.get(&source.1)?;
+            Some((n, table))
+        })
+        .collect()
+}
+
 fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, String)>> {
     let mut out = std::collections::HashMap::new();
     let Ok(doc) = roxmltree::Document::parse(text) else {
@@ -547,12 +589,29 @@ fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, Stri
             .children()
             .filter(|c| c.is_element())
             .filter_map(|c| {
-                Some((
-                    c.tag_name().name().to_string(),
-                    c.text()?.trim().to_string(),
-                ))
+                let text = if c.tag_name().name() == "AdditionSource" {
+                    c.children()
+                        .find(|i| i.is_element() && i.tag_name().name() == "Item")?
+                        .text()?
+                } else {
+                    c.text()?
+                };
+                Some((c.tag_name().name().to_string(), text.trim().to_string()))
             })
             .collect();
+        let mut props = props;
+        if let Some(t) = n
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "MinValue")
+            .and_then(|c| c.attribute((XSI, "type")))
+        {
+            props.push(("MinValue#type".to_string(), t.to_string()));
+        }
+        if n.children()
+            .any(|c| c.is_element() && c.tag_name().name() == "ChoiceParameterLinks")
+        {
+            props.push(("ChoiceParameterLinks#present".to_string(), String::new()));
+        }
         out.insert(name.to_string(), props);
     }
     out
@@ -890,7 +949,14 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     if not_made(cx, it) {
         return;
     }
-    let (tag, kind) = tag_of(it);
+    let free = cx.free_additions.get(&it.name).copied();
+    let (tag, kind) = match free {
+        Some(_) => (
+            "lf:addition",
+            Some("SearchStringRepresentation".to_string()),
+        ),
+        None => tag_of(it),
+    };
     let id = it.id.to_string();
     let mut attrs: Vec<(&str, &str)> = vec![("id", &id), ("name", &it.name)];
     if let Some(k) = &kind {
@@ -1058,6 +1124,11 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         write_item(out, cx, p);
         out.push_str("</lf:predefined>");
     }
+    if let Some(table) = free {
+        out.push_str(&format!(
+            "<lf:source><lf:elementId>{table}</lf:elementId><lf:additionId>0</lf:additionId></lf:source>"
+        ));
+    }
     if let Some((_, auto)) = cx.form_group.filter(|(g, _)| *g == it.name) {
         out.push_str("<lf:buttonsData>");
         leaf(
@@ -1122,12 +1193,267 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         } else if cx.prop(&it.name, "ChoiceFoldersAndItems") == Some("Folders") {
             out.push_str("<lf:inputData choice=\"Folders\" extendedEditMultipleValues=\"false\" clearEvents=\"true\"/>");
         } else {
-            out.push_str(
-                "<lf:inputData extendedEditMultipleValues=\"false\" clearEvents=\"true\"/>",
-            );
+            out.push_str(&input_data(cx, it));
         }
     }
     end(out, tag);
+}
+
+struct ChoiceLink {
+    name: String,
+    path: String,
+    mode: String,
+}
+
+fn choice_links(text: &str) -> std::collections::HashMap<String, Vec<ChoiceLink>> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return out;
+    };
+    for f in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "InputField")
+    {
+        let Some(name) = f.attribute("name") else {
+            continue;
+        };
+        let Some(links) = f
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "ChoiceParameterLinks")
+        else {
+            continue;
+        };
+        let mut v = Vec::new();
+        for l in links.children().filter(|c| c.is_element()) {
+            let text_of = |tag: &str| {
+                l.children()
+                    .find(|c| c.is_element() && c.tag_name().name() == tag)
+                    .and_then(|c| c.text())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            v.push(ChoiceLink {
+                name: text_of("Name"),
+                path: text_of("DataPath"),
+                mode: text_of("ValueChange"),
+            });
+        }
+        if !v.is_empty() {
+            out.insert(name.to_string(), v);
+        }
+    }
+    out
+}
+
+fn attribute_links(cx: &Ctx, path: &str) -> Vec<ChoiceLink> {
+    let Some(fields) = path_fields(cx.descr, path) else {
+        return Vec::new();
+    };
+    let Some(uuid) = fields.last().and_then(|f| f.id.strip_prefix("0:")) else {
+        return Vec::new();
+    };
+    let Some((object, attr)) = cx.cfg.objects.iter().find_map(|o| {
+        o.attributes()
+            .find(|a| a.id.to_string() == uuid)
+            .map(|a| (o, a))
+    }) else {
+        return Vec::new();
+    };
+    let Some(md_model::Value::Xml(links)) = attr.prop("ChoiceParameterLinks") else {
+        return Vec::new();
+    };
+    let prefix = path.rsplit_once('.').map_or("", |(p, _)| p);
+    let mut out = Vec::new();
+    for l in &links.children {
+        let text_of = |tag: &str| {
+            l.children
+                .iter()
+                .find(|c| c.name.rsplit(':').next() == Some(tag))
+                .and_then(|c| c.text.clone())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let data = text_of("DataPath");
+        let mut steps = data.split('.');
+        let (Some(_), Some(owner), Some("Attribute"), Some(other), None) = (
+            steps.next(),
+            steps.next(),
+            steps.next(),
+            steps.next(),
+            steps.next(),
+        ) else {
+            continue;
+        };
+        if owner != object.name || prefix.is_empty() {
+            continue;
+        }
+        out.push(ChoiceLink {
+            name: text_of("Name"),
+            path: format!("{prefix}.{other}"),
+            mode: text_of("ValueChange"),
+        });
+    }
+    out
+}
+
+fn column_attribute_links(cx: &Ctx, path: &str) -> Vec<ChoiceLink> {
+    let Some(fields) = path_fields(cx.descr, path) else {
+        return Vec::new();
+    };
+    let Some(uuid) = fields.last().and_then(|f| f.id.strip_prefix("0:")) else {
+        return Vec::new();
+    };
+    let Some((object, attr)) = cx.cfg.objects.iter().find_map(|o| {
+        o.tabular_sections()
+            .flat_map(|t| t.children.iter())
+            .find(|a| a.id.to_string() == uuid)
+            .map(|a| (o, a))
+    }) else {
+        return Vec::new();
+    };
+    let Some(md_model::Value::Xml(links)) = attr.prop("ChoiceParameterLinks") else {
+        return Vec::new();
+    };
+    let Some(root) = path.split('.').next() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for l in &links.children {
+        let text_of = |tag: &str| {
+            l.children
+                .iter()
+                .find(|c| c.name.rsplit(':').next() == Some(tag))
+                .and_then(|c| c.text.clone())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let data = text_of("DataPath");
+        let mut steps = data.split('.');
+        let (Some(_), Some(owner), Some("Attribute"), Some(other), None) = (
+            steps.next(),
+            steps.next(),
+            steps.next(),
+            steps.next(),
+            steps.next(),
+        ) else {
+            continue;
+        };
+        if owner != object.name {
+            continue;
+        }
+        out.push(ChoiceLink {
+            name: text_of("Name"),
+            path: format!("{root}.{other}"),
+            mode: text_of("ValueChange"),
+        });
+    }
+    out
+}
+
+fn input_data(cx: &Ctx, it: &Item) -> String {
+    let mut links = cx
+        .links
+        .get(&it.name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .collect::<Vec<_>>();
+    let own = it
+        .props
+        .data_path
+        .as_deref()
+        .map(|p| attribute_links(cx, p))
+        .unwrap_or_default();
+    links.extend(own.iter());
+    let column = it
+        .props
+        .data_path
+        .as_deref()
+        .map(|p| column_attribute_links(cx, p))
+        .unwrap_or_default();
+    links.extend(column.iter());
+    let mut items = String::new();
+    for l in links {
+        let (Some(ids), Some(names)) = (path_ids(cx.descr, &l.path), path_names(cx.descr, &l.path))
+        else {
+            continue;
+        };
+        items.push_str("<item xmlns=\"http://v8.1c.ru/8.2/managed-application/core\">");
+        leaf(&mut items, "name", &[], &l.name);
+        leaf(&mut items, "mode", &[], &l.mode);
+        for i in ids {
+            leaf(&mut items, "pathItem", &[], &i);
+        }
+        leaf(&mut items, "webDataPath", &[], &names.to_uppercase());
+        leaf(&mut items, "strPath", &[], &l.path);
+        items.push_str("</item>");
+    }
+    let choice_form = cx
+        .xml
+        .get(&it.name)
+        .and_then(|p| p.iter().find(|(t, _)| t == "ChoiceForm"))
+        .and_then(|(_, f)| choice_form_id(cx.cfg, f));
+    let spin = if cx.prop(&it.name, "SpinButton") == Some("true") {
+        " spinBtn=\"true\""
+    } else {
+        ""
+    };
+    let min = match (
+        cx.prop(&it.name, "MinValue"),
+        cx.prop(&it.name, "MinValue#type"),
+    ) {
+        (Some(v), Some("xs:decimal")) if items.is_empty() && choice_form.is_none() => {
+            let mut s = String::from("<lf:minVal xsi:type=\"xs:decimal\">");
+            escape(v, &mut s);
+            s.push_str("</lf:minVal>");
+            s
+        }
+        _ => String::new(),
+    };
+    if items.is_empty() && choice_form.is_none() && min.is_empty() {
+        return format!(
+            "<lf:inputData{spin} extendedEditMultipleValues=\"false\" clearEvents=\"true\"/>"
+        );
+    }
+    let mut data =
+        format!("<lf:inputData{spin} extendedEditMultipleValues=\"false\" clearEvents=\"true\">");
+    data.push_str(&min);
+    if let Some(id) = choice_form {
+        leaf(&mut data, "lf:choiceFormId", &[], &id);
+    }
+    if !items.is_empty() {
+        data.push_str(&format!(
+            "<lf:choiceParamLinks>{items}</lf:choiceParamLinks>"
+        ));
+    }
+    data.push_str("</lf:inputData>");
+    data
+}
+
+fn choice_form_id(cfg: &Configuration, name: &str) -> Option<String> {
+    let parts: Vec<&str> = name.split('.').collect();
+    match parts.as_slice() {
+        ["CommonForm" | "ОбщаяФорма", n] => cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::CommonForm && o.name == *n)
+            .map(|o| o.id.to_string()),
+        [kind, n, "Form" | "Форма", f] => {
+            let kind = appobj::model::ObjKind::from_word(kind)?.md_kind();
+            let o = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == kind && o.name == *n)?;
+            o.forms
+                .iter()
+                .find(|x| x.kind == SubKind::Form && x.name == *f)
+                .map(|x| x.id.to_string())
+        }
+        _ => None,
+    }
 }
 
 fn radio_lists(text: &str) -> std::collections::HashMap<String, String> {
@@ -1360,6 +1686,16 @@ pub(crate) fn elements_with(
         })
         .unwrap_or_default();
     let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    let props = item_props(&text);
+    if let Some(name) = props.iter().find_map(|(n, p)| {
+        (p.iter().any(|(t, _)| t == "MinValue")
+            && p.iter().any(|(t, _)| t == "ChoiceParameterLinks#present"))
+        .then_some(n)
+    }) {
+        return Err(DescrError::Unobserved(format!(
+            "{name}: a minimum with links of the choice parameters"
+        )));
+    }
     let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
     let auto = auto_items(cfg, id, &desc, &text)?;
     let group = form_group_items(cfg, &desc, &text)?;
@@ -1376,7 +1712,7 @@ pub(crate) fn elements_with(
             bar: auto.as_deref(),
             tables: &tables,
             reserved: super::generated::of_urn(cfg, form_id).map_or(0, |g| g.reserved()),
-            xml: &item_props(&text),
+            xml: &props,
             generated: super::generated::of_urn(cfg, form_id).is_some(),
             text: &text,
             manual,
@@ -2161,7 +2497,9 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
             .collect(),
         manual,
         formatted: formatted_fields(&desc.items),
+        free_additions: free_additions(&desc.items, xml),
         radio: radio_lists(text),
+        links: choice_links(text),
         form_group,
         source_bar,
     };

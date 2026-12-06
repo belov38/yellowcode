@@ -1,7 +1,5 @@
 use bsl_vm::{Arg, Execution, Value};
 
-const CONFIG_NS: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
-
 use super::query::QueryError;
 
 struct Part<'a> {
@@ -131,10 +129,7 @@ fn reference(ex: &mut Execution, local: &str, uuid: &str) -> Result<Value, Query
     let ty = ex
         .call_global(
             "ИзXMLТипа",
-            &mut [
-                Arg::Val(Value::from(local)),
-                Arg::Val(Value::from(CONFIG_NS)),
-            ],
+            &mut [Arg::Val(Value::from(local)), Arg::Val(Value::from(""))],
         )
         .map_err(fail)?;
     if matches!(ty, Value::Undefined) {

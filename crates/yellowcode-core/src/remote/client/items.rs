@@ -137,6 +137,50 @@ pub(super) fn set_current_item(
     Ok(())
 }
 
+fn moved_current(run: &FormRun, group: i64, page: i64) -> Option<i64> {
+    let items = run.items();
+    let shown = match run.current().page(group) {
+        Some(name) => {
+            items
+                .iter()
+                .find(|p| p.parent == Some(group) && p.name == name)?
+                .id
+        }
+        None => {
+            items
+                .iter()
+                .find(|p| {
+                    p.parent == Some(group) && p.kind.as_deref() == Some("Page") && p.visible
+                })?
+                .id
+        }
+    };
+    if shown == page {
+        return None;
+    }
+    let current = run.current().item?;
+    let mut at = run.item(current);
+    let mut within = false;
+    for _ in 0..=items.len() {
+        let Some(i) = at else { break };
+        if i.id == shown {
+            within = true;
+            break;
+        }
+        at = i.parent.and_then(|p| run.item(p));
+    }
+    if !within {
+        return None;
+    }
+    let first = items
+        .iter()
+        .find(|i| i.parent == Some(page) && !i.predefined)?;
+    match (first.tag.as_str(), first.kind.as_deref()) {
+        ("button", Some("UsualButton")) | ("table", _) => Some(first.id),
+        _ => None,
+    }
+}
+
 const ITEMS_FIND: MemberId = MemberId(u32::MAX - 10);
 const ITEMS_COUNT: MemberId = MemberId(u32::MAX - 11);
 const ITEMS_CHANGE: MemberId = MemberId(u32::MAX - 12);
@@ -901,10 +945,13 @@ impl HostObject for ItemObject {
                 let Some(name) = name else {
                     return Err(HostError::text("Элемент удален", "The item is deleted").into());
                 };
-                b.borrow_mut()
-                    .frm_mut(self.form)
-                    .current_mut()
-                    .set_page(self.id, name);
+                let moved = moved_current(b.borrow().frm(self.form), self.id, page);
+                let mut bb = b.borrow_mut();
+                let run = bb.frm_mut(self.form);
+                run.current_mut().set_page(self.id, name);
+                if let Some(id) = moved {
+                    run.current_mut().item = Some(id);
+                }
                 Ok(())
             }
             Member::CurrentRow => {

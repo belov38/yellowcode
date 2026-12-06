@@ -107,8 +107,75 @@ fn kind_presentation(kind: ObjKind) -> Option<&'static str> {
         ObjKind::Document => "Документ",
         ObjKind::InformationRegister => "Регистр сведений",
         ObjKind::Constant => "Константа",
+        ObjKind::ChartOfCharacteristicTypes => "План видов характеристик",
         _ => return None,
     })
+}
+
+fn scheduled_job_names(app: &Application, uuid: crate::model::Uuid16) -> Option<(String, String)> {
+    let model = app.model();
+    let o = model
+        .config
+        .objects
+        .iter()
+        .find(|o| o.id == uuid && o.kind == md_model::MdKind::ScheduledJob)?;
+    let synonym = crate::types::synonym(&o.synonym, &o.name, &model.lang_code);
+    Some((
+        format!("ScheduledJob.{}", o.name),
+        format!("Регламентное задание. {synonym}"),
+    ))
+}
+
+fn data_ref(
+    app: &Application,
+    n: &brace::Node,
+) -> Option<(crate::model::ObjId, ibschema::values::RefId)> {
+    if n.at(0).and_then(brace::Node::text) != Some("R") {
+        return None;
+    }
+    let (table, hex) = n.at(1).and_then(brace::Node::text)?.split_once(':')?;
+    let obj = app.model().obj_of_ref_number(table.parse::<u32>().ok()?)?;
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some((obj, ibschema::values::RefId(id)))
+}
+
+fn data_element(app: &Application, n: &brace::Node) -> Result<String, HostError> {
+    if let Some((obj, id)) = data_ref(app, n) {
+        let def = app.model().obj(obj);
+        let ty = match def.kind {
+            ObjKind::Catalog => "CatalogRef",
+            ObjKind::Document => "DocumentRef",
+            ObjKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
+            _ => {
+                return Err(refusal(UNLOAD, "файл: данные события — ссылка этого вида"));
+            }
+        };
+        return Ok(format!(
+            "\t\t<v8e:Data xmlns=\"\" xsi:type=\"{ty}.{}\">{}</v8e:Data>\r\n",
+            def.name,
+            id.to_uuid()
+        ));
+    }
+    match data_value(app, n)? {
+        Value::Undefined => Ok("\t\t<v8e:Data xsi:nil=\"true\"/>\r\n".to_string()),
+        Value::String(s) if s.is_empty() => {
+            Ok("\t\t<v8e:Data xsi:type=\"xs:string\"/>\r\n".to_string())
+        }
+        Value::String(s) => {
+            let text = s
+                .to_string_lossy()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            Ok(format!(
+                "\t\t<v8e:Data xsi:type=\"xs:string\">{text}</v8e:Data>\r\n"
+            ))
+        }
+        _ => Err(refusal(UNLOAD, "файл: данные события")),
+    }
 }
 
 pub(crate) fn metadata_names(app: &Application, m: &Meta) -> Result<(String, String), HostError> {
@@ -116,6 +183,9 @@ pub(crate) fn metadata_names(app: &Application, m: &Meta) -> Result<(String, Str
         Meta::None => Ok((String::new(), String::new())),
         Meta::One(r) => {
             let model = app.model();
+            if let Some((_, pres)) = scheduled_job_names(app, r.uuid) {
+                return Ok((r.name.clone(), pres));
+            }
             let def = model
                 .objects
                 .iter()
@@ -571,9 +641,7 @@ fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u
     }
     s.push_str(">\r\n");
     for e in events {
-        if !matches!(data_value(app, &e.data)?, Value::Undefined) {
-            return Err(refusal(UNLOAD, "файл: данные события"));
-        }
+        let data = data_element(app, &e.data)?;
         let event_pres = event_presentation(&e.event)
             .ok_or_else(|| refusal(UNLOAD, &format!("событие {}", e.event)))?;
         let app_pres = app_presentation(&e.app)
@@ -586,13 +654,19 @@ fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u
                 let Meta::One(r) = m else {
                     return Err(refusal(UNLOAD, "несколько объектов метаданных события"));
                 };
-                let model = app.model();
-                let def = model
-                    .objects
-                    .iter()
-                    .find(|d| d.md == r.uuid)
-                    .ok_or_else(|| refusal(UNLOAD, "метаданные события не объект конфигурации"))?;
-                (format!("{}.{}", def.kind.name(Lang::En), def.name), pres)
+                if let Some((name, _)) = scheduled_job_names(app, r.uuid) {
+                    (name, pres)
+                } else {
+                    let model = app.model();
+                    let def = model
+                        .objects
+                        .iter()
+                        .find(|d| d.md == r.uuid)
+                        .ok_or_else(|| {
+                            refusal(UNLOAD, "метаданные события не объект конфигурации")
+                        })?;
+                    (format!("{}.{}", def.kind.name(Lang::En), def.name), pres)
+                }
             }
         };
         let p = e.time.parts();
@@ -617,7 +691,7 @@ fn file_xml(app: &Application, all: &[Event], events: &[&Event]) -> Result<Vec<u
         ] {
             element(&mut s, tag, &value);
         }
-        s.push_str("\t\t<v8e:Data xsi:nil=\"true\"/>\r\n");
+        s.push_str(&data);
         for (tag, value) in [
             ("DataPresentation", e.data_presentation.clone()),
             ("TransactionStatus", status_name(e.status).to_string()),

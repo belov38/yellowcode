@@ -422,6 +422,92 @@ impl Range {
         }
     }
 
+    fn value_cell(&self) -> Result<(u32, u32), bool> {
+        let a = &self.area;
+        if a.kind != Kind::Rect {
+            return Err(false);
+        }
+        let sheet = self.doc.sheet.borrow();
+        let covers = |r: u32, c: u32| {
+            sheet.merges.iter().any(|m| match (m.row, m.col) {
+                (Some(mr), Some(mc)) => {
+                    (mr..=mr + m.height).contains(&r) && (mc..=mc + m.width).contains(&c)
+                }
+                _ => true,
+            })
+        };
+        if a.top == a.bottom && a.left == a.right {
+            return if covers(a.top, a.left) {
+                Err(false)
+            } else {
+                Ok((a.top, a.left))
+            };
+        }
+        let exact = sheet.merges.iter().any(|m| {
+            m.row == Some(a.top)
+                && m.col == Some(a.left)
+                && m.width == a.right - a.left
+                && m.height == a.bottom - a.top
+        });
+        if exact {
+            Ok((a.top, a.left))
+        } else {
+            Err(true)
+        }
+    }
+
+    fn value_field(
+        &self,
+        ex: &mut Execution,
+        write: bool,
+        member: &str,
+    ) -> CallResult<((u32, u32), bsl_stdlib::TypeDescription)> {
+        let inaccessible = |ex: &mut Execution| -> bsl_vm::CallError {
+            let key = if write {
+                "bsl:IDS_RTE_PROP_NONWRITABLE"
+            } else {
+                "bsl:IDS_RTE_PROP_NONREADABLE"
+            };
+            let name = match (ex.lang(), member) {
+                (platform_catalog::messages::Lang::Ru, "Value") => "Значение",
+                (platform_catalog::messages::Lang::Ru, _) => "ТипЗначения",
+                (_, m) => m,
+            };
+            bsl_vm::CallError::Exc(ex.error(HostError::key(key).with_arg(name)))
+        };
+        let at = match self.value_cell() {
+            Ok(at) => at,
+            Err(true) => return Err(inaccessible(ex)),
+            Err(false) => return Err(refuse(RANGE, &format!("{member} (область вне наблюдений)"))),
+        };
+        let fmt = self
+            .doc
+            .sheet
+            .borrow()
+            .cell(at.0, at.1)
+            .and_then(|c| c.fmt.clone());
+        let Some(fmt) = fmt.filter(|f| f.contains_value()) else {
+            return Err(inaccessible(ex));
+        };
+        let td = match fmt.text("valueType") {
+            None => bsl_stdlib::TypeDescription::new(
+                &[TypeId::STRING],
+                None,
+                None,
+                None,
+                None,
+                ex.runtime(),
+            ),
+            Some(_) => {
+                let Some(vt) = fmt.value_type() else {
+                    return Err(refuse(RANGE, &format!("{member} (тип значения ячейки)")));
+                };
+                value_type_description(ex, &vt)
+            }
+        };
+        Ok((at, td))
+    }
+
     fn first(&self) -> Option<Cell> {
         let sheet = self.doc.sheet.borrow();
         let (r, c) = sheet.first_cell(&self.area);
@@ -509,6 +595,90 @@ const STORED: &[&str] = &[
     "Visible",
 ];
 
+pub(crate) fn field_value(ex: &mut Execution, cell: &Cell) -> CallResult<Option<Value>> {
+    let Some(fmt) = cell.fmt.as_ref().filter(|f| f.contains_value()) else {
+        return Ok(None);
+    };
+    if let Some(v) = &cell.value {
+        return Ok(Some(v.clone()));
+    }
+    let td = match fmt.text("valueType") {
+        None => bsl_stdlib::TypeDescription::new(
+            &[TypeId::STRING],
+            None,
+            None,
+            None,
+            None,
+            ex.runtime(),
+        ),
+        Some(_) => match fmt.value_type() {
+            Some(vt) => value_type_description(ex, &vt),
+            None => return Err(refuse(RANGE, "Значение (тип значения ячейки)")),
+        },
+    };
+    if let Some(raw) = &cell.raw_value
+        && let Some((ty, text)) = raw_value_of(raw)
+    {
+        let t = match ty.as_str() {
+            "xs:dateTime" => TypeId::DATE,
+            "xs:decimal" => TypeId::NUMBER,
+            "xs:string" => TypeId::STRING,
+            "xs:boolean" => TypeId::BOOL,
+            _ => return Err(refuse(RANGE, "Значение (тип значения в документе)")),
+        };
+        return Ok(Some(bsl_stdlib::from_xml_string(ex, t, &text)?));
+    }
+    Ok(Some(bsl_stdlib::cast_value(ex, &td, Value::Undefined)?))
+}
+
+fn raw_value_of(raw: &str) -> Option<(String, String)> {
+    let xml = crate::model::wrap(raw);
+    let d = roxmltree::Document::parse(&xml).ok()?;
+    let v = d.root_element().first_element_child()?;
+    let ty = v
+        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))?
+        .to_owned();
+    Some((ty, v.text().unwrap_or_default().to_owned()))
+}
+
+fn value_type_description(
+    ex: &mut Execution,
+    vt: &crate::model::ValueType,
+) -> bsl_stdlib::TypeDescription {
+    let mut types = Vec::new();
+    if vt.number {
+        types.push(TypeId::NUMBER);
+    }
+    if vt.string {
+        types.push(TypeId::STRING);
+    }
+    if vt.date {
+        types.push(TypeId::DATE);
+    }
+    let number = vt
+        .number_q
+        .map(|(digits, fraction, nonneg)| bsl_stdlib::NumberQualifiers {
+            digits,
+            fraction,
+            sign: if nonneg {
+                bsl_stdlib::AllowedSign::Nonnegative
+            } else {
+                bsl_stdlib::AllowedSign::Any
+            },
+        });
+    let date = vt
+        .date_parts
+        .as_deref()
+        .map(|p| bsl_stdlib::DateQualifiers {
+            parts: match p {
+                "Date" => bsl_stdlib::DateParts::Date,
+                "Time" => bsl_stdlib::DateParts::Time,
+                _ => bsl_stdlib::DateParts::DateTime,
+            },
+        });
+    bsl_stdlib::TypeDescription::new(&types, number, None, date, None, ex.runtime())
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -543,6 +713,32 @@ impl HostObject for Range {
                 ));
             }
             "Font" => return self.font(ex),
+            "Value" => {
+                let ((r, c), td) = self.value_field(ex, false, en)?;
+                let v = self
+                    .doc
+                    .sheet
+                    .borrow()
+                    .cell(r, c)
+                    .and_then(|c| c.value.clone());
+                return match v {
+                    Some(v) => Ok(v),
+                    None => Ok(bsl_stdlib::cast_value(ex, &td, Value::Undefined)?),
+                };
+            }
+            "ValueType" => {
+                let (_, td) = self.value_field(ex, false, en)?;
+                return Ok(bsl_stdlib::new_type_description(td));
+            }
+            "ContainsValue" => {
+                let sheet = self.doc.sheet.borrow();
+                let (r, c) = sheet.first_cell(&self.area);
+                let on = sheet
+                    .cell(r, c)
+                    .and_then(|c| c.fmt.as_ref())
+                    .is_some_and(|f| f.contains_value());
+                return Ok(Value::Bool(on));
+            }
             _ => {}
         }
         let cell = self.first().unwrap_or_default();
@@ -629,6 +825,45 @@ impl HostObject for Range {
                 });
             }
             "Font" => self.each(|c| c.set_prop("Font", v.clone())),
+            "Value" => {
+                let ((r, c), td) = self.value_field(ex, true, en)?;
+                let v = bsl_stdlib::cast_value(ex, &td, v)?;
+                let empty = match &v {
+                    Value::Number(n) => n.is_zero(),
+                    Value::String(s) => s.is_empty(),
+                    Value::Date(d) => *d == bsl_vm::BslDate::EMPTY,
+                    _ => false,
+                };
+                let fmt = self
+                    .doc
+                    .sheet
+                    .borrow()
+                    .cell(r, c)
+                    .and_then(|c| c.fmt.as_ref().and_then(|f| f.format_string()));
+                let text = if empty {
+                    String::new()
+                } else {
+                    shown_value(ex, &v, fmt.as_deref())?
+                };
+                let mut sheet = self.doc.sheet_mut();
+                let cell = sheet.cell_mut(r, c);
+                cell.value = Some(v);
+                cell.shown = Some(text);
+            }
+            "ContainsValue" => {
+                let Value::Bool(on) = v else {
+                    return Err(HostError::key(msg::PROPERTY_VALUE_MISMATCH).into());
+                };
+                let xml = format!("<containsValue>{on}</containsValue>");
+                self.each(|c| {
+                    if on {
+                        c.fmt_mut().set_raw("containsValue", xml.clone());
+                    } else {
+                        c.fmt_mut().remove("containsValue");
+                    }
+                    c.value = None;
+                });
+            }
             _ if STORED.contains(&en) => {
                 if let Some(en) = STORED.iter().find(|s| **s == en) {
                     self.each(|c| c.set_prop(en, v.clone()));

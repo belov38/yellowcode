@@ -32,10 +32,6 @@ pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
             writeln!(err, "yellowcode: warning: {line}").map_err(|e| e.to_string())?;
         }
     }
-    let process = open_process(&base)?;
-    process.on_notice(Arc::new(|text: &str| {
-        let _ = writeln!(io::stderr(), "yellowcode: {text}");
-    }));
     let alias = config.alias.clone().unwrap_or_else(|| {
         let p = if config.base.is_dir() {
             config.base.as_path()
@@ -46,6 +42,10 @@ pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "base".to_owned())
     });
+    let process = open_process(&base, &alias)?;
+    process.on_notice(Arc::new(|text: &str| {
+        let _ = writeln!(io::stderr(), "yellowcode: {text}");
+    }));
     let server = ThinServer::new(
         Arc::clone(&process),
         ThinConfig {
@@ -68,6 +68,15 @@ pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
         ),
     }
     .map_err(|e| e.to_string())?;
+    if let Ok(server) = &server {
+        for (what, reason) in server.model().refusals() {
+            writeln!(
+                err,
+                "yellowcode: the thin client is served without {what}: {reason}"
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     let seed = std::fs::canonicalize(&config.base).unwrap_or_else(|_| config.base.clone());
     let front = Front::new(
         Arc::clone(&process),

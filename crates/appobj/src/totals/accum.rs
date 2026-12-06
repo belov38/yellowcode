@@ -460,6 +460,18 @@ pub(super) fn plan(
     if kind == Kind::Turnovers && aggregate_mode(app, view, def)? {
         return new_turnovers(app, def, ch);
     }
+    if let Some(p) = super::off::plan(
+        app,
+        view,
+        def,
+        role::ACCUMULATION_REGISTER_TOTALS_OPTIONS,
+        (kind == Kind::Turnovers).then_some("регистр оборотов"),
+        ch.removed.iter().map(|m| m.period),
+        ch.added.iter().map(|m| m.period),
+        &|what| refusal(name, what),
+    )? {
+        return Ok(p);
+    }
     let calc = settings(app, view, def, kind)?;
     let map = app.store().storage();
     let layout = Layout::new(map, def, table)?;

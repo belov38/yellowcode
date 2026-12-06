@@ -224,6 +224,15 @@ impl AppSerializer for AppSerializerImpl {
         }
     }
 
+    fn xdto_types_of(
+        &self,
+        _ex: &mut Execution,
+        t: TypeId,
+        root: &XdtoName,
+    ) -> Result<Option<Vec<bsl_vm::host::AppXdtoTypeDef>>, Exception> {
+        Ok(record_set_types_of(&self.app, t, root))
+    }
+
     fn old_xml_write(
         &self,
         ex: &mut Execution,
@@ -279,6 +288,9 @@ impl AppSerializer for AppSerializerImpl {
 
     fn xdto_read(&self, ex: &mut Execution, t: TypeId, data: AppXdto) -> Result<Value, Exception> {
         let described = self.app.types().and_then(|ty| ty.describe(t));
+        if let (Some((obj, Category::RecordSet)), AppXdto::Object(props)) = (described, &data) {
+            return record_set_read(ex, &self.app, obj, props);
+        }
         let (Some((obj, Category::Ref)), AppXdto::Text(s)) = (described, &data) else {
             return Err(ex.error(HostError::not_implemented(
                 "СериализаторXDTO",
@@ -373,10 +385,25 @@ fn record_set_types(
     set: &crate::recordset::RecordSet,
     root: &XdtoName,
 ) -> Option<Vec<bsl_vm::host::AppXdtoTypeDef>> {
+    record_set_types_of(app, HostObject::type_id(set), root)
+}
+
+fn record_set_types_of(
+    app: &Application,
+    t: TypeId,
+    root: &XdtoName,
+) -> Option<Vec<bsl_vm::host::AppXdtoTypeDef>> {
     use bsl_vm::host::{AppXdtoPropDef, AppXdtoTypeDef};
     let types = app.types()?;
-    let own = types.xdto_name(HostObject::type_id(set))?;
+    let (obj, Category::RecordSet) = types.describe(t)? else {
+        return None;
+    };
+    let own = types.xdto_name(t)?;
     if own != *root || root.namespace != NS_CONFIG {
+        return None;
+    }
+    let def = app.model().obj(obj);
+    if def.kind != ObjKind::InformationRegister {
         return None;
     }
     let prop = |name: &str, ty: XdtoName, lower: u32, upper: i64, nillable: bool| AppXdtoPropDef {
@@ -394,8 +421,7 @@ fn record_set_types(
         false,
     )];
     let mut more: Vec<AppXdtoTypeDef> = Vec::new();
-    if let Ok(fields) = record_fields(app, set.core.def()) {
-        let def = set.core.def();
+    if let Ok(fields) = record_fields(app, def) {
         let record = xdto_name(
             NS_CONFIG,
             &format!("InformationRegisterRecord.{}", def.name),
@@ -537,6 +563,132 @@ fn record_set_xdto(
         });
     }
     Ok(Ok(out))
+}
+
+fn record_set_read(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+    props: &[bsl_vm::AppXdtoProp],
+) -> Result<Value, Exception> {
+    use crate::model::TypeAtom;
+    use bsl_vm::AppXdtoValue as V;
+    let def = app.model().obj(obj);
+    let refused = |ex: &mut Execution, what: &str| {
+        ex.error(HostError::not_implemented(
+            &format!("РегистрСведенийНаборЗаписей.{}", def.name),
+            &format!("ПрочитатьXML: {what}"),
+        ))
+    };
+    if def.kind != ObjKind::InformationRegister {
+        return Err(refused(ex, "набор записей этого вида"));
+    }
+    let fields = match record_fields(app, def) {
+        Ok(f) => f,
+        Err(why) => return Err(refused(ex, &why)),
+    };
+    let (Some(filter), records) = (props.first(), props.get(1..).unwrap_or_default()) else {
+        return Err(refused(ex, "без отбора"));
+    };
+    let item = match (&filter.name[..], &filter.value) {
+        ("Filter", V::Object(items)) => match items.as_slice() {
+            [one] => one,
+            _ => return Err(refused(ex, "отбор не из одного элемента")),
+        },
+        _ => return Err(refused(ex, "отбор не из одного элемента")),
+    };
+    let (name, value) = match (&item.name[..], &item.value) {
+        ("FilterItem", V::Object(nv)) => match nv.as_slice() {
+            [
+                bsl_vm::AppXdtoProp {
+                    name: n,
+                    value:
+                        V::Value {
+                            value: Value::String(name),
+                            ..
+                        },
+                    ..
+                },
+                bsl_vm::AppXdtoProp {
+                    name: v,
+                    value: V::Value { value, .. },
+                    ..
+                },
+            ] if n == "Name" && v == "Value" => (name.to_string_lossy(), value.clone()),
+            _ => return Err(refused(ex, "элемент отбора")),
+        },
+        _ => return Err(refused(ex, "элемент отбора")),
+    };
+    let dimension = def.fields.iter().any(|f| {
+        f.role == crate::model::FieldRole::Dimension
+            && f.name == name
+            && matches!(f.types.atoms.as_slice(), [TypeAtom::Uuid])
+    });
+    if !dimension || bsl_stdlib::values::uuid_bytes(&value).is_none() {
+        return Err(refused(ex, &format!("отбор по «{name}»")));
+    }
+    if records.len() > 1 {
+        return Err(refused(ex, "набор из нескольких записей"));
+    }
+    let set = crate::recordset::create_set(ex, app, obj).map_err(|e| ex.call_error(e))?;
+    let f = ex.get_member(&set, "Отбор")?;
+    let it = ex.get_member(&f, &name)?;
+    ex.call_method(&it, "Установить", &mut [bsl_vm::Arg::Val(value)], false)?;
+    for r in records {
+        let V::Object(values) = &r.value else {
+            return Err(refused(ex, "запись"));
+        };
+        if r.name != "Record" || values.len() != fields.len() {
+            return Err(refused(ex, "запись"));
+        }
+        ex.charge(fields.len() as u64 + 1)?;
+        let rec = ex.call_method(&set, "Добавить", &mut [], true)?;
+        for (fd, p) in fields.iter().zip(values) {
+            if p.name != fd.name {
+                return Err(refused(ex, &format!("поле «{}» не по порядку", p.name)));
+            }
+            let v = match (&p.value, fd.types.atoms.as_slice()) {
+                (
+                    V::Value {
+                        value: Value::Bool(b),
+                        typed: true,
+                    },
+                    _,
+                ) if object::composite(&fd.types) && fd.types.atoms.contains(&TypeAtom::Bool) => {
+                    Value::Bool(*b)
+                }
+                (V::Text(t), [TypeAtom::Uuid]) => {
+                    let units: Vec<u16> = t.trim().encode_utf16().collect();
+                    match bsl_stdlib::values::parse_uuid(&units) {
+                        Some(b) => bsl_stdlib::values::new_uuid(b),
+                        None => return Err(ex.error(xml_conversion_error())),
+                    }
+                }
+                (V::Text(t), [TypeAtom::String]) => {
+                    bsl_stdlib::from_xml_string(ex, TypeId::STRING, t)?
+                }
+                (V::Text(t), [TypeAtom::Bool]) => bsl_stdlib::from_xml_string(ex, TypeId::BOOL, t)?,
+                (V::Text(t), [TypeAtom::Ref(target)]) => {
+                    let Some(rt) = app
+                        .types()
+                        .and_then(|ty| ty.type_of(*target, Category::Ref))
+                    else {
+                        return Err(refused(ex, &format!("тип поля «{}»", fd.name)));
+                    };
+                    bsl_stdlib::from_xml_string(ex, rt, t)?
+                }
+                _ => return Err(refused(ex, &format!("значение поля «{}»", fd.name))),
+            };
+            ex.set_member(&rec, &fd.name, v)?;
+        }
+    }
+    if let Some(rs) = set
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<crate::recordset::RecordSet>())
+    {
+        rs.core.modified.set(!records.is_empty());
+    }
+    Ok(set)
 }
 
 fn record_fields<'d>(

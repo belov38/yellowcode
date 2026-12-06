@@ -138,6 +138,7 @@ impl FilterItem {
             .field(col)
             .ok_or_else(|| internal("a filter of a separator"))?;
         let cast = crate::values::typedesc::cast_to_field(&self.core.app, ex, f, value)?;
+        let cast = super::filter_period(self.core.def(), f, cast);
         read_budget::reserve(ex, read_budget::value_heap(&cast).saturating_add(256))?;
         Ok(cast)
     }

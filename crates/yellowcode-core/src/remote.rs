@@ -13,6 +13,7 @@ mod list;
 pub mod live;
 mod metadata;
 mod modules;
+mod nav;
 mod object;
 mod outfile;
 pub mod planner;

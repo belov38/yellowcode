@@ -21,9 +21,18 @@ pub(super) const ITEM_TAGS: &[&str] = &[
     "searchControlRef",
     "searchStringRepresentationRef",
     "viewStatusRepresentationRef",
+    "addition",
 ];
 
 const ROW_FILTER: &str = "13";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceParamLink {
+    pub name: String,
+    pub mode: String,
+    pub web_path: String,
+    pub path: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormItem {
@@ -38,11 +47,13 @@ pub struct FormItem {
     pub enabled: bool,
     pub read_only: bool,
     pub title: Option<String>,
+    pub title_formatted: bool,
     pub check: bool,
     pub choice: ValueList,
     pub row_filter: Option<Value>,
     pub created: bool,
     pub choice_folders: bool,
+    pub min_value: Option<Value>,
     pub command: Option<String>,
     pub placed_nowhere: bool,
     pub org: Option<String>,
@@ -63,11 +74,13 @@ impl FormItem {
             enabled: true,
             read_only: false,
             title: None,
+            title_formatted: false,
             check: false,
             choice: ValueList::default(),
             row_filter: None,
             created: false,
             choice_folders: false,
+            min_value: None,
             command: None,
             placed_nowhere: false,
             org: None,
@@ -93,7 +106,10 @@ impl FormItem {
             (ItemProp::Enabled, PropValue::Bool(b)) => self.enabled = b,
             (ItemProp::ReadOnly, PropValue::Bool(b)) => self.read_only = b,
             (ItemProp::Check, PropValue::Bool(b)) => self.check = b,
-            (ItemProp::Title, PropValue::Text(t)) => self.title = t,
+            (ItemProp::Title, PropValue::Text(t)) => {
+                self.title = t;
+                self.title_formatted = false;
+            }
             (ItemProp::ChoiceList, PropValue::List(l)) => self.choice = l,
             (ItemProp::RowFilter, PropValue::Value(v)) => self.row_filter = v,
             (p, v) => {
@@ -195,6 +211,12 @@ pub struct ListRow {
     pub key: Option<Value>,
     pub folder: bool,
     pub cells: Vec<(String, String, Option<Value>)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClickedPages {
+    pub pages: Vec<(i64, String)>,
+    pub current: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -542,14 +564,40 @@ pub(super) struct Given {
     read_only: Option<bool>,
     check: Option<bool>,
     title: Option<String>,
+    title_formatted: bool,
     choice: Option<ValueList>,
     row_filter: Option<Option<Value>>,
     choice_folders: Option<bool>,
+    min_value: Option<Value>,
     command: Option<String>,
 }
 
 fn flag(n: Node, name: &str) -> Option<bool> {
     n.attribute(name).map(|v| v == "true")
+}
+
+fn choice_links_of(n: Node) -> Vec<ChoiceParamLink> {
+    let Some(l) = lf_child(n, "inputData").and_then(|d| lf_child(d, "choiceParamLinks")) else {
+        return Vec::new();
+    };
+    l.children()
+        .filter(|c| c.is_element() && local(c) == "item")
+        .map(|i| {
+            let text = |name: &str| {
+                i.children()
+                    .find(|c| c.is_element() && local(c) == name)
+                    .and_then(|c| c.text())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            ChoiceParamLink {
+                name: text("name"),
+                mode: text("mode"),
+                web_path: text("webDataPath"),
+                path: text("strPath"),
+            }
+        })
+        .collect()
 }
 
 fn given(n: Node) -> Given {
@@ -573,6 +621,13 @@ fn given(n: Node) -> Given {
     let choice_folders = lf_child(n, "inputData")
         .and_then(|d| d.attribute("choice"))
         .map(|c| c == "Folders");
+    let min_value = lf_child(n, "inputData")
+        .and_then(|d| lf_child(d, "minVal"))
+        .and_then(|m| match xml::typed_value(m, None) {
+            Ok(v @ Value::Number(_)) => Some(v),
+            _ => None,
+        });
+
     Given {
         kind: n.attribute("kind").map(str::to_string),
         data_path: lf_child(n, "propName").and_then(|p| p.text().map(str::to_string)),
@@ -581,9 +636,13 @@ fn given(n: Node) -> Given {
         read_only: flag(n, "readOnly"),
         check: flag(n, "check"),
         title: lf_child(n, "title").map(title_of),
+        title_formatted: lf_child(n, "title")
+            .and_then(|t| lf_child(t, "formatted"))
+            .is_some_and(|f| f.text() == Some("true")),
         choice,
         row_filter,
         choice_folders,
+        min_value,
         command: lf_child(n, "command").and_then(|c| c.text().map(str::to_string)),
     }
 }
@@ -660,6 +719,9 @@ pub(super) struct Items {
     journal: Vec<(i64, ItemProp)>,
     multiple: Vec<(String, String)>,
     choice_tables: Vec<i64>,
+    choice_links: Vec<(String, Vec<ChoiceParamLink>)>,
+    choice_forms: Vec<(String, String)>,
+    nav: Vec<crate::navcmd::NavCommand>,
 }
 
 const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
@@ -680,6 +742,8 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     let mut list = Vec::new();
     let mut multiple = Vec::new();
     let mut choice_tables = Vec::new();
+    let mut choice_links = Vec::new();
+    let mut choice_forms = Vec::new();
     for n in root.descendants() {
         if !(n.is_element()
             && n.tag_name().namespace() == Some(NS_LF)
@@ -724,6 +788,16 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         if local(&n) == "table" && n.attribute("choiceMode") == Some("true") {
             choice_tables.push(id);
         }
+        let links = choice_links_of(n);
+        if !links.is_empty() {
+            choice_links.push((name.to_string(), links));
+        }
+        if let Some(f) = lf_child(n, "inputData")
+            .and_then(|d| lf_child(d, "choiceFormId"))
+            .and_then(|c| c.text())
+        {
+            choice_forms.push((name.to_string(), f.trim().to_string()));
+        }
         let mut item = FormItem::new(id, name.to_string(), local(&n).to_string());
         item.parent = parent;
         item.predefined = predefined;
@@ -751,7 +825,25 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         journal: Vec::new(),
         multiple,
         choice_tables,
+        choice_links,
+        choice_forms,
+        nav: crate::navcmd::navigator_commands(root),
     })
+}
+
+pub fn first_input(items: &[FormItem], layout: Option<&super::FormLayout>) -> Option<i64> {
+    items
+        .iter()
+        .find(|i| {
+            let input = match i.tag.as_str() {
+                "table" => true,
+                "field" => i.kind.as_deref() == Some("InputField"),
+                _ => false,
+            };
+            let laid_out = i.created || i.tag != "field" || layout.is_none_or(|l| l.shows(&i.name));
+            input && laid_out && i.visible && i.enabled && !i.predefined && !i.placed_nowhere
+        })
+        .map(|i| i.id)
 }
 
 pub fn command_bar_alone(items: &[FormItem], layout: Option<&super::FormLayout>) -> Option<i64> {
@@ -819,6 +911,7 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     }
     if let Some(t) = &g.title {
         item.title = Some(t.clone());
+        item.title_formatted = g.title_formatted;
     }
     if let Some(c) = &g.choice {
         item.choice = c.clone();
@@ -829,6 +922,10 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     if let Some(f) = g.choice_folders {
         item.choice_folders = f;
     }
+    if let Some(m) = &g.min_value {
+        item.min_value = Some(m.clone());
+    }
+
     if let Some(c) = &g.command {
         item.command = Some(c.clone());
     }
@@ -851,6 +948,18 @@ impl Items {
 
     pub(super) fn by_name(&self, name: &str) -> Option<&FormItem> {
         self.list.iter().find(|i| same_name(&i.name, name))
+    }
+
+    fn within(&self, id: i64, under: i64) -> bool {
+        let mut at = self.get(id);
+        for _ in 0..=self.list.len() {
+            let Some(i) = at else { return false };
+            if i.id == under {
+                return true;
+            }
+            at = i.parent.and_then(|p| self.get(p));
+        }
+        false
     }
 
     fn clicked_current(&self, name: &str) -> Option<i64> {
@@ -1094,9 +1203,24 @@ pub struct TableView {
     pub row: Option<Value>,
     pub column: Option<String>,
     pub selected: Vec<Value>,
+    pub cells: Vec<RowCell>,
 }
 
-pub(super) fn current_view(items: &Items, current: &Current) -> CurrentView {
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowCell {
+    pub ru: String,
+    pub en: String,
+    pub value: Option<Value>,
+    pub absent: bool,
+    pub text: Option<String>,
+    pub fraction: Option<u32>,
+}
+
+pub(super) fn current_view(
+    items: &Items,
+    current: &Current,
+    cells: &dyn Fn(i64, &Value) -> Option<Vec<RowCell>>,
+) -> CurrentView {
     let name = |id: i64| items.name(Some(id)).unwrap_or_else(|| id.to_string());
     CurrentView {
         item: current.item.map(name),
@@ -1114,6 +1238,11 @@ pub(super) fn current_view(items: &Items, current: &Current) -> CurrentView {
                 row: t.row.clone(),
                 column: t.column.clone(),
                 selected: t.selected.clone(),
+                cells: t
+                    .row
+                    .as_ref()
+                    .and_then(|r| cells(t.id, r))
+                    .unwrap_or_default(),
             })
             .collect(),
     }
@@ -1128,8 +1257,27 @@ impl FormRun {
         self.items.as_ref().map_or(&[], |i| i.list.as_slice())
     }
 
+    pub fn nav_commands(&self) -> &[crate::navcmd::NavCommand] {
+        self.items.as_ref().map_or(&[], |i| i.nav.as_slice())
+    }
+
     pub fn item(&self, id: i64) -> Option<&FormItem> {
         self.items.as_ref()?.get(id)
+    }
+
+    pub fn choice_links(&self) -> &[(String, Vec<ChoiceParamLink>)] {
+        self.items
+            .as_ref()
+            .map_or(&[], |i| i.choice_links.as_slice())
+    }
+
+    pub fn choice_form(&self, name: &str) -> Option<&str> {
+        self.items.as_ref().and_then(|i| {
+            i.choice_forms
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, f)| f.as_str())
+        })
     }
 
     pub fn find_item(&self, name: &str) -> Option<&FormItem> {
@@ -1138,6 +1286,44 @@ impl FormRun {
 
     pub fn clicked_current(&self, name: &str) -> Option<i64> {
         self.items.as_ref()?.clicked_current(name)
+    }
+
+    pub fn clicked_pages(&self, name: &str) -> Option<ClickedPages> {
+        let items = self.items.as_ref()?;
+        let it = items.by_name(name)?;
+        if it.tag != "button" {
+            return None;
+        }
+        let current = self.current();
+        let mut out = ClickedPages::default();
+        let mut at = it.parent.and_then(|p| items.get(p));
+        for _ in 0..=items.list.len() {
+            let Some(page) = at else { break };
+            at = page.parent.and_then(|p| items.get(p));
+            let Some(group) = at.filter(|g| {
+                page.kind.as_deref() == Some("Page") && g.kind.as_deref() == Some("Pages")
+            }) else {
+                continue;
+            };
+            let shown = match current.page(group.id) {
+                Some(n) => items
+                    .list
+                    .iter()
+                    .find(|p| p.parent == Some(group.id) && p.name == n),
+                None => items.list.iter().find(|p| {
+                    p.parent == Some(group.id) && p.kind.as_deref() == Some("Page") && p.visible
+                }),
+            };
+            let Some(shown) = shown else { continue };
+            if shown.id == page.id {
+                continue;
+            }
+            out.pages.push((group.id, page.name.clone()));
+            if out.current.is_none() && current.item.is_some_and(|c| items.within(c, shown.id)) {
+                out.current = Some(group.id);
+            }
+        }
+        (!out.pages.is_empty()).then_some(out)
     }
 
     pub fn changed_current(&self, name: &str) -> Option<(i64, Vec<(i64, String)>)> {
@@ -1271,6 +1457,82 @@ impl FormRun {
         )
     }
 
+    pub fn row_cells(&self, table: i64, row: &Value) -> Option<Vec<RowCell>> {
+        if let Some(rows) = self.list_rows(table) {
+            let list = self.lists.iter().find(|l| l.table == table)?;
+            let found = rows.into_iter().find(|r| r.key.as_ref() == Some(row))?;
+            let folder = found.folder;
+            return Some(
+                found
+                    .cells
+                    .into_iter()
+                    .map(|(ru, en, value)| {
+                        let text = match &value {
+                            Some(Value::Ref(r)) => list
+                                .refs
+                                .iter()
+                                .find(|(u, _)| *u == r.uuid())
+                                .map(|(_, t)| t.clone()),
+                            _ => None,
+                        };
+                        RowCell {
+                            ru,
+                            en,
+                            absent: value.is_none() && folder,
+                            value,
+                            text,
+                            fraction: None,
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        let path = self.item(table)?.data_path.clone()?;
+        let (head, rest) = match path.split_once('.') {
+            Some((h, r)) => (h, Some(r)),
+            None => (path.as_str(), None),
+        };
+        let at = self.attributes().iter().position(|a| {
+            let f = &a.attribute.field;
+            [f.name.as_deref(), f.name_ru.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|n| same_name(n, head))
+        })?;
+        let c = match rest {
+            None => self.collection(at, None)?,
+            Some(t) => self.table_collection(at, t)?,
+        };
+        let id: i64 = match row {
+            Value::Number(n) => n.as_str().parse().ok()?,
+            _ => return None,
+        };
+        if !self.coll_contains(c, id) {
+            return None;
+        }
+        Some(
+            self.coll_columns(c)
+                .iter()
+                .enumerate()
+                .map(|(k, f)| RowCell {
+                    ru: f
+                        .name_ru
+                        .clone()
+                        .or_else(|| f.name.clone())
+                        .unwrap_or_default(),
+                    en: f.name.clone().unwrap_or_default(),
+                    value: match self.coll_cell(c, id, k) {
+                        Ok(crate::Cell::Value(v)) => Some(v),
+                        _ => None,
+                    },
+                    absent: false,
+                    text: None,
+                    fraction: f.ty.fraction.or(f.ty.digits.map(|_| 0)),
+                })
+                .collect(),
+        )
+    }
+
     pub fn list_rows(&self, table: i64) -> Option<Vec<ListRow>> {
         let list = self.lists.iter().find(|l| l.table == table)?;
         let value = |c: Option<&crate::dlist::Cell>| match c {
@@ -1391,7 +1653,9 @@ impl FormRun {
         let mut v = self.view.clone();
         v.attributes = self.st.attrs.clone();
         if let Some(items) = &self.items {
-            v.current = Some(current_view(items, &self.current()));
+            v.current = Some(current_view(items, &self.current(), &|t, r| {
+                self.row_cells(t, r)
+            }));
             v.item_states = items.list.clone();
         }
         v
@@ -1400,7 +1664,8 @@ impl FormRun {
     pub(super) fn close_items(&mut self) {
         if let Some(items) = &self.items {
             let current = self.current();
-            self.view.current = Some(current_view(items, &current));
+            let current = current_view(items, &current, &|t, r| self.row_cells(t, r));
+            self.view.current = Some(current);
             self.view.item_states = items.list.clone();
         }
     }

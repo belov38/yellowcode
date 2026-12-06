@@ -248,6 +248,19 @@ pub(crate) fn is_admin(app: &Application, user: &crate::SessionUser) -> bool {
     admin == Some(true)
 }
 
+pub(crate) fn session_has_right(
+    app: &Application,
+    user: &crate::SessionUser,
+    key: MdKey,
+    right: &str,
+) -> Option<bool> {
+    if user.no_users {
+        session_right(app, key, right)
+    } else {
+        roles_right(app, &user.roles, key, right)
+    }
+}
+
 enum Whom {
     Session,
     Role(Uuid16, Arc<Application>),

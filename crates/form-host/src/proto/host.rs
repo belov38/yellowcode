@@ -112,6 +112,125 @@ clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-16\"><descr xmlns=\"htt
     xml(400, body)
 }
 
+fn list_column_titles(
+    cfg: &Configuration,
+    form_id: &str,
+    titles: &[(String, String)],
+) -> Vec<(String, String)> {
+    let id = match super::generated::of_urn(cfg, form_id) {
+        Some(g) => g.pseudo,
+        None => {
+            let Some(uuid) = form_id.strip_prefix("urn:form:md:0:") else {
+                return Vec::new();
+            };
+            let found = cfg.objects.iter().find_map(|o| {
+                if o.kind == md_model::MdKind::CommonForm && o.id.to_string() == uuid {
+                    return Some(o.id);
+                }
+                o.forms
+                    .iter()
+                    .find(|f| f.id.to_string() == uuid)
+                    .map(|f| f.id)
+            });
+            let Some(id) = found else {
+                return Vec::new();
+            };
+            id
+        }
+    };
+    let Some(desc) = super::descr::form_desc(cfg, id) else {
+        return Vec::new();
+    };
+    let lists: Vec<&str> = desc
+        .attributes
+        .iter()
+        .filter(|a| a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
+        .map(|a| a.name.as_str())
+        .collect();
+    fn walk(items: &[form_model::Item], lists: &[&str], out: &mut Vec<(String, String, String)>) {
+        for it in items {
+            if let Some((attr, field)) = it
+                .props
+                .data_path
+                .as_deref()
+                .and_then(|p| p.split_once('.'))
+                && lists.contains(&attr)
+            {
+                out.push((it.name.clone(), attr.to_string(), field.to_string()));
+            }
+            walk(&it.children, lists, out);
+        }
+    }
+    let mut columns = Vec::new();
+    walk(&desc.items, &lists, &mut columns);
+    let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    titles
+        .iter()
+        .filter_map(|(name, title)| {
+            let (_, attr, field) = columns.iter().find(|(n, _, _)| n == name)?;
+            let synonym = super::dlist::list_attr(&text, attr)
+                .main_table
+                .and_then(|t| catalog_standard_synonym(cfg, &t, field));
+            Some((name.clone(), synonym.unwrap_or_else(|| title.clone())))
+        })
+        .collect()
+}
+
+fn catalog_standard_synonym(cfg: &Configuration, table: &str, field: &str) -> Option<String> {
+    let (kind, name) = table.split_once('.')?;
+    if !matches!(kind, "Catalog" | "Справочник") {
+        return None;
+    }
+    let field = match field {
+        "Код" => "Code",
+        "Наименование" => "Description",
+        "Родитель" => "Parent",
+        f => f,
+    };
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == md_model::MdKind::Catalog && o.name == name)?;
+    fn ru_of_xml(x: &md_model::XmlElem) -> Option<String> {
+        x.children
+            .iter()
+            .filter(|i| i.name.ends_with("item"))
+            .find(|i| {
+                i.children
+                    .iter()
+                    .any(|c| c.name.ends_with("lang") && c.text.as_deref() == Some("ru"))
+            })
+            .and_then(|i| i.children.iter().find(|c| c.name.ends_with("content")))
+            .and_then(|c| c.text.clone())
+            .filter(|t| !t.is_empty())
+    }
+    match o.prop("StandardAttributes")? {
+        md_model::Value::StandardAttributes(l) => {
+            let a = l.iter().find(|a| a.name == field)?;
+            a.props
+                .iter()
+                .find(|p| p.name == "Synonym" || p.name.ends_with(":Synonym"))
+                .and_then(|p| match &p.value {
+                    md_model::Value::LStr(l) => {
+                        l.0.iter()
+                            .find(|(lang, t)| lang == "ru" && !t.is_empty())
+                            .map(|(_, t)| t.clone())
+                    }
+                    md_model::Value::Xml(x) => ru_of_xml(x),
+                    _ => None,
+                })
+        }
+        md_model::Value::Xml(x) => {
+            let a = x.children.iter().find(|c| {
+                c.name.ends_with("StandardAttribute")
+                    && c.attrs.iter().any(|(k, v)| k == "name" && v == field)
+            })?;
+            ru_of_xml(a.children.iter().find(|c| c.name.ends_with("Synonym"))?)
+        }
+        _ => None,
+    }
+}
+
 fn not_implemented(what: &str) -> Response {
     text(
         501,
@@ -391,14 +510,11 @@ impl FormSession {
                 match super::hippo::layouter(&elements, &form) {
                     Ok(body) => xml(200, body),
                     Err(what) if self.native => not_implemented(&format!("layouter: {what}")),
-                    Err(_) => xml(
-                        200,
-                        super::fo::layouter(
-                            &elements,
-                            &hidden,
-                            &super::elements::auto_titles(cfg, id),
-                        ),
-                    ),
+                    Err(_) => {
+                        let mut shown = super::elements::auto_titles(cfg, id);
+                        shown.extend(list_column_titles(cfg, id, &titles));
+                        xml(200, super::fo::layouter(&elements, &hidden, &shown))
+                    }
                 }
             }
             ("GET", "/e1cib/logForm", Some("dataDescrWMethods")) => {

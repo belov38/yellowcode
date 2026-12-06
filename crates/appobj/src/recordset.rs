@@ -554,6 +554,39 @@ pub(crate) fn fix_recorder(ex: &mut Execution, set: &Value, recorder: Value) -> 
     Ok(())
 }
 
+pub(crate) fn record_period(def: &ObjDef, f: &FieldDef, v: Value) -> Value {
+    use crate::model::Periodicity as P;
+    let Value::Date(d) = v else { return v };
+    if def.kind != crate::model::ObjKind::InformationRegister || f.std != Some(StdAttr::Period) {
+        return Value::Date(d);
+    }
+    let p = d.parts();
+    let start = match def.behavior.periodicity.unwrap_or_default() {
+        P::Day => bsl_prim::BslDate::from_parts(p.year, p.month, p.day, 0, 0, 0),
+        P::Month => bsl_prim::BslDate::from_parts(p.year, p.month, 1, 0, 0, 0),
+        P::Quarter => bsl_prim::BslDate::from_parts(p.year, (p.month - 1) / 3 * 3 + 1, 1, 0, 0, 0),
+        P::Year => bsl_prim::BslDate::from_parts(p.year, 1, 1, 0, 0, 0),
+        P::Nonperiodical | P::Second | P::RecorderPosition => None,
+    };
+    Value::Date(start.unwrap_or(d))
+}
+
+pub(crate) fn filter_period(def: &ObjDef, f: &FieldDef, v: Value) -> Value {
+    use crate::model::Periodicity as P;
+    let Value::Date(d) = v else { return v };
+    if def.kind != crate::model::ObjKind::InformationRegister
+        || f.std != Some(StdAttr::Period)
+        || !matches!(
+            def.behavior.periodicity.unwrap_or_default(),
+            P::Day | P::Month | P::Quarter | P::Year
+        )
+    {
+        return Value::Date(d);
+    }
+    let p = d.parts();
+    Value::Date(bsl_prim::BslDate::from_parts(p.year, p.month, p.day, 0, 0, 0).unwrap_or(d))
+}
+
 pub(crate) fn movements_flags(v: &Value) -> Option<(ObjId, bool, bool, bool)> {
     let rs = v.as_object()?.as_any().downcast_ref::<RecordSet>()?;
     Some((
@@ -562,6 +595,15 @@ pub(crate) fn movements_flags(v: &Value) -> Option<(ObjId, bool, bool, bool)> {
         rs.core.modified.get(),
         !rs.records().is_empty(),
     ))
+}
+
+pub(crate) fn movements_select(v: &Value) {
+    if let Some(rs) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<RecordSet>())
+    {
+        rs.core.write_flag.set(true);
+    }
 }
 
 pub(crate) fn movements_written(v: &Value) {

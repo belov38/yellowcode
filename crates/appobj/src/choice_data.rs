@@ -70,34 +70,83 @@ pub(crate) fn get(
     }
 }
 
-pub fn not_standard(
+#[allow(clippy::type_complexity)]
+pub fn for_field(
     ex: &mut Execution,
     app: &Application,
     obj: ObjId,
-) -> CallResult<Option<String>> {
+    search: &str,
+    pick: Pick,
+) -> CallResult<Result<(String, Pick, Vec<(String, Value)>), String>> {
     let privileged = ex.effective_flags().privileged;
     match crate::session::call_ctx(ex) {
         Some(ctx) if ctx.sess.user().no_users || privileged => {}
-        Some(_) => return Ok(Some("сеанс с пользователями".to_string())),
-        None => return Ok(Some("вне вызова".to_string())),
+        Some(_) => return Ok(Err("сеанс с пользователями".to_string())),
+        None => return Ok(Err("вне вызова".to_string())),
     }
     if let Some(why) = extension(app, obj) {
-        return Ok(Some(why));
+        return Ok(Err(why));
     }
+    let standard = Ok(Ok((search.to_string(), pick, Vec::new())));
     let Some(module) = app
         .modules()
         .of_object(obj, md_model::ModuleKind::ManagerModule)
     else {
-        return Ok(None);
+        return standard;
     };
     let compiled = app
         .modules()
         .compiled_or_fatal(module, ex.lang())
         .map_err(CallError::Exc)?;
-    Ok([HANDLER, HANDLER_EN]
+    let Some(name) = [HANDLER, HANDLER_EN]
         .iter()
-        .any(|n| compiled.method(n).is_some())
-        .then(|| format!("{HANDLER} модуля менеджера")))
+        .find_map(|n| compiled.method(n).map(|(_, m)| m.name.name.to_string()))
+    else {
+        return standard;
+    };
+    let params = ex.construct_by_name("Структура", &mut [])?;
+    let filter = ex.construct_by_name("Структура", &mut [])?;
+    let put = |ex: &mut Execution, key: &str, v: Value| {
+        ex.call_method(
+            &params,
+            "Вставить",
+            &mut [Arg::Val(Value::from(key)), Arg::Val(v)],
+            false,
+        )
+        .map(|_| ())
+    };
+    put(ex, "СтрокаПоиска", Value::from(search))?;
+    put(ex, "Отбор", filter)?;
+    if app.model().obj(obj).behavior.hierarchical {
+        let v = match pick {
+            Pick::Folders => "Группы",
+            Pick::Items => "Элементы",
+            Pick::FoldersAndItems => "ГруппыИЭлементы",
+        };
+        let e = bsl_stdlib::api::system_enum_value("ИспользованиеГруппИЭлементов", v)
+            .unwrap_or(Value::Undefined);
+        put(ex, "ВыборГруппИЭлементов", e)?;
+    }
+    let inst = app.instance_in_call(ex, module).map_err(CallError::Exc)?;
+    let data = Place::temp(Value::Undefined);
+    let keep_standard = Place::temp(Value::Bool(true));
+    let mut call_args = [
+        Arg::Place(data),
+        Arg::Val(params.clone()),
+        Arg::Place(keep_standard.clone()),
+    ];
+    ex.call(&inst, &name, &mut call_args)
+        .map_err(CallError::Exc)?;
+    if matches!(keep_standard.temp_value(), Some(Value::Bool(false))) {
+        return Ok(Err(format!(
+            "{HANDLER}: свой список ДанныеВыбора в поле формы"
+        )));
+    }
+    let (text, pick, filter) = params_of(app, obj, &params)?;
+    match text {
+        Some(text) => Ok(Ok((text, pick, filter))),
+        None => Ok(Err(format!("{HANDLER}: без строки поиска"))),
+    }
 }
 
 pub(crate) fn standard(
@@ -106,6 +155,30 @@ pub(crate) fn standard(
     obj: ObjId,
     params: &Value,
 ) -> CallResult<Value> {
+    let (text, pick, filter) = params_of(app, obj, params)?;
+    let Some(text) = text else {
+        return Err(refusal(app, obj, "стандартная обработка без строки поиска").into());
+    };
+    let hits = by_string(ex, app, obj, &text, pick, &filter, 10)?;
+    let list = ex.construct_by_name("СписокЗначений", &mut [])?;
+    for h in hits {
+        let shown = formatted(ex, &h.markup)?;
+        ex.call_method(
+            &list,
+            "Добавить",
+            &mut [Arg::Val(h.value), Arg::Val(shown)],
+            false,
+        )?;
+    }
+    Ok(list)
+}
+
+#[allow(clippy::type_complexity)]
+fn params_of(
+    app: &Application,
+    obj: ObjId,
+    params: &Value,
+) -> CallResult<(Option<String>, Pick, Vec<(String, Value)>)> {
     let fields =
         bsl_stdlib::structure_fields(params).ok_or_else(|| crate::meta::type_mismatch(1))?;
     let mut text = None;
@@ -174,21 +247,7 @@ pub(crate) fn standard(
             }
         }
     }
-    let Some(text) = text else {
-        return Err(refusal(app, obj, "стандартная обработка без строки поиска").into());
-    };
-    let hits = by_string(ex, app, obj, &text, pick, &filter, 10)?;
-    let list = ex.construct_by_name("СписокЗначений", &mut [])?;
-    for h in hits {
-        let shown = formatted(ex, &h.markup)?;
-        ex.call_method(
-            &list,
-            "Добавить",
-            &mut [Arg::Val(h.value), Arg::Val(shown)],
-            false,
-        )?;
-    }
-    Ok(list)
+    Ok((text, pick, filter))
 }
 
 fn extension(app: &Application, obj: ObjId) -> Option<String> {

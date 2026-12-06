@@ -1277,6 +1277,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sheet-doc",
  "yellowcode-core",
 ]
 
@@ -2945,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.43"
+version = "0.1.0-alpha.44"
 dependencies = [
  "cf-fixtures",
  "dunce",

@@ -143,6 +143,16 @@ impl<'a> Plan<'a> {
     }
 }
 
+pub(crate) fn node_type_observed(f: &crate::model::FieldDef) -> bool {
+    !f.types.atoms.is_empty()
+        && f.types.atoms.iter().all(|a| {
+            matches!(
+                a,
+                crate::model::TypeAtom::Number | crate::model::TypeAtom::Bool
+            )
+        })
+}
+
 fn node_refusal(app: &Application, inst: &ObjectInstance) -> Option<&'static str> {
     let model = app.model();
     let def = model.obj(inst.obj);
@@ -165,11 +175,16 @@ fn node_refusal(app: &Application, inst: &ObjectInstance) -> Option<&'static str
         return Some("план обмена с историей данных");
     }
     let own = def.fields.iter().any(|f| f.std.is_none()) || !def.tabular.is_empty();
+    let observed = def
+        .fields
+        .iter()
+        .filter(|f| f.std.is_none())
+        .all(node_type_observed);
     let (is_new, section_changed) = {
         let st = inst.state.borrow();
         (st.is_new, st.tabular.iter().any(|t| t.touched()))
     };
-    if own && (is_new || section_changed) {
+    if own && ((is_new && !observed) || section_changed) {
         return Some("план обмена со своими реквизитами или табличными частями");
     }
     let this_node = def

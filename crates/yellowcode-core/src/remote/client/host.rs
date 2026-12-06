@@ -20,6 +20,68 @@ use super::names::{ClientNames, CommonModule};
 use super::values::{arg_value, from_vm, raw_to_vm, to_vm};
 use super::{Shared, flush_messages, host_data, stop};
 
+fn command_method(
+    ex: &mut Execution,
+    bridge: &super::Shared,
+    id: &str,
+    name: &str,
+    args: &mut [Arg],
+    params: &[Value],
+) -> Result<VmValue, Exception> {
+    let ty = ClientHost::server_type(ex);
+    let r = bridge
+        .borrow_mut()
+        .session
+        .command_module_call(id, name, params);
+    let event = |ret: Option<Value>, failed: Option<String>| ClientEvent::Module {
+        module: id.to_string(),
+        method: name.to_string(),
+        ret,
+        failed,
+    };
+    match r {
+        Ok((values, messages)) => {
+            {
+                let mut b = bridge.borrow_mut();
+                b.events.push(event(values.ret.clone(), None));
+                b.events
+                    .extend(messages.into_iter().map(|m| ClientEvent::Output {
+                        kind: "Сообщить".to_string(),
+                        text: m.text,
+                    }));
+            }
+            for (i, (a, v)) in args.iter().zip(&values.params).enumerate() {
+                if values.not_returned.contains(&i) {
+                    continue;
+                }
+                if let Arg::Place(p) = a {
+                    p.clone().set(ex, to_vm(ex, v, ty))?;
+                }
+            }
+            if let Some(raw) = &values.raw_ret {
+                return Ok(raw_to_vm(ex, raw, ty));
+            }
+            Ok(values
+                .ret
+                .as_ref()
+                .map_or(VmValue::Undefined, |v| to_vm(ex, v, ty)))
+        }
+        Err(SessionError::Sent { error, .. }) => Err(stop(ex, &format!("{name}: {error}"), true)),
+        Err(SessionError::Step { message, .. }) => {
+            bridge
+                .borrow_mut()
+                .events
+                .push(event(None, Some(message.clone())));
+            Err(ex.error(HostError::text(&message, &message)))
+        }
+        Err(e) => Err(stop(
+            ex,
+            &format!("{name}: refused before the call: {e}"),
+            false,
+        )),
+    }
+}
+
 pub(crate) struct ClientHost {
     names: ClientNames,
     clients: Vec<CommonModule>,
@@ -219,6 +281,10 @@ impl AppHost for ClientHost {
         let Some(bridge) = Self::bridge(ex) else {
             return Err(stop(ex, "the client code runs without its session", false));
         };
+        let command = bridge.borrow().command_id.clone();
+        if let Some(id) = command {
+            return command_method(ex, &bridge, &id, name, args, &params);
+        }
         let k = inst
             .and_then(|i| {
                 host_data(ex)?
@@ -249,7 +315,13 @@ impl AppHost for ClientHost {
                 Some((session, run, pending)) => {
                     let mut change = super::pending_change(pending, method.place);
                     change.set.extend(planners);
-                    let r = session.form_method_call(run, &change, &method, &params, command, true);
+                    let lock = run.view().modified
+                        && run.main_reference().is_some_and(|r| !r.is_empty())
+                        && !super::form_locked(run);
+                    let locked = if lock { session.form_lock(run) } else { Ok(()) };
+                    let r = locked.and_then(|()| {
+                        session.form_method_call(run, &change, &method, &params, command, true)
+                    });
                     if r.is_ok() && method.place == MethodPlace::Server {
                         pending.clear();
                     }
@@ -287,7 +359,16 @@ impl AppHost for ClientHost {
             }
             Ok(CallOutcome::Done { ret, .. }) => Ok(match ret {
                 Some(Cell::Value(v)) => to_vm(ex, &v, ty),
-                Some(Cell::Raw(_)) => super::values::server_value(ty, None, "значение"),
+                Some(Cell::Raw(raw)) => {
+                    let read = bridge.borrow().run_at(k).and_then(|r| r.raw_value(&raw));
+                    match read {
+                        Some(
+                            r @ (onec_client::RawValue::Structure { .. }
+                            | onec_client::RawValue::Array { .. }),
+                        ) => raw_to_vm(ex, &r, ty),
+                        _ => super::values::server_value(ty, None, "значение"),
+                    }
+                }
                 None => VmValue::Undefined,
             }),
             Ok(CallOutcome::Failed { text, causes, .. }) => {

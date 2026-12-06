@@ -250,6 +250,36 @@ pub(crate) fn data_event(
     Ok(())
 }
 
+pub(crate) fn job_written(
+    ex: &mut Execution,
+    app: &Application,
+    md: crate::model::Uuid16,
+    name: &str,
+    is_new: bool,
+    description: &str,
+) -> CallResult<()> {
+    let metadata = evlog::Meta::One(evlog::MetaRef {
+        uuid: md,
+        name: format!("ScheduledJob.{name}"),
+    });
+    let node = crate::event_log_read::data_node(app, &Value::from(description))?;
+    let token = crate::txn::CallTxn::of_call(ex).and_then(|t| t.log_token());
+    let event = if is_new {
+        "_$Data$_.New"
+    } else {
+        "_$Data$_.Update"
+    };
+    let e = new_event(app, ex, evlog::Level::Information, event.to_string())?;
+    app.event_sink().write(evlog::Event {
+        metadata,
+        data: node,
+        data_presentation: format!("{name}:{description}"),
+        txn: token,
+        ..e
+    });
+    Ok(())
+}
+
 pub(crate) fn object_written(
     ex: &mut Execution,
     app: &Application,

@@ -2,11 +2,13 @@ use onec_client::{FormTarget, FormView, Session, SessionError};
 
 use super::client::{
     ClientOptions, ClientState, Coverage, Live, StartMode, change_live, close_live,
-    command_link_live, command_live, document_complete_live, html_click_live, list_choose_live,
-    mark_now_live, open_live, page_live, planner_live, reread_live, row_live, set_mark_live,
-    start_choice_live, start_live, write_live,
+    command_link_live, command_live, document_complete_live, global_search_live, html_click_live,
+    list_choose_live, mark_now_live, notify_live, object_command_live, open_live, page_live,
+    planner_live, reread_live, row_live, set_mark_live, start_choice_live, start_live, write_live,
 };
+use super::client::{CloseNotify, CloseResult, NotifyCall, NotifyExtra};
 pub use super::client::{FieldChange, FormOwner, ListChosen, RowAction};
+use super::client::{create_value_live, write_choice_live};
 
 pub struct Opened {
     pub index: usize,
@@ -25,6 +27,9 @@ pub struct LiveForms {
     closed: Vec<usize>,
     for_choice: Vec<usize>,
     deferred: Vec<onec_client::FormRun>,
+    close_notify: Vec<(usize, usize, CloseNotify)>,
+    created: Vec<usize>,
+    selecting: bool,
 }
 
 impl LiveForms {
@@ -57,6 +62,9 @@ impl LiveForms {
             closed: Vec::new(),
             for_choice: Vec::new(),
             deferred: Vec::new(),
+            close_notify: Vec::new(),
+            created: Vec::new(),
+            selecting: false,
         }
     }
 
@@ -149,6 +157,23 @@ impl LiveForms {
         Ok(opened)
     }
 
+    pub fn nav(&mut self, k: usize, title: &str) -> Result<Opened, String> {
+        let (target, params) = {
+            let run = &self
+                .forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| format!("no opened form {k}"))?
+                .run;
+            let session = self
+                .session
+                .as_mut()
+                .ok_or("the session of the client is lost")?;
+            super::nav::nav_target(session, run, title)?
+        };
+        self.open_with(&target, &params).map_err(|e| e.to_string())
+    }
+
     fn with_live(
         &mut self,
         k: usize,
@@ -181,20 +206,136 @@ impl LiveForms {
             connection: self.opts.connection.clone(),
             documents: false,
         };
+        let owner = match self.owner(k) {
+            FormOwner::Form(n) => self.forms.get(n).and_then(Option::as_ref).map(|l| {
+                let exports = self
+                    .state
+                    .form_exports
+                    .get(l.run.instance_id())
+                    .cloned()
+                    .unwrap_or_default();
+                (n, exports)
+            }),
+            _ => None,
+        };
         let mut state = std::mem::take(&mut self.state);
         state.keep_opened = true;
         state.closed_by_code = false;
+        state.run_owner = owner.as_ref().map(|(_, e)| e.clone());
         let r = self.with_live(k, |s, l| command_live(s, l, name, &opts, &mut state));
         state.keep_opened = false;
+        state.run_owner = None;
         let closed_by_code = std::mem::take(&mut state.closed_by_code);
+        let calls = std::mem::take(&mut state.owner_calls);
         self.adopt(&mut state, &opts, Some(k));
         self.state = state;
+        if let Some((n, _)) = owner {
+            self.run_owner_calls(n, calls, &opts)?;
+        }
         r?;
         let r = self.deliver_choice(k);
+        let result = std::mem::take(&mut self.state.closed_result);
         if closed_by_code {
             self.closed_by_code(k);
+            r?;
+            return self.notify_closed(k, result, true);
         }
         r
+    }
+
+    fn notify_closed(
+        &mut self,
+        k: usize,
+        result: CloseResult,
+        deferred: bool,
+    ) -> Result<(), String> {
+        let Some(at) = self.close_notify.iter().position(|(f, _, _)| *f == k) else {
+            return Ok(());
+        };
+        let (_, owner, notify) = self.close_notify.remove(at);
+        if self.forms.get(owner).and_then(Option::as_ref).is_none() {
+            return Ok(());
+        }
+        let mut held = None;
+        let context = match notify.extra {
+            NotifyExtra::Value(_) => None,
+            NotifyExtra::Form if deferred => self.deferred.pop(),
+            NotifyExtra::Form => self.forms.get_mut(k).and_then(Option::take).map(|l| {
+                let Live {
+                    run,
+                    pending,
+                    shown,
+                    failed,
+                    modified,
+                } = l;
+                held = Some((pending, shown, failed, modified));
+                run
+            }),
+        };
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let call = NotifyCall {
+            notify,
+            result,
+            args: None,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        state.notify_context = context;
+        let r = self.with_live(owner, |s, l| notify_live(s, l, &call, &opts, &mut state));
+        let back = state.notify_context.take();
+        self.adopt(&mut state, &opts, Some(owner));
+        self.state = state;
+        match (deferred, back) {
+            (true, Some(run)) => self.deferred.push(run),
+            (false, Some(run)) => {
+                if let (Some((pending, shown, failed, modified)), Some(slot)) =
+                    (held, self.forms.get_mut(k))
+                {
+                    *slot = Some(Live {
+                        run,
+                        pending,
+                        shown,
+                        failed,
+                        modified,
+                    });
+                }
+            }
+            _ => {}
+        }
+        r
+    }
+
+    fn run_owner_calls(
+        &mut self,
+        n: usize,
+        calls: Vec<(String, Vec<onec_client::Value>)>,
+        opts: &ClientOptions,
+    ) -> Result<(), String> {
+        for (procedure, args) in calls {
+            let call = NotifyCall {
+                notify: CloseNotify {
+                    procedure,
+                    extra: NotifyExtra::Value(onec_client::Value::Undefined),
+                },
+                result: CloseResult::Undefined,
+                args: Some(args),
+            };
+            let mut state = std::mem::take(&mut self.state);
+            let r = self.with_live(n, |s, l| notify_live(s, l, &call, opts, &mut state));
+            self.adopt(&mut state, opts, Some(n));
+            self.state = state;
+            r?;
+        }
+        Ok(())
     }
 
     fn closed_by_code(&mut self, k: usize) {
@@ -212,6 +353,20 @@ impl LiveForms {
             .get_mut(k)
             .and_then(Option::as_mut)
             .map(|l| &mut l.run)
+            && let Some(shown) = run.clicked_pages(item)
+        {
+            for (group, page) in shown.pages {
+                run.current_mut().set_page(group, page);
+            }
+            if let Some(group) = shown.current {
+                run.current_mut().item = Some(group);
+            }
+        }
+        if let Some(run) = self
+            .forms
+            .get_mut(k)
+            .and_then(Option::as_mut)
+            .map(|l| &mut l.run)
             && let Some(id) = run.clicked_current(item)
         {
             run.current_mut().item = Some(id);
@@ -219,7 +374,7 @@ impl LiveForms {
         self.command(k, name)
     }
 
-    pub fn start_choice(&mut self, k: usize, item: &str) -> Result<Opened, String> {
+    pub fn start_choice(&mut self, k: usize, item: &str) -> Result<Option<Opened>, String> {
         let opts = ClientOptions {
             answers: self.opts.answers.clone(),
             in_form: Vec::new(),
@@ -245,7 +400,9 @@ impl LiveForms {
         });
         self.state = state;
         r?;
-        let (id, live) = opened.ok_or("the choice form was not opened")?;
+        let Some((id, live)) = opened.ok_or("the start of the choice gave nothing")? else {
+            return Ok(None);
+        };
         let o = Opened {
             index: self.forms.len(),
             shown: live.shown,
@@ -253,7 +410,62 @@ impl LiveForms {
         };
         self.forms.push(Some(live));
         self.owners.push(FormOwner::Item { form: k, item: id });
+        Ok(Some(o))
+    }
+
+    pub fn create_value(&mut self, k: usize, item: &str, text: &str) -> Result<Opened, String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let mut opened = None;
+        let r = self.with_live(k, |s, l| {
+            let (s, l, r) = create_value_live(s, l, item, text, &opts, &mut state);
+            match r {
+                Ok(x) => {
+                    opened = Some(x);
+                    (s, l, Ok(()))
+                }
+                Err(e) => (s, l, Err(e)),
+            }
+        });
+        self.state = state;
+        r?;
+        let (id, live) = opened.ok_or("the form of a new object was not opened")?;
+        let o = Opened {
+            index: self.forms.len(),
+            shown: live.shown,
+            failed: live.failed.clone(),
+        };
+        self.forms.push(Some(live));
+        self.owners.push(FormOwner::Item { form: k, item: id });
+        self.created.push(o.index);
         Ok(o)
+    }
+
+    pub fn is_created(&self, k: usize) -> bool {
+        self.created.contains(&k)
+    }
+
+    pub fn write_created(&mut self, k: usize) -> Result<(), String> {
+        self.with_live(k, write_choice_live)?;
+        let written = self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .and_then(|l| l.run.main_reference())
+            .filter(|r| !r.is_empty())
+            .ok_or("the written object of the form has no reference")?;
+        self.state.chosen = Some(onec_client::Value::Ref(written));
+        self.deliver_choice(k)
     }
 
     fn deliver_choice(&mut self, k: usize) -> Result<(), String> {
@@ -280,6 +492,10 @@ impl LiveForms {
         self.close(k);
         self.closed.push(k);
         r
+    }
+
+    pub fn short_title(&self) -> &str {
+        &self.state.short_title
     }
 
     pub fn take_closed(&mut self) -> Vec<usize> {
@@ -344,10 +560,95 @@ impl LiveForms {
         r
     }
 
+    pub fn object_command_of(&self, k: usize, item: &str) -> Option<String> {
+        let run = &self.forms.get(k)?.as_ref()?.run;
+        let it = run.find_item(item).filter(|i| i.tag == "button")?;
+        it.command.clone().filter(|c| c.starts_with("0:"))
+    }
+
+    pub fn object_command(&mut self, k: usize, item: &str, id: &str) -> Result<(), String> {
+        let param = {
+            let run = &self
+                .forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| format!("no opened form {k}"))?
+                .run;
+            let path = run
+                .find_item(item)
+                .and_then(|i| i.data_path.clone())
+                .unwrap_or_default();
+            if path != "ОБЪЕКТ.REF" {
+                return Err(format!(
+                    "the parameter {path} of the command of {item}: not implemented (not observed)"
+                ));
+            }
+            let reference = run
+                .main_reference()
+                .ok_or("the form has no reference of its object")?;
+            onec_client::Value::Array(onec_client::value::Array::new(vec![
+                onec_client::Value::Ref(reference),
+            ]))
+        };
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        state.keep_opened = true;
+        let r = self.with_live(k, |s, l| {
+            object_command_live(s, l, id, param, &opts, &mut state)
+        });
+        state.keep_opened = false;
+        self.adopt(&mut state, &opts, Some(k));
+        self.state = state;
+        r
+    }
+
+    pub fn global_search(&mut self, text: &str) -> Result<(), String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        state.keep_opened = true;
+        let session = match self.take() {
+            Ok(s) => s,
+            Err(e) => {
+                self.state = state;
+                return Err(e.to_string());
+            }
+        };
+        let (session, r) = global_search_live(session, text, &opts, &mut state);
+        self.session = Some(session);
+        state.keep_opened = false;
+        self.adopt(&mut state, &opts, None);
+        self.state = state;
+        r
+    }
+
     fn adopt(&mut self, state: &mut ClientState, opts: &ClientOptions, run: Option<usize>) {
         let base = self.forms.len();
         let owners = std::mem::take(&mut state.kept_owners);
+        let notifies = std::mem::take(&mut state.kept_notify);
         for (m, live) in std::mem::take(&mut state.kept).into_iter().enumerate() {
+            if let (Some(Some(n)), Some(r)) = (notifies.get(m), run) {
+                self.close_notify.push((self.forms.len(), r, n.clone()));
+            }
             let owner = match owners.get(m).copied().unwrap_or(FormOwner::Other) {
                 FormOwner::Run => run.map_or(FormOwner::Other, FormOwner::Form),
                 FormOwner::Kept(p) => FormOwner::Form(base + p),
@@ -375,12 +676,35 @@ impl LiveForms {
         self.owners.get(k).copied().unwrap_or_default()
     }
 
+    pub fn set_owner(&mut self, k: usize, owner: FormOwner) {
+        if let Some(o) = self.owners.get_mut(k) {
+            *o = owner;
+        }
+    }
+
     pub fn take_adopted(&mut self) -> Vec<Opened> {
         std::mem::take(&mut self.adopted)
     }
 
+    pub fn select(
+        &mut self,
+        k: usize,
+        item: &str,
+        value: onec_client::Value,
+    ) -> Result<(), String> {
+        self.selecting = true;
+        let r = self.change(k, item, &FieldChange::Value(value));
+        self.selecting = false;
+        r
+    }
+
     pub fn change(&mut self, k: usize, item: &str, change: &FieldChange) -> Result<(), String> {
-        if matches!(change, FieldChange::Toggle | FieldChange::Text(_))
+        let radio = std::mem::take(&mut self.selecting);
+        if (radio
+            || matches!(
+                change,
+                FieldChange::Toggle | FieldChange::Text(_) | FieldChange::Clear
+            ))
             && let Some(run) = self
                 .forms
                 .get_mut(k)
@@ -388,20 +712,6 @@ impl LiveForms {
                 .map(|l| &mut l.run)
             && let Some((id, pages)) = run.changed_current(item)
         {
-            for (group, page) in &pages {
-                if run.current().page(*group) == Some(page.as_str()) {
-                    continue;
-                }
-                let name = run.item(*group).map(|g| g.name.clone()).unwrap_or_default();
-                if run.view().handlers.iter().any(|h| {
-                    h.item.as_deref() == Some(name.as_str())
-                        && h.event_en == Some("OnCurrentPageChange")
-                }) {
-                    return Err(format!(
-                        "the change of {item} shows the page {page} of {name}, which has ПриСменеСтраницы (not implemented)"
-                    ));
-                }
-            }
             if let FieldChange::Text(text) = change
                 && let Some(path) = run.find_item(item).and_then(|i| i.data_path.clone())
                 && matches!(
@@ -526,7 +836,13 @@ impl LiveForms {
             documents: false,
         };
         let mut state = std::mem::take(&mut self.state);
+        let choose = action == RowAction::Choose;
+        state.keep_opened = choose;
         let r = self.with_live(k, |s, l| row_live(s, l, table, action, &opts, &mut state));
+        state.keep_opened = false;
+        if choose {
+            self.adopt(&mut state, &opts, Some(k));
+        }
         self.state = state;
         r
     }
@@ -546,12 +862,15 @@ impl LiveForms {
             documents: false,
         };
         let mut state = std::mem::take(&mut self.state);
+        state.choice_by_field = matches!(self.owner(k), FormOwner::Item { .. });
         let mut out = None;
         let r = self.with_live(k, |s, l| {
             list_choose_live(s, l, table, for_choice, &opts, &mut state, &mut out)
         });
+        state.choice_by_field = false;
         self.state = state;
         r?;
+        self.deliver_choice(k)?;
         Ok(out.unwrap_or(ListChosen::NotList))
     }
 
@@ -618,6 +937,9 @@ impl LiveForms {
         });
         self.state = state;
         r?;
+        if closed {
+            self.notify_closed(k, CloseResult::Undefined, false)?;
+        }
         Ok(closed)
     }
 

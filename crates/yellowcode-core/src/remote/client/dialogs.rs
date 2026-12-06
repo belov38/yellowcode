@@ -444,7 +444,45 @@ fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
     }
 }
 
+fn get_file(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+    const KIND: &str = "ПолучитьФайл";
+    let scenario = host_data(ex)
+        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
+    if !scenario {
+        return Err(super::ui::unsupported(ex, KIND));
+    }
+    if !matches!(arg(ex, args, 2)?, Value::Undefined | Value::Bool(true)) {
+        return Err(CallError::Exc(super::stop(
+            ex,
+            &format!(
+                "{KIND}: a file got without the dialog was not observed: not implemented on this client"
+            ),
+            false,
+        )));
+    }
+    let name = text(ex, args, 1)?;
+    journal_question(
+        ex,
+        KIND,
+        &format!("Открыть или сохранить файл?  {name}"),
+        String::new(),
+        "waits",
+        vec![
+            "Открыть".to_string(),
+            "Сохранить".to_string(),
+            "Отмена".to_string(),
+        ],
+        "Получить файл".to_string(),
+    );
+    Err(CallError::Exc(super::stop_with(
+        ex,
+        &format!("{KIND}: the code waits for the window «Получить файл»"),
+        super::StopKind::Waits,
+    )))
+}
+
 pub(super) fn register(reg: &mut Registry) {
+    add(reg, "ПолучитьФайл", Arc::new(|ex, args| get_file(ex, args)));
     reg.set_data(bsl_stdlib::collections::ValueListChoice(Arc::new(choose)));
     add(
         reg,

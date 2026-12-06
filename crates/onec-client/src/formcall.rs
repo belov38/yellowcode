@@ -35,8 +35,8 @@ pub use coll::{Coll, FragmentAsk};
 pub use event::EventPlan;
 pub use handlers::{EventHandler, HandlerPlace, ReportHint};
 pub use items::{
-    Current, CurrentView, FormItem, ItemEvent, ItemProp, ListRow, PropValue, TableCurrent,
-    TableView, command_bar_alone,
+    ChoiceParamLink, ClickedPages, Current, CurrentView, FormItem, ItemEvent, ItemProp, ListRow,
+    PropValue, RowCell, TableCurrent, TableView, command_bar_alone, first_input,
 };
 pub use layout::FormLayout;
 use state::{FormState, Kind, Place};
@@ -1284,6 +1284,7 @@ fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
     let ret = ret_of(root).or_else(|| ws_children(root, "prm").next().and_then(ret_of));
     let ret = ret.map(|n| match xml::typed_value(n, None) {
         Ok(v) => Cell::Value(v),
+        Err(_) if n.children().any(|c| c.is_element()) => Cell::Raw(raw_of(n)),
         Err(_) => Cell::Raw(n.text().unwrap_or("").to_string()),
     });
     Ok(Answer::Done { ret })
@@ -1959,6 +1960,10 @@ impl FormRun {
         self.opened.stored.iter().any(|s| s == id)
     }
 
+    pub fn has_client_module(&self) -> bool {
+        self.has_module
+    }
+
     pub fn client_module(&self) -> Option<&str> {
         self.client_text.as_deref()
     }
@@ -2305,6 +2310,129 @@ impl<R: RandomSource> Session<R> {
         let id = self.form_of_type(&type_id, 5)?;
         let req = report::choice_query_request(&id, current)?;
         self.form_open_request(from, &req)
+    }
+
+    pub fn form_open_choice_form(
+        &mut self,
+        from: &FormRun,
+        form: &str,
+        current: &crate::value::Ref,
+        extra: &[(String, Value)],
+    ) -> Result<Opening, SessionError> {
+        let req =
+            report::choice_query_request_with(&format!("urn:form:md:0:{form}"), current, extra)?;
+        self.form_open_request(from, &req)
+    }
+
+    pub fn form_open_create(
+        &mut self,
+        from: &FormRun,
+        current: &crate::value::Ref,
+        text: &str,
+    ) -> Result<Opening, SessionError> {
+        let ty = current.type_name();
+        let local = ty.local();
+        let Some(name) = local.strip_prefix("CatalogRef.") else {
+            return Err(FormError::Refused(format!(
+                "the form of a new object of the type {local} (not observed)"
+            ))
+            .into());
+        };
+        let types = self.session_types("the type of the form of a new object")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        let id = self.form_of_type(&type_id, 0)?;
+        let req = report::create_query_request(&id, text);
+        self.form_open_request(from, &req)
+    }
+
+    pub fn form_write_choice_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+    ) -> Result<usize, SessionError> {
+        let method = ServerMethod {
+            name: "controller::write".into(),
+            function: true,
+            params: 3,
+            required: 3,
+            place: MethodPlace::Server,
+        };
+        let shown = [
+            Value::Structure(crate::value::Structure::new()),
+            Value::Bool(true),
+            Value::String(String::new()),
+        ];
+        let raw = "<m:param xsi:type=\"v8:Structure\"/><m:param xsi:type=\"xs:boolean\">true</m:param>\
+                   <m:param xsi:type=\"xs:string\"/>";
+        self.call_with(run, change, &method, &shown, Some(raw), None, false)
+    }
+
+    pub fn form_open_value(
+        &mut self,
+        from: &FormRun,
+        value: &crate::value::Ref,
+    ) -> Result<Opening, SessionError> {
+        let ty = value.type_name();
+        let local = ty.local();
+        let Some(name) = local.strip_prefix("CatalogRef.") else {
+            return Err(FormError::Refused(format!(
+                "ПоказатьЗначение of a value of the type {local} (not observed)"
+            ))
+            .into());
+        };
+        let body = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" \
+             xmlns:d1p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+             xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"d1p1:{}\">{}</request>",
+            xml::escape_attr(local),
+            value.uuid()
+        );
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step(
+            "misc/hierarchy",
+            "POST",
+            "/e1cib/misc/hierarchy",
+            &h,
+            &body::zstd_compress(body.as_bytes()),
+            &[200],
+        )?;
+        let answer = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&answer);
+        let doc = Document::parse(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| SessionError::Protocol(format!("misc/hierarchy: {e}")))?;
+        if doc.root_element().text().map(str::trim) != Some("0") {
+            return Err(FormError::Refused(format!(
+                "ПоказатьЗначение of a group of {local} (not observed)"
+            ))
+            .into());
+        }
+        let types = self.session_types("the type of the object form")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        let id = self.form_of_type(&type_id, 0)?;
+        let req = crate::object::open_request_with(
+            &id,
+            None,
+            None,
+            &[
+                ("Ключ".into(), Value::Ref(value.clone())),
+                ("ЭтоГруппа".into(), Value::Bool(false)),
+            ],
+        )
+        .map_err(|e| SessionError::Protocol(format!("logForm?cmd=query: {e}")))?;
+        self.form_open_request(from, req.as_bytes())
     }
 
     fn form_open_request(&mut self, from: &FormRun, req: &[u8]) -> Result<Opening, SessionError> {

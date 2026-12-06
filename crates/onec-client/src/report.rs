@@ -330,21 +330,81 @@ pub fn query_request_values(key: &str, params: &[(String, Value)]) -> Result<Vec
 }
 
 pub fn choice_query_request(id: &str, current: &crate::value::Ref) -> Result<Vec<u8>, ReportError> {
+    choice_query_request_with(id, current, &[])
+}
+
+pub fn choice_query_request_with(
+    id: &str,
+    current: &crate::value::Ref,
+    extra: &[(String, Value)],
+) -> Result<Vec<u8>, ReportError> {
+    let mut prms: Vec<(String, String)> = vec![
+        (
+            "ВыборГруппИЭлементов".into(),
+            "<val xsi:type=\"ent:FoldersAndItemsUse\">Items</val>".into(),
+        ),
+        (
+            "ЗакрыватьПриЗакрытииВладельца".into(),
+            "<val xsi:type=\"xs:boolean\">true</val>".into(),
+        ),
+        (
+            "РазрешитьВыборКорня".into(),
+            "<val xsi:type=\"xs:boolean\">false</val>".into(),
+        ),
+        (
+            "РежимВыбора".into(),
+            "<val xsi:type=\"xs:boolean\">true</val>".into(),
+        ),
+        (
+            "ТекущаяСтрока".into(),
+            xml::value_element("val", &Value::Ref(current.clone()))?,
+        ),
+    ];
+    for (name, value) in extra {
+        if prms.iter().any(|(n, _)| n == name) {
+            return Err(ReportError::Attribute {
+                name: name.clone(),
+                error: "a parameter of the choice form given twice".to_string(),
+            });
+        }
+        prms.push((name.clone(), xml::value_element("val", value)?));
+    }
+    prms.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut body = String::new();
+    for (name, val) in &prms {
+        body.push_str(&format!(
+            "<prm><name>{}</name>{val}</prm>",
+            xml::escape_text(name)
+        ));
+    }
     Ok(format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
          xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" \
          xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
-         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><id>{}</id><prms>\
-         <prm><name>ВыборГруппИЭлементов</name><val xsi:type=\"ent:FoldersAndItemsUse\">Items</val></prm>\
-         <prm><name>ЗакрыватьПриЗакрытииВладельца</name><val xsi:type=\"xs:boolean\">true</val></prm>\
-         <prm><name>РазрешитьВыборКорня</name><val xsi:type=\"xs:boolean\">false</val></prm>\
-         <prm><name>РежимВыбора</name><val xsi:type=\"xs:boolean\">true</val></prm>\
-         <prm><name>ТекущаяСтрока</name>{}</prm></prms><mw>0</mw><mh>0</mh><pres>false</pres><trdata>false</trdata>\
-         </request>",
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><id>{}</id><prms>{body}</prms><mw>0</mw><mh>0</mh>\
+         <pres>false</pres><trdata>false</trdata></request>",
         xml::escape_text(id),
-        xml::value_element("val", &Value::Ref(current.clone()))?
     )
     .into_bytes())
+}
+
+pub fn create_query_request(id: &str, text: &str) -> Vec<u8> {
+    format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:ent=\"http://v8.1c.ru/8.1/data/enterprise\" \
+         xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><id>{}</id><prms>\
+         <prm><name>ВыборДобавлением</name><val xsi:type=\"xs:boolean\">false</val></prm>\
+         <prm><name>ЗначенияЗаполнения</name><val xsi:type=\"v8:Structure\"/></prm>\
+         <prm><name>ПараметрыВыбора</name><val xsi:type=\"v8:Structure\"/></prm>\
+         <prm><name>РежимВыбора</name><val xsi:type=\"xs:boolean\">true</val></prm>\
+         <prm><name>ТекстЗаполнения</name><val xsi:type=\"xs:string\">{}</val></prm>\
+         <prm><name>ЭтоГруппа</name><val xsi:type=\"xs:boolean\">false</val></prm></prms>\
+         <mw>0</mw><mh>0</mh><pres>false</pres><trdata>false</trdata></request>",
+        xml::escape_text(id),
+        xml::escape_text(text)
+    )
+    .into_bytes()
 }
 
 pub fn read_added_attributes(body: &[u8], count: usize) -> Result<Vec<FormAttribute>, ReportError> {

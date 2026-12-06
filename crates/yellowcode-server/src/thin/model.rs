@@ -142,6 +142,13 @@ pub struct ServerModule {
     pub name: String,
 }
 
+pub struct Window {
+    pub sections: Vec<Section>,
+    pub pictures: Vec<Picture>,
+    pub pictures_xml: String,
+    pub cmi_xml: String,
+}
+
 pub struct Model {
     pub config_id: String,
     pub name: String,
@@ -153,17 +160,14 @@ pub struct Model {
     pub confver: String,
     pub confver_bytes: [u8; 16],
     pub types_hash: String,
-    pub types_xml: String,
+    pub types_xml: Result<String, Refusal>,
     pub defs_xml: String,
-    pub cmi_xml: String,
     pub clients: Vec<ClientModule>,
     pub servers: Vec<ServerModule>,
     pub ref_types: HashMap<String, String>,
-    pub sections: Vec<Section>,
-    pub hiding_options: Vec<(String, Vec<String>)>,
+    pub window: Result<Window, Refusal>,
+    pub hiding_options: Result<Vec<(String, Vec<String>)>, Refusal>,
     pub options: Vec<String>,
-    pub pictures: Vec<Picture>,
-    pub pictures_xml: String,
     pub interface: Interface,
     pub modality: u8,
     pub module_ids: HashMap<String, String>,
@@ -260,14 +264,6 @@ fn modality(c: &Configuration) -> Result<u8, Refusal> {
 
 impl Model {
     pub fn build(c: &Configuration, storage: &StorageMap) -> Result<Model, Refusal> {
-        for kind in UNSERVED {
-            if let Some(o) = c.of_kind(kind).next() {
-                return Err(Refusal(format!(
-                    "objects of the kind {kind:?} ({}) in the types and the main window of the thin client",
-                    o.name
-                )));
-            }
-        }
         if let Some(name) = data_separator(c) {
             return Err(Refusal(format!(
                 "the data separation (the common attribute {name}) in the event log of the thin client"
@@ -277,16 +273,6 @@ impl Model {
             return Err(Refusal("a script variant other than Russian".into()));
         }
         let interface = interface(c)?;
-        for (part, ci) in [
-            ("Ext/CommandInterface.xml", &c.parts.command_interface),
-            ("Ext/MainSectionCommandInterface.xml", &c.parts.main_section),
-        ] {
-            if ci.as_ref().is_some_and(|ci| !sections::empty_interface(ci)) {
-                return Err(Refusal(format!(
-                    "the command interface of the configuration ({part})"
-                )));
-            }
-        }
         let modality = modality(c)?;
         let config_id = c.id.to_string();
         let name = config_text(c, "Name").unwrap_or_default().to_owned();
@@ -296,27 +282,15 @@ impl Model {
             _ => None,
         }
         .unwrap_or_else(|| name.clone());
-        let types_xml = types_xml(c, storage)?;
-        let types_hash = hex(Sha256::digest(types_xml.as_bytes())
+        let compat = compat(c)?;
+        let types_xml = unserved(c).and_then(|()| types_xml(c, storage));
+        let types_hash = hex(Sha256::digest(answer_bytes(&types_xml))
             .get(..16)
             .unwrap_or_default());
         let (defs_xml, clients, servers) = modules(c, &config_id)?;
         let module_ids = server_module_ids(c, &config_id);
-        let sections = sections::sections(c, &lang)?;
-        let pictures = pictures::pictures(c)?;
-        for s in &sections {
-            if let Some(p) = &s.picture
-                && !pictures.iter().any(|x| &x.name == p)
-            {
-                return Err(Refusal(format!(
-                    "the picture {p} of the subsystem {}",
-                    s.name
-                )));
-            }
-        }
-        let pictures_xml = pictures::info_xml(&pictures);
-        let cmi_xml = cmi_xml(&config_id, &sections, interface);
-        let hiding_options = sections::hiding_options(c)?;
+        let window = unserved(c).and_then(|()| window(c, &config_id, &lang, interface));
+        let hiding_options = sections::hiding_options(c);
         let options = c
             .of_kind(MdKind::FunctionalOption)
             .map(|o| o.name.clone())
@@ -330,12 +304,13 @@ impl Model {
             }
         }
         let mut h = Sha256::new();
-        for part in [
-            types_xml.as_bytes(),
-            defs_xml.as_bytes(),
-            cmi_xml.as_bytes(),
-            pictures_xml.as_bytes(),
-        ] {
+        let (cmi, pictures_xml) = match &window {
+            Ok(w) => (Ok(w.cmi_xml.clone()), Ok(w.pictures_xml.clone())),
+            Err(r) => (Err(r.clone()), Err(r.clone())),
+        };
+        let defs = Ok(defs_xml.clone());
+        for part in [&types_xml, &defs, &cmi, &pictures_xml] {
+            let part = answer_bytes(part);
             h.update((part.len() as u64).to_le_bytes());
             h.update(part);
         }
@@ -343,15 +318,17 @@ impl Model {
             h.update((m.source.len() as u64).to_le_bytes());
             h.update(&m.source);
         }
-        for p in &pictures {
-            h.update((p.png.len() as u64).to_le_bytes());
-            h.update(&p.png);
+        if let Ok(w) = &window {
+            for p in &w.pictures {
+                h.update((p.png.len() as u64).to_le_bytes());
+                h.update(&p.png);
+            }
         }
         let forms = form_host::proto::session::forms_token(c);
         h.update((forms.len() as u64).to_le_bytes());
         h.update(forms.as_bytes());
         let nothing_hidden = std::collections::HashSet::new();
-        for section in &sections {
+        for section in window.iter().flat_map(|w| &w.sections) {
             let xml = section
                 .navigator_xml(&nothing_hidden)
                 .ok()
@@ -360,12 +337,17 @@ impl Model {
             h.update((xml.len() as u64).to_le_bytes());
             h.update(xml.as_bytes());
         }
-        for (name, objects) in &hiding_options {
-            h.update((name.len() as u64).to_le_bytes());
-            h.update(name.as_bytes());
-            for o in objects {
-                h.update(o.as_bytes());
+        match &hiding_options {
+            Ok(hiding) => {
+                for (name, objects) in hiding {
+                    h.update((name.len() as u64).to_le_bytes());
+                    h.update(name.as_bytes());
+                    for o in objects {
+                        h.update(o.as_bytes());
+                    }
+                }
             }
+            Err(r) => h.update(r.0.as_bytes()),
         }
         let mut confver_bytes = [0u8; 16];
         for (to, from) in confver_bytes.iter_mut().zip(h.finalize()) {
@@ -380,32 +362,46 @@ impl Model {
             vendor: config_text(c, "Vendor").unwrap_or_default().to_owned(),
             version: config_text(c, "Version").unwrap_or_default().to_owned(),
             presentation,
-            compat: compat(c)?,
+            compat,
             types_hash,
             types_xml,
             defs_xml,
-            cmi_xml,
             clients,
             servers,
             ref_types,
-            sections,
+            window,
             hiding_options,
             options,
-            pictures,
-            pictures_xml,
             interface,
             modality,
             module_ids,
         })
     }
 
+    pub fn refusals(&self) -> Vec<(&'static str, &Refusal)> {
+        [
+            ("types", self.types_xml.as_ref().err()),
+            ("cmi, pictureCollection", self.window.as_ref().err()),
+            ("functional options", self.hiding_options.as_ref().err()),
+        ]
+        .into_iter()
+        .filter_map(|(what, r)| r.map(|r| (what, r)))
+        .collect()
+    }
+
     pub fn section(&self, id: &str) -> Option<&Section> {
-        self.sections.iter().find(|s| s.id.eq_ignore_ascii_case(id))
+        self.window
+            .iter()
+            .flat_map(|w| &w.sections)
+            .find(|s| s.id.eq_ignore_ascii_case(id))
     }
 
     pub fn section_of_point(&self, point: &str) -> Option<&Section> {
         let name = point.strip_prefix("e1cib/navigationpoint/")?;
-        self.sections.iter().find(|s| fold(&s.name) == fold(name))
+        self.window
+            .iter()
+            .flat_map(|w| &w.sections)
+            .find(|s| fold(&s.name) == fold(name))
     }
 
     pub fn full_name(&self) -> String {
@@ -427,6 +423,63 @@ pub(crate) fn fold(name: &str) -> String {
             }
         })
         .collect()
+}
+
+fn answer_bytes(answer: &Result<String, Refusal>) -> &[u8] {
+    match answer {
+        Ok(text) => text.as_bytes(),
+        Err(r) => r.0.as_bytes(),
+    }
+}
+
+fn unserved(c: &Configuration) -> Result<(), Refusal> {
+    for kind in UNSERVED {
+        if let Some(o) = c.of_kind(kind).next() {
+            return Err(Refusal(format!(
+                "objects of the kind {kind:?} ({}) in the types and the main window of the thin client",
+                o.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn window(
+    c: &Configuration,
+    config_id: &str,
+    lang: &str,
+    interface: Interface,
+) -> Result<Window, Refusal> {
+    for (part, ci) in [
+        ("Ext/CommandInterface.xml", &c.parts.command_interface),
+        ("Ext/MainSectionCommandInterface.xml", &c.parts.main_section),
+    ] {
+        if ci.as_ref().is_some_and(|ci| !sections::empty_interface(ci)) {
+            return Err(Refusal(format!(
+                "the command interface of the configuration ({part})"
+            )));
+        }
+    }
+    let sections = sections::sections(c, lang)?;
+    let pictures = pictures::pictures(c)?;
+    for s in &sections {
+        if let Some(p) = &s.picture
+            && !pictures.iter().any(|x| &x.name == p)
+        {
+            return Err(Refusal(format!(
+                "the picture {p} of the subsystem {}",
+                s.name
+            )));
+        }
+    }
+    let pictures_xml = pictures::info_xml(&pictures);
+    let cmi_xml = cmi_xml(config_id, &sections, interface);
+    Ok(Window {
+        sections,
+        pictures,
+        pictures_xml,
+        cmi_xml,
+    })
 }
 
 fn languages(c: &Configuration) -> Result<(String, String), Refusal> {
@@ -835,14 +888,8 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
     for o in commons
         .iter()
-        .filter(|o| !client(o) && flag(o, "Server") && flag(o, "ServerCall"))
+        .filter(|o| !client(o) && flag(o, "Server") && flag(o, "ServerCall") && !flag(o, "Global"))
     {
-        if flag(o, "Global") || flag(o, "Privileged") {
-            return Err(Refusal(format!(
-                "the global or privileged server call module {}",
-                o.name
-            )));
-        }
         let source = o.module(ModuleKind::Module).map_or(&[][..], |m| &m.source);
         let id = id_of(o, source);
         r.push_str(&format!(

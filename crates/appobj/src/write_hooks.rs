@@ -85,6 +85,10 @@ pub(crate) fn assign_code(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<
     if ctx.document.is_some() {
         return crate::codes::assign_number(ex, ctx);
     }
+    if ctx.inst.app.model().obj(ctx.inst.obj).kind == crate::model::ObjKind::Task {
+        crate::codes::check_task_date(ex, ctx)?;
+        return crate::codes::assign_task_number(ex, ctx);
+    }
     let layout = crate::codes::Layout::of(&ctx.inst.app, ctx.inst.obj)?;
     crate::write_checks::check_predefined_name(ex, ctx, &layout)?;
     crate::codes::assign(ex, ctx)
@@ -97,6 +101,9 @@ pub(crate) fn check_write(ex: &mut Execution, ctx: &WriteCtx<'_>) -> CallResult<
     }
     if ctx.inst.app.model().obj(ctx.inst.obj).kind == crate::model::ObjKind::BusinessProcess {
         crate::write_checks::check_document_date(ex, ctx)?;
+    }
+    if ctx.inst.app.model().obj(ctx.inst.obj).kind == crate::model::ObjKind::Task {
+        crate::codes::check_unique_task_number(ex, ctx)?;
     }
     let layout = crate::codes::Layout::of(&ctx.inst.app, ctx.inst.obj)?;
     crate::codes::check_unique(ex, ctx)?;

@@ -65,8 +65,53 @@ impl Tables {
     }
 }
 
+pub(crate) struct Wire<'a> {
+    pub values: &'a dyn Fn(u32, u32) -> Option<(&'static str, String)>,
+}
+
 pub fn write(sheet: &Sheet, shown: Shown) -> String {
+    write_mode(sheet, shown, None)
+}
+
+fn wire_tables(sheet: &Sheet) -> Tables {
     let mut t = Tables::default();
+    for set in &sheet.columns {
+        if let Some(f) = &set.default {
+            t.format(f);
+        }
+        for f in set.items.values() {
+            t.format(f);
+        }
+    }
+    for row in sheet.rows.values() {
+        if let Some(f) = &row.fmt {
+            t.format(f);
+        }
+        for cell in row.cells.values() {
+            if let Some(f) = &cell.fmt {
+                t.format(f);
+            }
+        }
+    }
+    if let Some(f) = &sheet.default_format {
+        let d = t.format(f);
+        if d > 1 {
+            t.formats.swap(0, d - 1);
+        }
+    }
+    t
+}
+
+fn plain_empty(row: &crate::model::Row) -> bool {
+    row.cells.is_empty() && row.fmt.is_none() && row.columns_id.is_none()
+}
+
+pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> String {
+    let mut t = if wire.is_some() {
+        wire_tables(sheet)
+    } else {
+        Tables::default()
+    };
     let mut body = String::new();
     if let Some(l) = &sheet.languages {
         body.push_str(l);
@@ -96,7 +141,27 @@ pub fn write(sheet: &Sheet, shown: Shown) -> String {
         }
         body.push_str("</columns>");
     }
-    for (r, row) in &sheet.rows {
+    let rows: Vec<(&u32, &crate::model::Row)> = sheet.rows.iter().collect();
+    let mut k = 0;
+    while let Some(&(r, row)) = rows.get(k) {
+        k += 1;
+        if wire.is_some() && plain_empty(row) {
+            let mut to = *r;
+            while let Some((n, next)) = rows.get(k)
+                && **n == to + 1
+                && plain_empty(next)
+            {
+                to += 1;
+                k += 1;
+            }
+            if to > *r {
+                let _ = write!(
+                    body,
+                    "<rowsItem><index>{r}</index><indexTo>{to}</indexTo><row><empty>true</empty></row></rowsItem>"
+                );
+                continue;
+            }
+        }
         let _ = write!(body, "<rowsItem><index>{r}</index><row>");
         if let Some(id) = &row.columns_id {
             let _ = write!(body, "<columnsID>{}</columnsID>", esc(id));
@@ -119,9 +184,16 @@ pub fn write(sheet: &Sheet, shown: Shown) -> String {
             if let Some(f) = &cell.fmt {
                 let n = t.format(f);
                 let _ = write!(body, "<f>{n}</f>");
+            } else if wire.is_some() && cell.zero_format {
+                body.push_str("<f>0</f>");
             }
+            let value = wire.and_then(|w| (w.values)(*r, *c));
             let text = shown(*r, *c);
             match (&text, cell.text.as_slice()) {
+                _ if value.is_some() => {}
+                (None, [(l, content)]) if wire.is_some() && !l.is_empty() => {
+                    let _ = write!(body, "<t>{}</t>", esc(content));
+                }
                 (Some(s), _) if !s.is_empty() => {
                     let _ = write!(body, "<t>{}</t>", esc(s));
                 }
@@ -152,7 +224,9 @@ pub fn write(sheet: &Sheet, shown: Shown) -> String {
             if let Some(p) = &cell.picture_parameter {
                 let _ = write!(body, "<pictureParameter>{}</pictureParameter>", esc(p));
             }
-            if let Some(v) = &cell.raw_value {
+            if let Some((ty, v)) = &value {
+                let _ = write!(body, "<v xsi:type=\"{ty}\">{}</v>", esc(v));
+            } else if let Some(v) = &cell.raw_value {
                 body.push_str(v);
             }
             body.push_str("</c></c>");
@@ -167,7 +241,7 @@ pub fn write(sheet: &Sheet, shown: Shown) -> String {
         }
     };
     others("drawing", &mut body);
-    if sheet.template_mode {
+    if sheet.template_mode && wire.is_none() {
         body.push_str("<templateMode>true</templateMode>");
     }
     if let Some(f) = &sheet.default_format {

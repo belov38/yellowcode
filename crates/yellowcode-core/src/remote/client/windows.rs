@@ -34,6 +34,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ),
     ("Записать", "Write"),
     ("ВыбратьИзМенюАсинх", "ChooseFromMenuAsync"),
+    ("ОтобразитьИзменениеДанных", "RepresentDataChange"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -46,7 +47,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Модифицированность", "Modified"),
 ];
 
-const FIRST_PROPERTY: usize = 9;
+const FIRST_PROPERTY: usize = 10;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -90,6 +91,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         }
         "Записать" => (true, 0, 1),
         "ВыбратьИзМенюАсинх" => (true, 1, 2),
+        "ОтобразитьИзменениеДанных" => (false, 1, 2),
         _ => (false, 0, 0),
     };
     Some(MemberKind::Method {
@@ -337,6 +339,64 @@ fn open_form(ex: &mut Execution, args: &mut [Arg], how: Open) -> CallResult<VmVa
     }
 }
 
+fn show_value(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue> {
+    const WHAT: &str = "Глобальный контекст";
+    if !matches!(arg(ex, args, 0)?, VmValue::Undefined) {
+        return Err(super::refused(
+            ex,
+            WHAT,
+            "ПоказатьЗначение (описание оповещения о завершении)",
+        )
+        .into());
+    }
+    let v = arg(ex, args, 1)?;
+    let Ok(onec_client::Value::Ref(r)) = super::values::from_vm(ex, &v) else {
+        return Err(super::refused(ex, WHAT, "ПоказатьЗначение (значение не ссылка)").into());
+    };
+    super::flush_messages(ex);
+    let b = bridge(ex)?;
+    let opened = {
+        let mut bb = b.borrow_mut();
+        let bb = &mut *bb;
+        bb.session.form_open_value(&bb.run, &r)
+    };
+    let run = match opened {
+        Ok(Opening::Opened(run)) => *run,
+        Ok(Opening::Refused { text, .. })
+        | Err(onec_client::SessionError::Step { message: text, .. }) => {
+            return Err(CallError::Exc(ex.error(HostError::text(&text, &text))));
+        }
+        Err(onec_client::SessionError::Form(onec_client::FormError::Refused(t))) => {
+            return Err(super::refused(ex, WHAT, &format!("ПоказатьЗначение: {t}")).into());
+        }
+        Err(
+            e @ (onec_client::SessionError::Transport(_) | onec_client::SessionError::Native(_)),
+        ) => {
+            let t =
+                format!("ПоказатьЗначение: the form was asked and its answer is not known: {e}");
+            return Err(CallError::Exc(stop(ex, &t, true)));
+        }
+        Err(e) => {
+            let t = format!("ПоказатьЗначение: the form was not opened: {e}");
+            return Err(CallError::Exc(stop(ex, &t, false)));
+        }
+    };
+    let name = run.view().names.last().cloned().unwrap_or_default();
+    let k = instantiate(
+        ex,
+        &b,
+        run,
+        name,
+        VmValue::Undefined,
+        VmValue::Undefined,
+        VmValue::Undefined,
+        VmValue::Undefined,
+    )?;
+    journal(ex, "opened", k, None);
+    show(ex, k)?;
+    Ok(VmValue::Undefined)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the parts of the state of one form"
@@ -352,9 +412,13 @@ fn instantiate(
     on_close: VmValue,
 ) -> CallResult<usize> {
     let module = run.module_name().unwrap_or("Форма").to_string();
-    let text = run
-        .client_module()
-        .map(|t| super::with_server_methods(t, &run.view().methods));
+    let text = match run.client_module() {
+        Some(t) => Some(super::with_server_methods(t, &run.view().methods)),
+        None if !run.has_client_module() => {
+            Some(super::with_server_methods("", &run.view().methods))
+        }
+        None => None,
+    };
     let (exports, app_vars) = host_data(ex).map_or_else(Default::default, |d| {
         (d.code.exports.clone(), d.code.app_vars.clone())
     });
@@ -481,10 +545,12 @@ fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallRes
         )
         .into());
     }
+    let main_result = (k == 0).then(|| super::CloseResult::of(ex, &value));
     {
         let mut bb = b.borrow_mut();
         if k == 0 {
             bb.main_closed = true;
+            bb.main_result = main_result.unwrap_or_default();
         } else if let Some(f) = bb.ui.forms.get_mut(k - 1) {
             f.open = false;
             f.closed = true;
@@ -505,6 +571,33 @@ fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallRes
         super::queue::notify_now(ex, &n, value)?;
     }
     Ok(true)
+}
+
+pub(super) fn context_form(
+    ex: &mut Execution,
+    b: &Shared,
+    run: onec_client::FormRun,
+) -> CallResult<VmValue> {
+    let name = run.view().names.last().cloned().unwrap_or_default();
+    let k = instantiate(
+        ex,
+        b,
+        run,
+        name,
+        VmValue::Undefined,
+        VmValue::Undefined,
+        VmValue::Undefined,
+        VmValue::Undefined,
+    )?;
+    {
+        let mut bb = b.borrow_mut();
+        if let Some(f) = bb.ui.forms.get_mut(k - 1) {
+            f.open = false;
+            f.closed = true;
+        }
+        bb.context_forms.push(k);
+    }
+    Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()))
 }
 
 fn choose(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<()> {
@@ -568,6 +661,14 @@ fn notify_forms(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue> {
 
 pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmValue> {
     let name = name_of(m);
+    if k == 0 && name == "ВладелецФормы" {
+        let exports = bridge(ex)?.borrow().owner_form.clone();
+        if let (Some(exports), Some((b, types))) =
+            (exports, host_data(ex).map(|d| (d.bridge.clone(), d.types)))
+        {
+            return Ok(super::owner::value(Rc::downgrade(&b), types, exports));
+        }
+    }
     if k == 0 && name == "ВладелецФормы" && bridge(ex)?.borrow().owner_lost {
         let t = "ВладелецФормы: the owner of a form the client code of a command opened is not kept after that \
                  command (not observed on 1C)";
@@ -717,7 +818,14 @@ pub(super) fn call(
             false,
         )
         .into()),
-        _ => Ok(VmValue::Undefined),
+        "ОбновитьОтображениеДанных" => Ok(VmValue::Undefined),
+        "ОтобразитьИзменениеДанных" => show_data_change(ex, args),
+        other => {
+            let t = format!(
+                "{other}: this method of the form of the run is not implemented on this client"
+            );
+            Err(stop(ex, &t, false).into())
+        }
     }
 }
 
@@ -1080,6 +1188,7 @@ pub(super) fn register(reg: &mut Registry) {
         Arc::new(|ex, args| open_form(ex, args, Open::Modal)),
     );
     add(reg, "Оповестить", Arc::new(notify_forms));
+    add(reg, "ПоказатьЗначение", Arc::new(show_value));
     add(
         reg,
         "ОповеститьОбИзменении",
@@ -1091,4 +1200,29 @@ pub(super) fn register(reg: &mut Registry) {
         }),
     );
     add(reg, "АктивноеОкно", Arc::new(|ex, _args| active(ex)));
+}
+
+fn show_data_change(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue> {
+    let v = arg(ex, args, 0)?;
+    let b = bridge(ex)?;
+    let listed = {
+        let bb = b.borrow();
+        (0..=bb.ui.forms.len())
+            .filter(|k| is_open(&bb, *k))
+            .filter_map(|k| bb.run_at(k))
+            .any(|run| {
+                run.items()
+                    .iter()
+                    .filter(|i| i.tag == "table")
+                    .any(|i| run.list_rows(i.id).is_some())
+            })
+    };
+    if listed {
+        let t = "ОтобразитьИзменениеДанных with a form of the code showing a dynamic list: its refresh is not done on \
+                 this client (not implemented)";
+        return Err(CallError::Exc(stop(ex, t, false)));
+    }
+    let shown = ex.present(&v)?.to_string_lossy();
+    journal(ex, "data changed", 0, Some(shown));
+    Ok(VmValue::Undefined)
 }

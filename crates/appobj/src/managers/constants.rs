@@ -196,6 +196,7 @@ fn first_read(
         .map_err(|e| e.call_error(ex));
     match written {
         Ok(()) => {
+            let _ = txn.log_token();
             txn.commit(app).map_err(|e| e.call_error(ex))?;
             Ok(value)
         }

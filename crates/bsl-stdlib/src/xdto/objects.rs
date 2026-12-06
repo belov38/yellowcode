@@ -17,6 +17,10 @@ use std::rc::Rc;
 
 const PROP_BASE: u32 = 0x1000_0000;
 
+fn untyped_refused(what: &str) -> bsl_vm::CallError {
+    super::unsupported(&format!("{what} объекта, прочитанного без типа")).into()
+}
+
 pub(crate) fn to_item(
     ex: &mut Execution,
     f: &FactoryRef,
@@ -30,6 +34,9 @@ pub(crate) fn to_item(
     }
     if let Value::Object(o) = v {
         if let Some(obj) = o.as_any().downcast_ref::<DataObject>() {
+            if obj.is_untyped() {
+                return Err(untyped_refused("Значение свойства из"));
+            }
             if !is_descendant(m, &obj.ty, ty) {
                 return Err(
                     args_error(msg::XDTO_TWO_TYPES, vec![obj.ty.clark(), ty.clark()]).into(),
@@ -107,6 +114,9 @@ impl DataObject {
     }
 
     fn set_prop(&self, ex: &mut Execution, i: usize, v: &Value) -> CallResult<()> {
+        if self.is_untyped() {
+            return Err(untyped_refused("Изменение"));
+        }
         let ep = self.eps[i].clone();
         if matches!(v, Value::Undefined) && !ep.prop.nillable {
             let body = match ex.lang() {
@@ -139,6 +149,9 @@ impl DataObject {
                 continue;
             }
             ex.charge(1)?;
+            if o.is_untyped() {
+                return Err(untyped_refused("Проверить"));
+            }
             let ordered = super::object_type(&o.factory.model, &o.ty).is_none_or(|d| d.ordered);
             check_structure(ex, &o.ty, &o.eps, ordered, &|n| o.count_of(n)).map_err(|b| b.1)?;
             for (_, items) in o.props.borrow().iter() {
@@ -346,12 +359,18 @@ impl HostObject for DataObject {
                 Ok(Value::Bool(self.count_of(&self.eps[i].prop.name) > 0))
             }
             Some("Unset") => {
+                if self.is_untyped() {
+                    return Err(untyped_refused("Изменение"));
+                }
                 let i = find_prop(self, args.first().ok_or_else(|| type_mismatch(1))?, ex)?;
                 let name = self.eps[i].prop.name.clone();
                 self.props.borrow_mut().retain(|(n, _)| n != &name);
                 Ok(Value::Undefined)
             }
             Some("Add") => {
+                if self.is_untyped() {
+                    return Err(untyped_refused("Изменение"));
+                }
                 let i = find_prop(self, args.first().ok_or_else(|| type_mismatch(1))?, ex)?;
                 let v = arg_value(ex, args.get(1))?;
                 let ep = self.eps[i].clone();
@@ -492,7 +511,13 @@ impl HostObject for DataList {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let t = types().list;
         let args: &[Arg] = args;
-        match method_name(t, m) {
+        let name = method_name(t, m);
+        if self.owner.is_untyped()
+            && matches!(name, Some("Add" | "Insert" | "Set" | "Clear" | "Delete"))
+        {
+            return Err(untyped_refused("Изменение"));
+        }
+        match name {
             Some("Add") => {
                 let v = arg_value(ex, args.first())?;
                 self.insert(ex, None, &v)?;

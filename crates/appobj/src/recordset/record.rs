@@ -163,7 +163,8 @@ impl Record {
         let cast = if storage {
             v
         } else {
-            crate::values::typedesc::cast_to_field(&self.core.app, ex, f, v)?
+            let cast = crate::values::typedesc::cast_to_field(&self.core.app, ex, f, v)?;
+            super::record_period(self.core.def(), f, cast)
         };
         let bytes = self.bytes().saturating_add(read_budget::value_heap(&cast));
         read_budget::reserve(ex, bytes)?;

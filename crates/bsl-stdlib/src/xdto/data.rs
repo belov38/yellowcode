@@ -229,6 +229,54 @@ pub(crate) struct DataObject {
 }
 
 impl DataObject {
+    pub(crate) fn untyped(
+        ex: &mut Execution,
+        factory: FactoryRef,
+        props: &[(String, Vec<XdtoData>)],
+    ) -> CallResult<Rc<DataObject>> {
+        ex.reserve(256u64.saturating_add(props.len() as u64 * 128))?;
+        let eps: Vec<EProp> = props
+            .iter()
+            .map(|(name, items)| {
+                let value = matches!(items.first(), Some(XdtoData::Value { .. }));
+                EProp {
+                    prop: bsl_lib::xdto::Property {
+                        name: name.clone(),
+                        ty: if value {
+                            QName::new(crate::xml::NS_XS, "string")
+                        } else {
+                            any_type()
+                        },
+                        lower: 0,
+                        upper: if !value && items.len() > 1 { -1 } else { 1 },
+                        nillable: false,
+                        form: if value {
+                            Form::Attribute
+                        } else {
+                            Form::Element
+                        },
+                        qualified: false,
+                        default: None,
+                        local_name: None,
+                        fixed: None,
+                    },
+                    owner_ns: String::new(),
+                }
+            })
+            .collect();
+        Ok(Rc::new_cyclic(|me| DataObject {
+            factory,
+            ty: any_type(),
+            props: RefCell::new(Vec::new()),
+            eps: Arc::new(eps),
+            me: me.clone(),
+        }))
+    }
+
+    pub(crate) fn is_untyped(&self) -> bool {
+        super::is_any(&self.ty) && !self.eps.is_empty()
+    }
+
     pub(crate) fn new(
         ex: &mut Execution,
         factory: FactoryRef,
@@ -513,6 +561,11 @@ pub(crate) fn object_to_data(
     walk: &mut Walk,
 ) -> Result<XdtoData, bsl_vm::Exception> {
     ex.charge(1)?;
+    if root.is_untyped() {
+        return Err(ex.call_error(
+            super::unsupported("объект, прочитанный без типа, вне чтения его свойств").into(),
+        ));
+    }
     if walk.guard.enter().is_err() {
         return Err(cycle_fatal(ex));
     }
@@ -867,7 +920,11 @@ fn data_to_object(
     if walk.guard.enter().is_err() {
         return Err(cycle_fatal(ex));
     }
-    let o = DataObject::new(ex, factory.clone(), ty).map_err(|e| ex.call_error(e))?;
+    let o = if super::is_any(&ty) && !props.is_empty() {
+        DataObject::untyped(ex, factory.clone(), &props).map_err(|e| ex.call_error(e))?
+    } else {
+        DataObject::new(ex, factory.clone(), ty).map_err(|e| ex.call_error(e))?
+    };
     let mut slots = Vec::with_capacity(props.len());
     for (name, items) in props {
         let mut v = Vec::with_capacity(items.len());

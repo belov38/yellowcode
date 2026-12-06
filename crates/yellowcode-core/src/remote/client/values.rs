@@ -258,6 +258,9 @@ pub(super) fn to_vm(ex: &Execution, v: &Value, server: TypeId) -> VmValue {
                 bsl_stdlib::new_map_of(ex, pairs)
             }
         }
+        Value::ValueList(_) => {
+            super::value_list::list_value(v, server).unwrap_or(VmValue::Undefined)
+        }
         other => server_value(server, Some(other.clone()), &what_of(other)),
     }
 }
@@ -328,6 +331,9 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
             Value::Date(Date::parse(&t).map_err(|e| e.to_string())?)
         }
         VmValue::Object(o) => {
+            if let Some(l) = super::value_list::list_of(o.as_ref()) {
+                return Ok(l);
+            }
             if let Some(s) = o.as_any().downcast_ref::<ServerValue>() {
                 return s.value.clone().ok_or_else(|| {
                     format!(

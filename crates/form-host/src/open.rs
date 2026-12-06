@@ -412,7 +412,13 @@ fn initial(
                         ex.call_method(k, "ПолучитьОбъект", &mut [], true)?
                     }
                     _ if let Some(Seed::Copy(source)) = fill.filter(|_| kind.is_reference()) => {
-                        ex.call_method(source, "Скопировать", &mut [], true)?
+                        let o = ex.call_method(source, "Скопировать", &mut [], true)?;
+                        if kind == ObjKind::Document {
+                            let today = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
+                            let day = ex.call_global("НачалоДня", &mut [Arg::Val(today)])?;
+                            ex.set_member(&o, "Дата", day)?;
+                        }
+                        o
                     }
                     _ => {
                         let made = match create_method(kind) {

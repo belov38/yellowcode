@@ -238,6 +238,18 @@ impl Tree {
                             }
                             continue;
                         }
+                        if op.tag_name().name() == "addRange" {
+                            let (from, to) = (attr_index(op, "index1")?, attr_index(op, "index2")?);
+                            if to < from {
+                                return Err(format!("uo:addRange {from}..{to} of a tree"));
+                            }
+                            let start = attr_id(op, "startId")?;
+                            for (k, at) in (from..=to).enumerate() {
+                                let id = start + i64::try_from(k).map_err(|e| e.to_string())?;
+                                self.insert(parent, at, id, Vec::new())?;
+                            }
+                            continue;
+                        }
                         let index = attr_index(op, "index")?;
                         match op.tag_name().name() {
                             "add" => self.insert(parent, index, attr_id(op, "id")?, Vec::new())?,

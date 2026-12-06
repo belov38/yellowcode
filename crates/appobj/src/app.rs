@@ -323,6 +323,7 @@ pub struct Application {
     session_lock: Arc<crate::session_lock::SessionLockState>,
     auth_settings: Arc<crate::auth_settings::AuthState>,
     password_policies: crate::password_policies::Policies,
+    written_users: crate::users::WrittenUsers,
     edit_locks: Arc<crate::object_locks::EditLocks>,
     event_usages: crate::event_use::EventUsages,
     query: OnceLock<std::result::Result<Arc<QueryCtx>, String>>,
@@ -407,6 +408,7 @@ impl Application {
             session_lock: Default::default(),
             auth_settings,
             password_policies,
+            written_users: Default::default(),
             edit_locks: Default::default(),
             query: OnceLock::new(),
             streams: Arc::new(AtomicUsize::new(0)),
@@ -626,6 +628,10 @@ impl Application {
 
     pub(crate) fn password_policies(&self) -> &crate::password_policies::Policies {
         &self.password_policies
+    }
+
+    pub(crate) fn written_users(&self) -> &crate::users::WrittenUsers {
+        &self.written_users
     }
 
     pub(crate) fn edit_locks(&self) -> &Arc<crate::object_locks::EditLocks> {

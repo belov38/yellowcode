@@ -182,6 +182,10 @@ pub(crate) fn create_processor(
     Ok(Value::Object(new_instance(ex, app, obj, false)?))
 }
 
+pub(crate) fn create_task(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<Value> {
+    Ok(Value::Object(new_instance(ex, app, obj, false)?))
+}
+
 pub(crate) fn create_item(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResult<Value> {
     Ok(Value::Object(new_instance(ex, app, obj, false)?))
 }
@@ -212,6 +216,12 @@ fn new_instance(
     };
     let row = read_fresh(ex, app, r)?;
     let inst = instance(ex, app, r, row, true, folder)?;
+    if let Some((i, blank)) = crate::codes::empty_fixed_number(app, obj) {
+        let mut st = inst.state.borrow_mut();
+        if let Some(slot) = st.attributes.get_mut(i) {
+            *slot = Some(Value::from(blank.as_str()));
+        }
+    }
     if !folder
         && let Some(txn) = crate::txn::CallTxn::of_call(ex)
         && let Some(id) = txn.id()
@@ -1138,6 +1148,7 @@ impl ObjectInstance {
             }
             Some(StdAttr::Ref | StdAttr::ThisNode) => Err(not_writable(&field.name).into()),
             Some(_) => Err(self.not_implemented(&field.name).into()),
+            None if crate::write::node_type_observed(field) => self.assign(ex, index, v),
             None => Err(self
                 .not_implemented(&format!("{}: реквизит плана обмена", field.name))
                 .into()),
@@ -1685,6 +1696,13 @@ fn is_empty_value(v: &Value) -> bool {
     }
 }
 
+fn task_std_assigned(std: Option<StdAttr>) -> bool {
+    matches!(
+        std,
+        Some(StdAttr::Date | StdAttr::Description | StdAttr::Executed)
+    )
+}
+
 impl HostObject for ObjectInstance {
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.work(1)?;
@@ -1839,8 +1857,9 @@ impl HostObject for ObjectInstance {
             if def.kind == ObjKind::ChartOfCharacteristicTypes {
                 return self.assign_chart(ex, index, v);
             }
-            let process_attr =
-                matches!(def.kind, ObjKind::BusinessProcess | ObjKind::Task) && field.std.is_none();
+            let process_attr = (matches!(def.kind, ObjKind::BusinessProcess | ObjKind::Task)
+                && field.std.is_none())
+                || (def.kind == ObjKind::Task && task_std_assigned(field.std));
             if def.kind != ObjKind::Catalog && !document_attr && !processor_attr && !process_attr {
                 return Err(self.not_implemented(&field.name).into());
             }
@@ -1895,6 +1914,12 @@ impl HostObject for ObjectInstance {
                     },
                 }
             }
+            Some((false, ru)) if def.kind == ObjKind::Task => match field_index(def, ru) {
+                Some(i) if task_std_assigned(def.fields.get(i).and_then(|f| f.std)) => {
+                    self.assign(ex, i, v)
+                }
+                _ => Err(self.not_implemented(ru).into()),
+            },
             Some((false, ru)) if def.kind == ObjKind::Document => match field_index(def, ru) {
                 Some(i)
                     if matches!(
@@ -2016,7 +2041,7 @@ impl HostObject for ObjectInstance {
             Some((true, "Скопировать")) if catalog || document || chart || process => {
                 self.copy(ex)
             }
-            Some((true, "УстановитьНовыйКод")) if catalog => {
+            Some((true, "УстановитьНовыйКод")) if catalog || node => {
                 crate::codes::set_new_code_method(ex, &self.rc()?, args)
             }
             Some((true, "УстановитьСсылкуНового")) if catalog || chart => {

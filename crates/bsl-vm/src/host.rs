@@ -134,6 +134,14 @@ pub trait AppSerializer: Send + Sync {
     ) -> Result<Option<Vec<AppXdtoTypeDef>>, Exception> {
         Ok(None)
     }
+    fn xdto_types_of(
+        &self,
+        _ex: &mut Execution,
+        _t: TypeId,
+        _root: &XdtoName,
+    ) -> Result<Option<Vec<AppXdtoTypeDef>>, Exception> {
+        Ok(None)
+    }
     fn old_xml_write(
         &self,
         _ex: &mut Execution,
@@ -254,6 +262,21 @@ impl ModuleInstanceRef {
 
     pub(crate) fn context(&self) -> &ModuleContext {
         &self.0.ctx
+    }
+
+    pub fn var_values(&self) -> Vec<Value> {
+        self.0.vars.borrow().clone()
+    }
+
+    pub fn set_var_values(&self, values: Vec<Value>) -> Result<(), (usize, usize)> {
+        let mut vars = self.0.vars.borrow_mut();
+        if vars.len() != values.len() {
+            return Err((vars.len(), values.len()));
+        }
+        let old = std::mem::replace(&mut *vars, values);
+        drop(vars);
+        crate::with_drop_form(crate::DropForm::Unobserved, || drop(old));
+        Ok(())
     }
 
     pub fn export_var(&self, name: &str) -> Option<Place> {

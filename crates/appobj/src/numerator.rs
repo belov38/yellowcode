@@ -411,6 +411,7 @@ const MAX_POOLED: usize = 4096;
 pub(crate) struct IssueCtx {
     pub call: Option<u64>,
     pub pool: bool,
+    pub number: Option<Option<u64>>,
 }
 
 impl IssueCtx {}
@@ -426,6 +427,27 @@ struct Inner {
 }
 
 impl Inner {
+    fn given_again(&self, key: &SeriesKey, call: Option<u64>, txn: Option<u64>) -> bool {
+        let above = |p: &Pooled| {
+            self.series.get(key).is_some_and(|s| {
+                s.runs
+                    .iter()
+                    .any(|r| r.of(&p.head_key, p.width) && r.last > p.n)
+            })
+        };
+        txn.is_some()
+            && self.pool.get(key).is_some_and(|q| {
+                q.len() == 1
+                    && q.iter().all(|p| {
+                        !p.unseen
+                            && !p.skipped
+                            && p.txn.is_none()
+                            && !above(p)
+                            && ((p.unobserved && p.call.is_some() && p.call == call) || p.ended)
+                    })
+            })
+    }
+
     fn note_freed(&mut self, key: SeriesKey) {
         if key.owner.is_nil() && key.parent.is_nil() {
             self.freed.insert(key);
@@ -488,13 +510,25 @@ impl Inner {
             return;
         };
         let before = q.len();
-        q.retain(|p| p.ended || (p.call.is_some() && p.call == call));
+        let mut gone: Vec<(String, usize, u128)> = Vec::new();
+        q.retain(|p| {
+            let keep = p.ended || (p.call.is_some() && p.call == call);
+            if !keep {
+                gone.push((p.head_key.clone(), p.width, p.n));
+            }
+            keep
+        });
         let (after, empty) = (q.len(), q.is_empty());
         self.pooled = self.pooled.saturating_sub(before - after);
         if empty {
             self.pool.remove(key);
         }
-        if after != before {
+        let above = |(head_key, width, n): &(String, usize, u128)| {
+            self.series
+                .get(key)
+                .is_some_and(|s| s.runs.iter().any(|r| r.of(head_key, *width) && r.last > *n))
+        };
+        if gone.len() > 1 || gone.iter().any(above) {
             self.note_freed(*key);
         }
     }
@@ -670,7 +704,15 @@ impl Numerator {
         let mut state = self.state();
         for (t, _, _, _) in &gone {
             state.remove(&t.key, &t.head_key, t.width, t.first, t.last);
-            state.note_freed(t.key);
+            let single = t.first == t.last && gone.iter().filter(|g| g.0.key == t.key).count() == 1;
+            let above = state.series.get(&t.key).is_some_and(|s| {
+                s.runs
+                    .iter()
+                    .any(|r| r.of(&t.head_key, t.width) && r.last > t.last)
+            });
+            if !single || above {
+                state.note_freed(t.key);
+            }
         }
         Self::session_end(&mut state, session);
         for (t, _, _, at) in &here {
@@ -745,15 +787,17 @@ impl Numerator {
             })
         };
         let in_txn = |p: &Pooled| p.txn.is_some() && p.txn == txn && around(p) == (1, 0);
+        let again = state.given_again(&key, call, txn);
         state.pool.get(&key).is_some_and(|q| {
-            (txn.is_none() && !q.is_empty())
-                || q.len() >= 2
-                || q.iter().any(|p| {
-                    p.ended
-                        || p.unobserved
-                        || (below(p) && !in_txn(p))
-                        || !(p.call.is_some() && p.call == call)
-                })
+            !again
+                && ((txn.is_none() && !q.is_empty())
+                    || q.len() >= 2
+                    || q.iter().any(|p| {
+                        p.ended
+                            || p.unobserved
+                            || (below(p) && !in_txn(p))
+                            || !(p.call.is_some() && p.call == call)
+                    }))
         })
     }
 
@@ -891,7 +935,10 @@ impl Numerator {
         }
         if ctx.pool {
             state.purge(&key, ctx.call);
-            if state.unobserved(&key, &folded) {
+            let again = ctx
+                .number
+                .is_some_and(|txn| state.given_again(&key, ctx.call, txn));
+            if state.unobserved(&key, &folded) && !again {
                 return Err(IssueError::Unobserved);
             }
         }

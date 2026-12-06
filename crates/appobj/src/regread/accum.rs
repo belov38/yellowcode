@@ -347,7 +347,7 @@ fn layout<'a>(
     posting: bool,
     recorder: RefValue,
 ) -> CallResult<Layout<'a>> {
-    Reg::new(app, obj, "Записать").check_shape()?;
+    Reg::new(app, obj, "Записать").check_shape_with(true, false)?;
     let def = app.model().obj(obj);
     if def.behavior.register_type == Some(AccumRegType::Turnovers)
         && (!posting
@@ -358,11 +358,7 @@ fn layout<'a>(
     {
         return Err(refuse_write("регистр оборотов").into());
     }
-    if app
-        .modules()
-        .of_object(obj, md_model::ModuleKind::RecordSetModule)
-        .is_some()
-    {
+    if app.modules().record_set_module(obj).is_some() {
         return Err(refuse_write("модуль набора записей").into());
     }
     if events::has_write_subscriptions(app, def, "RecordSet") {
@@ -1189,6 +1185,16 @@ pub(crate) fn posting_finish(
     movements: &Value,
 ) -> CallResult<Vec<Value>> {
     let m = movements_of(movements)?;
+    if inst
+        .app
+        .model()
+        .obj(inst.obj)
+        .behavior
+        .register_records_writing
+        == crate::model::RecordsWriting::WriteModified
+    {
+        select_modified(inst, m)?;
+    }
     for v in m.sets.borrow().iter().flatten() {
         if let Some(set) = super::acc::of(v)
             && set.modified()
@@ -1254,6 +1260,39 @@ pub(crate) fn posting_finish(
         }
     }
     Ok(std::mem::take(&mut *m.written.borrow_mut()))
+}
+
+fn select_modified(inst: &ObjectInstance, m: &Movements) -> CallResult<()> {
+    let unchanged = |obj: ObjId| -> bsl_vm::CallError {
+        let name = &inst.app.model().obj(obj).name;
+        HostError::not_implemented(
+            &inst.type_name(),
+            &format!("Записать: набор {name} с Записывать = Истина без изменения (WriteModified)"),
+        )
+        .into()
+    };
+    for v in m.sets.borrow().iter().flatten() {
+        if let Some((obj, selected, modified, _)) = crate::recordset::movements_flags(v) {
+            if modified {
+                crate::recordset::movements_select(v);
+            } else if selected {
+                return Err(unchanged(obj));
+            }
+        } else if let Some(set) = super::acc::of(v) {
+            if set.modified() {
+                set.select();
+            } else if set.selected() {
+                return Err(unchanged(set.obj()));
+            }
+        } else if let Some(set) = set_of(v) {
+            if set.state.modified.get() {
+                set.state.selected.set(true);
+            } else if set.state.selected.get() {
+                return Err(unchanged(set.obj));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn has_records(

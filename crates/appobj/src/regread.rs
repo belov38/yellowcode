@@ -111,8 +111,9 @@ pub(crate) fn manager_call(
     let reg = Reg::new(app, obj, ru);
     read_right(ex, app, &reg, ru)?;
     reg.check_shape_with(
-        reg.def.kind == ObjKind::InformationRegister
-            && matches!(ru, "СоздатьМенеджерЗаписи" | "Выбрать"),
+        (reg.def.kind == ObjKind::InformationRegister
+            && matches!(ru, "СоздатьМенеджерЗаписи" | "Выбрать"))
+            || (reg.def.kind == ObjKind::AccumulationRegister && ru == "СоздатьНаборЗаписей"),
         reg.def.kind == ObjKind::InformationRegister && ru == "СоздатьМенеджерЗаписи",
     )?;
     let a = |ex: &mut Execution, i| arg_value(ex, args, i);
@@ -214,10 +215,6 @@ impl<'a> Reg<'a> {
             self.def.behavior.periodicity,
             None | Some(Periodicity::Nonperiodical)
         )
-    }
-
-    fn check_shape(&self) -> CallResult<()> {
-        self.check_shape_with(false, false)
     }
 
     fn check_shape_with(&self, attributes: bool, separated: bool) -> CallResult<()> {
@@ -850,7 +847,11 @@ fn accum_columns(reg: &Reg) -> Vec<(usize, String)> {
             out.push((i, f.name.clone()));
         }
     }
-    for role in [FieldRole::Dimension, FieldRole::Resource] {
+    for role in [
+        FieldRole::Dimension,
+        FieldRole::Resource,
+        FieldRole::Attribute,
+    ] {
         out.extend(reg.fields(role).map(|(i, f)| (i, f.name.clone())));
     }
     out
@@ -1617,6 +1618,7 @@ impl HostObject for RecordManager {
             .get(i)
             .ok_or_else(|| internal("a field"))?;
         let cast = crate::values::typedesc::cast_to_field(&self.app, ex, f, v)?;
+        let cast = crate::recordset::record_period(self.def(), f, cast);
         crate::read_budget::reserve(ex, crate::read_budget::value_heap(&cast))?;
         if let Some(slot) = self.values.borrow_mut().get_mut(s) {
             *slot = cast;
@@ -1684,6 +1686,7 @@ pub(crate) struct AccumSet {
     state: Rc<accum::SetState>,
     posting: Rc<Cell<bool>>,
     lock_for_change: Cell<bool>,
+    attributes: bool,
 }
 
 impl AccumSet {
@@ -1695,7 +1698,9 @@ impl AccumSet {
         posting: Rc<Cell<bool>>,
     ) -> CallResult<Value> {
         let reg = Reg::new(app, obj, "СоздатьНаборЗаписей");
-        reg.check_shape()?;
+        let manager = matches!(recorder, Recorder::Unset);
+        reg.check_shape_with(true, false)?;
+        let attributes = manager && reg.fields(FieldRole::Attribute).next().is_some();
         crate::read_budget::reserve(ex, 1024)?;
         let catalog = platform_catalog::catalog();
         let (Some(fty), Some(ity)) = (
@@ -1738,6 +1743,7 @@ impl AccumSet {
             state: Rc::new(accum::SetState::default()),
             posting,
             lock_for_change: Cell::new(false),
+            attributes,
         })))
     }
 
@@ -1747,12 +1753,7 @@ impl AccumSet {
 
     fn check_filling(&self, ex: &mut Execution) -> CallResult<bool> {
         let def = self.app.model().obj(self.obj);
-        if self
-            .app
-            .modules()
-            .of_object(self.obj, md_model::ModuleKind::RecordSetModule)
-            .is_some()
-        {
+        if self.app.modules().record_set_module(self.obj).is_some() {
             return Err(self
                 .refuse("ПроверитьЗаполнение: модуль набора записей")
                 .into());
@@ -2064,11 +2065,16 @@ impl HostObject for AccumSet {
             };
         }
         if name == "Записывать" && self.doc.is_some() && self.posting.get() {
+            let modified_mode = self.doc.is_some_and(|d| {
+                self.app.model().obj(d).behavior.register_records_writing
+                    == crate::model::RecordsWriting::WriteModified
+            });
             return match v {
                 Value::Bool(true) => {
                     self.state.selected.set(true);
                     Ok(())
                 }
+                Value::Bool(false) if modified_mode => Ok(()),
                 _ => Err(self
                     .refuse("Записывать: значение не Истина в ОбработкаПроведения")
                     .into()),
@@ -2081,6 +2087,11 @@ impl HostObject for AccumSet {
         let member = template_member(ex, self.ty, m);
         if let Some(answer) = self.after_rollback(member.map_or("", |n| n.1), args.len()) {
             return answer;
+        }
+        if self.attributes && !matches!(member, Some((true, "Очистить" | "Количество")))
+        {
+            let name = member.map_or_else(|| m.0.to_string(), |n| n.1.to_string());
+            return Err(self.refuse(&format!("{name}: реквизиты регистра")).into());
         }
         match member {
             Some((true, "Прочитать")) if args.is_empty() => {
@@ -2099,7 +2110,9 @@ impl HostObject for AccumSet {
             {
                 self.add_of_kind(ex, kind)
             }
-            Some((true, "Очистить")) if args.is_empty() && self.doc.is_some() => {
+            Some((true, "Очистить"))
+                if args.is_empty() && (self.doc.is_some() || !self.read.get()) =>
+            {
                 self.records.borrow_mut().clear();
                 self.state.changed();
                 Ok(Value::Undefined)

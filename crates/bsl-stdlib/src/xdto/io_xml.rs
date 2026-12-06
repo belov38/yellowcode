@@ -14,6 +14,7 @@ use crate::xml::{NS_XS, NS_XSI, XmlReaderState, XmlWriterState, split_qname, xml
 use bsl_lib::xdto::{Form, Model, QName};
 use bsl_lib::xml::{XmlEvent, xml_invalid_pos};
 use bsl_vm::{CallError, CallResult, Cause, Execution};
+use std::sync::Arc;
 
 struct Out<'a> {
     ex: &'a mut Execution,
@@ -644,7 +645,7 @@ pub(crate) enum ReadMode {
     Values,
 }
 
-struct In<'a> {
+struct In<'a, 'e> {
     ex: &'a mut Execution,
     m: &'a Model,
     mode: ReadMode,
@@ -654,7 +655,22 @@ struct In<'a> {
     bytes: u64,
     stack: Vec<Frame>,
     cache: PropCache,
+    untyped_root: bool,
+    ext: Option<Arc<Model>>,
+    extend: Option<ModelExtend<'e>>,
 }
+
+macro_rules! model {
+    ($s:expr) => {
+        match &$s.ext {
+            Some(a) => &**a,
+            None => $s.m,
+        }
+    };
+}
+
+pub(crate) type ModelExtend<'e> =
+    &'e mut dyn FnMut(&mut Execution, &Model, &QName) -> CallResult<Option<Arc<Model>>>;
 
 enum Step {
     Done(XdtoData),
@@ -677,7 +693,7 @@ pub(crate) fn read_xml_mode(
     expect: Option<&QName>,
     mode: ReadMode,
 ) -> CallResult<XdtoData> {
-    read_xml_impl(ex, m, r, expect, mode, false)
+    read_xml_impl(ex, m, r, expect, mode, false, None)
 }
 
 pub(crate) fn read_serializer_xml(
@@ -686,8 +702,9 @@ pub(crate) fn read_serializer_xml(
     r: &mut XmlReaderState,
     expect: Option<&QName>,
     platform: bool,
+    extend: Option<ModelExtend<'_>>,
 ) -> CallResult<XdtoData> {
-    read_xml_impl(ex, m, r, expect, ReadMode::Values, platform)
+    read_xml_impl(ex, m, r, expect, ReadMode::Values, platform, extend)
 }
 
 fn read_xml_impl(
@@ -697,12 +714,14 @@ fn read_xml_impl(
     expect: Option<&QName>,
     mode: ReadMode,
     serializer_value_lists: bool,
+    extend: Option<ModelExtend<'_>>,
 ) -> CallResult<XdtoData> {
     r.move_to_content(ex, false)?;
     let (ns, local) = match r.node() {
         Some(XmlEvent::Start { ns, local, .. }) => (ns.clone(), local.clone()),
         _ => return Err(xml_error(msg::XML_INVALID_DATA).into()),
     };
+    let mut untyped_root = false;
     let declared = match expect {
         Some(q) => q.clone(),
         None => match m
@@ -711,7 +730,10 @@ fn read_xml_impl(
         {
             Some(g) => g.ty.clone(),
             None if m.type_def(&QName::new(&ns, &local)).is_some() => QName::new(&ns, &local),
-            None => any_type(),
+            None => {
+                untyped_root = true;
+                any_type()
+            }
         },
     };
     let mut inp = In {
@@ -724,6 +746,9 @@ fn read_xml_impl(
         bytes: 0,
         stack: Vec::new(),
         cache: PropCache::default(),
+        untyped_root,
+        ext: None,
+        extend,
     };
     inp.run(&declared)
 }
@@ -740,7 +765,7 @@ enum Next {
     Eof,
 }
 
-impl In<'_> {
+impl In<'_, '_> {
     fn grow(&mut self, add: usize) -> CallResult<()> {
         self.bytes = self.bytes.saturating_add(add as u64 + 64);
         self.ex.reserve(self.bytes.saturating_mul(3))?;
@@ -915,7 +940,20 @@ impl In<'_> {
         let ty = match xsi_type {
             Some((ns, local)) => {
                 let q = QName::new(&ns, &local);
-                if self.m.type_def(&q).is_none() && !is_any(&q) {
+                if model!(self).type_def(&q).is_none()
+                    && !is_any(&q)
+                    && self.mode == ReadMode::Values
+                    && let Some(extend) = self.extend.as_mut()
+                {
+                    let cur = match &self.ext {
+                        Some(a) => &**a,
+                        None => self.m,
+                    };
+                    if let Some(m2) = extend(self.ex, cur, &q)? {
+                        self.ext = Some(m2);
+                    }
+                }
+                if model!(self).type_def(&q).is_none() && !is_any(&q) {
                     if self.mode == ReadMode::Objects {
                         return Err(args_error(msg::XDTO_TYPE_NOT_FOUND, vec![q.clark()]).into());
                     }
@@ -933,11 +971,19 @@ impl In<'_> {
             self.r.read_simple(self.ex, false)?;
             return Ok(Step::Done(XdtoData::Nil));
         }
-        if object_type(self.m, &ty).is_some() && !is_any(&ty) {
+        if object_type(model!(self), &ty).is_some() && !is_any(&ty) {
             self.open(ty)?;
             return Ok(Step::Opened);
         }
-        if value_type(self.m, &ty).is_some() || is_any(&ty) {
+        if self.mode == ReadMode::Objects
+            && self.untyped_root
+            && is_any(&ty)
+            && !explicit_type
+            && self.stack.is_empty()
+        {
+            return self.untyped(0).map(Step::Done);
+        }
+        if value_type(model!(self), &ty).is_some() || is_any(&ty) {
             let was_any = is_any(&ty);
             let ty = if was_any {
                 QName::new(NS_XS, "string")
@@ -969,6 +1015,100 @@ impl In<'_> {
         Err(args_error(msg::XDTO_TYPE_NOT_FOUND, vec![ty.clark()]).into())
     }
 
+    fn untyped(&mut self, level: u8) -> CallResult<XdtoData> {
+        let refuse = |what: &str| -> CallError {
+            unsupported(&format!("ПрочитатьXML без типа: {what}")).into()
+        };
+        let ns = match self.r.node() {
+            Some(XmlEvent::Start { ns, .. }) => ns.clone(),
+            _ => return Err(xml_error(msg::XML_INVALID_DATA).into()),
+        };
+        let attrs: Vec<(String, String, String)> = self
+            .r
+            .attributes()
+            .into_iter()
+            .map(|a| (a.ns.clone(), a.local.clone(), a.value.clone()))
+            .collect();
+        if attrs.iter().any(|(ans, _, _)| !ans.is_empty()) {
+            return Err(refuse("атрибут в пространстве имен"));
+        }
+        if level > 0 && attrs.is_empty() {
+            return Err(refuse("вложенный элемент без атрибутов"));
+        }
+        let mut props: Vec<(String, Vec<XdtoData>)> = Vec::with_capacity(attrs.len());
+        for (_, local, value) in attrs {
+            self.grow(local.len() + value.len())?;
+            props.push((
+                local,
+                vec![XdtoData::Value {
+                    projection: None,
+                    ty: QName::new(NS_XS, "string"),
+                    value: bsl_vm::Value::from(value.as_str()),
+                    lexical: value,
+                }],
+            ));
+        }
+        let attributes = props.len();
+        let mut text = String::new();
+        self.r.read(self.ex)?;
+        loop {
+            self.ex.charge(1)?;
+            let child = match self.r.node() {
+                Some(XmlEvent::Start { ns: cns, local, .. }) => Some((cns.clone(), local.clone())),
+                Some(XmlEvent::Text(t) | XmlEvent::Whitespace(t) | XmlEvent::CData(t)) => {
+                    let t = t.clone();
+                    self.grow(t.len())?;
+                    text.push_str(&t);
+                    None
+                }
+                Some(XmlEvent::Comment(_) | XmlEvent::Pi { .. }) => None,
+                Some(XmlEvent::End { .. }) => {
+                    self.r.read(self.ex)?;
+                    break;
+                }
+                _ => return Err(xml_error(msg::XML_INVALID_DATA).into()),
+            };
+            let Some((cns, local)) = child else {
+                self.r.read(self.ex)?;
+                continue;
+            };
+            if level > 0 {
+                return Err(refuse("вложенность элементов глубже наблюдённой"));
+            }
+            if cns != ns && !cns.is_empty() {
+                return Err(refuse("элемент другого пространства имен"));
+            }
+            let d = self.untyped(level + 1)?;
+            self.ex.charge(props.len() as u64)?;
+            match props.iter().position(|(n, _)| n == &local) {
+                Some(i) if i < attributes => {
+                    return Err(refuse("атрибут и элемент с одним именем"));
+                }
+                Some(i) if i + 1 != props.len() => {
+                    return Err(refuse("элементы одного имени не подряд"));
+                }
+                Some(i) => props[i].1.push(d),
+                None => props.push((local, vec![d])),
+            }
+        }
+        if props.is_empty() {
+            return value_from_text(
+                self.ex,
+                model!(self),
+                &QName::new(NS_XS, "string"),
+                &text,
+                false,
+            );
+        }
+        if !text.trim().is_empty() {
+            return Err(refuse("текст рядом с атрибутами или элементами"));
+        }
+        Ok(XdtoData::Object {
+            ty: any_type(),
+            props,
+        })
+    }
+
     fn source_projection(
         &mut self,
         text: &str,
@@ -989,12 +1129,12 @@ impl In<'_> {
     }
 
     fn simple(&mut self, ty: &QName, explicit_type: bool) -> CallResult<XdtoData> {
-        let qname = is_qname_type(self.m, ty);
-        let qunion = !qname && is_qname_union(self.m, ty);
+        let qname = is_qname_type(model!(self), ty);
+        let qunion = !qname && is_qname_union(model!(self), ty);
         let s = self.r.read_simple(self.ex, qname || qunion)?;
         self.grow(s.text.len())?;
         let projection = self.source_projection(&s.text, explicit_type)?;
-        let mut d = match value_from_text(self.ex, self.m, ty, &s.text, false) {
+        let mut d = match value_from_text(self.ex, model!(self), ty, &s.text, false) {
             Ok(d) => d,
             Err(CallError::Host(_))
                 if self.mode == ReadMode::Values && qunion && super::value_map::has_codec(ty) =>
@@ -1007,13 +1147,15 @@ impl In<'_> {
                 });
             }
             Err(CallError::Host(_)) if self.mode == ReadMode::Values => {
-                return Err(super::value_map::mapping_error(self.ex, self.m, &s.text, ty).into());
+                return Err(
+                    super::value_map::mapping_error(self.ex, model!(self), &s.text, ty).into(),
+                );
             }
             Err(e) => return Err(e),
         };
         if qunion {
             let t = s.text.trim();
-            if !super::takes_without_qname(self.m, ty, t)
+            if !super::takes_without_qname(model!(self), ty, t)
                 && let Some((_, local)) = split_qname(t)
                 && let Some(ns) = s.prefix_ns.as_deref()
                 && let XdtoData::Value { lexical, value, .. } = &mut d
@@ -1048,7 +1190,8 @@ impl In<'_> {
         if self.guard.enter().is_err() {
             return Err(too_deep());
         }
-        let m = self.m;
+        let ext = self.ext.clone();
+        let m: &Model = ext.as_deref().unwrap_or(self.m);
         let eps = self.cache.get(self.ex, m, &ty)?;
         let def = object_type(m, &ty);
         let list_shape = self.serializer_value_lists
@@ -1179,7 +1322,8 @@ impl In<'_> {
             return Err(too_deep());
         };
         self.guard.leave();
-        let m = self.m;
+        let ext = self.ext.clone();
+        let m: &Model = ext.as_deref().unwrap_or(self.m);
         if let Some(i) = f.eps.iter().position(|p| p.prop.form == Form::Text)
             && (!f.text.trim().is_empty() || f.eps[i].prop.lower > 0)
         {

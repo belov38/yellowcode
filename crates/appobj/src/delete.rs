@@ -306,7 +306,7 @@ fn holds(app: &Application, f: &FieldDef, obj: ObjId) -> bool {
 
 fn guarded(app: &Application, reg: &ObjDef) -> bool {
     const SET: &str = "cfg:InformationRegisterRecordSet";
-    reg.modules.record_set
+    app.modules().record_set_module(reg.id).is_some()
         || app.model().subscriptions.iter().any(|s| {
             s.source.atoms.iter().any(|a| match a {
                 TypeAtom::Platform(q) => {

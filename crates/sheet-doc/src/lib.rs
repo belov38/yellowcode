@@ -9,6 +9,7 @@
 )]
 #![forbid(unsafe_code)]
 
+pub mod form_xml;
 pub mod model;
 mod obj;
 mod serial;
@@ -42,6 +43,13 @@ pub fn from_template_xml(text: &str) -> Result<Value, XmlError> {
     Ok(Value::Object(doc))
 }
 
+pub fn from_form_xml(uo_v: &str) -> Result<Value, XmlError> {
+    let sheet = form_xml::read(uo_v).map_err(XmlError)?;
+    let doc = obj::new_doc(sheet)
+        .ok_or_else(|| XmlError("the catalog has no SpreadsheetDocument".into()))?;
+    Ok(Value::Object(doc))
+}
+
 pub fn sheet_of(v: &Value) -> Option<model::Sheet> {
     obj::doc_of(v).map(|d| d.sheet.borrow().clone())
 }
@@ -70,6 +78,60 @@ pub fn to_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception
     Ok(Some(xml_out::write(&sheet, &|r, c| {
         shown.get(&(r, c)).cloned()
     })))
+}
+
+pub fn to_form_xml(
+    ex: &mut Execution,
+    v: &Value,
+    id: &str,
+    doc: &[u8; 16],
+    depth: usize,
+) -> Result<Option<String>, Exception> {
+    let Some(d) = obj::doc_of(v) else {
+        return Ok(None);
+    };
+    let sheet = d.sheet.borrow().clone();
+    let to_exc = |ex: &mut Execution, e: bsl_vm::CallError| match e {
+        bsl_vm::CallError::Exc(e) => e,
+        bsl_vm::CallError::Host(h) => ex.error(h),
+    };
+    let mut shown = std::collections::BTreeMap::new();
+    let mut values = std::collections::BTreeMap::new();
+    for (r, row) in &sheet.rows {
+        for (c, cell) in &row.cells {
+            match obj::field_value(ex, cell) {
+                Ok(Some(value)) => {
+                    let ty = match &value {
+                        Value::Date(_) => "xs:dateTime",
+                        Value::Number(_) => "xs:decimal",
+                        Value::Bool(_) => "xs:boolean",
+                        _ => "xs:string",
+                    };
+                    let text = bsl_stdlib::to_xml_string(ex, &value)?;
+                    values.insert((*r, *c), (ty, text));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => return Err(to_exc(ex, e)),
+            }
+            if cell.shown.is_some() || cell.fill_type() != "Text" {
+                let text = obj::cell_text(ex, cell).map_err(|e| to_exc(ex, e))?;
+                shown.insert((*r, *c), text);
+            }
+        }
+    }
+    let xml = xml_out::write_mode(
+        &sheet,
+        &|r, c| shown.get(&(r, c)).cloned(),
+        Some(&xml_out::Wire {
+            values: &|r, c| values.get(&(r, c)).cloned(),
+        }),
+    );
+    ex.reserve((xml.len() as u64).saturating_mul(4))?;
+    let key = form_xml::distributed_key(id, doc);
+    form_xml::write(&xml, &key, depth)
+        .map(Some)
+        .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

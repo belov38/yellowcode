@@ -123,6 +123,7 @@ impl<R: RandomSource> Session<R> {
             step: "files/GetInfoBaseFileURL",
             status: resp.status,
             message: format!("not a string answer: {}", String::from_utf8_lossy(&text)),
+            causes: Vec::new(),
         })
     }
 
@@ -146,6 +147,7 @@ impl<R: RandomSource> Session<R> {
                 step: "files/SaveFilesToArchive",
                 status: resp.status,
                 message: format!("not an address: {}", String::from_utf8_lossy(&text)),
+                causes: Vec::new(),
             })?;
         let path = format!("/e1cib/files/{address}&cmd=GetFileEx");
         let h = self.headers("*/*", false, false);
@@ -186,6 +188,7 @@ impl<R: RandomSource> Session<R> {
                 "not an address of the temporary storage: {}",
                 String::from_utf8_lossy(&text)
             ),
+            causes: Vec::new(),
         })
     }
 }

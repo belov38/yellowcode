@@ -359,11 +359,22 @@ pub(crate) fn register(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableR
     for a in indexed_items {
         b.rule(cx, names, "ByProperty{n}", true, &toks, Some(a))?;
     }
-    let mut out = vec![b.finish()];
-
+    let mut totals = Vec::new();
     for k in 0..=ed {
-        out.push(totals_by_accounts(cx, names, k, &classes)?);
+        totals.push(totals_by_accounts(cx, names, k, &classes)?);
     }
+    if totals.iter().any(|(_, hashed)| *hashed) {
+        let hashes: &[&str] = if corr {
+            &["EDHashDt", "EDHashCt"]
+        } else {
+            &["EDHash"]
+        };
+        for n in hashes {
+            b.table.fields.push(fields::numeric(n, 10, 0));
+        }
+    }
+    let mut out = vec![b.finish()];
+    out.extend(totals.into_iter().map(|(t, _)| t));
     if corr {
         out.push(totals_between_accounts(cx, names)?);
     }
@@ -391,12 +402,22 @@ fn splitter(b: &mut TableBuilder, cx: &Ctx) {
     }
 }
 
+const TOTALS_KEY_LIMIT: usize = 16;
+
+fn key_weight(fl: &Field) -> Option<usize> {
+    use crate::logical::TypeCode::{E, N, R, S};
+    if !fl.types.iter().all(|t| matches!(t.code, E | N | S | R)) {
+        return None;
+    }
+    Some(if fl.types.len() > 1 { 3 } else { 1 })
+}
+
 fn totals_by_accounts(
     cx: &Ctx,
     names: &mut Names,
     k: u32,
     classes: &[Class],
-) -> Result<(Table, TableRole)> {
+) -> Result<((Table, TableRole), bool)> {
     use Tok::F;
     let mut b = table_of(
         cx,
@@ -443,18 +464,81 @@ fn totals_by_accounts(
             b.std_of(s, f, cx.child_name(r));
         }
     }
+    let before_separators = b.table.fields.len();
     separators_group(&mut b, cx, names)?;
+    let separated = b.table.fields.len() > before_separators;
+    let refuse = |why: &str| {
+        Error::Unsupported(format!(
+            "{}: the key of the totals by accounts with {k} ext dimensions may be above {TOTALS_KEY_LIMIT} (DimHash) \
+             {why}, not observed",
+            cx.full_name
+        ))
+    };
+    let weigh = |list: &[String]| -> Result<Vec<Option<usize>>> {
+        list.iter()
+            .map(|n| {
+                b.table.field(n).map(key_weight).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "{}: no key field {n} in {}",
+                        cx.full_name, b.table.name
+                    ))
+                })
+            })
+            .collect()
+    };
+    let plain_weights = weigh(&plain)?;
+    let value_weights = weigh(&values)?;
+    let fixed = 2 + usize::from(cx.split);
+    let unweighed = plain_weights
+        .iter()
+        .chain(&value_weights)
+        .any(Option::is_none);
+    let total = fixed
+        + plain_weights
+            .iter()
+            .chain(&value_weights)
+            .map(|w| w.unwrap_or(3))
+            .sum::<usize>();
+    if unweighed && total > TOTALS_KEY_LIMIT {
+        return Err(refuse("with a field of a type no experiment weighed"));
+    }
+    let hashed = total > TOTALS_KEY_LIMIT;
+    let (key_values, key_flagged) = if hashed {
+        if separated {
+            return Err(refuse("with a common attribute separating the data"));
+        }
+        let plain_weights: Vec<usize> = plain_weights.into_iter().flatten().collect();
+        let value_weights: Vec<usize> = value_weights.into_iter().flatten().collect();
+        debug_assert_eq!(value_weights.len(), values.len());
+        let mut used = fixed + 1 + plain_weights.iter().sum::<usize>();
+        let mut kept = Vec::new();
+        for (v, w) in values.iter().zip(&value_weights) {
+            if used + w > TOTALS_KEY_LIMIT {
+                break;
+            }
+            used += w;
+            kept.push(v.clone());
+        }
+        if kept.is_empty() {
+            return Err(refuse("without a value that fits"));
+        }
+        b.std(StdField::DimHash, fields::numeric(f::DIM_HASH, 10, 0));
+        kept.push(f::DIM_HASH.to_string());
+        (kept, Vec::new())
+    } else {
+        (values, with_flag)
+    };
     splitter(&mut b, cx);
     let toks = [
         F(f::ACCOUNT),
         F(f::PERIOD),
         Tok::List(plain),
-        Tok::List(values),
-        Tok::List(with_flag),
+        Tok::List(key_values),
+        Tok::List(key_flagged),
         F(f::SPLITTER),
     ];
-    b.rule(cx, names, "ByPeriod", true, &toks, None)?;
-    Ok(b.finish())
+    b.rule(cx, names, "ByPeriod", !hashed, &toks, None)?;
+    Ok((b.finish(), hashed))
 }
 
 fn totals_between_accounts(cx: &Ctx, names: &mut Names) -> Result<(Table, TableRole)> {

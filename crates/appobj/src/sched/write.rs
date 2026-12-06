@@ -148,6 +148,13 @@ pub(crate) fn write(ex: &mut Execution, job: &Job) -> CallResult<()> {
         }
         return Err(e.call_error(ex));
     }
+    let is_new = handle.is_none();
+    if (is_new || values.description.is_empty())
+        && let Some(o) = job.md_object()
+    {
+        let name = o.name.clone();
+        crate::event_log::job_written(ex, &app, job.md(), &name, is_new, &values.description)?;
+    }
     if own {
         txn.commit(&*app).map_err(|e| e.call_error(ex))?;
     } else if !plain {

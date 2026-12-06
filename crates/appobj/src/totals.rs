@@ -1,5 +1,6 @@
 mod acc;
 mod accum;
+mod off;
 
 pub(crate) use acc::{AccSide, Movements as AccMovements};
 pub(crate) use accum::{service, std_value};
@@ -12,6 +13,10 @@ use ibschema::fields::FieldValue;
 use ibschema::storage::TableId;
 use ibschema::store::{ReadTxn, RowHandle, StoreResult, WriteTxn};
 use ibschema::{DateTime, Numeric, Row};
+
+fn month_start(d: DateTime) -> DateTime {
+    DateTime::new(d.year, d.month, 1, 0, 0, 0).unwrap_or(d)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordKind {

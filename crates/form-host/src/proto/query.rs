@@ -224,6 +224,11 @@ fn module_source(m: Option<&md_model::Module>) -> &[u8] {
 }
 
 fn by_name(cfg: &Configuration, key: &str) -> Result<String, QueryError> {
+    if let Some(id) = key.strip_prefix("urn:form:md:0:")
+        && let Some(name) = form_of_id(cfg, id)
+    {
+        return Ok(name);
+    }
     let (id, role) = if let Some(id) = key.strip_prefix("urn:form:md:0:") {
         (id, "ФормаОбъекта")
     } else if let Some(id) = key.strip_prefix(&format!("urn:form:md:{CHOICE_KIND}:")) {
@@ -241,14 +246,32 @@ fn by_name(cfg: &Configuration, key: &str) -> Result<String, QueryError> {
         .ok_or_else(|| QueryError::Request(format!("no form {key}")))
 }
 
+fn form_of_id(cfg: &Configuration, id: &str) -> Option<String> {
+    cfg.objects.iter().find_map(|o| {
+        let f = o
+            .forms
+            .iter()
+            .find(|f| f.kind == SubKind::Form && f.id.to_string() == id)?;
+        let kind = ObjKind::of_md(o.kind)?;
+        Some(format!(
+            "{}.{}.Форма.{}",
+            kind.name(Lang::Ru),
+            o.name,
+            f.name
+        ))
+    })
+}
+
 const CHOICE_KIND: &str = "5";
+
+const OBJECT_KIND: &str = "0";
 
 pub(crate) fn form_of_type(
     cfg: &Configuration,
     type_id: &str,
     kind: &str,
 ) -> Result<String, QueryError> {
-    if kind != CHOICE_KIND {
+    if kind != CHOICE_KIND && kind != OBJECT_KIND {
         return Err(QueryError::Unobserved(format!(
             "logForm/id of the form of the kind {kind} of a type"
         )));
@@ -289,7 +312,7 @@ pub(crate) fn form_of_type(
 xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
     );
-    out.push_str(&format!("urn:form:md:{CHOICE_KIND}:{}</response>", o.id));
+    out.push_str(&format!("urn:form:md:{kind}:{}</response>", o.id));
     Ok(out)
 }
 
@@ -534,20 +557,59 @@ fn formatted_markup(ex: &mut Execution, v: &Value) -> Result<String, QueryError>
 
 const FD: &str = "http://v8.1c.ru/8.2/data/formatted-document-internal";
 
-fn write_empty_sheet(out: &mut String, ex: &mut Execution) -> Result<(), QueryError> {
+fn sheet_key(ex: &mut Execution, fid: Option<&str>) -> Result<(String, [u8; 16]), QueryError> {
     let mut uuid = || {
         ex.construct_by_name("УникальныйИдентификатор", &mut [])
             .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))
     };
-    let (session, document) = (uuid()?, uuid()?);
-    let text = bsl_stdlib::values::uuid_bytes(&session)
-        .map(|b| guid_text(&b).to_uppercase())
-        .unwrap_or_default();
-    let bytes = bsl_stdlib::values::uuid_bytes(&document).unwrap_or_default();
-    let mut key = String::with_capacity(104);
-    for b in text.bytes().chain(bytes) {
-        key.push_str(&format!("{b:02X}"));
+    let id = match fid {
+        Some(f) => f.to_owned(),
+        None => bsl_stdlib::values::uuid_bytes(&uuid()?)
+            .map(|b| guid_text(&b))
+            .unwrap_or_default(),
+    };
+    let bytes = bsl_stdlib::values::uuid_bytes(&uuid()?).unwrap_or_default();
+    Ok((id, bytes))
+}
+
+fn write_sheet(
+    out: &mut String,
+    ex: &mut Execution,
+    v: &Value,
+    fid: Option<&str>,
+) -> Result<bool, QueryError> {
+    if sheet_doc::is_document(v) {
+        let Some(fid) = fid else {
+            return Err(QueryError::Unobserved(
+                "a value of the form data (Табличный документ): a filled document outside the answer of query".into(),
+            ));
+        };
+        let (id, bytes) = sheet_key(ex, Some(fid))?;
+        let xml = sheet_doc::to_form_xml(ex, v, &id, &bytes, 3)
+            .map_err(|e| {
+                QueryError::Unobserved(format!(
+                    "a value of the form data (Табличный документ): {}",
+                    crate::proto::exc_text(&e)
+                ))
+            })?
+            .unwrap_or_default();
+        out.push_str(&xml);
+        return Ok(true);
     }
+    if crate::opaque::type_name(v) == Some("mxl:SpreadsheetDocument") {
+        write_empty_sheet(out, ex, fid)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn write_empty_sheet(
+    out: &mut String,
+    ex: &mut Execution,
+    fid: Option<&str>,
+) -> Result<(), QueryError> {
+    let (id, bytes) = sheet_key(ex, fid)?;
+    let key = sheet_doc::form_xml::distributed_key(&id, &bytes);
     out.push_str(
         "<uo:v xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:sd=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
 xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\"><sd:distributedKey>",
@@ -703,8 +765,7 @@ pub(crate) fn write_value(
         }
         return Ok(());
     }
-    if crate::opaque::type_name(v) == Some("mxl:SpreadsheetDocument") {
-        write_empty_sheet(out, ex)?;
+    if write_sheet(out, ex, v, None)? {
         return Ok(());
     }
     if crate::chart::is_chart(v) {
@@ -1756,6 +1817,12 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         out.push_str("</methods></moduleIds>");
     }
     let mut elchs = String::new();
+    elchs.push_str(&super::call::opening_choice_lists(
+        ex,
+        cfg,
+        &form,
+        &spec.desc.items,
+    )?);
     if objform {
         elchs.push_str(
             "<lf:elemcs type=\"3\" id=\"0\"><lf:main><lf:addProps><lf:prop><lf:id>25</lf:id>\
@@ -1888,6 +1955,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 let version = if main { version.as_deref() } else { None };
                 write_structure(&mut out, ex, &descr, path, &v, version)?
             }
+            FieldKind::Value(_) if write_sheet(&mut out, ex, &v, Some(&fid))? => {}
             FieldKind::Value(ty) => write_field_value(&mut out, ex, ty, &v)?,
         }
     }
@@ -1898,7 +1966,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             .ok_or_else(|| QueryError::Unobserved(format!("the attribute {name}")))?;
         if ty.ids == [VALUE_LIST] {
             write_xdto(&mut out, ex, &v)?;
-        } else {
+        } else if !write_sheet(&mut out, ex, &v, Some(&fid))? {
             write_field_value(&mut out, ex, ty, &v)?;
         }
     }

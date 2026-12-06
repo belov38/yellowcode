@@ -895,6 +895,20 @@ fn write_typed(
         );
         return Ok(());
     }
+    if let Some(bytes) = bsl_stdlib::values::binary_data_bytes(v) {
+        let text = super::dlist::base64_lines(bytes);
+        open(
+            out,
+            tag,
+            &[("xsi:type", "xs:base64Binary")],
+            text.is_empty(),
+        );
+        if !text.is_empty() {
+            escape(&text, out);
+            out.push_str(&format!("</{tag}>"));
+        }
+        return Ok(());
+    }
     let ty = match v {
         Value::String(_) => "xs:string".to_string(),
         Value::Number(_) => "xs:decimal".to_string(),
@@ -1070,6 +1084,123 @@ fn item_state(o: &Opened, flat: &[(i32, String, ItemKind)]) -> Vec<(i32, &'stati
     out
 }
 
+fn choice_list_parts(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    all: &ItemsObject,
+    flat: &[(i32, String, ItemKind)],
+) -> Result<Vec<(i32, String)>, QueryError> {
+    let mut out = Vec::new();
+    for (id, name, kind) in flat {
+        let Some(value) = all.by_name(name).and_then(|it| it.property("СписокВыбора"))
+        else {
+            continue;
+        };
+        let Some(list) = bsl_stdlib::value_list_items(&value) else {
+            continue;
+        };
+        if list.is_empty() {
+            continue;
+        }
+        if item_tag(kind) != Some(("lf:field", Some("lf:inputData"))) {
+            return Err(unobserved(format!(
+                "the choice list of the item {name} of the kind {kind:?} filled on the server"
+            )));
+        }
+        let types = ex
+            .get_member(&value, "ТипЗначения")
+            .and_then(|t| ex.call_method(&t, "Типы", &mut [], true))
+            .and_then(|a| ex.call_method(&a, "Количество", &mut [], true))
+            .map_err(code)?;
+        if !matches!(&types, Value::Number(n) if *n == bsl_prim::Number::from_i64(0)) {
+            return Err(unobserved(format!(
+                "the choice list of {name} with a value type filled on the server"
+            )));
+        }
+        for k in 0..list.len() {
+            let index = Value::Number(bsl_prim::Number::from_i64(k as i64));
+            let picture = ex
+                .call_method(&value, "Получить", &mut [Arg::Val(index)], true)
+                .and_then(|item| ex.get_member(&item, "Картинка"))
+                .map_err(code)?;
+            if !matches!(picture, Value::Undefined) {
+                return Err(unobserved(format!(
+                    "a value with a picture in the choice list of {name} filled on the server"
+                )));
+            }
+        }
+        if list.iter().any(|(_, _, check)| *check) {
+            return Err(unobserved(format!(
+                "a checked value of the choice list of {name} filled on the server"
+            )));
+        }
+        let mut part = format!(
+            "<lf:elemcs type=\"3\" id=\"{id}\"><lf:field><lf:inputData><lf:valList><v8:valueType/>\
+<v8:lastId xsi:type=\"xs:decimal\">{}</v8:lastId>",
+            list.len() - 1
+        );
+        for (k, (value, shown, _)) in list.iter().enumerate() {
+            part.push_str("<v8:item>");
+            write_typed(&mut part, ex, cfg, "v8:value", value, 6)?;
+            if !shown.is_empty() {
+                leaf(&mut part, "v8:presentation", &[], shown);
+            }
+            part.push_str(&format!(
+                "<v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
+            ));
+        }
+        part.push_str("</lf:valList></lf:inputData></lf:field></lf:elemcs>");
+        out.push((*id, part));
+    }
+    Ok(out)
+}
+
+fn changed_choice_lists(
+    flat: &[(i32, String, ItemKind)],
+    before: &[(i32, String)],
+    after: &[(i32, String)],
+) -> Result<String, QueryError> {
+    if let Some((id, _)) = before
+        .iter()
+        .find(|(id, _)| !after.iter().any(|(a, _)| a == id))
+    {
+        let name = flat
+            .iter()
+            .find(|(i, _, _)| i == id)
+            .map_or("", |(_, n, _)| n.as_str());
+        return Err(unobserved(format!(
+            "the choice list of {name} emptied by a call"
+        )));
+    }
+    Ok(after
+        .iter()
+        .filter(|p| !before.contains(p))
+        .map(|(_, part)| part.as_str())
+        .collect())
+}
+
+pub(crate) fn opening_choice_lists(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    form: &crate::ServerForm,
+    items: &[Item],
+) -> Result<String, QueryError> {
+    let mut flat = Vec::new();
+    flat_items(items, &mut flat);
+    let Some(all) = form
+        .form
+        .items()
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
+    else {
+        return Ok(String::new());
+    };
+    Ok(choice_list_parts(ex, cfg, all, &flat)?
+        .into_iter()
+        .map(|(_, part)| part)
+        .collect())
+}
+
 const SELECTED_ROWS: &str = "ВыделенныеСтроки";
 
 fn apply_selected(
@@ -1220,6 +1351,7 @@ fn write_elchs(
     flat: &[(i32, String, ItemKind)],
     before: &[(i32, &'static str, Value)],
     after: &[(i32, &'static str, Value)],
+    lists: &str,
 ) -> Result<(), QueryError> {
     let mut parts = String::new();
     for (id, p, v) in after {
@@ -1278,6 +1410,7 @@ fn write_elchs(
         }
         parts.push_str("</lf:elemcs>");
     }
+    parts.push_str(lists);
     if !parts.is_empty() {
         out.push_str("<elchs>");
         out.push_str(&parts);
@@ -1348,7 +1481,7 @@ pub(crate) fn opening_item_changes(
         .collect();
     after.retain(|(id, _, _)| flat.iter().any(|(i, _, _)| i == id));
     let mut out = String::new();
-    write_elchs(&mut out, ex, &flat, &before, &after)?;
+    write_elchs(&mut out, ex, &flat, &before, &after, "")?;
     Ok(out
         .strip_prefix("<elchs>")
         .and_then(|r| r.strip_suffix("</elchs>"))
@@ -1392,6 +1525,10 @@ fn write(
         .is_some_and(|v| matches!(v, Value::Bool(true)));
     let before = snapshot(ex, o)?;
     let items_before = item_state(o, flat);
+    let lists_before = match items_of(o) {
+        Some(all) => choice_list_parts(ex, cfg, all, flat)?,
+        None => Vec::new(),
+    };
     let ev = crate::WriteEvents { events: &o.events };
     let outcome = o
         .form
@@ -1409,6 +1546,12 @@ fn write(
     };
     let after = snapshot(ex, o)?;
     let items_after = item_state(o, flat);
+    let lists = match items_of(o) {
+        Some(all) => {
+            changed_choice_lists(flat, &lists_before, &choice_list_parts(ex, cfg, all, flat)?)?
+        }
+        None => String::new(),
+    };
     let reference = match &object {
         Some(obj) => Some(ex.get_member(obj, "Ссылка").map_err(code)?),
         None => None,
@@ -1457,7 +1600,7 @@ xsi:type=\"d5p1:DocumentPostingMode\">Regular</v8:Value></v8:Property></m:param>
         }
     }
     out.push_str("</prm>");
-    write_elchs(&mut out, ex, flat, &items_before, &items_after)?;
+    write_elchs(&mut out, ex, flat, &items_before, &items_after, &lists)?;
     if before.fields == after.fields {
         out.push_str("<pchs/>");
     } else {
@@ -1647,6 +1790,10 @@ pub(crate) fn call(
     }
     let before = snapshot(ex, o)?;
     let items_before = item_state(o, &flat);
+    let lists_before = match items_of(o) {
+        Some(all) => choice_list_parts(ex, cfg, all, &flat)?,
+        None => Vec::new(),
+    };
     let hidden_before = super::fo::hidden(cfg, ex, &o.form_id, &o.form.form.fo_params());
     let ret = if method == SET_FO_PARAMS {
         let params = fo_params_of(ex, &args)?;
@@ -1663,6 +1810,14 @@ pub(crate) fn call(
     check_selected(o, &selected)?;
     let after = snapshot(ex, o)?;
     let items_after = item_state(o, &flat);
+    let lists = match items_of(o) {
+        Some(all) => changed_choice_lists(
+            &flat,
+            &lists_before,
+            &choice_list_parts(ex, cfg, all, &flat)?,
+        )?,
+        None => String::new(),
+    };
     let fo_params = o.form.form.fo_params();
     let hidden_after = super::fo::hidden(cfg, ex, &o.form_id, &fo_params);
     let fop = super::fo::fop_of(cfg, ex, &fo_params);
@@ -1690,7 +1845,7 @@ pub(crate) fn call(
     }
     write_params(&mut out, ex, cfg, prm, &args)?;
     out.push_str("</prm>");
-    write_elchs(&mut out, ex, &flat, &items_before, &items_after)?;
+    write_elchs(&mut out, ex, &flat, &items_before, &items_after, &lists)?;
     if before.fields == after.fields {
         out.push_str("<pchs/>");
     } else {

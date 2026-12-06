@@ -238,7 +238,10 @@ fn read_cell(text: &str, c: Node, format: &FormatOf) -> Result<Cell, XmlError> {
     let mut cell = Cell::default();
     for n in c.children().filter(Node::is_element) {
         match n.tag_name().name() {
-            "f" => cell.fmt = format(n, "cell format")?,
+            "f" => {
+                cell.fmt = format(n, "cell format")?;
+                cell.zero_format = cell.fmt.is_none() && n.text().map(str::trim) == Some("0");
+            }
             "tl" => cell.text = crate::model::local_text_of(n),
             "t" => cell.text = vec![(String::new(), n.text().unwrap_or_default().to_owned())],
             "parameter" => cell.parameter = Some(text_of(n)),

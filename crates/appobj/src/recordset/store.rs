@@ -41,6 +41,7 @@ struct ByRecorder {
     recorder: usize,
     line: usize,
     period: Option<usize>,
+    by_position: bool,
 }
 
 impl<'a> Plan<'a> {
@@ -53,10 +54,12 @@ impl<'a> Plan<'a> {
             return Err(refuse("регистр, подчинённый регистратору"));
         }
         let periodicity = def.behavior.periodicity.unwrap_or_default();
+        let by_position = periodicity == Periodicity::RecorderPosition;
         if !matches!(
             periodicity,
             Periodicity::Nonperiodical | Periodicity::Day | Periodicity::Second
-        ) {
+        ) && !(by_position && subordinate)
+        {
             return Err(refuse("периодичность регистра"));
         }
         let by_second = periodicity == Periodicity::Second;
@@ -109,7 +112,17 @@ impl<'a> Plan<'a> {
             if by_second || !separated_cols.is_empty() {
                 return Err(refuse("набор движений: периодичность или разделитель"));
             }
-            return Plan::by_recorder(core, app, cols, st.main, ti, fields, periodic, &refuse);
+            return Plan::by_recorder(
+                core,
+                app,
+                cols,
+                st.main,
+                ti,
+                fields,
+                periodic,
+                by_position,
+                &refuse,
+            );
         }
         let dims: Vec<usize> = cols
             .iter()
@@ -178,6 +191,7 @@ impl<'a> Plan<'a> {
         ti: &'a TableInfo,
         fields: Vec<FieldId>,
         periodic: bool,
+        by_position: bool,
         refuse: &dyn Fn(&str) -> HostError,
     ) -> Result<Plan<'a>, HostError> {
         let std_col = |a: StdAttr| {
@@ -231,6 +245,7 @@ impl<'a> Plan<'a> {
                 recorder,
                 line,
                 period,
+                by_position,
             }),
         })
     }
@@ -1037,13 +1052,41 @@ fn by_recorder(
         if let Some(col) = by.period {
             match rec.value(col)? {
                 Value::Date(d) if d != bsl_prim::BslDate::EMPTY => {
-                    let p = d.parts();
-                    let day = bsl_prim::BslDate::from_parts(p.year, p.month, p.day, 0, 0, 0)
-                        .ok_or_else(|| internal("a day"))?;
-                    rec.put(col, Value::Date(day));
+                    if !by.by_position {
+                        let p = d.parts();
+                        let day = bsl_prim::BslDate::from_parts(p.year, p.month, p.day, 0, 0, 0)
+                            .ok_or_else(|| internal("a day"))?;
+                        rec.put(col, Value::Date(day));
+                    }
+                }
+                _ if by.by_position => {
+                    return Err(plan
+                        .core
+                        .refusal("Записать: пустой период по позиции регистратора")
+                        .into());
                 }
                 _ => return Err(empty_period(ex, plan, rec, i + 1)?.into()),
             }
+        }
+    }
+    if by.by_position {
+        let mut keys: Vec<Vec<FieldValue>> = Vec::with_capacity(records.len());
+        for rec in records {
+            ex.charge(1)?;
+            let mut key = Vec::with_capacity(plan.dims.len());
+            for &col in &plan.dims {
+                key.push(to_field(plan.app, plan.field(col)?, &rec.value(col)?)?);
+            }
+            let repeated = keys
+                .iter()
+                .any(|k| k.len() == key.len() && k.iter().zip(&key).all(|(a, b)| same(a, b)));
+            if repeated {
+                return Err(plan
+                    .core
+                    .refusal("Записать: две записи с одними измерениями и периодом")
+                    .into());
+            }
+            keys.push(key);
         }
     }
     Ok(())
@@ -1109,6 +1152,12 @@ fn rows_of(
                 &to_field(plan.app, f, &want)?,
                 &to_field(plan.app, f, &have)?,
             ) {
+                if f.std == Some(StdAttr::Period) {
+                    return Err(plan
+                        .core
+                        .refusal("Записать: отбор по периоду не совпадает с периодом записи")
+                        .into());
+                }
                 let name = plan.cols.get(item.col).map_or("", |c| c.name.as_str());
                 return Err(outside_filter(ex, plan, rec, line.filter(|_| lines), name)?.into());
             }

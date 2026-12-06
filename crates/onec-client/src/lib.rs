@@ -18,12 +18,14 @@ pub mod files;
 pub mod formcall;
 pub mod formdescr;
 pub mod forms;
+pub mod gsearch;
 pub mod info;
 mod json;
 pub mod mark;
 pub mod metadata;
 pub mod modules;
 pub mod native;
+pub mod navcmd;
 pub mod object;
 pub mod recipe;
 pub mod record;
@@ -52,12 +54,13 @@ pub use eventlog::{
     EventLogQuery, Level as EventLevel, TransactionStatus,
 };
 pub use formcall::{
-    AttrValue, CallOutcome, CallbackKind, Called, Changed, ClientEvent, ClientOutcome, ClientRun,
-    Coll, CommandRun, Current, CurrentView, EventHandler, EventPlan, FormAction, FormAttr,
-    FormCommand, FormError, FormEvent, FormItem, FormLayout, FormModule, FormRequest, FormRun,
-    FormStep, FormTarget, FormValue, FormView, HandlerPlace, ItemEvent, ItemProp, MethodPlace,
-    Opening, Period, Plan, PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent,
-    TableView, command_bar_alone, read_form_events,
+    AttrValue, CallOutcome, CallbackKind, Called, Changed, ChoiceParamLink, ClickedPages,
+    ClientEvent, ClientOutcome, ClientRun, Coll, CommandRun, Current, CurrentView, EventHandler,
+    EventPlan, FormAction, FormAttr, FormCommand, FormError, FormEvent, FormItem, FormLayout,
+    FormModule, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView, HandlerPlace,
+    ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran, ReportHint,
+    ServerMethod, SetValue, TableCurrent, TableView, command_bar_alone, first_input,
+    read_form_events,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};

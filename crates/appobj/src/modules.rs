@@ -749,6 +749,17 @@ impl Modules {
             })
             .map(|i| ModuleRef(i as u32))
     }
+
+    pub fn record_set_module(&self, obj: ObjId) -> Option<ModuleRef> {
+        let m = self.of_object(obj, md_model::ModuleKind::RecordSetModule)?;
+        let text = match self.entry(m).map(|e| &e.source) {
+            Some(Source::Config(at)) => self.names.module_at(*at).map_or(&[][..], |s| s.text),
+            _ => return Some(m),
+        };
+        let text = String::from_utf8_lossy(text);
+        let blank = text.trim_start_matches('\u{feff}').trim().is_empty();
+        (!blank).then_some(m)
+    }
 }
 
 fn duplicate_global_export(name: &str, lang: Lang) -> Exception {

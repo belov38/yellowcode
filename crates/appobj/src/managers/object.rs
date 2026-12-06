@@ -454,6 +454,10 @@ impl HostObject for ObjMgr {
                 crate::write::admit_insert(ex, &self.app, self.obj, "СоздатьДокумент")?;
                 crate::objects::create_document(ex, &self.app, self.obj)
             }
+            "СоздатьЗадачу" if self.kind() == ObjKind::Task => {
+                crate::write::admit_insert(ex, &self.app, self.obj, "СоздатьЗадачу")?;
+                crate::objects::create_task(ex, &self.app, self.obj)
+            }
             "СоздатьГруппу" if self.kind() == ObjKind::Catalog => {
                 crate::write::admit_insert(ex, &self.app, self.obj, "СоздатьГруппу")?;
                 crate::objects::create_group(ex, &self.app, self.obj)

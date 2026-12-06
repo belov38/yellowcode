@@ -1057,7 +1057,7 @@ pub(crate) fn type_from_qname(ex: &Execution, clark: &str) -> Option<TypeId> {
     applied_type_from_qname(ex, ns, local)
 }
 
-fn applied_type_from_qname(ex: &Execution, ns: &str, local: &str) -> Option<TypeId> {
+pub(super) fn applied_type_from_qname(ex: &Execution, ns: &str, local: &str) -> Option<TypeId> {
     let types = ex.runtime().types();
     (0..)
         .map(|n| TypeId(100_000 + n))

@@ -11,7 +11,7 @@ use bsl_vm::{
 use md_model::MdKind;
 use platform_catalog::{TypeIdx, catalog};
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -120,6 +120,9 @@ impl UsersManager {
             flags,
             restored: None,
             created: None,
+            edits: RefCell::default(),
+            written: Cell::new(None),
+            found: false,
         }))
     }
 
@@ -131,13 +134,20 @@ impl UsersManager {
             flags: Some(Flags::of(card)),
             restored: None,
             created: None,
+            edits: RefCell::default(),
+            written: Cell::new(None),
+            found: false,
         }))
     }
 
     fn list(&self, ex: &mut Execution) -> CallResult<Value> {
         let user = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
         if user.no_users && self.app.users().is_none_or(|u| u.cards().next().is_none()) {
-            return Ok(bsl_stdlib::new_array(Vec::new()));
+            let mut written = self.app.written_users().get();
+            written.sort_by_cached_key(|u| crate::meta::fold(&u.name));
+            return Ok(bsl_stdlib::new_array(
+                written.iter().map(|u| self.written_object(u)).collect(),
+            ));
         }
         let users = (!user.no_users).then(|| self.app.users()).flatten();
         let Some(users) = users else {
@@ -172,6 +182,42 @@ impl UsersManager {
             flags: None,
             restored: None,
             created: Some(Rc::new(RefCell::new(Vec::new()))),
+            edits: RefCell::default(),
+            written: Cell::new(None),
+            found: false,
+        }))
+    }
+
+    fn written_object(&self, u: &WrittenUser) -> Value {
+        let keys: Vec<MdKey> = self
+            .app
+            .md_ctx()
+            .map(|cx| {
+                u.roles
+                    .iter()
+                    .filter_map(|id| cx.cfg_index.get(id).map(|i| MdKey::Path(MdPath::Other(*i))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Value::Object(Rc::new(InfoBaseUser {
+            types: self.types,
+            app: Some(self.app.clone()),
+            user: SessionUser {
+                uuid: crate::model::Uuid16::NIL,
+                name: String::new(),
+                full_name: String::new(),
+                roles: Vec::new(),
+                no_users: false,
+            },
+            flags: None,
+            restored: None,
+            created: Some(Rc::new(RefCell::new(keys))),
+            edits: RefCell::new(vec![
+                ("Name", Value::from(u.name.as_str())),
+                ("FullName", Value::from(u.full_name.as_str())),
+            ]),
+            written: Cell::new(Some(u.uuid)),
+            found: true,
         }))
     }
 
@@ -190,7 +236,16 @@ impl UsersManager {
                     ..user
                 }))
             }
-            Value::String(_) => Ok(Value::Undefined),
+            Value::String(name) => {
+                let key = crate::meta::fold(&name.to_string_lossy());
+                Ok(self
+                    .app
+                    .written_users()
+                    .get()
+                    .iter()
+                    .find(|u| crate::meta::fold(&u.name) == key)
+                    .map_or(Value::Undefined, |u| self.written_object(u)))
+            }
             Value::Undefined => Ok(self.user_object(SessionUser {
                 name: String::new(),
                 full_name: String::new(),
@@ -246,7 +301,11 @@ impl UsersManager {
                 HostError::not_implemented(MANAGER, "НайтиПоУникальномуИдентификатору").into(),
             );
         }
-        let wanted = bsl_stdlib::values::uuid_bytes(&arg_value(ex, args, 0)?);
+        let arg = arg_value(ex, args, 0)?;
+        if matches!(arg, Value::Undefined) {
+            return Err(bsl_stdlib::bind::type_mismatch(1).into());
+        }
+        let wanted = bsl_stdlib::values::uuid_bytes(&arg);
         let Some(wanted) = wanted else {
             return Err(HostError::not_implemented(
                 MANAGER,
@@ -254,11 +313,16 @@ impl UsersManager {
             )
             .into());
         };
-        Ok(if wanted == *anonymous_uuid().as_bytes() {
-            self.user_object(user)
-        } else {
-            Value::Undefined
-        })
+        if wanted == *anonymous_uuid().as_bytes() {
+            return Ok(self.user_object(user));
+        }
+        Ok(self
+            .app
+            .written_users()
+            .get()
+            .iter()
+            .find(|u| u.uuid == wanted)
+            .map_or(Value::Undefined, |u| self.written_object(u)))
     }
 }
 
@@ -306,6 +370,50 @@ pub(crate) fn user_roles(v: &Value) -> Option<(Vec<crate::model::Uuid16>, Arc<Ap
         return None;
     }
     Some((user.user.roles.clone(), user.app.clone()?))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WrittenUser {
+    uuid: [u8; 16],
+    name: String,
+    full_name: String,
+    roles: Vec<crate::model::Uuid16>,
+}
+
+#[derive(Default)]
+pub(crate) struct WrittenUsers(std::sync::Mutex<Vec<WrittenUser>>);
+
+impl WrittenUsers {
+    fn get(&self) -> Vec<WrittenUser> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn put(&self, all: Vec<WrittenUser>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = all;
+    }
+}
+
+fn write_in_transaction(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    what: &str,
+    change: impl FnOnce(&mut Vec<WrittenUser>) -> CallResult<()>,
+) -> CallResult<()> {
+    let old = app.written_users().get();
+    let mut new = old.clone();
+    change(&mut new)?;
+    let Some(txn) = crate::txn::CallTxn::of_call(ex) else {
+        return Err(outside_call().into());
+    };
+    let back = app.clone();
+    if !txn.on_rollback(move || back.written_users().put(old)) {
+        return Err(
+            HostError::not_implemented(USER, &format!("{what}: запись вне транзакции")).into(),
+        );
+    }
+    txn.refuse_commit("пользователи информационной базы".to_string());
+    app.written_users().put(new);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -388,6 +496,9 @@ struct InfoBaseUser {
     flags: Option<Flags>,
     restored: Option<[u8; 16]>,
     created: Option<Rc<RefCell<Vec<MdKey>>>>,
+    edits: RefCell<Vec<(&'static str, Value)>>,
+    written: Cell<Option<[u8; 16]>>,
+    found: bool,
 }
 
 impl InfoBaseUser {
@@ -450,6 +561,137 @@ impl InfoBaseUser {
     }
 }
 
+impl InfoBaseUser {
+    fn edited_text(&self, en: &str) -> Option<String> {
+        self.edits
+            .borrow()
+            .iter()
+            .find(|(n, _)| *n == en)
+            .map(|(_, v)| match v {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            })
+    }
+
+    fn write(&self, ex: &mut Execution) -> CallResult<Value> {
+        let refuse = |what: &str| HostError::not_implemented(USER, &format!("Записать{what}"));
+        let Some(app) = self.app.clone() else {
+            return Err(refuse(": объект восстановлен из внутренней строки").into());
+        };
+        if self.created.is_none() && !self.user.no_users {
+            return Err(refuse("").into());
+        }
+        let session = call_ctx(ex).ok_or_else(outside_call)?.sess.user().clone();
+        if !session.no_users {
+            return Err(refuse(": сеанс с пользователями").into());
+        }
+        let Some(items) = &self.created else {
+            return Err(HostError::text(
+                "Попытка изменения информации о пользователе информационной базы по умолчанию.",
+                "Attempt to change the default infobase user information.",
+            )
+            .into());
+        };
+        if self.written.get().is_some() {
+            return Err(refuse(": повторная запись").into());
+        }
+        if self
+            .edits
+            .borrow()
+            .iter()
+            .any(|(n, _)| !matches!(*n, "Name" | "FullName"))
+        {
+            return Err(refuse(": свойства, кроме имени").into());
+        }
+        let name = self.edited_text("Name").unwrap_or_default();
+        if name.is_empty() {
+            return Err(HostError::text(
+                "Свойство 'Имя' не заполнено.",
+                "The 'Имя' property is not filled.",
+            )
+            .into());
+        }
+        let cx = app
+            .md_ctx()
+            .ok_or_else(|| internal("the metadata context is gone"))?;
+        let objects = &cx.model().config.objects;
+        let mut roles = Vec::new();
+        for key in items.borrow().iter() {
+            let MdKey::Path(MdPath::Other(i)) = key else {
+                return Err(refuse(": роль").into());
+            };
+            let Some(o) = objects.get(*i) else {
+                return Err(refuse(": роль").into());
+            };
+            roles.push(o.id);
+        }
+        let first = app.written_users().get().is_empty()
+            && app.users().is_none_or(|u| u.cards().next().is_none());
+        let candidate = SessionUser {
+            uuid: crate::model::Uuid16::NIL,
+            name: name.clone(),
+            full_name: String::new(),
+            roles: roles.clone(),
+            no_users: false,
+        };
+        if first && !crate::access_right::is_admin(&app, &candidate) {
+            return Err(HostError::text(
+                "После исполнения в списке не осталось бы ни одного пользователя с административными правами!",
+                "After execution there would be no users with administrative rights in the list!",
+            )
+            .into());
+        }
+        let uuid = bsl_stdlib::values::uuid_bytes(
+            &ex.construct_by_name("УникальныйИдентификатор", &mut [])?,
+        )
+        .ok_or_else(|| internal("a new identifier"))?;
+        let full_name = self.edited_text("FullName").unwrap_or_default();
+        write_in_transaction(ex, &app, "Записать", |all| {
+            if all
+                .iter()
+                .any(|u| crate::meta::fold(&u.name) == crate::meta::fold(&name))
+            {
+                return Err(HostError::text(
+                    &format!("Пользователь с именем '{name}' уже зарегистрирован"),
+                    &format!("User with name '{name}' is already registered"),
+                )
+                .into());
+            }
+            all.push(WrittenUser {
+                uuid,
+                name: name.clone(),
+                full_name,
+                roles,
+            });
+            Ok(())
+        })?;
+        self.written.set(Some(uuid));
+        Ok(Value::Undefined)
+    }
+
+    fn delete(&self, ex: &mut Execution) -> CallResult<Value> {
+        let refuse = |what: &str| HostError::not_implemented(USER, &format!("Удалить{what}"));
+        let Some(app) = self.app.clone() else {
+            return Err(refuse(": объект восстановлен из внутренней строки").into());
+        };
+        if self.created.is_none() && self.user.no_users {
+            return Ok(Value::Undefined);
+        }
+        let Some(uuid) = self.written.get() else {
+            return Err(refuse("").into());
+        };
+        write_in_transaction(ex, &app, "Удалить", |all| {
+            let before = all.len();
+            all.retain(|u| u.uuid != uuid);
+            if all.len() == before {
+                return Err(refuse(": пользователя нет").into());
+            }
+            Ok(())
+        })?;
+        Ok(Value::Undefined)
+    }
+}
+
 impl HostObject for InfoBaseUser {
     fn retained_memory(
         &self,
@@ -488,11 +730,16 @@ impl HostObject for InfoBaseUser {
         let Some((false, ru, en)) = member_name(catalog(), self.types.user, m) else {
             return Err(internal("unknown property of an infobase user").into());
         };
+        if let Some((_, v)) = self.edits.borrow().iter().find(|(name, _)| *name == en) {
+            return Ok(v.clone());
+        }
         if let Some(items) = &self.created {
             return match en {
                 "Roles" => self.created_roles(items),
                 "Name" | "FullName" | "OSUser" => Ok(Value::from("")),
-                "UUID" => Ok(bsl_stdlib::values::new_uuid([0; 16])),
+                "UUID" => Ok(bsl_stdlib::values::new_uuid(
+                    self.written.get().unwrap_or([0; 16]),
+                )),
                 _ => default_property(ex, ru, en).unwrap_or_else(|| {
                     Err(
                         HostError::not_implemented(USER, &format!("{ru}: новый пользователь"))
@@ -525,16 +772,55 @@ impl HostObject for InfoBaseUser {
             },
         }
     }
-    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         let (_, name) = member_of(self.types.user, m)?;
-        Err(HostError::not_implemented(USER, &format!("{name} (запись)")).into())
+        let refuse =
+            |what: &str| HostError::not_implemented(USER, &format!("{name} (запись{what})"));
+        let editable = self.created.is_some() || (self.user.no_users && self.app.is_some());
+        let Some((false, _, en)) = member_name(catalog(), self.types.user, m) else {
+            return Err(refuse("").into());
+        };
+        if !editable || matches!(en, "Password" | "Roles") {
+            return Err(refuse("").into());
+        }
+        let seen = match &v {
+            Value::String(_) | Value::Bool(_) | Value::Undefined => true,
+            _ => {
+                bsl_stdlib::enums::as_enum_value(&v).is_some() || en == "UnsafeOperationProtection"
+            }
+        };
+        if !seen {
+            return Err(refuse(": значение другого типа").into());
+        }
+        let mut edits = self.edits.borrow_mut();
+        edits.retain(|(n, _)| *n != en);
+        edits.push((en, v));
+        Ok(())
     }
-    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         let (_, name) = member_of(self.types.user, m)?;
-        Err(HostError::not_implemented(USER, name).into())
+        match name {
+            "Записать" => self.write(ex),
+            "Удалить" => self.delete(ex),
+            _ => Err(HostError::not_implemented(USER, name).into()),
+        }
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
         if self.created.is_some() {
+            if self.written.get().is_some() {
+                let text = |en| {
+                    self.edits.borrow().iter().find(|(n, _)| *n == en).map_or(
+                        String::new(),
+                        |(_, v)| match v {
+                            Value::String(s) => s.to_string_lossy(),
+                            _ => String::new(),
+                        },
+                    )
+                };
+                return Ok(Some(bsl_prim::Str::from(
+                    format!("{}; {}", text("Name"), text("FullName")).as_str(),
+                )));
+            }
             return Ok(Some(bsl_prim::Str::from(
                 "Пользователь ИБ не идентифицирован",
             )));
@@ -576,10 +862,9 @@ struct UserRoles {
     editable: bool,
 }
 
-fn role_key<'v>(v: &'v Value, method: &str) -> CallResult<(MdKey, &'v Arc<Application>)> {
-    let refuse = |what: &str| HostError::not_implemented(ROLES, &format!("{method}: {what}"));
+fn role_key(v: &Value) -> CallResult<(MdKey, &Arc<Application>)> {
     let Some((key, owner)) = key_with_app(v) else {
-        return Err(refuse("не объект метаданных").into());
+        return Err(bsl_stdlib::bind::type_mismatch(1).into());
     };
     let is_role = matches!(
         key,
@@ -587,15 +872,26 @@ fn role_key<'v>(v: &'v Value, method: &str) -> CallResult<(MdKey, &'v Arc<Applic
             if owner.model().config.objects.get(i).is_some_and(|o| o.kind == MdKind::Role)
     );
     if !is_role {
-        return Err(refuse("не роль").into());
+        return Err(value_mismatch(1).into());
     }
     Ok((key, owner))
+}
+
+fn value_mismatch(n: usize) -> HostError {
+    use bsl_stdlib::bind::msg::VALUE_MISMATCH;
+    let mut e = HostError::key(VALUE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: VALUE_MISMATCH,
+        args: vec![n.to_string()],
+        suffix: String::new(),
+    });
+    e
 }
 
 impl UserRoles {
     fn contains(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let v = arg_value(ex, args, 0)?;
-        let (key, owner) = role_key(&v, "Содержит")?;
+        let (key, owner) = role_key(&v)?;
         Ok(Value::Bool(
             Arc::ptr_eq(owner, &self.cx.app) && self.items.borrow().contains(&key),
         ))
@@ -603,17 +899,21 @@ impl UserRoles {
 
     fn add(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let v = arg_value(ex, args, 0)?;
-        let (key, owner) = role_key(&v, "Добавить")?;
+        let (key, owner) = role_key(&v)?;
+        if !self.editable {
+            return Err(
+                HostError::not_implemented(ROLES, "Добавить: роли пользователя сеанса").into(),
+            );
+        }
         if !Arc::ptr_eq(owner, &self.cx.app) {
             return Err(
                 HostError::not_implemented(ROLES, "Добавить: роль другой конфигурации").into(),
             );
         }
         let mut items = self.items.borrow_mut();
-        if items.contains(&key) {
-            return Err(HostError::not_implemented(ROLES, "Добавить: роль уже в коллекции").into());
+        if !items.contains(&key) {
+            items.push(key);
         }
-        items.push(key);
         Ok(Value::Undefined)
     }
 }
@@ -644,7 +944,13 @@ impl HostObject for UserRoles {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match member_of(self.ty, m)? {
             (true, "Содержит") => self.contains(ex, args),
-            (true, "Добавить") if self.editable => self.add(ex, args),
+            (true, "Добавить") => self.add(ex, args),
+            (true, "Очистить") if self.editable || self.items.borrow().is_empty() => {
+                if self.editable {
+                    self.items.borrow_mut().clear();
+                }
+                Ok(Value::Undefined)
+            }
             (_, name) => Err(HostError::not_implemented(ROLES, name).into()),
         }
     }
@@ -653,13 +959,6 @@ impl HostObject for UserRoles {
     }
     fn iter_get(&self, ex: &mut Execution, i: usize) -> CallResult<Value> {
         let items = self.items.borrow();
-        if self.editable && items.len() > 1 {
-            return Err(HostError::not_implemented(
-                ROLES,
-                "Для Каждого: несколько ролей нового пользователя",
-            )
-            .into());
-        }
         let key = items.get(i).copied();
         drop(items);
         match key {
@@ -725,6 +1024,38 @@ impl ValueCodec for RolesCodec {
 const USER_ITEMS: usize = 35;
 
 fn user_template(uid: &[u8; 16]) -> Node {
+    user_text(uid, "", "", &[], false)
+}
+
+fn user_text(
+    uid: &[u8; 16],
+    name: &str,
+    full_name: &str,
+    roles: &[crate::model::Uuid16],
+    written: bool,
+) -> Node {
+    let mut node = user_fields(uid);
+    if let Node::List(f) = &mut node {
+        let mut put = |i: usize, v: Node| {
+            if let Some(slot) = f.get_mut(i) {
+                *slot = v;
+            }
+        };
+        put(1, Node::str(name));
+        put(3, Node::str(full_name));
+        let mut list = vec![Node::int(roles.len() as i64)];
+        list.extend(
+            roles
+                .iter()
+                .map(|r| Node::atom(bsl_stdlib::values::uuid_string(r.as_bytes()))),
+        );
+        put(5, Node::list(list));
+        put(14, Node::int(i64::from(written)));
+    }
+    node
+}
+
+fn user_fields(uid: &[u8; 16]) -> Node {
     let nil = || Node::atom(bsl_stdlib::values::uuid_string(&[0; 16]));
     let empty = || Node::str("");
     let zero = || Node::list(vec![Node::int(0)]);
@@ -782,11 +1113,52 @@ impl ValueCodec for UserCodec {
                 "the codec of the infobase user got another object",
             )));
         };
-        if user.created.is_some() {
-            return Err(ex.error(HostError::not_implemented(
-                USER,
-                "ЗначениеВСтрокуВнутр: новый пользователь",
-            )));
+        if let Some(items) = &user.created {
+            if user.found {
+                return Err(ex.error(HostError::not_implemented(
+                    USER,
+                    "ЗначениеВСтрокуВнутр: найденный записанный пользователь",
+                )));
+            }
+            if user
+                .edits
+                .borrow()
+                .iter()
+                .any(|(n, _)| !matches!(*n, "Name" | "FullName"))
+            {
+                return Err(ex.error(HostError::not_implemented(
+                    USER,
+                    "ЗначениеВСтрокуВнутр: свойства нового пользователя, кроме имени",
+                )));
+            }
+            let Some(cx) = user.app.as_ref().and_then(|a| a.md_ctx()) else {
+                return Err(ex.error(internal("the metadata context is gone")));
+            };
+            let mut roles = Vec::new();
+            for key in items.borrow().iter() {
+                match key {
+                    MdKey::Path(MdPath::Other(i))
+                        if let Some(o) = cx.model().config.objects.get(*i) =>
+                    {
+                        roles.push(o.id);
+                    }
+                    _ => {
+                        return Err(ex.error(HostError::not_implemented(
+                            USER,
+                            "ЗначениеВСтрокуВнутр: роль",
+                        )));
+                    }
+                }
+            }
+            w.account(ex, (USER_ITEMS + roles.len()) as u64 * 64)?;
+            let text = |en| user.edited_text(en).unwrap_or_default();
+            return Ok(Some(vec![user_text(
+                &user.written.get().unwrap_or([0; 16]),
+                &text("Name"),
+                &text("FullName"),
+                &roles,
+                user.written.get().is_some(),
+            )]));
         }
         if !user.user.no_users {
             return Err(ex.error(HostError::not_implemented(
@@ -842,6 +1214,9 @@ impl ValueCodec for UserCodec {
             flags: None,
             restored: Some(uid),
             created: None,
+            edits: RefCell::default(),
+            written: Cell::new(None),
+            found: false,
         })))
     }
 

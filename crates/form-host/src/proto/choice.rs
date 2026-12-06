@@ -1,5 +1,5 @@
 use appobj::Application;
-use appobj::choice_data::{Pick, by_string, not_standard};
+use appobj::choice_data::{Pick, by_string, for_field};
 use appobj::model::ObjKind;
 use bsl_vm::Execution;
 use md_model::MdKind;
@@ -67,15 +67,18 @@ pub(crate) fn search(
         .model()
         .find(ObjKind::Catalog, &o.name)
         .ok_or_else(|| unobserved(format!("querySearchResult of the catalog {}", o.name)))?;
-    if let Some(why) =
-        not_standard(ex, app, obj).map_err(|e| unobserved(format!("the choice data: {e:?}")))?
+    let (search, pick, filter) = match for_field(ex, app, obj, &search, pick)
+        .map_err(|e| unobserved(format!("the choice data: {e:?}")))?
     {
-        return Err(unobserved(format!(
-            "querySearchResult of {}: {why}",
-            o.name
-        )));
-    }
-    let hits = by_string(ex, app, obj, &search, pick, &[], count)
+        Ok(p) => p,
+        Err(why) => {
+            return Err(unobserved(format!(
+                "querySearchResult of {}: {why}",
+                o.name
+            )));
+        }
+    };
+    let hits = by_string(ex, app, obj, &search, pick, &filter, count)
         .map_err(|e| unobserved(format!("the choice data: {e:?}")))?;
     let mut out = String::from(super::xml::PROLOG);
     out.push_str(

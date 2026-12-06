@@ -37,6 +37,7 @@ struct Window {
     question: bool,
     blocks_all: bool,
     name: String,
+    under: Vec<usize>,
 }
 
 impl Window {
@@ -53,6 +54,7 @@ impl Window {
             question: false,
             blocks_all: false,
             name: String::new(),
+            under: Vec::new(),
         }
     }
 }
@@ -77,6 +79,7 @@ struct Side<'a> {
     blind: Option<usize>,
     answers: Vec<String>,
     later_questions: Vec<Window>,
+    get_file_shown: bool,
     closing: Option<usize>,
     row_ids: bool,
 }
@@ -211,6 +214,9 @@ fn window_locks(
                 FormOwner::Form(o) => {
                     locked.extend(opened.iter().position(|x| x.0 == Some(o)));
                 }
+                FormOwner::Item { form, .. } => {
+                    locked.extend(opened.iter().position(|x| x.0 == Some(form)));
+                }
                 FormOwner::Scenario => home = true,
                 _ => {}
             }
@@ -294,6 +300,7 @@ fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]
         question: true,
         blocks_all: false,
         name: name.into(),
+        under: Vec::new(),
     }
 }
 
@@ -386,6 +393,83 @@ fn opens_home_page(asked: bool, s: &Scenario) -> bool {
     asked && !by_client(s)
 }
 
+fn added_form_command(cfg: &md_model::Configuration, form: &str, item: &str) -> Option<String> {
+    let mut parts = form.split('.');
+    let (word, name, _, form_name) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind = appobj::model::ObjKind::from_word(word)?;
+    let owner = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == kind.md_kind() && o.name == name)?;
+    let id = owner.forms.iter().find(|f| f.name == form_name)?.id;
+    let text = crate::proto::descr::form_xml_text(cfg, id)?;
+    crate::proto::elements::added_commands(&text)
+        .into_iter()
+        .map(|a| a.command)
+        .find(|c| {
+            c.strip_prefix("Form.Command.")
+                .is_some_and(|n| item == format!("Форма{n}"))
+        })
+}
+
+fn list_new_object(
+    cfg: &md_model::Configuration,
+    form: &str,
+    table: &str,
+) -> Option<(String, md_model::MdKind, bool)> {
+    let mut parts = form.split('.');
+    let (word, name, _, form_name) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind = appobj::model::ObjKind::from_word(word)?;
+    let owner = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == kind.md_kind() && o.name == name)?;
+    let id = owner.forms.iter().find(|f| f.name == form_name)?.id;
+    let desc = crate::proto::descr::form_desc(cfg, id)?;
+    let text = crate::proto::descr::form_xml_text(cfg, id)?;
+    fn find<'i>(items: &'i [form_model::Item], name: &str) -> Option<&'i form_model::Item> {
+        items.iter().find_map(|it| {
+            if it.name == name && matches!(it.kind, form_model::ItemKind::Table) {
+                Some(it)
+            } else {
+                find(&it.children, name)
+            }
+        })
+    }
+    let item = find(&desc.items, table)?;
+    let path = item.props.data_path.as_deref()?;
+    let attr = desc.attributes.iter().find(|a| a.name == path)?;
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    let manual = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "Attribute" && n.attribute("name") == Some(path))
+        .and_then(|a| {
+            a.descendants()
+                .find(|n| n.tag_name().name() == "ManualQuery")
+        })
+        .and_then(|n| n.text())
+        .is_some_and(|t| t.trim() == "true");
+    if manual {
+        return None;
+    }
+    let (word, name) = attr.main_table.as_deref()?.split_once('.')?;
+    let kind = appobj::model::ObjKind::from_word(word)?.md_kind();
+    let main = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)?;
+    let handled = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "Table" && n.attribute("name") == Some(table))
+        .is_some_and(|t| {
+            t.children()
+                .filter(|c| c.tag_name().name() == "Events")
+                .flat_map(|e| e.children())
+                .any(|e| e.attribute("name") == Some("BeforeAddRow"))
+        });
+    Some((main.id.to_string(), main.kind, handled))
+}
+
 fn current_rows(form: &mut J, c: &onec_client::CurrentView) {
     let Some(items) = form.get_mut("items").and_then(J::as_array_mut) else {
         return;
@@ -434,6 +518,7 @@ impl<'a> Side<'a> {
             answers: Vec::new(),
             closing: None,
             later_questions: Vec::new(),
+            get_file_shown: false,
             row_ids: false,
         };
         let mut session = onec_client::Session::new(wire);
@@ -512,14 +597,24 @@ impl<'a> Side<'a> {
     fn window_json(&mut self, w: &Window, messages: &mut Vec<String>) -> J {
         let (forms, m) = self.form_json(w);
         messages.extend(m);
-        let caption = match w.live {
-            Some(_) => forms
+        let caption = match (w.under.first(), w.live) {
+            (Some(&bottom), _) => {
+                let base = self.live_window(bottom);
+                self.form_json(&base)
+                    .0
+                    .first()
+                    .and_then(|f| f.get("title"))
+                    .and_then(J::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            (None, Some(_)) => forms
                 .first()
                 .and_then(|f| f.get("title"))
                 .and_then(J::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            None => w.caption.clone(),
+            (None, None) => w.caption.clone(),
         };
         json!({"caption": caption, "forms": forms, "home": w.home, "main": w.main})
     }
@@ -566,7 +661,17 @@ impl<'a> Side<'a> {
             }
         }
         self.opened = opened;
-        let main = Window::plain(&self.main.caption, true, false);
+        let short = self
+            .forms
+            .as_ref()
+            .map(|f| f.short_title().to_string())
+            .unwrap_or_default();
+        let caption = if short.is_empty() {
+            self.main.caption.clone()
+        } else {
+            format!("{short}.{}", self.main.caption)
+        };
+        let main = Window::plain(&caption, true, false);
         windows.push(self.window_json(&main, &mut messages));
         if !self.home.forms.is_empty() {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
@@ -687,6 +792,49 @@ impl<'a> Side<'a> {
         Err(format!("{BLIND} ({title})"))
     }
 
+    fn column_without_row(&mut self, a: &Action) -> bool {
+        let (Ok(at), Some(item)) = (self.window_of(a), a.item.as_deref()) else {
+            return false;
+        };
+        let Some(k) = self.opened[at].live else {
+            return false;
+        };
+        let Some(view) = self.forms.as_ref().and_then(|f| f.view(k)) else {
+            return false;
+        };
+        let states = &view.item_states;
+        let Some(it) = states.iter().find(|i| i.name == item && i.tag == "field") else {
+            return false;
+        };
+        let mut parent = it.parent;
+        let mut table = None;
+        for _ in 0..states.len() {
+            let Some(p) = parent.and_then(|p| states.iter().find(|i| i.id == p)) else {
+                break;
+            };
+            if p.tag == "table" {
+                table = Some(p.name.clone());
+                break;
+            }
+            parent = p.parent;
+        }
+        let Some(table) = table else {
+            return false;
+        };
+        let Some(current) = view.current.as_ref() else {
+            return false;
+        };
+        if current
+            .tables
+            .iter()
+            .any(|t| t.table == table && t.row.is_some())
+        {
+            return false;
+        }
+        self.focus = Some((k, table));
+        true
+    }
+
     fn show_asked(&mut self, k: usize, before: usize) {
         let Some(forms) = self.forms.as_ref() else {
             return;
@@ -718,6 +866,9 @@ impl<'a> Side<'a> {
             if !self.row_ids && is_choice(&kind) {
                 self.blind = Some(k);
                 continue;
+            }
+            if asked.is_empty() {
+                self.get_file_shown = kind == "ПолучитьФайл";
             }
             asked.push(asked_window(&kind, &text, &title, &buttons));
         }
@@ -777,6 +928,9 @@ impl<'a> Side<'a> {
         }
         if let (Some(k), Some(f)) = (w.live, self.forms.as_mut()) {
             f.close(k);
+            for u in w.under.iter().rev() {
+                f.close(*u);
+            }
         }
     }
 
@@ -800,6 +954,42 @@ impl<'a> Side<'a> {
                     self.opened.insert(0, e);
                 }
                 Ok(())
+            }
+            "nav" => {
+                if self.blocked() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                let at = self.window_of(a)?;
+                let k = self.opened[at]
+                    .live
+                    .ok_or("the window has no form of the configuration")?;
+                let title = a.command.clone().ok_or("nav without command")?;
+                let forms = self
+                    .forms
+                    .as_mut()
+                    .ok_or("the session of the client did not start")?;
+                let o = forms.nav(k, &title)?;
+                let shown = self.live_window(o.index);
+                let w = &mut self.opened[at];
+                w.under.push(k);
+                w.live = Some(o.index);
+                w.name = shown.name;
+                Ok(())
+            }
+            "global_search" => {
+                if self.blocked() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                let text = a.text.clone().ok_or("global_search without text")?;
+                let forms = self
+                    .forms
+                    .as_mut()
+                    .ok_or("the session of the client did not start")?;
+                forms.set_answers(std::mem::take(&mut self.answers));
+                let r = forms.global_search(&text);
+                forms.set_answers(Vec::new());
+                self.adopt_windows()?;
+                r
             }
             "command" => {
                 if self.blocked() {
@@ -843,6 +1033,13 @@ impl<'a> Side<'a> {
                     return Err("no question to answer".into());
                 }
                 no_such_button(&self.opened[0], answers_of(a).first())?;
+                if self.get_file_shown {
+                    return Err(
+                        "ПолучитьФайл: an answer of the window «Получить файл» (the file opened or saved) is not \
+                         implemented in the replica"
+                            .into(),
+                    );
+                }
                 self.opened.remove(0);
                 self.answer_platform(answers_of(a).first())?;
                 if !self.later_questions.is_empty() {
@@ -873,6 +1070,7 @@ impl<'a> Side<'a> {
                     self.answer_platform(answers_of(a).first())?;
                 }
                 self.later_questions.clear();
+                self.get_file_shown = false;
                 let max = a.max.unwrap_or(8) as usize;
                 let mut at = 0;
                 for _ in 0..self.opened.len().min(max) {
@@ -920,14 +1118,21 @@ impl<'a> Side<'a> {
             "clear" => self.change(a, &FieldChange::Clear),
             "check" => {
                 self.in_disabled_group(a)?;
+                if self.column_without_row(a) {
+                    return Ok(());
+                }
                 self.change(a, &FieldChange::Toggle)
             }
             "activate_item" => self.activate_item(a),
-            "row" | "table_change" | "table_end_edit" | "table_choose" => self.table_row(a),
+            "row" | "table_change" | "table_end_edit" | "table_choose" | "table_expand" => {
+                self.table_row(a)
+            }
+            "table_copy" | "table_add" => self.table_row(a),
             "html_click" => self.html_click(a),
             "calendar_next" => self.calendar_field(a),
             "start_choice" if self.under_error() => self.start_choice_under_error(a),
             "start_choice" => self.start_choice(a),
+            "create_value" => self.create_value(a),
             other => Err(format!(
                 "the action {other} is not implemented in the replica"
             )),
@@ -1128,7 +1333,42 @@ impl<'a> Side<'a> {
         if calendar {
             return self.calendar_field(a);
         }
-        let o = forms.start_choice(k, item)?;
+        let before = view.clients.len();
+        let Some(o) = forms.start_choice(k, item)? else {
+            self.show_asked(k, before);
+            return Ok(());
+        };
+        let mut w = self.live_window(o.index);
+        w.lock_owner = true;
+        self.opened.insert(0, w);
+        Ok(())
+    }
+
+    fn create_value(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let item = a.item.as_deref().ok_or("create_value without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let w = self.opened.remove(at);
+        let (forms_json, _) = self.form_json(&w);
+        self.opened.insert(at, w);
+        let text = forms_json
+            .iter()
+            .filter_map(|f| f["items"].as_array())
+            .flatten()
+            .find(|i| i["name"] == item)
+            .and_then(|i| i["text"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let o = forms.create_value(k, item, &text)?;
         let w = self.live_window(o.index);
         self.opened.insert(0, w);
         Ok(())
@@ -1199,7 +1439,19 @@ impl<'a> Side<'a> {
             .desc
             .find(item)
             .and_then(|i| i.props.command_name.clone())
-            .or_else(|| observe::auto_command(item));
+            .or_else(|| observe::auto_command(item))
+            .or_else(|| added_form_command(&self.r.app.model().config, &name, item));
+        if command.is_none()
+            && let Some(id) = forms.object_command_of(k, item)
+        {
+            let before = forms.view(k).map_or(0, |v| v.clients.len());
+            forms.set_answers(std::mem::take(&mut self.answers));
+            let r = forms.object_command(k, item, &id);
+            forms.set_answers(Vec::new());
+            self.adopt_windows()?;
+            self.show_asked(k, before);
+            return r;
+        }
         let command = match command {
             Some(c) => c,
             None => {
@@ -1280,6 +1532,11 @@ impl<'a> Side<'a> {
             Some("Write") => {
                 let document = observe::writable(&name)?;
                 forms.write(k, document)
+            }
+            Some("WriteAndClose") if forms.is_created(k) => {
+                forms.write_created(k)?;
+                self.drop_closed_windows();
+                Ok(())
             }
             Some("WriteAndClose") => {
                 let document = observe::writable(&name)?;
@@ -1418,7 +1675,7 @@ than an enumeration without presentations or strings with presentations)"
             let known: Vec<String> = items.iter().map(&shown).collect();
             format!("the item {item} has no such variant (variants: {known:?})")
         })?;
-        forms.change(k, item, &FieldChange::Value(value))
+        forms.select(k, item, value)
     }
 
     fn pick(&mut self, a: &Action) -> Result<(), String> {
@@ -1493,8 +1750,42 @@ than an enumeration without presentations or strings with presentations)"
             },
             "table_change" => RowAction::StartEdit,
             "table_choose" => RowAction::Choose,
+            "table_expand" => RowAction::Expand,
+            "table_copy" => RowAction::Copy,
+            "table_add" => RowAction::Add,
             _ => RowAction::EndEdit,
         };
+        if action == RowAction::Add
+            && let Some((object, kind, false)) =
+                list_new_object(&self.r.app.model().config, &self.opened[at].name, table)
+        {
+            if kind != md_model::MdKind::Catalog {
+                return Err(format!(
+                    "the addition of a row to the dynamic list {table} of a {kind:?} is not implemented in the replica"
+                ));
+            }
+            let empty = || onec_client::Value::Structure(onec_client::Structure::new());
+            let params = vec![
+                ("ДополнительныеПараметры".to_string(), empty()),
+                ("ЗначенияЗаполнения".to_string(), empty()),
+                ("ПараметрыВыбора".to_string(), empty()),
+                ("ЭтоГруппа".to_string(), onec_client::Value::Bool(false)),
+            ];
+            let w = self.open_target(
+                onec_client::FormTarget::Form(format!("urn:form:md:0:{object}")),
+                &params,
+            )?;
+            if let (Some(list), Some(new)) = (self.opened[at].live, w.live)
+                && let Some(forms) = self.forms.as_mut()
+            {
+                forms.set_owner(new, FormOwner::Form(list));
+            }
+            self.opened.insert(0, w);
+            if let Some(e) = self.pending_error.take() {
+                self.opened.insert(0, e);
+            }
+            return Ok(());
+        }
         let k = self.opened[at]
             .live
             .ok_or("the window has no form of the configuration")?;
@@ -1530,7 +1821,12 @@ than an enumeration without presentations or strings with presentations)"
                 ListChosen::NotList => {}
             }
         }
-        forms.row(k, table, action).map_err(why)
+        let choose = action == RowAction::Choose;
+        let r = forms.row(k, table, action).map_err(why);
+        if choose {
+            self.adopt_windows()?;
+        }
+        r
     }
 
     fn empty_table_row(
@@ -1643,7 +1939,11 @@ than an enumeration without presentations or strings with presentations)"
                 if text.contains("not implemented in the replica") {
                     return Err(text);
                 }
-                let w = self.error_window(&text, None);
+                let cause = match &e {
+                    onec_client::SessionError::Step { causes, .. } => causes.first().cloned(),
+                    _ => None,
+                };
+                let w = self.error_window(&text, cause.as_deref());
                 self.error_displayed(w)
             }
         }
@@ -1693,6 +1993,7 @@ than an enumeration without presentations or strings with presentations)"
             question: false,
             blocks_all: false,
             name,
+            under: Vec::new(),
         }
     }
 
@@ -1763,6 +2064,7 @@ than an enumeration without presentations or strings with presentations)"
             question: false,
             blocks_all: false,
             name: "ErrorWindow".into(),
+            under: Vec::new(),
         }
     }
 }

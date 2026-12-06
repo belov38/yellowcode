@@ -152,6 +152,15 @@ fn kind_of(it: &FormItem) -> Option<(&'static str, &'static str)> {
                 _ => return None,
             },
         ),
+        "addition" => (
+            "addition",
+            match kind {
+                "SearchStringRepresentation" => "Отображение строки поиска",
+                "ViewStatusRepresentation" => "Отображение состояния просмотра",
+                "SearchControl" => "Управление поиском",
+                _ => return None,
+            },
+        ),
         "searchStringRepresentationRef" => ("addition", "Отображение строки поиска"),
         "viewStatusRepresentationRef" => ("addition", "Отображение состояния просмотра"),
         "searchControlRef" => ("addition", "Управление поиском"),
@@ -897,10 +906,14 @@ fn path_value<'v>(view: &'v FormView, path: &str) -> Option<&'v Value> {
     }
 }
 
-fn field_path<'a>(item: Option<&'a Item>, client: &'a FormItem) -> Option<&'a str> {
+fn field_path<'a>(
+    item: Option<&'a Item>,
+    client: &'a FormItem,
+    generated: bool,
+) -> Option<&'a str> {
     match item {
         Some(i) => i.props.data_path.as_deref(),
-        None if client.created => client.data_path.as_deref(),
+        None if client.created || generated => client.data_path.as_deref(),
         None => None,
     }
 }
@@ -910,11 +923,12 @@ fn formatted_field_text(
     item: Option<&Item>,
     client: &FormItem,
     in_table: bool,
+    generated: bool,
 ) -> J {
     if in_table {
         return J::Null;
     }
-    let Some(path) = field_path(item, client) else {
+    let Some(path) = field_path(item, client, generated) else {
         return json!("");
     };
     let text = view
@@ -1004,11 +1018,12 @@ fn field_text(
     item: Option<&Item>,
     client: &FormItem,
     in_table: bool,
+    generated: bool,
 ) -> J {
     if in_table {
         return J::Null;
     }
-    let Some(path) = field_path(item, client) else {
+    let Some(path) = field_path(item, client, generated) else {
         return json!("");
     };
     match path_value(view, path).and_then(|v| value_text(p, v)) {
@@ -1308,6 +1323,107 @@ fn in_hidden_group(cx: &Cx<'_>, it: &FormItem) -> bool {
     false
 }
 
+fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
+    let Some(tv) = cx
+        .view
+        .current
+        .as_ref()
+        .and_then(|c| c.tables.iter().find(|t| t.table == table.name))
+        .filter(|t| t.row.is_some() && !t.cells.is_empty())
+    else {
+        return J::Null;
+    };
+    let mut row = Map::new();
+    for o in below {
+        let shown = o["t"] == "field" && o["visible"] == json!(true);
+        let Some(title) = o["title"].as_str().filter(|t| shown && !t.is_empty()) else {
+            continue;
+        };
+        let Some(it) = o["name"]
+            .as_str()
+            .and_then(|n| cx.items.iter().find(|i| i.name == n))
+        else {
+            return J::Null;
+        };
+        let d_item = cx.desc.and_then(|d| d.find(&it.name));
+        let Some(path) = field_path(d_item, it, true) else {
+            return J::Null;
+        };
+        let field = path.rsplit('.').next().unwrap_or(path);
+        let Some(cell) = tv
+            .cells
+            .iter()
+            .find(|c| crate::names::same(&c.ru, field) || crate::names::same(&c.en, field))
+        else {
+            return J::Null;
+        };
+        let Some(text) = cell_text(&cx.presenter, cell) else {
+            return J::Null;
+        };
+        row.insert(title.to_string(), json!(text));
+    }
+    J::Object(row)
+}
+
+fn cell_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option<String> {
+    if cell.absent {
+        return Some(String::new());
+    }
+    match cell.value.as_ref()? {
+        Value::Number(d) => {
+            let n = bsl_prim::Number::parse(&d.to_string())?;
+            if n.is_zero() {
+                return Some(String::new());
+            }
+            Some(fixed_text(&n, cell.fraction?))
+        }
+        Value::Ref(_) if cell.text.is_some() => cell.text.clone(),
+        v => value_text(p, v),
+    }
+}
+
+fn fixed_text(n: &bsl_prim::Number, fraction: u32) -> String {
+    let r = n.round(i64::from(fraction), bsl_prim::RoundMode::HalfAwayFromZero);
+    let mut out = number_text(&r.int_digits());
+    if fraction > 0 {
+        let width = usize::try_from(fraction).unwrap_or(0);
+        out.push(',');
+        out.push_str(&format!("{:0<width$}", r.frac_digits()));
+    }
+    if r.is_negative() {
+        format!("-{out}")
+    } else {
+        out
+    }
+}
+
+fn hidden_page(cx: &Cx<'_>, it: &FormItem) -> bool {
+    it.kind.as_deref() == Some("Page")
+        && !it.visible
+        && it
+            .parent
+            .and_then(|p| cx.items.iter().find(|i| i.id == p))
+            .is_some_and(|g| emptied_group(cx, g))
+}
+
+fn user_hidden_column(cx: &Cx<'_>, it: &FormItem) -> bool {
+    let mut cur = Some(it);
+    while let Some(i) = cur {
+        if i.tag == "table" {
+            return false;
+        }
+        if cx
+            .desc
+            .and_then(|d| d.find(&i.name))
+            .is_some_and(|d| d.props.user_visible_common == Some(false))
+        {
+            return true;
+        }
+        cur = i.parent.and_then(|p| cx.items.iter().find(|x| x.id == p));
+    }
+    false
+}
+
 fn form_text(cfg: &Configuration, name: &str) -> Option<String> {
     let id = cfg
         .objects
@@ -1459,6 +1575,18 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         if placed_nowhere(cx, it) {
             continue;
         }
+        if it.tag == "addition" {
+            let string = kind == "Отображение строки поиска";
+            out.push(json!({
+                "d": depth, "t": t, "name": it.name, "kind": kind,
+                "title": it.title.clone().unwrap_or_else(|| it.name.clone()),
+                "visible": false,
+                "enabled": if string { J::Null } else { json!(false) },
+                "readonly": if string { J::Null } else { json!(true) },
+            }));
+            walk(cx, out, Some(it.id), depth + 1, in_table);
+            continue;
+        }
         if d_item.is_some_and(|d| {
             d.kind == ItemKind::Button && d.props.command_name.as_deref() == Some("0")
         }) {
@@ -1476,7 +1604,8 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             it.tag.as_str(),
             "searchStringRepresentationRef" | "viewStatusRepresentationRef"
         );
-        let off = off_layout || no_window;
+        let off_column = off_layout && in_table && it.tag == "field" && user_hidden_column(cx, it);
+        let off = (off_layout && !off_column) || no_window;
         let folded = in_collapsed(cx, it) || emptied_group(cx, it);
         let in_hidden = !in_table
             && (matches!(t, "field" | "decoration") || it.kind.as_deref() == Some("UsualGroup"))
@@ -1488,13 +1617,15 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 kind,
                 "Кнопка командной панели" | "Гиперссылка командной панели" | "Страница"
             ))
-            || veiled;
+            || veiled
+            || hidden_page(cx, it);
         let seen_string = it.tag == "searchStringRepresentationRef" && search_string_seen(cx, it);
         let title = match &it.title {
             _ if it.tag == "searchControlRef" => search_control_title(cx, it),
             _ if seen_string => it.name.clone(),
             _ if it.tag == "searchStringRepresentationRef" => String::new(),
             _ if off_layout || under_search || user_hidden(d_item) => String::new(),
+            Some(t) if it.title_formatted => formatted_text(t),
             Some(t) => t.clone(),
             None if platform_common_command(cx, it, d_item) => String::new(),
             None if let Some(t) = formatted_document_title(it) => t,
@@ -1561,17 +1692,28 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 o.insert("row".into(), J::Null);
             }
             "field" => {
+                let column_read_only =
+                    off_column && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
                 o.insert(
                     "readonly".into(),
-                    json!(off_layout || hidden || it.read_only),
+                    json!(
+                        (off_layout && !off_column) || hidden || it.read_only || column_read_only
+                    ),
                 );
                 let formatted = !cx.client && it.kind.as_deref() == Some("FormattedDocumentField");
                 o.insert(
                     "text".into(),
                     if formatted {
-                        formatted_field_text(cx.view, d_item, it, in_table)
+                        formatted_field_text(cx.view, d_item, it, in_table, cx.desc.is_none())
                     } else {
-                        field_text(&cx.presenter, cx.view, d_item, it, in_table)
+                        field_text(
+                            &cx.presenter,
+                            cx.view,
+                            d_item,
+                            it,
+                            in_table,
+                            cx.desc.is_none(),
+                        )
                     },
                 );
             }
@@ -1585,8 +1727,15 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 );
             }
         }
+        let at = out.len();
         out.push(J::Object(o));
         walk(cx, out, Some(it.id), depth + 1, in_table || t == "table");
+        if t == "table" {
+            let row = row_of(cx, it, out.get(at + 1..).unwrap_or_default());
+            if let Some(J::Object(o)) = out.get_mut(at) {
+                o.insert("row".into(), row);
+            }
+        }
     }
 }
 
@@ -1746,7 +1895,7 @@ pub fn platform_form_compared(f: &J) -> Option<J> {
 }
 
 pub(super) fn refs_of(view: &FormView) -> Vec<onec_client::Ref> {
-    let mut out = Vec::new();
+    let mut out = row_refs(view);
     for a in &view.attributes {
         match &a.value {
             AttrValue::Cell(onec_client::Cell::Value(Value::Ref(r))) => out.push(r.clone()),
@@ -1767,6 +1916,49 @@ pub(super) fn refs_of(view: &FormView) -> Vec<onec_client::Ref> {
                 out.extend(raw_value(&a.value).and_then(list_refs).unwrap_or_default())
             }
             _ => {}
+        }
+    }
+    out
+}
+
+fn row_refs(view: &FormView) -> Vec<onec_client::Ref> {
+    let Some(current) = &view.current else {
+        return Vec::new();
+    };
+    let items = &view.item_states;
+    let under = |it: &FormItem, table: i64| {
+        let mut p = it.parent;
+        while let Some(id) = p {
+            if id == table {
+                return true;
+            }
+            p = items.iter().find(|i| i.id == id).and_then(|i| i.parent);
+        }
+        false
+    };
+    let mut out = Vec::new();
+    for tv in &current.tables {
+        let Some(table) = items
+            .iter()
+            .find(|i| i.name == tv.table && i.tag == "table")
+        else {
+            continue;
+        };
+        let shown: Vec<&str> = items
+            .iter()
+            .filter(|i| i.tag == "field" && i.visible && under(i, table.id))
+            .filter_map(|i| i.data_path.as_deref())
+            .map(|p| p.rsplit('.').next().unwrap_or(p))
+            .collect();
+        for c in &tv.cells {
+            if let Some(Value::Ref(r)) = &c.value
+                && c.text.is_none()
+                && shown
+                    .iter()
+                    .any(|f| crate::names::same(&c.ru, f) || crate::names::same(&c.en, f))
+            {
+                out.push(r.clone());
+            }
         }
     }
     out
