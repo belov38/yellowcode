@@ -258,6 +258,19 @@ pub(super) fn to_vm(ex: &Execution, v: &Value, server: TypeId) -> VmValue {
                 bsl_stdlib::new_map_of(ex, pairs)
             }
         }
+        Value::Ref(r) => {
+            let ty = ex
+                .host_data_ref()
+                .and_then(|d| d.downcast_ref::<super::HostData>())
+                .and_then(|d| {
+                    d.ref_types
+                        .iter()
+                        .find(|(n, _)| n == r.type_name().local())
+                        .map(|(_, t)| *t)
+                })
+                .unwrap_or(server);
+            server_value(ty, Some(v.clone()), &what_of(v))
+        }
         Value::ValueList(_) => {
             super::value_list::list_value(v, server).unwrap_or(VmValue::Undefined)
         }
@@ -287,6 +300,13 @@ pub(super) fn raw_to_vm(ex: &Execution, v: &RawValue, server: TypeId) -> VmValue
                 bsl_stdlib::new_array(items)
             }
         }
+        RawValue::SpreadsheetDocument(v) => sheet_doc::from_form_xml(v).unwrap_or_else(|e| {
+            server_value(
+                server,
+                None,
+                &format!("ТабличныйДокумент (not read: {})", e.0),
+            )
+        }),
         RawValue::Other(t) => {
             let what = if t.is_empty() {
                 "значение"
@@ -383,6 +403,111 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
             return Err(no_wire(ex, v));
         }
         VmValue::Type(_) => return Err(no_wire(ex, v)),
+    })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum KeptValue {
+    Plain(Value),
+    Unread {
+        ty: TypeId,
+        what: String,
+    },
+    Structure {
+        fields: Vec<(String, KeptValue)>,
+        fixed: bool,
+    },
+    Array {
+        items: Vec<KeptValue>,
+        fixed: bool,
+    },
+}
+
+impl From<Value> for KeptValue {
+    fn from(v: Value) -> Self {
+        KeptValue::Plain(v)
+    }
+}
+
+pub(super) fn kept_from_vm(ex: &mut Execution, v: &VmValue) -> Result<KeptValue, String> {
+    kept_from_vm_at(ex, v, 0)
+}
+
+fn kept_from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<KeptValue, String> {
+    if depth > MAX_DEPTH {
+        return Err(format!(
+            "the collections are nested deeper than {MAX_DEPTH} (a collection inside itself?)"
+        ));
+    }
+    let err = match from_vm(ex, v) {
+        Ok(x) => return Ok(KeptValue::Plain(x)),
+        Err(e) => e,
+    };
+    let VmValue::Object(o) = v else {
+        return Err(err);
+    };
+    if let Some(s) = o.as_any().downcast_ref::<ServerValue>()
+        && s.value.is_none()
+    {
+        return Ok(KeptValue::Unread {
+            ty: s.ty,
+            what: s.what.clone(),
+        });
+    }
+    if let Some(items) = bsl_stdlib::array_items(v) {
+        let items = items
+            .iter()
+            .map(|x| kept_from_vm_at(ex, x, depth + 1))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(KeptValue::Array {
+            items,
+            fixed: bsl_stdlib::is_fixed_array(v),
+        });
+    }
+    if let Some(fields) = bsl_stdlib::structure_fields(v) {
+        let fields = fields
+            .into_iter()
+            .map(|(k, x)| Ok((k.to_string(), kept_from_vm_at(ex, &x, depth + 1)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        return Ok(KeptValue::Structure {
+            fields,
+            fixed: bsl_stdlib::is_fixed_structure(v),
+        });
+    }
+    Err(err)
+}
+
+pub(super) fn kept_to_vm(
+    ex: &mut Execution,
+    v: &KeptValue,
+    server: TypeId,
+) -> Result<VmValue, Exception> {
+    Ok(match v {
+        KeptValue::Plain(x) => to_vm(ex, x, server),
+        KeptValue::Unread { ty, what } => server_value(*ty, None, what),
+        KeptValue::Array { items, fixed } => {
+            let items = items
+                .iter()
+                .map(|x| kept_to_vm(ex, x, server))
+                .collect::<Result<Vec<_>, _>>()?;
+            if *fixed {
+                bsl_stdlib::new_fixed_array_of(items)
+            } else {
+                bsl_stdlib::new_array(items)
+            }
+        }
+        KeptValue::Structure { fields, fixed } => {
+            let fields = fields
+                .iter()
+                .map(|(k, x)| Ok((k.as_str(), kept_to_vm(ex, x, server)?)))
+                .collect::<Result<Vec<_>, Exception>>()?;
+            let plain = bsl_stdlib::new_structure(fields);
+            if *fixed {
+                bsl_stdlib::api::new_fixed_structure(ex, &plain)?
+            } else {
+                plain
+            }
+        }
     })
 }
 

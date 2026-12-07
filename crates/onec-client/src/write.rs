@@ -83,6 +83,7 @@ pub struct WriteRequest {
 pub struct UserMessage {
     pub text: String,
     pub field: Option<String>,
+    pub form_attribute: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1484,7 +1485,15 @@ fn messages_of(body: &[u8]) -> Result<Vec<UserMessage>, ObjectError> {
             .attribute("DataPath")
             .filter(|p| !p.is_empty())
             .map(str::to_string);
-        out.push(UserMessage { text, field });
+        let form_attribute = m
+            .attribute("FormAttributePath")
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        out.push(UserMessage {
+            text,
+            field,
+            form_attribute,
+        });
     }
     Ok(out)
 }

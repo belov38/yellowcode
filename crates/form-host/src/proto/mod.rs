@@ -1,7 +1,8 @@
 pub(crate) mod autoitems;
 mod call;
+pub use call::messages_body;
 mod choice;
-mod cmi;
+pub mod cmi;
 mod created;
 pub mod descr;
 mod dlist;

@@ -28,10 +28,20 @@ fn dialogs(ex: &mut Execution) -> FileDialogs {
 }
 
 fn chosen(ex: &mut Execution, what: &str) -> CallResult<Option<Vec<String>>> {
-    match dialogs(ex) {
+    let r = match dialogs(ex) {
         FileDialogs::Unsupported => Err(unsupported(ex, what)),
         FileDialogs::Refused => Ok(None),
         FileDialogs::Chosen(p) => Ok(Some(p)),
+    };
+    if let Ok(p) = &r {
+        note_file_dialog(ex, p.is_some());
+    }
+    r
+}
+
+fn note_file_dialog(ex: &mut Execution, chosen: bool) {
+    if let Some(d) = host_data(ex) {
+        d.bridge.borrow_mut().file_dialog = Some(chosen);
     }
 }
 
@@ -84,7 +94,7 @@ fn notify_with(
     ex: &mut Execution,
     notify: &Value,
     mut args: Vec<Value>,
-    refusal: usize,
+    refusals: &[usize],
 ) -> CallResult<bool> {
     if !super::notify::is_notify(notify) {
         return Ok(false);
@@ -93,10 +103,12 @@ fn notify_with(
     let places: Vec<bsl_vm::Place> = args.into_iter().map(bsl_vm::Place::temp).collect();
     let mut call: Vec<Arg> = places.iter().cloned().map(Arg::Place).collect();
     super::notify::call(ex, notify, &mut call)?;
-    Ok(matches!(
-        places.get(refusal).and_then(bsl_vm::Place::temp_value),
-        Some(Value::Bool(true))
-    ))
+    Ok(refusals.iter().any(|&i| {
+        matches!(
+            places.get(i).and_then(bsl_vm::Place::temp_value),
+            Some(Value::Bool(true))
+        )
+    }))
 }
 
 fn put_file(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
@@ -140,20 +152,9 @@ fn put_file(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             ));
         }
     };
-    let name = path
-        .rsplit(sep.as_str())
-        .next()
-        .unwrap_or(&path)
-        .to_string();
-    let file = record(
-        "СсылкаНаФайл",
-        vec![
-            ("Name", Value::String(name.as_str().into())),
-            ("Extension", Value::String(extension(&name).as_str().into())),
-        ],
-    );
+    let file = file_ref(ex, &path, &sep)?;
     let before = given(ex, args, 1)?.unwrap_or(Value::Undefined);
-    if notify_with(ex, &before, vec![file.clone(), Value::Bool(false)], 1)? {
+    if notify_with(ex, &before, vec![file.clone(), Value::Bool(false)], &[1])? {
         return Err(refused(
             ex,
             &format!("{WHAT}: the transfer refused before it started (not observed)"),
@@ -180,7 +181,7 @@ fn put_file(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
             Value::Number(bsl_prim::Number::from(100)),
             Value::Bool(false),
         ],
-        2,
+        &[2],
     )?;
     let placed = record(
         "ОписаниеПомещенногоФайла",
@@ -193,6 +194,149 @@ fn put_file(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     Ok(settled(ex, placed))
 }
 
+pub(super) fn file_ref(ex: &mut Execution, path: &str, sep: &str) -> CallResult<Value> {
+    let name = path.rsplit(sep).next().unwrap_or(path).to_string();
+    let id = ex.construct_by_name("УникальныйИдентификатор", &mut [])?;
+    Ok(Value::Object(Rc::new(Record {
+        type_ru: "СсылкаНаФайл",
+        values: RefCell::new(vec![
+            ("Name", Value::String(name.as_str().into())),
+            ("Extension", Value::String(extension(&name).as_str().into())),
+            ("FileID", id),
+        ]),
+        settable: false,
+        path: Some(path.to_string()),
+    })))
+}
+
+pub(super) fn drag_params(ex: &mut Execution, paths: &[String]) -> CallResult<Value> {
+    let sep = profile(ex).path_separator;
+    let mut refs = Vec::with_capacity(paths.len());
+    for p in paths {
+        refs.push(file_ref(ex, p, &sep)?);
+    }
+    Ok(record(
+        "ПараметрыПеретаскивания",
+        vec![("Value", bsl_stdlib::new_array(refs))],
+    ))
+}
+
+fn file_ref_path(v: &Value) -> Option<String> {
+    match v {
+        Value::Object(o) => o
+            .as_any()
+            .downcast_ref::<Record>()
+            .filter(|r| r.type_ru == "СсылкаНаФайл")
+            .and_then(|r| r.path.clone()),
+        _ => None,
+    }
+}
+
+fn put_files(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    const WHAT: &str = "ПоместитьФайлыНаСерверАсинх";
+    no_user(ex, WHAT)?;
+    let files = given(ex, args, 2)?;
+    let items = match &files {
+        Some(v) if !bsl_stdlib::is_fixed_array(v) => bsl_stdlib::array_items(v),
+        _ => None,
+    };
+    let Some(items) = items.filter(|i| !i.is_empty()) else {
+        return Err(refused(
+            ex,
+            &format!("{WHAT} other than with an array of references of files (not observed)"),
+        ));
+    };
+    let mut paths = Vec::with_capacity(items.len());
+    for item in &items {
+        match file_ref_path(item) {
+            Some(p) => paths.push(p),
+            None => {
+                return Err(refused(
+                    ex,
+                    &format!(
+                        "{WHAT}: an item that is not a reference of a file of the client (not observed)"
+                    ),
+                ));
+            }
+        }
+    }
+    let storage = match given(ex, args, 3)? {
+        Some(v) => ex.present(&v)?.to_string_lossy(),
+        None => {
+            return Err(refused(
+                ex,
+                &format!("{WHAT}: without the identifier of a form (not captured)"),
+            ));
+        }
+    };
+    let sep = profile(ex).path_separator;
+    let mut data = Vec::with_capacity(paths.len());
+    for path in &paths {
+        match std::fs::read(local_path(path, &sep)) {
+            Ok(d) => data.push(d),
+            Err(e) => {
+                return Err(refused(
+                    ex,
+                    &format!("{WHAT}: a file that cannot be read ({e}; not observed)"),
+                ));
+            }
+        }
+    }
+    let before = given(ex, args, 1)?.unwrap_or(Value::Undefined);
+    let array = bsl_stdlib::new_array(items.clone());
+    if notify_with(ex, &before, vec![array, Value::Bool(false)], &[1])? {
+        return Err(refused(
+            ex,
+            &format!("{WHAT}: the transfer refused before it started (not observed)"),
+        ));
+    }
+    let progress = given(ex, args, 0)?.unwrap_or(Value::Undefined);
+    let n = items.len();
+    let mut placed = Vec::with_capacity(n);
+    for (i, ((file, path), bytes)) in items.into_iter().zip(&paths).zip(&data).enumerate() {
+        let sent = match host_data(ex) {
+            Some(d) => d
+                .bridge
+                .borrow_mut()
+                .session
+                .put_file(&storage, path, bytes),
+            None => return Err(refused(ex, WHAT)),
+        };
+        let address = match sent {
+            Ok(a) => a,
+            Err(e) => return Err(refused(ex, &format!("{WHAT}: {e}"))),
+        };
+        let total = ((i + 1) * 100 / n) as i64;
+        let stop = notify_with(
+            ex,
+            &progress,
+            vec![
+                file.clone(),
+                Value::Number(bsl_prim::Number::from(100)),
+                Value::Bool(false),
+                Value::Number(bsl_prim::Number::from(total)),
+                Value::Bool(false),
+            ],
+            &[2, 4],
+        )?;
+        if stop {
+            return Err(refused(
+                ex,
+                &format!("{WHAT}: the transfer refused in its progress (not observed)"),
+            ));
+        }
+        placed.push(record(
+            "ОписаниеПомещенногоФайла",
+            vec![
+                ("Address", Value::String(address.as_str().into())),
+                ("FileRef", file),
+                ("PutFileCanceled", Value::Bool(false)),
+            ],
+        ));
+    }
+    Ok(settled(ex, bsl_stdlib::new_array(placed)))
+}
+
 fn extension(name: &str) -> String {
     name.rfind('.')
         .map_or(String::new(), |i| name[i..].to_string())
@@ -203,6 +347,7 @@ fn record(type_ru: &'static str, values: Vec<(&'static str, Value)>) -> Value {
         type_ru,
         values: RefCell::new(values),
         settable: false,
+        path: None,
     }))
 }
 
@@ -211,6 +356,7 @@ fn settable(type_ru: &'static str, values: Vec<(&'static str, Value)>) -> Value 
         type_ru,
         values: RefCell::new(values),
         settable: true,
+        path: None,
     }))
 }
 
@@ -218,6 +364,7 @@ struct Record {
     type_ru: &'static str,
     values: RefCell<Vec<(&'static str, Value)>>,
     settable: bool,
+    path: Option<String>,
 }
 
 impl Record {
@@ -413,7 +560,6 @@ fn is_enum(v: &Value, name: &str) -> bool {
 }
 
 const NOT_DONE: &[&str] = &[
-    "ПоместитьФайлыНаСерверАсинх",
     "НайтиФайлыАсинх",
     "КаталогВременныхФайловАсинх",
     "ЗапуститьПриложениеАсинх",
@@ -422,6 +568,57 @@ const NOT_DONE: &[&str] = &[
 ];
 
 const NOT_DONE_TYPES: &[&str] = &["ПараметрыДиалогаПомещенияФайлов"];
+
+fn crypto_type() -> Option<TypeIdx> {
+    platform_catalog::catalog().find_type("МенеджерКриптографии")
+}
+
+fn crypto_member(m: MemberId) -> Option<(bool, &'static str)> {
+    let info = platform_catalog::catalog().type_info(crypto_type()?);
+    let i = m.0 as usize;
+    match info.properties.get(i) {
+        Some(p) => Some((false, p.name_ru.as_str())),
+        None => info
+            .methods
+            .get(i - info.properties.len())
+            .map(|x| (true, x.name_ru.as_str())),
+    }
+}
+
+struct CryptoManager;
+
+impl HostObject for CryptoManager {
+    fn type_id(&self) -> TypeId {
+        crypto_type().map_or(TypeId::UNDEFINED, TypeId::of_catalog)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let name = crypto_member(m).map_or_else(|| m.0.to_string(), |(_, n)| n.to_string());
+        Err(refused(ex, &format!("МенеджерКриптографии.{name}")))
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
+        let name = crypto_member(m).map_or_else(|| m.0.to_string(), |(_, n)| n.to_string());
+        Err(refused(ex, &format!("МенеджерКриптографии.{name}")))
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+        match crypto_member(m) {
+            Some((true, "ИнициализироватьАсинх")) if !profile(ex).crypto_provider =>
+            {
+                let text = "МенеджерКриптографии: криптопровайдер не установлен";
+                let p = ex.new_promise();
+                match ex.error(HostError::text(text, text)) {
+                    Exception::Catchable(info) => settle_later(ex, p.clone(), Err(info)),
+                    e @ Exception::Fatal(_) => return Err(e.into()),
+                }
+                Ok(p)
+            }
+            Some((_, name)) => Err(refused(ex, &format!("МенеджерКриптографии.{name}"))),
+            None => Err(refused(ex, &format!("МенеджерКриптографии.{}", m.0))),
+        }
+    }
+}
 
 fn dialog_type() -> Option<TypeIdx> {
     platform_catalog::catalog().find_type("ДиалогВыбораФайла")
@@ -529,6 +726,7 @@ pub(super) fn register(reg: &mut Registry) {
         }),
     );
     add(reg, "ПоместитьФайлНаСерверАсинх", Arc::new(put_file));
+    add(reg, "ПоместитьФайлыНаСерверАсинх", Arc::new(put_files));
     add(reg, "ПолучитьФайлССервераАсинх", Arc::new(get_file));
     add(reg, "ПолучитьФайлыССервераАсинх", Arc::new(get_files));
     add(reg, "ПолучитьНавигационнуюСсылку", Arc::new(file_url));
@@ -562,6 +760,23 @@ pub(super) fn register(reg: &mut Registry) {
                 no_user(ex, name)?;
                 Err(refused(ex, name))
             }),
+        );
+    }
+    if let Some(t) = crypto_type() {
+        reg.type_impl(
+            t,
+            TypeImpl {
+                ctor: Some(Arc::new(|ex, args: &mut [Arg]| {
+                    const WHAT: &str = "Новый МенеджерКриптографии";
+                    no_user(ex, WHAT)?;
+                    for i in 0..args.len() {
+                        if given(ex, args, i)?.is_some() {
+                            return Err(refused(ex, &format!("{WHAT} with its parameters")));
+                        }
+                    }
+                    Ok(Value::Object(Rc::new(CryptoManager)))
+                })),
+            },
         );
     }
     let c = platform_catalog::catalog();

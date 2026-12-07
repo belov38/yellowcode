@@ -2,19 +2,22 @@ use onec_client::{FormTarget, FormView, Session, SessionError};
 
 use super::client::{
     ClientOptions, ClientState, Coverage, Live, StartMode, change_live, close_live,
-    command_link_live, command_live, document_complete_live, global_search_live, html_click_live,
-    list_choose_live, mark_now_live, notify_live, object_command_live, open_live, page_live,
-    planner_live, reread_live, row_live, set_mark_live, start_choice_live, start_live, write_live,
+    command_link_live, command_live, document_complete_live, drop_live, global_search_live,
+    html_click_live, list_choose_live, mark_now_live, notify_live, object_command_live, open_live,
+    page_live, planner_live, reread_live, row_live, set_mark_live, start_choice_live, start_live,
+    write_live,
 };
 use super::client::{CloseNotify, CloseResult, NotifyCall, NotifyExtra};
 pub use super::client::{FieldChange, FormOwner, ListChosen, RowAction};
-use super::client::{create_value_live, write_choice_live};
+use super::client::{before_write_live, create_value_live, write_choice_live};
 
 pub struct Opened {
     pub index: usize,
     pub shown: bool,
     pub failed: Option<onec_client::ClientOutcome>,
 }
+
+pub type InputFilter = std::sync::Arc<dyn Fn(&onec_client::FormView) -> Vec<i64> + Send + Sync>;
 
 pub struct LiveForms {
     session: Option<Session>,
@@ -28,6 +31,7 @@ pub struct LiveForms {
     for_choice: Vec<usize>,
     deferred: Vec<onec_client::FormRun>,
     close_notify: Vec<(usize, usize, CloseNotify)>,
+    code_modal: Vec<usize>,
     created: Vec<usize>,
     selecting: bool,
 }
@@ -63,6 +67,7 @@ impl LiveForms {
             for_choice: Vec::new(),
             deferred: Vec::new(),
             close_notify: Vec::new(),
+            code_modal: Vec::new(),
             created: Vec::new(),
             selecting: false,
         }
@@ -70,6 +75,10 @@ impl LiveForms {
 
     pub fn set_clock(&mut self, env: std::sync::Arc<dyn bsl_vm::SessionEnv>) {
         self.state.set_clock(env);
+    }
+
+    pub fn set_input_filter(&mut self, filter: InputFilter) {
+        self.state.set_input_filter(filter);
     }
 
     pub fn set_answers(&mut self, answers: Vec<String>) {
@@ -90,9 +99,13 @@ impl LiveForms {
     pub fn start(&mut self) -> Result<(), String> {
         self.opts.start = StartMode::On;
         let clock = self.state.take_clock();
+        let filter = self.state.take_input_filter();
         self.state = ClientState::new(StartMode::On, self.opts.connection.clone());
         if let Some(c) = clock {
             self.state.set_clock(c);
+        }
+        if let Some(f) = filter {
+            self.state.set_input_filter(f);
         }
         let session = self.take().map_err(|e| e.to_string())?;
         let (session, r) = start_live(session, &self.opts, &mut self.state);
@@ -324,7 +337,7 @@ impl LiveForms {
             let call = NotifyCall {
                 notify: CloseNotify {
                     procedure,
-                    extra: NotifyExtra::Value(onec_client::Value::Undefined),
+                    extra: NotifyExtra::Value(onec_client::Value::Undefined.into()),
                 },
                 result: CloseResult::Undefined,
                 args: Some(args),
@@ -457,6 +470,9 @@ impl LiveForms {
 
     pub fn write_created(&mut self, k: usize) -> Result<(), String> {
         self.with_live(k, write_choice_live)?;
+        if self.last_write_refused(k) {
+            return Ok(());
+        }
         let written = self
             .forms
             .get(k)
@@ -473,6 +489,10 @@ impl LiveForms {
             return Ok(());
         };
         let FormOwner::Item { form, item } = self.owner(k) else {
+            if self.close_notify.iter().any(|(f, _, _)| *f == k) {
+                self.closed_by_code(k);
+                return self.notify_closed(k, CloseResult::Value(value), true);
+            }
             return Ok(());
         };
         let name = self
@@ -488,6 +508,9 @@ impl LiveForms {
                     .map(|i| i.name.clone())
             })
             .ok_or_else(|| format!("the field {item} that owns the choice form is gone"))?;
+        if let Some(owner) = self.forms.get_mut(form).and_then(Option::as_mut) {
+            owner.run.current_mut().item = Some(item);
+        }
         let r = self.change(form, &name, &FieldChange::Value(value));
         self.close(k);
         self.closed.push(k);
@@ -645,7 +668,11 @@ impl LiveForms {
         let base = self.forms.len();
         let owners = std::mem::take(&mut state.kept_owners);
         let notifies = std::mem::take(&mut state.kept_notify);
+        let modal = std::mem::take(&mut state.kept_modal);
         for (m, live) in std::mem::take(&mut state.kept).into_iter().enumerate() {
+            if modal.get(m).copied().unwrap_or(false) {
+                self.code_modal.push(self.forms.len());
+            }
             if let (Some(Some(n)), Some(r)) = (notifies.get(m), run) {
                 self.close_notify.push((self.forms.len(), r, n.clone()));
             }
@@ -670,6 +697,10 @@ impl LiveForms {
             self.forms.push(Some(live));
             self.owners.push(owner);
         }
+    }
+
+    pub fn opened_modal(&self, k: usize) -> bool {
+        self.code_modal.contains(&k)
     }
 
     pub fn owner(&self, k: usize) -> FormOwner {
@@ -764,6 +795,22 @@ impl LiveForms {
     }
 
     pub fn pick(&mut self, k: usize, item: &str, text: &str, choice: &str) -> Result<(), String> {
+        let folders = self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .and_then(|l| {
+                l.run
+                    .snapshot()
+                    .item_states
+                    .iter()
+                    .find(|i| i.name == item)
+                    .map(|i| i.choice_folders)
+            })
+            .unwrap_or(false);
+        if !folders {
+            self.change(k, item, &FieldChange::Text(text.to_string()))?;
+        }
         let mut left = false;
         let r = self.with_live(k, |s, l| {
             super::client::pick_live(s, l, item, text, choice, &mut left)
@@ -815,12 +862,64 @@ impl LiveForms {
         r
     }
 
-    pub fn write(&mut self, k: usize, document: bool) -> Result<(), String> {
-        self.with_live(k, |s, l| write_live(s, l, document, None))
+    pub fn write(&mut self, k: usize, document: bool) -> Result<bool, String> {
+        if self.before_write(k)? {
+            return Ok(false);
+        }
+        self.with_live(k, |s, l| write_live(s, l, document, None))?;
+        Ok(!self.last_write_refused(k))
     }
 
-    pub fn write_document(&mut self, k: usize, mode: &'static str) -> Result<(), String> {
-        self.with_live(k, |s, l| write_live(s, l, true, Some(mode)))
+    fn before_write(&mut self, k: usize) -> Result<bool, String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let mut refused = false;
+        let r = self.with_live(k, |s, l| {
+            let (s, l, r) = before_write_live(s, l, &opts, &mut state);
+            match r {
+                Ok(c) => {
+                    refused = c;
+                    (s, l, Ok(()))
+                }
+                Err(e) => (s, l, Err(e)),
+            }
+        });
+        self.state = state;
+        r.map(|()| refused)
+    }
+
+    fn last_write_refused(&self, k: usize) -> bool {
+        self.forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .and_then(|l| {
+                l.run
+                    .view()
+                    .calls
+                    .iter()
+                    .rev()
+                    .find(|c| c.method == "controller::write")
+                    .map(|c| super::client::write_refused(&c.outcome))
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn write_document(&mut self, k: usize, mode: &'static str) -> Result<bool, String> {
+        if self.before_write(k)? {
+            return Ok(false);
+        }
+        self.with_live(k, |s, l| write_live(s, l, true, Some(mode)))?;
+        Ok(!self.last_write_refused(k))
     }
 
     pub fn row(&mut self, k: usize, table: &str, action: RowAction) -> Result<(), String> {
@@ -847,6 +946,27 @@ impl LiveForms {
         r
     }
 
+    pub fn drop_files(&mut self, k: usize, table: &str) -> Result<(), String> {
+        let super::client::FileDialogs::Chosen(paths) = self.opts.answers.files.clone() else {
+            return Err("drop_files without files".into());
+        };
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let r = self.with_live(k, |s, l| drop_live(s, l, table, &paths, &opts, &mut state));
+        self.state = state;
+        r
+    }
+
     pub fn choose_row(&mut self, k: usize, table: &str) -> Result<ListChosen, String> {
         let for_choice =
             !matches!(self.owner(k), FormOwner::Scenario) || self.for_choice.contains(&k);
@@ -862,7 +982,8 @@ impl LiveForms {
             documents: false,
         };
         let mut state = std::mem::take(&mut self.state);
-        state.choice_by_field = matches!(self.owner(k), FormOwner::Item { .. });
+        state.choice_by_field = matches!(self.owner(k), FormOwner::Item { .. })
+            || self.close_notify.iter().any(|(f, _, _)| *f == k);
         let mut out = None;
         let r = self.with_live(k, |s, l| {
             list_choose_live(s, l, table, for_choice, &opts, &mut state, &mut out)

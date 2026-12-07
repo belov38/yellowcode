@@ -1,5 +1,5 @@
 use appobj::model::ObjKind;
-use md_model::{Child, ChildTag, Configuration, MdObject, ModuleKind, Value};
+use md_model::{Child, ChildTag, Configuration, MdKind, MdObject, ModuleKind, Value};
 use platform_catalog::messages::Lang;
 
 use super::session::{NS_CFG, NS_V8, NS_WS, NS_XS, NS_XSI, form_module_part, module_id};
@@ -94,7 +94,13 @@ fn text_prop(c: &Child, name: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn url_body(cfg: &Configuration, link: &str) -> Option<String> {
+pub fn command_module(cfg: &Configuration, id: &str) -> Option<(String, String)> {
+    let f = by_id(cfg, id)?;
+    let text = f.module_text()?;
+    Some((format!("{}.МодульКоманды", f.name(Lang::Ru)), text))
+}
+
+pub fn url_body(cfg: &Configuration, link: &str) -> Option<String> {
     let f = by_link(cfg, link)?;
     f.module_text()?;
     let mut out = String::from(PROLOG);
@@ -112,25 +118,199 @@ xmlns:xsi=\"{NS_XSI}\" id=\"{}\" nameInt=\"",
     escape(&format!("e1cib/command/{}", f.name(Lang::Ru)), &mut out);
     out.push_str(&format!("\"><text xmlns=\"{NS_CMI}\">"));
     escape(&synonym(f.command), &mut out);
-    out.push_str("</text></response>");
+    out.push_str("</text>");
+    param(&parameter_types(f.command), &mut out);
+    out.push_str("</response>");
     Some(out)
 }
 
-pub(crate) fn handler_body(cfg: &Configuration, id: &str) -> Option<String> {
-    let f = by_id(cfg, id)?;
-    let module = f.command.module.as_ref()?;
-    let text = f.module_text()?;
+fn parameter_types(c: &Child) -> Vec<String> {
+    match c.prop("CommandParameterType") {
+        Some(Value::Type(t)) => t
+            .types
+            .iter()
+            .filter_map(|r| r.name.legacy_qname())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn param(types: &[String], out: &mut String) {
+    if types.is_empty() {
+        return;
+    }
+    out.push_str(&format!("<param xmlns=\"{NS_CMI}\">"));
+    for t in types {
+        out.push_str("<v8:Type>");
+        escape(t, out);
+        out.push_str("</v8:Type>");
+    }
+    out.push_str("</param>");
+}
+
+pub fn command_body(cfg: &Configuration, id: &str) -> Result<String, String> {
+    if let Some(f) = by_id(cfg, id) {
+        let link = format!("e1cib/command/{}", f.name(Lang::Ru));
+        return url_body(cfg, &link)
+            .ok_or_else(|| format!("the command {id} has no command module"));
+    }
+    let (kind, object) = navigation(cfg, id)?;
+    let (text, tooltip, types) = match kind {
+        Navigation::Owned => (
+            presentation(object, "ListPresentation")?,
+            presentation(object, "Explanation")?,
+            owners(object)?,
+        ),
+        Navigation::Register => (
+            presentation(object, "ListPresentation")?,
+            presentation(object, "Explanation")?,
+            master_dimensions(object)?,
+        ),
+    };
+    let mut out = String::from(PROLOG);
+    out.push_str(&format!(
+        "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:v8=\"{NS_V8}\" xmlns:xs=\"{NS_XS}\" \
+xmlns:xsi=\"{NS_XSI}\" id=\""
+    ));
+    escape(id, &mut out);
+    out.push_str("\" nameInt=\"\" nameRus=\"\" md=\"");
+    escape(&object.name, &mut out);
+    out.push_str(&format!("\" url=\"\"><text xmlns=\"{NS_CMI}\">"));
+    escape(&text, &mut out);
+    out.push_str(&format!("</text><tooltip xmlns=\"{NS_CMI}\">"));
+    escape(&tooltip, &mut out);
+    out.push_str("</tooltip>");
+    param(&types, &mut out);
+    out.push_str("</response>");
+    Ok(out)
+}
+
+pub fn handler_nav_body(cfg: &Configuration, id: &str) -> Result<String, String> {
+    let (kind, object) = navigation(cfg, id)?;
+    if kind != Navigation::Owned {
+        return Err(format!(
+            "cmi/handler of the navigation command {id} (not observed)"
+        ));
+    }
+    let mut out = String::from(PROLOG);
+    out.push_str(&format!(
+        "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
+xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"true\" standard=\"true\" \
+defGroupCat=\"form\"><cmi:formId>urn:form:md:4:{}</cmi:formId><cmi:listFilter>true</cmi:listFilter>\
+<cmi:param>Владелец</cmi:param><cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
+<cmi:createGroupCommand>false</cmi:createGroupCommand></response>",
+        object.id
+    ));
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Navigation {
+    Owned,
+    Register,
+}
+
+fn navigation<'a>(cfg: &'a Configuration, id: &str) -> Result<(Navigation, &'a MdObject), String> {
+    let (n, uuid) = id
+        .split_once(':')
+        .ok_or_else(|| format!("the command {id} (no kind)"))?;
+    let kind = match n {
+        "4" => Navigation::Owned,
+        "3" => Navigation::Register,
+        _ => return Err(format!("the command {id} (not observed)")),
+    };
+    let uuid = uuid.to_lowercase();
+    let object = cfg
+        .objects
+        .iter()
+        .find(|o| o.id.to_string() == uuid)
+        .ok_or_else(|| format!("the command {id} (no object)"))?;
+    let want = match kind {
+        Navigation::Owned => MdKind::Catalog,
+        Navigation::Register => MdKind::InformationRegister,
+    };
+    if object.kind != want {
+        return Err(format!(
+            "the command {id} of {} {:?} (not observed)",
+            object.name, object.kind
+        ));
+    }
+    Ok((kind, object))
+}
+
+fn presentation(o: &MdObject, name: &str) -> Result<String, String> {
+    let text = match o.prop(name) {
+        Some(Value::LStr(l)) => {
+            l.0.iter()
+                .find(|(lang, _)| lang == "ru")
+                .or_else(|| l.0.first())
+                .map(|(_, t)| t.clone())
+        }
+        _ => None,
+    };
+    text.filter(|t| !t.is_empty())
+        .ok_or_else(|| format!("{name} of {} is empty (not observed)", o.name))
+}
+
+fn owners(o: &MdObject) -> Result<Vec<String>, String> {
+    let Some(Value::RefList(list)) = o.prop("Owners") else {
+        return Err(format!("the catalog {} has no owners", o.name));
+    };
+    let mut names = list
+        .iter()
+        .map(|r| {
+            r.name
+                .strip_prefix("Catalog.")
+                .map(|n| format!("cfg:CatalogRef.{n}"))
+                .ok_or_else(|| format!("the owner {} of {} (not observed)", r.name, o.name))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if names.is_empty() {
+        return Err(format!("the catalog {} has no owners", o.name));
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn master_dimensions(o: &MdObject) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for d in o.children.iter().filter(|c| {
+        c.tag == ChildTag::Dimension && matches!(c.prop("Master"), Some(Value::Bool(true)))
+    }) {
+        let t = d
+            .type_desc()
+            .ok_or_else(|| format!("the dimension {} of {} has no type", d.name, o.name))?;
+        out.extend(t.types.iter().filter_map(|r| r.name.legacy_qname()));
+    }
+    if out.is_empty() {
+        return Err(format!("the register {} has no master dimension", o.name));
+    }
+    Ok(out)
+}
+
+pub fn handler_body(cfg: &Configuration, id: &str) -> Result<Option<String>, String> {
+    let Some(f) = by_id(cfg, id) else {
+        return Ok(None);
+    };
+    let Some(module) = f.command.module.as_ref() else {
+        return Ok(None);
+    };
+    let Some(text) = f.module_text() else {
+        return Ok(None);
+    };
     let client = form_module_part(&text, "3");
     if !client.to_lowercase().contains(&HANDLER.to_lowercase()) {
-        return None;
+        return Ok(None);
     }
+    let category = group_category(cfg, f.command)?;
+    let methods = server_methods(&text).map_err(|e| format!("{}: {e}", f.name(Lang::Ru)))?;
     let usage = text_prop(f.command, "ParameterUseMode").unwrap_or_else(|| "Single".into());
     let modifies = text_prop(f.command, "ModifiesData").unwrap_or_else(|| "false".into());
     let mut out = String::from(PROLOG);
     out.push_str(&format!(
         "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
 xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" standard=\"false\" \
-defGroupCat=\"panel\"><cmi:moduleInfo moduleId=\""
+defGroupCat=\"{category}\"><cmi:moduleInfo moduleId=\""
     ));
     escape(
         &module_id(
@@ -153,6 +333,130 @@ defGroupCat=\"panel\"><cmi:moduleInfo moduleId=\""
     escape(&modifies, &mut out);
     out.push_str("</cmi:modifiesData><cmi:createGroupCommand>false</cmi:createGroupCommand><cmi:moduleInfoEx><cmi:clnModule>");
     escape(&client, &mut out);
-    out.push_str("</cmi:clnModule><cmi:mtd/><cmi:moduleImage/></cmi:moduleInfoEx></response>");
-    Some(out)
+    out.push_str("</cmi:clnModule>");
+    if methods.is_empty() {
+        out.push_str("<cmi:mtd/>");
+    } else {
+        out.push_str("<cmi:mtd>");
+        for m in &methods {
+            out.push_str(&format!(
+                "<{} xmlns=\"http://v8.1c.ru/8.2/managed-application/modules\" name=\"",
+                m.tag()
+            ));
+            escape(&m.name, &mut out);
+            if m.params == 0 {
+                out.push_str("\"/>");
+            } else {
+                out.push_str(&format!("\" params=\"{}\"/>", m.params));
+            }
+        }
+        out.push_str("</cmi:mtd>");
+    }
+    out.push_str("<cmi:moduleImage/></cmi:moduleInfoEx></response>");
+    Ok(Some(out))
+}
+
+fn group_category(cfg: &Configuration, c: &Child) -> Result<&'static str, String> {
+    let group = match c.prop("Group") {
+        Some(Value::Text(t)) => t.clone(),
+        _ => String::new(),
+    };
+    let category = match group.strip_prefix("CommandGroup.") {
+        Some(name) => cfg
+            .objects
+            .iter()
+            .find(|o| {
+                o.kind == MdKind::CommandGroup && o.name.to_lowercase() == name.to_lowercase()
+            })
+            .and_then(|o| match o.prop("Category") {
+                Some(Value::Text(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                format!(
+                    "the group {group} of the command {} has no category",
+                    c.name
+                )
+            })?,
+        None => group.clone(),
+    };
+    for (prefix, cat) in [
+        ("FormCommandBar", "toolbar"),
+        ("ActionsPanel", "panel"),
+        ("FormNavigationPanel", "form"),
+        ("NavigationPanel", "navigator"),
+    ] {
+        if category.starts_with(prefix) {
+            return Ok(cat);
+        }
+    }
+    Err(format!(
+        "the group {group:?} of the command {} (not observed)",
+        c.name
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerMethod {
+    pub name: String,
+    pub function: bool,
+    pub params: usize,
+    pub by_val: Vec<bool>,
+}
+
+impl ServerMethod {
+    fn tag(&self) -> &'static str {
+        if self.function { "func" } else { "proc" }
+    }
+}
+
+pub fn server_methods(text: &str) -> Result<Vec<ServerMethod>, String> {
+    let src = bsl_syntax::SourceText::from_module_str("", text);
+    let parsed = bsl_syntax::parse(
+        &src,
+        &bsl_syntax::ParseOptions {
+            mode: bsl_syntax::ParseMode::Module,
+            context: bsl_syntax::ExecContext::Server,
+            methods_only: false,
+            extension: false,
+            builtins: &bsl_syntax::NoBuiltins,
+        },
+    );
+    if let Some(e) = parsed.error {
+        return Err(format!("the module does not parse: {e:?}"));
+    }
+    let mut out = Vec::new();
+    for m in &parsed.module.methods {
+        let directives: Vec<String> = m
+            .annotations
+            .iter()
+            .map(|a| a.name.name.to_lowercase())
+            .collect();
+        let server = match directives.as_slice() {
+            [d] if d == "наклиенте" || d == "atclient" => false,
+            [d] if d == "насервере" || d == "atserver" => true,
+            _ => {
+                return Err(format!(
+                    "the method {} with the directives {directives:?} (not observed)",
+                    m.name.name
+                ));
+            }
+        };
+        if !server {
+            continue;
+        }
+        if m.params.iter().any(|p| p.default.is_some()) {
+            return Err(format!(
+                "the server method {} with a default value of a parameter (not observed)",
+                m.name.name
+            ));
+        }
+        out.push(ServerMethod {
+            name: m.name.name.clone(),
+            function: m.kind == bsl_syntax::ast::MethodKind::Function,
+            params: m.params.len(),
+            by_val: m.params.iter().map(|p| p.by_val).collect(),
+        });
+    }
+    Ok(out)
 }

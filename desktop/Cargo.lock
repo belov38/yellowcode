@@ -2946,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.44"
+version = "0.1.0-alpha.45"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -6040,6 +6040,7 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
+ "sheet-doc",
  "tempfile",
  "thiserror 2.0.21",
  "ui-style",

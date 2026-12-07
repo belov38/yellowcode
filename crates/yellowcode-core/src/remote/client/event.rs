@@ -13,6 +13,7 @@ pub(super) enum Param {
     Zero,
     Values,
     Row,
+    Drag,
 }
 
 pub(super) fn params_of(en: Option<&str>) -> Option<&'static [Param]> {
@@ -37,6 +38,7 @@ pub(super) fn params_of(en: Option<&str>) -> Option<&'static [Param]> {
         "MultipleValuesAdd" => &[Item, Values, True],
         "ValueChoice" => &[Item, Row, True],
         "Selection" => &[Item, Row, Undefined, True],
+        "DragCheck" | "Drag" => &[Item, Drag, True, Undefined, Undefined],
         _ => return None,
     })
 }
@@ -73,7 +75,7 @@ pub(super) fn args_of(
                 Param::Item => item(None),
                 Param::Page => item(page),
                 Param::Text => VmValue::String(Str::from(text.unwrap_or_default())),
-                Param::Undefined => VmValue::Undefined,
+                Param::Undefined | Param::Drag => VmValue::Undefined,
                 Param::True => VmValue::Bool(true),
                 Param::False => VmValue::Bool(false),
                 Param::Zero => VmValue::Number(Number::from_i64(0)),

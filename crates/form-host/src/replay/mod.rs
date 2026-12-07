@@ -38,6 +38,7 @@ struct Window {
     blocks_all: bool,
     name: String,
     under: Vec<usize>,
+    opener: Option<usize>,
 }
 
 impl Window {
@@ -55,6 +56,7 @@ impl Window {
             blocks_all: false,
             name: String::new(),
             under: Vec::new(),
+            opener: None,
         }
     }
 }
@@ -197,12 +199,12 @@ fn answers_of(a: &Action) -> Vec<String> {
 }
 
 fn window_locks(
-    opened: &[(Option<usize>, bool, bool)],
+    opened: &[(Option<usize>, bool, bool, Option<usize>)],
     owner: impl Fn(usize) -> FormOwner,
 ) -> (Vec<usize>, bool) {
     let mut locked = Vec::new();
     let mut home = false;
-    for (i, &(live, modal, lock_owner)) in opened.iter().enumerate() {
+    for (i, &(live, modal, lock_owner, opener)) in opened.iter().enumerate() {
         let Some(k) = live else {
             continue;
         };
@@ -218,7 +220,11 @@ fn window_locks(
                     locked.extend(opened.iter().position(|x| x.0 == Some(form)));
                 }
                 FormOwner::Scenario => home = true,
-                _ => {}
+                _ => {
+                    if let Some(o) = opener {
+                        locked.extend(opened.iter().position(|x| x.0 == Some(o)));
+                    }
+                }
             }
         }
     }
@@ -250,12 +256,39 @@ fn choice_window(title: &str, buttons: &[String]) -> Window {
     dialog_window("ValueListChoice", None, title, buttons)
 }
 
+fn period_window() -> Window {
+    let f: J = serde_json::from_str(include_str!("period_form.json")).unwrap_or(J::Null);
+    let title = f["title"].as_str().unwrap_or_default().to_string();
+    Window {
+        caption: title,
+        main: false,
+        home: false,
+        forms: vec![f],
+        live: None,
+        error: None,
+        modal: false,
+        lock_owner: false,
+        question: true,
+        blocks_all: false,
+        name: "Period".into(),
+        under: Vec::new(),
+        opener: None,
+    }
+}
+
 fn asked_window(kind: &str, text: &str, title: &str, buttons: &[String]) -> Window {
+    if kind == "ДиалогРедактированияСтандартногоПериода" {
+        return period_window();
+    }
     if is_choice(kind) {
         choice_window(title, buttons)
     } else {
         question_window(text, title, buttons)
     }
+}
+
+fn choosing_element(newest: Option<&Window>) -> bool {
+    newest.is_some_and(|w| w.question && w.name == "ValueListChoice")
 }
 
 fn is_choice(kind: &str) -> bool {
@@ -301,6 +334,13 @@ fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]
         blocks_all: false,
         name: name.into(),
         under: Vec::new(),
+        opener: None,
+    }
+}
+
+impl Window {
+    fn modal_dialog(&self) -> bool {
+        self.question && matches!(self.name.as_str(), "MessageBox" | "Period")
     }
 }
 
@@ -531,6 +571,10 @@ impl<'a> Side<'a> {
             let mut forms =
                 yellowcode_core::remote::live::LiveForms::new(session, r.client_coverage.clone());
             forms.set_clock(r.env.clone());
+            let app = r.app.clone();
+            forms.set_input_filter(std::sync::Arc::new(move |v| {
+                observe::hidden_for_input(&app, v)
+            }));
             if start_client && let Err(e) = forms.start() {
                 side.home_errors
                     .push(format!("the start of the client: {e}"));
@@ -639,10 +683,9 @@ impl<'a> Side<'a> {
                 .unwrap_or(J::Null),
             _ => J::Null,
         };
-        let question = opened
-            .first()
-            .is_some_and(|w| w.question && w.name == "MessageBox");
+        let question = opened.first().is_some_and(Window::modal_dialog);
         let under_error = opened.first().is_some_and(|w| w.error.is_some());
+        let choosing = self.blind.is_some() || choosing_element(opened.first());
         if question || opened.first().is_some_and(|w| w.blocks_all) {
             for w in windows.iter_mut().skip(1) {
                 block_forms(w);
@@ -651,7 +694,7 @@ impl<'a> Side<'a> {
         let (locked, home_locked) = window_locks(
             &opened
                 .iter()
-                .map(|w| (w.live, w.modal, w.lock_owner))
+                .map(|w| (w.live, w.modal, w.lock_owner, w.opener))
                 .collect::<Vec<_>>(),
             |k| self.forms.as_ref().map_or(FormOwner::Other, |f| f.owner(k)),
         );
@@ -675,7 +718,7 @@ impl<'a> Side<'a> {
         windows.push(self.window_json(&main, &mut messages));
         if !self.home.forms.is_empty() {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
-            if question || under_error || home_locked {
+            if question || under_error || home_locked || choosing {
                 block_forms(&mut home);
             }
             windows.push(home);
@@ -975,6 +1018,25 @@ impl<'a> Side<'a> {
                 w.live = Some(o.index);
                 w.name = shown.name;
                 Ok(())
+            }
+            "drop_files" => {
+                if self.blocked() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                let at = self.window_of(a)?;
+                let k = self.opened[at]
+                    .live
+                    .ok_or("the window has no form of the configuration")?;
+                let table = a.item.clone().ok_or("drop_files without item")?;
+                let forms = self
+                    .forms
+                    .as_mut()
+                    .ok_or("the session of the client did not start")?;
+                forms.set_answers(std::mem::take(&mut self.answers));
+                let r = forms.drop_files(k, &table);
+                forms.set_answers(Vec::new());
+                self.adopt_windows()?;
+                r
             }
             "global_search" => {
                 if self.blocked() {
@@ -1530,8 +1592,11 @@ impl<'a> Side<'a> {
         }
         match command.strip_prefix("Form.StandardCommand.") {
             Some("Write") => {
-                let document = observe::writable(&name)?;
-                forms.write(k, document)
+                let document = observe::writable(&self.r.app.model().config, &name)?;
+                let before = forms.view(k).map_or(0, |v| v.clients.len());
+                let r = forms.write(k, document).map(drop);
+                self.show_asked(k, before);
+                r
             }
             Some("WriteAndClose") if forms.is_created(k) => {
                 forms.write_created(k)?;
@@ -1539,14 +1604,18 @@ impl<'a> Side<'a> {
                 Ok(())
             }
             Some("WriteAndClose") => {
-                let document = observe::writable(&name)?;
-                forms.write(k, document)?;
-                self.close_window(at);
+                let document = observe::writable(&self.r.app.model().config, &name)?;
+                let before = forms.view(k).map_or(0, |v| v.clients.len());
+                if forms.write(k, document)? {
+                    self.close_window(at);
+                } else {
+                    self.show_asked(k, before);
+                }
                 Ok(())
             }
             Some("Copy") => self.copy(k, &name),
             Some(c @ ("Post" | "PostAndClose" | "UndoPosting")) => {
-                if !observe::writable(&name)? {
+                if !observe::writable(&self.r.app.model().config, &name)? {
                     return Err(format!(
                         "the command {command} of {name} is not a command of a document"
                     ));
@@ -1556,9 +1625,12 @@ impl<'a> Side<'a> {
                 } else {
                     "Posting"
                 };
-                forms.write_document(k, mode)?;
-                if c == "PostAndClose" {
+                let before = forms.view(k).map_or(0, |v| v.clients.len());
+                let written = forms.write_document(k, mode)?;
+                if c == "PostAndClose" && written {
                     self.close_window(at);
+                } else {
+                    self.show_asked(k, before);
                 }
                 Ok(())
             }
@@ -1824,7 +1896,7 @@ than an enumeration without presentations or strings with presentations)"
         let choose = action == RowAction::Choose;
         let r = forms.row(k, table, action).map_err(why);
         if choose {
-            self.adopt_windows()?;
+            self.adopt_windows_opened_by(Some(k))?;
         }
         r
     }
@@ -1950,6 +2022,10 @@ than an enumeration without presentations or strings with presentations)"
     }
 
     fn adopt_windows(&mut self) -> Result<(), String> {
+        self.adopt_windows_opened_by(None)
+    }
+
+    fn adopt_windows_opened_by(&mut self, opener: Option<usize>) -> Result<(), String> {
         let adopted = self
             .forms
             .as_mut()
@@ -1961,8 +2037,12 @@ than an enumeration without presentations or strings with presentations)"
             let owned = matches!(owner, Some(FormOwner::Form(_)));
             let lock_owner = w.lock_owner;
             let name = w.name.clone();
-            self.opened.insert(0, w);
+            let mut w = w;
             if lock_owner && !owned {
+                w.opener = opener;
+            }
+            self.opened.insert(0, w);
+            if lock_owner && !owned && opener.is_none() {
                 return Err(format!(
                     "not implemented in the replica: the form {name} the code opened with the window mode \
                      БлокироватьОкноВладельца without an owner form (not observed)"
@@ -1980,7 +2060,8 @@ than an enumeration without presentations or strings with presentations)"
             .unwrap_or_default();
         let name = observe::russian_name(&view);
         let mode = observe::opening_mode(&self.r.app.model().config, &name);
-        let modal = mode.as_deref() == Some("LockWholeInterface");
+        let modal = mode.as_deref() == Some("LockWholeInterface")
+            || self.forms.as_ref().is_some_and(|f| f.opened_modal(index));
         Window {
             caption: String::new(),
             main: false,
@@ -1994,6 +2075,7 @@ than an enumeration without presentations or strings with presentations)"
             blocks_all: false,
             name,
             under: Vec::new(),
+            opener: None,
         }
     }
 
@@ -2065,6 +2147,7 @@ than an enumeration without presentations or strings with presentations)"
             blocks_all: false,
             name: "ErrorWindow".into(),
             under: Vec::new(),
+            opener: None,
         }
     }
 }

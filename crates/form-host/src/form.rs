@@ -28,6 +28,7 @@ pub struct ServerFormObject {
     main_changed: std::cell::Cell<bool>,
     write_spec: RefCell<Option<WriteSpec>>,
     running: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
+    by_code: RefCell<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -98,6 +99,7 @@ impl ServerFormObject {
             main_changed: std::cell::Cell::new(false),
             write_spec: RefCell::new(None),
             running: RefCell::new(None),
+            by_code: RefCell::new(Vec::new()),
             items,
             params,
             props: RefCell::new(vec![
@@ -110,6 +112,10 @@ impl ServerFormObject {
                 ("УникальныйИдентификатор".into(), uuid),
             ]),
         })
+    }
+
+    pub(crate) fn filled_by_code(&self, name: &str) -> bool {
+        self.by_code.borrow().iter().any(|n| same(n, name))
     }
 
     pub(crate) fn main_changed(&self, written: bool) {
@@ -463,6 +469,9 @@ impl HostObject for ServerFormObject {
                 if !data::fill_form(ex, &v, &old)? {
                     let made = data::to_form(ex, &v)?;
                     self.put_attr(&name, made);
+                }
+                if !self.filled_by_code(&name) {
+                    self.by_code.borrow_mut().push(name);
                 }
                 Ok(Value::Undefined)
             }

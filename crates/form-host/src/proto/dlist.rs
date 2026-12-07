@@ -15,6 +15,7 @@ pub(crate) struct ListAttr {
     pub(crate) query_text: Option<String>,
     pub(crate) use_always: Vec<String>,
     pub(crate) list_settings: Vec<Setting>,
+    pub(crate) order_items: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +77,23 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
                 .and_then(|c| c.text())
                 .map(str::to_string);
             let has_items = p.children().any(|c| c.tag_name().name() == "item");
+            if p.tag_name().name() == "order" {
+                for it in p.children().filter(|c| c.tag_name().name() == "item") {
+                    let ty = it
+                        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                        .unwrap_or("");
+                    let ty = ty.rsplit(':').next().unwrap_or(ty).to_string();
+                    let text = |n: &str| {
+                        it.children()
+                            .find(|c| c.tag_name().name() == n)
+                            .and_then(|c| c.text())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    };
+                    out.order_items.push((ty, text("field"), text("orderType")));
+                }
+            }
             out.list_settings.push(Setting {
                 name: p.tag_name().name().to_string(),
                 xml: dcs_xml(p),
@@ -249,6 +267,9 @@ pub(crate) fn main_table<'a>(
         .ok_or_else(|| unobserved(format!("the main table {name} of a dynamic list")))?;
     let kind = match kind {
         "Catalog" | "Справочник" => MdKind::Catalog,
+        "ChartOfCharacteristicTypes" | "ПланВидовХарактеристик" => {
+            MdKind::ChartOfCharacteristicTypes
+        }
         "Document" | "Документ" => MdKind::Document,
         "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
         _ => {
@@ -285,8 +306,13 @@ pub(crate) fn main_table<'a>(
         en: Some(en),
         ru: ru.to_string(),
     };
+    if kind == MdKind::ChartOfCharacteristicTypes && bool_prop(o, "Hierarchical") {
+        return Err(unobserved(format!(
+            "a dynamic list of the hierarchical chart of characteristic types {name}"
+        )));
+    }
     Ok(match kind {
-        MdKind::Catalog => {
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => {
             let owned = matches!(o.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty());
             let hierarchical = bool_prop(o, "Hierarchical");
             let mut fields = Vec::new();
@@ -310,6 +336,9 @@ pub(crate) fn main_table<'a>(
             standard.push(("Predefined", "Предопределенный"));
             standard.push(("PredefinedDataName", "ИмяПредопределенныхДанных"));
             standard.push(("Ref", "Ссылка"));
+            if kind == MdKind::ChartOfCharacteristicTypes {
+                standard.push(("ValueType", "ТипЗначения"));
+            }
             standard.sort_by_key(|(en, _)| *en);
             fields.push(std(REF_FIELD, "Ref", "Ссылка"));
             fields.extend(attrs(
@@ -737,7 +766,7 @@ fn write_manual(
     fid: &str,
 ) -> Result<(), QueryError> {
     let t = &l.table;
-    let a: Vec<(&str, String)> = vec![
+    let mut a: Vec<(&str, String)> = vec![
         (
             "xmlns:dcscor",
             "http://v8.1c.ru/8.1/data-composition-system/core".into(),
@@ -752,15 +781,17 @@ fn write_manual(
         ("KeyType", t.key_type.clone()),
         ("MainTableCategory", "1".into()),
         ("ManualQuery", "true".into()),
-        ("HierAvailable", "true".into()),
     ];
+    if t.hierarchical {
+        a.push(("HierAvailable", "true".into()));
+    }
     let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
     open(out, "uo:v", &a, false);
     for (id, f) in (1..).zip(
         l.shown
             .iter()
-            .map(String::as_str)
-            .chain(l.always.iter().copied()),
+            .map(|c| l.used_name(c))
+            .chain(l.always.iter().map(String::as_str)),
     ) {
         let id = format!("{id}");
         leaf(out, "dl:UsedField", &[("ID", &id), ("Name", f)], "");
@@ -782,13 +813,32 @@ fn write_manual(
         escape(p, &mut cache);
         cache.push_str("</dataPathInt><dataPathRus/><title>");
         escape(&title_of(p), &mut cache);
+        let empty = if tn == "xs:boolean" {
+            "false"
+        } else {
+            "00000000-0000-0000-0000-000000000000"
+        };
         cache.push_str(&format!(
             "</title><valueType><v8:Type>{tn}</v8:Type></valueType><defaultValue xsi:type=\"{tn}\">\
-00000000-0000-0000-0000-000000000000</defaultValue><visible>false</visible></parameter>"
+{empty}</defaultValue><visible>false</visible></parameter>"
         ));
     }
     cache.push_str("</item>");
     let mut fixed = format!("<dcsset:fixedSettings{UI_NS}>");
+    if let Some(f) = &l.filter {
+        fixed.push_str(
+            "<dcsset:filter><dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"1\">\
+<dcsset:left xsi:type=\"dcscor:Field\">",
+        );
+        escape(&f.path, &mut fixed);
+        fixed.push_str(
+            "</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType><dcsset:right xsi:type=\"xs:string\">",
+        );
+        escape(&f.value, &mut fixed);
+        fixed.push_str(
+            "</dcsset:right><dcsset:viewMode>Inaccessible</dcsset:viewMode></dcsset:item></dcsset:filter>",
+        );
+    }
     if !l.fixed.is_empty() {
         fixed.push_str("<dcsset:dataParameters>");
         for (p, tn, id) in &l.fixed {
@@ -803,7 +853,22 @@ fn write_manual(
         fixed.push_str("</dcsset:dataParameters>");
     }
     fixed.push_str("</dcsset:fixedSettings>");
-    out.push_str(&composer(attr, &l.order, fid, name, &cache, &fixed)?);
+    let numbered = ListAttr {
+        list_settings: attr
+            .list_settings
+            .iter()
+            .map(|s| Setting {
+                xml: if s.name == "order" {
+                    numbered_items(&s.xml)
+                } else {
+                    s.xml.clone()
+                },
+                ..s.clone()
+            })
+            .collect(),
+        ..ListAttr::default()
+    };
+    out.push_str(&composer(&numbered, &l.order, fid, name, &cache, &fixed)?);
     out.push_str("<dl:AdditionalData>");
     out.push_str(&base64_lines(&manual_additional_data(l, table)));
     out.push_str("</dl:AdditionalData>");
@@ -813,6 +878,24 @@ fn write_manual(
     Ok(())
 }
 
+fn numbered_items(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml;
+    let mut k = 0;
+    while let Some(a) = rest.find("<dcsset:item ") {
+        let b = rest[a..].find('>').map_or(rest.len(), |b| a + b);
+        out.push_str(&rest[..b]);
+        let head = &rest[a..b];
+        if !head.contains(" iID=") && !head.ends_with('/') {
+            k += 1;
+            out.push_str(&format!(" iID=\"{k}\""));
+        }
+        rest = &rest[b..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn manual_additional_data(l: &ManualList, table: Option<i32>) -> Vec<u8> {
     use brace::binary::{Atom, BinNode};
     let s = |v: &str| BinNode::Atom(Atom::str(v));
@@ -820,41 +903,10 @@ fn manual_additional_data(l: &ManualList, table: Option<i32>) -> Vec<u8> {
     let lst = BinNode::List;
     let mut names: Vec<BinNode> = Vec::new();
     let mut count = 0;
-    let own = |c: &str| !(l.folder_selected && c == "ЭтоГруппа");
-    let mut shown: Vec<&str> = l
-        .shown
-        .iter()
-        .map(String::as_str)
-        .filter(|c| own(c))
-        .collect();
-    shown.sort_by_key(|n| collation_key(n));
-    for c in &shown {
-        count += 1;
-        names.push(s(c));
-        names.push(i(0));
-    }
-    let mut standard: Vec<(&str, &str)> = MANUAL_SERVICE
-        .iter()
-        .copied()
-        .filter(|(en, _)| !(*en == "Ref" && l.ref_selected))
-        .collect();
-    standard.sort_by_key(|(en, _)| *en);
-    for (en, ru) in standard {
-        count += 1;
-        names.push(s(en));
-        names.push(s(ru));
-    }
-    let mut other: Vec<&str> = l
-        .columns
-        .iter()
-        .map(|(c, _)| c.as_str())
-        .filter(|c| own(c) && !l.shown.iter().any(|x| x == c))
-        .collect();
-    other.sort_by_key(|n| collation_key(n));
-    for c in other {
-        count += 1;
-        names.push(s(c));
-        names.push(i(0));
+    if l.table.hierarchical {
+        hierarchical_names(l, &mut names, &mut count);
+    } else {
+        plain_names(l, &mut names, &mut count);
     }
     if !l.params.is_empty() {
         count += 1;
@@ -885,6 +937,100 @@ fn manual_additional_data(l: &ManualList, table: Option<i32>) -> Vec<u8> {
         None => lst(vec![i(0)]),
     };
     brace::binary::encode_all(&[lst(vec![i(1), lst(list), table_part, i(0)])])
+}
+
+const PLAIN_SERVICE: [(&str, &str); 3] = [
+    ("DeletionMark", "ПометкаУдаления"),
+    ("Predefined", "Предопределенный"),
+    ("Ref", "Ссылка"),
+];
+
+fn plain_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, count: &mut i128) {
+    use brace::binary::{Atom, BinNode};
+    let s = |v: &str| BinNode::Atom(Atom::str(v));
+    let i = |v: i128| BinNode::Atom(Atom::int(v));
+    let mut shown: Vec<(&str, Option<&str>)> = l
+        .shown
+        .iter()
+        .map(|c| {
+            if l.description_std && *c == l.description {
+                ("Description", Some("Наименование"))
+            } else {
+                (c.as_str(), None)
+            }
+        })
+        .collect();
+    shown.sort_by_key(|(n, _)| collation_key(n));
+    for (n, ru) in shown {
+        *count += 1;
+        names.push(s(n));
+        names.push(ru.map_or_else(|| i(0), s));
+    }
+    for (en, ru) in PLAIN_SERVICE {
+        *count += 1;
+        names.push(s(en));
+        names.push(s(ru));
+    }
+    let mut other: Vec<&str> = l
+        .names
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !l.shown.iter().any(|x| x == c) && !PLAIN_SERVICE.iter().any(|(_, ru)| ru == c))
+        .collect();
+    other.sort_by_key(|n| collation_key(n));
+    for c in other {
+        *count += 1;
+        names.push(s(c));
+        names.push(i(0));
+    }
+}
+
+fn hierarchical_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, count: &mut i128) {
+    use brace::binary::{Atom, BinNode};
+    let s = |v: &str| BinNode::Atom(Atom::str(v));
+    let i = |v: i128| BinNode::Atom(Atom::int(v));
+    let own = |c: &str| !(l.folder_selected && c == "ЭтоГруппа");
+    let std_of = |c: &str| l.std_shown.iter().find(|(x, _, _)| x == c);
+    let ref_std = std_of("Ссылка").is_some();
+    let mut shown: Vec<(&str, Option<&str>)> = l
+        .shown
+        .iter()
+        .map(String::as_str)
+        .filter(|c| own(c) && !(ref_std && *c == "Ссылка"))
+        .map(|c| match std_of(c) {
+            Some((_, en, ru)) => (*en, Some(*ru)),
+            None => (c, None),
+        })
+        .collect();
+    shown.sort_by_key(|(n, _)| collation_key(n));
+    for (c, ru) in &shown {
+        *count += 1;
+        names.push(s(c));
+        names.push(ru.map_or_else(|| i(0), s));
+    }
+    let mut standard: Vec<(&str, &str)> = MANUAL_SERVICE
+        .iter()
+        .copied()
+        .filter(|(en, _)| !(*en == "Ref" && l.ref_selected && !ref_std))
+        .collect();
+    standard.sort_by_key(|(en, _)| *en);
+    for (en, ru) in standard {
+        *count += 1;
+        names.push(s(en));
+        names.push(s(ru));
+    }
+    let mut other: Vec<&str> = l
+        .names
+        .iter()
+        .map(String::as_str)
+        .filter(|c| own(c) && !l.shown.iter().any(|x| x == c))
+        .collect();
+    other.sort_by_key(|n| collation_key(n));
+    for c in other {
+        *count += 1;
+        names.push(s(c));
+        names.push(i(0));
+    }
 }
 
 fn composer(
@@ -984,20 +1130,46 @@ pub(crate) struct ManualList<'a> {
     pub(crate) table: MainTable<'a>,
     pub(crate) alias: String,
     pub(crate) query: String,
+    pub(crate) names: Vec<String>,
     pub(crate) columns: Vec<(String, md_model::TypeDescription)>,
     pub(crate) shown: Vec<String>,
-    pub(crate) always: Vec<&'static str>,
+    pub(crate) always: Vec<String>,
     pub(crate) folder_selected: bool,
     pub(crate) ref_selected: bool,
     pub(crate) picture: bool,
     pub(crate) order: String,
     pub(crate) description: String,
     pub(crate) own: Vec<String>,
+    pub(crate) description_std: bool,
+    pub(crate) code: Option<String>,
+    pub(crate) std_shown: Vec<(String, &'static str, &'static str)>,
+    pub(crate) rows_order: Option<(String, bool)>,
+    pub(crate) filter: Option<ListFilter>,
     pub(crate) virtual_table: bool,
     pub(crate) params: Vec<(String, md_model::TypeDescription)>,
     pub(crate) values: Vec<(String, bsl_vm::Value)>,
     pub(crate) fixed: Vec<(String, String, String)>,
 }
+
+impl ManualList<'_> {
+    fn used_name<'s>(&'s self, c: &'s str) -> &'s str {
+        if self.description_std && c == self.description {
+            "Description"
+        } else if let Some((_, en, _)) = self.std_shown.iter().find(|(x, _, _)| x == c) {
+            en
+        } else {
+            c
+        }
+    }
+}
+
+pub(crate) struct ListFilter {
+    pub(crate) path: String,
+    pub(crate) field: String,
+    pub(crate) value: String,
+}
+
+const FILTER_PARAM: &str = "ЗначениеОтбораСписка";
 
 pub(crate) const MANUAL_SERVICE: [(&str, &str); 4] = [
     ("Ref", "Ссылка"),
@@ -1041,6 +1213,133 @@ fn column_of(tokens: &[String], alias: &str, field: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn field_of_column(tokens: &[String], alias: &str, column: &str) -> Option<String> {
+    let n = tokens.len();
+    for i in 0..n.saturating_sub(2) {
+        if !(same_word(&tokens[i], alias) && tokens[i + 1] == ".") {
+            continue;
+        }
+        if tokens.get(i + 3).is_some_and(|t| t == ".")
+            || i.checked_sub(1)
+                .is_some_and(|p| tokens[p] != "," && !same_word(&tokens[p], "ВЫБРАТЬ"))
+        {
+            continue;
+        }
+        let field = &tokens[i + 2];
+        let name = match (tokens.get(i + 3), tokens.get(i + 4)) {
+            (Some(k), Some(x)) if same_word(k, "КАК") => x,
+            _ => field,
+        };
+        if same_word(name, column) {
+            return Some(field.clone());
+        }
+    }
+    None
+}
+
+fn code_filter(
+    ex: &mut bsl_vm::Execution,
+    list: &bsl_vm::Value,
+    select: &[String],
+    alias: &str,
+    tokens: &[String],
+) -> Result<Option<ListFilter>, QueryError> {
+    use bsl_vm::{Arg, Value};
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let filter = ex.get_member(list, "Отбор").map_err(code)?;
+    let items = ex.get_member(&filter, "Элементы").map_err(code)?;
+    let n = match ex
+        .call_method(&items, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > 1 {
+        return Err(unobserved(
+            "a filter of more than one item the code set to a dynamic list",
+        ));
+    }
+    let it = ex
+        .call_method(&items, "Получить", &mut [Arg::Val(Value::from(0i64))], true)
+        .map_err(code)?;
+    let catalog = platform_catalog::catalog();
+    let comparison = catalog
+        .find_type("DataCompositionFilterItem")
+        .or_else(|| catalog.find_type(&bsl_prim::fold_name("DataCompositionFilterItem")));
+    if !comparison.is_some_and(|t| it.type_id() == bsl_vm::TypeId::of_catalog(t)) {
+        return Err(unobserved(
+            "a group of items in the filter the code set to a dynamic list",
+        ));
+    }
+    let mut get = |m: &str| ex.get_member(&it, m).map_err(code);
+    let enum_name = |v: &Value| {
+        v.as_object()
+            .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
+            .map(bsl_stdlib::enums::EnumValue::name_en)
+            .unwrap_or("")
+    };
+    let text = |v: &Value| match v {
+        Value::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    };
+    if !matches!(get("Использование")?, Value::Bool(true)) {
+        return Err(unobserved(
+            "an unused item of the filter the code set to a dynamic list",
+        ));
+    }
+    let what = enum_name(&get("ВидСравнения")?);
+    if what != "Equal" {
+        return Err(unobserved(format!(
+            "the comparison {what} in the filter the code set to a dynamic list"
+        )));
+    }
+    let mode = enum_name(&get("РежимОтображения")?);
+    if mode != "Inaccessible" {
+        return Err(unobserved(format!(
+            "the view mode {mode} of the filter the code set to a dynamic list"
+        )));
+    }
+    let application = enum_name(&get("Применение")?);
+    if application != "Items" {
+        return Err(unobserved(format!(
+            "the application {application} of the filter the code set to a dynamic list"
+        )));
+    }
+    for m in ["Представление", "ИдентификаторПользовательскойНастройки"]
+    {
+        if text(&get(m)?).is_none_or(|t| !t.is_empty()) {
+            return Err(unobserved(format!(
+                "{m} of the filter the code set to a dynamic list"
+            )));
+        }
+    }
+    let path = dcs_objects::field_path(&get("ЛевоеЗначение")?).ok_or_else(|| {
+        unobserved(
+            "the left value of the filter the code set to a dynamic list that is not a field",
+        )
+    })?;
+    let value = text(&get("ПравоеЗначение")?).ok_or_else(|| {
+        unobserved(
+            "the right value of the filter the code set to a dynamic list that is not a string",
+        )
+    })?;
+    if tokens.iter().any(|t| same_word(t, "ГДЕ")) {
+        return Err(unobserved(
+            "the filter the code set to a dynamic list whose query has ГДЕ",
+        ));
+    }
+    let field = field_of_column(select, alias, &path).ok_or_else(|| {
+        unobserved(format!(
+            "the filter the code set to a dynamic list by {path}, not a field of its main table"
+        ))
+    })?;
+    Ok(Some(ListFilter { path, field, value }))
 }
 
 pub(crate) fn title_of(name: &str) -> String {
@@ -1161,6 +1460,16 @@ fn set_values(
 }
 
 pub(crate) fn rows_query(l: &ManualList) -> String {
+    let a = &l.alias;
+    let filter = l.filter.as_ref().map_or(String::new(), |f| {
+        format!("\nГДЕ {a}.{} = &{FILTER_PARAM}", f.field)
+    });
+    let text = l.query.trim_start();
+    let rest = &text["ВЫБРАТЬ".len()..];
+    if let Some((field, desc)) = &l.rows_order {
+        let dir = if *desc { " УБЫВ" } else { "" };
+        return format!("ВЫБРАТЬ{rest}{filter}\nУПОРЯДОЧИТЬ ПО {a}.{field}{dir}, {a}.Ссылка");
+    }
     let mut add = Vec::new();
     for (en, ru) in MANUAL_SERVICE {
         let selected = match en {
@@ -1172,13 +1481,66 @@ pub(crate) fn rows_query(l: &ManualList) -> String {
             add.push(format!("{}.{ru} КАК {ru}", l.alias));
         }
     }
-    let text = l.query.trim_start();
-    let rest = &text["ВЫБРАТЬ".len()..];
-    let a = &l.alias;
     format!(
-        "ВЫБРАТЬ {},{rest}\nУПОРЯДОЧИТЬ ПО {a}.ЭтоГруппа УБЫВ, {a}.Наименование, {a}.Ссылка",
+        "ВЫБРАТЬ {},{rest}{filter}\nУПОРЯДОЧИТЬ ПО {a}.ЭтоГруппа УБЫВ, {a}.Наименование, {a}.Ссылка",
         add.join(", ")
     )
+}
+
+pub(crate) fn on_hidden_page(items: &[form_model::Item], all: &bsl_vm::Value, attr: &str) -> bool {
+    use crate::items::{ItemObject, ItemsObject};
+    fn walk(
+        items: &[form_model::Item],
+        all: Option<&ItemsObject>,
+        attr: &str,
+        hidden: bool,
+    ) -> Option<bool> {
+        for it in items {
+            if it.kind == form_model::ItemKind::Table && it.props.data_path.as_deref() == Some(attr)
+            {
+                return Some(hidden);
+            }
+            let current = if it.kind == form_model::ItemKind::Pages {
+                all.and_then(|a| a.by_name(&it.name))
+                    .and_then(|g| g.property("ТекущаяСтраница"))
+                    .and_then(|v| match v {
+                        bsl_vm::Value::Object(o) => o
+                            .as_any()
+                            .downcast_ref::<ItemObject>()
+                            .map(|p| p.name().to_string()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        it.children
+                            .iter()
+                            .find(|c| c.kind == form_model::ItemKind::Page)
+                            .map(|c| c.name.clone())
+                    })
+            } else {
+                None
+            };
+            for c in &it.children {
+                let off = current
+                    .as_ref()
+                    .is_some_and(|cur| c.kind == form_model::ItemKind::Page && c.name != *cur);
+                if let Some(h) = walk(std::slice::from_ref(c), all, attr, hidden || off) {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+    let all = all
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemsObject>());
+    walk(items, all, attr, false).unwrap_or(false)
+}
+
+pub(crate) fn write_dsfd_not_shown(out: &mut String, table: i32) {
+    out.push_str(&format!(
+        "<dsfd id=\"{table}\"><answer xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" \
+level=\"-1\"><normalizeKeys>true</normalizeKeys></answer></dsfd>"
+    ));
 }
 
 pub(crate) fn run_query(
@@ -1220,14 +1582,14 @@ pub(crate) fn manual_list<'a>(
         .ok_or_else(|| unobserved("a dynamic list with a query of its own without a main table"))?;
     let table = main_table(cfg, main)?;
     if table.object.kind != MdKind::Catalog
-        || !table.hierarchical
         || matches!(table.object.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty())
     {
         return Err(unobserved(format!(
-            "a dynamic list with a query of its own whose main table is {main} (only a hierarchical catalog \
-             without owners is given)"
+            "a dynamic list with a query of its own whose main table is {main} (only a catalog without owners is \
+             given)"
         )));
     }
+    let plain = !table.hierarchical;
     let query = attr.query_text.clone().unwrap_or_default();
     let tokens = words(&query);
     if !tokens.first().is_some_and(|w| same_word(w, "ВЫБРАТЬ")) {
@@ -1279,10 +1641,22 @@ pub(crate) fn manual_list<'a>(
     })?;
     let ref_col = column_of(select, &alias, "Ссылка");
     let folder_col = column_of(select, &alias, "ЭтоГруппа");
-    if column_of(select, &alias, "ПометкаУдаления").is_some()
-        || column_of(select, &alias, "Родитель").is_some()
-        || ref_col.as_deref().is_some_and(|c| c != "Ссылка")
-        || folder_col.as_deref().is_some_and(|c| c != "ЭтоГруппа")
+    let code_col = column_of(select, &alias, "Код");
+    if plain
+        && PLAIN_SERVICE
+            .iter()
+            .any(|(_, ru)| column_of(select, &alias, ru).as_deref() != Some(*ru))
+    {
+        return Err(unobserved(
+            "a dynamic list of a catalog without folders whose query does not select Ссылка, ПометкаУдаления and \
+             Предопределенный under their names",
+        ));
+    }
+    if !plain
+        && (column_of(select, &alias, "ПометкаУдаления").is_some()
+            || column_of(select, &alias, "Родитель").is_some()
+            || ref_col.as_deref().is_some_and(|c| c != "Ссылка")
+            || folder_col.as_deref().is_some_and(|c| c != "ЭтоГруппа"))
     {
         return Err(unobserved(
             "a dynamic list whose query selects a service field of its main table under another name",
@@ -1301,18 +1675,20 @@ pub(crate) fn manual_list<'a>(
             .any(|v| same_word(&w[1], v))
             && w[2] == "("
     });
-    let always: Vec<&'static str> = attr
+    let always: Vec<String> = attr
         .use_always
         .iter()
         .map(|f| match f.as_str() {
-            "IsFolder" => Ok("IsFolder"),
+            "IsFolder" if !plain => Ok("IsFolder".to_string()),
+            "DeletionMark" if !plain => Ok("DeletionMark".to_string()),
+            other if plain => Ok(other.to_string()),
             other => Err(unobserved(format!(
                 "the field {other} of a dynamic list used always"
             ))),
         })
         .collect::<Result<_, _>>()?;
     let folder_selected = folder_col.is_some();
-    if folder_selected && !always.contains(&"IsFolder") {
+    if folder_selected && !always.iter().any(|f| f == "IsFolder") {
         return Err(unobserved(
             "a dynamic list whose query selects ЭтоГруппа that is not used always",
         ));
@@ -1350,7 +1726,10 @@ pub(crate) fn manual_list<'a>(
             .call_method(&vm_ty, "ПривестиЗначение", &mut [], true)
             .map_err(code_err)?;
         defaults.push((pname.clone(), empty));
-        if !(ty.types.len() == 1 && ty.types[0].name.to_string().starts_with("cfg:CatalogRef.")) {
+        let boolean = ty.types.len() == 1 && ty.types[0].name.to_string() == "xs:boolean";
+        if !(boolean
+            || ty.types.len() == 1 && ty.types[0].name.to_string().starts_with("cfg:CatalogRef."))
+        {
             return Err(unobserved(format!(
                 "the parameter {pname} of the query of a dynamic list of a type other than a catalog reference"
             )));
@@ -1375,11 +1754,15 @@ pub(crate) fn manual_list<'a>(
             bsl_vm::Value::String(s) => s.to_string_lossy(),
             _ => String::new(),
         };
-        if !tname.starts_with("CatalogRef.") {
+        let xml_type = if tname.starts_with("CatalogRef.") {
+            format!("cfg:{tname}")
+        } else if tname == "boolean" {
+            "xs:boolean".to_string()
+        } else {
             return Err(unobserved(format!(
-                "the value of the parameter {n} of a dynamic list that is not a catalog reference"
+                "the value of the parameter {n} of a dynamic list that is not a catalog reference or a Boolean"
             )));
-        }
+        };
         let text = match ex
             .call_global("XMLСтрока", &mut [bsl_vm::Arg::Val(v.clone())])
             .map_err(code_err)?
@@ -1387,7 +1770,7 @@ pub(crate) fn manual_list<'a>(
             bsl_vm::Value::String(s) => s.to_string_lossy(),
             _ => String::new(),
         };
-        fixed.push((n.clone(), format!("cfg:{tname}"), text));
+        fixed.push((n.clone(), xml_type, text));
     }
     for (n, _) in &params {
         if !values.iter().any(|(v, _)| same_word(v, n)) {
@@ -1403,10 +1786,53 @@ pub(crate) fn manual_list<'a>(
         .filter(|c| c.tag == ChildTag::Attribute)
         .filter_map(|c| column_of(select, &alias, &c.name))
         .collect();
+    let rows_order = if plain {
+        let [(ty, field, order)] = attr.order_items.as_slice() else {
+            return Err(unobserved(
+                "a dynamic list with a query of its own of a catalog without folders without one item of order in \
+                 its settings",
+            ));
+        };
+        if ty != "OrderItemField" || !(order == "Asc" || order == "Desc") {
+            return Err(unobserved(format!(
+                "the order item {ty} {order} of a dynamic list with a query of its own"
+            )));
+        }
+        let f = field_of_column(select, &alias, field).ok_or_else(|| {
+            unobserved(format!(
+                "the order of a dynamic list with a query of its own by {field}, not a field of its main table"
+            ))
+        })?;
+        Some((f, order == "Desc"))
+    } else {
+        None
+    };
+    let filter = match list {
+        Some(list) => code_filter(ex, list, select, &alias, &tokens)?,
+        None => None,
+    };
+    if filter.is_some() && !fixed.is_empty() {
+        return Err(unobserved(
+            "a dynamic list with both a filter and values of parameters set by the code",
+        ));
+    }
+    if filter.is_some() && params.iter().any(|(n, _)| same_word(n, FILTER_PARAM)) {
+        return Err(unobserved(format!(
+            "a dynamic list whose query has the parameter {FILTER_PARAM}"
+        )));
+    }
+    let mut values = values;
+    if let Some(f) = &filter {
+        values.push((
+            FILTER_PARAM.to_string(),
+            bsl_vm::Value::from(f.value.as_str()),
+        ));
+    }
     let mut l = ManualList {
         table,
         alias,
         query,
+        names: Vec::new(),
         columns: Vec::new(),
         shown: Vec::new(),
         always,
@@ -1415,6 +1841,11 @@ pub(crate) fn manual_list<'a>(
         picture: super::rows::has_row_picture(form_text, name),
         order: description.clone(),
         description,
+        description_std: false,
+        code: code_col,
+        std_shown: Vec::new(),
+        rows_order,
+        filter,
         own,
         virtual_table,
         params,
@@ -1430,7 +1861,12 @@ pub(crate) fn manual_list<'a>(
         bsl_vm::Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
         _ => 0,
     };
-    let added = MANUAL_SERVICE.len() - usize::from(l.ref_selected) - usize::from(l.folder_selected);
+    let mut types = Vec::new();
+    let added = if plain {
+        0
+    } else {
+        MANUAL_SERVICE.len() - usize::from(l.ref_selected) - usize::from(l.folder_selected)
+    };
     for i in added..n {
         let c = ex
             .call_method(
@@ -1445,8 +1881,8 @@ pub(crate) fn manual_list<'a>(
             _ => continue,
         };
         let ty = ex.get_member(&c, "ТипЗначения").map_err(code_err)?;
-        let ty = md_type(ex, &ty)?;
-        l.columns.push((cname, ty));
+        l.names.push(cname);
+        types.push(ty);
     }
     fn walk(items: &[form_model::Item], out: &mut Vec<String>) {
         for it in items {
@@ -1466,13 +1902,90 @@ pub(crate) fn manual_list<'a>(
         if rest != field {
             return Err(unobserved(format!("the field {rest} of a dynamic list")));
         }
-        let Some((c, _)) = l.columns.iter().find(|(c, _)| same_word(c, field)) else {
+        if plain {
+            if field == "Description" {
+                if l.description != "Наименование" {
+                    return Err(unobserved(
+                        "a dynamic list that shows Description of a query that selects the description under \
+                         another name",
+                    ));
+                }
+                l.description_std = true;
+                if !l.shown.contains(&l.description) {
+                    l.shown.push(l.description.clone());
+                }
+                continue;
+            }
+            if same_word(field, &l.description)
+                || PLAIN_SERVICE.iter().any(|(_, ru)| same_word(field, ru))
+            {
+                return Err(unobserved(format!(
+                    "a dynamic list of a catalog without folders that shows {field} under the name of its column"
+                )));
+            }
+        }
+        if !plain
+            && let Some((en, ru)) = [
+                ("Description", "Наименование"),
+                ("Code", "Код"),
+                ("Ref", "Ссылка"),
+            ]
+            .into_iter()
+            .find(|(en, _)| field == *en)
+        {
+            let column = match en {
+                "Description" => Some(l.description.clone()),
+                "Code" => l.code.clone(),
+                _ => l.ref_selected.then(|| "Ссылка".to_string()),
+            };
+            if column.as_deref() != Some(ru) {
+                return Err(unobserved(format!(
+                    "a dynamic list that shows {en} of a query that does not select it under the name {ru}"
+                )));
+            }
+            if !l.std_shown.iter().any(|(c, _, _)| c == ru) {
+                l.std_shown.push((ru.to_string(), en, ru));
+            }
+            if !l.shown.iter().any(|c| c == ru) {
+                l.shown.push(ru.to_string());
+            }
+            continue;
+        }
+        let Some(c) = l.names.iter().find(|c| same_word(c, field)) else {
             return Err(unobserved(format!(
                 "the field {field} of a dynamic list with a query of its own that is not a column of its query"
             )));
         };
         if !l.shown.contains(c) {
             l.shown.push(c.clone());
+        }
+    }
+    if plain {
+        if !l.description_std {
+            return Err(unobserved(
+                "a dynamic list of a catalog without folders that does not show Description",
+            ));
+        }
+        let mut always = Vec::new();
+        for f in &l.always {
+            let Some(c) = l.names.iter().find(|c| same_word(c, f)) else {
+                return Err(unobserved(format!(
+                    "the field {f} of a dynamic list used always that is not a column of its query"
+                )));
+            };
+            if l.shown.contains(c) || PLAIN_SERVICE.iter().any(|(_, ru)| ru == c) {
+                return Err(unobserved(format!(
+                    "the field {f} of a dynamic list used always and shown"
+                )));
+            }
+            always.push(c.clone());
+        }
+        l.always = always;
+    }
+    for (c, ty) in l.names.clone().into_iter().zip(types) {
+        if c == l.description || l.shown.contains(&c) || l.always.contains(&c) {
+            let ty = md_type(ex, &ty)?;
+            l.columns.push((c, ty));
         }
     }
     Ok(l)

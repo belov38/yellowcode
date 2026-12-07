@@ -872,11 +872,15 @@ pub(crate) fn list_form_bar(
 ) -> Option<Vec<AutoItem>> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
-    let catalog = o.kind == MdKind::Catalog;
+    let chart = o.kind == MdKind::ChartOfCharacteristicTypes;
+    if chart && matches!(o.prop("Hierarchical"), Some(Value::Bool(true))) {
+        return None;
+    }
+    let catalog = o.kind == MdKind::Catalog || chart;
     let hierarchical = catalog && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
     let folders = hierarchical && !text_is(o, "HierarchyType", "HierarchyOfItems");
     let (editable, marked, dated, posting) = match o.kind {
-        MdKind::Catalog => (true, true, false, false),
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => (true, true, false, false),
         MdKind::Document => (true, true, true, text_is(o, "Posting", "Allow")),
         MdKind::DocumentJournal => (true, true, true, true),
         MdKind::InformationRegister if text_is(o, "WriteMode", "RecorderSubordinate") => {
@@ -893,7 +897,10 @@ pub(crate) fn list_form_bar(
     };
     let mut out = Vec::new();
     if choice {
-        out.push(b("Выбрать", "Выбрать"));
+        out.push(AutoItem {
+            default_button: true,
+            ..b("Выбрать", "Выбрать")
+        });
     }
     if editable {
         let docs = refs(o, "RegisteredDocuments");
@@ -1069,6 +1076,27 @@ pub(crate) fn processor_form_bar(
         own,
     );
     commands(&mut out, Main::Processor);
+    out
+}
+
+pub(crate) fn constants_form_bar(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
+    let p = "Форма";
+    let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
+    let mut out = vec![
+        AutoItem {
+            default_button: true,
+            ..b("ЗаписатьИЗакрыть", "Записать и закрыть")
+        },
+        b("Записать", "Записать"),
+        b("ИсторияИзменений", "История изменений"),
+    ];
+    out.extend(menus_and_tail(
+        Vec::new(),
+        empty_based_on(),
+        group_menus(cfg, None, added),
+        false,
+    ));
+    commands(&mut out, Main::Object);
     out
 }
 

@@ -269,7 +269,7 @@ const IMPOSSIBLE: &[&str] = &[
     "ПрекратитьРаботуСистемы",
 ];
 
-const IMPOSSIBLE_TYPES: &[&str] = &["COMОбъект", "МенеджерКриптографии"];
+const IMPOSSIBLE_TYPES: &[&str] = &["COMОбъект"];
 
 fn add(reg: &mut Registry, ru: &'static str, f: bsl_vm::GlobalFn) {
     let c = platform_catalog::catalog();

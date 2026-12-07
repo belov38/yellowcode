@@ -179,6 +179,13 @@ reason=\"404\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">HTTP: Not found\n�
     xml(404, body)
 }
 
+fn unobserved_cmi(what: &str, reason: &str) -> Response {
+    text(
+        501,
+        format!("not implemented in the replica: {what}: {reason}").into_bytes(),
+    )
+}
+
 fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
     let cfg: &Configuration = &app.model().config;
     let route = req.path.split('?').next().unwrap_or("");
@@ -214,8 +221,42 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
         ("GET", r, _) if r.starts_with("/e1cib/cmi/handlerEx/") => {
             let id = percent_decode(r.trim_start_matches("/e1cib/cmi/handlerEx/"));
             match super::cmi::handler_body(cfg, &id) {
-                Some(t) => xml(200, t),
-                None => refused(&req.method, &req.path),
+                Ok(Some(t)) => xml(200, t),
+                Ok(None) => refused(&req.method, &req.path),
+                Err(e) => unobserved_cmi("cmi/handlerEx", &e),
+            }
+        }
+        ("GET", r, _) if r.starts_with("/e1cib/cmi/command/") => {
+            let id = percent_decode(r.trim_start_matches("/e1cib/cmi/command/"));
+            match super::cmi::command_body(cfg, &id) {
+                Ok(t) => xml(200, t),
+                Err(e) => unobserved_cmi("cmi/command", &e),
+            }
+        }
+        ("GET", r, _) if r.starts_with("/e1cib/cmi/handler/") => {
+            let id = percent_decode(r.trim_start_matches("/e1cib/cmi/handler/"));
+            match super::cmi::handler_nav_body(cfg, &id) {
+                Ok(t) => xml(200, t),
+                Err(e) => unobserved_cmi("cmi/handler", &e),
+            }
+        }
+        ("POST", r, _) if r.starts_with("/e1cib/cmi/command/") => {
+            let id = percent_decode(r.trim_start_matches("/e1cib/cmi/command/"));
+            let ex = match st.lazy.start(app) {
+                Ok(ex) => ex,
+                Err(_) => return text(500, b"no execution".to_vec()),
+            };
+            let r = super::call::command_call(app, ex, &id, &req.body);
+            st.forms.keep(ex);
+            match r {
+                Ok(body) => xml(200, body),
+                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(QueryError::Raised(b)) => xml(400, b),
+                Err(QueryError::Cancelled) => code_failed("Отказ"),
+                Err(QueryError::Request(t) | QueryError::Unobserved(t)) => text(
+                    501,
+                    format!("not implemented in the replica: cmi/command: {t}").into_bytes(),
+                ),
             }
         }
         ("GET", "/e1cib/modules/src", _) => {

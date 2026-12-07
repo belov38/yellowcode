@@ -58,6 +58,11 @@ pub struct FormItem {
     pub placed_nowhere: bool,
     pub org: Option<String>,
     pub plcm: Option<String>,
+    pub user_visible: Option<bool>,
+    pub title_location: Option<String>,
+    pub show_title: Option<bool>,
+    pub grouping: Option<String>,
+    pub behavior: Option<String>,
 }
 
 impl FormItem {
@@ -85,6 +90,11 @@ impl FormItem {
             placed_nowhere: false,
             org: None,
             plcm: None,
+            user_visible: None,
+            title_location: None,
+            show_title: None,
+            grouping: None,
+            behavior: None,
         }
     }
 
@@ -570,6 +580,11 @@ pub(super) struct Given {
     choice_folders: Option<bool>,
     min_value: Option<Value>,
     command: Option<String>,
+    user_visible: Option<bool>,
+    title_location: Option<String>,
+    show_title: Option<bool>,
+    grouping: Option<String>,
+    behavior: Option<String>,
 }
 
 fn flag(n: Node, name: &str) -> Option<bool> {
@@ -644,6 +659,12 @@ fn given(n: Node) -> Given {
         choice_folders,
         min_value,
         command: lf_child(n, "command").and_then(|c| c.text().map(str::to_string)),
+        user_visible: flag(n, "userVisible"),
+        title_location: n.attribute("titleLocation").map(str::to_string),
+        show_title: lf_child(n, "usualData").and_then(|d| flag(d, "showTitle")),
+        grouping: lf_child(n, "usualData")
+            .and_then(|d| d.attribute("grouping").map(str::to_string)),
+        behavior: lf_child(n, "usualData").and_then(|d| d.attribute("bhv").map(str::to_string)),
     }
 }
 
@@ -929,6 +950,21 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     if let Some(c) = &g.command {
         item.command = Some(c.clone());
     }
+    if let Some(v) = g.user_visible {
+        item.user_visible = Some(v);
+    }
+    for (to, from) in [
+        (&mut item.title_location, &g.title_location),
+        (&mut item.grouping, &g.grouping),
+        (&mut item.behavior, &g.behavior),
+    ] {
+        if let Some(v) = from {
+            *to = Some(v.clone());
+        }
+    }
+    if let Some(v) = g.show_title {
+        item.show_title = Some(v);
+    }
 }
 
 const PROPS: [ItemProp; 7] = [
@@ -950,6 +986,35 @@ impl Items {
         self.list.iter().find(|i| same_name(&i.name, name))
     }
 
+    fn shown_page(&self, current: &Current, group: i64) -> Option<&FormItem> {
+        match current.page(group) {
+            Some(n) => self
+                .list
+                .iter()
+                .find(|p| p.parent == Some(group) && p.name == n),
+            None => self.list.iter().find(|p| {
+                p.parent == Some(group) && p.kind.as_deref() == Some("Page") && p.visible
+            }),
+        }
+    }
+
+    fn left_page(&self, before: &Current, now: &Current) -> Option<i64> {
+        if now.item.is_some() {
+            return None;
+        }
+        let held = before.item?;
+        self.list
+            .iter()
+            .filter(|g| g.kind.as_deref() == Some("Pages"))
+            .find(
+                |g| match (self.shown_page(before, g.id), self.shown_page(now, g.id)) {
+                    (Some(old), Some(new)) => old.id != new.id && self.within(held, old.id),
+                    _ => false,
+                },
+            )
+            .map(|g| g.id)
+    }
+
     fn within(&self, id: i64, under: i64) -> bool {
         let mut at = self.get(id);
         for _ in 0..=self.list.len() {
@@ -964,9 +1029,20 @@ impl Items {
 
     fn clicked_current(&self, name: &str) -> Option<i64> {
         let it = self.by_name(name)?;
-        if it.tag != "button" || it.kind.as_deref() != Some("UsualButton") {
+        if it.tag != "button" {
             return None;
         }
+        let it = if matches!(it.kind.as_deref(), Some("UsualButton" | "Hyperlink")) {
+            it
+        } else {
+            let menu = it
+                .parent
+                .and_then(|p| self.get(p))
+                .filter(|m| m.tag == "contextMenu")?;
+            menu.parent
+                .and_then(|p| self.get(p))
+                .filter(|t| t.tag == "table")?
+        };
         let mut at = Some(it);
         for _ in 0..=self.list.len() {
             let Some(i) = at else {
@@ -1305,16 +1381,9 @@ impl FormRun {
             }) else {
                 continue;
             };
-            let shown = match current.page(group.id) {
-                Some(n) => items
-                    .list
-                    .iter()
-                    .find(|p| p.parent == Some(group.id) && p.name == n),
-                None => items.list.iter().find(|p| {
-                    p.parent == Some(group.id) && p.kind.as_deref() == Some("Page") && p.visible
-                }),
+            let Some(shown) = items.shown_page(&current, group.id) else {
+                continue;
             };
-            let Some(shown) = shown else { continue };
             if shown.id == page.id {
                 continue;
             }
@@ -1324,6 +1393,10 @@ impl FormRun {
             }
         }
         (!out.pages.is_empty()).then_some(out)
+    }
+
+    pub fn left_page_current(&self, before: &Current) -> Option<i64> {
+        self.items.as_ref()?.left_page(before, &self.current())
     }
 
     pub fn changed_current(&self, name: &str) -> Option<(i64, Vec<(i64, String)>)> {
@@ -1560,6 +1633,34 @@ impl FormRun {
 
     pub(crate) fn list_form(&self, table: i64) -> Option<crate::dlist::ListForm> {
         let list = self.lists.iter().find(|l| l.table == table)?;
+        self.list_form_with(table, list.descr.clone(), list.roles.clone())
+    }
+
+    pub(crate) fn shown_list_form(&self, table: i64) -> Option<crate::dlist::ListForm> {
+        if self.lists.iter().any(|l| l.table == table) {
+            return None;
+        }
+        self.list_form_with(
+            table,
+            crate::dlist::RowDescr {
+                fields: Vec::new(),
+                digest: None,
+            },
+            crate::dlist::Roles::default(),
+        )
+    }
+
+    pub(crate) fn add_list(&mut self, list: crate::dlist::FormListRows) {
+        self.lists.retain(|l| l.table != list.table);
+        self.lists.push(list);
+    }
+
+    fn list_form_with(
+        &self,
+        table: i64,
+        descr: crate::dlist::RowDescr,
+        roles: crate::dlist::Roles,
+    ) -> Option<crate::dlist::ListForm> {
         let path = self
             .items
             .as_ref()
@@ -1586,8 +1687,8 @@ impl FormRun {
             data_path,
             changes_version,
             hierarchical: true,
-            descr: list.descr.clone(),
-            roles: list.roles.clone(),
+            descr,
+            roles,
             ref_type: None,
             period: None,
             first: crate::dlist::Portion::default(),

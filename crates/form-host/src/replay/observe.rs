@@ -243,6 +243,18 @@ fn emptied_group(cx: &Cx<'_>, it: &FormItem) -> bool {
     children.peek().is_some() && children.all(|c| !c.visible)
 }
 
+fn empty_titled_group(cx: &Cx<'_>, it: &FormItem) -> bool {
+    it.kind.as_deref() == Some("UsualGroup")
+        && cx
+            .desc
+            .and_then(|d| d.find(&it.name))
+            .is_some_and(|d| d.props.show_title != Some(false) && d.props.title.is_some())
+        && !cx
+            .items
+            .iter()
+            .any(|c| c.parent == Some(it.id) && !c.predefined)
+}
+
 fn user_hidden(item: Option<&Item>) -> bool {
     item.is_some_and(|i| {
         i.props.user_visible_common == Some(false)
@@ -396,14 +408,16 @@ fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
     if it.tag != "button" || !(in_context_menu(it, cx.items) || in_search_control(it, cx.items)) {
         return None;
     }
-    let table = table_of(cx, it)?.1;
+    let (table_item, table) = table_of(cx, it)?;
     if !dynamic_list(cx, table) {
         return None;
     }
     let uuid = it.command.as_deref()?.split_once(':')?.1;
     if uuid == FIND {
         let nowhere = table
-            .is_some_and(|t| t.props.search_string_location == Some(form_model::Location::None));
+            .is_some_and(|t| t.props.search_string_location == Some(form_model::Location::None))
+            && !form_text(cx.presenter.cfg, &russian_name(cx.view))
+                .is_some_and(|text| free_search_string(&text, &table_item.name));
         return Some(
             if nowhere {
                 "Найти..."
@@ -417,6 +431,25 @@ fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
         .iter()
         .find(|(u, _)| *u == uuid)
         .map(|(_, t)| (*t).to_string())
+}
+
+fn free_search_string(text: &str, table: &str) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return false;
+    };
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "SearchStringAddition")
+        .filter(|n| !n.ancestors().any(|a| a.tag_name().name() == "Table"))
+        .any(|n| {
+            n.children()
+                .find(|c| c.is_element() && c.tag_name().name() == "AdditionSource")
+                .and_then(|s| {
+                    s.children()
+                        .find(|c| c.is_element() && c.tag_name().name() == "Item")
+                })
+                .and_then(|i| i.text())
+                .is_some_and(|t| t.trim() == table)
+        })
 }
 
 fn in_context_menu(it: &FormItem, items: &[FormItem]) -> bool {
@@ -719,6 +752,7 @@ fn default_title(
                 return t.to_string();
             }
             command_title(cfg, cmd)
+                .or_else(|| sheet_command_title(desc, cmd))
                 .or_else(|| item_command_title(cmd))
                 .or_else(|| form_command_title(cmd))
                 .unwrap_or_else(|| name.to_string())
@@ -773,6 +807,25 @@ fn item_command_title(cmd: &str) -> Option<String> {
             "Forward" => "Вперёд",
             "Delete" => "Удалить",
             "Refresh" => "Обновить",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
+fn sheet_command_title(desc: &FormDesc, cmd: &str) -> Option<String> {
+    let (item, c) = cmd
+        .strip_prefix("Form.Item.")?
+        .split_once(".StandardCommand.")?;
+    if !matches!(desc.find(item)?.kind, ItemKind::SpreadSheetDocumentField) {
+        return None;
+    }
+    Some(
+        match c {
+            "Print" => "Печать...",
+            "PrintImmediately" => "Печать с текущими настройками",
+            "Preview" => "Предварительный просмотр...",
+            "PageSetup" => "Параметры страницы...",
             _ => return None,
         }
         .to_string(),
@@ -897,7 +950,12 @@ fn path_value<'v>(view: &'v FormView, path: &str) -> Option<&'v Value> {
         (AttrValue::Cell(onec_client::Cell::Value(v)), None) => Some(v),
         (AttrValue::Object { fields, .. }, Some(f)) if steps.next().is_none() => fields
             .iter()
-            .find(|(ff, _)| ff.name.as_deref() == Some(f) || ff.name_ru.as_deref() == Some(f))
+            .find(|(ff, _)| {
+                [ff.name.as_deref(), ff.name_ru.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| crate::names::same(n, f))
+            })
             .and_then(|(_, c)| match c {
                 onec_client::Cell::Value(v) => Some(v),
                 _ => None,
@@ -1033,6 +1091,7 @@ fn field_text(
         None if let Some(t) = total_text(view, path) => json!(t),
         None if let Some(t) = formatted_value_text(view, path) => json!(t),
         None if sheet_attribute(view, path) => json!("ТабличныйДокумент"),
+        None if let Some(t) = user_setting_text(view, path) => json!(t),
         None => match platform_value_text(view, path) {
             Some(t) => json!(t),
             None => json!(format!("<not known: {path}>")),
@@ -1215,6 +1274,69 @@ fn sheet_attribute(view: &FormView, path: &str) -> bool {
     })
 }
 
+fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
+    const MARK: &str = ".SETTINGSCOMPOSER.USERSETTINGS[";
+    let upper = path.to_uppercase();
+    let at = upper.find(MARK)?;
+    let head = &path[..at];
+    let rest = &upper[at + MARK.len()..];
+    let (index, prop) = rest.split_once("].")?;
+    let index: usize = index.parse().ok()?;
+    let a = view.attributes.iter().find(|a| {
+        a.attribute
+            .field
+            .name
+            .as_deref()
+            .is_some_and(|n| crate::names::same(n, head))
+    })?;
+    let raw = match &a.value {
+        AttrValue::Other(s) => s.as_str(),
+        AttrValue::Object { fields, .. } => fields.iter().find_map(|(f, c)| {
+            let composer = f.name.as_deref() == Some("SettingsComposer")
+                || f.name_ru.as_deref() == Some("КомпоновщикНастроек");
+            match c {
+                onec_client::Cell::Raw(s) if composer => Some(s.as_str()),
+                _ => None,
+            }
+        })?,
+        _ => return None,
+    };
+    let text = format!(
+        "<w xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
+         xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" \
+         xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+         xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\">{raw}</w>"
+    );
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    let local = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
+    let settings = doc.descendants().find(|n| local(n, "userSettings"))?;
+    let item = settings
+        .children()
+        .filter(|n| local(n, "item"))
+        .nth(index)?;
+    let child = |name: &str| item.children().find(|n| local(n, name));
+    match prop {
+        "USE" => match child("use").and_then(|u| u.text()) {
+            None => Some("Да".into()),
+            Some("true") => Some("Да".into()),
+            Some("false") => Some("Нет".into()),
+            Some(_) => None,
+        },
+        "COMPARISONTYPE" => (child("comparisonType").and_then(|c| c.text()) == Some("Equal"))
+            .then(|| "Равно".into()),
+        "VALUE" => match child("right") {
+            None => Some(String::new()),
+            Some(r) if r.text() == Some("00000000-0000-0000-0000-000000000000") => {
+                Some(String::new())
+            }
+            Some(_) => None,
+        },
+        _ => None,
+    }
+}
+
 fn platform_value_text(view: &FormView, path: &str) -> Option<String> {
     let a = view
         .attributes
@@ -1323,7 +1445,24 @@ fn in_hidden_group(cx: &Cx<'_>, it: &FormItem) -> bool {
     false
 }
 
+pub(crate) fn hidden_for_input(app: &Application, view: &FormView) -> Vec<i64> {
+    let observed = form(app, view, None, false);
+    let Some(items) = observed["items"].as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter(|o| o["visible"] == json!(false) || o["enabled"] == json!(false))
+        .filter_map(|o| o["name"].as_str())
+        .filter_map(|n| view.item_states.iter().find(|it| it.name == n))
+        .map(|it| it.id)
+        .collect()
+}
+
 fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
+    if let Some(row) = list_row_of(cx, table, below) {
+        return row;
+    }
     let Some(tv) = cx
         .view
         .current
@@ -1363,6 +1502,75 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         row.insert(title.to_string(), json!(text));
     }
     J::Object(row)
+}
+
+fn list_row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> Option<J> {
+    let path = table.data_path.as_deref()?;
+    let (head, rest) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path, None),
+    };
+    let named = |f: &onec_client::FormField, n: &str| {
+        [f.name.as_deref(), f.name_ru.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|x| crate::names::same(x, n))
+    };
+    let attr = cx
+        .view
+        .attributes
+        .iter()
+        .find(|a| named(&a.attribute.field, head))?;
+    let cell = match (&attr.value, rest) {
+        (AttrValue::Cell(c), None) => c,
+        (AttrValue::Object { fields, .. }, Some(f)) => &fields.iter().find(|(x, _)| named(x, f))?.1,
+        _ => return None,
+    };
+    let onec_client::Cell::Value(Value::ValueList(list)) = cell else {
+        return None;
+    };
+    let tv = cx
+        .view
+        .current
+        .as_ref()
+        .and_then(|c| c.tables.iter().find(|t| t.table == table.name))?;
+    let id = match tv.row.as_ref()? {
+        Value::Number(d) => d.to_string().parse::<u64>().ok()?,
+        _ => return Some(J::Null),
+    };
+    let Some(item) = list.items().iter().find(|i| i.id() == id) else {
+        return Some(J::Null);
+    };
+    let mut row = Map::new();
+    for o in below {
+        let shown = o["t"] == "field" && o["visible"] == json!(true);
+        let Some(title) = o["title"].as_str().filter(|t| shown && !t.is_empty()) else {
+            continue;
+        };
+        let Some(it) = o["name"]
+            .as_str()
+            .and_then(|n| cx.items.iter().find(|i| i.name == n))
+        else {
+            return Some(J::Null);
+        };
+        let d_item = cx.desc.and_then(|d| d.find(&it.name));
+        let Some(field) =
+            field_path(d_item, it, true).map(|p| p.rsplit('.').next().unwrap_or(p).to_string())
+        else {
+            return Some(J::Null);
+        };
+        let text = match bsl_prim::fold_name(&field).as_str() {
+            "presentation" | "представление" if !item.presentation.is_empty() => {
+                Some(item.presentation.clone())
+            }
+            _ => None,
+        };
+        let Some(text) = text else {
+            return Some(J::Null);
+        };
+        row.insert(title.to_string(), json!(text));
+    }
+    Some(J::Object(row))
 }
 
 fn cell_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option<String> {
@@ -1424,6 +1632,66 @@ fn user_hidden_column(cx: &Cx<'_>, it: &FormItem) -> bool {
     false
 }
 
+fn editor_text(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
+    let (table, table_item) = table_of(cx, it)?;
+    let tv = cx
+        .view
+        .current
+        .as_ref()?
+        .tables
+        .iter()
+        .find(|t| t.table == table.name)?;
+    let column = match cx.view.editing.iter().find(|(t, _, _)| *t == table.name) {
+        Some((_, _, Some(typed))) => return Some(typed.clone()),
+        Some((_, column, None)) => column.clone(),
+        None if tv.row.is_some() && !dynamic_list(cx, table_item) => {
+            let current = tv.column.clone()?;
+            let col = cx.items.iter().find(|i| i.name == current)?;
+            if col.kind.as_deref() != Some("CheckBoxField") {
+                return None;
+            }
+            current
+        }
+        None => return None,
+    };
+    let col = cx.items.iter().find(|i| i.name == column)?;
+    let d = cx.desc.and_then(|d| d.find(&col.name));
+    let path = field_path(d, col, true)?;
+    let field = path.rsplit('.').next().unwrap_or(path);
+    let cell = tv
+        .cells
+        .iter()
+        .find(|c| crate::names::same(&c.ru, field) || crate::names::same(&c.en, field))?;
+    cell_text(&cx.presenter, cell)
+}
+
+fn list_check_text(cx: &Cx<'_>, it: &FormItem, d_item: Option<&Item>) -> Option<String> {
+    if it.kind.as_deref() != Some("CheckBoxField") {
+        return None;
+    }
+    let (table, table_item) = table_of(cx, it)?;
+    if !dynamic_list(cx, table_item) {
+        return None;
+    }
+    let tv = cx
+        .view
+        .current
+        .as_ref()?
+        .tables
+        .iter()
+        .find(|t| t.table == table.name && t.row.is_some())?;
+    let path = field_path(d_item, it, true)?;
+    let field = path.rsplit('.').next().unwrap_or(path);
+    let cell = tv
+        .cells
+        .iter()
+        .find(|c| crate::names::same(&c.ru, field) || crate::names::same(&c.en, field))?;
+    match cell.value.as_ref()? {
+        Value::Bool(b) => Some(if *b { "Да" } else { "Нет" }.to_string()),
+        _ => None,
+    }
+}
+
 fn form_text(cfg: &Configuration, name: &str) -> Option<String> {
     let id = cfg
         .objects
@@ -1437,7 +1705,14 @@ fn shown(cx: &Cx<'_>, d: &Item) -> bool {
     cx.items
         .iter()
         .find(|i| i.name == d.name)
-        .is_none_or(|it| it.visible && shown_page(cx, it))
+        .is_none_or(|it| it.visible && shown_page(cx, it) && !off_layout(cx, it))
+}
+
+fn off_layout(cx: &Cx<'_>, it: &FormItem) -> bool {
+    !it.created
+        && cx.view.layout.as_ref().is_some_and(|l| {
+            matches!(it.tag.as_str(), "field" | "searchControlRef") && !l.shows(&it.name)
+        })
 }
 
 fn titled_rows(cx: &Cx<'_>, d: &Item) -> u32 {
@@ -1472,8 +1747,33 @@ fn enabled(cx: &Cx<'_>, it: &FormItem, d: Option<&Item>) -> bool {
             it.enabled
                 && (group_has_element(cx, d) || d.props.representation.as_deref() == Some("None"))
         }
+        Some(d) if matches!(d.kind, ItemKind::CommandBar) => it.enabled && shows_button(cx, it),
+        None if generated_group(cx, it) => it.enabled && created_group_has_element(cx, it),
         _ => it.enabled,
     }
+}
+
+fn shows_button(cx: &Cx<'_>, bar: &FormItem) -> bool {
+    cx.items.iter().any(|c| {
+        c.parent == Some(bar.id)
+            && c.visible
+            && match c.tag.as_str() {
+                "button" => true,
+                "group" => c.kind.as_deref() == Some("Popup") || shows_button(cx, c),
+                _ => false,
+            }
+    })
+}
+
+fn generated_group(cx: &Cx<'_>, it: &FormItem) -> bool {
+    cx.desc.is_none()
+        && !it.created
+        && it.kind.as_deref() == Some("UsualGroup")
+        && russian_name(cx.view)
+            .split('.')
+            .next()
+            .and_then(ObjKind::from_word)
+            .is_some()
 }
 
 fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
@@ -1494,6 +1794,56 @@ fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
                 .count()
                 >= 2
         }
+    }
+}
+
+fn user_hidden_created(it: &FormItem) -> bool {
+    it.created && it.user_visible == Some(false)
+}
+
+fn created_group_has_element(cx: &Cx<'_>, it: &FormItem) -> bool {
+    if !it.visible || user_hidden_created(it) {
+        return false;
+    }
+    let titled = it.show_title != Some(false) && it.title.is_some();
+    if titled || matches!(it.behavior.as_deref(), Some("Collapsible" | "PopUp")) {
+        return true;
+    }
+    match it.grouping.as_deref() {
+        None | Some("Vertical") => false,
+        Some(_) => {
+            cx.items
+                .iter()
+                .filter(|c| c.parent == Some(it.id) && !c.predefined)
+                .filter(|c| created_rows(cx, c) >= 2)
+                .count()
+                >= 2
+        }
+    }
+}
+
+fn created_rows(cx: &Cx<'_>, it: &FormItem) -> u32 {
+    if !it.visible || user_hidden_created(it) {
+        return 0;
+    }
+    match (it.tag.as_str(), it.kind.as_deref()) {
+        ("table", _) => 99,
+        (_, Some("UsualGroup")) => {
+            let rows = cx
+                .items
+                .iter()
+                .filter(|c| c.parent == Some(it.id) && !c.predefined)
+                .map(|c| created_rows(cx, c));
+            match it.grouping.as_deref() {
+                None | Some("Vertical") => rows.sum(),
+                Some(_) => rows.max().unwrap_or(0),
+            }
+        }
+        (
+            _,
+            Some("InputField" | "LabelField" | "RadioButtonField" | "SpreadSheetDocumentField"),
+        ) => u32::from(it.title_location.as_deref() != Some("None")),
+        _ => 0,
     }
 }
 
@@ -1593,10 +1943,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             continue;
         }
         let layout = cx.view.layout.as_ref();
-        let off_layout = !it.created
-            && layout.is_some_and(|l| {
-                matches!(it.tag.as_str(), "field" | "searchControlRef") && !l.shows(&it.name)
-            });
+        let off_layout = off_layout(cx, it);
         let under_search = it.tag == "button"
             && in_search_control(it, cx.items)
             && !dynamic_list(cx, table_of(cx, it).and_then(|(_, t)| t));
@@ -1606,11 +1953,13 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         );
         let off_column = off_layout && in_table && it.tag == "field" && user_hidden_column(cx, it);
         let off = (off_layout && !off_column) || no_window;
-        let folded = in_collapsed(cx, it) || emptied_group(cx, it);
+        let folded = in_collapsed(cx, it) || emptied_group(cx, it) || empty_titled_group(cx, it);
         let in_hidden = !in_table
-            && (matches!(t, "field" | "decoration") || it.kind.as_deref() == Some("UsualGroup"))
+            && (matches!(t, "field" | "decoration")
+                || it.kind.as_deref() == Some("UsualGroup")
+                || (t == "button" && matches!(kind, "Обычная кнопка" | "Гиперссылка")))
             && in_hidden_group(cx, it);
-        let veiled = in_hidden && t != "group";
+        let veiled = (in_hidden && t != "group") || user_hidden_created(it);
         let hidden = ((!it.visible || folded)
             && !in_table
             && !matches!(
@@ -1675,7 +2024,10 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             "group" => {
                 let no_element = d_item.is_some_and(|d| {
                     matches!(d.kind, ItemKind::UsualGroup) && !group_has_element(cx, d)
-                });
+                }) || (d_item.is_none()
+                    && (it.created || generated_group(cx, it))
+                    && it.kind.as_deref() == Some("UsualGroup")
+                    && !created_group_has_element(cx, it));
                 let columns_read_only = it.kind.as_deref() == Some("ColumnGroup")
                     && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
                 o.insert(
@@ -1703,7 +2055,13 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 let formatted = !cx.client && it.kind.as_deref() == Some("FormattedDocumentField");
                 o.insert(
                     "text".into(),
-                    if formatted {
+                    if let Some(t) = in_table.then(|| editor_text(cx, it)).flatten() {
+                        json!(t)
+                    } else if let Some(t) =
+                        in_table.then(|| list_check_text(cx, it, d_item)).flatten()
+                    {
+                        json!(t)
+                    } else if formatted {
                         formatted_field_text(cx.view, d_item, it, in_table, cx.desc.is_none())
                     } else {
                         field_text(
@@ -2000,8 +2358,32 @@ pub(super) fn auto_command(item: &str) -> Option<String> {
     Some(format!("Form.StandardCommand.{c}"))
 }
 
-pub(super) fn writable(form: &str) -> Result<bool, String> {
-    if form.starts_with("Справочник.") {
+fn writes_constants(cfg: &Configuration, name: &str) -> bool {
+    let Some(text) = form_text(cfg, name) else {
+        return false;
+    };
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return false;
+    };
+    let main = |a: &roxmltree::Node| {
+        a.children().any(|c| {
+            c.tag_name().name() == "MainAttribute" && c.text().map(str::trim) == Some("true")
+        })
+    };
+    let types = |a: &roxmltree::Node| -> Vec<String> {
+        a.children()
+            .filter(|c| c.tag_name().name() == "Type")
+            .flat_map(|t| t.children().filter(|c| c.tag_name().name() == "Type"))
+            .filter_map(|c| c.text().map(|x| x.trim().to_string()))
+            .collect()
+    };
+    doc.descendants()
+        .filter(|n| n.tag_name().name() == "Attribute")
+        .any(|a| main(&a) && types(&a) == ["cfg:ConstantsSet"])
+}
+
+pub(super) fn writable(cfg: &Configuration, form: &str) -> Result<bool, String> {
+    if form.starts_with("Справочник.") || writes_constants(cfg, form) {
         Ok(false)
     } else if form.starts_with("Документ.") {
         Ok(true)

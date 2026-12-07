@@ -5,7 +5,8 @@ use roxmltree::Node;
 
 use super::descr::{BOOLEAN, DATE, Descr, FieldKind, FieldType, NUMBER, STRING};
 use super::query::{
-    Opened, QueryError, cell_of, coll_of, field_of, value_text, write_field_value, write_value,
+    Opened, QueryError, SetAnswer, SetFilter, cell_of, coll_of, field_of, value_text,
+    write_field_value, write_value,
 };
 use super::xml::{escape, leaf, open};
 use crate::data::FormColl;
@@ -225,6 +226,11 @@ fn apply_structure(
             continue;
         };
         match &f.ty {
+            FieldKind::Object(sub) if d.collection(sub).is_some() && d.structure(sub).is_some() => {
+                return Err(unobserved(format!(
+                    "the record set {sub} changed on the client"
+                )));
+            }
             FieldKind::Object(sub) if d.collection(sub).is_some() => {
                 let c = field_of(ex, s, name)?;
                 apply_collection(ex, cfg, d, sub, &c, *v)?;
@@ -330,6 +336,7 @@ fn apply_collection(
 #[derive(Default)]
 struct Before {
     colls: Vec<(String, Vec<(i64, String)>)>,
+    sets: Vec<(String, usize)>,
 }
 
 fn row_text(
@@ -360,6 +367,10 @@ fn row_text(
     Ok(out)
 }
 
+fn set_filter(o: &Opened, name: &str) -> SetFilter {
+    SetFilter::of(&o.form.form, o.main.as_deref(), name, o.writes.get())
+}
+
 struct Snapshot {
     fields: Vec<String>,
     rows: Before,
@@ -381,7 +392,18 @@ fn snapshot(ex: &mut Execution, o: &Opened) -> Result<Snapshot, QueryError> {
             .attribute(&name)
             .ok_or_else(|| unobserved(format!("the attribute {name}")))?;
         let mut t = String::new();
-        write_field(&mut t, ex, d, &f.ty, &v, None, &mut rows, &mut counters)?;
+        let set = (set_filter(o, &name), false);
+        write_field(
+            &mut t,
+            ex,
+            d,
+            &f.ty,
+            &v,
+            None,
+            &mut rows,
+            &mut counters,
+            set,
+        )?;
         fields.push(t);
     }
     Ok(Snapshot { fields, rows })
@@ -394,6 +416,7 @@ fn write_data(
     before: &Snapshot,
     after: &Snapshot,
     counters: &mut (u64, u64),
+    write: bool,
 ) -> Result<(), QueryError> {
     let d = &o.descr;
     let root = d
@@ -430,6 +453,7 @@ fn write_data(
             Some(&before.rows),
             &mut record,
             counters,
+            (set_filter(o, &name), write),
         )?;
     }
     out.push_str("</uo:structure>");
@@ -446,15 +470,36 @@ fn write_field(
     before: Option<&Before>,
     record: &mut Before,
     counters: &mut (u64, u64),
+    set: (SetFilter, bool),
 ) -> Result<(), QueryError> {
     match ty {
         FieldKind::Object(path) if d.collection(path).is_some() && d.structure(path).is_some() => {
-            if before.is_some() {
+            let (filter, write) = set;
+            let count = super::query::record_rows(ex, v)?.len();
+            let Some(b) = before else {
+                record.sets.push((path.clone(), count));
+                return super::query::write_record_set(
+                    out,
+                    ex,
+                    d,
+                    path,
+                    v,
+                    filter,
+                    SetAnswer::Snapshot,
+                );
+            };
+            if !write {
                 return Err(unobserved(format!(
                     "the record set {path} in the answer of a call"
                 )));
             }
-            super::query::write_record_set(out, ex, d, path, v)
+            let was = b.sets.iter().find(|(p, _)| p == path).map(|(_, n)| *n);
+            if was != Some(count) {
+                return Err(unobserved(format!(
+                    "the record set {path} whose records a write added or removed"
+                )));
+            }
+            super::query::write_record_set(out, ex, d, path, v, filter, SetAnswer::Write)
         }
         FieldKind::Object(path) if d.collection(path).is_some() => {
             let c = coll_of(v, path)?;
@@ -518,7 +563,7 @@ fn write_field(
                 } else {
                     field_of(ex, v, name)?
                 };
-                write_field(out, ex, d, &f.ty, &fv, before, record, counters)?;
+                write_field(out, ex, d, &f.ty, &fv, before, record, counters, set)?;
             }
             out.push_str("</uo:v>");
             Ok(())
@@ -696,17 +741,7 @@ fn param_value(ex: &mut Execution, n: Node) -> Result<Value, QueryError> {
 }
 
 fn param_arg(ex: &mut Execution, n: Node) -> Result<Arg, QueryError> {
-    let v = param_value(ex, n)?;
-    Ok(
-        if matches!(
-            n.attribute((NS_XSI, "type")),
-            Some("v8:Array" | "v8:Structure")
-        ) {
-            Arg::Place(Place::temp(v))
-        } else {
-            Arg::Val(v)
-        },
-    )
+    Ok(Arg::Place(Place::temp(param_value(ex, n)?)))
 }
 
 fn array_param(ex: &mut Execution, n: Node, depth: usize) -> Result<Value, QueryError> {
@@ -972,6 +1007,15 @@ fn write_params(
                 _ => Value::Undefined,
             };
             write_typed(out, ex, cfg, "m:param", &v, 2)?;
+            continue;
+        }
+        if let Some(Arg::Place(pl)) = args.get(k)
+            && let Some(after) = pl.temp_value()
+            && param_value(ex, p)
+                .ok()
+                .is_some_and(|given| !bsl_vm::ops::equal(&given, &after))
+        {
+            write_typed(out, ex, cfg, "m:param", &after, 2)?;
             continue;
         }
         let mut a: Vec<(&str, &str)> = Vec::new();
@@ -1516,6 +1560,7 @@ fn write(
         .clone()
         .ok_or_else(|| unobserved("controller::write of a form without a main attribute"))?;
     let mode = write_mode(prm);
+    let constants = o.constants;
     let new_object = o
         .form
         .form
@@ -1537,6 +1582,7 @@ fn write(
     let (ret, object) = match outcome {
         crate::WriteOutcome::Written(obj) => {
             o.form.form.main_changed(true);
+            o.writes.set(o.writes.get().saturating_add(1));
             (true, Some(obj))
         }
         crate::WriteOutcome::NotFilled => (false, None),
@@ -1553,6 +1599,7 @@ fn write(
         None => String::new(),
     };
     let reference = match &object {
+        Some(_) if constants => None,
         Some(obj) => Some(ex.get_member(obj, "Ссылка").map_err(code)?),
         None => None,
     };
@@ -1593,7 +1640,7 @@ fn write(
                 "<v8:Property name=\"РежимПроведения\"><v8:Value xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise\" \
 xsi:type=\"d5p1:DocumentPostingMode\">Regular</v8:Value></v8:Property></m:param>",
             );
-        } else if k + 1 == params.len() && ret {
+        } else if k + 1 == params.len() && ret && !constants {
             leaf(&mut out, "m:param", &[("xsi:type", "xs:string")], &shown);
         } else {
             super::dlist::write_xml(*p, &mut out);
@@ -1601,12 +1648,12 @@ xsi:type=\"d5p1:DocumentPostingMode\">Regular</v8:Value></v8:Property></m:param>
     }
     out.push_str("</prm>");
     write_elchs(&mut out, ex, flat, &items_before, &items_after, &lists)?;
-    if before.fields == after.fields {
+    if before.fields == after.fields && !constants {
         out.push_str("<pchs/>");
     } else {
         let mut data = String::new();
         let mut c = (0u64, 0u64);
-        write_data(&mut data, ex, o, &before, &after, &mut c)?;
+        write_data(&mut data, ex, o, &before, &after, &mut c, true)?;
         counters.add(c)?;
         let (sin, seq) = (counters.sin.to_string(), counters.seq.to_string());
         open(
@@ -1640,7 +1687,9 @@ xsi:type=\"d5p1:DocumentPostingMode\">Regular</v8:Value></v8:Property></m:param>
     if let Some(dd) = child(r, "dd") {
         let mut t = String::new();
         super::dlist::write_xml(dd, &mut t);
-        if ret {
+        if ret && constants {
+            t = t.replacen(" mdf=\"true\"", "", 1);
+        } else if ret {
             let owner = o
                 .owner
                 .and_then(|id| cfg.objects.iter().find(|x| x.id == id));
@@ -1851,7 +1900,7 @@ pub(crate) fn call(
     } else {
         let mut data = String::new();
         let mut c = (0u64, 0u64);
-        write_data(&mut data, ex, o, &before, &after, &mut c)?;
+        write_data(&mut data, ex, o, &before, &after, &mut c, false)?;
         counters.add(c)?;
         let (sin, seq) = (counters.sin.to_string(), counters.seq.to_string());
         open(
@@ -1944,6 +1993,7 @@ fn fo_params_of(ex: &mut Execution, args: &[Arg]) -> Result<Value, QueryError> {
         .iter()
         .map(|a| match a {
             Arg::Val(v) => v.clone(),
+            Arg::Place(p) => p.temp_value().unwrap_or_default(),
             _ => Value::Undefined,
         })
         .collect();
@@ -2008,7 +2058,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" name=\"",
     Ok(out)
 }
 
-pub(crate) fn messages_body(kept: &[String]) -> Option<String> {
+pub fn messages_body(kept: &[String]) -> Option<String> {
     if kept.is_empty() {
         return None;
     }
@@ -2093,10 +2143,72 @@ pub(crate) fn module_call(
         })
         .or_else(|| app.modules().module_ref(&module.name))
         .ok_or_else(|| unobserved(format!("modules/call: no compiled module {}", module.name)))?;
+    call_answer(ex, cfg, mref, r, &method, args)
+}
+
+pub(crate) fn command_call(
+    app: &Application,
+    ex: &mut Execution,
+    id: &str,
+    body: &[u8],
+) -> Result<String, QueryError> {
+    let cfg: &Configuration = &app.model().config;
+    let (module, text) = super::cmi::command_module(cfg, id)
+        .ok_or_else(|| QueryError::Request(format!("cmi/command: no command {id}")))?;
+    let methods = super::cmi::server_methods(&text).map_err(unobserved)?;
+    let xml = parse(body)?;
+    let doc = roxmltree::Document::parse(&xml).map_err(|e| QueryError::Request(e.to_string()))?;
+    let r = doc.root_element();
+    let method = r
+        .attribute("name")
+        .ok_or_else(|| QueryError::Request("cmi/command: no method name".into()))?
+        .to_string();
+    if !methods
+        .iter()
+        .any(|m| m.name.to_lowercase() == method.to_lowercase())
+    {
+        return Err(QueryError::Request(format!(
+            "cmi/command: {method} is not a server method of {module}"
+        )));
+    }
+    let mut args = Vec::new();
+    for p in r
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "param")
+    {
+        args.push(param_arg(ex, p)?);
+    }
+    let mref = app
+        .modules()
+        .module_ref(&module)
+        .ok_or_else(|| unobserved(format!("cmi/command: no compiled module {module}")))?;
+    let app_rt = ex.runtime().app().clone();
+    let inst = app_rt.module(ex, mref).map_err(code)?;
+    let ret = ex.call(&inst, &method, &mut args).map_err(code)?;
+    answer_of(ex, cfg, r, &method, &args, &ret)
+}
+
+fn call_answer(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    mref: bsl_vm::ModuleRef,
+    r: Node,
+    method: &str,
+    mut args: Vec<Arg>,
+) -> Result<String, QueryError> {
     let m = ex.module_value(mref).map_err(code)?;
-    let ret = ex
-        .call_method(&m, &method, &mut args, false)
-        .map_err(code)?;
+    let ret = ex.call_method(&m, method, &mut args, false).map_err(code)?;
+    answer_of(ex, cfg, r, method, &args, &ret)
+}
+
+fn answer_of(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    r: Node,
+    method: &str,
+    args: &[Arg],
+    ret: &Value,
+) -> Result<String, QueryError> {
     let mut out = String::from(super::xml::PROLOG);
     out.push_str(
         "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -2104,10 +2216,10 @@ xmlns:m=\"http://v8.1c.ru/8.2/managed-application/modules\" xmlns:uo=\"http://v8
 xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" name=\"",
     );
-    escape(&method, &mut out);
+    escape(method, &mut out);
     out.push_str("\">");
-    write_ret(&mut out, ex, cfg, &ret)?;
-    write_params(&mut out, ex, cfg, r, &args)?;
+    write_ret(&mut out, ex, cfg, ret)?;
+    write_params(&mut out, ex, cfg, r, args)?;
     out.push_str("</response>");
     Ok(out)
 }
@@ -2342,9 +2454,15 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
             {
                 super::query::write_xdto(&mut out, ex, &v)?
             }
-            FieldKind::Object(path) => {
-                super::query::write_structure(&mut out, ex, d, path, &v, None)?
-            }
+            FieldKind::Object(path) => super::query::write_structure(
+                &mut out,
+                ex,
+                d,
+                path,
+                &v,
+                None,
+                set_filter(o, &name),
+            )?,
             FieldKind::Value(t) => write_field_value(&mut out, ex, t, &v)?,
         }
     }

@@ -330,8 +330,11 @@ impl AppHost for ClientHost {
                         run.view()
                             .calls
                             .get(at)
-                            .map(|c| c.outcome.clone())
-                            .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()))
+                            .map(|c| (c.outcome.clone(), c.returned.clone()))
+                            .unwrap_or((
+                                CallOutcome::Unknown("the call was not kept".to_string()),
+                                Vec::new(),
+                            ))
                     })
                 }
                 None => Err(SessionError::Protocol("the form is gone".into())),
@@ -357,24 +360,34 @@ impl AppHost for ClientHost {
                     false,
                 ))
             }
-            Ok(CallOutcome::Done { ret, .. }) => Ok(match ret {
-                Some(Cell::Value(v)) => to_vm(ex, &v, ty),
-                Some(Cell::Raw(raw)) => {
-                    let read = bridge.borrow().run_at(k).and_then(|r| r.raw_value(&raw));
-                    match read {
-                        Some(
-                            r @ (onec_client::RawValue::Structure { .. }
-                            | onec_client::RawValue::Array { .. }),
-                        ) => raw_to_vm(ex, &r, ty),
-                        _ => super::values::server_value(ty, None, "значение"),
+            Ok((CallOutcome::Done { ret, .. }, returned)) => {
+                for ((a, v), sent) in args.iter().zip(&returned).zip(&params) {
+                    if let (Arg::Place(p), Some(v)) = (a, v) {
+                        let after = to_vm(ex, v, ty);
+                        if !bsl_vm::ops::equal(&after, &to_vm(ex, sent, ty)) {
+                            p.clone().set(ex, after)?;
+                        }
                     }
                 }
-                None => VmValue::Undefined,
-            }),
-            Ok(CallOutcome::Failed { text, causes, .. }) => {
+                Ok(match ret {
+                    Some(Cell::Value(v)) => to_vm(ex, &v, ty),
+                    Some(Cell::Raw(raw)) => {
+                        let read = bridge.borrow().run_at(k).and_then(|r| r.raw_value(&raw));
+                        match read {
+                            Some(
+                                r @ (onec_client::RawValue::Structure { .. }
+                                | onec_client::RawValue::Array { .. }),
+                            ) => raw_to_vm(ex, &r, ty),
+                            _ => super::values::server_value(ty, None, "значение"),
+                        }
+                    }
+                    None => VmValue::Undefined,
+                })
+            }
+            Ok((CallOutcome::Failed { text, causes, .. }, _)) => {
                 Err(ex.error(with_causes(HostError::text(&text, &text), &causes)))
             }
-            Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true)),
+            Ok((CallOutcome::Unknown(t), _)) => Err(stop(ex, &t, true)),
         }
     }
 }

@@ -291,6 +291,10 @@ pub(crate) fn md_name<'c>(cfg: &'c dyn FormResolution, s: &str) -> Option<&'c st
     cfg.name(&Guid::parse(s)?)
 }
 
+fn register_records(node: &PathNode) -> bool {
+    node.kind == NodeKind::Std && node.apath.ends_with(".RegisterRecords")
+}
+
 fn last_part(full: &str) -> &str {
     full.rsplit('.').next().unwrap_or(full)
 }
@@ -541,6 +545,10 @@ impl<'a> FormInfo<'a> {
             return Ok(None);
         };
         self.single_type(pat)
+    }
+
+    fn recorded(&self, kind: &str) -> bool {
+        self.schema.std_attr(kind, "-3") == Some("Recorder")
     }
 
     fn std_name(&self, node: &PathNode, n: &str) -> Option<String> {
@@ -822,8 +830,13 @@ impl<'a> FormInfo<'a> {
                 n.md = Some(full.to_string());
                 return Ok(Some((format!("{text}.{nm}"), n)));
             }
-            let mut n = PathNode::new(NodeKind::Md, chain(nm), apath(nm))
-                .with_tname(self.md_type_name(&u)?);
+            let tname = match parts.as_slice() {
+                [kind, name] if register_records(node) && self.recorded(kind) => {
+                    Some(format!("cfg:{kind}RecordSet.{name}"))
+                }
+                _ => self.md_type_name(&u)?,
+            };
+            let mut n = PathNode::new(NodeKind::Md, chain(nm), apath(nm)).with_tname(tname);
             n.md = Some(full.to_string());
             return Ok(Some((format!("{text}.{nm}"), n)));
         }
@@ -1063,6 +1076,18 @@ impl<'a> FormInfo<'a> {
                 .iter()
                 .cloned(),
         );
+        if register_records(node) {
+            let want = part.split('[').next().unwrap_or_default();
+            for u in self.shared.names_order() {
+                let is_register = self.cfg.name(u).is_some_and(|full| {
+                    full.split_once('.')
+                        .is_some_and(|(kind, name)| name == want && self.recorded(kind))
+                });
+                if is_register {
+                    cands.push(Node::list(vec![Node::atom("0"), Node::guid(*u)]));
+                }
+            }
+        }
         for s in cands {
             let Some((rr, nnode)) = self.step_py(node, &s, cur)? else {
                 continue;

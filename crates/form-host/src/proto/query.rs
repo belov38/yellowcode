@@ -24,9 +24,11 @@ pub(crate) struct Opened {
     pub(crate) descr: Descr,
     pub(crate) lists: Vec<super::rows::ListRef>,
     pub(crate) counters: super::call::Counters,
+    pub(crate) writes: std::cell::Cell<u64>,
     pub(crate) spec_items: Vec<form_model::Item>,
     pub(crate) events: Vec<(String, String)>,
     pub(crate) main: Option<String>,
+    pub(crate) constants: bool,
     pub(crate) owner: Option<brace::Guid>,
     pub(crate) source: Vec<u8>,
     pub(crate) dd: std::cell::RefCell<String>,
@@ -191,8 +193,20 @@ pub(crate) fn native_scope(cfg: &Configuration, body: &[u8]) -> Result<(), Query
         {
             Ok(())
         }
+        [k, n, w]
+            if ObjKind::from_word(k)
+                .is_some_and(|k| k.md_kind() == MdKind::ChartOfCharacteristicTypes)
+                && cfg
+                    .objects
+                    .iter()
+                    .any(|o| o.kind == MdKind::ChartOfCharacteristicTypes && o.name == *n)
+                && matches!(default_prop(w), Some(("DefaultChoiceForm", _, _))) =>
+        {
+            Ok(())
+        }
         _ => Err(QueryError::Unobserved(format!(
-            "the form {} (only the list and the object form of a catalog)",
+            "the form {} (only the list and the object form of a catalog, the choice form of a chart of characteristic \
+             types)",
             req.key
         ))),
     }
@@ -233,6 +247,13 @@ fn by_name(cfg: &Configuration, key: &str) -> Result<String, QueryError> {
         (id, "ФормаОбъекта")
     } else if let Some(id) = key.strip_prefix(&format!("urn:form:md:{CHOICE_KIND}:")) {
         (id, "ФормаВыбора")
+    } else if let Some(id) = key.strip_prefix(&format!("urn:form:md:{LIST_KIND}:"))
+        && cfg.objects.iter().any(|o| {
+            o.id.to_string() == id
+                && matches!(o.prop("DefaultListForm"), Some(md_model::Value::Ref(r)) if !r.name.is_empty())
+        })
+    {
+        (id, "ФормаСписка")
     } else {
         return Ok(key.to_string());
     };
@@ -263,6 +284,8 @@ fn form_of_id(cfg: &Configuration, id: &str) -> Option<String> {
 }
 
 const CHOICE_KIND: &str = "5";
+
+const LIST_KIND: &str = "4";
 
 const OBJECT_KIND: &str = "0";
 
@@ -423,7 +446,7 @@ fn list_tables_part(
             .main_table
             .as_deref()
             .and_then(|m| super::dlist::table_object(cfg, m))
-            .filter(|o| o.kind == MdKind::Catalog)
+            .filter(|o| matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes))
         else {
             continue;
         };
@@ -454,9 +477,11 @@ fn list_tables_part(
         }
         let a2: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
         open(&mut dlp, "dlp", &a2, false);
-        dlp.push_str("<rpm>");
-        dlp.push_str(&super::rows::first_row_picture(folders));
-        dlp.push_str("</rpm>");
+        if o.kind == MdKind::Catalog {
+            dlp.push_str("<rpm>");
+            dlp.push_str(&super::rows::first_row_picture(folders));
+            dlp.push_str("</rpm>");
+        }
         if a.main {
             dlp.push_str("<acp/>");
         }
@@ -672,6 +697,60 @@ height=\"0\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"fal
     );
 }
 
+fn write_html_document(
+    out: &mut String,
+    id: &str,
+    paras: &[bsl_stdlib::formatted_html::Paragraph],
+) {
+    fn text(out: &mut String, t: &str) {
+        out.push_str("<childNodes xsi:type=\"FDOMText\"><textContent>");
+        for c in t.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                c => out.push(c),
+            }
+        }
+        out.push_str("</textContent></childNodes>");
+    }
+    out.push_str(&format!("<uo:v><id xmlns=\"{FD}\">"));
+    escape(id, out);
+    out.push_str(&format!("</id><document xmlns=\"{FD}\">"));
+    if paras.is_empty() {
+        out.push_str("<body/>");
+    } else {
+        out.push_str("<body>");
+        for p in paras {
+            if p.is_empty() {
+                out.push_str("<childNodes xsi:type=\"FDOMParagraph\"/>");
+                continue;
+            }
+            out.push_str("<childNodes xsi:type=\"FDOMParagraph\">");
+            for r in p {
+                if r.bold {
+                    out.push_str(
+                        "<childNodes xsi:type=\"FDOMFormattedBlock\"><styl><fontWeight>Bold</fontWeight></styl>",
+                    );
+                    text(out, &r.text);
+                    out.push_str("</childNodes>");
+                } else {
+                    text(out, &r.text);
+                }
+            }
+            out.push_str("</childNodes>");
+        }
+        out.push_str("</body>");
+    }
+    out.push_str(
+        "<clsLst xsi:type=\"FDOMFontClass\" name=\"AbsoluteFont\"><styl>\
+<fontFamily>'Almarai', Arial, sans-serif</fontFamily><fontSize>10pt</fontSize><fontStyle>Normal</fontStyle>\
+<fontWeight>Normal</fontWeight><textDecorations xsi:type=\"xs:string\">None</textDecorations></styl><font faceName=\"\" \
+height=\"0\" bold=\"false\" italic=\"false\" underline=\"false\" strikeout=\"false\" kind=\"Absolute\" scale=\"100\"/>\
+</clsLst><fpid>0</fpid></document></uo:v>",
+    );
+}
+
 pub(crate) fn first_added_id(root: &[super::descr::Field]) -> i64 {
     root.iter()
         .filter_map(|f| f.id.parse::<i64>().ok())
@@ -730,7 +809,10 @@ pub(crate) fn write_value(
         return write_xdto_typed(out, ex, v);
     }
     if let Some(id) = crate::opaque::document_id(v) {
-        write_document(out, id, &[]);
+        match crate::opaque::document_paragraphs(v) {
+            Some(paras) => write_html_document(out, id, &paras),
+            None => write_document(out, id, &[]),
+        }
         return Ok(());
     }
     if bsl_stdlib::formatted_document_made_by_code(v) {
@@ -772,6 +854,17 @@ pub(crate) fn write_value(
         out.push_str("<uo:v/>");
         return Ok(());
     }
+    if let Some(e) = bsl_stdlib::enums::as_enum_value(v)
+        && platform_catalog::catalog()
+            .types()
+            .get(usize::from(e.type_idx().0))
+            .is_some_and(|t| t.name_en == "AccumulationRecordType")
+    {
+        out.push_str("<uo:v>");
+        escape(e.name_en(), out);
+        out.push_str("</uo:v>");
+        return Ok(());
+    }
     match value_text(ex, v)? {
         Some(t) if t.is_empty() => out.push_str("<uo:v/>"),
         Some(t) => {
@@ -800,6 +893,7 @@ pub(crate) fn write_structure(
     path: &str,
     s: &Value,
     version: Option<&str>,
+    filter: SetFilter,
 ) -> Result<(), QueryError> {
     let st = d
         .structure(path)
@@ -814,7 +908,7 @@ pub(crate) fn write_structure(
         match &f.ty {
             FieldKind::Object(sub) if d.collection(sub).is_some() && d.structure(sub).is_some() => {
                 let v = field_of(ex, s, name)?;
-                write_record_set(out, ex, d, sub, &v)?;
+                write_record_set(out, ex, d, sub, &v, filter, SetAnswer::Query)?;
             }
             FieldKind::Object(sub) if d.collection(sub).is_some() => {
                 let v = field_of(ex, s, name)?;
@@ -822,7 +916,7 @@ pub(crate) fn write_structure(
             }
             FieldKind::Object(sub) => {
                 let v = field_of(ex, s, name)?;
-                write_structure(out, ex, d, sub, &v, None)?;
+                write_structure(out, ex, d, sub, &v, None, filter)?;
             }
             FieldKind::Value(ty)
                 if super::descr::settings_composer_type_id().is_some_and(|c| ty.ids == [c]) =>
@@ -913,13 +1007,71 @@ fn config_ref_text(ex: &mut Execution, v: &Value) -> Result<Option<String>, Quer
     value_text(ex, v)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetFilter {
+    Platform(u64),
+    Code,
+    Other,
+}
+
+impl SetFilter {
+    pub(crate) fn of(
+        form: &crate::form::ServerFormObject,
+        main: Option<&str>,
+        name: &str,
+        writes: u64,
+    ) -> SetFilter {
+        if form.filled_by_code(name) {
+            SetFilter::Code
+        } else if main == Some(name) {
+            SetFilter::Platform(writes)
+        } else {
+            SetFilter::Other
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetAnswer {
+    Query,
+    Write,
+    Snapshot,
+}
+
 pub(crate) fn write_record_set(
     out: &mut String,
     ex: &mut Execution,
     d: &Descr,
     path: &str,
     rs: &Value,
+    filter: SetFilter,
+    answer: SetAnswer,
 ) -> Result<(), QueryError> {
+    let unobserved = |what: &str| {
+        Err(QueryError::Unobserved(format!(
+            "the record set {path}: {what}"
+        )))
+    };
+    let (id, bounds) = match (filter, answer) {
+        (SetFilter::Platform(0), SetAnswer::Query) => (0, false),
+        (SetFilter::Platform(_), SetAnswer::Query) => {
+            return unobserved("the filter after a write in the data of an opening");
+        }
+        (SetFilter::Platform(k), _) => (k, false),
+        (SetFilter::Code, SetAnswer::Write) => {
+            return unobserved(
+                "an attribute filled by ЗначениеВРеквизитФормы in the answer of a write",
+            );
+        }
+        (SetFilter::Code, _) => (1, true),
+        (SetFilter::Other, SetAnswer::Snapshot) => (1, true),
+        (SetFilter::Other, _) => {
+            return unobserved(
+                "an attribute neither the main one nor filled by ЗначениеВРеквизитФормы",
+            );
+        }
+    };
+    let write = answer == SetAnswer::Write;
     let coll = d
         .collection(path)
         .ok_or_else(|| QueryError::Unobserved(format!("collection {path}")))?;
@@ -930,21 +1082,116 @@ pub(crate) fn write_record_set(
     let recorder = field_of(ex, &filter, "Регистратор")?;
     let value = field_of(ex, &recorder, "Значение")?;
     let typed = typed_ref(ex, &value, false)?;
-    let typed_empty = typed_ref(ex, &value, true)?;
-    let empty = "<uo:v>00000000-0000-0000-0000-000000000000</uo:v>";
+    let (plain, item_bound) = if bounds {
+        (
+            "<uo:v>00000000-0000-0000-0000-000000000000</uo:v>".to_string(),
+            typed_ref(ex, &value, true)?,
+        )
+    } else {
+        let nil = "<uo:v xsi:nil=\"true\"/>".to_string();
+        (nil.clone(), nil)
+    };
     out.push_str("<uo:v><uo:structure><uo:v><uo:structure><uo:v>");
     out.push_str(&typed);
     out.push_str(&format!(
-        "<uo:v>true</uo:v>{empty}{empty}<uo:v>Equal</uo:v></uo:v></uo:structure>"
+        "<uo:v>true</uo:v>{plain}{plain}<uo:v>Equal</uo:v></uo:v></uo:structure>"
     ));
-    out.push_str(
-        "<uo:collection count=\"1\" lastId=\"1\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"1\">\
-         <uo:item index=\"0\" id=\"1\"><uo:v>true</uo:v><uo:v>Регистратор</uo:v><uo:v>Equal</uo:v>",
-    );
+    if write {
+        out.push_str(&format!(
+            "<uo:collection count=\"1\" lastId=\"{id}\" fullChanged=\"false\" firstAddedLine=\"-1\">\
+             <uo:operations><uo:clear/><uo:add index=\"0\" id=\"{id}\"/></uo:operations><uo:items>\
+             <uo:item index=\"0\" id=\"{id}\"><uo:structure>"
+        ));
+    } else {
+        out.push_str(&format!(
+            "<uo:collection count=\"1\" lastId=\"{id}\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"{id}\">\
+             <uo:item index=\"0\" id=\"{id}\">"
+        ));
+    }
+    out.push_str("<uo:v>true</uo:v><uo:v>Регистратор</uo:v><uo:v>Equal</uo:v>");
     out.push_str(&typed);
-    out.push_str(&typed_empty);
-    out.push_str(&typed_empty);
-    out.push_str("<uo:v>-3</uo:v></uo:item></uo:collection></uo:v></uo:structure>");
+    out.push_str(&item_bound);
+    out.push_str(&item_bound);
+    out.push_str("<uo:v>-3</uo:v>");
+    if write {
+        out.push_str("</uo:structure></uo:item></uo:items>");
+    } else {
+        out.push_str("</uo:item>");
+    }
+    out.push_str("</uo:collection></uo:v></uo:structure>");
+    let rows = record_rows(ex, rs)?;
+    if rows.is_empty() {
+        if write {
+            return unobserved("no records in the answer of a write");
+        }
+        out.push_str(
+            "<uo:collection count=\"0\" lastId=\"-1\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"\"/></uo:v>",
+        );
+        return Ok(());
+    }
+    if write {
+        out.push_str(&format!(
+            "<uo:collection count=\"{}\" lastId=\"{}\" fullChanged=\"false\" firstAddedLine=\"-1\"><uo:items>",
+            rows.len(),
+            rows.len() - 1,
+        ));
+    } else {
+        let ids: Vec<String> = (0..rows.len()).map(|i| i.to_string()).collect();
+        out.push_str(&format!(
+            "<uo:collection count=\"{}\" lastId=\"{}\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"{}\">",
+            rows.len(),
+            rows.len() - 1,
+            ids.join(" ")
+        ));
+    }
+    let cell =
+        |ex: &mut Execution, row: &Value, k: usize, name: &str| -> Result<Value, QueryError> {
+            match name {
+                "НомерСтроки" | "ИсходныйНомерСтроки" => {
+                    Ok(Value::from(k as i64 + 1))
+                }
+                _ => field_of(ex, row, name),
+            }
+        };
+    let mut totals = vec![bsl_prim::Number::from_i64(0); item.fields.len()];
+    for (k, row) in rows.iter().enumerate() {
+        out.push_str(&format!("<uo:item index=\"{k}\" id=\"{k}\">"));
+        if write {
+            out.push_str("<uo:structure>");
+        }
+        for (j, f) in item.fields.iter().enumerate() {
+            let name = f.name_ru.as_deref().or(f.name.as_deref()).unwrap_or("");
+            let v = cell(ex, row, k, name)?;
+            if let Value::Number(n) = &v
+                && name != "НомерСтроки"
+            {
+                totals[j] = totals[j].add(n);
+            }
+            write_value(out, ex, &v)?;
+        }
+        if write {
+            out.push_str("</uo:structure>");
+        }
+        out.push_str("</uo:item>");
+    }
+    if write {
+        out.push_str("</uo:items>");
+    }
+    for (j, f) in item.fields.iter().enumerate() {
+        let FieldKind::Value(t) = &f.ty else { continue };
+        if t.ids.len() != 1 || t.number.is_none() {
+            continue;
+        }
+        out.push_str(&format!(
+            "<uo:column id=\"{}\" total=\"{}\"/>",
+            f.id, totals[j]
+        ));
+    }
+    out.push_str("</uo:collection></uo:v>");
+    Ok(())
+}
+
+pub(crate) fn record_rows(ex: &mut Execution, rs: &Value) -> Result<Vec<Value>, QueryError> {
     let count = match ex
         .call_method(rs, "Количество", &mut [], true)
         .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?
@@ -959,55 +1206,7 @@ pub(crate) fn write_record_set(
                 .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?,
         );
     }
-    if rows.is_empty() {
-        out.push_str(
-            "<uo:collection count=\"0\" lastId=\"-1\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"\"/></uo:v>",
-        );
-        return Ok(());
-    }
-    let ids: Vec<String> = (0..rows.len()).map(|i| i.to_string()).collect();
-    out.push_str(&format!(
-        "<uo:collection count=\"{}\" lastId=\"{}\" fullChanged=\"false\" firstAddedLine=\"-1\" ids=\"{}\">",
-        rows.len(),
-        rows.len() - 1,
-        ids.join(" ")
-    ));
-    let cell =
-        |ex: &mut Execution, row: &Value, k: usize, name: &str| -> Result<Value, QueryError> {
-            match name {
-                "НомерСтроки" | "ИсходныйНомерСтроки" => {
-                    Ok(Value::from(k as i64 + 1))
-                }
-                _ => field_of(ex, row, name),
-            }
-        };
-    let mut totals = vec![bsl_prim::Number::from_i64(0); item.fields.len()];
-    for (k, row) in rows.iter().enumerate() {
-        out.push_str(&format!("<uo:item index=\"{k}\" id=\"{k}\">"));
-        for (j, f) in item.fields.iter().enumerate() {
-            let name = f.name_ru.as_deref().or(f.name.as_deref()).unwrap_or("");
-            let v = cell(ex, row, k, name)?;
-            if let Value::Number(n) = &v
-                && name != "НомерСтроки"
-            {
-                totals[j] = totals[j].add(n);
-            }
-            write_value(out, ex, &v)?;
-        }
-        out.push_str("</uo:item>");
-    }
-    for (j, f) in item.fields.iter().enumerate() {
-        let FieldKind::Value(t) = &f.ty else { continue };
-        if t.ids.len() != 1 || t.number.is_none() {
-            continue;
-        }
-        out.push_str(&format!(
-            "<uo:column id=\"{}\" total=\"{}\"/>",
-            f.id, totals[j]
-        ));
-    }
-    out.push_str("</uo:collection></uo:v>");
-    Ok(())
+    Ok(rows)
 }
 
 pub(crate) fn cell_of(
@@ -1746,6 +1945,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     if t.default.is_some() && t.generated.is_none() {
         let k = if t.default == Some("ФормаВыбора") {
             5
+        } else if t.default == Some("ФормаСписка")
+            && req.key.starts_with(&format!("urn:form:md:{LIST_KIND}:"))
+        {
+            4
         } else if objform {
             0
         } else {
@@ -1953,7 +2156,14 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     .iter()
                     .any(|a| a.main && a.name == name);
                 let version = if main { version.as_deref() } else { None };
-                write_structure(&mut out, ex, &descr, path, &v, version)?
+                let main_name = spec
+                    .desc
+                    .attributes
+                    .iter()
+                    .find(|a| a.main)
+                    .map(|a| a.name.as_str());
+                let filter = SetFilter::of(&form.form, main_name, &name, 0);
+                write_structure(&mut out, ex, &descr, path, &v, version, filter)?
             }
             FieldKind::Value(_) if write_sheet(&mut out, ex, &v, Some(&fid))? => {}
             FieldKind::Value(ty) => write_field_value(&mut out, ex, ty, &v)?,
@@ -2173,7 +2383,11 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 Some(&value),
             )?;
             let mut part = String::new();
-            super::rows::write_dsfd_manual(&mut part, app, ex, &l, table)?;
+            if super::dlist::on_hidden_page(&spec.desc.items, form.form.items(), &name) {
+                super::dlist::write_dsfd_not_shown(&mut part, table);
+            } else {
+                super::rows::write_dsfd_manual(&mut part, app, ex, &l, table)?;
+            }
             out.push_str(&part);
             lists.push(super::rows::ListRef {
                 table,
@@ -2243,6 +2457,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             descr,
             lists,
             counters: super::call::Counters::default(),
+            writes: std::cell::Cell::new(0),
             spec_items: spec
                 .desc
                 .auto_command_bar
@@ -2257,6 +2472,8 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 .iter()
                 .find(|a| a.main)
                 .map(|a| a.name.clone()),
+            constants: main_kind
+                == Some(form_model::TypeKind::Other("cfg:ConstantsSet".to_string())),
             owner: (!t.common()).then_some(t.object.id),
             source: t.source.to_vec(),
             dd: std::cell::RefCell::new(String::new()),
@@ -2511,11 +2728,49 @@ fn table_classes(
 
 fn default_item(text: &str) -> Option<i32> {
     let doc = roxmltree::Document::parse(text).ok()?;
-    doc.descendants()
+    let item = doc
+        .descendants()
         .find(|n| n.tag_name().name() == "DefaultItem" && n.text().map(str::trim) == Some("true"))
-        .and_then(|n| n.parent_element())
-        .and_then(|p| p.attribute("id"))
-        .and_then(|id| id.parse().ok())
+        .and_then(|n| n.parent_element())?;
+    let id = |n: roxmltree::Node| n.attribute("id").and_then(|id| id.parse().ok());
+    if item.tag_name().name() == "Button"
+        && item
+            .ancestors()
+            .skip(1)
+            .any(|a| matches!(a.tag_name().name(), "AutoCommandBar" | "CommandBar"))
+    {
+        return None;
+    }
+    let Some(table) = item
+        .ancestors()
+        .skip(1)
+        .find(|a| a.tag_name().name() == "Table")
+    else {
+        return id(item);
+    };
+    let path = table
+        .children()
+        .find(|c| c.tag_name().name() == "DataPath")
+        .and_then(|c| c.text())
+        .map(str::trim)?;
+    let dynamic_list = doc
+        .descendants()
+        .filter(|n| {
+            n.tag_name().name() == "Attribute"
+                && n.parent_element()
+                    .is_some_and(|p| p.tag_name().name() == "Attributes")
+                && n.parent_element()
+                    .and_then(|p| p.parent_element())
+                    .is_some_and(|f| f.tag_name().name() == "Form")
+        })
+        .find(|a| a.attribute("name") == Some(path))
+        .and_then(|a| a.children().find(|c| c.tag_name().name() == "Type"))
+        .is_some_and(|t| {
+            t.children().any(|c| {
+                c.tag_name().name() == "Type" && c.text().map(str::trim) == Some("cfg:DynamicList")
+            })
+        });
+    if dynamic_list { id(table) } else { None }
 }
 
 fn first_field(

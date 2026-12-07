@@ -35,6 +35,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Записать", "Write"),
     ("ВыбратьИзМенюАсинх", "ChooseFromMenuAsync"),
     ("ОтобразитьИзменениеДанных", "RepresentDataChange"),
+    ("ПроверитьЗаполнение", "CheckFilling"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -47,7 +48,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Модифицированность", "Modified"),
 ];
 
-const FIRST_PROPERTY: usize = 10;
+const FIRST_PROPERTY: usize = 11;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -92,6 +93,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         "Записать" => (true, 0, 1),
         "ВыбратьИзМенюАсинх" => (true, 1, 2),
         "ОтобразитьИзменениеДанных" => (false, 1, 2),
+        "ПроверитьЗаполнение" => (true, 0, 0),
         _ => (false, 0, 0),
     };
     Some(MemberKind::Method {
@@ -513,6 +515,23 @@ pub(super) fn close_by_user(ex: &mut Execution, all: bool) -> CallResult<bool> {
     close_as(ex, 0, VmValue::Undefined, !all)
 }
 
+pub(super) fn before_write(ex: &mut Execution) -> CallResult<bool> {
+    let cancel = flag(false);
+    let params = bsl_stdlib::new_structure(Vec::new());
+    let mut args = [Arg::Place(cancel.clone()), Arg::Val(params)];
+    run_event(ex, 0, FormEvent::BeforeWrite, &mut args)?;
+    if flag_value(&cancel) {
+        journal(
+            ex,
+            "not written",
+            0,
+            Some("Отказ in ПередЗаписью".to_string()),
+        );
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallResult<bool> {
     let b = bridge(ex)?;
     if !is_open(&b.borrow(), k) {
@@ -820,6 +839,7 @@ pub(super) fn call(
         .into()),
         "ОбновитьОтображениеДанных" => Ok(VmValue::Undefined),
         "ОтобразитьИзменениеДанных" => show_data_change(ex, args),
+        "ПроверитьЗаполнение" => fill_check(ex, k),
         other => {
             let t = format!(
                 "{other}: this method of the form of the run is not implemented on this client"
@@ -975,6 +995,67 @@ fn set_fo_params(ex: &mut Execution, k: usize, args: &mut [Arg]) -> CallResult<(
         Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
         Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
         Err(e) => Err(stop(ex, &format!("{method}: {e}"), false).into()),
+    }
+}
+
+const FILL_CHECK: &str = "form::fillCheck";
+
+fn fill_check(ex: &mut Execution, k: usize) -> CallResult<VmValue> {
+    let server = onec_client::ServerMethod {
+        name: FILL_CHECK.to_string(),
+        function: true,
+        params: 0,
+        required: 0,
+        place: onec_client::MethodPlace::Server,
+    };
+    let b = bridge(ex)?;
+    let outcome = {
+        let mut bb = b.borrow_mut();
+        let bb = &mut *bb;
+        let command = Some(bb.command.clone());
+        let mut event = None;
+        let r = match bb.form_parts(k) {
+            Some((session, run, pending)) => {
+                let change = super::pending_change(pending, server.place);
+                let r = session.form_method_call(run, &change, &server, &[], command, true);
+                if r.is_ok() {
+                    pending.clear();
+                }
+                r.map(|at| {
+                    event = Some(at);
+                    run.view()
+                        .calls
+                        .get(at)
+                        .map(|c| c.outcome.clone())
+                        .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()))
+                })
+            }
+            None => Err(onec_client::SessionError::Protocol(
+                "the form is gone".into(),
+            )),
+        };
+        if let Some(at) = event {
+            bb.events.push(match k {
+                0 => ClientEvent::Call(at),
+                k => ClientEvent::FormCall { form: k, call: at },
+            });
+        }
+        r
+    };
+    match outcome {
+        Ok(CallOutcome::Done {
+            ret: Some(onec_client::Cell::Value(Value::Bool(b))),
+            ..
+        }) => Ok(VmValue::Bool(b)),
+        Ok(CallOutcome::Done { ret, .. }) => Err(stop(
+            ex,
+            &format!("ПроверитьЗаполнение: the answer {ret:?} is not a boolean"),
+            true,
+        )
+        .into()),
+        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
+        Err(e) => Err(stop(ex, &format!("ПроверитьЗаполнение: {e}"), false).into()),
     }
 }
 

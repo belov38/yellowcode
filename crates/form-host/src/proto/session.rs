@@ -978,14 +978,16 @@ pub fn modules(cfg: &Configuration) -> Vec<ModuleDef> {
 fn form_modules_of(o: &MdObject) -> Vec<ModuleDef> {
     let mut out = Vec::new();
     for f in o.forms.iter().filter(|f| f.kind == SubKind::Form) {
-        if let Some(m) = &f.module {
-            out.extend(form_parts(&f.id.to_string(), &m.source));
-        }
+        let source = f.module.as_ref().map_or(&[][..], |m| &m.source[..]);
+        out.extend(form_parts(&f.id.to_string(), source));
     }
-    if o.kind == MdKind::CommonForm
-        && let Some(m) = o.modules.iter().find(|m| m.kind == ModuleKind::FormModule)
-    {
-        out.extend(form_parts(&o.id.to_string(), &m.source));
+    if o.kind == MdKind::CommonForm {
+        let source = o
+            .modules
+            .iter()
+            .find(|m| m.kind == ModuleKind::FormModule)
+            .map_or(&[][..], |m| &m.source[..]);
+        out.extend(form_parts(&o.id.to_string(), source));
     }
     out
 }

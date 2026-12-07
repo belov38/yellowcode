@@ -213,6 +213,7 @@ pub struct Called {
     pub command: Option<String>,
     pub client: bool,
     pub params: Vec<Value>,
+    pub returned: Vec<Option<Value>>,
     pub set: Vec<SetValue>,
     pub outcome: CallOutcome,
     pub messages: Vec<UserMessage>,
@@ -226,6 +227,7 @@ pub struct FormView {
     pub title_by_code: bool,
     pub read_only: bool,
     pub modified: bool,
+    pub editing: Vec<(String, String, Option<String>)>,
     pub attributes: Vec<FormAttr>,
     pub methods: Vec<ServerMethod>,
     pub commands: Vec<FormCommand>,
@@ -1290,6 +1292,45 @@ fn read_answer(status: u16, body: &[u8]) -> Result<Answer, FormError> {
     Ok(Answer::Done { ret })
 }
 
+fn returned_params(body: &[u8]) -> Vec<Option<Value>> {
+    let text = xml::value_text(body);
+    let Ok(doc) = Document::parse(&text) else {
+        return Vec::new();
+    };
+    let root = doc.root_element();
+    let holder = if ret_holder_is_root(root) {
+        Some(root)
+    } else {
+        ws_children(root, "prm").next()
+    };
+    holder
+        .map(|h| {
+            h.children()
+                .filter(|c| {
+                    c.is_element()
+                        && c.tag_name().namespace() == Some(NS_MODULES)
+                        && c.tag_name().name() == "param"
+                })
+                .map(|n| {
+                    if n.attributes().len() == 0 && !n.has_children() {
+                        None
+                    } else {
+                        xml::typed_value(n, None).ok()
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ret_holder_is_root(root: Node) -> bool {
+    root.children().any(|c| {
+        c.is_element()
+            && c.tag_name().namespace() == Some(NS_MODULES)
+            && matches!(c.tag_name().name(), "ret" | "param")
+    })
+}
+
 fn changes_of(
     answer: &[u8],
     attrs: &[FormAttr],
@@ -1755,10 +1796,11 @@ pub enum FormEvent {
     OnClose,
     ChoiceProcessing,
     NotificationProcessing,
+    BeforeWrite,
 }
 
 impl FormEvent {
-    const IDS: [(&'static str, FormEvent); 5] = [
+    const IDS: [(&'static str, FormEvent); 6] = [
         ("3ccc650e-f631-4cae-8e33-3eaac610b5f9", FormEvent::OnOpen),
         (
             "52dbb775-1631-4fd5-8c55-1615b5881dac",
@@ -1772,6 +1814,10 @@ impl FormEvent {
         (
             "3699f6a3-9a2a-4c82-a775-6ff4824a08ca",
             FormEvent::NotificationProcessing,
+        ),
+        (
+            "9cc34712-da5f-4faa-a653-343d2085fbe8",
+            FormEvent::BeforeWrite,
         ),
     ];
 
@@ -2049,6 +2095,14 @@ impl FormRun {
         let (_, _, field) = target_of(name, &self.st, &self.d).ok()?;
         let t = crate::object::implied_type(&field.ty, &self.types)?;
         (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("CatalogRef.")).then_some(t)
+    }
+
+    pub fn catalog_names(&self) -> Vec<String> {
+        self.types
+            .iter()
+            .filter(|t| t.kind == crate::metadata::MdKind::Catalog)
+            .map(|t| t.name.clone())
+            .collect()
     }
 
     pub fn modifies_data(&self, name: &str) -> bool {
@@ -2842,7 +2896,8 @@ impl<R: RandomSource> Session<R> {
         let prepared = self.prepare_call(run, change, method, params, raw, &mut warnings);
         run.view.warnings.append(&mut warnings);
         let (body, set) = prepared?;
-        let outcome = self.send_call(run, method, body, &mut warnings);
+        let mut returned = Vec::new();
+        let outcome = self.send_call(run, method, body, &mut warnings, &mut returned);
         run.view.warnings.append(&mut warnings);
         let messages = match self.user_messages() {
             Ok(m) => m,
@@ -2859,6 +2914,7 @@ impl<R: RandomSource> Session<R> {
             command,
             client,
             params: params.to_vec(),
+            returned,
             set,
             outcome,
             messages,
@@ -2938,6 +2994,7 @@ impl<R: RandomSource> Session<R> {
         method: &ServerMethod,
         body: Vec<u8>,
         warnings: &mut Vec<String>,
+        returned: &mut Vec<Option<Value>>,
     ) -> CallOutcome {
         let (step, path) = match method.place {
             MethodPlace::Server => ("logForm/call", "/e1cib/logForm?cmd=call"),
@@ -2959,6 +3016,7 @@ impl<R: RandomSource> Session<R> {
         match read_answer(resp.status, &decoded) {
             Err(e) => CallOutcome::Unknown(e.to_string()),
             Ok(Answer::Done { ret }) => {
+                *returned = returned_params(&decoded);
                 let changed = match changes_of(&decoded, &run.st.attrs, d.data.as_ref(), types) {
                     Ok(c) => c,
                     Err(e) => return CallOutcome::Unknown(e.to_string()),
@@ -2971,10 +3029,14 @@ impl<R: RandomSource> Session<R> {
                 }
                 if method.place == MethodPlace::Server {
                     let text = xml::value_text(&decoded);
+                    let before = run.current();
                     if let Err(e) = run.st.apply(&text, d, types, warnings) {
                         warnings.push(format!(
                             "the data of the form are not followed after the call: {e}"
                         ));
+                    }
+                    if let Some(group) = run.left_page_current(&before) {
+                        run.current_mut().item = Some(group);
                     }
                     run.answer_items(&text, warnings);
                     if !run.view.title_by_code

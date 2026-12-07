@@ -997,7 +997,7 @@ fn steps(
             crate::posting::untouched_sets(inst, "в ПередЗаписью")?;
             Vec::new()
         }
-        Some(_) => crate::regread::document_movements(inst, is_new)?,
+        Some(_) => crate::regread::document_movements(inst)?,
         None => Vec::new(),
     };
     write_hooks::assign_code(ex, ctx)?;

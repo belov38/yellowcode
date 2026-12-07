@@ -174,6 +174,9 @@ fn call_values(doc: &Document<'_>) -> Result<CallValues, XmlError> {
             "ret" => match value_of(n) {
                 Ok(v) => out.ret = Some(v),
                 Err(_) if library_pictures_only(n) => out.raw_ret = Some(raw_value_of(n)),
+                Err(_) if spreadsheet(n) && n.has_children() => {
+                    out.raw_ret = Some(RawValue::SpreadsheetDocument(as_form_value(doc, n)))
+                }
                 Err(e) => return Err(e),
             },
             "param" if n.attributes().len() == 0 && !n.has_children() => {
@@ -300,6 +303,36 @@ pub enum RawValue {
         items: Vec<RawValue>,
     },
     Other(String),
+    SpreadsheetDocument(String),
+}
+
+const NS_SPREADSHEET: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
+
+fn spreadsheet(n: Node) -> bool {
+    n.attribute((NS_XSI, "type"))
+        .and_then(|q| resolve_qname(n, q))
+        .is_some_and(|t| t.ns() == NS_SPREADSHEET && t.local() == "SpreadsheetDocument")
+}
+
+fn as_form_value(doc: &Document<'_>, n: Node) -> String {
+    let text = &doc.input_text()[n.range()];
+    let content = match (text.find('>'), text.rfind("</")) {
+        (Some(a), Some(b)) if a < b => &text[a + 1..b],
+        _ => "",
+    };
+    let mut out = String::from("<uo:v");
+    for ns in n.namespaces() {
+        let uri = ns.uri().replace('&', "&amp;").replace('"', "&quot;");
+        match ns.name() {
+            Some("xml") => continue,
+            Some(p) => out.push_str(&format!(" xmlns:{p}=\"{uri}\"")),
+            None => out.push_str(&format!(" xmlns=\"{uri}\"")),
+        }
+    }
+    out.push('>');
+    out.push_str(content);
+    out.push_str("</uo:v>");
+    out
 }
 
 fn library_pictures_only(n: Node) -> bool {

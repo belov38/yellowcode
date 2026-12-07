@@ -481,7 +481,159 @@ fn get_file(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     )))
 }
 
+pub(crate) const PERIOD_DIALOG: &str = "ДиалогРедактированияСтандартногоПериода";
+
+struct PeriodDialog {
+    period: std::cell::RefCell<Option<Value>>,
+}
+
+fn period_type() -> Option<TypeIdx> {
+    platform_catalog::catalog().find_type(PERIOD_DIALOG)
+}
+
+fn period_member(m: bsl_vm::MemberId) -> Option<(bool, &'static str, &'static str)> {
+    let info = platform_catalog::catalog().type_info(period_type()?);
+    let i = m.0 as usize;
+    match info.properties.get(i) {
+        Some(p) => Some((false, p.name_ru.as_str(), p.name_en.as_str())),
+        None => info
+            .methods
+            .get(i - info.properties.len())
+            .map(|x| (true, x.name_ru.as_str(), x.name_en.as_str())),
+    }
+}
+
+fn period_refused(ex: &mut Execution, what: &str) -> CallError {
+    CallError::Exc(super::stop(
+        ex,
+        &format!("{PERIOD_DIALOG}.{what}: not implemented on this client"),
+        false,
+    ))
+}
+
+fn empty_period(ex: &mut Execution, v: &Value) -> CallResult<bool> {
+    for name in ["ДатаНачала", "ДатаОкончания"] {
+        match ex.get_member(v, name)? {
+            Value::Date(d) if d == BslDate::EMPTY => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn edit_period(ex: &mut Execution, period: Option<Value>) -> CallResult<Value> {
+    const WHAT: &str = "РедактироватьАсинх";
+    let Some(period) = period else {
+        return Err(period_refused(
+            ex,
+            &format!("{WHAT} without Период assigned (not observed)"),
+        ));
+    };
+    if !empty_period(ex, &period)? {
+        return Err(period_refused(
+            ex,
+            &format!("{WHAT} of a period not empty (its window not observed)"),
+        ));
+    }
+    let title = "Выберите период";
+    let buttons = vec!["Выбрать".to_string(), "Отмена".to_string()];
+    let waits = host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(title));
+    let (settled, answer, by) = match got_unless(ex, PERIOD_DIALOG, title, "Отмена", waits)? {
+        None => (false, String::new(), "waits"),
+        Some(Got::Answer { text: a, by }) => {
+            let (closed, a) = closing(&a);
+            if closed || is_cancel(&a) || a.trim() == "2" {
+                (true, "Отмена".to_string(), by)
+            } else {
+                return Err(period_refused(
+                    ex,
+                    &format!("{WHAT}: the answer {a:?}: the choice of a period was not observed"),
+                ));
+            }
+        }
+        Some(Got::Default | Got::Timeout) => {
+            return Err(period_refused(
+                ex,
+                &format!("{WHAT}: the window of the period without an answer of the user"),
+            ));
+        }
+    };
+    journal_question(
+        ex,
+        PERIOD_DIALOG,
+        "",
+        answer,
+        by,
+        buttons,
+        title.to_string(),
+    );
+    let p = ex.new_promise();
+    if settled {
+        super::queue::settle_later(ex, p.clone(), Ok(Value::Undefined));
+    }
+    Ok(p)
+}
+
+impl bsl_vm::HostObject for PeriodDialog {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        period_type().map_or(bsl_vm::TypeId::UNDEFINED, bsl_vm::TypeId::of_catalog)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn get(&self, ex: &mut Execution, m: bsl_vm::MemberId) -> CallResult<Value> {
+        match period_member(m) {
+            Some((false, _, "Period")) => match self.period.borrow().clone() {
+                Some(v) => Ok(v),
+                None => Err(period_refused(
+                    ex,
+                    "Период before it was assigned (not observed)",
+                )),
+            },
+            Some((_, ru, _)) => Err(period_refused(ex, ru)),
+            None => Err(period_refused(ex, &m.0.to_string())),
+        }
+    }
+    fn set(&self, ex: &mut Execution, m: bsl_vm::MemberId, v: Value) -> CallResult<()> {
+        match period_member(m) {
+            Some((false, _, "Period")) => {
+                *self.period.borrow_mut() = Some(v);
+                Ok(())
+            }
+            Some((_, ru, _)) => Err(period_refused(ex, ru)),
+            None => Err(period_refused(ex, &m.0.to_string())),
+        }
+    }
+    fn call(
+        &self,
+        ex: &mut Execution,
+        m: bsl_vm::MemberId,
+        _args: &mut [Arg],
+    ) -> CallResult<Value> {
+        match period_member(m) {
+            Some((true, _, "EditAsync")) => {
+                let period = self.period.borrow().clone();
+                edit_period(ex, period)
+            }
+            Some((_, ru, _)) => Err(period_refused(ex, ru)),
+            None => Err(period_refused(ex, &m.0.to_string())),
+        }
+    }
+}
+
 pub(super) fn register(reg: &mut Registry) {
+    if let Some(t) = period_type() {
+        reg.type_impl(
+            t,
+            bsl_vm::TypeImpl {
+                ctor: Some(Arc::new(|_ex, _args: &mut [Arg]| {
+                    Ok(Value::Object(std::rc::Rc::new(PeriodDialog {
+                        period: std::cell::RefCell::new(None),
+                    })))
+                })),
+            },
+        );
+    }
     add(reg, "ПолучитьФайл", Arc::new(|ex, args| get_file(ex, args)));
     reg.set_data(bsl_stdlib::collections::ValueListChoice(Arc::new(choose)));
     add(

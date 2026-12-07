@@ -592,6 +592,53 @@ fn fill_data(params: &OpenParams) -> Option<Seed> {
     ))
 }
 
+fn shown_registers(items: &[form_model::Item], attr: &str) -> Vec<String> {
+    fn walk(items: &[form_model::Item], attr: &str, out: &mut Vec<String>) {
+        for it in items {
+            let rest = it
+                .props
+                .data_path
+                .as_deref()
+                .and_then(|p| p.strip_prefix(attr))
+                .and_then(|r| r.strip_prefix('.'))
+                .and_then(|r| {
+                    r.strip_prefix("RegisterRecords.")
+                        .or_else(|| r.strip_prefix("Движения."))
+                });
+            if let Some(rest) = rest {
+                let name = rest.split('.').next().unwrap_or(rest).to_string();
+                if !out
+                    .iter()
+                    .any(|n| bsl_prim::fold_name(n) == bsl_prim::fold_name(&name))
+                {
+                    out.push(name);
+                }
+            }
+            walk(&it.children, attr, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, attr, &mut out);
+    out
+}
+
+fn read_movements(ex: &mut Execution, data: &Value, registers: &[String]) -> Result<(), Exception> {
+    if registers.is_empty() {
+        return Ok(());
+    }
+    let Some(object) = data::from_form(ex, data)? else {
+        return Ok(());
+    };
+    let Ok(movements) = ex.get_member(&object, "Движения") else {
+        return Ok(());
+    };
+    for name in registers {
+        let set = ex.get_member(&movements, name)?;
+        ex.call_method(&set, "Прочитать", &mut [], false)?;
+    }
+    Ok(())
+}
+
 pub fn open_on_server(
     ex: &mut Execution,
     spec: &FormSpec,
@@ -624,6 +671,9 @@ pub fn open_on_server(
             )?
         };
         if a.main {
+            if key.is_some_and(|k| !matches!(k, Value::Undefined)) {
+                read_movements(ex, &v, &shown_registers(&spec.desc.items, &a.name))?;
+            }
             main_object = Some(v.clone());
         }
         for (table, col, types) in &spec.additional_columns {
@@ -705,7 +755,28 @@ pub fn open_on_server(
     }
     let key_param = key.map(|k| ("Ключ".to_string(), k));
     for (n, v) in params.params.iter().chain(key_param.iter()) {
-        if let Some(f) = pfields
+        let declared = spec
+            .parameter_types
+            .iter()
+            .find(|(p, _)| fold_name(p) == fold_name(n))
+            .map(|(_, ty)| ty);
+        if let Some(ty) = declared
+            && matches!(ty.kind(), form_model::TypeKind::Ref(t) if t.contains("Ref."))
+            && let Some(f) = pfields
+                .iter_mut()
+                .find(|(x, _)| fold_name(x) == fold_name(n))
+        {
+            if matches!(v, Value::Undefined) {
+                continue;
+            }
+            if f.1.type_id() != v.type_id() {
+                return Err(ex.error(bsl_vm::HostError::not_implemented(
+                    "Параметры формы",
+                    &format!("{n} (значение другого типа, чем объявлен)"),
+                )));
+            }
+            f.1 = v.clone();
+        } else if let Some(f) = pfields
             .iter_mut()
             .find(|(x, _)| fold_name(x) == fold_name(n))
         {
@@ -845,6 +916,13 @@ impl ServerForm {
     }
 }
 
+fn posting_denied(ex: &mut Execution, object: &Value) -> Result<bool, Exception> {
+    let md = ex.call_method(object, "Метаданные", &mut [], true)?;
+    let posting = ex.get_member(&md, "Проведение")?;
+    let text = ex.present(&posting)?.to_string_lossy();
+    Ok(text == "Запретить" || text == "Deny")
+}
+
 pub(crate) fn write_form(
     ex: &mut Execution,
     form: &ServerFormObject,
@@ -858,18 +936,23 @@ pub(crate) fn write_form(
     if mode.is_some() {
         timed_now(ex, &object)?;
     }
-    let checked = mode.is_none_or(|m| m == "Posting");
-    let mut filled = !checked
-        || matches!(
-            ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
-            Value::Bool(true)
-        );
+    let checked = mode.is_none_or(|m| m == "Posting")
+        || (mode == Some("Write") && posting_denied(ex, &object)?);
+    let mut filled = true;
     if checked && let (Some(inst), Some(h)) = (&inst, ev.handler("FillCheckProcessingAtServer")) {
         let checked = ex.construct_by_name("Массив", &mut [])?;
         let out = call_handler(ex, inst, h, vec![Value::Bool(false), checked])?;
         if matches!(out.first(), Some(Value::Bool(true))) {
             filled = false;
         }
+    }
+    if checked
+        && !matches!(
+            ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
+            Value::Bool(true)
+        )
+    {
+        filled = false;
     }
     if !filled {
         return Ok(WriteOutcome::NotFilled);

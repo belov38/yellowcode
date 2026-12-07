@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use bsl_prim::{Number, Str, fold_name};
@@ -6,43 +7,49 @@ use bsl_vm::{
     Arg, CallError, CallResult, Execution, HostError, HostObject, MemberId, MemberKind, TypeId,
     Value as VmValue,
 };
-use onec_client::{Value, ValueList};
+use onec_client::{ListItem, Value, ValueList};
 
 use super::stop;
 use super::values::{arg_value, from_vm, to_vm};
+use super::{Shared, WeakShared};
+
+#[derive(Clone)]
+pub(super) struct Origin {
+    pub(super) bridge: WeakShared,
+    pub(super) form: usize,
+    pub(super) path: String,
+}
 
 pub(super) fn list_value(v: &Value, server: TypeId) -> Option<VmValue> {
+    list_value_at(v, server, None)
+}
+
+pub(super) fn list_value_at(v: &Value, server: TypeId, origin: Option<Origin>) -> Option<VmValue> {
     let Value::ValueList(l) = v else {
         return None;
     };
     Some(VmValue::Object(Rc::new(ListObject {
-        list: Rc::new(l.clone()),
-        original: v.clone(),
+        list: Rc::new(RefCell::new(l.clone())),
         server,
+        origin,
     })))
 }
 
 pub(super) fn list_of(o: &dyn HostObject) -> Option<Value> {
     o.as_any()
         .downcast_ref::<ListObject>()
-        .map(|l| l.original.clone())
+        .map(|l| Value::ValueList(l.list.borrow().clone()))
 }
 
 const WHAT: &str = "СписокЗначений";
 
 const CHANGES: &[&str] = &[
-    "добавить",
-    "add",
     "вставить",
     "insert",
-    "удалить",
-    "delete",
     "очистить",
     "clear",
     "сортироватьпозначению",
     "sortbyvalue",
-    "сортироватьпопредставлению",
-    "sortbypresentation",
     "сдвинуть",
     "move",
     "заполнитьпометки",
@@ -55,7 +62,7 @@ fn refuse(ex: &mut Execution, what: &str) -> CallError {
     CallError::Exc(stop(ex, &format!("{WHAT}.{what} (not implemented)"), false))
 }
 
-fn number(n: usize) -> VmValue {
+fn number(n: u64) -> VmValue {
     VmValue::Number(Number::from_i64(i64::try_from(n).unwrap_or(i64::MAX)))
 }
 
@@ -79,6 +86,9 @@ enum ListMember {
     Get,
     FindByValue,
     FindById,
+    Add,
+    Delete,
+    SortByPresentation,
 }
 
 const LIST_MEMBERS: &[(&str, &str, ListMember)] = &[
@@ -86,21 +96,173 @@ const LIST_MEMBERS: &[(&str, &str, ListMember)] = &[
     ("получить", "get", ListMember::Get),
     ("найтипозначению", "findbyvalue", ListMember::FindByValue),
     ("найтипоидентификатору", "findbyid", ListMember::FindById),
+    ("добавить", "add", ListMember::Add),
+    ("удалить", "delete", ListMember::Delete),
+    (
+        "сортироватьпопредставлению",
+        "sortbypresentation",
+        ListMember::SortByPresentation,
+    ),
 ];
 
 struct ListObject {
-    list: Rc<ValueList>,
-    original: Value,
+    list: Rc<RefCell<ValueList>>,
     server: TypeId,
+    origin: Option<Origin>,
 }
 
 impl ListObject {
-    fn item(&self, index: usize) -> VmValue {
+    fn item(&self, id: u64) -> VmValue {
         VmValue::Object(Rc::new(ItemObject {
             list: self.list.clone(),
-            index,
+            id,
             server: self.server,
         }))
+    }
+
+    fn item_at(&self, index: usize) -> Option<VmValue> {
+        let id = self.list.borrow().items().get(index)?.id();
+        Some(self.item(id))
+    }
+
+    fn changed(&self) -> CallResult<()> {
+        let Some(o) = &self.origin else {
+            return Ok(());
+        };
+        let bridge: Shared = o.bridge.upgrade().ok_or_else(|| {
+            CallError::from(HostError::text(
+                "Сеанс клиента закрыт",
+                "The client session is closed",
+            ))
+        })?;
+        super::form::assign(
+            &bridge,
+            o.form,
+            o.path.clone(),
+            Value::ValueList(self.list.borrow().clone()),
+        );
+        Ok(())
+    }
+
+    fn rebuilt(&self, items: Vec<ListItem>) -> Result<ValueList, String> {
+        let old = self.list.borrow();
+        let mut out = ValueList::new(old.value_type.clone());
+        for i in items {
+            let id = i.id();
+            out.push_with_id(i, id).map_err(|e| e.to_string())?;
+        }
+        out.set_last_id(old.last_id()).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    fn add(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<VmValue> {
+        let mut given = Vec::with_capacity(4);
+        for i in 0..4 {
+            given.push(match args.get(i) {
+                Some(a) => arg_value(ex, a).map_err(CallError::Exc)?,
+                None => VmValue::Undefined,
+            });
+        }
+        let mut given = given.into_iter();
+        let mut next = || given.next().unwrap_or(VmValue::Undefined);
+        let (value, presentation, check, picture) = (next(), next(), next(), next());
+        if !matches!(picture, VmValue::Undefined) {
+            return Err(refuse(ex, "Добавить: an item with a picture"));
+        }
+        let value = from_vm(ex, &value).map_err(|e| refuse(ex, &format!("Добавить: {e}")))?;
+        let mut item = ListItem::new(value);
+        item.presentation = match presentation {
+            VmValue::Undefined => String::new(),
+            VmValue::String(s) => s.to_string_lossy(),
+            _ => return Err(refuse(ex, "Добавить: a presentation that is no string")),
+        };
+        item.check = match check {
+            VmValue::Undefined => false,
+            VmValue::Bool(b) => b,
+            _ => return Err(refuse(ex, "Добавить: a check that is no boolean")),
+        };
+        let id = {
+            let mut l = self.list.borrow_mut();
+            l.push(item)
+                .map_err(|e| HostError::text(&e.to_string(), &e.to_string()))?;
+            l.items().last().map(ListItem::id).unwrap_or_default()
+        };
+        self.changed()?;
+        Ok(self.item(id))
+    }
+
+    fn delete(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<VmValue> {
+        let v = match args.first() {
+            Some(a) => arg_value(ex, a).map_err(CallError::Exc)?,
+            None => VmValue::Undefined,
+        };
+        let index = match &v {
+            VmValue::Object(o) => match o.as_any().downcast_ref::<ItemObject>() {
+                Some(i) if Rc::ptr_eq(&i.list, &self.list) => self
+                    .list
+                    .borrow()
+                    .items()
+                    .iter()
+                    .position(|x| x.id() == i.id),
+                _ => None,
+            },
+            _ => index_of(&v).filter(|i| *i < self.list.borrow().items().len()),
+        };
+        let Some(index) = index else {
+            return Err(out_of_range(ex));
+        };
+        let mut items = self.list.borrow().items().to_vec();
+        items.remove(index);
+        let l = self
+            .rebuilt(items)
+            .map_err(|e| refuse(ex, &format!("Удалить: {e}")))?;
+        *self.list.borrow_mut() = l;
+        self.changed()?;
+        Ok(VmValue::Undefined)
+    }
+
+    fn sort_by_presentation(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<VmValue> {
+        let direction = match args.first() {
+            Some(a) => arg_value(ex, a).map_err(CallError::Exc)?,
+            None => VmValue::Undefined,
+        };
+        let items = self.list.borrow().items().to_vec();
+        let keys = ex.construct_by_name("СписокЗначений", &mut [])?;
+        for (n, item) in items.iter().enumerate() {
+            let text = if item.presentation.is_empty() {
+                let v = to_vm(ex, &item.value, self.server);
+                ex.present(&v).map_err(CallError::Exc)?
+            } else {
+                Str::from(item.presentation.as_str())
+            };
+            ex.call_method(
+                &keys,
+                "Добавить",
+                &mut [Arg::Val(number(n as u64)), Arg::Val(VmValue::String(text))],
+                true,
+            )?;
+        }
+        let mut sort_args = match direction {
+            VmValue::Undefined => Vec::new(),
+            d => vec![Arg::Val(d)],
+        };
+        ex.call_method(&keys, "СортироватьПоПредставлению", &mut sort_args, false)?;
+        let mut order = Vec::with_capacity(items.len());
+        for i in 0..items.len() {
+            let item =
+                ex.call_method(&keys, "Получить", &mut [Arg::Val(number(i as u64))], true)?;
+            let n = ex.get_member(&item, "Значение").map_err(CallError::Exc)?;
+            let at = index_of(&n)
+                .and_then(|k| items.get(k).cloned())
+                .ok_or_else(|| refuse(ex, "СортироватьПоПредставлению: the order of the items"))?;
+            order.push(at);
+        }
+        let l = self
+            .rebuilt(order)
+            .map_err(|e| refuse(ex, &format!("СортироватьПоПредставлению: {e}")))?;
+        *self.list.borrow_mut() = l;
+        self.changed()?;
+        Ok(VmValue::Undefined)
     }
 }
 
@@ -136,10 +298,17 @@ impl HostObject for ListObject {
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
         let (_, _, x) = LIST_MEMBERS.get(usize::try_from(m.0).ok()?)?;
+        let (is_function, min_args, max_args) = match x {
+            ListMember::Count => (true, 0, 0),
+            ListMember::Get | ListMember::FindByValue | ListMember::FindById => (true, 1, 1),
+            ListMember::Add => (true, 0, 4),
+            ListMember::Delete => (false, 1, 1),
+            ListMember::SortByPresentation => (false, 0, 1),
+        };
         Some(MemberKind::Method {
-            is_function: true,
-            min_args: u16::from(*x != ListMember::Count),
-            max_args: Some(u16::from(*x != ListMember::Count)),
+            is_function,
+            min_args,
+            max_args: Some(max_args),
         })
     }
     fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
@@ -152,7 +321,6 @@ impl HostObject for ListObject {
         let Some((_, _, x)) = usize::try_from(m.0).ok().and_then(|i| LIST_MEMBERS.get(i)) else {
             return Err(HostError::text("Нет метода", "No method").into());
         };
-        let items = self.list.items();
         let arg = |ex: &mut Execution, args: &[Arg]| -> CallResult<VmValue> {
             match args.first() {
                 Some(a) => arg_value(ex, a).map_err(CallError::Exc),
@@ -160,11 +328,11 @@ impl HostObject for ListObject {
             }
         };
         match x {
-            ListMember::Count => Ok(number(items.len())),
+            ListMember::Count => Ok(number(self.list.borrow().items().len() as u64)),
             ListMember::Get => {
                 let v = arg(ex, args)?;
-                match index_of(&v).filter(|i| *i < items.len()) {
-                    Some(i) => Ok(self.item(i)),
+                match index_of(&v).and_then(|i| self.item_at(i)) {
+                    Some(item) => Ok(item),
                     None => Err(out_of_range(ex)),
                 }
             }
@@ -172,10 +340,14 @@ impl HostObject for ListObject {
                 let v = arg(ex, args)?;
                 let wanted =
                     from_vm(ex, &v).map_err(|e| refuse(ex, &format!("НайтиПоЗначению: {e}")))?;
-                Ok(items
+                let id = self
+                    .list
+                    .borrow()
+                    .items()
                     .iter()
-                    .position(|i| i.value == wanted)
-                    .map_or(VmValue::Undefined, |i| self.item(i)))
+                    .find(|i| i.value == wanted)
+                    .map(ListItem::id);
+                Ok(id.map_or(VmValue::Undefined, |id| self.item(id)))
             }
             ListMember::FindById => {
                 let v = arg(ex, args)?;
@@ -183,30 +355,33 @@ impl HostObject for ListObject {
                     VmValue::Number(n) => n.to_i64().and_then(|i| u64::try_from(i).ok()),
                     _ => None,
                 };
-                Ok(id
-                    .and_then(|id| items.iter().position(|i| i.id() == id))
-                    .map_or(VmValue::Undefined, |i| self.item(i)))
+                let found =
+                    id.filter(|id| self.list.borrow().items().iter().any(|i| i.id() == *id));
+                Ok(found.map_or(VmValue::Undefined, |id| self.item(id)))
             }
+            ListMember::Add => self.add(ex, args),
+            ListMember::Delete => self.delete(ex, args),
+            ListMember::SortByPresentation => self.sort_by_presentation(ex, args),
         }
     }
     fn index_get(&self, ex: &mut Execution, key: &VmValue) -> CallResult<VmValue> {
-        match index_of(key).filter(|i| *i < self.list.items().len()) {
-            Some(i) => Ok(self.item(i)),
+        match index_of(key).and_then(|i| self.item_at(i)) {
+            Some(item) => Ok(item),
             None => Err(out_of_range(ex)),
         }
     }
     fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
-        Some(self.list.items().len())
+        Some(self.list.borrow().items().len())
     }
-    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<VmValue> {
-        Ok(self.item(i))
+    fn iter_get(&self, ex: &mut Execution, i: usize) -> CallResult<VmValue> {
+        self.item_at(i).ok_or_else(|| out_of_range(ex))
     }
     fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
         Ok(Some(Str::from(WHAT)))
     }
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         let o = other.as_any().downcast_ref::<ListObject>()?;
-        Some(Rc::ptr_eq(&o.list, &self.list) || o.original == self.original)
+        Some(Rc::ptr_eq(&o.list, &self.list) || *o.list.borrow() == *self.list.borrow())
     }
 }
 
@@ -226,14 +401,19 @@ const ITEM_MEMBERS: &[(&str, &str, ItemMember)] = &[
 ];
 
 struct ItemObject {
-    list: Rc<ValueList>,
-    index: usize,
+    list: Rc<RefCell<ValueList>>,
+    id: u64,
     server: TypeId,
 }
 
 impl ItemObject {
-    fn item(&self) -> Option<&onec_client::ListItem> {
-        self.list.items().get(self.index)
+    fn item(&self) -> Option<ListItem> {
+        self.list
+            .borrow()
+            .items()
+            .iter()
+            .find(|i| i.id() == self.id)
+            .cloned()
     }
 }
 
@@ -307,9 +487,7 @@ impl HostObject for ItemObject {
             usize::try_from(m.0).ok().and_then(|i| ITEM_MEMBERS.get(i)),
             self.item(),
         ) {
-            (Some((_, _, ItemMember::GetId)), Some(item)) => Ok(VmValue::Number(Number::from_i64(
-                i64::try_from(item.id()).unwrap_or(i64::MAX),
-            ))),
+            (Some((_, _, ItemMember::GetId)), Some(item)) => Ok(number(item.id())),
             _ => Err(refuse(ex, "Элемент")),
         }
     }
@@ -325,6 +503,6 @@ impl HostObject for ItemObject {
     }
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         let o = other.as_any().downcast_ref::<ItemObject>()?;
-        Some(Rc::ptr_eq(&o.list, &self.list) && o.index == self.index)
+        Some(Rc::ptr_eq(&o.list, &self.list) && o.id == self.id)
     }
 }

@@ -7,6 +7,7 @@ use super::xml::escape;
 pub(crate) enum GenKind {
     Object,
     List,
+    Choice,
 }
 
 impl GenKind {
@@ -14,6 +15,7 @@ impl GenKind {
         match self {
             GenKind::Object => 0,
             GenKind::List => 4,
+            GenKind::Choice => 5,
         }
     }
 
@@ -21,6 +23,7 @@ impl GenKind {
         match self {
             GenKind::Object => ("ObjectForm", "ФормаОбъекта"),
             GenKind::List => ("ListForm", "ФормаСписка"),
+            GenKind::Choice => ("ChoiceForm", "ФормаВыбора"),
         }
     }
 
@@ -28,6 +31,7 @@ impl GenKind {
         match word {
             "ФормаОбъекта" | "ObjectForm" => Some(GenKind::Object),
             "ФормаСписка" | "ListForm" => Some(GenKind::List),
+            "ФормаВыбора" | "ChoiceForm" => Some(GenKind::Choice),
             _ => None,
         }
     }
@@ -45,7 +49,7 @@ impl Generated<'_> {
         let fields = fields(self.object, self.kind).len() as i32;
         match self.kind {
             GenKind::Object => 4 * fields,
-            GenKind::List => 23 + 4 * fields,
+            GenKind::List | GenKind::Choice => 23 + 4 * fields,
         }
     }
 }
@@ -61,8 +65,11 @@ fn pseudo_id(object: brace::Guid, kind: GenKind) -> brace::Guid {
     brace::Guid::from_bytes(b)
 }
 
-fn served(o: &MdObject) -> bool {
-    o.kind == MdKind::Catalog
+fn served(o: &MdObject, kind: GenKind) -> bool {
+    match kind {
+        GenKind::Object | GenKind::List => o.kind == MdKind::Catalog,
+        GenKind::Choice => o.kind == MdKind::ChartOfCharacteristicTypes,
+    }
 }
 
 pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<'c>> {
@@ -71,12 +78,13 @@ pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<
     let kind = match k {
         "0" => GenKind::Object,
         "4" => GenKind::List,
+        "5" => GenKind::Choice,
         _ => return None,
     };
     let object = cfg
         .objects
         .iter()
-        .find(|o| served(o) && o.id.to_string().eq_ignore_ascii_case(uuid))?;
+        .find(|o| served(o, kind) && o.id.to_string().eq_ignore_ascii_case(uuid))?;
     Some(Generated {
         object,
         kind,
@@ -85,10 +93,10 @@ pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<
 }
 
 pub(crate) fn of_pseudo(cfg: &Configuration, id: brace::Guid) -> Option<Generated<'_>> {
-    cfg.objects.iter().filter(|o| served(o)).find_map(|o| {
-        [GenKind::Object, GenKind::List]
+    cfg.objects.iter().find_map(|o| {
+        [GenKind::Object, GenKind::List, GenKind::Choice]
             .into_iter()
-            .find(|k| pseudo_id(o.id, *k) == id)
+            .find(|k| served(o, *k) && pseudo_id(o.id, *k) == id)
             .map(|kind| Generated {
                 object: o,
                 kind,
@@ -99,7 +107,7 @@ pub(crate) fn of_pseudo(cfg: &Configuration, id: brace::Guid) -> Option<Generate
 
 pub(crate) fn of_role<'c>(object: &'c MdObject, word: &str) -> Option<Generated<'c>> {
     let kind = GenKind::from_word(word)?;
-    if !served(object) {
+    if !served(object, kind) {
         return None;
     }
     Some(Generated {
@@ -110,6 +118,12 @@ pub(crate) fn of_role<'c>(object: &'c MdObject, word: &str) -> Option<Generated<
 }
 
 pub(crate) fn refusal(object: &MdObject) -> Option<String> {
+    if object.kind == MdKind::ChartOfCharacteristicTypes && hierarchical(object) {
+        return Some(format!(
+            "the generated form of the hierarchical chart of characteristic types {}",
+            object.name
+        ));
+    }
     let len = |name: &str, default: u32| match object.prop(name) {
         Some(Value::Text(t)) => t.trim().parse().unwrap_or(default),
         _ => default,
@@ -172,6 +186,7 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
     };
     let mut out = match kind {
         GenKind::List => vec![std("Наименование", "Description"), std("Код", "Code")],
+        GenKind::Choice => return vec![std("Код", "Code"), std("Наименование", "Description")],
         GenKind::Object => {
             let mut v = vec![std("Код", "Code"), std("Наименование", "Description")];
             if hierarchical(o) {
@@ -255,8 +270,13 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
                 text(&o.name)
             )
         }
-        GenKind::List => {
+        GenKind::List | GenKind::Choice => {
             let hier = hierarchical(o);
+            let choice = if g.kind == GenKind::Choice {
+                "<ChoiceMode>true</ChoiceMode>"
+            } else {
+                ""
+            };
             items.push_str(&format!(
                 "<UsualGroup name=\"СписокКомпоновщикНастроекПользовательскиеНастройки\" id=\"1\">{}\
 <VerticalStretch>false</VerticalStretch><Group>Vertical</Group><Representation>WeakSeparation</Representation>\
@@ -272,7 +292,7 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
                 } else {
                     "LabelField"
                 };
-                let def = if k == 0 {
+                let def = if k == 0 || g.kind == GenKind::Choice {
                     "<DefaultItem>true</DefaultItem>"
                 } else {
                     ""
@@ -296,7 +316,7 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
                 ""
             };
             items.push_str(&format!(
-                "<Table name=\"Список\" id=\"3\">{representation}<CommandBarLocation>None</CommandBarLocation>\
+                "<Table name=\"Список\" id=\"3\">{representation}{choice}<CommandBarLocation>None</CommandBarLocation>\
 <DefaultItem>true</DefaultItem><InitialTreeView>ExpandTopLevel</InitialTreeView><EnableStartDrag>true</EnableStartDrag>{drag}\
 <DataPath>Список</DataPath><RowPictureDataPath>Список.DefaultPicture</RowPictureDataPath>\
 <AutoRefresh>false</AutoRefresh><AutoRefreshPeriod>60</AutoRefreshPeriod>\
@@ -319,8 +339,13 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
             format!(
                 "<Attribute name=\"Список\" id=\"1\"><Type><v8:Type>cfg:DynamicList</v8:Type></Type>\
 <MainAttribute>true</MainAttribute><Settings xsi:type=\"DynamicList\"><ManualQuery>false</ManualQuery>\
-<DynamicDataRead>true</DynamicDataRead><MainTable>Catalog.{}</MainTable><ListSettings>{LIST_SETTINGS}</ListSettings>\
+<DynamicDataRead>true</DynamicDataRead><MainTable>{}.{}</MainTable><ListSettings>{LIST_SETTINGS}</ListSettings>\
 </Settings></Attribute>",
+                if g.kind == GenKind::Choice {
+                    "ChartOfCharacteristicTypes"
+                } else {
+                    "Catalog"
+                },
                 text(&o.name)
             )
         }

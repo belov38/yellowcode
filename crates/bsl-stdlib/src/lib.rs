@@ -53,6 +53,12 @@ pub use typedesc::{
     StringQualifiers, TypeDescription, cast_value, new_type_description, type_description_of,
 };
 pub use ui::fdoc::is_made_by_code as formatted_document_made_by_code;
+pub mod formatted_html {
+    pub use crate::ui::fdoc::{
+        Paragraph, Run, get_html_args, html_of_paragraphs, paragraphs_bytes, paragraphs_of_html,
+        set_html_args, text_of_paragraphs,
+    };
+}
 pub use ui::{PictureNames, StyleItem, StyleItemKind, StyleItems, picture_library};
 pub use xdto::{
     ReservedXdtoName, ScalarProjection, XdtoCodec, XdtoCtx, XdtoData, register_xdto_codec,

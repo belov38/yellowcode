@@ -120,6 +120,7 @@ struct Seance {
     turn: Arc<Turn>,
     forms: Option<forms::FormsWorker>,
     options: Option<Options>,
+    messages: Vec<String>,
 }
 
 struct Pending {
@@ -390,6 +391,29 @@ impl ThinServer {
             ("POST", "/e1cib/history") if cmd == Some("addHistoryItems") => empty(200),
             ("POST", "/e1cib/logout") => self.logout(live),
             (_, "/e1cib/license/getlast") => not_found(req),
+            ("POST", p) if p.starts_with("/e1cib/cmi/command/") => match live {
+                Some(l) => self.command_call(req, l, p.trim_start_matches("/e1cib/cmi/command/")),
+                None => refused("серверный вызов команды вне сеанса"),
+            },
+            ("POST", "/e1cib/messages")
+                if live.is_some_and(|l| {
+                    self.lock()
+                        .get(l.id)
+                        .is_some_and(|s| !s.messages.is_empty())
+                }) =>
+            {
+                let kept = live
+                    .and_then(|l| {
+                        self.lock()
+                            .get_mut(l.id)
+                            .map(|s| std::mem::take(&mut s.messages))
+                    })
+                    .unwrap_or_default();
+                match form_host::proto::messages_body(&kept) {
+                    Some(body) => xml(body),
+                    None => empty(204),
+                }
+            }
             (m, p) if form_host::proto::host::FormSession::serves(m, p) => match live {
                 Some(l) => self.forms(req, l),
                 None => refused(&format!("формы вне сеанса ({m} {p})")),
@@ -420,6 +444,12 @@ impl ThinServer {
             }
             p if p.starts_with("/e1cib/cmi/command/") => {
                 self.command(p.trim_start_matches("/e1cib/cmi/command/"))
+            }
+            p if p.starts_with("/e1cib/cmi/url/") => {
+                self.object_command_url(p.trim_start_matches("/e1cib/cmi/url/"))
+            }
+            p if p.starts_with("/e1cib/cmi/handler/") => {
+                self.navigation_handler(p.trim_start_matches("/e1cib/cmi/handler/"))
             }
             p if p.starts_with("/e1cib/pictureCollection/item/") => {
                 self.picture(p.trim_start_matches("/e1cib/pictureCollection/item/"))
@@ -684,6 +714,7 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
                 turn: Arc::default(),
                 forms: None,
                 options: None,
+                messages: Vec::new(),
             },
         );
         let mut r = xml(body);
@@ -937,7 +968,33 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                     "private",
                 )
             }
-            None => refused(&format!("обработчик {} (cmi/handlerEx)", self.named(of))),
+            None => {
+                let config = &self.process.application().model().config;
+                match form_host::proto::cmi::handler_body(config, of) {
+                    Ok(Some(t)) => cached(xml(t), "private"),
+                    Ok(None) => refused(&format!("обработчик {} (cmi/handlerEx)", self.named(of))),
+                    Err(e) => refused(&format!(
+                        "обработчик {} (cmi/handlerEx): {e}",
+                        self.named(of)
+                    )),
+                }
+            }
+        }
+    }
+
+    fn object_command_url(&self, link: &str) -> ResponseData {
+        let config = &self.process.application().model().config;
+        match form_host::proto::cmi::url_body(config, link) {
+            Some(t) => cached(xml(t), "private"),
+            None => refused(&format!("навигационная ссылка {link} (cmi/url)")),
+        }
+    }
+
+    fn navigation_handler(&self, of: &str) -> ResponseData {
+        let config = &self.process.application().model().config;
+        match form_host::proto::cmi::handler_nav_body(config, of) {
+            Ok(t) => cached(xml(t), "private"),
+            Err(e) => refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of))),
         }
     }
 
@@ -960,7 +1017,13 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
         }
         match self.model.section(id) {
             Some(s) if !id.is_empty() => cached(xml(s.command_xml()), "private"),
-            _ => refused(&format!("команда {} (cmi/command)", self.named(of))),
+            _ => {
+                let config = &self.process.application().model().config;
+                match form_host::proto::cmi::command_body(config, of) {
+                    Ok(t) => cached(xml(t), "private"),
+                    Err(e) => refused(&format!("команда {} (cmi/command): {e}", self.named(of))),
+                }
+            }
         }
     }
 
@@ -1154,7 +1217,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 
     fn call(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
-        let handle = live.handle;
         let id = query(req, "id").unwrap_or_default();
         let Some(module) = self.model.servers.iter().find(|s| s.id == id) else {
             return refused(&format!("серверный вызов модуля {id}"));
@@ -1185,7 +1247,66 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 module.name, method.name
             ));
         }
-        let module_name = module.name.clone();
+        let by_val: Vec<bool> = method.params.iter().map(|p| p.by_val).collect();
+        self.invoke(
+            req,
+            live,
+            appobj::ModuleTarget::Common(module.name.clone()),
+            &method.name,
+            &name,
+            params,
+            &by_val,
+            method.is_function,
+        )
+    }
+
+    fn command_call(&self, req: &RequestData, live: &Live<'_>, id: &str) -> ResponseData {
+        let config = &self.process.application().model().config;
+        let Some((module, text)) = form_host::proto::cmi::command_module(config, id) else {
+            return refused(&format!("серверный вызов команды {}", self.named(id)));
+        };
+        let methods = match form_host::proto::cmi::server_methods(&text) {
+            Ok(m) => m,
+            Err(e) => return refused(&format!("серверный вызов команды {module}: {e}")),
+        };
+        let (name, params) = match w::parse_call_request(&req.body) {
+            Ok(x) => x,
+            Err(e) => return exception(400, &e.to_string()),
+        };
+        let Some(method) = methods.iter().find(|m| fold(&m.name) == fold(&name)) else {
+            return exception(405, &format!("{module}.{name}"));
+        };
+        if params.len() > method.params {
+            return refused(&format!(
+                "лишние параметры серверного вызова {module}.{}",
+                method.name
+            ));
+        }
+        self.invoke(
+            req,
+            live,
+            appobj::ModuleTarget::Command(module),
+            &method.name,
+            &name,
+            params,
+            &method.by_val,
+            method.function,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke(
+        &self,
+        req: &RequestData,
+        live: &Live<'_>,
+        target: appobj::ModuleTarget,
+        method_name: &str,
+        name: &str,
+        params: Vec<w::Value>,
+        by_val: &[bool],
+        is_function: bool,
+    ) -> ResponseData {
+        let handle = live.handle;
         let language = request_language(req);
         let origin = req.base_url.trim_end_matches('/').to_owned();
         let module_ids = &self.model.module_ids;
@@ -1204,20 +1325,19 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             .process
             .client_call_in(&self.context(), handle, lang, |app, ex| {
                 let mut args = Vec::with_capacity(params.len());
-                for (p, sig) in params.iter().zip(&method.params) {
+                for (p, by_val) in params.iter().zip(by_val) {
                     let v = match values::from_wire(ex, p)? {
                         Ok(v) => v,
                         Err(e) => return Ok(Called::Refused(e)),
                     };
-                    args.push(if sig.by_val {
+                    args.push(if *by_val {
                         bsl_vm::Arg::Val(v)
                     } else {
                         bsl_vm::Arg::Place(bsl_vm::Place::temp(v))
                     });
                 }
-                let instance =
-                    app.module_instance(ex, appobj::ModuleTarget::Common(module_name.clone()))?;
-                let ret = match ex.call(&instance, &method.name, &mut args) {
+                let instance = app.module_instance(ex, target)?;
+                let ret = match ex.call(&instance, method_name, &mut args) {
                     Ok(v) => v,
                     Err(bsl_vm::Exception::Fatal(f))
                         if matches!(
@@ -1248,7 +1368,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                         });
                     }
                 };
-                let ret = if method.is_function {
+                let ret = if is_function {
                     match values::to_wire(ex, &ret)? {
                         Ok(v) => Some(v),
                         Err(e) => return Ok(Called::Refused(e)),
@@ -1269,14 +1389,29 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                         _ => None,
                     });
                 }
-                Ok(Called::Done(ret, back))
+                let (messages, _) = ex.take_messages();
+                Ok(Called::Done(
+                    ret,
+                    back,
+                    messages.into_iter().map(|m| m.text).collect(),
+                ))
             });
         match result {
-            Ok(Called::Done(ret, back)) => match w::build_call_response(&name, ret.as_ref(), &back)
-            {
-                Ok(body) => xml(body),
-                Err(e) => refused(&format!("значение серверного вызова ({e})")),
-            },
+            Ok(Called::Done(ret, back, messages)) => {
+                match w::build_call_response(name, ret.as_ref(), &back) {
+                    Ok(body) => {
+                        let mut r = xml(body);
+                        if !messages.is_empty() {
+                            if let Some(seance) = self.lock().get_mut(live.id) {
+                                seance.messages.extend(messages);
+                            }
+                            r.headers.push(("vrs-messages".to_owned(), "1".to_owned()));
+                        }
+                        r
+                    }
+                    Err(e) => refused(&format!("значение серверного вызова ({e})")),
+                }
+            }
             Ok(Called::Raised(r)) => r,
             Ok(Called::Refused(refusal)) => refused(&refusal),
             Err(e) => exception(e.status(), &e.to_string()),
@@ -1409,7 +1544,7 @@ pub fn open_process(
 }
 
 enum Called {
-    Done(Option<w::Value>, Vec<Option<w::Value>>),
+    Done(Option<w::Value>, Vec<Option<w::Value>>, Vec<String>),
     Raised(ResponseData),
     Refused(String),
 }

@@ -160,7 +160,7 @@ fn moved_current(run: &FormRun, group: i64, page: i64) -> Option<i64> {
     }
     let current = run.current().item?;
     let mut at = run.item(current);
-    let mut within = false;
+    let mut within = current == group;
     for _ in 0..=items.len() {
         let Some(i) = at else { break };
         if i.id == shown {
@@ -176,7 +176,9 @@ fn moved_current(run: &FormRun, group: i64, page: i64) -> Option<i64> {
         .iter()
         .find(|i| i.parent == Some(page) && !i.predefined)?;
     match (first.tag.as_str(), first.kind.as_deref()) {
-        ("button", Some("UsualButton")) | ("table", _) => Some(first.id),
+        ("button", Some("UsualButton")) | ("table", _) | ("field", Some("InputField")) => {
+            Some(first.id)
+        }
         _ => None,
     }
 }
@@ -1764,6 +1766,26 @@ fn selected_value(
         (SelectedRow::Ref(_), Some(_)) => Err(format!(
             "{table}: the table shows a collection of the form data, its row is given by its number"
         )),
+        (SelectedRow::Number(path), None) if value_list_of_table(run, table).is_some() => {
+            let list = value_list_of_table(run, table).unwrap_or_default();
+            match path.as_slice() {
+                [n] => n
+                    .checked_sub(1)
+                    .and_then(|i| list.items().get(i))
+                    .map(|i| {
+                        Value::Number(onec_client::Decimal::from_i64(
+                            i64::try_from(i.id()).unwrap_or(i64::MAX),
+                        ))
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "{table}: no row {n} ({} items of the list)",
+                            list.items().len()
+                        )
+                    }),
+                _ => Err(format!("{table}: a value list has no nested rows")),
+            }
+        }
         (SelectedRow::Number(_), None) => Err(format!(
             "{table}: the table shows no collection of the form data, its row is given by a reference"
         )),
@@ -1792,6 +1814,39 @@ fn selected_value(
             id.map(|i| Value::Number(onec_client::Decimal::from_i64(i)))
                 .ok_or_else(|| format!("{table}: no row given"))
         }
+    }
+}
+
+pub(crate) fn value_list_of_table(run: &FormRun, table: &str) -> Option<onec_client::ValueList> {
+    let path = run
+        .find_item(table)
+        .filter(|i| i.tag == "table")?
+        .data_path
+        .clone()?;
+    let (head, rest) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path.as_str(), None),
+    };
+    let named = |f: &onec_client::FormField, n: &str| {
+        [f.name.as_deref(), f.name_ru.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|x| fold_name(x) == fold_name(n))
+    };
+    let attr = run
+        .attributes()
+        .iter()
+        .find(|a| named(&a.attribute.field, head))?;
+    let cell = match (&attr.value, rest) {
+        (onec_client::AttrValue::Cell(c), None) => c,
+        (onec_client::AttrValue::Object { fields, .. }, Some(f)) => {
+            &fields.iter().find(|(x, _)| named(x, f))?.1
+        }
+        _ => return None,
+    };
+    match cell {
+        onec_client::Cell::Value(Value::ValueList(l)) => Some(l.clone()),
+        _ => None,
     }
 }
 

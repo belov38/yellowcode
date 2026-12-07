@@ -751,7 +751,7 @@ pub(super) fn write_set(ex: &mut Execution, set: &AccumSet, args: &[Arg]) -> Cal
     ended.map(|_| ())
 }
 
-pub(crate) fn document_movements(inst: &ObjectInstance, is_new: bool) -> CallResult<Vec<Value>> {
+pub(crate) fn document_movements(inst: &ObjectInstance) -> CallResult<Vec<Value>> {
     let Some(movements) = inst.state.borrow().movements.clone() else {
         return Ok(Vec::new());
     };
@@ -807,9 +807,6 @@ pub(crate) fn document_movements(inst: &ObjectInstance, is_new: bool) -> CallRes
     }
     if def.behavior.register_records_deletion != RecordsDeletion::AutoDelete {
         return Err(refuse("удаление движений не автоматическое"));
-    }
-    if !is_new {
-        return Err(refuse("записанный документ"));
     }
     if events::handled(inst, Event::OnWrite) {
         return Err(refuse("обработчик ПриЗаписи"));
@@ -1004,7 +1001,7 @@ pub(crate) fn movements_after_rollback(
         let written = sets
             .iter()
             .any(|w| set_of(w).is_some_and(|s| std::ptr::eq(s, set)));
-        let after = if written && was_new && !not_write {
+        let after = if written && !not_write {
             AfterRollback::NewWritten
         } else {
             AfterRollback::Refused

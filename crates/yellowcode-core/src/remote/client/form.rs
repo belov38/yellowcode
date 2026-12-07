@@ -62,11 +62,84 @@ fn pending(bridge: &Shared, k: usize, path: &str) -> Option<Value> {
         .map(|(_, v)| v.clone())
 }
 
-fn assign(bridge: &Shared, k: usize, path: String, v: Value) {
+pub(super) fn assign(bridge: &Shared, k: usize, path: String, v: Value) {
     let mut b = bridge.borrow_mut();
     if let Some(p) = b.pending_at(k) {
         p.retain(|(p, _)| fold_name(p) != fold_name(&path));
         p.push((path, v));
+    }
+}
+
+const PERIOD_KEY: &str = "period|";
+
+fn period_date(text: &str) -> Option<bsl_prim::BslDate> {
+    let n = |r: std::ops::Range<usize>| text.get(r)?.parse::<u32>().ok();
+    if text.len() != 19 {
+        return None;
+    }
+    bsl_prim::BslDate::from_parts(
+        n(0..4)?,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    )
+}
+
+fn custom_period(
+    ex: &mut Execution,
+    p: &onec_client::Period,
+) -> CallResult<Option<(String, VmValue)>> {
+    let (Some(start), Some(end)) = (p.start.as_deref(), p.end.as_deref()) else {
+        return Ok(None);
+    };
+    if p.variant != "Custom" {
+        return Ok(None);
+    }
+    let (Some(a), Some(b)) = (period_date(start), period_date(end)) else {
+        return Ok(None);
+    };
+    let made = ex.construct_by_name(
+        "СтандартныйПериод",
+        &mut [Arg::Val(VmValue::Date(a)), Arg::Val(VmValue::Date(b))],
+    )?;
+    Ok(Some((format!("{PERIOD_KEY}{start}|{end}"), made)))
+}
+
+pub(super) fn period_changes(ex: &mut Execution) {
+    let Some(d) = super::host_data(ex) else {
+        return;
+    };
+    let periods: Vec<(String, VmValue)> = d
+        .attr_values
+        .iter()
+        .filter(|(_, seen, _)| seen.starts_with(PERIOD_KEY))
+        .map(|(_, seen, v)| (seen.clone(), v.clone()))
+        .collect();
+    for (seen, v) in periods {
+        let mut parts = seen[PERIOD_KEY.len()..].split('|');
+        let (Some(a), Some(b)) = (
+            parts.next().and_then(period_date),
+            parts.next().and_then(period_date),
+        ) else {
+            continue;
+        };
+        let same = |ex: &mut Execution, name: &str, d: bsl_prim::BslDate| matches!(ex.get_member(&v, name), Ok(VmValue::Date(x)) if x == d);
+        let custom = ex
+            .get_member(&v, "Вариант")
+            .ok()
+            .and_then(|x| bsl_stdlib::enums::as_enum_value(&x).map(|e| e.name_ru().to_string()))
+            .is_some_and(|n| n == "ПроизвольныйПериод");
+        if !(same(ex, "ДатаНачала", a) && same(ex, "ДатаОкончания", b) && custom)
+        {
+            stop(
+                ex,
+                "a standard period of the form data changed on the client (not observed): not implemented on this client",
+                false,
+            );
+            return;
+        }
     }
 }
 
@@ -98,6 +171,22 @@ fn cell_to_vm(ex: &Execution, c: &Cell, ty: TypeId) -> VmValue {
         Cell::Value(v) => to_vm(ex, v, ty),
         Cell::Raw(_) => server_value(ty, None, "значение"),
     }
+}
+
+fn attr_to_vm(
+    ex: &Execution,
+    v: &Value,
+    ty: TypeId,
+    bridge: &WeakShared,
+    form: usize,
+    path: &str,
+) -> VmValue {
+    let origin = super::value_list::Origin {
+        bridge: bridge.clone(),
+        form,
+        path: path.to_string(),
+    };
+    super::value_list::list_value_at(v, ty, Some(origin)).unwrap_or_else(|| to_vm(ex, v, ty))
 }
 
 const FORM_METHOD: u32 = u32::MAX - 100;
@@ -265,7 +354,14 @@ impl HostObject for FormObject {
             )
         };
         if let Some(v) = pending(&bridge, self.form, &name) {
-            return Ok(to_vm(ex, &v, self.types.server));
+            return Ok(attr_to_vm(
+                ex,
+                &v,
+                self.types.server,
+                &self.bridge,
+                self.form,
+                &name,
+            ));
         }
         let t = self.types.server;
         Ok(match value {
@@ -273,6 +369,9 @@ impl HostObject for FormObject {
                 kept(ex, (self.form, m.0 as usize), &format!("{v:?}"), |ex| {
                     to_vm(ex, &v, t)
                 })
+            }
+            AttrValue::Cell(Cell::Value(v)) => {
+                attr_to_vm(ex, &v, t, &self.bridge, self.form, &name)
             }
             AttrValue::Cell(c) => cell_to_vm(ex, &c, t),
             AttrValue::Object { .. } => {
@@ -284,7 +383,10 @@ impl HostObject for FormObject {
                     form: self.form,
                 }))
             }
-            AttrValue::Period(_) => server_value(t, None, "СтандартныйПериод"),
+            AttrValue::Period(p) => match custom_period(ex, &p)? {
+                Some((key, made)) => kept(ex, (self.form, m.0 as usize), &key, |_| made),
+                None => server_value(t, None, "СтандартныйПериод"),
+            },
             AttrValue::Rows { .. } => server_value(t, None, "ДанныеФормыКоллекция"),
             AttrValue::Sheet => super::sheet::sheet_value(&self.bridge, self.form, m.0 as usize, t),
             AttrValue::Other(raw) if super::planner::is_planner_field(&field) => {
@@ -485,11 +587,22 @@ impl HostObject for MainObject {
             });
         }
         if let Some(v) = pending(&bridge, self.form, &path) {
-            return Ok(to_vm(ex, &v, self.types.server));
+            return Ok(attr_to_vm(
+                ex,
+                &v,
+                self.types.server,
+                &self.bridge,
+                self.form,
+                &path,
+            ));
         }
-        Ok(cell.map_or(VmValue::Undefined, |c| {
-            cell_to_vm(ex, &c, self.types.server)
-        }))
+        Ok(match cell {
+            Some(Cell::Value(v)) => {
+                attr_to_vm(ex, &v, self.types.server, &self.bridge, self.form, &path)
+            }
+            Some(c) => cell_to_vm(ex, &c, self.types.server),
+            None => VmValue::Undefined,
+        })
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
         let bridge = shared(&self.bridge)?;

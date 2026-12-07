@@ -942,6 +942,18 @@ impl HostObject for ConstSet {
                 }
                 Ok(Value::Undefined)
             }
+            Some((true, "ПроверитьЗаполнение", _)) => {
+                let model = self.app.model();
+                let checked = self.objs.iter().any(|o| {
+                    model.config.object(model.obj(*o).md).is_some_and(|md| {
+                        matches!(md.prop("FillChecking"), Some(md_model::Value::Text(t)) if t == "ShowError")
+                    })
+                });
+                if checked {
+                    return Err(self.refuse("ПроверитьЗаполнение").into());
+                }
+                Ok(Value::Bool(true))
+            }
             Some((_, ru, _)) => Err(self.refuse(ru).into()),
             None => Err(self.refuse(&m.0.to_string()).into()),
         }

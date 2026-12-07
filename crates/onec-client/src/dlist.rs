@@ -207,6 +207,16 @@ pub struct Portion {
     pub backward: Option<Part>,
     pub refs: HashMap<(Uuid, Uuid), Presentation>,
     pub not_found: bool,
+    pub current: Option<Ref>,
+}
+
+impl Portion {
+    pub fn rows_in_order(&self) -> impl Iterator<Item = &Row> {
+        self.backward
+            .iter()
+            .flat_map(|p| p.rows.iter().rev())
+            .chain(self.forward.iter().flat_map(|p| p.rows.iter()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -884,6 +894,7 @@ fn portion(
                 *slot = Some(part);
             }
             "refs" => refs_into(answer, p, &mut out.refs)?,
+            "checkC" => out.current = ref_of(answer, p).ok(),
             _ => {}
         }
     }
@@ -1134,10 +1145,7 @@ pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows>
             descr: descr.clone(),
             roles: roles.clone(),
             depth: 0,
-            rows: parts
-                .iter()
-                .flat_map(|p| p.rows.iter().map(|r| r.cells.clone()))
-                .collect(),
+            rows: first.rows_in_order().map(|r| r.cells.clone()).collect(),
             refs: first
                 .refs
                 .iter()
@@ -1149,6 +1157,46 @@ pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows>
         });
     }
     out
+}
+
+fn list_of_portion(table: i64, first: &Portion) -> Option<FormListRows> {
+    let parts: Vec<&Part> = first.forward.iter().chain(first.backward.iter()).collect();
+    let head = parts.iter().find(|p| p.descr.is_some())?;
+    let descr = head.descr.clone()?;
+    let roles = head.roles.clone().unwrap_or_default();
+    Some(FormListRows {
+        table,
+        fields: descr
+            .fields
+            .iter()
+            .map(|f| (f.name_ru.clone(), f.name.clone()))
+            .collect(),
+        key: roles.key.as_deref().and_then(|k| descr.field(k)),
+        folder: roles.folder.as_deref().and_then(|k| descr.field(k)),
+        descr: descr.clone(),
+        roles,
+        depth: 0,
+        rows: parts
+            .iter()
+            .flat_map(|p| p.rows.iter().map(|r| r.cells.clone()))
+            .collect(),
+        refs: first
+            .refs
+            .iter()
+            .filter_map(|((_, u), p)| match p {
+                Presentation::Valid(t) => Some((*u, t.clone())),
+                _ => None,
+            })
+            .collect(),
+    })
+}
+
+fn parse_dlist_described(body: &[u8], types: &TypeIndex) -> Result<Portion, AnswerError> {
+    const A: &str = "dlist";
+    let text = body_text(body);
+    let doc = parse_doc(A, &text)?;
+    let root = response(A, &doc)?;
+    portion(A, root, None, types)
 }
 
 fn list_ref_type(p: &Portion, descr: &RowDescr, roles: &Roles) -> Option<TypeName> {
@@ -1252,6 +1300,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><mw>0</mw><
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Position {
     Top,
+    Shown,
     At(Ref),
     Parent(Ref),
     InGroup(Ref, u32),
@@ -1355,13 +1404,14 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
     if !matches!(q.position, Position::Group(_) | Position::After(_)) {
         a.push_str(" autopos=\"true\"");
     }
-    a.push_str(&format!(" page=\"{}\" source=\"1\"", q.page));
+    let source = if q.position == Position::Shown { 0 } else { 1 };
+    a.push_str(&format!(" page=\"{}\" source=\"{source}\"", q.page));
     match q.position {
         Position::Parent(_) => a.push_str(" level=\"0\""),
         Position::InGroup(_, level) => a.push_str(&format!(" level=\"{level}\"")),
         Position::Group(_) | Position::GroupAt(..) => a.push_str(" showTree=\"true\" level=\"0\""),
         Position::After(After::Group(_)) => a.push_str(" showTree=\"true\" level=\"-1\""),
-        Position::After(After::Record(_)) => a.push_str(" level=\"-1\""),
+        Position::After(After::Record(_)) | Position::Shown => a.push_str(" level=\"-1\""),
         _ => a.push_str(" autoParent=\"true\" level=\"-1\" autoLevel=\"true\""),
     }
     a.push_str(" presents=\"true\"");
@@ -1403,6 +1453,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         }
         Position::Root(r) => b.push_str(&ref_xml("checkCP", r)),
         Position::Top
+        | Position::Shown
         | Position::Parent(_)
         | Position::InGroup(..)
         | Position::Group(_)
@@ -1886,6 +1937,42 @@ impl<R: RandomSource> Session<R> {
         let h = self.headers("application/xml", true, true);
         let resp = self.step("dlist", "POST", "/e1cib/dlist?cmd=query", &h, &req, &[200])?;
         Ok(parse_dlist(&Self::decoded(&resp)?, &q.form.descr, types)?)
+    }
+
+    pub fn form_list_shown(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+    ) -> Result<bool, SessionError> {
+        if run.list_rows(table).is_some() {
+            return Ok(false);
+        }
+        let Some(form) = run.shown_list_form(table) else {
+            return Ok(false);
+        };
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 22,
+            position: Position::Shown,
+            settings: None,
+            period: None,
+            refresh: false,
+            choice_mode: false,
+        };
+        let req = crate::body::zstd_compress(&dlist_query(&q));
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step("dlist", "POST", "/e1cib/dlist?cmd=query", &h, &req, &[200])?;
+        let portion = parse_dlist_described(&Self::decoded(&resp)?, &types)?;
+        let list = list_of_portion(table, &portion).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the first portion of the list of the table {table} has no description of its rows"
+            ))
+        })?;
+        run.add_list(list);
+        Ok(true)
     }
 
     pub fn form_list_enter(

@@ -330,7 +330,7 @@ fn shape(
             "the rows of a list of a hierarchical catalog with owners",
         ));
     }
-    if o.kind == MdKind::Catalog {
+    if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes) {
         fields.push(service(
             "Ref",
             "Ссылка",
@@ -363,7 +363,7 @@ fn shape(
         }
     }
     match o.kind {
-        MdKind::Catalog if !t.hierarchical => {
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes if !t.hierarchical => {
             if let Some(f) = is_used("Description") {
                 fields.push(shown(
                     "Description",
@@ -374,7 +374,7 @@ fn shape(
                 ));
             }
             if let Some(f) = is_used("Code") {
-                if text_prop(o, "CodeType") != Some("String") {
+                if o.kind == MdKind::Catalog && text_prop(o, "CodeType") != Some("String") {
                     return Err(unobserved("a numeric code in a list"));
                 }
                 fields.push(shown(
@@ -619,6 +619,7 @@ fn shape(
     }
     let kind_word = match o.kind {
         MdKind::Catalog => "Справочник",
+        MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристик",
         MdKind::Document => "Документ",
         _ => "РегистрСведений",
     };
@@ -1087,12 +1088,14 @@ fn write_part(
     for r in rows {
         cells.push(row_cells(ex, cfg, s, &r.cells)?);
     }
-    leaf(
-        out,
-        "rowsData",
-        &[],
-        &base64_lines(&encode_rows(&RowNode::List(cells))?),
-    );
+    if !(s.manual && !s.hierarchical && rows.is_empty()) {
+        leaf(
+            out,
+            "rowsData",
+            &[],
+            &base64_lines(&encode_rows(&RowNode::List(cells))?),
+        );
+    }
     end(out, tag);
     Ok(())
 }
@@ -1161,7 +1164,8 @@ fn write_portion(
             p.parent.as_deref(),
         )?;
     }
-    if s.picture {
+    let none = s.manual && !s.hierarchical && p.forward.is_empty() && p.backward.is_empty();
+    if s.picture && !none {
         if s.catalog && s.hierarchical {
             let rows = p.backward.iter().chain(p.forward.iter());
             let mut folder = false;
@@ -1205,7 +1209,8 @@ fn write_portion(
             refs.push((id.clone(), pr));
         }
     }
-    if s.manual {
+    let chart = s.from.starts_with("ПланВидовХарактеристик.");
+    if s.manual || chart {
         refs.sort();
     }
     let mut items: Vec<(String, Vec<(String, String)>)> = vec![(t.key_type.clone(), refs)];
@@ -1252,7 +1257,9 @@ fn write_portion(
                 }
             }
         }
-        order_refs(&mut items);
+        if !chart {
+            order_refs(&mut items);
+        }
     }
     items.retain(|(_, list)| !list.is_empty());
     if !items.is_empty() {
@@ -1567,14 +1574,110 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             .position(|x| x == c)
             .map_or(0, |i| u32::try_from(i + 1).unwrap_or(0))
     };
-    let folder_always = l.always.contains(&"IsFolder");
     let ref_cell = || Cell::Ref { clsid: key.clone() };
+    if !l.table.hierarchical {
+        let mut fields = vec![
+            service(
+                "Ref",
+                "Ссылка",
+                ref_pattern(&key)?,
+                Some("Ссылка"),
+                ref_cell(),
+            ),
+            service(
+                "DeletionMark",
+                "ПометкаУдаления",
+                simple(CODE_BOOL),
+                Some("ПометкаУдаления"),
+                Cell::Bool,
+            ),
+        ];
+        let td = col_type(&l.description)?;
+        fields.push(RowField {
+            id: id_of(&l.description),
+            en: "Description".to_string(),
+            ru: "Наименование".to_string(),
+            pattern: pattern_of_type(cfg, td)?,
+            service: false,
+            column: Some(l.description.clone()),
+            cell: cell_of_type(cfg, td)?,
+        });
+        let mut rest: Vec<(&str, u32)> = l
+            .shown
+            .iter()
+            .filter(|c| **c != l.description)
+            .map(|c| (c.as_str(), id_of(c)))
+            .collect();
+        for (k, c) in l.always.iter().enumerate() {
+            rest.push((c, u32::try_from(l.shown.len() + k + 1).unwrap_or(0)));
+        }
+        rest.sort_by_key(|(n, _)| bsl_prim::fold_name(n).replace('ё', "е"));
+        for (c, id) in rest {
+            let td = col_type(c)?;
+            fields.push(RowField {
+                id,
+                en: c.to_string(),
+                ru: c.to_string(),
+                pattern: pattern_of_type(cfg, td)?,
+                service: false,
+                column: Some(c.to_string()),
+                cell: cell_of_type(cfg, td)?,
+            });
+        }
+        if l.picture {
+            fields.push(service(
+                "StandardRowPicture",
+                "СтандартнаяКартинкаСтроки",
+                simple(CODE_NUM),
+                None,
+                Cell::Picture,
+            ));
+        }
+        let first = u32::try_from(l.shown.len() + l.always.len() + 1).unwrap_or(1);
+        for (id, f) in (first..).zip(fields.iter_mut().filter(|f| f.service)) {
+            f.id = id;
+        }
+        let select = fields
+            .iter()
+            .filter_map(|f| f.column.clone().map(|c| (c.clone(), c)))
+            .collect();
+        let mut part_attrs = vec![("key", "Ссылка".to_string())];
+        if l.picture {
+            part_attrs.push(("image", "StandardRowPicture".to_string()));
+        }
+        part_attrs.push(("marked", "ПометкаУдаления".to_string()));
+        return Ok(Shape {
+            tables: Vec::new(),
+            fields,
+            part_attrs,
+            key_column: Some("Ссылка".to_string()),
+            hierarchical: false,
+            catalog: true,
+            select,
+            from: String::new(),
+            order: String::new(),
+            from_end: false,
+            picture: l.picture,
+            pictures: PICTURES_CATALOG_ITEMS,
+            normalize_keys: false,
+            main_field: l.order.clone(),
+            manual: true,
+            own_columns: l.own.clone(),
+        });
+    }
     let mut fields = Vec::new();
+    let std_of = |c: &str| {
+        l.std_shown
+            .iter()
+            .find(|(x, _, _)| x == c)
+            .map(|(_, en, ru)| (*en, *ru))
+    };
     if l.ref_selected {
         let shown = l.shown.iter().any(|x| x == "Ссылка");
+        let (ref_en, ref_ru) = std_of("Ссылка").unwrap_or(("Ссылка", "Ссылка"));
         let mut f = service(
-            "Ссылка",
-            "Ссылка",
+            ref_en,
+            ref_ru,
             ref_pattern(&key)?,
             Some("Ссылка"),
             ref_cell(),
@@ -1593,13 +1696,18 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             ref_cell(),
         ));
     }
-    fields.push(service(
+    let mut mark = service(
         "DeletionMark",
         "ПометкаУдаления",
         simple(CODE_BOOL),
         Some("ПометкаУдаления"),
         Cell::Bool,
-    ));
+    );
+    if let Some(k) = l.always.iter().position(|f| f == "DeletionMark") {
+        mark.service = false;
+        mark.id = u32::try_from(l.shown.len() + k + 1).unwrap_or(0);
+    }
+    fields.push(mark);
     fields.push(service(
         "Parent",
         "Родитель",
@@ -1614,9 +1722,9 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         Some("ЭтоГруппа"),
         Cell::Bool,
     );
-    if folder_always {
+    if let Some(k) = l.always.iter().position(|f| f == "IsFolder") {
         folder.service = false;
-        folder.id = u32::try_from(l.shown.len() + 1).unwrap_or(0);
+        folder.id = u32::try_from(l.shown.len() + k + 1).unwrap_or(0);
     }
     fields.push(folder);
     let mut rest: Vec<&str> = l
@@ -1633,10 +1741,11 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
     order.extend(rest);
     for c in order {
         let td = col_type(c)?;
+        let (en, ru) = std_of(c).unwrap_or((c, c));
         fields.push(RowField {
             id: id_of(c),
-            en: c.to_string(),
-            ru: c.to_string(),
+            en: en.to_string(),
+            ru: ru.to_string(),
             pattern: pattern_of_type(cfg, td)?,
             service: false,
             column: Some(c.to_string()),

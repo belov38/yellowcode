@@ -609,6 +609,11 @@ fn table(o: &mut Out, t: Node, form: &Form) -> Result<(), String> {
     if t.attribute("repres").is_none() {
         attrs.push_str(" repres=\"HierarchicalList\"");
     }
+    let choice = t.attribute("choiceMode") == Some("true");
+    if choice {
+        attrs.push_str(" choiceMode=\"true\"");
+    }
+    let width = if choice { 40 } else { 88 };
     let def = if t.attribute("defItem") == Some("true") {
         " def=\"true\""
     } else {
@@ -619,7 +624,7 @@ fn table(o: &mut Out, t: Node, form: &Form) -> Result<(), String> {
         Some(&group),
         &format!(
             "<hlfl:elem xsi:type=\"hlfl:Table\"{attrs}><hlfl:e formItem=\"{n_esc}\"{def}><hlfl:cats><hlfl:item>ShowData</hlfl:item>\
-<hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e><hlfl:fe width=\"88\" height=\"16\" stretch=\"Any\"/>\
+<hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e><hlfl:fe width=\"{width}\" height=\"16\" stretch=\"Any\"/>\
 <hlfl:ewcm><hlfl:cm>{}</hlfl:cm></hlfl:ewcm></hlfl:elem>",
             esc(menu)
         ),

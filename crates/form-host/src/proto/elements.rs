@@ -509,6 +509,7 @@ struct Ctx<'a> {
     free_additions: std::collections::HashMap<String, i32>,
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
+    refused: std::cell::RefCell<Option<String>>,
 }
 
 impl Ctx<'_> {
@@ -611,6 +612,13 @@ fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, Stri
             .any(|c| c.is_element() && c.tag_name().name() == "ChoiceParameterLinks")
         {
             props.push(("ChoiceParameterLinks#present".to_string(), String::new()));
+        }
+        if n.children().any(|c| {
+            c.is_element()
+                && c.tag_name().name() == "Title"
+                && c.attribute("formatted") == Some("true")
+        }) {
+            props.push(("Title#formatted".to_string(), String::new()));
         }
         out.insert(name.to_string(), props);
     }
@@ -1084,7 +1092,11 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         if tag == "lf:decoration" {
             out.push_str("<lf:title><lf:str>");
             escape(t, out);
-            out.push_str("</lf:str></lf:title>");
+            out.push_str("</lf:str>");
+            if cx.prop(&it.name, "Title#formatted").is_some() {
+                out.push_str("<lf:formatted>true</lf:formatted>");
+            }
+            out.push_str("</lf:title>");
         } else {
             leaf(out, "lf:title", &[], t);
         }
@@ -1405,7 +1417,15 @@ fn input_data(cx: &Ctx, it: &Item) -> String {
         cx.prop(&it.name, "MinValue"),
         cx.prop(&it.name, "MinValue#type"),
     ) {
-        (Some(v), Some("xs:decimal")) if items.is_empty() && choice_form.is_none() => {
+        (Some(v), Some("xs:decimal")) => {
+            if !items.is_empty() || choice_form.is_some() {
+                cx.refused.borrow_mut().get_or_insert_with(|| {
+                    format!(
+                        "{}: a minimum with links of the choice parameters or a choice form",
+                        it.name
+                    )
+                });
+            }
             let mut s = String::from("<lf:minVal xsi:type=\"xs:decimal\">");
             escape(v, &mut s);
             s.push_str("</lf:minVal>");
@@ -1689,11 +1709,12 @@ pub(crate) fn elements_with(
     let props = item_props(&text);
     if let Some(name) = props.iter().find_map(|(n, p)| {
         (p.iter().any(|(t, _)| t == "MinValue")
-            && p.iter().any(|(t, _)| t == "ChoiceParameterLinks#present"))
+            && p.iter()
+                .any(|(t, _)| t == "ChoiceParameterLinks#present" || t == "ChoiceForm"))
         .then_some(n)
     }) {
         return Err(DescrError::Unobserved(format!(
-            "{name}: a minimum with links of the choice parameters"
+            "{name}: a minimum with links of the choice parameters or a choice form"
         )));
     }
     let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
@@ -1701,7 +1722,7 @@ pub(crate) fn elements_with(
     let group = form_group_items(cfg, &desc, &text)?;
     let source = source_bar_items(cfg, &desc, &text, shown_bar)?;
     let tables = table_items(cfg, &desc, &text);
-    Ok(elements_body(
+    elements_body(
         cfg,
         &desc,
         &descr,
@@ -1719,7 +1740,7 @@ pub(crate) fn elements_with(
             form_group: group.as_ref(),
             source_bar: source.as_ref(),
         },
-    ))
+    )
 }
 
 pub(crate) fn user_hidden(
@@ -1935,6 +1956,9 @@ fn table_items(
                     let name = name.split('.').next().unwrap_or(name);
                     let kind = match kind {
                         "Catalog" | "Справочник" => MdKind::Catalog,
+                        "ChartOfCharacteristicTypes" | "ПланВидовХарактеристик" => {
+                            MdKind::ChartOfCharacteristicTypes
+                        }
                         "Document" | "Документ" => MdKind::Document,
                         "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
                         _ => return None,
@@ -2097,6 +2121,19 @@ fn auto_items(
             });
             refuse_common(cfg, &added, own_object.is_some())?;
             let own = !bar.children.is_empty();
+            let constants = desc
+                .attributes
+                .iter()
+                .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:ConstantsSet"));
+            if constants {
+                if own {
+                    return Err(DescrError::Unobserved(
+                        "items of its own in the command bar of a form of a set of constants"
+                            .to_string(),
+                    ));
+                }
+                return Ok(Some(super::autoitems::constants_form_bar(cfg, &added)));
+            }
             Ok(match own_object {
                 Some(o) => super::autoitems::object_form_bar(cfg, o, own, &added),
                 None => match list_bar(cfg, desc, own, &added)
@@ -2312,6 +2349,7 @@ fn list_bar(
     let name = rest.split('.').next().unwrap_or(rest);
     let kind = match kind {
         "Catalog" => MdKind::Catalog,
+        "ChartOfCharacteristicTypes" => MdKind::ChartOfCharacteristicTypes,
         "Document" => MdKind::Document,
         "DocumentJournal" => MdKind::DocumentJournal,
         "InformationRegister" => MdKind::InformationRegister,
@@ -2399,7 +2437,7 @@ fn elements_body(
     commands: &[(String, i32)],
     shown_bar: bool,
     added: Added<'_>,
-) -> String {
+) -> Result<String, DescrError> {
     let Added {
         bar: auto,
         tables,
@@ -2502,6 +2540,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
         links: choice_links(text),
         form_group,
         source_bar,
+        refused: std::cell::RefCell::new(None),
     };
     let mut items = String::new();
     for it in &desc.items {
@@ -2526,7 +2565,10 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
     out.push_str(&bar_text);
     out.push_str(&items);
     out.push_str("</response>");
-    out
+    if let Some(why) = cx.refused.borrow_mut().take() {
+        return Err(DescrError::Unobserved(why));
+    }
+    Ok(out)
 }
 
 pub(crate) fn manual_columns(

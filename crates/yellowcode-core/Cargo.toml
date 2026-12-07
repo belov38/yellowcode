@@ -34,6 +34,7 @@ bsl-syntax = { path = "../bsl-syntax" }
 bsl-testhost = { path = "../bsl-testhost" }
 bsl-vm = { path = "../bsl-vm" }
 bsl-stdlib = { path = "../bsl-stdlib" }
+sheet-doc = { path = "../sheet-doc" }
 bsl-intl = { path = "../bsl-intl" }
 jiff = { version = "0.2", default-features = false, features = ["alloc", "std", "tz-system", "tzdb-bundle-platform"] }
 dtfile = { path = "../dtfile" }

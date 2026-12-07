@@ -300,6 +300,7 @@ pub enum ModuleTarget {
     HttpService(Uuid16),
     WebService(Uuid16),
     Session,
+    Command(String),
 }
 
 pub struct Application {
@@ -974,6 +975,7 @@ impl Application {
             ModuleTarget::WebService(id) => {
                 self.service_module("WebСервис", md_model::MdKind::WebService, id)
             }
+            ModuleTarget::Command(n) => n.clone(),
             ModuleTarget::Session => {
                 let r = self.modules.session_module().ok_or_else(|| {
                     internal_error("internal: the configuration has no session module".into())
