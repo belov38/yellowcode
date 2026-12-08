@@ -389,6 +389,7 @@ impl ThinServer {
             ("POST", "/e1cib/additionalAuthSettings") => auth_settings(),
             ("GET", "/e1cib/favorites") => xml(EMPTY_RESPONSE),
             ("POST", "/e1cib/history") if cmd == Some("addHistoryItems") => empty(200),
+            ("POST", "/e1cib/history") if cmd == Some("clearAllHistory") => empty(200),
             ("POST", "/e1cib/logout") => self.logout(live),
             (_, "/e1cib/license/getlast") => not_found(req),
             ("POST", p) if p.starts_with("/e1cib/cmi/command/") => match live {

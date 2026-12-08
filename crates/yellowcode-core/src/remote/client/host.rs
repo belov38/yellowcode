@@ -302,6 +302,9 @@ impl AppHost for ClientHost {
             let t = format!("{name} is not a server method of the form");
             return Err(stop(ex, &t, false));
         };
+        if method.place == MethodPlace::Server {
+            super::form::collection_changes(ex);
+        }
         let planners = match method.place {
             MethodPlace::Server => super::planner::changes(ex, &bridge, k)?,
             MethodPlace::ServerWithoutContext => Vec::new(),
@@ -318,7 +321,12 @@ impl AppHost for ClientHost {
                     let lock = run.view().modified
                         && run.main_reference().is_some_and(|r| !r.is_empty())
                         && !super::form_locked(run);
-                    let locked = if lock { session.form_lock(run) } else { Ok(()) };
+                    let sent = match method.place {
+                        MethodPlace::Server => super::checks_unsent(pending),
+                        MethodPlace::ServerWithoutContext => Ok(()),
+                    };
+                    let locked =
+                        sent.and_then(|()| if lock { session.form_lock(run) } else { Ok(()) });
                     let r = locked.and_then(|()| {
                         session.form_method_call(run, &change, &method, &params, command, true)
                     });
@@ -510,7 +518,7 @@ impl HostObject for ServerModuleValue {
         let r = bridge
             .borrow_mut()
             .session
-            .server_module_call(&self.module.id, &name, &params);
+            .server_module_call_with_messages(&self.module.id, &name, &params);
         let event = |ret: Option<Value>, failed: Option<String>| ClientEvent::Module {
             module: self.module.code.clone(),
             method: name.clone(),
@@ -518,11 +526,16 @@ impl HostObject for ServerModuleValue {
             failed,
         };
         match r {
-            Ok(values) => {
-                bridge
-                    .borrow_mut()
-                    .events
-                    .push(event(values.ret.clone(), None));
+            Ok((values, messages)) => {
+                {
+                    let mut b = bridge.borrow_mut();
+                    b.events.push(event(values.ret.clone(), None));
+                    b.events
+                        .extend(messages.into_iter().map(|m| ClientEvent::Output {
+                            kind: "Сообщить".to_string(),
+                            text: m.text,
+                        }));
+                }
                 if session_reuse
                     && values.raw_ret.is_none()
                     && let Some(d) = host_data(ex)

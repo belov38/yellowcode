@@ -36,7 +36,7 @@ pub use event::EventPlan;
 pub use handlers::{EventHandler, HandlerPlace, ReportHint};
 pub use items::{
     ChoiceParamLink, ClickedPages, Current, CurrentView, FormItem, ItemEvent, ItemProp, ListRow,
-    PropValue, RowCell, TableCurrent, TableView, command_bar_alone, first_input,
+    PropValue, RowCell, TableCurrent, TableView, bar_shows_button, command_bar_alone, first_input,
 };
 pub use layout::FormLayout;
 use state::{FormState, Kind, Place};
@@ -245,6 +245,8 @@ pub struct FormView {
     pub handlers: Vec<EventHandler>,
     pub documents: Vec<crate::session::ReportSheet>,
     pub layout: Option<FormLayout>,
+    pub searches: Vec<(i64, String)>,
+    pub searching: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -536,17 +538,7 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         .and_then(|n| n.text())
         .ok_or_else(|| shape(QUERY, "no fid"))?
         .to_string();
-    let set_title = ws_children(root, "elchs")
-        .flat_map(|e| e.descendants())
-        .filter(|n| {
-            n.is_element()
-                && n.tag_name().namespace() == Some(NS_LF)
-                && n.tag_name().name() == "main"
-        })
-        .flat_map(|m| m.children())
-        .filter(|n| n.is_element() && n.tag_name().name() == "title")
-        .filter_map(|n| n.text().map(str::to_string))
-        .last();
+    let set_title = code_title(root);
     let title_by_code = set_title.is_some();
     let title = set_title.or_else(|| dd_title(root));
     let read_only = ws_children(root, "elchs").any(|e| {
@@ -926,6 +918,13 @@ fn form_value(
         let x = xml::value_element_as("uo:v", &v, Some(&list)).map_err(|e| e.to_string())?;
         return Ok((FormValue::Cell(Cell::Value(v)), x));
     }
+    if let Input::Value(v @ (Value::Structure(_) | Value::Array(_))) = input
+        && implied.is_none()
+        && field.ty.ids.is_empty()
+    {
+        let x = xml::value_element_as("uo:v", v, None).map_err(|e| e.to_string())?;
+        return Ok((FormValue::Cell(Cell::Value(v.clone())), x));
+    }
     let v = field_value(input, field, types)?;
     let x = value_xml(&v, implied.is_none()).map_err(|e| e.to_string())?;
     Ok((FormValue::Cell(Cell::Value(v)), x))
@@ -1187,6 +1186,20 @@ fn pchs_of(
     ))
 }
 
+fn code_title(root: Node) -> Option<String> {
+    ws_children(root, "elchs")
+        .flat_map(|e| e.descendants())
+        .filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace() == Some(NS_LF)
+                && n.tag_name().name() == "main"
+        })
+        .flat_map(|m| m.children())
+        .filter(|n| n.is_element() && n.tag_name().name() == "title")
+        .filter_map(|n| n.text().map(str::to_string))
+        .last()
+}
+
 fn dd_title(root: Node) -> Option<String> {
     ws_children(root, "dd")
         .next()
@@ -1427,6 +1440,64 @@ fn table_changed(n: Node) -> bool {
             "item" => true,
             _ => false,
         })
+}
+
+fn redescribe(run: &mut FormRun, answer: &[u8]) -> Result<Option<Vec<Changed>>, FormError> {
+    let text = xml::value_text(answer);
+    let doc = Document::parse(&text).map_err(|e| shape(CALL, e.to_string()))?;
+    let Some(pdchs) = ws_children(doc.root_element(), "pdchs").next() else {
+        return Ok(None);
+    };
+    let removed = pdchs
+        .descendants()
+        .any(|n| n.is_element() && n.tag_name().name() == "removed");
+    if removed {
+        return Err(refused(
+            "an attribute of the form removed by a server call (pdchs uo:removed)".to_string(),
+        ));
+    }
+    let other = pdchs.children().any(|n| {
+        n.is_element() && (n.tag_name().name() != "changed" || n.attribute("name") != Some("root"))
+    });
+    if other {
+        return Err(refused(
+            "a change of the description by a server call other than of its root".to_string(),
+        ));
+    }
+    let as_response = match (text.find("<request"), text.rfind("</request>")) {
+        (Some(a), Some(b)) if a < b => format!(
+            "{}<response{}</response>{}",
+            &text[..a],
+            &text[a + "<request".len()..b],
+            &text[b + "</request>".len()..]
+        ),
+        _ => {
+            return Err(shape(
+                CALL,
+                "the root of the answer is not request".to_string(),
+            ));
+        }
+    };
+    let added = report::read_added_attributes(as_response.as_bytes(), run.d.attributes.len())
+        .map_err(|e| shape(CALL, e.to_string()))?;
+    run.d.attributes.extend(added);
+    let mut after = state_of(answer, CALL, &[], &run.d, &run.types)?;
+    let mut changed = diff(&run.st.attrs, &after.attrs);
+    for a in after.attrs.iter().skip(run.st.attrs.len()) {
+        if let AttrValue::Cell(y) = &a.value {
+            changed.push(Changed::Value {
+                path: a.attribute.field.display_name().to_string(),
+                old: None,
+                new: FormValue::Cell(y.clone()),
+            });
+        }
+    }
+    after.journal = std::mem::take(&mut run.st.journal);
+    if after.dd.is_none() {
+        after.dd = run.st.dd.take();
+    }
+    run.st = after;
+    Ok(Some(changed))
 }
 
 fn diff(before: &[FormAttr], after: &[FormAttr]) -> Vec<Changed> {
@@ -2097,6 +2168,34 @@ impl FormRun {
         (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("CatalogRef.")).then_some(t)
     }
 
+    pub fn number_field(&self, name: &str) -> bool {
+        target_of(name, &self.st, &self.d).is_ok_and(|(_, _, field)| {
+            crate::object::implied_type(&field.ty, &self.types)
+                .is_some_and(|t| t.ns() == crate::value::NS_XS && t.local() == "decimal")
+        })
+    }
+
+    pub fn enum_ref_type(&self, name: &str) -> Option<crate::value::TypeName> {
+        let field = match target_of(name, &self.st, &self.d) {
+            Ok((_, _, f)) => f,
+            Err(_) => {
+                let (head, field) = name.split_once('.')?;
+                let at = self
+                    .st
+                    .attrs
+                    .iter()
+                    .position(|a| named(&a.attribute.field, head))?;
+                let Kind::Object(id) = &self.st.kinds[at] else {
+                    return None;
+                };
+                let od = self.d.objects.get(id)?;
+                od.fields.iter().find(|f| named(f, field))?
+            }
+        };
+        let t = crate::object::implied_type(&field.ty, &self.types)?;
+        (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("EnumRef.")).then_some(t)
+    }
+
     pub fn catalog_names(&self) -> Vec<String> {
         self.types
             .iter()
@@ -2434,12 +2533,7 @@ impl<R: RandomSource> Session<R> {
     ) -> Result<Opening, SessionError> {
         let ty = value.type_name();
         let local = ty.local();
-        let Some(name) = local.strip_prefix("CatalogRef.") else {
-            return Err(FormError::Refused(format!(
-                "ПоказатьЗначение of a value of the type {local} (not observed)"
-            ))
-            .into());
-        };
+        let (kind, name, level, group) = show_value_kind(local).map_err(FormError::Refused)?;
         let body = format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" \
              xmlns:d1p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -2461,13 +2555,42 @@ impl<R: RandomSource> Session<R> {
         let text = String::from_utf8_lossy(&answer);
         let doc = Document::parse(text.trim_start_matches('\u{feff}'))
             .map_err(|e| SessionError::Protocol(format!("misc/hierarchy: {e}")))?;
-        if doc.root_element().text().map(str::trim) != Some("0") {
+        let got = doc.root_element().text().map(str::trim).unwrap_or_default();
+        if got != level {
             return Err(FormError::Refused(format!(
-                "ПоказатьЗначение of a group of {local} (not observed)"
+                "ПоказатьЗначение of {local} with misc/hierarchy {got} (not observed)"
             ))
             .into());
         }
         let types = self.session_types("the type of the object form")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == kind && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        let id = self.form_of_type(&type_id, 0)?;
+        let req =
+            crate::object::open_request_with(&id, None, None, &show_value_params(value, group))
+                .map_err(|e| SessionError::Protocol(format!("logForm?cmd=query: {e}")))?;
+        self.form_open_request(from, req.as_bytes())
+    }
+
+    pub fn form_open_in_list(
+        &mut self,
+        from: &FormRun,
+        value: &crate::value::Ref,
+    ) -> Result<Opening, SessionError> {
+        let ty = value.type_name();
+        let local = ty.local();
+        let Some(name) = local.strip_prefix("CatalogRef.") else {
+            return Err(FormError::Refused(format!(
+                "ПоказатьВСписке of a value of the type {local} (not observed)"
+            ))
+            .into());
+        };
+        let types = self.session_types("the type of the list form")?;
         let type_id = types
             .iter()
             .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
@@ -2475,15 +2598,12 @@ impl<R: RandomSource> Session<R> {
             .ok_or_else(|| {
                 SessionError::Protocol(format!("no type {local} in the types of the session"))
             })?;
-        let id = self.form_of_type(&type_id, 0)?;
+        let id = self.form_of_type(&type_id, 4)?;
         let req = crate::object::open_request_with(
             &id,
             None,
             None,
-            &[
-                ("Ключ".into(), Value::Ref(value.clone())),
-                ("ЭтоГруппа".into(), Value::Bool(false)),
-            ],
+            &[("ТекущаяСтрока".into(), Value::Ref(value.clone()))],
         )
         .map_err(|e| SessionError::Protocol(format!("logForm?cmd=query: {e}")))?;
         self.form_open_request(from, req.as_bytes())
@@ -2803,13 +2923,29 @@ impl<R: RandomSource> Session<R> {
             required: 6,
             place: MethodPlace::ServerWithoutContext,
         };
+        let version = run
+            .st
+            .attrs
+            .iter()
+            .find(|a| a.main)
+            .and_then(|m| {
+                run.value_of(&format!(
+                    "{}.ВерсияДанных",
+                    m.attribute.field.display_name()
+                ))
+            })
+            .and_then(|v| match v {
+                Value::String(s) if !s.is_empty() => Some(s),
+                _ => None,
+            })
+            .unwrap_or_else(|| "AAAAAQAAAAA=".to_string());
         let params = [
             Value::Bool(true),
             Value::String(run.opened.fid.clone()),
             Value::Bool(false),
             Value::String("obj".into()),
             Value::Ref(r),
-            Value::String("AAAAAQAAAAA=".into()),
+            Value::String(version),
         ];
         let at =
             self.form_method_call(run, &ObjectChange::default(), &method, &params, None, false)?;
@@ -2837,6 +2973,25 @@ impl<R: RandomSource> Session<R> {
         change: &ObjectChange,
         document_mode: Option<&str>,
     ) -> Result<usize, SessionError> {
+        self.write_call(run, change, document_mode, false)
+    }
+
+    pub fn form_write_close_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+        document_mode: Option<&str>,
+    ) -> Result<usize, SessionError> {
+        self.write_call(run, change, document_mode, true)
+    }
+
+    fn write_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+        document_mode: Option<&str>,
+        flag: bool,
+    ) -> Result<usize, SessionError> {
         if let Some(m) = document_mode
             && !matches!(m, "Write" | "Posting" | "UndoPosting")
         {
@@ -2860,9 +3015,9 @@ impl<R: RandomSource> Session<R> {
         } else {
             shown.push(Value::Structure(mode));
         }
-        shown.push(Value::Bool(false));
+        shown.push(Value::Bool(flag));
         shown.push(Value::String(String::new()));
-        let raw = crate::write::params_xml(document_mode);
+        let raw = crate::write::params_flag_xml(document_mode, flag);
         self.call_with(run, change, &method, &shown, Some(&raw), None, false)
     }
 
@@ -3012,14 +3167,27 @@ impl<R: RandomSource> Session<R> {
             Ok(b) => b,
             Err(e) => return CallOutcome::Unknown(e.to_string()),
         };
+        let redescribed = if method.place == MethodPlace::Server
+            && matches!(read_answer(resp.status, &decoded), Ok(Answer::Done { .. }))
+        {
+            match redescribe(run, &decoded) {
+                Ok(r) => r,
+                Err(e) => return CallOutcome::Unknown(e.to_string()),
+            }
+        } else {
+            None
+        };
         let (d, types) = (&run.d, &run.types);
         match read_answer(resp.status, &decoded) {
             Err(e) => CallOutcome::Unknown(e.to_string()),
             Ok(Answer::Done { ret }) => {
                 *returned = returned_params(&decoded);
-                let changed = match changes_of(&decoded, &run.st.attrs, d.data.as_ref(), types) {
-                    Ok(c) => c,
-                    Err(e) => return CallOutcome::Unknown(e.to_string()),
+                let changed = match redescribed {
+                    Some(c) => c,
+                    None => match changes_of(&decoded, &run.st.attrs, d.data.as_ref(), types) {
+                        Ok(c) => c,
+                        Err(e) => return CallOutcome::Unknown(e.to_string()),
+                    },
                 };
                 if changed.iter().any(|c| matches!(c, Changed::Sheet { .. })) {
                     run.sheet_answers.push(decoded.clone());
@@ -3039,6 +3207,13 @@ impl<R: RandomSource> Session<R> {
                         run.current_mut().item = Some(group);
                     }
                     run.answer_items(&text, warnings);
+                    if let Some(t) = Document::parse(&text)
+                        .ok()
+                        .and_then(|d| code_title(d.root_element()))
+                    {
+                        run.view.title = Some(t);
+                        run.view.title_by_code = true;
+                    }
                     if !run.view.title_by_code
                         && !run.opened.own_title
                         && let Some(t) = Document::parse(&text)
@@ -3167,4 +3342,26 @@ fn check_reference(r: &Ref, main: &FormAttr) -> Result<(), SessionError> {
         .into()),
         None => Ok(()),
     }
+}
+
+fn show_value_kind(
+    local: &str,
+) -> Result<(crate::metadata::MdKind, &str, &'static str, bool), String> {
+    if let Some(n) = local.strip_prefix("CatalogRef.") {
+        return Ok((crate::metadata::MdKind::Catalog, n, "0", true));
+    }
+    if let Some(n) = local.strip_prefix("DocumentRef.") {
+        return Ok((crate::metadata::MdKind::Document, n, "2", false));
+    }
+    Err(format!(
+        "ПоказатьЗначение of a value of the type {local} (not observed)"
+    ))
+}
+
+fn show_value_params(value: &crate::value::Ref, group: bool) -> Vec<(String, Value)> {
+    let mut out = vec![("Ключ".to_string(), Value::Ref(value.clone()))];
+    if group {
+        out.push(("ЭтоГруппа".into(), Value::Bool(false)));
+    }
+    out
 }

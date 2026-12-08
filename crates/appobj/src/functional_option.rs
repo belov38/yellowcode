@@ -397,6 +397,59 @@ fn is_boolean(app: &Application, constant: ObjId) -> bool {
         .is_some_and(|field| field.types.single() == Some(&TypeAtom::Bool))
 }
 
+pub(crate) fn unchecked_fields(
+    app: &Application,
+    ex: &mut Execution,
+    obj: ObjId,
+    fields: &[usize],
+) -> CallResult<Vec<usize>> {
+    let model = app.model();
+    let def = model.obj(obj);
+    let Some(md) = model.config.object(def.md) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{}.{}.Attribute.", md.kind.as_str(), md.name);
+    let mut out = Vec::new();
+    for &i in fields {
+        let Some(f) = def.fields.get(i).filter(|f| f.std.is_none()) else {
+            continue;
+        };
+        let covering: Vec<&MdObject> = model
+            .config
+            .of_kind(MdKind::FunctionalOption)
+            .filter(|o| match o.prop("Content") {
+                Some(MdValue::RefList(r)) => r.iter().any(|x| match (x.id, f.md) {
+                    (Some(id), Some(m)) => id == m,
+                    _ => x
+                        .name
+                        .strip_prefix(&prefix)
+                        .is_some_and(|a| fold_name(a) == fold_name(&f.name)),
+                }),
+                _ => false,
+            })
+            .collect();
+        if covering.is_empty() {
+            continue;
+        }
+        let mut all_off = true;
+        for o in covering {
+            if constant_of(app, o).is_none() {
+                all_off = false;
+                break;
+            }
+            let v = functional_option(app, ex, &mut [Arg::Val(Value::from(o.name.as_str()))])?;
+            if !matches!(v, Value::Bool(false)) {
+                all_off = false;
+                break;
+            }
+        }
+        if all_off {
+            out.push(i);
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
     let app = app.clone();
     reg.global_fn(

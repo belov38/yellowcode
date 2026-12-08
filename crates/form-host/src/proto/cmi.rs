@@ -10,88 +10,176 @@ const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
 const NS_CMI: &str = "http://v8.1c.ru/8.2/managed-application/cmi";
 const HANDLER: &str = "ОбработкаКоманды";
 
-struct Found<'a> {
-    object: &'a MdObject,
-    kind: ObjKind,
-    command: &'a Child,
+enum Found<'a> {
+    Object {
+        object: &'a MdObject,
+        kind: ObjKind,
+        command: &'a Child,
+    },
+    Common(&'a MdObject),
 }
 
-impl Found<'_> {
+impl<'a> Found<'a> {
+    fn raw_id(&self) -> String {
+        match self {
+            Found::Object { command, .. } => command.id.to_string(),
+            Found::Common(o) => o.id.to_string(),
+        }
+    }
     fn id(&self) -> String {
-        format!("0:{}", self.command.id)
+        format!("0:{}", self.raw_id())
     }
     fn name(&self, lang: Lang) -> String {
-        let word = match lang {
-            Lang::Ru => "Команда",
-            Lang::En => "Command",
+        match self {
+            Found::Object {
+                object,
+                kind,
+                command,
+            } => {
+                let word = match lang {
+                    Lang::Ru => "Команда",
+                    Lang::En => "Command",
+                };
+                format!(
+                    "{}.{}.{word}.{}",
+                    kind.name(lang),
+                    object.name,
+                    command.name
+                )
+            }
+            Found::Common(o) => {
+                let word = match lang {
+                    Lang::Ru => "ОбщаяКоманда",
+                    Lang::En => "CommonCommand",
+                };
+                format!("{word}.{}", o.name)
+            }
+        }
+    }
+    fn md_name(&self) -> &'a str {
+        match self {
+            Found::Object { object, .. } => &object.name,
+            Found::Common(o) => &o.name,
+        }
+    }
+    fn short_name(&self) -> &'a str {
+        match self {
+            Found::Object { command, .. } => &command.name,
+            Found::Common(o) => &o.name,
+        }
+    }
+    fn synonym(&self) -> String {
+        let (syn, fallback) = match self {
+            Found::Object { command, .. } => (&command.synonym, &command.name),
+            Found::Common(o) => (&o.synonym, &o.name),
         };
-        format!(
-            "{}.{}.{word}.{}",
-            self.kind.name(lang),
-            self.object.name,
-            self.command.name
-        )
+        syn.0
+            .iter()
+            .find(|(l, _)| l == "ru")
+            .or_else(|| syn.0.first())
+            .map(|(_, t)| t.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| fallback.clone())
+    }
+    fn prop(&self, name: &str) -> Option<&'a Value> {
+        match self {
+            Found::Object { command, .. } => command.prop(name),
+            Found::Common(o) => o.prop(name),
+        }
+    }
+    fn text_prop(&self, name: &str) -> Option<String> {
+        match self.prop(name)? {
+            Value::Text(t) => Some(t.clone()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        }
+    }
+    fn parameter_types(&self) -> Vec<String> {
+        match self.prop("CommandParameterType") {
+            Some(Value::Type(t)) => t
+                .types
+                .iter()
+                .filter_map(|r| r.name.legacy_qname())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn module(&self) -> Option<&'a md_model::Module> {
+        match self {
+            Found::Object { command, .. } => command
+                .module
+                .as_ref()
+                .filter(|m| m.kind == ModuleKind::CommandModule || m.kind == ModuleKind::Module),
+            Found::Common(o) => o
+                .modules
+                .iter()
+                .find(|m| m.kind == ModuleKind::CommandModule || m.kind == ModuleKind::Module),
+        }
     }
     fn module_text(&self) -> Option<String> {
-        let m = self.command.module.as_ref()?;
-        (m.kind == ModuleKind::CommandModule || m.kind == ModuleKind::Module)
-            .then(|| m.text().into_owned())
+        self.module().map(|m| m.text().into_owned())
     }
 }
 
 fn commands(cfg: &Configuration) -> impl Iterator<Item = Found<'_>> {
-    cfg.objects.iter().flat_map(|o| {
+    let object_cmds = cfg.objects.iter().flat_map(|o| {
         let kind = ObjKind::of_md(o.kind);
         o.children
             .iter()
             .filter(|c| c.tag == ChildTag::Command)
             .filter_map(move |c| {
-                kind.map(|kind| Found {
+                kind.map(|kind| Found::Object {
                     object: o,
                     kind,
                     command: c,
                 })
             })
-    })
+    });
+    let common_cmds = cfg
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::CommonCommand)
+        .map(Found::Common);
+    object_cmds.chain(common_cmds)
 }
 
 fn by_link<'a>(cfg: &'a Configuration, link: &str) -> Option<Found<'a>> {
     let name = link.strip_prefix("e1cib/command/")?;
     let parts: Vec<&str> = name.split('.').collect();
-    let [class, object, word, command] = parts.as_slice() else {
-        return None;
-    };
-    if !word.eq_ignore_ascii_case("Команда") && !word.eq_ignore_ascii_case("Command") {
-        return None;
-    }
-    let kind = ObjKind::from_word(class).or_else(|| ObjKind::from_en(class))?;
     let low = |s: &str| s.to_lowercase();
-    commands(cfg).find(|f| {
-        f.kind == kind && low(&f.object.name) == low(object) && low(&f.command.name) == low(command)
-    })
+    match parts.as_slice() {
+        [class, command]
+            if class.eq_ignore_ascii_case("ОбщаяКоманда")
+                || class.eq_ignore_ascii_case("CommonCommand") =>
+        {
+            let want = low(command);
+            cfg.objects
+                .iter()
+                .find(|o| o.kind == MdKind::CommonCommand && low(&o.name) == want)
+                .map(Found::Common)
+        }
+        [class, object, word, command] => {
+            if !word.eq_ignore_ascii_case("Команда") && !word.eq_ignore_ascii_case("Command")
+            {
+                return None;
+            }
+            let kind = ObjKind::from_word(class).or_else(|| ObjKind::from_en(class))?;
+            commands(cfg).find(|f| match f {
+                Found::Object {
+                    object: o,
+                    kind: k,
+                    command: c,
+                } => *k == kind && low(&o.name) == low(object) && low(&c.name) == low(command),
+                Found::Common(_) => false,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn by_id<'a>(cfg: &'a Configuration, id: &str) -> Option<Found<'a>> {
     let id = id.to_lowercase();
     commands(cfg).find(|f| f.id() == id)
-}
-
-fn synonym(c: &Child) -> String {
-    c.synonym
-        .0
-        .iter()
-        .find(|(l, _)| l == "ru")
-        .or_else(|| c.synonym.0.first())
-        .map(|(_, t)| t.clone())
-        .unwrap_or_else(|| c.name.clone())
-}
-
-fn text_prop(c: &Child, name: &str) -> Option<String> {
-    match c.prop(name)? {
-        Value::Text(t) => Some(t.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
 }
 
 pub fn command_module(cfg: &Configuration, id: &str) -> Option<(String, String)> {
@@ -113,26 +201,15 @@ xmlns:xsi=\"{NS_XSI}\" id=\"{}\" nameInt=\"",
     out.push_str("\" nameRus=\"");
     escape(&f.name(Lang::Ru), &mut out);
     out.push_str("\" md=\"");
-    escape(&f.object.name, &mut out);
+    escape(f.md_name(), &mut out);
     out.push_str("\" url=\"");
     escape(&format!("e1cib/command/{}", f.name(Lang::Ru)), &mut out);
     out.push_str(&format!("\"><text xmlns=\"{NS_CMI}\">"));
-    escape(&synonym(f.command), &mut out);
+    escape(&f.synonym(), &mut out);
     out.push_str("</text>");
-    param(&parameter_types(f.command), &mut out);
+    param(&f.parameter_types(), &mut out);
     out.push_str("</response>");
     Some(out)
-}
-
-fn parameter_types(c: &Child) -> Vec<String> {
-    match c.prop("CommandParameterType") {
-        Some(Value::Type(t)) => t
-            .types
-            .iter()
-            .filter_map(|r| r.name.legacy_qname())
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 fn param(types: &[String], out: &mut String) {
@@ -292,20 +369,22 @@ pub fn handler_body(cfg: &Configuration, id: &str) -> Result<Option<String>, Str
     let Some(f) = by_id(cfg, id) else {
         return Ok(None);
     };
-    let Some(module) = f.command.module.as_ref() else {
+    let Some(module) = f.module() else {
         return Ok(None);
     };
-    let Some(text) = f.module_text() else {
-        return Ok(None);
-    };
+    let text = module.text();
     let client = form_module_part(&text, "3");
     if !client.to_lowercase().contains(&HANDLER.to_lowercase()) {
         return Ok(None);
     }
-    let category = group_category(cfg, f.command)?;
+    let category = group_category(cfg, &f)?;
     let methods = server_methods(&text).map_err(|e| format!("{}: {e}", f.name(Lang::Ru)))?;
-    let usage = text_prop(f.command, "ParameterUseMode").unwrap_or_else(|| "Single".into());
-    let modifies = text_prop(f.command, "ModifiesData").unwrap_or_else(|| "false".into());
+    let usage = f
+        .text_prop("ParameterUseMode")
+        .unwrap_or_else(|| "Single".into());
+    let modifies = f
+        .text_prop("ModifiesData")
+        .unwrap_or_else(|| "false".into());
     let mut out = String::from(PROLOG);
     out.push_str(&format!(
         "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
@@ -313,12 +392,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" s
 defGroupCat=\"{category}\"><cmi:moduleInfo moduleId=\""
     ));
     escape(
-        &module_id(
-            &f.command.id.to_string(),
-            PROP_COMMAND_MODULE,
-            Some("3"),
-            &module.source,
-        ),
+        &module_id(&f.raw_id(), PROP_COMMAND_MODULE, Some("3"), &module.source),
         &mut out,
     );
     out.push_str("\" moduleName=\"");
@@ -356,8 +430,8 @@ defGroupCat=\"{category}\"><cmi:moduleInfo moduleId=\""
     Ok(Some(out))
 }
 
-fn group_category(cfg: &Configuration, c: &Child) -> Result<&'static str, String> {
-    let group = match c.prop("Group") {
+fn group_category(cfg: &Configuration, f: &Found<'_>) -> Result<&'static str, String> {
+    let group = match f.prop("Group") {
         Some(Value::Text(t)) => t.clone(),
         _ => String::new(),
     };
@@ -375,7 +449,7 @@ fn group_category(cfg: &Configuration, c: &Child) -> Result<&'static str, String
             .ok_or_else(|| {
                 format!(
                     "the group {group} of the command {} has no category",
-                    c.name
+                    f.short_name()
                 )
             })?,
         None => group.clone(),
@@ -392,7 +466,7 @@ fn group_category(cfg: &Configuration, c: &Child) -> Result<&'static str, String
     }
     Err(format!(
         "the group {group:?} of the command {} (not observed)",
-        c.name
+        f.short_name()
     ))
 }
 
@@ -435,6 +509,7 @@ pub fn server_methods(text: &str) -> Result<Vec<ServerMethod>, String> {
         let server = match directives.as_slice() {
             [d] if d == "наклиенте" || d == "atclient" => false,
             [d] if d == "насервере" || d == "atserver" => true,
+            [] => true,
             _ => {
                 return Err(format!(
                     "the method {} with the directives {directives:?} (not observed)",

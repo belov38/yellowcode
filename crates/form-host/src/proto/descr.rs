@@ -28,6 +28,7 @@ const RECORD_KEY: &str = "60ea359f-3a6e-48bb-8e71-d2a457572918";
 const FILTER_ITEM: &str = "49010936-bd5c-494c-b1e0-b2d01c5424f1";
 const SOURCE_RECORD_KEY_ID: &str = "0:bb84ad53-8e32-47c9-a4b1-b979acdc342b";
 pub(crate) const RECORD_SET_LINE: &str = "-4";
+const RECORD_MANAGER_KEY_ID: &str = "0:2dfd32bb-e9f9-4e53-b764-b686238c571d";
 const SECTION_LINE: &str = "-2";
 
 #[derive(Default)]
@@ -847,6 +848,68 @@ fn object_of<'a>(cfg: &'a Configuration, qname: &str) -> Option<&'a MdObject> {
         .find(|o| o.kind == kind && o.name == name)
 }
 
+pub(crate) fn record_manager_of<'a>(cfg: &'a Configuration, qname: &str) -> Option<&'a MdObject> {
+    let name = qname.strip_prefix("cfg:InformationRegisterRecordManager.")?;
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == MdKind::InformationRegister && o.name == name)
+}
+
+fn record_structure(
+    cfg: &Configuration,
+    o: &MdObject,
+    path: &str,
+    d: &mut Descr,
+) -> Result<(), DescrError> {
+    if text_prop(o, "WriteMode").is_some_and(|m| m != "Independent") {
+        return Err(DescrError::Unobserved(format!(
+            "a record manager of the information register {} written by a recorder",
+            o.name
+        )));
+    }
+    let mut fields = Vec::new();
+    match text_prop(o, "InformationRegisterPeriodicity") {
+        None | Some("Nonperiodical") => {}
+        Some(p) => {
+            let mut ty = FieldType::of(&[DATE]);
+            ty.date = Some(if p == "Second" {
+                DateFractions::DateTime
+            } else {
+                DateFractions::Date
+            });
+            fields.push(std_field("-2", "Period", "Период", false, ty));
+        }
+    }
+    for tag in [ChildTag::Dimension, ChildTag::Resource, ChildTag::Attribute] {
+        for c in o.children.iter().filter(|c| c.tag == tag) {
+            let t = c.type_desc().ok_or_else(|| {
+                DescrError::Unobserved(format!("field {} without a type", c.name))
+            })?;
+            fields.push(Field {
+                id: format!("0:{}", c.id),
+                name: Some(c.name.clone()),
+                name_ru: None,
+                read_only: false,
+                ty: FieldKind::Value(type_of(cfg, t)?),
+            });
+        }
+    }
+    let key = type_id(cfg, &format!("InformationRegisterRecordKey.{}", o.name))
+        .ok_or_else(|| DescrError::Unobserved(format!("the record key type of {}", o.name)))?;
+    fields.push(std_field(
+        RECORD_MANAGER_KEY_ID,
+        "SourceRecordKey",
+        "ИсходныйКлючЗаписи",
+        true,
+        FieldType::of(&[key.as_str()]),
+    ));
+    d.structures.push(Structure {
+        name: path.to_string(),
+        fields,
+    });
+    Ok(())
+}
+
 pub fn describe(cfg: &Configuration, form_id: &str, editable: bool) -> Result<String, DescrError> {
     Ok(render(&descr_of(cfg, form_id)?, editable))
 }
@@ -1072,6 +1135,11 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 }
                 FieldKind::Object(path)
             }
+            [t] if record_manager_of(cfg, t).is_some() => {
+                let o = record_manager_of(cfg, t).ok_or(DescrError::UnknownForm)?;
+                record_structure(cfg, o, &path, &mut d)?;
+                FieldKind::Object(path)
+            }
             [t] if t == "cfg:ConstantsSet" => {
                 let used = crate::consts::used(&desc.items, &a.name);
                 let mut fields = Vec::new();
@@ -1172,6 +1240,21 @@ fn column_ids(text: &str) -> std::collections::HashMap<String, Vec<(String, i64)
 pub(crate) fn form_desc(cfg: &Configuration, id: brace::Guid) -> Option<form_model::FormDesc> {
     let text = form_xml_text(cfg, id)?;
     form_model::parse_form_xml(&text).ok()
+}
+
+pub(crate) fn generated_form_text(cfg: &Configuration, name: &str) -> Option<String> {
+    let mut parts = name.split('.');
+    let (word, object, role) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let kind = appobj::model::ObjKind::from_word(word)?.md_kind();
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == object)?;
+    let g = super::generated::of_role(o, role)?;
+    super::generated::form_xml(&g).ok()
 }
 
 pub(crate) fn form_xml_text(cfg: &Configuration, id: brace::Guid) -> Option<String> {

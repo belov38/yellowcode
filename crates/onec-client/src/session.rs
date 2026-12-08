@@ -720,6 +720,17 @@ impl<R: RandomSource> Session<R> {
         body: &[u8],
         call: bool,
     ) -> Result<Vec<u8>, SessionError> {
+        self.call_sent_flagged(name, path, body, call)
+            .map(|(b, _)| b)
+    }
+
+    fn call_sent_flagged(
+        &mut self,
+        name: &'static str,
+        path: &str,
+        body: &[u8],
+        call: bool,
+    ) -> Result<(Vec<u8>, bool), SessionError> {
         let sent = |e: SessionError| match e {
             e @ SessionError::Native(crate::native::NativeError::Retry(_)) => e,
             SessionError::Transport(TransportError::NotSent(cause)) => {
@@ -752,7 +763,8 @@ impl<R: RandomSource> Session<R> {
                 causes: xml::exception_causes(&decoded),
             });
         }
-        Ok(decoded)
+        let messages = resp.header("vrs-messages") == Some("1");
+        Ok((decoded, messages))
     }
 
     fn accepted(
@@ -1096,6 +1108,24 @@ impl<R: RandomSource> Session<R> {
         Ok(Presentations::new(items, unrecognized))
     }
 
+    pub fn trdata(&mut self, path: &str, r: &Ref) -> Result<Option<Value>, SessionError> {
+        if r.is_empty() {
+            return Ok(None);
+        }
+        let ids = refs::type_ids(&self.session_types("references")?)?;
+        let Some(clsid) = ids.get(r.type_name()) else {
+            return Ok(None);
+        };
+        let req = body::zstd_compress(&crate::trdata::build_request(path, *clsid, r.uuid()));
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step("trdata", "POST", "/e1cib/misc/trdata", &h, &req, &[200])?;
+        let mut unrecognized = Vec::new();
+        Ok(Some(crate::trdata::parse_answer(
+            &Self::decoded(&resp)?,
+            &mut unrecognized,
+        )?))
+    }
+
     pub fn fragment(
         &mut self,
         ask: &crate::formcall::FragmentAsk,
@@ -1169,6 +1199,48 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         Ok(texts)
     }
 
+    pub fn enum_search(
+        &mut self,
+        ty: &crate::value::TypeName,
+        text: &str,
+    ) -> Result<Vec<EnumRef>, SessionError> {
+        let types = self.session_types("the search of an enum")?;
+        let index = enums::enum_index(&types);
+        let [md] = index.get(ty).map(Vec::as_slice).unwrap_or_default() else {
+            return Err(SessionError::Protocol(format!(
+                "queryEnumSearchResult: the enum {ty} is not in types once"
+            )));
+        };
+        let t = enums::enum_type(md)?;
+        let req = body::zstd_compress(&enums::search_request(t.clsid, text));
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step(
+            "queryEnumSearchResult",
+            "POST",
+            "/e1cib/logForm?cmd=queryEnumSearchResult",
+            &h,
+            &req,
+            &[200],
+        )?;
+        let result = enums::parse_search_answer(&Self::decoded(&resp)?)?;
+        if result != "standardListAlways" {
+            return Err(SessionError::Protocol(format!(
+                "queryEnumSearchResult: the answer {result:?} was not observed"
+            )));
+        }
+        let texts = self.enum_texts(&t)?;
+        let typed = text.to_lowercase();
+        t.names
+            .iter()
+            .zip(texts)
+            .filter(|(_, shown)| shown.to_lowercase().starts_with(&typed))
+            .map(|(name, _)| {
+                EnumRef::new(ty.clone(), name)
+                    .map_err(|e| SessionError::Protocol(format!("queryEnumSearchResult: {e}")))
+            })
+            .collect()
+    }
+
     pub fn enum_presentations(
         &mut self,
         enums: &[EnumRef],
@@ -1236,18 +1308,44 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         method: &str,
         params: &[Value],
     ) -> Result<CallValues, SessionError> {
+        self.server_module_call_flagged(id, method, params)
+            .map(|(v, _)| v)
+    }
+
+    pub fn server_module_call_with_messages(
+        &mut self,
+        id: &ModuleId,
+        method: &str,
+        params: &[Value],
+    ) -> Result<(CallValues, Vec<crate::write::UserMessage>), SessionError> {
+        let (values, left) = self.server_module_call_flagged(id, method, params)?;
+        let messages = if left {
+            self.user_messages().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok((values, messages))
+    }
+
+    fn server_module_call_flagged(
+        &mut self,
+        id: &ModuleId,
+        method: &str,
+        params: &[Value],
+    ) -> Result<(CallValues, bool), SessionError> {
         let qid = percent_encode(id.as_str());
         let call_body = body::zstd_compress(&xml::build_call_request(method, params)?);
-        let answer = self.call_sent(
+        let (answer, left) = self.call_sent_flagged(
             "modules/call",
             &format!("/e1cib/modules/call?id={qid}"),
             &call_body,
             true,
         )?;
-        xml::parse_call_answer(&answer).map_err(|e| SessionError::Sent {
+        let values = xml::parse_call_answer(&answer).map_err(|e| SessionError::Sent {
             step: "modules/call",
             error: e.to_string(),
-        })
+        })?;
+        Ok((values, left))
     }
 
     pub(crate) fn config_version(&self) -> Result<String, SessionError> {
@@ -1257,6 +1355,20 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             .config
             .clone()
             .ok_or_else(|| SessionError::Protocol("login response had no config".into()))
+    }
+
+    pub fn clear_history(&mut self) -> Result<(), SessionError> {
+        let body = crate::body::zstd_compress(clear_history_body().as_bytes());
+        let h = self.headers("application/xml", true, true);
+        self.step(
+            "history",
+            "POST",
+            "/e1cib/history?cmd=clearAllHistory",
+            &h,
+            &body,
+            &[200],
+        )?;
+        Ok(())
     }
 
     fn about(&mut self) -> Result<Vec<u8>, SessionError> {
@@ -2985,4 +3097,8 @@ pub fn writable(
         })
         .map(|(i, _)| i)
         .collect()
+}
+
+fn clear_history_body() -> &'static str {
+    "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 }

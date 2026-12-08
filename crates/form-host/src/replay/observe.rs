@@ -276,9 +276,20 @@ fn table_of<'a>(cx: &Cx<'a>, it: &FormItem) -> Option<(&'a FormItem, Option<&'a 
         if p.tag == "table" {
             return Some((p, cx.desc.and_then(|d| d.find(&p.name))));
         }
+        if let Some(t) = free_search_control_table(p, cx.items) {
+            return Some((t, cx.desc.and_then(|d| d.find(&t.name))));
+        }
         cur = p.parent;
     }
     None
+}
+
+fn free_search_control_table<'a>(p: &FormItem, items: &'a [FormItem]) -> Option<&'a FormItem> {
+    if p.tag != "addition" || p.kind.as_deref() != Some("SearchControl") {
+        return None;
+    }
+    let table = p.source?;
+    items.iter().find(|x| x.id == table && x.tag == "table")
 }
 
 fn dynamic_list(cx: &Cx<'_>, table: Option<&Item>) -> bool {
@@ -404,6 +415,38 @@ const FIND: &str = "c0519548-2a9a-44de-a25e-faf01e089d4d";
 
 const SEARCH_HISTORY: &str = "d96b0c03-b209-4d01-a3fc-17a14f873b64";
 
+fn table_above(cx: &Cx<'_>, it: &FormItem) -> Option<i64> {
+    let mut cur = it.parent;
+    loop {
+        let p = cx.items.iter().find(|x| Some(x.id) == cur)?;
+        if p.tag == "table" {
+            return Some(p.id);
+        }
+        cur = p.parent;
+    }
+}
+
+fn searching_status(cx: &Cx<'_>, it: &FormItem) -> bool {
+    it.tag == "viewStatusRepresentationRef"
+        && table_above(cx, it).is_some_and(|t| cx.view.searching.contains(&t))
+}
+
+fn search_history_title<'a>(cx: &Cx<'a>, it: &FormItem) -> Option<&'a str> {
+    if !it
+        .command
+        .as_deref()
+        .is_some_and(|c| c.ends_with(SEARCH_HISTORY))
+    {
+        return None;
+    }
+    let table = table_above(cx, it)?;
+    cx.view
+        .searches
+        .iter()
+        .find(|(t, _)| *t == table)
+        .map(|(_, s)| s.as_str())
+}
+
 fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
     if it.tag != "button" || !(in_context_menu(it, cx.items) || in_search_control(it, cx.items)) {
         return None;
@@ -472,7 +515,7 @@ fn in_context_menu(it: &FormItem, items: &[FormItem]) -> bool {
 fn in_search_control(it: &FormItem, items: &[FormItem]) -> bool {
     let mut cur = it.parent;
     while let Some(p) = cur.and_then(|id| items.iter().find(|x| x.id == id)) {
-        if p.tag == "searchControlRef" {
+        if p.tag == "searchControlRef" || free_search_control_table(p, items).is_some() {
             return true;
         }
         if p.tag != "group" || !p.predefined {
@@ -670,7 +713,12 @@ fn column_title(desc: &FormDesc, path: &str) -> Option<String> {
     let (attr, column) = path.split_once('.')?;
     let a = desc.attributes.iter().find(|a| a.name == attr && !a.main)?;
     let c = a.columns.iter().find(|c| c.name == column)?;
-    c.title.as_ref().and_then(|t| t.any()).map(str::to_string)
+    Some(
+        c.title
+            .as_ref()
+            .and_then(|t| t.any())
+            .map_or_else(|| c.name.clone(), str::to_string),
+    )
 }
 
 fn record_field_synonym(
@@ -757,6 +805,15 @@ fn default_title(
                 .or_else(|| form_command_title(cmd))
                 .unwrap_or_else(|| name.to_string())
         }
+        ItemKind::Table => item
+            .props
+            .data_path
+            .as_deref()
+            .filter(|_| item.props.title_location == Some(form_model::TitleLocation::Top))
+            .filter(|p| !p.contains('.'))
+            .and_then(|p| desc.attributes.iter().find(|a| a.name == p))
+            .and_then(|a| a.title.as_ref().and_then(|t| t.any()))
+            .map_or_else(|| name.to_string(), str::to_string),
         _ => name.to_string(),
     }
 }
@@ -807,6 +864,7 @@ fn item_command_title(cmd: &str) -> Option<String> {
             "Forward" => "Вперёд",
             "Delete" => "Удалить",
             "Refresh" => "Обновить",
+            "OutputList" => "Вывести список...",
             _ => return None,
         }
         .to_string(),
@@ -933,6 +991,18 @@ fn list_refs(raw: &str) -> Option<Vec<onec_client::Ref>> {
             onec_client::object::parse_ref(&format!("{ty}({})", value.text()?)).ok()
         })
         .collect()
+}
+
+fn list_string_presentation(v: &AttrValue) -> Option<String> {
+    let AttrValue::Cell(onec_client::Cell::Value(Value::ValueList(list))) = v else {
+        return None;
+    };
+    match list.items() {
+        [item] if matches!(item.value, Value::String(_)) && !item.presentation.is_empty() => {
+            Some(item.presentation.clone())
+        }
+        _ => None,
+    }
 }
 
 fn path_value<'v>(view: &'v FormView, path: &str) -> Option<&'v Value> {
@@ -1107,6 +1177,9 @@ fn list_text(p: &Presenter<'_>, view: &FormView, path: &str) -> Option<String> {
             .as_deref()
             .is_some_and(|n| crate::names::same(n, path))
     })?;
+    if let Some(t) = list_string_presentation(&a.value) {
+        return Some(t);
+    }
     match list_refs(raw_value(&a.value)?)?.as_slice() {
         [] => Some(String::new()),
         [one] => value_text(p, &Value::Ref(one.clone())),
@@ -1468,7 +1541,7 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         .current
         .as_ref()
         .and_then(|c| c.tables.iter().find(|t| t.table == table.name))
-        .filter(|t| t.row.is_some() && !t.cells.is_empty())
+        .filter(|t| !t.cells.is_empty())
     else {
         return J::Null;
     };
@@ -1645,7 +1718,23 @@ fn editor_text(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
         Some((_, _, Some(typed))) => return Some(typed.clone()),
         Some((_, column, None)) => column.clone(),
         None if tv.row.is_some() && !dynamic_list(cx, table_item) => {
-            let current = tv.column.clone()?;
+            let current = match tv.column.clone() {
+                Some(c) => c,
+                None => {
+                    let columns = || {
+                        cx.items.iter().filter(|i| {
+                            i.tag == "field"
+                                && i.visible
+                                && table_of(cx, i).is_some_and(|(t, _)| t.id == table.id)
+                        })
+                    };
+                    columns()
+                        .find(|i| i.default_item)
+                        .or_else(|| columns().next())?
+                        .name
+                        .clone()
+                }
+            };
             let col = cx.items.iter().find(|i| i.name == current)?;
             if col.kind.as_deref() != Some("CheckBoxField") {
                 return None;
@@ -1754,15 +1843,7 @@ fn enabled(cx: &Cx<'_>, it: &FormItem, d: Option<&Item>) -> bool {
 }
 
 fn shows_button(cx: &Cx<'_>, bar: &FormItem) -> bool {
-    cx.items.iter().any(|c| {
-        c.parent == Some(bar.id)
-            && c.visible
-            && match c.tag.as_str() {
-                "button" => true,
-                "group" => c.kind.as_deref() == Some("Popup") || shows_button(cx, c),
-                _ => false,
-            }
-    })
+    onec_client::bar_shows_button(cx.items, bar)
 }
 
 fn generated_group(cx: &Cx<'_>, it: &FormItem) -> bool {
@@ -1914,7 +1995,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         children.sort_by_key(|i| !table_part(i));
     }
     for it in children {
-        if !listed(it, cx.items) {
+        if !listed(it, cx.items) && search_history_title(cx, it).is_none() {
             continue;
         }
         let Some((t, kind)) = kind_of(it) else {
@@ -1969,11 +2050,24 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             || veiled
             || hidden_page(cx, it);
         let seen_string = it.tag == "searchStringRepresentationRef" && search_string_seen(cx, it);
+        let bar_off = d_item.is_some_and(|d| matches!(d.kind, ItemKind::CommandBar))
+            && !enabled(cx, it, d_item);
         let title = match &it.title {
+            None if bar_off => String::new(),
             _ if it.tag == "searchControlRef" => search_control_title(cx, it),
+            _ if search_history_title(cx, it).is_some() => {
+                search_history_title(cx, it).unwrap_or_default().to_string()
+            }
             _ if seen_string => it.name.clone(),
             _ if it.tag == "searchStringRepresentationRef" => String::new(),
             _ if off_layout || under_search || user_hidden(d_item) => String::new(),
+            _ if in_table
+                && it.tag == "field"
+                && d_item.is_some_and(|d| d.props.title.is_none())
+                && user_hidden_column(cx, it) =>
+            {
+                String::new()
+            }
             Some(t) if it.title_formatted => formatted_text(t),
             Some(t) => t.clone(),
             None if platform_common_command(cx, it, d_item) => String::new(),
@@ -2004,14 +2098,15 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         o.insert("kind".into(), json!(kind));
         o.insert(
             "visible".into(),
-            json!(!off && !folded && !veiled && it.visible && shown_page(cx, it)),
+            json!(!off && !folded && !veiled && !bar_off && it.visible && shown_page(cx, it)),
         );
+        let available = !off && !hidden && !in_hidden && enabled(cx, it, d_item);
         o.insert(
             "enabled".into(),
-            if seen_string {
+            if seen_string || searching_status(cx, it) {
                 J::Null
             } else {
-                json!(!off && !hidden && !in_hidden && enabled(cx, it, d_item))
+                json!(available)
             },
         );
         match t {
@@ -2032,7 +2127,14 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                     && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
                 o.insert(
                     "readonly".into(),
-                    json!(it.read_only || no_element || hidden || in_hidden || columns_read_only),
+                    json!(
+                        it.read_only
+                            || no_element
+                            || hidden
+                            || in_hidden
+                            || columns_read_only
+                            || !available
+                    ),
                 );
                 let page = (it.kind.as_deref() == Some("Pages"))
                     .then(|| current_page(cx, it))
@@ -2044,8 +2146,9 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 o.insert("row".into(), J::Null);
             }
             "field" => {
-                let column_read_only =
-                    off_column && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
+                let column_read_only = in_table
+                    && user_hidden_column(cx, it)
+                    && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
                 o.insert(
                     "readonly".into(),
                     json!(
@@ -2075,7 +2178,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                     },
                 );
             }
-            _ if seen_string => {
+            _ if seen_string || searching_status(cx, it) => {
                 o.insert("readonly".into(), J::Null);
             }
             _ => {
@@ -2106,6 +2209,22 @@ pub(super) fn russian_name(view: &FormView) -> String {
         .unwrap_or_default()
 }
 
+fn form_owner<'c>(cfg: &'c Configuration, name: &str) -> Option<&'c md_model::MdObject> {
+    let (w, n) = match name.split_once(".Форма.") {
+        Some((prefix, _)) => prefix.split_once('.')?,
+        None => {
+            let mut parts = name.split('.');
+            let (w, n, role) = (parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() || role.is_empty() {
+                return None;
+            }
+            (w, n)
+        }
+    };
+    let kind = ObjKind::from_word(w)?.md_kind();
+    cfg.objects.iter().find(|o| o.kind == kind && o.name == n)
+}
+
 pub(super) fn form(
     app: &Application,
     view: &FormView,
@@ -2114,14 +2233,15 @@ pub(super) fn form(
 ) -> J {
     let cfg = &app.model().config;
     let name = russian_name(view);
-    let spec = FormSpec::of(app, &name).ok();
-    let desc = spec.as_ref().map(|s| &s.desc);
-    let owner_name = name.split(".Форма.").next().unwrap_or("");
-    let owner = owner_name.split_once('.').and_then(|(w, n)| {
-        let kind = ObjKind::from_word(w)?.md_kind();
-        cfg.objects.iter().find(|o| o.kind == kind && o.name == n)
+    let generated = crate::proto::descr::generated_form_text(cfg, &name);
+    let spec = FormSpec::of(app, &name).ok().or_else(|| {
+        generated
+            .as_deref()
+            .and_then(|t| FormSpec::from_text(app, &name, t).ok())
     });
-    let text = form_text(cfg, &name);
+    let desc = spec.as_ref().map(|s| &s.desc);
+    let owner = form_owner(cfg, &name);
+    let text = form_text(cfg, &name).or(generated);
     let cx = Cx {
         presenter: Presenter { cfg, refs },
         desc,
@@ -2171,9 +2291,44 @@ pub(super) fn error_of(app: &Application, text: &str, cause: Option<&str>) -> J 
     }
 }
 
+fn other_module_line(app: &Application, module: &str, line: u32) -> J {
+    let mut parts = module.splitn(3, '.');
+    let (Some(w), Some(n), Some(m)) = (parts.next(), parts.next(), parts.next()) else {
+        return J::Null;
+    };
+    let mkind = match m {
+        "Модуль" => md_model::ModuleKind::Module,
+        "МодульОбъекта" => md_model::ModuleKind::ObjectModule,
+        "МодульМенеджера" => md_model::ModuleKind::ManagerModule,
+        "МодульНабораЗаписей" => md_model::ModuleKind::RecordSetModule,
+        _ => return J::Null,
+    };
+    let kind = if w == "ОбщийМодуль" {
+        Some(MdKind::CommonModule)
+    } else {
+        ObjKind::from_word(w).map(ObjKind::md_kind)
+    };
+    let Some(kind) = kind else {
+        return J::Null;
+    };
+    app.model()
+        .config
+        .objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == n)
+        .and_then(|o| o.modules.iter().find(|x| x.kind == mkind))
+        .and_then(|x| {
+            x.text()
+                .lines()
+                .nth(line.saturating_sub(1) as usize)
+                .map(str::to_string)
+        })
+        .map_or(J::Null, |l| json!(l))
+}
+
 fn module_line(app: &Application, module: &str, line: u32) -> J {
     let Some(form) = module.strip_suffix(".Форма") else {
-        return J::Null;
+        return other_module_line(app, module, line);
     };
     let cfg = &app.model().config;
     let (owner, fname) = match form.split_once(".Форма.") {

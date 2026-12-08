@@ -385,6 +385,7 @@ enum Member {
     Refused,
     Document,
     CurrentArea,
+    SelectionBounds,
 }
 
 const MEMBERS: &[(&str, &str, Member)] = &[
@@ -472,6 +473,11 @@ const MEMBERS: &[(&str, &str, Member)] = &[
         "getselectedareas",
         Member::Refused,
     ),
+    (
+        "ПолучитьГраницыВыделения",
+        "gettextselectionbounds",
+        Member::SelectionBounds,
+    ),
 ];
 
 const METHOD_BASE: u32 = 1000;
@@ -497,6 +503,7 @@ fn is_method(m: Member) -> bool {
             | Member::Refresh
             | Member::Popup
             | Member::Refused
+            | Member::SelectionBounds
     )
 }
 
@@ -633,6 +640,11 @@ impl HostObject for ItemObject {
                 is_function: false,
                 min_args: 0,
                 max_args: Some(0),
+            },
+            Member::SelectionBounds => MemberKind::Method {
+                is_function: false,
+                min_args: 2,
+                max_args: Some(2),
             },
             Member::Refused => MemberKind::Method {
                 is_function: true,
@@ -1102,6 +1114,25 @@ impl HostObject for ItemObject {
                 Ok(VmValue::Undefined)
             }
             Member::Popup => Ok(VmValue::Undefined),
+            Member::SelectionBounds => {
+                if item.kind.as_deref() != Some("FormattedDocumentField") {
+                    return Err(self.refuse(
+                        ex,
+                        "ПолучитьГраницыВыделения of an item that is no formatted document field",
+                    ));
+                }
+                let bookmark = super::values::server_value(
+                    t.server,
+                    None,
+                    "ЗакладкаФорматированногоДокумента",
+                );
+                for a in args.iter().take(2) {
+                    if let Arg::Place(p) = a {
+                        p.clone().set(ex, bookmark.clone())?;
+                    }
+                }
+                Ok(VmValue::Undefined)
+            }
             Member::Refresh => {
                 b.borrow_mut()
                     .frm_mut(self.form)
@@ -1137,9 +1168,14 @@ pub(super) fn row_id(v: &Value) -> Option<i64> {
 }
 
 fn first_column(run: &FormRun, table: i64) -> Option<String> {
-    run.items()
-        .iter()
-        .find(|i| i.parent == Some(table) && i.tag == "field")
+    let columns = || {
+        run.items()
+            .iter()
+            .filter(move |i| i.parent == Some(table) && i.tag == "field")
+    };
+    columns()
+        .find(|i| i.default_item)
+        .or_else(|| columns().next())
         .map(|i| i.name.clone())
 }
 
@@ -1878,6 +1914,7 @@ pub(super) fn apply_selection(
             .map_err(refused)?;
         let first = first_column(run, item.id);
         let t = run.current_mut().table_mut(item.id);
+        t.record = None;
         if s.current {
             t.row = values.first().cloned();
             t.selected = values;

@@ -17,6 +17,8 @@ pub use observe::platform_form_compared;
 const HOME_CAPTION: &str = "Начальная страница";
 const ERROR_CAPTION: &str = "1С:Предприятие";
 
+const PLATFORM_CLOSE_QUESTION: &str = "Данные были изменены. Сохранить изменения?";
+
 pub struct Replica {
     pub app: Arc<Application>,
     pub env: Arc<dyn bsl_vm::SessionEnv>,
@@ -82,7 +84,9 @@ struct Side<'a> {
     answers: Vec<String>,
     later_questions: Vec<Window>,
     get_file_shown: bool,
+    pick_kept: Option<(usize, String, J)>,
     closing: Option<usize>,
+    held: Option<(usize, usize)>,
     row_ids: bool,
 }
 
@@ -557,8 +561,10 @@ impl<'a> Side<'a> {
             blind: None,
             answers: Vec::new(),
             closing: None,
+            held: None,
             later_questions: Vec::new(),
             get_file_shown: false,
+            pick_kept: None,
             row_ids: false,
         };
         let mut session = onec_client::Session::new(wire);
@@ -612,15 +618,27 @@ impl<'a> Side<'a> {
         let Some(forms) = self.forms.as_mut() else {
             return (Vec::new(), Vec::new());
         };
-        let Some(view) = forms.view(k) else {
+        let Some(mut view) = forms.view(k) else {
             return (Vec::new(), Vec::new());
         };
+        if let Some(s) = forms.session_mut() {
+            through_ref_cells(&self.r.app.model().config, &mut view, s);
+        }
         let refs = observe::refs_of(&view);
         let pres = match forms.session_mut() {
             Some(s) if !refs.is_empty() => s.presentations(&refs).ok(),
             _ => None,
         };
         let mut form = observe::form(&self.r.app, &view, pres.as_ref(), self.row_ids);
+        if let Some((pk, item, text)) = &self.pick_kept
+            && *pk == k
+            && let Some(it) = form
+                .get_mut("items")
+                .and_then(J::as_array_mut)
+                .and_then(|items| items.iter_mut().find(|i| i["name"] == item.as_str()))
+        {
+            it["text"] = text.clone();
+        }
         if self.blind == Some(k) {
             return (vec![blocked_form(&form)], messages_of(&view));
         }
@@ -635,7 +653,13 @@ impl<'a> Side<'a> {
         {
             current_rows(&mut form, c);
         }
-        (vec![form], messages_of(&view))
+        let mut messages = messages_of(&view);
+        if let Some((hk, said)) = self.held
+            && hk == k
+        {
+            messages.truncate(said);
+        }
+        (vec![form], messages)
     }
 
     fn window_json(&mut self, w: &Window, messages: &mut Vec<String>) -> J {
@@ -723,6 +747,7 @@ impl<'a> Side<'a> {
             }
             windows.push(home);
         }
+        self.held = None;
         json!({
             "n": n, "do": kind, "fail": fail, "settled": true, "error": error, "messages": messages,
             "active": active, "windows": windows,
@@ -922,6 +947,16 @@ impl<'a> Side<'a> {
     }
 
     fn user_close(&mut self, at: usize, answers: Vec<String>, all: bool) -> Result<bool, String> {
+        self.user_close_with(at, answers, all, false)
+    }
+
+    fn user_close_with(
+        &mut self,
+        at: usize,
+        answers: Vec<String>,
+        all: bool,
+        cancel: bool,
+    ) -> Result<bool, String> {
         let live = self.opened.get(at).and_then(|w| w.live);
         let (Some(k), false) = (live, self.row_ids) else {
             self.close_window(at);
@@ -931,8 +966,13 @@ impl<'a> Side<'a> {
             return Err("the session of the client did not start".into());
         };
         let before = forms.view(k).map_or(0, |v| v.clients.len());
+        let said = forms.view(k).map_or(0, |v| messages_of(&v).len());
         forms.set_answers(answers);
-        let r = forms.close_by_user(k, all);
+        let r = if cancel {
+            forms.cancel_by_user(k)
+        } else {
+            forms.close_by_user(k, all)
+        };
         forms.set_answers(Vec::new());
         let raised = all
             && r.is_err()
@@ -949,12 +989,26 @@ impl<'a> Side<'a> {
         let shown = self.opened.len();
         self.show_asked(k, before);
         let asked = self.opened.len() > shown;
+        if asked && self.platform_close_asked(k, before) {
+            self.held = Some((k, said));
+        }
         if closed && asked {
             self.closing = Some(k);
         } else if closed {
             self.close_window(at);
         }
         Ok(closed)
+    }
+
+    fn platform_close_asked(&self, k: usize, before: usize) -> bool {
+        self.forms
+            .as_ref()
+            .and_then(|f| f.view(k))
+            .is_some_and(|v| {
+                v.clients.iter().skip(before).flat_map(|c| c.events.iter()).any(|e| {
+                    matches!(e, onec_client::ClientEvent::Dialog { text, .. } if text == PLATFORM_CLOSE_QUESTION)
+                })
+            })
     }
 
     fn close_window(&mut self, at: usize) {
@@ -978,6 +1032,7 @@ impl<'a> Side<'a> {
     }
 
     fn act(&mut self, a: &Action) -> Result<(), String> {
+        self.pick_kept = None;
         if let Some(k) = self.blind {
             return Err(self.blind_failure(k));
         }
@@ -1092,7 +1147,7 @@ impl<'a> Side<'a> {
             }
             "answer" => {
                 if !self.opened.first().is_some_and(|w| w.question) {
-                    return Err("no question to answer".into());
+                    return Ok(());
                 }
                 no_such_button(&self.opened[0], answers_of(a).first())?;
                 if self.get_file_shown {
@@ -1190,6 +1245,7 @@ impl<'a> Side<'a> {
                 self.table_row(a)
             }
             "table_copy" | "table_add" => self.table_row(a),
+            "table_delete" => self.table_delete(a),
             "html_click" => self.html_click(a),
             "calendar_next" => self.calendar_field(a),
             "start_choice" if self.under_error() => self.start_choice_under_error(a),
@@ -1496,6 +1552,7 @@ impl<'a> Side<'a> {
         if !it.visible || !it.enabled {
             return Err(format!("the item {item} is not available"));
         }
+        forms.button_clicked(k, item);
         let spec = crate::FormSpec::of(&self.r.app, &name).map_err(|e| e.to_string())?;
         let command = spec
             .desc
@@ -1638,6 +1695,10 @@ impl<'a> Side<'a> {
                 let answers = std::mem::take(&mut self.answers);
                 self.user_close(at, answers, false).map(|_| ())
             }
+            Some("Cancel") => {
+                let answers = std::mem::take(&mut self.answers);
+                self.user_close_with(at, answers, false, true).map(|_| ())
+            }
             Some("SetDeletionMark") => {
                 if forms.view(k).is_some_and(|v| v.modified) {
                     return Err(
@@ -1761,11 +1822,40 @@ than an enumeration without presentations or strings with presentations)"
         let k = self.opened[at]
             .live
             .ok_or("the window has no form of the configuration")?;
+        let before = self.header_text(k, item);
         let forms = self
             .forms
             .as_mut()
             .ok_or("the session of the client did not start")?;
-        forms.pick(k, item, text, choice)
+        let r = forms.pick(k, item, text, choice);
+        if r.is_err()
+            && let Some(t) = before
+        {
+            self.pick_kept = Some((k, item.to_string(), t));
+        }
+        r
+    }
+
+    fn header_text(&mut self, k: usize, item: &str) -> Option<J> {
+        let view = self.forms.as_ref()?.view(k)?;
+        let by_id = |id: i64| view.item_states.iter().find(|i| i.id == id);
+        let it = view.item_states.iter().find(|i| i.name == item)?;
+        let mut parent = it.parent;
+        while let Some(p) = parent.and_then(by_id) {
+            if p.tag == "table" {
+                return None;
+            }
+            parent = p.parent;
+        }
+        let w = self.live_window(k);
+        let (forms, _) = self.form_json(&w);
+        forms
+            .first()?
+            .get("items")?
+            .as_array()?
+            .iter()
+            .find(|i| i["name"] == item)
+            .map(|i| i["text"].clone())
     }
 
     fn html_click(&mut self, a: &Action) -> Result<(), String> {
@@ -1825,6 +1915,7 @@ than an enumeration without presentations or strings with presentations)"
             "table_expand" => RowAction::Expand,
             "table_copy" => RowAction::Copy,
             "table_add" => RowAction::Add,
+            "table_delete" => RowAction::Delete,
             _ => RowAction::EndEdit,
         };
         if action == RowAction::Add
@@ -1934,6 +2025,28 @@ than an enumeration without presentations or strings with presentations)"
         }
     }
 
+    fn table_delete(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let table = a.item.as_deref().ok_or("table_delete without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_ref()
+            .ok_or("the session of the client did not start")?;
+        if forms.table_rows(k, table) == Some(0) {
+            self.focus = Some((k, table.to_string()));
+            return Err(format!(
+                "{table}: no row to delete, the table shows no rows"
+            ));
+        }
+        self.table_row(a)
+    }
+
     fn activate_item(&mut self, a: &Action) -> Result<(), String> {
         if self.blocked() {
             return Err("the form is blocked by a modal window".into());
@@ -2038,6 +2151,12 @@ than an enumeration without presentations or strings with presentations)"
             let lock_owner = w.lock_owner;
             let name = w.name.clone();
             let mut w = w;
+            let generated = !name.contains(".Форма.");
+            let opener = opener.or_else(|| {
+                generated
+                    .then(|| self.forms.as_ref().and_then(|f| f.opened_by(o.index)))
+                    .flatten()
+            });
             if lock_owner && !owned {
                 w.opener = opener;
             }
@@ -2059,7 +2178,11 @@ than an enumeration without presentations or strings with presentations)"
             .and_then(|f| f.view(index))
             .unwrap_or_default();
         let name = observe::russian_name(&view);
-        let mode = observe::opening_mode(&self.r.app.model().config, &name);
+        let mode = self
+            .forms
+            .as_ref()
+            .and_then(|f| f.lock_mode(index))
+            .or_else(|| observe::opening_mode(&self.r.app.model().config, &name));
         let modal = mode.as_deref() == Some("LockWholeInterface")
             || self.forms.as_ref().is_some_and(|f| f.opened_modal(index));
         Window {
@@ -2105,12 +2228,7 @@ than an enumeration without presentations or strings with presentations)"
             .unwrap_or_default()
             .trim()
             .to_string();
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let time = bsl_prim::BslDate::from_parts(1970, 1, 1, 0, 0, 0)
-            .and_then(|d| bsl_prim::Number::parse(&secs.to_string()).map(|n| d.add_seconds(&n)))
-            .unwrap_or(bsl_prim::BslDate::EMPTY);
+        let time = clock::session_now(&self.r.app, self.r.env.clone());
         let host = ["COMPUTERNAME", "HOSTNAME"]
             .iter()
             .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
@@ -2248,25 +2366,43 @@ pub fn compared_line(line: &J) -> J {
     o
 }
 
+const EVENT_LOG_CARD_FIELDS: &[&str] = &["Событие", "Компьютер", "РабочийСервер"];
+const EVENT_LOG_HOST_FIELDS: &[&str] = &["Компьютер", "РабочийСервер"];
+
 fn mask_event_log_row(form: &mut J) {
     let Some(J::Array(items)) = form.get_mut("items") else {
         return;
     };
+    let is_event_card = EVENT_LOG_CARD_FIELDS.iter().all(|req| {
+        items.iter().any(|it| {
+            it.get("t").and_then(J::as_str) == Some("field")
+                && it.get("name").and_then(J::as_str) == Some(*req)
+        })
+    });
     for it in items {
-        if it.get("t").and_then(J::as_str) != Some("table")
-            || it.get("name").and_then(J::as_str) != Some("Журнал")
+        if it.get("t").and_then(J::as_str) == Some("table")
+            && it.get("name").and_then(J::as_str) == Some("Журнал")
         {
-            continue;
-        }
-        if let Some(J::Object(row)) = it.get_mut("row")
-            && row.contains_key("Событие")
-            && row.contains_key("Компьютер")
-        {
-            for k in ["Компьютер", "Дата, время"] {
-                if let Some(v) = row.get_mut(k) {
-                    *v = J::from("*");
+            if let Some(J::Object(row)) = it.get_mut("row")
+                && row.contains_key("Событие")
+                && row.contains_key("Компьютер")
+            {
+                for k in ["Компьютер", "Дата, время"] {
+                    if let Some(v) = row.get_mut(k) {
+                        *v = J::from("*");
+                    }
                 }
             }
+        } else if is_event_card
+            && it.get("t").and_then(J::as_str) == Some("field")
+            && it
+                .get("name")
+                .and_then(J::as_str)
+                .is_some_and(|n| EVENT_LOG_HOST_FIELDS.contains(&n))
+            && let Some(J::String(text)) = it.get_mut("text")
+            && !text.is_empty()
+        {
+            *text = "*".into();
         }
     }
 }
@@ -2427,5 +2563,71 @@ fn diff(a: &J, b: &J, path: String) -> Option<(String, J, J)> {
             })
         }
         _ => (a != b).then(|| (path, a.clone(), b.clone())),
+    }
+}
+
+fn through_ref_cells(
+    cfg: &md_model::Configuration,
+    view: &mut onec_client::FormView,
+    session: &mut onec_client::session::Session,
+) {
+    let Some(current) = view.current.as_mut() else {
+        return;
+    };
+    for tv in &mut current.tables {
+        if tv.row.is_none() {
+            continue;
+        }
+        let Some(tp) = view
+            .item_states
+            .iter()
+            .find(|i| i.tag == "table" && i.name == tv.table)
+            .and_then(|t| t.data_path.clone())
+        else {
+            continue;
+        };
+        for f in view.item_states.iter().filter(|i| i.tag == "field") {
+            let Some((column, attr)) = f
+                .data_path
+                .as_deref()
+                .and_then(|p| p.strip_prefix(tp.as_str()))
+                .and_then(|p| p.strip_prefix('.'))
+                .and_then(|p| p.split_once('.'))
+                .filter(|(c, a)| !c.contains('.') && a.starts_with("0:"))
+            else {
+                continue;
+            };
+            let Some(onec_client::Value::Ref(r)) = tv
+                .cells
+                .iter()
+                .find(|c| c.ru.to_uppercase() == column || c.en.to_uppercase() == column)
+                .and_then(|c| c.value.clone())
+            else {
+                continue;
+            };
+            let id = attr[2..].to_lowercase();
+            let Some(name) = cfg
+                .objects
+                .iter()
+                .flat_map(|o| o.attributes())
+                .find(|a| a.id.to_string() == id)
+                .map(|a| a.name.clone())
+            else {
+                continue;
+            };
+            if tv.cells.iter().any(|c| c.ru == name) {
+                continue;
+            }
+            if let Ok(Some(v)) = session.trdata(&format!("0:{id}"), &r) {
+                tv.cells.push(onec_client::formcall::RowCell {
+                    ru: name,
+                    en: String::new(),
+                    value: Some(v),
+                    absent: false,
+                    text: None,
+                    fraction: None,
+                });
+            }
+        }
     }
 }

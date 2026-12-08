@@ -106,7 +106,15 @@ fn plain_empty(row: &crate::model::Row) -> bool {
     row.cells.is_empty() && row.fmt.is_none() && row.columns_id.is_none()
 }
 
+pub(crate) fn write_call(sheet: &Sheet, shown: Shown) -> String {
+    write_with(sheet, shown, None, true)
+}
+
 pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> String {
+    write_with(sheet, shown, wire, false)
+}
+
+fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: bool) -> String {
     let mut t = if wire.is_some() {
         wire_tables(sheet)
     } else {
@@ -184,7 +192,7 @@ pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> St
             if let Some(f) = &cell.fmt {
                 let n = t.format(f);
                 let _ = write!(body, "<f>{n}</f>");
-            } else if wire.is_some() && cell.zero_format {
+            } else if (wire.is_some() || call) && cell.zero_format {
                 body.push_str("<f>0</f>");
             }
             let value = wire.and_then(|w| (w.values)(*r, *c));
@@ -196,6 +204,9 @@ pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> St
                 }
                 (Some(s), _) if !s.is_empty() => {
                     let _ = write!(body, "<t>{}</t>", esc(s));
+                }
+                (None, []) if call && cell.empty_text && cell.formatted.is_empty() => {
+                    body.push_str("<tl/>");
                 }
                 (Some(_), _) | (None, []) => {}
                 (None, items) if items.iter().all(|(l, _)| l.is_empty()) => {
@@ -214,6 +225,26 @@ pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> St
                     }
                     body.push_str("</tl>");
                 }
+            }
+            if call && !cell.formatted.is_empty() && value.is_none() && text.is_none() {
+                body.push_str("<tfl>");
+                for (l, content) in &cell.formatted {
+                    if l.is_empty() {
+                        let _ = write!(
+                            body,
+                            "<v8:item><v8:lang/><v8:content>{}</v8:content></v8:item>",
+                            esc(content)
+                        );
+                    } else {
+                        let _ = write!(
+                            body,
+                            "<v8:item><v8:lang>{}</v8:lang><v8:content>{}</v8:content></v8:item>",
+                            esc(l),
+                            esc(content)
+                        );
+                    }
+                }
+                body.push_str("</tfl>");
             }
             if let Some(p) = &cell.parameter {
                 let _ = write!(body, "<parameter>{}</parameter>", esc(p));
@@ -286,6 +317,9 @@ pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> St
         body.push_str("</area></namedItem>");
     }
     others("namedItem", &mut body);
+    if call {
+        others("viewSettings", &mut body);
+    }
     for l in &t.lines {
         body.push_str(l);
     }
@@ -296,7 +330,9 @@ pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> St
         t.write_format(&mut body, f);
     }
     for (n, raw) in &sheet.other {
-        if !matches!(n.as_str(), "drawing" | "vgRows" | "namedItem") {
+        if !matches!(n.as_str(), "drawing" | "vgRows" | "namedItem")
+            && !(call && n == "viewSettings")
+        {
             body.push_str(raw);
         }
     }

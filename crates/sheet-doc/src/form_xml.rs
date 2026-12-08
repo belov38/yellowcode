@@ -18,6 +18,17 @@ const KNOWN: &[(&str, &str)] = &[
 const OPEN: &str = "<uo:v xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
 xmlns:sd=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\">";
 
+const SYNCH_OPEN: &str = "<uo:v xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
+xmlns:sd=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">";
+
+const CALL_OPEN: &str =
+    "<uo:v><changes xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\"><fullDocument>";
+
+const CALL_OPEN_UI: &str = "<uo:v><changes xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
+xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\"><fullDocument>";
+
 pub fn distributed_key(id: &str, doc: &[u8; 16]) -> String {
     let mut key = String::with_capacity(104);
     for b in id.to_uppercase().bytes().chain(doc.iter().copied()) {
@@ -42,14 +53,50 @@ fn esc(s: &str, attr: bool) -> String {
 }
 
 pub(crate) fn write(doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
+    write_with_open(OPEN, doc_xml, key, depth)
+}
+
+pub(crate) fn write_synch(doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
+    write_with_open(SYNCH_OPEN, doc_xml, key, depth)
+}
+
+fn write_with_open(open: &str, doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
     let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
-    let mut out = String::from(OPEN);
+    let mut out = String::from(open);
     let _ = write!(out, "<sd:distributedKey>{key}</sd:distributedKey>");
     let root = d.root_element();
     for c in root.children().filter(Node::is_element) {
-        element(&mut out, c, depth + 1, &HashMap::new(), true)?;
+        element(&mut out, c, depth + 1, &HashMap::new(), Some("sd"))?;
     }
     out.push_str("</uo:v>");
+    Ok(out)
+}
+
+pub(crate) fn write_call_changes(doc_xml: &str, key: &str, depth: usize) -> Result<String, String> {
+    let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
+    let uses_ui =
+        doc_xml.contains("v8ui:") || doc_xml.contains("pal:") || doc_xml.contains("style:");
+    let mut out = String::from(if uses_ui { CALL_OPEN_UI } else { CALL_OPEN });
+    let _ = write!(out, "<distributedKey>{key}</distributedKey>");
+    let root = d.root_element();
+    for c in root.children().filter(Node::is_element) {
+        element(&mut out, c, depth + 1, &HashMap::new(), None)?;
+    }
+    out.push_str("</fullDocument></changes></uo:v>");
+    Ok(out)
+}
+
+const RET_OPEN: &str = "<m:ret xmlns:mxl=\"http://v8.1c.ru/8.2/data/spreadsheet\" \
+xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"mxl:SpreadsheetDocument\">";
+
+pub(crate) fn write_ret(doc_xml: &str) -> Result<String, String> {
+    let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
+    let mut out = String::from(RET_OPEN);
+    for c in d.root_element().children().filter(Node::is_element) {
+        element(&mut out, c, 3, &HashMap::new(), Some("mxl"))?;
+    }
+    out.push_str("</m:ret>");
     Ok(out)
 }
 
@@ -57,13 +104,16 @@ fn qname(
     ns: Option<&str>,
     local: &str,
     own: &HashMap<String, String>,
-    sd: bool,
+    sd: Option<&str>,
 ) -> Result<String, String> {
     let Some(ns) = ns else {
         return Ok(local.to_owned());
     };
-    if ns == SD && !sd {
-        return Ok(local.to_owned());
+    if ns == SD {
+        return Ok(match sd {
+            None => local.to_owned(),
+            Some(p) => format!("{p}:{local}"),
+        });
     }
     if let Some((_, p)) = KNOWN.iter().find(|(n, _)| *n == ns) {
         return Ok(format!("{p}:{local}"));
@@ -78,7 +128,7 @@ fn qvalue(
     text: &str,
     own: &HashMap<String, String>,
     default_ns: bool,
-    sd: bool,
+    sd: Option<&str>,
 ) -> String {
     let (prefix, local) = match text.split_once(':') {
         Some((p, l)) if !p.is_empty() && !l.contains(':') && !p.contains(char::is_whitespace) => {
@@ -105,7 +155,7 @@ fn element(
     n: Node,
     depth: usize,
     own: &HashMap<String, String>,
-    sd: bool,
+    sd: Option<&str>,
 ) -> Result<(), String> {
     if n.is_text() {
         out.push_str(&esc(n.text().unwrap_or_default(), false));
@@ -155,7 +205,15 @@ fn element(
     let only_text = children.iter().all(Node::is_text);
     if only_text {
         let text: String = children.iter().filter_map(|c| c.text()).collect();
-        out.push_str(&esc(&qvalue(n, &text, &own, false, sd), false));
+        let text = esc(&qvalue(n, &text, &own, false, sd), false);
+        if sd == Some("mxl")
+            && n.tag_name().namespace() == Some(SD)
+            && n.tag_name().name() == "picture"
+        {
+            out.push_str(&text.replace('\n', "\r\n"));
+        } else {
+            out.push_str(&text);
+        }
     } else {
         for c in children
             .into_iter()
@@ -184,7 +242,7 @@ pub fn read(uo_v: &str) -> Result<Sheet, String> {
         c.is_element()
             && !(c.tag_name().namespace() == Some(SD) && c.tag_name().name() == "distributedKey")
     }) {
-        element(&mut inner, c, 2, &HashMap::new(), false)?;
+        element(&mut inner, c, 2, &HashMap::new(), None)?;
     }
     let doc = format!("<document {}>{inner}</document>", crate::model::NAMESPACES);
     crate::xml::read(&doc).map_err(|e| e.to_string())

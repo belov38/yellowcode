@@ -154,6 +154,8 @@ pub(crate) fn local_text_of(e: roxmltree::Node) -> Vec<(String, String)> {
 pub struct Cell {
     pub fmt: Option<Rc<Format>>,
     pub text: Vec<(String, String)>,
+    pub formatted: Vec<(String, String)>,
+    pub empty_text: bool,
     pub parameter: Option<String>,
     pub detail_parameter: Option<String>,
     pub picture_parameter: Option<String>,
@@ -168,12 +170,36 @@ pub struct Cell {
 
 impl Cell {
     pub fn plain_text(&self) -> String {
+        if self.text.is_empty() && !self.formatted.is_empty() {
+            return self.formatted_text();
+        }
         self.text
             .iter()
             .find(|(l, _)| l == "ru")
             .or_else(|| self.text.first())
             .map(|(_, c)| c.clone())
             .unwrap_or_default()
+    }
+
+    fn formatted_text(&self) -> String {
+        let item = self
+            .formatted
+            .iter()
+            .find(|(l, _)| l == "ru")
+            .or_else(|| self.formatted.iter().find(|(l, _)| !l.is_empty()))
+            .map(|(_, c)| c.as_str())
+            .unwrap_or_default();
+        let mut out = String::with_capacity(item.len());
+        let mut in_tag = false;
+        for ch in item.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn fill_type(&self) -> String {

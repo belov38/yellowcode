@@ -15,6 +15,7 @@ pub(crate) struct Opaque {
     name: String,
     document: Option<String>,
     paras: RefCell<Option<Vec<Paragraph>>>,
+    plain: std::cell::Cell<bool>,
 }
 
 const DOCUMENT_METHODS: [(&str, &str); 3] = [
@@ -29,6 +30,7 @@ pub(crate) fn value(type_name: &str) -> Value {
         name: type_name.to_string(),
         document: None,
         paras: RefCell::new(None),
+        plain: std::cell::Cell::new(false),
     }) as ObjRef)
 }
 
@@ -37,6 +39,7 @@ pub(crate) fn formatted_document(type_name: &str, id: String) -> Value {
         name: type_name.to_string(),
         document: Some(id),
         paras: RefCell::new(None),
+        plain: std::cell::Cell::new(false),
     }) as ObjRef)
 }
 
@@ -121,10 +124,14 @@ impl HostObject for Opaque {
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match m.0.checked_sub(DOCUMENT_BASE) {
             Some(0) if self.document.is_some() => {
-                let paras = html::set_html_args(ex, args)?;
+                let (paras, plain) = html::set_html_args(ex, args)?;
                 *self.paras.borrow_mut() = paras;
+                self.plain.set(plain);
                 Ok(Value::Undefined)
             }
+            Some(1) if self.document.is_some() && self.plain.get() => Err(self
+                .refuse("ПолучитьHTML документа из текста без тегов")
+                .into()),
             Some(1) if self.document.is_some() => {
                 let paras = self.paras.borrow().clone();
                 match paras {

@@ -18,7 +18,12 @@ pub(crate) struct AutoItem {
     pub hidden: bool,
     pub compact: bool,
     pub auto_cmds: bool,
+    pub data_path: Option<String>,
+    pub current_data: Option<(String, i32)>,
+    pub user_hidden: bool,
 }
+
+pub(crate) const CURRENT_DATA: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
 
 const BASED_ON_GROUPS: &str = "0:dc2ade0f-383e-4c78-85f2-c0dabc0e2dc0";
 
@@ -434,6 +439,9 @@ impl AutoItem {
             hidden: false,
             compact: false,
             auto_cmds: false,
+            data_path: None,
+            current_data: None,
+            user_hidden: false,
         }
     }
     pub(crate) fn group(
@@ -459,6 +467,9 @@ impl AutoItem {
             hidden: false,
             compact: false,
             auto_cmds: false,
+            data_path: None,
+            current_data: None,
+            user_hidden: false,
         }
     }
     fn hidden(name: String) -> AutoItem {
@@ -673,6 +684,7 @@ pub(crate) fn object_form_bar(
     o: &MdObject,
     own: bool,
     added: &[AddedCommand],
+    main: Option<&str>,
 ) -> Option<Vec<AutoItem>> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
@@ -769,7 +781,65 @@ pub(crate) fn object_form_bar(
         own,
     ));
     commands(&mut out, Main::Object);
+    if let Some(main) = main {
+        let path = format!("{main}.Ссылка");
+        object_commands(&mut out, cfg, o, &|a| a.data_path = Some(path.clone()));
+    }
     Some(out)
+}
+
+fn object_commands(
+    items: &mut [AutoItem],
+    cfg: &Configuration,
+    o: &MdObject,
+    param: &dyn Fn(&mut AutoItem),
+) {
+    let word = match o.kind {
+        MdKind::Catalog => "CatalogRef",
+        MdKind::Document => "DocumentRef",
+        _ => return,
+    };
+    let me = format!("{word}.{}", o.name);
+    let mut ids: Vec<(String, String)> = Vec::new();
+    for x in cfg
+        .objects
+        .iter()
+        .filter(|x| matches!(x.kind, MdKind::Catalog | MdKind::Document))
+    {
+        for c in x
+            .children
+            .iter()
+            .filter(|c| c.tag == md_model::ChildTag::Command)
+        {
+            let takes = match c.prop("CommandParameterType") {
+                Some(Value::Type(t)) => t.types.iter().any(|r| r.name.local == me),
+                _ => false,
+            };
+            if takes {
+                ids.push((
+                    format!("Форма{}{}{}", kind_word(x), x.name, c.name),
+                    c.id.to_string(),
+                ));
+            }
+        }
+    }
+    fn walk(items: &mut [AutoItem], ids: &[(String, String)], param: &dyn Fn(&mut AutoItem)) {
+        for a in items {
+            if a.is_group() {
+                walk(&mut a.children, ids, param);
+                continue;
+            }
+            if a.command.is_some() {
+                continue;
+            }
+            if let Some((_, id)) = ids.iter().find(|(n, _)| *n == a.name) {
+                a.command = Some(format!("0:{id}"));
+                a.auto_cmds = true;
+                param(a);
+            }
+        }
+    }
+    walk(items, &ids, param);
 }
 
 pub(crate) const IMPORTANT_GROUP: &str = "FormCommandBarImportant";
@@ -869,6 +939,7 @@ pub(crate) fn list_form_bar(
     choice: bool,
     own: bool,
     added: &[AddedCommand],
+    table: Option<(&str, i32)>,
 ) -> Option<Vec<AutoItem>> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
@@ -993,6 +1064,11 @@ pub(crate) fn list_form_bar(
         own,
     ));
     commands(&mut out, Main::List);
+    if let Some((t, id)) = table {
+        object_commands(&mut out, cfg, o, &|a| {
+            a.current_data = Some((t.to_string(), id));
+        });
+    }
     if o.kind == MdKind::InformationRegister {
         if let Some(d) = out.iter_mut().find(|a| a.name == "ФормаУдалить") {
             d.command = Some("0:1cc781aa-f32b-4dc7-996a-6c38c3deda5c".to_string());
@@ -1006,6 +1082,7 @@ const EXPLICIT_STANDARD: &[(&str, &str)] = &[
     ("Copy", "ФормаСкопировать"),
     ("Help", "ФормаСправка"),
     ("CustomizeForm", "ФормаИзменитьФорму"),
+    ("Cancel", "ФормаОтмена"),
 ];
 
 pub(crate) fn without_explicit(
@@ -1131,7 +1208,7 @@ pub(crate) enum TableData {
     ValueTable,
     ValueTree,
     ValueList,
-    DynamicList { object: usize },
+    DynamicList { object: usize, main: bool },
 }
 
 const LIST_COMMANDS: &[(&str, &str)] = &[
@@ -1156,15 +1233,198 @@ const LIST_COMMANDS: &[(&str, &str)] = &[
     ("DeleteRecord", "8d772f97-c0ef-47c0-9cb0-efea28c61341"),
     ("ChangeHistory", "11761e12-cf32-4826-a175-b23213e3b229"),
     ("Choose", "8969c93a-23e5-4bef-941d-aaef315858d2"),
+    ("Delete", "ec576e13-1e76-4c33-98aa-a33204514227"),
+    ("Refresh", "403bc6e6-b98e-4181-9f43-9c75cbbf82cf"),
+    ("HierarchicalList", "01833a5a-6553-4c49-b445-095018107bb5"),
+    ("List", "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc"),
+    ("Tree", "05468165-f954-45a5-84f2-6641c51f9f23"),
+    ("ListSettings", "14559f7c-853c-42a4-9ea1-01546107747b"),
+    (
+        "LoadDynamicListSettings",
+        "182a793b-22a5-4625-b316-6a5be7f88078",
+    ),
+    (
+        "SaveDynamicListSettings",
+        "95b4bc12-2ece-4d7a-b3e2-6f9293620a06",
+    ),
+    (
+        "DynamicListStandardSettings",
+        "33b7b9cd-6979-4435-8c58-d9bc8250edec",
+    ),
+    ("OutputList", "825c1c15-ef8f-47ab-b002-e6b84b3e5b10"),
 ];
 
-fn list_table_items(
+fn list_table_bar(
     cfg: &Configuration,
     o: &MdObject,
     name: &str,
     id: i32,
     choice: bool,
     excluded: &[String],
+) -> Option<Vec<AutoItem>> {
+    let b = |suffix: &str, command: &str| -> Option<AutoItem> {
+        if excluded.iter().any(|e| e == command) {
+            return None;
+        }
+        let uuid = LIST_COMMANDS
+            .iter()
+            .find(|(c, _)| *c == command)
+            .map(|(_, u)| *u)?;
+        Some(AutoItem {
+            command: Some(format!("{id}:{uuid}")),
+            ..AutoItem::button(format!("{name}{suffix}"), "")
+        })
+    };
+    let g = |suffix: &str, kind: &'static str, title: &str, children: Vec<Option<AutoItem>>| {
+        Some(AutoItem::group(
+            format!("{name}{suffix}"),
+            kind,
+            title,
+            children.into_iter().flatten().collect(),
+        ))
+    };
+    let chart = o.kind == MdKind::ChartOfCharacteristicTypes;
+    let hierarchical = matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
+    if chart && hierarchical {
+        return None;
+    }
+    let catalog = o.kind == MdKind::Catalog || chart;
+    let folders = catalog && hierarchical && !text_is(o, "HierarchyType", "HierarchyOfItems");
+    let (editable, marked, dated, posting) = match o.kind {
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => (true, true, false, false),
+        MdKind::Document => (true, true, true, text_is(o, "Posting", "Allow")),
+        MdKind::DocumentJournal if refs(o, "RegisteredDocuments").len() > 1 => return None,
+        MdKind::DocumentJournal => (true, true, true, true),
+        MdKind::InformationRegister if text_is(o, "WriteMode", "RecorderSubordinate") => {
+            return None;
+        }
+        MdKind::InformationRegister => (
+            true,
+            false,
+            !text_is(o, "InformationRegisterPeriodicity", "Nonperiodical"),
+            false,
+        ),
+        MdKind::AccumulationRegister => (false, false, true, false),
+        _ => return None,
+    };
+    let register = o.kind == MdKind::InformationRegister;
+    let mut out = Vec::new();
+    if choice {
+        out.push(b("Выбрать", "Choose"));
+    }
+    if editable {
+        out.push(b("Создать", "Create"));
+        if folders {
+            out.push(b("СоздатьГруппу", "CreateFolder"));
+        }
+        out.push(b("Скопировать", "Copy"));
+    }
+    out.push(b("Изменить", "Change"));
+    if marked {
+        out.push(b("УстановитьПометкуУдаления", "SetDeletionMark"));
+    }
+    if editable {
+        out.push(b(
+            "Удалить",
+            if register { "DeleteRecord" } else { "Delete" },
+        ));
+    }
+    out.push(b("Обновить", "Refresh"));
+    out.push(Some(AutoItem::hidden(format!("{name}ОбновитьСкрытая"))));
+    if catalog && hierarchical {
+        out.push(g(
+            "РежимПросмотра",
+            "Popup",
+            "Режим просмотра",
+            vec![
+                b("ИерархическийСписок", "HierarchicalList"),
+                b("Список", "List"),
+                b("Дерево", "Tree"),
+            ],
+        ));
+        out.extend([
+            b("ПеренестиЭлемент", "MoveItem"),
+            b("УровеньВниз", "LevelDown"),
+            b("УровеньВверх", "LevelUp"),
+        ]);
+    }
+    if dated {
+        out.push(g(
+            "Интервал",
+            "ButtonGroup",
+            "Период данных",
+            vec![b("УстановитьИнтервал", "SetDateInterval")],
+        ));
+    }
+    if posting {
+        out.push(g(
+            "Проведение",
+            "ButtonGroup",
+            "Проведение",
+            vec![b("Провести", "Post"), b("ОтменаПроведения", "UndoPosting")],
+        ));
+    }
+    out.extend([
+        b("ПоискПоТекущемуЗначению", "FindByCurrentValue"),
+        b("Найти", "Find"),
+        b("ОтменитьПоиск", "CancelSearch"),
+    ]);
+    if history(cfg, o) {
+        out.push(b("ИсторияИзменений", "ChangeHistory"));
+    }
+    out.push(b("ПолучитьНавигационнуюСсылку", "GetURL"));
+    out.push(g(
+        "Настройки",
+        "ButtonGroup",
+        "Настройки",
+        vec![
+            b("НастройкаСписка", "ListSettings"),
+            b(
+                "ЗагрузитьНастройкиДинамическогоСписка",
+                "LoadDynamicListSettings",
+            ),
+            b(
+                "СохранитьНастройкиДинамическогоСписка",
+                "SaveDynamicListSettings",
+            ),
+            b(
+                "СтандартныеНастройкиДинамическогоСписка",
+                "DynamicListStandardSettings",
+            ),
+        ],
+    ));
+    out.push(b("ВывестиСписок", "OutputList"));
+    Some(out.into_iter().flatten().collect())
+}
+
+fn item_names(items: &[AutoItem]) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in items {
+        out.push(a.name.clone());
+        out.extend(item_names(&a.children));
+    }
+    out
+}
+
+fn numbered(items: &mut [AutoItem], taken: &[String]) {
+    for a in items {
+        if taken.contains(&a.name) {
+            a.name.push('1');
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "the shape of the table")]
+fn list_table_items(
+    cfg: &Configuration,
+    o: &MdObject,
+    name: &str,
+    id: i32,
+    choice: bool,
+    main: bool,
+    excluded: &[String],
+    bar_fill: bool,
+    search_first: bool,
 ) -> TableItems {
     let b = |suffix: &str, command: &str, search: bool| -> Option<AutoItem> {
         if excluded.iter().any(|e| e == command) {
@@ -1272,8 +1532,20 @@ fn list_table_items(
     );
     copying.untitled = true;
     menu.push(Some(copying));
-    menu.push(Some(based_on(cfg, o, &format!("{name}КонтекстноеМеню"))));
+    if main {
+        menu.push(Some(based_on(cfg, o, &format!("{name}КонтекстноеМеню"))));
+    }
+    let dated_list = dated
+        || matches!(
+            o.kind,
+            MdKind::DocumentJournal | MdKind::AccumulationRegister
+        );
     let search = vec![
+        if dated_list {
+            b("УстановитьИнтервал", "SetDateInterval", true)
+        } else {
+            None
+        },
         b("ПоискПоТекущемуЗначению", "FindByCurrentValue", true),
         b("Найти", "Find", true),
         Some(AutoItem::group(
@@ -1286,11 +1558,24 @@ fn list_table_items(
         )),
         b("ОтменитьПоиск", "CancelSearch", true),
     ];
+    let mut search: Vec<AutoItem> = search.into_iter().flatten().collect();
+    let mut bar = if bar_fill {
+        list_table_bar(cfg, o, name, id, choice, excluded)
+    } else {
+        None
+    };
+    if let Some(bar) = &mut bar {
+        if search_first {
+            numbered(bar, &item_names(&search));
+        } else {
+            numbered(&mut search, &item_names(bar));
+        }
+    }
     TableItems {
         context_menu: menu.into_iter().flatten().collect(),
-        bar: Vec::new(),
-        search_control: search.into_iter().flatten().collect(),
-        no_std_bar: true,
+        no_std_bar: bar.is_none(),
+        bar: bar.unwrap_or_default(),
+        search_control: search,
     }
 }
 
@@ -1304,7 +1589,9 @@ pub(crate) struct TableShape {
     pub single_row: bool,
     pub check: bool,
     pub excluded: Vec<String>,
+    pub menu_own: Vec<String>,
     pub choice: bool,
+    pub search_first: bool,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -1423,10 +1710,24 @@ fn record_set_items(
 }
 
 pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
-    if let TableData::DynamicList { object } = s.data
+    if let TableData::DynamicList { object, main } = s.data
         && let Some(o) = cfg.objects.get(object)
     {
-        return list_table_items(cfg, o, name, id, s.choice, &s.excluded);
+        let mut items = list_table_items(
+            cfg,
+            o,
+            name,
+            id,
+            s.choice,
+            main,
+            &s.excluded,
+            s.bar,
+            s.search_first,
+        );
+        if !s.menu {
+            items.context_menu.clear();
+        }
+        return items;
     }
     let b = |suffix: &str, title: &str, command: &str| -> Option<AutoItem> {
         if s.excluded.iter().any(|e| e == command) {
@@ -1553,7 +1854,16 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
     menu.push(copying);
     let mut out = TableItems::default();
     if s.menu {
-        out.context_menu = menu.into_iter().flatten().collect();
+        let own = |a: &AutoItem| {
+            a.command.as_deref().is_some_and(|c| {
+                s.menu_own.iter().any(|m| {
+                    TABLE_COMMANDS
+                        .iter()
+                        .any(|(n, u)| n == m && c == format!("{id}:{u}"))
+                })
+            })
+        };
+        out.context_menu = menu.into_iter().flatten().filter(|a| !own(a)).collect();
     }
     if s.bar && section {
         out.bar = [

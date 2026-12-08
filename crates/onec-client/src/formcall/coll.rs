@@ -597,6 +597,44 @@ impl FormRun {
         Ok(())
     }
 
+    pub fn set_node_on_client(
+        &mut self,
+        t: &crate::write::TableEdit,
+        id: i64,
+    ) -> Result<(), super::FormError> {
+        let refused = |t: String| super::FormError::Refused(t);
+        let c = self.collection_named(&t.name).ok_or_else(|| {
+            refused(format!(
+                "{}: no table of the form data of this name",
+                t.name
+            ))
+        })?;
+        if !self.coll_contains(c, id) {
+            return Err(refused(format!("{}: no node {id}", t.name)));
+        }
+        let columns = self.coll_columns(c);
+        for r in &t.rows {
+            let crate::write::RowEdit::Set { cells, .. } = r else {
+                return Err(refused(format!(
+                    "{}: nodes are not added or deleted before a client handler (not implemented)",
+                    t.name
+                )));
+            };
+            for a in cells {
+                let col = columns
+                    .iter()
+                    .position(|f| crate::write::named(f, &a.name))
+                    .ok_or_else(|| {
+                        refused(format!("{}[{id}].{}: no such column", t.name, a.name))
+                    })?;
+                let v = crate::write::field_value(&a.input, &columns[col], &self.types)
+                    .map_err(|e| refused(format!("{}[{id}].{}: {e}", t.name, a.name)))?;
+                self.coll_set(c, id, col, v).map_err(refused)?;
+            }
+        }
+        Ok(())
+    }
+
     fn collection_named(&self, name: &str) -> Option<Coll> {
         let attrs = self.attributes();
         let main = attrs.iter().position(|a| a.main);
@@ -679,6 +717,14 @@ impl FormRun {
 
     pub fn coll_columns(&self, c: Coll) -> Vec<FormField> {
         self.coll_table(c).map(|t| t.columns).unwrap_or_default()
+    }
+
+    pub fn coll_number_column(&self, c: Coll, column: &str) -> bool {
+        self.coll_columns(c)
+            .into_iter()
+            .find(|f| crate::write::named(f, column))
+            .and_then(|f| crate::object::implied_type(&f.ty, &self.types))
+            .is_some_and(|t| t.ns() == crate::value::NS_XS && t.local() == "decimal")
     }
 
     pub fn coll_catalog_ref_type(&self, c: Coll, column: &str) -> Option<crate::value::TypeName> {

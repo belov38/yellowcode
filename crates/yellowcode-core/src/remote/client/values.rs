@@ -300,13 +300,15 @@ pub(super) fn raw_to_vm(ex: &Execution, v: &RawValue, server: TypeId) -> VmValue
                 bsl_stdlib::new_array(items)
             }
         }
-        RawValue::SpreadsheetDocument(v) => sheet_doc::from_form_xml(v).unwrap_or_else(|e| {
-            server_value(
-                server,
-                None,
-                &format!("ТабличныйДокумент (not read: {})", e.0),
-            )
-        }),
+        RawValue::SpreadsheetDocument(v) => sheet_doc::from_form_xml(v)
+            .map(super::sheet_show::shown_document)
+            .unwrap_or_else(|e| {
+                server_value(
+                    server,
+                    None,
+                    &format!("ТабличныйДокумент (not read: {})", e.0),
+                )
+            }),
         RawValue::Other(t) => {
             let what = if t.is_empty() {
                 "значение"

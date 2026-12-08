@@ -72,6 +72,14 @@ pub(crate) fn covering(cfg: &Configuration, full: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn of_object(cfg: &Configuration, kind: MdKind, name: &str) -> Vec<String> {
+    covering(cfg, &format!("{}.{name}", kind.as_str()))
+}
+
+pub(crate) fn all_off(ex: &mut Execution, names: &[String], params: &Value) -> bool {
+    !names.is_empty() && names.iter().all(|n| !on(ex, n, params))
+}
+
 pub(crate) fn common_on(
     cfg: &Configuration,
     ex: &mut Execution,
@@ -141,7 +149,7 @@ pub(crate) fn hidden(
         };
         let covering: Vec<&String> = options
             .iter()
-            .filter(|(_, c)| c.contains(&full))
+            .filter(|(_, c)| c.contains(&full) || c.contains(&prefix))
             .map(|(n, _)| n)
             .collect();
         if covering.is_empty() {
@@ -428,6 +436,32 @@ pub(crate) fn layout_changes(
     }
     out.push_str("</pre></hippo>");
     out
+}
+
+pub(crate) fn with_created(
+    hippo: String,
+    created: &[(String, Option<String>, Option<String>)],
+) -> String {
+    if created.is_empty() {
+        return hippo;
+    }
+    let mut parts = String::new();
+    let mut titles = Vec::new();
+    for (name, parent, title) in created {
+        if let Some(t) = title {
+            titles.push((name.clone(), t.clone()));
+        }
+        let it = Laid {
+            name: name.clone(),
+            tag: "field".to_string(),
+            parent: parent.clone(),
+        };
+        write_item(&mut parts, &it, true, &titles);
+    }
+    match hippo.rfind("</pre></hippo>") {
+        Some(k) => format!("{}{parts}{}", &hippo[..k], &hippo[k..]),
+        None => format!("<hippo><key/><pre>{parts}</pre></hippo>"),
+    }
 }
 
 pub(crate) fn write_fop(out: &mut String, fop: &[(String, String)]) {

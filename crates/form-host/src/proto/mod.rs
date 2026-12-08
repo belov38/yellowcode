@@ -8,14 +8,17 @@ pub mod descr;
 mod dlist;
 pub(crate) mod elements;
 mod files;
-mod fo;
+pub(crate) mod fo;
 mod generated;
+pub(crate) mod gsearch;
+mod hierarchy;
 mod hippo;
 pub mod host;
 pub mod query;
 mod report_cd;
 mod rows;
 pub mod session;
+mod trdata;
 pub mod wire;
 mod xml;
 

@@ -21,6 +21,9 @@ pub(super) const ITEM_TAGS: &[&str] = &[
     "searchControlRef",
     "searchStringRepresentationRef",
     "viewStatusRepresentationRef",
+    "searchControl",
+    "searchStringRepresentation",
+    "viewStatusRepresentation",
     "addition",
 ];
 
@@ -56,6 +59,7 @@ pub struct FormItem {
     pub min_value: Option<Value>,
     pub command: Option<String>,
     pub placed_nowhere: bool,
+    pub source: Option<i64>,
     pub org: Option<String>,
     pub plcm: Option<String>,
     pub user_visible: Option<bool>,
@@ -63,6 +67,7 @@ pub struct FormItem {
     pub show_title: Option<bool>,
     pub grouping: Option<String>,
     pub behavior: Option<String>,
+    pub default_item: bool,
 }
 
 impl FormItem {
@@ -88,6 +93,7 @@ impl FormItem {
             min_value: None,
             command: None,
             placed_nowhere: false,
+            source: None,
             org: None,
             plcm: None,
             user_visible: None,
@@ -95,6 +101,7 @@ impl FormItem {
             show_title: None,
             grouping: None,
             behavior: None,
+            default_item: false,
         }
     }
 
@@ -214,6 +221,7 @@ pub struct TableCurrent {
     pub column: Option<String>,
     pub selected: Vec<Value>,
     pub expanded: Vec<Value>,
+    pub record: Option<crate::dlist::RecordKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +229,8 @@ pub struct ListRow {
     pub key: Option<Value>,
     pub folder: bool,
     pub cells: Vec<(String, String, Option<Value>)>,
+    pub up: bool,
+    pub record: Option<crate::dlist::RecordKey>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -743,14 +753,27 @@ pub(super) struct Items {
     choice_links: Vec<(String, Vec<ChoiceParamLink>)>,
     choice_forms: Vec<(String, String)>,
     nav: Vec<crate::navcmd::NavCommand>,
+    lock_mode: Option<String>,
 }
 
 const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
 
-const ADDITIONS: [&str; 3] = [
+const ADDITIONS: [&str; 6] = [
     "searchStringRepresentationRef",
     "viewStatusRepresentationRef",
     "searchControlRef",
+    "searchStringRepresentation",
+    "viewStatusRepresentation",
+    "searchControl",
+];
+
+const FULL_ADDITIONS: [(&str, &str); 3] = [
+    (
+        "searchStringRepresentation",
+        "searchStringRepresentationRef",
+    ),
+    ("viewStatusRepresentation", "viewStatusRepresentationRef"),
+    ("searchControl", "searchControlRef"),
 ];
 
 pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
@@ -797,6 +820,7 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
                 }
             } else if ITEM_TAGS.contains(&local(&a)) && a.attribute("name").is_some() {
                 parent = id_of(a, "id");
+                predefined |= FULL_ADDITIONS.iter().any(|(full, _)| *full == local(&a));
                 break;
             }
         }
@@ -819,12 +843,23 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         {
             choice_forms.push((name.to_string(), f.trim().to_string()));
         }
-        let mut item = FormItem::new(id, name.to_string(), local(&n).to_string());
+        let tag = FULL_ADDITIONS
+            .iter()
+            .find(|(full, _)| *full == local(&n))
+            .map_or(local(&n), |(_, r)| r);
+        let mut item = FormItem::new(id, name.to_string(), tag.to_string());
         item.parent = parent;
         item.predefined = predefined;
         item.org = n.attribute("org").map(str::to_string);
         item.plcm = n.attribute("plcm").map(str::to_string);
+        if local(&n) == "addition" {
+            item.source = lf_child(n, "source")
+                .and_then(|s| lf_child(s, "elementId"))
+                .and_then(|e| e.text())
+                .and_then(|t| t.trim().parse().ok());
+        }
         apply_given(&mut item, &given(n));
+        item.default_item = n.attribute("defItem") == Some("true");
         if lf_child(n, "command").and_then(|c| c.text()) == Some(HIERARCHICAL_LIST) {
             item.check = true;
         }
@@ -849,6 +884,7 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         choice_links,
         choice_forms,
         nav: crate::navcmd::navigator_commands(root),
+        lock_mode: root.attribute("lockMode").map(str::to_string),
     })
 }
 
@@ -865,6 +901,19 @@ pub fn first_input(items: &[FormItem], layout: Option<&super::FormLayout>) -> Op
             input && laid_out && i.visible && i.enabled && !i.predefined && !i.placed_nowhere
         })
         .map(|i| i.id)
+}
+
+pub fn bar_shows_button(items: &[FormItem], bar: &FormItem) -> bool {
+    items.iter().any(|c| {
+        c.parent == Some(bar.id)
+            && c.visible
+            && match c.tag.as_str() {
+                "button" => true,
+                "group" => c.kind.as_deref() == Some("Popup") || bar_shows_button(items, c),
+                "addition" => bar_shows_button(items, c),
+                _ => false,
+            }
+    })
 }
 
 pub fn command_bar_alone(items: &[FormItem], layout: Option<&super::FormLayout>) -> Option<i64> {
@@ -1295,7 +1344,7 @@ pub struct RowCell {
 pub(super) fn current_view(
     items: &Items,
     current: &Current,
-    cells: &dyn Fn(i64, &Value) -> Option<Vec<RowCell>>,
+    cells: &dyn Fn(&TableCurrent) -> Option<Vec<RowCell>>,
 ) -> CurrentView {
     let name = |id: i64| items.name(Some(id)).unwrap_or_else(|| id.to_string());
     CurrentView {
@@ -1308,17 +1357,13 @@ pub(super) fn current_view(
         tables: current
             .tables
             .iter()
-            .filter(|t| t.row.is_some() || !t.selected.is_empty())
+            .filter(|t| t.row.is_some() || t.record.is_some() || !t.selected.is_empty())
             .map(|t| TableView {
                 table: name(t.id),
                 row: t.row.clone(),
                 column: t.column.clone(),
                 selected: t.selected.clone(),
-                cells: t
-                    .row
-                    .as_ref()
-                    .and_then(|r| cells(t.id, r))
-                    .unwrap_or_default(),
+                cells: cells(t).unwrap_or_default(),
             })
             .collect(),
     }
@@ -1339,6 +1384,10 @@ impl FormRun {
 
     pub fn item(&self, id: i64) -> Option<&FormItem> {
         self.items.as_ref()?.get(id)
+    }
+
+    pub fn lock_mode(&self) -> Option<&str> {
+        self.items.as_ref().and_then(|i| i.lock_mode.as_deref())
     }
 
     pub fn choice_links(&self) -> &[(String, Vec<ChoiceParamLink>)] {
@@ -1530,36 +1579,64 @@ impl FormRun {
         )
     }
 
+    fn current_cells(&self, t: &TableCurrent) -> Option<Vec<RowCell>> {
+        match (&t.row, &t.record) {
+            (Some(r), _) => self.row_cells(t.id, r),
+            (None, Some(k)) => {
+                let found = self
+                    .list_rows(t.id)?
+                    .into_iter()
+                    .find(|r| r.record.as_ref() == Some(k))?;
+                self.list_row_cells(t.id, found)
+            }
+            (None, None) => None,
+        }
+    }
+
     pub fn row_cells(&self, table: i64, row: &Value) -> Option<Vec<RowCell>> {
         if let Some(rows) = self.list_rows(table) {
-            let list = self.lists.iter().find(|l| l.table == table)?;
             let found = rows.into_iter().find(|r| r.key.as_ref() == Some(row))?;
-            let folder = found.folder;
-            return Some(
-                found
-                    .cells
-                    .into_iter()
-                    .map(|(ru, en, value)| {
-                        let text = match &value {
-                            Some(Value::Ref(r)) => list
-                                .refs
-                                .iter()
-                                .find(|(u, _)| *u == r.uuid())
-                                .map(|(_, t)| t.clone()),
-                            _ => None,
-                        };
-                        RowCell {
-                            ru,
-                            en,
-                            absent: value.is_none() && folder,
-                            value,
-                            text,
-                            fraction: None,
-                        }
-                    })
-                    .collect(),
-            );
+            return self.list_row_cells(table, found);
         }
+        self.collection_row_cells(table, row)
+    }
+
+    fn list_row_cells(&self, table: i64, found: ListRow) -> Option<Vec<RowCell>> {
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let folder = found.folder;
+        Some(
+            found
+                .cells
+                .into_iter()
+                .map(|(ru, en, value)| {
+                    let text = match &value {
+                        Some(Value::Ref(r)) => list
+                            .refs
+                            .iter()
+                            .find(|(u, _)| *u == r.uuid())
+                            .map(|(_, t)| t.clone()),
+                        _ => None,
+                    };
+                    let fraction = list
+                        .descr
+                        .fields
+                        .iter()
+                        .find(|f| f.name_ru == ru && f.name == en)
+                        .and_then(|f| f.fraction);
+                    RowCell {
+                        ru,
+                        en,
+                        absent: value.is_none() && folder,
+                        value,
+                        text,
+                        fraction,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn collection_row_cells(&self, table: i64, row: &Value) -> Option<Vec<RowCell>> {
         let path = self.item(table)?.data_path.clone()?;
         let (head, rest) = match path.split_once('.') {
             Some((h, r)) => (h, Some(r)),
@@ -1612,23 +1689,52 @@ impl FormRun {
             Some(crate::dlist::Cell::Value(v)) => Some(v.clone()),
             _ => None,
         };
-        Some(
-            list.rows
+        let of = |row: &Vec<crate::dlist::Cell>, up: bool| ListRow {
+            key: list.key.and_then(|k| value(row.get(k))),
+            record: list.key.and_then(|k| match row.get(k) {
+                Some(crate::dlist::Cell::RecordKey(r)) => Some(r.clone()),
+                _ => None,
+            }),
+            folder: up
+                || list
+                    .folder
+                    .is_some_and(|f| matches!(value(row.get(f)), Some(Value::Bool(true)))),
+            cells: list
+                .fields
                 .iter()
-                .map(|row| ListRow {
-                    key: list.key.and_then(|k| value(row.get(k))),
-                    folder: list
-                        .folder
-                        .is_some_and(|f| matches!(value(row.get(f)), Some(Value::Bool(true)))),
-                    cells: list
-                        .fields
-                        .iter()
-                        .zip(row)
-                        .map(|((ru, en), c)| (ru.clone(), en.clone(), value(Some(c))))
-                        .collect(),
-                })
+                .zip(row)
+                .map(|((ru, en), c)| (ru.clone(), en.clone(), value(Some(c))))
+                .collect(),
+            up,
+        };
+        let up = list
+            .levels
+            .last()
+            .and_then(|l| l.group_row.as_ref())
+            .map(|r| of(r, true));
+        Some(
+            up.into_iter()
+                .chain(list.rows.iter().map(|row| of(row, false)))
                 .collect(),
         )
+    }
+
+    pub fn list_parent(&self, table: i64) -> Option<crate::value::Ref> {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)?
+            .levels
+            .last()?
+            .group
+            .clone()
+    }
+
+    pub fn list_up(&mut self, table: i64) -> Option<crate::value::Ref> {
+        let list = self.lists.iter_mut().find(|l| l.table == table)?;
+        let level = list.levels.pop()?;
+        list.rows = level.rows;
+        list.depth = list.depth.saturating_sub(1);
+        level.group
     }
 
     pub(crate) fn list_form(&self, table: i64) -> Option<crate::dlist::ListForm> {
@@ -1648,6 +1754,39 @@ impl FormRun {
             },
             crate::dlist::Roles::default(),
         )
+    }
+
+    pub fn shown_list_without_rows(&self, table: i64) -> bool {
+        if self.shown_list_form(table).is_none() {
+            return false;
+        }
+        let items = self.items();
+        let mut at = items.iter().find(|i| i.id == table).and_then(|i| i.parent);
+        for _ in 0..=items.len() {
+            let Some(p) = at.and_then(|id| items.iter().find(|i| i.id == id)) else {
+                return true;
+            };
+            if p.kind.as_deref() == Some("Page")
+                && let Some(group) = p.parent
+            {
+                let shown = match self.current().page(group) {
+                    Some(n) => n == p.name,
+                    None => items
+                        .iter()
+                        .find(|x| {
+                            x.parent == Some(group)
+                                && x.kind.as_deref() == Some("Page")
+                                && x.visible
+                        })
+                        .is_some_and(|x| x.id == p.id),
+                };
+                if !shown {
+                    return false;
+                }
+            }
+            at = p.parent;
+        }
+        true
     }
 
     pub(crate) fn add_list(&mut self, list: crate::dlist::FormListRows) {
@@ -1703,6 +1842,25 @@ impl FormRun {
         let Some(list) = self.lists.iter_mut().find(|l| l.table == table) else {
             return;
         };
+        let group = p
+            .forward
+            .iter()
+            .chain(p.backward.iter())
+            .find_map(|part| part.parent.clone());
+        let group_row = group.as_ref().and_then(|g| {
+            let k = list.key?;
+            list.rows
+                .iter()
+                .find(|r| {
+                    matches!(r.get(k), Some(crate::dlist::Cell::Value(Value::Ref(x))) if x.uuid() == g.uuid())
+                })
+                .cloned()
+        });
+        list.levels.push(crate::dlist::ListLevel {
+            rows: std::mem::take(&mut list.rows),
+            group,
+            group_row,
+        });
         list.depth += 1;
         list.rows = p
             .forward
@@ -1754,8 +1912,8 @@ impl FormRun {
         let mut v = self.view.clone();
         v.attributes = self.st.attrs.clone();
         if let Some(items) = &self.items {
-            v.current = Some(current_view(items, &self.current(), &|t, r| {
-                self.row_cells(t, r)
+            v.current = Some(current_view(items, &self.current(), &|t| {
+                self.current_cells(t)
             }));
             v.item_states = items.list.clone();
         }
@@ -1765,7 +1923,7 @@ impl FormRun {
     pub(super) fn close_items(&mut self) {
         if let Some(items) = &self.items {
             let current = self.current();
-            let current = current_view(items, &current, &|t, r| self.row_cells(t, r));
+            let current = current_view(items, &current, &|t| self.current_cells(t));
             self.view.current = Some(current);
             self.view.item_states = items.list.clone();
         }

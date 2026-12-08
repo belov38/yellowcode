@@ -18,6 +18,7 @@ mod platform;
 mod queue;
 mod recipe;
 mod sheet;
+mod sheet_show;
 mod ui;
 mod value_list;
 pub(crate) use ui::client_time_zone;
@@ -81,6 +82,8 @@ pub(crate) struct Bridge {
     command_id: Option<String>,
     pending: Vec<(String, Value)>,
     events: Vec<ClientEvent>,
+    pub(crate) running: Vec<usize>,
+    pub(crate) form_outputs: Vec<(usize, usize)>,
     stop: Option<Stop>,
     members: Vec<(String, Vec<onec_client::Member>)>,
     items: items::ItemsHost,
@@ -145,6 +148,25 @@ impl Bridge {
     }
 }
 
+pub(crate) const CHECK_MARK: &str = "\u{1}check:";
+
+fn is_check_mark(name: &str) -> bool {
+    name.starts_with(CHECK_MARK)
+}
+
+pub(crate) fn checks_unsent(pending: &[(String, Value)]) -> Result<(), onec_client::SessionError> {
+    match pending.iter().find(|(n, _)| is_check_mark(n)) {
+        Some((n, _)) => Err(onec_client::SessionError::Form(FormError::Refused(
+            format!(
+                "{}: a value list with Пометка of an item changed on the client sent to the server (the check of an item in \
+             the request was not observed): not implemented on this client",
+                &n[CHECK_MARK.len()..]
+            ),
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn pending_change(
     pending: &[(String, Value)],
     place: onec_client::MethodPlace,
@@ -153,6 +175,7 @@ pub(crate) fn pending_change(
         onec_client::MethodPlace::Server => ObjectChange {
             set: pending
                 .iter()
+                .filter(|(n, _)| !is_check_mark(n))
                 .map(|(n, v)| Assign {
                     name: n.clone(),
                     input: Input::Value(v.clone()),
@@ -236,6 +259,29 @@ pub(crate) struct HostData {
     ref_types: Vec<(String, TypeId)>,
 }
 
+pub(crate) fn running_form(ex: &mut Execution) -> usize {
+    host_data(ex)
+        .and_then(|d| d.bridge.borrow().running.last().copied())
+        .unwrap_or(0)
+}
+
+pub(crate) fn running_as<T>(
+    ex: &mut Execution,
+    k: usize,
+    f: impl FnOnce(&mut Execution) -> Result<T, bsl_vm::Exception>,
+) -> Result<T, bsl_vm::Exception> {
+    flush_messages(ex);
+    if let Some(d) = host_data(ex) {
+        d.bridge.borrow_mut().running.push(k);
+    }
+    let r = f(ex);
+    flush_messages(ex);
+    if let Some(d) = host_data(ex) {
+        d.bridge.borrow_mut().running.pop();
+    }
+    r
+}
+
 pub(crate) fn host_data(ex: &mut Execution) -> Option<&mut HostData> {
     ex.host_data().and_then(|d| d.downcast_mut::<HostData>())
 }
@@ -247,11 +293,17 @@ pub(crate) fn flush_messages(ex: &mut Execution) {
     }
     if let Some(d) = host_data(ex) {
         let mut b = d.bridge.borrow_mut();
-        b.events
-            .extend(messages.into_iter().map(|m| ClientEvent::Output {
+        let k = b.running.last().copied().unwrap_or(0);
+        for m in messages {
+            if k > 0 {
+                let at = b.events.len();
+                b.form_outputs.push((at, k));
+            }
+            b.events.push(ClientEvent::Output {
                 kind: "Сообщить".to_string(),
                 text: m.text,
-            }));
+            });
+        }
     }
 }
 
@@ -800,9 +852,9 @@ impl CloseResult {
         match self {
             CloseResult::Undefined | CloseResult::Unsupported(_) => bsl_vm::Value::Undefined,
             CloseResult::Value(v) => values::to_vm(ex, v, server),
-            CloseResult::SystemEnum(t, name) => {
-                bsl_stdlib::enums::enum_value(*t, name).unwrap_or(bsl_vm::Value::Undefined)
-            }
+            CloseResult::SystemEnum(t, name) => bsl_stdlib::enums::enum_value(*t, name)
+                .or_else(|| bsl_stdlib::enums::client_enum_value(*t, name))
+                .unwrap_or(bsl_vm::Value::Undefined),
         }
     }
 }
@@ -1596,6 +1648,8 @@ fn exec_handler(
         command_id,
         pending: initial,
         events: Vec::new(),
+        running: Vec::new(),
+        form_outputs: Vec::new(),
         stop: None,
         members: Vec::new(),
         items: items::ItemsHost::default(),
@@ -1950,6 +2004,7 @@ fn exec_handler(
         });
         flush_messages(&mut ex);
         planner::kept_changes(&mut ex);
+        form::collection_changes(&mut ex);
         form::period_changes(&mut ex);
         ex.drop_suspended();
         state.reuse = ex.detach_reuse();
@@ -2049,6 +2104,8 @@ fn exec_handler(
         keep = false;
     }
     let mut closing = Vec::new();
+    let outputs = std::mem::take(&mut b.form_outputs);
+    let mut taken: Vec<usize> = Vec::new();
     let base = state.kept.len();
     let mut kept_at: Vec<Option<usize>> = Vec::new();
     let context_at = std::mem::take(&mut b.context_forms);
@@ -2089,6 +2146,30 @@ fn exec_handler(
                     run.current_mut().item = Some(x);
                 }
             }
+            let own: Vec<usize> = outputs
+                .iter()
+                .filter(|(_, k)| *k == i + 1)
+                .map(|(at, _)| *at)
+                .collect();
+            if !own.is_empty() {
+                let events: Vec<ClientEvent> = own
+                    .iter()
+                    .filter_map(|at| b.events.get(*at).cloned())
+                    .collect();
+                taken.extend(own);
+                let v = run.view_mut();
+                v.clients.push(ClientRun {
+                    command: String::new(),
+                    event: None,
+                    handler: String::new(),
+                    events,
+                    pending: Vec::new(),
+                    outcome: ClientOutcome::Done,
+                    forms: Vec::new(),
+                });
+                let at = v.clients.len() - 1;
+                v.runs.push(Ran::Client(at));
+            }
             state.kept.push(Live {
                 run,
                 pending: f.pending,
@@ -2107,6 +2188,12 @@ fn exec_handler(
             });
         }
         closing.push(f.run);
+    }
+    taken.sort_unstable();
+    for at in taken.into_iter().rev() {
+        if at < b.events.len() {
+            b.events.remove(at);
+        }
     }
     let views = b.session.forms_close(closing);
     let outcome = outcome_of(result, b.stop.clone(), &b.ui.unsupported, &b.ui.refused);
@@ -2219,7 +2306,7 @@ fn merge_pending(
     let mut out = change.clone();
     let mut set: Vec<Assign> = pending
         .iter()
-        .filter(|(n, _)| !own.iter().any(|a| same(a, n)))
+        .filter(|(n, _)| !own.iter().any(|a| same(a, n)) && !is_check_mark(n))
         .map(|(n, v)| Assign {
             name: n.clone(),
             input: Input::Value(v.clone()),
@@ -2369,8 +2456,13 @@ pub(super) fn run_form(
                     onec_client::MethodPlace::Server => with_pending(&run, &pending, &step.change),
                     onec_client::MethodPlace::ServerWithoutContext => step.change.clone(),
                 };
-                match session.form_method_call(&mut run, &change, &method, &params, command, false)
-                {
+                let sent = match method.place {
+                    onec_client::MethodPlace::Server => checks_unsent(&pending),
+                    onec_client::MethodPlace::ServerWithoutContext => Ok(()),
+                };
+                match sent.and_then(|()| {
+                    session.form_method_call(&mut run, &change, &method, &params, command, false)
+                }) {
                     Ok(at) => {
                         if method.place == onec_client::MethodPlace::Server {
                             pending.clear();
@@ -3218,6 +3310,36 @@ pub(crate) fn create_value_live(
     (session, live, Ok((id, created)))
 }
 
+pub(crate) fn show_in_list_live(
+    mut session: Session,
+    live: Live,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, Result<Live, String>) {
+    let Some(reference) = live.run.main_reference().filter(|r| !r.is_empty()) else {
+        return (
+            session,
+            live,
+            Err(
+                "ПоказатьВСписке of a form without the reference of its object: not observed"
+                    .into(),
+            ),
+        );
+    };
+    let mut run = match session.form_open_in_list(&live.run, &reference) {
+        Ok(onec_client::Opening::Opened(run)) => *run,
+        Ok(onec_client::Opening::Refused { text, .. }) => return (session, live, Err(text)),
+        Err(e) => return (session, live, Err(e.to_string())),
+    };
+    session.form_opening_messages(&mut run);
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (session, list) = opened_live(session, run, &mut dialogs, opts, state);
+    (session, live, Ok(list))
+}
+
 pub(crate) fn write_choice_live(
     mut session: Session,
     live: Live,
@@ -3230,7 +3352,9 @@ pub(crate) fn write_choice_live(
         mut modified,
     } = live;
     let change = with_pending(&run, &pending, &ObjectChange::default());
-    let result = match session.form_write_choice_call(&mut run, &change) {
+    let result = match checks_unsent(&pending)
+        .and_then(|()| session.form_write_choice_call(&mut run, &change))
+    {
         Ok(at) => {
             pending.clear();
             run.view_mut().runs.push(Ran::Call(at));
@@ -3333,7 +3457,13 @@ pub(crate) fn command_live(
                 }
                 onec_client::MethodPlace::ServerWithoutContext => ObjectChange::default(),
             };
-            match session.form_method_call(&mut run, &change, &method, &params, command, false) {
+            let sent = match method.place {
+                onec_client::MethodPlace::Server => checks_unsent(&pending),
+                onec_client::MethodPlace::ServerWithoutContext => Ok(()),
+            };
+            match sent.and_then(|()| {
+                session.form_method_call(&mut run, &change, &method, &params, command, false)
+            }) {
                 Ok(at) => {
                     if method.place == onec_client::MethodPlace::Server {
                         pending.clear();
@@ -3571,6 +3701,12 @@ fn search_text(
             _ => Searched::Left,
         }));
     }
+    if let Some(ty) = run.enum_ref_type(&data) {
+        let found = session
+            .enum_search(&ty, text)
+            .map_err(|e| format!("the search of {item}: {e}"))?;
+        return Ok(found.is_empty().then_some(Searched::Left));
+    }
     let Some(ty) = run.catalog_ref_type(&data) else {
         return Ok(None);
     };
@@ -3657,6 +3793,28 @@ pub(crate) fn change_live(
         failed,
         mut modified,
     } = live;
+    if matches!(
+        change,
+        FieldChange::Text(_) | FieldChange::Value(_) | FieldChange::Clear
+    ) && edit_of(&run, item)
+        .and_then(|(_, at)| run.view().editing.get(at))
+        .is_some_and(|(_, column, _)| column.is_empty())
+    {
+        if let Some(t) = run.find_item(item).and_then(|i| table_of(&run, i)) {
+            run.current_mut().item = Some(t);
+        }
+        return (
+            session,
+            Live {
+                run,
+                pending,
+                shown,
+                failed,
+                modified,
+            },
+            Err(format!("the row of the column {item} is not in edit")),
+        );
+    }
     let multiple = run.multiple_values(item).and_then(|_| {
         run.snapshot()
             .item_states
@@ -3721,7 +3879,15 @@ pub(crate) fn change_live(
             Ok(())
         }
         Err(e) => Err(e),
-        Ok(Target::Cell { id, table, edit }) => match run.set_cells_on_client(&[edit]) {
+        Ok(Target::Cell {
+            id,
+            table,
+            edit,
+            node,
+        }) => match match node {
+            Some(n) => run.set_node_on_client(&edit, n),
+            None => run.set_cells_on_client(std::slice::from_ref(&edit)),
+        } {
             Err(e) => Err(format!(
                 "the change of {item} is not implemented in the replica: {e}"
             )),
@@ -3733,8 +3899,10 @@ pub(crate) fn change_live(
                 if cell_is_number(&run, item) {
                     end_edit(&mut run, item);
                 }
-                if matches!(change, FieldChange::Text(_) | FieldChange::Value(_))
-                    && let Some(t) = run.find_item(item).and_then(|i| table_of(&run, i))
+                if matches!(
+                    change,
+                    FieldChange::Text(_) | FieldChange::Value(_) | FieldChange::Toggle
+                ) && let Some(t) = run.find_item(item).and_then(|i| table_of(&run, i))
                 {
                     run.current_mut().item = Some(t);
                 }
@@ -3744,6 +3912,17 @@ pub(crate) fn change_live(
                 r
             }
         },
+        Ok(Target::Untaken(id, cell)) => {
+            if cell {
+                end_edit(&mut run, item);
+                if let Some(t) = run.find_item(item).and_then(|i| table_of(&run, i)) {
+                    run.current_mut().item = Some(t);
+                }
+            } else if let Some(next) = next_input_item(&run, id, state) {
+                run.current_mut().item = next;
+            }
+            Ok(())
+        }
         Ok(Target::Field(id, path, value)) => {
             if marks_modified(&run, &path) {
                 modified = true;
@@ -4392,76 +4571,89 @@ pub(crate) fn page_live(
         failed,
         modified,
     } = live;
-    let shown_page = run.find_item(page).map(|i| i.id);
-    let result = match page_change(&run, page) {
-        Err(e) => Err(e),
-        Ok(None) => Ok(()),
-        Ok(Some(change)) => {
-            let handler = run
-                .view()
-                .handlers
-                .iter()
-                .find(|h| {
-                    h.item.as_deref() == Some(change.group_name.as_str())
-                        && h.event_en == Some("OnCurrentPageChange")
-                })
-                .cloned();
-            match handler {
-                None => {
-                    change.apply(&mut run);
-                    Ok(())
-                }
-                Some(h) if h.place != onec_client::HandlerPlace::Client => Err(format!(
-                    "the handler {} of ПриСменеСтраницы of {} is not run here ({:?})",
-                    h.handler, change.group_name, h.place
-                )),
-                Some(_) => {
-                    let action = onec_client::FormAction::Event {
-                        target: format!("{}.ПриСменеСтраницы", change.group_name),
-                        page: Some(change.page_name.clone()),
-                        text: None,
-                    };
-                    match run.plan(&action, true) {
-                        Ok(Plan::Event(p)) => {
-                            change.apply(&mut run);
-                            let mut dialogs = Dialogs {
-                                answers: opts.answers.clone(),
-                                taken: 0,
-                            };
-                            let carried = std::mem::take(&mut pending);
-                            session = start_before_handler(
-                                session,
-                                &mut run,
-                                &mut dialogs,
-                                &opts.idle,
-                                state,
-                            );
-                            let (s, r, ran, left) = exec_handler(
-                                session,
-                                run,
-                                carried,
-                                Entry::Event(&p),
-                                &mut dialogs,
-                                Vec::new(),
-                                &opts.idle,
-                                state,
-                                opts.coverage.0.clone(),
-                            );
-                            (session, run) = (s, r);
-                            pending = left;
-                            let out = outcome_refusal(&ran.outcome);
-                            push_start(&mut run, ran);
-                            out.map_or(Ok(()), Err)
+    let column = column_activation(&run, page);
+    let shown_page = if column.is_some() {
+        None
+    } else {
+        run.find_item(page).map(|i| i.id)
+    };
+    let result = match column {
+        Some(set) => {
+            if let Some((table, name)) = set {
+                run.current_mut().table_mut(table).column = Some(name);
+            }
+            Ok(())
+        }
+        None => match page_change(&run, page) {
+            Err(e) => Err(e),
+            Ok(None) => Ok(()),
+            Ok(Some(change)) => {
+                let handler = run
+                    .view()
+                    .handlers
+                    .iter()
+                    .find(|h| {
+                        h.item.as_deref() == Some(change.group_name.as_str())
+                            && h.event_en == Some("OnCurrentPageChange")
+                    })
+                    .cloned();
+                match handler {
+                    None => {
+                        change.apply(&mut run);
+                        Ok(())
+                    }
+                    Some(h) if h.place != onec_client::HandlerPlace::Client => Err(format!(
+                        "the handler {} of ПриСменеСтраницы of {} is not run here ({:?})",
+                        h.handler, change.group_name, h.place
+                    )),
+                    Some(_) => {
+                        let action = onec_client::FormAction::Event {
+                            target: format!("{}.ПриСменеСтраницы", change.group_name),
+                            page: Some(change.page_name.clone()),
+                            text: None,
+                        };
+                        match run.plan(&action, true) {
+                            Ok(Plan::Event(p)) => {
+                                change.apply(&mut run);
+                                let mut dialogs = Dialogs {
+                                    answers: opts.answers.clone(),
+                                    taken: 0,
+                                };
+                                let carried = std::mem::take(&mut pending);
+                                session = start_before_handler(
+                                    session,
+                                    &mut run,
+                                    &mut dialogs,
+                                    &opts.idle,
+                                    state,
+                                );
+                                let (s, r, ran, left) = exec_handler(
+                                    session,
+                                    run,
+                                    carried,
+                                    Entry::Event(&p),
+                                    &mut dialogs,
+                                    Vec::new(),
+                                    &opts.idle,
+                                    state,
+                                    opts.coverage.0.clone(),
+                                );
+                                (session, run) = (s, r);
+                                pending = left;
+                                let out = outcome_refusal(&ran.outcome);
+                                push_start(&mut run, ran);
+                                out.map_or(Ok(()), Err)
+                            }
+                            Ok(_) => Err(format!(
+                                "the page change of {} is no event",
+                                change.group_name
+                            )),
+                            Err(e) => Err(e.to_string()),
                         }
-                        Ok(_) => Err(format!(
-                            "the page change of {} is no event",
-                            change.group_name
-                        )),
-                        Err(e) => Err(e.to_string()),
                     }
                 }
             }
-        }
+        },
     };
     let result = match (result, shown_page) {
         (Ok(()), Some(p)) => shown_lists(&mut session, &mut run, p),
@@ -4515,6 +4707,7 @@ pub enum RowAction {
     EndEdit,
     Choose,
     Copy,
+    Delete,
     Add,
 }
 
@@ -4573,6 +4766,16 @@ pub(crate) fn row_live(
             table_current(&mut run, table);
             Ok(None)
         }
+        RowAction::Activate(n)
+            if n > 0
+                && run
+                    .find_item(table)
+                    .filter(|i| i.tag == "table")
+                    .is_some_and(|i| run.shown_list_without_rows(i.id)) =>
+        {
+            table_current(&mut run, table);
+            Err("В элементе управления отсутствует указанное значение.".to_string())
+        }
         RowAction::Activate(_) | RowAction::Find(_) if list_table(&run, table).is_some() => {
             list_select(&mut session, &mut run, table, &action)
                 .map(|()| Some(("ПриАктивизацииСтроки", "OnActivateRow")))
@@ -4581,9 +4784,10 @@ pub(crate) fn row_live(
             "a row of {table} by the texts of its cells (no dynamic list) is not implemented in the replica"
         )),
         RowAction::Copy if list_table(&run, table).is_some() => Ok(None),
-        RowAction::Copy => Err(format!(
-            "the copy of a row of {table} (no dynamic list) is not implemented in the replica"
-        )),
+        RowAction::Copy | RowAction::Delete => {
+            copy_or_delete_row(&mut session, &mut run, table, action == RowAction::Copy)
+                .map(|()| None)
+        }
         RowAction::Add => {
             let handled =
                 run.view().handlers.iter().any(|h| {
@@ -4600,6 +4804,10 @@ pub(crate) fn row_live(
                 Ok(Some(("ПередНачаломДобавления", "BeforeAddRow")))
             } else if let Some(c) = coll {
                 add_row(&mut run, table, c).map(|()| {
+                    let path = run.find_item(table).and_then(|i| i.data_path.clone());
+                    if path.is_some_and(|p| marks_modified(&run, &p)) {
+                        run.view_mut().modified = true;
+                    }
                     start_edit(&mut run, table);
                     state.new_row = true;
                     Some(("ПриНачалеРедактирования", "OnStartEdit"))
@@ -4720,6 +4928,13 @@ pub(crate) fn row_live(
             } else if matches!(action, RowAction::StartEdit) {
                 start_edit(&mut run, table);
                 Ok(Some(("ПриНачалеРедактирования", "OnStartEdit")))
+            } else if !run
+                .view()
+                .editing
+                .iter()
+                .any(|(t, c, _)| t == table && !c.is_empty())
+            {
+                Err(format!("the table {table} has no row in edit"))
             } else if before_end {
                 Err(format!(
                     "ПередОкончаниемРедактирования of {table} is not implemented in the replica"
@@ -4753,6 +4968,98 @@ pub(crate) fn row_live(
         },
         result,
     )
+}
+
+fn copy_or_delete_row(
+    session: &mut Session,
+    run: &mut FormRun,
+    table: &str,
+    copy: bool,
+) -> Result<(), String> {
+    let what = if copy { "copy" } else { "deletion" };
+    let tid = run
+        .find_item(table)
+        .filter(|i| i.tag == "table")
+        .map(|i| i.id)
+        .ok_or_else(|| format!("no table {table}"))?;
+    let path = run
+        .find_item(table)
+        .and_then(|i| i.data_path.clone())
+        .unwrap_or_default();
+    let c = items::collection_of_path(run, &path).ok_or_else(|| {
+        format!("the {what} of a row of {table} (no collection of the form data) is not implemented in the replica")
+    })?;
+    if run.coll_is_tree(c) {
+        return Err(format!(
+            "the {what} of a row of the tree {table} is not implemented in the replica"
+        ));
+    }
+    let handled = ["BeforeDeleteRow", "AfterDeleteRow", "BeforeAddRow"]
+        .iter()
+        .find(|e| {
+            run.view()
+                .handlers
+                .iter()
+                .any(|h| h.item.as_deref() == Some(table) && h.event_en == Some(**e))
+        });
+    if let Some(e) = handled {
+        return Err(format!(
+            "the {what} of a row of {table} with its handler of {e} is not implemented in the replica"
+        ));
+    }
+    let rows = run.coll_rows(c, None)?;
+    let row = run
+        .current()
+        .table(tid)
+        .and_then(|t| t.row.clone())
+        .and_then(|v| match v {
+            Value::Number(n) => n.to_string().parse::<i64>().ok(),
+            _ => None,
+        });
+    let Some((at, current)) = row.and_then(|r| rows.iter().position(|x| *x == r).map(|at| (at, r)))
+    else {
+        run.current_mut().item = Some(tid);
+        return Err(if rows.is_empty() {
+            format!(
+                "{table}: no row to {}, the table shows no rows",
+                if copy { "copy" } else { "delete" }
+            )
+        } else {
+            format!("the table {table} has no current row")
+        });
+    };
+    let referenced = run.main_reference().is_some_and(|r| !r.is_empty());
+    if referenced && !form_locked(run) {
+        if run.view().calls.iter().any(|c| !c.set.is_empty()) {
+            return Err(format!(
+                "{table}: the lock of the object of a form whose changes went to the server without a lock is not implemented in the replica"
+            ));
+        }
+        session.form_lock(run).map_err(|e| e.to_string())?;
+    }
+    if copy {
+        let new = run.coll_insert(c, None, Some(at + 1))?;
+        for (k, col) in run.coll_columns(c).iter().enumerate() {
+            if col.read_only {
+                continue;
+            }
+            if let onec_client::Cell::Value(v) = run.coll_cell(c, current, k)? {
+                run.coll_set(c, new, k, v)?;
+            }
+        }
+        run.current_mut().table_mut(tid).row =
+            Some(Value::Number(onec_client::Decimal::from_i64(new)));
+        run.current_mut().item = Some(tid);
+        start_edit(run, table);
+    } else {
+        run.coll_remove(c, None, at)?;
+        run.current_mut().table_mut(tid).row = None;
+        run.current_mut().item = Some(tid);
+    }
+    if marks_modified(run, &path) {
+        run.view_mut().modified = true;
+    }
+    Ok(())
 }
 
 fn add_row(run: &mut FormRun, table: &str, c: onec_client::Coll) -> Result<(), String> {
@@ -4893,6 +5200,18 @@ fn list_select(
         }
         _ => return Err(format!("{table}: not a choice of a row")),
     };
+    if let Some(record) = rows
+        .get(at)
+        .filter(|r| r.key.is_none())
+        .and_then(|r| r.record.clone())
+    {
+        let t = run.current_mut().table_mut(id);
+        t.row = None;
+        t.selected = Vec::new();
+        t.record = Some(record);
+        run.current_mut().item = Some(id);
+        return Ok(());
+    }
     let key = match rows.get(at).and_then(|r| r.key.as_ref()) {
         Some(Value::Ref(r)) => r.clone(),
         other => {
@@ -4925,6 +5244,7 @@ pub enum ListChosen {
 enum ListAct {
     NotList,
     Enter(i64, onec_client::Ref, u32, bool),
+    Up(i64),
     Value,
     Open(onec_client::Ref),
 }
@@ -4959,6 +5279,7 @@ pub(crate) fn list_choose_live(
                     None => Err(format!(
                         "{table}: the current row is not in the portion of the list"
                     )),
+                    Some(row) if row.up => Ok(ListAct::Up(id)),
                     Some(row) if row.folder => {
                         Ok(ListAct::Enter(id, r, run.list_level(id), choice))
                     }
@@ -4985,7 +5306,7 @@ pub(crate) fn list_choose_live(
             .and_then(|()| {
                 let first = run
                     .list_rows(id)
-                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|rows| rows.into_iter().find(|r| !r.up))
                     .and_then(|r| r.key);
                 if let Some(Value::Ref(f)) = first {
                     items::apply_selection(
@@ -5003,6 +5324,25 @@ pub(crate) fn list_choose_live(
                 *out = Some(ListChosen::Done);
                 Ok(())
             }),
+        Ok(ListAct::Up(id)) => {
+            let result = match run.list_up(id) {
+                Some(group) => items::apply_selection(
+                    &mut session,
+                    &mut run,
+                    &[Selection {
+                        table: table.to_string(),
+                        current: true,
+                        rows: vec![SelectedRow::Ref(group)],
+                    }],
+                )
+                .map_err(|e| e.to_string()),
+                None => Err(format!("{table}: the list stands in no group")),
+            };
+            result.map(|()| {
+                run.current_mut().item = Some(id);
+                *out = Some(ListChosen::Done);
+            })
+        }
         Ok(ListAct::Value) => {
             let handled = run.view().handlers.iter().any(|h| {
                 h.item.as_deref() == Some(table)
@@ -5268,6 +5608,38 @@ impl PageChange {
     }
 }
 
+fn column_activation(run: &FormRun, name: &str) -> Option<Option<(i64, String)>> {
+    let it = run.find_item(name)?;
+    if it.tag != "field" {
+        return None;
+    }
+    let mut parent = it.parent;
+    let table = loop {
+        let p = run.item(parent?)?;
+        if p.tag == "table" {
+            break p.id;
+        }
+        parent = p.parent;
+    };
+    if it.user_visible != Some(false) {
+        return Some(Some((table, it.name.clone())));
+    }
+    if run
+        .current()
+        .table(table)
+        .and_then(|c| c.column.as_ref())
+        .is_some()
+    {
+        return Some(None);
+    }
+    let first = run
+        .items()
+        .iter()
+        .find(|i| i.parent == Some(table) && i.tag == "field")
+        .map(|i| i.name.clone());
+    Some(first.map(|f| (table, f)))
+}
+
 fn page_change(run: &FormRun, page: &str) -> Result<Option<PageChange>, String> {
     let it = run
         .find_item(page)
@@ -5360,26 +5732,10 @@ fn next_input_item(run: &FormRun, id: i64, state: &ClientState) -> Option<Option
 }
 
 fn command_bar_has_visible_button(items: &[onec_client::FormItem]) -> bool {
-    let Some(bar) = items
-        .iter()
-        .find(|i| i.tag == "autoCommandBar" && i.parent.is_none() && !i.placed_nowhere)
-    else {
-        return false;
-    };
-    let under_bar = |i: &onec_client::FormItem| {
-        let mut parent = i.parent;
-        for _ in 0..=items.len() {
-            match parent {
-                Some(p) if p == bar.id => return true,
-                Some(p) => parent = items.iter().find(|x| x.id == p).and_then(|x| x.parent),
-                None => return false,
-            }
-        }
-        false
-    };
     items
         .iter()
-        .any(|i| i.tag == "button" && i.visible && !i.placed_nowhere && under_bar(i))
+        .find(|i| i.tag == "autoCommandBar" && i.parent.is_none() && !i.placed_nowhere)
+        .is_some_and(|bar| onec_client::bar_shows_button(items, bar))
 }
 
 fn marks_modified(run: &FormRun, path: &str) -> bool {
@@ -5401,7 +5757,9 @@ enum Target {
         id: i64,
         table: String,
         edit: onec_client::TableEdit,
+        node: Option<i64>,
     },
+    Untaken(i64, bool),
 }
 
 fn edit_of(run: &FormRun, item: &str) -> Option<(String, usize)> {
@@ -5423,31 +5781,30 @@ fn start_edit(run: &mut FormRun, table: &str) {
     else {
         return;
     };
+    let columns: Vec<(String, Option<String>, bool)> = run
+        .items()
+        .iter()
+        .filter(|i| i.tag == "field" && i.visible && table_of(run, i) == Some(t))
+        .map(|i| (i.name.clone(), i.kind.clone(), i.default_item))
+        .collect();
     let current = run
         .current()
         .table(t)
         .and_then(|c| c.column.clone())
-        .filter(|c| {
-            run.find_item(c)
-                .is_some_and(|i| i.kind.as_deref() == Some("InputField"))
-        });
-    let column = current.or_else(|| {
-        run.items()
-            .iter()
-            .find(|i| {
-                i.parent == Some(t)
-                    && i.tag == "field"
-                    && i.kind.as_deref() == Some("InputField")
-                    && i.visible
-            })
-            .map(|i| i.name.clone())
-    });
-    let Some(column) = column else {
+        .and_then(|c| columns.iter().find(|(n, _, _)| *n == c))
+        .or_else(|| columns.iter().find(|(_, _, d)| *d))
+        .or_else(|| columns.first());
+    let Some((column, kind, _)) = current.cloned() else {
         return;
+    };
+    let editor = match kind.as_deref() {
+        Some("InputField") => column,
+        Some("CheckBoxField") => return,
+        _ => String::new(),
     };
     let editing = &mut run.view_mut().editing;
     editing.retain(|(x, _, _)| x != table);
-    editing.push((table.to_string(), column, None));
+    editing.push((table.to_string(), editor, None));
 }
 
 fn editor_typed(run: &mut FormRun, item: &str, text: Option<String>) {
@@ -5463,6 +5820,10 @@ fn end_edit(run: &mut FormRun, item: &str) {
     if let Some((_, at)) = edit_of(run, item) {
         run.view_mut().editing.remove(at);
     }
+}
+
+fn no_digits(t: &str) -> bool {
+    !t.trim().is_empty() && !t.chars().any(|c| c.is_ascii_digit())
 }
 
 fn cell_is_number(run: &FormRun, item: &str) -> bool {
@@ -5538,6 +5899,20 @@ fn current_line(
     Some(line.map(|(l, id)| (path, l, coll, id)))
 }
 
+fn tree_node(
+    run: &FormRun,
+    it: &onec_client::FormItem,
+) -> Option<(String, usize, onec_client::Coll, i64)> {
+    let t = run.item(table_of(run, it)?)?;
+    let path = t.data_path.clone()?;
+    let coll = items::collection_of_path(run, &path)?;
+    let Some(Value::Number(n)) = run.current().table(t.id).and_then(|c| c.row.clone()) else {
+        return None;
+    };
+    let id = n.as_str().parse::<i64>().ok()?;
+    run.coll_contains(coll, id).then_some((path, 0, coll, id))
+}
+
 fn field_target(
     run: &FormRun,
     pending: &[(String, Value)],
@@ -5561,12 +5936,25 @@ fn field_target(
         format!("the item {item} is not a check box of a boolean ({other:?})")
     };
     if let Some(found) = current_line(run, it) {
+        let (found, node) = match found {
+            Err(e) => match tree_node(run, it) {
+                Some(n) => (Ok(n), true),
+                None => (Err(e), false),
+            },
+            ok => (ok, false),
+        };
         let (table, line, coll, row) = found?;
         let column = data
             .strip_prefix(table.as_str())
             .and_then(|c| c.strip_prefix('.'))
             .unwrap_or_default()
             .to_string();
+        if let FieldChange::Text(t) = change
+            && run.coll_number_column(coll, &column)
+            && no_digits(t)
+        {
+            return Ok(Target::Untaken(it.id, true));
+        }
         let input = match change {
             FieldChange::Text(t) => onec_client::Input::Text(t.clone()),
             FieldChange::Clear => onec_client::Input::Text(String::new()),
@@ -5601,7 +5989,14 @@ fn field_target(
             id: it.id,
             table,
             edit,
+            node: node.then_some(row),
         });
+    }
+    if let FieldChange::Text(t) = change
+        && run.number_field(&data)
+        && no_digits(t)
+    {
+        return Ok(Target::Untaken(it.id, false));
     }
     let input = match change {
         FieldChange::Text(t) => onec_client::Input::Text(t.clone()),
@@ -5717,6 +6112,7 @@ pub(crate) fn write_live(
         failed,
         mut modified,
     } = live;
+    let standard = document && mode.is_none();
     let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
     let mode = document.then(|| {
         mode.unwrap_or_else(|| {
@@ -5727,7 +6123,13 @@ pub(crate) fn write_live(
         })
     });
     let change = with_pending(&run, &pending, &ObjectChange::default());
-    let result = match session.form_write_call(&mut run, &change, mode) {
+    let result = match checks_unsent(&pending).and_then(|()| {
+        if standard {
+            session.form_write_close_call(&mut run, &change, mode)
+        } else {
+            session.form_write_call(&mut run, &change, mode)
+        }
+    }) {
         Ok(at) => {
             pending.clear();
             run.view_mut().runs.push(Ran::Call(at));
@@ -5846,23 +6248,24 @@ pub(crate) fn reread_live(mut session: Session, live: Live) -> (Session, Live, R
         mut modified,
     } = live;
     let change = with_pending(&run, &pending, &ObjectChange::default());
-    let result = match session.form_read_call(&mut run, &change) {
-        Ok(at) => {
-            pending.clear();
-            run.view_mut().runs.push(Ran::Call(at));
-            match run.view().calls.get(at).map(|c| &c.outcome) {
-                Some(CallOutcome::Done { .. }) => {
-                    modified = false;
-                    run.view_mut().modified = false;
-                    Ok(())
+    let result =
+        match checks_unsent(&pending).and_then(|()| session.form_read_call(&mut run, &change)) {
+            Ok(at) => {
+                pending.clear();
+                run.view_mut().runs.push(Ran::Call(at));
+                match run.view().calls.get(at).map(|c| &c.outcome) {
+                    Some(CallOutcome::Done { .. }) => {
+                        modified = false;
+                        run.view_mut().modified = false;
+                        Ok(())
+                    }
+                    Some(CallOutcome::Failed { text, .. }) => Err(text.clone()),
+                    Some(CallOutcome::Unknown(t)) => Err(t.clone()),
+                    None => Err("the call is not recorded".into()),
                 }
-                Some(CallOutcome::Failed { text, .. }) => Err(text.clone()),
-                Some(CallOutcome::Unknown(t)) => Err(t.clone()),
-                None => Err("the call is not recorded".into()),
             }
-        }
-        Err(e) => Err(e.to_string()),
-    };
+            Err(e) => Err(e.to_string()),
+        };
     (
         session,
         Live {

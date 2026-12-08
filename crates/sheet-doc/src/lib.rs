@@ -80,13 +80,33 @@ pub fn to_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception
     })))
 }
 
-pub fn to_form_xml(
-    ex: &mut Execution,
-    v: &Value,
-    id: &str,
-    doc: &[u8; 16],
-    depth: usize,
-) -> Result<Option<String>, Exception> {
+pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
+    let Some(doc) = obj::doc_of(v) else {
+        return Ok(None);
+    };
+    let sheet = doc.sheet.borrow().clone();
+    let mut shown = std::collections::BTreeMap::new();
+    for (r, row) in &sheet.rows {
+        for (c, cell) in &row.cells {
+            if cell.shown.is_some() || cell.fill_type() != "Text" {
+                let text = obj::cell_text(ex, cell).map_err(|e| match e {
+                    bsl_vm::CallError::Exc(e) => e,
+                    bsl_vm::CallError::Host(h) => ex.error(h),
+                })?;
+                shown.insert((*r, *c), text);
+            }
+        }
+    }
+    let xml = xml_out::write_call(&sheet, &|r, c| shown.get(&(r, c)).cloned());
+    form_xml::write_ret(&xml)
+        .map(Some)
+        .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
+}
+
+pub const EMPTY_CALL_CHANGES: &str =
+    "<uo:v><changes xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\"/></uo:v>";
+
+fn wire_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
     let Some(d) = obj::doc_of(v) else {
         return Ok(None);
     };
@@ -128,8 +148,53 @@ pub fn to_form_xml(
         }),
     );
     ex.reserve((xml.len() as u64).saturating_mul(4))?;
+    Ok(Some(xml))
+}
+
+pub fn to_form_xml(
+    ex: &mut Execution,
+    v: &Value,
+    id: &str,
+    doc: &[u8; 16],
+    depth: usize,
+) -> Result<Option<String>, Exception> {
+    let Some(xml) = wire_xml(ex, v)? else {
+        return Ok(None);
+    };
     let key = form_xml::distributed_key(id, doc);
     form_xml::write(&xml, &key, depth)
+        .map(Some)
+        .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
+}
+
+pub fn to_synch_xml(
+    ex: &mut Execution,
+    v: &Value,
+    id: &str,
+    doc: &[u8; 16],
+    depth: usize,
+) -> Result<Option<String>, Exception> {
+    let Some(xml) = wire_xml(ex, v)? else {
+        return Ok(None);
+    };
+    let key = form_xml::distributed_key(id, doc);
+    form_xml::write_synch(&xml, &key, depth)
+        .map(Some)
+        .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
+}
+
+pub fn to_call_changes_xml(
+    ex: &mut Execution,
+    v: &Value,
+    id: &str,
+    doc: &[u8; 16],
+    depth: usize,
+) -> Result<Option<String>, Exception> {
+    let Some(xml) = wire_xml(ex, v)? else {
+        return Ok(None);
+    };
+    let key = form_xml::distributed_key(id, doc);
+    form_xml::write_call_changes(&xml, &key, depth)
         .map(Some)
         .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
 }

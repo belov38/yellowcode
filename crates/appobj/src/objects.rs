@@ -367,6 +367,22 @@ fn instance(
     Ok(inst)
 }
 
+thread_local! {
+    static FILLING_TEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn fill_with_text(
+    ex: &mut Execution,
+    object: &Value,
+    data: Value,
+    text: &str,
+) -> Result<Value, bsl_vm::Exception> {
+    FILLING_TEXT.with(|t| *t.borrow_mut() = Some(text.to_string()));
+    let r = ex.call_method(object, "Заполнить", &mut [Arg::Val(data)], false);
+    FILLING_TEXT.with(|t| t.borrow_mut().take());
+    r
+}
+
 impl ObjectInstance {
     pub(crate) fn presentation_parts(&self) -> (ObjId, Option<RefValue>, Rc<ReadRow>) {
         let st = self.state.borrow();
@@ -1377,6 +1393,8 @@ impl ObjectInstance {
 
     fn fill(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let data = arg_value(ex, args, 0)?;
+        let filling = FILLING_TEXT.with(|t| t.borrow_mut().take());
+        let filling = filling.as_deref();
         let def = self.app.model().obj(self.obj);
         if def.kind != ObjKind::Catalog {
             if !self.state.borrow().is_new {
@@ -1387,7 +1405,15 @@ impl ObjectInstance {
                 return Err(self.not_implemented("Заполнить: данные заполнения").into());
             }
         }
-        let text = bsl_vm::Place::temp(Value::Undefined);
+        if filling.is_some() && def.kind != ObjKind::Catalog {
+            return Err(self
+                .not_implemented("Заполнить: текст заполнения не справочника")
+                .into());
+        }
+        let text = bsl_vm::Place::temp(match filling {
+            Some(t) => Value::String(bsl_prim::Str::from(t)),
+            None => Value::Undefined,
+        });
         let standard = bsl_vm::Place::temp(Value::Bool(true));
         crate::events::filling(ex, &self.rc()?, data.clone(), &text, &standard)?;
         if def.kind == ObjKind::Catalog {
@@ -1404,6 +1430,9 @@ impl ObjectInstance {
                 }
                 self.fill_from_structure(ex, &data)?;
                 self.apply_fill_values(ex)?;
+                if let Some(t) = filling {
+                    self.fill_description(ex, t)?;
+                }
             }
             self.state.borrow().modified.set(true);
         } else if def.kind == ObjKind::Document {
@@ -1417,6 +1446,37 @@ impl ObjectInstance {
             self.state.borrow().modified.set(true);
         }
         Ok(Value::Undefined)
+    }
+
+    fn fill_description(&self, ex: &mut Execution, text: &str) -> CallResult<()> {
+        let model = self.app.model();
+        let def = model.obj(self.obj);
+        let first = model
+            .config
+            .objects
+            .iter()
+            .find(|o| o.id == def.md)
+            .and_then(|md| match md.prop("InputByString") {
+                Some(md_model::Value::FieldList(l)) => l.first().cloned(),
+                _ => None,
+            });
+        let description = format!("Catalog.{}.StandardAttribute.Description", def.name);
+        let length = def.behavior.description_length as usize;
+        if first.as_deref() != Some(description.as_str()) || length == 0 {
+            return Err(self
+                .not_implemented(
+                    "Заполнить: текст заполнения без наименования первым полем ввода по строке",
+                )
+                .into());
+        }
+        let cut: String = text.chars().take(length).collect();
+        let me = Value::Object(self.rc()?);
+        ex.set_member(
+            &me,
+            "Наименование",
+            Value::String(bsl_prim::Str::from(cut.as_str())),
+        )?;
+        Ok(())
     }
 
     fn document_ref_fill(&self, ex: &mut Execution, r: RefValue) -> CallResult<()> {

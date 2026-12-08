@@ -110,3 +110,42 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
     out.push_str("<searchCompleted>true</searchCompleted></request>");
     Ok(out)
 }
+
+pub(crate) fn enum_search(app: &Application, body: &[u8]) -> Result<String, QueryError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| QueryError::Request("the body is not UTF-8".into()))?
+        .trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(text).map_err(|e| QueryError::Request(e.to_string()))?;
+    let r = doc.root_element();
+    let child = |name: &str| {
+        r.children()
+            .find(|c| c.is_element() && c.tag_name().name() == name)
+    };
+    let ty = child("type")
+        .map(text_of)
+        .ok_or_else(|| QueryError::Request("queryEnumSearchResult: no type".into()))?;
+    if child("choiceParams").is_some_and(|p| p.children().any(|c| c.is_element())) {
+        return Err(unobserved("queryEnumSearchResult with choice parameters"));
+    }
+    if child("fillFmtdPres").map(text_of).as_deref() != Some("true") {
+        return Err(unobserved(
+            "queryEnumSearchResult without the formatted presentations",
+        ));
+    }
+    let cfg = &app.model().config;
+    if !cfg.objects.iter().any(|o| {
+        o.kind == MdKind::Enum
+            && o.generated_types
+                .iter()
+                .any(|g| g.category == "Ref" && g.type_id.to_string() == ty)
+    }) {
+        return Err(unobserved(format!(
+            "queryEnumSearchResult of the type {ty}"
+        )));
+    }
+    Ok("<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+        xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+        xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+        <result xsi:type=\"xs:string\">standardListAlways</result></request>"
+        .to_string())
+}

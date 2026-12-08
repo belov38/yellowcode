@@ -446,10 +446,11 @@ pub enum QueryingMethod {
     CriterionFind,
     CatalogChoiceData,
     FindMarkedForDeletion,
+    DeleteObjects,
 }
 
 impl QueryingMethod {
-    pub const ALL: [QueryingMethod; 15] = [
+    pub const ALL: [QueryingMethod; 16] = [
         QueryingMethod::InfoSliceLast,
         QueryingMethod::InfoSliceFirst,
         QueryingMethod::InfoGetLast,
@@ -465,6 +466,7 @@ impl QueryingMethod {
         QueryingMethod::CriterionFind,
         QueryingMethod::CatalogChoiceData,
         QueryingMethod::FindMarkedForDeletion,
+        QueryingMethod::DeleteObjects,
     ];
 
     pub fn names(self) -> (&'static str, &'static str) {
@@ -488,6 +490,7 @@ impl QueryingMethod {
             QueryingMethod::FindMarkedForDeletion => {
                 ("Глобальный контекст", "НайтиПомеченныеНаУдаление")
             }
+            QueryingMethod::DeleteObjects => ("Глобальный контекст", "УдалитьОбъекты"),
         }
     }
 
@@ -559,6 +562,20 @@ pub(crate) fn catalog_choice_data(
     params: Vec<(String, Value)>,
 ) -> CallResult<Value> {
     let mut st = Stmt::new(QueryingMethod::CatalogChoiceData);
+    st.params = params;
+    st.run(ex, text)
+}
+
+pub(crate) fn admit_delete_objects(ex: &mut Execution) -> Result<(), HostError> {
+    QueryingMethod::DeleteObjects.admit(ex)
+}
+
+pub(crate) fn delete_objects_query(
+    ex: &mut Execution,
+    text: &str,
+    params: Vec<(String, Value)>,
+) -> CallResult<Value> {
+    let mut st = Stmt::new(QueryingMethod::DeleteObjects);
     st.params = params;
     st.run(ex, text)
 }

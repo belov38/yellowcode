@@ -192,6 +192,9 @@ pub(crate) fn opened(body: &[u8]) -> Result<String, AnswerError> {
 }
 
 fn is_form_id(id: &str) -> bool {
+    if let Some(uuid) = id.strip_prefix("urn:form:sys:") {
+        return Uuid::parse(uuid).is_ok();
+    }
     let (rest, external) = match id.strip_prefix("urn:form:md:") {
         Some(rest) => (rest, false),
         None => match id.strip_prefix("urn:form:ext:") {

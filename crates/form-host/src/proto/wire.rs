@@ -124,6 +124,7 @@ struct State {
     info: session::ServerInfo,
     lazy: Lazy,
     forms: FormSession,
+    searches: std::collections::HashMap<String, String>,
 }
 
 struct Lazy {
@@ -266,6 +267,18 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 None => refused(&req.method, &req.path),
             }
         }
+        ("POST", "/e1cib/logForm", Some("queryEnumSearchResult")) => {
+            match super::choice::enum_search(app, &req.body) {
+                Ok(body) => xml(200, body),
+                Err(e) => text(
+                    501,
+                    format!(
+                        "not implemented in the replica: logForm?cmd=queryEnumSearchResult: {e:?}"
+                    )
+                    .into_bytes(),
+                ),
+            }
+        }
         ("POST", "/e1cib/logForm", Some("querySearchResult")) => {
             let Ok(ex) = st.lazy.start(app) else {
                 return text(500, b"no execution".to_vec());
@@ -379,6 +392,37 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 ),
             }
         }
+        ("POST", "/e1cib/history", Some("clearAllHistory")) => text(200, Vec::new()),
+        ("POST", "/e1cib/misc", Some("gsQuery")) => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            match super::gsearch::query(app, ex, &req.body) {
+                Ok((id, fetch_body)) => {
+                    st.searches.insert(id, fetch_body);
+                    xml(200, super::gsearch::query_answer())
+                }
+                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: misc?cmd=gsQuery: {e:?}").into_bytes(),
+                ),
+            }
+        }
+        ("POST", "/e1cib/misc", Some("gsFetch")) => match super::gsearch::fetch_id(&req.body) {
+            Ok(id) => match st.searches.remove(&id) {
+                Some(body) => xml(200, body),
+                None => text(
+                    501,
+                    format!("not implemented in the replica: misc?cmd=gsFetch: unknown id {id}")
+                        .into_bytes(),
+                ),
+            },
+            Err(e) => text(
+                501,
+                format!("not implemented in the replica: misc?cmd=gsFetch: {e:?}").into_bytes(),
+            ),
+        },
         ("POST", "/e1cib/misc", Some("refs")) => {
             let Ok(ex) = st.lazy.start(app) else {
                 return text(500, b"no execution".to_vec());
@@ -389,6 +433,39 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 Err(e) => text(
                     501,
                     format!("not implemented in the replica: misc?cmd=refs: {e:?}").into_bytes(),
+                ),
+            }
+        }
+        ("POST", "/e1cib/misc/hierarchy", _) => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            let folder = |ty: &str, uuid: &str| -> Result<bool, QueryError> {
+                let r = super::call::xml_value(ex, ty, uuid)?;
+                Ok(matches!(
+                    ex.get_member(&r, "ЭтоГруппа"),
+                    Ok(bsl_vm::Value::Bool(true))
+                ))
+            };
+            match super::hierarchy::hierarchy(cfg, &req.body, folder) {
+                Ok(body) => xml(200, body),
+                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: misc/hierarchy: {e:?}").into_bytes(),
+                ),
+            }
+        }
+        ("POST", "/e1cib/misc/trdata", _) => {
+            let Ok(ex) = st.lazy.start(app) else {
+                return text(500, b"no execution".to_vec());
+            };
+            match super::trdata::trdata(app, ex, &req.body) {
+                Ok(body) => xml(200, body),
+                Err(QueryError::Code(t)) => code_failed(&t),
+                Err(e) => text(
+                    501,
+                    format!("not implemented in the replica: misc/trdata: {e:?}").into_bytes(),
                 ),
             }
         }
@@ -436,6 +513,7 @@ fn serve(
             ex: None,
         },
         forms: FormSession::new(Tokens::of(&app.model().config)),
+        searches: std::collections::HashMap::new(),
     };
     while let Ok(req) = rx.recv() {
         let resp = answer(app, &mut st, &req);

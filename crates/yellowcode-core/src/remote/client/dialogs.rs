@@ -128,6 +128,63 @@ fn got(ex: &mut Execution, kind: &str, text: &str, options: &str) -> CallResult<
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveAnswer {
+    Yes,
+    No,
+    Cancel,
+}
+
+const SAVE_TEXT: &str = "Данные были изменены. Сохранить изменения?";
+
+pub(super) fn save_changes(ex: &mut Execution) -> CallResult<SaveAnswer> {
+    const KIND: &str = "Вопрос";
+    const BUTTONS: [(&str, SaveAnswer); 3] = [
+        ("Да", SaveAnswer::Yes),
+        ("Нет", SaveAnswer::No),
+        ("Отмена", SaveAnswer::Cancel),
+    ];
+    let options = "Да, Нет, Отмена";
+    let (answer, by) = match got(ex, KIND, SAVE_TEXT, options)? {
+        Got::Default => (SaveAnswer::Yes, "default".to_string()),
+        Got::Timeout => {
+            return Err(super::refused(ex, KIND, "таймаут вопроса о сохранении изменений").into());
+        }
+        Got::Answer { text: a, by } => {
+            let a = closing(&a).1;
+            let n = a.trim().parse::<usize>().ok();
+            let folded = fold_name(a.trim());
+            let hit = BUTTONS
+                .iter()
+                .enumerate()
+                .find(|(i, (t, _))| n == Some(i + 1) || fold_name(t) == folded);
+            match hit {
+                Some((_, (_, v))) => (*v, by.to_string()),
+                None => {
+                    let t = format!(
+                        "{KIND}: «{SAVE_TEXT}»: the answer {a:?} ({by}) is not a button of the question ({options}): give another one"
+                    );
+                    return Err(CallError::Exc(needs_answer(ex, &t)));
+                }
+            }
+        }
+    };
+    let shown = BUTTONS
+        .iter()
+        .find(|(_, v)| *v == answer)
+        .map_or("", |(t, _)| *t);
+    journal_question(
+        ex,
+        KIND,
+        SAVE_TEXT,
+        shown.to_string(),
+        &by,
+        BUTTONS.iter().map(|(t, _)| (*t).to_string()).collect(),
+        String::new(),
+    );
+    Ok(answer)
+}
+
 fn got_unless(
     ex: &mut Execution,
     kind: &str,

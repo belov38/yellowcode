@@ -131,16 +131,73 @@ pub(crate) fn opening_created(
     descr: &Descr,
     added: &[crate::AddedAttribute],
 ) -> Result<String, QueryError> {
-    let Some(all) = form
-        .form
+    created_since(ex, form, items, descr, added, 0)
+}
+
+pub(crate) fn created_count(form: &crate::ServerForm) -> usize {
+    items_of(form).map_or(0, |all| all.created().len())
+}
+
+fn items_of(form: &crate::ServerForm) -> Option<&ItemsObject> {
+    form.form
         .items()
         .as_object()
         .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
-    else {
+}
+
+fn created_id(items: &[Item], k: usize) -> i32 {
+    let max_id = items.iter().map(|i| i.id).max().unwrap_or(0);
+    max_id.max(0) + CREATED_BASE + CREATED_STEP * k as i32
+}
+
+pub(crate) fn created_id_of(
+    form: &crate::ServerForm,
+    items: &[Item],
+    from: usize,
+    name: &str,
+) -> Option<i32> {
+    let all = items_of(form)?;
+    all.created()
+        .iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, (it, _))| crate::names::same(it.name(), name))
+        .map(|(k, _)| created_id(items, k))
+}
+
+pub(crate) fn created_layout(
+    form: &crate::ServerForm,
+    from: usize,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    let Some(all) = items_of(form) else {
+        return Vec::new();
+    };
+    all.created()
+        .into_iter()
+        .skip(from)
+        .map(|(it, c)| {
+            let title = match it.property("Заголовок") {
+                Some(Value::String(t)) => Some(t.to_string_lossy()).filter(|t| !t.is_empty()),
+                _ => None,
+            };
+            (it.name().to_string(), c.parent, title)
+        })
+        .collect()
+}
+
+pub(crate) fn created_since(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[Item],
+    descr: &Descr,
+    added: &[crate::AddedAttribute],
+    from: usize,
+) -> Result<String, QueryError> {
+    let Some(all) = items_of(form) else {
         return Ok(String::new());
     };
     let created = all.created();
-    if created.is_empty() {
+    if created.len() <= from {
         return Ok(String::new());
     }
     let root = descr.structure("root");
@@ -154,10 +211,9 @@ pub(crate) fn opening_created(
                 .then(|| (f.id.clone(), None))
         })
     };
-    let max_id = items.iter().map(|i| i.id).max().unwrap_or(0);
     let mut out = String::new();
-    for (k, (it, c)) in created.iter().enumerate() {
-        let id = (max_id.max(0) + CREATED_BASE + CREATED_STEP * k as i32).to_string();
+    for (k, (it, c)) in created.iter().enumerate().skip(from) {
+        let id = created_id(items, k).to_string();
         let pid = c
             .parent
             .as_deref()
@@ -217,7 +273,14 @@ pub(crate) fn opening_created(
                 leaf(&mut out, "lf:title", &[], &t);
             }
         }
-        out.push_str("<lf:inputData clearEvents=\"true\">");
+        let data = if kind == "LabelField" {
+            "lf:textData"
+        } else {
+            "lf:inputData"
+        };
+        let data_tag = format!("<{data} clearEvents=\"true\">");
+        let data_end = out.len() + data_tag.len();
+        out.push_str(&data_tag);
         if let Some(params @ Value::Object(_)) = it.property("ПараметрыВыбора") {
             let n = match ex
                 .call_method(&params, "Количество", &mut [], true)
@@ -254,7 +317,12 @@ pub(crate) fn opening_created(
                 out.push_str("</lf:choiceParams>");
             }
         }
-        out.push_str("</lf:inputData>");
+        if out.len() == data_end {
+            out.truncate(out.len() - 1);
+            out.push_str("/>");
+        } else {
+            out.push_str(&format!("</{data}>"));
+        }
         end(&mut out, "lf:field");
         end(&mut out, "lf:elemcs");
     }

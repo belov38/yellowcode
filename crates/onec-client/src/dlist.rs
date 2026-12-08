@@ -96,6 +96,7 @@ pub struct RowField {
     pub name_ru: String,
     pub ty: FieldType,
     pub service: bool,
+    pub fraction: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,11 +212,20 @@ pub struct Portion {
 }
 
 impl Portion {
-    pub fn rows_in_order(&self) -> impl Iterator<Item = &Row> {
-        self.backward
-            .iter()
-            .flat_map(|p| p.rows.iter().rev())
-            .chain(self.forward.iter().flat_map(|p| p.rows.iter()))
+    pub fn rows_in_order(&self) -> Box<dyn Iterator<Item = &Row> + '_> {
+        let from_end = !self.not_found
+            && self.current.is_none()
+            && self.backward.as_ref().is_none_or(|b| b.rows.is_empty());
+        let forward = self.forward.iter().flat_map(|p| p.rows.iter());
+        if from_end {
+            return Box::new(forward.rev());
+        }
+        Box::new(
+            self.backward
+                .iter()
+                .flat_map(|p| p.rows.iter().rev())
+                .chain(forward),
+        )
     }
 }
 
@@ -557,6 +567,7 @@ fn field(n: &BinNode) -> Option<RowField> {
         return None;
     }
     let types = pattern.get(1..).unwrap_or(&[]);
+    let mut fraction = None;
     let ty = match types {
         [one] => {
             let t = list(one)?;
@@ -564,7 +575,10 @@ fn field(n: &BinNode) -> Option<RowField> {
                 '#' => FieldType::Ref(t.get(1).and_then(guid)?),
                 'B' => FieldType::Bool,
                 'S' => FieldType::String,
-                'N' => FieldType::Number,
+                'N' => {
+                    fraction = t.get(2).and_then(int).and_then(|f| u32::try_from(f).ok());
+                    FieldType::Number
+                }
                 'D' => FieldType::Date,
                 _ => FieldType::Other(show(one)),
             }
@@ -578,6 +592,7 @@ fn field(n: &BinNode) -> Option<RowField> {
         name_ru,
         ty,
         service: flag == 2,
+        fraction,
     })
 }
 
@@ -1078,6 +1093,14 @@ pub(crate) struct FormListRows {
     pub(crate) depth: u32,
     pub(crate) rows: Vec<Vec<Cell>>,
     pub(crate) refs: Vec<(Uuid, String)>,
+    pub(crate) levels: Vec<ListLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ListLevel {
+    pub(crate) rows: Vec<Vec<Cell>>,
+    pub(crate) group: Option<Ref>,
+    pub(crate) group_row: Option<Vec<Cell>>,
 }
 
 pub(crate) fn list_versions(body: &[u8]) -> Vec<(u32, u64)> {
@@ -1145,6 +1168,7 @@ pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows>
             descr: descr.clone(),
             roles: roles.clone(),
             depth: 0,
+            levels: Vec::new(),
             rows: first.rows_in_order().map(|r| r.cells.clone()).collect(),
             refs: first
                 .refs
@@ -1176,6 +1200,7 @@ fn list_of_portion(table: i64, first: &Portion) -> Option<FormListRows> {
         descr: descr.clone(),
         roles,
         depth: 0,
+        levels: Vec::new(),
         rows: parts
             .iter()
             .flat_map(|p| p.rows.iter().map(|r| r.cells.clone()))
@@ -1308,6 +1333,17 @@ pub enum Position {
     Group(GroupKey),
     GroupAt(GroupKey, Ref),
     After(After),
+    Search(Box<Search>),
+    Current(Ref),
+    GroupAround(Ref),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Search {
+    pub at: Ref,
+    pub parent: Option<Ref>,
+    pub path: String,
+    pub value: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1401,23 +1437,42 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
     if q.backward {
         a.push_str(" backward=\"true\"");
     }
-    if !matches!(q.position, Position::Group(_) | Position::After(_)) {
+    let autopos = match &q.position {
+        Position::Group(_) | Position::After(_) => false,
+        Position::Search(s) => s.parent.is_some(),
+        _ => true,
+    };
+    if autopos {
         a.push_str(" autopos=\"true\"");
     }
-    let source = if q.position == Position::Shown { 0 } else { 1 };
-    a.push_str(&format!(" page=\"{}\" source=\"{source}\"", q.page));
+    let source = if matches!(q.position, Position::Shown | Position::Search(_)) {
+        0
+    } else {
+        1
+    };
+    if matches!(q.position, Position::Current(_) | Position::GroupAround(_)) {
+        a.push_str(&format!(
+            " page=\"{}\" includeCurrent=\"true\" source=\"{source}\"",
+            q.page
+        ));
+    } else {
+        a.push_str(&format!(" page=\"{}\" source=\"{source}\"", q.page));
+    }
     match q.position {
         Position::Parent(_) => a.push_str(" level=\"0\""),
         Position::InGroup(_, level) => a.push_str(&format!(" level=\"{level}\"")),
         Position::Group(_) | Position::GroupAt(..) => a.push_str(" showTree=\"true\" level=\"0\""),
         Position::After(After::Group(_)) => a.push_str(" showTree=\"true\" level=\"-1\""),
         Position::After(After::Record(_)) | Position::Shown => a.push_str(" level=\"-1\""),
+        Position::GroupAround(_) => a.push_str(" autoParent=\"true\" level=\"-1\""),
         _ => a.push_str(" autoParent=\"true\" level=\"-1\" autoLevel=\"true\""),
     }
     a.push_str(" presents=\"true\"");
     let group = matches!(q.position, Position::Group(_) | Position::GroupAt(..));
+    let described = matches!(q.position, Position::Search(_) | Position::Current(_));
     match (&q.settings, &f.descr.digest) {
-        (None, Some(d)) if !group => {
+        (None, _) if matches!(q.position, Position::GroupAround(_)) => {}
+        (None, Some(d)) if !group && !described => {
             a.push_str(&format!(" dataDescrDigest=\"{}\"", escape_attr(d)))
         }
         _ => a.push_str(" needDataDescr=\"true\""),
@@ -1443,6 +1498,12 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         Position::Group(g) | Position::GroupAt(g, _) => b.push_str(&group_xml("parent", g)),
         Position::After(After::Record(k)) => b.push_str(&record_xml("current", k)),
         Position::After(After::Group(g)) => b.push_str(&group_xml("current", g)),
+        Position::Search(s) => {
+            if let Some(p) = &s.parent {
+                b.push_str(&ref_xml("parent", p));
+            }
+        }
+        Position::Current(r) | Position::GroupAround(r) => b.push_str(&ref_xml("current", r)),
         _ => {}
     }
     b.push_str(&q.period.cloned().unwrap_or_else(TablePeriod::none).xml());
@@ -1452,6 +1513,17 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             b.push_str(&ref_xml("checkC", r));
         }
         Position::Root(r) => b.push_str(&ref_xml("checkCP", r)),
+        Position::Search(s) => {
+            b.push_str(&format!("<search><path>{}</path>", escape_text(&s.path)));
+            b.push_str(&typed_xml("value", &s.value));
+            b.push_str("</search>");
+            b.push_str(&ref_xml("checkSL", &s.at));
+            b.push_str(&ref_xml("checkC", &s.at));
+            if let Some(p) = &s.parent {
+                b.push_str(&ref_xml("checkCP", p));
+            }
+        }
+        Position::Current(_) | Position::GroupAround(_) => {}
         Position::Top
         | Position::Shown
         | Position::Parent(_)
@@ -2002,6 +2074,42 @@ impl<R: RandomSource> Session<R> {
         };
         let portion = self.dlist(&q, &types)?;
         run.set_list_portion(table, &portion);
+        Ok(())
+    }
+
+    pub fn form_list_search(
+        &mut self,
+        run: &crate::formcall::FormRun,
+        table: i64,
+        position: Position,
+    ) -> Result<(), SessionError> {
+        if !matches!(
+            position,
+            Position::Search(_) | Position::Current(_) | Position::GroupAround(_)
+        ) {
+            return Err(SessionError::Protocol(
+                "form_list_search: not a search of a list".into(),
+            ));
+        }
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let refresh = !matches!(position, Position::GroupAround(_));
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: true,
+            page: 42,
+            position,
+            settings: None,
+            period: None,
+            refresh,
+            choice_mode: false,
+        };
+        self.dlist(&q, &types)?;
         Ok(())
     }
 

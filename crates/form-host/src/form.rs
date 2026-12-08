@@ -16,6 +16,7 @@ use crate::names::{member_ru, own, own_index, refuse, same, type_idx};
 pub(crate) const FORM: &str = "ФормаКлиентскогоПриложения";
 const WRITE_MEMBER: MemberId = MemberId(u32::MAX);
 const MODIFIED: &str = "Модифицированность";
+const CURRENT_ITEM: &str = "ТекущийЭлемент";
 
 pub struct ServerFormObject {
     t: TypeIdx,
@@ -24,17 +25,22 @@ pub struct ServerFormObject {
     params: Value,
     props: RefCell<Vec<(String, Value)>>,
     dates: RefCell<Vec<(String, form_model::DateParts)>>,
+    string_columns: RefCell<Vec<(String, Vec<String>)>>,
+    composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
     main_changed: std::cell::Cell<bool>,
     write_spec: RefCell<Option<WriteSpec>>,
     running: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
     by_code: RefCell<Vec<String>>,
+    current: RefCell<Value>,
+    current_set: std::cell::Cell<bool>,
 }
 
 #[derive(Clone)]
 struct WriteSpec {
     main: String,
     events: Vec<(String, String)>,
+    options: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -62,6 +68,14 @@ impl ServerFormObject {
 
     pub(crate) fn set_date_parts(&self, dates: Vec<(String, form_model::DateParts)>) {
         *self.dates.borrow_mut() = dates;
+    }
+
+    pub(crate) fn set_string_columns(&self, columns: Vec<(String, Vec<String>)>) {
+        *self.string_columns.borrow_mut() = columns;
+    }
+
+    pub(crate) fn set_composite_columns(&self, columns: Vec<(String, data::TypedColumns)>) {
+        *self.composite_columns.borrow_mut() = columns;
     }
 
     fn fit_date(&self, name: &str, d: bsl_prim::BslDate) -> bsl_prim::BslDate {
@@ -95,11 +109,15 @@ impl ServerFormObject {
             t: type_idx(FORM),
             attrs: RefCell::new(attrs),
             dates: RefCell::new(Vec::new()),
+            string_columns: RefCell::new(Vec::new()),
+            composite_columns: RefCell::new(Vec::new()),
             changed: RefCell::new(AttributeChanges::default()),
             main_changed: std::cell::Cell::new(false),
             write_spec: RefCell::new(None),
             running: RefCell::new(None),
             by_code: RefCell::new(Vec::new()),
+            current: RefCell::new(Value::Undefined),
+            current_set: std::cell::Cell::new(false),
             items,
             params,
             props: RefCell::new(vec![
@@ -122,11 +140,25 @@ impl ServerFormObject {
         self.main_changed.set(!written);
     }
 
-    pub(crate) fn set_write_spec(&self, main: &str, events: Vec<(String, String)>) {
+    pub(crate) fn set_write_spec(
+        &self,
+        main: &str,
+        events: Vec<(String, String)>,
+        options: Vec<String>,
+    ) {
         *self.write_spec.borrow_mut() = Some(WriteSpec {
             main: main.to_string(),
             events,
+            options,
         });
+    }
+
+    pub(crate) fn object_options(&self) -> Vec<String> {
+        self.write_spec
+            .borrow()
+            .as_ref()
+            .map(|s| s.options.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_running(
@@ -142,12 +174,15 @@ impl ServerFormObject {
         }
         let spec = self.write_spec.borrow().clone();
         let inst = self.running.borrow().clone();
-        let (Some(WriteSpec { main, events }), Some(inst)) = (spec, inst) else {
+        let (Some(WriteSpec { main, events, .. }), Some(inst)) = (spec, inst) else {
             return Err(
                 HostError::not_implemented(FORM, "Записать (вне серверного метода формы)").into(),
             );
         };
-        let ev = crate::WriteEvents { events: &events };
+        let ev = crate::WriteEvents {
+            events: &events,
+            command: false,
+        };
         match crate::open::write_form(ex, self, Some(inst), &main, None, &ev)? {
             crate::WriteOutcome::Written(_) => {
                 self.main_changed(true);
@@ -254,6 +289,18 @@ impl ServerFormObject {
 
     pub fn attribute_names(&self) -> Vec<String> {
         self.attrs.borrow().iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    pub(crate) fn seed_current_item(&self, v: Value) {
+        let old = std::mem::replace(&mut *self.current.borrow_mut(), v);
+        drop(old);
+        self.current_set.set(false);
+    }
+
+    pub(crate) fn assigned_current_item(&self) -> Option<Value> {
+        self.current_set
+            .get()
+            .then(|| self.current.borrow().clone())
     }
 
     pub fn items(&self) -> &Value {
@@ -399,6 +446,7 @@ impl HostObject for ServerFormObject {
         match member_ru(self.t, m).unwrap_or("") {
             "Элементы" => Ok(self.items.clone()),
             "Параметры" => Ok(self.params.clone()),
+            CURRENT_ITEM => Ok(self.current.borrow().clone()),
             MODIFIED => {
                 Err(HostError::not_implemented(FORM, "Модифицированность (на сервере)").into())
             }
@@ -420,6 +468,12 @@ impl HostObject for ServerFormObject {
         let Some(name) = member_ru(self.t, m) else {
             return Err(refuse(self.t, m).into());
         };
+        if name == CURRENT_ITEM {
+            let old = std::mem::replace(&mut *self.current.borrow_mut(), v);
+            drop(old);
+            self.current_set.set(true);
+            return Ok(());
+        }
         if name == MODIFIED {
             return match v {
                 Value::Bool(false) if !self.main_changed.get() => Ok(()),
@@ -469,6 +523,24 @@ impl HostObject for ServerFormObject {
                 if !data::fill_form(ex, &v, &old)? {
                     let made = data::to_form(ex, &v)?;
                     self.put_attr(&name, made);
+                }
+                let strings = self
+                    .string_columns
+                    .borrow()
+                    .iter()
+                    .find(|(n, _)| same(n, &name))
+                    .map(|(_, c)| c.clone());
+                if let (Some(columns), Some(now)) = (strings, self.attribute(&name)) {
+                    data::strings_of_columns(ex, &now, &columns)?;
+                }
+                let composite = self
+                    .composite_columns
+                    .borrow()
+                    .iter()
+                    .find(|(n, _)| same(n, &name))
+                    .map(|(_, c)| c.clone());
+                if let (Some(columns), Some(now)) = (composite, self.attribute(&name)) {
+                    data::fit_composite_columns(ex, &now, &columns)?;
                 }
                 if !self.filled_by_code(&name) {
                     self.by_code.borrow_mut().push(name);

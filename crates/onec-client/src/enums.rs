@@ -223,3 +223,45 @@ pub(crate) fn parse_values(body: &[u8], names: &[String]) -> Result<Vec<String>,
     }
     Ok(texts)
 }
+
+pub(crate) fn search_request(clsid: Uuid, text: &str) -> Vec<u8> {
+    let mut r = String::from(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    r.push_str(&format!("<type>{clsid}</type><choiceParams/><text>"));
+    for c in text.chars() {
+        match c {
+            '<' => r.push_str("&lt;"),
+            '>' => r.push_str("&gt;"),
+            '&' => r.push_str("&amp;"),
+            c => r.push(c),
+        }
+    }
+    r.push_str(
+        "</text><queryValuesCount>10</queryValuesCount><fillFmtdPres>true</fillFmtdPres></request>",
+    );
+    r.into_bytes()
+}
+
+pub(crate) fn parse_search_answer(body: &[u8]) -> Result<String, AnswerError> {
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let doc = roxmltree::Document::parse(&text).map_err(|e| AnswerError::Parse {
+        answer: "queryEnumSearchResult",
+        message: e.to_string(),
+    })?;
+    doc.root_element()
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "result")
+        .and_then(|c| c.text())
+        .map(str::to_string)
+        .ok_or_else(|| AnswerError::Bad {
+            answer: "queryEnumSearchResult",
+            field: "result".into(),
+            value: String::new(),
+        })
+}

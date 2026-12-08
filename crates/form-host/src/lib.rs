@@ -31,6 +31,7 @@ pub fn register_form_data(reg: &mut bsl_vm::Registry) {
 pub fn register(reg: &mut bsl_vm::Registry) {
     register_form_data(reg);
     chart::register(reg);
+    proto::gsearch::register(reg);
     yellowcode_core::remote::planner::register(reg, || {
         std::rc::Rc::new(yellowcode_core::remote::planner::VmLeaves)
     });

@@ -15,19 +15,22 @@ pub fn at_clock(base: Arc<dyn SessionEnv>, clock: Option<&str>) -> Arc<dyn Sessi
     }
 }
 
-pub fn session_today(app: &Arc<Application>, env: Arc<dyn SessionEnv>) -> Option<String> {
+pub fn session_now(app: &Arc<Application>, env: Arc<dyn SessionEnv>) -> BslDate {
+    let fallback = env.now_utc();
     let catalog = platform_catalog::catalog();
     let mut reg = bsl_vm::Registry::new(catalog);
     bsl_stdlib::register(&mut reg);
     let rt = bsl_vm::Runtime::new(catalog, reg, app.host());
     let mut ex = rt.execution(env, bsl_vm::ExecOptions::default());
     match ex.call_global("ТекущаяДата", &mut []) {
-        Ok(bsl_vm::Value::Date(d)) => {
-            let p = d.parts();
-            Some(format!("{:02}.{:02}.{:04}", p.day, p.month, p.year))
-        }
-        _ => None,
+        Ok(bsl_vm::Value::Date(d)) => d,
+        _ => fallback,
     }
+}
+
+pub fn session_today(app: &Arc<Application>, env: Arc<dyn SessionEnv>) -> Option<String> {
+    let p = session_now(app, env).parts();
+    (p.year > 0).then(|| format!("{:02}.{:02}.{:04}", p.day, p.month, p.year))
 }
 
 struct Running {

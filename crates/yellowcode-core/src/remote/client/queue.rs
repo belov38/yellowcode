@@ -55,6 +55,7 @@ enum Task {
     Settle {
         promise: Value,
         outcome: PromiseOutcome,
+        form: usize,
     },
     Error {
         notify: Value,
@@ -272,7 +273,22 @@ pub(crate) fn notify_now(
         return Ok(Value::Undefined);
     }
     let mut args = [Arg::Val(result), Arg::Val(notify::extra(notify))];
-    run_notify(ex, CallbackKind::Notify, notify, &mut args)
+    let form = notify_form(ex, notify);
+    super::running_as(ex, form, |ex| {
+        run_notify(ex, CallbackKind::Notify, notify, &mut args)
+    })
+}
+
+fn notify_form(ex: &mut Execution, notify: &Value) -> usize {
+    target(ex, notify)
+        .and_then(|(_, m)| {
+            m.as_object().and_then(|o| {
+                o.as_any()
+                    .downcast_ref::<super::form::FormObject>()
+                    .map(super::form::FormObject::index)
+            })
+        })
+        .unwrap_or(0)
 }
 
 pub(crate) fn later(ex: &mut Execution, notify: Value, args: Vec<Value>) {
@@ -282,8 +298,13 @@ pub(crate) fn later(ex: &mut Execution, notify: Value, args: Vec<Value>) {
 }
 
 pub(crate) fn settle_later(ex: &mut Execution, promise: Value, outcome: PromiseOutcome) {
+    let form = super::running_form(ex);
     if let Some(q) = queue(ex) {
-        q.tasks.push_back(Task::Settle { promise, outcome });
+        q.tasks.push_back(Task::Settle {
+            promise,
+            outcome,
+            form,
+        });
     }
 }
 
@@ -487,12 +508,20 @@ fn run_task(ex: &mut Execution, t: Task) -> Result<(), Exception> {
     match t {
         Task::Notify { notify, args } => {
             let mut args: Vec<Arg> = args.into_iter().map(Arg::Val).collect();
-            run_notify(ex, CallbackKind::Queued, &notify, &mut args).map(drop)
+            let form = notify_form(ex, &notify);
+            super::running_as(ex, form, |ex| {
+                run_notify(ex, CallbackKind::Queued, &notify, &mut args)
+            })
+            .map(drop)
         }
-        Task::Settle { promise, outcome } => {
+        Task::Settle {
+            promise,
+            outcome,
+            form,
+        } => super::running_as(ex, form, |ex| {
             ex.settle_promise(&promise, outcome);
             Ok(())
-        }
+        }),
         Task::Error { notify, info } => {
             let Some((procedure, module)) = notify::error_handler(&notify) else {
                 return Err(Exception::Catchable(info));
@@ -642,10 +671,18 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
                 ClientEvent::Callback {
                     kind: CallbackKind::Resumed,
                     procedure,
-                    module,
+                    module: module.clone(),
                 },
             );
-            if let Some(e) = ex.resume(r)? {
+            let form = host_data(ex)
+                .and_then(|d| {
+                    d.forms
+                        .iter()
+                        .find(|(_, inst)| inst.module().name == module)
+                        .map(|(k, _)| *k)
+                })
+                .unwrap_or(0);
+            if let Some(e) = super::running_as(ex, form, |ex| ex.resume(r))? {
                 return Err(Exception::Catchable(e));
             }
             continue;

@@ -38,7 +38,7 @@ const BASE: &str = "http://127.0.0.1/";
 pub struct FormSession {
     tokens: Tokens,
     forms: Vec<Opened>,
-    messages: Vec<String>,
+    messages: Vec<super::call::KeptMessage>,
     next: Option<u64>,
     native: bool,
 }
@@ -296,9 +296,50 @@ impl FormSession {
         }
     }
 
+    fn keep_write_messages(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        fid: &str,
+        main: Option<&str>,
+    ) {
+        let Ok(ex) = exs.execution(app) else {
+            return;
+        };
+        for m in appobj::take_messages(ex) {
+            let bound = (!m.field.is_empty()).then(|| {
+                let attr = if !m.data_path.is_empty() {
+                    Some(m.data_path)
+                } else {
+                    main.map(str::to_string)
+                };
+                (m.field, attr)
+            });
+            let (data_path, form_attribute, form_id) = match bound {
+                Some((field, Some(attr))) => (Some(field), Some(attr), Some(fid.to_string())),
+                _ => (None, None, None),
+            };
+            self.messages.push(super::call::KeptMessage {
+                text: m.text,
+                data_path,
+                form_attribute,
+                form_id,
+            });
+        }
+    }
+
     pub fn keep(&mut self, ex: &mut Execution) {
-        let (m, _) = ex.take_messages();
-        self.messages.extend(m.into_iter().map(|m| m.text));
+        self.messages
+            .extend(
+                appobj::take_messages(ex)
+                    .into_iter()
+                    .map(|m| super::call::KeptMessage {
+                        text: m.text,
+                        data_path: None,
+                        form_attribute: None,
+                        form_id: None,
+                    }),
+            );
     }
 
     pub fn answer(
@@ -367,6 +408,8 @@ impl FormSession {
                 let Some(o) = self.forms.get_mut(k) else {
                     return xml(400, unknown_form_body(BASE));
                 };
+                let write_ctx = (cmd == "call" && super::call::is_write_call(body))
+                    .then(|| (o.fid.clone(), o.main.clone()));
                 let mut counters = o.counters;
                 let r = if cmd == "call" {
                     super::call::call(app, ex, o, &mut counters, body)
@@ -374,7 +417,11 @@ impl FormSession {
                     super::call::call_without_context(app, ex, o, body)
                 };
                 o.counters = counters;
-                self.keep_messages(app, exs);
+                if let Some((ref wfid, ref main)) = write_ctx {
+                    self.keep_write_messages(app, exs, wfid, main.as_deref());
+                } else {
+                    self.keep_messages(app, exs);
+                }
                 match r {
                     Ok(body) => xml(200, body),
                     Err(e) => failed(e, &format!("logForm?cmd={cmd}"), "Отказ"),
@@ -399,7 +446,7 @@ impl FormSession {
             }
             ("POST", "/e1cib/messages", _) => {
                 let kept = std::mem::take(&mut self.messages);
-                match super::call::messages_body(&kept) {
+                match super::call::form_messages_body(&kept) {
                     Some(body) => xml(200, body),
                     None => text(204, Vec::new()),
                 }
@@ -415,12 +462,11 @@ impl FormSession {
                     Ok(a) => a,
                     Err(e) => return text(400, format!("{e:?}").into_bytes()),
                 };
-                let Some(l) = self
+                let Some((o, l)) = self
                     .forms
                     .iter()
                     .find(|f| f.fid.eq_ignore_ascii_case(&ask.fid))
-                    .and_then(|f| f.lists.iter().find(|l| l.table == ask.table))
-                    .cloned()
+                    .and_then(|f| Some((f, f.lists.iter().find(|l| l.table == ask.table)?)))
                 else {
                     return not_implemented("dlist?cmd=query: a list of no opened form");
                 };
@@ -428,7 +474,7 @@ impl FormSession {
                     Ok(ex) => ex,
                     Err(e) => return text(500, e.into_bytes()),
                 };
-                match super::rows::dlist_answer(app, ex, &l, &ask) {
+                match super::rows::dlist_answer(app, ex, l, &ask, &o.form, &o.spec_items) {
                     Ok(body) => xml(200, body),
                     Err(e) => failed(e, "dlist?cmd=query", "Отказ"),
                 }

@@ -491,6 +491,32 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
     Some((vec![list_id, f.id.to_string()], tdp, name))
 }
 
+fn through_ref(cx: &Ctx<'_>, path: &str) -> Option<(Vec<String>, String, String)> {
+    if path_fields(cx.descr, path).is_some() {
+        return None;
+    }
+    let (head, last) = path.rsplit_once('.')?;
+    let fields = path_fields(cx.descr, head)?;
+    let FieldKind::Value(t) = &fields.last()?.ty else {
+        return None;
+    };
+    let [clsid] = t.ids.as_slice() else {
+        return None;
+    };
+    let o = cx.cfg.objects.iter().find(|o| {
+        matches!(o.kind, MdKind::Catalog | MdKind::Document)
+            && o.generated_types
+                .iter()
+                .any(|g| g.category == "Ref" && g.type_id.to_string() == *clsid)
+    })?;
+    let a = o.attributes().find(|a| a.name == last)?;
+    let id = format!("0:{}", a.id);
+    let mut ids: Vec<String> = fields.iter().map(|f| f.id.clone()).collect();
+    ids.push(id.clone());
+    let name = format!("{}.{id}", path_names(cx.descr, head)?);
+    Some((ids, md_tdp(a.type_desc()?), name))
+}
+
 struct Ctx<'a> {
     cfg: &'a Configuration,
     descr: &'a Descr,
@@ -506,7 +532,7 @@ struct Ctx<'a> {
     user_hidden: std::collections::BTreeSet<String>,
     manual: &'a ManualColumns,
     formatted: std::collections::HashMap<String, i32>,
-    free_additions: std::collections::HashMap<String, i32>,
+    free_additions: std::collections::HashMap<String, FreeAddition>,
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     refused: std::cell::RefCell<Option<String>>,
@@ -537,10 +563,27 @@ fn formatted_fields(items: &[Item]) -> std::collections::HashMap<String, i32> {
     out
 }
 
+#[derive(Debug, Clone)]
+struct FreeAddition {
+    table: i32,
+    table_name: String,
+    kind: &'static str,
+    addition: u8,
+}
+
+fn free_kind(kind: &ItemKind) -> Option<(&'static str, u8)> {
+    match kind {
+        ItemKind::SearchStringAddition => Some(("SearchStringRepresentation", 0)),
+        ItemKind::ViewStatusAddition => Some(("ViewStatusRepresentation", 1)),
+        ItemKind::SearchControlAddition => Some(("SearchControl", 2)),
+        _ => None,
+    }
+}
+
 fn free_additions(
     items: &[Item],
     xml: &std::collections::HashMap<String, Vec<(String, String)>>,
-) -> std::collections::HashMap<String, i32> {
+) -> std::collections::HashMap<String, FreeAddition> {
     fn ids(items: &[Item], out: &mut std::collections::HashMap<String, i32>) {
         for it in items {
             out.insert(it.name.clone(), it.id);
@@ -548,10 +591,10 @@ fn free_additions(
             ids(&it.parts, out);
         }
     }
-    fn free(items: &[Item], out: &mut Vec<String>) {
+    fn free(items: &[Item], out: &mut Vec<(String, &'static str, u8)>) {
         for it in items {
-            if matches!(it.kind, ItemKind::SearchStringAddition) {
-                out.push(it.name.clone());
+            if let Some((kind, addition)) = free_kind(&it.kind) {
+                out.push((it.name.clone(), kind, addition));
             }
             if !matches!(it.kind, ItemKind::Table) {
                 free(&it.children, out);
@@ -564,10 +607,18 @@ fn free_additions(
     free(items, &mut names);
     names
         .into_iter()
-        .filter_map(|n| {
+        .filter_map(|(n, kind, addition)| {
             let source = xml.get(&n)?.iter().find(|(t, _)| t == "AdditionSource")?;
             let table = *by_name.get(&source.1)?;
-            Some((n, table))
+            Some((
+                n,
+                FreeAddition {
+                    table,
+                    table_name: source.1.clone(),
+                    kind,
+                    addition,
+                },
+            ))
         })
         .collect()
 }
@@ -731,6 +782,9 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
         if a.default_button {
             attrs.push(("defButton", "true"));
         }
+        if a.user_hidden {
+            attrs.push(("userVisible", "false"));
+        }
         attrs.push((
             "plcm",
             if a.auto_cmds {
@@ -753,6 +807,36 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
             match &a.param {
                 Some(id) => leaf(out, "lf:commandParam", &[("xsi:type", "v8:UUID")], id),
                 None => out.push_str("<lf:commandParam xsi:nil=\"true\"/>"),
+            }
+            if let Some((t, table)) = &a.current_data {
+                out.push_str("<lf:prop>");
+                leaf(
+                    out,
+                    "lf:id",
+                    &[],
+                    &format!("{table}:{}", super::autoitems::CURRENT_DATA),
+                );
+                out.push_str("</lf:prop>");
+                leaf(
+                    out,
+                    "lf:propName",
+                    &[],
+                    &format!("ITEMS.{t}.CURRENTDATA").to_uppercase(),
+                );
+            }
+            if let Some(p) = &a.data_path {
+                if let Some(ids) = path_ids(cx.descr, p) {
+                    out.push_str("<lf:prop>");
+                    for i in ids {
+                        leaf(out, "lf:id", &[], &i);
+                    }
+                    out.push_str("</lf:prop>");
+                }
+                let name = path_names(cx.descr, p).unwrap_or_else(|| p.clone());
+                leaf(out, "lf:propName", &[], &name.to_uppercase());
+                if let Some(t) = path_type(cx.descr, p) {
+                    write_tdp(out, cx.cfg, t);
+                }
             }
         }
         None if a.untitled => {}
@@ -795,7 +879,7 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
     end(out, tag);
 }
 
-fn write_navigator(out: &mut String, cx: &Ctx) {
+fn write_navigator(out: &mut String, cx: &Ctx, goto: Vec<super::autoitems::AutoItem>) {
     const GROUPS: [(&str, &str, &str, &str, &str); 3] = [
         (
             "ВажноеNavigator",
@@ -823,8 +907,14 @@ fn write_navigator(out: &mut String, cx: &Ctx) {
         "<lf:navigator id=\"0\" name=\"Navigator\" kind=\"Navigator\"><lf:predefined>\
 <lf:extTooltipRef id=\"0\" name=\"NavigatorExtendedTooltip\"/></lf:predefined>",
     );
+    let mut goto = Some(goto);
     for (name, title, tooltip, picture, groups) in GROUPS {
-        let mut g = super::autoitems::AutoItem::group(name.to_string(), "Popup", title, Vec::new());
+        let children = if name == "ПерейтиNavigator" {
+            goto.take().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut g = super::autoitems::AutoItem::group(name.to_string(), "Popup", title, children);
         g.tooltip = Some(tooltip);
         g.picture = Some(picture);
         g.picture_offset = true;
@@ -832,6 +922,130 @@ fn write_navigator(out: &mut String, cx: &Ctx) {
         write_auto(out, cx, &g);
     }
     out.push_str("</lf:navigator>");
+}
+
+fn navigator_goto(
+    cfg: &Configuration,
+    main: Option<&form_model::Attribute>,
+    text: &str,
+) -> Vec<super::autoitems::AutoItem> {
+    let Some(main) = main else {
+        return Vec::new();
+    };
+    let Some(cat) = main
+        .ty
+        .types
+        .iter()
+        .find_map(|t| t.strip_prefix("cfg:CatalogObject."))
+    else {
+        return Vec::new();
+    };
+    let hidden = navigator_hidden(text);
+    let owner_ref = format!("Catalog.{cat}");
+    let ref_type = format!("cfg:CatalogRef.{cat}");
+    let ref_type = ref_type.as_str();
+    let data_path = format!("{}.Ссылка", main.name);
+
+    let mut catalogs: Vec<&md_model::MdObject> = cfg
+        .objects
+        .iter()
+        .filter(|o| {
+            o.kind == MdKind::Catalog
+                && matches!(
+                    o.prop("Owners"),
+                    Some(md_model::Value::RefList(list)) if list.iter().any(|r| r.name == owner_ref)
+                )
+        })
+        .collect();
+    catalogs.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut registers: Vec<(&md_model::MdObject, &md_model::Child)> = cfg
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::InformationRegister)
+        .flat_map(|o| {
+            o.children.iter().filter_map(move |d| {
+                let master = d.tag == md_model::ChildTag::Dimension
+                    && matches!(d.prop("Master"), Some(md_model::Value::Bool(true)));
+                let matches_ref = master
+                    && d.type_desc().is_some_and(|t| {
+                        t.types
+                            .iter()
+                            .any(|r| r.name.legacy_qname().as_deref() == Some(ref_type))
+                    });
+                matches_ref.then_some((o, d))
+            })
+        })
+        .collect();
+    registers
+        .sort_by(|(ao, ad), (bo, bd)| ao.name.cmp(&bo.name).then_with(|| ad.name.cmp(&bd.name)));
+
+    let mut out = Vec::with_capacity(catalogs.len() + registers.len());
+    for o in catalogs {
+        let cmd_ref = format!("Catalog.{}.StandardCommand.OpenByValue", o.name);
+        let mut b = super::autoitems::AutoItem::button(
+            format!("Справочник{}ОткрытьПоЗначениюNavigator", o.name),
+            "",
+        );
+        b.command = Some(format!("4:{}", o.id));
+        b.auto_cmds = true;
+        b.data_path = Some(data_path.clone());
+        b.user_hidden = hidden.iter().any(|h| h == &cmd_ref);
+        out.push(b);
+    }
+    for (o, d) in registers {
+        let cmd_ref = format!(
+            "InformationRegister.{}.StandardCommand.OpenByValue.{}",
+            o.name, d.name
+        );
+        let mut b = super::autoitems::AutoItem::button(
+            format!(
+                "РегистрСведений{}ОткрытьПоЗначению{}Navigator",
+                o.name, d.name
+            ),
+            "",
+        );
+        b.command = Some(format!("3:{}", o.id));
+        b.auto_cmds = true;
+        b.data_path = Some(data_path.clone());
+        b.user_hidden = hidden.iter().any(|h| h == &cmd_ref);
+        out.push(b);
+    }
+    out
+}
+
+fn navigator_hidden(text: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    let child_text = |n: roxmltree::Node, name: &str| {
+        n.children()
+            .find(|c| c.tag_name().name() == name)
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_string())
+    };
+    let Some(panel) = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "CommandInterface")
+        .and_then(|ci| {
+            ci.children()
+                .find(|c| c.tag_name().name() == "NavigationPanel")
+        })
+    else {
+        return Vec::new();
+    };
+    panel
+        .children()
+        .filter(|n| n.tag_name().name() == "Item")
+        .filter(|n| {
+            n.children()
+                .find(|c| c.tag_name().name() == "Visible")
+                .and_then(|v| child_text(v, "Common"))
+                .as_deref()
+                == Some("false")
+        })
+        .filter_map(|n| child_text(n, "Command"))
+        .collect()
 }
 
 fn write_form_bar(out: &mut String, cx: &Ctx, bar: &Item, auto: &[super::autoitems::AutoItem]) {
@@ -957,12 +1171,9 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     if not_made(cx, it) {
         return;
     }
-    let free = cx.free_additions.get(&it.name).copied();
+    let free = cx.free_additions.get(&it.name);
     let (tag, kind) = match free {
-        Some(_) => (
-            "lf:addition",
-            Some("SearchStringRepresentation".to_string()),
-        ),
+        Some(f) => ("lf:addition", Some(f.kind.to_string())),
         None => tag_of(it),
     };
     let id = it.id.to_string();
@@ -1046,7 +1257,14 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         .data_path
         .as_deref()
         .filter(|_| tag == "lf:field")
-        .and_then(|p| list_column(cx, p));
+        .and_then(|p| list_column(cx, p))
+        .or_else(|| {
+            it.props
+                .data_path
+                .as_deref()
+                .filter(|_| tag == "lf:field")
+                .and_then(|p| through_ref(cx, p))
+        });
     if let Some((ids, tdp, name)) = &column {
         out.push_str("<lf:prop>");
         for i in ids {
@@ -1136,10 +1354,18 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         write_item(out, cx, p);
         out.push_str("</lf:predefined>");
     }
-    if let Some(table) = free {
+    if let Some(f) = free {
         out.push_str(&format!(
-            "<lf:source><lf:elementId>{table}</lf:elementId><lf:additionId>0</lf:additionId></lf:source>"
+            "<lf:source><lf:elementId>{}</lf:elementId><lf:additionId>{}</lf:additionId></lf:source>",
+            f.table, f.addition
         ));
+        if matches!(it.kind, ItemKind::SearchControlAddition)
+            && let Some((_, t)) = cx.tables.iter().find(|(n, _)| *n == f.table_name)
+        {
+            for a in &t.search_control {
+                write_auto(out, cx, a);
+            }
+        }
     }
     if let Some((_, auto)) = cx.form_group.filter(|(g, _)| *g == it.name) {
         out.push_str("<lf:buttonsData>");
@@ -1838,17 +2064,46 @@ pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, S
         let path = it.props.data_path.as_deref()?;
         match path.split_once('.') {
             Some((attr, field)) => {
-                if super::dlist::list_attr(&text, attr).manual_query {
-                    return Some(field.to_string());
+                let list = super::dlist::list_attr(&text, attr);
+                if list.manual_query {
+                    let (column, standard) = match field {
+                        "Code" => ("Код", true),
+                        "Description" => ("Наименование", true),
+                        "Parent" => ("Родитель", true),
+                        f => (f, false),
+                    };
+                    let main = list.query_text.as_deref().zip(object_of(attr));
+                    let Some(((_, o), f)) = main.and_then(|(q, o)| {
+                        Some((
+                            (q, o),
+                            super::dlist::same_named_attribute(q, &o.name, column)?,
+                        ))
+                    }) else {
+                        return Some(field.to_string());
+                    };
+                    if standard {
+                        return Some(column.to_string());
+                    }
+                    let own = o
+                        .attributes()
+                        .find(|a| bsl_prim::fold_name(&a.name) == bsl_prim::fold_name(&f));
+                    return Some(own.map_or_else(
+                        || field.to_string(),
+                        |a| ru(&a.synonym).unwrap_or_else(|| a.name.clone()),
+                    ));
                 }
                 let standard = match field {
-                    "Code" | "Код" => Some("Код"),
-                    "Description" | "Наименование" => Some("Наименование"),
-                    "Parent" | "Родитель" => Some("Родитель"),
+                    "Code" | "Код" => Some(("Code", "Код")),
+                    "Description" | "Наименование" => {
+                        Some(("Description", "Наименование"))
+                    }
+                    "Parent" | "Родитель" => Some(("Parent", "Родитель")),
+                    "Owner" | "Владелец" => Some(("Owner", "Владелец")),
                     _ => None,
                 };
-                if let Some(s) = standard {
-                    return Some(s.to_string());
+                if let Some((std_en, default_ru)) = standard {
+                    let synonym = object_of(attr).and_then(|o| standard_synonym(o, std_en, &ru));
+                    return Some(synonym.unwrap_or_else(|| default_ru.to_string()));
                 }
                 let o = object_of(attr)?;
                 let a = o.attributes().find(|a| a.name == field)?;
@@ -1868,6 +2123,48 @@ pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, S
     let mut out = Vec::new();
     walk(&desc.items, &mut out, &title);
     out
+}
+
+fn standard_synonym(
+    o: &md_model::MdObject,
+    name: &str,
+    ru: &dyn Fn(&md_model::LocalString) -> Option<String>,
+) -> Option<String> {
+    fn xml_ru(x: &md_model::XmlElem) -> Option<String> {
+        x.children
+            .iter()
+            .filter(|i| i.name.ends_with("item"))
+            .find(|i| {
+                i.children
+                    .iter()
+                    .any(|c| c.name.ends_with("lang") && c.text.as_deref() == Some("ru"))
+            })
+            .and_then(|i| i.children.iter().find(|c| c.name.ends_with("content")))
+            .and_then(|c| c.text.clone())
+            .filter(|t| !t.is_empty())
+    }
+    match o.prop("StandardAttributes")? {
+        md_model::Value::StandardAttributes(l) => {
+            let a = l.iter().find(|a| a.name == name)?;
+            a.props
+                .iter()
+                .find(|p| p.name == "Synonym" || p.name.ends_with(":Synonym"))
+                .and_then(|p| match &p.value {
+                    md_model::Value::LStr(l) => ru(l),
+                    md_model::Value::Xml(x) => xml_ru(x),
+                    _ => None,
+                })
+        }
+        md_model::Value::Xml(x) => {
+            let a = x.children.iter().find(|c| {
+                c.name.ends_with("StandardAttribute")
+                    && c.attrs.iter().any(|(k, v)| k == "name" && v == name)
+            })?;
+            let syn = a.children.iter().find(|c| c.name.ends_with("Synonym"))?;
+            xml_ru(syn)
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn auto_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, String)> {
@@ -1973,7 +2270,7 @@ fn table_items(
                     {
                         return None;
                     }
-                    Some(TableData::DynamicList { object })
+                    Some(TableData::DynamicList { object, main: a.main })
                 }
                 _ => None,
             }),
@@ -2018,7 +2315,8 @@ fn table_items(
         cfg: &Configuration,
         items: &[Item],
         data_of: &dyn Fn(&str) -> Option<TableData>,
-        xml: &[(String, bool, Vec<String>)],
+        xml: &[TableXml],
+        search_first: &[String],
         out: &mut Vec<(String, super::autoitems::TableItems)>,
     ) {
         for it in items {
@@ -2033,10 +2331,10 @@ fn table_items(
                         .is_some_and(|p| p.props.autofill != Some(false))
                 };
                 let check = format!("{path}.Check");
-                let (single_row, excluded) = xml
+                let (single_row, excluded, menu_own) = xml
                     .iter()
-                    .find(|(n, _, _)| *n == it.name)
-                    .map(|(_, s, e)| (*s, e.clone()))
+                    .find(|(n, _, _, _)| *n == it.name)
+                    .map(|(_, s, e, m)| (*s, e.clone(), m.clone()))
                     .unwrap_or_default();
                 let shape = TableShape {
                     data,
@@ -2050,22 +2348,59 @@ fn table_items(
                         .iter()
                         .any(|c| c.props.data_path.as_deref() == Some(check.as_str())),
                     excluded,
+                    menu_own,
                     choice: it.props.choice_mode == Some(true),
+                    search_first: search_first.contains(&it.name),
                 };
                 out.push((
                     it.name.clone(),
                     super::autoitems::table_items(cfg, &it.name, it.id, &shape),
                 ));
             }
-            walk(cfg, &it.children, data_of, xml, out);
+            walk(cfg, &it.children, data_of, xml, search_first, out);
         }
     }
+    let search_first = search_controls_first(&desc.items, &item_props(text));
     let mut out = Vec::new();
-    walk(cfg, &desc.items, &data_of, &xml, &mut out);
+    walk(cfg, &desc.items, &data_of, &xml, &search_first, &mut out);
     out
 }
 
-fn table_xml_props(text: &str) -> Vec<(String, bool, Vec<String>)> {
+fn search_controls_first(
+    items: &[Item],
+    xml: &std::collections::HashMap<String, Vec<(String, String)>>,
+) -> Vec<String> {
+    fn walk(
+        items: &[Item],
+        xml: &std::collections::HashMap<String, Vec<(String, String)>>,
+        seen_tables: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) {
+        for it in items {
+            if matches!(it.kind, ItemKind::Table) {
+                seen_tables.push(it.name.clone());
+                continue;
+            }
+            if matches!(it.kind, ItemKind::SearchControlAddition)
+                && let Some((_, table)) = xml
+                    .get(&it.name)
+                    .and_then(|p| p.iter().find(|(t, _)| t == "AdditionSource"))
+                && !seen_tables.contains(table)
+            {
+                out.push(table.clone());
+            }
+            walk(&it.children, xml, seen_tables, out);
+        }
+    }
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    walk(items, xml, &mut seen, &mut out);
+    out
+}
+
+type TableXml = (String, bool, Vec<String>, Vec<String>);
+
+fn table_xml_props(text: &str) -> Vec<TableXml> {
     let Ok(doc) = roxmltree::Document::parse(text) else {
         return Vec::new();
     };
@@ -2086,7 +2421,16 @@ fn table_xml_props(text: &str) -> Vec<(String, bool, Vec<String>)> {
                         .collect()
                 })
                 .unwrap_or_default();
-            Some((name, single, excluded))
+            let own = format!("Form.Item.{name}.StandardCommand.");
+            let menu_own = child("ContextMenu")
+                .map(|m| {
+                    m.descendants()
+                        .filter(|c| c.has_tag_name("CommandName"))
+                        .filter_map(|c| c.text()?.strip_prefix(own.as_str()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((name, single, excluded, menu_own))
         })
         .collect()
 }
@@ -2135,7 +2479,14 @@ fn auto_items(
                 return Ok(Some(super::autoitems::constants_form_bar(cfg, &added)));
             }
             Ok(match own_object {
-                Some(o) => super::autoitems::object_form_bar(cfg, o, own, &added),
+                Some(o) => {
+                    let main = desc
+                        .attributes
+                        .iter()
+                        .find(|a| a.main)
+                        .map(|a| a.name.as_str());
+                    super::autoitems::object_form_bar(cfg, o, own, &added, main)
+                }
                 None => match list_bar(cfg, desc, own, &added)
                     .or_else(|| processor_bar(cfg, desc, bar, &added))
                 {
@@ -2362,7 +2713,8 @@ fn list_bar(
         .find(|o| o.kind == kind && o.name == name)?;
     let choice =
         form_model::stdcmd::main_table(desc).is_some_and(|t| t.props.choice_mode == Some(true));
-    super::autoitems::list_form_bar(cfg, o, choice, own, added)
+    let table = form_model::stdcmd::main_table(desc).map(|t| (t.name.as_str(), t.id));
+    super::autoitems::list_form_bar(cfg, o, choice, own, added, table)
 }
 
 fn processor_bar(
@@ -2458,10 +2810,13 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     let generated_object = generated
         && desc.attributes.iter().any(|a| {
             a.main
-                && a.ty
-                    .types
-                    .iter()
-                    .any(|t| t.starts_with("cfg:CatalogObject."))
+                && a.ty.types.iter().any(|t| {
+                    t.starts_with("cfg:CatalogObject.")
+                        || (t == "cfg:DynamicList"
+                            && a.main_table
+                                .as_deref()
+                                .is_some_and(|m| m.starts_with("ChartOfCharacteristicTypes.")))
+                })
         });
     if generated_object {
         out.push_str(" lockMode=\"LockOwner\"");
@@ -2558,7 +2913,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">Items</lf:val></lf:prop><lf:prop><lf:id>24<
     if form_group.is_some() {
         write_bar(&mut bar_text);
     }
-    write_navigator(&mut out, &cx);
+    write_navigator(&mut out, &cx, navigator_goto(cfg, main, text));
     if form_group.is_none() {
         write_bar(&mut bar_text);
     }

@@ -37,6 +37,7 @@ pub mod spreadsheet;
 pub mod tabular;
 mod tls;
 pub mod transport;
+mod trdata;
 pub mod value;
 pub mod wire;
 pub mod write;
@@ -59,8 +60,8 @@ pub use formcall::{
     EventPlan, FormAction, FormAttr, FormCommand, FormError, FormEvent, FormItem, FormLayout,
     FormModule, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView, HandlerPlace,
     ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran, ReportHint,
-    ServerMethod, SetValue, TableCurrent, TableView, command_bar_alone, first_input,
-    read_form_events,
+    ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button, command_bar_alone,
+    first_input, read_form_events,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};

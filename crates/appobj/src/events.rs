@@ -892,12 +892,18 @@ pub(crate) fn fail_fill_check() {
 fn check_filling_inner(ex: &mut Execution, inst: &Rc<ObjectInstance>) -> CallResult<bool> {
     let app = inst.app.clone();
     let def = app.model().obj(inst.obj);
-    let mut paths: Vec<String> = def
+    let checked: Vec<usize> = def
         .fields
         .iter()
         .enumerate()
         .filter(|(i, f)| f.fill_check && !inst.hidden(*i))
-        .map(|(_, f)| f.name.clone())
+        .map(|(i, _)| i)
+        .collect();
+    let off = crate::functional_option::unchecked_fields(&app, ex, inst.obj, &checked)?;
+    let mut paths: Vec<String> = checked
+        .iter()
+        .filter(|i| !off.contains(i))
+        .filter_map(|&i| def.fields.get(i).map(|f| f.name.clone()))
         .collect();
     let md = app.model().config.object(def.md);
     for t in &def.tabular {

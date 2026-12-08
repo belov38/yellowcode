@@ -1223,9 +1223,10 @@ fn delete_objects(
     };
     if check {
         if CallTxn::of_call(ex).is_some_and(|t| t.active()) {
+            crate::regread::admit_delete_objects(ex)?;
             return Err(not_exclusive().into());
         }
-        return Err(refuse_list("контроль ссылок вне транзакции").into());
+        return delete_checked(app, ex, args, &list);
     }
     for i in 3..6 {
         if !matches!(arg_value(ex, args, i)?, Value::Undefined) {
@@ -1270,6 +1271,117 @@ fn delete_objects(
             Err(e)
         }
     }
+}
+
+const FOUND_COLUMNS: [&str; 4] = ["Ссылка", "Данные", "Метаданные", "РазделениеДанных"];
+
+fn delete_checked(
+    app: &Arc<Application>,
+    ex: &mut Execution,
+    args: &mut [Arg],
+    list: &Value,
+) -> CallResult<Value> {
+    if !crate::exclusive::held(ex) {
+        return Err(not_exclusive().into());
+    }
+    for i in 3..6 {
+        if !matches!(arg_value(ex, args, i)?, Value::Undefined) {
+            return Err(refuse_list("область поиска").into());
+        }
+    }
+    let items =
+        bsl_stdlib::array_items(list).ok_or_else(|| refuse_list("СписокСсылок не Массив"))?;
+    let mut refs = Vec::with_capacity(items.len());
+    for item in &items {
+        ex.charge(1)?;
+        let r = crate::values::refs::as_ref(item)
+            .filter(|r| !r.is_empty())
+            .filter(|r| {
+                matches!(
+                    app.model().obj(r.obj).kind,
+                    ObjKind::Catalog | ObjKind::Document
+                )
+            })
+            .ok_or_else(|| refuse_list("элемент списка не ссылка справочника или документа"))?;
+        refs.push(r);
+    }
+    let found = crate::find_refs::references(app, ex, &refs, &items)?;
+    let target_at = |f: &crate::find_refs::Found| {
+        let t = crate::values::refs::as_ref(&f.target);
+        refs.iter().position(|r| Some(*r) == t)
+    };
+    let mut stays = vec![false; refs.len()];
+    loop {
+        let mut changed = false;
+        for f in &found {
+            let Some(t) = target_at(f) else { continue };
+            let holds = f
+                .from_list
+                .is_none_or(|i| stays.get(i).copied().unwrap_or(false));
+            if holds && let Some(s) = stays.get_mut(t).filter(|s| !**s) {
+                *s = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut rows: Vec<(usize, &crate::find_refs::Found)> = found
+        .iter()
+        .filter(|f| {
+            f.from_list
+                .is_none_or(|i| stays.get(i).copied().unwrap_or(false))
+        })
+        .filter_map(|f| target_at(f).map(|t| (t, f)))
+        .collect();
+    rows.sort_by_key(|(t, _)| *t);
+    let table = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
+    let cols = ex.get_member(&table, "Колонки")?;
+    for name in FOUND_COLUMNS {
+        ex.call_method(&cols, "Добавить", &mut [Arg::Val(Value::from(name))], false)?;
+    }
+    for (_, f) in &rows {
+        let row = ex.call_method(&table, "Добавить", &mut [], true)?;
+        ex.set_member(&row, "Ссылка", f.target.clone())?;
+        ex.set_member(&row, "Данные", f.data.clone())?;
+        ex.set_member(&row, "Метаданные", f.meta.clone())?;
+    }
+    let kept: Vec<_> = refs
+        .iter()
+        .zip(&stays)
+        .filter(|(_, s)| **s)
+        .map(|(r, _)| *r)
+        .collect();
+    for r in refs {
+        if kept.contains(&r) {
+            continue;
+        }
+        let txn = CallTxn::of_call(ex).ok_or_else(|| internal("a deletion outside a call"))?;
+        txn.check().map_err(|e| e.host())?;
+        txn.begin();
+        let result = match stored_instance(ex, app, r) {
+            Ok(Some(inst)) if app.model().obj(r.obj).kind == ObjKind::Document => {
+                delete_document(ex, &inst).map(|_| ())
+            }
+            Ok(Some(inst)) => delete(ex, &inst).map(|_| ()),
+            Ok(None) => Err(refuse_list("объекта нет в базе").into()),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => {
+                crate::fo_version::commit(ex, app, &txn)?;
+            }
+            Err(e) => {
+                let _ = txn.rollback(&**app);
+                return Err(e);
+            }
+        }
+    }
+    if let Some(Arg::Place(p)) = args.get(2) {
+        p.set(ex, table).map_err(bsl_vm::CallError::Exc)?;
+    }
+    Ok(Value::Undefined)
 }
 
 pub(crate) fn register(app: &Arc<Application>, reg: &mut bsl_vm::Registry) {

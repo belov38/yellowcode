@@ -820,14 +820,6 @@ impl<'a> Queue<'a> {
     fn value(&self, ti: &TableInfo, at: usize, cell: &FieldValue) -> Result<Val, String> {
         let document = self.def.kind == ObjKind::Document;
         let catalog = self.def.kind == ObjKind::Catalog;
-        let fraction = ti.fields.get(at).is_some_and(|fi| {
-            fi.types
-                .iter()
-                .any(|t| t.code == TypeCode::N && t.precision > 0)
-        });
-        if !document && fraction && matches!(cell, FieldValue::Number(n) if whole(n).is_some()) {
-            return Err("целое значение в поле с дробной частью".into());
-        }
         if (document || catalog)
             && let FieldValue::Ref { table, id } = cell
             && id.is_nil()
@@ -928,6 +920,13 @@ fn plain_key(cell: &FieldValue) -> Result<KeyValue, String> {
     }
 }
 
+fn fractional(n: &Numeric) -> bool {
+    let (_, frac) = n
+        .digits()
+        .split_at(n.digits().len().saturating_sub(n.scale() as usize));
+    frac.iter().any(|d| *d != 0)
+}
+
 fn whole(n: &Numeric) -> Option<u64> {
     let (int, frac) = n
         .digits()
@@ -981,6 +980,9 @@ fn value_of(cell: &FieldValue) -> Result<Val, String> {
     match cell {
         FieldValue::Bool(b) => Ok(Val::Bool(*b)),
         FieldValue::String(s) => Ok(Val::Str(s.clone())),
+        FieldValue::Number(n) if n.is_negative() && whole(n) != Some(0) && fractional(n) => {
+            Ok(Val::Decimal(number_text(n)))
+        }
         FieldValue::Number(n) if n.is_negative() && whole(n) != Some(0) => {
             Err(format!("отрицательное число {}", number_text(n)))
         }

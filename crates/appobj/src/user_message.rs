@@ -179,6 +179,41 @@ pub(crate) struct Sent {
     data_key: Option<Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakenMessage {
+    pub text: String,
+    pub field: String,
+    pub data_path: String,
+}
+
+pub fn take_messages(ex: &mut Execution) -> Vec<TakenMessage> {
+    let (kept, _) = ex.take_messages();
+    let sent = crate::session::call_ctx(ex)
+        .map(|c| std::mem::take(&mut c.sent))
+        .unwrap_or_default();
+    let mut used = vec![false; sent.len()];
+    let mut out = Vec::with_capacity(kept.len());
+    for m in kept {
+        let found = sent
+            .iter()
+            .zip(used.iter_mut())
+            .find(|(s, u)| !**u && s.text == m.text);
+        let (field, data_path) = match found {
+            Some((s, u)) => {
+                *u = true;
+                (s.field.clone(), s.data_path.clone())
+            }
+            None => (String::new(), String::new()),
+        };
+        out.push(TakenMessage {
+            text: m.text,
+            field,
+            data_path,
+        });
+    }
+    out
+}
+
 pub(crate) fn send(
     ex: &mut Execution,
     text: String,

@@ -107,6 +107,7 @@ pub(crate) struct Doc {
     ty: TypeIdx,
     pub(crate) sheet: RefCell<Sheet>,
     props: RefCell<Vec<(&'static str, Value)>>,
+    props_changed: std::cell::Cell<bool>,
     pub(crate) drawings: RefCell<Vec<Rc<Drawing>>>,
     source: RefCell<Option<Rc<str>>>,
 }
@@ -118,6 +119,7 @@ pub(crate) fn new_doc(sheet: Sheet) -> Option<Rc<Doc>> {
         ty,
         sheet: RefCell::new(sheet),
         props: RefCell::new(doc_defaults()),
+        props_changed: std::cell::Cell::new(false),
         drawings: RefCell::new(Vec::new()),
         source: RefCell::new(None),
     }))
@@ -149,6 +151,10 @@ impl Doc {
 
     pub(crate) fn source(&self) -> Option<Rc<str>> {
         self.source.borrow().clone()
+    }
+
+    pub(crate) fn has_default_props(&self) -> bool {
+        !self.props_changed.get()
     }
 
     fn rc(&self) -> CallResult<Rc<Doc>> {
@@ -338,6 +344,7 @@ impl HostObject for Doc {
         match props.iter_mut().find(|(n, _)| *n == en) {
             Some(slot) => {
                 slot.1 = v;
+                self.props_changed.set(true);
                 Ok(())
             }
             None => Err(refuse(DOC, en)),
@@ -775,6 +782,8 @@ impl HostObject for Range {
                 self.each(|c| {
                     let lang = c.text.first().map(|(l, _)| l.clone()).unwrap_or_default();
                     c.text = vec![(lang, s.clone())];
+                    c.formatted.clear();
+                    c.empty_text = false;
                     c.shown = (c.fill_type() == "Parameter").then(|| s.clone());
                 });
             }

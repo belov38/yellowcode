@@ -88,6 +88,8 @@ pub(crate) struct ClientNames {
     extension: HashSet<String>,
 }
 
+const SPREADSHEET_FORM_MODULE: &str = "mngbase/spreadsheetdocument.lf";
+
 fn form_members(extensions: &[&str]) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
     let prefix = format!("{FORM_TEMPLATE}.<");
     let exact = fold_name(FORM_TEMPLATE);
@@ -346,6 +348,9 @@ impl AppNames for ClientNames {
     }
 
     fn context_method(&self, module: &str, name: &str) -> bool {
-        self.is_form(module) && self.form_methods.contains(&*fold_name(name))
+        self.is_form(module)
+            && (self.form_methods.contains(&*fold_name(name))
+                || (module == SPREADSHEET_FORM_MODULE
+                    && fold_name(name) == fold_name("SaveDocument")))
     }
 }

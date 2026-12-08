@@ -653,7 +653,10 @@ impl<'scope> Analyzer<'scope> {
         ctx: ExprCtx,
         span: Span,
     ) -> R<mem::ExprValue<'scope>> {
-        let inner = if op == UnOp::Not {
+        let inner = if op == UnOp::Not && ctx.clause == Clause::Where {
+            let boolean = QType::boolean();
+            self.operand_value(x, ctx, Hint::Required(&boolean))?
+        } else if op == UnOp::Not {
             self.expr_value(x, ctx)?
         } else {
             self.operand_value(x, ctx, Hint::Arith)?
@@ -694,11 +697,18 @@ impl<'scope> Analyzer<'scope> {
         if logic {
             let and = rest.first().is_none_or(|o| o.op == BinOp::And);
             let mut xs = mem::ExprList::new(self.memory, rest.len() + 1)?;
+            let typed = matches!(ctx.clause, Clause::Where | Clause::VtArg)
+                && !(and && ctx.and_root == Some(e.span));
+            let boolean = QType::boolean();
             for (i, x) in std::iter::once(first)
                 .chain(rest.iter().map(|o| &o.expr))
                 .enumerate()
             {
-                let t = self.expr_value(x, ctx)?;
+                let t = if typed {
+                    self.operand_value(x, ctx, Hint::Required(&boolean))?
+                } else {
+                    self.expr_value(x, ctx)?
+                };
                 if !self.is_bool_operand(&t.ty) {
                     let at = elem_at(x);
                     if ctx.and_root == Some(e.span) {
@@ -1070,8 +1080,14 @@ impl<'scope> Analyzer<'scope> {
         };
         let mut ws = mem::WhenList::new(self.memory, whens.len())?;
         let mut ty: Option<mem::ScratchType<'_>> = None;
+        let boolean = QType::boolean();
         for w in whens {
-            let cond = self.expr_value(&w.cond, ctx)?;
+            let cond = if operand.is_none() && matches!(ctx.clause, Clause::Select | Clause::Where)
+            {
+                self.operand_value(&w.cond, ctx, Hint::Required(&boolean))?
+            } else {
+                self.expr_value(&w.cond, ctx)?
+            };
             if operand.is_none() && !bool_like(&cond.ty) && !is_const(&cond) {
                 return Err(self.wrong_param(mem::Argument::Kw(Kw::Case), elem_at(&w.cond)));
             }

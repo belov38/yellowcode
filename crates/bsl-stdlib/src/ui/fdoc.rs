@@ -24,6 +24,7 @@ fn refuse(what: &str) -> HostError {
 pub(crate) struct Document {
     text: RefCell<String>,
     paras: RefCell<Option<Vec<Paragraph>>>,
+    plain: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,7 +96,29 @@ img{border:none;}\nli>p{display:inline;}\n</style>\n</head>\n<body>\n",
 }
 
 pub fn paragraphs_of_html(html: &str) -> Result<Vec<Paragraph>, String> {
+    if is_text_without_tags(html) {
+        return Ok(vec![vec![Run {
+            text: plain_text(html)?,
+            bold: false,
+        }]]);
+    }
     Parser { s: html, at: 0 }.document()
+}
+
+pub fn is_text_without_tags(html: &str) -> bool {
+    !html.contains('<') && !html.chars().all(|c| c.is_ascii_whitespace())
+}
+
+fn plain_text(t: &str) -> Result<String, String> {
+    if let Some(c) = t.chars().find(|c| matches!(c, '\r' | '\t' | '&' | '>')) {
+        return Err(format!("HTML: текст без тегов с {c:?}"));
+    }
+    if t.starts_with(|c: char| c.is_whitespace()) || t.ends_with(|c: char| c.is_whitespace()) {
+        return Err(
+            "HTML: текст без тегов с пробелом или переводом строки в начале или в конце".into(),
+        );
+    }
+    Ok(t.replace('\n', " "))
 }
 
 struct Parser<'a> {
@@ -291,17 +314,23 @@ fn text(t: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn set_html_args(ex: &mut Execution, args: &[Arg]) -> CallResult<Option<Vec<Paragraph>>> {
+pub fn set_html_args(
+    ex: &mut Execution,
+    args: &[Arg],
+) -> CallResult<(Option<Vec<Paragraph>>, bool)> {
     if args.len() > 2 {
         return Err(refuse("УстановитьHTML: больше двух параметров").into());
     }
+    let mut plain = false;
     let paras = match arg_value(ex, args.first())? {
         Value::Undefined => None,
         Value::String(s) if s.is_empty() => None,
         Value::String(s) => {
             ex.reserve((s.len() as u64).saturating_mul(2))?;
-            let paras = paragraphs_of_html(&s.to_string_lossy())
-                .map_err(|e| refuse(&format!("УстановитьHTML: {e}")))?;
+            let html = s.to_string_lossy();
+            plain = is_text_without_tags(&html);
+            let paras =
+                paragraphs_of_html(&html).map_err(|e| refuse(&format!("УстановитьHTML: {e}")))?;
             ex.reserve(paragraphs_bytes(&paras))?;
             Some(paras)
         }
@@ -311,7 +340,7 @@ pub fn set_html_args(ex: &mut Execution, args: &[Arg]) -> CallResult<Option<Vec<
     if !crate::structure_fields(&pictures).is_some_and(|f| f.is_empty()) {
         return Err(refuse("УстановитьHTML: картинки не пустая Структура").into());
     }
-    Ok(paras)
+    Ok((paras, plain))
 }
 
 pub fn get_html_args(ex: &mut Execution, args: &[Arg], paras: &[Paragraph]) -> CallResult<Value> {
@@ -340,6 +369,7 @@ pub(super) fn ctor(_: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     Ok(Value::Object(Rc::new(Document {
         text: RefCell::new(String::new()),
         paras: RefCell::new(None),
+        plain: std::cell::Cell::new(false),
     })))
 }
 
@@ -356,12 +386,16 @@ impl Document {
     fn call_method(&self, ex: &mut Execution, ru: &str, args: &[Arg]) -> CallResult<Value> {
         match ru {
             "УстановитьHTML" => {
-                let paras = set_html_args(ex, args)?;
+                let (paras, plain) = set_html_args(ex, args)?;
+                self.plain.set(plain);
                 let text = paras.as_deref().map(text_of_paragraphs).unwrap_or_default();
                 ex.reserve((text.len() as u64).saturating_mul(2))?;
                 *self.text.borrow_mut() = text;
                 *self.paras.borrow_mut() = paras;
                 Ok(Value::Undefined)
+            }
+            "ПолучитьHTML" if self.plain.get() => {
+                Err(refuse("ПолучитьHTML: документ из текста без тегов").into())
             }
             "ПолучитьHTML" => {
                 let paras = self.paras.borrow().clone();

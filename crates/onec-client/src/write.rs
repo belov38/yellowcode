@@ -401,12 +401,62 @@ fn is_enum(t: &TypeName) -> bool {
 }
 
 fn date_text(t: &str) -> Result<Date, String> {
+    if let Some(d) = typed_date(t) {
+        return d;
+    }
     let full = match t.len() {
         10 => format!("{t}T00:00:00"),
         8 => format!("0001-01-01T{t}"),
         _ => t.to_string(),
     };
     Date::parse(&full).map_err(|e| e.to_string())
+}
+
+fn typed_date(t: &str) -> Option<Result<Date, String>> {
+    let (date, time) = t.split_once(' ')?;
+    let nums =
+        |s: &str, sep: char, widths: &[std::ops::RangeInclusive<usize>]| -> Option<Vec<u32>> {
+            let parts: Vec<&str> = s.split(sep).collect();
+            (parts.len() == widths.len()
+                && parts
+                    .iter()
+                    .zip(widths)
+                    .all(|(p, w)| w.contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())))
+            .then(|| parts.iter().map(|p| p.parse().unwrap_or(0)).collect())
+        };
+    let d = nums(date, '.', &[1..=2, 1..=2, 4..=4])?;
+    let h = nums(time, ':', &[1..=2, 2..=2, 2..=2])?;
+    let refused = || {
+        Err(format!(
+            "the date {t:?} typed into a field is not taken (not observed)"
+        ))
+    };
+    let (day, month, year) = (d[0], d[1], d[2]);
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || h[0] > 23
+        || h[1] > 59
+        || h[2] > 59
+    {
+        return Some(refused());
+    }
+    if let Some(x) = Date::new(year, month, day, h[0], h[1], h[2]) {
+        return Some(Ok(x));
+    }
+    let last = (28..=31)
+        .rev()
+        .find(|n| Date::new(year, month, *n, 0, 0, 0).is_some())?;
+    let (y, m) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    Some(
+        Date::new(y, m, day - last, h[0], h[1], h[2])
+            .ok_or(())
+            .or_else(|()| refused()),
+    )
 }
 
 fn empty_date() -> Result<Value, String> {
@@ -1095,6 +1145,10 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn params_xml(mode: Option<&str>) -> String {
+    params_flag_xml(mode, false)
+}
+
+pub(crate) fn params_flag_xml(mode: Option<&str>, close: bool) -> String {
     let flag = |name: &str| {
         format!(
             "<m:param xsi:type=\"v8:Structure\"><v8:Property name=\"{name}\"><v8:Value xsi:type=\"xs:boolean\">\
@@ -1103,17 +1157,16 @@ pub(crate) fn params_xml(mode: Option<&str>) -> String {
         )
     };
     match mode {
-        None => {
-            "<m:param xsi:type=\"v8:Structure\"/><m:param xsi:type=\"xs:boolean\">false</m:param>\
+        None => format!(
+            "<m:param xsi:type=\"v8:Structure\"/><m:param xsi:type=\"xs:boolean\">{close}</m:param>\
                  <m:param xsi:type=\"xs:string\"/>"
-                .to_string()
-        }
+        ),
         Some(START) => flag("Старт"),
         Some(COMPLETE) => flag("ВыполнитьЗадачу"),
         Some(m) => format!(
             "<m:param xsi:type=\"v8:Structure\"><v8:Property name=\"РежимЗаписи\"><v8:Value \
              xmlns:d5p1=\"{NS_ENT}\" xsi:type=\"d5p1:DocumentWriteMode\">{m}</v8:Value></v8:Property></m:param>\
-             <m:param xsi:type=\"xs:boolean\">{}</m:param><m:param xsi:type=\"xs:boolean\">false</m:param>\
+             <m:param xsi:type=\"xs:boolean\">{}</m:param><m:param xsi:type=\"xs:boolean\">{close}</m:param>\
              <m:param xsi:type=\"xs:string\"/>",
             posting(m)
         ),

@@ -256,6 +256,18 @@ pub(super) fn register(reg: &mut Registry) {
             );
         }
     }
+    let history = "ИсторияРаботыПользователя";
+    if let Some(p) = platform_catalog::catalog().find_global_property(history) {
+        let en = p.name_en.clone();
+        reg.global_prop(
+            history,
+            &en,
+            Arc::new(|ex| {
+                let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.app);
+                Ok(Value::Object(std::rc::Rc::new(WorkHistory { ty })))
+            }),
+        );
+    }
     super::clipboard::register(reg);
     let library = "БиблиотекаКартинок";
     if let Some(p) = platform_catalog::catalog().find_global_property(library) {
@@ -297,6 +309,65 @@ pub(super) fn system_info(ex: &mut Execution, name: &str) -> Option<Value> {
 
 struct ClientApplication {
     ty: TypeId,
+}
+
+struct WorkHistory {
+    ty: TypeId,
+}
+
+impl HostObject for WorkHistory {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let n = bsl_prim::fold_name(name);
+        (n == bsl_prim::fold_name("ОчиститьВсе") || n == bsl_prim::fold_name("ClearAll"))
+            .then_some(MemberId(0))
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        match self.find_member(name) {
+            Some(m) => Ok(Some(m)),
+            None => Err(super::stop(
+                ex,
+                &format!("ИсторияРаботыПользователя.{name}: not implemented on this client"),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Method {
+            is_function: false,
+            min_args: 0,
+            max_args: Some(0),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<Value> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+        let cleared = match host_data(ex) {
+            Some(d) => d.bridge.borrow_mut().session.clear_history(),
+            None => return Err(HostError::text("Нет сеанса", "No session").into()),
+        };
+        cleared.map_err(|e| {
+            super::stop(
+                ex,
+                &format!("ИсторияРаботыПользователя.ОчиститьВсе: {e}"),
+                false,
+            )
+        })?;
+        Ok(Value::Undefined)
+    }
 }
 
 const CLIENT_APPLICATION: [(&str, &str); 3] = [

@@ -45,6 +45,7 @@ pub struct FormSpec {
     additional_columns: Vec<(String, String, Vec<String>)>,
     planner_settings: Vec<(String, String)>,
     module: Option<Arc<CompiledModule>>,
+    object_options: Vec<String>,
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
@@ -318,6 +319,16 @@ impl FormSpec {
             ),
             None => None,
         };
+        let cfg = &app.model().config;
+        let object_options = match desc.attributes.iter().find(|a| a.main).map(|a| a.ty.kind()) {
+            Some(form_model::TypeKind::Other(t)) => match applied(&t) {
+                Some((kind, "Object", object)) => {
+                    crate::proto::fo::of_object(cfg, kind.md_kind(), object)
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
         Ok(FormSpec {
             name: name.to_string(),
             module_name,
@@ -329,6 +340,7 @@ impl FormSpec {
             additional_columns,
             planner_settings,
             module,
+            object_options,
         })
     }
 
@@ -376,8 +388,24 @@ fn create_method(kind: ObjKind) -> Option<&'static str> {
 }
 
 enum Seed {
-    Fill(Value),
+    Fill(Value, Option<String>),
     Copy(Value),
+}
+
+fn new_record_period(ex: &mut Execution, v: &Value, name: &str) -> Result<(), Exception> {
+    let md = ex.global_property("Метаданные")?;
+    let coll = ex.get_member(&md, "РегистрыСведений")?;
+    let reg = ex.get_member(&coll, name)?;
+    let periodicity = ex.get_member(&reg, "ПериодичностьРегистраСведений")?;
+    let props = ex.get_member(&md, "СвойстваОбъектов")?;
+    let kinds = ex.get_member(&props, "ПериодичностьРегистраСведений")?;
+    let day = ex.get_member(&kinds, "День")?;
+    if ex.present(&periodicity)? != ex.present(&day)? {
+        return Ok(());
+    }
+    let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
+    let start = ex.call_global("НачалоДня", &mut [Arg::Val(now)])?;
+    ex.set_member(v, "Период", start)
 }
 
 fn initial(
@@ -405,6 +433,9 @@ fn initial(
             }
             _ => Value::Undefined,
         },
+        K::Other(t) if t == "v8:StandardPeriod" => {
+            ex.construct_by_name("СтандартныйПериод", &mut [])?
+        }
         K::Other(t) => match applied(&t) {
             Some((kind, "Object", name)) => {
                 let object = match key {
@@ -434,14 +465,24 @@ fn initial(
                                         ex.call_global("НачалоДня", &mut [Arg::Val(today)])?;
                                     ex.set_member(&o, "Дата", day)?;
                                 }
-                                if let Some(Seed::Fill(data)) = fill.filter(|_| kind.is_reference())
-                                {
-                                    ex.call_method(
-                                        &o,
-                                        "Заполнить",
-                                        &mut [Arg::Val(data.clone())],
-                                        false,
-                                    )?;
+                                match fill.filter(|_| kind.is_reference()) {
+                                    Some(Seed::Fill(data, Some(text))) => {
+                                        appobj::objects::fill_with_text(
+                                            ex,
+                                            &o,
+                                            data.clone(),
+                                            text,
+                                        )?;
+                                    }
+                                    Some(Seed::Fill(data, None)) => {
+                                        ex.call_method(
+                                            &o,
+                                            "Заполнить",
+                                            &mut [Arg::Val(data.clone())],
+                                            false,
+                                        )?;
+                                    }
+                                    _ => {}
                                 }
                                 o
                             }
@@ -461,6 +502,9 @@ fn initial(
                     "СоздатьМенеджерЗаписи"
                 };
                 let v = ex.call_method(&m, method, &mut [], true)?;
+                if suffix == "RecordManager" && kind == ObjKind::InformationRegister {
+                    new_record_period(ex, &v, name)?;
+                }
                 data::to_form(ex, &v)?
             }
             _ if t.ends_with(":FormattedDocument") => {
@@ -585,10 +629,17 @@ fn fill_data(params: &OpenParams) -> Option<Seed> {
     if let Some(source) = given("ЗначениеКопирования") {
         return Some(Seed::Copy(source));
     }
+    let text = given("ЗначенияЗаполнения")
+        .and(given("ТекстЗаполнения"))
+        .and_then(|t| match t {
+            Value::String(s) => Some(s.to_string_lossy()).filter(|t| !t.is_empty()),
+            _ => None,
+        });
     Some(Seed::Fill(
         given("Основание")
             .or_else(|| given("ЗначенияЗаполнения"))
             .unwrap_or(Value::Undefined),
+        text,
     ))
 }
 
@@ -807,7 +858,11 @@ pub fn open_on_server(
     };
     let form = ServerFormObject::new(attrs, items, parameters, title, uuid);
     if let Some(m) = main {
-        form.set_write_spec(&m.name, spec.desc.events.clone());
+        form.set_write_spec(
+            &m.name,
+            spec.desc.events.clone(),
+            spec.object_options.clone(),
+        );
     }
     form.set_date_parts(
         spec.desc
@@ -818,6 +873,40 @@ pub fn open_on_server(
                     Some((a.name.clone(), p))
                 }
                 _ => None,
+            })
+            .collect(),
+    );
+    form.set_string_columns(
+        spec.desc
+            .attributes
+            .iter()
+            .filter_map(|a| {
+                let cols: Vec<String> = a
+                    .columns
+                    .iter()
+                    .filter(|c| {
+                        c.ty.types.len() == 1
+                            && c.ty.types[0] == "xs:string"
+                            && c.ty.string_len.unwrap_or(0) == 0
+                    })
+                    .map(|c| c.name.clone())
+                    .collect();
+                (!cols.is_empty()).then(|| (a.name.clone(), cols))
+            })
+            .collect(),
+    );
+    form.set_composite_columns(
+        spec.desc
+            .attributes
+            .iter()
+            .filter_map(|a| {
+                let cols: Vec<(String, Vec<String>)> = a
+                    .columns
+                    .iter()
+                    .filter(|c| c.ty.types.len() > 1 && c.ty.types.iter().any(|t| t == "xs:string"))
+                    .map(|c| (c.name.clone(), c.ty.types.clone()))
+                    .collect();
+                (!cols.is_empty()).then(|| (a.name.clone(), cols))
             })
             .collect(),
     );
@@ -859,6 +948,7 @@ pub enum WriteOutcome {
 
 pub struct WriteEvents<'a> {
     pub events: &'a [(String, String)],
+    pub command: bool,
 }
 
 impl WriteEvents<'_> {
@@ -923,6 +1013,11 @@ fn posting_denied(ex: &mut Execution, object: &Value) -> Result<bool, Exception>
     Ok(text == "Запретить" || text == "Deny")
 }
 
+fn all_off_object(ex: &mut Execution, form: &ServerFormObject) -> Result<bool, Exception> {
+    let options = form.object_options();
+    Ok(crate::proto::fo::all_off(ex, &options, &form.fo_params()))
+}
+
 pub(crate) fn write_form(
     ex: &mut Execution,
     form: &ServerFormObject,
@@ -936,8 +1031,23 @@ pub(crate) fn write_form(
     if mode.is_some() {
         timed_now(ex, &object)?;
     }
-    let checked = mode.is_none_or(|m| m == "Posting")
+    let mut checked = mode.is_none_or(|m| m == "Posting")
         || (mode == Some("Write") && posting_denied(ex, &object)?);
+    if checked && all_off_object(ex, form)? {
+        if !ev.command {
+            return Err(ex.error(bsl_vm::HostError::not_implemented(
+                crate::form::FORM,
+                "Записать (объект под выключенной функциональной опцией)",
+            )));
+        }
+        if ev.handler("FillCheckProcessingAtServer").is_some() || mode.is_some() {
+            return Err(ex.error(bsl_vm::HostError::not_implemented(
+                crate::form::FORM,
+                "проверка заполнения при записи объекта под выключенной функциональной опцией",
+            )));
+        }
+        checked = false;
+    }
     let mut filled = true;
     if checked && let (Some(inst), Some(h)) = (&inst, ev.handler("FillCheckProcessingAtServer")) {
         let checked = ex.construct_by_name("Массив", &mut [])?;

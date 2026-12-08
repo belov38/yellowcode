@@ -89,6 +89,7 @@ pub struct ModuleId {
 const ID_PREFIX: &str = "urn:module:md:";
 const ID_PREFIX_EXTENSION: &str = "urn:module:extnmd:";
 const ID_PREFIX_PROCESSOR: &str = "urn:module:extmd:";
+const ID_PREFIX_SYSTEM_FORM: &str = "urn:module:sysform:";
 const ID_EXTENSION: &str = ";extension='";
 const ID_URL: &str = ";url='";
 const ID_PROPERTY: &str = "@property='";
@@ -99,6 +100,8 @@ impl ModuleId {
     pub fn parse(raw: &str) -> Result<ModuleId, ModulesError> {
         let bad = || ModulesError::BadId(raw.to_string());
         let (rest, of_extension, of_processor) = if let Some(r) = raw.strip_prefix(ID_PREFIX) {
+            (r, false, false)
+        } else if let Some(r) = raw.strip_prefix(ID_PREFIX_SYSTEM_FORM) {
             (r, false, false)
         } else if let Some(r) = raw.strip_prefix(ID_PREFIX_PROCESSOR) {
             (r, false, true)

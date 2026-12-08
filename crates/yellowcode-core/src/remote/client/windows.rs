@@ -36,6 +36,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("ВыбратьИзМенюАсинх", "ChooseFromMenuAsync"),
     ("ОтобразитьИзменениеДанных", "RepresentDataChange"),
     ("ПроверитьЗаполнение", "CheckFilling"),
+    ("SaveDocument", "SaveDocument"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -48,7 +49,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Модифицированность", "Modified"),
 ];
 
-const FIRST_PROPERTY: usize = 11;
+const FIRST_PROPERTY: usize = 12;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -94,6 +95,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
         "ВыбратьИзМенюАсинх" => (true, 1, 2),
         "ОтобразитьИзменениеДанных" => (false, 1, 2),
         "ПроверитьЗаполнение" => (true, 0, 0),
+        "SaveDocument" => (true, 0, 1),
         _ => (false, 0, 0),
     };
     Some(MemberKind::Method {
@@ -197,7 +199,8 @@ fn run_event(
         .method(&name)
         .map_or(args.len(), |(_, m)| m.params.len());
     let (given, _) = args.split_at_mut(params.min(args.len()));
-    ex.call(&inst, &name, given)?;
+    let r = super::running_as(ex, k, |ex| ex.call(&inst, &name, given));
+    r?;
     Ok(true)
 }
 
@@ -511,8 +514,8 @@ pub(super) fn close(ex: &mut Execution, k: usize, value: VmValue) -> CallResult<
     close_as(ex, k, value, false)
 }
 
-pub(super) fn close_by_user(ex: &mut Execution, all: bool) -> CallResult<bool> {
-    close_as(ex, 0, VmValue::Undefined, !all)
+pub(super) fn close_by_user(ex: &mut Execution, _all: bool) -> CallResult<bool> {
+    close_as(ex, 0, VmValue::Undefined, true)
 }
 
 pub(super) fn before_write(ex: &mut Execution) -> CallResult<bool> {
@@ -556,13 +559,8 @@ fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallRes
         return Ok(false);
     }
     let modified = b.borrow().run_at(k).is_some_and(|r| r.view().modified);
-    if user && modified && flag_value(&standard) {
-        return Err(super::refused(
-            ex,
-            "ФормаКлиентскогоПриложения",
-            "the question of the platform on the close of a modified form by the user",
-        )
-        .into());
+    if user && modified && flag_value(&standard) && !save_on_close(ex, k)? {
+        return Ok(false);
     }
     let main_result = (k == 0).then(|| super::CloseResult::of(ex, &value));
     {
@@ -590,6 +588,91 @@ fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallRes
         super::queue::notify_now(ex, &n, value)?;
     }
     Ok(true)
+}
+
+fn save_on_close(ex: &mut Execution, k: usize) -> CallResult<bool> {
+    match super::dialogs::save_changes(ex)? {
+        super::dialogs::SaveAnswer::No => return Ok(true),
+        super::dialogs::SaveAnswer::Cancel => {
+            journal(ex, "not closed", k, Some("Отмена".to_string()));
+            return Ok(false);
+        }
+        super::dialogs::SaveAnswer::Yes => {}
+    }
+    if handler(ex, k, FormEvent::BeforeWrite).is_some() {
+        return Err(super::refused(
+            ex,
+            "ФормаКлиентскогоПриложения",
+            "the write of the answer «Да» on the close of a form with its handler of ПередЗаписью",
+        )
+        .into());
+    }
+    let b = bridge(ex)?;
+    let written = {
+        let mut bb = b.borrow_mut();
+        let bb = &mut *bb;
+        let mut event = None;
+        let r = match bb.form_parts(k) {
+            Some((session, run, pending)) => {
+                let document = run
+                    .view()
+                    .names
+                    .last()
+                    .is_some_and(|n| n.starts_with("Документ."));
+                let flag = |name: &str| matches!(run.value_of(name), Some(Value::Bool(true)));
+                let mode = document.then(|| {
+                    onec_client::write::default_document_mode(
+                        flag("Объект.Проведен"),
+                        flag("Объект.ПометкаУдаления"),
+                    )
+                });
+                let change = super::pending_change(pending, onec_client::MethodPlace::Server);
+                let r = session.form_write_close_call(run, &change, mode);
+                if r.is_ok() {
+                    pending.clear();
+                }
+                r.map(|at| {
+                    event = Some(at);
+                    let outcome = run
+                        .view()
+                        .calls
+                        .get(at)
+                        .map(|c| c.outcome.clone())
+                        .unwrap_or(CallOutcome::Unknown("the call was not kept".to_string()));
+                    if super::write_refused(&outcome) {
+                        if let Some(id) = super::checked_field(run, at) {
+                            run.current_mut().item = Some(id);
+                        }
+                    } else if matches!(outcome, CallOutcome::Done { .. }) {
+                        run.view_mut().modified = false;
+                    }
+                    outcome
+                })
+            }
+            None => Err(onec_client::SessionError::Protocol(
+                "the form is gone".into(),
+            )),
+        };
+        if let Some(at) = event {
+            bb.events.push(match k {
+                0 => ClientEvent::Call(at),
+                k => ClientEvent::FormCall { form: k, call: at },
+            });
+        }
+        r
+    };
+    match written {
+        Ok(o @ CallOutcome::Done { .. }) => {
+            let refused = super::write_refused(&o);
+            if refused {
+                journal(ex, "not closed", k, Some("not written".to_string()));
+            }
+            Ok(!refused)
+        }
+        Ok(CallOutcome::Failed { text, .. }) => Err(ex.error(HostError::text(&text, &text)).into()),
+        Ok(CallOutcome::Unknown(t)) => Err(stop(ex, &t, true).into()),
+        Err(e) => Err(stop(ex, &format!("Записать: {e}"), false).into()),
+    }
 }
 
 pub(super) fn context_form(

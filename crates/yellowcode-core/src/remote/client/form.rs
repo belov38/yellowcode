@@ -107,6 +107,51 @@ fn custom_period(
     Ok(Some((format!("{PERIOD_KEY}{start}|{end}"), made)))
 }
 
+const SERVER_KEY: &str = "coll|";
+const PENDING_KEY: &str = "pend|";
+
+pub(super) fn collection_changes(ex: &mut Execution) {
+    let Some(d) = super::host_data(ex) else {
+        return;
+    };
+    let kept: Vec<((usize, usize), String, VmValue)> = d
+        .attr_values
+        .iter()
+        .filter(|(_, s, _)| s.starts_with(SERVER_KEY) || s.starts_with(PENDING_KEY))
+        .cloned()
+        .collect();
+    let bridge = d.bridge.clone();
+    for ((k, place), seen, v) in kept {
+        let before = seen
+            .strip_prefix(SERVER_KEY)
+            .or_else(|| seen.strip_prefix(PENDING_KEY))
+            .unwrap_or_default();
+        let Ok(now) = from_vm(ex, &v) else {
+            continue;
+        };
+        let now_text = format!("{now:?}");
+        if now_text == before {
+            continue;
+        }
+        let path = bridge.borrow().run_at(k).and_then(|r| {
+            r.attributes()
+                .get(place)
+                .map(|a| a.attribute.field.display_name().to_string())
+        });
+        let Some(path) = path else {
+            continue;
+        };
+        assign(&bridge, k, path, now);
+        if let Some(d) = super::host_data(ex) {
+            for e in d.attr_values.iter_mut() {
+                if e.0 == (k, place) && e.1 == seen {
+                    e.1 = format!("{PENDING_KEY}{now_text}");
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn period_changes(ex: &mut Execution) {
     let Some(d) = super::host_data(ex) else {
         return;
@@ -354,6 +399,18 @@ impl HostObject for FormObject {
             )
         };
         if let Some(v) = pending(&bridge, self.form, &name) {
+            if matches!(v, Value::Structure(_) | Value::Array(_)) {
+                let key = format!("{PENDING_KEY}{v:?}");
+                let known = super::host_data(ex).and_then(|d| {
+                    d.attr_values
+                        .iter()
+                        .find(|(k, s, _)| *k == (self.form, m.0 as usize) && *s == key)
+                        .map(|(_, _, x)| x.clone())
+                });
+                if let Some(x) = known {
+                    return Ok(x);
+                }
+            }
             return Ok(attr_to_vm(
                 ex,
                 &v,
@@ -365,11 +422,12 @@ impl HostObject for FormObject {
         }
         let t = self.types.server;
         Ok(match value {
-            AttrValue::Cell(Cell::Value(v @ (Value::Structure(_) | Value::Array(_)))) => {
-                kept(ex, (self.form, m.0 as usize), &format!("{v:?}"), |ex| {
-                    to_vm(ex, &v, t)
-                })
-            }
+            AttrValue::Cell(Cell::Value(v @ (Value::Structure(_) | Value::Array(_)))) => kept(
+                ex,
+                (self.form, m.0 as usize),
+                &format!("{SERVER_KEY}{v:?}"),
+                |ex| to_vm(ex, &v, t),
+            ),
             AttrValue::Cell(Cell::Value(v)) => {
                 attr_to_vm(ex, &v, t, &self.bridge, self.form, &name)
             }

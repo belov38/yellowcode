@@ -242,7 +242,11 @@ fn read_cell(text: &str, c: Node, format: &FormatOf) -> Result<Cell, XmlError> {
                 cell.fmt = format(n, "cell format")?;
                 cell.zero_format = cell.fmt.is_none() && n.text().map(str::trim) == Some("0");
             }
-            "tl" => cell.text = crate::model::local_text_of(n),
+            "tl" => {
+                cell.text = crate::model::local_text_of(n);
+                cell.empty_text = cell.text.is_empty();
+            }
+            "tfl" => cell.formatted = crate::model::local_text_of(n),
             "t" => cell.text = vec![(String::new(), n.text().unwrap_or_default().to_owned())],
             "parameter" => cell.parameter = Some(text_of(n)),
             "detailParameter" => cell.detail_parameter = Some(text_of(n)),

@@ -268,7 +268,7 @@ impl FormColl {
             .iter()
             .position(|x| std::ptr::eq(Rc::as_ptr(x), r))
     }
-    fn by_id(&self, id: i64) -> Option<Rc<FormRow>> {
+    pub(crate) fn by_id(&self, id: i64) -> Option<Rc<FormRow>> {
         for r in self.rows.borrow().iter() {
             if r.id == id {
                 return Some(r.clone());
@@ -325,7 +325,13 @@ fn fields_member(f: &Fields, name: &str) -> Option<MemberId> {
 fn fields_get(f: &Fields, t: TypeIdx, m: MemberId) -> CallResult<Value> {
     match own_index(m).and_then(|i| f.get(i)) {
         Some(v) => Ok(v),
-        None => Err(refuse(t, m).into()),
+        None => match crate::names::member_ru(t, m)
+            .and_then(|n| f.find(n))
+            .and_then(|i| f.get(i))
+        {
+            Some(v) => Ok(v),
+            None => Err(refuse(t, m).into()),
+        },
     }
 }
 
@@ -727,8 +733,36 @@ fn applied_name(ex: &Execution, v: &Value) -> Option<String> {
     ex.runtime().types().app_type(t).map(|i| i.name_ru.clone())
 }
 
+fn record_manager_names(
+    ex: &mut Execution,
+    v: &Value,
+    register: &str,
+) -> Result<Vec<String>, Exception> {
+    let mut out = Vec::new();
+    if ex.get_member(v, "Период").is_ok() {
+        out.push("Период".to_string());
+    }
+    let md = ex.global_property("Метаданные")?;
+    let coll = ex.get_member(&md, "РегистрыСведений")?;
+    let reg = ex.get_member(&coll, register)?;
+    for part in ["Измерения", "Ресурсы", "Реквизиты"] {
+        if let Value::Object(rows) = ex.get_member(&reg, part)? {
+            for r in rows_of(ex, &rows)? {
+                if let Value::String(n) = ex.get_member(&r, "Имя")? {
+                    out.push(n.to_string_lossy());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn is_section(ex: &Execution, v: &Value) -> bool {
     applied_name(ex, v).is_some_and(|n| n.contains("ТабличнаяЧасть") && !n.contains("Строка"))
+}
+
+fn is_value_tree(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if crate::names::type_id("ДеревоЗначений") == HostObject::type_id(&**o))
 }
 
 fn is_value_table(v: &Value) -> bool {
@@ -787,6 +821,13 @@ pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
     let Value::Object(o) = v else {
         return Ok(v.clone());
     };
+    if is_value_tree(v) {
+        let columns = table_columns(ex, v)?;
+        let c = new_coll_with(columns.clone(), true);
+        let rows = ex.get_member(v, "Строки")?;
+        fill_tree(ex, &c, &rows, &names(&columns))?;
+        return Ok(Value::Object(c));
+    }
     if is_value_table(v) {
         let columns = table_columns(ex, v)?;
         let c = new_coll_with(columns.clone(), false);
@@ -800,6 +841,15 @@ pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
         return Ok(v.clone());
     }
     let mut names = property_names(ex, o)?;
+    let mut record = false;
+    if let Some(register) = applied_name(ex, v)
+        .as_deref()
+        .and_then(|n| n.strip_prefix("РегистрСведенийМенеджерЗаписи."))
+        .map(str::to_string)
+    {
+        names.extend(record_manager_names(ex, v, &register)?);
+        record = true;
+    }
     for t in metadata_names(ex, v, "СтандартныеРеквизиты")
         .into_iter()
         .chain(metadata_names(ex, v, "Реквизиты"))
@@ -825,6 +875,9 @@ pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
         && let Ok(m) = ex.get_member(v, MOVEMENTS)
     {
         fields.push((MOVEMENTS.to_string(), m));
+    }
+    if record {
+        fields.push(("ИсходныйКлючЗаписи".to_string(), Value::from("")));
     }
     if let Some(id) = report_type_id(ex, v) {
         if !fields.iter().any(|(n, _)| same(n, REPORT_COMPOSER)) {
@@ -943,6 +996,61 @@ fn fill_coll(
     Ok(())
 }
 
+fn fill_tree(
+    ex: &mut Execution,
+    c: &FormColl,
+    rows: &Value,
+    columns: &[String],
+) -> Result<(), Exception> {
+    c.clear();
+    let Value::Object(o) = rows else {
+        return Ok(());
+    };
+    for r in rows_of(ex, o)? {
+        let row = c.add(None);
+        for col in columns {
+            let fv = ex.get_member(&r, col)?;
+            row.put(col, fv);
+        }
+        if let Some(children) = row.children() {
+            let sub = ex.get_member(&r, "Строки")?;
+            fill_tree(ex, &children, &sub, columns)?;
+        }
+    }
+    Ok(())
+}
+
+fn tree_out(
+    ex: &mut Execution,
+    c: &FormColl,
+    rows: &Value,
+    columns: &[String],
+) -> Result<(), Exception> {
+    for row in c.rows() {
+        let r = ex.call_method(rows, "Добавить", &mut [], true)?;
+        for col in columns {
+            if let Some(fv) = row.fields.value(col) {
+                ex.set_member(&r, col, fv)?;
+            }
+        }
+        if let Some(children) = row.children() {
+            let sub = ex.get_member(&r, "Строки")?;
+            tree_out(ex, &children, &sub, columns)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_rows(dst: &FormColl, src: Vec<Rc<FormRow>>) {
+    for r in src {
+        let row = dst.add(None);
+        row.fields.replace(r.fields.0.borrow().clone());
+        if let (Some(d), Some(s)) = (row.children(), r.children()) {
+            copy_rows(&d, s.rows());
+        }
+    }
+}
+
 pub fn from_metadata(
     ex: &mut Execution,
     collection: &str,
@@ -1029,6 +1137,24 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
         }
         return Ok(Some(origin));
     }
+    if let Some(c) = o.as_any().downcast_ref::<FormColl>()
+        && c.is_tree()
+    {
+        let t = ex.construct_by_name("ДеревоЗначений", &mut [])?;
+        let cols = ex.get_member(&t, "Колонки")?;
+        let columns = c.columns.borrow().clone();
+        for col in &columns {
+            ex.call_method(
+                &cols,
+                "Добавить",
+                &mut [Arg::Val(Value::from(col.as_str()))],
+                false,
+            )?;
+        }
+        let rows = ex.get_member(&t, "Строки")?;
+        tree_out(ex, c, &rows, &columns)?;
+        return Ok(Some(t));
+    }
     if let Some(c) = o.as_any().downcast_ref::<FormColl>() {
         let t = ex.construct_by_name("ТаблицаЗначений", &mut [])?;
         let cols = ex.get_member(&t, "Колонки")?;
@@ -1107,13 +1233,107 @@ pub fn fill_form(ex: &mut Execution, v: &Value, target: &Value) -> Result<bool, 
         keep_columns(dst, src);
         let rows = std::mem::take(&mut *src.rows.borrow_mut());
         dst.clear();
-        for r in rows {
-            let row = dst.add(None);
-            row.fields.replace(r.fields.0.borrow().clone());
-        }
+        copy_rows(dst, rows);
         return Ok(true);
     }
     Ok(false)
+}
+
+pub fn strings_of_columns(
+    ex: &mut Execution,
+    target: &Value,
+    columns: &[String],
+) -> Result<(), Exception> {
+    let Value::Object(t) = target else {
+        return Ok(());
+    };
+    let Some(coll) = t.as_any().downcast_ref::<FormColl>() else {
+        return Ok(());
+    };
+    let rows = coll.rows.borrow().clone();
+    for r in rows {
+        for c in columns {
+            let Some(i) = r.fields.find(c) else {
+                continue;
+            };
+            let Some(v) = r.fields.get(i) else {
+                continue;
+            };
+            if matches!(v, Value::String(_) | Value::Undefined) {
+                continue;
+            }
+            let text = ex.present(&v)?;
+            r.fields.set(i, Value::String(text));
+        }
+    }
+    Ok(())
+}
+
+pub type TypedColumns = Vec<(String, Vec<String>)>;
+
+const IB_REFS: [&str; 8] = [
+    "CatalogRef.",
+    "DocumentRef.",
+    "ChartOfCharacteristicTypesRef.",
+    "ChartOfAccountsRef.",
+    "ChartOfCalculationTypesRef.",
+    "ExchangePlanRef.",
+    "BusinessProcessRef.",
+    "TaskRef.",
+];
+
+fn type_allowed(types: &[String], name: &str) -> bool {
+    types.iter().any(|t| match t.as_str() {
+        "cfg:AnyIBRef" => IB_REFS.iter().any(|k| name.starts_with(k)),
+        t => t.split_once(':').map_or(t, |(_, l)| l) == name,
+    })
+}
+
+pub fn fit_composite_columns(
+    ex: &mut Execution,
+    target: &Value,
+    columns: &[(String, Vec<String>)],
+) -> Result<(), Exception> {
+    fn rows(
+        ex: &mut Execution,
+        coll: &FormColl,
+        columns: &[(String, Vec<String>)],
+    ) -> Result<(), Exception> {
+        for r in coll.rows() {
+            for (c, types) in columns {
+                let Some(i) = r.fields.find(c) else {
+                    continue;
+                };
+                let Some(v) = r.fields.get(i) else {
+                    continue;
+                };
+                if matches!(v, Value::String(_) | Value::Undefined) {
+                    continue;
+                }
+                let t = ex.call_global("XMLТипЗнч", &mut [Arg::Val(v.clone())])?;
+                let name = match ex.get_member(&t, "ИмяТипа") {
+                    Ok(Value::String(n)) => n.to_string_lossy(),
+                    _ => String::new(),
+                };
+                if !name.is_empty() && type_allowed(types, &name) {
+                    continue;
+                }
+                let text = ex.present(&v)?;
+                r.fields.set(i, Value::String(text));
+            }
+            if let Some(ch) = r.children() {
+                rows(ex, &ch, columns)?;
+            }
+        }
+        Ok(())
+    }
+    let Value::Object(t) = target else {
+        return Ok(());
+    };
+    let Some(coll) = t.as_any().downcast_ref::<FormColl>() else {
+        return Ok(());
+    };
+    rows(ex, coll, columns)
 }
 
 fn keep_columns(old: &FormColl, now: &FormColl) {

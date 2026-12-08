@@ -117,7 +117,7 @@ pub(crate) fn of_role<'c>(object: &'c MdObject, word: &str) -> Option<Generated<
     })
 }
 
-pub(crate) fn refusal(object: &MdObject) -> Option<String> {
+pub(crate) fn refusal(object: &MdObject, kind: GenKind) -> Option<String> {
     if object.kind == MdKind::ChartOfCharacteristicTypes && hierarchical(object) {
         return Some(format!(
             "the generated form of the hierarchical chart of characteristic types {}",
@@ -136,7 +136,7 @@ pub(crate) fn refusal(object: &MdObject) -> Option<String> {
         "with a hierarchy of items"
     } else if object.attributes().any(|a| !for_items(a)) {
         "with attributes of folders"
-    } else if matches!(object.prop("Owners"), Some(Value::RefList(r)) if !r.is_empty()) {
+    } else if has_owners(object) && (kind != GenKind::Object || hierarchical(object)) {
         "subordinate to an owner"
     } else {
         return None;
@@ -145,6 +145,10 @@ pub(crate) fn refusal(object: &MdObject) -> Option<String> {
         "the generated form of the catalog {} {why}",
         object.name
     ))
+}
+
+fn has_owners(o: &MdObject) -> bool {
+    matches!(o.prop("Owners"), Some(Value::RefList(r)) if !r.is_empty())
 }
 
 fn hierarchical(o: &MdObject) -> bool {
@@ -189,6 +193,9 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
         GenKind::Choice => return vec![std("Код", "Code"), std("Наименование", "Description")],
         GenKind::Object => {
             let mut v = vec![std("Код", "Code"), std("Наименование", "Description")];
+            if has_owners(o) {
+                v.push(std("Владелец", "Owner"));
+            }
             if hierarchical(o) {
                 v.push(std("Родитель", "Parent"));
             }
@@ -242,7 +249,7 @@ fn parts(name: &str, id: i32) -> String {
 }
 
 pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
-    if let Some(r) = refusal(g.object) {
+    if let Some(r) = refusal(g.object, g.kind) {
         return Err(r);
     }
     let o = g.object;
@@ -326,7 +333,8 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
 <AllowRootChoice>false</AllowRootChoice><UpdateOnDataChange>Auto</UpdateOnDataChange>\
 <UserSettingsGroup>СписокКомпоновщикНастроекПользовательскиеНастройки</UserSettingsGroup>\
 <AllowGettingCurrentRowURL>true</AllowGettingCurrentRowURL>\
-<ContextMenu name=\"СписокКонтекстноеМеню\" id=\"4\"/><AutoCommandBar name=\"СписокКоманднаяПанель\" id=\"5\"/>\
+<ContextMenu name=\"СписокКонтекстноеМеню\" id=\"4\"/>\
+<AutoCommandBar name=\"СписокКоманднаяПанель\" id=\"5\"><Autofill>false</Autofill></AutoCommandBar>\
 <ExtendedTooltip name=\"СписокРасширеннаяПодсказка\" id=\"6\"/>\
 <SearchStringAddition name=\"СписокСтрокаПоиска\" id=\"7\"><AdditionSource><Item>Список</Item><Type>SearchStringRepresentation</Type></AdditionSource>\
 <ContextMenu name=\"СписокСтрокаПоискаКонтекстноеМеню\" id=\"8\"/><ExtendedTooltip name=\"СписокСтрокаПоискаРасширеннаяПодсказка\" id=\"9\"/></SearchStringAddition>\

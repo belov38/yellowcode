@@ -42,6 +42,45 @@ pub(super) fn list_of(o: &dyn HostObject) -> Option<Value> {
 }
 
 const WHAT: &str = "СписокЗначений";
+const ITEM_TYPE: &str = "ЭлементСпискаЗначений";
+
+fn catalog_type(name: &str) -> TypeId {
+    platform_catalog::catalog()
+        .find_type(name)
+        .map_or(TypeId::UNDEFINED, TypeId::of_catalog)
+}
+
+fn catalog_member<X>(
+    ty: &str,
+    m: MemberId,
+    method: bool,
+    own: &[(&str, &str, X)],
+) -> (String, Option<MemberId>) {
+    let c = platform_catalog::catalog();
+    let Some(info) = c.find_type(ty).map(|t| c.type_info(t)) else {
+        return (String::new(), None);
+    };
+    let i = usize::try_from(m.0).unwrap_or(usize::MAX);
+    let names = if method {
+        i.checked_sub(info.properties.len())
+            .and_then(|j| info.methods.get(j))
+            .map(|x| (x.name_ru.as_str(), x.name_en.as_str()))
+    } else {
+        info.properties
+            .get(i)
+            .map(|x| (x.name_ru.as_str(), x.name_en.as_str()))
+    };
+    let Some((ru, en)) = names else {
+        return (String::new(), None);
+    };
+    let en = en.to_lowercase();
+    let at = own
+        .iter()
+        .position(|(_, e, _)| *e == en)
+        .and_then(|p| u32::try_from(p).ok())
+        .map(MemberId);
+    (ru.to_string(), at)
+}
 
 const CHANGES: &[&str] = &[
     "вставить",
@@ -52,8 +91,6 @@ const CHANGES: &[&str] = &[
     "sortbyvalue",
     "сдвинуть",
     "move",
-    "заполнитьпометки",
-    "fillchecks",
     "загрузитьзначения",
     "loadvalues",
 ];
@@ -89,6 +126,7 @@ enum ListMember {
     Add,
     Delete,
     SortByPresentation,
+    FillChecks,
 }
 
 const LIST_MEMBERS: &[(&str, &str, ListMember)] = &[
@@ -103,7 +141,18 @@ const LIST_MEMBERS: &[(&str, &str, ListMember)] = &[
         "sortbypresentation",
         ListMember::SortByPresentation,
     ),
+    ("заполнитьпометки", "fillchecks", ListMember::FillChecks),
 ];
+
+fn mark_checks(bridge: &Shared, o: &Origin) {
+    let mark = format!("{}{}", super::CHECK_MARK, o.path);
+    let mut b = bridge.borrow_mut();
+    if let Some(p) = b.pending_at(o.form)
+        && !p.iter().any(|(n, _)| *n == mark)
+    {
+        p.push((mark, Value::Undefined));
+    }
+}
 
 struct ListObject {
     list: Rc<RefCell<ValueList>>,
@@ -117,6 +166,7 @@ impl ListObject {
             list: self.list.clone(),
             id,
             server: self.server,
+            origin: self.origin.clone(),
         }))
     }
 
@@ -142,6 +192,49 @@ impl ListObject {
             Value::ValueList(self.list.borrow().clone()),
         );
         Ok(())
+    }
+
+    fn fill_checks(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<VmValue> {
+        let check = match args.first().map(|a| arg_value(ex, a)).transpose()? {
+            Some(VmValue::Bool(b)) => b,
+            _ => {
+                return Err(refuse(
+                    ex,
+                    "ЗаполнитьПометки of a value not Булево (not observed)",
+                ));
+            }
+        };
+        let Some(o) = self.origin.clone() else {
+            return Err(refuse(
+                ex,
+                "ЗаполнитьПометки of a list not of the form data (not observed)",
+            ));
+        };
+        let items: Vec<ListItem> = self
+            .list
+            .borrow()
+            .items()
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                i.check = check;
+                i
+            })
+            .collect();
+        let list = match self.rebuilt(items) {
+            Ok(l) => l,
+            Err(e) => return Err(refuse(ex, &format!("ЗаполнитьПометки: {e}"))),
+        };
+        *self.list.borrow_mut() = list;
+        self.changed()?;
+        let bridge: Shared = o.bridge.upgrade().ok_or_else(|| {
+            CallError::from(HostError::text(
+                "Сеанс клиента закрыт",
+                "The client session is closed",
+            ))
+        })?;
+        mark_checks(&bridge, &o);
+        Ok(VmValue::Undefined)
     }
 
     fn rebuilt(&self, items: Vec<ListItem>) -> Result<ValueList, String> {
@@ -268,7 +361,7 @@ impl ListObject {
 
 impl HostObject for ListObject {
     fn type_id(&self) -> TypeId {
-        self.server
+        catalog_type(WHAT)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -304,6 +397,7 @@ impl HostObject for ListObject {
             ListMember::Add => (true, 0, 4),
             ListMember::Delete => (false, 1, 1),
             ListMember::SortByPresentation => (false, 0, 1),
+            ListMember::FillChecks => (false, 1, 1),
         };
         Some(MemberKind::Method {
             is_function,
@@ -318,8 +412,21 @@ impl HostObject for ListObject {
         Err(HostError::text("Нет свойства", "No property").into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
-        let Some((_, _, x)) = usize::try_from(m.0).ok().and_then(|i| LIST_MEMBERS.get(i)) else {
-            return Err(HostError::text("Нет метода", "No method").into());
+        let (name, own) = catalog_member(WHAT, m, true, LIST_MEMBERS);
+        let Some((_, _, x)) = own
+            .and_then(|m| usize::try_from(m.0).ok())
+            .and_then(|i| LIST_MEMBERS.get(i))
+        else {
+            let why = if CHANGES.contains(&fold_name(&name).as_ref()) {
+                "a change of a value list on the client"
+            } else {
+                "a member of a value list on the client"
+            };
+            return Err(CallError::Exc(stop(
+                ex,
+                &format!("{WHAT}.{name}: {why} (not implemented)"),
+                false,
+            )));
         };
         let arg = |ex: &mut Execution, args: &[Arg]| -> CallResult<VmValue> {
             match args.first() {
@@ -362,6 +469,7 @@ impl HostObject for ListObject {
             ListMember::Add => self.add(ex, args),
             ListMember::Delete => self.delete(ex, args),
             ListMember::SortByPresentation => self.sort_by_presentation(ex, args),
+            ListMember::FillChecks => self.fill_checks(ex, args),
         }
     }
     fn index_get(&self, ex: &mut Execution, key: &VmValue) -> CallResult<VmValue> {
@@ -404,6 +512,7 @@ struct ItemObject {
     list: Rc<RefCell<ValueList>>,
     id: u64,
     server: TypeId,
+    origin: Option<Origin>,
 }
 
 impl ItemObject {
@@ -419,7 +528,7 @@ impl ItemObject {
 
 impl HostObject for ItemObject {
     fn type_id(&self) -> TypeId {
-        self.server
+        catalog_type(ITEM_TYPE)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -459,8 +568,10 @@ impl HostObject for ItemObject {
         })
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        let (_, own) = catalog_member(ITEM_TYPE, m, false, ITEM_MEMBERS);
         let (Some((_, _, x)), Some(item)) = (
-            usize::try_from(m.0).ok().and_then(|i| ITEM_MEMBERS.get(i)),
+            own.and_then(|m| usize::try_from(m.0).ok())
+                .and_then(|i| ITEM_MEMBERS.get(i)),
             self.item(),
         ) else {
             return Err(HostError::text("Нет свойства", "No property").into());
@@ -472,19 +583,58 @@ impl HostObject for ItemObject {
             ItemMember::GetId => return Err(HostError::text("Нет свойства", "No property").into()),
         })
     }
-    fn set(&self, ex: &mut Execution, m: MemberId, _v: VmValue) -> CallResult<()> {
-        let name = usize::try_from(m.0)
-            .ok()
-            .and_then(|i| ITEM_MEMBERS.get(i))
-            .map_or("", |(ru, _, _)| *ru);
-        Err(refuse(
-            ex,
-            &format!("Элемент.{name}: a change of a value list on the client"),
-        ))
+    fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        let (catalog_name, own) = catalog_member(ITEM_TYPE, m, false, ITEM_MEMBERS);
+        let entry = own
+            .and_then(|m| usize::try_from(m.0).ok())
+            .and_then(|i| ITEM_MEMBERS.get(i));
+        let name = catalog_name.as_str();
+        let (Some((_, _, ItemMember::Check)), VmValue::Bool(check), Some(o)) =
+            (entry, &v, self.origin.as_ref())
+        else {
+            return Err(refuse(
+                ex,
+                &format!("Элемент.{name}: a change of a value list on the client"),
+            ));
+        };
+        let rebuilt = {
+            let old = self.list.borrow();
+            let mut out = ValueList::new(old.value_type.clone());
+            let mut built = Ok(());
+            for i in old.items() {
+                let mut i = i.clone();
+                if i.id() == self.id {
+                    i.check = *check;
+                }
+                let id = i.id();
+                if let Err(e) = out.push_with_id(i, id) {
+                    built = Err(e);
+                }
+            }
+            built
+                .and_then(|()| out.set_last_id(old.last_id()))
+                .map(|()| out)
+        };
+        let list = match rebuilt {
+            Ok(l) => l,
+            Err(e) => return Err(refuse(ex, &format!("Элемент.Пометка: {e}"))),
+        };
+        *self.list.borrow_mut() = list.clone();
+        let bridge: Shared = o.bridge.upgrade().ok_or_else(|| {
+            CallError::from(HostError::text(
+                "Сеанс клиента закрыт",
+                "The client session is closed",
+            ))
+        })?;
+        super::form::assign(&bridge, o.form, o.path.clone(), Value::ValueList(list));
+        mark_checks(&bridge, o);
+        Ok(())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        let (_, own) = catalog_member(ITEM_TYPE, m, true, ITEM_MEMBERS);
         match (
-            usize::try_from(m.0).ok().and_then(|i| ITEM_MEMBERS.get(i)),
+            own.and_then(|m| usize::try_from(m.0).ok())
+                .and_then(|i| ITEM_MEMBERS.get(i)),
             self.item(),
         ) {
             (Some((_, _, ItemMember::GetId)), Some(item)) => Ok(number(item.id())),

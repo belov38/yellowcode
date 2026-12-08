@@ -101,6 +101,10 @@ fn get(ex: &mut Execution, _args: &mut [Arg]) -> CallResult<Value> {
     ))
 }
 
+pub(crate) fn held(ex: &mut Execution) -> bool {
+    call_ctx(ex).is_some_and(|c| c.sess.presence.as_ref().is_some_and(SessionPresence::holds))
+}
+
 fn set(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let on = match crate::meta::arg_value(ex, args, 0)? {
         Value::Bool(b) => b,
