@@ -1868,10 +1868,11 @@ pub enum FormEvent {
     ChoiceProcessing,
     NotificationProcessing,
     BeforeWrite,
+    AfterWrite,
 }
 
 impl FormEvent {
-    const IDS: [(&'static str, FormEvent); 6] = [
+    const IDS: [(&'static str, FormEvent); 7] = [
         ("3ccc650e-f631-4cae-8e33-3eaac610b5f9", FormEvent::OnOpen),
         (
             "52dbb775-1631-4fd5-8c55-1615b5881dac",
@@ -1889,6 +1890,10 @@ impl FormEvent {
         (
             "9cc34712-da5f-4faa-a653-343d2085fbe8",
             FormEvent::BeforeWrite,
+        ),
+        (
+            "047d4d09-961c-4bdc-8519-eef10674c35b",
+            FormEvent::AfterWrite,
         ),
     ];
 
@@ -1964,6 +1969,8 @@ pub struct FormRun {
     conf: String,
     lists: Vec<crate::dlist::FormListRows>,
     list_versions: Vec<(u32, u64)>,
+    list_roots: Vec<(i64, String)>,
+    tree_tables: Vec<String>,
     defs: Vec<u8>,
     events: Option<Vec<(FormEvent, String)>>,
     sheet_answers: Vec<Vec<u8>>,
@@ -2018,6 +2025,8 @@ impl FormRun {
             conf: conf.to_string(),
             lists: Vec::new(),
             list_versions: Vec::new(),
+            list_roots: Vec::new(),
+            tree_tables: Vec::new(),
             defs: defs.to_vec(),
             events: None,
             sheet_answers: Vec::new(),
@@ -2877,6 +2886,7 @@ impl<R: RandomSource> Session<R> {
         };
         let lists = crate::dlist::form_portions(answer, &crate::dlist::TypeIndex::new(&types));
         let list_versions = crate::dlist::list_versions(answer);
+        let list_roots = crate::dlist::list_roots(answer);
         let text = xml::value_text(answer);
         let early_elchs = Document::parse(&text)
             .map(|doc| items::elchs_of(doc.root_element()))
@@ -2903,6 +2913,8 @@ impl<R: RandomSource> Session<R> {
             conf: conf.to_string(),
             lists,
             list_versions,
+            list_roots,
+            tree_tables: Vec::new(),
             defs: defs.to_vec(),
             events: None,
             sheet_answers: Vec::new(),

@@ -1,4 +1,9 @@
-use super::{ManagedValueContext, index::text, values::append, xml::Xml};
+use super::{
+    ManagedValueContext,
+    index::{GuidText, text},
+    values::append,
+    xml::Xml,
+};
 use crate::{MdRef, Value};
 use brace::Node;
 use mdschema::Codec;
@@ -43,7 +48,11 @@ impl ManagedValueContext<'_> {
                     } else {
                         item
                     };
-                    let reference = present!(self.object_ref(item)?);
+                    let reference = match self.object_ref(item)? {
+                        Some(reference) => reference,
+                        None if codec == Codec::MdList => present!(self.dangling_ref(item)?),
+                        None => return Ok(None),
+                    };
                     refs = append(refs, reference)?;
                 }
                 refs.map(Value::RefList)
@@ -195,6 +204,23 @@ impl ManagedValueContext<'_> {
         let name = present!(self.index.names.get(&id));
         Ok(Some(
             text(self.memory_budget(), &[name.as_str()])?
+                .into_string()?
+                .map(|name| MdRef { id: Some(id), name }),
+        ))
+    }
+    fn dangling_ref(&self, node: &Node) -> Result<Option<Charged<MdRef>>, BudgetError> {
+        if node.at(0).and_then(Node::text) != Some("#")
+            || node.at(1).and_then(Node::text) != Some(T_MDREF)
+        {
+            return Ok(None);
+        }
+        let id = present!(node.at(2).and_then(|n| n.at(1)).and_then(Node::as_guid));
+        if id == brace::Guid::NIL {
+            return Ok(None);
+        }
+        let name = GuidText::new(id);
+        Ok(Some(
+            text(self.memory_budget(), &[name.as_str()?])?
                 .into_string()?
                 .map(|name| MdRef { id: Some(id), name }),
         ))

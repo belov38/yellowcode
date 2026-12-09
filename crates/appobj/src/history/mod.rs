@@ -24,7 +24,7 @@ use md_model::Value as MdValue;
 use std::cell::RefCell;
 use std::ops::Bound;
 
-const VERSION_INT_MAX: u64 = 0x3fff;
+const VERSION_INT_MAX: u64 = 0x0fff_ffff;
 
 const KEY_INT_MAX: u64 = 0x7fff_ffff;
 

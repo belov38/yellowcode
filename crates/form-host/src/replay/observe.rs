@@ -399,6 +399,10 @@ fn formatted_document_checked(it: &FormItem) -> bool {
             == Some("ВыровнятьВлево")
 }
 
+fn spreadsheet_window(view: &FormView) -> bool {
+    view.names.iter().any(|n| n == "SpreadsheetDocumentForm")
+}
+
 fn formatted_document_title(it: &FormItem) -> Option<String> {
     if it.tag != "button" {
         return None;
@@ -470,6 +474,17 @@ fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
             .to_string(),
         );
     }
+    if uuid == "b59f3c87-e213-4947-abae-9dbaffaef147"
+        && let Some((_, doc_name)) = it.name.rsplit_once("СоздатьПоПараметру")
+        && let Some(d) = cx
+            .presenter
+            .cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::Document && o.name == doc_name)
+    {
+        return Some(local_ru(&d.synonym).unwrap_or_else(|| d.name.clone()));
+    }
     LIST_COMMAND_TITLES
         .iter()
         .find(|(u, _)| *u == uuid)
@@ -535,10 +550,13 @@ fn path_synonym(
     let mut steps = path.split('.');
     let _main = steps.next()?;
     let rest: Vec<&str> = path.split('.').skip(1).collect();
-    if let [one] = rest.as_slice()
-        && let Some(syn) = standard_synonym(owner, one)
-    {
-        return Some(syn);
+    if let [one] = rest.as_slice() {
+        if owner.kind == MdKind::DocumentJournal && *one == "Type" {
+            return Some("Тип документа".to_string());
+        }
+        if let Some(syn) = standard_synonym(owner, one) {
+            return Some(syn);
+        }
     }
     let mut children = &owner.children;
     let mut last = None;
@@ -2113,8 +2131,18 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             "button" => {
                 o.insert(
                     "check".into(),
-                    json!(it.check || (!cx.client && formatted_document_checked(it))),
+                    json!(
+                        it.check
+                            || (!cx.client
+                                && !spreadsheet_window(cx.view)
+                                && formatted_document_checked(it))
+                    ),
                 );
+                if !cx.client && it.name.contains('.') {
+                    for k in ["visible", "enabled", "check"] {
+                        o.insert(k.into(), J::Null);
+                    }
+                }
             }
             "group" => {
                 let no_element = d_item.is_some_and(|d| {

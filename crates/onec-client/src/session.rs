@@ -374,6 +374,7 @@ pub struct Session<R: RandomSource = OsRandom> {
     timed_out: bool,
     started: Option<Prologue>,
     start_sent: bool,
+    pub(crate) next_form_params: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -450,7 +451,12 @@ impl<R: RandomSource> Session<R> {
             timed_out: false,
             started: None,
             start_sent: false,
+            next_form_params: Vec::new(),
         }
+    }
+
+    pub fn set_next_form_params(&mut self, prms: Vec<String>) {
+        self.next_form_params = prms;
     }
 
     pub fn relogins(&self) -> u32 {

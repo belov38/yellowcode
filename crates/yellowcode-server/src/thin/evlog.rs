@@ -62,6 +62,7 @@ pub(super) fn open_sink(base: &FileBase) -> Result<(Arc<dyn EventSink>, u32), St
     Ok((
         Arc::new(TellingSink {
             file: FileSink::new(writer),
+            dir: base.dir().join(LOG_DIR),
             told: AtomicBool::new(false),
         }),
         plan.level,
@@ -70,6 +71,7 @@ pub(super) fn open_sink(base: &FileBase) -> Result<(Arc<dyn EventSink>, u32), St
 
 struct TellingSink {
     file: FileSink,
+    dir: std::path::PathBuf,
     told: AtomicBool,
 }
 
@@ -98,6 +100,11 @@ impl EventSink for TellingSink {
     fn end_txn(&self, token: TxnToken, status: TxStatus, e: evlog::Event) {
         self.file.end_txn(token, status, e);
         self.check();
+    }
+    fn events(&self) -> Option<Vec<evlog::Event>> {
+        evlog::reader::read_dir(&self.dir)
+            .ok()
+            .map(|log| log.events())
     }
 }
 

@@ -7,6 +7,7 @@ pub(crate) struct AutoItem {
     pub title: String,
     pub command: Option<String>,
     pub param: Option<String>,
+    pub param_type: Option<String>,
     pub children: Vec<AutoItem>,
     pub tooltip: Option<&'static str>,
     pub cmd_groups: Option<&'static str>,
@@ -428,6 +429,7 @@ impl AutoItem {
             title: title.to_string(),
             command: None,
             param: None,
+            param_type: None,
             children: Vec::new(),
             tooltip: None,
             cmd_groups: None,
@@ -456,6 +458,7 @@ impl AutoItem {
             title: title.to_string(),
             command: None,
             param: None,
+            param_type: None,
             children,
             tooltip: None,
             cmd_groups: None,
@@ -685,6 +688,7 @@ pub(crate) fn object_form_bar(
     own: bool,
     added: &[AddedCommand],
     main: Option<&str>,
+    folder: bool,
 ) -> Option<Vec<AutoItem>> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
@@ -784,6 +788,18 @@ pub(crate) fn object_form_bar(
     if let Some(main) = main {
         let path = format!("{main}.Ссылка");
         object_commands(&mut out, cfg, o, &|a| a.data_path = Some(path.clone()));
+    }
+    if folder {
+        fn prune(items: &mut Vec<AutoItem>, based: &str) {
+            items.retain(|a| a.is_group() || a.data_path.is_none());
+            for a in items.iter_mut() {
+                if a.name == based {
+                    a.children.clear();
+                }
+                prune(&mut a.children, based);
+            }
+        }
+        prune(&mut out, &format!("{p}СоздатьНаОсновании"));
     }
     Some(out)
 }
@@ -1254,6 +1270,26 @@ const LIST_COMMANDS: &[(&str, &str)] = &[
     ("OutputList", "825c1c15-ef8f-47ab-b002-e6b84b3e5b10"),
 ];
 
+const CREATE_BY_PARAM: &str = "b59f3c87-e213-4947-abae-9dbaffaef147";
+
+fn journal_create_popup(cfg: &Configuration, o: &MdObject, prefix: &str, id: i32) -> AutoItem {
+    let docs = refs(o, "RegisteredDocuments");
+    let children = cfg
+        .objects
+        .iter()
+        .filter(|d| docs.contains(&full_name_en(d)))
+        .map(|d| AutoItem {
+            command: Some(format!("{id}:{CREATE_BY_PARAM}")),
+            param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
+            ..AutoItem::button(format!("{prefix}СоздатьПоПараметру{}", d.name), "")
+        })
+        .collect();
+    AutoItem {
+        picture: Some("v8res://core/_plus.zip"),
+        ..AutoItem::group(format!("{prefix}Создать"), "Popup", "Создать", children)
+    }
+}
+
 fn list_table_bar(
     cfg: &Configuration,
     o: &MdObject,
@@ -1293,7 +1329,6 @@ fn list_table_bar(
     let (editable, marked, dated, posting) = match o.kind {
         MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => (true, true, false, false),
         MdKind::Document => (true, true, true, text_is(o, "Posting", "Allow")),
-        MdKind::DocumentJournal if refs(o, "RegisteredDocuments").len() > 1 => return None,
         MdKind::DocumentJournal => (true, true, true, true),
         MdKind::InformationRegister if text_is(o, "WriteMode", "RecorderSubordinate") => {
             return None;
@@ -1313,7 +1348,13 @@ fn list_table_bar(
         out.push(b("Выбрать", "Choose"));
     }
     if editable {
-        out.push(b("Создать", "Create"));
+        if o.kind == MdKind::DocumentJournal && refs(o, "RegisteredDocuments").len() > 1 {
+            if !excluded.iter().any(|e| e == "Create") {
+                out.push(Some(journal_create_popup(cfg, o, name, id)));
+            }
+        } else {
+            out.push(b("Создать", "Create"));
+        }
         if folders {
             out.push(b("СоздатьГруппу", "CreateFolder"));
         }
@@ -1444,14 +1485,27 @@ fn list_table_items(
         && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)))
         && !text_is(o, "HierarchyType", "HierarchyOfItems");
     let document = o.kind == MdKind::Document;
+    let journal = o.kind == MdKind::DocumentJournal;
     let register = o.kind == MdKind::InformationRegister;
-    let dated =
-        document || (register && !text_is(o, "InformationRegisterPeriodicity", "Nonperiodical"));
+    let dated = document
+        || journal
+        || (register && !text_is(o, "InformationRegisterPeriodicity", "Nonperiodical"));
     let mut menu = Vec::new();
     if choice {
         menu.push(b("КонтекстноеМенюВыбрать", "Choose", false));
     }
-    menu.push(b("КонтекстноеМенюСоздать", "Create", false));
+    if journal && refs(o, "RegisteredDocuments").len() > 1 {
+        if !excluded.iter().any(|e| e == "Create") {
+            menu.push(Some(journal_create_popup(
+                cfg,
+                o,
+                &format!("{name}КонтекстноеМеню"),
+                id,
+            )));
+        }
+    } else {
+        menu.push(b("КонтекстноеМенюСоздать", "Create", false));
+    }
     if hierarchical {
         menu.push(b("КонтекстноеМенюСоздатьГруппу", "CreateFolder", false));
     }
@@ -1485,7 +1539,7 @@ fn list_table_items(
             .collect(),
         )));
     }
-    if document && text_is(o, "Posting", "Allow") {
+    if (document && text_is(o, "Posting", "Allow")) || journal {
         menu.push(Some(AutoItem::group(
             format!("{name}КонтекстноеМенюПроведение"),
             "ButtonGroup",

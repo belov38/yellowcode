@@ -332,6 +332,22 @@ fn key_parts(
     Ok(parts)
 }
 
+pub fn record_key_prm(
+    name: &str,
+    register: &str,
+    parts: &[(String, Value, bool)],
+) -> Result<String, ObjectError> {
+    let mut x = String::new();
+    for (xdto, v, typed) in parts {
+        x.push_str(&part_xml(xdto, v, *typed)?);
+    }
+    Ok(format!(
+        "<prm><name>{}</name><val xsi:type=\"cfg:InformationRegisterRecordKey.{}\">{x}</val></prm>",
+        escape_text(name),
+        escape_attr(register)
+    ))
+}
+
 fn key_prms(
     name: &str,
     data: &FormData,

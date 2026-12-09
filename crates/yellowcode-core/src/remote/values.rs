@@ -308,6 +308,7 @@ pub(super) fn to_json(v: &Value) -> Json {
         Value::Uuid(u) => json!({"u": u.to_string()}),
         Value::Ref(r) => json!({"ref": [r.type_name().to_string(), r.uuid().to_string()]}),
         Value::EnumRef(e) => json!({"enum": [e.type_name().to_string(), e.name()]}),
+        Value::Picture(name) => json!({ "picture": name }),
         Value::Array(a) => {
             let items: Vec<Json> = a.items.iter().map(to_json).collect();
             if a.fixed {

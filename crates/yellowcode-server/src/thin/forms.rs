@@ -1,5 +1,6 @@
 use crate::process::{NativeContext, ProcessError, RuntimeProcess, SessionHandle};
 use form_host::proto::host::{FormSession, Ready, Tokens};
+use form_host::proto::misc;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
@@ -16,22 +17,29 @@ pub(super) struct FormRequest {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    pub functions_menu: Option<String>,
 }
 
 pub(super) struct FormAnswer {
     pub status: u16,
     pub content_type: Option<String>,
     pub body: Vec<u8>,
+    pub messages: bool,
 }
 
 impl FormsWorker {
-    pub(super) fn start(tokens: Tokens, first: u64) -> Result<FormsWorker, ProcessError> {
+    pub(super) fn start(
+        tokens: Tokens,
+        first: u64,
+        pictures: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    ) -> Result<FormsWorker, ProcessError> {
         let (jobs, rx) = channel::<Job>();
         std::thread::Builder::new()
             .name("thin-forms".to_owned())
             .stack_size(STACK)
             .spawn(move || {
                 let mut forms = FormSession::numbered_from(tokens, first);
+                forms.set_common_pictures(pictures);
                 while let Ok(job) = rx.recv() {
                     job(&mut forms);
                 }
@@ -56,7 +64,15 @@ pub(super) fn run(
     let job: Job = Box::new(move |forms: &mut FormSession| {
         let r = catch_unwind(AssertUnwindSafe(|| {
             process.client_call(&context, handle, |app, ex| {
-                let r = forms.answer(app, &mut Ready(ex), &req.method, &req.path, &req.body);
+                let r = if let Some(found) = &req.functions_menu {
+                    forms.search(app, &mut Ready(ex), &req.body, found)
+                } else if req.path.starts_with("/e1cib/misc?") && req.path.contains("cmd=gsFetch") {
+                    forms.fetch(&req.body)
+                } else if misc::serves(&req.method, &req.path) {
+                    misc::answer(app, &mut Ready(ex), &req.method, &req.path, &req.body)
+                } else {
+                    forms.answer(app, &mut Ready(ex), &req.method, &req.path, &req.body)
+                };
                 Ok(FormAnswer {
                     status: r.status,
                     content_type: r
@@ -64,6 +80,10 @@ pub(super) fn run(
                         .iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                         .map(|(_, v)| v.clone()),
+                    messages: r
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("vrs-messages") && v == "1"),
                     body: r.body,
                 })
             })

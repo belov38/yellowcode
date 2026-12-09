@@ -26,7 +26,11 @@ impl HostObject for SessionInfo {
         match property.map(|p| p.name_en.as_str()) {
             Some("SessionStarted") => session_started(ex),
             Some("SessionNumber" | "ConnectionNumber") => number(ex, &mut []),
-            Some("ComputerName") if self.app == AppKind::HttpService => Ok(Value::from("")),
+            Some("ComputerName")
+                if matches!(self.app, AppKind::HttpService | AppKind::ThinClient) =>
+            {
+                Ok(Value::from(""))
+            }
             Some("User") if call_ctx(ex).is_some_and(|c| c.sess.user().no_users) => {
                 let users = ex.global_property("ПользователиИнформационнойБазы")?;
                 Ok(ex.call_method(&users, "ТекущийПользователь", &mut [], true)?)

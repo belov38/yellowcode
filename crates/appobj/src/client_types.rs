@@ -33,6 +33,7 @@ struct Kept {
     numbers_to_bool: bool,
     mismatch_other: bool,
     values: RefCell<BTreeMap<&'static str, Value>>,
+    content: Option<Value>,
 }
 
 impl Kept {
@@ -56,6 +57,9 @@ impl HostObject for Kept {
 
     fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
         match member_name(catalog(), self.ty, m) {
+            Some((false, _, "Content")) if self.content.is_some() => {
+                Ok(self.content.clone().unwrap_or(Value::Undefined))
+            }
             Some((false, ru, en)) => match self.prop(en) {
                 Some((name, _)) => self
                     .values
@@ -120,7 +124,87 @@ fn new_kept(
         numbers_to_bool,
         mismatch_other,
         values: RefCell::new(defaults.into_iter().collect()),
+        content: None,
     }))
+}
+
+struct BatchItems {
+    ty: TypeIdx,
+    item_ty: TypeIdx,
+    items: RefCell<Vec<Value>>,
+}
+
+impl HostObject for BatchItems {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(refuse_member(self.ty, m).into())
+    }
+
+    fn set(&self, _: &mut Execution, m: MemberId, _: Value) -> CallResult<()> {
+        Err(refuse_member(self.ty, m).into())
+    }
+
+    fn call(&self, _: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match member_name(catalog(), self.ty, m) {
+            Some((true, _, "Add")) if args.is_empty() => {
+                let item = Value::Object(Rc::new(BatchItem {
+                    ty: self.item_ty,
+                    data: RefCell::new(None),
+                }));
+                self.items.borrow_mut().push(item.clone());
+                Ok(item)
+            }
+            Some((_, ru, _)) => Err(not_implemented(self.ty, ru).into()),
+            None => Err(refuse_member(self.ty, m).into()),
+        }
+    }
+}
+
+struct BatchItem {
+    ty: TypeIdx,
+    data: RefCell<Option<Value>>,
+}
+
+impl HostObject for BatchItem {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        match member_name(catalog(), self.ty, m) {
+            Some((false, ru, "Data")) => self
+                .data
+                .borrow()
+                .clone()
+                .ok_or_else(|| not_implemented(self.ty, ru).into()),
+            _ => Err(refuse_member(self.ty, m).into()),
+        }
+    }
+
+    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        match member_name(catalog(), self.ty, m) {
+            Some((false, _, "Data")) => {
+                *self.data.borrow_mut() = Some(v);
+                Ok(())
+            }
+            _ => Err(refuse_member(self.ty, m).into()),
+        }
+    }
+
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(refuse_member(self.ty, m).into())
+    }
 }
 
 fn not_implemented(ty: TypeIdx, what: &str) -> HostError {
@@ -149,13 +233,27 @@ pub(crate) fn register(reg: &mut Registry) {
                     if !args.is_empty() {
                         return Err(not_implemented(ty, "Новый: параметры").into());
                     }
-                    Ok(new_kept(
+                    let content = match (
+                        catalog().find_type("RepresentableDocumentBatchItems"),
+                        catalog().find_type("RepresentableDocumentBatchItem"),
+                    ) {
+                        (Some(items), Some(item)) => Some(Value::Object(Rc::new(BatchItems {
+                            ty: items,
+                            item_ty: item,
+                            items: RefCell::new(Vec::new()),
+                        }))),
+                        _ => None,
+                    };
+                    Ok(Value::Object(Rc::new(Kept {
                         ty,
-                        BATCH_PROPS,
-                        true,
-                        false,
-                        vec![("Collate", Value::Bool(false))],
-                    ))
+                        props: BATCH_PROPS,
+                        numbers_to_bool: true,
+                        mismatch_other: false,
+                        values: RefCell::new(
+                            [("Collate", Value::Bool(false))].into_iter().collect(),
+                        ),
+                        content,
+                    })))
                 })),
             },
         );

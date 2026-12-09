@@ -1,5 +1,6 @@
 use crate::process::ProcessError;
 use bsl_vm::{Exception, Execution, TypeId, Value};
+use md_model::{Configuration, MdKind};
 use yellowcode_core::service::thin as w;
 
 pub type Converted<T> = Result<Result<T, String>, ProcessError>;
@@ -34,11 +35,16 @@ fn type_name(ex: &mut Execution, v: &Value) -> String {
     }
 }
 
-pub fn to_wire(ex: &mut Execution, v: &Value) -> Converted<w::Value> {
-    to_wire_at(ex, v, 0)
+pub fn to_wire(ex: &mut Execution, cfg: &Configuration, v: &Value) -> Converted<w::Value> {
+    to_wire_at(ex, cfg, v, 0)
 }
 
-fn to_wire_at(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::Value> {
+fn to_wire_at(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+    depth: usize,
+) -> Converted<w::Value> {
     Ok(Ok(match v {
         Value::Undefined => w::Value::Undefined,
         Value::Null => w::Value::Null,
@@ -65,11 +71,16 @@ fn to_wire_at(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::Value
             }
         }
         Value::Type(_) => return Ok(Err("a value of the type Тип".into())),
-        Value::Object(_) => return object_to_wire(ex, v, depth),
+        Value::Object(_) => return object_to_wire(ex, cfg, v, depth),
     }))
 }
 
-fn object_to_wire(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::Value> {
+fn object_to_wire(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+    depth: usize,
+) -> Converted<w::Value> {
     let collection = bsl_stdlib::array_items(v).is_some()
         || bsl_stdlib::structure_fields(v).is_some()
         || bsl_stdlib::map_pairs(v).is_some();
@@ -83,7 +94,7 @@ fn object_to_wire(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::V
     if let Some(items) = bsl_stdlib::array_items(v) {
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
-            match to_wire_at(ex, item, depth)? {
+            match to_wire_at(ex, cfg, item, depth)? {
                 Ok(x) => out.push(x),
                 Err(e) => return Ok(Err(e)),
             }
@@ -101,7 +112,7 @@ fn object_to_wire(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::V
             w::Structure::new()
         };
         for (key, item) in &fields {
-            let item = match to_wire_at(ex, item, depth)? {
+            let item = match to_wire_at(ex, cfg, item, depth)? {
                 Ok(x) => x,
                 Err(e) => return Ok(Err(e)),
             };
@@ -118,7 +129,10 @@ fn object_to_wire(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::V
             w::Map::new()
         };
         for (key, item) in &pairs {
-            let (key, item) = match (to_wire_at(ex, key, depth)?, to_wire_at(ex, item, depth)?) {
+            let (key, item) = match (
+                to_wire_at(ex, cfg, key, depth)?,
+                to_wire_at(ex, cfg, item, depth)?,
+            ) {
                 (Ok(k), Ok(i)) => (k, i),
                 (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
             };
@@ -140,6 +154,26 @@ fn object_to_wire(ex: &mut Execution, v: &Value, depth: usize) -> Converted<w::V
             Some(r) => Ok(w::Value::Ref(r)),
             None => Err(format!("the reference {name} {text}")),
         });
+    }
+    if let Ok(library) = fatal(ex.global_property("БиблиотекаКартинок"))? {
+        let mut picture = false;
+        for o in cfg.of_kind(MdKind::CommonPicture) {
+            let Ok(common) = fatal(ex.get_member(&library, &o.name))? else {
+                continue;
+            };
+            if common.type_id() != v.type_id() {
+                break;
+            }
+            picture = true;
+            if bsl_vm::ops::equal(v, &common) {
+                return Ok(Ok(w::Value::Picture(o.name.clone())));
+            }
+        }
+        if picture {
+            return Ok(Err(
+                "a picture other than a common picture of the configuration".into(),
+            ));
+        }
     }
     Ok(Err(format!("a value of the type {}", type_name(ex, v))))
 }

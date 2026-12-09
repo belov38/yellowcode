@@ -217,6 +217,48 @@ fn linked_bytes(ex: &mut Execution, location: &str) -> Result<Vec<u8>, QueryErro
         .ok_or_else(unobserved)
 }
 
+pub struct LinkedData {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+    pub file_name: &'static str,
+    pub version: String,
+}
+
+pub fn linked_data(ex: &mut Execution, location: &str) -> Result<LinkedData, String> {
+    let text = |e: QueryError| match e {
+        QueryError::Unobserved(t) | QueryError::Request(t) | QueryError::Code(t) => t,
+        other => format!("{other:?}"),
+    };
+    let bytes = linked_bytes(ex, location).map_err(text)?;
+    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err(format!(
+            "files: the content of {location} (not a JPEG picture)"
+        ));
+    }
+    let path = location
+        .strip_prefix("e1cib/data/")
+        .and_then(|r| r.split_once("?ref="));
+    let Some((path, hex)) = path else {
+        return Err(format!("files: the location {location}"));
+    };
+    let name = path.split('.').nth(1).unwrap_or("");
+    let uuid = uuid_of_hex(hex).ok_or_else(|| format!("files: the location {location}"))?;
+    let r = reference(ex, &format!("CatalogRef.{name}"), &uuid).map_err(text)?;
+    let version = match ex
+        .get_member(&r, "ВерсияДанных")
+        .map_err(|e| text(fail(e)))?
+    {
+        Value::String(s) => s.to_string_lossy(),
+        _ => return Err(format!("files: the data version of {location}")),
+    };
+    Ok(LinkedData {
+        bytes,
+        content_type: "image/jpeg",
+        file_name: "picture.jpg",
+        version,
+    })
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {

@@ -264,21 +264,51 @@ xmlns:xsi=\"{NS_XSI}\" id=\""
 
 pub fn handler_nav_body(cfg: &Configuration, id: &str) -> Result<String, String> {
     let (kind, object) = navigation(cfg, id)?;
-    if kind != Navigation::Owned {
-        return Err(format!(
-            "cmi/handler of the navigation command {id} (not observed)"
-        ));
-    }
+    let param = match kind {
+        Navigation::Owned => "Владелец".to_string(),
+        Navigation::Register => {
+            let masters: Vec<&Child> = object
+                .dimensions()
+                .filter(|d| matches!(d.prop("Master"), Some(Value::Bool(true))))
+                .collect();
+            match masters.as_slice() {
+                [d] => d.name.clone(),
+                _ => {
+                    return Err(format!(
+                        "cmi/handler of the navigation command {id}: {} master dimensions (not observed)",
+                        masters.len()
+                    ));
+                }
+            }
+        }
+    };
     let mut out = String::from(PROLOG);
     out.push_str(&format!(
         "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
 xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"true\" standard=\"true\" \
 defGroupCat=\"form\"><cmi:formId>urn:form:md:4:{}</cmi:formId><cmi:listFilter>true</cmi:listFilter>\
-<cmi:param>Владелец</cmi:param><cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
-<cmi:createGroupCommand>false</cmi:createGroupCommand></response>",
+<cmi:param>",
         object.id
     ));
+    escape(&param, &mut out);
+    out.push_str(
+        "</cmi:param><cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
+<cmi:createGroupCommand>false</cmi:createGroupCommand></response>",
+    );
     Ok(out)
+}
+
+pub fn handler_short_body(cfg: &Configuration, id: &str) -> Result<Option<String>, String> {
+    let Some(full) = handler_body(cfg, id)? else {
+        return Ok(None);
+    };
+    let cut = "</cmi:createGroupCommand>";
+    let Some(at) = full.find(cut) else {
+        return Err(format!(
+            "cmi/handler of the command {id}: no createGroupCommand"
+        ));
+    };
+    Ok(Some(format!("{}</response>", &full[..at + cut.len()])))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -363,6 +393,153 @@ fn master_dimensions(o: &MdObject) -> Result<Vec<String>, String> {
         return Err(format!("the register {} has no master dimension", o.name));
     }
     Ok(out)
+}
+
+pub fn open_list_handler_body(
+    cfg: &Configuration,
+    id: &str,
+    section: Option<(&str, &str)>,
+) -> Option<Result<String, String>> {
+    let uuid = id.strip_prefix("0:")?.to_lowercase();
+    let o = cfg.objects.iter().find(|o| o.id.to_string() == uuid)?;
+    let ru = match o.kind {
+        MdKind::Catalog => "Справочник",
+        MdKind::Document => "Документ",
+        MdKind::InformationRegister => "РегистрСведений",
+        MdKind::AccumulationRegister => "РегистрНакопления",
+        MdKind::DocumentJournal => "ЖурналДокументов",
+        _ => return None,
+    };
+    if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
+        return Some(Err(format!(
+            "the command ОткрытьСписок of {ru}.{} without its standard commands (not observed)",
+            o.name
+        )));
+    }
+    let ru_of = |l: &md_model::LocalString| {
+        l.0.iter()
+            .find(|(lang, _)| lang == "ru")
+            .map(|(_, t)| t.clone())
+            .filter(|t| !t.is_empty())
+    };
+    let text = match o.prop("ListPresentation") {
+        Some(Value::LStr(l)) => ru_of(l),
+        _ => None,
+    }
+    .or_else(|| ru_of(&o.synonym))
+    .unwrap_or_else(|| o.name.clone());
+    let mut out = String::from(PROLOG);
+    out.push_str(&format!(
+        "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
+xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"true\" standard=\"true\" \
+defGroupCat=\"navigator\"><cmi:formId>urn:form:md:4:{uuid}</cmi:formId><cmi:listFilter>false</cmi:listFilter>\
+<cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
+<cmi:createGroupCommand>false</cmi:createGroupCommand>"
+    ));
+    if let Some((point, shown)) = section {
+        out.push_str("<cmi:url>e1cib/navigationpoint/");
+        escape(&format!("{point}/{ru}.{}.ОткрытьСписок", o.name), &mut out);
+        out.push_str("</cmi:url><cmi:presentation>");
+        escape(&format!("{shown} - {text}"), &mut out);
+        out.push_str("</cmi:presentation><cmi:shortPresentation>");
+        escape(&text, &mut out);
+        out.push_str("</cmi:shortPresentation>");
+    }
+    out.push_str("</response>");
+    Some(Ok(out))
+}
+
+pub fn create_handler_body(
+    cfg: &Configuration,
+    id: &str,
+    section: (&str, &str),
+) -> Option<Result<String, String>> {
+    let uuid = id.strip_prefix("1:")?.to_lowercase();
+    let o = cfg.objects.iter().find(|o| o.id.to_string() == uuid)?;
+    let (ru, md) = match o.kind {
+        MdKind::Catalog => ("Справочник", 0),
+        MdKind::Document => ("Документ", 0),
+        MdKind::InformationRegister => ("РегистрСведений", 3),
+        _ => return None,
+    };
+    if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
+        return Some(Err(format!(
+            "the command Создать of {ru}.{} without its standard commands (not observed)",
+            o.name
+        )));
+    }
+    let (point, shown) = section;
+    let mut out = String::from(PROLOG);
+    out.push_str(&format!(
+        "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
+xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" standard=\"true\" \
+defGroupCat=\"panel\"><cmi:formId>urn:form:md:{md}:{uuid}</cmi:formId><cmi:listFilter>false</cmi:listFilter>\
+<cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
+<cmi:createGroupCommand>false</cmi:createGroupCommand><cmi:url>e1cib/navigationpoint/"
+    ));
+    escape(point, &mut out);
+    out.push_str("</cmi:url><cmi:presentation>");
+    escape(shown, &mut out);
+    out.push_str("</cmi:presentation><cmi:shortPresentation>");
+    escape(shown, &mut out);
+    out.push_str("</cmi:shortPresentation></response>");
+    Some(Ok(out))
+}
+
+pub fn open_handler_body(
+    cfg: &Configuration,
+    id: &str,
+    section: Option<(&str, &str)>,
+) -> Option<Result<String, String>> {
+    let (index, uuid) = id.split_once(':')?;
+    let uuid = uuid.to_lowercase();
+    let (kinds, md): (&[MdKind], u8) = match index {
+        "0" => (&[MdKind::Report, MdKind::DataProcessor], 8),
+        "100" => (&[MdKind::CommonForm], 7),
+        _ => return None,
+    };
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| kinds.contains(&o.kind) && o.id.to_string() == uuid)?;
+    let word = match o.kind {
+        MdKind::Report => "Отчет",
+        MdKind::DataProcessor => "Обработка",
+        _ => "ОбщаяФорма",
+    };
+    let own = o.kind == MdKind::Report
+        && match o.prop("DefaultForm") {
+            Some(Value::Ref(r)) => !r.name.is_empty(),
+            Some(Value::Text(t)) => !t.is_empty(),
+            _ => false,
+        };
+    let Some((point, shown)) = section else {
+        return Some(Err(format!(
+            "the command Открыть of {word}.{} out of a section (not observed)",
+            o.name
+        )));
+    };
+    if own || matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
+        return Some(Err(format!(
+            "the command Открыть of {word}.{} with a form of its own or without its standard commands (not observed)",
+            o.name
+        )));
+    }
+    let mut out = String::from(PROLOG);
+    out.push_str(&format!(
+        "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
+xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" standard=\"true\" \
+defGroupCat=\"panel\"><cmi:formId>urn:form:md:{md}:{uuid}</cmi:formId><cmi:listFilter>false</cmi:listFilter>\
+<cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
+<cmi:createGroupCommand>false</cmi:createGroupCommand><cmi:url>e1cib/navigationpoint/"
+    ));
+    escape(point, &mut out);
+    out.push_str("</cmi:url><cmi:presentation>");
+    escape(shown, &mut out);
+    out.push_str("</cmi:presentation><cmi:shortPresentation>");
+    escape(shown, &mut out);
+    out.push_str("</cmi:shortPresentation></response>");
+    Some(Ok(out))
 }
 
 pub fn handler_body(cfg: &Configuration, id: &str) -> Result<Option<String>, String> {

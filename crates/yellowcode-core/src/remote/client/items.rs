@@ -370,6 +370,7 @@ enum Member {
     Prop(ItemProp),
     CurrentPage,
     CurrentRow,
+    CurrentParent,
     CurrentData,
     Selected,
     CurrentItem,
@@ -408,6 +409,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("ОтборСтрок", "rowfilter", Member::Prop(ItemProp::RowFilter)),
     ("ТекущаяСтраница", "currentpage", Member::CurrentPage),
     ("ТекущаяСтрока", "currentrow", Member::CurrentRow),
+    ("ТекущийРодитель", "currentparent", Member::CurrentParent),
     ("ТекущиеДанные", "currentdata", Member::CurrentData),
     ("ВыделенныеСтроки", "selectedrows", Member::Selected),
     ("ТекущийЭлемент", "currentitem", Member::CurrentItem),
@@ -967,6 +969,36 @@ impl HostObject for ItemObject {
                     run.current_mut().item = Some(id);
                 }
                 Ok(())
+            }
+            Member::CurrentParent => {
+                let root = match kept(ex, &v, "ТекущийРодитель")? {
+                    Value::Undefined => true,
+                    Value::Ref(r) => r.is_empty(),
+                    _ => false,
+                };
+                if !root {
+                    return Err(refuse(ex, "ТекущийРодитель: a parent other than the root"));
+                }
+                let r = {
+                    let mut bb = b.borrow_mut();
+                    match bb.form_parts(self.form) {
+                        Some((session, run, _)) => session.form_list_root(run, self.id),
+                        None => {
+                            return Err(CallError::Exc(stop(
+                                ex,
+                                "the form of the item is closed",
+                                false,
+                            )));
+                        }
+                    }
+                };
+                r.map_err(|e| {
+                    CallError::Exc(stop(
+                        ex,
+                        &format!("ТекущийРодитель: the rows of the root of the list were not read (dlist): {e}"),
+                        false,
+                    ))
+                })
             }
             Member::CurrentRow => {
                 let row = match kept(ex, &v, "ТекущаяСтрока")? {

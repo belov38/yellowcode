@@ -87,6 +87,7 @@ struct Side<'a> {
     pick_kept: Option<(usize, String, J)>,
     closing: Option<usize>,
     held: Option<(usize, usize)>,
+    held_caption: Option<(usize, String)>,
     row_ids: bool,
 }
 
@@ -562,6 +563,7 @@ impl<'a> Side<'a> {
             answers: Vec::new(),
             closing: None,
             held: None,
+            held_caption: None,
             later_questions: Vec::new(),
             get_file_shown: false,
             pick_kept: None,
@@ -607,6 +609,9 @@ impl<'a> Side<'a> {
                 }
                 Err(e) => side.home_errors.push(format!("{name}: {e}")),
             }
+        }
+        if let Some(f) = side.forms.as_mut() {
+            let _ = f.take_interface_refreshed();
         }
         side
     }
@@ -663,7 +668,14 @@ impl<'a> Side<'a> {
     }
 
     fn window_json(&mut self, w: &Window, messages: &mut Vec<String>) -> J {
-        let (forms, m) = self.form_json(w);
+        let (mut forms, m) = self.form_json(w);
+        if let Some((k, held)) = &self.held_caption
+            && w.live == Some(*k)
+            && let Some(o) = forms.first_mut().and_then(J::as_object_mut)
+            && o.contains_key("title")
+        {
+            o.insert("title".into(), J::from(held.as_str()));
+        }
         messages.extend(m);
         let caption = match (w.under.first(), w.live) {
             (Some(&bottom), _) => {
@@ -684,6 +696,10 @@ impl<'a> Side<'a> {
                 .to_string(),
             (None, None) => w.caption.clone(),
         };
+        let caption = match &self.held_caption {
+            Some((k, held)) if w.live == Some(*k) => held.clone(),
+            _ => caption,
+        };
         json!({"caption": caption, "forms": forms, "home": w.home, "main": w.main})
     }
 
@@ -694,6 +710,23 @@ impl<'a> Side<'a> {
             .iter()
             .find_map(|w| w.error.clone())
             .unwrap_or(J::Null);
+        if self
+            .forms
+            .as_mut()
+            .is_some_and(yellowcode_core::remote::live::LiveForms::take_interface_refreshed)
+        {
+            for w in &mut self.opened {
+                if w.lock_owner
+                    && let Some(k) = w.live
+                    && self
+                        .forms
+                        .as_ref()
+                        .is_some_and(|f| f.owner(k) == FormOwner::Scenario)
+                {
+                    w.lock_owner = false;
+                }
+            }
+        }
         let mut messages = Vec::new();
         let opened = std::mem::take(&mut self.opened);
         let mut windows: Vec<J> = opened
@@ -748,6 +781,7 @@ impl<'a> Side<'a> {
             windows.push(home);
         }
         self.held = None;
+        self.held_caption = None;
         json!({
             "n": n, "do": kind, "fail": fail, "settled": true, "error": error, "messages": messages,
             "active": active, "windows": windows,
@@ -962,6 +996,14 @@ impl<'a> Side<'a> {
             self.close_window(at);
             return Ok(true);
         };
+        let caption_before = {
+            let w = self.live_window(k);
+            let mut m = Vec::new();
+            self.window_json(&w, &mut m)
+                .get("caption")
+                .and_then(J::as_str)
+                .map(str::to_string)
+        };
         let Some(forms) = self.forms.as_mut() else {
             return Err("the session of the client did not start".into());
         };
@@ -989,6 +1031,9 @@ impl<'a> Side<'a> {
         let shown = self.opened.len();
         self.show_asked(k, before);
         let asked = self.opened.len() > shown;
+        if asked && let Some(c) = caption_before {
+            self.held_caption = Some((k, c));
+        }
         if asked && self.platform_close_asked(k, before) {
             self.held = Some((k, said));
         }
@@ -1255,6 +1300,52 @@ impl<'a> Side<'a> {
                 "the action {other} is not implemented in the replica"
             )),
         }
+    }
+
+    fn copy_record(&mut self, record: &onec_client::dlist::RecordKey) -> Result<(), String> {
+        let cfg = &self.r.app.model().config;
+        let refused = || {
+            format!(
+                "the copy of a row of a list of {} is not implemented in the replica",
+                record.type_name.as_deref().unwrap_or("a register")
+            )
+        };
+        let name = record
+            .type_name
+            .as_deref()
+            .and_then(|t| t.strip_prefix("InformationRegisterRecordKey."))
+            .ok_or_else(refused)?;
+        let reg = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == md_model::MdKind::InformationRegister && o.name == name)
+            .ok_or_else(refused)?;
+        let mut parts = Vec::new();
+        for p in &record.parts {
+            let xdto = p.name.clone().ok_or_else(refused)?;
+            let typed = reg
+                .children
+                .iter()
+                .find(|c| c.name == xdto)
+                .and_then(|c| c.type_desc())
+                .is_some_and(|t| t.types.len() > 1);
+            parts.push((xdto, p.value.clone(), typed));
+        }
+        let key = onec_client::record::record_key_prm("ЗначениеКопирования", name, &parts)
+            .map_err(|e| e.to_string())?;
+        let fill = "<prm><name>ЗначенияЗаполнения</name><val xsi:type=\"v8:Structure\"/></prm>"
+            .to_string();
+        let target = onec_client::FormTarget::Form(format!("urn:form:md:3:{}", reg.id));
+        self.forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?
+            .set_next_form_params(vec![key, fill]);
+        let w = self.open_target(target, &[])?;
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(())
     }
 
     fn copy(&mut self, k: usize, name: &str) -> Result<(), String> {
@@ -1544,11 +1635,39 @@ impl<'a> Side<'a> {
             .as_mut()
             .ok_or("the session of the client did not start")?;
         let view = forms.view(k).ok_or("the form is closed")?;
-        let it = view
-            .item_states
-            .iter()
-            .find(|i| i.name == item)
-            .ok_or_else(|| format!("no item {item}"))?;
+        let item_owned: String;
+        let (item, it) = if let Some(it) = view.item_states.iter().find(|i| i.name == item) {
+            (item, it)
+        } else {
+            let obs = observe::form(&self.r.app, &view, None, false);
+            let mut by_title: Vec<String> = obs
+                .get("items")
+                .and_then(J::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|i| {
+                    i.get("t").and_then(J::as_str) == Some("button")
+                        && i.get("visible").and_then(J::as_bool) == Some(true)
+                        && i.get("title").and_then(J::as_str) == Some(item)
+                })
+                .filter_map(|i| i.get("name").and_then(J::as_str).map(String::from))
+                .collect();
+            if by_title.len() == 1 {
+                item_owned = by_title.pop().unwrap_or_default();
+                let it = view
+                    .item_states
+                    .iter()
+                    .find(|i| i.name == item_owned)
+                    .ok_or_else(|| format!("no item {item}"))?;
+                (item_owned.as_str(), it)
+            } else if by_title.len() > 1 {
+                return Err(format!(
+                    "the button title {item} is not unique on {name} ({by_title:?})"
+                ));
+            } else {
+                return Err(format!("no item {item}"));
+            }
+        };
         if !it.visible || !it.enabled {
             return Err(format!("the item {item} is not available"));
         }
@@ -1561,6 +1680,27 @@ impl<'a> Side<'a> {
             .or_else(|| observe::auto_command(item))
             .or_else(|| added_form_command(&self.r.app.model().config, &name, item));
         if command.is_none()
+            && let Some(table_name) = view
+                .item_states
+                .iter()
+                .find(|i| i.name == item)
+                .and_then(|i| i.command.as_deref())
+                .and_then(|c| c.split_once(':'))
+                .filter(|(_, u)| u.eq_ignore_ascii_case("8d772f97-c0ef-47c0-9cb0-efea28c61341"))
+                .and_then(|(id, _)| id.parse::<i64>().ok())
+                .and_then(|id| {
+                    view.item_states
+                        .iter()
+                        .find(|t| t.id == id && t.tag == "table")
+                        .map(|t| t.name.clone())
+                })
+        {
+            let mut del = a.clone();
+            del.kind = "table_delete".into();
+            del.item = Some(table_name);
+            return self.table_delete(&del);
+        }
+        if command.is_none()
             && let Some(id) = forms.object_command_of(k, item)
         {
             let before = forms.view(k).map_or(0, |v| v.clients.len());
@@ -1570,6 +1710,20 @@ impl<'a> Side<'a> {
             self.adopt_windows()?;
             self.show_asked(k, before);
             return r;
+        }
+        if command.is_none()
+            && let Some((table, cmd)) = forms.table_command_of(k, item)
+        {
+            let action = match cmd {
+                "MoveUp" => RowAction::MoveUp,
+                "MoveDown" => RowAction::MoveDown,
+                _ => {
+                    return Err(format!(
+                        "the table command {cmd} of {item} is not implemented in the replica"
+                    ));
+                }
+            };
+            return forms.row(k, &table, action);
         }
         let command = match command {
             Some(c) => c,
@@ -1645,7 +1799,11 @@ impl<'a> Side<'a> {
             .strip_prefix("Form.Item.")
             .and_then(|r| r.split_once(".StandardCommand."))
         {
-            return forms.planner_command(k, field, c);
+            return match c {
+                "MoveUp" => forms.row(k, field, RowAction::MoveUp),
+                "MoveDown" => forms.row(k, field, RowAction::MoveDown),
+                _ => forms.planner_command(k, field, c),
+            };
         }
         match command.strip_prefix("Form.StandardCommand.") {
             Some("Write") => {
@@ -1672,6 +1830,14 @@ impl<'a> Side<'a> {
             }
             Some("Copy") => self.copy(k, &name),
             Some(c @ ("Post" | "PostAndClose" | "UndoPosting")) => {
+                let is_list = spec
+                    .desc
+                    .attributes
+                    .iter()
+                    .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:DynamicList"));
+                if is_list && c != "PostAndClose" {
+                    return forms.post_list_document(k, c == "Post");
+                }
                 if !observe::writable(&self.r.app.model().config, &name)? {
                     return Err(format!(
                         "the command {command} of {name} is not a command of a document"
@@ -1948,6 +2114,12 @@ than an enumeration without presentations or strings with presentations)"
                 self.opened.insert(0, e);
             }
             return Ok(());
+        }
+        if action == RowAction::Copy
+            && let Some(k) = self.opened[at].live
+            && let Some(record) = self.forms.as_ref().and_then(|f| f.current_record(k, table))
+        {
+            return self.copy_record(&record);
         }
         let k = self.opened[at]
             .live

@@ -19,6 +19,19 @@ use super::xml::{PROLOG, escape};
 const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
 const NS_UI: &str = "http://v8.1c.ru/8.1/data/ui";
 
+fn escape_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            c => out.push(c),
+        }
+    }
+}
+
+pub const REQUEST_ID_SLOT: &str = "\u{1}requestId\u{1}";
+
 const END_MARKER: &str = "136e4379-7a46-422d-9bb4-7304477f9d84";
 
 const RESULT_TYPE: &str = "РезультатГлобальногоПоиска";
@@ -391,6 +404,10 @@ fn write_picture(out: &mut String, ex: &mut Execution, cfg: &md_model::Configura
             cfg.of_kind(MdKind::CommonPicture)
                 .find(|o| o.id.to_string() == guid)
                 .map(|o| o.name.clone())
+                .or_else(|| {
+                    let g = brace::Guid::parse(&guid)?;
+                    appobj::std_picture_name(g.as_bytes())
+                })
         });
     match name {
         Some(n) => {
@@ -416,7 +433,7 @@ fn write_sentinel(out: &mut String, kind: Option<&str>, req_id: &str) {
     ));
 }
 
-pub(crate) fn query_answer() -> String {
+pub fn query_answer() -> String {
     format!(
         "{PROLOG}<response xmlns=\"{NS_WS}\" xmlns:app=\"{NS_APP}\" xmlns:cfg=\"{NS_CFG}\" \
 xmlns:v8=\"{NS_V8}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" more=\"true\"/>"
@@ -427,6 +444,16 @@ pub(crate) fn query(
     app: &Application,
     ex: &mut Execution,
     body: &[u8],
+) -> Result<(String, String), QueryError> {
+    query_with(app, ex, body, "", 1)
+}
+
+pub fn query_with(
+    app: &Application,
+    ex: &mut Execution,
+    body: &[u8],
+    functions_menu: &str,
+    ends: usize,
 ) -> Result<(String, String), QueryError> {
     let text = parse_xml(body)?;
     let doc = roxmltree::Document::parse(&text)
@@ -457,7 +484,14 @@ xmlns:v8=\"{NS_V8}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
             .attribute("requestId")
             .ok_or_else(|| QueryError::Request("gsQuery: item without requestId".into()))?;
         if let Some(kind) = item.attribute("type") {
-            write_sentinel(&mut out, Some(kind), req_id);
+            if kind == "FunctionsMenu" {
+                let mut rid = String::new();
+                escape(req_id, &mut rid);
+                out.push_str(&functions_menu.replace(REQUEST_ID_SLOT, &rid));
+            }
+            for _ in 0..ends {
+                write_sentinel(&mut out, Some(kind), req_id);
+            }
             continue;
         }
         let (Some(module), Some(method)) = (item.attribute("module"), item.attribute("method"))
@@ -493,20 +527,22 @@ xmlns:v8=\"{NS_V8}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
             out.push_str("<app:item requestId=\"");
             escape(req_id, &mut out);
             out.push_str("\"><app:presentationFmt>");
-            escape(&fmt, &mut out);
+            escape_text(&fmt, &mut out);
             out.push_str("</app:presentationFmt>");
             write_typed(&mut out, ex, cfg, "app:value", &val, 2)?;
             write_picture(&mut out, ex, cfg, &pic);
             out.push_str("</app:item>");
         }
-        write_sentinel(&mut out, None, req_id);
+        for _ in 0..ends {
+            write_sentinel(&mut out, None, req_id);
+        }
     }
 
     out.push_str("</response>");
     Ok((id, out))
 }
 
-pub(crate) fn fetch_id(body: &[u8]) -> Result<String, QueryError> {
+pub fn fetch_id(body: &[u8]) -> Result<String, QueryError> {
     let text = parse_xml(body)?;
     let doc = roxmltree::Document::parse(&text)
         .map_err(|e| QueryError::Request(format!("gsFetch: {e}")))?;

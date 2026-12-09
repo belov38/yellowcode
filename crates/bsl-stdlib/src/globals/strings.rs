@@ -127,6 +127,12 @@ pub(super) fn register(reg: &mut Registry) {
         },
     );
     global(reg, "СтрШаблон", "StrTemplate", str_template);
+    global(
+        reg,
+        "СтрНайтиИВыделитьОформлением",
+        "StrFindAndHighlightByAppearance",
+        crate::ui::formatted::find_and_highlight,
+    );
     global(reg, "СтрСравнить", "StrCompare", |ex, a| {
         let x = arg_str(ex, a.first())?;
         let y = arg_str(ex, a.get(1))?;

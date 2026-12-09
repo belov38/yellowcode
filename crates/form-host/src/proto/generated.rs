@@ -8,12 +8,14 @@ pub(crate) enum GenKind {
     Object,
     List,
     Choice,
+    Folder,
 }
 
 impl GenKind {
     pub(crate) fn md(self) -> u8 {
         match self {
             GenKind::Object => 0,
+            GenKind::Folder => 1,
             GenKind::List => 4,
             GenKind::Choice => 5,
         }
@@ -24,6 +26,7 @@ impl GenKind {
             GenKind::Object => ("ObjectForm", "ФормаОбъекта"),
             GenKind::List => ("ListForm", "ФормаСписка"),
             GenKind::Choice => ("ChoiceForm", "ФормаВыбора"),
+            GenKind::Folder => ("FolderForm", "ФормаГруппы"),
         }
     }
 
@@ -32,6 +35,7 @@ impl GenKind {
             "ФормаОбъекта" | "ObjectForm" => Some(GenKind::Object),
             "ФормаСписка" | "ListForm" => Some(GenKind::List),
             "ФормаВыбора" | "ChoiceForm" => Some(GenKind::Choice),
+            "ФормаГруппы" | "FolderForm" => Some(GenKind::Folder),
             _ => None,
         }
     }
@@ -48,7 +52,7 @@ impl Generated<'_> {
     pub(crate) fn reserved(&self) -> i32 {
         let fields = fields(self.object, self.kind).len() as i32;
         match self.kind {
-            GenKind::Object => 4 * fields,
+            GenKind::Object | GenKind::Folder => 4 * fields,
             GenKind::List | GenKind::Choice => 23 + 4 * fields,
         }
     }
@@ -68,6 +72,11 @@ fn pseudo_id(object: brace::Guid, kind: GenKind) -> brace::Guid {
 fn served(o: &MdObject, kind: GenKind) -> bool {
     match kind {
         GenKind::Object | GenKind::List => o.kind == MdKind::Catalog,
+        GenKind::Folder => {
+            o.kind == MdKind::Catalog
+                && hierarchical(o)
+                && hierarchy_type(o) != Some("HierarchyOfItems")
+        }
         GenKind::Choice => o.kind == MdKind::ChartOfCharacteristicTypes,
     }
 }
@@ -77,6 +86,7 @@ pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<
     let (k, uuid) = rest.split_once(':')?;
     let kind = match k {
         "0" => GenKind::Object,
+        "1" => GenKind::Folder,
         "4" => GenKind::List,
         "5" => GenKind::Choice,
         _ => return None,
@@ -94,14 +104,19 @@ pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<
 
 pub(crate) fn of_pseudo(cfg: &Configuration, id: brace::Guid) -> Option<Generated<'_>> {
     cfg.objects.iter().find_map(|o| {
-        [GenKind::Object, GenKind::List, GenKind::Choice]
-            .into_iter()
-            .find(|k| served(o, *k) && pseudo_id(o.id, *k) == id)
-            .map(|kind| Generated {
-                object: o,
-                kind,
-                pseudo: id,
-            })
+        [
+            GenKind::Object,
+            GenKind::List,
+            GenKind::Choice,
+            GenKind::Folder,
+        ]
+        .into_iter()
+        .find(|k| served(o, *k) && pseudo_id(o.id, *k) == id)
+        .map(|kind| Generated {
+            object: o,
+            kind,
+            pseudo: id,
+        })
     })
 }
 
@@ -191,6 +206,13 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
     let mut out = match kind {
         GenKind::List => vec![std("Наименование", "Description"), std("Код", "Code")],
         GenKind::Choice => return vec![std("Код", "Code"), std("Наименование", "Description")],
+        GenKind::Folder => {
+            return vec![
+                std("Код", "Code"),
+                std("Наименование", "Description"),
+                std("Родитель", "Parent"),
+            ];
+        }
         GenKind::Object => {
             let mut v = vec![std("Код", "Code"), std("Наименование", "Description")];
             if has_owners(o) {
@@ -255,7 +277,7 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
     let o = g.object;
     let mut items = String::new();
     let attributes = match g.kind {
-        GenKind::Object => {
+        GenKind::Object | GenKind::Folder => {
             let mut id = 1;
             for f in fields(o, g.kind) {
                 let tag = if f.boolean {

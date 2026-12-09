@@ -204,7 +204,7 @@ impl RuntimeProcess {
             app.register(&mut registry)
                 .map_err(|_| ProcessError::Open)?;
             crate::service::objects::register(&mut registry);
-            form_host::register_form_data(&mut registry);
+            form_host::register(&mut registry);
             extend(&mut registry);
             let runtime = Runtime::new(catalog, registry, app.host());
             let numbers = Arc::new(AtomicU32::new(5));

@@ -519,7 +519,55 @@ pub struct Sheet {
     pub cursor: (u32, u32),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CellLook {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub align: Option<String>,
+}
+
 impl Sheet {
+    pub fn cell_formats(&self, row: u32, col: u32) -> Vec<&Format> {
+        let mut out: Vec<&Format> = Vec::new();
+        let r = self.rows.get(&row);
+        if let Some(f) = r
+            .and_then(|r| r.cells.get(&col))
+            .and_then(|c| c.fmt.as_deref())
+        {
+            out.push(f);
+        }
+        if let Some(f) = r.and_then(|r| r.fmt.as_deref()) {
+            out.push(f);
+        }
+        if let Some(set) = self.column_set(r.and_then(|r| r.columns_id.as_deref()))
+            && let Some(f) = set.items.get(&col).or(set.default.as_ref())
+        {
+            out.push(f);
+        }
+        if let Some(f) = self.default_format.as_deref() {
+            out.push(f);
+        }
+        out
+    }
+
+    pub fn cell_look(&self, row: u32, col: u32) -> CellLook {
+        let formats = self.cell_formats(row, col);
+        let font = formats.iter().find_map(|f| f.font()).unwrap_or_default();
+        let flag = |name: &str| {
+            roxmltree::Document::parse(font)
+                .ok()
+                .and_then(|d| d.root_element().attribute(name).map(|v| v == "true"))
+                .unwrap_or(false)
+        };
+        CellLook {
+            bold: flag("bold"),
+            italic: flag("italic"),
+            underline: flag("underline"),
+            align: formats.iter().find_map(|f| f.text("horizontalAlignment")),
+        }
+    }
+
     pub fn default_columns(&self) -> Option<&ColumnSet> {
         self.columns.first().filter(|c| c.id.is_none())
     }

@@ -574,7 +574,11 @@ pub(super) fn plan(
             }
         }
     }
+    let same_period = inserts
+        .first()
+        .is_none_or(|first| inserts.iter().all(|t| t.period == first.period));
     if inserts.len() > 1
+        && !same_period
         && !inserts
             .windows(2)
             .all(|w| matches!(w, [a, b] if layout.key_less(a, b) == Some(true)))

@@ -2,6 +2,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use infobase::templates::TemplateReader;
+pub use memory_budget::Charged;
 pub use onec_client::body::{decode_bounded, deflate_compress, zstd_compress};
 pub use onec_client::cred::{self, cred_from_json, cred_json, server as cred_server};
 pub use onec_client::refs::{
@@ -103,6 +105,10 @@ impl UserRowWriter for UserRows {
 }
 
 impl FileBase {
+    pub fn template_reader(&self) -> TemplateReader {
+        self.base.template_reader()
+    }
+
     pub fn open(path: &Path) -> Result<FileBase, String> {
         Self::open_restoring(path, None)
     }

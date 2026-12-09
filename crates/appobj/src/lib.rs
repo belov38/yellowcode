@@ -65,6 +65,7 @@ mod object_locks;
 pub mod objects;
 mod objtab;
 mod picture_lib;
+pub use picture_lib::std_picture_name;
 mod platform_values;
 mod posting;
 mod predefined;

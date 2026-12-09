@@ -424,3 +424,145 @@ impl XdtoCodec for FormattedCodec {
         ui_type()
     }
 }
+
+pub(crate) fn find_and_highlight(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
+    let what = |s: &str| -> bsl_vm::CallError {
+        bsl_vm::HostError::not_implemented(
+            "Глобальный контекст",
+            &format!("СтрНайтиИВыделитьОформлением ({s})"),
+        )
+        .into()
+    };
+    let text = match arg_value(ex, a.first())? {
+        Value::String(t) => t,
+        v if formatted_of(&v).is_some() => return Err(what("a formatted string searched in")),
+        _ => return Err(what("a value searched in that is not a string")),
+    };
+    let needles: Vec<String> = match arg_value(ex, a.get(1))? {
+        Value::String(s) => vec![s.to_string_lossy()],
+        v => match crate::collections::array_items(&v) {
+            Some(items) => items
+                .iter()
+                .map(|i| match i {
+                    Value::String(s) => Ok(s.to_string_lossy()),
+                    _ => Err(what("an array of other values")),
+                })
+                .collect::<Result<_, _>>()?,
+            None => return Err(what("another value searched")),
+        },
+    };
+    match highlight(&text.to_string_lossy(), &needles) {
+        Ok(Some(markup)) => Ok(new_formatted(markup)),
+        Ok(None) => Ok(Value::Undefined),
+        Err(w) => Err(what(w)),
+    }
+}
+
+const SEPARATORS: &[char] = &[
+    ' ', '\t', '\n', '\u{a0}', '.', ':', ',', ';', '!', '?', '"', '\'', '«', '»', '-', '_', '/',
+    '\\', '(', ')', '№', '#',
+];
+
+fn unobserved_letters(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, 'ё' | 'Ё') || ('\u{300}'..='\u{36f}').contains(&c))
+}
+
+fn highlight(text: &str, needles: &[String]) -> Result<Option<String>, &'static str> {
+    if needles.is_empty() {
+        return Err("an empty array searched");
+    }
+    let mut words = Vec::new();
+    for n in needles {
+        let n = n.to_lowercase();
+        let digits = n.chars().all(|c| c.is_ascii_digit());
+        let letters = n.chars().all(char::is_alphabetic);
+        if n.is_empty() || !(digits || letters) {
+            return Err("a searched string of several words");
+        }
+        if unobserved_letters(&n) {
+            return Err("ё or a combining mark searched");
+        }
+        words.push(n);
+    }
+    let zeros = |x: &str| x.trim_start_matches('0').to_owned();
+    let mut found = vec![false; words.len()];
+    let mut out = String::new();
+    let mut rest = text;
+    let mut joined: Option<bool> = None;
+    let mut before: Option<char> = None;
+    while let Some(c) = rest.chars().next() {
+        let digit = c.is_ascii_digit();
+        let end = if digit {
+            rest.find(|x: char| !x.is_ascii_digit())
+                .unwrap_or(rest.len())
+        } else if c.is_alphabetic() || ('\u{300}'..='\u{36f}').contains(&c) {
+            rest.find(|x: char| !(x.is_alphabetic() || ('\u{300}'..='\u{36f}').contains(&x)))
+                .unwrap_or(rest.len())
+        } else {
+            let n = c.len_utf8();
+            escape(&rest[..n], &mut out);
+            rest = &rest[n..];
+            joined = None;
+            before = Some(c);
+            continue;
+        };
+        let word = &rest[..end];
+        let inside = joined.is_some_and(|d| d != digit);
+        let lower = word.to_lowercase();
+        if lower.chars().count() != word.chars().count() {
+            return Err("a word whose lower case has another length");
+        }
+        let mut hits = 0;
+        let mut best: Option<usize> = None;
+        for (w, f) in words.iter().zip(found.iter_mut()) {
+            if !lower.starts_with(w.as_str())
+                && digit
+                && w.chars().all(|x| x.is_ascii_digit())
+                && !zeros(w).is_empty()
+                && (lower.starts_with('0') && zeros(&lower).starts_with(&zeros(w))
+                    || w.starts_with('0') && zeros(&lower) == zeros(w))
+            {
+                return Err("digits found past leading zeros");
+            }
+            if unobserved_letters(&lower) {
+                let plain: String = lower
+                    .chars()
+                    .filter(|x| !('\u{300}'..='\u{36f}').contains(x))
+                    .map(|x| if x == 'ё' { 'е' } else { x })
+                    .collect();
+                if plain.starts_with(w.as_str()) || lower.starts_with(w.as_str()) {
+                    return Err("ё or a combining mark in a word searched in");
+                }
+            }
+            if lower.starts_with(w.as_str()) {
+                if inside {
+                    return Err("a run found inside a word of letters and digits");
+                }
+                if before.is_some_and(|b| !SEPARATORS.contains(&b)) {
+                    return Err("a word found right after a character not seen separating words");
+                }
+                *f = true;
+                hits += 1;
+                best = Some(w.chars().count());
+            }
+        }
+        if hits > 1 {
+            return Err("two searched strings beginning one word");
+        }
+        match best {
+            Some(n) => {
+                let cut = word.char_indices().nth(n).map_or(word.len(), |(i, _)| i);
+                out.push_str("<b><colorstyle -46>");
+                escape(&word[..cut], &mut out);
+                out.push_str("</></>");
+                escape(&word[cut..], &mut out);
+            }
+            None => escape(word, &mut out),
+        }
+        rest = &rest[end..];
+        joined = Some(digit);
+        before = None;
+    }
+    Ok(found.iter().all(|f| *f).then_some(out))
+}

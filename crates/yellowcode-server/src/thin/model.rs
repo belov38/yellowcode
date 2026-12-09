@@ -144,10 +144,15 @@ pub struct ServerModule {
 
 pub struct Window {
     pub sections: Vec<Section>,
-    pub pictures: Vec<Picture>,
-    pub pictures_xml: String,
+    pub pictures: Result<Vec<Picture>, Refusal>,
+    pub pictures_xml: Result<String, Refusal>,
+    pub picture_variants: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     pub cmi_xml: String,
+    pub main: sections::MainSection,
+    pub main_picture: Option<(Vec<u8>, String)>,
 }
+
+pub const CONFVER_SLOT: &str = "\u{1}confver\u{1}";
 
 pub struct Model {
     pub config_id: String,
@@ -161,11 +166,15 @@ pub struct Model {
     pub confver_bytes: [u8; 16],
     pub types_hash: String,
     pub types_xml: Result<String, Refusal>,
+    pub any_ref_xml: Result<String, Refusal>,
+    pub characteristic_types: Vec<(String, Result<String, Refusal>)>,
     pub defs_xml: String,
     pub clients: Vec<ClientModule>,
     pub servers: Vec<ServerModule>,
     pub ref_types: HashMap<String, String>,
     pub window: Result<Window, Refusal>,
+    pub splash: Result<Option<(Vec<u8>, String)>, Refusal>,
+    pub panels: Result<Option<String>, Refusal>,
     pub hiding_options: Result<Vec<(String, Vec<String>)>, Refusal>,
     pub options: Vec<String>,
     pub interface: Interface,
@@ -283,20 +292,27 @@ impl Model {
         }
         .unwrap_or_else(|| name.clone());
         let compat = compat(c)?;
-        let types_xml = unserved(c).and_then(|()| types_xml(c, storage));
+        let types_xml = unserved(c).and_then(|()| types_xml(c, storage, &lang));
+        let any_ref_xml = unserved(c).and_then(|()| any_ref_xml(c));
+        let characteristic_types = characteristic_types(c);
         let types_hash = hex(Sha256::digest(answer_bytes(&types_xml))
             .get(..16)
             .unwrap_or_default());
         let (defs_xml, clients, servers) = modules(c, &config_id)?;
         let module_ids = server_module_ids(c, &config_id);
         let window = unserved(c).and_then(|()| window(c, &config_id, &lang, interface));
+        let splash = splash(c, &lang);
         let hiding_options = sections::hiding_options(c);
+        let panels = panels(c, &window);
         let options = c
             .of_kind(MdKind::FunctionalOption)
             .map(|o| o.name.clone())
             .collect();
         let mut ref_types = HashMap::new();
-        for (kind, set) in CALL_REF_KINDS {
+        for (kind, set) in CALL_REF_KINDS.into_iter().chain([(
+            MdKind::ChartOfCharacteristicTypes,
+            "ChartOfCharacteristicTypesRef",
+        )]) {
             for o in c.of_kind(kind) {
                 if let Some(t) = o.generated_types.iter().find(|t| t.category == "Ref") {
                     ref_types.insert(t.type_id.to_string(), format!("{set}.{}", o.name));
@@ -305,7 +321,7 @@ impl Model {
         }
         let mut h = Sha256::new();
         let (cmi, pictures_xml) = match &window {
-            Ok(w) => (Ok(w.cmi_xml.clone()), Ok(w.pictures_xml.clone())),
+            Ok(w) => (Ok(w.cmi_xml.clone()), w.pictures_xml.clone()),
             Err(r) => (Err(r.clone()), Err(r.clone())),
         };
         let defs = Ok(defs_xml.clone());
@@ -319,10 +335,19 @@ impl Model {
             h.update(&m.source);
         }
         if let Ok(w) = &window {
-            for p in &w.pictures {
-                h.update((p.png.len() as u64).to_le_bytes());
-                h.update(&p.png);
+            for p in w.pictures.iter().flatten() {
+                h.update((p.file.len() as u64).to_le_bytes());
+                h.update(&p.file);
             }
+            if let Some((main, _)) = &w.main_picture {
+                h.update((main.len() as u64).to_le_bytes());
+                h.update(main);
+            }
+        }
+        if let Ok(Some((png, copyright))) = &splash {
+            h.update((png.len() as u64).to_le_bytes());
+            h.update(png);
+            h.update(copyright.as_bytes());
         }
         let forms = form_host::proto::session::forms_token(c);
         h.update((forms.len() as u64).to_le_bytes());
@@ -365,11 +390,15 @@ impl Model {
             compat,
             types_hash,
             types_xml,
+            any_ref_xml,
+            characteristic_types,
             defs_xml,
             clients,
             servers,
             ref_types,
             window,
+            splash,
+            panels,
             hiding_options,
             options,
             interface,
@@ -379,12 +408,30 @@ impl Model {
     }
 
     pub fn refusals(&self) -> Vec<(&'static str, &Refusal)> {
+        let sections = self
+            .window
+            .iter()
+            .flat_map(|w| &w.sections)
+            .map(|s| ("cmi/commands of a section", s.refusal()));
         [
             ("types", self.types_xml.as_ref().err()),
             ("cmi, pictureCollection", self.window.as_ref().err()),
-            ("functional options", self.hiding_options.as_ref().err()),
+            (
+                "pictureCollection",
+                self.window
+                    .as_ref()
+                    .ok()
+                    .and_then(|w| w.pictures.as_ref().err()),
+            ),
+            ("splash", self.splash.as_ref().err()),
+            (
+                "the panels of the configuration",
+                self.panels.as_ref().err(),
+            ),
         ]
         .into_iter()
+        .chain(sections)
+        .chain([("functional options", self.hiding_options.as_ref().err())])
         .filter_map(|(what, r)| r.map(|r| (what, r)))
         .collect()
     }
@@ -450,21 +497,21 @@ fn window(
     lang: &str,
     interface: Interface,
 ) -> Result<Window, Refusal> {
-    for (part, ci) in [
-        ("Ext/CommandInterface.xml", &c.parts.command_interface),
-        ("Ext/MainSectionCommandInterface.xml", &c.parts.main_section),
-    ] {
-        if ci.as_ref().is_some_and(|ci| !sections::empty_interface(ci)) {
-            return Err(Refusal(format!(
-                "the command interface of the configuration ({part})"
-            )));
-        }
+    let settings = sections::configuration_settings(c.parts.command_interface.as_ref())?;
+    let main = sections::main_section(c, lang, c.parts.main_section.as_ref())?;
+    let main_picture = config_png(c, "MainSectionPicture")?;
+    if interface != Interface::Taxi
+        && (!main.is_empty() || main_picture.is_some() || !settings.subsystems_order.is_empty())
+    {
+        return Err(Refusal(format!(
+            "the command interface or the picture of the main section in the interface {interface:?}"
+        )));
     }
-    let sections = sections::sections(c, lang)?;
-    let pictures = pictures::pictures(c)?;
+    let sections = sections::sections(c, lang, &settings.subsystems_order)?;
+    let pictures = pictures::pictures(c);
     for s in &sections {
         if let Some(p) = &s.picture
-            && !pictures.iter().any(|x| &x.name == p)
+            && c.find(MdKind::CommonPicture, p).is_none()
         {
             return Err(Refusal(format!(
                 "the picture {p} of the subsystem {}",
@@ -472,14 +519,84 @@ fn window(
             )));
         }
     }
-    let pictures_xml = pictures::info_xml(&pictures);
-    let cmi_xml = cmi_xml(config_id, &sections, interface);
+    let pictures_xml = pictures
+        .as_ref()
+        .map(|p| pictures::info_xml(p))
+        .map_err(Refusal::clone);
+    let picture_variants = std::sync::Arc::new(
+        pictures
+            .as_ref()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| (p.name.clone(), pictures::variants_xml(p)))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    );
+    let cmi_xml = cmi_xml(
+        config_id,
+        &sections,
+        &main,
+        main_picture.is_some(),
+        interface,
+    );
+    let main_picture = main_picture.map(|png| {
+        let version = version_of(&png);
+        (png, version)
+    });
     Ok(Window {
         sections,
         pictures,
         pictures_xml,
+        picture_variants,
         cmi_xml,
+        main,
+        main_picture,
     })
+}
+
+fn config_png(c: &Configuration, name: &str) -> Result<Option<Vec<u8>>, Refusal> {
+    let Some(p) = c.config_picture(name) else {
+        return Ok(None);
+    };
+    if p.ext != "png" || p.load_transparent || p.transparent_pixel.is_some() {
+        return Err(Refusal(format!(
+            "the picture {name} of the configuration of the form {} (transparent: {})",
+            p.ext, p.load_transparent
+        )));
+    }
+    Ok(Some(p.data.clone()))
+}
+
+/// answer and `metadata/splash`) [S, demo base 000, 003]. The text is not `Copyright` (a «Copyright © …» text there) but
+fn splash(c: &Configuration, lang: &str) -> Result<Option<(Vec<u8>, String)>, Refusal> {
+    let Some(png) = config_png(c, "Splash")? else {
+        return Ok(None);
+    };
+    let texts: Vec<Option<String>> = ["Synonym", "BriefInformation", "DetailedInformation"]
+        .into_iter()
+        .map(|p| match config_prop(c, p) {
+            Some(Value::LStr(t)) => local(t, lang),
+            _ => None,
+        })
+        .collect();
+    match texts.first() {
+        Some(Some(t)) if texts.iter().all(|x| x.as_ref() == Some(t)) => Ok(Some((png, t.clone()))),
+        _ => Err(Refusal(
+            "a splash whose synonym, BriefInformation and DetailedInformation differ".into(),
+        )),
+    }
+}
+
+fn panels(c: &Configuration, window: &Result<Window, Refusal>) -> Result<Option<String>, Refusal> {
+    let Some(panels) = sections::client_panels(c)? else {
+        return Ok(None);
+    };
+    let w = window.as_ref().map_err(Refusal::clone)?;
+    w.main
+        .func_menu_xml()
+        .map_err(|r| Refusal(format!("the menu of functions of the root section: {r}")))?;
+    Ok(Some(panels))
 }
 
 fn languages(c: &Configuration) -> Result<(String, String), Refusal> {
@@ -564,22 +681,166 @@ fn dimension_type(register: &MdObject, d: &md_model::Child) -> Result<String, Re
         ))
     };
     let t = d.type_desc().ok_or_else(refused)?;
-    let [one] = t.types.as_slice() else {
-        return Err(refused());
+    let one = match t.types.as_slice() {
+        [one] => one,
+        [] => return Err(refused()),
+        _ => return Ok(String::new()),
     };
     let name = one.name.legacy_qname().ok_or_else(refused)?;
     let reference = name
         .strip_prefix("cfg:")
         .and_then(|n| n.split_once('.'))
         .is_some_and(|(set, _)| set.ends_with("Ref") && !one.set);
-    if name == "xs:string" || reference {
-        Ok(name)
+    if name == "xs:string" || name == "xs:decimal" || reference {
+        Ok(format!(" type=\"{}\"", esc(&name)))
     } else {
         Err(refused())
     }
 }
 
-fn types_xml(c: &Configuration, storage: &StorageMap) -> Result<String, Refusal> {
+fn record_presentation(o: &MdObject, lang: &str) -> Result<String, Refusal> {
+    let of = |p: &str| match o.prop(p) {
+        Some(Value::LStr(t)) => local(t, lang),
+        _ => None,
+    };
+    let record = of("RecordPresentation");
+    match of("ExtendedRecordPresentation") {
+        Some(ext) if record.as_deref() != Some(ext.as_str()) => Err(Refusal(format!(
+            "ExtendedRecordPresentation of InformationRegister.{}",
+            o.name
+        ))),
+        _ => Ok(record.unwrap_or_else(|| o.name.clone())),
+    }
+}
+
+pub const ANY_REF: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
+
+fn any_ref_xml(c: &Configuration) -> Result<String, Refusal> {
+    let mut ids = Vec::new();
+    for o in &c.objects {
+        match o.kind {
+            MdKind::Enum
+            | MdKind::Catalog
+            | MdKind::ExchangePlan
+            | MdKind::Document
+            | MdKind::ChartOfCharacteristicTypes => {
+                ids.push(type_of(o, "Ref")?.type_id.to_string().to_lowercase())
+            }
+            k if REF_GROUPS.iter().any(|g| g.0 == k) => {
+                return Err(Refusal(format!(
+                    "cfg:AnyRef with {}.{} (a reference of this kind was not seen in it)",
+                    o.kind.as_str(),
+                    o.name
+                )));
+            }
+            _ => {}
+        }
+    }
+    ids.sort();
+    let mut r = format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+clsid=\"{ANY_REF}\" name=\"cfg:AnyRef\">"
+    );
+    for id in ids {
+        r.push_str(&format!("<app:type>{id}</app:type>"));
+    }
+    r.push_str("</response>");
+    Ok(r)
+}
+
+fn characteristic_types(c: &Configuration) -> Vec<(String, Result<String, Refusal>)> {
+    c.of_kind(MdKind::ChartOfCharacteristicTypes)
+        .filter_map(|o| {
+            let t = o
+                .generated_types
+                .iter()
+                .find(|t| t.category == "Characteristic")?;
+            Some((
+                t.type_id.to_string().to_lowercase(),
+                characteristic_xml(c, o, &t.type_id.to_string()),
+            ))
+        })
+        .collect()
+}
+
+fn characteristic_xml(c: &Configuration, o: &MdObject, clsid: &str) -> Result<String, Refusal> {
+    let unseen = |what: &str| {
+        Refusal(format!(
+            "the value type of ChartOfCharacteristicTypes.{}: {what}",
+            o.name
+        ))
+    };
+    let Some(Value::Type(td)) = o.prop("Type") else {
+        return Err(unseen("no type"));
+    };
+    let mut ids = Vec::new();
+    for t in &td.types {
+        let q = t.name.legacy_qname().unwrap_or_default();
+        let id = match q.as_str() {
+            "xs:string" => "9b6abf8b-0173-48e5-b0a0-83b21fcf63c5".to_string(),
+            "xs:decimal" => "b0be78f2-0ee6-4d31-a3bb-77dd32ba5bec".to_string(),
+            "xs:boolean" => "5d4125ad-f6e7-4313-be32-f71d0ab60915".to_string(),
+            "xs:dateTime" => "aae38c48-a877-411c-a6d3-fbaa1f83c4bd".to_string(),
+            q if q.starts_with("cfg:CatalogRef.") && !t.set => {
+                let name = &q["cfg:CatalogRef.".len()..];
+                let r = c
+                    .of_kind(MdKind::Catalog)
+                    .find(|r| r.name == name)
+                    .ok_or_else(|| unseen(&format!("the type {q}")))?;
+                type_of(r, "Ref")?.type_id.to_string().to_lowercase()
+            }
+            other => return Err(unseen(&format!("the type {other}"))),
+        };
+        ids.push(id);
+    }
+    ids.sort();
+    let mut r = format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+clsid=\"{}\" name=\"cfg:Characteristic.{}\">",
+        clsid.to_lowercase(),
+        esc(&o.name)
+    );
+    for id in ids {
+        r.push_str(&format!("<app:type>{id}</app:type>"));
+    }
+    let has = |q: &str| {
+        td.types
+            .iter()
+            .any(|t| t.name.legacy_qname().as_deref() == Some(q))
+    };
+    if has("xs:string") {
+        match td.string {
+            Some(s) if !s.fixed && s.length > 0 => {
+                r.push_str(&format!("<app:string length=\"{}\"/>", s.length))
+            }
+            _ => return Err(unseen("the qualifiers of the string")),
+        }
+    }
+    if has("xs:decimal") {
+        match td.number {
+            Some(n) if n.fraction == 0 && !n.nonnegative => {
+                r.push_str(&format!("<app:number length=\"{}\"/>", n.digits))
+            }
+            _ => return Err(unseen("the qualifiers of the number")),
+        }
+    }
+    if has("xs:dateTime") {
+        match td.date {
+            Some(md_model::DateFractions::Date) => r.push_str("<app:date fractions=\"Date\"/>"),
+            _ => return Err(unseen("the fractions of the date")),
+        }
+    }
+    r.push_str("</response>");
+    Ok(r)
+}
+
+fn types_xml(c: &Configuration, storage: &StorageMap, lang: &str) -> Result<String, Refusal> {
     let mut r = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
@@ -667,17 +928,15 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
                         if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
                 })
                 .collect();
-            let [recorder] = recorders.as_slice() else {
-                return Err(Refusal(format!(
-                    "{full} with {} recorders",
-                    recorders.len()
-                )));
+            let recorder = match recorders.as_slice() {
+                [] => return Err(Refusal(format!("{full} with 0 recorders"))),
+                [one] => format!("cfg:DocumentRef.{}", esc(&one.name)),
+                _ => "ent:AnyIBRef".to_owned(),
             };
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" code=\"{}\" recorder=\"cfg:DocumentRef.{}\"/>",
+                "<app:type clsid=\"{}\" code=\"{}\" recorder=\"{recorder}\"/>",
                 type_of(o, "RecordKey")?.type_id,
                 esc(&o.name),
-                esc(&recorder.name)
             ));
         }
         r.push_str("</app:regs>");
@@ -692,12 +951,6 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
             if text(o.prop("WriteMode")).is_some_and(|m| m != "Independent") {
                 return Err(Refusal(format!("{full} subordinate to a recorder")));
             }
-            for p in ["RecordPresentation", "ExtendedRecordPresentation"] {
-                if matches!(o.prop(p), Some(Value::LStr(t)) if !t.0.iter().all(|(_, x)| x.is_empty()))
-                {
-                    return Err(Refusal(format!("{p} of {full}")));
-                }
-            }
             if o.dimensions().next().is_none() {
                 return Err(Refusal(format!("{full} without dimensions")));
             }
@@ -709,15 +962,16 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
                 ""
             };
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" code=\"{name}\"{period} present=\"{name}\">",
+                "<app:type clsid=\"{}\" code=\"{}\"{period} present=\"{}\">",
                 type_of(o, "RecordKey")?.type_id,
-                name = esc(&o.name)
+                esc(&o.name),
+                esc(&record_presentation(o, lang)?)
             ));
             for d in o.dimensions() {
                 r.push_str(&format!(
-                    "<app:dim name=\"{}\" type=\"{}\"/>",
+                    "<app:dim name=\"{}\"{}/>",
                     esc(&d.name),
-                    esc(&dimension_type(o, d)?)
+                    dimension_type(o, d)?
                 ));
             }
             r.push_str("</app:type>");
@@ -907,7 +1161,13 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     Ok((r, clients, servers))
 }
 
-fn cmi_xml(config_id: &str, sections: &[Section], interface: Interface) -> String {
+fn cmi_xml(
+    config_id: &str,
+    sections: &[Section],
+    main_section: &sections::MainSection,
+    main_picture: bool,
+    interface: Interface,
+) -> String {
     let main = esc(texts::text(if interface == Interface::Version82 {
         texts::DESKTOP
     } else {
@@ -921,13 +1181,14 @@ fn cmi_xml(config_id: &str, sections: &[Section], interface: Interface) -> Strin
     );
     for s in sections {
         let shown = esc(&s.shown);
+        let tooltip = esc(s.tooltip());
         let pic = s
             .picture
             .as_ref()
             .map(|p| format!("<pic t=\"false\" ref=\"v8ui:{}\"/>", esc(p)))
             .unwrap_or_default();
         items.push_str(&format!(
-            "<section id=\"{}\" name=\"Подсистема.{}\" include=\"true\"><text>{shown}</text><tooltip>{shown}</tooltip>{pic}</section>",
+            "<section id=\"{}\" name=\"Подсистема.{}\" include=\"true\"><text>{shown}</text><tooltip>{tooltip}</tooltip>{pic}</section>",
             s.id,
             esc(&s.name)
         ));
@@ -938,6 +1199,20 @@ fn cmi_xml(config_id: &str, sections: &[Section], interface: Interface) -> Strin
             id = s.id
         ));
     }
+    let main_pic = if main_picture {
+        format!("<pic url=\"e1cib/metadata/MainSectionPicture?confver={CONFVER_SLOT}\"/>")
+    } else {
+        "<pic url=\"v8res://backend/_mainSection.zip\"/>".to_owned()
+    };
+    let panels = main_section.panels_xml();
+    let panels = if panels.is_empty() {
+        "<panels xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\"/>"
+            .to_owned()
+    } else {
+        format!(
+            "<panels xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">{panels}</panels>"
+        )
+    };
     format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
@@ -947,9 +1222,8 @@ standard=\"true\" defGroupCat=\"navigator\"><listFilter>false</listFilter><usage
 <modifiesData>false</modifiesData><createGroupCommand>false</createGroupCommand></defaultNPHandleInfo>\
 <toplevelSubsystems xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">\
 <section id=\"{config_id}\" name=\"Конфигурация\" include=\"true\"><text>{main}</text><tooltip>{main}</tooltip>\
-<pic url=\"v8res://backend/_mainSection.zip\"/>{items}</section></toplevelSubsystems>\
-<urls xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{urls}</urls>\
-<panels xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\"/>\
+{main_pic}{items}</section></toplevelSubsystems>\
+<urls xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{urls}</urls>{panels}\
 <commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"/></response>"
     )
 }

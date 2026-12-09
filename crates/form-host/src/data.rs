@@ -84,6 +84,7 @@ pub struct FormRow {
     fields: Fields,
     owner: Weak<FormColl>,
     children: Option<Rc<FormColl>>,
+    source_line: Cell<i64>,
 }
 
 pub(crate) fn new_struct(fields: Vec<(String, Value)>, origin: Option<Value>) -> Rc<FormStruct> {
@@ -163,6 +164,7 @@ impl FormColl {
             id,
             fields: Fields(RefCell::new(fields)),
             owner: self.me.clone(),
+            source_line: Cell::new(0),
             children: tree.then(|| {
                 coll_in(
                     columns,
@@ -293,6 +295,9 @@ impl FormRow {
     }
     pub(crate) fn children(&self) -> Option<Rc<FormColl>> {
         self.children.clone()
+    }
+    pub(crate) fn source_line(&self) -> i64 {
+        self.source_line.get()
     }
 }
 
@@ -870,6 +875,15 @@ pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
         };
         fields.push((n, fv));
     }
+    if matches!(ex.get_member(v, "ЭтоГруппа"), Ok(Value::Bool(true))) {
+        for (n, fv) in fields.iter_mut() {
+            if matches!(fv, Value::Null)
+                && let Some(empty) = attribute_empty_value(ex, v, n)
+            {
+                *fv = empty;
+            }
+        }
+    }
     if !fields.iter().any(|(n, _)| same(n, MOVEMENTS))
         && !metadata_names(ex, v, "Движения").is_empty()
         && let Ok(m) = ex.get_member(v, MOVEMENTS)
@@ -937,6 +951,9 @@ fn section_to_form(
     let c = new_coll_with(columns.clone(), false);
     c.mark_section();
     fill_coll(ex, &c, o, &names(&columns))?;
+    for (k, r) in c.rows().iter().enumerate() {
+        r.source_line.set(i64::try_from(k).map_or(0, |k| k + 1));
+    }
     Ok(Value::Object(c))
 }
 
@@ -958,6 +975,19 @@ fn section_columns(ex: &mut Execution, v: &Value, name: &str) -> Option<Vec<(Str
         }
     }
     Some(columns)
+}
+
+fn attribute_empty_value(ex: &mut Execution, v: &Value, name: &str) -> Option<Value> {
+    let md = ex.call_method(v, "Метаданные", &mut [], true).ok()?;
+    let attrs = ex.get_member(&md, "Реквизиты").ok()?;
+    let a = ex
+        .call_method(&attrs, "Найти", &mut [Arg::Val(Value::from(name))], true)
+        .ok()?;
+    if matches!(a, Value::Undefined) {
+        return None;
+    }
+    let t = ex.get_member(&a, "Тип").ok()?;
+    ex.call_method(&t, "ПривестиЗначение", &mut [], true).ok()
 }
 
 fn metadata_names(ex: &mut Execution, v: &Value, what: &str) -> Vec<String> {
@@ -1045,6 +1075,7 @@ fn copy_rows(dst: &FormColl, src: Vec<Rc<FormRow>>) {
     for r in src {
         let row = dst.add(None);
         row.fields.replace(r.fields.0.borrow().clone());
+        row.source_line.set(r.source_line.get());
         if let (Some(d), Some(s)) = (row.children(), r.children()) {
             copy_rows(&d, s.rows());
         }

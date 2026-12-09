@@ -16,6 +16,113 @@ pub(crate) struct ListAttr {
     pub(crate) use_always: Vec<String>,
     pub(crate) list_settings: Vec<Setting>,
     pub(crate) order_items: Vec<(String, String, String)>,
+    pub(crate) group_items: Vec<GroupItem>,
+    pub(crate) user_filter_items: Vec<UserFilterItem>,
+    pub(crate) appearance: Vec<CellAppearance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CellAppearance {
+    pub(crate) fields: Vec<String>,
+    pub(crate) left: String,
+    pub(crate) right: String,
+    pub(crate) color: String,
+}
+
+fn cell_appearance<'a, 'i>(p: roxmltree::Node<'a, 'i>) -> Option<Vec<CellAppearance>> {
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    fn elems<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
+        n.children().filter(|c| c.is_element()).collect()
+    }
+    let local = |n: roxmltree::Node| -> String {
+        let ty = n.attribute((XSI, "type")).unwrap_or("");
+        ty.rsplit(':').next().unwrap_or(ty).to_string()
+    };
+    let text = |n: roxmltree::Node| n.text().map(str::trim).unwrap_or("").to_string();
+    let mut out = Vec::new();
+    for item in elems(p) {
+        if matches!(item.tag_name().name(), "viewMode" | "userSettingID") {
+            continue;
+        }
+        if item.tag_name().name() != "item" {
+            return None;
+        }
+        let (mut fields, mut cmp, mut color) = (Vec::new(), None, None);
+        for part in elems(item) {
+            match part.tag_name().name() {
+                "selection" => {
+                    for f in elems(part) {
+                        let [field] = elems(f)[..] else { return None };
+                        if f.tag_name().name() != "item" || field.tag_name().name() != "field" {
+                            return None;
+                        }
+                        fields.push(text(field));
+                    }
+                }
+                "filter" => {
+                    let [f] = elems(part)[..] else { return None };
+                    if local(f) != "FilterItemComparison" {
+                        return None;
+                    }
+                    let (mut left, mut equal, mut right) = (None, false, None);
+                    for c in elems(f) {
+                        match c.tag_name().name() {
+                            "left" if local(c) == "Field" => left = Some(text(c)),
+                            "comparisonType" => equal = text(c) == "Equal",
+                            "right" if local(c) == "DesignTimeValue" => {
+                                right = Some(text(c)).filter(|r| r.starts_with("Перечисление."));
+                            }
+                            _ => return None,
+                        }
+                    }
+                    cmp = Some((left?, right.filter(|_| equal)?));
+                }
+                "appearance" => {
+                    let [a] = elems(part)[..] else { return None };
+                    if local(a) != "SettingsParameterValue" {
+                        return None;
+                    }
+                    let (mut param, mut value) = (None, None);
+                    for c in elems(a) {
+                        match c.tag_name().name() {
+                            "parameter" => param = Some(text(c)),
+                            "value" if local(c) == "Color" => value = Some(text(c)),
+                            _ => return None,
+                        }
+                    }
+                    color = value.filter(|_| param.as_deref() == Some("ЦветТекста"));
+                }
+                _ => return None,
+            }
+        }
+        let (left, right) = cmp?;
+        if fields.is_empty() {
+            return None;
+        }
+        out.push(CellAppearance {
+            fields,
+            left,
+            right,
+            color: color?,
+        });
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GroupItem {
+    pub(crate) fields: Vec<(String, String, String, String, bool)>,
+    pub(crate) has_children: bool,
+    pub(crate) used: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UserFilterItem {
+    pub(crate) field: String,
+    pub(crate) use_flag: Option<String>,
+    pub(crate) comparison: String,
+    pub(crate) user_setting_id: String,
+    pub(crate) right_xml: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +184,55 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
                 .and_then(|c| c.text())
                 .map(str::to_string);
             let has_items = p.children().any(|c| c.tag_name().name() == "item");
+            if p.tag_name().name() == "filter" {
+                for it in p.children().filter(|c| c.tag_name().name() == "item") {
+                    let ty = it
+                        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                        .unwrap_or("");
+                    let ty = ty.rsplit(':').next().unwrap_or(ty);
+                    if ty != "FilterItemComparison" {
+                        continue;
+                    }
+                    let Some(uid) = it
+                        .children()
+                        .find(|c| c.tag_name().name() == "userSettingID")
+                        .and_then(|c| c.text())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let view_mode = it
+                        .children()
+                        .find(|c| c.tag_name().name() == "viewMode")
+                        .and_then(|c| c.text())
+                        .map(str::trim);
+                    if matches!(view_mode, Some("Normal" | "Inaccessible")) {
+                        continue;
+                    }
+                    let text = |n: &str| {
+                        it.children()
+                            .find(|c| c.tag_name().name() == n)
+                            .and_then(|c| c.text())
+                            .map(|s| s.trim().to_string())
+                    };
+                    let Some(field) = text("left").filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let comparison = text("comparisonType").unwrap_or_else(|| "Equal".into());
+                    let right_xml = it
+                        .children()
+                        .find(|c| c.tag_name().name() == "right")
+                        .map(dcs_xml);
+                    out.user_filter_items.push(UserFilterItem {
+                        field,
+                        use_flag: text("use"),
+                        comparison,
+                        user_setting_id: uid.to_string(),
+                        right_xml,
+                    });
+                }
+            }
             if p.tag_name().name() == "order" {
                 for it in p.children().filter(|c| c.tag_name().name() == "item") {
                     let ty = it
@@ -93,6 +249,54 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
                     };
                     out.order_items.push((ty, text("field"), text("orderType")));
                 }
+            }
+            if p.tag_name().name() == "item" {
+                let ty = p
+                    .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                    .unwrap_or("");
+                let ty = ty.rsplit(':').next().unwrap_or(ty);
+                if ty == "StructureItemGroup" {
+                    let used = p
+                        .children()
+                        .find(|c| c.tag_name().name() == "use")
+                        .and_then(|c| c.text())
+                        .map(str::trim)
+                        != Some("false");
+                    let has_children = p.children().any(|c| c.tag_name().name() == "item");
+                    let mut fields = Vec::new();
+                    if let Some(gi) = p.children().find(|c| c.tag_name().name() == "groupItems") {
+                        for it in gi.children().filter(|c| c.tag_name().name() == "item") {
+                            let ity = it
+                                .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                                .unwrap_or("");
+                            let ity = ity.rsplit(':').next().unwrap_or(ity).to_string();
+                            let text = |n: &str| {
+                                it.children()
+                                    .find(|c| c.tag_name().name() == n)
+                                    .and_then(|c| c.text())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string()
+                            };
+                            let item_used = text("use") != "false";
+                            fields.push((
+                                ity,
+                                text("field"),
+                                text("groupType"),
+                                text("periodAdditionType"),
+                                item_used,
+                            ));
+                        }
+                    }
+                    out.group_items.push(GroupItem {
+                        fields,
+                        has_children,
+                        used,
+                    });
+                }
+            }
+            if p.tag_name().name() == "conditionalAppearance" {
+                out.appearance = cell_appearance(p).unwrap_or_default();
             }
             out.list_settings.push(Setting {
                 name: p.tag_name().name().to_string(),
@@ -149,7 +353,29 @@ pub(crate) fn write_xml(n: roxmltree::Node, out: &mut String) {
 
 fn write_node(n: roxmltree::Node, out: &mut String) {
     if n.is_text() {
-        escape(n.text().unwrap_or(""), out);
+        let text = n.text().unwrap_or("");
+        if let Some(parent) = n.parent_element()
+            && parent.tag_name().name() == "Type"
+            && parent.tag_name().namespace() == Some("http://v8.1c.ru/8.1/data/core")
+            && let Some((uri, local)) = text
+                .trim()
+                .strip_prefix('{')
+                .and_then(|r| r.split_once('}'))
+            && let Some(prefix) = prefix_of(uri)
+        {
+            escape(&format!("{prefix}:{local}"), out);
+            return;
+        }
+        if let Some(parent) = n.parent_element()
+            && parent.tag_name().name() == "Type"
+            && parent.tag_name().namespace() == Some("http://v8.1c.ru/8.1/data/core")
+            && let Some((p, local)) = text.trim().split_once(':')
+            && let Some(prefix) = parent.lookup_namespace_uri(Some(p)).and_then(prefix_of)
+        {
+            escape(&format!("{prefix}:{local}"), out);
+            return;
+        }
+        escape(text, out);
         return;
     }
     if !n.is_element() {
@@ -262,6 +488,84 @@ pub(crate) fn generated(o: &MdObject, category: &str) -> Option<String> {
         .map(|g| g.type_id.to_string())
 }
 
+pub(crate) fn journal_documents<'a>(cfg: &'a Configuration, o: &MdObject) -> Vec<&'a MdObject> {
+    let Some(MdValue::RefList(list)) = o.prop("RegisteredDocuments") else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|r| {
+            let name = r
+                .name
+                .strip_prefix("Document.")
+                .or_else(|| r.name.strip_prefix("Документ."))?;
+            cfg.objects
+                .iter()
+                .find(|d| d.kind == MdKind::Document && d.name == name)
+        })
+        .collect()
+}
+
+pub(crate) fn journal_column_type(
+    cfg: &Configuration,
+    o: &MdObject,
+    name: &str,
+) -> Option<md_model::TypeDescription> {
+    let col = o
+        .children
+        .iter()
+        .find(|c| c.tag == ChildTag::Column && c.name == name)?;
+    let Some(MdValue::RefList(refs)) = col.prop("References") else {
+        return None;
+    };
+    let mut merged = md_model::TypeDescription::default();
+    for r in refs {
+        let parts: Vec<&str> = r.name.split('.').collect();
+        let td = match parts.as_slice() {
+            [
+                "Document" | "Документ",
+                doc_name,
+                "Attribute" | "Реквизит",
+                attr_name,
+            ] => cfg
+                .objects
+                .iter()
+                .find(|d| d.kind == MdKind::Document && d.name == *doc_name)
+                .and_then(|d| d.attributes().find(|a| a.name == *attr_name))
+                .and_then(|a| a.type_desc())?,
+            _ => return None,
+        };
+        for tr in &td.types {
+            let s = tr.name.to_string();
+            if !merged.types.iter().any(|x| x.name.to_string() == s) {
+                merged.types.push(tr.clone());
+            }
+        }
+        if let Some(n) = td.number {
+            merged.number = Some(match merged.number {
+                None => n,
+                Some(prev) => md_model::NumberQualifiers {
+                    digits: prev.digits.max(n.digits),
+                    fraction: prev.fraction.max(n.fraction),
+                    nonnegative: prev.nonnegative && n.nonnegative,
+                },
+            });
+        }
+        if let Some(q) = td.string {
+            merged.string = Some(match merged.string {
+                None => q,
+                Some(prev) => md_model::StringQualifiers {
+                    length: prev.length.max(q.length),
+                    fixed: prev.fixed && q.fixed,
+                },
+            });
+        }
+        if merged.date.is_none() {
+            merged.date = td.date;
+        }
+    }
+    (!merged.types.is_empty()).then_some(merged)
+}
+
 pub(crate) const REF_FIELD: u32 = 9000;
 
 pub(crate) const OWNER_FIELD: u32 = 6;
@@ -279,6 +583,7 @@ pub(crate) fn main_table<'a>(
             MdKind::ChartOfCharacteristicTypes
         }
         "Document" | "Документ" => MdKind::Document,
+        "DocumentJournal" | "ЖурналДокументов" => MdKind::DocumentJournal,
         "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
         "AccumulationRegister" | "РегистрНакопления" => {
             MdKind::AccumulationRegister
@@ -408,6 +713,34 @@ pub(crate) fn main_table<'a>(
                 slice_last: false,
             }
         }
+        MdKind::DocumentJournal => {
+            let mut fields = vec![
+                std(1, "Date", "Дата"),
+                std(3, "Number", "Номер"),
+                std(7, "Type", "Тип"),
+            ];
+            let mut standard = vec![
+                ("Date", "Дата"),
+                ("DeletionMark", "ПометкаУдаления"),
+                ("Number", "Номер"),
+                ("PointInTime", "МоментВремени"),
+                ("Posted", "Проведен"),
+                ("Ref", "Ссылка"),
+                ("Type", "Тип"),
+            ];
+            standard.sort_by_key(|(en, _)| *en);
+            fields.extend(attrs(8, &[ChildTag::Column]));
+            fields.push(std(REF_FIELD, "Ref", "Ссылка"));
+            MainTable {
+                object: o,
+                fields,
+                standard,
+                order: "Дата",
+                key_type: String::new(),
+                hierarchical: false,
+                slice_last: false,
+            }
+        }
         MdKind::AccumulationRegister => {
             if text_prop(o, "RegisterType") != Some("Balance") {
                 return Err(unobserved(
@@ -479,16 +812,38 @@ pub(crate) fn used_fields(
     attr: &str,
     use_always: &[String],
 ) -> Result<Vec<ListField>, QueryError> {
-    fn walk(items: &[form_model::Item], out: &mut Vec<String>) {
+    fields_of(t, items, attr, use_always, false)
+}
+
+pub(crate) fn row_fields(
+    t: &MainTable,
+    items: &[form_model::Item],
+    attr: &str,
+    use_always: &[String],
+) -> Result<Vec<ListField>, QueryError> {
+    fields_of(t, items, attr, use_always, true)
+}
+
+fn fields_of(
+    t: &MainTable,
+    items: &[form_model::Item],
+    attr: &str,
+    use_always: &[String],
+    shown_only: bool,
+) -> Result<Vec<ListField>, QueryError> {
+    fn walk(items: &[form_model::Item], shown_only: bool, out: &mut Vec<String>) {
         for it in items {
+            if shown_only && it.props.user_visible_common == Some(false) {
+                continue;
+            }
             if let Some(p) = &it.props.data_path {
                 out.push(p.clone());
             }
-            walk(&it.children, out);
+            walk(&it.children, shown_only, out);
         }
     }
     let mut paths = Vec::new();
-    walk(items, &mut paths);
+    walk(items, shown_only, &mut paths);
     for f in use_always {
         let field = f.split('.').next().unwrap_or(f);
         if t.missing(field) {
@@ -779,9 +1134,11 @@ pub(crate) fn write(
         ),
         ("FormUUID", fid.to_string()),
         ("MainTable", t.object.id.to_string()),
-        ("KeyType", t.key_type.clone()),
-        ("MainTableCategory", "1".into()),
     ];
+    if !t.key_type.is_empty() {
+        a.push(("KeyType", t.key_type.clone()));
+    }
+    a.push(("MainTableCategory", "1".into()));
     if t.hierarchical {
         a.push(("HierAvailable", "true".into()));
     }
@@ -950,6 +1307,7 @@ fn write_manual(
         fixed.push_str("</dcsset:dataParameters>");
     }
     fixed.push_str("</dcsset:fixedSettings>");
+    let mut structure_k = 0usize;
     let numbered = ListAttr {
         list_settings: attr
             .list_settings
@@ -957,6 +1315,9 @@ fn write_manual(
             .map(|s| Setting {
                 xml: if s.name == "order" {
                     numbered_items(&s.xml)
+                } else if s.name == "item" {
+                    structure_k += 1;
+                    numbered_structure_item(&s.xml, Some(structure_k))
                 } else {
                     s.xml.clone()
                 },
@@ -973,6 +1334,28 @@ fn write_manual(
     out.push_str("<dl:ChangesVersion>32</dl:ChangesVersion>");
     out.push_str("</uo:v>");
     Ok(())
+}
+
+fn numbered_structure_item(xml: &str, outer_id: Option<usize>) -> String {
+    let Some(gt) = xml.find('>') else {
+        return xml.to_string();
+    };
+    let head = &xml[..gt];
+    let body = &xml[gt..];
+    let clean_head = if let Some(at) = head.find(" iID=\"") {
+        let after = &head[at + 6..];
+        match after.find('"') {
+            Some(end) => format!("{}{}", &head[..at], &after[end + 1..]),
+            None => head.to_string(),
+        }
+    } else {
+        head.to_string()
+    };
+    let new_head = match outer_id {
+        Some(k) if !clean_head.ends_with('/') => format!("{clean_head} iID=\"{k}\""),
+        _ => clean_head,
+    };
+    format!("{new_head}{}", numbered_items(body))
 }
 
 fn numbered_items(xml: &str) -> String {
@@ -1067,6 +1450,12 @@ fn plain_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, count: &
         names.push(s(n));
         names.push(ru.map_or_else(|| i(0), s));
     }
+    let code_std = l.code.as_deref() == Some("Код") && !l.shown.iter().any(|x| x == "Код");
+    if code_std {
+        *count += 1;
+        names.push(s("Code"));
+        names.push(s("Код"));
+    }
     for (en, ru) in PLAIN_SERVICE {
         *count += 1;
         names.push(s(en));
@@ -1076,7 +1465,12 @@ fn plain_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, count: &
         .names
         .iter()
         .map(String::as_str)
-        .filter(|c| !l.shown.iter().any(|x| x == c) && !PLAIN_SERVICE.iter().any(|(_, ru)| ru == c))
+        .filter(|c| {
+            !l.shown.iter().any(|x| x == c)
+                && !PLAIN_SERVICE.iter().any(|(_, ru)| ru == c)
+                && !(code_std && *c == "Код")
+                && !same_word(c, "Представление")
+        })
         .collect();
     other.sort_by_key(|n| collation_key(n));
     for c in other {
@@ -1203,6 +1597,7 @@ fn composer(
         .filter(|s| s.user_id.is_some())
         .collect();
     if user.is_empty()
+        && attr.user_filter_items.is_empty()
         && !attr
             .list_settings
             .iter()
@@ -1211,6 +1606,18 @@ fn composer(
         c.push_str(&format!("<dcsset:userSettings{UI_NS}/>"));
     } else {
         c.push_str(&format!("<dcsset:userSettings{UI_NS}>"));
+        for f in &attr.user_filter_items {
+            c.push_str("<dcsset:item xsi:type=\"dcsset:FilterItemComparison\">");
+            if let Some(u) = &f.use_flag {
+                leaf(&mut c, "dcsset:use", &[], u);
+            }
+            leaf(&mut c, "dcsset:comparisonType", &[], &f.comparison);
+            if let Some(r) = &f.right_xml {
+                c.push_str(r);
+            }
+            leaf(&mut c, "dcsset:userSettingID", &[], &f.user_setting_id);
+            c.push_str("</dcsset:item>");
+        }
         for s in &user {
             let ty = match s.name.as_str() {
                 "filter" => "Filter",
@@ -1222,7 +1629,11 @@ fn composer(
                     )));
                 }
             };
-            let items = items_of(&with_order(s, order));
+            let items = if s.name == "filter" && !attr.user_filter_items.is_empty() {
+                items_without_user_items(&items_of(&s.xml))
+            } else {
+                items_of(&with_order(s, order))
+            };
             c.push_str(&format!(
                 "<dcsset:item xsi:type=\"dcsset:{ty}\">{items}<dcsset:userSettingID>{}</dcsset:userSettingID></dcsset:item>",
                 s.user_id.as_deref().unwrap_or("")
@@ -1233,8 +1644,14 @@ fn composer(
             .iter()
             .find(|s| s.name == "itemsUserSettingID")
         {
+            let structure_items: String = attr
+                .list_settings
+                .iter()
+                .filter(|x| x.name == "item")
+                .map(|x| numbered_structure_item(&x.xml, None))
+                .collect();
             c.push_str(&format!(
-                "<dcsset:item xsi:type=\"dcsset:SettingStructure\"><dcsset:userSettingID>{}</dcsset:userSettingID></dcsset:item>",
+                "<dcsset:item xsi:type=\"dcsset:SettingStructure\">{structure_items}<dcsset:userSettingID>{}</dcsset:userSettingID></dcsset:item>",
                 items_text(&s.xml)
             ));
         }
@@ -1243,6 +1660,192 @@ fn composer(
     c.push_str(fixed);
     c.push_str("</dl:SettingsComposer>");
     Ok(c)
+}
+
+fn items_without_user_items(items_xml: &str) -> String {
+    let mut out = String::with_capacity(items_xml.len());
+    let mut rest = items_xml;
+    while let Some(a) = rest.find("<dcsset:item") {
+        out.push_str(&rest[..a]);
+        let after = &rest[a..];
+        let Some(end_idx) = after.find("</dcsset:item>") else {
+            out.push_str(after);
+            return out;
+        };
+        let block_end = end_idx + "</dcsset:item>".len();
+        let block = &after[..block_end];
+        if !block.contains("<dcsset:userSettingID>") {
+            out.push_str(block);
+        }
+        rest = &after[block_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn user_settings_elchs(
+    cfg: &Configuration,
+    desc: &form_model::FormDesc,
+    form_text: &str,
+) -> String {
+    const GROUP_GUID: &str = "2883b55c-ecd7-431a-9da5-46fb5127d8ee";
+    const FIELD_GUID: &str = "fd61cb9e-92dc-4c31-950a-c5105c637e71";
+    const BASE_ID: i32 = 20_000;
+
+    if form_text.is_empty() {
+        return String::new();
+    }
+    let Ok(doc) = roxmltree::Document::parse(form_text) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut next_id = BASE_ID;
+    for tbl in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Table")
+    {
+        let Some(group_name) = tbl
+            .children()
+            .find(|c| c.tag_name().name() == "UserSettingsGroup")
+            .and_then(|c| c.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(data_path) = tbl
+            .children()
+            .find(|c| c.tag_name().name() == "DataPath")
+            .and_then(|c| c.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(group_item) = desc.find(group_name) else {
+            continue;
+        };
+        let Some(attr_desc) = desc.attributes.iter().find(|a| a.name == data_path) else {
+            continue;
+        };
+        if !attr_desc.ty.types.iter().any(|t| t == "cfg:DynamicList") {
+            continue;
+        }
+        let attr = list_attr(form_text, data_path);
+        if attr.user_filter_items.is_empty() {
+            continue;
+        }
+        let owner = attr
+            .main_table
+            .as_deref()
+            .and_then(|mt| main_table_object(cfg, mt));
+        let attr_upper = data_path.to_uppercase();
+        let attr_id = attr_desc.id;
+        for (idx, f) in attr.user_filter_items.iter().enumerate() {
+            let title = owner
+                .and_then(|o| o.children.iter().find(|c| c.name == f.field))
+                .and_then(|c| {
+                    c.synonym
+                        .0
+                        .iter()
+                        .find(|(l, _)| l == "ru")
+                        .or_else(|| c.synonym.0.first())
+                        .map(|(_, t)| t.as_str())
+                        .filter(|t| !t.is_empty())
+                })
+                .unwrap_or(&f.field);
+            let gid = next_id;
+            let use_id = next_id + 2;
+            let cmp_id = next_id + 6;
+            let val_id = next_id + 10;
+            next_id += 12;
+            let prefix = format!("КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}");
+            let pid = group_item.id;
+            out.push_str(&format!(
+                "<lf:elemcs type=\"0\" id=\"{gid}\" pid=\"{pid}\" aid=\"0\" name=\"{prefix}\">\
+                 <lf:guid>{GROUP_GUID}</lf:guid></lf:elemcs>\
+                 <lf:elemcs type=\"3\" id=\"{gid}\"><lf:group org=\"AutoGenerated\" kind=\"UsualGroup\">"
+            ));
+            leaf(&mut out, "lf:title", &[], title);
+            out.push_str(
+                "<lf:usualData repres=\"None\" bhv=\"Usual\" showTitle=\"false\" grouping=\"AlwaysHorizontal\"/>\
+                 </lf:group></lf:elemcs>",
+            );
+            out.push_str(&format!(
+                "<lf:elemcs type=\"0\" id=\"{use_id}\" pid=\"{gid}\" aid=\"0\" name=\"{prefix}Использование\">\
+                 <lf:guid>{FIELD_GUID}</lf:guid></lf:elemcs>\
+                 <lf:elemcs type=\"3\" id=\"{use_id}\">\
+                 <lf:field org=\"AutoGenerated\" kind=\"CheckBoxField\" titleLocation=\"Left\" clearEvents=\"true\">\
+                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>10000</lf:id></lf:prop>"
+            ));
+            leaf(
+                &mut out,
+                "lf:propName",
+                &[],
+                &format!("{attr_upper}.SETTINGSCOMPOSER.USERSETTINGS[{idx}].USE"),
+            );
+            out.push_str("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>");
+            leaf(&mut out, "lf:title", &[], title);
+            out.push_str("<lf:checkData/></lf:field></lf:elemcs>");
+            out.push_str(&format!(
+                "<lf:elemcs type=\"0\" id=\"{cmp_id}\" pid=\"{gid}\" aid=\"0\" name=\"{prefix}ВидСравненияЭлементаОтбора\">\
+                 <lf:guid>{FIELD_GUID}</lf:guid></lf:elemcs>\
+                 <lf:elemcs type=\"3\" id=\"{cmp_id}\">\
+                 <lf:field org=\"AutoGenerated\" kind=\"InputField\" userVisible=\"false\" titleLocation=\"None\" clearEvents=\"true\">\
+                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>10003</lf:id></lf:prop>"
+            ));
+            leaf(
+                &mut out,
+                "lf:propName",
+                &[],
+                &format!("{attr_upper}.SETTINGSCOMPOSER.USERSETTINGS[{idx}].COMPARISONTYPE"),
+            );
+            out.push_str(
+                "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">\
+                 dcsset:DataCompositionComparisonType</v8:Type></lf:tdp>",
+            );
+            leaf(&mut out, "lf:title", &[], title);
+            out.push_str(
+                "<lf:inputData horStretch=\"false\" openBtn=\"false\" allowInputEmptyMultipleValues=\"true\" clearEvents=\"true\"/>\
+                 </lf:field></lf:elemcs>",
+            );
+            out.push_str(&format!(
+                "<lf:elemcs type=\"0\" id=\"{val_id}\" pid=\"{gid}\" aid=\"0\" name=\"{prefix}Значение\">\
+                 <lf:guid>{FIELD_GUID}</lf:guid></lf:elemcs>\
+                 <lf:elemcs type=\"3\" id=\"{val_id}\">\
+                 <lf:field org=\"AutoGenerated\" kind=\"InputField\" titleLocation=\"None\" clearEvents=\"true\">\
+                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>10005</lf:id></lf:prop>"
+            ));
+            leaf(
+                &mut out,
+                "lf:propName",
+                &[],
+                &format!("{attr_upper}.SETTINGSCOMPOSER.USERSETTINGS[{idx}].VALUE"),
+            );
+            leaf(&mut out, "lf:title", &[], title);
+            out.push_str(
+                "<lf:inputData autoMaxWidth=\"false\" openBtn=\"false\" choice=\"FoldersAndItems\" allowInputEmptyMultipleValues=\"true\" clearEvents=\"true\"/>\
+                 </lf:field></lf:elemcs>",
+            );
+        }
+    }
+    out
+}
+
+fn main_table_object<'a>(cfg: &'a Configuration, main_table: &str) -> Option<&'a MdObject> {
+    let (k, name) = main_table.split_once('.')?;
+    let kind = match k {
+        "Catalog" => MdKind::Catalog,
+        "Document" => MdKind::Document,
+        "DocumentJournal" => MdKind::DocumentJournal,
+        "InformationRegister" => MdKind::InformationRegister,
+        "AccumulationRegister" => MdKind::AccumulationRegister,
+        "ChartOfCharacteristicTypes" => MdKind::ChartOfCharacteristicTypes,
+        _ => return None,
+    };
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)
 }
 
 fn items_text(xml: &str) -> String {
@@ -1260,7 +1863,7 @@ fn items_text(xml: &str) -> String {
 
 pub(crate) struct ManualList<'a> {
     pub(crate) table: MainTable<'a>,
-    pub(crate) alias: String,
+    pub(crate) alias: Option<String>,
     pub(crate) query: String,
     pub(crate) names: Vec<String>,
     pub(crate) columns: Vec<(String, md_model::TypeDescription)>,
@@ -1282,6 +1885,7 @@ pub(crate) struct ManualList<'a> {
     pub(crate) params: Vec<(String, md_model::TypeDescription)>,
     pub(crate) values: Vec<(String, bsl_vm::Value)>,
     pub(crate) fixed: Vec<(String, String, String)>,
+    pub(crate) group_field: Option<String>,
 }
 
 impl ManualList<'_> {
@@ -1334,33 +1938,117 @@ fn same_word(a: &str, b: &str) -> bool {
     bsl_prim::fold_name(a) == bsl_prim::fold_name(b)
 }
 
-fn column_of(tokens: &[String], alias: &str, field: &str) -> Option<String> {
-    let n = tokens.len();
-    for i in 0..n.saturating_sub(2) {
-        if same_word(&tokens[i], alias) && tokens[i + 1] == "." && same_word(&tokens[i + 2], field)
+fn is_ident(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+}
+
+fn select_items(select: &[String]) -> Vec<&[String]> {
+    let body = match select.first() {
+        Some(w) if same_word(w, "ВЫБРАТЬ") => &select[1..],
+        _ => select,
+    };
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (i, t) in body.iter().enumerate() {
+        match t.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
+                out.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < body.len() {
+        out.push(&body[start..]);
+    }
+    out
+}
+
+fn item_field_and_alias<'a>(item: &'a [String], alias: Option<&str>) -> Option<(&'a str, &'a str)> {
+    let rest = match alias {
+        Some(a) => {
+            if item.len() >= 3 && same_word(&item[0], a) && item[1] == "." {
+                &item[2..]
+            } else {
+                return None;
+            }
+        }
+        None => item,
+    };
+    match rest {
+        [field] if is_ident(field) => Some((field.as_str(), field.as_str())),
+        [field, kw, col] if is_ident(field) && same_word(kw, "КАК") && is_ident(col) => {
+            Some((field.as_str(), col.as_str()))
+        }
+        [field, col] if is_ident(field) && is_ident(col) && !same_word(col, "КАК") => {
+            Some((field.as_str(), col.as_str()))
+        }
+        _ => None,
+    }
+}
+
+fn column_of(tokens: &[String], alias: Option<&str>, field: &str) -> Option<String> {
+    for item in select_items(tokens) {
+        if let Some((f, col)) = item_field_and_alias(item, alias)
+            && same_word(f, field)
         {
-            return match (tokens.get(i + 3), tokens.get(i + 4)) {
-                (Some(k), Some(x)) if same_word(k, "КАК") => Some(x.clone()),
-                _ => Some(field.to_string()),
-            };
+            return Some(col.to_string());
         }
     }
     None
 }
 
-fn catalog_alias(tokens: &[String], name: &str) -> Option<String> {
-    let mut aliases = Vec::new();
-    for i in 0..tokens.len().saturating_sub(4) {
-        if same_word(&tokens[i], "Справочник")
-            && tokens[i + 1] == "."
-            && same_word(&tokens[i + 2], name)
-            && same_word(&tokens[i + 3], "КАК")
+fn catalog_table(tokens: &[String], name: &str) -> Option<Option<String>> {
+    let from = tokens.iter().position(|t| same_word(t, "ИЗ"))?;
+    let tail = &tokens[from + 1..];
+    let mut matches: Vec<Option<String>> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < tail.len() {
+        if same_word(&tail[i], "Справочник") && tail[i + 1] == "." && same_word(&tail[i + 2], name)
         {
-            aliases.push(tokens[i + 4].clone());
+            match (tail.get(i + 3), tail.get(i + 4)) {
+                (Some(kw), Some(alias)) if same_word(kw, "КАК") && is_ident(alias) => {
+                    matches.push(Some(alias.clone()));
+                    i += 5;
+                    continue;
+                }
+                (next, _) => {
+                    let clause_end = next.is_none_or(|t| {
+                        t == ";"
+                            || t == ")"
+                            || [
+                                "ГДЕ",
+                                "УПОРЯДОЧИТЬ",
+                                "СГРУППИРОВАТЬ",
+                                "ИТОГИ",
+                                "ИМЕЮЩИЕ",
+                                "ОБЪЕДИНИТЬ",
+                            ]
+                            .iter()
+                            .any(|k| same_word(t, k))
+                    });
+                    let has_join_or_comma =
+                        tail.iter().any(|t| same_word(t, "СОЕДИНЕНИЕ") || t == ",");
+                    if i == 0 && clause_end && !has_join_or_comma {
+                        matches.push(None);
+                        i += 3;
+                        continue;
+                    }
+                    return None;
+                }
+            }
         }
+        i += 1;
     }
-    match aliases.as_slice() {
-        [alias] => Some(alias.clone()),
+    match matches.as_slice() {
+        [one] => Some(one.clone()),
         _ => None,
     }
 }
@@ -1375,30 +2063,17 @@ fn selection(tokens: &[String]) -> &[String] {
 
 pub(crate) fn same_named_attribute(query: &str, name: &str, column: &str) -> Option<String> {
     let tokens = words(query);
-    let alias = catalog_alias(&tokens, name)?;
-    let field = field_of_column(selection(&tokens), &alias, column)?;
+    let alias = catalog_table(&tokens, name)?;
+    let field = field_of_column(selection(&tokens), alias.as_deref(), column)?;
     same_word(&field, column).then_some(field)
 }
 
-fn field_of_column(tokens: &[String], alias: &str, column: &str) -> Option<String> {
-    let n = tokens.len();
-    for i in 0..n.saturating_sub(2) {
-        if !(same_word(&tokens[i], alias) && tokens[i + 1] == ".") {
-            continue;
-        }
-        if tokens.get(i + 3).is_some_and(|t| t == ".")
-            || i.checked_sub(1)
-                .is_some_and(|p| tokens[p] != "," && !same_word(&tokens[p], "ВЫБРАТЬ"))
+fn field_of_column(tokens: &[String], alias: Option<&str>, column: &str) -> Option<String> {
+    for item in select_items(tokens) {
+        if let Some((f, col)) = item_field_and_alias(item, alias)
+            && same_word(col, column)
         {
-            continue;
-        }
-        let field = &tokens[i + 2];
-        let name = match (tokens.get(i + 3), tokens.get(i + 4)) {
-            (Some(k), Some(x)) if same_word(k, "КАК") => x,
-            _ => field,
-        };
-        if same_word(name, column) {
-            return Some(field.clone());
+            return Some(f.to_string());
         }
     }
     None
@@ -1408,7 +2083,7 @@ fn code_filter(
     ex: &mut bsl_vm::Execution,
     list: &bsl_vm::Value,
     select: &[String],
-    alias: &str,
+    alias: Option<&str>,
     tokens: &[String],
 ) -> Result<Option<ListFilter>, QueryError> {
     use bsl_vm::{Arg, Value};
@@ -1625,27 +2300,38 @@ fn set_values(
 }
 
 pub(crate) fn rows_query(l: &ManualList) -> String {
-    let a = &l.alias;
+    let qual = |f: &str| match &l.alias {
+        Some(a) => format!("{a}.{f}"),
+        None => f.to_string(),
+    };
     let filter = l.filter.as_ref().map_or(String::new(), |f| {
-        format!("\nГДЕ {a}.{} = &{FILTER_PARAM}", f.field)
+        format!("\nГДЕ {} = &{FILTER_PARAM}", qual(&f.field))
     });
     let text = l.query.trim_start();
     let rest = &text["ВЫБРАТЬ".len()..];
     if l.implicit_service {
         let order = match &l.rows_order {
             Some((field, desc)) => format!(
-                "{a}.{field}{}, {a}.Ссылка",
-                if *desc { " УБЫВ" } else { "" }
+                "{}{}, {}",
+                qual(field),
+                if *desc { " УБЫВ" } else { "" },
+                qual("Ссылка"),
             ),
-            None => format!("{a}.Ссылка"),
+            None => qual("Ссылка"),
         };
         return format!(
-            "ВЫБРАТЬ {a}.Ссылка КАК Ссылка, {a}.ПометкаУдаления КАК ПометкаУдаления,{rest}{filter}\nУПОРЯДОЧИТЬ ПО {order}"
+            "ВЫБРАТЬ {} КАК Ссылка, {} КАК ПометкаУдаления,{rest}{filter}\nУПОРЯДОЧИТЬ ПО {order}",
+            qual("Ссылка"),
+            qual("ПометкаУдаления"),
         );
     }
     if let Some((field, desc)) = &l.rows_order {
         let dir = if *desc { " УБЫВ" } else { "" };
-        return format!("ВЫБРАТЬ{rest}{filter}\nУПОРЯДОЧИТЬ ПО {a}.{field}{dir}, {a}.Ссылка");
+        return format!(
+            "ВЫБРАТЬ{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}{dir}, {}",
+            qual(field),
+            qual("Ссылка"),
+        );
     }
     let mut add = Vec::new();
     for (en, ru) in MANUAL_SERVICE {
@@ -1655,12 +2341,15 @@ pub(crate) fn rows_query(l: &ManualList) -> String {
             _ => false,
         };
         if !selected {
-            add.push(format!("{}.{ru} КАК {ru}", l.alias));
+            add.push(format!("{} КАК {ru}", qual(ru)));
         }
     }
     format!(
-        "ВЫБРАТЬ {},{rest}{filter}\nУПОРЯДОЧИТЬ ПО {a}.ЭтоГруппа УБЫВ, {a}.Наименование, {a}.Ссылка",
-        add.join(", ")
+        "ВЫБРАТЬ {},{rest}{filter}\nУПОРЯДОЧИТЬ ПО {} УБЫВ, {}, {}",
+        add.join(", "),
+        qual("ЭтоГруппа"),
+        qual("Наименование"),
+        qual("Ссылка"),
     )
 }
 
@@ -1791,27 +2480,27 @@ pub(crate) fn manual_list<'a>(
         }
     }
     let full = format!("Справочник.{}", table.object.name);
-    let Some(alias) = catalog_alias(&tokens, &table.object.name) else {
+    let Some(alias) = catalog_table(&tokens, &table.object.name) else {
         return Err(unobserved(format!(
             "a dynamic list whose query reads its main table {full} not once under an alias"
         )));
     };
     let select = selection(&tokens);
-    let description = column_of(select, &alias, "Наименование").ok_or_else(|| {
+    let description = column_of(select, alias.as_deref(), "Наименование").ok_or_else(|| {
         unobserved("a dynamic list whose query does not select the description of its catalog")
     })?;
-    let ref_col = column_of(select, &alias, "Ссылка");
-    let folder_col = column_of(select, &alias, "ЭтоГруппа");
-    let code_col = column_of(select, &alias, "Код");
+    let ref_col = column_of(select, alias.as_deref(), "Ссылка");
+    let folder_col = column_of(select, alias.as_deref(), "ЭтоГруппа");
+    let code_col = column_of(select, alias.as_deref(), "Код");
     let implicit_service = plain
         && PLAIN_SERVICE
             .iter()
-            .all(|(_, ru)| column_of(select, &alias, ru).is_none());
+            .all(|(_, ru)| column_of(select, alias.as_deref(), ru).is_none());
     if plain
         && !implicit_service
         && PLAIN_SERVICE
             .iter()
-            .any(|(_, ru)| column_of(select, &alias, ru).as_deref() != Some(*ru))
+            .any(|(_, ru)| column_of(select, alias.as_deref(), ru).as_deref() != Some(*ru))
     {
         return Err(unobserved(
             "a dynamic list of a catalog without folders whose query does not select Ссылка, ПометкаУдаления and \
@@ -1819,8 +2508,8 @@ pub(crate) fn manual_list<'a>(
         ));
     }
     if !plain
-        && (column_of(select, &alias, "ПометкаУдаления").is_some()
-            || column_of(select, &alias, "Родитель").is_some()
+        && (column_of(select, alias.as_deref(), "ПометкаУдаления").is_some()
+            || column_of(select, alias.as_deref(), "Родитель").is_some()
             || ref_col.as_deref().is_some_and(|c| c != "Ссылка")
             || folder_col.as_deref().is_some_and(|c| c != "ЭтоГруппа"))
     {
@@ -1954,8 +2643,43 @@ pub(crate) fn manual_list<'a>(
         .children
         .iter()
         .filter(|c| c.tag == ChildTag::Attribute)
-        .filter_map(|c| column_of(select, &alias, &c.name))
+        .filter_map(|c| column_of(select, alias.as_deref(), &c.name))
         .collect();
+    let raw_group_field: Option<String> = if attr.group_items.is_empty() {
+        None
+    } else {
+        if !plain {
+            return Err(unobserved(
+                "a grouped dynamic list with a query of its own over a hierarchical catalog",
+            ));
+        }
+        let [g] = attr.group_items.as_slice() else {
+            return Err(unobserved(
+                "a dynamic list with more than one top-level grouping item",
+            ));
+        };
+        if !g.used || g.has_children {
+            return Err(unobserved(
+                "a dynamic list with an unused or nested grouping item",
+            ));
+        }
+        let [(ty, field, group_type, period_add, item_used)] = g.fields.as_slice() else {
+            return Err(unobserved(
+                "a dynamic list grouping with a number of fields other than one",
+            ));
+        };
+        if ty != "GroupItemField"
+            || !*item_used
+            || group_type != "Items"
+            || period_add != "None"
+            || field.is_empty()
+        {
+            return Err(unobserved(format!(
+                "the grouping item {ty} ({group_type}/{period_add}) of a dynamic list"
+            )));
+        }
+        Some(field.clone())
+    };
     let rows_order = if plain && implicit_service && attr.order_items.is_empty() {
         None
     } else if plain {
@@ -1970,7 +2694,7 @@ pub(crate) fn manual_list<'a>(
                 "the order item {ty} {order} of a dynamic list with a query of its own"
             )));
         }
-        let f = field_of_column(select, &alias, field).ok_or_else(|| {
+        let f = field_of_column(select, alias.as_deref(), field).ok_or_else(|| {
             unobserved(format!(
                 "the order of a dynamic list with a query of its own by {field}, not a field of its main table"
             ))
@@ -1980,7 +2704,7 @@ pub(crate) fn manual_list<'a>(
         None
     };
     let filter = match list {
-        Some(list) => code_filter(ex, list, select, &alias, &tokens)?,
+        Some(list) => code_filter(ex, list, select, alias.as_deref(), &tokens)?,
         None => None,
     };
     if filter.is_some() && !fixed.is_empty() {
@@ -2024,6 +2748,7 @@ pub(crate) fn manual_list<'a>(
         params,
         values,
         fixed,
+        group_field: None,
     };
     let result = run_query(ex, &rows_query(&l), &l.values)?;
     let cols = ex.get_member(&result, "Колонки").map_err(code_err)?;
@@ -2089,7 +2814,7 @@ pub(crate) fn manual_list<'a>(
                 }
                 continue;
             }
-            if same_word(field, &l.description)
+            if (l.description == "Наименование" && same_word(field, &l.description))
                 || PLAIN_SERVICE.iter().any(|(_, ru)| same_word(field, ru))
             {
                 return Err(unobserved(format!(
@@ -2134,7 +2859,9 @@ pub(crate) fn manual_list<'a>(
         }
     }
     if plain {
-        if !l.description_std {
+        if !l.description_std
+            && !(l.description != "Наименование" && l.shown.contains(&l.description))
+        {
             return Err(unobserved(
                 "a dynamic list of a catalog without folders that does not show Description",
             ));
@@ -2155,8 +2882,20 @@ pub(crate) fn manual_list<'a>(
         }
         l.always = always;
     }
+    if let Some(gf) = raw_group_field {
+        let Some(c) = l.names.iter().find(|c| same_word(c, &gf)) else {
+            return Err(unobserved(format!(
+                "the grouping field {gf} of a dynamic list that is not a column of its query"
+            )));
+        };
+        l.group_field = Some(c.clone());
+    }
     for (c, ty) in l.names.clone().into_iter().zip(types) {
-        if c == l.description || l.shown.contains(&c) || l.always.contains(&c) {
+        if c == l.description
+            || l.shown.contains(&c)
+            || l.always.contains(&c)
+            || l.group_field.as_deref() == Some(c.as_str())
+        {
             let ty = md_type(ex, &ty)?;
             l.columns.push((c, ty));
         }

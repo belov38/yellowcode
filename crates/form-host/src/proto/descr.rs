@@ -937,7 +937,11 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
             .find(|f| f.kind == SubKind::Form && f.id.to_string() == uuid)
             .map(|f| f.id)
     });
-    if let Some(f) = form.filter(|_| kind == "0") {
+    let common = cfg
+        .objects
+        .iter()
+        .any(|o| o.kind == md_model::MdKind::CommonForm && o.id.to_string() == uuid);
+    if let Some(f) = form.filter(|_| kind == "0" || kind == "7" && common) {
         return described(cfg, f, d);
     }
     let o = cfg
@@ -1141,7 +1145,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 FieldKind::Object(path)
             }
             [t] if t == "cfg:ConstantsSet" => {
-                let used = crate::consts::used(&desc.items, &a.name);
+                let used = crate::consts::used_in(&desc.items, &a.name, &text);
                 let mut fields = Vec::new();
                 for o in cfg.objects.iter().filter(|o| {
                     o.kind == MdKind::Constant

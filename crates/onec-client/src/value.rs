@@ -120,6 +120,7 @@ pub enum Value {
     ValueTable(ValueTable),
     ValueTree(ValueTree),
     ValueList(ValueList),
+    Picture(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,6 +140,7 @@ pub enum Kind {
     ValueTable,
     ValueTree,
     ValueList,
+    Picture,
 }
 
 impl Kind {
@@ -151,6 +153,7 @@ impl Kind {
                 | Kind::ValueTable
                 | Kind::ValueTree
                 | Kind::ValueList
+                | Kind::Picture
         )
     }
 }
@@ -173,6 +176,7 @@ impl Value {
             Value::ValueTable(_) => Kind::ValueTable,
             Value::ValueTree(_) => Kind::ValueTree,
             Value::ValueList(_) => Kind::ValueList,
+            Value::Picture(_) => Kind::Picture,
         }
     }
 
@@ -197,6 +201,7 @@ impl Value {
             Value::ValueTable(_) => core("ValueTable"),
             Value::ValueTree(_) => core("ValueTree"),
             Value::ValueList(_) => core("ValueListType"),
+            Value::Picture(_) => TypeName::new(crate::tabular::NS_UI, "Picture"),
         })
     }
 
@@ -208,7 +213,8 @@ impl Value {
             | Value::Map(_)
             | Value::ValueTable(_)
             | Value::ValueTree(_)
-            | Value::ValueList(_) => None,
+            | Value::ValueList(_)
+            | Value::Picture(_) => None,
             Value::Ref(r) => Some(r.uuid().to_string()),
             Value::EnumRef(e) => Some(e.name().to_string()),
             Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
@@ -226,7 +232,8 @@ impl Value {
             | Kind::Map
             | Kind::ValueTable
             | Kind::ValueTree
-            | Kind::ValueList => {
+            | Kind::ValueList
+            | Kind::Picture => {
                 return Err(ValueError::NotPrimitive(kind));
             }
             Kind::Ref | Kind::EnumRef => return Err(ValueError::NeedsType(kind)),

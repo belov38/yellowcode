@@ -236,6 +236,13 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
         }
         ("GET", r, _) if r.starts_with("/e1cib/cmi/handler/") => {
             let id = percent_decode(r.trim_start_matches("/e1cib/cmi/handler/"));
+            if id.starts_with("0:") {
+                return match super::cmi::handler_short_body(cfg, &id) {
+                    Ok(Some(t)) => xml(200, t),
+                    Ok(None) => unobserved_cmi("cmi/handler", &format!("the command {id}")),
+                    Err(e) => unobserved_cmi("cmi/handler", &e),
+                };
+            }
             match super::cmi::handler_nav_body(cfg, &id) {
                 Ok(t) => xml(200, t),
                 Err(e) => unobserved_cmi("cmi/handler", &e),
@@ -267,31 +274,8 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 None => refused(&req.method, &req.path),
             }
         }
-        ("POST", "/e1cib/logForm", Some("queryEnumSearchResult")) => {
-            match super::choice::enum_search(app, &req.body) {
-                Ok(body) => xml(200, body),
-                Err(e) => text(
-                    501,
-                    format!(
-                        "not implemented in the replica: logForm?cmd=queryEnumSearchResult: {e:?}"
-                    )
-                    .into_bytes(),
-                ),
-            }
-        }
-        ("POST", "/e1cib/logForm", Some("querySearchResult")) => {
-            let Ok(ex) = st.lazy.start(app) else {
-                return text(500, b"no execution".to_vec());
-            };
-            match super::choice::search(app, ex, &req.body) {
-                Ok(body) => xml(200, body),
-                Err(QueryError::Code(t)) => code_failed(&t),
-                Err(e) => text(
-                    501,
-                    format!("not implemented in the replica: logForm?cmd=querySearchResult: {e:?}")
-                        .into_bytes(),
-                ),
-            }
+        _ if super::misc::serves(&req.method, &req.path) => {
+            super::misc::answer(app, &mut st.lazy, &req.method, &req.path, &req.body)
         }
         ("POST", "/e1cib/files", Some("GetInfoBaseFileURL"))
         | ("PUT", "/e1cib/files", Some("SaveFilesToArchive")) => {
@@ -374,24 +358,6 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                 ),
             }
         }
-        ("POST", "/e1cib/misc", Some(cmd @ ("deleteMark" | "delete"))) => {
-            let Ok(ex) = st.lazy.start(app) else {
-                return text(500, b"no execution".to_vec());
-            };
-            let r = if cmd == "deleteMark" {
-                super::call::mark_now(ex, &req.body)
-            } else {
-                super::call::mark(ex, &req.body)
-            };
-            match r {
-                Ok(body) => xml(200, body),
-                Err(QueryError::Code(t)) => code_failed(&t),
-                Err(e) => text(
-                    501,
-                    format!("not implemented in the replica: misc?cmd={cmd}: {e:?}").into_bytes(),
-                ),
-            }
-        }
         ("POST", "/e1cib/history", Some("clearAllHistory")) => text(200, Vec::new()),
         ("POST", "/e1cib/misc", Some("gsQuery")) => {
             let Ok(ex) = st.lazy.start(app) else {
@@ -434,48 +400,6 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
                     501,
                     format!("not implemented in the replica: misc?cmd=refs: {e:?}").into_bytes(),
                 ),
-            }
-        }
-        ("POST", "/e1cib/misc/hierarchy", _) => {
-            let Ok(ex) = st.lazy.start(app) else {
-                return text(500, b"no execution".to_vec());
-            };
-            let folder = |ty: &str, uuid: &str| -> Result<bool, QueryError> {
-                let r = super::call::xml_value(ex, ty, uuid)?;
-                Ok(matches!(
-                    ex.get_member(&r, "ЭтоГруппа"),
-                    Ok(bsl_vm::Value::Bool(true))
-                ))
-            };
-            match super::hierarchy::hierarchy(cfg, &req.body, folder) {
-                Ok(body) => xml(200, body),
-                Err(QueryError::Code(t)) => code_failed(&t),
-                Err(e) => text(
-                    501,
-                    format!("not implemented in the replica: misc/hierarchy: {e:?}").into_bytes(),
-                ),
-            }
-        }
-        ("POST", "/e1cib/misc/trdata", _) => {
-            let Ok(ex) = st.lazy.start(app) else {
-                return text(500, b"no execution".to_vec());
-            };
-            match super::trdata::trdata(app, ex, &req.body) {
-                Ok(body) => xml(200, body),
-                Err(QueryError::Code(t)) => code_failed(&t),
-                Err(e) => text(
-                    501,
-                    format!("not implemented in the replica: misc/trdata: {e:?}").into_bytes(),
-                ),
-            }
-        }
-        ("GET", r, _) if r.starts_with("/e1cib/types/view/") && r.ends_with("/values") => {
-            let clsid = r
-                .trim_start_matches("/e1cib/types/view/")
-                .trim_end_matches("/values");
-            match super::call::enum_values(cfg, clsid) {
-                Some(body) => xml(200, body),
-                None => refused(&req.method, &req.path),
             }
         }
         _ => {

@@ -3,8 +3,8 @@ use crate::collections::not_implemented;
 use crate::typedesc::idx;
 use bsl_prim::Str;
 use bsl_vm::{
-    Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, RetainedMemory, TypeId,
-    TypeIdx, Value,
+    Arg, CallResult, Exception, Execution, HostError, HostObject, MemberId, MemberKind,
+    RetainedMemory, TypeId, TypeIdx, Value,
 };
 use platform_catalog::catalog;
 use std::any::Any;
@@ -387,11 +387,11 @@ impl Document {
         match ru {
             "УстановитьHTML" => {
                 let (paras, plain) = set_html_args(ex, args)?;
-                self.plain.set(plain);
                 let text = paras.as_deref().map(text_of_paragraphs).unwrap_or_default();
                 ex.reserve((text.len() as u64).saturating_mul(2))?;
                 *self.text.borrow_mut() = text;
                 *self.paras.borrow_mut() = paras;
+                self.plain.set(plain);
                 Ok(Value::Undefined)
             }
             "ПолучитьHTML" if self.plain.get() => {
@@ -420,6 +420,7 @@ impl Document {
                         ex.reserve((text.len() as u64).saturating_mul(2))?;
                         *self.text.borrow_mut() = text;
                         *self.paras.borrow_mut() = None;
+                        self.plain.set(false);
                         Ok(Value::Undefined)
                     }
                 }
@@ -460,5 +461,254 @@ impl HostObject for Document {
             Some((true, ru)) => self.call_method(ex, ru, args),
             _ => Err(not_implemented(type_idx(), m).into()),
         }
+    }
+}
+
+pub type SharedParagraphs = Rc<RefCell<Option<Vec<Paragraph>>>>;
+
+pub type UnseenHtml = Rc<std::cell::Cell<(Option<&'static str>, u64)>>;
+
+pub fn new_epoch(unseen: &UnseenHtml, reason: Option<&'static str>) {
+    let (_, epoch) = unseen.get();
+    unseen.set((reason, epoch.wrapping_add(1)));
+}
+
+pub const ITEMS_HTML: &str = "из абзацев кода";
+
+pub fn paragraph_items(paras: SharedParagraphs, unseen: UnseenHtml) -> Value {
+    Value::Object(Rc::new(Items { paras, unseen }))
+}
+
+const ITEMS: &str = "ЭлементыФорматированногоДокумента";
+const PARAGRAPH: &str = "ПараграфФорматированногоДокумента";
+const TEXT_ITEM: &str = "ТекстФорматированногоДокумента";
+
+fn named(
+    ex: &mut Execution,
+    name: &str,
+    names: &[(&str, &str)],
+    owner: &str,
+) -> Result<Option<MemberId>, Exception> {
+    let n = bsl_prim::fold_name(name);
+    match names
+        .iter()
+        .position(|(ru, en)| bsl_prim::fold_name(ru) == n || bsl_prim::fold_name(en) == n)
+    {
+        Some(i) => Ok(u32::try_from(i).ok().map(MemberId)),
+        None => Err(ex.error(HostError::not_implemented(owner, name))),
+    }
+}
+
+struct Items {
+    paras: SharedParagraphs,
+    unseen: UnseenHtml,
+}
+
+impl HostObject for Items {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(type_idx())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn retained_memory(&self, _: &mut dyn RetainedMemory) -> Result<bool, Exception> {
+        Ok(false)
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Err(HostError::not_implemented(ITEMS, "представление").into())
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        named(ex, name, &[("Добавить", "Add")], ITEMS)
+    }
+    fn member_kind(&self, _: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Method {
+            is_function: true,
+            min_args: 0,
+            max_args: Some(0),
+        })
+    }
+    fn get(&self, _: &mut Execution, _: MemberId) -> CallResult<Value> {
+        Err(HostError::not_implemented(ITEMS, "свойство").into())
+    }
+    fn set(&self, _: &mut Execution, _: MemberId, _: Value) -> CallResult<()> {
+        Err(HostError::not_implemented(ITEMS, "свойство").into())
+    }
+    fn call(&self, ex: &mut Execution, _: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if !args.is_empty() {
+            return Err(HostError::not_implemented(ITEMS, "Добавить с параметрами").into());
+        }
+        ex.reserve(64)?;
+        let index = {
+            let mut paras = self.paras.borrow_mut();
+            let list = paras.get_or_insert_with(Vec::new);
+            list.push(Vec::new());
+            list.len() - 1
+        };
+        let (_, epoch) = self.unseen.get();
+        self.unseen.set((Some(ITEMS_HTML), epoch));
+        Ok(Value::Object(Rc::new(ParagraphItem {
+            paras: self.paras.clone(),
+            unseen: self.unseen.clone(),
+            epoch,
+            index,
+        })))
+    }
+}
+
+struct ParagraphItem {
+    paras: SharedParagraphs,
+    unseen: UnseenHtml,
+    epoch: u64,
+    index: usize,
+}
+
+impl HostObject for ParagraphItem {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(type_idx())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn retained_memory(&self, _: &mut dyn RetainedMemory) -> Result<bool, Exception> {
+        Ok(false)
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Err(HostError::not_implemented(PARAGRAPH, "представление").into())
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        named(ex, name, &[("Элементы", "Items")], PARAGRAPH)
+    }
+    fn member_kind(&self, _: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
+    }
+    fn get(&self, _: &mut Execution, _: MemberId) -> CallResult<Value> {
+        Ok(Value::Object(Rc::new(ParagraphTexts {
+            paras: self.paras.clone(),
+            unseen: self.unseen.clone(),
+            epoch: self.epoch,
+            index: self.index,
+        })))
+    }
+    fn set(&self, _: &mut Execution, _: MemberId, _: Value) -> CallResult<()> {
+        Err(HostError::not_implemented(PARAGRAPH, "Элементы: присваивание").into())
+    }
+    fn call(&self, _: &mut Execution, _: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(HostError::not_implemented(PARAGRAPH, "метод").into())
+    }
+}
+
+struct ParagraphTexts {
+    paras: SharedParagraphs,
+    unseen: UnseenHtml,
+    epoch: u64,
+    index: usize,
+}
+
+impl HostObject for ParagraphTexts {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(type_idx())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn retained_memory(&self, _: &mut dyn RetainedMemory) -> Result<bool, Exception> {
+        Ok(false)
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Err(HostError::not_implemented(ITEMS, "представление").into())
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        named(ex, name, &[("Добавить", "Add")], ITEMS)
+    }
+    fn member_kind(&self, _: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Method {
+            is_function: true,
+            min_args: 1,
+            max_args: Some(1),
+        })
+    }
+    fn get(&self, _: &mut Execution, _: MemberId) -> CallResult<Value> {
+        Err(HostError::not_implemented(ITEMS, "свойство").into())
+    }
+    fn set(&self, _: &mut Execution, _: MemberId, _: Value) -> CallResult<()> {
+        Err(HostError::not_implemented(ITEMS, "свойство").into())
+    }
+    fn call(&self, ex: &mut Execution, _: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let text = match arg_value(ex, args.first())? {
+            Value::String(s) => s.to_string_lossy(),
+            _ => return Err(HostError::not_implemented(ITEMS, "Добавить не строки").into()),
+        };
+        if text.is_empty() || text.contains(['\n', '\r', '\t']) {
+            return Err(HostError::not_implemented(
+                ITEMS,
+                "Добавить пустой или многострочной строки",
+            )
+            .into());
+        }
+        ex.reserve((text.len() as u64).saturating_mul(2).saturating_add(64))?;
+        let mut paras = self.paras.borrow_mut();
+        let current = self.unseen.get().1 == self.epoch;
+        let Some(p) = paras
+            .as_mut()
+            .filter(|_| current)
+            .and_then(|l| l.get_mut(self.index))
+        else {
+            return Err(HostError::not_implemented(
+                ITEMS,
+                "Добавить в абзац, которого нет в документе",
+            )
+            .into());
+        };
+        p.push(Run { text, bold: false });
+        drop(paras);
+        Ok(Value::Object(Rc::new(TextItem)))
+    }
+}
+
+struct TextItem;
+
+impl HostObject for TextItem {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(type_idx())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn retained_memory(&self, _: &mut dyn RetainedMemory) -> Result<bool, Exception> {
+        Ok(false)
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Err(HostError::not_implemented(TEXT_ITEM, "представление").into())
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        Err(ex.error(HostError::not_implemented(TEXT_ITEM, name)))
+    }
+    fn get(&self, _: &mut Execution, _: MemberId) -> CallResult<Value> {
+        Err(HostError::not_implemented(TEXT_ITEM, "свойство").into())
+    }
+    fn set(&self, _: &mut Execution, _: MemberId, _: Value) -> CallResult<()> {
+        Err(HostError::not_implemented(TEXT_ITEM, "свойство").into())
+    }
+    fn call(&self, _: &mut Execution, _: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(HostError::not_implemented(TEXT_ITEM, "метод").into())
     }
 }

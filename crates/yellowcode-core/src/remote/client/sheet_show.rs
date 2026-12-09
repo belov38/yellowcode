@@ -33,6 +33,67 @@ impl ShownDoc {
     }
 }
 
+const BUTTONS: [(&str, Look); 6] = [
+    ("SpreadsheetDocumentBold", Look::Bold),
+    ("SpreadsheetDocumentItalic", Look::Italic),
+    ("SpreadsheetDocumentUnderline", Look::Underline),
+    ("SpreadsheetDocumentAlignLeft", Look::Align("Left")),
+    ("SpreadsheetDocumentAlignCenter", Look::Align("Center")),
+    ("SpreadsheetDocumentAlignRight", Look::Align("Right")),
+];
+
+#[derive(Clone, Copy)]
+enum Look {
+    Bold,
+    Italic,
+    Underline,
+    Align(&'static str),
+}
+
+impl ShownDoc {
+    fn check_buttons(&self, ex: &mut Execution, form: &VmValue) {
+        let Some(sheet) = sheet_doc::sheet_of(&VmValue::Object(self.inner.clone())) else {
+            return;
+        };
+        let look = sheet.cell_look(0, 0);
+        let Some(k) = form
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<super::form::FormObject>())
+            .map(super::form::FormObject::index)
+        else {
+            return;
+        };
+        let Some(d) = super::host_data(ex) else {
+            return;
+        };
+        let mut b = d.bridge.borrow_mut();
+        let bb = &mut *b;
+        let run = match k {
+            0 => &mut bb.run,
+            _ => match bb.ui.forms.get_mut(k - 1) {
+                Some(f) => &mut f.run,
+                None => return,
+            },
+        };
+        if bb.session.form_items(run).is_err() {
+            return;
+        }
+        for (name, what) in BUTTONS {
+            let on = match what {
+                Look::Bold => look.bold,
+                Look::Italic => look.italic,
+                Look::Underline => look.underline,
+                Look::Align(a) => look.align.as_deref() == Some(a),
+            };
+            let _ = run.set_item_local(
+                name,
+                onec_client::ItemProp::Check,
+                onec_client::PropValue::Bool(on),
+            );
+        }
+    }
+}
+
 impl HostObject for ShownDoc {
     fn type_id(&self) -> TypeId {
         HostObject::type_id(&*self.inner)
@@ -60,6 +121,7 @@ impl HostObject for ShownDoc {
         let form = super::windows::open_form_named(ex, FORM)?;
         if !matches!(form, VmValue::Undefined) {
             ex.set_member(&form, "Заголовок", VmValue::from(TITLE))?;
+            self.check_buttons(ex, &form);
         }
         Ok(VmValue::Undefined)
     }

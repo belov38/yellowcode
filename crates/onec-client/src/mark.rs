@@ -38,6 +38,17 @@ pub(crate) fn mark_body(r: &Ref, new: bool) -> String {
     )
 }
 
+pub(crate) fn post_body(r: &Ref, post: bool, operational: bool) -> String {
+    format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CONFIG}\" \
+         xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><current xsi:type=\"{}\">{}</current>\
+         <post>{post}</post><operational>{operational}</operational></request>",
+        escape_attr(&ref_type(r)),
+        r.uuid()
+    )
+}
+
 fn mark_now_answer(status: u16, body: &[u8]) -> Result<bool, ObjectError> {
     let text = xml::value_text(body);
     let bad =
@@ -114,5 +125,57 @@ impl Session {
         )?;
         let decoded = Self::decoded(&resp)?;
         Ok(mark_answer(resp.status, &decoded)?)
+    }
+
+    pub fn post_document(
+        &mut self,
+        r: &Ref,
+        post: bool,
+        operational: bool,
+    ) -> Result<Result<String, String>, SessionError> {
+        let req = crate::body::zstd_compress(post_body(r, post, operational).as_bytes());
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step_once(
+            "misc/post",
+            "POST",
+            "/e1cib/misc?cmd=post",
+            &h,
+            &req,
+            &[200, 400, 500],
+        )?;
+        let decoded = Self::decoded(&resp)?;
+        Ok(mark_answer(resp.status, &decoded)?)
+    }
+
+    pub fn form_list_refresh(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+        current: &Ref,
+    ) -> Result<(), SessionError> {
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let q = crate::dlist::DlistQuery {
+            form: &form,
+            forward: true,
+            backward: true,
+            page: 22,
+            position: crate::dlist::Position::At(current.clone()),
+            settings: None,
+            period: None,
+            refresh: true,
+            choice_mode: false,
+        };
+        let req = crate::body::zstd_compress(&crate::dlist::dlist_query(&q));
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step("dlist", "POST", "/e1cib/dlist?cmd=query", &h, &req, &[200])?;
+        let decoded = Self::decoded(&resp)?;
+        let portion = crate::dlist::parse_dlist(&decoded, &form.descr, &types)?;
+        run.set_list_portion(table, &portion);
+        Ok(())
     }
 }

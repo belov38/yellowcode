@@ -20,6 +20,7 @@ pub(crate) fn kind(value: &Node) -> Option<&'static str> {
     match v.get(1)?.text()? {
         CHART_TYPE => Some("Chart"),
         SHEET_TYPE => Some("SpreadsheetDocument"),
+        super::planner::PLANNER_TYPE if super::planner::decodes(value) => Some("Planner"),
         _ => None,
     }
 }
@@ -38,6 +39,8 @@ pub(crate) fn settings_lines(cfg: &dyn Lookup, value: &Node, depth: usize) -> R<
             Ok(w.text().split("\r\n").map(str::to_string).collect())
         }
         Some("SpreadsheetDocument") => sheet_lines(cfg, value, depth),
+        Some("Planner") => super::planner::settings_lines(cfg, value, depth)
+            .map_err(super::read::ReadError::legacy),
         _ => bad(format!(
             "settings value {}",
             brace::to_compact(value.as_list().and_then(|v| v.get(1)).unwrap_or(value))

@@ -1460,6 +1460,19 @@ impl FormRun {
         items.set(id, p, v, &mut self.view.items)
     }
 
+    pub fn set_item_local(&mut self, name: &str, p: ItemProp, v: PropValue) -> Result<(), String> {
+        let items = self
+            .items
+            .as_mut()
+            .ok_or_else(|| "the items of the form were not read".to_string())?;
+        let item = items
+            .list
+            .iter_mut()
+            .find(|i| i.name == name)
+            .ok_or_else(|| format!("no item {name}"))?;
+        item.set(p, v)
+    }
+
     pub fn current(&self) -> Current {
         self.st
             .dd
@@ -1594,6 +1607,18 @@ impl FormRun {
     }
 
     pub fn row_cells(&self, table: i64, row: &Value) -> Option<Vec<RowCell>> {
+        if *row == Value::Undefined
+            && let Some(root) = self.tree_root(table)
+        {
+            return Some(vec![RowCell {
+                ru: "Наименование".to_string(),
+                en: "Description".to_string(),
+                value: Some(Value::String(root.to_string())),
+                absent: false,
+                text: Some(root.to_string()),
+                fraction: None,
+            }]);
+        }
         if let Some(rows) = self.list_rows(table) {
             let found = rows.into_iter().find(|r| r.key.as_ref() == Some(row))?;
             return self.list_row_cells(table, found);
@@ -1756,6 +1781,17 @@ impl FormRun {
         )
     }
 
+    pub fn tree_root(&self, table: i64) -> Option<&str> {
+        let item = self.items().iter().find(|i| i.id == table)?;
+        if !self.tree_tables.contains(&item.name) || !self.shown_list_without_rows(table) {
+            return None;
+        }
+        self.list_roots
+            .iter()
+            .find(|(t, _)| *t == table)
+            .map(|(_, r)| r.as_str())
+    }
+
     pub fn shown_list_without_rows(&self, table: i64) -> bool {
         if self.shown_list_form(table).is_none() {
             return false;
@@ -1836,6 +1872,14 @@ impl FormRun {
 
     pub(crate) fn list_type_index(&self) -> crate::dlist::TypeIndex {
         crate::dlist::TypeIndex::new(&self.types)
+    }
+
+    pub(crate) fn set_list_root_portion(&mut self, table: i64, p: &crate::dlist::Portion) {
+        self.set_list_portion(table, p);
+        if let Some(list) = self.lists.iter_mut().find(|l| l.table == table) {
+            list.levels.clear();
+            list.depth = 0;
+        }
     }
 
     pub(crate) fn set_list_portion(&mut self, table: i64, p: &crate::dlist::Portion) {
@@ -1972,6 +2016,7 @@ impl FormRun {
         items.apply(&calls, &mut run.view.items, &mut warnings);
         run.view.warnings.append(&mut warnings);
         run.items = Some(items);
+        run.tree_tables = tree_tables(body);
         if !run.view.title_by_code
             && let Some(t) = form_title(body)
         {
@@ -1980,6 +2025,17 @@ impl FormRun {
         }
         Ok(())
     }
+}
+
+fn tree_tables(body: &[u8]) -> Vec<String> {
+    let text = crate::xml::value_text(body);
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return Vec::new();
+    };
+    doc.descendants()
+        .filter(|n| n.attribute("repres") == Some("Tree"))
+        .filter_map(|n| n.attribute("name").map(str::to_string))
+        .collect()
 }
 
 fn form_title(body: &[u8]) -> Option<String> {

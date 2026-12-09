@@ -4,16 +4,20 @@ use super::client::{
     ClientOptions, ClientState, Coverage, Live, StartMode, change_live, close_live,
     command_link_live, command_live, document_complete_live, drop_live, global_search_live,
     html_click_live, list_choose_live, mark_now_live, notify_live, object_command_live, open_live,
-    page_live, planner_live, reread_live, row_live, set_mark_live, start_choice_live, start_live,
-    write_live,
+    page_live, planner_live, post_list_live, reread_live, row_live, set_mark_live,
+    start_choice_live, start_live, write_live,
 };
 use super::client::{CloseNotify, CloseResult, NotifyCall, NotifyExtra};
 pub use super::client::{FieldChange, FormOwner, ListChosen, RowAction};
-use super::client::{before_write_live, create_value_live, show_in_list_live, write_choice_live};
+use super::client::{
+    after_write_live, before_write_live, create_value_live, show_in_list_live, write_choice_live,
+};
 
 const SHOW_IN_LIST: &str = "0:3a17e914-ec6a-4280-b4df-78914f40522b";
 const SEARCH_BY_CURRENT_VALUE: &str = "0:b520ca45-d8db-4982-b128-bb42a6afd911";
 const CANCEL_SEARCH: &str = "0:96e0bc70-f8ff-4732-8119-060923203629";
+const TABLE_MOVE_UP: &str = "37740564-9e86-44a0-bea9-3f485a5a3f91";
+const TABLE_MOVE_DOWN: &str = "fa51b106-eae6-44c7-8054-76cbb3100603";
 
 pub struct Opened {
     pub index: usize,
@@ -176,6 +180,18 @@ impl LiveForms {
         self.forms.push(Some(live));
         self.owners.push(FormOwner::Scenario);
         Ok(opened)
+    }
+
+    pub fn set_next_form_params(&mut self, raw: Vec<String>) {
+        if let Some(s) = self.session.as_mut() {
+            s.set_next_form_params(raw);
+        }
+    }
+
+    pub fn current_record(&self, k: usize, table: &str) -> Option<onec_client::dlist::RecordKey> {
+        let run = &self.forms.get(k)?.as_ref()?.run;
+        let id = run.find_item(table).filter(|i| i.tag == "table")?.id;
+        run.current().table(id)?.record.clone()
     }
 
     pub fn nav(&mut self, k: usize, title: &str) -> Result<Opened, String> {
@@ -544,6 +560,10 @@ impl LiveForms {
         &self.state.short_title
     }
 
+    pub fn take_interface_refreshed(&mut self) -> bool {
+        std::mem::take(&mut self.state.interface_refreshed)
+    }
+
     pub fn take_closed(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.closed)
     }
@@ -610,6 +630,20 @@ impl LiveForms {
         let run = &self.forms.get(k)?.as_ref()?.run;
         let it = run.find_item(item).filter(|i| i.tag == "button")?;
         it.command.clone().filter(|c| c.starts_with("0:"))
+    }
+
+    pub fn table_command_of(&self, k: usize, item: &str) -> Option<(String, &'static str)> {
+        let run = &self.forms.get(k)?.as_ref()?.run;
+        let it = run.find_item(item).filter(|i| i.tag == "button")?;
+        let (id_str, uuid) = it.command.as_deref()?.split_once(':')?;
+        let cmd = match uuid {
+            TABLE_MOVE_UP => "MoveUp",
+            TABLE_MOVE_DOWN => "MoveDown",
+            _ => return None,
+        };
+        let tid: i64 = id_str.parse().ok()?;
+        let table = run.item(tid).filter(|i| i.tag == "table")?;
+        Some((table.name.clone(), cmd))
     }
 
     pub fn object_command(&mut self, k: usize, item: &str, id: &str) -> Result<(), String> {
@@ -986,7 +1020,29 @@ impl LiveForms {
             return Ok(false);
         }
         self.with_live(k, |s, l| write_live(s, l, document, None))?;
-        Ok(!self.last_write_refused(k))
+        let ok = !self.last_write_refused(k);
+        if ok {
+            self.after_write(k)?;
+        }
+        Ok(ok)
+    }
+
+    fn after_write(&mut self, k: usize) -> Result<(), String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let mut state = std::mem::take(&mut self.state);
+        let r = self.with_live(k, |s, l| after_write_live(s, l, &opts, &mut state));
+        self.state = state;
+        r
     }
 
     fn before_write(&mut self, k: usize) -> Result<bool, String> {
@@ -1038,7 +1094,11 @@ impl LiveForms {
             return Ok(false);
         }
         self.with_live(k, |s, l| write_live(s, l, true, Some(mode)))?;
-        Ok(!self.last_write_refused(k))
+        let ok = !self.last_write_refused(k);
+        if ok {
+            self.after_write(k)?;
+        }
+        Ok(ok)
     }
 
     pub fn row(&mut self, k: usize, table: &str, action: RowAction) -> Result<(), String> {
@@ -1122,6 +1182,10 @@ impl LiveForms {
 
     pub fn set_deletion_mark(&mut self, k: usize, new: bool) -> Result<(), String> {
         self.with_live(k, |s, l| set_mark_live(s, l, new))
+    }
+
+    pub fn post_list_document(&mut self, k: usize, post: bool) -> Result<(), String> {
+        self.with_live(k, |s, l| post_list_live(s, l, post))
     }
 
     pub fn reread(&mut self, k: usize) -> Result<(), String> {

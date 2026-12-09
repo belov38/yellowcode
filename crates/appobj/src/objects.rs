@@ -141,6 +141,15 @@ fn internal(text: &str) -> HostError {
     HostError::text(&format!("internal: {text}"), &format!("internal: {text}"))
 }
 
+pub fn fresh_movements(v: &Value) {
+    if let Some(o) = v
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ObjectInstance>())
+    {
+        o.state.borrow_mut().movements = None;
+    }
+}
+
 pub fn get_object(ex: &mut Execution, app: &Application, r: RefValue) -> CallResult<Value> {
     if r.is_empty() {
         if app.model().obj(r.obj).kind == ObjKind::ExchangePlan {
@@ -1393,6 +1402,13 @@ impl ObjectInstance {
 
     fn fill(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         let data = arg_value(ex, args, 0)?;
+        let data = if !bsl_stdlib::is_fixed_structure(&data)
+            && bsl_stdlib::structure_fields(&data).is_some_and(|f| f.is_empty())
+        {
+            Value::Undefined
+        } else {
+            data
+        };
         let filling = FILLING_TEXT.with(|t| t.borrow_mut().take());
         let filling = filling.as_deref();
         let def = self.app.model().obj(self.obj);

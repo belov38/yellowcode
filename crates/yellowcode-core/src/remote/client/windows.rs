@@ -535,6 +535,13 @@ pub(super) fn before_write(ex: &mut Execution) -> CallResult<bool> {
     Ok(false)
 }
 
+pub(super) fn after_write(ex: &mut Execution) -> CallResult<()> {
+    let params = bsl_stdlib::new_structure(Vec::new());
+    let mut args = [Arg::Val(params)];
+    run_event(ex, 0, FormEvent::AfterWrite, &mut args)?;
+    Ok(())
+}
+
 fn close_as(ex: &mut Execution, k: usize, value: VmValue, user: bool) -> CallResult<bool> {
     let b = bridge(ex)?;
     if !is_open(&b.borrow(), k) {

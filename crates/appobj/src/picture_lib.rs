@@ -71,6 +71,13 @@ fn std_picture_rows() -> Vec<(String, String)> {
         .collect()
 }
 
+pub fn std_picture_name(g: &[u8; 16]) -> Option<String> {
+    platform_pictures()
+        .into_iter()
+        .find(|(_, x)| x == g)
+        .map(|(name, _)| name)
+}
+
 fn platform_picture_ids() -> Vec<(String, i32)> {
     std_picture_rows()
         .into_iter()

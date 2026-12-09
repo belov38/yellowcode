@@ -46,6 +46,7 @@ pub struct FormSpec {
     planner_settings: Vec<(String, String)>,
     module: Option<Arc<CompiledModule>>,
     object_options: Vec<String>,
+    constants: Vec<(String, Vec<String>)>,
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
@@ -299,6 +300,17 @@ impl FormSpec {
         let list_queries = list_queries(text);
         let additional_columns = additional_columns(text);
         let planner_settings = planner_settings(text);
+        let constants = desc
+            .attributes
+            .iter()
+            .filter(|a| a.ty.types.len() == 1 && a.ty.types[0] == "cfg:ConstantsSet")
+            .map(|a| {
+                (
+                    a.name.clone(),
+                    crate::consts::used_in(&desc.items, &a.name, text),
+                )
+            })
+            .collect();
         let parameters = summary
             .map(|s| s.parameters.iter().map(|p| p.name.clone()).collect())
             .unwrap_or_default();
@@ -341,6 +353,7 @@ impl FormSpec {
             planner_settings,
             module,
             object_options,
+            constants,
         })
     }
 
@@ -390,6 +403,7 @@ fn create_method(kind: ObjKind) -> Option<&'static str> {
 enum Seed {
     Fill(Value, Option<String>),
     Copy(Value),
+    Folder(Value),
 }
 
 fn new_record_period(ex: &mut Execution, v: &Value, name: &str) -> Result<(), Exception> {
@@ -452,7 +466,17 @@ fn initial(
                         o
                     }
                     _ => {
-                        let made = match create_method(kind) {
+                        let folder = matches!(fill, Some(Seed::Folder(_)))
+                            && matches!(
+                                kind,
+                                ObjKind::Catalog | ObjKind::ChartOfCharacteristicTypes
+                            );
+                        let method = if folder {
+                            Some("СоздатьГруппу")
+                        } else {
+                            create_method(kind)
+                        };
+                        let made = match method {
                             Some(method) => manager(ex, kind, name)
                                 .and_then(|m| ex.call_method(&m, method, &mut [], true)),
                             None => return Ok(Value::Undefined),
@@ -474,7 +498,7 @@ fn initial(
                                             text,
                                         )?;
                                     }
-                                    Some(Seed::Fill(data, None)) => {
+                                    Some(Seed::Fill(data, None) | Seed::Folder(data)) => {
                                         ex.call_method(
                                             &o,
                                             "Заполнить",
@@ -629,6 +653,13 @@ fn fill_data(params: &OpenParams) -> Option<Seed> {
     if let Some(source) = given("ЗначениеКопирования") {
         return Some(Seed::Copy(source));
     }
+    if matches!(given("ЭтоГруппа"), Some(Value::Bool(true))) {
+        return Some(Seed::Folder(
+            given("Основание")
+                .or_else(|| given("ЗначенияЗаполнения"))
+                .unwrap_or(Value::Undefined),
+        ));
+    }
     let text = given("ЗначенияЗаполнения")
         .and(given("ТекстЗаполнения"))
         .and_then(|t| match t {
@@ -705,7 +736,13 @@ pub fn open_on_server(
         }
         let key = if a.main { params.key.as_ref() } else { None };
         let v = if a.ty.types.len() == 1 && a.ty.types[0] == "cfg:ConstantsSet" {
-            constants_set(ex, &crate::consts::used(&spec.desc.items, &a.name), a.main)?
+            let used = spec
+                .constants
+                .iter()
+                .find(|c| c.0 == a.name)
+                .map(|c| c.1.clone())
+                .unwrap_or_default();
+            constants_set(ex, &used, a.main)?
         } else if a.ty.types.len() == 1 && a.ty.types[0].ends_with(":Planner") {
             planner(ex, spec.planner_settings.iter().find(|(n, _)| *n == a.name))?
         } else {
@@ -818,6 +855,12 @@ pub fn open_on_server(
                 .find(|(x, _)| fold_name(x) == fold_name(n))
         {
             if matches!(v, Value::Undefined) {
+                continue;
+            }
+            if f.1.type_id() != v.type_id()
+                && appobj::values::refs::as_ref(v).is_some()
+                && appobj::values::refs::as_ref(&f.1).is_some()
+            {
                 continue;
             }
             if f.1.type_id() != v.type_id() {
@@ -1028,6 +1071,9 @@ pub(crate) fn write_form(
 ) -> Result<WriteOutcome, Exception> {
     let data = form.attribute(main).unwrap_or_default();
     let object = data::from_form(ex, &data)?.unwrap_or_default();
+    if mode == Some("Posting") {
+        appobj::objects::fresh_movements(&object);
+    }
     if mode.is_some() {
         timed_now(ex, &object)?;
     }

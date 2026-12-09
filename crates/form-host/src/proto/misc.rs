@@ -1,0 +1,217 @@
+use appobj::Application;
+use onec_client::transport::Response;
+
+use super::host::{ExecSource, code_failed};
+use super::query::QueryError;
+
+pub fn serves(method: &str, path: &str) -> bool {
+    serves_route(
+        method,
+        path.split('?').next().unwrap_or(""),
+        query(path, "cmd"),
+    )
+}
+
+pub fn serves_route(method: &str, route: &str, cmd: Option<&str>) -> bool {
+    match (method, route) {
+        ("POST", "/e1cib/logForm") => {
+            matches!(
+                cmd,
+                Some("queryEnumSearchResult" | "querySearchResult" | "queryTypesAvailability")
+            )
+        }
+        ("POST", "/e1cib/misc") => matches!(cmd, Some("deleteMark" | "delete" | "post")),
+        ("POST", "/e1cib/misc/hierarchy" | "/e1cib/misc/trdata") => true,
+        ("GET", r) => {
+            (r.starts_with("/e1cib/types/view/") && r.ends_with("/values"))
+                || r.starts_with(TYPE_INFO)
+        }
+        _ => false,
+    }
+}
+
+pub fn answer(
+    app: &Application,
+    exs: &mut dyn ExecSource,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Response {
+    let route = path.split('?').next().unwrap_or("");
+    let cmd = query(path, "cmd");
+    let what = match cmd {
+        Some(c) => format!("{}?cmd={c}", route.trim_start_matches("/e1cib/")),
+        None => route.trim_start_matches("/e1cib/").to_string(),
+    };
+    match (method, route, cmd) {
+        ("POST", "/e1cib/logForm", Some("queryEnumSearchResult")) => {
+            return done(&what, super::choice::enum_search(app, body));
+        }
+        ("POST", "/e1cib/logForm", Some("queryTypesAvailability")) => {
+            return match types_availability(&app.model().config, body) {
+                Ok(b) => xml(200, b),
+                Err(why) => not_implemented(&format!("{what}: {why}")),
+            };
+        }
+        ("GET", r, _) if r.starts_with("/e1cib/types/view/") && r.ends_with("/values") => {
+            let clsid = r
+                .trim_start_matches("/e1cib/types/view/")
+                .trim_end_matches("/values");
+            return match super::call::enum_values(&app.model().config, clsid) {
+                Some(b) => xml(200, b),
+                None => not_implemented(&format!("{method} {route}")),
+            };
+        }
+        ("GET", r, _) if r.starts_with(TYPE_INFO) => {
+            return match type_info(&app.model().config, r.trim_start_matches(TYPE_INFO)) {
+                Ok(b) => xml(200, b),
+                Err(why) => not_implemented(&format!("{method} {route}: {why}")),
+            };
+        }
+        _ => {}
+    }
+    let ex = match exs.execution(app) {
+        Ok(ex) => ex,
+        Err(e) => return text(500, format!("no execution: {e}").into_bytes()),
+    };
+    let r = match (route, cmd) {
+        ("/e1cib/logForm", Some("querySearchResult")) => super::choice::search(app, ex, body),
+        ("/e1cib/misc", Some("deleteMark")) => super::call::mark_now(ex, body),
+        ("/e1cib/misc", Some("delete")) => super::call::mark(ex, body),
+        ("/e1cib/misc", Some("post")) => super::call::post_doc(ex, body),
+        ("/e1cib/misc/hierarchy", _) => {
+            let folder = |ty: &str, uuid: &str| -> Result<bool, QueryError> {
+                let r = super::call::xml_value(ex, ty, uuid)?;
+                Ok(matches!(
+                    ex.get_member(&r, "ЭтоГруппа"),
+                    Ok(bsl_vm::Value::Bool(true))
+                ))
+            };
+            super::hierarchy::hierarchy(&app.model().config, body, folder)
+        }
+        ("/e1cib/misc/trdata", _) => super::trdata::trdata(app, ex, body),
+        _ => return not_implemented(&format!("{method} {route}")),
+    };
+    done(&what, r)
+}
+
+fn types_availability(cfg: &md_model::Configuration, body: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(body).map_err(|_| "a body not in UTF-8".to_string())?;
+    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("the body: {e}"))?;
+    let types: Vec<&str> = doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "type")
+        .map(|c| c.text().unwrap_or("").trim())
+        .collect();
+    let [clsid] = types.as_slice() else {
+        return Err(format!("{} types asked", types.len()));
+    };
+    let document = cfg.objects.iter().any(|o| {
+        o.kind == md_model::MdKind::Document
+            && super::dlist::generated(o, "Ref").is_some_and(|t| t.eq_ignore_ascii_case(clsid))
+    });
+    if !document {
+        return Err(format!("the type {clsid}, not the reference of a document"));
+    }
+    Ok(format!(
+        "{}<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+<avail>true</avail></request>",
+        super::xml::PROLOG
+    ))
+}
+
+const TYPE_INFO: &str = "/e1cib/misc/typeClientMiscInfo/";
+
+fn type_info(cfg: &md_model::Configuration, clsid: &str) -> Result<String, String> {
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| {
+            o.generated_types
+                .iter()
+                .any(|g| g.category == "Ref" && g.type_id.to_string() == clsid)
+        })
+        .ok_or_else(|| format!("no reference type {clsid}"))?;
+    if o.kind != md_model::MdKind::Catalog {
+        return Err(format!("the type of {:?} {}", o.kind, o.name));
+    }
+    let text = |p: &str| match o.prop(p) {
+        Some(md_model::Value::Text(t)) => Some(t.as_str()),
+        _ => None,
+    };
+    let seen = |p: &str, values: &[&'static str]| -> Result<&'static str, String> {
+        let v = text(p);
+        values
+            .iter()
+            .find(|x| Some(**x) == v)
+            .copied()
+            .ok_or_else(|| format!("{p} {v:?} of {}", o.name))
+    };
+    seen("ChoiceMode", &["BothWays"])?;
+    let qcm = match o.prop("QuickChoice") {
+        Some(md_model::Value::Bool(true)) => "SoftInList",
+        Some(md_model::Value::Bool(false)) => "SoftFromForm",
+        v => return Err(format!("QuickChoice {v:?} of {}", o.name)),
+    };
+    let coi = match seen("CreateOnInput", &["Use", "DontUse"])? {
+        "Use" => "true",
+        _ => "false",
+    };
+    let ibscm = seen(
+        "ChoiceDataGetModeOnInputByString",
+        &["Background", "Directly"],
+    )?;
+    let choi = seen("ChoiceHistoryOnInput", &["Auto"])?;
+    Ok(format!(
+        "{}<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" qcm=\"{qcm}\" qcmr=\"true\" soif=\"false\" soifr=\"true\" \
+coi=\"{coi}\" coir=\"true\" ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>",
+        super::xml::PROLOG
+    ))
+}
+
+fn done(what: &str, r: Result<String, QueryError>) -> Response {
+    match r {
+        Ok(b) => xml(200, b),
+        Err(QueryError::Code(t)) => code_failed(&t),
+        Err(e) => not_implemented(&format!("{what}: {e:?}")),
+    }
+}
+
+fn not_implemented(what: &str) -> Response {
+    text(
+        501,
+        format!("not implemented in the replica: {what}").into_bytes(),
+    )
+}
+
+fn query<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+    let q = path.split_once('?')?.1;
+    q.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
+fn xml(status: u16, body: String) -> Response {
+    Response {
+        status,
+        headers: vec![(
+            "content-type".into(),
+            "application/xml; charset=utf-8".into(),
+        )],
+        body: body.into_bytes(),
+    }
+}
+
+fn text(status: u16, body: Vec<u8>) -> Response {
+    Response {
+        status,
+        headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+        body,
+    }
+}

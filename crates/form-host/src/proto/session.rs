@@ -908,11 +908,14 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
         ],
     };
     let mut keep = false;
+    let mut in_method = false;
     let mut pending: Option<bool> = None;
     let mut out = String::with_capacity(text.len());
     for (i, (line, end)) in source_lines(text).into_iter().enumerate() {
         if blanked.get(i).copied().unwrap_or(false) {
-            out.push_str(&line);
+            if keep || !in_method {
+                out.push_str(&line);
+            }
             out.push_str(&end);
             continue;
         }
@@ -929,6 +932,7 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
         }
         if starts {
             keep = pending.take().unwrap_or(false);
+            in_method = true;
         }
         let variables = !keep && (t.starts_with("перем ") || t.starts_with("var "));
         let variables_kept = variables && pending.take() == Some(true);
@@ -943,6 +947,7 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
             || t.starts_with("endfunction")
         {
             keep = false;
+            in_method = false;
         }
     }
     out

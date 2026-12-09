@@ -823,6 +823,15 @@ fn push_value_as(r: &mut String, elem: &str, v: &Value, implied: Option<&TypeNam
         r.push_str(&format!("<{elem} xsi:nil=\"true\"/>"));
         return;
     };
+    if let Value::Picture(name) = v {
+        let (decl, qname) = qname_of(&ty, "d3p1");
+        let prefix = qname.split_once(':').map_or("", |(p, _)| p);
+        r.push_str(&format!(
+            "<{elem}{decl} xsi:type=\"{qname}\" t=\"false\" ref=\"{prefix}:{}\"/>",
+            escape_attr(name)
+        ));
+        return;
+    }
     let attr = if implied == Some(&ty) {
         String::new()
     } else {

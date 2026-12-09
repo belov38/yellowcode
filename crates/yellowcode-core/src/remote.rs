@@ -1426,6 +1426,7 @@ fn show(v: &Value, inner: bool, pres: Option<&Shown>) -> String {
         Value::Number(n) => format!("n:{n}"),
         Value::Date(d) => format!("d:{d}"),
         Value::Uuid(u) => format!("u:{u}"),
+        Value::Picture(name) => format!("picture:{name}"),
         Value::Array(a) => format!(
             "{}[{}]",
             fix(a.fixed),

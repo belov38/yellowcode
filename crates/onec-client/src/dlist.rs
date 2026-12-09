@@ -1127,6 +1127,22 @@ pub(crate) fn list_versions(body: &[u8]) -> Vec<(u32, u64)> {
         .collect()
 }
 
+pub(crate) fn list_roots(body: &[u8]) -> Vec<(i64, String)> {
+    const A: &str = "logForm/query";
+    let text = body_text(body);
+    let Ok(doc) = parse_doc(A, &text) else {
+        return Vec::new();
+    };
+    doc.descendants()
+        .filter(|t| is(*t, NS_WS, "t"))
+        .filter_map(|t| {
+            let id = t.attribute("id")?.parse::<i64>().ok()?;
+            let root = child(t, NS_WS, "dlp")?.attribute("root")?;
+            Some((id, root.to_string()))
+        })
+        .collect()
+}
+
 pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows> {
     const A: &str = "logForm/query";
     let text = body_text(body);
@@ -2074,6 +2090,48 @@ impl<R: RandomSource> Session<R> {
         };
         let portion = self.dlist(&q, &types)?;
         run.set_list_portion(table, &portion);
+        Ok(())
+    }
+
+    pub fn form_list_root(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+    ) -> Result<(), SessionError> {
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let ty = run
+            .list_rows(table)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|r| match r.key {
+                Some(Value::Ref(k)) => Some(k.type_name().clone()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                SessionError::Protocol(format!(
+                    "the root of the list of the table {table} without rows of a reference type is not implemented"
+                ))
+            })?;
+        let empty = Ref::new(ty, Uuid::from_bytes([0; 16]))
+            .map_err(|e| SessionError::Protocol(e.to_string()))?;
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 42,
+            position: Position::Root(empty),
+            settings: None,
+            period: None,
+            refresh: false,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let portion = self.dlist(&q, &types)?;
+        run.set_list_root_portion(table, &portion);
         Ok(())
     }
 

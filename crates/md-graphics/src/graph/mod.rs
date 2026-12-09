@@ -8,6 +8,7 @@ pub(crate) mod gschema;
 pub(crate) mod line;
 pub(crate) mod lstr;
 pub(crate) mod picture;
+pub(crate) mod planner;
 pub(crate) mod read;
 pub(crate) mod route;
 pub(crate) mod scalar;
@@ -209,7 +210,9 @@ pub fn form_settings_lines_resolved(
     value: &brace::Node,
     depth: usize,
 ) -> Option<Vec<String>> {
-    settings_kind(value)?;
+    if settings_kind(value)? == "Planner" {
+        return planner::settings_lines(cfg, value, depth).ok();
+    }
     Some(formsettings::settings_lines(cfg, value, depth).unwrap_or_default())
 }
 

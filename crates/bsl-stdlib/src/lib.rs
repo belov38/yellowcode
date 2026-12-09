@@ -55,7 +55,8 @@ pub use typedesc::{
 pub use ui::fdoc::is_made_by_code as formatted_document_made_by_code;
 pub mod formatted_html {
     pub use crate::ui::fdoc::{
-        Paragraph, Run, get_html_args, html_of_paragraphs, paragraphs_bytes, paragraphs_of_html,
+        ITEMS_HTML, Paragraph, Run, SharedParagraphs, UnseenHtml, get_html_args,
+        html_of_paragraphs, new_epoch, paragraph_items, paragraphs_bytes, paragraphs_of_html,
         set_html_args, text_of_paragraphs,
     };
 }

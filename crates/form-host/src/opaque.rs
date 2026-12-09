@@ -14,14 +14,15 @@ use crate::names::type_idx;
 pub(crate) struct Opaque {
     name: String,
     document: Option<String>,
-    paras: RefCell<Option<Vec<Paragraph>>>,
-    plain: std::cell::Cell<bool>,
+    paras: html::SharedParagraphs,
+    unseen: html::UnseenHtml,
 }
 
-const DOCUMENT_METHODS: [(&str, &str); 3] = [
+const DOCUMENT_METHODS: [(&str, &str); 4] = [
     ("УстановитьHTML", "SetHTML"),
     ("ПолучитьHTML", "GetHTML"),
     ("ПолучитьТекст", "GetText"),
+    ("Элементы", "Items"),
 ];
 const DOCUMENT_BASE: u32 = 0x4000_0000;
 
@@ -29,8 +30,8 @@ pub(crate) fn value(type_name: &str) -> Value {
     Value::Object(Rc::new(Opaque {
         name: type_name.to_string(),
         document: None,
-        paras: RefCell::new(None),
-        plain: std::cell::Cell::new(false),
+        paras: Rc::new(RefCell::new(None)),
+        unseen: Rc::new(std::cell::Cell::new((None, 0))),
     }) as ObjRef)
 }
 
@@ -38,8 +39,8 @@ pub(crate) fn formatted_document(type_name: &str, id: String) -> Value {
     Value::Object(Rc::new(Opaque {
         name: type_name.to_string(),
         document: Some(id),
-        paras: RefCell::new(None),
-        plain: std::cell::Cell::new(false),
+        paras: Rc::new(RefCell::new(None)),
+        unseen: Rc::new(std::cell::Cell::new((None, 0))),
     }) as ObjRef)
 }
 
@@ -104,6 +105,12 @@ impl HostObject for Opaque {
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
         let (min, max) = match m.0.checked_sub(DOCUMENT_BASE)? {
+            3 => {
+                return Some(MemberKind::Property {
+                    readable: true,
+                    writable: false,
+                });
+            }
             0 => (1, 2),
             1 => (2, 2),
             2 => (0, 2),
@@ -116,6 +123,12 @@ impl HostObject for Opaque {
         })
     }
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if self.document.is_some() && m.0 == DOCUMENT_BASE + 3 {
+            return Ok(html::paragraph_items(
+                self.paras.clone(),
+                self.unseen.clone(),
+            ));
+        }
         Err(self.refuse(member(m)).into())
     }
     fn set(&self, _ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
@@ -126,18 +139,18 @@ impl HostObject for Opaque {
             Some(0) if self.document.is_some() => {
                 let (paras, plain) = html::set_html_args(ex, args)?;
                 *self.paras.borrow_mut() = paras;
-                self.plain.set(plain);
+                html::new_epoch(&self.unseen, plain.then_some("из текста без тегов"));
                 Ok(Value::Undefined)
             }
-            Some(1) if self.document.is_some() && self.plain.get() => Err(self
-                .refuse("ПолучитьHTML документа из текста без тегов")
+            Some(1) if self.document.is_some() && self.unseen.get().0.is_some() => Err(self
+                .refuse(&format!(
+                    "ПолучитьHTML документа {}",
+                    self.unseen.get().0.unwrap_or_default()
+                ))
                 .into()),
             Some(1) if self.document.is_some() => {
                 let paras = self.paras.borrow().clone();
-                match paras {
-                    Some(paras) => html::get_html_args(ex, args, &paras),
-                    None => Err(self.refuse("ПолучитьHTML пустого документа").into()),
-                }
+                html::get_html_args(ex, args, paras.as_deref().unwrap_or_default())
             }
             Some(2)
                 if self.document.is_some() && args.iter().any(|a| !matches!(a, Arg::Omitted)) =>

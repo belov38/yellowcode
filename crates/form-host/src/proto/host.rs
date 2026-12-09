@@ -35,12 +35,22 @@ impl ExecSource for Ready<'_> {
 
 const BASE: &str = "http://127.0.0.1/";
 
+#[derive(Clone, Debug)]
+pub struct ElementSetting {
+    pub form_id: String,
+    pub element: String,
+    pub representation: String,
+}
+
 pub struct FormSession {
     tokens: Tokens,
     forms: Vec<Opened>,
     messages: Vec<super::call::KeptMessage>,
+    element_settings: Vec<ElementSetting>,
     next: Option<u64>,
     native: bool,
+    common_pictures: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    searches: std::collections::HashMap<String, String>,
 }
 
 fn xml(status: u16, body: String) -> Response {
@@ -249,6 +259,53 @@ fn failed(e: QueryError, what: &str, cancelled: &str) -> Response {
     }
 }
 
+fn read_element_setting(body: &[u8]) -> Result<ElementSetting, String> {
+    let text = String::from_utf8_lossy(body);
+    let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    let child = |name: &str| root.children().find(|c| c.tag_name().name() == name);
+    let form_id = child("id")
+        .and_then(|n| n.text())
+        .ok_or("no id")?
+        .trim()
+        .to_string();
+    let element = child("en")
+        .and_then(|n| n.text())
+        .ok_or("no en")?
+        .trim()
+        .to_string();
+    let sv = child("sv").ok_or("no sv")?;
+    let ty = sv
+        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+        .unwrap_or("");
+    if !ty.ends_with(":TableExtensionSettings")
+        || sv.attribute("restoreRepresentation") != Some("true")
+    {
+        return Err(format!("a setting {ty} (not observed)"));
+    }
+    if sv.children().filter(|c| c.is_element()).count() != 1 {
+        return Err("a table setting with more than the representation (not observed)".into());
+    }
+    let representation = sv
+        .children()
+        .find(|c| c.tag_name().name() == "representation")
+        .and_then(|n| n.text())
+        .ok_or("no representation")?
+        .trim()
+        .to_string();
+    if representation != "Tree" {
+        return Err(format!(
+            "the representation {representation} (not observed)"
+        ));
+    }
+    Ok(ElementSetting {
+        form_id,
+        element,
+        representation,
+    })
+}
+
 const FORM_OF_TYPE: &str = "/e1cib/logForm/id/";
 
 impl FormSession {
@@ -257,8 +314,11 @@ impl FormSession {
             tokens,
             forms: Vec::new(),
             messages: Vec::new(),
+            element_settings: Vec::new(),
             next: None,
             native: false,
+            common_pictures: Default::default(),
+            searches: std::collections::HashMap::new(),
         }
     }
 
@@ -267,6 +327,43 @@ impl FormSession {
             next: Some(first),
             native: true,
             ..FormSession::new(tokens)
+        }
+    }
+
+    pub fn set_common_pictures(
+        &mut self,
+        pictures: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+    ) {
+        self.common_pictures = pictures;
+    }
+
+    pub fn search(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        body: &[u8],
+        functions_menu: &str,
+    ) -> Response {
+        let ex = match exs.execution(app) {
+            Ok(ex) => ex,
+            Err(e) => return not_implemented(&format!("misc?cmd=gsQuery: {e}")),
+        };
+        match super::gsearch::query_with(app, ex, body, functions_menu, 2) {
+            Ok((id, found)) => {
+                self.searches.insert(id, found);
+                xml(200, super::gsearch::query_answer())
+            }
+            Err(e) => failed(e, "misc?cmd=gsQuery", "Отказ"),
+        }
+    }
+
+    pub fn fetch(&mut self, body: &[u8]) -> Response {
+        match super::gsearch::fetch_id(body) {
+            Ok(id) => match self.searches.remove(&id) {
+                Some(found) => xml(200, found),
+                None => not_implemented(&format!("misc?cmd=gsFetch: no search {id}")),
+            },
+            Err(e) => failed(e, "misc?cmd=gsFetch", "Отказ"),
         }
     }
 
@@ -288,6 +385,33 @@ impl FormSession {
                 "logForm?cmd={cmd} of {id}: a form the session did not open"
             ))
         })
+    }
+
+    fn next_seq(&mut self, pending: usize) -> u64 {
+        match self.next.as_mut() {
+            Some(n) => {
+                let seq = *n;
+                *n = n.wrapping_add(1);
+                seq
+            }
+            None => (self.forms.len() + pending) as u64 + 1,
+        }
+    }
+
+    fn open(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        body: &[u8],
+        seq: u64,
+    ) -> Result<(String, Opened), Result<QueryError, Response>> {
+        let ex = match exs.execution(app) {
+            Ok(ex) => ex,
+            Err(e) => return Err(Err(text(500, e.into_bytes()))),
+        };
+        let r = super::query::query(app, ex, body, seq, &self.tokens, &self.element_settings);
+        self.keep_messages(app, exs);
+        r.map_err(Ok)
     }
 
     fn keep_messages(&mut self, app: &Application, exs: &mut dyn ExecSource) {
@@ -319,11 +443,16 @@ impl FormSession {
                 Some((field, Some(attr))) => (Some(field), Some(attr), Some(fid.to_string())),
                 _ => (None, None, None),
             };
+            let reference = m
+                .about
+                .as_ref()
+                .and_then(|v| super::call::message_reference(ex, v));
             self.messages.push(super::call::KeptMessage {
                 text: m.text,
                 data_path,
                 form_attribute,
                 form_id,
+                reference,
             });
         }
     }
@@ -338,6 +467,7 @@ impl FormSession {
                         data_path: None,
                         form_attribute: None,
                         form_id: None,
+                        reference: None,
                     }),
             );
     }
@@ -361,32 +491,57 @@ impl FormSession {
         }
         match (method, route, query(path, "cmd")) {
             ("POST", "/e1cib/logForm", Some("query")) => {
-                let seq = match self.next.as_mut() {
-                    Some(n) => {
-                        let seq = *n;
-                        *n = n.wrapping_add(1);
-                        seq
-                    }
-                    None => self.forms.len() as u64 + 1,
-                };
+                let seq = self.next_seq(0);
                 if self.native
                     && let Err(e) = super::query::native_scope(cfg, body)
                 {
                     return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
                 }
-                let ex = match exs.execution(app) {
-                    Ok(ex) => ex,
-                    Err(e) => return text(500, e.into_bytes()),
-                };
-                let r = super::query::query(app, ex, body, seq, &self.tokens);
-                self.keep_messages(app, exs);
-                match r {
+                match self.open(app, exs, body, seq) {
                     Ok((body, opened)) => {
                         self.forms.push(opened);
                         xml(200, body)
                     }
-                    Err(QueryError::Cancelled) => form_unavailable(),
-                    Err(e) => failed(e, "logForm?cmd=query", "Отказ при открытии формы"),
+                    Err(Ok(QueryError::Cancelled)) => form_unavailable(),
+                    Err(Ok(e)) => failed(e, "logForm?cmd=query", "Отказ при открытии формы"),
+                    Err(Err(r)) => r,
+                }
+            }
+            ("POST", "/e1cib/logForm", Some("queryForms")) => {
+                let what = "logForm?cmd=queryForms";
+                let bodies = match super::query::query_forms_request(body) {
+                    Ok(b) => b,
+                    Err(e) => return failed(e, what, "Отказ при открытии формы"),
+                };
+                let mut answers = Vec::with_capacity(bodies.len());
+                let mut opened = Vec::with_capacity(bodies.len());
+                for b in &bodies {
+                    if self.native
+                        && let Err(e) = super::query::native_scope(cfg, b)
+                    {
+                        return failed(e, what, "Отказ при открытии формы");
+                    }
+                    let seq = self.next_seq(opened.len());
+                    match self.open(app, exs, b, seq) {
+                        Ok((a, o)) => {
+                            answers.push(a);
+                            opened.push(o);
+                        }
+                        Err(Ok(QueryError::Cancelled)) => {
+                            return not_implemented(&format!(
+                                "{what}: Отказ of the opening of a form of the home page"
+                            ));
+                        }
+                        Err(Ok(e)) => return failed(e, what, "Отказ при открытии формы"),
+                        Err(Err(r)) => return r,
+                    }
+                }
+                match super::query::query_forms_answer(&answers) {
+                    Ok(body) => {
+                        self.forms.extend(opened);
+                        xml(200, body)
+                    }
+                    Err(e) => failed(e, what, "Отказ при открытии формы"),
                 }
             }
             ("POST", "/e1cib/logForm", Some(cmd @ ("call" | "callWOContext"))) => {
@@ -422,10 +577,14 @@ impl FormSession {
                 } else {
                     self.keep_messages(app, exs);
                 }
-                match r {
+                let mut answer = match r {
                     Ok(body) => xml(200, body),
                     Err(e) => failed(e, &format!("logForm?cmd={cmd}"), "Отказ"),
+                };
+                if answer.status == 200 && !self.messages.is_empty() {
+                    answer.headers.push(("vrs-messages".into(), "1".into()));
                 }
+                answer
             }
             ("POST", "/e1cib/logForm", Some("synchException")) => {
                 let Some(key) = super::call::synch_key(body) else {
@@ -442,6 +601,34 @@ impl FormSession {
                     Ok(body) => xml(200, body),
                     Err(QueryError::Code(t)) => code_failed(&t),
                     Err(e) => not_implemented(&format!("logForm?cmd=synchException: {e:?}")),
+                }
+            }
+            ("POST", "/e1cib/logForm", Some("queryValuesList")) => {
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                match super::quick::values_list(ex, cfg, body) {
+                    Ok(b) => xml(200, b),
+                    Err(e) => failed(e, "logForm?cmd=queryValuesList", "Отказ"),
+                }
+            }
+            ("POST", "/e1cib/logForm", Some("saveElementSettings")) => {
+                match read_element_setting(body) {
+                    Ok(s) => {
+                        self.element_settings.retain(|k| {
+                            !(k.form_id.eq_ignore_ascii_case(&s.form_id) && k.element == s.element)
+                        });
+                        self.element_settings.push(s);
+                        Response {
+                            status: 200,
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        }
+                    }
+                    Err(what) => {
+                        not_implemented(&format!("logForm?cmd=saveElementSettings: {what}"))
+                    }
                 }
             }
             ("POST", "/e1cib/messages", _) => {
@@ -552,6 +739,9 @@ impl FormSession {
                 let form = super::hippo::Form {
                     titles: &titles,
                     hidden: &hidden,
+                    cfg,
+                    id,
+                    pictures: &self.common_pictures,
                 };
                 match super::hippo::layouter(&elements, &form) {
                     Ok(body) => xml(200, body),

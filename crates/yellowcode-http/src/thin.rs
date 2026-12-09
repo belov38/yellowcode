@@ -19,6 +19,7 @@ pub struct Config {
     pub idle: Duration,
     pub max_connections: usize,
     pub restore_modules: Option<Arc<yellowcode_core::plain::restored::ReplicaRestorer>>,
+    pub platform_data: Option<std::path::PathBuf>,
 }
 
 pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
@@ -68,6 +69,9 @@ pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
         ),
     }
     .map_err(|e| e.to_string())?;
+    if let (Ok(server), Some(dir)) = (&server, &config.platform_data) {
+        server.set_system_files(crate::platform_files::system_files(dir)?);
+    }
     if let Ok(server) = &server {
         for (what, reason) in server.model().refusals() {
             writeln!(

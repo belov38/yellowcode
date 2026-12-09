@@ -28,6 +28,7 @@ v8users = { path = "../v8users" }
 onecd = { path = "../onecd", default-features = false }
 ibschema = { path = "../ibschema" }
 icu46-sys = { path = "../icu46-sys" }
+zraw = { path = "../zraw" }
 
 [lints.clippy]
 dbg_macro = "warn"

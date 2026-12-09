@@ -778,12 +778,33 @@ pub fn mark_changed(v: &Value) {
 }
 
 pub fn write(ex: &mut Execution, v: &Value, root: Prefixes) -> Result<Option<String>, Exception> {
+    write_with(ex, v, root, None)
+}
+
+pub fn write_at(
+    ex: &mut Execution,
+    v: &Value,
+    root: Prefixes,
+    depth: usize,
+) -> Result<Option<String>, Exception> {
+    write_with(ex, v, root, Some(depth))
+}
+
+fn write_with(
+    ex: &mut Execution,
+    v: &Value,
+    root: Prefixes,
+    depth: Option<usize>,
+) -> Result<Option<String>, Exception> {
     let Some(n) = planner(v) else {
         return Ok(None);
     };
     let x = n.to_x(ex, spec::NS_PLANNER, "Planner")?;
     let mut out = String::new();
-    let mut w = Writer::new(&mut out, root);
+    let mut w = match depth {
+        Some(d) => Writer::at_depth(&mut out, root, d),
+        None => Writer::new(&mut out, root),
+    };
     for k in &x.kids {
         w.element(k, "");
     }

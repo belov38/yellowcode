@@ -176,6 +176,20 @@ pub(crate) fn open_request_with(
     })
 }
 
+pub(crate) fn with_raw_params(key: &str, req: String, raw: &[String]) -> String {
+    if raw.is_empty() {
+        return req;
+    }
+    let extra = raw.concat();
+    match req.find("</prms>") {
+        Some(at) => format!("{}{extra}{}", &req[..at], &req[at..]),
+        None => {
+            let end = format!("</{}>", key_tag(key));
+            req.replacen(&end, &format!("{end}<prms>{extra}</prms>"), 1)
+        }
+    }
+}
+
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -564,7 +578,9 @@ impl<R: RandomSource> Session<R> {
         processor: Option<&str>,
         params: &[(String, Value)],
     ) -> Result<(String, Vec<u8>), SessionError> {
-        let req = body::zstd_compress(open_request_with(key, r, processor, params)?.as_bytes());
+        let raw = std::mem::take(&mut self.next_form_params);
+        let req = with_raw_params(key, open_request_with(key, r, processor, params)?, &raw);
+        let req = body::zstd_compress(req.as_bytes());
         let h = self.headers("application/xml", true, true);
         let resp = self.step(
             "logForm/query",

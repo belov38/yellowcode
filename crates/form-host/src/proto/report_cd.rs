@@ -62,7 +62,10 @@ fn element(node: roxmltree::Node, name: &str, out: &mut String) -> Result<(), Qu
     Ok(())
 }
 
-fn russian(node: roxmltree::Node) -> Option<String> {
+fn title_text(node: roxmltree::Node) -> Option<String> {
+    if node.attribute((XSI, "type")) == Some("xs:string") {
+        return Some(node.text().unwrap_or("").to_string());
+    }
     node.children()
         .filter(|c| c.is_element() && c.tag_name().name() == "item")
         .find(|i| {
@@ -74,6 +77,17 @@ fn russian(node: roxmltree::Node) -> Option<String> {
                 .find(|c| c.tag_name().name() == "content")
                 .map(|c| c.text().unwrap_or("").to_string())
         })
+}
+
+fn single_type<'a>(ty: roxmltree::Node<'a, 'a>) -> Option<&'a str> {
+    let mut types = ty
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "Type");
+    let first = types.next()?;
+    if types.next().is_some() {
+        return None;
+    }
+    first.text()
 }
 
 pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError> {
@@ -147,7 +161,7 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
                 .and_then(|n| n.text())
                 .ok_or_else(|| refuse("a parameter without a name"))?;
             let title = child("title")
-                .and_then(russian)
+                .and_then(title_text)
                 .ok_or_else(|| refuse(format!("the parameter {name} without a Russian title")))?;
             let ty = child("valueType")
                 .ok_or_else(|| refuse(format!("the parameter {name} without valueType")))?;
@@ -159,7 +173,19 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
             escape(&title, &mut out);
             out.push_str("</title>");
             element(ty, "valueType", &mut out)?;
-            element(value, "defaultValue", &mut out)?;
+            if value.attribute((XSI, "nil")) == Some("true") {
+                if single_type(ty) == Some("xs:dateTime") {
+                    out.push_str(
+                        "<defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue>",
+                    );
+                } else {
+                    return Err(refuse(format!(
+                        "the parameter {name} with a nil value of an unobserved type"
+                    )));
+                }
+            } else {
+                element(value, "defaultValue", &mut out)?;
+            }
             if child("useRestriction").and_then(|u| u.text()) == Some("true") {
                 out.push_str("<visible>false</visible>");
             }

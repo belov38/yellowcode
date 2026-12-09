@@ -155,15 +155,19 @@ impl HostObject for Message {
                     job.add_messages([crate::bgjobs::record::SentMessage { text, field }]);
                     return Ok(Value::Undefined);
                 }
-                let (data_path, data_key) = {
+                let (data_path, data_key, data) = {
                     let st = self.state.borrow();
                     let path = match text_of(&st.data_path) {
                         Value::String(s) => s.to_string_lossy(),
                         _ => String::new(),
                     };
-                    (path, st.data_key.clone())
+                    (path, st.data_key.clone(), st.data.clone())
                 };
-                send(ex, text, field, data_path, data_key);
+                let about = data
+                    .and_then(|d| ex.get_member(&d, "Ссылка").ok())
+                    .filter(|r| !matches!(r, Value::Undefined | Value::Null))
+                    .or_else(|| data_key.clone());
+                send_about(ex, text, field, data_path, data_key, about);
                 Ok(Value::Undefined)
             }
             Some((_, ru, _)) => Err(self.refuse(ru).into()),
@@ -177,13 +181,15 @@ pub(crate) struct Sent {
     field: String,
     data_path: String,
     data_key: Option<Value>,
+    about: Option<Value>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct TakenMessage {
     pub text: String,
     pub field: String,
     pub data_path: String,
+    pub about: Option<Value>,
 }
 
 pub fn take_messages(ex: &mut Execution) -> Vec<TakenMessage> {
@@ -198,17 +204,18 @@ pub fn take_messages(ex: &mut Execution) -> Vec<TakenMessage> {
             .iter()
             .zip(used.iter_mut())
             .find(|(s, u)| !**u && s.text == m.text);
-        let (field, data_path) = match found {
+        let (field, data_path, about) = match found {
             Some((s, u)) => {
                 *u = true;
-                (s.field.clone(), s.data_path.clone())
+                (s.field.clone(), s.data_path.clone(), s.about.clone())
             }
-            None => (String::new(), String::new()),
+            None => (String::new(), String::new(), None),
         };
         out.push(TakenMessage {
             text: m.text,
             field,
             data_path,
+            about,
         });
     }
     out
@@ -221,12 +228,24 @@ pub(crate) fn send(
     data_path: String,
     data_key: Option<Value>,
 ) {
+    send_about(ex, text, field, data_path, data_key, None);
+}
+
+fn send_about(
+    ex: &mut Execution,
+    text: String,
+    field: String,
+    data_path: String,
+    data_key: Option<Value>,
+    about: Option<Value>,
+) {
     if let Some(ctx) = crate::session::call_ctx(ex) {
         ctx.sent.push(Sent {
             text: text.clone(),
             field,
             data_path,
             data_key,
+            about,
         });
     }
     ex.push_message(UserMessage { text, status: None });

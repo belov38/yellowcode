@@ -49,6 +49,27 @@ pub(super) fn text(app: &Application, ex: &mut Execution, p: &PresentationInput)
                 _ => None,
             }
         }
+        ObjKind::Document => {
+            if crate::present::has_handler(ex, app, obj) {
+                return None;
+            }
+            let field = |role| p.fields.iter().find(|(r, _)| *r == role).map(|(_, v)| v);
+            let QValue::String(number) = field(StdRole::Number)? else {
+                return None;
+            };
+            let date = super::to_value(app, field(StdRole::Date)?, None).ok()?;
+            let date = ex.present(&date).ok()?;
+            let lang = &app.model().lang_code;
+            let title = crate::types::localized(&def.object_presentation, lang).map_or_else(
+                || crate::types::synonym(&def.synonym, &def.name, lang),
+                str::to_string,
+            );
+            Some(QStr::from_str(&format!(
+                "{title} {} от {}",
+                number.to_string_lossy().trim_end_matches(' '),
+                date.to_string_lossy()
+            )))
+        }
         _ => None,
     }
 }

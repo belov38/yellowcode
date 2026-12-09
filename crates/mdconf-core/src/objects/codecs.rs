@@ -64,6 +64,21 @@ fn md_object_ref(ctx: &Ctx, it: &Node) -> Option<MdRef> {
     md_ref(ctx, l.get(2)?.as_list()?.get(1)?)
 }
 
+fn dangling_ref(it: &Node) -> Option<MdRef> {
+    let l = it.as_list()?;
+    if l.first()?.text()? != "#" || l.get(1)?.text()? != T_MDREF {
+        return None;
+    }
+    let g = Guid::parse(l.get(2)?.as_list()?.get(1)?.text()?)?;
+    if g == Guid::NIL {
+        return None;
+    }
+    Some(MdRef {
+        id: Some(g),
+        name: g.to_string(),
+    })
+}
+
 pub(crate) fn decode(
     ctx: &Ctx,
     tag: &str,
@@ -91,7 +106,7 @@ pub(crate) fn decode(
             let n = count(l.get(1)?)?;
             let refs = slice(l, 2, n)
                 .iter()
-                .map(|it| md_object_ref(ctx, it))
+                .map(|it| md_object_ref(ctx, it).or_else(|| dangling_ref(it)))
                 .collect::<Option<Vec<_>>>()?;
             Some(Value::RefList(refs))
         }

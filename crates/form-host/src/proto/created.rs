@@ -130,8 +130,9 @@ pub(crate) fn opening_created(
     items: &[Item],
     descr: &Descr,
     added: &[crate::AddedAttribute],
+    base: Option<i32>,
 ) -> Result<String, QueryError> {
-    created_since(ex, form, items, descr, added, 0)
+    created_since(ex, form, items, descr, added, 0, base)
 }
 
 pub(crate) fn created_count(form: &crate::ServerForm) -> usize {
@@ -145,9 +146,14 @@ fn items_of(form: &crate::ServerForm) -> Option<&ItemsObject> {
         .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
 }
 
-fn created_id(items: &[Item], k: usize) -> i32 {
-    let max_id = items.iter().map(|i| i.id).max().unwrap_or(0);
-    max_id.max(0) + CREATED_BASE + CREATED_STEP * k as i32
+fn created_id(base: Option<i32>, items: &[Item], k: usize) -> i32 {
+    match base {
+        Some(last) => last + 1 + CREATED_STEP * k as i32,
+        None => {
+            let max_id = items.iter().map(|i| i.id).max().unwrap_or(0);
+            max_id.max(0) + CREATED_BASE + CREATED_STEP * k as i32
+        }
+    }
 }
 
 pub(crate) fn created_id_of(
@@ -155,6 +161,7 @@ pub(crate) fn created_id_of(
     items: &[Item],
     from: usize,
     name: &str,
+    base: Option<i32>,
 ) -> Option<i32> {
     let all = items_of(form)?;
     all.created()
@@ -162,7 +169,7 @@ pub(crate) fn created_id_of(
         .enumerate()
         .skip(from)
         .find(|(_, (it, _))| crate::names::same(it.name(), name))
-        .map(|(k, _)| created_id(items, k))
+        .map(|(k, _)| created_id(base, items, k))
 }
 
 pub(crate) fn created_layout(
@@ -192,6 +199,7 @@ pub(crate) fn created_since(
     descr: &Descr,
     added: &[crate::AddedAttribute],
     from: usize,
+    base: Option<i32>,
 ) -> Result<String, QueryError> {
     let Some(all) = items_of(form) else {
         return Ok(String::new());
@@ -213,7 +221,7 @@ pub(crate) fn created_since(
     };
     let mut out = String::new();
     for (k, (it, c)) in created.iter().enumerate().skip(from) {
-        let id = created_id(items, k).to_string();
+        let id = created_id(base, items, k).to_string();
         let pid = c
             .parent
             .as_deref()
@@ -253,24 +261,30 @@ pub(crate) fn created_since(
             Some(Value::String(s)) => s.to_string_lossy(),
             _ => String::new(),
         };
+        let (mut prop_part, mut name_part, mut tdp_part, mut title_part) =
+            (String::new(), String::new(), String::new(), String::new());
         if !path.is_empty() {
             let Some((attr_id, types)) = attribute(&path) else {
                 return Err(QueryError::Unobserved(format!(
                     "a field the code added on the data {path}"
                 )));
             };
-            out.push_str("<lf:prop>");
-            leaf(&mut out, "lf:id", &[], &attr_id);
-            out.push_str("</lf:prop>");
-            leaf(&mut out, "lf:propName", &[], &path.to_uppercase());
+            prop_part.push_str("<lf:prop>");
+            leaf(&mut prop_part, "lf:id", &[], &attr_id);
+            prop_part.push_str("</lf:prop>");
+            leaf(&mut name_part, "lf:propName", &[], &path.to_uppercase());
             if let Some(types) = types {
-                tdp(&mut out, ex, &types)?;
+                tdp(&mut tdp_part, ex, &types)?;
             }
+            out.push_str(&prop_part);
+            out.push_str(&name_part);
+            out.push_str(&tdp_part);
         }
         if let Some(Value::String(t)) = it.property("Заголовок") {
             let t = t.to_string_lossy();
             if !t.is_empty() {
-                leaf(&mut out, "lf:title", &[], &t);
+                leaf(&mut title_part, "lf:title", &[], &t);
+                out.push_str(&title_part);
             }
         }
         let data = if kind == "LabelField" {
@@ -279,7 +293,8 @@ pub(crate) fn created_since(
             "lf:inputData"
         };
         let data_tag = format!("<{data} clearEvents=\"true\">");
-        let data_end = out.len() + data_tag.len();
+        let data_start = out.len() + data_tag.len();
+        let data_end = data_start;
         out.push_str(&data_tag);
         if let Some(params @ Value::Object(_)) = it.property("ПараметрыВыбора") {
             let n = match ex
@@ -317,6 +332,7 @@ pub(crate) fn created_since(
                 out.push_str("</lf:choiceParams>");
             }
         }
+        let choice_part = out[data_start..].to_string();
         if out.len() == data_end {
             out.truncate(out.len() - 1);
             out.push_str("/>");
@@ -325,6 +341,24 @@ pub(crate) fn created_since(
         }
         end(&mut out, "lf:field");
         end(&mut out, "lf:elemcs");
+        let empty = format!("<{data}/>");
+        let mut again = |inner: &str, data_part: &str| {
+            open(&mut out, "lf:elemcs", &[("type", "3"), ("id", &id)], false);
+            out.push_str(inner);
+            out.push_str(data_part);
+            out.push_str("</lf:field>");
+            end(&mut out, "lf:elemcs");
+        };
+        again("<lf:field org=\"AddedFromContext\">", &empty);
+        again(&format!("<lf:field kind=\"{kind}\">"), &empty);
+        for part in [&title_part, &prop_part, &tdp_part, &name_part] {
+            if !part.is_empty() {
+                again(&format!("<lf:field>{part}"), &empty);
+            }
+        }
+        if !choice_part.is_empty() {
+            again("<lf:field>", &format!("<{data}>{choice_part}</{data}>"));
+        }
     }
     Ok(out)
 }

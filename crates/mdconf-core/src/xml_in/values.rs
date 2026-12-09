@@ -444,7 +444,11 @@ fn ref_list(cx: &mut XCtx, el: &XmlNode, item: &str, typed_item: bool) -> Option
         if qname(c) != item || !attrs_ok || !c.ns_decls.is_empty() || !c.children.is_empty() {
             return None;
         }
-        refs.push(md_ref(cx, &text_of(c), &tag));
+        let mut r = md_ref(cx, &text_of(c), &tag);
+        if typed_item && r.id.is_none() {
+            r.id = brace::Guid::parse(&r.name);
+        }
+        refs.push(r);
     }
     Some(Value::RefList(refs))
 }

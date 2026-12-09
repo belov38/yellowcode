@@ -334,9 +334,21 @@ pub(super) fn register(reg: &mut Registry) {
             );
         }
     }
-    for name in ["ОбновитьИнтерфейс", "ЗвуковойСигнал"] {
-        add(reg, name, Arc::new(|_ex, _args| Ok(Value::Undefined)));
-    }
+    add(
+        reg,
+        "ОбновитьИнтерфейс",
+        Arc::new(|ex, _args| {
+            if let Some(d) = host_data(ex) {
+                d.interface_refreshed = true;
+            }
+            Ok(Value::Undefined)
+        }),
+    );
+    add(
+        reg,
+        "ЗвуковойСигнал",
+        Arc::new(|_ex, _args| Ok(Value::Undefined)),
+    );
 }
 
 pub(crate) fn arg(ex: &mut Execution, args: &[Arg], i: usize) -> CallResult<Value> {

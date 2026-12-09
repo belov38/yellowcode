@@ -31,6 +31,31 @@ pub struct LogData {
     pub damage: Vec<Damage>,
 }
 
+impl LogData {
+    pub fn events(&self) -> Vec<Event> {
+        use std::collections::HashMap;
+        let begins: HashMap<(i64, u64), TxStatus> = self
+            .records
+            .iter()
+            .filter(|r| r.tx != (0, 0) && r.event.event == "_$Transaction$_.Begin")
+            .map(|r| (r.tx, r.status))
+            .collect();
+        let mut tokens: HashMap<(i64, u64), u64> = HashMap::new();
+        self.records
+            .iter()
+            .map(|r| {
+                let mut e = r.event.clone();
+                e.status = begins.get(&r.tx).copied().unwrap_or(r.status);
+                e.txn = (r.tx != (0, 0)).then(|| {
+                    let next = tokens.len() as u64 + 1;
+                    crate::TxnToken(*tokens.entry(r.tx).or_insert(next))
+                });
+                e
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Lgf,

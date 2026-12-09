@@ -62,6 +62,9 @@ impl X {
                 text.push_str(t);
             }
         }
+        if !x.kids.is_empty() && text.trim().is_empty() {
+            text.clear();
+        }
         x.text = match (color, text.split_once(':')) {
             (true, Some((p, l))) if n.lookup_namespace_uri(Some(p)).is_some() => XText::QName(
                 n.lookup_namespace_uri(Some(p))
@@ -178,6 +181,8 @@ pub struct Writer<'a> {
     pub out: &'a mut String,
     pub root: Prefixes<'a>,
     generated: u32,
+    depth: Option<usize>,
+    local: u32,
 }
 
 impl<'a> Writer<'a> {
@@ -186,6 +191,28 @@ impl<'a> Writer<'a> {
             out,
             root,
             generated: 0,
+            depth: None,
+            local: 0,
+        }
+    }
+
+    pub fn at_depth(out: &'a mut String, root: Prefixes<'a>, depth: usize) -> Writer<'a> {
+        Writer {
+            depth: Some(depth),
+            ..Writer::new(out, root)
+        }
+    }
+
+    fn generate(&mut self) -> String {
+        match self.depth {
+            Some(d) => {
+                self.local += 1;
+                format!("d{d}p{}", self.local)
+            }
+            None => {
+                self.generated += 1;
+                format!("d{}p1", self.generated)
+            }
         }
     }
 
@@ -200,8 +227,7 @@ impl<'a> Writer<'a> {
         if let Some(p) = self.prefix(ns) {
             return format!("{p}:{local}");
         }
-        self.generated += 1;
-        let p = format!("d{}p1", self.generated);
+        let p = self.generate();
         decls.push_str(&format!(" xmlns:{p}=\""));
         escape_into(ns, decls, true);
         decls.push('"');
@@ -209,6 +235,7 @@ impl<'a> Writer<'a> {
     }
 
     pub fn element(&mut self, x: &X, default: &str) {
+        self.local = 0;
         let mut decls = String::new();
         let (tag, inner_default) = if x.ns == default {
             (x.name.clone(), default.to_string())
@@ -231,8 +258,7 @@ impl<'a> Writer<'a> {
                 let p = match self.prefix(ns) {
                     Some(p) => p.to_string(),
                     None => {
-                        self.generated += 1;
-                        let p = format!("d{}p1", self.generated);
+                        let p = self.generate();
                         decls.push_str(&format!(" xmlns:{p}=\"{ns}\""));
                         p
                     }
@@ -259,9 +285,12 @@ impl<'a> Writer<'a> {
         }
         self.out.push('>');
         escape_into(&text, self.out, false);
+        let depth = self.depth;
+        self.depth = depth.map(|d| d + 1);
         for k in &x.kids {
             self.element(k, &inner_default);
         }
+        self.depth = depth;
         self.out.push_str("</");
         self.out.push_str(&tag);
         self.out.push('>');

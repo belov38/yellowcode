@@ -81,6 +81,12 @@ pub(crate) struct Args {
         help = crate::config::module::REPORT_HELP
     )]
     roundtrip_report: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Каталог данных платформы (с manifest.json): системные картинки тонкого клиента отдаются из него"
+    )]
+    platform_data: Option<PathBuf>,
 }
 
 pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()> {
@@ -103,6 +109,7 @@ pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()
             idle: Duration::from_secs(args.idle.max(1)),
             max_connections: args.connections.max(1),
             restore_modules,
+            platform_data: args.platform_data,
         },
         err,
     )
