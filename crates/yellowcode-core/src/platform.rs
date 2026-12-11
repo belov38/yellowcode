@@ -7,3 +7,9 @@ pub use platform_catalog::{
 pub fn active_build() -> &'static str {
     platform_catalog::catalog().platform()
 }
+
+pub fn warm_catalog_in_background() {
+    std::thread::spawn(|| {
+        platform_catalog::catalog();
+    });
+}

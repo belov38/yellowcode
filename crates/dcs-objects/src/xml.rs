@@ -9,6 +9,7 @@ const XS: &str = "http://www.w3.org/2001/XMLSchema";
 const DCSCOR: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
 const DCSSET: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
 const V8: &str = "http://v8.1c.ru/8.1/data/core";
+const CHART: &str = "http://v8.1c.ru/8.2/data/chart";
 
 const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
     (
@@ -440,7 +441,19 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
     let Some((ns, local)) = el.xsi() else {
         return Ok(Value::from(text.as_str()));
     };
+    if matches!(ns.as_str(), V8UI | DCSSET | CHART)
+        && let Some(t) = platform_catalog::catalog().find_type(&local)
+        && platform_catalog::catalog()
+            .type_info(t)
+            .xdto
+            .as_ref()
+            .is_some_and(|x| x.namespace == ns && x.name == local)
+        && let Some(v) = bsl_stdlib::enums::enum_value(t, &text)
+    {
+        return Ok(v);
+    }
     match (ns.as_str(), local.as_str()) {
+        (DCSCOR, "DesignTimeValue") => Ok(design_time_value(ex, &text)),
         (DCSCOR, "Field") => Ok(crate::field::new_field(&text)),
         (DCSCOR, "Parameter") => Ok(crate::field::new_parameter(&text)),
         (XS, "string") => Ok(Value::from(text.as_str())),
@@ -466,6 +479,25 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
         }
         _ => Ok(el.object_value(ex).unwrap_or(Value::Undefined)),
     }
+}
+
+fn plain_value(v: &Value) -> bool {
+    match v {
+        Value::Object(_) => bsl_stdlib::enums::as_enum_value(v).is_some(),
+        _ => true,
+    }
+}
+
+fn design_time_value(ex: &mut Execution, text: &str) -> Value {
+    let parts: Vec<&str> = text.split('.').collect();
+    if let ["Справочник", name, "ПустаяСсылка"] = parts.as_slice()
+        && let Ok(managers) = ex.global_property("Справочники")
+        && let Ok(manager) = ex.get_member(&managers, name)
+        && let Ok(v) = ex.call_method(&manager, "ПустаяСсылка", &mut [], true)
+    {
+        return v;
+    }
+    Value::from(text)
 }
 
 fn style_prefix<S: Src>(el: S, text: &str) -> Option<String> {
@@ -592,6 +624,23 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             read_into(ex, c, &child)?;
             continue;
         }
+        if name == "item"
+            && matches!(
+                key,
+                "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+            )
+        {
+            if let Some(coll) = node.nested_values()
+                && let Some(item) = coll.default_elem().and_then(|e| coll.push_new(e))
+            {
+                item.assign("Use", Value::Bool(true));
+                read_into(ex, c, &item)?;
+                if item.prop_value("Value").is_some_and(|v| !plain_value(&v)) {
+                    coll.pop_item();
+                }
+            }
+            continue;
+        }
         if name == "item" && node.spec_methods().contains(&"SetParameterValue") {
             let pname = c
                 .kids()
@@ -716,6 +765,9 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                     ) =>
             {
                 node.assign(prop.en, Value::Undefined);
+                if prop.en == "Value" && node.key() != "DataCompositionSchemaParameter" {
+                    node.assign(crate::node::VALUE_NIL, Value::Bool(true));
+                }
             }
             Init::Undef | Init::Num(_) => {
                 let v = value(ex, c)?;

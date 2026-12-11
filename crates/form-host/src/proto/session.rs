@@ -77,9 +77,11 @@ pub fn forms_token(cfg: &Configuration) -> String {
         .map(|(id, n)| (n, *id))
         .collect();
     forms.sort();
+    let ids: Vec<brace::Guid> = forms.iter().map(|(_, id)| *id).collect();
+    let texts = form_xml_texts(cfg, &ids);
     let mut seed = Vec::new();
-    for (name, id) in forms {
-        let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    for ((name, _), text) in forms.iter().zip(&texts) {
+        let text: &str = text.as_deref().unwrap_or_default();
         for part in [name.as_bytes(), text.as_bytes()] {
             seed.extend_from_slice(&(part.len() as u64).to_le_bytes());
             seed.extend_from_slice(part);
@@ -114,6 +116,50 @@ pub fn forms_token(cfg: &Configuration) -> String {
     token(&seed)
 }
 
+fn form_xml_texts(cfg: &Configuration, ids: &[brace::Guid]) -> Vec<Option<std::sync::Arc<str>>> {
+    const MIN_PER_THREAD: usize = 16;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8)
+        .min(ids.len() / MIN_PER_THREAD)
+        .max(1);
+    form_xml_texts_on(cfg, ids, threads)
+}
+
+fn form_xml_texts_on(
+    cfg: &Configuration,
+    ids: &[brace::Guid],
+    threads: usize,
+) -> Vec<Option<std::sync::Arc<str>>> {
+    if threads <= 1 || ids.len() < 2 {
+        return ids
+            .iter()
+            .map(|id| super::descr::form_xml_arc(cfg, *id))
+            .collect();
+    }
+    let chunk = ids.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ids
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|id| super::descr::form_xml_arc(cfg, *id))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(part) => out.extend(part),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        out
+    })
+}
+
 pub fn types_token(cfg: &Configuration) -> String {
     token(types_body(cfg).as_bytes())
 }
@@ -139,6 +185,10 @@ fn ns_open(out: &mut String, root: &str, ns: &[(&str, &str)], attrs: &[(&str, &s
 
 fn el(out: &mut String, name: &str, text: &str) {
     leaf(out, name, &[], text);
+}
+
+pub(crate) fn compat_mode(cfg: &Configuration) -> u32 {
+    compat_number(cfg).parse().unwrap_or(80501)
 }
 
 fn compat_number(cfg: &Configuration) -> String {
@@ -997,15 +1047,55 @@ fn form_modules_of(o: &MdObject) -> Vec<ModuleDef> {
     out
 }
 
+fn parse_md_module_id(id: &str) -> Option<(brace::Guid, &str, Option<&str>)> {
+    let rest = id.strip_prefix("urn:module:md:")?;
+    let base = rest.split(";version=").next().unwrap_or(rest);
+    let (guid_str, attrs) = base.split_once("@property='")?;
+    let guid = brace::Guid::parse(guid_str)?;
+    let (prop, tail) = attrs.split_once('\'')?;
+    let ext = if tail.is_empty() {
+        None
+    } else {
+        let ext_val = tail.strip_prefix(";ext='")?.strip_suffix('\'')?;
+        Some(ext_val)
+    };
+    Some((guid, prop, ext))
+}
+
 pub fn form_module_src(cfg: &Configuration, id: &str) -> Option<Vec<u8>> {
-    let key = |s: &str| s.split(";version=").next().unwrap_or(s).to_string();
-    let want = key(id);
-    cfg.objects
+    if let Some(t) = super::sysform::module_src(id) {
+        return Some(t);
+    }
+    let (guid, prop, ext) = parse_md_module_id(id)?;
+    if prop != PROP_FORM_MODULE {
+        return None;
+    }
+    let ext = ext.filter(|&e| e == "3" || e == "4")?;
+    for o in cfg
+        .objects
         .iter()
         .filter(|o| o.kind != MdKind::CommonModule)
-        .flat_map(form_modules_of)
-        .find(|m| key(&m.id) == want)
-        .map(|m| as_served(&m.text))
+    {
+        if let Some(f) = o
+            .forms
+            .iter()
+            .find(|f| f.kind == SubKind::Form && f.id == guid)
+        {
+            let source = f.module.as_ref().map_or(&[][..], |m| &m.source[..]);
+            let text = String::from_utf8_lossy(source);
+            return Some(as_served(form_module_part(&text, ext).as_bytes()));
+        }
+        if o.kind == MdKind::CommonForm && o.id == guid {
+            let source = o
+                .modules
+                .iter()
+                .find(|m| m.kind == ModuleKind::FormModule)
+                .map_or(&[][..], |m| &m.source[..]);
+            let text = String::from_utf8_lossy(source);
+            return Some(as_served(form_module_part(&text, ext).as_bytes()));
+        }
+    }
+    None
 }
 
 fn form_parts(form: &str, source: &[u8]) -> Vec<ModuleDef> {
@@ -1090,12 +1180,32 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
 }
 
 pub fn module_src(cfg: &Configuration, id: &str) -> Option<Vec<u8>> {
-    let key = |s: &str| s.split(";version=").next().unwrap_or(s).to_string();
-    let want = key(id);
-    modules(cfg)
-        .into_iter()
-        .find(|m| key(&m.id) == want)
-        .map(|m| as_served(&m.text))
+    if let Some(t) = super::sysform::module_src(id) {
+        return Some(t);
+    }
+    let (guid, prop, ext) = parse_md_module_id(id)?;
+    if prop == PROP_FORM_MODULE {
+        return form_module_src(cfg, id);
+    }
+    if ext.is_some() {
+        return None;
+    }
+    if prop == PROP_APP_MODULE && guid == cfg.id {
+        let m = cfg
+            .modules
+            .iter()
+            .find(|m| m.kind == ModuleKind::ManagedApplicationModule)?;
+        return Some(as_served(&m.source));
+    }
+    if prop == PROP_MODULE {
+        let o = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::CommonModule && o.id == guid)?;
+        let m = o.modules.first()?;
+        return Some(as_served(&m.source));
+    }
+    None
 }
 
 fn as_served(text: &[u8]) -> Vec<u8> {

@@ -119,6 +119,7 @@ impl FileBase {
     ) -> Result<FileBase, String> {
         let options = infobase::OpenOptions {
             restore_modules: restore,
+            lazy_templates: true,
             ..infobase::OpenOptions::mode(infobase::OpenMode::ReadWrite)
         };
         let base = infobase::Infobase::open(path, options).map_err(|e| match e {

@@ -12,6 +12,7 @@ autobenches = false
 [dependencies]
 rand = "0.9"
 thiserror = "2"
+brace = { path = "../brace" }
 platform-catalog = { path = "../platform-catalog" }
 bsl-lib = { path = "../bsl-lib" }
 bsl-stdlib = { path = "../bsl-stdlib" }

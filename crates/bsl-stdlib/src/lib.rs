@@ -53,6 +53,8 @@ pub use typedesc::{
     StringQualifiers, TypeDescription, cast_value, new_type_description, type_description_of,
 };
 pub use ui::fdoc::is_made_by_code as formatted_document_made_by_code;
+pub use ui::formatted::markup_of as formatted_string_markup;
+pub use ui::picture::picture_bytes;
 pub mod formatted_html {
     pub use crate::ui::fdoc::{
         ITEMS_HTML, Paragraph, Run, SharedParagraphs, UnseenHtml, get_html_args,

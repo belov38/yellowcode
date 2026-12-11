@@ -5,7 +5,7 @@ use ibschema::logical::{LogicalSchema, Table};
 use ibschema::rules::{self, Built, RulesOptions};
 use ibschema::storage::StorageMap;
 use mdconf::ConfigurationExt;
-use mdconf::{Configuration, EntryMeta, EntrySource, LoadOptions, LoadProfile};
+use mdconf::{Configuration, EntryMeta, EntrySource, LoadOptions, LoadProfile, Stages};
 use onecd::{DateTime, Numeric, ReadTxn};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -200,12 +200,29 @@ pub fn load_configuration_restoring(
     profile: LoadProfile,
     restore: Option<std::sync::Arc<dyn mdconf::ModuleRestorer>>,
 ) -> Result<Option<Configuration>> {
+    load_configuration_with(ib, table, profile, false, restore)
+}
+
+pub(crate) fn load_configuration_with(
+    ib: &RawIb,
+    table: &str,
+    profile: LoadProfile,
+    lazy_templates: bool,
+    restore: Option<std::sync::Arc<dyn mdconf::ModuleRestorer>>,
+) -> Result<Option<Configuration>> {
     let src = ConfigSource::read(ib, table)?;
-    load_source_with(&src, src.is_empty(), table, profile, restore)
+    load_source_with(
+        &src,
+        src.is_empty(),
+        table,
+        profile,
+        lazy_templates,
+        restore,
+    )
 }
 
 fn load_source(src: &dyn EntrySource, empty: bool, table: &str) -> Result<Option<Configuration>> {
-    load_source_with(src, empty, table, LoadProfile::Full, None)
+    load_source_with(src, empty, table, LoadProfile::Full, false, None)
 }
 
 fn load_source_with(
@@ -213,14 +230,21 @@ fn load_source_with(
     empty: bool,
     table: &str,
     profile: LoadProfile,
+    lazy_templates: bool,
     restore: Option<std::sync::Arc<dyn mdconf::ModuleRestorer>>,
 ) -> Result<Option<Configuration>> {
     if empty {
         return Ok(None);
     }
+    let (profile, extra_stages) = if lazy_templates && profile == LoadProfile::Full {
+        (LoadProfile::Query, Stages::ALL.minus(Stages::TEMPLATES))
+    } else {
+        (profile, Stages::NONE)
+    };
     let opts = LoadOptions {
         keep_source: false,
         profile,
+        extra_stages,
         restore_modules: restore,
         ..LoadOptions::default()
     };

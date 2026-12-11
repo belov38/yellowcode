@@ -1,5 +1,5 @@
 use crate::Application;
-use crate::session::{SessionState, call_ctx};
+use crate::session::{AppKind, SessionState, SessionUser, call_ctx};
 use crate::session_info::outside_call;
 use bsl_vm::{Arg, CallResult, Execution, HostError, MsgRef, Registry, Value};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -9,16 +9,43 @@ const GLOBAL: &str = "Глобальный контекст";
 const SET: &str = "УстановитьМонопольныйРежим";
 const TYPE_MISMATCH: &str = "core85:IDS_PARAMETER_N_TYPE_MISMATCH";
 
+#[derive(Clone)]
+pub(crate) struct LiveSessionRecord {
+    pub number: u32,
+    pub app: AppKind,
+    pub user: SessionUser,
+    pub started_at: bsl_prim::BslDate,
+    pub job: Option<Arc<crate::bgjobs::record::JobRecord>>,
+}
+
 #[derive(Default)]
 pub(crate) struct ExclusiveState {
     live: AtomicUsize,
     next_id: AtomicU64,
     holder: Mutex<Option<u64>>,
+    sessions: Mutex<Vec<(u64, LiveSessionRecord)>>,
 }
 
 impl ExclusiveState {
+    #[allow(dead_code)]
     pub(crate) fn live(&self) -> usize {
         self.live.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn live_records(&self) -> Vec<LiveSessionRecord> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(_, r)| r.clone())
+            .collect()
+    }
+
+    fn set_job(&self, id: u64, job: Arc<crate::bgjobs::record::JobRecord>) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, record)) = sessions.iter_mut().find(|(k, _)| *k == id) {
+            record.job = Some(job);
+        }
     }
 
     fn holder(&self) -> Option<u64> {
@@ -45,13 +72,22 @@ pub struct SessionPresence {
 }
 
 impl SessionPresence {
-    pub(crate) fn new(state: &Arc<ExclusiveState>) -> SessionPresence {
+    pub(crate) fn new(state: &Arc<ExclusiveState>, record: LiveSessionRecord) -> SessionPresence {
         state.live.fetch_add(1, Ordering::SeqCst);
         let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((id, record));
         SessionPresence {
             state: state.clone(),
             id,
         }
+    }
+
+    pub(crate) fn set_job(&self, job: Arc<crate::bgjobs::record::JobRecord>) {
+        self.state.set_job(self.id, job);
     }
 
     fn holds(&self) -> bool {
@@ -68,6 +104,11 @@ impl Drop for SessionPresence {
         if self.holds() {
             self.state.set_holder(None);
         }
+        self.state
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _)| *k != self.id);
         self.state.live.fetch_sub(1, Ordering::SeqCst);
     }
 }

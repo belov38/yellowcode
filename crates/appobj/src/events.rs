@@ -962,8 +962,16 @@ fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResu
             &format!("ПроверитьЗаполнение: реквизит {path}"),
         )
     };
+    let about = match def
+        .fields
+        .iter()
+        .position(|f| f.std == Some(crate::model::StdAttr::Ref))
+    {
+        Some(i) => Some(inst.attr(ex, i)?),
+        None => None,
+    };
     let message = |ex: &mut Execution, text: String, field: String| {
-        crate::user_message::send(ex, text, field, String::new(), None);
+        crate::user_message::send_about(ex, text, field, String::new(), None, about.clone());
     };
     let Some((section, column)) = path.split_once('.') else {
         if crate::read::field_index(def, path).is_none()
@@ -978,11 +986,11 @@ fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResu
             if !empty {
                 return Ok(true);
             }
-            return Err(HostError::not_implemented(
-                &inst.type_name(),
-                &format!("ПроверитьЗаполнение: пустая табличная часть {path}"),
-            )
-            .into());
+            let tab = def.tabular.get(t).ok_or_else(unknown)?;
+            let name = shown(app, &tab.synonym, &tab.name);
+            let text = errors::render(keys::TABLE_NOT_FILLED, &[name.as_str()], ex.lang());
+            message(ex, text, tab.name.clone());
+            return Ok(false);
         }
         let i = crate::read::field_index(def, path).ok_or_else(unknown)?;
         let field = def.fields.get(i).ok_or_else(unknown)?;

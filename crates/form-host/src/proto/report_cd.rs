@@ -3,6 +3,7 @@ use appobj::Application;
 use md_model::MdKind;
 
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 
 fn refuse(what: impl Into<String>) -> QueryError {
     QueryError::Unobserved(format!("the class report: {}", what.into()))
@@ -125,6 +126,72 @@ pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError>
     params(&xml)
 }
 
+pub(crate) fn schema_xml(app: &Application, report: &str) -> Result<Option<Vec<u8>>, QueryError> {
+    let cfg = &app.model().config;
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::Report && o.name == report)
+        .ok_or_else(|| refuse(format!("no report {report}")))?;
+    let Some(id) = o
+        .props
+        .iter()
+        .find(|p| p.name == "MainDataCompositionSchema")
+        .and_then(|p| match &p.value {
+            md_model::Value::Ref(r) => r.id,
+            _ => None,
+        })
+    else {
+        return Ok(None);
+    };
+    let body = app
+        .options()
+        .templates
+        .as_ref()
+        .ok_or_else(|| refuse("the bodies of the templates"))?
+        .read(id, false)
+        .map_err(refuse)?
+        .ok_or_else(|| refuse("the body of the main schema"))?;
+    body.files
+        .iter()
+        .find(|(n, _)| n == "Template.xml")
+        .map(|(_, b)| Some(b.clone()))
+        .ok_or_else(|| refuse("the main schema without Template.xml"))
+}
+
+pub(crate) fn variants(
+    app: &Application,
+    report: &str,
+) -> Result<Option<Vec<(String, String)>>, QueryError> {
+    let Some(xml) = schema_xml(app, report)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&xml).map_err(|_| refuse("the schema is not UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let doc = roxmltree::Document::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
+    let mut out = Vec::new();
+    for v in doc
+        .root_element()
+        .children()
+        .filter(|c| c.tag_name().name() == "settingsVariant")
+    {
+        let kid = |name: &str| v.children().find(|c| c.tag_name().name() == name);
+        let name = kid("name").and_then(|n| n.text()).unwrap_or("").to_string();
+        let presentation = kid("presentation")
+            .map(|p| {
+                p.descendants()
+                    .find(|c| c.tag_name().name() == "content")
+                    .and_then(|c| c.text())
+                    .or_else(|| p.text())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        out.push((name, presentation));
+    }
+    Ok(Some(out))
+}
+
 const EMPTY: &str =
     "<ccd xsi:type=\"DCSAvailableSettingsInfoCache\"><item><setupObject/><item/></item></ccd>";
 
@@ -152,7 +219,14 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
                 let n = c.tag_name().name();
                 if !matches!(
                     n,
-                    "name" | "title" | "valueType" | "value" | "useRestriction" | "expression"
+                    "name"
+                        | "title"
+                        | "valueType"
+                        | "value"
+                        | "useRestriction"
+                        | "expression"
+                        | "denyIncompleteValues"
+                        | "use"
                 ) {
                     return Err(refuse(format!("a parameter with {n}")));
                 }
@@ -172,12 +246,36 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
             out.push_str("</dataPathInt><dataPathRus/><title>");
             escape(&title, &mut out);
             out.push_str("</title>");
-            element(ty, "valueType", &mut out)?;
+            let applied = single_type(ty).and_then(|t| {
+                let (p, local) = t.split_once(':')?;
+                (ty.descendants()
+                    .find(|c| c.tag_name().name() == "Type")?
+                    .lookup_namespace_uri(Some(p))
+                    == Some(CURRENT_CONFIG))
+                .then(|| format!("cfg:{local}"))
+            });
+            match &applied {
+                Some(t) if ty.children().filter(|c| c.is_element()).count() == 1 => {
+                    out.push_str("<valueType><v8:Type>");
+                    escape(t, &mut out);
+                    out.push_str("</v8:Type></valueType>");
+                }
+                Some(_) => {
+                    return Err(refuse(format!(
+                        "the parameter {name} of a type of the configuration with qualifiers"
+                    )));
+                }
+                None => element(ty, "valueType", &mut out)?,
+            }
             if value.attribute((XSI, "nil")) == Some("true") {
                 if single_type(ty) == Some("xs:dateTime") {
                     out.push_str(
                         "<defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue>",
                     );
+                } else if let Some(t) = applied.as_deref().filter(|t| t.contains("Ref.")) {
+                    out.push_str("<defaultValue xsi:type=\"");
+                    escape(t, &mut out);
+                    out.push_str("\">00000000-0000-0000-0000-000000000000</defaultValue>");
                 } else {
                     return Err(refuse(format!(
                         "the parameter {name} with a nil value of an unobserved type"
@@ -185,6 +283,16 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
                 }
             } else {
                 element(value, "defaultValue", &mut out)?;
+            }
+            if child("denyIncompleteValues").and_then(|u| u.text()) == Some("true") {
+                out.push_str("<denyIncompleteValues>true</denyIncompleteValues>");
+            }
+            match child("use").and_then(|u| u.text()) {
+                None => {}
+                Some("Always") => out.push_str("<use>Always</use>"),
+                Some(other) => {
+                    return Err(refuse(format!("the parameter {name} with use {other}")));
+                }
             }
             if child("useRestriction").and_then(|u| u.text()) == Some("true") {
                 out.push_str("<visible>false</visible>");

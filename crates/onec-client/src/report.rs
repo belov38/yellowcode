@@ -338,10 +338,26 @@ pub fn choice_query_request_with(
     current: &crate::value::Ref,
     extra: &[(String, Value)],
 ) -> Result<Vec<u8>, ReportError> {
+    choice_request(id, current, extra, "Items")
+}
+
+pub fn folder_choice_query_request(
+    id: &str,
+    current: &crate::value::Ref,
+) -> Result<Vec<u8>, ReportError> {
+    choice_request(id, current, &[], "Folders")
+}
+
+fn choice_request(
+    id: &str,
+    current: &crate::value::Ref,
+    extra: &[(String, Value)],
+    use_: &str,
+) -> Result<Vec<u8>, ReportError> {
     let mut prms: Vec<(String, String)> = vec![
         (
             "ВыборГруппИЭлементов".into(),
-            "<val xsi:type=\"ent:FoldersAndItemsUse\">Items</val>".into(),
+            format!("<val xsi:type=\"ent:FoldersAndItemsUse\">{use_}</val>"),
         ),
         (
             "ЗакрыватьПриЗакрытииВладельца".into(),

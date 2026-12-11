@@ -5,7 +5,7 @@ use bsl_vm::Execution;
 use md_model::MdKind;
 
 use super::query::QueryError;
-use super::xml::escape;
+use super::xml::{escape, escape_text};
 
 fn unobserved(what: impl Into<String>) -> QueryError {
     QueryError::Unobserved(what.into())
@@ -37,9 +37,7 @@ pub(crate) fn search(
         .map(text_of)
         .and_then(|t| t.parse().ok())
         .ok_or_else(|| QueryError::Request("querySearchResult: no queryValuesCount".into()))?;
-    if child("choiceParams").is_some_and(|p| p.children().any(|c| c.is_element())) {
-        return Err(unobserved("querySearchResult with choice parameters"));
-    }
+    let choice = child("choiceParams");
     if child("fillFmtdPres").map(text_of).as_deref() != Some("true")
         || child("pres").map(text_of).as_deref() != Some("false")
     {
@@ -67,7 +65,14 @@ pub(crate) fn search(
         .model()
         .find(ObjKind::Catalog, &o.name)
         .ok_or_else(|| unobserved(format!("querySearchResult of the catalog {}", o.name)))?;
-    let (search, pick, filter) = match for_field(ex, app, obj, &search, pick)
+    let by_choice = choice_filter(ex, o, choice)?;
+    if !by_choice.is_empty() && has_choice_handler(ex, app, obj) {
+        return Err(unobserved(format!(
+            "querySearchResult of {} with choice parameters and ОбработкаПолученияДанныхВыбора",
+            o.name
+        )));
+    }
+    let (search, pick, mut filter) = match for_field(ex, app, obj, &search, pick)
         .map_err(|e| unobserved(format!("the choice data: {e:?}")))?
     {
         Ok(p) => p,
@@ -78,6 +83,7 @@ pub(crate) fn search(
             )));
         }
     };
+    filter.extend(by_choice);
     let hits = by_string(ex, app, obj, &search, pick, &filter, count)
         .map_err(|e| unobserved(format!("the choice data: {e:?}")))?;
     let mut out = String::from(super::xml::PROLOG);
@@ -102,7 +108,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
                 "</v8:value><v8:id xsi:type=\"xs:decimal\">{k}</v8:id>\
 <v8:formatPresentationSpecified>true</v8:formatPresentationSpecified><v8:formatPresentation>"
             ));
-            escape(&h.markup, &mut out);
+            escape_text(&h.markup, &mut out);
             out.push_str("</v8:formatPresentation></v8:item>");
         }
         out.push_str("</values>");
@@ -148,4 +154,51 @@ pub(crate) fn enum_search(app: &Application, body: &[u8]) -> Result<String, Quer
         xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
         <result xsi:type=\"xs:string\">standardListAlways</result></request>"
         .to_string())
+}
+
+pub(crate) fn choice_filter(
+    ex: &mut Execution,
+    o: &md_model::MdObject,
+    choice: Option<roxmltree::Node>,
+) -> Result<Vec<(String, bsl_vm::Value)>, QueryError> {
+    let Some(choice) = choice else {
+        return Ok(Vec::new());
+    };
+    let owned = matches!(o.prop("Owners"), Some(md_model::Value::RefList(l)) if !l.is_empty());
+    let mut out = Vec::new();
+    for p in choice.children().filter(|c| c.is_element()) {
+        let name = p.attribute("name").unwrap_or_default();
+        let values: Vec<roxmltree::Node> = p
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "Value")
+            .collect();
+        let [v] = values.as_slice() else {
+            return Err(unobserved(format!(
+                "the choice parameter {name} of {} with other than one value",
+                o.name
+            )));
+        };
+        if !(owned && name == "Владелец") {
+            return Err(unobserved(format!(
+                "the choice parameter {name} of {}",
+                o.name
+            )));
+        }
+        let ty = v
+            .attributes()
+            .find(|a| a.name() == "type")
+            .map(|a| a.value().trim_start_matches("cfg:").to_string())
+            .ok_or_else(|| QueryError::Request(format!("the choice parameter {name}: no type")))?;
+        let value = super::call::xml_value(ex, &ty, v.text().unwrap_or_default())?;
+        out.push(("Владелец".to_string(), value));
+    }
+    Ok(out)
+}
+
+pub(crate) fn has_choice_handler(
+    ex: &Execution,
+    app: &Application,
+    obj: appobj::model::ObjId,
+) -> bool {
+    appobj::choice_data::has_handler(ex, app, obj)
 }

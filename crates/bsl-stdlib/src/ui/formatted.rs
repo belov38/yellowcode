@@ -47,6 +47,10 @@ pub(crate) fn plain_text(v: &Value) -> Option<Option<String>> {
     Some(Some(text_of(&f.markup)))
 }
 
+pub fn markup_of(v: &Value) -> Option<&str> {
+    formatted_of(v).map(|f| f.markup.as_str())
+}
+
 fn formatted_of(v: &Value) -> Option<&Formatted> {
     v.as_object()?.as_any().downcast_ref::<Formatted>()
 }

@@ -755,9 +755,18 @@ impl Pager {
             self.storage.write_at(self.offset(p.no), &p.data)?;
         }
         if self.sync == SyncMode::Full {
-            self.storage.sync()?;
+            self.sync_out(new_num_pages > old_num_pages)?;
         }
         Ok(())
+    }
+
+    fn sync_out(&self, grew: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if !grew && let super::storage::StorageOwner::File(file) = &self.storage {
+            return file.as_file()?.sync_data();
+        }
+        let _ = grew;
+        self.storage.sync()
     }
 
     fn offset(&self, no: u32) -> u64 {

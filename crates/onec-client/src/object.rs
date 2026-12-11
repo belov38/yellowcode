@@ -217,7 +217,7 @@ fn is_form_id(id: &str) -> bool {
         },
     };
     let Some((kind, rest)) = rest.split_once(':') else {
-        return false;
+        return !external && rest == "21";
     };
     let (uuid, tail) = match rest.split_once('@') {
         Some((uuid, tail)) if external => (uuid, Some(tail)),

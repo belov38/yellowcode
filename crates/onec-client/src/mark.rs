@@ -159,12 +159,17 @@ impl Session {
             ))
         })?;
         let types = run.list_type_index();
+        let position = if run.list_is_grouped(table) {
+            crate::dlist::Position::GroupedAt(current.clone())
+        } else {
+            crate::dlist::Position::At(current.clone())
+        };
         let q = crate::dlist::DlistQuery {
             form: &form,
             forward: true,
             backward: true,
             page: 22,
-            position: crate::dlist::Position::At(current.clone()),
+            position,
             settings: None,
             period: None,
             refresh: true,
@@ -175,7 +180,7 @@ impl Session {
         let resp = self.step("dlist", "POST", "/e1cib/dlist?cmd=query", &h, &req, &[200])?;
         let decoded = Self::decoded(&resp)?;
         let portion = crate::dlist::parse_dlist(&decoded, &form.descr, &types)?;
-        run.set_list_portion(table, &portion);
+        run.replace_list_portion(table, &portion);
         Ok(())
     }
 }

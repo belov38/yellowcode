@@ -22,6 +22,8 @@ use std::sync::Arc;
 
 mod container;
 mod defaults;
+mod error_processing;
+pub use error_processing::{ErrorProcessingRecord, error_processing_records};
 mod select;
 
 struct Global {

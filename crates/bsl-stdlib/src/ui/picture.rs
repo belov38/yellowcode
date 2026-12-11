@@ -37,6 +37,14 @@ pub(crate) enum LibraryRef {
     Id(i32),
 }
 
+pub fn picture_bytes(value: &Value) -> Option<(Option<Arc<[u8]>>, bool)> {
+    let p = value.as_object()?.as_any().downcast_ref::<Picture>()?;
+    if p.library.is_some() {
+        return None;
+    }
+    Some((p.data.clone(), p.transparent))
+}
+
 pub(super) fn comparison_resources(value: &Value) -> Option<(u64, u64)> {
     let picture = value.as_object()?.as_any().downcast_ref::<Picture>()?;
     Some((
@@ -85,6 +93,12 @@ pub(super) fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         return Err(ctor_not_implemented(types().picture).into());
     }
     let first = arg_value(ex, args.first())?;
+    if matches!(first, Value::Undefined) {
+        if args.len() > 1 {
+            return Err(ctor_not_implemented(types().picture).into());
+        }
+        return Ok(new_picture(None, false));
+    }
     let data = match &first {
         Value::String(_) => {
             let path = arg_str(ex, args.first())?.to_string_lossy();

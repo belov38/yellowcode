@@ -30,6 +30,7 @@ mod event_names;
 mod handlers;
 mod items;
 mod layout;
+mod list_settings;
 mod state;
 pub use coll::{Coll, FragmentAsk};
 pub use event::EventPlan;
@@ -39,6 +40,7 @@ pub use items::{
     PropValue, RowCell, TableCurrent, TableView, bar_shows_button, command_bar_alone, first_input,
 };
 pub use layout::FormLayout;
+pub use list_settings::{LIST_SETTINGS_FORM, ListComposer, ListSource, composer_of};
 use state::{FormState, Kind, Place};
 
 const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
@@ -2453,6 +2455,15 @@ impl<R: RandomSource> Session<R> {
         from: &FormRun,
         current: &crate::value::Ref,
     ) -> Result<Opening, SessionError> {
+        self.form_open_choice_with(from, current, &[])
+    }
+
+    pub fn form_open_choice_with(
+        &mut self,
+        from: &FormRun,
+        current: &crate::value::Ref,
+        extra: &[(String, Value)],
+    ) -> Result<Opening, SessionError> {
         let ty = current.type_name();
         let local = ty.local();
         let Some(name) = local.strip_prefix("CatalogRef.") else {
@@ -2470,7 +2481,61 @@ impl<R: RandomSource> Session<R> {
                 SessionError::Protocol(format!("no type {local} in the types of the session"))
             })?;
         let id = self.form_of_type(&type_id, 5)?;
-        let req = report::choice_query_request(&id, current)?;
+        let req = report::choice_query_request_with(&id, current, extra)?;
+        self.form_open_request(from, &req)
+    }
+
+    pub fn form_open_folder_choice(
+        &mut self,
+        from: &FormRun,
+        current: &crate::value::Ref,
+    ) -> Result<Opening, SessionError> {
+        let ty = current.type_name();
+        let local = ty.local();
+        let Some(name) = local.strip_prefix("CatalogRef.") else {
+            return Err(FormError::Refused(format!(
+                "the choice form of groups of the type {local} (not observed)"
+            ))
+            .into());
+        };
+        let body = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"{NS_WS}\" \
+             xmlns:d1p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+             xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+             xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"d1p1:{}\">{}</request>",
+            xml::escape_attr(local),
+            current.uuid()
+        );
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step(
+            "misc/hierarchyKind",
+            "POST",
+            "/e1cib/misc/hierarchyKind",
+            &h,
+            &body::zstd_compress(body.as_bytes()),
+            &[200],
+        )?;
+        let answer = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&answer);
+        let doc = Document::parse(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| SessionError::Protocol(format!("misc/hierarchyKind: {e}")))?;
+        let got = doc.root_element().text().map(str::trim).unwrap_or_default();
+        if got != "2" {
+            return Err(FormError::Refused(format!(
+                "the choice form of groups of {local} with misc/hierarchyKind {got} (not observed)"
+            ))
+            .into());
+        }
+        let types = self.session_types("the type of the choice form of groups")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        let id = self.form_of_type(&type_id, 6)?;
+        let req = report::folder_choice_query_request(&id, current)?;
         self.form_open_request(from, &req)
     }
 
@@ -3046,6 +3111,22 @@ impl<R: RandomSource> Session<R> {
             place: MethodPlace::Server,
         };
         self.call_with(run, change, &method, &[], Some(""), None, false)
+    }
+
+    pub fn form_compose_call(
+        &mut self,
+        run: &mut FormRun,
+        change: &ObjectChange,
+    ) -> Result<usize, SessionError> {
+        let params = crate::dcs::compose_params(18);
+        let method = ServerMethod {
+            name: crate::dcs::COMPOSE_RESULT.into(),
+            function: false,
+            params: params.len() as u32,
+            required: params.len() as u32,
+            place: MethodPlace::Server,
+        };
+        self.call_with(run, change, &method, &params, None, None, false)
     }
 
     #[allow(clippy::too_many_arguments)]

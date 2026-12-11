@@ -378,19 +378,247 @@ pub(crate) fn call_changes(
     form_id: &str,
     before: &BTreeSet<String>,
     after: &BTreeSet<String>,
-) -> String {
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> (String, String) {
     if before == after {
+        return Default::default();
+    }
+    let Ok(elements) = super::elements::elements(cfg, form_id) else {
+        return Default::default();
+    };
+    let mut hidden = after.clone();
+    hidden.extend(super::elements::user_hidden(cfg, form_id));
+    let titles = super::elements::field_titles(cfg, form_id);
+    let form = super::hippo::Form {
+        titles: &titles,
+        hidden: &hidden,
+        cfg,
+        id: form_id,
+        pictures,
+    };
+    let full = super::hippo::layouter(&elements, &form).ok();
+    let changes = layout_changes(
+        &elements,
+        before,
+        after,
+        &super::elements::auto_titles(cfg, form_id),
+        full.as_deref(),
+    );
+    let tri = full
+        .as_deref()
+        .map(tri_of)
+        .filter(|_| !changes.is_empty())
+        .unwrap_or_default();
+    (changes, tri)
+}
+
+pub(crate) fn tri_of(full: &str) -> String {
+    match (full.find("<tri>"), full.find("</tri>")) {
+        (Some(a), Some(b)) if a < b => full[a..b + "</tri>".len()].to_string(),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn form_tri(
+    cfg: &Configuration,
+    form_id: &str,
+    hidden: &BTreeSet<String>,
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> String {
+    static CACHE: super::descr::ConfigCache<(String, Vec<String>), std::sync::Arc<str>> =
+        super::descr::ConfigCache::new();
+    let key = (form_id.to_string(), hidden.iter().cloned().collect());
+    CACHE
+        .get_or_insert_with(cfg, key, || {
+            let Ok(elements) = super::elements::elements(cfg, form_id) else {
+                return std::sync::Arc::from("");
+            };
+            let mut hidden = hidden.clone();
+            hidden.extend(super::elements::user_hidden(cfg, form_id));
+            let titles = super::elements::field_titles(cfg, form_id);
+            let form = super::hippo::Form {
+                titles: &titles,
+                hidden: &hidden,
+                cfg,
+                id: form_id,
+                pictures,
+            };
+            let tri = super::hippo::layouter(&elements, &form)
+                .map(|f| tri_of(&f))
+                .unwrap_or_default();
+            std::sync::Arc::from(tri)
+        })
+        .to_string()
+}
+
+fn created_parent(doc: &Document, parent: &str, created: &BTreeSet<&str>) -> bool {
+    const HL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
+    doc.descendants()
+        .filter(|n| n.has_tag_name((HL, "item")) && n.attribute("name") == Some(parent))
+        .filter_map(|n| n.children().find(|c| c.has_tag_name((HL, "elem"))))
+        .filter_map(|e| e.children().find(|c| c.has_tag_name((HL, "e"))))
+        .filter_map(|e| e.attribute("formItem"))
+        .any(|f| created.contains(f))
+}
+
+pub(crate) fn client_changes(
+    cfg: &Configuration,
+    form_id: &str,
+    hidden: &BTreeSet<String>,
+    changes: &[(String, bool, bool)],
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> String {
+    const HL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let Ok(elements) = super::elements::elements(cfg, form_id) else {
+        return String::new();
+    };
+    let mut hidden = hidden.clone();
+    hidden.extend(super::elements::user_hidden(cfg, form_id));
+    let titles = super::elements::field_titles(cfg, form_id);
+    let form = super::hippo::Form {
+        titles: &titles,
+        hidden: &hidden,
+        cfg,
+        id: form_id,
+        pictures,
+    };
+    let full = super::hippo::layouter(&elements, &form).unwrap_or_default();
+    let doc = Document::parse(full.trim_start_matches('\u{feff}')).ok();
+    let mut items = String::new();
+    for (name, visible, bar) in changes {
+        let laid = doc.as_ref().and_then(|doc| {
+            doc.descendants()
+                .filter(|n| {
+                    n.has_tag_name((HL, "item"))
+                        && n.parent().is_some_and(|p| p.tag_name().name() == "hippo")
+                        && n.attribute("name") == Some(name.as_str())
+                })
+                .find_map(|n| n.children().find(|c| c.has_tag_name((HL, "elem"))))
+                .and_then(|e| e.attribute((XSI, "type")))
+                .map(str::to_string)
+        });
+        let Some(kind) = laid.or_else(|| bar.then(|| "hlfl:Command".to_string())) else {
+            continue;
+        };
+        items.push_str("<hlfl:item name=\"");
+        super::xml::escape(name, &mut items);
+        items.push_str(&format!(
+            "\"><hlfl:elem xsi:type=\"{kind}\"><hlfl:e visible=\"{visible}\"/></hlfl:elem></hlfl:item>"
+        ));
+    }
+    if items.is_empty() {
         return String::new();
     }
-    match super::elements::elements(cfg, form_id) {
-        Ok(elements) => layout_changes(
-            &elements,
-            before,
-            after,
-            &super::elements::auto_titles(cfg, form_id),
-        ),
-        Err(_) => String::new(),
+    format!("<hippo><key/><pre>{items}</pre></hippo>")
+}
+
+const POST_ATTRS: &[&str] = &["wrap", "autoChoice", "autoMark", "choice", "choiceHistory"];
+
+fn created_from(full: &str, of: &str, created: &BTreeSet<&str>) -> Vec<(String, String)> {
+    const HL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let full = full.trim_start_matches('\u{feff}');
+    let Ok(doc) = Document::parse(full) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in doc.descendants().filter(|n| {
+        n.has_tag_name((HL, "item")) && n.parent().is_some_and(|p| p.tag_name().name() == "hippo")
+    }) {
+        let Some(elem) = item.children().find(|c| c.has_tag_name((HL, "elem"))) else {
+            continue;
+        };
+        let mine = elem
+            .children()
+            .find(|c| c.has_tag_name((HL, "e")))
+            .and_then(|e| e.attribute("formItem"))
+            == Some(of);
+        let Some(name) = item.attribute("name") else {
+            continue;
+        };
+        if !mine || name.is_empty() {
+            continue;
+        }
+        let mut pre = full[item.range()].to_string();
+        let parent = item
+            .children()
+            .find(|c| c.has_tag_name((HL, "parent")))
+            .and_then(|p| p.text());
+        if let Some(parent) = parent
+            && !created_parent(&doc, parent, created)
+        {
+            let siblings: Vec<&str> = doc
+                .root_element()
+                .descendants()
+                .filter(|n| {
+                    n.has_tag_name((HL, "item"))
+                        && n.parent().is_some_and(|p| p.tag_name().name() == "hippo")
+                        && n.children()
+                            .find(|c| c.has_tag_name((HL, "parent")))
+                            .and_then(|p| p.text())
+                            == Some(parent)
+                })
+                .filter_map(|n| n.attribute("name"))
+                .collect();
+            if let Some(k) = siblings.iter().position(|x| *x == name)
+                && k + 1 < siblings.len()
+            {
+                pre = pre.replacen(
+                    " create=\"true\"",
+                    &format!(" create=\"true\" index=\"{k}\""),
+                    1,
+                );
+            }
+        }
+        let at = pre.find("<hlfl:elem").unwrap_or(0);
+        let Some(end) = pre[at..].find('>').map(|z| at + z) else {
+            continue;
+        };
+        let mut tag = pre[at..end].to_string();
+        let mut later = String::new();
+        for attr in POST_ATTRS {
+            if let Some(v) = elem.attribute(*attr) {
+                let a = format!(" {attr}=\"{v}\"");
+                if tag.contains(&a) {
+                    tag = tag.replacen(&a, "", 1);
+                    later.push_str(&a);
+                }
+            }
+        }
+        pre.replace_range(at..end, &tag);
+        let mut tooltip = String::new();
+        for c in elem
+            .children()
+            .filter(|c| c.has_tag_name((HL, "brdClr")) || c.has_tag_name((HL, "tooltip")))
+        {
+            let part = &full[c.range()];
+            pre = pre.replacen(part, "", 1);
+            tooltip.push_str(&part.replace("d5p1", "d6p1"));
+        }
+        let post = if later.is_empty() && tooltip.is_empty() {
+            String::new()
+        } else {
+            let kind = elem.attribute((XSI, "type")).unwrap_or("");
+            let mut p = String::new();
+            p.push_str("<hlfl:item name=\"");
+            super::xml::escape(name, &mut p);
+            p.push_str("\"><hlfl:elem xsi:type=\"");
+            p.push_str(kind);
+            p.push('"');
+            p.push_str(&later);
+            if tooltip.is_empty() {
+                p.push_str("/></hlfl:item>");
+            } else {
+                p.push('>');
+                p.push_str(&tooltip);
+                p.push_str("</hlfl:elem></hlfl:item>");
+            }
+            p
+        };
+        out.push((pre, post));
     }
+    out
 }
 
 pub(crate) fn layout_changes(
@@ -398,6 +626,7 @@ pub(crate) fn layout_changes(
     before: &BTreeSet<String>,
     after: &BTreeSet<String>,
     titles: &[(String, String)],
+    full: Option<&str>,
 ) -> String {
     if before == after {
         return String::new();
@@ -411,7 +640,9 @@ pub(crate) fn layout_changes(
         .iter()
         .map(|i| i.name.as_str())
         .collect();
+    let created: BTreeSet<&str> = now.difference(&was).copied().collect();
     let mut out = String::from("<hippo><key/><pre>");
+    let mut post = String::new();
     for it in &items {
         let name = it.name.as_str();
         let parent_removed = it
@@ -431,10 +662,25 @@ pub(crate) fn layout_changes(
                 "",
             );
         } else if now.contains(name) && !was.contains(name) {
-            write_item(&mut out, it, true, titles);
+            let from_full = full
+                .map(|f| created_from(f, name, &created))
+                .unwrap_or_default();
+            if from_full.is_empty() {
+                write_item(&mut out, it, true, titles);
+            }
+            for (pre, p) in from_full {
+                out.push_str(&pre);
+                post.push_str(&p);
+            }
         }
     }
-    out.push_str("</pre></hippo>");
+    out.push_str("</pre>");
+    if !post.is_empty() {
+        out.push_str("<post>");
+        out.push_str(&post);
+        out.push_str("</post>");
+    }
+    out.push_str("</hippo>");
     out
 }
 

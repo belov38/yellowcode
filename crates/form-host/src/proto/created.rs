@@ -172,6 +172,34 @@ pub(crate) fn created_id_of(
         .map(|(k, _)| created_id(base, items, k))
 }
 
+pub(crate) fn created_with_choice(
+    ex: &mut Execution,
+    form: &crate::ServerForm,
+    items: &[Item],
+    base: Option<i32>,
+) -> Result<Vec<i32>, QueryError> {
+    let Some(all) = items_of(form) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (k, (it, _)) in all.created().iter().enumerate() {
+        let Some(params @ Value::Object(_)) = it.property("ПараметрыВыбора") else {
+            continue;
+        };
+        let n = match ex
+            .call_method(&params, "Количество", &mut [], true)
+            .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?
+        {
+            Value::Number(n) => n.to_i64().unwrap_or(0),
+            _ => 0,
+        };
+        if n > 0 {
+            out.push(created_id(base, items, k));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn created_layout(
     form: &crate::ServerForm,
     from: usize,

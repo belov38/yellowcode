@@ -633,7 +633,11 @@ impl FormState {
         let doc = Document::parse(body).map_err(|e| shape(WHAT, e.to_string()))?;
         let root = doc.root_element();
         if let Some(dd) = ws_children(root, "dd").next() {
-            self.dd = Some(Dd::read(dd));
+            let mut next = Dd::read(dd);
+            if let Some(prev) = self.dd.take() {
+                next.preserve_missing_tables(prev);
+            }
+            self.dd = Some(next);
         }
         self.description_counters(root);
         let Some(pchs) = ws_children(root, "pchs").next() else {
@@ -691,7 +695,14 @@ impl FormState {
                                     && let Some((_, c)) =
                                         fields.iter_mut().find(|(g, _)| g.id == f.id)
                                 {
-                                    *c = new;
+                                    let empty_composer = (f.name.as_deref()
+                                        == Some("SettingsComposer")
+                                        || f.name_ru.as_deref() == Some("КомпоновщикНастроек"))
+                                        && matches!(&new, Cell::Raw(s) if !s.contains("userSettings"))
+                                        && matches!(&*c, Cell::Raw(old) if old.contains("userSettings"));
+                                    if !empty_composer {
+                                        *c = new;
+                                    }
                                 }
                             }
                             Some(Slot::Table(ti)) => {
@@ -757,7 +768,14 @@ impl FormState {
                             if let AttrValue::Object { fields, .. } = &mut self.attrs[place].value
                                 && let Some((_, c)) = fields.iter_mut().find(|(g, _)| g.id == f.id)
                             {
-                                *c = new;
+                                let empty_composer = (f.name.as_deref()
+                                    == Some("SettingsComposer")
+                                    || f.name_ru.as_deref() == Some("КомпоновщикНастроек"))
+                                    && matches!(&new, Cell::Raw(s) if !s.contains("userSettings"))
+                                    && matches!(&*c, Cell::Raw(old) if old.contains("userSettings"));
+                                if !empty_composer {
+                                    *c = new;
+                                }
                             }
                         }
                     }

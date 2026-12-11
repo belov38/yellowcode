@@ -78,6 +78,9 @@ fn run_body(
         Err(e) => return (JobState::Failed, Some(SentError::text(&e.to_string()))),
     };
     state.job = Some(job.record.clone());
+    if let Some(p) = &state.presence {
+        p.set_job(job.record.clone());
+    }
     app.begin_call(
         ex,
         state,

@@ -2850,7 +2850,7 @@ fn opened_live(
     )
 }
 
-type ColumnChoice = (i64, onec_client::Ref, String, Vec<(String, Value)>);
+type ColumnChoice = (i64, onec_client::Ref, Option<String>, Vec<(String, Value)>);
 
 fn column_choice_start(
     run: &FormRun,
@@ -2860,12 +2860,7 @@ fn column_choice_start(
 ) -> Result<ColumnChoice, String> {
     let item = &it.name;
     let (table, _, coll, row) = found;
-    let form = run.choice_form(item).ok_or_else(|| {
-        format!(
-            "the start of the choice of the column {item} of a table without a choice form of its own is not implemented \
-             in the replica"
-        )
-    })?;
+    let form = run.choice_form(item).map(str::to_string);
     let column = it
         .data_path
         .as_deref()
@@ -2897,14 +2892,15 @@ fn column_choice_start(
         .map(|(_, l)| l.clone())
         .unwrap_or_default();
     let mut extra = Vec::new();
-    for l in &links {
-        if l.name.starts_with("Отбор.") {
-            return Err(format!(
-                "{item}: the link {} of the choice parameters into the filter of the choice form is not implemented in \
-                 the replica",
-                l.name
-            ));
+    let mut filter = onec_client::Structure::default();
+    for (name, value) in run.choice_params(item) {
+        if let Some(field) = name.strip_prefix("Отбор.") {
+            let _ = filter.insert(field, value.clone());
+        } else {
+            extra.push((name.clone(), value.clone()));
         }
+    }
+    for l in &links {
         let path = run.path_of(&l.path).map_err(|e| e.to_string())?;
         let value = pending
             .iter()
@@ -2917,15 +2913,16 @@ fn column_choice_start(
                     l.path, l.name
                 )
             })?;
-        extra.push((l.name.clone(), value));
+        if let Some(field) = l.name.strip_prefix("Отбор.") {
+            let _ = filter.insert(field, value);
+        } else {
+            extra.push((l.name.clone(), value));
+        }
     }
-    if !links.is_empty() {
-        extra.push((
-            "Отбор".to_string(),
-            Value::Structure(onec_client::Structure::default()),
-        ));
+    if !filter.is_empty() || !links.is_empty() {
+        extra.push(("Отбор".to_string(), Value::Structure(filter)));
     }
-    Ok((it.id, current, form.to_string(), extra))
+    Ok((it.id, current, form, extra))
 }
 
 fn multiple_choice_start(
@@ -3036,12 +3033,16 @@ fn column_choice_open(
     mut live: Live,
     id: i64,
     current: &onec_client::Ref,
-    form: &str,
+    form: Option<&str>,
     extra: &[(String, Value)],
     opts: &ClientOptions,
     state: &mut ClientState,
 ) -> (Session, Live, Result<Option<ChoiceOpened>, String>) {
-    let mut run = match session.form_open_choice_form(&live.run, form, current, extra) {
+    let opened = match form {
+        Some(f) => session.form_open_choice_form(&live.run, f, current, extra),
+        None => session.form_open_choice_with(&live.run, current, extra),
+    };
+    let mut run = match opened {
         Ok(onec_client::Opening::Opened(run)) => *run,
         Ok(onec_client::Opening::Refused { text, .. }) => return (session, live, Err(text)),
         Err(e) => return (session, live, Err(e.to_string())),
@@ -3075,7 +3076,7 @@ pub(crate) fn start_choice_live(
     enum Field {
         Reference(i64, onec_client::Ref),
         DropList(i64),
-        Column(i64, onec_client::Ref, String, Vec<(String, Value)>),
+        Column(i64, onec_client::Ref, Option<String>, Vec<(String, Value)>),
         Handled(i64),
         Multiple(i64),
     }
@@ -3157,7 +3158,16 @@ pub(crate) fn start_choice_live(
     })();
     let (id, current) = match found {
         Ok(Field::Column(id, current, form, extra)) => {
-            return column_choice_open(session, live, id, &current, &form, &extra, opts, state);
+            return column_choice_open(
+                session,
+                live,
+                id,
+                &current,
+                form.as_deref(),
+                &extra,
+                opts,
+                state,
+            );
         }
         Ok(Field::Reference(id, current)) => (id, Some(current)),
         Ok(Field::Handled(id)) => (id, None),
@@ -3320,7 +3330,34 @@ pub(crate) fn start_choice_live(
             return (session, live, Err(e.to_string()));
         }
     }
-    let mut run = match session.form_open_choice(&live.run, &current) {
+    if live.run.choice_form(item).is_none()
+        && live
+            .run
+            .view()
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.is_quick_choice(item))
+    {
+        let (choice_params, _) = field_search_params(&live.run, &live.pending, item);
+        if let Err(e) = session.quick_choice_values(current.type_name(), &choice_params) {
+            return (session, live, Err(e.to_string()));
+        }
+        live.run.current_mut().item = Some(id);
+        return (session, live, Ok(None));
+    }
+    let folders = live.run.choice_form(item).is_none()
+        && live
+            .run
+            .view()
+            .layout
+            .as_ref()
+            .is_some_and(|l| l.is_folder_choice(item));
+    let opened = if folders {
+        session.form_open_folder_choice(&live.run, &current)
+    } else {
+        session.form_open_choice(&live.run, &current)
+    };
+    let mut run = match opened {
         Ok(onec_client::Opening::Opened(run)) => *run,
         Ok(onec_client::Opening::Refused { text, .. }) => return (session, live, Err(text)),
         Err(e) => return (session, live, Err(e.to_string())),
@@ -3333,6 +3370,60 @@ pub(crate) fn start_choice_live(
     };
     let (session, choice) = opened_live(session, run, &mut dialogs, opts, state);
     (session, live, Ok(Some((id, choice))))
+}
+
+pub(crate) fn quick_select_live(
+    mut session: Session,
+    mut live: Live,
+    item: &str,
+) -> (Session, Live, Result<(), String>) {
+    let info = (|| -> Result<(i64, onec_client::TypeName, String), String> {
+        let view = live.run.snapshot();
+        let it = view
+            .item_states
+            .iter()
+            .find(|i| i.name == item)
+            .ok_or_else(|| format!("no item {item}"))?;
+        let data = it
+            .data_path
+            .clone()
+            .ok_or_else(|| format!("the item {item} has no data path"))?;
+        let ty = live.run.catalog_ref_type(&data).ok_or_else(|| {
+            format!("quick_select on {item}: not a catalog reference (not implemented)")
+        })?;
+        let path = live.run.path_of(&data).map_err(|e| e.to_string())?;
+        Ok((it.id, ty, path))
+    })();
+    let (id, ty, path) = match info {
+        Ok(v) => v,
+        Err(e) => return (session, live, Err(e)),
+    };
+    let (choice_params, _) = field_search_params(&live.run, &live.pending, item);
+    if let Err(e) = session.quick_choice_values(&ty, &choice_params) {
+        return (session, live, Err(e.to_string()));
+    }
+    let head = fold_name(path.split('.').next().unwrap_or_default());
+    let of_main = live.run.attributes().iter().any(|a| {
+        a.main
+            && [
+                a.attribute.field.name.as_deref(),
+                a.attribute.field.name_ru.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|n| fold_name(n) == head)
+    });
+    let referenced = live.run.main_reference().is_some_and(|r| !r.is_empty());
+    if referenced
+        && of_main
+        && !form_locked(&live.run)
+        && !live.run.view().calls.iter().any(|c| !c.set.is_empty())
+        && let Err(e) = session.form_lock(&mut live.run)
+    {
+        return (session, live, Err(e.to_string()));
+    }
+    live.run.current_mut().item = Some(id);
+    (session, live, Ok(()))
 }
 
 pub(crate) fn create_value_live(
@@ -3474,6 +3565,50 @@ pub(crate) fn show_in_list_live(
     };
     let (session, list) = opened_live(session, run, &mut dialogs, opts, state);
     (session, live, Ok(list))
+}
+
+pub(crate) fn list_settings_live(
+    mut session: Session,
+    live: Live,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, Result<Live, String>) {
+    let lists: Vec<String> = live
+        .run
+        .attributes()
+        .iter()
+        .filter_map(|a| match &a.value {
+            onec_client::AttrValue::Other(raw) if listvalue::is_dynamic_list(raw) => {
+                Some(raw.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let [raw] = lists.as_slice() else {
+        return (
+            session,
+            live,
+            Err(format!(
+                "the settings of the list of a form with {} dynamic lists: not observed",
+                lists.len()
+            )),
+        );
+    };
+    let (mut run, source) = match session.form_open_list_settings(&live.run, raw) {
+        Ok((onec_client::Opening::Opened(run), source)) => (*run, source),
+        Ok((onec_client::Opening::Refused { text, .. }, _)) => return (session, live, Err(text)),
+        Err(e) => return (session, live, Err(e.to_string())),
+    };
+    session.form_opening_messages(&mut run);
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (mut session, settings) = opened_live(session, run, &mut dialogs, opts, state);
+    if let Err(e) = session.list_settings_fields(&source) {
+        return (session, live, Err(e.to_string()));
+    }
+    (session, live, Ok(settings))
 }
 
 pub(crate) fn write_choice_live(
@@ -3707,6 +3842,13 @@ pub(crate) fn notify_live(
     (session, run) = (s, r);
     pending = left;
     let out = outcome_refusal(&ran.outcome);
+    if out.is_none()
+        && state.kept.is_empty()
+        && run.current().item.is_none()
+        && let Some(bar) = visible_command_bar(run.items())
+    {
+        run.current_mut().item = Some(bar);
+    }
     let v = run.view_mut();
     v.clients.push(ran);
     let i = v.clients.len() - 1;
@@ -3801,9 +3943,52 @@ enum Searched {
     Left,
 }
 
+type SearchParams = (Vec<(String, Value)>, Vec<(String, Value)>);
+
+fn field_search_params(run: &FormRun, pending: &[(String, Value)], item: &str) -> SearchParams {
+    let mut choice_params = Vec::new();
+    let mut add_params = Vec::new();
+    let push = |name: &str,
+                val: Value,
+                choice_params: &mut Vec<(String, Value)>,
+                add_params: &mut Vec<(String, Value)>| {
+        if let Some(field) = name.strip_prefix("Отбор.") {
+            choice_params.push((field.to_string(), val));
+        } else {
+            add_params.push((name.to_string(), val));
+        }
+    };
+    for (name, val) in run.choice_params(item) {
+        push(name, val.clone(), &mut choice_params, &mut add_params);
+    }
+    if let Some((_, links)) = run.choice_links().iter().find(|(n, _)| n == item) {
+        for l in links {
+            let value = run
+                .path_of(&l.path)
+                .ok()
+                .and_then(|p| {
+                    pending
+                        .iter()
+                        .find(|(k, _)| *k == p)
+                        .map(|(_, v)| v.clone())
+                })
+                .or_else(|| run.value_of(&l.path));
+            let Some(val) = value else {
+                continue;
+            };
+            if matches!(&val, Value::Undefined) || matches!(&val, Value::Ref(r) if r.is_empty()) {
+                continue;
+            }
+            push(&l.name, val, &mut choice_params, &mut add_params);
+        }
+    }
+    (choice_params, add_params)
+}
+
 fn search_text(
     session: &mut Session,
     run: &FormRun,
+    pending: &[(String, Value)],
     item: &str,
     change: &FieldChange,
 ) -> Result<Option<Searched>, String> {
@@ -3817,6 +4002,7 @@ fn search_text(
     let Some(data) = it.data_path.clone() else {
         return Ok(None);
     };
+    let (choice_params, add_params) = field_search_params(run, pending, item);
     if let Some(found) = current_line(run, it) {
         let (table, _, coll, _) = found?;
         let column = data
@@ -3830,7 +4016,7 @@ fn search_text(
             return Ok(None);
         }
         let hits = session
-            .choice_by_string(&ty, it.choice_folders, text)
+            .choice_by_string_with(&ty, it.choice_folders, &choice_params, &add_params, text)
             .map_err(|e| format!("the choice data of {item}: {e}"))?;
         return Ok(Some(match hits.as_slice() {
             [one] => Searched::Taken(one.value.clone()),
@@ -3846,6 +4032,9 @@ fn search_text(
     let Some(ty) = run.catalog_ref_type(&data) else {
         return Ok(None);
     };
+    if text.is_empty() {
+        return Ok(None);
+    }
     let typed = run.typed(&onec_client::Assign {
         name: data,
         input: onec_client::Input::Text(text.clone()),
@@ -3854,7 +4043,7 @@ fn search_text(
         return Ok(None);
     }
     let hits = session
-        .choice_by_string(&ty, it.choice_folders, text)
+        .choice_by_string_with(&ty, it.choice_folders, &choice_params, &add_params, text)
         .map_err(|e| format!("the choice data of {item}: {e}"))?;
     Ok(Some(match hits.as_slice() {
         [one] => Searched::Taken(one.value.clone()),
@@ -3983,7 +4172,7 @@ pub(crate) fn change_live(
         );
     }
     let found;
-    let given = match search_text(&mut session, &run, item, change) {
+    let given = match search_text(&mut session, &run, &pending, item, change) {
         Ok(None) => Ok(change),
         Ok(Some(Searched::Taken(v))) => {
             found = FieldChange::Value(v);
@@ -4040,7 +4229,12 @@ pub(crate) fn change_live(
                     FieldChange::Text(_) | FieldChange::Value(_) | FieldChange::Toggle
                 ) && let Some(t) = run.find_item(item).and_then(|i| table_of(&run, i))
                 {
-                    run.current_mut().item = Some(t);
+                    let keep_table = matches!(change, FieldChange::Toggle | FieldChange::Value(_))
+                        || run.items().iter().any(|i| {
+                            i.tag == "field" && i.default_item && table_of(&run, i) == Some(t)
+                        });
+                    run.current_mut().table_mut(t).column = Some(item.to_string());
+                    run.current_mut().item = keep_table.then_some(t);
                 }
                 let r;
                 (session, run, pending, r) =
@@ -4081,10 +4275,27 @@ pub(crate) fn change_live(
                     Err(e),
                 );
             }
-            if matches!(change, FieldChange::Text(_) | FieldChange::Clear)
-                && let Some(next) = next_input_item(&run, id, state)
-            {
-                run.current_mut().item = next;
+            if matches!(change, FieldChange::Text(_) | FieldChange::Clear) {
+                if in_popup_group(&run, id) {
+                    run.current_mut().item = None;
+                } else if let Some(next) = next_input_item(&run, id, state) {
+                    run.current_mut().item = next;
+                    if let Some(next_id) = next
+                        && let Some(tbl) = run
+                            .item(next_id)
+                            .filter(|i| i.tag == "table" && i.auto_insert)
+                        && let Some(tpath) = tbl.data_path.clone()
+                    {
+                        let tname = tbl.name.clone();
+                        if let Some(c) = items::collection_of_path(&run, &tpath)
+                            && !run.coll_is_tree(c)
+                            && run.coll_rows(c, None).is_ok_and(|rs| rs.is_empty())
+                            && add_row(&mut run, &tname, c).is_ok()
+                        {
+                            start_edit_new(&mut run, &tname);
+                        }
+                    }
+                }
             }
             let r;
             (session, run, pending, r) =
@@ -4965,12 +5176,21 @@ pub(crate) fn row_live(
                 }
                 Ok(Some(("ПередНачаломДобавления", "BeforeAddRow")))
             } else if let Some(c) = coll {
+                let tid = run.find_item(table).map(|i| i.id);
+                if let Some(tid) = tid
+                    && run.item(tid).is_some_and(|i| i.auto_insert)
+                    && !run.coll_is_tree(c)
+                    && run.current().item != Some(tid)
+                    && run.coll_rows(c, None).is_ok_and(|rs| rs.is_empty())
+                {
+                    let _ = add_row(&mut run, table, c);
+                }
                 add_row(&mut run, table, c).map(|()| {
                     let path = run.find_item(table).and_then(|i| i.data_path.clone());
                     if path.is_some_and(|p| marks_modified(&run, &p)) {
                         run.view_mut().modified = true;
                     }
-                    start_edit(&mut run, table);
+                    start_edit_new(&mut run, table);
                     state.new_row = true;
                     Some(("ПриНачалеРедактирования", "OnStartEdit"))
                 })
@@ -4981,20 +5201,22 @@ pub(crate) fn row_live(
             }
         }
         RowAction::Expand => {
-            let row = run
+            let table_id = run
                 .find_item(table)
                 .filter(|i| i.tag == "table")
-                .map(|i| i.id)
-                .and_then(|id| run.current().table(id).and_then(|t| t.row.clone()));
+                .map(|i| i.id);
+            let row = table_id.and_then(|id| run.current().table(id).and_then(|t| t.row.clone()));
+            let group =
+                table_id.and_then(|id| run.current().table(id).and_then(|t| t.group.clone()));
             let before_expand =
                 run.view().handlers.iter().any(|h| {
                     h.item.as_deref() == Some(table) && h.event_en == Some("BeforeExpand")
                 });
-            match (tree_of(&run, table), row) {
-                (Some(_), _) if before_expand => Err(format!(
+            match (tree_of(&run, table), row, group) {
+                (Some(_), _, _) if before_expand => Err(format!(
                     "the expansion of a row of {table} with its handler of ПередРазвертыванием is not implemented in the replica"
                 )),
-                (Some(c), Some(Value::Number(n))) => match n.to_string().parse::<i64>() {
+                (Some(c), Some(Value::Number(n)), _) => match n.to_string().parse::<i64>() {
                     Ok(id) if run.coll_rows(c, Some(id)).is_ok_and(|r| !r.is_empty()) => {
                         let key = (run.instance_id().to_string(), table.to_string(), id);
                         if !state.expanded.contains(&key) {
@@ -5006,8 +5228,21 @@ pub(crate) fn row_live(
                         "the expansion of a row of {table} without nested rows is not implemented in the replica"
                     )),
                 },
-                (Some(_), _) => Err(format!("the table {table} has no current row")),
-                (None, _) => Err(format!(
+                (Some(_), _, _) => Err(format!("the table {table} has no current row")),
+                (None, _, Some(g))
+                    if !before_expand
+                        && let Some(tid) = table_id
+                        && run.list_rows(tid).is_some() =>
+                {
+                    match session.form_list_expand_group(&mut run, tid, &g) {
+                        Ok(()) => {
+                            run.current_mut().item = Some(tid);
+                            Ok(None)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                (None, _, _) => Err(format!(
                     "the expansion of a row of {table} (no value tree of the form data) is not implemented in the replica"
                 )),
             }
@@ -5076,11 +5311,14 @@ pub(crate) fn row_live(
             }
         }
         RowAction::StartEdit | RowAction::EndEdit => {
-            let row = run
+            let table_id = run
                 .find_item(table)
                 .filter(|i| i.tag == "table")
-                .map(|i| i.id)
-                .and_then(|id| run.current().table(id).and_then(|t| t.row.clone()));
+                .map(|i| i.id);
+            if let Some(tid) = table_id {
+                run.current_mut().item = Some(tid);
+            }
+            let row = table_id.and_then(|id| run.current().table(id).and_then(|t| t.row.clone()));
             let before_end =
                 run.view().handlers.iter().any(|h| {
                     h.item.as_deref() == Some(table) && h.event_en == Some("BeforeEditEnd")
@@ -5354,15 +5592,91 @@ fn list_select(
 ) -> Result<(), String> {
     session.form_items(run).map_err(|e| e.to_string())?;
     let id = list_table(run, table).ok_or_else(|| format!("{table}: no dynamic list"))?;
-    let rows = run.list_rows(id).unwrap_or_default();
+    if matches!(action, RowAction::Activate(_)) && !run.list_at_start(id) {
+        session
+            .form_list_first(run, id)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut rows = run.list_rows(id).unwrap_or_default();
+    let activate_row = |session: &mut Session,
+                        run: &mut FormRun,
+                        row: &onec_client::formcall::ListRow|
+     -> Result<(), String> {
+        if let Some(record) = row.key.is_none().then(|| row.record.clone()).flatten() {
+            let t = run.current_mut().table_mut(id);
+            t.row = None;
+            t.selected = Vec::new();
+            t.record = Some(record);
+            t.group = None;
+            run.current_mut().item = Some(id);
+            return Ok(());
+        }
+        if let Some(group) = row.key.is_none().then(|| row.group.clone()).flatten() {
+            let t = run.current_mut().table_mut(id);
+            t.row = None;
+            t.selected = Vec::new();
+            t.record = None;
+            t.group = Some(group);
+            run.current_mut().item = Some(id);
+            return Ok(());
+        }
+        if matches!(row.key, Some(Value::Undefined)) {
+            let t = run.current_mut().table_mut(id);
+            t.row = Some(Value::Undefined);
+            t.selected = Vec::new();
+            t.record = None;
+            t.group = None;
+            run.current_mut().item = Some(id);
+            return Ok(());
+        }
+        let key = match row.key.as_ref() {
+            Some(Value::Ref(r)) => r.clone(),
+            other => {
+                return Err(format!(
+                    "{table}: a row of the list without a reference ({other:?})"
+                ));
+            }
+        };
+        run.current_mut().table_mut(id).group = None;
+        items::apply_selection(
+            session,
+            run,
+            &[Selection {
+                table: table.to_string(),
+                current: true,
+                rows: vec![SelectedRow::Ref(key)],
+            }],
+        )
+        .map_err(|e| e.to_string())?;
+        run.current_mut().item = Some(id);
+        Ok(())
+    };
     let at = match action {
-        RowAction::Activate(n) => (*n < rows.len()).then_some(*n).ok_or_else(|| {
-            format!(
-                "{table}: no row {} in the first portion of the list ({} rows)",
-                n + 1,
-                rows.len()
-            )
-        })?,
+        RowAction::Activate(n) => {
+            const MAX_PAGES: usize = 25;
+            for _ in 0..MAX_PAGES {
+                if *n < rows.len() {
+                    break;
+                }
+                match session.form_list_more(run, id) {
+                    Ok(true) => rows = run.list_rows(id).unwrap_or_default(),
+                    Ok(false) => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            if *n < rows.len() {
+                *n
+            } else {
+                if let Some(last) = rows.last() {
+                    let _ = activate_row(session, run, last);
+                }
+                return Err(format!(
+                    "{table}: no row {} in the list ({} rows)",
+                    n + 1,
+                    rows.len()
+                ));
+            }
+        }
         RowAction::Find(want) => {
             if run
                 .items()
@@ -5390,77 +5704,72 @@ fn list_select(
                     .ok_or_else(|| format!("{table}: no column titled {title}"))?;
                 fields.push((field, pattern));
             }
+            const MAX_PAGES: usize = 25;
             let mut found = None;
-            for (k, r) in rows.iter().enumerate() {
-                let mut all = true;
-                for (field, pattern) in &fields {
-                    let Some((_, _, v)) = r
-                        .cells
-                        .iter()
-                        .find(|(ru, en, _)| same(ru, field) || same(en, field))
-                    else {
-                        return Err(format!("{table}: no field {field} in the rows of the list"));
-                    };
-                    let text = match v {
-                        Some(v) => list_cell_text(run, v).ok_or_else(|| {
-                            format!(
-                                "{table}: the text of the field {field} is not made by the replica"
-                            )
-                        })?,
-                        None => {
+            let mut checked = 0usize;
+            for _ in 0..=MAX_PAGES {
+                for (k, r) in rows.iter().enumerate().skip(checked) {
+                    let mut all = true;
+                    for (field, pattern) in &fields {
+                        let Some((_, _, v)) = r
+                            .cells
+                            .iter()
+                            .find(|(ru, en, _)| same(ru, field) || same(en, field))
+                        else {
                             return Err(format!(
-                                "{table}: the field {field} is not read by the replica"
+                                "{table}: no field {field} in the rows of the list"
                             ));
+                        };
+                        let text = match v {
+                            Some(v) => list_cell_text(run, v).ok_or_else(|| {
+                                format!(
+                                    "{table}: the text of the field {field} is not made by the replica"
+                                )
+                            })?,
+                            None => {
+                                return Err(format!(
+                                    "{table}: the field {field} is not read by the replica"
+                                ));
+                            }
+                        };
+                        if !text_matches(pattern, &text) {
+                            all = false;
+                            break;
                         }
-                    };
-                    if !text_matches(pattern, &text) {
-                        all = false;
+                    }
+                    if all {
+                        found = Some(k);
                         break;
                     }
                 }
-                if all {
-                    found = Some(k);
+                if found.is_some() {
                     break;
                 }
+                checked = rows.len();
+                match session.form_list_more(run, id) {
+                    Ok(true) => rows = run.list_rows(id).unwrap_or_default(),
+                    Ok(false) => break,
+                    Err(e) => return Err(e.to_string()),
+                }
             }
-            found.ok_or_else(|| {
-                format!("{table}: no row of the first portion of the list with these texts")
-            })?
+            match found {
+                Some(k) => k,
+                None => {
+                    if let Some(last) = rows.last() {
+                        let _ = activate_row(session, run, last);
+                    }
+                    return Err(format!(
+                        "{table}: no row of the first portion of the list with these texts"
+                    ));
+                }
+            }
         }
         _ => return Err(format!("{table}: not a choice of a row")),
     };
-    if let Some(record) = rows
+    let row = rows
         .get(at)
-        .filter(|r| r.key.is_none())
-        .and_then(|r| r.record.clone())
-    {
-        let t = run.current_mut().table_mut(id);
-        t.row = None;
-        t.selected = Vec::new();
-        t.record = Some(record);
-        run.current_mut().item = Some(id);
-        return Ok(());
-    }
-    let key = match rows.get(at).and_then(|r| r.key.as_ref()) {
-        Some(Value::Ref(r)) => r.clone(),
-        other => {
-            return Err(format!(
-                "{table}: a row of the list without a reference ({other:?})"
-            ));
-        }
-    };
-    items::apply_selection(
-        session,
-        run,
-        &[Selection {
-            table: table.to_string(),
-            current: true,
-            rows: vec![SelectedRow::Ref(key)],
-        }],
-    )
-    .map_err(|e| e.to_string())?;
-    run.current_mut().item = Some(id);
-    Ok(())
+        .ok_or_else(|| format!("{table}: row {} disappeared", at + 1))?;
+    activate_row(session, run, row)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5548,6 +5857,12 @@ pub(crate) fn list_choose_live(
                         }],
                     )
                     .map_err(|e| e.to_string())?;
+                } else {
+                    let t = run.current_mut().table_mut(id);
+                    t.row = None;
+                    t.selected.clear();
+                    t.record = None;
+                    t.group = None;
                 }
                 run.current_mut().item = Some(id);
                 *out = Some(ListChosen::Done);
@@ -5822,6 +6137,7 @@ struct PageChange {
     group_name: String,
     page_name: String,
     first: Option<i64>,
+    move_focus: bool,
 }
 
 impl PageChange {
@@ -5831,7 +6147,9 @@ impl PageChange {
             Some(e) => e.1 = self.page_name.clone(),
             None => cur.pages.push((self.group, self.page_name.clone())),
         }
-        if let Some(first) = self.first {
+        if self.move_focus
+            && let Some(first) = self.first
+        {
             cur.item = Some(first);
         }
     }
@@ -5895,11 +6213,26 @@ fn page_change(run: &FormRun, page: &str) -> Result<Option<PageChange>, String> 
     if shown.as_deref() == Some(it.name.as_str()) {
         return Ok(None);
     }
+    let move_focus = match run.current().item {
+        None => true,
+        Some(mut cur_id) => {
+            let mut inside = cur_id == group.id;
+            while !inside {
+                match run.item(cur_id).and_then(|i| i.parent) {
+                    Some(p) if p == group.id => inside = true,
+                    Some(p) => cur_id = p,
+                    None => break,
+                }
+            }
+            inside
+        }
+    };
     Ok(Some(PageChange {
         group: group.id,
         group_name: group.name.clone(),
         page_name: it.name.clone(),
         first: first_input_in(run, it.id),
+        move_focus,
     }))
 }
 
@@ -5936,6 +6269,20 @@ fn takes_input_on_page(tag: &str, kind: Option<&str>) -> bool {
     }
 }
 
+fn in_popup_group(run: &FormRun, id: i64) -> bool {
+    let mut up = run.item(id).and_then(|i| i.parent);
+    while let Some(p) = up {
+        let Some(item) = run.item(p) else {
+            break;
+        };
+        if item.behavior.as_deref() == Some("PopUp") {
+            return true;
+        }
+        up = item.parent;
+    }
+    false
+}
+
 fn next_input_item(run: &FormRun, id: i64, state: &ClientState) -> Option<Option<i64>> {
     let view = run.snapshot();
     let at = view.item_states.iter().position(|i| i.id == id)?;
@@ -5946,6 +6293,7 @@ fn next_input_item(run: &FormRun, id: i64, state: &ClientState) -> Option<Option
         .unwrap_or_default();
     let takes = |i: &&onec_client::FormItem| {
         !i.predefined
+            && !i.skip_on_input
             && match i.tag.as_str() {
                 "field" => i.kind.as_deref() != Some("LabelField"),
                 "table" => true,
@@ -5965,11 +6313,16 @@ fn next_input_item(run: &FormRun, id: i64, state: &ClientState) -> Option<Option
     Some(view.item_states.iter().find(takes).map(|i| i.id))
 }
 
-fn command_bar_has_visible_button(items: &[onec_client::FormItem]) -> bool {
+fn visible_command_bar(items: &[onec_client::FormItem]) -> Option<i64> {
     items
         .iter()
         .find(|i| i.tag == "autoCommandBar" && i.parent.is_none() && !i.placed_nowhere)
-        .is_some_and(|bar| onec_client::bar_shows_button(items, bar))
+        .filter(|bar| onec_client::bar_shows_button(items, bar))
+        .map(|bar| bar.id)
+}
+
+fn command_bar_has_visible_button(items: &[onec_client::FormItem]) -> bool {
+    visible_command_bar(items).is_some()
 }
 
 fn marks_modified(run: &FormRun, path: &str) -> bool {
@@ -6008,6 +6361,14 @@ fn edit_of(run: &FormRun, item: &str) -> Option<(String, usize)> {
 }
 
 fn start_edit(run: &mut FormRun, table: &str) {
+    start_edit_kind(run, table, false);
+}
+
+fn start_edit_new(run: &mut FormRun, table: &str) {
+    start_edit_kind(run, table, true);
+}
+
+fn start_edit_kind(run: &mut FormRun, table: &str, new_row: bool) {
     let Some(t) = run
         .find_item(table)
         .filter(|i| i.tag == "table")
@@ -6027,6 +6388,15 @@ fn start_edit(run: &mut FormRun, table: &str) {
         .and_then(|c| c.column.clone())
         .and_then(|c| columns.iter().find(|(n, _, _)| *n == c))
         .or_else(|| columns.iter().find(|(_, _, d)| *d))
+        .or_else(|| {
+            if new_row {
+                columns
+                    .iter()
+                    .find(|(_, k, _)| k.as_deref() == Some("InputField"))
+            } else {
+                None
+            }
+        })
         .or_else(|| columns.first());
     let Some((column, kind, _)) = current.cloned() else {
         return;
@@ -6227,8 +6597,8 @@ fn field_target(
         });
     }
     if let FieldChange::Text(t) = change
-        && run.number_field(&data)
-        && no_digits(t)
+        && ((run.number_field(&data) && no_digits(t))
+            || (t.is_empty() && run.catalog_ref_type(&data).is_some()))
     {
         return Ok(Target::Untaken(it.id, false));
     }
@@ -6433,6 +6803,11 @@ pub(crate) fn write_live(
                     if !write_refused(o) {
                         modified = false;
                         run.view_mut().modified = false;
+                        if run.current().item.is_none()
+                            && let Some(bar) = visible_command_bar(run.items())
+                        {
+                            run.current_mut().item = Some(bar);
+                        }
                     } else if let Some(id) = checked_field(&run, at) {
                         run.current_mut().item = Some(id);
                     }
@@ -6663,6 +7038,81 @@ pub(crate) fn post_list_live(
             .form_list_refresh(&mut live.run, table, &current)
             .map_err(|e| e.to_string()),
         Ok(Err(text)) => Err(text),
+        Err(e) => Err(e.to_string()),
+    };
+    (session, live, result)
+}
+
+pub(crate) fn mark_list_now_live(
+    mut session: Session,
+    live: Live,
+    table: &str,
+    out: &mut Option<(onec_client::Ref, bool, String)>,
+) -> (Session, Live, Result<(), String>) {
+    let Some(tid) = list_table(&live.run, table) else {
+        return (session, live, Err(format!("{table}: no dynamic list")));
+    };
+    let Some(onec_client::Value::Ref(r)) =
+        live.run.current().table(tid).and_then(|c| c.row.clone())
+    else {
+        return (
+            session,
+            live,
+            Err(format!("{table}: the list has no current reference row")),
+        );
+    };
+    let result = session
+        .deletion_mark(&r)
+        .and_then(|m| Ok((m, session.presentations(std::slice::from_ref(&r))?)))
+        .map_err(|e| e.to_string())
+        .and_then(|(m, p)| match p.get(&r) {
+            Some(onec_client::refs::Presentation::Valid(t)) => {
+                *out = Some((r, m, t.clone()));
+                Ok(())
+            }
+            other => Err(format!("no presentation of the row of {table}: {other:?}")),
+        });
+    (session, live, result)
+}
+
+pub(crate) fn set_list_mark_live(
+    mut session: Session,
+    mut live: Live,
+    table: &str,
+    r: &onec_client::Ref,
+    new: bool,
+) -> (Session, Live, Result<(), String>) {
+    let Some(tid) = list_table(&live.run, table) else {
+        return (session, live, Err(format!("{table}: no dynamic list")));
+    };
+    let result = match session.set_deletion_mark(r, new) {
+        Ok(Ok(_link)) => session
+            .form_list_refresh(&mut live.run, tid, r)
+            .map_err(|e| e.to_string()),
+        Ok(Err(text)) => Err(text),
+        Err(e) => Err(e.to_string()),
+    };
+    (session, live, result)
+}
+
+pub(crate) fn compose_report_live(
+    mut session: Session,
+    mut live: Live,
+) -> (Session, Live, Result<(), String>) {
+    let change = with_pending(&live.run, &live.pending, &ObjectChange::default());
+    let result = match checks_unsent(&live.pending)
+        .and_then(|()| session.form_compose_call(&mut live.run, &change))
+    {
+        Ok(at) => {
+            live.pending.clear();
+            live.run.view_mut().runs.push(Ran::Call(at));
+            match live.run.view().calls.get(at).map(|c| &c.outcome) {
+                Some(CallOutcome::Done { .. }) => Ok(()),
+                Some(CallOutcome::Failed { text, .. }) => Err(text.clone()),
+                Some(CallOutcome::Unknown(t)) => Err(t.clone()),
+                None => Err("the call is not recorded".into()),
+            }
+        }
         Err(e) => Err(e.to_string()),
     };
     (session, live, result)

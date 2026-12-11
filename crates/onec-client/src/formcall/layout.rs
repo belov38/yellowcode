@@ -11,6 +11,8 @@ const NS_HIPPO: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
 pub struct FormLayout {
     parents: BTreeMap<String, Option<String>>,
     pub titles: BTreeMap<String, String>,
+    pub quick_choice: BTreeSet<String>,
+    pub folder_choice: BTreeSet<String>,
 }
 
 fn form_item(name: &str) -> &str {
@@ -33,6 +35,14 @@ impl FormLayout {
 
     pub fn shows(&self, name: &str) -> bool {
         self.parents.keys().any(|n| form_item(n) == name)
+    }
+
+    pub fn is_quick_choice(&self, name: &str) -> bool {
+        self.quick_choice.contains(name)
+    }
+
+    pub fn is_folder_choice(&self, name: &str) -> bool {
+        self.folder_choice.contains(name)
     }
 
     pub fn items(&self) -> BTreeSet<&str> {
@@ -87,6 +97,33 @@ impl FormLayout {
                 let known = self.parents.get(name).cloned().flatten();
                 self.parents.insert(name.to_string(), given.or(known));
             }
+            if let Some(elem) = item.children().find(|n| {
+                n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "elem"
+            }) {
+                let is_textbox = elem
+                    .attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with("TextBox"));
+                if is_textbox {
+                    match elem.attribute("quickChoice") {
+                        Some("true") => {
+                            self.quick_choice.insert(form_item(name).to_string());
+                        }
+                        Some("false") => {
+                            self.quick_choice.remove(form_item(name));
+                        }
+                        _ => {}
+                    }
+                    match elem.attribute("choice") {
+                        Some("Folders") => {
+                            self.folder_choice.insert(form_item(name).to_string());
+                        }
+                        Some(_) => {
+                            self.folder_choice.remove(form_item(name));
+                        }
+                        None => {}
+                    }
+                }
+            }
             for e in item
                 .descendants()
                 .filter(|n| n.tag_name().namespace() == Some(NS_HIPPO))
@@ -118,6 +155,10 @@ impl FormLayout {
             gone.extend(more);
         }
         self.parents.retain(|n, _| !gone.contains(n));
+        for g in &gone {
+            self.quick_choice.remove(form_item(g));
+            self.folder_choice.remove(form_item(g));
+        }
     }
 }
 

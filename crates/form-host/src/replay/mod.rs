@@ -63,10 +63,15 @@ impl Window {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Platform {
     Reread,
     Mark(bool),
+    ListMark {
+        table: String,
+        reference: onec_client::Ref,
+        new: bool,
+    },
 }
 
 struct Side<'a> {
@@ -89,6 +94,10 @@ struct Side<'a> {
     held: Option<(usize, usize)>,
     held_caption: Option<(usize, String)>,
     row_ids: bool,
+    cmi_sections: Option<Vec<onec_client::metadata::MdSection>>,
+    active_section: Option<String>,
+    section_menu_open: bool,
+    cmi_form_ids: std::collections::HashMap<usize, String>,
 }
 
 pub fn replay(r: &Replica, s: &Scenario) -> Vec<J> {
@@ -568,6 +577,10 @@ impl<'a> Side<'a> {
             get_file_shown: false,
             pick_kept: None,
             row_ids: false,
+            cmi_sections: None,
+            active_section: None,
+            section_menu_open: false,
+            cmi_form_ids: std::collections::HashMap::new(),
         };
         let mut session = onec_client::Session::new(wire);
         let logged = session.login_plain(&onec_client::session::login_query(
@@ -743,6 +756,11 @@ impl<'a> Side<'a> {
         let question = opened.first().is_some_and(Window::modal_dialog);
         let under_error = opened.first().is_some_and(|w| w.error.is_some());
         let choosing = self.blind.is_some() || choosing_element(opened.first());
+        if self.section_menu_open {
+            for w in &mut windows {
+                block_forms(w);
+            }
+        }
         if question || opened.first().is_some_and(|w| w.blocks_all) {
             for w in windows.iter_mut().skip(1) {
                 block_forms(w);
@@ -775,7 +793,7 @@ impl<'a> Side<'a> {
         windows.push(self.window_json(&main, &mut messages));
         if !self.home.forms.is_empty() {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
-            if question || under_error || home_locked || choosing {
+            if question || under_error || home_locked || choosing || self.section_menu_open {
                 block_forms(&mut home);
             }
             windows.push(home);
@@ -808,7 +826,19 @@ impl<'a> Side<'a> {
     }
 
     fn blocked(&self) -> bool {
-        self.under_error() || self.under_question()
+        self.under_error() || self.under_question() || self.section_menu_open
+    }
+
+    fn window_locked(&self, at: usize) -> bool {
+        let (locked, _) = window_locks(
+            &self
+                .opened
+                .iter()
+                .map(|w| (w.live, w.modal, w.lock_owner, w.opener))
+                .collect::<Vec<_>>(),
+            |k| self.forms.as_ref().map_or(FormOwner::Other, |f| f.owner(k)),
+        );
+        locked.contains(&at)
     }
 
     fn under_error(&self) -> bool {
@@ -1081,6 +1111,24 @@ impl<'a> Side<'a> {
         if let Some(k) = self.blind {
             return Err(self.blind_failure(k));
         }
+        if let Ok(at) = self.window_of(a)
+            && self.opened[at].name == observe::LIST_SETTINGS_NAME
+            && (a.form.is_some() || a.item.is_some())
+            && !matches!(a.kind.as_str(), "close" | "close_all")
+        {
+            if a.kind == "click" && a.item.as_deref() == Some("ФормаОтменитьРедактирование")
+            {
+                if self.under_question() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                let answers = std::mem::take(&mut self.answers);
+                return self.user_close(at, answers, false).map(|_| ());
+            }
+            return Err(format!(
+                "the action {} in the settings form of a dynamic list is not implemented in the replica",
+                a.kind
+            ));
+        }
         match a.kind.as_str() {
             "open" => {
                 let target = match (a.link.as_deref(), a.form.as_deref()) {
@@ -1111,6 +1159,20 @@ impl<'a> Side<'a> {
                     .forms
                     .as_mut()
                     .ok_or("the session of the client did not start")?;
+                if !self.opened[at].under.is_empty()
+                    && (title.eq_ignore_ascii_case("Main") || title.to_lowercase() == "основное")
+                {
+                    let main_k = self.opened[at].under.remove(0);
+                    forms.close(k);
+                    for u in self.opened[at].under.drain(..).rev() {
+                        forms.close(u);
+                    }
+                    let shown = self.live_window(main_k);
+                    let w = &mut self.opened[at];
+                    w.live = Some(main_k);
+                    w.name = shown.name;
+                    return Ok(());
+                }
                 let o = forms.nav(k, &title)?;
                 let shown = self.live_window(o.index);
                 let w = &mut self.opened[at];
@@ -1168,6 +1230,7 @@ impl<'a> Side<'a> {
                 self.adopt_windows()?;
                 r
             }
+            "section" => self.section(a),
             "close" => {
                 if self.under_question() {
                     return Err("the form is blocked by a modal window".into());
@@ -1225,6 +1288,12 @@ impl<'a> Side<'a> {
                 Ok(())
             }
             "close_all" => {
+                if self.section_menu_open && !self.opened.is_empty() {
+                    return Err(
+                        "Недоступный пользователю элемент управления не может выполнять интерактивные действия."
+                            .into(),
+                    );
+                }
                 if let Some(w) = self.opened.first().filter(|w| w.question) {
                     no_such_button(w, answers_of(a).first())?;
                 }
@@ -1256,7 +1325,7 @@ impl<'a> Side<'a> {
                         }
                     }
                 }
-                if at == 0 {
+                if self.opened.is_empty() {
                     Ok(())
                 } else {
                     Err(format!("windows left after {max}"))
@@ -1291,6 +1360,9 @@ impl<'a> Side<'a> {
             }
             "table_copy" | "table_add" => self.table_row(a),
             "table_delete" => self.table_delete(a),
+            "table_mark" => self.table_mark(a),
+            "table_rows" => self.table_rows(a),
+            "list_menus" => self.list_menus(a),
             "html_click" => self.html_click(a),
             "calendar_next" => self.calendar_field(a),
             "start_choice" if self.under_error() => self.start_choice_under_error(a),
@@ -1302,7 +1374,12 @@ impl<'a> Side<'a> {
         }
     }
 
-    fn copy_record(&mut self, record: &onec_client::dlist::RecordKey) -> Result<(), String> {
+    fn copy_record(
+        &mut self,
+        owner: usize,
+        record: &onec_client::dlist::RecordKey,
+        copy: bool,
+    ) -> Result<(), String> {
         let cfg = &self.r.app.model().config;
         let refused = || {
             format!(
@@ -1331,16 +1408,31 @@ impl<'a> Side<'a> {
                 .is_some_and(|t| t.types.len() > 1);
             parts.push((xdto, p.value.clone(), typed));
         }
-        let key = onec_client::record::record_key_prm("ЗначениеКопирования", name, &parts)
-            .map_err(|e| e.to_string())?;
-        let fill = "<prm><name>ЗначенияЗаполнения</name><val xsi:type=\"v8:Structure\"/></prm>"
-            .to_string();
+        let prm = if copy {
+            "ЗначениеКопирования"
+        } else {
+            "Ключ"
+        };
+        let key =
+            onec_client::record::record_key_prm(prm, name, &parts).map_err(|e| e.to_string())?;
+        let mut params = vec![key];
+        if copy {
+            params.push(
+                "<prm><name>ЗначенияЗаполнения</name><val xsi:type=\"v8:Structure\"/></prm>"
+                    .to_string(),
+            );
+        }
         let target = onec_client::FormTarget::Form(format!("urn:form:md:3:{}", reg.id));
         self.forms
             .as_mut()
             .ok_or("the session of the client did not start")?
-            .set_next_form_params(vec![key, fill]);
+            .set_next_form_params(params);
         let w = self.open_target(target, &[])?;
+        if let Some(new) = w.live
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_owner(new, FormOwner::Form(owner));
+        }
         self.opened.insert(0, w);
         if let Some(e) = self.pending_error.take() {
             self.opened.insert(0, e);
@@ -1490,6 +1582,11 @@ impl<'a> Side<'a> {
         match act {
             Platform::Reread => forms.reread(k),
             Platform::Mark(new) => forms.set_deletion_mark(k, new),
+            Platform::ListMark {
+                table,
+                reference,
+                new,
+            } => forms.set_list_mark(k, &table, &reference, new),
         }
     }
 
@@ -1526,6 +1623,9 @@ impl<'a> Side<'a> {
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err("the form is blocked by a modal window".into());
+        }
         let item = a.item.as_deref().ok_or("start_choice without item")?;
         let k = self.opened[at]
             .live
@@ -1621,6 +1721,9 @@ impl<'a> Side<'a> {
             self.in_disabled_group(a)?;
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err("the form is blocked by a modal window".into());
+        }
         let item = a.item.as_deref().ok_or("click without item")?;
         let (k, name) = {
             let w = &self.opened[at];
@@ -1652,6 +1755,16 @@ impl<'a> Side<'a> {
                 })
                 .filter_map(|i| i.get("name").and_then(J::as_str).map(String::from))
                 .collect();
+            if by_title.len() > 1 {
+                let non_ctx: Vec<String> = by_title
+                    .iter()
+                    .filter(|n| !n.contains("КонтекстноеМеню"))
+                    .cloned()
+                    .collect();
+                if non_ctx.len() == 1 {
+                    by_title = non_ctx;
+                }
+            }
             if by_title.len() == 1 {
                 item_owned = by_title.pop().unwrap_or_default();
                 let it = view
@@ -1672,10 +1785,10 @@ impl<'a> Side<'a> {
             return Err(format!("the item {item} is not available"));
         }
         forms.button_clicked(k, item);
-        let spec = crate::FormSpec::of(&self.r.app, &name).map_err(|e| e.to_string())?;
+        let spec = crate::FormSpec::of(&self.r.app, &name).ok();
         let command = spec
-            .desc
-            .find(item)
+            .as_ref()
+            .and_then(|s| s.desc.find(item))
             .and_then(|i| i.props.command_name.clone())
             .or_else(|| observe::auto_command(item))
             .or_else(|| added_form_command(&self.r.app.model().config, &name, item));
@@ -1802,6 +1915,9 @@ impl<'a> Side<'a> {
             return match c {
                 "MoveUp" => forms.row(k, field, RowAction::MoveUp),
                 "MoveDown" => forms.row(k, field, RowAction::MoveDown),
+                "LevelUp" | "Tree" | "List" | "HierarchicalList" => {
+                    forms.list_view_command(k, field, c)
+                }
                 _ => forms.planner_command(k, field, c),
             };
         }
@@ -1830,11 +1946,22 @@ impl<'a> Side<'a> {
             }
             Some("Copy") => self.copy(k, &name),
             Some(c @ ("Post" | "PostAndClose" | "UndoPosting")) => {
-                let is_list = spec
-                    .desc
-                    .attributes
-                    .iter()
-                    .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:DynamicList"));
+                let is_list = spec.as_ref().is_some_and(|s| {
+                    s.desc
+                        .attributes
+                        .iter()
+                        .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
+                }) || forms.view(k).is_some_and(|v| {
+                    v.attributes.iter().any(|a| {
+                        a.main
+                            && a.attribute
+                                .field
+                                .ty
+                                .ids
+                                .iter()
+                                .any(|t| t.ends_with("DynamicList"))
+                    })
+                });
                 if is_list && c != "PostAndClose" {
                     return forms.post_list_document(k, c == "Post");
                 }
@@ -1900,10 +2027,414 @@ impl<'a> Side<'a> {
                 self.platform = Some((k, Platform::Reread));
                 Ok(())
             }
+            Some("Generate") => {
+                let calls_before = forms.view(k).map_or(0, |v| v.calls.len());
+                let r = forms.compose_report(k);
+                let raised = match (&r, forms.view(k)) {
+                    (Err(_), Some(v)) => v.calls.get(calls_before..).and_then(|cs| {
+                        cs.iter().rev().find_map(|c| match &c.outcome {
+                            onec_client::CallOutcome::Failed { text, causes, .. } => {
+                                Some((text.clone(), causes.first().cloned()))
+                            }
+                            _ => None,
+                        })
+                    }),
+                    _ => None,
+                };
+                if let Some((text, cause)) = raised {
+                    let w = self.error_window(&text, cause.as_deref());
+                    let mut w = self.error_displayed(w)?;
+                    if place_of(&text).is_none() && text.starts_with("-35:") {
+                        w.error = None;
+                    }
+                    w.blocks_all = true;
+                    self.opened.insert(0, w);
+                    return Ok(());
+                }
+                r
+            }
+            Some(c @ ("Create" | "CreateFolder")) => {
+                let table = forms
+                    .main_list_table(k)
+                    .unwrap_or_else(|| "Список".to_string());
+                if self.open_new_list_object(at, &table, c == "CreateFolder")? {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "the command {command} on {name} is not implemented in the replica"
+                    ))
+                }
+            }
             _ => Err(format!(
                 "the command {command} is not implemented in the replica"
             )),
         }
+    }
+
+    fn open_new_list_object(
+        &mut self,
+        at: usize,
+        table: &str,
+        is_group: bool,
+    ) -> Result<bool, String> {
+        let Some(list_k) = self.opened[at].live else {
+            return Ok(false);
+        };
+        if !self
+            .forms
+            .as_ref()
+            .is_some_and(|f| f.is_list_table(list_k, table))
+        {
+            return Ok(false);
+        }
+        let cfg = &self.r.app.model().config;
+        let form_name = self.opened[at].name.clone();
+        let target = if let Some((object, kind, handled)) = list_new_object(cfg, &form_name, table)
+        {
+            if handled && !is_group {
+                return Ok(false);
+            }
+            Some((object, kind))
+        } else {
+            form_name.split_once('.').and_then(|(word, rest)| {
+                let kind = appobj::model::ObjKind::from_word(word)?.md_kind();
+                let obj_name = rest.split('.').next()?;
+                let obj = cfg
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == kind && o.name == obj_name)?;
+                Some((obj.id.to_string(), obj.kind))
+            })
+        };
+        let Some((object, kind)) = target else {
+            return Ok(false);
+        };
+        if !matches!(kind, md_model::MdKind::Catalog | md_model::MdKind::Document) {
+            return Err(format!(
+                "the addition of a row to the dynamic list {table} of a {kind:?} is not implemented in the replica"
+            ));
+        }
+        let empty = || onec_client::Value::Structure(onec_client::Structure::new());
+        let mut fill = onec_client::Structure::new();
+        if kind == md_model::MdKind::Catalog
+            && let Some(list_k) = self.opened[at].live
+            && let Some(parent) = self
+                .forms
+                .as_ref()
+                .and_then(|f| f.list_parent(list_k, table))
+        {
+            let _ = fill.insert("Родитель", onec_client::Value::Ref(parent));
+        }
+        let mut params = Vec::new();
+        if !is_group {
+            params.push(("ДополнительныеПараметры".to_string(), empty()));
+        }
+        params.push((
+            "ЗначенияЗаполнения".to_string(),
+            onec_client::Value::Structure(fill),
+        ));
+        params.push(("ПараметрыВыбора".to_string(), empty()));
+        if kind == md_model::MdKind::Catalog {
+            params.push(("ЭтоГруппа".to_string(), onec_client::Value::Bool(is_group)));
+        }
+        let md_kind = if is_group { 1 } else { 0 };
+        let w = self.open_target(
+            onec_client::FormTarget::Form(format!("urn:form:md:{md_kind}:{object}")),
+            &params,
+        )?;
+        if let (Some(list), Some(new)) = (self.opened[at].live, w.live)
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_owner(new, FormOwner::Form(list));
+        }
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(true)
+    }
+
+    fn section(&mut self, a: &Action) -> Result<(), String> {
+        if self.under_error() || self.under_question() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let title = a.command.as_deref().ok_or("section without command")?;
+        if self.cmi_sections.is_none() {
+            let forms = self
+                .forms
+                .as_mut()
+                .ok_or("the session of the client did not start")?;
+            let sections = forms.load_cmi()?;
+            self.cmi_sections = Some(sections);
+        }
+        let sections = self.cmi_sections.as_deref().unwrap_or(&[]);
+        fn find_sec<'s>(
+            secs: &'s [onec_client::metadata::MdSection],
+            title: &str,
+        ) -> Option<&'s onec_client::metadata::MdSection> {
+            for s in secs {
+                if s.text.as_deref() == Some(title) || s.name.as_deref() == Some(title) {
+                    return Some(s);
+                }
+                if let Some(hit) = find_sec(&s.children, title) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        fn find_cmd_in(
+            secs: &[onec_client::metadata::MdSection],
+            title: &str,
+            active: Option<&str>,
+            under_active: bool,
+        ) -> Option<(String, Option<String>)> {
+            for s in secs {
+                let here = under_active || active.is_none_or(|a| s.id == a);
+                if here
+                    && let Some(c) = s.commands.iter().find(|c| c.text.as_deref() == Some(title))
+                {
+                    return Some((c.id.clone(), c.url.clone()));
+                }
+                if let Some(hit) = find_cmd_in(&s.children, title, active, here) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+        if let Some(sec) = find_sec(sections, title) {
+            self.active_section = Some(sec.id.clone());
+            self.section_menu_open = true;
+            return Ok(());
+        }
+        let (cmd_id, cmd_url) = find_cmd_in(sections, title, self.active_section.as_deref(), false)
+            .or_else(|| find_cmd_in(sections, title, None, true))
+            .ok_or_else(|| format!("section not found: {title}"))?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        match forms.command_form(&cmd_id) {
+            Ok(cf) => {
+                if cf.usage_mode.as_deref() == Some("Single")
+                    && self.opened.iter().any(|w| {
+                        w.live
+                            .and_then(|k| self.cmi_form_ids.get(&k))
+                            .is_some_and(|id| id == &cf.form_id)
+                    })
+                {
+                    return Ok(());
+                }
+                let w = self.open_target(onec_client::FormTarget::Form(cf.form_id.clone()), &[])?;
+                self.section_menu_open = false;
+                if let Some(k) = w.live {
+                    self.cmi_form_ids.insert(k, cf.form_id);
+                }
+                self.opened.insert(0, w);
+                if let Some(e) = self.pending_error.take() {
+                    self.opened.insert(0, e);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(url) = cmd_url {
+                    let forms = self
+                        .forms
+                        .as_mut()
+                        .ok_or("the session of the client did not start")?;
+                    forms.set_answers(std::mem::take(&mut self.answers));
+                    let r = forms.command_link(&url);
+                    forms.set_answers(Vec::new());
+                    self.section_menu_open = false;
+                    self.adopt_windows()?;
+                    r
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    fn table_mark(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        let table = a.item.as_deref().ok_or("table_mark without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let (reference, marked, shown) = forms.list_mark_now(k, table)?;
+        let text = if marked {
+            format!("Снять с \"{shown}\" пометку на удаление?")
+        } else {
+            format!("Пометить \"{shown}\" на удаление?")
+        };
+        self.opened.insert(
+            0,
+            question_window(&text, ERROR_CAPTION, &["Да".to_string(), "Нет".to_string()]),
+        );
+        self.platform = Some((
+            k,
+            Platform::ListMark {
+                table: table.to_string(),
+                reference,
+                new: !marked,
+            },
+        ));
+        Ok(())
+    }
+
+    fn table_rows(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err("the window is locked by an open child form".into());
+        }
+        let table = a.item.as_deref().ok_or("table_rows without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let limit = a.max.unwrap_or(20) as usize;
+        let mut rows = Vec::new();
+        for idx in 0..limit {
+            let ok = {
+                let forms = self
+                    .forms
+                    .as_mut()
+                    .ok_or("the session of the client did not start")?;
+                forms.row(k, table, RowAction::Activate(idx)).is_ok()
+            };
+            if !ok {
+                break;
+            }
+            let w_snap = self.live_window(k);
+            let (form_list, _) = self.form_json(&w_snap);
+            let row_val = form_list
+                .first()
+                .and_then(|f| f.get("items"))
+                .and_then(J::as_array)
+                .and_then(|items| {
+                    items.iter().find(|i| {
+                        i.get("t").and_then(J::as_str) == Some("table")
+                            && i.get("name").and_then(J::as_str) == Some(table)
+                    })
+                })
+                .and_then(|t| t.get("row"))
+                .cloned()
+                .unwrap_or(J::Null);
+            rows.push(row_val);
+        }
+        if !rows.is_empty()
+            && let Some(forms) = self.forms.as_mut()
+        {
+            let _ = forms.row(k, table, RowAction::Activate(0));
+        }
+        let json = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
+        Err(format!("info:{json}"))
+    }
+
+    fn list_menus(&mut self, a: &Action) -> Result<(), String> {
+        if self.blocked() {
+            return Err("the form is blocked by a modal window".into());
+        }
+        let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err("the window is locked by an open child form".into());
+        }
+        let target = a.item.as_deref().ok_or("list_menus without item")?;
+        let k = self.opened[at]
+            .live
+            .ok_or("the window has no form of the configuration")?;
+        let w_snap = self.live_window(k);
+        let (form_list, _) = self.form_json(&w_snap);
+        let items = form_list
+            .first()
+            .and_then(|f| f.get("items"))
+            .and_then(J::as_array)
+            .ok_or_else(|| format!("item not found: {target}"))?;
+        let pos = items
+            .iter()
+            .position(|i| i.get("name").and_then(J::as_str) == Some(target))
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|i| i.get("title").and_then(J::as_str) == Some(target))
+            })
+            .ok_or_else(|| format!("item not found: {target}"))?;
+        let el_d = items[pos].get("d").and_then(J::as_u64).unwrap_or(0);
+        let format_panel = |panel_kind: &str| -> String {
+            let mut found = None;
+            for (idx, it) in items.iter().enumerate().skip(pos + 1) {
+                let d = it.get("d").and_then(J::as_u64).unwrap_or(0);
+                if d <= el_d {
+                    break;
+                }
+                if d == el_d + 1 && it.get("kind").and_then(J::as_str) == Some(panel_kind) {
+                    found = Some((idx, d));
+                    break;
+                }
+            }
+            let Some((p_idx, p_d)) = found else {
+                return "none".to_string();
+            };
+            let mut out = String::new();
+            for it in items.iter().skip(p_idx + 1) {
+                let d = it.get("d").and_then(J::as_u64).unwrap_or(0);
+                if d <= p_d {
+                    break;
+                }
+                let ty = match it.get("t").and_then(J::as_str).unwrap_or("") {
+                    "button" => "Тестируемая кнопка формы",
+                    "group" => "Тестируемая группа формы",
+                    "field" => "Тестируемое поле формы",
+                    "table" => "Тестируемая таблица формы",
+                    "decoration" => "Тестируемая декорация формы",
+                    _ => "",
+                };
+                let name = it.get("name").and_then(J::as_str).unwrap_or("");
+                let title = it.get("title").and_then(J::as_str).unwrap_or("");
+                let vis = if it.get("visible").and_then(J::as_bool).unwrap_or(false) {
+                    "v"
+                } else {
+                    "-"
+                };
+                let ena = if it.get("enabled").and_then(J::as_bool).unwrap_or(false) {
+                    "e"
+                } else {
+                    "-"
+                };
+                out.push_str(&format!("{ty}|{name}|{title}|{vis}{ena};"));
+            }
+            out
+        };
+        let target_name = items[pos].get("name").and_then(J::as_str).unwrap_or(target);
+        let has_hidden_context = self
+            .forms
+            .as_ref()
+            .and_then(|f| f.view(k))
+            .is_some_and(|v| {
+                v.item_states
+                    .iter()
+                    .find(|i| i.name == target_name)
+                    .is_some_and(|el| {
+                        v.item_states.iter().any(|c| {
+                            c.parent == Some(el.id)
+                                && matches!(c.tag.as_str(), "contextMenu" | "contextMenuRef")
+                        })
+                    })
+            });
+        let ctx = match format_panel("Контекстное меню") {
+            s if s == "none" && has_hidden_context => String::new(),
+            s => s,
+        };
+        let bar = format_panel("Командная панель");
+        Err(format!("info: context={ctx} bar={bar}"))
     }
 
     fn change(&mut self, a: &Action, change: &FieldChange) -> Result<(), String> {
@@ -1911,6 +2442,9 @@ impl<'a> Side<'a> {
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err("the form is blocked by a modal window".into());
+        }
         let item = a.item.as_deref().ok_or("a change without item")?;
         let k = self.opened[at]
             .live
@@ -1927,6 +2461,9 @@ impl<'a> Side<'a> {
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err("the form is blocked by a modal window".into());
+        }
         let item = a.item.as_deref().ok_or("a select without item")?;
         let k = self.opened[at]
             .live
@@ -1941,9 +2478,11 @@ impl<'a> Side<'a> {
             .iter()
             .find(|i| i.name == item)
             .ok_or_else(|| format!("no item {item}"))?;
-        if it.kind.as_deref() != Some("RadioButtonField") {
+        let is_radio = it.kind.as_deref() == Some("RadioButtonField");
+        let is_input = it.kind.as_deref() == Some("InputField");
+        if !is_radio && !is_input {
             return Err(format!(
-                "select on the item {item} (no radio button field) is not implemented in the replica"
+                "select on the item {item} (no radio button or input field) is not implemented in the replica"
             ));
         }
         if !it.visible || !it.enabled {
@@ -1951,6 +2490,19 @@ impl<'a> Side<'a> {
         }
         let items = it.choice.items();
         if items.is_empty() {
+            if is_input
+                && view
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.is_quick_choice(item))
+            {
+                return forms.quick_select(k, item);
+            }
+            if is_input {
+                return Err(format!(
+                    "select on the item {item} (no radio button field) is not implemented in the replica"
+                ));
+            }
             return Err(format!(
                 "the replica does not write the kind of choice list of the radio button field {item} (values other \
 than an enumeration without presentations or strings with presentations)"
@@ -2058,6 +2610,9 @@ than an enumeration without presentations or strings with presentations)"
             return Err("the form is blocked by a modal window".into());
         }
         let at = self.window_of(a)?;
+        if self.window_locked(at) {
+            return Err("the form is blocked by a modal window".into());
+        }
         let table = a.item.as_deref().ok_or("an action on a row without item")?;
         let action = match a.kind.as_str() {
             "row" => match (a.index, &a.row) {
@@ -2084,30 +2639,49 @@ than an enumeration without presentations or strings with presentations)"
             "table_delete" => RowAction::Delete,
             _ => RowAction::EndEdit,
         };
-        if action == RowAction::Add
-            && let Some((object, kind, false)) =
-                list_new_object(&self.r.app.model().config, &self.opened[at].name, table)
+        if action == RowAction::Add && self.open_new_list_object(at, table, false)? {
+            return Ok(());
+        }
+        if matches!(action, RowAction::Copy | RowAction::StartEdit)
+            && let Some(k) = self.opened[at].live
+            && let Some(record) = self.forms.as_ref().and_then(|f| f.current_record(k, table))
         {
-            if kind != md_model::MdKind::Catalog {
-                return Err(format!(
-                    "the addition of a row to the dynamic list {table} of a {kind:?} is not implemented in the replica"
-                ));
-            }
-            let empty = || onec_client::Value::Structure(onec_client::Structure::new());
-            let params = vec![
-                ("ДополнительныеПараметры".to_string(), empty()),
-                ("ЗначенияЗаполнения".to_string(), empty()),
-                ("ПараметрыВыбора".to_string(), empty()),
-                ("ЭтоГруппа".to_string(), onec_client::Value::Bool(false)),
-            ];
-            let w = self.open_target(
-                onec_client::FormTarget::Form(format!("urn:form:md:0:{object}")),
-                &params,
-            )?;
-            if let (Some(list), Some(new)) = (self.opened[at].live, w.live)
+            return self.copy_record(k, &record, action == RowAction::Copy);
+        }
+        if action == RowAction::StartEdit
+            && let Some(k) = self.opened[at].live
+            && let Some((reference, folder)) = self
+                .forms
+                .as_ref()
+                .and_then(|f| f.current_list_ref(k, table))
+        {
+            let w = if folder
+                && let Some(obj_name) = reference.type_name().local().strip_prefix("CatalogRef.")
+                && let Some(obj) = self
+                    .r
+                    .app
+                    .model()
+                    .config
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == md_model::MdKind::Catalog && o.name == obj_name)
+            {
+                let alt = format!("urn:form:md:1:{}", obj.id);
+                let params = vec![("Ключ".to_string(), onec_client::Value::Ref(reference))];
+                self.open_target(onec_client::FormTarget::Form(alt), &params)?
+            } else {
+                self.open_target(
+                    onec_client::FormTarget::Object {
+                        reference,
+                        key: None,
+                    },
+                    &[],
+                )?
+            };
+            if let Some(new) = w.live
                 && let Some(forms) = self.forms.as_mut()
             {
-                forms.set_owner(new, FormOwner::Form(list));
+                forms.set_owner(new, FormOwner::Form(k));
             }
             self.opened.insert(0, w);
             if let Some(e) = self.pending_error.take() {
@@ -2117,9 +2691,31 @@ than an enumeration without presentations or strings with presentations)"
         }
         if action == RowAction::Copy
             && let Some(k) = self.opened[at].live
-            && let Some(record) = self.forms.as_ref().and_then(|f| f.current_record(k, table))
+            && let Some((reference, _)) = self
+                .forms
+                .as_ref()
+                .and_then(|f| f.current_list_ref(k, table))
+            && let Some(obj_name) = reference.type_name().local().strip_prefix("DocumentRef.")
+            && let Some(obj) = self
+                .r
+                .app
+                .model()
+                .config
+                .objects
+                .iter()
+                .find(|o| o.kind == md_model::MdKind::Document && o.name == obj_name)
         {
-            return self.copy_record(&record);
+            let alt = format!("urn:form:md:0:{}", obj.id);
+            let params = vec![(
+                "ЗначениеКопирования".to_string(),
+                onec_client::Value::Ref(reference),
+            )];
+            let w = self.open_target(onec_client::FormTarget::Form(alt), &params)?;
+            self.opened.insert(0, w);
+            if let Some(e) = self.pending_error.take() {
+                self.opened.insert(0, e);
+            }
+            return Ok(());
         }
         let k = self.opened[at]
             .live
@@ -2354,7 +2950,10 @@ than an enumeration without presentations or strings with presentations)"
             .forms
             .as_ref()
             .and_then(|f| f.lock_mode(index))
-            .or_else(|| observe::opening_mode(&self.r.app.model().config, &name));
+            .or_else(|| observe::opening_mode(&self.r.app.model().config, &name))
+            .or_else(|| {
+                (name == observe::LIST_SETTINGS_NAME).then(|| "LockWholeInterface".to_string())
+            });
         let modal = mode.as_deref() == Some("LockWholeInterface")
             || self.forms.as_ref().is_some_and(|f| f.opened_modal(index));
         Window {
@@ -2790,7 +3389,12 @@ fn through_ref_cells(
             if tv.cells.iter().any(|c| c.ru == name) {
                 continue;
             }
-            if let Ok(Some(v)) = session.trdata(&format!("0:{id}"), &r) {
+            let val = if r.is_empty() {
+                Some(onec_client::Value::String(String::new()))
+            } else {
+                session.trdata(&format!("0:{id}"), &r).ok().flatten()
+            };
+            if let Some(v) = val {
                 tv.cells.push(onec_client::formcall::RowCell {
                     ru: name,
                     en: String::new(),
@@ -2798,6 +3402,8 @@ fn through_ref_cells(
                     absent: false,
                     text: None,
                     fraction: None,
+                    date_only: false,
+                    type_info: None,
                 });
             }
         }

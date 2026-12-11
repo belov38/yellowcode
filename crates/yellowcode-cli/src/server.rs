@@ -65,7 +65,7 @@ pub(crate) struct Args {
     idle: u64,
     #[arg(
         long,
-        default_value_t = 16,
+        default_value_t = 128,
         help = "Наибольшее число одновременных соединений"
     )]
     connections: usize,

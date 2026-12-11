@@ -347,6 +347,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Attempt to obtain an uninitialized value of session parameter",
     },
     L5Msg {
+        key: "backend:IDS_TP_NOT_FILLED",
+        ru: "Не введено ни одной строки в список \"%s\"",
+        en: "No rows entered into the list \"%s\"",
+    },
+    L5Msg {
         key: "backend:IDS_TP_VALUE_NOT_FILLED",
         ru: "Не заполнена колонка \"%1s\" в строке %2s списка \"%3s\"",
         en: "\"%1s\" is required in row %2s of the \"%3s\" list.",
@@ -1259,6 +1264,7 @@ pub mod keys {
     pub const SETTINGS_NO_DEFAULTS: &str =
         "mngcore:IDS_ERR_SETTINGSSTORAGE_STORAGEDOESNTSUPPORTDEFAULTSETTINGS";
     pub const SETTINGS_OUT_OF_SELECTION: &str = "mngcore:IDS_ERR_SETTINGSSTORAGE_RANGE";
+    pub const TABLE_NOT_FILLED: &str = "backend:IDS_TP_NOT_FILLED";
     pub const TABLE_VALUE_NOT_FILLED: &str = "backend:IDS_TP_VALUE_NOT_FILLED";
     pub const TRANSACTION_NOT_ACTIVE: &str = "backend:IDS_ERR_TRANSNOTACTIVE";
     pub const TRANSACTION_POISONED: &str = "backend:IDS_DBERROR_TXNPREERROR";

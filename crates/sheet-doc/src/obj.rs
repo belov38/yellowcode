@@ -216,6 +216,30 @@ impl Doc {
             .map(|(_, v)| v.clone())
     }
 
+    pub(crate) fn view_settings(&self) -> Option<String> {
+        let flag = |en: &str, default: bool| match self.prop(en) {
+            Some(Value::Bool(b)) => b,
+            _ => default,
+        };
+        let grid = flag("ShowGrid", true);
+        let headers = flag("ShowHeaders", true);
+        let groups = flag("ShowGroups", true);
+        let bw = flag("BlackAndWhite", false);
+        if grid && headers && groups && !bw {
+            return None;
+        }
+        Some(format!(
+            "<viewSettings><currentColumn>0</currentColumn><currentRow>0</currentRow><scale>100</scale>\
+<showGrid>{grid}</showGrid><showHeaders>{headers}</showHeaders><showNames>false</showNames>\
+<showGroups>{groups}</showGroups><showGroupsText>true</showGroupsText><showPageBreaks>false</showPageBreaks>\
+<blackAndWhite>{bw}</blackAndWhite><fixationPointColumn>0</fixationPointColumn><fixationPointRow>0</fixationPointRow>\
+<topFixationPointColumn>0</topFixationPointColumn><topFixationPointRow>0</topFixationPointRow>\
+<screenBeginPointColumn>0</screenBeginPointColumn><screenBeginPointRow>0</screenBeginPointRow>\
+<showNamedRowsAndColumns>false</showNamedRowsAndColumns><showNamedRowsAndColumnsText>false</showNamedRowsAndColumnsText>\
+<currentLanguage/><showComments>false</showComments></viewSettings>"
+        ))
+    }
+
     fn output(&self, ex: &mut Execution, args: &[Arg], join: bool) -> CallResult<Value> {
         let src = arg_value(ex, args.first())?;
         let Some(src) = doc_of(&src) else {
@@ -541,7 +565,7 @@ impl Range {
                 None => sheet.default_columns(),
                 Some(id) => sheet.columns.iter().find(|s| s.id.as_ref() == Some(id)),
             })
-            .and_then(|set| set.items.get(&c));
+            .and_then(|set| set.items.get(&c).or(set.default.as_ref()));
         let raw = cell
             .and_then(|c| c.fmt.as_ref())
             .and_then(|f| f.font())
@@ -556,6 +580,10 @@ impl Range {
 
 fn font_value(ex: &mut Execution, raw: Option<&str>) -> CallResult<Value> {
     let mut args: Vec<Arg> = Vec::new();
+    if raw.is_none() {
+        args.push(Arg::Val(Value::from("Arial")));
+        args.push(Arg::Val(Value::from(8i64)));
+    }
     if let Some(raw) = raw {
         let xml = crate::model::wrap(raw);
         if let Ok(doc) = roxmltree::Document::parse(&xml)
@@ -783,6 +811,10 @@ impl HostObject for Range {
                     let lang = c.text.first().map(|(l, _)| l.clone()).unwrap_or_default();
                     c.text = vec![(lang, s.clone())];
                     c.formatted.clear();
+                    if let Some(p) = &c.parameter {
+                        let key = bsl_prim::fold_name(p);
+                        c.values.retain(|(n, _)| bsl_prim::fold_name(n) != key);
+                    }
                     c.empty_text = false;
                     c.shown = (c.fill_type() == "Parameter").then(|| s.clone());
                 });

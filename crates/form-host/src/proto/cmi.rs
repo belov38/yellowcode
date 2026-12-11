@@ -243,6 +243,16 @@ pub fn command_body(cfg: &Configuration, id: &str) -> Result<String, String> {
             presentation(object, "Explanation")?,
             master_dimensions(object)?,
         ),
+        Navigation::ByRecorder => (
+            presentation(object, "ListPresentation")?,
+            presentation(object, "Explanation")?,
+            recorder_types(cfg, object)?,
+        ),
+        Navigation::Criterion => (
+            presentation(object, "ListPresentation")?,
+            presentation(object, "Explanation")?,
+            criterion_types(object)?,
+        ),
     };
     let mut out = String::from(PROLOG);
     out.push_str(&format!(
@@ -266,6 +276,8 @@ pub fn handler_nav_body(cfg: &Configuration, id: &str) -> Result<String, String>
     let (kind, object) = navigation(cfg, id)?;
     let param = match kind {
         Navigation::Owned => "Владелец".to_string(),
+        Navigation::ByRecorder => "Регистратор".to_string(),
+        Navigation::Criterion => "Значение".to_string(),
         Navigation::Register => {
             let masters: Vec<&Child> = object
                 .dimensions()
@@ -311,10 +323,78 @@ pub fn handler_short_body(cfg: &Configuration, id: &str) -> Result<Option<String
     Ok(Some(format!("{}</response>", &full[..at + cut.len()])))
 }
 
+fn based_on_object<'a>(cfg: &'a Configuration, id: &str) -> Option<&'a MdObject> {
+    let uuid = id.strip_prefix("2:")?.to_lowercase();
+    cfg.objects
+        .iter()
+        .filter(|o| matches!(o.kind, MdKind::Document | MdKind::Catalog))
+        .find(|o| o.id.to_string() == uuid)
+}
+
+pub fn based_on_handler_body(cfg: &Configuration, id: &str) -> Option<String> {
+    let o = based_on_object(cfg, id)?;
+    let mut out = String::from(PROLOG);
+    out.push_str(&format!(
+        "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
+xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" standard=\"true\" \
+defGroupCat=\"toolbar\"><cmi:formId>urn:form:md:0:{}</cmi:formId><cmi:listFilter>false</cmi:listFilter>\
+<cmi:param>Основание</cmi:param><cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
+<cmi:createGroupCommand>false</cmi:createGroupCommand></response>",
+        o.id
+    ));
+    Some(out)
+}
+
+pub fn based_on_command_body(cfg: &Configuration, id: &str) -> Option<Result<String, String>> {
+    let o = based_on_object(cfg, id)?;
+    Some((|| {
+        let shown = super::autoitems::ru(o.prop("ObjectPresentation"))
+            .unwrap_or_else(|| super::autoitems::synonym(o));
+        let tooltip = super::autoitems::ru(o.prop("ExtendedObjectPresentation"))
+            .unwrap_or_else(|| shown.clone());
+        let mut typed: Vec<(String, String)> = Vec::new();
+        for r in super::autoitems::refs(o, "BasedOn") {
+            let (kind, name) = r
+                .split_once('.')
+                .ok_or_else(|| format!("the basis {r} of {}", o.name))?;
+            let (word, md) = match kind {
+                "Catalog" => ("CatalogRef", MdKind::Catalog),
+                "Document" => ("DocumentRef", MdKind::Document),
+                _ => return Err(format!("the basis {r} of {} (not observed)", o.name)),
+            };
+            let id = cfg
+                .find(md, name)
+                .and_then(|b| b.generated_types.iter().find(|t| t.category == "Ref"))
+                .map(|t| t.type_id.to_string())
+                .ok_or_else(|| format!("the reference type of the basis {r} of {}", o.name))?;
+            typed.push((id, format!("<v8:Type>cfg:{word}.{name}</v8:Type>")));
+        }
+        typed.sort();
+        let types: String = typed.into_iter().map(|(_, t)| t).collect();
+        let mut out = String::from(PROLOG);
+        out.push_str(&format!(
+            "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:v8=\"{NS_V8}\" xmlns:xs=\"{NS_XS}\" \
+xmlns:xsi=\"{NS_XSI}\" id=\"2:{}\" nameInt=\"\" nameRus=\"\" md=\"",
+            o.id
+        ));
+        escape(&o.name, &mut out);
+        out.push_str(&format!("\" url=\"\"><text xmlns=\"{NS_CMI}\">"));
+        escape(&format!("{shown}: создать на основании"), &mut out);
+        out.push_str(&format!("</text><tooltip xmlns=\"{NS_CMI}\">"));
+        escape(&tooltip, &mut out);
+        out.push_str(&format!(
+            "</tooltip><param xmlns=\"{NS_CMI}\">{types}</param></response>"
+        ));
+        Ok(out)
+    })())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Navigation {
     Owned,
     Register,
+    ByRecorder,
+    Criterion,
 }
 
 fn navigation<'a>(cfg: &'a Configuration, id: &str) -> Result<(Navigation, &'a MdObject), String> {
@@ -324,6 +404,8 @@ fn navigation<'a>(cfg: &'a Configuration, id: &str) -> Result<(Navigation, &'a M
     let kind = match n {
         "4" => Navigation::Owned,
         "3" => Navigation::Register,
+        "1" => Navigation::ByRecorder,
+        "0" => Navigation::Criterion,
         _ => return Err(format!("the command {id} (not observed)")),
     };
     let uuid = uuid.to_lowercase();
@@ -335,6 +417,8 @@ fn navigation<'a>(cfg: &'a Configuration, id: &str) -> Result<(Navigation, &'a M
     let want = match kind {
         Navigation::Owned => MdKind::Catalog,
         Navigation::Register => MdKind::InformationRegister,
+        Navigation::ByRecorder => MdKind::AccumulationRegister,
+        Navigation::Criterion => MdKind::FilterCriterion,
     };
     if object.kind != want {
         return Err(format!(
@@ -343,6 +427,27 @@ fn navigation<'a>(cfg: &'a Configuration, id: &str) -> Result<(Navigation, &'a M
         ));
     }
     Ok((kind, object))
+}
+
+fn criterion_types(o: &MdObject) -> Result<Vec<String>, String> {
+    let Some(Value::Type(td)) = o.prop("Type") else {
+        return Err(format!(
+            "the type of the filter criterion {} (none)",
+            o.name
+        ));
+    };
+    let mut out = Vec::new();
+    for t in &td.types {
+        let q = t.name.legacy_qname().unwrap_or_default();
+        if !q.starts_with("cfg:") || !q.contains("Ref.") {
+            return Err(format!(
+                "the filter criterion {} of the type {q} (not observed)",
+                o.name
+            ));
+        }
+        out.push(q);
+    }
+    Ok(out)
 }
 
 fn presentation(o: &MdObject, name: &str) -> Result<String, String> {
@@ -379,6 +484,27 @@ fn owners(o: &MdObject) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
+fn recorder_types(cfg: &Configuration, o: &MdObject) -> Result<Vec<String>, String> {
+    let full = format!("AccumulationRegister.{}", o.name);
+    let mut docs: Vec<(String, String)> = cfg
+        .objects
+        .iter()
+        .filter(|d| d.kind == MdKind::Document)
+        .filter(|d| matches!(d.prop("RegisterRecords"), Some(Value::RefList(l)) if l.iter().any(|r| r.name == full)))
+        .filter_map(|d| {
+            d.generated_types
+                .iter()
+                .find(|t| t.category == "Ref")
+                .map(|t| (t.type_id.to_string(), format!("cfg:DocumentRef.{}", d.name)))
+        })
+        .collect();
+    if docs.is_empty() {
+        return Err(format!("the register {} has no recorder", o.name));
+    }
+    docs.sort();
+    Ok(docs.into_iter().map(|(_, t)| t).collect())
+}
+
 fn master_dimensions(o: &MdObject) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for d in o.children.iter().filter(|c| {
@@ -405,6 +531,7 @@ pub fn open_list_handler_body(
     let ru = match o.kind {
         MdKind::Catalog => "Справочник",
         MdKind::Document => "Документ",
+        MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристик",
         MdKind::InformationRegister => "РегистрСведений",
         MdKind::AccumulationRegister => "РегистрНакопления",
         MdKind::DocumentJournal => "ЖурналДокументов",

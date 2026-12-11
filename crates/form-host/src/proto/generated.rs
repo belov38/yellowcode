@@ -6,9 +6,12 @@ use super::xml::escape;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GenKind {
     Object,
+    Record,
     List,
     Choice,
     Folder,
+    Report,
+    FolderChoice,
 }
 
 impl GenKind {
@@ -16,26 +19,37 @@ impl GenKind {
         match self {
             GenKind::Object => 0,
             GenKind::Folder => 1,
+            GenKind::Record => 3,
             GenKind::List => 4,
             GenKind::Choice => 5,
+            GenKind::Report => 8,
+            GenKind::FolderChoice => 6,
         }
     }
 
     pub(crate) fn words(self) -> (&'static str, &'static str) {
         match self {
             GenKind::Object => ("ObjectForm", "ФормаОбъекта"),
+            GenKind::Record => ("RecordForm", "ФормаЗаписи"),
             GenKind::List => ("ListForm", "ФормаСписка"),
             GenKind::Choice => ("ChoiceForm", "ФормаВыбора"),
             GenKind::Folder => ("FolderForm", "ФормаГруппы"),
+            GenKind::Report => ("Form", "Форма"),
+            GenKind::FolderChoice => ("FolderChoiceForm", "ФормаВыбораГруппы"),
         }
     }
 
     fn from_word(word: &str) -> Option<GenKind> {
         match word {
             "ФормаОбъекта" | "ObjectForm" => Some(GenKind::Object),
+            "ФормаЗаписи" | "RecordForm" => Some(GenKind::Record),
             "ФормаСписка" | "ListForm" => Some(GenKind::List),
             "ФормаВыбора" | "ChoiceForm" => Some(GenKind::Choice),
             "ФормаГруппы" | "FolderForm" => Some(GenKind::Folder),
+            "Форма" | "Form" => Some(GenKind::Report),
+            "ФормаВыбораГруппы" | "FolderChoiceForm" => {
+                Some(GenKind::FolderChoice)
+            }
             _ => None,
         }
     }
@@ -52,8 +66,9 @@ impl Generated<'_> {
     pub(crate) fn reserved(&self) -> i32 {
         let fields = fields(self.object, self.kind).len() as i32;
         match self.kind {
-            GenKind::Object | GenKind::Folder => 4 * fields,
-            GenKind::List | GenKind::Choice => 23 + 4 * fields,
+            GenKind::Object | GenKind::Folder | GenKind::Record => 4 * fields,
+            GenKind::List | GenKind::Choice | GenKind::FolderChoice => 23 + 4 * fields,
+            GenKind::Report => 6,
         }
     }
 }
@@ -71,13 +86,27 @@ fn pseudo_id(object: brace::Guid, kind: GenKind) -> brace::Guid {
 
 fn served(o: &MdObject, kind: GenKind) -> bool {
     match kind {
-        GenKind::Object | GenKind::List => o.kind == MdKind::Catalog,
-        GenKind::Folder => {
+        GenKind::Object => o.kind == MdKind::Catalog,
+        GenKind::Record => o.kind == MdKind::InformationRegister,
+        GenKind::List => matches!(
+            o.kind,
+            MdKind::Catalog
+                | MdKind::ChartOfCharacteristicTypes
+                | MdKind::InformationRegister
+                | MdKind::AccumulationRegister
+                | MdKind::Document
+                | MdKind::FilterCriterion
+        ),
+        GenKind::Folder | GenKind::FolderChoice => {
             o.kind == MdKind::Catalog
                 && hierarchical(o)
                 && hierarchy_type(o) != Some("HierarchyOfItems")
         }
         GenKind::Choice => o.kind == MdKind::ChartOfCharacteristicTypes,
+        GenKind::Report => {
+            o.kind == MdKind::Report
+                && !matches!(o.prop("DefaultForm"), Some(Value::Ref(r)) if r.id.is_some() || !r.name.is_empty())
+        }
     }
 }
 
@@ -87,8 +116,11 @@ pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<
     let kind = match k {
         "0" => GenKind::Object,
         "1" => GenKind::Folder,
+        "3" => GenKind::Record,
+        "6" => GenKind::FolderChoice,
         "4" => GenKind::List,
         "5" => GenKind::Choice,
+        "8" => GenKind::Report,
         _ => return None,
     };
     let object = cfg
@@ -106,9 +138,12 @@ pub(crate) fn of_pseudo(cfg: &Configuration, id: brace::Guid) -> Option<Generate
     cfg.objects.iter().find_map(|o| {
         [
             GenKind::Object,
+            GenKind::Record,
             GenKind::List,
             GenKind::Choice,
             GenKind::Folder,
+            GenKind::Report,
+            GenKind::FolderChoice,
         ]
         .into_iter()
         .find(|k| served(o, *k) && pseudo_id(o.id, *k) == id)
@@ -133,6 +168,43 @@ pub(crate) fn of_role<'c>(object: &'c MdObject, word: &str) -> Option<Generated<
 }
 
 pub(crate) fn refusal(object: &MdObject, kind: GenKind) -> Option<String> {
+    if kind == GenKind::Report {
+        let schema = matches!(object.prop("MainDataCompositionSchema"),
+            Some(Value::Ref(r)) if r.id.is_some() || !r.name.is_empty());
+        return (!schema).then(|| {
+            format!(
+                "the generated form of the report {} without a main schema",
+                object.name
+            )
+        });
+    }
+    if object.kind == MdKind::InformationRegister {
+        if matches!(object.prop("WriteMode"), Some(Value::Text(m)) if m != "Independent") {
+            return Some(format!(
+                "the generated form of the information register {} subordinate to a recorder",
+                object.name
+            ));
+        }
+        return None;
+    }
+    if object.kind == MdKind::AccumulationRegister {
+        if !matches!(
+            object.prop("RegisterType"),
+            Some(Value::Text(t)) if matches!(t.as_str(), "Balance" | "Turnovers")
+        ) {
+            return Some(format!(
+                "the generated form of the accumulation register {} of an unknown type",
+                object.name
+            ));
+        }
+        return None;
+    }
+    if object.kind == MdKind::Document {
+        return None;
+    }
+    if object.kind == MdKind::FilterCriterion {
+        return super::dlist::criterion_refusal(object);
+    }
     if object.kind == MdKind::ChartOfCharacteristicTypes && hierarchical(object) {
         return Some(format!(
             "the generated form of the hierarchical chart of characteristic types {}",
@@ -143,19 +215,26 @@ pub(crate) fn refusal(object: &MdObject, kind: GenKind) -> Option<String> {
         Some(Value::Text(t)) => t.trim().parse().unwrap_or(default),
         _ => default,
     };
-    let why = if len("CodeLength", 9) == 0 || len("DescriptionLength", 25) == 0 {
-        "without a code or a description"
-    } else if object.tabular_sections().next().is_some() {
-        "with tabular sections"
-    } else if hierarchical(object) && hierarchy_type(object) == Some("HierarchyOfItems") {
-        "with a hierarchy of items"
-    } else if object.attributes().any(|a| !for_items(a)) {
-        "with attributes of folders"
-    } else if has_owners(object) && (kind != GenKind::Object || hierarchical(object)) {
-        "subordinate to an owner"
-    } else {
-        return None;
-    };
+    let code_len = len("CodeLength", 9);
+    let descr_len = len("DescriptionLength", 25);
+    let why =
+        if descr_len == 0 || (code_len == 0 && (kind != GenKind::List || hierarchical(object))) {
+            "without a code or a description"
+        } else if object.tabular_sections().next().is_some()
+            && (kind != GenKind::List || hierarchical(object))
+        {
+            "with tabular sections"
+        } else if hierarchical(object) && hierarchy_type(object) == Some("HierarchyOfItems") {
+            "with a hierarchy of items"
+        } else if object.attributes().any(|a| !for_items(a)) {
+            "with attributes of folders"
+        } else if has_owners(object)
+            && (!matches!(kind, GenKind::Object | GenKind::List) || hierarchical(object))
+        {
+            "subordinate to an owner"
+        } else {
+            return None;
+        };
     Some(format!(
         "the generated form of the catalog {} {why}",
         object.name
@@ -197,15 +276,76 @@ fn is_boolean(c: &md_model::Child) -> bool {
     })
 }
 
+fn periodic_info_register(o: &MdObject) -> bool {
+    matches!(
+        o.prop("InformationRegisterPeriodicity"),
+        Some(Value::Text(p)) if p != "Nonperiodical"
+    )
+}
+
 fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
     let std = |name: &str, en: &str| Field {
         name: name.to_string(),
         path: en.to_string(),
         boolean: false,
     };
+    if matches!(
+        o.kind,
+        MdKind::InformationRegister | MdKind::AccumulationRegister
+    ) {
+        let mut out = Vec::new();
+        if o.kind == MdKind::InformationRegister {
+            if periodic_info_register(o) {
+                out.push(std("Период", "Period"));
+            }
+        } else {
+            out.push(std("Период", "Period"));
+            out.push(std("Регистратор", "Recorder"));
+            out.push(std("НомерСтроки", "LineNumber"));
+        }
+        for tag in [
+            md_model::ChildTag::Dimension,
+            md_model::ChildTag::Resource,
+            md_model::ChildTag::Attribute,
+        ] {
+            for c in o.children.iter().filter(|c| c.tag == tag) {
+                out.push(Field {
+                    name: c.name.clone(),
+                    path: c.name.clone(),
+                    boolean: is_boolean(c),
+                });
+            }
+        }
+        return out;
+    }
+    let code_len = |o: &MdObject| match o.prop("CodeLength") {
+        Some(Value::Text(t)) => t.trim().parse().unwrap_or(9u32),
+        _ => 9,
+    };
+    if o.kind == MdKind::FilterCriterion {
+        return vec![std("Ссылка", "Ref")];
+    }
     let mut out = match kind {
-        GenKind::List => vec![std("Наименование", "Description"), std("Код", "Code")],
+        GenKind::List if o.kind == MdKind::ChartOfCharacteristicTypes => vec![
+            std("Код", "Code"),
+            std("Наименование", "Description"),
+            std("ТипЗначения", "ValueType"),
+        ],
+        GenKind::List if o.kind == MdKind::Document => {
+            vec![std("Дата", "Date"), std("Номер", "Number")]
+        }
+        GenKind::List => {
+            let mut v = vec![std("Наименование", "Description")];
+            if code_len(o) > 0 {
+                v.push(std("Код", "Code"));
+            }
+            if has_owners(o) {
+                v.push(std("Владелец", "Owner"));
+            }
+            v
+        }
         GenKind::Choice => return vec![std("Код", "Code"), std("Наименование", "Description")],
+        GenKind::FolderChoice => return vec![std("Наименование", "Description")],
         GenKind::Folder => {
             return vec![
                 std("Код", "Code"),
@@ -213,7 +353,8 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
                 std("Родитель", "Parent"),
             ];
         }
-        GenKind::Object => {
+        GenKind::Report => return Vec::new(),
+        GenKind::Object | GenKind::Record => {
             let mut v = vec![std("Код", "Code"), std("Наименование", "Description")];
             if has_owners(o) {
                 v.push(std("Владелец", "Owner"));
@@ -225,6 +366,9 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
         }
     };
     for a in o.attributes() {
+        if kind == GenKind::List && (is_uuid(a) || is_value_storage(a)) {
+            continue;
+        }
         out.push(Field {
             name: a.name.clone(),
             path: a.name.clone(),
@@ -232,6 +376,21 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
         });
     }
     out
+}
+
+fn is_uuid(c: &md_model::Child) -> bool {
+    c.type_desc().is_some_and(|t| {
+        t.types.len() == 1 && t.types.iter().all(|x| x.name.to_string() == "v8:UUID")
+    })
+}
+
+fn is_value_storage(c: &md_model::Child) -> bool {
+    c.type_desc().is_some_and(|t| {
+        t.types.len() == 1
+            && t.types
+                .iter()
+                .all(|x| x.name.to_string() == "v8:ValueStorage")
+    })
 }
 
 const NAMESPACES: &str = "xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
@@ -245,6 +404,17 @@ const LIST_SETTINGS: &str = "<dcsset:filter><dcsset:viewMode>Normal</dcsset:view
 <dcsset:userSettingID>dfcece9d-5077-440b-b6b3-45a5cb4538eb</dcsset:userSettingID></dcsset:filter>\
 <dcsset:order><dcsset:viewMode>Normal</dcsset:viewMode><dcsset:userSettingID>88619765-ccb3-46c6-ac52-38e9c992ebd4</dcsset:userSettingID>\
 </dcsset:order><dcsset:conditionalAppearance><dcsset:viewMode>Normal</dcsset:viewMode>\
+<dcsset:userSettingID>b75fecce-942b-4aed-abc9-e6a02e460fb3</dcsset:userSettingID></dcsset:conditionalAppearance>\
+<dcsset:itemsViewMode>Normal</dcsset:itemsViewMode><dcsset:itemsUserSettingID>911b6018-f537-43e8-a417-da56b22f9aec</dcsset:itemsUserSettingID>";
+
+const FOLDER_SETTINGS: &str = "<dcsset:filter><dcsset:item xsi:type=\"dcsset:FilterItemComparison\">\
+<dcsset:left xsi:type=\"dcscor:Field\">ЭтоГруппа</dcsset:left><dcsset:comparisonType>Equal</dcsset:comparisonType>\
+<dcsset:right xsi:type=\"xs:boolean\">true</dcsset:right></dcsset:item><dcsset:viewMode>Normal</dcsset:viewMode>\
+<dcsset:userSettingID>dfcece9d-5077-440b-b6b3-45a5cb4538eb</dcsset:userSettingID></dcsset:filter>\
+<dcsset:order><dcsset:item xsi:type=\"dcsset:OrderItemField\"><dcsset:field>Наименование</dcsset:field>\
+<dcsset:orderType>Asc</dcsset:orderType></dcsset:item><dcsset:viewMode>Normal</dcsset:viewMode>\
+<dcsset:userSettingID>88619765-ccb3-46c6-ac52-38e9c992ebd4</dcsset:userSettingID></dcsset:order>\
+<dcsset:conditionalAppearance><dcsset:viewMode>Normal</dcsset:viewMode>\
 <dcsset:userSettingID>b75fecce-942b-4aed-abc9-e6a02e460fb3</dcsset:userSettingID></dcsset:conditionalAppearance>\
 <dcsset:itemsViewMode>Normal</dcsset:itemsViewMode><dcsset:itemsUserSettingID>911b6018-f537-43e8-a417-da56b22f9aec</dcsset:itemsUserSettingID>";
 
@@ -277,7 +447,13 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
     let o = g.object;
     let mut items = String::new();
     let attributes = match g.kind {
-        GenKind::Object | GenKind::Folder => {
+        GenKind::Report => return Ok(report_form_xml(o)),
+        GenKind::Object | GenKind::Folder | GenKind::Record => {
+            let (main_attr, main_type) = if g.kind == GenKind::Record {
+                ("Запись", "cfg:InformationRegisterRecordManager")
+            } else {
+                ("Объект", "cfg:CatalogObject")
+            };
             let mut id = 1;
             for f in fields(o, g.kind) {
                 let tag = if f.boolean {
@@ -286,7 +462,7 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
                     "InputField"
                 };
                 items.push_str(&format!(
-                    "<{tag} name=\"{n}\" id=\"{id}\"><DataPath>Объект.{p}</DataPath>{}</{tag}>",
+                    "<{tag} name=\"{n}\" id=\"{id}\"><DataPath>{main_attr}.{p}</DataPath>{}</{tag}>",
                     parts(&f.name, id),
                     n = text(&f.name),
                     p = text(&f.path),
@@ -294,17 +470,21 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
                 id += 4;
             }
             format!(
-                "<Attribute name=\"Объект\" id=\"1\"><Type><v8:Type>cfg:CatalogObject.{}</v8:Type></Type>\
+                "<Attribute name=\"{main_attr}\" id=\"1\"><Type><v8:Type>{main_type}.{}</v8:Type></Type>\
 <MainAttribute>true</MainAttribute><SavedData>true</SavedData></Attribute>",
                 text(&o.name)
             )
         }
-        GenKind::List | GenKind::Choice => {
+        GenKind::List | GenKind::Choice | GenKind::FolderChoice => {
             let hier = hierarchical(o);
-            let choice = if g.kind == GenKind::Choice {
-                "<ChoiceMode>true</ChoiceMode>"
-            } else {
-                ""
+            let folders = g.kind == GenKind::FolderChoice;
+            let choice = match g.kind {
+                GenKind::Choice => "<ChoiceMode>true</ChoiceMode>",
+                GenKind::FolderChoice => {
+                    "<Representation>Tree</Representation><ChoiceMode>true</ChoiceMode><Header>false</Header>\
+<HorizontalLinesBWA>false</HorizontalLinesBWA><VerticalLinesBWA>false</VerticalLinesBWA>"
+                }
+                _ => "",
             };
             items.push_str(&format!(
                 "<UsualGroup name=\"СписокКомпоновщикНастроекПользовательскиеНастройки\" id=\"1\">{}\
@@ -315,13 +495,20 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
             ));
             let mut columns = String::new();
             let mut id = 24;
+            let all_default = g.kind == GenKind::Choice
+                || (o.kind == MdKind::InformationRegister && !periodic_info_register(o));
             for (k, f) in fields(o, g.kind).iter().enumerate() {
                 let tag = if f.boolean {
                     "CheckBoxField"
                 } else {
                     "LabelField"
                 };
-                let def = if k == 0 || g.kind == GenKind::Choice {
+                let chart_list =
+                    g.kind == GenKind::List && o.kind == MdKind::ChartOfCharacteristicTypes;
+                let def = if (chart_list && f.path == "ValueType")
+                    || (!chart_list && k == 0)
+                    || all_default
+                {
                     "<DefaultItem>true</DefaultItem>"
                 } else {
                     ""
@@ -334,7 +521,8 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
                 ));
                 id += 4;
             }
-            let representation = if hier {
+            let criterion = o.kind == MdKind::FilterCriterion;
+            let representation = if hier || folders {
                 ""
             } else {
                 "<Representation>List</Representation>"
@@ -346,13 +534,13 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
             };
             items.push_str(&format!(
                 "<Table name=\"Список\" id=\"3\">{representation}{choice}<CommandBarLocation>None</CommandBarLocation>\
-<DefaultItem>true</DefaultItem><InitialTreeView>ExpandTopLevel</InitialTreeView><EnableStartDrag>true</EnableStartDrag>{drag}\
-<DataPath>Список</DataPath><RowPictureDataPath>Список.DefaultPicture</RowPictureDataPath>\
+<DefaultItem>true</DefaultItem>{header}<InitialTreeView>ExpandTopLevel</InitialTreeView><EnableStartDrag>true</EnableStartDrag>{drag}\
+<DataPath>Список</DataPath>{row_picture}\
 <AutoRefresh>false</AutoRefresh><AutoRefreshPeriod>60</AutoRefreshPeriod>\
 <Period><v8:variant xsi:type=\"v8:StandardPeriodVariant\">Custom</v8:variant><v8:startDate>0001-01-01T00:00:00</v8:startDate>\
-<v8:endDate>0001-01-01T00:00:00</v8:endDate></Period><ChoiceFoldersAndItems>Items</ChoiceFoldersAndItems>\
+<v8:endDate>0001-01-01T00:00:00</v8:endDate></Period><ChoiceFoldersAndItems>{choose}</ChoiceFoldersAndItems>\
 <RestoreCurrentRow>false</RestoreCurrentRow><TopLevelParent xsi:nil=\"true\"/><ShowRoot>true</ShowRoot>\
-<AllowRootChoice>false</AllowRootChoice><UpdateOnDataChange>Auto</UpdateOnDataChange>\
+<AllowRootChoice>{root}</AllowRootChoice><UpdateOnDataChange>Auto</UpdateOnDataChange>\
 <UserSettingsGroup>СписокКомпоновщикНастроекПользовательскиеНастройки</UserSettingsGroup>\
 <AllowGettingCurrentRowURL>true</AllowGettingCurrentRowURL>\
 <ContextMenu name=\"СписокКонтекстноеМеню\" id=\"4\"/>\
@@ -364,18 +552,34 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
 <ContextMenu name=\"СписокСостояниеПросмотраКонтекстноеМеню\" id=\"11\"/><ExtendedTooltip name=\"СписокСостояниеПросмотраРасширеннаяПодсказка\" id=\"12\"/></ViewStatusAddition>\
 <SearchControlAddition name=\"СписокУправлениеПоиском\" id=\"13\"><AdditionSource><Item>Список</Item><Type>SearchControl</Type></AdditionSource>\
 <ContextMenu name=\"СписокУправлениеПоискомКонтекстноеМеню\" id=\"14\"/><ExtendedTooltip name=\"СписокУправлениеПоискомРасширеннаяПодсказка\" id=\"15\"/></SearchControlAddition>\
-<ChildItems>{columns}</ChildItems></Table>"
+<ChildItems>{columns}</ChildItems></Table>",
+                choose = if folders { "Folders" } else { "Items" },
+                header = if criterion { "<Header>false</Header>" } else { "" },
+                row_picture = if criterion {
+                    ""
+                } else {
+                    "<RowPictureDataPath>Список.DefaultPicture</RowPictureDataPath>"
+                },
+                root = if folders { "true" } else { "false" },
             ));
+            let settings = if folders {
+                FOLDER_SETTINGS
+            } else {
+                LIST_SETTINGS
+            };
+            let table_kind = match o.kind {
+                MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+                MdKind::InformationRegister => "InformationRegister",
+                MdKind::AccumulationRegister => "AccumulationRegister",
+                MdKind::Document => "Document",
+                MdKind::FilterCriterion => "FilterCriterion",
+                _ => "Catalog",
+            };
             format!(
                 "<Attribute name=\"Список\" id=\"1\"><Type><v8:Type>cfg:DynamicList</v8:Type></Type>\
 <MainAttribute>true</MainAttribute><Settings xsi:type=\"DynamicList\"><ManualQuery>false</ManualQuery>\
-<DynamicDataRead>true</DynamicDataRead><MainTable>{}.{}</MainTable><ListSettings>{LIST_SETTINGS}</ListSettings>\
+<DynamicDataRead>true</DynamicDataRead><MainTable>{table_kind}.{}</MainTable><ListSettings>{settings}</ListSettings>\
 </Settings></Attribute>",
-                if g.kind == GenKind::Choice {
-                    "ChartOfCharacteristicTypes"
-                } else {
-                    "Catalog"
-                },
                 text(&o.name)
             )
         }
@@ -385,4 +589,28 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
 <AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"/><ChildItems>{items}</ChildItems>\
 <Attributes>{attributes}</Attributes></Form>"
     ))
+}
+
+fn report_form_xml(o: &MdObject) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Form {NAMESPACES} version=\"2.21\">\
+<ReportResult>Результат</ReportResult><DetailsData>ДанныеРасшифровки</DetailsData><ReportFormType>Main</ReportFormType>\
+<AutoShowState>Auto</AutoShowState><CustomSettingsFolder>КомпоновщикНастроекПользовательскиеНастройки</CustomSettingsFolder>\
+<ReportResultViewMode>Auto</ReportResultViewMode><ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult>\
+<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"/><ChildItems>\
+<UsualGroup name=\"КомпоновщикНастроекПользовательскиеНастройки\" id=\"1\">{}<VerticalStretch>false</VerticalStretch>\
+<Group>Vertical</Group><Representation>WeakSeparation</Representation><ShowTitle>false</ShowTitle>\
+<ExtendedTooltip name=\"КомпоновщикНастроекПользовательскиеНастройкиРасширеннаяПодсказка\" id=\"2\"/></UsualGroup>\
+<SpreadSheetDocumentField name=\"Результат\" id=\"3\"><DataPath>Результат</DataPath><DefaultItem>true</DefaultItem>\
+<TitleLocation>None</TitleLocation><Width>100</Width>{}</SpreadSheetDocumentField></ChildItems><Attributes>\
+<Attribute name=\"Отчет\" id=\"1\"><Type><v8:Type>cfg:ReportObject.{}</v8:Type></Type><MainAttribute>true</MainAttribute>\
+</Attribute><Attribute name=\"Результат\" id=\"2\">{}<Type>\
+<v8:Type xmlns:mxl=\"http://v8.1c.ru/8.2/data/spreadsheet\">mxl:SpreadsheetDocument</v8:Type></Type></Attribute>\
+<Attribute name=\"ДанныеРасшифровки\" id=\"3\"><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length>\
+<v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Attribute></Attributes></Form>",
+        title("Настройки"),
+        parts("Результат", 3),
+        text(&o.name),
+        title("Результат"),
+    )
 }

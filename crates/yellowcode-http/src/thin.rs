@@ -27,6 +27,7 @@ pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
         .restore_modules
         .clone()
         .map(|r| r as Arc<dyn mdconf::ModuleRestorer>);
+    yellowcode_core::platform::warm_catalog_in_background();
     let base = codec::FileBase::open_restoring(&config.base, restorer)?;
     if let Some(restorer) = &config.restore_modules {
         for line in restorer.warnings() {
@@ -336,6 +337,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         402 => "Payment Required",

@@ -3,7 +3,7 @@ pub(crate) mod fdoc;
 mod font;
 pub(crate) mod formatted;
 mod frame;
-mod picture;
+pub(crate) mod picture;
 mod picture_lib;
 mod style;
 

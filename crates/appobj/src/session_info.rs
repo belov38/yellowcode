@@ -1,4 +1,5 @@
 use crate::Application;
+use crate::exclusive::LiveSessionRecord;
 use crate::session::{AppKind, call_ctx};
 use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, Value,
@@ -8,7 +9,7 @@ use std::{any::Any, rc::Rc, sync::Arc};
 
 struct SessionInfo {
     ty: TypeIdx,
-    app: AppKind,
+    record: LiveSessionRecord,
 }
 
 impl HostObject for SessionInfo {
@@ -24,18 +25,20 @@ impl HostObject for SessionInfo {
             .get(usize::from(self.ty.0))
             .and_then(|t| t.properties.get(member.0 as usize));
         match property.map(|p| p.name_en.as_str()) {
-            Some("SessionStarted") => session_started(ex),
-            Some("SessionNumber" | "ConnectionNumber") => number(ex, &mut []),
+            Some("SessionStarted") => session_started_of(ex, self.record.started_at),
+            Some("SessionNumber" | "ConnectionNumber") => Ok(Value::Number(
+                bsl_prim::Number::from_i64(i64::from(self.record.number)),
+            )),
             Some("ComputerName")
-                if matches!(self.app, AppKind::HttpService | AppKind::ThinClient) =>
+                if matches!(self.record.app, AppKind::HttpService | AppKind::ThinClient) =>
             {
                 Ok(Value::from(""))
             }
-            Some("User") if call_ctx(ex).is_some_and(|c| c.sess.user().no_users) => {
+            Some("User") if self.record.user.no_users => {
                 let users = ex.global_property("ПользователиИнформационнойБазы")?;
                 Ok(ex.call_method(&users, "ТекущийПользователь", &mut [], true)?)
             }
-            Some("ApplicationName") => match self.app {
+            Some("ApplicationName") => match self.record.app {
                 AppKind::HttpService => Ok(Value::from("HTTPServiceConnection")),
                 AppKind::BackgroundJob => Ok(Value::from("BackgroundJob")),
                 AppKind::ThinClient => Ok(Value::from("1CV8C")),
@@ -57,9 +60,9 @@ impl HostObject for SessionInfo {
             .raw()
             .into())
     }
-    fn call(&self, ex: &mut Execution, member: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, _: &mut Execution, member: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         match crate::meta::member_name(catalog(), self.ty, member) {
-            Some((true, _, "GetBackgroundJob")) => background_job(ex, self.app),
+            Some((true, _, "GetBackgroundJob")) => background_job(&self.record),
             other => Err(HostError::not_implemented(
                 "InfoBaseSession",
                 other.map_or("?", |(_, _, en)| en),
@@ -69,11 +72,11 @@ impl HostObject for SessionInfo {
     }
 }
 
-fn background_job(ex: &mut Execution, app: AppKind) -> CallResult<Value> {
-    match app {
+fn background_job(record: &LiveSessionRecord) -> CallResult<Value> {
+    match record.app {
         AppKind::HttpService | AppKind::ThinClient => Ok(Value::Undefined),
-        AppKind::BackgroundJob => match call_ctx(ex).and_then(|c| c.sess.job.clone()) {
-            Some(r) => crate::bgjobs::object::job_value(&r),
+        AppKind::BackgroundJob => match record.job.as_ref() {
+            Some(r) => crate::bgjobs::object::job_value(r),
             None => Err(HostError::not_implemented("InfoBaseSession", "GetBackgroundJob").into()),
         },
         AppKind::Cli => {
@@ -131,8 +134,7 @@ fn client_connection_speed(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Valu
     Err(HostError::not_implemented("Глобальный контекст", what).into())
 }
 
-fn session_started(ex: &mut Execution) -> CallResult<Value> {
-    let started = call_ctx(ex).ok_or_else(outside_call)?.sess.started_at();
+fn session_started_of(ex: &mut Execution, started: bsl_prim::BslDate) -> CallResult<Value> {
     if started == bsl_prim::BslDate::EMPTY {
         return Err(HostError::not_implemented(
             "InfoBaseSession",
@@ -248,27 +250,43 @@ pub(crate) fn register(app: &Application, reg: &mut Registry) {
         Arc::new(move |ex, _| {
             let privileged = ex.effective_flags().privileged;
             let ctx = call_ctx(ex).ok_or_else(outside_call)?;
-            let kind = ctx.sess.app();
             if !ctx.sess.user().no_users && !privileged {
                 return Err(
                     refused("ПолучитьСеансыИнформационнойБазы", "сеанс с пользователями").into(),
                 );
             }
-            if app_ref.upgrade().is_none_or(|a| a.live_sessions() != 1) {
-                return Err(
-                    refused("ПолучитьСеансыИнформационнойБазы", "другие сеансы процесса").into(),
-                );
+            if ctx.sess.presence.is_none() {
+                return Err(refused(
+                    "ПолучитьСеансыИнформационнойБазы",
+                    "сеанс без учёта в приложении",
+                )
+                .into());
             }
-            let current = Value::Object(Rc::new(SessionInfo { ty, app: kind }));
-            Ok(bsl_stdlib::new_array(vec![current]))
+            let Some(records) = app_ref.upgrade().map(|a| a.live_session_records()) else {
+                return Err(
+                    refused("ПолучитьСеансыИнформационнойБазы", "приложение недоступно").into(),
+                );
+            };
+            let items = records
+                .into_iter()
+                .map(|record| Value::Object(Rc::new(SessionInfo { ty, record })))
+                .collect();
+            Ok(bsl_stdlib::new_array(items))
         }),
     );
     reg.global_fn(
         "ПолучитьТекущийСеансИнформационнойБазы",
         "GetCurrentInfoBaseSession",
         Arc::new(move |ex, _| {
-            let app = call_ctx(ex).ok_or_else(outside_call)?.sess.app();
-            Ok(Value::Object(Rc::new(SessionInfo { ty, app })))
+            let sess = &call_ctx(ex).ok_or_else(outside_call)?.sess;
+            let record = LiveSessionRecord {
+                number: sess.number(),
+                app: sess.app(),
+                user: sess.user().clone(),
+                started_at: sess.started_at(),
+                job: sess.job.clone(),
+            };
+            Ok(Value::Object(Rc::new(SessionInfo { ty, record })))
         }),
     );
 }

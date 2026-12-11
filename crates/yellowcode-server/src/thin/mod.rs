@@ -1,9 +1,11 @@
+mod errors;
 mod evlog;
 mod forms;
 mod model;
 mod pictures;
 mod raised;
 mod sections;
+mod styles;
 mod texts;
 mod values;
 mod wire;
@@ -16,7 +18,7 @@ use crate::service::{RequestData, ResponseData};
 use crate::users::{Credentials, LoginRecord};
 use rand::{TryRngCore, rngs::OsRng};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use wire::{answer, cached, empty, esc, exception, refused, xml};
@@ -116,11 +118,12 @@ struct Shown {
 struct Seance {
     handle: SessionHandle,
     version: String,
+    user_id: String,
     shown: Shown,
     turn: Arc<Turn>,
     forms: Option<forms::FormsWorker>,
     options: Option<Options>,
-    messages: Vec<String>,
+    messages: Vec<form_host::proto::KeptMessage>,
 }
 
 struct Pending {
@@ -145,12 +148,21 @@ pub struct ThinServer {
     config: ThinConfig,
     instance_id: String,
     nobody: String,
-    sessions: Mutex<HashMap<String, Seance>>,
-    pending: Mutex<HashMap<String, Pending>>,
+    sessions: Arc<Mutex<HashMap<String, Seance>>>,
+    pending: Arc<Mutex<HashMap<String, Pending>>>,
+    reaper: Option<Reaper>,
     sequence: AtomicU64,
     system_files: OnceLock<SystemFiles>,
-    history_added: AtomicBool,
+    history: Mutex<HashMap<String, Vec<HistoryItem>>>,
 }
+
+#[derive(Clone, Debug)]
+struct HistoryItem {
+    url: String,
+    date: String,
+}
+
+const MAX_HISTORY: usize = 400;
 
 fn random<const N: usize>() -> Result<[u8; N], ProcessError> {
     let mut b = [0u8; N];
@@ -195,6 +207,13 @@ fn header<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    if_none_match.split(',').any(|part| {
+        let tag = part.trim();
+        tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag)
+    })
 }
 
 fn named_seance(req: &RequestData) -> Option<String> {
@@ -271,18 +290,43 @@ impl ThinServer {
             *to = from;
         }
         let instance_id = random_guid().map_err(|_| Refusal("no random source".into()))?;
+        let sessions = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let reaper = start_reaper(
+            Arc::clone(&process),
+            Arc::clone(&sessions),
+            Arc::clone(&pending),
+        );
         Ok(ThinServer {
             process,
             model,
             config,
             instance_id,
             nobody: wire::guid(&nobody),
-            sessions: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
+            sessions,
+            pending,
+            reaper,
             sequence: AtomicU64::new(1),
             system_files: OnceLock::new(),
-            history_added: AtomicBool::new(false),
+            history: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn reap_idle(&self) -> usize {
+        reap_sessions(&self.process, &self.sessions, &self.pending)
+    }
+
+    #[doc(hidden)]
+    pub fn wake_reaper(&self) {
+        if let Some(reaper) = &self.reaper {
+            let (lock, cvar) = &*reaper.signal;
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            cvar.notify_all();
+        }
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.lock().len()
     }
 
     pub fn set_system_files(&self, files: SystemFiles) {
@@ -345,7 +389,18 @@ impl ThinServer {
             let mut r = match named_seance(req) {
                 None => wire::forbidden(&req.method, &req.path),
                 Some(id) if self.lock().get(&id).is_none() => self.not_a_session(req, &id),
-                Some(_) => return self.handle_session(req),
+                Some(_) => self.handle_session(req),
+            };
+            if r.status != 200 {
+                r.headers.retain(|(k, _)| k != "Content-Language");
+            }
+            return r;
+        }
+        if (req.method.as_str(), req.path.as_str()) == ("POST", "/e1cib/license/getextwarn") {
+            let mut r = match named_seance(req) {
+                None => wire::forbidden(&req.method, &req.path),
+                Some(id) if self.lock().get(&id).is_none() => self.not_a_session(req, &id),
+                Some(_) => self.handle_session(req),
             };
             r.headers.retain(|(k, _)| k != "Content-Language");
             return r;
@@ -372,11 +427,15 @@ impl ThinServer {
             return self.not_a_session(req, &id);
         };
         let _turn = Turn::enter(&turn);
-        let live = self
-            .lock()
-            .get(&id)
-            .map(|s| (s.handle, s.version.clone(), s.shown.clone()));
-        let Some((handle, version, shown)) = live else {
+        let live = self.lock().get(&id).map(|s| {
+            (
+                s.handle,
+                s.version.clone(),
+                s.user_id.clone(),
+                s.shown.clone(),
+            )
+        });
+        let Some((handle, version, user_id, shown)) = live else {
             return wire::session_gone(&req.method, &req.path, &id);
         };
         let r = self.dispatch(
@@ -385,6 +444,7 @@ impl ThinServer {
                 id: &id,
                 handle,
                 version: &version,
+                user_id: &user_id,
                 shown: &shown,
             }),
         );
@@ -483,6 +543,7 @@ impl ThinServer {
                 Some(l) => self.data_file(req, l.handle),
                 None => refused(&format!("данные по ссылке вне сеанса ({p})")),
             },
+            ("GET", p) if p.starts_with("/e1cib/helpservice/topics/") => self.help_topic(p),
             ("GET", "/e1cib/misc/values") => self.predefined_value(req),
             ("POST", "/e1cib/misc") if cmd == Some("refs") => match live {
                 Some(l) => self.refs(req, l.handle),
@@ -513,6 +574,15 @@ impl ThinServer {
                 Some(l) => self.call(req, l),
                 None => refused("серверный вызов вне сеанса"),
             },
+            ("GET", "/e1cib/userSettings") if cmd == Some("delete") => empty(200),
+            ("POST", "/e1cib/table") if cmd == Some("loadTableMarksAppearances") => {
+                xml(String::from(
+                    "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+<shapesFixedColorAppearance xsi:nil=\"true\"/><iconsFixedColorAppearance xsi:nil=\"true\"/>\
+<shapesAppearance xsi:nil=\"true\"/><iconsAppearance xsi:nil=\"true\"/></request>",
+                ))
+            }
             ("GET", "/e1cib/userSettings") => {
                 let mut r = empty(204);
                 r.headers.push((
@@ -539,22 +609,40 @@ impl ThinServer {
                 r
             }
             ("POST", "/e1cib/history") if cmd == Some("addHistoryItems") => {
-                self.history_added.store(true, Ordering::Relaxed);
-                empty(200)
+                self.add_history_items(req, live)
             }
-            ("POST", "/e1cib/history") if cmd == Some("getHistory") => {
-                if self.history_added.load(Ordering::Relaxed) {
-                    refused("история работы после addHistoryItems (history?cmd=getHistory)")
-                } else {
-                    xml(EMPTY_RESPONSE)
-                }
-            }
+            ("POST", "/e1cib/history") if cmd == Some("getHistory") => self.get_history(req, live),
             ("POST", "/e1cib/history") if cmd == Some("clearAllHistory") => {
-                self.history_added.store(false, Ordering::Relaxed);
-                empty(200)
+                self.clear_all_history(live)
             }
             ("POST", "/e1cib/logout") => self.logout(live),
+            ("GET", "/e1cib/ping") => match live {
+                Some(l) => match self.process.touch_client_session(&self.context(), l.handle) {
+                    Ok(()) => {
+                        let mut r = empty(200);
+                        r.headers
+                            .push(("Cache-Control".to_owned(), "no-cache, no-store".to_owned()));
+                        r
+                    }
+                    Err(ProcessError::Gone) => wire::session_gone(&req.method, &req.path, l.id),
+                    Err(e) => exception(e.status(), &e.to_string()),
+                },
+                None => wire::forbidden(&req.method, &req.path),
+            },
             (_, "/e1cib/license/getlast") => not_found(req),
+            ("POST", "/e1cib/license/getextwarn") => match live {
+                Some(l) => match self.process.touch_client_session(&self.context(), l.handle) {
+                    Ok(()) => {
+                        let mut r = empty(204);
+                        r.headers
+                            .push(("Cache-Control".to_owned(), "no-cache, no-store".to_owned()));
+                        r
+                    }
+                    Err(ProcessError::Gone) => wire::session_gone(&req.method, &req.path, l.id),
+                    Err(e) => exception(e.status(), &e.to_string()),
+                },
+                None => wire::forbidden(&req.method, &req.path),
+            },
             ("POST", p) if p.starts_with("/e1cib/cmi/command/") => match live {
                 Some(l) => self.command_call(req, l, p.trim_start_matches("/e1cib/cmi/command/")),
                 None => refused("серверный вызов команды вне сеанса"),
@@ -573,7 +661,7 @@ impl ThinServer {
                             .map(|s| std::mem::take(&mut s.messages))
                     })
                     .unwrap_or_default();
-                match form_host::proto::messages_body(&kept) {
+                match form_host::proto::form_messages_body(&kept) {
                     Some(body) => xml(body),
                     None => empty(204),
                 }
@@ -642,9 +730,7 @@ impl ThinServer {
     }
 
     fn login(&self, req: &RequestData) -> ResponseData {
-        self.process.expire_idle();
-        self.lock()
-            .retain(|_, s| self.process.session_number(s.handle).is_some());
+        self.reap_idle();
         if req.body.is_empty() && query(req, "sid").is_none() {
             return self.plain_login(req);
         }
@@ -889,6 +975,7 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
             Seance {
                 handle,
                 version,
+                user_id,
                 shown,
                 turn: Arc::default(),
                 forms: None,
@@ -922,6 +1009,20 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
         }
     }
 
+    fn message_templates(&self) -> String {
+        let app = self.process.application();
+        appobj::error_processing_records(app)
+            .unwrap_or_default()
+            .iter()
+            .find(|r| {
+                r.user.eq_ignore_ascii_case(errors::COMMON_SETTINGS_USER)
+                    && r.object == "ErrorProcessingSettings"
+            })
+            .and_then(|r| r.text.as_deref())
+            .map(errors::message_templates)
+            .unwrap_or_default()
+    }
+
     fn start_info(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
         let m = &self.model;
         let compress = texts::text(match negotiate(header(req, "Accept-Encoding")) {
@@ -938,6 +1039,8 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
         };
         let interface = interface_attributes(m.interface);
         let panels = self.panels(live);
+        let styles = styles::style_entries(&self.process.application().model().config);
+        let templates = self.message_templates();
         let body = format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
@@ -952,14 +1055,14 @@ allowAllFunctionsMode=\"true\" allowSaveUserData=\"true\" clientSettings=\"272\"
 allowFullTextSearch=\"true\" {interface} searchFormPresent=\"false\" allowMWMNormal=\"true\" \
 allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreenWorkplace=\"true\" allowMWMKiosk=\"true\">\
 <app:navStartPoint fragment=\"{id}\" subTheme=\"0:{id}\"/><app:desktop state=\"1\" availFormCount=\"0\"/>\
-<app:styleEntries/><app:fullConfName>{}</app:fullConfName><app:extensionLicensingText/>\
+{styles}<app:fullConfName>{}</app:fullConfName><app:extensionLicensingText/>\
 <app:configLicenseInfo>{}</app:configLicenseInfo><app:compress>{}</app:compress>{panels}<app:choiceHistory/>\
 {}{}<app:externalResourceMode/><app:deploymentType>2</app:deploymentType>\
 <app:errorProcessingSettings><app:createReportMode>AskUser</app:createReportMode>\
 <app:createCrashReport>AskUser</app:createCrashReport><app:addUserName>AskUser</app:addUserName>\
 <app:addSystemInfo>AskUser</app:addSystemInfo><app:addScreenshot>AskUser</app:addScreenshot>\
 <app:addErrorFullDescription>AskUser</app:addErrorFullDescription><app:addConfigInfo>AskUser</app:addConfigInfo>\
-<app:sendCrashReportTo1C>Send</app:sendCrashReportTo1C></app:errorProcessingSettings>\
+<app:sendCrashReportTo1C>Send</app:sendCrashReportTo1C>{templates}</app:errorProcessingSettings>\
 <app:configHash>{}</app:configHash><app:configCode>{name}</app:configCode><app:configVersion>{}</app:configVersion>\
 <app:dataZoneString/><app:configChangeEnabled>true</app:configChangeEnabled><app:serverVersion>{}</app:serverVersion>\
 <app:serverType>{server_type}</app:serverType><app:serverDBMS>DBEng8</app:serverDBMS><app:serverNeedFunctionalities/>\
@@ -1096,10 +1199,15 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
         };
         match body {
             Ok(x) => {
-                let mut r = xml(x);
                 let version = self.model.confver.get(..32).unwrap_or_default();
-                r.headers
-                    .push(("ETag".to_owned(), format!("\"{version}\"")));
+                let etag = format!("\"{version}\"");
+                let mut r = if header(req, "If-None-Match").is_some_and(|h| etag_matches(h, &etag))
+                {
+                    empty(304)
+                } else {
+                    xml(x)
+                };
+                r.headers.push(("ETag".to_owned(), etag));
                 r.headers.push((
                     "Cache-Control".to_owned(),
                     "private, must-revalidate, max-age=0".to_owned(),
@@ -1214,6 +1322,12 @@ fragment=\"{id}\" subTheme=\"0:{id}\"/>"
     }
 
     fn handler(&self, req: &RequestData, of: &str) -> ResponseData {
+        if let Some(t) = form_host::proto::cmi::based_on_handler_body(
+            &self.process.application().model().config,
+            of,
+        ) {
+            return cached(xml(t), "private");
+        }
         match of.strip_prefix("0:").and_then(|id| self.model.section(id)) {
             Some(s) => {
                 let shown = esc(&s.shown);
@@ -1318,10 +1432,16 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
 
     fn navigation_handler(&self, of: &str) -> ResponseData {
         let config = &self.process.application().model().config;
+        if let Some(t) = form_host::proto::cmi::based_on_handler_body(config, of) {
+            return cached(xml(t), "private");
+        }
         if of.starts_with("0:") {
             return match form_host::proto::cmi::handler_short_body(config, of) {
                 Ok(Some(t)) => cached(xml(t), "private"),
-                Ok(None) => refused(&format!("обработчик {} (cmi/handler)", self.named(of))),
+                Ok(None) => match form_host::proto::cmi::handler_nav_body(config, of) {
+                    Ok(t) => cached(xml(t), "private"),
+                    Err(e) => refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of))),
+                },
                 Err(e) => refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of))),
             };
         }
@@ -1332,6 +1452,15 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
     }
 
     fn command(&self, of: &str) -> ResponseData {
+        if let Some(r) = form_host::proto::cmi::based_on_command_body(
+            &self.process.application().model().config,
+            of,
+        ) {
+            return match r {
+                Ok(t) => cached(xml(t), "private"),
+                Err(e) => refused(&format!("команда {of} (cmi/command): {e}")),
+            };
+        }
         let id = of.strip_prefix("0:").unwrap_or_default();
         if id.eq_ignore_ascii_case(&self.model.config_id) {
             let desktop = texts::text(texts::DESKTOP);
@@ -1449,6 +1578,122 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             }
         }
         self.forms_with(req, live, Some(found))
+    }
+
+    fn add_history_items(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        let user_id = live.map_or(self.nobody.as_str(), |l| l.user_id);
+        let added = parse_history_items(&req.body);
+        if !added.is_empty() {
+            let mut map = self.history.lock().unwrap_or_else(|p| p.into_inner());
+            let entries = map.entry(user_id.to_owned()).or_default();
+            for item in added {
+                entries.retain(|e| e.url != item.url);
+                entries.push(item);
+            }
+            entries.sort_by(|a, b| b.date.cmp(&a.date));
+            if entries.len() > MAX_HISTORY {
+                entries.truncate(MAX_HISTORY);
+            }
+        }
+        empty(200)
+    }
+
+    fn get_history(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        let user_id = live.map_or(self.nobody.as_str(), |l| l.user_id);
+        let max_count = parse_history_maxcount(&req.body).min(MAX_HISTORY);
+        if max_count == 0 {
+            return xml(EMPTY_RESPONSE);
+        }
+        let items: Vec<HistoryItem> = {
+            let map = self.history.lock().unwrap_or_else(|p| p.into_inner());
+            map.get(user_id)
+                .map(|v| v.iter().take(max_count).cloned().collect())
+                .unwrap_or_default()
+        };
+        if items.is_empty() {
+            return xml(EMPTY_RESPONSE);
+        }
+        let presentations = self.history_presentations(&items, live);
+        let mut out = format!(
+            "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+        );
+        for (item, pres) in items.iter().zip(presentations.iter()) {
+            out.push_str(&format!(
+                "<item><uuid>{}</uuid><url>{}</url><date>{}</date><presentation>{}</presentation></item>",
+                esc(user_id),
+                esc(&item.url),
+                esc(&item.date),
+                esc(pres),
+            ));
+        }
+        out.push_str("</response>");
+        xml(out)
+    }
+
+    fn clear_all_history(&self, live: Option<&Live<'_>>) -> ResponseData {
+        let user_id = live.map_or(self.nobody.as_str(), |l| l.user_id);
+        self.history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(user_id);
+        empty(200)
+    }
+
+    fn history_presentations(&self, items: &[HistoryItem], live: Option<&Live<'_>>) -> Vec<String> {
+        let config = &self.process.application().model().config;
+        let mut out: Vec<Option<String>> = vec![None; items.len()];
+        let mut data_refs: Vec<(usize, String, String)> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(rest) = item.url.strip_prefix("e1cib/list/") {
+                if let Some(pres) = metadata_link_presentation(config, rest, true)
+                    && let Some(slot) = out.get_mut(idx)
+                {
+                    *slot = Some(pres);
+                }
+            } else if let Some(rest) = item.url.strip_prefix("e1cib/app/") {
+                let obj_path = rest.split('.').take(2).collect::<Vec<_>>().join(".");
+                if let Some(pres) = metadata_link_presentation(config, &obj_path, false)
+                    && let Some(slot) = out.get_mut(idx)
+                {
+                    *slot = Some(pres);
+                }
+            } else if let Some(rest) = item.url.strip_prefix("e1cib/data/")
+                && let Some((obj_path, query)) = rest.split_once('?')
+                && let Some(hex) = query.strip_prefix("ref=")
+                && let Some(uuid) = decode_nav_ref_uuid(hex)
+                && let Some(ref_type) = ref_type_of_nav_path(obj_path)
+            {
+                data_refs.push((idx, ref_type, uuid));
+            }
+        }
+        if !data_refs.is_empty()
+            && let Some(l) = live
+        {
+            let _ = self
+                .process
+                .client_call(&self.context(), l.handle, |_, ex| {
+                    for (idx, ref_type, uuid) in &data_refs {
+                        if let Some(t) = ex.runtime().types().by_name(ref_type)
+                            && let Ok(r) = bsl_stdlib::from_xml_string(ex, t, uuid)
+                            && let Ok(p) = ex.present(&r)
+                        {
+                            let s = p.to_string_lossy();
+                            if !s.is_empty()
+                                && let Some(slot) = out.get_mut(*idx)
+                            {
+                                *slot = Some(s);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+        }
+        out.into_iter()
+            .zip(items)
+            .map(|(p, item)| p.unwrap_or_else(|| item.url.clone()))
+            .collect()
     }
 
     fn presentations(&self, req: &RequestData) -> ResponseData {
@@ -1813,12 +2058,28 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     }
                 };
                 let ret = if is_function {
-                    match values::to_wire(ex, &app.model().config, &ret)? {
-                        Ok(v) => Some(v),
-                        Err(e) => return Ok(Called::Refused(e)),
+                    if form_host::proto::is_spreadsheet_doc(&ret) {
+                        match form_host::proto::spreadsheet_ret_xml(ex, &ret) {
+                            Ok(Some(xml)) => CallRet::Raw(xml),
+                            Ok(None) => {
+                                return Ok(Called::Refused(
+                                    "табличный документ другого вида".to_owned(),
+                                ));
+                            }
+                            Err(e) => {
+                                return Ok(Called::Refused(format!(
+                                    "табличный документ результата вызова: {e:?}"
+                                )));
+                            }
+                        }
+                    } else {
+                        match values::to_wire(ex, &app.model().config, &ret)? {
+                            Ok(v) => CallRet::Wire(v),
+                            Err(e) => return Ok(Called::Refused(e)),
+                        }
                     }
                 } else {
-                    None
+                    CallRet::None
                 };
                 let mut back = Vec::with_capacity(args.len());
                 for a in &args {
@@ -1833,16 +2094,33 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                         _ => None,
                     });
                 }
-                let (messages, _) = ex.take_messages();
-                Ok(Called::Done(
-                    ret,
-                    back,
-                    messages.into_iter().map(|m| m.text).collect(),
-                ))
+                let messages = appobj::take_messages(ex)
+                    .into_iter()
+                    .map(|m| {
+                        let reference = m
+                            .about
+                            .as_ref()
+                            .and_then(|v| form_host::proto::message_reference(ex, v));
+                        form_host::proto::KeptMessage {
+                            record_key: None,
+                            text: m.text,
+                            data_path: (!m.field.is_empty()).then_some(m.field),
+                            form_attribute: None,
+                            form_id: None,
+                            reference,
+                        }
+                    })
+                    .collect();
+                Ok(Called::Done(ret, back, messages))
             });
         match result {
             Ok(Called::Done(ret, back, messages)) => {
-                match w::build_call_response(name, ret.as_ref(), &back) {
+                let built = match ret {
+                    CallRet::None => w::build_call_response(name, None, &back),
+                    CallRet::Wire(v) => w::build_call_response(name, Some(&v), &back),
+                    CallRet::Raw(raw_ret) => build_raw_ret_response(name, &raw_ret, &back),
+                };
+                match built {
                     Ok(body) => {
                         let mut r = xml(body);
                         if !messages.is_empty() {
@@ -1903,6 +2181,76 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             "private, must-revalidate".to_owned(),
         ));
         r
+    }
+
+    fn help_topic(&self, path: &str) -> ResponseData {
+        const PREFIX: &str = "/e1cib/helpservice/topics/v8config/v8cfgHelp/mdobject/id";
+        const FILES_DIR: &str = "8eb4fad1-1fa6-403e-970f-2c12dbb43e23_files/";
+        let Some((guid, rest)) = path.strip_prefix(PREFIX).and_then(|s| s.split_once('/')) else {
+            return refused(&format!("GET {path}"));
+        };
+        if !wire::is_guid(guid) {
+            return refused(&format!("GET {path}"));
+        }
+        let Some(file) = rest.strip_prefix(FILES_DIR) else {
+            return refused(&format!("GET {path}"));
+        };
+        let path_ok = !file.is_empty()
+            && !file.contains('\\')
+            && file
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+        if !path_ok {
+            return refused(&format!("GET {path}"));
+        }
+        let content_type = if file
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        {
+            "image/png"
+        } else {
+            return refused(&format!("GET {path}"));
+        };
+        let app = self.process.application();
+        let found = app.model().config.objects.iter().find_map(|o| {
+            if o.kind == md_model::MdKind::CommonTemplate
+                && o.id.to_string().eq_ignore_ascii_case(guid)
+            {
+                return Some((o.id, true, o.template.as_ref()));
+            }
+            o.templates
+                .iter()
+                .find(|t| {
+                    t.kind == md_model::SubKind::Template
+                        && t.id.to_string().eq_ignore_ascii_case(guid)
+                })
+                .map(|t| (t.id, false, t.template.as_ref()))
+        });
+        let Some((id, common, inline)) = found else {
+            return refused(&format!("GET {path}"));
+        };
+        let loaded = match app.options().templates.as_ref() {
+            Some(reader) => match reader.read(id, common) {
+                Ok(Some(t)) => Some(t),
+                Ok(None) | Err(_) => return refused(&format!("GET {path}")),
+            },
+            None => None,
+        };
+        let template = match loaded.as_deref().or(inline) {
+            Some(t) if t.kind == Some(md_model::templates::TemplateType::HTMLDocument) => t,
+            _ => return refused(&format!("GET {path}")),
+        };
+        let bytes = template.files.iter().find_map(|(k, v)| {
+            let norm = k.replace('\\', "/");
+            norm.strip_prefix("Template/_files/")
+                .filter(|name| name.eq_ignore_ascii_case(file))
+                .map(|_| v.clone())
+        });
+        let Some(bytes) = bytes else {
+            return refused(&format!("GET {path}"));
+        };
+        cached(answer(200, Some(content_type), bytes), "private")
     }
 
     fn predefined_value(&self, req: &RequestData) -> ResponseData {
@@ -2085,8 +2433,45 @@ pub fn open_process(
     Ok(process)
 }
 
+enum CallRet {
+    None,
+    Wire(w::Value),
+    Raw(String),
+}
+
+fn build_raw_ret_response(
+    name: &str,
+    raw_ret: &str,
+    params: &[Option<w::Value>],
+) -> Result<Vec<u8>, w::XmlError> {
+    let base = w::build_call_response(name, None, params)?;
+    let text = String::from_utf8(base)
+        .map_err(|e| w::XmlError::Parse(format!("call response utf-8: {e}")))?;
+    if let Some(prefix) = text.strip_suffix("/>") {
+        return Ok(format!("{prefix}>{raw_ret}</response>").into_bytes());
+    }
+    let Some(resp_at) = text.find("<response ") else {
+        return Err(w::XmlError::Parse("call response: no <response>".into()));
+    };
+    let Some(gt_rel) = text[resp_at..].find('>') else {
+        return Err(w::XmlError::Parse(
+            "call response: unclosed <response>".into(),
+        ));
+    };
+    let split = resp_at + gt_rel + 1;
+    let mut out = String::with_capacity(text.len() + raw_ret.len());
+    out.push_str(&text[..split]);
+    out.push_str(raw_ret);
+    out.push_str(&text[split..]);
+    Ok(out.into_bytes())
+}
+
 enum Called {
-    Done(Option<w::Value>, Vec<Option<w::Value>>, Vec<String>),
+    Done(
+        CallRet,
+        Vec<Option<w::Value>>,
+        Vec<form_host::proto::KeptMessage>,
+    ),
     Raised(ResponseData),
     Refused(String),
 }
@@ -2198,6 +2583,7 @@ struct Live<'a> {
     id: &'a str,
     handle: SessionHandle,
     version: &'a str,
+    user_id: &'a str,
     shown: &'a Shown,
 }
 
@@ -2212,7 +2598,207 @@ fn element(name: &str, text: &str) -> String {
 const MAX_SESSIONS: usize = 64;
 const PENDING_LIFE: Duration = Duration::from_secs(300);
 const MAX_PENDING: usize = 64;
-pub const IDLE: std::time::Duration = std::time::Duration::from_secs(28_800);
+pub const IDLE: std::time::Duration = std::time::Duration::from_secs(1_200);
+const REAP_INTERVAL: Duration = Duration::from_secs(30);
+
+fn reap_sessions(
+    process: &RuntimeProcess,
+    sessions: &Mutex<HashMap<String, Seance>>,
+    pending: &Mutex<HashMap<String, Pending>>,
+) -> usize {
+    process.expire_idle();
+    let mut dropped = Vec::new();
+    {
+        let mut map = sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let gone: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| process.session_number(s.handle).is_none())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            if let Some(seance) = map.remove(&k) {
+                dropped.push(seance);
+            }
+        }
+    }
+    let count = dropped.len();
+    drop(dropped);
+    pending
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|_, p| p.started.elapsed() < PENDING_LIFE);
+    count
+}
+
+fn xml_tag_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let (_, after) = xml.split_once(&open)?;
+    let (inner, _) = after.split_once(&close)?;
+    Some(inner)
+}
+
+fn unescape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        if let Some((ent, tail)) = after.split_once(';') {
+            match ent {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ => {
+                    out.push('&');
+                    out.push_str(ent);
+                    out.push(';');
+                }
+            }
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_history_items(body: &[u8]) -> Vec<HistoryItem> {
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for chunk in text.split("<item>").skip(1) {
+        let Some(item) = chunk.split("</item>").next() else {
+            continue;
+        };
+        let url = xml_tag_text(item, "url")
+            .map(|s| unescape_xml(s.trim()))
+            .unwrap_or_default();
+        let date = xml_tag_text(item, "date")
+            .map(|s| unescape_xml(s.trim()))
+            .unwrap_or_default();
+        if !url.is_empty() {
+            out.push(HistoryItem { url, date });
+        }
+    }
+    out
+}
+
+fn parse_history_maxcount(body: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim_start_matches('\u{feff}').trim();
+    xml_tag_text(text, "maxcount")
+        .and_then(|t| t.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_HISTORY)
+}
+
+fn decode_nav_ref_uuid(hex: &str) -> Option<String> {
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        hex.get(24..32)?,
+        hex.get(20..24)?,
+        hex.get(16..20)?,
+        hex.get(0..4)?,
+        hex.get(4..16)?,
+    ))
+}
+
+fn ref_type_of_nav_path(path: &str) -> Option<String> {
+    let (word, name) = path.split_once('.')?;
+    let kind = appobj::model::ObjKind::from_word(word)?;
+    let prefix = match kind.md_kind() {
+        md_model::MdKind::Catalog => "СправочникСсылка",
+        md_model::MdKind::Document => "ДокументСсылка",
+        md_model::MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристикСсылка",
+        md_model::MdKind::ChartOfAccounts => "ПланСчетовСсылка",
+        md_model::MdKind::ChartOfCalculationTypes => "ПланВидовРасчетаСсылка",
+        md_model::MdKind::ExchangePlan => "ПланОбменаСсылка",
+        md_model::MdKind::BusinessProcess => "БизнесПроцессСсылка",
+        md_model::MdKind::Task => "ЗадачаСсылка",
+        _ => return None,
+    };
+    Some(format!("{prefix}.{name}"))
+}
+
+fn metadata_link_presentation(
+    config: &md_model::Configuration,
+    path: &str,
+    list: bool,
+) -> Option<String> {
+    let (word, name) = path.split_once('.')?;
+    let md_kind = if word.eq_ignore_ascii_case("CommonForm") || word == "ОбщаяФорма" {
+        md_model::MdKind::CommonForm
+    } else {
+        appobj::model::ObjKind::from_word(word)?.md_kind()
+    };
+    let o = config.of_kind(md_kind).find(|o| o.name == name)?;
+    if list
+        && let Some(md_model::Value::LStr(t)) = o.prop("ListPresentation")
+        && let Some(s) = model::local(t, "ru")
+    {
+        return Some(s);
+    }
+    model::local(&o.synonym, "ru").or_else(|| Some(o.name.clone()))
+}
+
+struct Reaper {
+    signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn start_reaper(
+    process: Arc<RuntimeProcess>,
+    sessions: Arc<Mutex<HashMap<String, Seance>>>,
+    pending: Arc<Mutex<HashMap<String, Pending>>>,
+) -> Option<Reaper> {
+    let tick = process
+        .idle_timeout()
+        .min(REAP_INTERVAL)
+        .max(Duration::from_millis(25));
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_signal = Arc::clone(&signal);
+    let handle = std::thread::Builder::new()
+        .name("thin-reaper".to_owned())
+        .spawn(move || {
+            let (lock, cvar) = &*worker_signal;
+            let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+            while !*stopped {
+                let (guard, _) = cvar
+                    .wait_timeout(stopped, tick)
+                    .unwrap_or_else(|p| p.into_inner());
+                stopped = guard;
+                if *stopped {
+                    break;
+                }
+                drop(stopped);
+                reap_sessions(&process, &sessions, &pending);
+                stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
+            }
+        })
+        .ok()?;
+    Some(Reaper { signal, handle })
+}
+
+impl Drop for ThinServer {
+    fn drop(&mut self) {
+        if let Some(reaper) = self.reaper.take() {
+            let (lock, cvar) = &*reaper.signal;
+            *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+            cvar.notify_all();
+            let _ = reaper.handle.join();
+        }
+    }
+}
 
 const FO_VERSION: &str = "d98c1dd4-008f-04b2-e980-0998ecf8427e";
 const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";

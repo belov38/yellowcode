@@ -114,4 +114,5 @@ pub use read_scope::{DataArea, ReadOnlyScope};
 pub use regread::QueryingMethod;
 pub use rights::{Right, RightTarget};
 pub use session::*;
+pub use settings_storage::{ErrorProcessingRecord, error_processing_records};
 pub use user_message::{TakenMessage, take_messages};

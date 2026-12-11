@@ -70,6 +70,18 @@ pub(crate) fn get(
     }
 }
 
+pub fn has_handler(ex: &Execution, app: &Application, obj: ObjId) -> bool {
+    let Some(module) = app
+        .modules()
+        .of_object(obj, md_model::ModuleKind::ManagerModule)
+    else {
+        return false;
+    };
+    app.modules()
+        .compiled_or_fatal(module, ex.lang())
+        .is_ok_and(|c| [HANDLER, HANDLER_EN].iter().any(|n| c.method(n).is_some()))
+}
+
 #[allow(clippy::type_complexity)]
 pub fn for_field(
     ex: &mut Execution,
@@ -147,6 +159,71 @@ pub fn for_field(
         Some(text) => Ok(Ok((text, pick, filter))),
         None => Ok(Err(format!("{HANDLER}: без строки поиска"))),
     }
+}
+
+pub fn for_quick_list(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+) -> CallResult<Result<Option<Value>, String>> {
+    let privileged = ex.effective_flags().privileged;
+    match crate::session::call_ctx(ex) {
+        Some(ctx) if ctx.sess.user().no_users || privileged => {}
+        Some(_) => return Ok(Err("сеанс с пользователями".to_string())),
+        None => return Ok(Err("вне вызова".to_string())),
+    }
+    if let Some(why) = extension(app, obj) {
+        return Ok(Err(why));
+    }
+    let Some(module) = app
+        .modules()
+        .of_object(obj, md_model::ModuleKind::ManagerModule)
+    else {
+        return Ok(Ok(None));
+    };
+    let compiled = app
+        .modules()
+        .compiled_or_fatal(module, ex.lang())
+        .map_err(CallError::Exc)?;
+    let Some(name) = [HANDLER, HANDLER_EN]
+        .iter()
+        .find_map(|n| compiled.method(n).map(|(_, m)| m.name.name.to_string()))
+    else {
+        return Ok(Ok(None));
+    };
+    let params = ex.construct_by_name("Структура", &mut [])?;
+    let filter = ex.construct_by_name("Структура", &mut [])?;
+    for (key, v) in [
+        ("СтрокаПоиска", Value::Undefined),
+        ("Отбор", filter.clone()),
+    ] {
+        ex.call_method(
+            &params,
+            "Вставить",
+            &mut [Arg::Val(Value::from(key)), Arg::Val(v)],
+            false,
+        )?;
+    }
+    let inst = app.instance_in_call(ex, module).map_err(CallError::Exc)?;
+    let data = Place::temp(Value::Undefined);
+    let keep_standard = Place::temp(Value::Bool(true));
+    let mut call_args = [
+        Arg::Place(data.clone()),
+        Arg::Val(params),
+        Arg::Place(keep_standard.clone()),
+    ];
+    ex.call(&inst, &name, &mut call_args)
+        .map_err(CallError::Exc)?;
+    if matches!(keep_standard.temp_value(), Some(Value::Bool(false))) {
+        return Ok(match data.temp_value() {
+            Some(v) if bsl_stdlib::value_list_items(&v).is_some() => Ok(Some(v)),
+            _ => Err(format!("{HANDLER}: ДанныеВыбора не список значений")),
+        });
+    }
+    if bsl_stdlib::structure_fields(&filter).is_some_and(|f| !f.is_empty()) {
+        return Ok(Err(format!("{HANDLER}: Отбор списка быстрого выбора")));
+    }
+    Ok(Ok(None))
 }
 
 pub(crate) fn standard(
@@ -373,8 +450,35 @@ fn marks(value: &str, text: &str, mode: Mode) -> Option<Vec<(usize, usize)>> {
     Some(spans)
 }
 
+fn word_marks(value: &str, text: &str, mode: Mode) -> Option<Vec<(usize, usize)>> {
+    let v: Vec<char> = value.chars().collect();
+    let mut spans = Vec::new();
+    for word in text.split_whitespace() {
+        if mode == Mode::AnyPart {
+            spans.extend(marks(value, word, Mode::AnyPart)?);
+            continue;
+        }
+        let starts = (0..v.len()).filter(|&i| i == 0 || v.get(i - 1) == Some(&' '));
+        for i in starts {
+            let rest: String = v.get(i..).unwrap_or_default().iter().collect();
+            let found = marks(&rest, word, Mode::Begin)?;
+            if let Some((b, e)) = found.first() {
+                spans.push((i + b, i + e));
+                break;
+            }
+        }
+    }
+    spans.sort_unstable();
+    Some(spans)
+}
+
 fn markup(value: &str, other: &str, text: &str, mode: Mode) -> Result<String, HostError> {
-    let spans = marks(value, text, mode).ok_or_else(|| refuse("регистр знака меняет длину"))?;
+    let spans = if text.split_whitespace().count() > 1 {
+        word_marks(value, text, mode)
+    } else {
+        marks(value, text, mode)
+    }
+    .ok_or_else(|| refuse("регистр знака меняет длину"))?;
     let chars: Vec<char> = value.chars().collect();
     let mut out = String::new();
     let mut at = 0;

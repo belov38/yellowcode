@@ -615,8 +615,8 @@ impl Application {
         self.me.clone()
     }
 
-    pub(crate) fn live_sessions(&self) -> usize {
-        self.exclusive.live()
+    pub(crate) fn live_session_records(&self) -> Vec<crate::exclusive::LiveSessionRecord> {
+        self.exclusive.live_records()
     }
 
     pub(crate) fn session_lock(&self) -> &Arc<crate::session_lock::SessionLockState> {
@@ -816,8 +816,15 @@ impl Application {
         start: SessionStart,
         hooks: &mut dyn SessionHooks,
     ) -> std::result::Result<SessionState, SessionError> {
+        let record = crate::exclusive::LiveSessionRecord {
+            number: start.number,
+            app: start.app,
+            user: start.user.clone(),
+            started_at: start.started_at,
+            job: None,
+        };
         let mut state = SessionState::new(start, self.model.session_params.len());
-        let presence = crate::exclusive::SessionPresence::new(&self.exclusive);
+        let presence = crate::exclusive::SessionPresence::new(&self.exclusive, record);
         if presence.blocked() {
             return Err(SessionError::Hook(
                 "Не реализовано в реплике (Глобальный контекст.УстановитьМонопольныйРежим: начало сеанса при монопольном режиме другого сеанса)"

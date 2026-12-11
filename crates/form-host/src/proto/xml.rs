@@ -23,6 +23,17 @@ pub(crate) fn escape(s: &str, out: &mut String) {
     }
 }
 
+pub(crate) fn escape_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            c => out.push(c),
+        }
+    }
+}
+
 pub(crate) fn open(out: &mut String, name: &str, attrs: &[(&str, &str)], close: bool) {
     out.push('<');
     out.push_str(name);

@@ -200,12 +200,12 @@ pub(crate) fn font_data(v: &Value) -> Option<&FontData> {
 
 impl FontData {
     pub(crate) fn formatted_tags(&self, ex: &Execution) -> Option<Vec<String>> {
-        if self.underline.is_some() || self.strike.is_some() {
-            return None;
-        }
         let points = |tenths: i64| (tenths % 10 == 0 && tenths > 0).then_some(tenths / 10);
         match self.kind {
             FontKind::Style => {
+                if self.underline.is_some() || self.strike.is_some() {
+                    return None;
+                }
                 let st = self.style.as_ref()?;
                 if self.face.is_some() {
                     return None;
@@ -240,14 +240,19 @@ impl FontData {
             FontKind::Absolute => {
                 let face = self.face.as_ref()?;
                 if face != "Arial"
-                    || self.bold.is_some()
-                    || self.italic.is_some()
+                    || self.italic == Some(true)
+                    || self.underline == Some(true)
+                    || self.strike == Some(true)
                     || self.scale != 100
                 {
                     return None;
                 }
                 let size = points(self.size?)?;
-                Some(vec![format!("font {face}"), format!("fontsize {size}")])
+                let mut tags = vec![format!("font {face}"), format!("fontsize {size}")];
+                if self.bold == Some(true) {
+                    tags.push("b".to_string());
+                }
+                Some(tags)
             }
             FontKind::Auto => None,
         }

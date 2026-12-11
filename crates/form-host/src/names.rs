@@ -76,6 +76,42 @@ pub(crate) fn own_index(m: MemberId) -> Option<usize> {
     m.0.checked_sub(OWN_BASE).map(|i| i as usize)
 }
 
+#[inline]
+fn fold_char_fast(c: char) -> Option<char> {
+    let u = c as u32;
+    if u < 128 {
+        Some((u as u8).to_ascii_lowercase() as char)
+    } else if (0x0410..=0x042F).contains(&u) {
+        char::from_u32(u + 0x20)
+    } else if (0x0430..=0x044F).contains(&u) || u == 0x0451 {
+        Some(c)
+    } else if u == 0x0401 {
+        Some('ё')
+    } else {
+        None
+    }
+}
+
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    fold_name(a) == fold_name(b)
+    if a == b {
+        return true;
+    }
+    let mut ia = a.chars();
+    let mut ib = b.chars();
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return true,
+            (Some(ca), Some(cb)) => {
+                if ca == cb {
+                    continue;
+                }
+                match (fold_char_fast(ca), fold_char_fast(cb)) {
+                    (Some(fa), Some(fb)) if fa == fb => continue,
+                    (Some(_), Some(_)) => return false,
+                    _ => return fold_name(a) == fold_name(b),
+                }
+            }
+            _ => return false,
+        }
+    }
 }

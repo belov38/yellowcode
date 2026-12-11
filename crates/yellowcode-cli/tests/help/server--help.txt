@@ -13,7 +13,7 @@ Options:
       --alias <ALIAS>              Имя базы для клиента; по умолчанию — имя каталога базы
       --progress <MODE>            Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
       --idle <IDLE>                Сколько секунд соединение ждёт следующего запроса клиента [default: 600]
-      --connections <CONNECTIONS>  Наибольшее число одновременных соединений [default: 16]
+      --connections <CONNECTIONS>  Наибольшее число одновременных соединений [default: 128]
       --restore-modules            Модули, поставленные без исходного текста, исполнять по текстам, восстановленным из образов
       --roundtrip-report <FILE>    Отчёт круговой сверки (`tools/bsl-image/roundtrip.py`, JSON): статус берётся по sha256 образа; запись другого образа не применяется
       --platform-data <DIR>        Каталог данных платформы (с manifest.json): системные картинки тонкого клиента отдаются из него

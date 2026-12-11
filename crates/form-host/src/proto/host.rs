@@ -51,6 +51,8 @@ pub struct FormSession {
     native: bool,
     common_pictures: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     searches: std::collections::HashMap<String, String>,
+    settings_forms: Vec<super::dcs::SettingsForm>,
+    layout_options: std::collections::HashMap<String, Vec<(String, String)>>,
 }
 
 fn xml(status: u16, body: String) -> Response {
@@ -284,21 +286,20 @@ fn read_element_setting(body: &[u8]) -> Result<ElementSetting, String> {
     {
         return Err(format!("a setting {ty} (not observed)"));
     }
-    if sv.children().filter(|c| c.is_element()).count() != 1 {
-        return Err("a table setting with more than the representation (not observed)".into());
-    }
-    let representation = sv
-        .children()
-        .find(|c| c.tag_name().name() == "representation")
-        .and_then(|n| n.text())
-        .ok_or("no representation")?
-        .trim()
-        .to_string();
-    if representation != "Tree" {
-        return Err(format!(
-            "the representation {representation} (not observed)"
-        ));
-    }
+    let children: Vec<_> = sv.children().filter(|c| c.is_element()).collect();
+    let representation = match children.as_slice() {
+        [] => "List".to_string(),
+        [only] if only.tag_name().name() == "representation" => {
+            let r = only.text().unwrap_or("").trim().to_string();
+            if !matches!(r.as_str(), "Tree" | "HierarchicalList" | "List") {
+                return Err(format!("the representation {r} (not observed)"));
+            }
+            r
+        }
+        _ => {
+            return Err("a table setting with more than the representation (not observed)".into());
+        }
+    };
     Ok(ElementSetting {
         form_id,
         element,
@@ -319,6 +320,8 @@ impl FormSession {
             native: false,
             common_pictures: Default::default(),
             searches: std::collections::HashMap::new(),
+            settings_forms: Vec::new(),
+            layout_options: std::collections::HashMap::new(),
         }
     }
 
@@ -371,7 +374,8 @@ impl FormSession {
         let route = path.split('?').next().unwrap_or("");
         matches!(
             (method, route),
-            ("GET" | "POST", "/e1cib/logForm") | ("POST", "/e1cib/dlist" | "/e1cib/messages")
+            ("GET" | "POST", "/e1cib/logForm")
+                | ("POST", "/e1cib/dlist" | "/e1cib/messages" | "/e1cib/dcs")
         ) || (method == "GET" && route.starts_with(FORM_OF_TYPE))
     }
 
@@ -379,7 +383,8 @@ impl FormSession {
         let opened = self
             .forms
             .iter()
-            .any(|f| f.form_id.eq_ignore_ascii_case(id));
+            .any(|f| f.form_id.eq_ignore_ascii_case(id))
+            || (id == super::dcs::SETTINGS_FORM_ID && !self.settings_forms.is_empty());
         (self.native && !opened).then(|| {
             not_implemented(&format!(
                 "logForm?cmd={cmd} of {id}: a form the session did not open"
@@ -431,6 +436,7 @@ impl FormSession {
             return;
         };
         for m in appobj::take_messages(ex) {
+            let no_data_path = m.data_path.is_empty();
             let bound = (!m.field.is_empty()).then(|| {
                 let attr = if !m.data_path.is_empty() {
                     Some(m.data_path)
@@ -443,16 +449,30 @@ impl FormSession {
                 Some((field, Some(attr))) => (Some(field), Some(attr), Some(fid.to_string())),
                 _ => (None, None, None),
             };
-            let reference = m
-                .about
+            let key = m
+                .data_key
                 .as_ref()
-                .and_then(|v| super::call::message_reference(ex, v));
+                .and_then(|v| super::call::message_record_key(ex, v));
+            let form_attribute = match (&key, form_attribute, main) {
+                (Some((_, _, register)), Some(_), Some(main)) if no_data_path => {
+                    Some(format!("{main}.Движения.{register}"))
+                }
+                (_, fa, _) => fa,
+            };
+            let reference = match &key {
+                Some(_) => None,
+                None => m
+                    .about
+                    .as_ref()
+                    .and_then(|v| super::call::message_reference(ex, v)),
+            };
             self.messages.push(super::call::KeptMessage {
                 text: m.text,
                 data_path,
                 form_attribute,
                 form_id,
                 reference,
+                record_key: key.map(|(t, content, _)| (t, content)),
             });
         }
     }
@@ -463,6 +483,7 @@ impl FormSession {
                 appobj::take_messages(ex)
                     .into_iter()
                     .map(|m| super::call::KeptMessage {
+                        record_key: None,
                         text: m.text,
                         data_path: None,
                         form_attribute: None,
@@ -490,6 +511,19 @@ impl FormSession {
             };
         }
         match (method, route, query(path, "cmd")) {
+            ("POST", "/e1cib/logForm", Some("query")) if super::dcs::is_settings_query(body) => {
+                let seq = self.next_seq(0);
+                match self.open_list_settings(cfg, body, seq) {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, "logForm?cmd=query", "Отказ при открытии формы"),
+                }
+            }
+            ("POST", "/e1cib/dcs", Some(cmd @ ("getInitialInfo" | "getChildFields"))) => {
+                match self.composer_request(app, cmd, body) {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, &format!("dcs?cmd={cmd}"), "Отказ"),
+                }
+            }
             ("POST", "/e1cib/logForm", Some("query")) => {
                 let seq = self.next_seq(0);
                 if self.native
@@ -549,6 +583,15 @@ impl FormSession {
                     Ok(f) => f,
                     Err(e) => return text(400, format!("{e:?}").into_bytes()),
                 };
+                if self
+                    .settings_forms
+                    .iter()
+                    .any(|f| f.fid.eq_ignore_ascii_case(&fid))
+                {
+                    return not_implemented(&format!(
+                        "logForm?cmd={cmd} of the settings form of a list"
+                    ));
+                }
                 let Some(k) = self
                     .forms
                     .iter()
@@ -567,7 +610,7 @@ impl FormSession {
                     .then(|| (o.fid.clone(), o.main.clone()));
                 let mut counters = o.counters;
                 let r = if cmd == "call" {
-                    super::call::call(app, ex, o, &mut counters, body)
+                    super::call::call(app, ex, o, &mut counters, body, &self.common_pictures)
                 } else {
                     super::call::call_without_context(app, ex, o, body)
                 };
@@ -581,7 +624,7 @@ impl FormSession {
                     Ok(body) => xml(200, body),
                     Err(e) => failed(e, &format!("logForm?cmd={cmd}"), "Отказ"),
                 };
-                if answer.status == 200 && !self.messages.is_empty() {
+                if matches!(answer.status, 200 | 400) && !self.messages.is_empty() {
                     answer.headers.push(("vrs-messages".into(), "1".into()));
                 }
                 answer
@@ -593,11 +636,19 @@ impl FormSession {
                 let Some(o) = self.forms.iter().find(|f| f.fid.eq_ignore_ascii_case(&key)) else {
                     return xml(400, unknown_form_body(BASE));
                 };
+                let fop = self
+                    .layout_options
+                    .get(&o.form_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let layout = self.layout_answer(app, exs, &o.form_id, &fop);
+                let layout = (layout.status == 200)
+                    .then(|| String::from_utf8_lossy(&layout.body).into_owned());
                 let ex = match exs.execution(app) {
                     Ok(ex) => ex,
                     Err(e) => return text(500, e.into_bytes()),
                 };
-                match super::call::synch(app, ex, o) {
+                match super::call::synch(app, ex, o, layout.as_deref()) {
                     Ok(body) => xml(200, body),
                     Err(QueryError::Code(t)) => code_failed(&t),
                     Err(e) => not_implemented(&format!("logForm?cmd=synchException: {e:?}")),
@@ -608,9 +659,19 @@ impl FormSession {
                     Ok(ex) => ex,
                     Err(e) => return text(500, e.into_bytes()),
                 };
-                match super::quick::values_list(ex, cfg, body) {
+                match super::quick::values_list(ex, app, body) {
                     Ok(b) => xml(200, b),
                     Err(e) => failed(e, "logForm?cmd=queryValuesList", "Отказ"),
+                }
+            }
+            ("POST", "/e1cib/logForm", Some("queryTypeRestriction")) => {
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                match super::type_restriction::type_restriction(ex, body) {
+                    Ok(b) => xml(200, b),
+                    Err(e) => failed(e, "logForm?cmd=queryTypeRestriction", "Отказ"),
                 }
             }
             ("POST", "/e1cib/logForm", Some("saveElementSettings")) => {
@@ -640,7 +701,31 @@ impl FormSession {
             }
             ("POST", "/e1cib/logForm", Some("processFormsClose")) => {
                 let fids = super::call::close_fids(body);
+                let closing: Vec<String> = self
+                    .forms
+                    .iter()
+                    .filter(|f| fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)))
+                    .map(|f| f.fid.clone())
+                    .collect();
+                if !closing.is_empty()
+                    && let Ok(ex) = exs.execution(app)
+                    && let Ok(bsl_vm::Value::Number(n)) =
+                        ex.call_global("НомерСеансаИнформационнойБазы", &mut [])
+                    && let Ok(session) = n.to_string().parse::<u32>()
+                {
+                    for fid in &closing {
+                        if let Ok(uuid) = ex.construct_by_name(
+                            "УникальныйИдентификатор",
+                            &mut [bsl_vm::Arg::Val(bsl_vm::Value::from(fid.as_str()))],
+                        ) && let Some(bytes) = bsl_stdlib::values::uuid_bytes(&uuid)
+                        {
+                            app.release_form_locks(session, bytes);
+                        }
+                    }
+                }
                 self.forms
+                    .retain(|f| !fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)));
+                self.settings_forms
                     .retain(|f| !fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)));
                 text(200, Vec::new())
             }
@@ -673,6 +758,18 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "elements") {
                     return r;
                 }
+                if id == super::dcs::SETTINGS_FORM_ID {
+                    return match super::dcs::elements(cfg) {
+                        Ok(body) => xml(200, body),
+                        Err(e) => failed(e, "logForm?cmd=elements", "Отказ"),
+                    };
+                }
+                if super::sysform::is_spreadsheet_id(id) {
+                    return xml(200, super::sysform::elements_spreadsheet(cfg));
+                }
+                if let Some(body) = super::sysform_lock::elements(id) {
+                    return xml(200, body);
+                }
                 let manual = match exs.execution(app) {
                     Ok(ex) => {
                         if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
@@ -699,24 +796,15 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "layouter") {
                     return r;
                 }
-                let manual = match exs.execution(app) {
-                    Ok(ex) => {
-                        if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
-                            return not_implemented(&format!(
-                                "elements of {c} in the command bar of the form with the functional option {o} on"
-                            ));
-                        }
-                        super::elements::manual_columns(cfg, ex, id)
-                    }
-                    Err(e) => return text(500, e.into_bytes()),
-                };
-                let elements = match super::elements::elements_with(cfg, id, &manual) {
-                    Ok(body) => body,
-                    Err(DescrError::UnknownForm) => return xml(400, unknown_form_body(BASE)),
-                    Err(DescrError::Unobserved(what)) => {
-                        return not_implemented(&format!("layouter of {what}"));
-                    }
-                };
+                if id == super::dcs::SETTINGS_FORM_ID {
+                    return xml(200, super::dcs::layouter());
+                }
+                if super::sysform::is_spreadsheet_id(id) {
+                    return xml(200, super::sysform::layouter_spreadsheet());
+                }
+                if let Some(body) = super::sysform_lock::layouter(id) {
+                    return xml(200, body);
+                }
                 let fop: Vec<(String, String)> = path
                     .split_once('?')
                     .map(|(_, q)| q)
@@ -728,30 +816,9 @@ impl FormSession {
                             .map(|n| (percent_decode(n), percent_decode(v)))
                     })
                     .collect();
-                let ex = match exs.execution(app) {
-                    Ok(ex) => ex,
-                    Err(e) => return text(500, e.into_bytes()),
-                };
-                let params = super::fo::params_of_query(cfg, ex, &fop);
-                let mut hidden = super::fo::hidden(cfg, ex, id, &params);
-                hidden.extend(super::elements::user_hidden(cfg, id));
-                let titles = super::elements::field_titles(cfg, id);
-                let form = super::hippo::Form {
-                    titles: &titles,
-                    hidden: &hidden,
-                    cfg,
-                    id,
-                    pictures: &self.common_pictures,
-                };
-                match super::hippo::layouter(&elements, &form) {
-                    Ok(body) => xml(200, body),
-                    Err(what) if self.native => not_implemented(&format!("layouter: {what}")),
-                    Err(_) => {
-                        let mut shown = super::elements::auto_titles(cfg, id);
-                        shown.extend(list_column_titles(cfg, id, &titles));
-                        xml(200, super::fo::layouter(&elements, &hidden, &shown))
-                    }
-                }
+                let r = self.layout_answer(app, exs, id, &fop);
+                self.layout_options.insert(id.to_lowercase(), fop);
+                r
             }
             ("GET", "/e1cib/logForm", Some("dataDescrWMethods")) => {
                 let Some(id) = query(path, "formId") else {
@@ -759,6 +826,15 @@ impl FormSession {
                 };
                 if let Some(r) = self.unopened(id, "dataDescrWMethods") {
                     return r;
+                }
+                if id == super::dcs::SETTINGS_FORM_ID {
+                    return xml(200, super::dcs::data_descr());
+                }
+                if super::sysform::is_spreadsheet_id(id) {
+                    return xml(200, super::sysform::describe_spreadsheet());
+                }
+                if let Some(body) = super::sysform_lock::describe(id) {
+                    return xml(200, body);
                 }
                 match describe(cfg, id, true) {
                     Ok(body) => xml(200, body),
@@ -775,8 +851,141 @@ impl FormSession {
         }
     }
 
+    fn layout_answer(
+        &self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        id: &str,
+        fop: &[(String, String)],
+    ) -> Response {
+        let cfg: &Configuration = &app.model().config;
+        let manual = match exs.execution(app) {
+            Ok(ex) => {
+                if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
+                    return not_implemented(&format!(
+                        "elements of {c} in the command bar of the form with the functional option {o} on"
+                    ));
+                }
+                super::elements::manual_columns(cfg, ex, id)
+            }
+            Err(e) => return text(500, e.into_bytes()),
+        };
+        let elements = match super::elements::elements_with(cfg, id, &manual) {
+            Ok(body) => body,
+            Err(DescrError::UnknownForm) => return xml(400, unknown_form_body(BASE)),
+            Err(DescrError::Unobserved(what)) => {
+                return not_implemented(&format!("layouter of {what}"));
+            }
+        };
+        let ex = match exs.execution(app) {
+            Ok(ex) => ex,
+            Err(e) => return text(500, e.into_bytes()),
+        };
+        let params = super::fo::params_of_query(cfg, ex, fop);
+        let mut hidden = super::fo::hidden(cfg, ex, id, &params);
+        hidden.extend(super::elements::user_hidden(cfg, id));
+        hidden.extend(super::elements::bar_hidden(cfg, id));
+        let titles = super::elements::field_titles(cfg, id);
+        let form = super::hippo::Form {
+            titles: &titles,
+            hidden: &hidden,
+            cfg,
+            id,
+            pictures: &self.common_pictures,
+        };
+        match super::hippo::layouter(&elements, &form) {
+            Ok(body) => xml(200, body),
+            Err(what) if self.native => not_implemented(&format!("layouter: {what}")),
+            Err(_) => {
+                let mut shown = super::elements::auto_titles(cfg, id);
+                shown.extend(list_column_titles(cfg, id, &titles));
+                xml(200, super::fo::layouter(&elements, &hidden, &shown))
+            }
+        }
+    }
+
+    fn settings_list(&self, list_fid: &str) -> Result<&super::rows::ListRef, QueryError> {
+        let form = self
+            .forms
+            .iter()
+            .find(|f| f.fid.eq_ignore_ascii_case(list_fid))
+            .ok_or_else(|| {
+                QueryError::Unobserved("the settings of a list of no opened form".into())
+            })?;
+        match form.lists.as_slice() {
+            [l] => Ok(l),
+            _ => Err(QueryError::Unobserved(format!(
+                "the settings of a list of the form {} with {} lists",
+                form.form_id,
+                form.lists.len()
+            ))),
+        }
+    }
+
+    fn open_list_settings(
+        &mut self,
+        cfg: &Configuration,
+        body: &[u8],
+        seq: u64,
+    ) -> Result<String, QueryError> {
+        let list_fid = super::dcs::source_form(body)?;
+        let l = self.settings_list(&list_fid)?;
+        if l.manual.is_some() {
+            return Err(QueryError::Unobserved(
+                "the settings of a list with a query of its own".into(),
+            ));
+        }
+        let (answer, opened) = super::dcs::open_settings(cfg, body, seq, &self.tokens)?;
+        self.settings_forms.push(opened);
+        Ok(answer)
+    }
+
+    fn composer_request(
+        &self,
+        app: &Application,
+        cmd: &str,
+        body: &[u8],
+    ) -> Result<String, QueryError> {
+        let cfg: &Configuration = &app.model().config;
+        if let Some(report) = super::report_fields::report_of(cfg, body) {
+            if cmd != "getChildFields" {
+                return Err(QueryError::Unobserved(format!("dcs?cmd={cmd} of a report")));
+            }
+            let schema = super::report_cd::schema_xml(app, &report.name)?.ok_or_else(|| {
+                QueryError::Unobserved(format!(
+                    "dcs?cmd=getChildFields of the report {} without a main schema",
+                    report.name
+                ))
+            })?;
+            return super::report_fields::child_fields(cfg, body, &schema);
+        }
+        let list_fid = super::dcs::ul_form(body)?;
+        if !self
+            .settings_forms
+            .iter()
+            .any(|f| f.list_fid.eq_ignore_ascii_case(&list_fid))
+        {
+            return Err(QueryError::Unobserved(format!(
+                "dcs?cmd={cmd} of a list without its settings form"
+            )));
+        }
+        let l = self.settings_list(&list_fid)?;
+        if l.manual.is_some() {
+            return Err(QueryError::Unobserved(
+                "the settings of a list with a query of its own".into(),
+            ));
+        }
+        if cmd == "getInitialInfo" {
+            return Ok(super::dcs::initial_info());
+        }
+        let t = super::dlist::main_table(cfg, &l.main)?;
+        super::dcs::child_fields(cfg, body, &t)
+    }
+
     pub fn clear(&mut self) {
         self.forms.clear();
+        self.settings_forms.clear();
         self.messages.clear();
+        self.layout_options.clear();
     }
 }

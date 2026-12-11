@@ -48,6 +48,10 @@ pub struct Action {
     pub filter: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_current: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -151,6 +155,7 @@ pub const ACTIONS: &[&str] = &[
     "table_end_edit",
     "table_mark",
     "table_expand",
+    "table_rows",
     "answer",
     "close_error",
     "close",
@@ -159,6 +164,9 @@ pub const ACTIONS: &[&str] = &[
     "global_search",
     "drop_files",
     "nav",
+    "section",
+    "list_menus",
+    "click_menu",
 ];
 
 pub const LIVE_ACTIONS: &[&str] = &["global_search", "drop_files"];

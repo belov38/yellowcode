@@ -15,6 +15,7 @@ mod field;
 mod node;
 mod output;
 mod process;
+mod quick;
 mod records;
 mod spec;
 mod storage;
@@ -24,6 +25,7 @@ mod xml;
 
 pub use field::{field_path, new_field, new_parameter};
 pub use node::{new_conditional_appearance, new_filter, new_settings};
+pub use quick::{QuickKind, QuickSetting, quick_settings};
 pub use xml::{schema_from_xml, settings_from_xml};
 
 use bsl_vm::{Registry, TypeImpl};
@@ -50,6 +52,9 @@ pub fn register(reg: &mut Registry) {
     if let Some(t) = c.find_type("DataCompositionSettings") {
         let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::SettingsCodec));
         bsl_stdlib::register_codec(t, Arc::new(storage::SettingsStorage));
+    }
+    if let Some(t) = c.find_type("DataCompositionUserSettings") {
+        let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::UserSettingsCodec));
     }
     for (id, ctor) in [
         (

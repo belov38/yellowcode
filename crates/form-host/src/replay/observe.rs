@@ -435,7 +435,7 @@ fn searching_status(cx: &Cx<'_>, it: &FormItem) -> bool {
         && table_above(cx, it).is_some_and(|t| cx.view.searching.contains(&t))
 }
 
-fn search_history_title<'a>(cx: &Cx<'a>, it: &FormItem) -> Option<&'a str> {
+fn search_history_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
     if !it
         .command
         .as_deref()
@@ -444,11 +444,23 @@ fn search_history_title<'a>(cx: &Cx<'a>, it: &FormItem) -> Option<&'a str> {
         return None;
     }
     let table = table_above(cx, it)?;
-    cx.view
+    let raw = cx
+        .view
         .searches
         .iter()
         .find(|(t, _)| *t == table)
-        .map(|(_, s)| s.as_str())
+        .map(|(_, s)| s.as_str())?;
+    if let Some((col, val)) = raw.split_once(" - ")
+        && let Some(pres) = cx.presenter.type_presentation(val)
+    {
+        let short = if pres.chars().count() > 20 {
+            format!("{}…", pres.chars().take(20).collect::<String>())
+        } else {
+            pres
+        };
+        return Some(format!("{col} - {short}"));
+    }
+    Some(raw.to_string())
 }
 
 fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
@@ -920,6 +932,15 @@ fn date_text(xsd: &str) -> String {
     format!("{}.{}.{} {}:{}:{}", dp[2], dp[1], dp[0], h, tp[1], tp[2])
 }
 
+fn date_only_text(xsd: &str) -> String {
+    let d = xsd.split_once('T').map_or(xsd, |(d, _)| d);
+    let dp: Vec<&str> = d.split('-').collect();
+    if dp.len() != 3 {
+        return xsd.to_string();
+    }
+    format!("{}.{}.{}", dp[2], dp[1], dp[0])
+}
+
 fn number_text(n: &str) -> String {
     let (neg, n) = n.strip_prefix('-').map_or((false, n), |r| (true, r));
     let (int, frac) = n.split_once('.').unwrap_or((n, ""));
@@ -957,6 +978,40 @@ impl Presenter<'_> {
             .find(|o| o.kind == MdKind::Enum && o.name == name)?;
         let v = o.children.iter().find(|c| c.name == e.name())?;
         Some(local_ru(&v.synonym).unwrap_or_else(|| v.name.clone()))
+    }
+
+    fn type_presentation(&self, local: &str) -> Option<String> {
+        let (prefix, name) = local.split_once('.')?;
+        let kind = match prefix {
+            "DocumentRef" => MdKind::Document,
+            "CatalogRef" => MdKind::Catalog,
+            "EnumRef" => MdKind::Enum,
+            "ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+            "ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+            "ChartOfCalculationTypesRef" => MdKind::ChartOfCalculationTypes,
+            "BusinessProcessRef" => MdKind::BusinessProcess,
+            "TaskRef" => MdKind::Task,
+            "ExchangePlanRef" => MdKind::ExchangePlan,
+            _ => return None,
+        };
+        let o = self.cfg.find(kind, name)?;
+        if let Some(md_model::Value::LStr(l)) = o.prop("ObjectPresentation")
+            && let Some(t) = local_ru(l)
+        {
+            return Some(t);
+        }
+        Some(local_ru(&o.synonym).unwrap_or_else(|| o.name.clone()))
+    }
+
+    fn type_descr_item_text(&self, item: &onec_client::dlist::TypeDescrItem) -> Option<String> {
+        use onec_client::dlist::TypeDescrItem;
+        match item {
+            TypeDescrItem::String => Some("Строка".into()),
+            TypeDescrItem::Number => Some("Число".into()),
+            TypeDescrItem::Date => Some("Дата".into()),
+            TypeDescrItem::Bool => Some("Булево".into()),
+            TypeDescrItem::Ref(ty) => self.type_presentation(ty.local()),
+        }
     }
 }
 
@@ -1179,6 +1234,7 @@ fn field_text(
         None if let Some(t) = total_text(view, path) => json!(t),
         None if let Some(t) = formatted_value_text(view, path) => json!(t),
         None if sheet_attribute(view, path) => json!("ТабличныйДокумент"),
+        None if let Some(t) = type_description_text(p, view, path) => json!(t),
         None if let Some(t) = user_setting_text(view, path) => json!(t),
         None => match platform_value_text(view, path) {
             Some(t) => json!(t),
@@ -1365,6 +1421,63 @@ fn sheet_attribute(view: &FormView, path: &str) -> bool {
     })
 }
 
+fn type_description_text(p: &Presenter<'_>, view: &FormView, path: &str) -> Option<String> {
+    let named = |f: &onec_client::FormField, n: &str| {
+        [f.name.as_deref(), f.name_ru.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|x| crate::names::same(x, n))
+    };
+    let (head, rest) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path, None),
+    };
+    let attr = view
+        .attributes
+        .iter()
+        .find(|a| named(&a.attribute.field, head))?;
+    let raw = match (&attr.value, rest) {
+        (AttrValue::Cell(onec_client::Cell::Raw(raw)), None) | (AttrValue::Other(raw), None) => raw,
+        (AttrValue::Object { fields, .. }, Some(f)) => {
+            match &fields.iter().find(|(x, _)| named(x, f))?.1 {
+                onec_client::Cell::Raw(raw) => raw,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if !raw.contains("v8:Type") {
+        return None;
+    }
+    const CORE: &str = "http://v8.1c.ru/8.1/data/core";
+    let wrapped = format!(
+        "<r xmlns:v8=\"{CORE}\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{raw}</r>"
+    );
+    let doc = roxmltree::Document::parse(&wrapped).ok()?;
+    let mut parts = Vec::new();
+    for node in doc
+        .root_element()
+        .descendants()
+        .filter(|n| n.has_tag_name((CORE, "Type")))
+    {
+        let ty = node.text()?.trim();
+        let text = match ty {
+            "xs:string" => "Строка".to_string(),
+            "xs:decimal" => "Число".to_string(),
+            "xs:dateTime" => "Дата".to_string(),
+            "xs:boolean" => "Булево".to_string(),
+            other => {
+                let local = other.strip_prefix("cfg:").unwrap_or(other);
+                p.type_presentation(local)?
+            }
+        };
+        parts.push(text);
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
     const MARK: &str = ".SETTINGSCOMPOSER.USERSETTINGS[";
     let upper = path.to_uppercase();
@@ -1415,15 +1528,76 @@ fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
             Some("false") => Some("Нет".into()),
             Some(_) => None,
         },
-        "COMPARISONTYPE" => (child("comparisonType").and_then(|c| c.text()) == Some("Equal"))
-            .then(|| "Равно".into()),
-        "VALUE" => match child("right") {
-            None => Some(String::new()),
-            Some(r) if r.text() == Some("00000000-0000-0000-0000-000000000000") => {
-                Some(String::new())
-            }
-            Some(_) => None,
+        "COMPARISONTYPE" => match child("comparisonType").and_then(|c| c.text()) {
+            Some("Equal") => Some("Равно".into()),
+            Some("NotEqual") => Some("Не равно".into()),
+            Some("InList") => Some("В списке".into()),
+            Some("NotInList") => Some("Не в списке".into()),
+            Some("InHierarchy") => Some("В иерархии".into()),
+            Some("NotInHierarchy") => Some("Не в иерархии".into()),
+            Some("InListByHierarchy") => Some("В списке по иерархии".into()),
+            Some("NotInListByHierarchy") => Some("Не в списке по иерархии".into()),
+            Some("Contains") => Some("Содержит".into()),
+            Some("NotContains") => Some("Не содержит".into()),
+            Some("Greater") => Some("Больше".into()),
+            Some("GreaterOrEqual") => Some("Больше или равно".into()),
+            Some("Less") => Some("Меньше".into()),
+            Some("LessOrEqual") => Some("Меньше или равно".into()),
+            Some("BeginsWith") => Some("Начинается с".into()),
+            Some("NotBeginsWith") => Some("Не начинается с".into()),
+            Some("Filled") => Some("Заполнено".into()),
+            Some("NotFilled") => Some("Не заполнено".into()),
+            _ => None,
         },
+        "VALUE" => {
+            const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+            if let Some(r) = child("right") {
+                if r.text() == Some("00000000-0000-0000-0000-000000000000")
+                    || r.attribute((XSI, "nil")) == Some("true")
+                {
+                    return Some(String::new());
+                }
+                if r.attribute((XSI, "type"))
+                    .is_some_and(|t| t.ends_with("ValueListType"))
+                    && !r.children().any(|c| local(&c, "item"))
+                {
+                    return Some(String::new());
+                }
+                return None;
+            }
+            let Some(v) = child("value") else {
+                return Some(String::new());
+            };
+            if v.attribute((XSI, "nil")) == Some("true") {
+                return Some(String::new());
+            }
+            if v.attribute((XSI, "type"))
+                .is_some_and(|t| t.ends_with("StandardPeriod"))
+            {
+                let variant = v
+                    .children()
+                    .find(|c| local(c, "variant"))
+                    .and_then(|c| c.text())?;
+                return Some(
+                    match variant {
+                        "ThisYear" => "Этот год",
+                        "ThisMonth" => "Этот месяц",
+                        "ThisWeek" => "Эта неделя",
+                        "ThisQuarter" => "Этот квартал",
+                        "Today" => "Сегодня",
+                        "Yesterday" => "Вчера",
+                        "Tomorrow" => "Завтра",
+                        "LastYear" => "Прошлый год",
+                        "LastMonth" => "Прошлый месяц",
+                        "LastWeek" => "Прошлая неделя",
+                        "LastQuarter" => "Прошлый квартал",
+                        _ => return None,
+                    }
+                    .into(),
+                );
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -1470,6 +1644,126 @@ struct Cx<'a> {
     client: bool,
     groups: std::collections::HashMap<String, (Option<String>, bool)>,
     collapsed: std::collections::HashSet<String>,
+    hidden: Vec<HiddenCells>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HiddenCells {
+    fields: Vec<String>,
+    column: String,
+    value: bool,
+}
+
+fn ca_kids<'a, 'i>(n: roxmltree::Node<'a, 'i>, tag: &str) -> Vec<roxmltree::Node<'a, 'i>> {
+    n.children()
+        .filter(|c| c.is_element() && c.tag_name().name() == tag)
+        .collect()
+}
+
+fn ca_text(n: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
+    n.children()
+        .find(|c| c.is_element() && c.tag_name().name() == tag)
+        .and_then(|c| c.text())
+        .map(|t| t.trim().to_string())
+}
+
+fn ca_unused(n: roxmltree::Node<'_, '_>) -> bool {
+    ca_text(n, "use").as_deref() == Some("false")
+}
+
+fn hidden_cells(text: &str) -> Vec<HiddenCells> {
+    let mut out = Vec::new();
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return out;
+    };
+    for ca in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "ConditionalAppearance")
+    {
+        for item in ca_kids(ca, "item") {
+            if ca_unused(item) {
+                continue;
+            }
+            let hides = ca_kids(item, "appearance").into_iter().any(|a| {
+                ca_kids(a, "item").into_iter().any(|p| {
+                    !ca_unused(p)
+                        && ca_text(p, "parameter").as_deref() == Some("Отображать")
+                        && ca_text(p, "value").as_deref() == Some("false")
+                })
+            });
+            if !hides {
+                continue;
+            }
+            let filters: Vec<_> = ca_kids(item, "filter")
+                .into_iter()
+                .flat_map(|f| ca_kids(f, "item"))
+                .collect();
+            let [cmp] = filters.as_slice() else {
+                continue;
+            };
+            let right = cmp
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "right");
+            let boolean = right
+                .and_then(|r| {
+                    r.attributes()
+                        .find(|a| a.name() == "type")
+                        .map(|a| a.value().ends_with(":boolean"))
+                })
+                .unwrap_or(false);
+            let value = match right.and_then(|r| r.text()).map(str::trim) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => continue,
+            };
+            if ca_unused(*cmp)
+                || !boolean
+                || ca_text(*cmp, "comparisonType").as_deref() != Some("Equal")
+            {
+                continue;
+            }
+            let Some(column) = ca_text(*cmp, "left") else {
+                continue;
+            };
+            let fields: Vec<String> = ca_kids(item, "selection")
+                .into_iter()
+                .flat_map(|s| ca_kids(s, "item"))
+                .filter_map(|f| ca_text(f, "field"))
+                .collect();
+            if !fields.is_empty() {
+                out.push(HiddenCells {
+                    fields,
+                    column,
+                    value,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn cell_hidden(
+    cx: &Cx<'_>,
+    item: &str,
+    path: &str,
+    cells: &[onec_client::formcall::RowCell],
+) -> bool {
+    cx.hidden.iter().any(|h| {
+        if !h.fields.iter().any(|f| crate::names::same(f, item)) {
+            return false;
+        }
+        let Some((table, column)) = h.column.rsplit_once('.') else {
+            return false;
+        };
+        let same_table = path
+            .rsplit_once('.')
+            .is_some_and(|(t, _)| crate::names::same(t, table));
+        same_table
+            && cells.iter().any(|c| {
+                (crate::names::same(&c.ru, column) || crate::names::same(&c.en, column))
+                    && c.value == Some(Value::Bool(h.value))
+            })
+    })
 }
 
 fn group_props(text: &str) -> std::collections::HashMap<String, (Option<String>, bool)> {
@@ -1563,6 +1857,26 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
     else {
         return J::Null;
     };
+    if let Some(group_cell) = tv.cells.iter().find(|c| c.en == "RowGroup") {
+        let Some(text) = cell_text(&cx.presenter, group_cell) else {
+            return J::Null;
+        };
+        let mut row = Map::new();
+        let mut first = true;
+        for o in below {
+            let shown = o["t"] == "field" && o["visible"] == json!(true);
+            let Some(title) = o["title"].as_str().filter(|t| shown && !t.is_empty()) else {
+                continue;
+            };
+            if first {
+                row.insert(title.to_string(), json!(text));
+                first = false;
+            } else {
+                row.insert(title.to_string(), json!(""));
+            }
+        }
+        return J::Object(row);
+    }
     let mut row = Map::new();
     for o in below {
         let shown = o["t"] == "field" && o["visible"] == json!(true);
@@ -1589,6 +1903,11 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         };
         let Some(text) = cell_text(&cx.presenter, cell) else {
             return J::Null;
+        };
+        let text = if cell_hidden(cx, &it.name, path, &tv.cells) {
+            String::new()
+        } else {
+            text
         };
         row.insert(title.to_string(), json!(text));
     }
@@ -1668,13 +1987,33 @@ fn cell_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option
     if cell.absent {
         return Some(String::new());
     }
+    if let Some(info) = &cell.type_info {
+        return match info {
+            onec_client::dlist::CellTypeInfo::Type(ty) => p.type_presentation(ty.local()),
+            onec_client::dlist::CellTypeInfo::TypeDescr(items) => items
+                .iter()
+                .map(|i| p.type_descr_item_text(i))
+                .collect::<Option<Vec<_>>>()
+                .map(|v| v.join(", ")),
+        };
+    }
     match cell.value.as_ref()? {
         Value::Number(d) => {
             let n = bsl_prim::Number::parse(&d.to_string())?;
             if n.is_zero() {
                 return Some(String::new());
             }
-            Some(fixed_text(&n, cell.fraction?))
+            Some(match cell.fraction {
+                Some(f) => fixed_text(&n, f),
+                None => number_text(&d.to_string()),
+            })
+        }
+        Value::Date(d) if cell.date_only => {
+            if d.is_empty() {
+                Some(String::new())
+            } else {
+                Some(date_only_text(&d.to_string()))
+            }
         }
         Value::Ref(_) if cell.text.is_some() => cell.text.clone(),
         v => value_text(p, v),
@@ -2073,9 +2412,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         let title = match &it.title {
             None if bar_off => String::new(),
             _ if it.tag == "searchControlRef" => search_control_title(cx, it),
-            _ if search_history_title(cx, it).is_some() => {
-                search_history_title(cx, it).unwrap_or_default().to_string()
-            }
+            _ if let Some(h) = search_history_title(cx, it) => h,
             _ if seen_string => it.name.clone(),
             _ if it.tag == "searchStringRepresentationRef" => String::new(),
             _ if off_layout || under_search || user_hidden(d_item) => String::new(),
@@ -2253,6 +2590,10 @@ fn form_owner<'c>(cfg: &'c Configuration, name: &str) -> Option<&'c md_model::Md
     cfg.objects.iter().find(|o| o.kind == kind && o.name == n)
 }
 
+pub(super) const LIST_SETTINGS_NAME: &str = "ФормаНастроекДинамическихСписков";
+
+const LIST_SETTINGS_FORM: &str = include_str!("list_settings_form.json");
+
 pub(super) fn form(
     app: &Application,
     view: &FormView,
@@ -2261,6 +2602,9 @@ pub(super) fn form(
 ) -> J {
     let cfg = &app.model().config;
     let name = russian_name(view);
+    if name == LIST_SETTINGS_NAME {
+        return serde_json::from_str(LIST_SETTINGS_FORM).unwrap_or(J::Null);
+    }
     let generated = crate::proto::descr::generated_form_text(cfg, &name);
     let spec = FormSpec::of(app, &name).ok().or_else(|| {
         generated
@@ -2279,6 +2623,7 @@ pub(super) fn form(
         client,
         groups: text.as_deref().map(group_props).unwrap_or_default(),
         collapsed: text.as_deref().map(collapsed_groups).unwrap_or_default(),
+        hidden: text.as_deref().map(hidden_cells).unwrap_or_default(),
     };
     let mut out = Vec::new();
     walk(&cx, &mut out, None, 0, false);
@@ -2494,9 +2839,10 @@ fn row_refs(view: &FormView) -> Vec<onec_client::Ref> {
         for c in &tv.cells {
             if let Some(Value::Ref(r)) = &c.value
                 && c.text.is_none()
-                && shown
-                    .iter()
-                    .any(|f| crate::names::same(&c.ru, f) || crate::names::same(&c.en, f))
+                && (c.en == "RowGroup"
+                    || shown
+                        .iter()
+                        .any(|f| crate::names::same(&c.ru, f) || crate::names::same(&c.en, f)))
             {
                 out.push(r.clone());
             }
@@ -2536,6 +2882,9 @@ pub(super) fn auto_command(item: &str) -> Option<String> {
         "ФормаОтменаПроведения" => "UndoPosting",
         "ФормаПеречитать" => "Reread",
         "ФормаУстановитьПометкуУдаления" => "SetDeletionMark",
+        "ФормаСформировать" => "Generate",
+        "ФормаСоздать" => "Create",
+        "ФормаСоздатьГруппу" => "CreateFolder",
         _ => return None,
     };
     Some(format!("Form.StandardCommand.{c}"))

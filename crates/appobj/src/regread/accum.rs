@@ -203,7 +203,9 @@ impl AccumRecord {
             .cloned()
             .ok_or_else(|| internal("a cell of a record"))?;
         let unread = match f.std {
-            Some(StdAttr::Recorder) => self.new.get() && f.types.single().is_none(),
+            Some(StdAttr::Recorder) => {
+                self.new.get() && f.types.single().is_none() && self.recorder.is_some()
+            }
             Some(StdAttr::RecordType) => matches!(v, Value::Undefined),
             _ => false,
         };

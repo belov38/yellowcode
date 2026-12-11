@@ -125,6 +125,7 @@ struct Slot {
     user: SessionUser,
     number: u32,
     last_used: Instant,
+    last_used_offset_ns: u64,
     state: Option<SessionState>,
 }
 struct Sessions {
@@ -151,6 +152,7 @@ pub struct RuntimeProcess {
         )>,
     >,
     notice: OnceLock<Notice>,
+    idle_clock_offset_ns: std::sync::atomic::AtomicU64,
 }
 
 pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
@@ -243,6 +245,7 @@ impl RuntimeProcess {
                 _jobs: jobs,
                 planner: Mutex::new(planner),
                 notice: OnceLock::new(),
+                idle_clock_offset_ns: std::sync::atomic::AtomicU64::new(0),
             })
         }))
         .unwrap_or(Err(ProcessError::Internal))
@@ -477,6 +480,7 @@ impl RuntimeProcess {
                 user,
                 number,
                 last_used: Instant::now(),
+                last_used_offset_ns: self.idle_clock_offset(),
                 state: Some(state),
             },
         );
@@ -563,6 +567,28 @@ impl RuntimeProcess {
         )
     }
 
+    pub fn touch_client_session(
+        &self,
+        context: &NativeContext,
+        handle: SessionHandle,
+    ) -> Result<(), ProcessError> {
+        self.admit_context(context)?;
+        let mut sessions = self.lock();
+        if !sessions.accepting {
+            return Err(ProcessError::Stopped);
+        }
+        let slot = sessions.slots.get_mut(&handle).ok_or(ProcessError::Gone)?;
+        if self.slot_is_idle(slot) {
+            let removed = sessions.slots.remove(&handle);
+            drop(sessions);
+            drop(removed);
+            return Err(ProcessError::Gone);
+        }
+        slot.last_used = Instant::now();
+        slot.last_used_offset_ns = self.idle_clock_offset();
+        Ok(())
+    }
+
     pub fn close_client_session(
         &self,
         context: &NativeContext,
@@ -616,7 +642,7 @@ impl RuntimeProcess {
                 return Err(ProcessError::Unauthorized);
             }
             let user = login.unwrap_or_else(|| slot.user.clone());
-            if slot.state.is_some() && slot.last_used.elapsed() >= self.config.idle_timeout {
+            if self.slot_is_idle(slot) {
                 let removed = sessions.slots.remove(&handle);
                 drop(sessions);
                 drop(removed);
@@ -971,6 +997,7 @@ impl RuntimeProcess {
         if reuse == Reuse::Keep && state.is_some() {
             slot.state = state;
             slot.last_used = Instant::now();
+            slot.last_used_offset_ns = self.idle_clock_offset();
         } else {
             let removed = sessions.slots.remove(&handle);
             drop(sessions);
@@ -1009,12 +1036,41 @@ impl RuntimeProcess {
         self.lock().slots.get(&handle).map(|s| s.number)
     }
 
+    pub fn idle_timeout(&self) -> Duration {
+        self.config.idle_timeout
+    }
+
+    fn idle_clock_offset(&self) -> u64 {
+        self.idle_clock_offset_ns.load(Ordering::Acquire)
+    }
+
+    fn slot_is_idle(&self, slot: &Slot) -> bool {
+        if slot.state.is_none() {
+            return false;
+        }
+        let extra = Duration::from_nanos(
+            self.idle_clock_offset()
+                .saturating_sub(slot.last_used_offset_ns),
+        );
+        slot.last_used.elapsed().saturating_add(extra) >= self.config.idle_timeout
+    }
+
+    #[doc(hidden)]
+    pub fn advance_idle_clock(&self, delta: Duration) {
+        let ns = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+        let _ = self
+            .idle_clock_offset_ns
+            .try_update(Ordering::Release, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(ns))
+            });
+    }
+
     pub fn expire_idle(&self) -> usize {
         let mut sessions = self.lock();
         let expired: Vec<_> = sessions
             .slots
             .iter()
-            .filter(|(_, s)| s.state.is_some() && s.last_used.elapsed() >= self.config.idle_timeout)
+            .filter(|(_, s)| self.slot_is_idle(s))
             .map(|(h, _)| *h)
             .collect();
         let removed: Vec<_> = expired

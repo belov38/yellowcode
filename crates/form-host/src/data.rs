@@ -80,7 +80,7 @@ const LINE_NUMBER: MemberId = MemberId(u32::MAX);
 
 pub struct FormRow {
     t: TypeIdx,
-    id: i64,
+    id: Cell<i64>,
     fields: Fields,
     owner: Weak<FormColl>,
     children: Option<Rc<FormColl>>,
@@ -161,7 +161,7 @@ impl FormColl {
         let ids = self.ids.clone();
         let row = Rc::new_cyclic(|me: &Weak<FormRow>| FormRow {
             t: type_idx(if tree { TREE_ROW } else { ROW }),
-            id,
+            id: Cell::new(id),
             fields: Fields(RefCell::new(fields)),
             owner: self.me.clone(),
             source_line: Cell::new(0),
@@ -223,7 +223,7 @@ impl FormColl {
             .borrow()
             .iter()
             .enumerate()
-            .find(|(_, r)| r.id == id)
+            .find(|(_, r)| r.id.get() == id)
             .map(|(i, r)| (i, r.clone()))
     }
     pub(crate) fn is_tree(&self) -> bool {
@@ -251,8 +251,17 @@ impl FormColl {
     pub(crate) fn mark_section(&self) {
         self.section.set(true);
     }
+    pub(crate) fn is_section(&self) -> bool {
+        self.section.get()
+    }
     pub(crate) fn rows(&self) -> Vec<Rc<FormRow>> {
         self.rows.borrow().clone()
+    }
+    pub(crate) fn reassign(&self, ids: &[i64], next: i64) {
+        for (r, id) in self.rows.borrow().iter().zip(ids) {
+            r.id.set(*id);
+        }
+        self.ids.set(next);
     }
     pub(crate) fn last_id(&self) -> i64 {
         self.ids.get() - 1
@@ -272,7 +281,7 @@ impl FormColl {
     }
     pub(crate) fn by_id(&self, id: i64) -> Option<Rc<FormRow>> {
         for r in self.rows.borrow().iter() {
-            if r.id == id {
+            if r.id.get() == id {
                 return Some(r.clone());
             }
             if let Some(found) = r.children.as_ref().and_then(|c| c.by_id(id)) {
@@ -288,7 +297,7 @@ impl FormRow {
         self.fields.put(name, v);
     }
     pub(crate) fn id(&self) -> i64 {
-        self.id
+        self.id.get()
     }
     pub(crate) fn value(&self, name: &str) -> Option<Value> {
         self.fields.value(name)
@@ -483,7 +492,13 @@ impl FormColl {
                     let row = item
                         .as_object()
                         .and_then(|o| o.as_any().downcast_ref::<FormRow>())
-                        .and_then(|r| self.rows.borrow().iter().find(|x| x.id == r.id).cloned())
+                        .and_then(|r| {
+                            self.rows
+                                .borrow()
+                                .iter()
+                                .find(|x| x.id.get() == r.id.get())
+                                .cloned()
+                        })
                         .ok_or_else(|| {
                             HostError::text("Неверный тип параметра", "Invalid parameter type")
                         })?;
@@ -689,7 +704,7 @@ impl HostObject for FormRow {
     }
     fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
         match crate::names::member_ru(self.t, m).unwrap_or("") {
-            "ПолучитьИдентификатор" => Ok(Value::from(self.id)),
+            "ПолучитьИдентификатор" => Ok(Value::from(self.id.get())),
             "ПолучитьЭлементы" => match &self.children {
                 Some(c) => Ok(Value::Object(c.clone())),
                 None => Err(refuse(self.t, m).into()),
@@ -736,6 +751,63 @@ impl HostObject for FormRow {
 fn applied_name(ex: &Execution, v: &Value) -> Option<String> {
     let t = v.type_id();
     ex.runtime().types().app_type(t).map(|i| i.name_ru.clone())
+}
+
+pub(crate) type KeyField = (String, String, Value, Option<String>);
+
+pub(crate) fn record_key_fields(
+    ex: &mut Execution,
+    v: &Value,
+) -> Option<Result<Vec<KeyField>, Exception>> {
+    let register = applied_name(ex, v)?
+        .strip_prefix("РегистрСведенийКлючЗаписи.")?
+        .to_string();
+    Some((|| {
+        let mut out = Vec::new();
+        if let Ok(p) = ex.get_member(v, "Период") {
+            out.push(("Period".to_string(), "Период".to_string(), p, None));
+        }
+        let md = ex.global_property("Метаданные")?;
+        let coll = ex.get_member(&md, "РегистрыСведений")?;
+        let reg = ex.get_member(&coll, &register)?;
+        if let Value::Object(rows) = ex.get_member(&reg, "Измерения")? {
+            for r in rows_of(ex, &rows)? {
+                if let Value::String(n) = ex.get_member(&r, "Имя")? {
+                    let n = n.to_string_lossy();
+                    let value = ex.get_member(v, &n)?;
+                    let ty = ex.get_member(&r, "Тип")?;
+                    let types = ex.call_method(&ty, "Типы", &mut [], true)?;
+                    let count = ex.call_method(&types, "Количество", &mut [], true)?;
+                    let xsi = if matches!(&count, Value::Number(c) if c.to_string() != "1") {
+                        xml_type_of(ex, &value)?
+                    } else {
+                        None
+                    };
+                    out.push((n.clone(), n, value, xsi));
+                }
+            }
+        }
+        Ok(out)
+    })())
+}
+
+fn xml_type_of(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
+    let t = ex.call_global("XMLТипЗнч", &mut [Arg::Val(v.clone())])?;
+    if matches!(t, Value::Undefined) {
+        return Ok(None);
+    }
+    let name = ex.get_member(&t, "ИмяТипа")?;
+    let uri = ex.get_member(&t, "URIПространстваИмен")?;
+    let (Value::String(name), Value::String(uri)) = (name, uri) else {
+        return Ok(None);
+    };
+    let prefix = match uri.to_string_lossy().as_str() {
+        "http://v8.1c.ru/8.1/data/enterprise/current-config" | "" => "cfg",
+        "http://www.w3.org/2001/XMLSchema" => "xs",
+        "http://v8.1c.ru/8.1/data/core" => "v8",
+        _ => return Ok(None),
+    };
+    Ok(Some(format!("{prefix}:{}", name.to_string_lossy())))
 }
 
 fn record_manager_names(
@@ -823,6 +895,18 @@ fn names(columns: &[(String, Value)]) -> Vec<String> {
 }
 
 pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
+    to_form_read(ex, v, None)
+}
+
+pub(crate) fn to_form_of_record(
+    ex: &mut Execution,
+    v: &Value,
+    source: &Value,
+) -> Result<Value, Exception> {
+    to_form_read(ex, v, Some(source))
+}
+
+fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result<Value, Exception> {
     let Value::Object(o) = v else {
         return Ok(v.clone());
     };
@@ -891,7 +975,10 @@ pub fn to_form(ex: &mut Execution, v: &Value) -> Result<Value, Exception> {
         fields.push((MOVEMENTS.to_string(), m));
     }
     if record {
-        fields.push(("ИсходныйКлючЗаписи".to_string(), Value::from("")));
+        fields.push((
+            "ИсходныйКлючЗаписи".to_string(),
+            source.cloned().unwrap_or_else(|| Value::from("")),
+        ));
     }
     if let Some(id) = report_type_id(ex, v) {
         if !fields.iter().any(|(n, _)| same(n, REPORT_COMPOSER)) {

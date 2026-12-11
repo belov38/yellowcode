@@ -84,23 +84,200 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
     let Some(doc) = obj::doc_of(v) else {
         return Ok(None);
     };
-    let sheet = doc.sheet.borrow().clone();
-    let mut shown = std::collections::BTreeMap::new();
-    for (r, row) in &sheet.rows {
-        for (c, cell) in &row.cells {
+    let mut sheet = doc.sheet.borrow().clone();
+    let refuse = |ex: &mut Execution, what: &str| {
+        ex.error(bsl_vm::HostError::not_implemented(
+            "ТабличныйДокумент",
+            what,
+        ))
+    };
+    let parameters = sheet
+        .rows
+        .values()
+        .flat_map(|r| r.cells.values())
+        .any(|c| c.picture_parameter.is_some());
+    let has_pic = |f: &model::Format| f.items.iter().any(|(n, _)| n == "picIndex");
+    let own = sheet.other.iter().any(|(n, _)| n == "picture")
+        || sheet.default_format.as_deref().is_some_and(has_pic)
+        || sheet.columns.iter().any(|set| {
+            set.default.as_deref().is_some_and(has_pic) || set.items.values().any(|f| has_pic(f))
+        })
+        || sheet.rows.values().any(|r| {
+            r.fmt.as_deref().is_some_and(has_pic)
+                || r.cells
+                    .values()
+                    .filter_map(|c| c.fmt.as_deref())
+                    .any(has_pic)
+        });
+    if parameters && own {
+        return Err(refuse(
+            ex,
+            "картинки документа вместе с параметром картинки (результат вызова)",
+        ));
+    }
+    let mut pictures: Vec<(Option<std::sync::Arc<[u8]>>, bool)> = Vec::new();
+    for row in sheet.rows.values_mut() {
+        for cell in row.cells.values_mut() {
+            if let Err(what) = put_picture(ex, cell, &mut pictures)? {
+                return Err(refuse(ex, &what));
+            }
+            if cell.fill_type() == "Parameter"
+                && let Some(p) = cell.parameter.clone()
+                && let Some(markup) = cell
+                    .value_of(&p)
+                    .and_then(bsl_stdlib::formatted_string_markup)
+                    .map(str::to_owned)
+            {
+                as_output_text(cell, String::new());
+                cell.empty_text = false;
+                cell.formatted = vec![(String::new(), p), ("#".to_owned(), markup)];
+                continue;
+            }
             if cell.shown.is_some() || cell.fill_type() != "Text" {
                 let text = obj::cell_text(ex, cell).map_err(|e| match e {
                     bsl_vm::CallError::Exc(e) => e,
                     bsl_vm::CallError::Host(h) => ex.error(h),
                 })?;
-                shown.insert((*r, *c), text);
+                as_output_text(cell, text);
             }
         }
     }
-    let xml = xml_out::write_call(&sheet, &|r, c| shown.get(&(r, c)).cloned());
+    let total = pictures.iter().fold(0u64, |t, (data, _)| {
+        t.saturating_add(data.as_ref().map_or(0, |b| b.len() as u64))
+            .saturating_add(64)
+    });
+    ex.reserve(total.saturating_mul(8))?;
+    let mut table = Vec::with_capacity(pictures.len());
+    for (i, (data, transparent)) in pictures.iter().enumerate() {
+        let raw = match data {
+            Some(b) => {
+                ex.charge(b.len() as u64 / 64 + 1)?;
+                format!(
+                    "<picture><index>{i}</index><picture t=\"{transparent}\">{}</picture></picture>",
+                    wrapped_base64(b)
+                )
+            }
+            None => format!("<picture><index>{i}</index><picture t=\"{transparent}\"/></picture>"),
+        };
+        table.push(("picture".to_owned(), raw));
+    }
+    sheet.other.splice(0..0, table);
+    sheet
+        .named
+        .sort_by_cached_key(|n| bsl_prim::fold_name(&n.name).to_string());
+    let view = doc.view_settings();
+    let xml = xml_out::write_call(&sheet, &|_, _| None, view.as_deref());
+    ex.reserve((xml.len() as u64).saturating_mul(4))?;
     form_xml::write_ret(&xml)
         .map(Some)
         .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))
+}
+
+fn put_picture(
+    ex: &mut Execution,
+    cell: &mut model::Cell,
+    pictures: &mut Vec<(Option<std::sync::Arc<[u8]>>, bool)>,
+) -> Result<Result<(), String>, Exception> {
+    let Some(p) = cell.picture_parameter.clone() else {
+        return Ok(Ok(()));
+    };
+    let Some(picture) = cell.value_of(&p).and_then(bsl_stdlib::picture_bytes) else {
+        return Ok(Err(format!(
+            "параметр картинки {p} без картинки из данных (результат вызова)"
+        )));
+    };
+    let mut found = None;
+    for (i, x) in pictures.iter().enumerate() {
+        ex.charge(1)?;
+        if x.1 != picture.1 {
+            continue;
+        }
+        let same = match (&x.0, &picture.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) if a.len() == b.len() => {
+                ex.charge(a.len() as u64 / 64 + 1)?;
+                a == b
+            }
+            _ => false,
+        };
+        if same {
+            found = Some(i);
+            break;
+        }
+    }
+    let index = match found {
+        Some(i) => i,
+        None => {
+            pictures.push(picture);
+            pictures.len() - 1
+        }
+    };
+    let item = (
+        "picIndex".to_owned(),
+        model::FormatItem::Raw(format!("<picIndex>{}</picIndex>", index + 1)),
+    );
+    let mut items = cell
+        .fmt
+        .as_ref()
+        .map(|f| f.items.clone())
+        .unwrap_or_default();
+    let at = items
+        .iter()
+        .position(|(n, _)| n.starts_with("pic"))
+        .unwrap_or(items.len());
+    items.insert(at, item);
+    cell.fmt = Some(Rc::new(model::Format { items }));
+    cell.zero_format = false;
+    cell.picture_parameter = None;
+    Ok(Ok(()))
+}
+
+fn wrapped_base64(bytes: &[u8]) -> String {
+    let plain = bsl_lib::b64::base64_plain(bytes);
+    if plain.len() <= 64 {
+        return plain;
+    }
+    let mut out = String::with_capacity(plain.len() + plain.len() / 64);
+    let mut rest = plain.as_str();
+    while !rest.is_empty() {
+        let (line, tail) = rest.split_at(64.min(rest.len()));
+        out.push_str(line);
+        if line.len() == 64 {
+            out.push('\n');
+        }
+        rest = tail;
+    }
+    out
+}
+
+fn as_output_text(cell: &mut model::Cell, text: String) {
+    let filled = cell.fill_type() != "Text";
+    cell.shown = None;
+    cell.parameter = None;
+    cell.formatted.clear();
+    cell.empty_text = filled && text.is_empty();
+    cell.text = if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![("#".to_owned(), text)]
+    };
+    if let Some(f) = &cell.fmt
+        && f.items.iter().any(|(n, _)| n == "fillType")
+    {
+        let items: Vec<_> = f
+            .items
+            .iter()
+            .filter(|(n, _)| n != "fillType")
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            cell.fmt = None;
+            cell.zero_format = true;
+        } else {
+            cell.fmt = Some(Rc::new(model::Format { items }));
+        }
+    }
 }
 
 pub const EMPTY_CALL_CHANGES: &str =

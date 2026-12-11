@@ -106,15 +106,17 @@ fn plain_empty(row: &crate::model::Row) -> bool {
     row.cells.is_empty() && row.fmt.is_none() && row.columns_id.is_none()
 }
 
-pub(crate) fn write_call(sheet: &Sheet, shown: Shown) -> String {
-    write_with(sheet, shown, None, true)
+pub(crate) fn write_call(sheet: &Sheet, shown: Shown, view: Option<&str>) -> String {
+    write_with(sheet, shown, None, Some(view.unwrap_or_default()))
 }
 
 pub(crate) fn write_mode(sheet: &Sheet, shown: Shown, wire: Option<&Wire>) -> String {
-    write_with(sheet, shown, wire, false)
+    write_with(sheet, shown, wire, None)
 }
 
-fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: bool) -> String {
+fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&str>) -> String {
+    let view = call;
+    let call = call.is_some();
     let mut t = if wire.is_some() {
         wire_tables(sheet)
     } else {
@@ -280,7 +282,11 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: bool) -> S
         let _ = write!(body, "<defaultFormatIndex>{n}</defaultFormatIndex>");
     }
     let _ = write!(body, "<height>{}</height>", sheet.height);
-    others("vgRows", &mut body);
+    if call && !sheet.other.iter().any(|(n, _)| n == "vgRows") {
+        let _ = write!(body, "<vgRows>{}</vgRows>", sheet.height);
+    } else {
+        others("vgRows", &mut body);
+    }
     for m in &sheet.merges {
         let at = |v: Option<u32>| v.map_or(-1, i64::from);
         let _ = write!(body, "<merge><r>{}</r><c>{}</c>", at(m.row), at(m.col));
@@ -318,7 +324,11 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: bool) -> S
     }
     others("namedItem", &mut body);
     if call {
-        others("viewSettings", &mut body);
+        if sheet.other.iter().any(|(n, _)| n == "viewSettings") {
+            others("viewSettings", &mut body);
+        } else if let Some(v) = view {
+            body.push_str(v);
+        }
     }
     for l in &t.lines {
         body.push_str(l);

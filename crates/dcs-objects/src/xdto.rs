@@ -193,7 +193,53 @@ fn value_data(
             value: Value::from(e.name_en()),
         });
     }
+    if let Some(e) = bsl_stdlib::enums::as_enum_value(v)
+        && let Some(x) = platform_catalog::catalog()
+            .type_info(e.type_idx())
+            .xdto
+            .as_ref()
+        && !x.name.contains('<')
+    {
+        return Ok(XdtoData::Value {
+            projection: None,
+            ty: q(&x.namespace, &x.name),
+            lexical: e.name_en().to_owned(),
+            value: Value::from(e.name_en()),
+        });
+    }
     s.to_data(ex, v)
+}
+
+fn param_set(it: &Rc<Node>) -> bool {
+    if matches!(it.prop_value("Use"), Some(Value::Bool(true))) {
+        return true;
+    }
+    let text = |en: &str| matches!(it.prop_value(en), Some(Value::String(s)) if !s.is_empty());
+    if text("UserSettingID") || text("UserSettingPresentation") {
+        return true;
+    }
+    if it
+        .prop_value("ViewMode")
+        .as_ref()
+        .and_then(bsl_stdlib::enums::as_enum_value)
+        .is_some_and(|e| e.name_en() != "QuickAccess")
+    {
+        return true;
+    }
+    if it
+        .child(crate::node::NESTED_VALUES)
+        .is_some_and(|c| !c.items_rc().is_empty())
+    {
+        return true;
+    }
+    if it.prop_value(crate::node::VALUE_UNKNOWN).is_some() {
+        return false;
+    }
+    let initial = it
+        .prop_value(crate::node::INITIAL_VALUE)
+        .unwrap_or(Value::Undefined);
+    let value = it.prop_value("Value").unwrap_or(Value::Undefined);
+    !bsl_vm::ops::equal(&value, &initial)
 }
 
 fn item_type(key: &str) -> Option<QName> {
@@ -220,9 +266,27 @@ fn write(
     let props = props_of(s.model(), ty);
     let mut out: Vec<(String, Vec<XdtoData>)> = Vec::new();
     let key = node.key();
+    let user = node.is_user();
     for (name, pty, required) in props {
+        if user
+            && matches!(
+                name.as_str(),
+                "viewMode" | "userSettingPresentation" | "left"
+            )
+        {
+            continue;
+        }
         if name == "item" {
-            let coll = crate::xml::items_of(node);
+            let coll = if matches!(
+                key,
+                "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+            ) {
+                node.child(crate::node::NESTED_VALUES)
+                    .map(|c| c.items_rc())
+                    .unwrap_or_default()
+            } else {
+                crate::xml::items_of(node)
+            };
             let mut list = Vec::new();
             let params = node.spec_methods().contains(&"SetParameterValue");
             for it in coll {
@@ -238,11 +302,7 @@ fn write(
                     }
                     continue;
                 };
-                if params
-                    && !it
-                        .prop_value("Use")
-                        .is_some_and(|v| matches!(v, Value::Bool(true)))
-                {
+                if params && !param_set(&it) {
                     continue;
                 }
                 if let Some(d) = write(ex, s, &it, &t)? {
@@ -309,6 +369,13 @@ fn write(
                     out.push((name, list));
                     continue;
                 }
+                if en == "Value"
+                    && matches!(v, Value::Undefined)
+                    && node.prop_value(crate::node::VALUE_NIL).is_some()
+                {
+                    out.push((name, vec![XdtoData::Nil]));
+                    continue;
+                }
                 if en == "Use" && matches!(v, Value::Bool(true)) {
                     continue;
                 }
@@ -332,7 +399,16 @@ fn write(
                     }
                     v => v,
                 };
-                if let Some(d) = scalar(ex, s, &v, &pty, init, required || group_field)? {
+                let direction = key == "DataCompositionOrderItem" && name == "orderType";
+                let unused = en == "Use";
+                if let Some(d) = scalar(
+                    ex,
+                    s,
+                    &v,
+                    &pty,
+                    init,
+                    required || group_field || direction || unused,
+                )? {
                     out.push((name, vec![d]));
                 }
             }
@@ -345,6 +421,78 @@ fn write(
         ty: ty.clone(),
         props: out,
     }))
+}
+
+pub(crate) struct UserSettingsCodec;
+
+fn user_item_type(key: &str) -> Option<QName> {
+    let t = match key {
+        "DataCompositionFilter" => "Filter",
+        "DataCompositionOrder" => "Order",
+        "DataCompositionConditionalAppearance" => "ConditionalAppearance",
+        other => return item_type(other),
+    };
+    Some(q(SETTINGS, t))
+}
+
+impl XdtoCodec for UserSettingsCodec {
+    fn to_xdto(
+        &self,
+        ex: &mut Execution,
+        v: &ObjRef,
+        s: &mut XdtoCtx,
+    ) -> Result<XdtoData, Exception> {
+        let Some(node) =
+            crate::node::rc_of_obj(v).filter(|n| n.key() == "DataCompositionUserSettings")
+        else {
+            return Err(s.mismatch(ex));
+        };
+        let mut items = Vec::new();
+        for it in node
+            .child("Items")
+            .map(|c| c.items_rc())
+            .unwrap_or_default()
+        {
+            let Some(t) = user_item_type(it.key()) else {
+                return Err(ex.error(bsl_vm::HostError::not_implemented(
+                    "ПользовательскиеНастройкиКомпоновкиДанных",
+                    &format!("XDTO: элемент {}", it.key()),
+                )));
+            };
+            items.push(write(ex, s, &it, &t)?.unwrap_or(XdtoData::Object {
+                ty: t,
+                props: Vec::new(),
+            }));
+        }
+        let mut props = Vec::new();
+        if !items.is_empty() {
+            props.push(("item".to_string(), items));
+        }
+        Ok(XdtoData::Object {
+            ty: q(SETTINGS, "UserSettings"),
+            props,
+        })
+    }
+
+    fn from_xdto(
+        &self,
+        ex: &mut Execution,
+        _: &XdtoData,
+        _: &mut XdtoCtx,
+    ) -> Result<Value, Exception> {
+        Err(ex.error(bsl_vm::HostError::not_implemented(
+            "ПользовательскиеНастройкиКомпоновкиДанных",
+            "ПрочитатьXML",
+        )))
+    }
+
+    fn xdto_type(&self) -> QName {
+        q(SETTINGS, "UserSettings")
+    }
+
+    fn root_namespaces(&self) -> &'static [(&'static str, &'static str)] {
+        ROOT_NAMESPACES
+    }
 }
 
 impl XdtoCodec for SettingsCodec {

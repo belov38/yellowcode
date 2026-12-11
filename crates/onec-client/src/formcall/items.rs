@@ -68,6 +68,8 @@ pub struct FormItem {
     pub grouping: Option<String>,
     pub behavior: Option<String>,
     pub default_item: bool,
+    pub auto_insert: bool,
+    pub skip_on_input: bool,
 }
 
 impl FormItem {
@@ -102,6 +104,8 @@ impl FormItem {
             grouping: None,
             behavior: None,
             default_item: false,
+            auto_insert: false,
+            skip_on_input: false,
         }
     }
 
@@ -222,6 +226,7 @@ pub struct TableCurrent {
     pub selected: Vec<Value>,
     pub expanded: Vec<Value>,
     pub record: Option<crate::dlist::RecordKey>,
+    pub group: Option<crate::dlist::GroupKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +236,8 @@ pub struct ListRow {
     pub cells: Vec<(String, String, Option<Value>)>,
     pub up: bool,
     pub record: Option<crate::dlist::RecordKey>,
+    pub type_infos: Vec<Option<crate::dlist::CellTypeInfo>>,
+    pub group: Option<crate::dlist::GroupKey>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -441,6 +448,29 @@ impl Dd {
         Dd { parts, current }
     }
 
+    pub(super) fn preserve_missing_tables(&mut self, prev: Dd) {
+        let mut prev_parts = prev.parts;
+        for t in prev.current.tables {
+            if self.current.tables.iter().any(|cur| cur.id == t.id) {
+                continue;
+            }
+            let tid = t.id;
+            self.current.tables.push(t);
+            if let Some(pos) = prev_parts
+                .iter()
+                .position(|p| matches!(p, Part::T { id, .. } if *id == tid))
+            {
+                self.parts.push(prev_parts.remove(pos));
+            } else {
+                self.parts.push(Part::T {
+                    id: tid,
+                    attrs: Vec::new(),
+                    rest: Vec::new(),
+                });
+            }
+        }
+    }
+
     fn table_xml(
         &self,
         t: &TableCurrent,
@@ -625,6 +655,23 @@ fn choice_links_of(n: Node) -> Vec<ChoiceParamLink> {
         .collect()
 }
 
+fn choice_params_of(n: Node) -> Vec<(String, Value)> {
+    let Some(p) = lf_child(n, "inputData").and_then(|d| lf_child(d, "choiceParams")) else {
+        return Vec::new();
+    };
+    p.children()
+        .filter(|c| c.is_element() && local(c) == "item")
+        .filter_map(|i| {
+            let name = i.attribute("name")?.to_string();
+            let val_node = i
+                .children()
+                .find(|c| c.is_element() && local(c) == "value")?;
+            let value = xml::typed_value(val_node, None).ok()?;
+            Some((name, value))
+        })
+        .collect()
+}
+
 fn given(n: Node) -> Given {
     let choice = lf_child(n, "inputData")
         .and_then(|d| lf_child(d, "valList"))
@@ -751,12 +798,14 @@ pub(super) struct Items {
     multiple: Vec<(String, String)>,
     choice_tables: Vec<i64>,
     choice_links: Vec<(String, Vec<ChoiceParamLink>)>,
+    choice_params: Vec<(String, Vec<(String, Value)>)>,
     choice_forms: Vec<(String, String)>,
     nav: Vec<crate::navcmd::NavCommand>,
     lock_mode: Option<String>,
 }
 
 const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
+const FORM_TREE: &str = "0:0b83270d-7f95-4cdd-93c3-342d7991fed5";
 
 const ADDITIONS: [&str; 6] = [
     "searchStringRepresentationRef",
@@ -786,7 +835,9 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     let mut list = Vec::new();
     let mut multiple = Vec::new();
     let mut choice_tables = Vec::new();
+    let mut tree_default = false;
     let mut choice_links = Vec::new();
+    let mut choice_params = Vec::new();
     let mut choice_forms = Vec::new();
     for n in root.descendants() {
         if !(n.is_element()
@@ -833,9 +884,19 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         if local(&n) == "table" && n.attribute("choiceMode") == Some("true") {
             choice_tables.push(id);
         }
+        if local(&n) == "table"
+            && n.attribute("defItem") == Some("true")
+            && n.attribute("repres") == Some("Tree")
+        {
+            tree_default = true;
+        }
         let links = choice_links_of(n);
         if !links.is_empty() {
             choice_links.push((name.to_string(), links));
+        }
+        let cparams = choice_params_of(n);
+        if !cparams.is_empty() {
+            choice_params.push((name.to_string(), cparams));
         }
         if let Some(f) = lf_child(n, "inputData")
             .and_then(|d| lf_child(d, "choiceFormId"))
@@ -860,6 +921,8 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         }
         apply_given(&mut item, &given(n));
         item.default_item = n.attribute("defItem") == Some("true");
+        item.auto_insert = local(&n) == "table" && n.attribute("autoInsert") == Some("true");
+        item.skip_on_input = n.attribute("skipOnInput") == Some("true");
         if lf_child(n, "command").and_then(|c| c.text()) == Some(HIERARCHICAL_LIST) {
             item.check = true;
         }
@@ -867,6 +930,15 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     }
     if list.is_empty() {
         return Err("no items".to_string());
+    }
+    if tree_default {
+        for item in &mut list {
+            match item.command.as_deref() {
+                Some(HIERARCHICAL_LIST) => item.check = false,
+                Some(FORM_TREE) => item.check = true,
+                _ => {}
+            }
+        }
     }
     if root.attribute("showCommandBar") == Some("false") {
         for item in list
@@ -882,6 +954,7 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         multiple,
         choice_tables,
         choice_links,
+        choice_params,
         choice_forms,
         nav: crate::navcmd::navigator_commands(root),
         lock_mode: root.attribute("lockMode").map(str::to_string),
@@ -1339,6 +1412,8 @@ pub struct RowCell {
     pub absent: bool,
     pub text: Option<String>,
     pub fraction: Option<u32>,
+    pub date_only: bool,
+    pub type_info: Option<crate::dlist::CellTypeInfo>,
 }
 
 pub(super) fn current_view(
@@ -1357,7 +1432,9 @@ pub(super) fn current_view(
         tables: current
             .tables
             .iter()
-            .filter(|t| t.row.is_some() || t.record.is_some() || !t.selected.is_empty())
+            .filter(|t| {
+                t.row.is_some() || t.record.is_some() || t.group.is_some() || !t.selected.is_empty()
+            })
             .map(|t| TableView {
                 table: name(t.id),
                 row: t.row.clone(),
@@ -1394,6 +1471,18 @@ impl FormRun {
         self.items
             .as_ref()
             .map_or(&[], |i| i.choice_links.as_slice())
+    }
+
+    pub fn choice_params(&self, name: &str) -> &[(String, Value)] {
+        self.items
+            .as_ref()
+            .and_then(|i| {
+                i.choice_params
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, p)| p.as_slice())
+            })
+            .unwrap_or(&[])
     }
 
     pub fn choice_form(&self, name: &str) -> Option<&str> {
@@ -1593,20 +1682,46 @@ impl FormRun {
     }
 
     fn current_cells(&self, t: &TableCurrent) -> Option<Vec<RowCell>> {
-        match (&t.row, &t.record) {
-            (Some(r), _) => self.row_cells(t.id, r),
-            (None, Some(k)) => {
+        match (&t.row, &t.record, &t.group) {
+            (Some(r), _, _) => self.row_cells(t.id, r),
+            (None, Some(k), _) => {
                 let found = self
                     .list_rows(t.id)?
                     .into_iter()
                     .find(|r| r.record.as_ref() == Some(k))?;
                 self.list_row_cells(t.id, found)
             }
-            (None, None) => None,
+            (None, None, Some(g)) => {
+                let list = self.lists.iter().find(|l| l.table == t.id)?;
+                let text = match &g.value {
+                    Value::Ref(r) => list
+                        .refs
+                        .iter()
+                        .find(|(u, _)| *u == r.uuid())
+                        .map(|(_, t)| t.clone()),
+                    _ => None,
+                };
+                Some(vec![RowCell {
+                    ru: "RowGroup".to_string(),
+                    en: "RowGroup".to_string(),
+                    value: Some(g.value.clone()),
+                    absent: false,
+                    text,
+                    fraction: None,
+                    date_only: false,
+                    type_info: None,
+                }])
+            }
+            (None, None, None) => None,
         }
     }
 
     pub fn row_cells(&self, table: i64, row: &Value) -> Option<Vec<RowCell>> {
+        if let Some(rows) = self.list_rows(table)
+            && let Some(found) = rows.into_iter().find(|r| r.key.as_ref() == Some(row))
+        {
+            return self.list_row_cells(table, found);
+        }
         if *row == Value::Undefined
             && let Some(root) = self.tree_root(table)
         {
@@ -1617,11 +1732,12 @@ impl FormRun {
                 absent: false,
                 text: Some(root.to_string()),
                 fraction: None,
+                date_only: false,
+                type_info: None,
             }]);
         }
-        if let Some(rows) = self.list_rows(table) {
-            let found = rows.into_iter().find(|r| r.key.as_ref() == Some(row))?;
-            return self.list_row_cells(table, found);
+        if self.list_rows(table).is_some() {
+            return None;
         }
         self.collection_row_cells(table, row)
     }
@@ -1633,7 +1749,8 @@ impl FormRun {
             found
                 .cells
                 .into_iter()
-                .map(|(ru, en, value)| {
+                .zip(found.type_infos)
+                .map(|((ru, en, value), type_info)| {
                     let text = match &value {
                         Some(Value::Ref(r)) => list
                             .refs
@@ -1642,19 +1759,22 @@ impl FormRun {
                             .map(|(_, t)| t.clone()),
                         _ => None,
                     };
-                    let fraction = list
+                    let field_desc = list
                         .descr
                         .fields
                         .iter()
-                        .find(|f| f.name_ru == ru && f.name == en)
-                        .and_then(|f| f.fraction);
+                        .find(|f| f.name_ru == ru && f.name == en);
+                    let fraction = field_desc.and_then(|f| f.fraction);
+                    let date_only = field_desc.is_some_and(|f| f.date_only);
                     RowCell {
                         ru,
                         en,
-                        absent: value.is_none() && folder,
+                        absent: value.is_none() && type_info.is_none() && folder,
                         value,
                         text,
                         fraction,
+                        date_only,
+                        type_info,
                     }
                 })
                 .collect(),
@@ -1703,6 +1823,8 @@ impl FormRun {
                     absent: false,
                     text: None,
                     fraction: f.ty.fraction.or(f.ty.digits.map(|_| 0)),
+                    date_only: false,
+                    type_info: None,
                 })
                 .collect(),
         )
@@ -1712,6 +1834,15 @@ impl FormRun {
         let list = self.lists.iter().find(|l| l.table == table)?;
         let value = |c: Option<&crate::dlist::Cell>| match c {
             Some(crate::dlist::Cell::Value(v)) => Some(v.clone()),
+            _ => None,
+        };
+        let type_info = |c: Option<&crate::dlist::Cell>| match c {
+            Some(crate::dlist::Cell::Type(ty)) => {
+                Some(crate::dlist::CellTypeInfo::Type(ty.clone()))
+            }
+            Some(crate::dlist::Cell::TypeDescr(items)) => {
+                Some(crate::dlist::CellTypeInfo::TypeDescr(items.clone()))
+            }
             _ => None,
         };
         let of = |row: &Vec<crate::dlist::Cell>, up: bool| ListRow {
@@ -1730,15 +1861,66 @@ impl FormRun {
                 .zip(row)
                 .map(|((ru, en), c)| (ru.clone(), en.clone(), value(Some(c))))
                 .collect(),
+            type_infos: list
+                .fields
+                .iter()
+                .zip(row)
+                .map(|(_, c)| type_info(Some(c)))
+                .collect(),
+            group: row.iter().find_map(|c| match c {
+                crate::dlist::Cell::Group(g) => Some(g.clone()),
+                _ => None,
+            }),
             up,
         };
-        let up = list
-            .levels
-            .last()
-            .and_then(|l| l.group_row.as_ref())
-            .map(|r| of(r, true));
+        let tree_root = (list.tree_mode && !list.searching)
+            .then(|| {
+                self.list_roots
+                    .iter()
+                    .find(|(t, _)| *t == table)
+                    .map(|(_, r)| r.as_str())
+            })
+            .flatten()
+            .map(|root_text| {
+                let main = list.roles.main_field.as_deref();
+                let cells = list
+                    .fields
+                    .iter()
+                    .map(|(ru, en)| {
+                        let is_main = main
+                            .map(|m| m.eq_ignore_ascii_case(ru) || m.eq_ignore_ascii_case(en))
+                            .unwrap_or_else(|| ru == "Наименование" || en == "Description");
+                        let v = if is_main {
+                            Some(Value::String(root_text.to_string()))
+                        } else {
+                            None
+                        };
+                        (ru.clone(), en.clone(), v)
+                    })
+                    .collect();
+                let type_infos = vec![None; list.fields.len()];
+                ListRow {
+                    key: Some(Value::Undefined),
+                    record: None,
+                    folder: true,
+                    cells,
+                    type_infos,
+                    group: None,
+                    up: false,
+                }
+            });
+        let up = (!list.searching && !list.tree_mode)
+            .then(|| {
+                list.levels
+                    .last()
+                    .and_then(|l| l.group_row.as_ref())
+                    .map(|r| of(r, true))
+            })
+            .flatten();
         Some(
-            up.into_iter()
+            tree_root
+                .into_iter()
+                .chain(up)
                 .chain(list.rows.iter().map(|row| of(row, false)))
                 .collect(),
         )
@@ -1882,6 +2064,166 @@ impl FormRun {
         }
     }
 
+    pub fn list_at_start(&self, table: i64) -> bool {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)
+            .is_none_or(|l| l.first_in_list || l.depth > 0 || l.rows.is_empty())
+    }
+
+    pub fn list_tables_of_type(&self, ty: &crate::value::TypeName) -> Vec<i64> {
+        let types = self.list_type_index();
+        list_tables_of_type_in(&self.lists, &types, ty)
+    }
+
+    pub fn list_has_ref(&self, table: i64, r: &crate::value::Ref) -> bool {
+        list_has_ref_in(&self.lists, table, r)
+    }
+
+    pub fn list_at_end(&self, table: i64) -> bool {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)
+            .is_none_or(|l| l.last_in_list || l.rows.is_empty())
+    }
+
+    pub fn list_last_ref(&self, table: i64) -> Option<crate::value::Ref> {
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let k = list.key?;
+        list.rows.iter().rev().find_map(|row| match row.get(k) {
+            Some(crate::dlist::Cell::Value(Value::Ref(r))) => Some(r.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn list_any_ref_type(&self, table: i64) -> Option<crate::value::TypeName> {
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let types = self.list_type_index();
+        if let Some(k) = list.key
+            && let Some(crate::dlist::FieldType::Ref(clsid)) =
+                list.descr.fields.get(k).map(|f| &f.ty)
+            && let Some(ty) = types.ref_type(*clsid)
+        {
+            return Some(ty.clone());
+        }
+        if let Some(g) = list.levels.last().and_then(|l| l.group.as_ref()) {
+            return Some(g.type_name().clone());
+        }
+        let k = list.key?;
+        list.rows.iter().find_map(|row| match row.get(k) {
+            Some(crate::dlist::Cell::Value(Value::Ref(r))) => Some(r.type_name().clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn set_list_searching(&mut self, table: i64, on: bool) {
+        if let Some(list) = self.lists.iter_mut().find(|l| l.table == table) {
+            list.searching = on;
+        }
+    }
+
+    pub(crate) fn set_list_tree_mode(&mut self, table: i64, on: bool) {
+        if let Some(list) = self.lists.iter_mut().find(|l| l.table == table) {
+            list.tree_mode = on;
+        }
+    }
+
+    pub fn list_is_grouped(&self, table: i64) -> bool {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)
+            .is_some_and(|l| {
+                l.rows
+                    .iter()
+                    .any(|r| r.iter().any(|c| matches!(c, crate::dlist::Cell::Group(_))))
+            })
+    }
+
+    pub(crate) fn merge_list_refs(&mut self, table: i64, p: &crate::dlist::Portion) {
+        if let Some(list) = self.lists.iter_mut().find(|l| l.table == table) {
+            list.refs
+                .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
+                    crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
+                    _ => None,
+                }));
+        }
+    }
+
+    pub(crate) fn replace_list_rows_only(&mut self, table: i64, p: &crate::dlist::Portion) {
+        let Some(list) = self.lists.iter_mut().find(|l| l.table == table) else {
+            return;
+        };
+        apply_portion_descr(list, p);
+        list.first_in_list =
+            p.forward.iter().any(|part| part.first) || p.backward.iter().any(|part| part.first);
+        list.last_in_list = p.forward.iter().any(|part| part.last);
+        list.rows = p.rows_in_order().map(|r| r.cells.clone()).collect();
+        list.refs
+            .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
+                crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
+                _ => None,
+            }));
+    }
+
+    pub(crate) fn append_list_portion(&mut self, table: i64, p: &crate::dlist::Portion) -> usize {
+        let Some(list) = self.lists.iter_mut().find(|l| l.table == table) else {
+            return 0;
+        };
+        list.last_in_list = p.forward.iter().any(|part| part.last);
+        list.refs
+            .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
+                crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
+                _ => None,
+            }));
+        let mut added = 0;
+        for row in p.rows_in_order() {
+            let dup = list.key.is_some_and(|k| {
+                let Some(key_cell) = row.cells.get(k) else {
+                    return false;
+                };
+                list.rows.iter().any(|old| old.get(k) == Some(key_cell))
+            });
+            if !dup {
+                list.rows.push(row.cells.clone());
+                added += 1;
+            }
+        }
+        added
+    }
+
+    pub fn set_list_view_checked(&mut self, active: crate::dlist::ListViewMode) {
+        const FORM_LIST: &str = "0:a2b927a1-35af-43e3-af73-4af22ac2c0fa";
+        const FORM_HIER: &str = HIERARCHICAL_LIST;
+        const TBL_TREE: &str = "05468165-f954-45a5-84f2-6641c51f9f23";
+        const TBL_LIST: &str = "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc";
+        const TBL_HIER: &str = "01833a5a-6553-4c49-b445-095018107bb5";
+        let Some(items) = self.items.as_mut() else {
+            return;
+        };
+        for it in &mut items.list {
+            let Some(cmd) = it.command.as_deref() else {
+                continue;
+            };
+            let suffix = cmd.split_once(':').map(|(_, u)| u).unwrap_or("");
+            let btn_mode = if cmd == FORM_TREE || suffix == TBL_TREE {
+                Some(crate::dlist::ListViewMode::Tree)
+            } else if cmd == FORM_LIST || suffix == TBL_LIST {
+                Some(crate::dlist::ListViewMode::List)
+            } else if cmd == FORM_HIER || suffix == TBL_HIER {
+                Some(crate::dlist::ListViewMode::HierarchicalList)
+            } else {
+                None
+            };
+            if let Some(m) = btn_mode {
+                it.check = m == active;
+            }
+        }
+    }
+
+    pub(crate) fn replace_list_portion(&mut self, table: i64, p: &crate::dlist::Portion) {
+        replace_list_portion_in(&mut self.lists, table, p);
+    }
+
     pub(crate) fn set_list_portion(&mut self, table: i64, p: &crate::dlist::Portion) {
         let Some(list) = self.lists.iter_mut().find(|l| l.table == table) else {
             return;
@@ -1906,12 +2248,11 @@ impl FormRun {
             group_row,
         });
         list.depth += 1;
-        list.rows = p
-            .forward
-            .iter()
-            .chain(p.backward.iter())
-            .flat_map(|part| part.rows.iter().map(|r| r.cells.clone()))
-            .collect();
+        apply_portion_descr(list, p);
+        list.first_in_list =
+            p.forward.iter().any(|part| part.first) || p.backward.iter().any(|part| part.first);
+        list.last_in_list = p.forward.iter().any(|part| part.last);
+        list.rows = p.rows_in_order().map(|r| r.cells.clone()).collect();
         list.refs
             .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
                 crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
@@ -2049,4 +2390,252 @@ fn form_title(body: &[u8]) -> Option<String> {
         .find(|c| c.is_element() && c.tag_name().namespace() == Some(NS_LF) && local(c) == "title")
         .and_then(|c| c.text())
         .map(str::to_string)
+}
+
+fn list_tables_of_type_in(
+    lists: &[crate::dlist::FormListRows],
+    types: &crate::dlist::TypeIndex,
+    ty: &crate::value::TypeName,
+) -> Vec<i64> {
+    lists
+        .iter()
+        .filter(|list| {
+            if list.ref_type.as_ref() == Some(ty) {
+                return true;
+            }
+            if let Some(k) = list.key
+                && let Some(crate::dlist::FieldType::Ref(clsid)) =
+                    list.descr.fields.get(k).map(|f| &f.ty)
+                && let Some(found) = types.ref_type(*clsid)
+            {
+                return found == ty;
+            }
+            if list
+                .levels
+                .last()
+                .and_then(|l| l.group.as_ref())
+                .is_some_and(|g| g.type_name() == ty)
+            {
+                return true;
+            }
+            list.key.is_some_and(|k| {
+                list.rows.iter().any(|r| {
+                    matches!(r.get(k), Some(crate::dlist::Cell::Value(Value::Ref(x))) if x.type_name() == ty)
+                })
+            })
+        })
+        .map(|l| l.table)
+        .collect()
+}
+
+fn list_has_ref_in(
+    lists: &[crate::dlist::FormListRows],
+    table: i64,
+    r: &crate::value::Ref,
+) -> bool {
+    let Some(list) = lists.iter().find(|l| l.table == table) else {
+        return false;
+    };
+    let Some(k) = list.key else {
+        return false;
+    };
+    list.rows.iter().any(|row| {
+        matches!(
+            row.get(k),
+            Some(crate::dlist::Cell::Value(Value::Ref(x))) if x.uuid() == r.uuid()
+        )
+    })
+}
+
+fn apply_portion_descr(list: &mut crate::dlist::FormListRows, p: &crate::dlist::Portion) -> bool {
+    let Some(head) = p
+        .forward
+        .iter()
+        .chain(p.backward.iter())
+        .find(|part| part.descr.is_some())
+    else {
+        return false;
+    };
+    let Some(descr) = &head.descr else {
+        return false;
+    };
+    let changed = list.descr != *descr;
+    let roles = head.roles.clone().unwrap_or_else(|| list.roles.clone());
+    list.fields = descr
+        .fields
+        .iter()
+        .map(|f| (f.name_ru.clone(), f.name.clone()))
+        .collect();
+    list.key = roles.key.as_deref().and_then(|k| descr.field(k));
+    list.folder = roles.folder.as_deref().and_then(|k| descr.field(k));
+    list.descr = descr.clone();
+    list.roles = roles;
+    changed
+}
+
+fn group_keys_match(a: &crate::dlist::GroupKey, b: &crate::dlist::GroupKey) -> bool {
+    let val_eq = match (&a.value, &b.value) {
+        (Value::Ref(r1), Value::Ref(r2)) => r1.uuid() == r2.uuid(),
+        (x, y) => x == y,
+    };
+    val_eq
+        && (a.field.eq_ignore_ascii_case(&b.field)
+            || a.field_ru.eq_ignore_ascii_case(&b.field)
+            || a.field.eq_ignore_ascii_case(&b.field_ru))
+}
+
+fn replace_list_portion_in(
+    lists: &mut [crate::dlist::FormListRows],
+    table: i64,
+    p: &crate::dlist::Portion,
+) {
+    let Some(list) = lists.iter_mut().find(|l| l.table == table) else {
+        return;
+    };
+    let descr_changed = apply_portion_descr(list, p);
+    let nil = crate::value::Uuid::from_bytes([0; 16]);
+    if let Some(gk) = p.forward.as_ref().and_then(|f| f.group_parent.as_ref())
+        && let Some(top) = p.extra_forwards.iter().find(|ep| ep.group_parent.is_none())
+    {
+        let child_rows: Vec<Vec<crate::dlist::Cell>> =
+            p.rows_in_order().map(|r| r.cells.clone()).collect();
+        let width = list.fields.len().max(1);
+        let group_col = if list.key == Some(0) { 1 % width } else { 0 };
+        let prev_first = list.first_in_list;
+        let mut combined = Vec::new();
+        if !top.first {
+            for old_row in &list.rows {
+                if let Some(g) = old_row.iter().find_map(|c| match c {
+                    crate::dlist::Cell::Group(g) => Some(g.clone()),
+                    _ => None,
+                }) {
+                    if group_keys_match(&g, gk) {
+                        break;
+                    }
+                    let mut padded = vec![crate::dlist::Cell::Absent; width];
+                    padded[group_col] = crate::dlist::Cell::Group(g);
+                    combined.push(padded);
+                }
+            }
+        }
+        for top_row in &top.rows {
+            let hdr_group = top_row.cells.iter().find_map(|c| match c {
+                crate::dlist::Cell::Group(g) => Some(g.clone()),
+                _ => None,
+            });
+            if let Some(g) = hdr_group {
+                let matches = group_keys_match(&g, gk);
+                let mut padded = vec![crate::dlist::Cell::Absent; width];
+                padded[group_col] = crate::dlist::Cell::Group(g);
+                combined.push(padded);
+                if matches {
+                    combined.extend(child_rows.iter().cloned());
+                }
+            }
+        }
+        list.levels.clear();
+        list.depth = 0;
+        list.first_in_list = top.first || prev_first;
+        list.last_in_list = top.last;
+        list.rows = combined;
+        list.refs
+            .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
+                crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
+                _ => None,
+            }));
+        return;
+    }
+    let parent = p
+        .forward
+        .iter()
+        .chain(p.backward.iter())
+        .find_map(|part| part.parent.clone());
+    if let Some(ref g) = parent
+        && g.uuid() != nil
+        && !p.extra_forwards.is_empty()
+    {
+        let mut new_levels = Vec::new();
+        let mut child_group = g.clone();
+        let mut rev_levels = Vec::new();
+        for anc in &p.extra_forwards {
+            let anc_rows: Vec<Vec<crate::dlist::Cell>> =
+                anc.rows.iter().map(|r| r.cells.clone()).collect();
+            let group_row = if descr_changed && rev_levels.is_empty() {
+                None
+            } else {
+                list.key.and_then(|k| {
+                    anc_rows
+                        .iter()
+                        .find(|r| {
+                            matches!(
+                                r.get(k),
+                                Some(crate::dlist::Cell::Value(Value::Ref(x))) if x.uuid() == child_group.uuid()
+                            )
+                        })
+                        .cloned()
+                })
+            };
+            let saved_rows = if anc.first && anc.last {
+                anc_rows
+            } else {
+                Vec::new()
+            };
+            rev_levels.push(crate::dlist::ListLevel {
+                rows: saved_rows,
+                group: Some(child_group.clone()),
+                group_row,
+            });
+            match &anc.parent {
+                Some(pg) if pg.uuid() != nil => child_group = pg.clone(),
+                _ => break,
+            }
+        }
+        rev_levels.reverse();
+        new_levels.extend(rev_levels);
+        list.depth = new_levels.len() as u32;
+        list.levels = new_levels;
+    } else if let Some(ref g) = parent {
+        if g.uuid() == nil {
+            list.levels.clear();
+            list.depth = 0;
+        } else if list
+            .levels
+            .last()
+            .and_then(|l| l.group.as_ref())
+            .is_none_or(|cur| cur.uuid() != g.uuid())
+            && list.levels.is_empty()
+        {
+            let (saved_rows, group_row) = if descr_changed {
+                (Vec::new(), None)
+            } else {
+                let group_row = list.key.and_then(|k| {
+                    list.rows
+                        .iter()
+                        .find(|r| {
+                            matches!(
+                                r.get(k),
+                                Some(crate::dlist::Cell::Value(Value::Ref(x))) if x.uuid() == g.uuid()
+                            )
+                        })
+                        .cloned()
+                });
+                (std::mem::take(&mut list.rows), group_row)
+            };
+            list.levels.push(crate::dlist::ListLevel {
+                rows: saved_rows,
+                group: Some(g.clone()),
+                group_row,
+            });
+            list.depth = 1;
+        }
+    }
+    list.first_in_list =
+        p.forward.iter().any(|part| part.first) || p.backward.iter().any(|part| part.first);
+    list.last_in_list = p.forward.iter().any(|part| part.last);
+    list.rows = p.rows_in_order().map(|r| r.cells.clone()).collect();
+    list.refs
+        .extend(p.refs.iter().filter_map(|((_, u), pr)| match pr {
+            crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
+            _ => None,
+        }));
 }

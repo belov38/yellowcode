@@ -2946,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.47"
+version = "0.1.0-alpha.48"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -6074,6 +6074,7 @@ name = "yellowcode-server"
 version = "0.1.0"
 dependencies = [
  "appobj",
+ "brace",
  "bsl-lib",
  "bsl-stdlib",
  "bsl-vm",

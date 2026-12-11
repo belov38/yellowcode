@@ -21,11 +21,10 @@ pub fn serves_route(method: &str, route: &str, cmd: Option<&str>) -> bool {
             )
         }
         ("POST", "/e1cib/misc") => matches!(cmd, Some("deleteMark" | "delete" | "post")),
-        ("POST", "/e1cib/misc/hierarchy" | "/e1cib/misc/trdata") => true,
-        ("GET", r) => {
-            (r.starts_with("/e1cib/types/view/") && r.ends_with("/values"))
-                || r.starts_with(TYPE_INFO)
+        ("POST", "/e1cib/misc/hierarchy" | "/e1cib/misc/hierarchyKind" | "/e1cib/misc/trdata") => {
+            true
         }
+        ("GET", r) => r.starts_with("/e1cib/types/view/") || r.starts_with(TYPE_INFO),
         _ => false,
     }
 }
@@ -60,6 +59,19 @@ pub fn answer(
             return match super::call::enum_values(&app.model().config, clsid) {
                 Some(b) => xml(200, b),
                 None => not_implemented(&format!("{method} {route}")),
+            };
+        }
+        ("POST", "/e1cib/misc/hierarchyKind", _) => {
+            return match hierarchy_kind(&app.model().config, body) {
+                Ok(b) => xml(200, b),
+                Err(why) => not_implemented(&format!("{what}: {why}")),
+            };
+        }
+        ("GET", r, _) if r.starts_with("/e1cib/types/view/") => {
+            let clsid = r.trim_start_matches("/e1cib/types/view/");
+            return match type_view(&app.model().config, clsid) {
+                Ok(b) => xml(200, b),
+                Err(why) => not_implemented(&format!("{method} {route}: {why}")),
             };
         }
         ("GET", r, _) if r.starts_with(TYPE_INFO) => {
@@ -122,6 +134,38 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 <avail>true</avail></request>",
         super::xml::PROLOG
     ))
+}
+
+fn type_view(cfg: &md_model::Configuration, clsid: &str) -> Result<String, String> {
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| {
+            o.generated_types
+                .iter()
+                .any(|g| g.category == "Ref" && g.type_id.to_string().eq_ignore_ascii_case(clsid))
+        })
+        .ok_or_else(|| format!("no reference type {clsid}"))?;
+    let presented = matches!(o.prop("ObjectPresentation"), Some(md_model::Value::LStr(l))
+        if l.0.iter().any(|(lang, s)| lang == "ru" && !s.is_empty()));
+    let served = match o.kind {
+        md_model::MdKind::Document => true,
+        md_model::MdKind::Catalog => presented,
+        _ => false,
+    };
+    if !served {
+        return Err(format!("the type of {:?} {}", o.kind, o.name));
+    }
+    let present = super::query::object_presentation(o);
+    let mut out = String::from(super::xml::PROLOG);
+    out.push_str(
+        "<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
+    );
+    super::xml::escape(&present, &mut out);
+    out.push_str("</response>");
+    Ok(out)
 }
 
 const TYPE_INFO: &str = "/e1cib/misc/typeClientMiscInfo/";
@@ -214,4 +258,33 @@ fn text(status: u16, body: Vec<u8>) -> Response {
         headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
         body,
     }
+}
+
+fn hierarchy_kind(cfg: &md_model::Configuration, body: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(body).map_err(|e| e.to_string())?;
+    let text = text.trim_start_matches('\u{feff}');
+    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let ty = doc
+        .root_element()
+        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+        .ok_or("no type")?;
+    let local = ty.rsplit(':').next().unwrap_or(ty);
+    let name = local
+        .strip_prefix("CatalogRef.")
+        .ok_or_else(|| format!("the type {local}"))?;
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == md_model::MdKind::Catalog && o.name == name)
+        .ok_or_else(|| format!("no catalog {name}"))?;
+    let hierarchical = matches!(o.prop("Hierarchical"), Some(md_model::Value::Bool(true)));
+    let folders = !matches!(o.prop("HierarchyType"), Some(md_model::Value::Text(t)) if t == "HierarchyOfItems");
+    if !(hierarchical && folders) {
+        return Err(format!("the catalog {name} without folders"));
+    }
+    Ok(format!(
+        "{}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"xs:decimal\">2</response>",
+        super::xml::PROLOG
+    ))
 }

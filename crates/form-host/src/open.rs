@@ -268,15 +268,22 @@ impl FormSpec {
             }
             _ => return Err(no()),
         };
-        let text = mdconf::forms::form_xml(cfg, id)
-            .map(|(t, _, _)| t.trim_start_matches('\u{feff}').to_string())
+        let text: Arc<str> = crate::proto::descr::mdconf_form_xml_cached(cfg, id)
             .or_else(|| {
                 let file = cfg.xml_origin.as_ref()?.get(xml_path.as_deref()?)?;
                 let text = std::str::from_utf8(file.bytes()).ok()?;
-                Some(text.trim_start_matches('\u{feff}').to_string())
+                Some(Arc::from(text.trim_start_matches('\u{feff}')))
             })
             .ok_or_else(|| OpenError::NoDescription(name.to_string()))?;
-        Self::build(app, name, module_name, &text, summary)
+        let cached_desc = crate::proto::descr::form_desc(cfg, id);
+        Self::build(
+            app,
+            name,
+            module_name,
+            &text,
+            cached_desc.as_deref(),
+            summary,
+        )
     }
 
     pub(crate) fn from_text(
@@ -284,7 +291,7 @@ impl FormSpec {
         name: &str,
         text: &str,
     ) -> Result<FormSpec, OpenError> {
-        Self::build(app, name, format!("{name}.Форма"), text, None)
+        Self::build(app, name, format!("{name}.Форма"), text, None, None)
     }
 
     fn build(
@@ -292,10 +299,14 @@ impl FormSpec {
         name: &str,
         module_name: String,
         text: &str,
+        cached_desc: Option<&FormDesc>,
         summary: Option<&md_model::forms::Form>,
     ) -> Result<FormSpec, OpenError> {
-        let desc = form_model::parse_form_xml(text)
-            .map_err(|_| OpenError::NoDescription(name.to_string()))?;
+        let desc = match cached_desc {
+            Some(d) => d.clone(),
+            None => form_model::parse_form_xml(text)
+                .map_err(|_| OpenError::NoDescription(name.to_string()))?,
+        };
         let parameter_types = parameter_types(text);
         let list_queries = list_queries(text);
         let additional_columns = additional_columns(text);
@@ -526,6 +537,35 @@ fn initial(
                     "СоздатьМенеджерЗаписи"
                 };
                 let v = ex.call_method(&m, method, &mut [], true)?;
+                let record_key = key.filter(|k| !matches!(k, Value::Undefined));
+                if suffix == "RecordManager"
+                    && kind == ObjKind::InformationRegister
+                    && let Some(k) = record_key
+                {
+                    let fields = match data::record_key_fields(ex, k) {
+                        Some(f) => f?,
+                        None => {
+                            return Err(ex.error(bsl_vm::HostError::not_implemented(
+                                "Ключ",
+                                "форма записи с ключом, который не ключ записи регистра сведений",
+                            )));
+                        }
+                    };
+                    for (_, ru, value, _) in fields {
+                        ex.set_member(&v, &ru, value)?;
+                    }
+                    ex.call_method(&v, "Прочитать", &mut [], false)?;
+                    if !matches!(
+                        ex.call_method(&v, "Выбран", &mut [], true)?,
+                        Value::Bool(true)
+                    ) {
+                        return Err(ex.error(bsl_vm::HostError::not_implemented(
+                            "Ключ",
+                            "форма записи с ключом записи, которой нет",
+                        )));
+                    }
+                    return data::to_form_of_record(ex, &v, k);
+                }
                 if suffix == "RecordManager" && kind == ObjKind::InformationRegister {
                     new_record_period(ex, &v, name)?;
                 }
@@ -674,7 +714,7 @@ fn fill_data(params: &OpenParams) -> Option<Seed> {
     ))
 }
 
-fn shown_registers(items: &[form_model::Item], attr: &str) -> Vec<String> {
+pub(crate) fn shown_registers(items: &[form_model::Item], attr: &str) -> Vec<String> {
     fn walk(items: &[form_model::Item], attr: &str, out: &mut Vec<String>) {
         for it in items {
             let rest = it
@@ -704,7 +744,11 @@ fn shown_registers(items: &[form_model::Item], attr: &str) -> Vec<String> {
     out
 }
 
-fn read_movements(ex: &mut Execution, data: &Value, registers: &[String]) -> Result<(), Exception> {
+pub(crate) fn read_movements(
+    ex: &mut Execution,
+    data: &Value,
+    registers: &[String],
+) -> Result<(), Exception> {
     if registers.is_empty() {
         return Ok(());
     }
@@ -1056,6 +1100,25 @@ fn posting_denied(ex: &mut Execution, object: &Value) -> Result<bool, Exception>
     Ok(text == "Запретить" || text == "Deny")
 }
 
+pub(crate) fn real_time_posting(ex: &mut Execution, object: &Value) -> Result<bool, Exception> {
+    let md = ex.call_method(object, "Метаданные", &mut [], true)?;
+    let Ok(allowed) = ex.get_member(&md, "ОперативноеПроведение") else {
+        return Ok(false);
+    };
+    let text = ex.present(&allowed)?.to_string_lossy();
+    if text != "Разрешить" && text != "Allow" {
+        return Ok(false);
+    }
+    let date = ex.get_member(object, "Дата")?;
+    if !matches!(&date, Value::Date(d) if *d != bsl_prim::BslDate::EMPTY) {
+        return Ok(false);
+    }
+    let now = ex.call_global("ТекущаяДатаСеанса", &mut [])?;
+    let day = ex.call_global("НачалоДня", &mut [Arg::Val(date)])?;
+    let today = ex.call_global("НачалоДня", &mut [Arg::Val(now)])?;
+    Ok(matches!((&day, &today), (Value::Date(a), Value::Date(b)) if a == b))
+}
+
 fn all_off_object(ex: &mut Execution, form: &ServerFormObject) -> Result<bool, Exception> {
     let options = form.object_options();
     Ok(crate::proto::fo::all_off(ex, &options, &form.fo_params()))
@@ -1135,7 +1198,34 @@ pub(crate) fn write_form(
                 &mut [Arg::Val(Value::from("РежимЗаписи")), Arg::Val(v.clone())],
                 false,
             )?;
-            Some(v)
+            let posting = if m == "Posting" {
+                let real_time = real_time_posting(ex, &object)?;
+                let name = if real_time {
+                    "Оперативный"
+                } else {
+                    "Неоперативный"
+                };
+                let p = bsl_stdlib::api::system_enum_value("РежимПроведенияДокумента", name)
+                    .ok_or_else(|| {
+                        ex.error(bsl_vm::HostError::text(
+                            "Нет значения РежимПроведенияДокумента",
+                            "no value of DocumentPostingMode",
+                        ))
+                    })?;
+                ex.call_method(
+                    &params,
+                    "Вставить",
+                    &mut [
+                        Arg::Val(Value::from("РежимПроведения")),
+                        Arg::Val(p.clone()),
+                    ],
+                    false,
+                )?;
+                real_time.then_some(p)
+            } else {
+                None
+            };
+            Some((v, posting))
         }
         None => None,
     };
@@ -1151,7 +1241,10 @@ pub(crate) fn write_form(
         }
     }
     match doc_mode {
-        Some(m) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
+        Some((m, Some(p))) => {
+            ex.call_method(&object, "Записать", &mut [Arg::Val(m), Arg::Val(p)], false)?
+        }
+        Some((m, _)) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
         None => ex.call_method(&object, "Записать", &mut [], false)?,
     };
     if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {

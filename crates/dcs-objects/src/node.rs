@@ -102,12 +102,19 @@ fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
                 if let Some(item) = build(elem, Some(&coll)) {
                     if let Some(n) = item.as_any().downcast_ref::<Node>() {
                         n.put("Parameter", crate::field::new_parameter(name));
-                        match spec.presets.get(i) {
-                            Some(Preset::Num(v)) => n.put("Value", Value::from(*v)),
-                            Some(Preset::Str(v)) => n.put("Value", Value::from(*v)),
-                            Some(Preset::Bool(v)) => n.put("Value", Value::Bool(*v)),
-                            Some(Preset::Unknown) => n.put(VALUE_UNKNOWN, Value::Bool(true)),
-                            None => {}
+                        let preset = match spec.presets.get(i) {
+                            Some(Preset::Num(v)) => Some(Value::from(*v)),
+                            Some(Preset::Str(v)) => Some(Value::from(*v)),
+                            Some(Preset::Bool(v)) => Some(Value::Bool(*v)),
+                            Some(Preset::Unknown) => {
+                                n.put(VALUE_UNKNOWN, Value::Bool(true));
+                                None
+                            }
+                            None => None,
+                        };
+                        if let Some(v) = preset {
+                            n.put("Value", v.clone());
+                            n.put(INITIAL_VALUE, v);
                         }
                     }
                     coll.items.borrow_mut().push(Value::Object(item));
@@ -156,7 +163,7 @@ impl Node {
     fn put(&self, en: &'static str, v: Value) {
         let mut props = self.props.borrow_mut();
         if en == "Value" {
-            props.retain(|(n, _)| *n != VALUE_UNKNOWN);
+            props.retain(|(n, _)| *n != VALUE_UNKNOWN && *n != VALUE_NIL);
         }
         match props.iter_mut().find(|(n, _)| *n == en) {
             Some(slot) => slot.1 = v,
@@ -796,6 +803,21 @@ impl Node {
         self.spec.props.iter().find(|p| p.en == en)
     }
 
+    pub(crate) fn nested_values(self: &Rc<Self>) -> Option<Rc<Node>> {
+        if let Some(c) = self.child(NESTED_VALUES) {
+            return Some(c);
+        }
+        let o = build("AppearanceValueCollection", Some(self))?;
+        let v = Value::Object(o);
+        let c = rc_of(&v)?;
+        self.put(NESTED_VALUES, v);
+        Some(c)
+    }
+
+    pub(crate) fn pop_item(&self) {
+        self.items.borrow_mut().pop();
+    }
+
     pub(crate) fn default_elem(&self) -> Option<&'static str> {
         self.spec.items.and_then(|i| i.default)
     }
@@ -839,7 +861,7 @@ const USER_ITEMS: &str = "DataCompositionUserSettingsItemCollection";
 const SOURCE: &str = "DataCompositionAvailableSettingsSource";
 const COMPOSER: &str = "КомпоновщикНастроекКомпоновкиДанных";
 const LOADED: &str = "#loaded";
-const SOURCE_PROP: &str = "#source";
+pub(crate) const SOURCE_PROP: &str = "#source";
 const PARAM_VALUES: &str = "DataCompositionParameterValueCollection";
 const AVAILABLE_FIELDS: &str = "DataCompositionAvailableFields";
 const AVAILABLE_EMPTY: &str = "\u{0}available fields empty";
@@ -848,6 +870,9 @@ pub(crate) const AVAILABLE_VALUES: &str = "\u{0}available values";
 pub(crate) const AVAILABLE_UNREAD: &str = "\u{0}available values unread";
 const NAMED_BASE: u32 = 0x4000_0000;
 pub(crate) const VALUE_UNKNOWN: &str = "\u{0}value unknown";
+pub(crate) const INITIAL_VALUE: &str = "\u{0}initial value";
+pub(crate) const NESTED_VALUES: &str = "\u{0}nested parameter values";
+pub(crate) const VALUE_NIL: &str = "\u{0}value nil";
 const WRONG_SOURCE: (&str, &str) = (
     "Неправильные параметры источника доступных настроек",
     "Wrong parameters of available settings source",
@@ -857,15 +882,7 @@ const PARAM_NOT_FOUND: (&str, &str) = (
     "Параметр с указанным именем не найден",
     "Parameter with this name not found",
 );
-const SCHEMA_PROP: &str = "#schema";
-const USER_SOURCES: &[(&str, &str)] = &[
-    ("DataParameters", "DataCompositionSettingsParameterValue"),
-    ("Filter", "DataCompositionFilterItem"),
-    (
-        "ConditionalAppearance",
-        "DataCompositionConditionalAppearanceItem",
-    ),
-];
+pub(crate) const SCHEMA_PROP: &str = "#schema";
 
 fn refuse(why: &str) -> HostError {
     HostError::not_implemented(COMPOSER, why)
@@ -952,7 +969,9 @@ fn add_schema_params(settings: &Rc<Node>, source: &Value) {
         let v = Value::Object(o);
         if let Some(n) = node_of(&v) {
             n.put("Parameter", crate::field::new_parameter(&name));
-            n.put("Value", p.get_prop("Value").unwrap_or(Value::Undefined));
+            let value = p.get_prop("Value").unwrap_or(Value::Undefined);
+            n.put("Value", value.clone());
+            n.put(INITIAL_VALUE, value);
         }
         out.push(v);
     }
@@ -971,19 +990,57 @@ fn user_id(n: &Node) -> Option<String> {
     }
 }
 
-fn user_setting_sources(settings: &Node) -> Vec<Rc<Node>> {
+pub(crate) fn user_setting_sources(settings: &Node) -> Vec<Rc<Node>> {
     let mut out = Vec::new();
-    for (prop, kind) in USER_SOURCES {
-        let Some(coll) = settings.child(prop).and_then(|c| c.child("Items")) else {
-            continue;
-        };
-        out.extend(
-            coll.items_rc()
-                .into_iter()
-                .filter(|n| n.spec.id == *kind && user_id(n).is_some()),
-        );
+    let top = |prop: &str, kind: &str, out: &mut Vec<Rc<Node>>| {
+        if let Some(coll) = settings.child(prop).and_then(|c| c.child("Items")) {
+            out.extend(
+                coll.items_rc()
+                    .into_iter()
+                    .filter(|n| n.spec.id == kind && user_id(n).is_some()),
+            );
+        }
+    };
+    let whole = |prop: &str, out: &mut Vec<Rc<Node>>| {
+        if let Some(c) = settings.child(prop).filter(|c| user_id(c).is_some()) {
+            out.push(c);
+        }
+    };
+    top(
+        "DataParameters",
+        "DataCompositionSettingsParameterValue",
+        &mut out,
+    );
+    top("Filter", "DataCompositionFilterItem", &mut out);
+    whole("Filter", &mut out);
+    whole("Order", &mut out);
+    top(
+        "ConditionalAppearance",
+        "DataCompositionConditionalAppearanceItem",
+        &mut out,
+    );
+    whole("ConditionalAppearance", &mut out);
+    if let Some(structure) = settings.child("Structure") {
+        structure_sources(&structure, &mut out);
     }
     out
+}
+
+fn structure_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
+    for it in coll.items_rc() {
+        if matches!(
+            it.spec.id,
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionTable"
+        ) && user_id(&it).is_some()
+        {
+            out.push(it.clone());
+        }
+        for prop in ["Columns", "Rows", "Structure"] {
+            if let Some(c) = it.child(prop) {
+                structure_sources(&c, out);
+            }
+        }
+    }
 }
 
 fn with_user_setting_id(n: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
@@ -1026,12 +1083,37 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
         .and_then(|t| bsl_stdlib::enums::enum_value(t, "Auto"))
         .unwrap_or(Value::Undefined);
     for s in &sources {
-        let copy = s.deep_copy(Some(&coll));
+        let copy = match s.spec.id {
+            "DataCompositionGroup" | "DataCompositionTableGroup" | "DataCompositionTable" => {
+                let group = build("DataCompositionGroup", Some(&coll))
+                    .and_then(|o| rc_of_obj(&o))
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                group.put(
+                    "UserSettingID",
+                    s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
+                );
+                group
+            }
+            _ => s.deep_copy(Some(&coll)),
+        };
+        if s.spec.id == "DataCompositionFilter"
+            && let Some(items) = copy.child("Items")
+        {
+            items.items.borrow_mut().clear();
+        }
         copy.user.set(true);
-        copy.put("ViewMode", auto.clone());
+        if copy.spec_prop("ViewMode").is_some() {
+            copy.put("ViewMode", auto.clone());
+        }
         coll.items.borrow_mut().push(Value::Object(copy));
     }
     Ok(user)
+}
+
+impl Node {
+    pub(crate) fn is_user(&self) -> bool {
+        self.user.get()
+    }
 }
 
 fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {

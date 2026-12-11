@@ -257,7 +257,7 @@ const TABLE_EVENTS: &[(&str, &str)] = &[
     ("Selection", "1282f000-23b6-4887-87f4-9e8e79db3d32"),
 ];
 
-const COMMAND_CLASS: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
+pub(crate) const COMMAND_CLASS: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
 
 fn event_id(name: &str, kind: Option<MdKind>) -> Option<&'static str> {
     if kind == Some(MdKind::Catalog) && name == "BeforeWriteAtServer" {
@@ -328,11 +328,13 @@ fn steps_fields<'d>(d: &'d Descr, path: &str) -> Option<Vec<&'d Field>> {
     let mut fields = Vec::new();
     let mut structure = "root".to_string();
     for step in path.split('.') {
-        let st = d.structure(&structure)?;
-        let f = st
-            .fields
-            .iter()
-            .find(|f| f.name.as_deref() == Some(step) || f.name_ru.as_deref() == Some(step))?;
+        let named = |st: &'d super::descr::Structure| {
+            st.fields
+                .iter()
+                .find(|f| f.name.as_deref() == Some(step) || f.name_ru.as_deref() == Some(step))
+        };
+        let f = named(d.structure(&structure)?)
+            .or_else(|| d.structure(&format!("{structure}.item")).and_then(named))?;
         structure = match &f.ty {
             FieldKind::Object(next) if d.structure(next).is_some() => next.clone(),
             FieldKind::Object(next) => format!("{next}.item"),
@@ -379,8 +381,22 @@ fn path_is_collection(d: &Descr, path: &str) -> bool {
         .is_some_and(|f| matches!(&f.ty, FieldKind::Object(p) if d.collection(p).is_some()))
 }
 
-fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType) {
+const SPREADSHEET: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
+
+fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType, depth: usize) {
     use super::descr::{BOOLEAN, DATE, NUMBER, STRING};
+    if let Some(ts) = &t.type_set {
+        out.push_str("<lf:tdp>");
+        leaf(out, "v8:TypeSet", &[], ts);
+        out.push_str("</lf:tdp>");
+        return;
+    }
+    if super::descr::is_planner(t) {
+        out.push_str(
+            "<lf:tdp><v8:Type xmlns:pl=\"http://v8.1c.ru/8.3/data/planner\">pl:Planner</v8:Type></lf:tdp>",
+        );
+        return;
+    }
     let mut types = String::new();
     for id in &t.ids {
         let name = match id.as_str() {
@@ -388,6 +404,28 @@ fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType)
             NUMBER => "xs:decimal".to_string(),
             BOOLEAN => "xs:boolean".to_string(),
             DATE => "xs:dateTime".to_string(),
+            SPREADSHEET => {
+                leaf(
+                    &mut types,
+                    "v8:Type",
+                    &[("xmlns:mxl", "http://v8.1c.ru/8.2/data/spreadsheet")],
+                    "mxl:SpreadsheetDocument",
+                );
+                continue;
+            }
+            super::descr::RECORD_TYPE => {
+                let n = depth + 2;
+                leaf(
+                    &mut types,
+                    "v8:Type",
+                    &[(
+                        &format!("xmlns:d{n}p1"),
+                        "http://v8.1c.ru/8.1/data/enterprise",
+                    )],
+                    &format!("d{n}p1:AccumulationRecordType"),
+                );
+                continue;
+            }
             other => match super::call::ref_type_name(cfg, other) {
                 Some(n) => {
                     let (word, name) = n.split_once('.').unwrap_or(("", ""));
@@ -395,6 +433,9 @@ fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType)
                         "СправочникСсылка" => "CatalogRef",
                         "ДокументСсылка" => "DocumentRef",
                         "ПеречислениеСсылка" => "EnumRef",
+                        "ПланВидовХарактеристикСсылка" => {
+                            "ChartOfCharacteristicTypesRef"
+                        }
                         _ => return,
                     };
                     format!("cfg:{en}.{name}")
@@ -440,7 +481,8 @@ fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType)
 fn md_tdp(t: &md_model::TypeDescription) -> String {
     let mut out = String::from("<lf:tdp>");
     for r in &t.types {
-        leaf(&mut out, "v8:Type", &[], &r.name.to_string());
+        let tag = if r.set { "v8:TypeSet" } else { "v8:Type" };
+        leaf(&mut out, tag, &[], &r.name.to_string());
     }
     if let Some(n) = t.number {
         out.push_str(&format!(
@@ -482,11 +524,31 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         .id
         .clone();
     if let Some((_, columns)) = cx.manual.iter().find(|(n, _)| n == list) {
-        let (alias, tdp, id) = columns.iter().find(|(a, _, _)| a == field)?;
+        let ru_standard = match field {
+            "Code" => Some("Код"),
+            "Description" => Some("Наименование"),
+            "Ref" => Some("Ссылка"),
+            "DeletionMark" => Some("ПометкаУдаления"),
+            "Parent" => Some("Родитель"),
+            "Owner" => Some("Владелец"),
+            "IsFolder" => Some("ЭтоГруппа"),
+            "Predefined" => Some("Предопределенный"),
+            "Date" => Some("Дата"),
+            "Number" => Some("Номер"),
+            "Posted" => Some("Проведен"),
+            "Period" => Some("Период"),
+            "Recorder" => Some("Регистратор"),
+            "LineNumber" => Some("НомерСтроки"),
+            "Active" => Some("Активность"),
+            _ => None,
+        };
+        let (_, tdp, id) = columns
+            .iter()
+            .find(|(a, _, _)| a == field || ru_standard.is_some_and(|ru| a == ru))?;
         return Some((
             vec![list_id, id.to_string()],
             tdp.clone(),
-            format!("{list}.{alias}"),
+            format!("{list}.{field}"),
         ));
     }
     let (_, main) = cx.lists.iter().find(|(n, _)| n == list)?;
@@ -532,6 +594,14 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         {
             "<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>".to_string()
         }
+        Some("Ref") if o.kind == MdKind::FilterCriterion => {
+            let mut out = String::from("<lf:tdp>");
+            for d in super::dlist::criterion_documents(cx.cfg, o) {
+                leaf(&mut out, "v8:Type", &[], &format!("cfg:DocumentRef.{}", d.name));
+            }
+            out.push_str("</lf:tdp>");
+            out
+        }
         Some("Ref") if o.kind == MdKind::DocumentJournal => {
             let docs = super::dlist::journal_documents(cx.cfg, o);
             let mut out = String::from("<lf:tdp>");
@@ -541,14 +611,89 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
             out.push_str("</lf:tdp>");
             out
         }
+        Some("Period") if o.kind == MdKind::InformationRegister => {
+            let frac = match o.prop("InformationRegisterPeriodicity") {
+                Some(md_model::Value::Text(p)) if p == "Second" => "DateTime",
+                _ => "Date",
+            };
+            format!(
+                "<lf:tdp><v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers>\
+<v8:DateFractions>{frac}</v8:DateFractions></v8:DateQualifiers></lf:tdp>"
+            )
+        }
+        Some("Period") if o.kind == MdKind::AccumulationRegister => {
+            "<lf:tdp><v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime</v8:DateFractions></v8:DateQualifiers></lf:tdp>".to_string()
+        }
+        Some("Recorder") if o.kind == MdKind::AccumulationRegister => {
+            let mut recs: Vec<(String, &str)> = cx
+                .cfg
+                .objects
+                .iter()
+                .filter(|d| d.kind == MdKind::Document)
+                .filter(|d| match d.prop("RegisterRecords") {
+                    Some(md_model::Value::RefList(l)) => l.iter().any(|r| {
+                        r.id == Some(o.id)
+                            || r.name == format!("AccumulationRegister.{}", o.name)
+                    }),
+                    _ => false,
+                })
+                .filter_map(|d| {
+                    super::dlist::generated(d, "Ref").map(|id| (id, d.name.as_str()))
+                })
+                .collect();
+            recs.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = String::from("<lf:tdp>");
+            for (_, name) in recs {
+                leaf(&mut out, "v8:Type", &[], &format!("cfg:DocumentRef.{name}"));
+            }
+            out.push_str("</lf:tdp>");
+            out
+        }
+        Some("LineNumber") if o.kind == MdKind::AccumulationRegister => {
+            "<lf:tdp><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>9</v8:Digits>\
+<v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Nonnegative</v8:AllowedSign>\
+</v8:NumberQualifiers></lf:tdp>"
+                .to_string()
+        }
+        Some("ValueType") if o.kind == MdKind::ChartOfCharacteristicTypes => {
+            "<lf:tdp><v8:Type>v8:TypeDescription</v8:Type></lf:tdp>".to_string()
+        }
+        Some("Owner") if o.kind == MdKind::Catalog => match o.prop("Owners") {
+            Some(md_model::Value::RefList(list)) if list.len() == 1 => {
+                let (kind, name) = list[0].name.split_once('.')?;
+                format!("<lf:tdp><v8:Type>cfg:{kind}Ref.{name}</v8:Type></lf:tdp>")
+            }
+            _ => return None,
+        },
         Some(_) => return None,
         None if o.kind == MdKind::DocumentJournal => {
             md_tdp(&super::dlist::journal_column_type(cx.cfg, o, &f.ru)?)
         }
+        None if matches!(
+            o.kind,
+            MdKind::InformationRegister | MdKind::AccumulationRegister
+        ) =>
+        {
+            let child = o.children.iter().find(|c| {
+                matches!(
+                    c.tag,
+                    md_model::ChildTag::Dimension
+                        | md_model::ChildTag::Resource
+                        | md_model::ChildTag::Attribute
+                ) && c.name == f.ru
+            })?;
+            md_tdp(child.type_desc()?)
+        }
         None => md_tdp(o.attributes().find(|a| a.name == f.ru)?.type_desc()?),
     };
     let name = format!("{list}.{}", f.en.unwrap_or(&f.ru));
-    Some((vec![list_id, f.id.to_string()], tdp, name))
+    let id = cx
+        .list_fields
+        .iter()
+        .find(|(n, _)| n == list)
+        .and_then(|(_, fs)| fs.iter().find(|x| x.en == f.en && x.ru == f.ru))
+        .map_or(f.id, |x| x.id);
+    Some((vec![list_id, id.to_string()], tdp, name))
 }
 
 fn through_ref(cx: &Ctx<'_>, path: &str) -> Option<(Vec<String>, String, String)> {
@@ -585,7 +730,11 @@ struct Ctx<'a> {
     tables: &'a [(String, super::autoitems::TableItems)],
     xml: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     generated: bool,
+    main_kind: String,
+    item_ids: std::collections::HashMap<String, i32>,
+    record_form: bool,
     lists: Vec<(String, String)>,
+    list_fields: Vec<(String, Vec<super::dlist::ListField>)>,
     own_query: Vec<String>,
     radio: std::collections::HashMap<String, String>,
     links: std::collections::HashMap<String, Vec<ChoiceLink>>,
@@ -728,6 +877,14 @@ fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, Stri
             })
             .collect();
         let mut props = props;
+        if let Some(f) = n
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "Font")
+        {
+            for a in f.attributes() {
+                props.push((format!("Font@{}", a.name()), a.value().to_string()));
+            }
+        }
         for a in n.attributes() {
             if !matches!(a.name(), "name" | "id") {
                 props.push((format!("@{}", a.name()), a.value().to_string()));
@@ -755,6 +912,29 @@ fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, Stri
         out.insert(name.to_string(), props);
     }
     out
+}
+
+fn compat_defaults(
+    text: &str,
+    props: &mut std::collections::HashMap<String, Vec<(String, String)>>,
+) {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return;
+    };
+    for n in doc.descendants().filter(|n| n.is_element()) {
+        let default = match n.tag_name().name() {
+            "Table" => ("RowSelectionMode", "Cell"),
+            "UsualGroup" => ("Representation", "WeakSeparation"),
+            _ => continue,
+        };
+        let Some(name) = n.attribute("name") else {
+            continue;
+        };
+        let p = props.entry(name.to_string()).or_default();
+        if !p.iter().any(|(t, _)| t == default.0) {
+            p.push((default.0.to_string(), default.1.to_string()));
+        }
+    }
 }
 
 fn table_attrs<'i>(cx: &'i Ctx, it: &'i Item, attrs: &mut Vec<(&'i str, &'i str)>) {
@@ -882,6 +1062,27 @@ fn table_border(out: &mut String, cx: &Ctx, name: &str) {
     }
 }
 
+fn folders_choice(cx: &Ctx, name: &str) -> bool {
+    cx.prop(name, "ChoiceMode") == Some("true")
+        && cx.prop(name, "ChoiceFoldersAndItems") == Some("Folders")
+}
+
+pub(crate) fn folders_choice_text(text: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(text).ok()?;
+    doc.descendants()
+        .filter(|n| n.has_tag_name("Table"))
+        .find(|t| {
+            let child = |tag: &str| {
+                t.children()
+                    .find(|c| c.is_element() && c.tag_name().name() == tag)
+                    .and_then(|c| c.text())
+            };
+            child("ChoiceMode") == Some("true") && child("ChoiceFoldersAndItems") == Some("Folders")
+        })
+        .and_then(|t| t.attribute("name"))
+        .map(str::to_string)
+}
+
 fn list_table_props(out: &mut String, cx: &Ctx, name: &str) {
     let b = |tag: &str, default: &str| cx.prop(name, tag).unwrap_or(default).to_string();
     out.push_str("<lf:addProps>");
@@ -984,6 +1185,9 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
         ("org", "AutoGenerated"),
         ("kind", a.kind),
     ];
+    if a.degeneratable || a.text_menu {
+        attrs.push(("degeneratable", "true"));
+    }
     if !a.is_group() && a.command.is_some() {
         if a.default_button {
             attrs.push(("defButton", "true"));
@@ -999,11 +1203,13 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
                 "mainCmdsLeft"
             },
         ));
-        if a.default_button {
-            attrs.push(("buttonImportance", "Main"));
-        }
         if a.search {
             attrs.push(("locationInCommandBar", "InCommandBarAndInAdditionalSubmenu"));
+        } else if let Some(l) = a.location {
+            attrs.push(("locationInCommandBar", l));
+        }
+        if a.default_button {
+            attrs.push(("buttonImportance", "Main"));
         }
     }
     open(out, tag, &attrs, false);
@@ -1046,7 +1252,7 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
                 let name = path_names(cx.descr, p).unwrap_or_else(|| p.clone());
                 leaf(out, "lf:propName", &[], &name.to_uppercase());
                 if let Some(t) = path_type(cx.descr, p) {
-                    write_tdp(out, cx.cfg, t);
+                    write_tdp(out, cx.cfg, t, cx.depth.get());
                 }
             }
         }
@@ -1071,7 +1277,11 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
         out.push_str("<lf:buttonsData><lf:repres>Compact</lf:repres></lf:buttonsData>");
     }
     if a.cmd_groups.is_some() || a.picture.is_some() {
-        out.push_str("<lf:subMenuData>");
+        out.push_str(if a.text_menu {
+            "<lf:subMenuData repres=\"Text\">"
+        } else {
+            "<lf:subMenuData>"
+        });
         match a.picture {
             Some(p) if a.picture_offset => {
                 leaf(out, "lf:pic", &[("tx", "0"), ("ty", "0"), ("url", p)], "")
@@ -1079,7 +1289,7 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
             Some(p) => leaf(out, "lf:pic", &[("url", p)], ""),
             None => {}
         }
-        if let Some(g) = a.cmd_groups {
+        if let Some(g) = &a.cmd_groups {
             leaf(out, "lf:cmdGroups", &[], g);
         }
         out.push_str("</lf:subMenuData>");
@@ -1129,7 +1339,7 @@ fn write_navigator(out: &mut String, cx: &Ctx, goto: Vec<super::autoitems::AutoI
         g.tooltip = Some(tooltip);
         g.picture = Some(picture);
         g.picture_offset = true;
-        g.cmd_groups = Some(groups);
+        g.cmd_groups = Some(groups.into());
         write_auto(out, cx, &g);
     }
     out.push_str("</lf:navigator>");
@@ -1144,6 +1354,14 @@ fn navigator_goto(
     let Some(main) = main else {
         return Ok(Vec::new());
     };
+    if let Some(doc) = main
+        .ty
+        .types
+        .iter()
+        .find_map(|t| t.strip_prefix("cfg:DocumentObject."))
+    {
+        return navigator_goto_document(cfg, doc, &main.name, text);
+    }
     let Some(cat) = main
         .ty
         .types
@@ -1158,11 +1376,18 @@ fn navigator_goto(
     let ref_type = ref_type.as_str();
     let data_path = format!("{}.Ссылка", main.name);
 
+    let uses_std = |o: &md_model::MdObject| {
+        !matches!(
+            o.prop("UseStandardCommands"),
+            Some(md_model::Value::Bool(false))
+        )
+    };
     let mut catalogs: Vec<&md_model::MdObject> = cfg
         .objects
         .iter()
         .filter(|o| {
             o.kind == MdKind::Catalog
+                && uses_std(o)
                 && matches!(
                     o.prop("Owners"),
                     Some(md_model::Value::RefList(list)) if list.iter().any(|r| r.name == owner_ref)
@@ -1186,7 +1411,7 @@ fn navigator_goto(
     let mut registers: Vec<(&md_model::MdObject, &md_model::Child)> = cfg
         .objects
         .iter()
-        .filter(|o| o.kind == MdKind::InformationRegister)
+        .filter(|o| o.kind == MdKind::InformationRegister && uses_std(o))
         .flat_map(|o| {
             o.children.iter().filter_map(move |d| {
                 let master = d.tag == md_model::ChildTag::Dimension
@@ -1204,7 +1429,29 @@ fn navigator_goto(
     registers
         .sort_by(|(ao, ad), (bo, bd)| ao.name.cmp(&bo.name).then_with(|| ad.name.cmp(&bd.name)));
 
-    let mut out = Vec::with_capacity(catalogs.len() + registers.len());
+    let mut criteria: Vec<&md_model::MdObject> = cfg
+        .objects
+        .iter()
+        .filter(|o| {
+            o.kind == MdKind::FilterCriterion
+                && matches!(o.prop("Type"), Some(md_model::Value::Type(t)) if t.types.iter().any(|r| r.name.legacy_qname().as_deref() == Some(ref_type)))
+        })
+        .collect();
+    criteria.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut out = Vec::with_capacity(criteria.len() + catalogs.len() + registers.len());
+    for o in criteria {
+        let cmd_ref = format!("FilterCriterion.{}.StandardCommand.OpenByValue", o.name);
+        let mut b = super::autoitems::AutoItem::button(
+            format!("КритерийОтбора{}ОткрытьПоЗначениюNavigator", o.name),
+            "",
+        );
+        b.command = Some(format!("0:{}", o.id));
+        b.auto_cmds = true;
+        b.data_path = Some(data_path.clone());
+        b.user_hidden = hidden.iter().any(|h| h == &cmd_ref);
+        out.push(b);
+    }
     for o in catalogs {
         let cmd_ref = format!("Catalog.{}.StandardCommand.OpenByValue", o.name);
         let mut b = super::autoitems::AutoItem::button(
@@ -1236,6 +1483,59 @@ fn navigator_goto(
         out.push(b);
     }
     Ok(out)
+}
+
+fn navigator_goto_document(
+    cfg: &Configuration,
+    doc: &str,
+    main: &str,
+    text: &str,
+) -> Result<Vec<super::autoitems::AutoItem>, DescrError> {
+    let Some(d) = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::Document && o.name == doc)
+    else {
+        return Ok(Vec::new());
+    };
+    let records: Vec<String> = match d.prop("RegisterRecords") {
+        Some(md_model::Value::RefList(l)) => l.iter().map(|r| r.name.clone()).collect(),
+        _ => Vec::new(),
+    };
+    let mut registers = Vec::new();
+    for r in &records {
+        let Some(name) = r.strip_prefix("AccumulationRegister.") else {
+            continue;
+        };
+        if let Some(o) = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::AccumulationRegister && o.name == name)
+        {
+            registers.push(o);
+        }
+    }
+    registers.sort_by(|a, b| a.name.cmp(&b.name));
+    let hidden = navigator_hidden(text);
+    let data_path = format!("{main}.Ссылка");
+    Ok(registers
+        .into_iter()
+        .map(|o| {
+            let mut b = super::autoitems::AutoItem::button(
+                format!("РегистрНакопления{}ОткрытьПоРегистраторуNavigator", o.name),
+                "",
+            );
+            b.command = Some(format!("1:{}", o.id));
+            b.auto_cmds = true;
+            b.data_path = Some(data_path.clone());
+            let cmd_ref = format!(
+                "AccumulationRegister.{}.StandardCommand.OpenByRecorder",
+                o.name
+            );
+            b.user_hidden = hidden.iter().any(|h| h == &cmd_ref);
+            b
+        })
+        .collect())
 }
 
 fn navigator_hidden(text: &str) -> Vec<String> {
@@ -1273,11 +1573,23 @@ fn navigator_hidden(text: &str) -> Vec<String> {
 }
 
 fn write_form_bar(out: &mut String, cx: &Ctx, bar: &Item, auto: &[super::autoitems::AutoItem]) {
+    let _deeper = Deeper::new(cx);
     let id = bar.id.to_string();
     open(
         out,
         "lf:autoCommandBar",
-        &[("id", &id), ("name", &bar.name), ("kind", "AutoCommandBar")],
+        &[
+            ("id", &id),
+            (
+                "name",
+                if bar.name.is_empty() {
+                    "ФормаКоманднаяПанель"
+                } else {
+                    &bar.name
+                },
+            ),
+            ("kind", "AutoCommandBar"),
+        ],
         false,
     );
     write_filled(out, cx, &bar.children, auto);
@@ -1285,11 +1597,24 @@ fn write_form_bar(out: &mut String, cx: &Ctx, bar: &Item, auto: &[super::autoite
 }
 
 fn write_filled(out: &mut String, cx: &Ctx, own: &[Item], auto: &[super::autoitems::AutoItem]) {
-    for a in auto {
+    let place = auto.iter().position(|a| a.name.is_empty());
+    let tail_ids: i32 = place.map_or(0, |p| auto[p + 1..].iter().map(ids_of).sum());
+    let mut tail_start = None;
+    for (k, a) in auto.iter().enumerate() {
+        if a.after_tail && tail_start.is_none() && tail_ids > 0 {
+            tail_start = Some(cx.next_id.get());
+            cx.next_id.set(cx.next_id.get() + tail_ids);
+        }
         if a.name.is_empty() {
             for c in own {
                 write_item(out, cx, c);
             }
+        } else if let Some(start) = tail_start.filter(|_| place.is_some_and(|p| k > p)) {
+            let resume = cx.next_id.get();
+            cx.next_id.set(start);
+            write_auto(out, cx, a);
+            tail_start = Some(cx.next_id.get());
+            cx.next_id.set(resume);
         } else {
             write_auto(out, cx, a);
         }
@@ -1299,6 +1624,10 @@ fn write_filled(out: &mut String, cx: &Ctx, own: &[Item], auto: &[super::autoite
             write_item(out, cx, c);
         }
     }
+}
+
+fn ids_of(a: &super::autoitems::AutoItem) -> i32 {
+    2 + a.children.iter().map(ids_of).sum::<i32>()
 }
 
 fn max_id(items: &[Item]) -> i32 {
@@ -1316,6 +1645,184 @@ fn form_prop(text: &str, name: &str) -> Option<String> {
         .find(|n| n.tag_name().name() == name)
         .and_then(|n| n.text())
         .map(|t| t.trim().to_string())
+}
+
+const FORM_COMMANDS: [(&str, &str); 11] = [
+    ("Abort", "3f01ed62-97f8-465b-b4f7-6517ac2bc994"),
+    ("Cancel", "679b62d9-ff72-4329-bf3a-c0c32b311dd2"),
+    ("Close", "3772996b-41f4-4c47-a5a8-ea397db424ae"),
+    ("Help", "39bb0fe9-771d-4dd5-8a6e-2d16984523af"),
+    ("Ignore", "d7e9e72c-8fa7-430c-a3e9-aeadfd57dfc7"),
+    ("No", "06ee6a21-061e-47f8-81c5-92ae8b8f3b5d"),
+    ("OK", "f3613d5c-20c6-46e5-b4d5-7d712ece1296"),
+    ("RestoreValues", "71e0226e-ebb2-4e33-8745-0a94a01bbf15"),
+    ("Retry", "5174ad3f-0569-42fd-8adf-011d8206db6c"),
+    ("SaveValues", "239f0103-8de9-4fdf-b485-eb5531da7e51"),
+    ("Yes", "5d41082e-9619-42ec-b96f-98b082b3a2f0"),
+];
+
+fn standard_form_command(name: &str, main: &str) -> Option<&'static str> {
+    if let Some((_, id)) = FORM_COMMANDS.iter().find(|(c, _)| *c == name) {
+        return Some(id);
+    }
+    Some(match (name, main) {
+        ("CustomizeForm", _) => "198ea630-fda2-4cda-8a23-f999f4c67ee6",
+        ("Create", "cfg:DynamicList") => "4f834c38-add1-45e4-a9f3-cefe3efac5c9",
+        ("Copy", "cfg:DynamicList") => "342c531d-dc73-458a-8ac4-6a746916a33b",
+        ("Write", "cfg:CatalogObject") => "fe558fde-99b3-45d0-a060-9fc2905309f6",
+        ("ChangeHistory", "cfg:CatalogObject") => "174e58ce-82ad-4787-b956-9367937f7971",
+        ("WriteAndClose", "cfg:ConstantsSet") => "32df4349-2607-4c2b-a4b9-bca4a1a28bd7",
+        _ => return None,
+    })
+}
+
+const ITEM_COMMANDS: [(&str, &str); 8] = [
+    ("Print", "d673d512-f71a-48a6-ae5d-527a64ffd813"),
+    ("PrintImmediately", "0e355e57-d603-4ac6-998b-c522c43d3668"),
+    ("Preview", "5aa38159-2001-42ae-8451-f8cabe0762c3"),
+    ("PageSetup", "41c1bb40-1027-4fd1-a19e-17976100e64b"),
+    ("Back", "8e2632b7-adee-4525-9254-7c4d971944de"),
+    ("Forward", "1a2d66b8-f9e7-4aa8-bb03-dd83d3259299"),
+    ("Today", "8480b02c-2c1d-4f46-9b35-0d9144c066b6"),
+    ("OutputList", "49602716-fea6-497f-8047-726404038857"),
+];
+
+fn label_font(cx: &Ctx, name: &str) -> Option<String> {
+    let attrs: Vec<(&str, &str)> = cx
+        .xml
+        .get(name)?
+        .iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix("Font@")?, v.as_str())))
+        .collect();
+    let reference = attrs.iter().find(|(k, _)| *k == "ref").map(|(_, v)| *v)?;
+    let ns = match reference.split_once(':')?.0 {
+        "style" => ("xmlns:style", "http://v8.1c.ru/8.1/data/ui/style"),
+        "sys" => ("xmlns:sys", "http://v8.1c.ru/8.1/data/ui/fonts/system"),
+        _ => return None,
+    };
+    let mut all = vec![ns];
+    all.extend(attrs);
+    let mut out = String::new();
+    leaf(&mut out, "lf:fnt", &all, "");
+    Some(out)
+}
+
+const CALENDAR_EVENTS: &[(&str, &str)] = &[
+    ("Selection", "2feb1ee9-b750-4352-bb4c-67ba1c608dc6"),
+    ("OnActivateDate", "3793cac5-9f9a-4b7c-adda-386e5cccf794"),
+];
+const PLANNER_EVENTS: &[(&str, &str)] = &[
+    ("TimeScaleItemClick", "182ec253-1e88-4cf8-a120-a036f526aa47"),
+    ("BeforeCreate", "2c8ad9e0-53f0-406d-9c8b-460f6cb6fd74"),
+    ("InsideDragCheck", "42e99a57-7fb6-4457-a5c9-7087fb362737"),
+    ("DimensionItemClick", "53d8653f-e73c-44f4-957c-0ecc97f3ed89"),
+    (
+        "OnCurrentRepresentationPeriodChange",
+        "5e6c8466-44d0-4fd0-8d87-ac749c16ff60",
+    ),
+    ("OnEditEnd", "68fc3ed6-a517-4843-a7a4-473cf4e27209"),
+    (
+        "WrappedTimeScaleHeaderClick",
+        "6c3798f2-424e-47d8-bd3a-41c7864ac414",
+    ),
+    ("BeforeDelete", "6f758c30-b414-4949-a236-584bccb0102a"),
+    ("BeforeStartEdit", "82f5f464-5aa5-4efc-9813-51432c74ff8e"),
+    (
+        "CommandGenerateProcessing",
+        "b34abb58-ee89-4119-945c-6432e9ef04a9",
+    ),
+    (
+        "BeforeStartQuickEdit",
+        "b56fa930-855b-4e67-a87c-8ea917d1dfab",
+    ),
+    ("PlannerActionClick", "fd4c4b83-6102-4e5e-a62d-0c75b5479991"),
+];
+
+fn field_data_events(it: &Item) -> &'static [(&'static str, &'static str)] {
+    match it.kind.xml() {
+        "CalendarField" => CALENDAR_EVENTS,
+        "PlannerField" => PLANNER_EVENTS,
+        _ => &[],
+    }
+}
+
+fn field_data(out: &mut String, cx: &Ctx, it: &Item) {
+    let (tag, props): (&str, &[(&str, &str)]) = match it.kind.xml() {
+        "CalendarField" => (
+            "lf:calendarData",
+            &[
+                ("Width", "width"),
+                ("Height", "height"),
+                ("VerticalStretch", "verStretch"),
+                ("SelectionMode", "dateSel"),
+            ],
+        ),
+        "PlannerField" => (
+            "lf:plannerData",
+            &[
+                ("Width", "width"),
+                ("Height", "height"),
+                ("DimensionItemHyperlink", "dimensionItemHyperlink"),
+            ],
+        ),
+        _ => return,
+    };
+    let mut attrs: Vec<(&str, &str)> = props
+        .iter()
+        .filter_map(|(p, a)| Some((*a, cx.prop(&it.name, p)?)))
+        .collect();
+    if tag == "lf:calendarData" {
+        attrs.push(("clearEvents", "true"));
+    }
+    open(out, tag, &attrs, false);
+    if let Some(style) = cx
+        .prop(&it.name, "BorderColor")
+        .and_then(|c| c.strip_prefix("style:"))
+    {
+        let n = cx.depth.get() + 2;
+        out.push_str(&format!(
+            "<lf:brdClr xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui/style\">d{n}p1:{style}</lf:brdClr>"
+        ));
+    }
+    let mut events: Vec<(&str, &str)> = it
+        .props
+        .events
+        .iter()
+        .filter_map(|(e, h)| {
+            field_data_events(it)
+                .iter()
+                .find(|(n, _)| n == e)
+                .map(|(_, id)| (*id, h.as_str()))
+        })
+        .collect();
+    events.sort_unstable();
+    for (id, handler) in events {
+        open(out, "lf:event", &[("id", id)], false);
+        out.push_str("<lf:handlers>");
+        leaf(
+            out,
+            "lf:handler",
+            &[("handlerName", handler), ("callType", "Before")],
+            "",
+        );
+        out.push_str("</lf:handlers>");
+        end(out, "lf:event");
+    }
+    end(out, tag);
+}
+
+fn excluded_form_commands(text: &str) -> Vec<String> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    doc.root_element()
+        .children()
+        .filter(|n| n.tag_name().name() == "CommandSet")
+        .flat_map(|n| n.children())
+        .filter(|n| n.tag_name().name() == "ExcludedCommand")
+        .filter_map(|n| n.text())
+        .map(|t| t.trim().to_string())
+        .collect()
 }
 
 fn missing_field(cx: &Ctx, it: &Item) -> bool {
@@ -1387,6 +1894,7 @@ fn cfg_object<'c>(
         "InformationRegister" => MdKind::InformationRegister,
         "AccumulationRegister" => MdKind::AccumulationRegister,
         "DocumentJournal" => MdKind::DocumentJournal,
+        "FilterCriterion" => MdKind::FilterCriterion,
         _ => return None,
     };
     cfg.objects.iter().find(|o| o.kind == k && o.name == name)
@@ -1407,7 +1915,13 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     if let Some(k) = &kind {
         attrs.push(("kind", k));
     }
-    let field = tag == "lf:field" && !cx.generated;
+    if tag == "lf:button"
+        && let Some(v) = cx.prop(&it.name, "SkipOnInput")
+    {
+        attrs.push(("skipOnInput", v));
+    }
+    let field = tag == "lf:field"
+        && (!cx.generated || matches!(it.kind, ItemKind::SpreadSheetDocumentField));
     if field {
         field_attrs(cx, it, &mut attrs);
     } else if cx.user_hidden.contains(&it.name) {
@@ -1428,6 +1942,7 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         .is_some_and(|(l, _)| cx.lists.iter().any(|(n, _)| n == l));
     if !field
         && cx.generated
+        && !cx.record_form
         && !in_list
         && matches!(it.kind, ItemKind::InputField | ItemKind::CheckBoxField)
     {
@@ -1469,6 +1984,13 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             attrs.push(("readOnly", "true"));
         }
     }
+    if tag == "lf:button"
+        && let Some(l) = cx
+            .prop(&it.name, "LocationInCommandBar")
+            .filter(|l| *l != "Auto")
+    {
+        attrs.push(("locationInCommandBar", l));
+    }
     if tag == "lf:field" && !field {
         attrs.push(("clearEvents", "true"));
     }
@@ -1501,16 +2023,38 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     } else if let Some(p) = it.props.data_path.as_deref()
         && matches!(tag, "lf:field" | "lf:table")
     {
-        if let Some(ids) = path_ids(cx.descr, p) {
+        let vl_pres = path_ids(cx.descr, p).is_none()
+            && p.rsplit_once('.').is_some_and(|(head, tail)| {
+                matches!(tail, "Presentation" | "Представление")
+                    && path_type(cx.descr, head)
+                        .is_some_and(|t| t.ids.iter().any(|i| i == super::descr::VALUE_LIST))
+            });
+        if let Some(ids) = path_ids(cx.descr, p).or_else(|| {
+            let (head, _) = p.rsplit_once('.')?;
+            let mut ids = vl_pres.then(|| path_ids(cx.descr, head))??;
+            ids.push("1".to_string());
+            Some(ids)
+        }) {
             out.push_str("<lf:prop>");
             for i in ids {
                 leaf(out, "lf:id", &[], &i);
             }
             out.push_str("</lf:prop>");
         }
-        let name = path_names(cx.descr, p).unwrap_or_else(|| p.to_string());
+        let name = path_names(cx.descr, p)
+            .or_else(|| {
+                let (head, _) = p.rsplit_once('.')?;
+                let base = vl_pres.then(|| path_names(cx.descr, head))??;
+                Some(format!("{base}.Presentation"))
+            })
+            .unwrap_or_else(|| p.to_string());
         leaf(out, "lf:propName", &[], &name.to_uppercase());
-        if list_table {
+        if vl_pres {
+            out.push_str(
+                "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length>\
+<v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
+            );
+        } else if list_table {
             out.push_str("<lf:tdp><v8:Type xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\">dl:DynamicList</v8:Type></lf:tdp>");
             if cx
                 .prop(&it.name, "RowPictureDataPath")
@@ -1520,6 +2064,9 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             }
             table_border(out, cx, &it.name);
             list_table_props(out, cx, &it.name);
+            if folders_choice(cx, &it.name) {
+                out.push_str("<lf:commands><lf:uuid>0f8d6d98-2f8b-405a-b8b3-0538e9d95da5</lf:uuid></lf:commands>");
+            }
         } else if table
             && path_type(cx.descr, p)
                 .is_some_and(|t| t.ids.iter().any(|i| i == super::descr::VALUE_LIST))
@@ -1545,7 +2092,7 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             out.push_str("<lf:addProps><lf:prop><lf:id>13</lf:id><lf:val xsi:nil=\"true\"/></lf:prop><lf:prop><lf:id>19</lf:id>\
 <lf:val xsi:type=\"xs:string\"/></lf:prop></lf:addProps>");
         } else if let Some(t) = path_type(cx.descr, p) {
-            write_tdp(out, cx.cfg, t);
+            write_tdp(out, cx.cfg, t, cx.depth.get());
         }
     }
     if tag == "lf:button"
@@ -1558,16 +2105,68 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     }
     if tag == "lf:button"
         && let Some(c) = it.props.command_name.as_deref()
+        && let [kind, object, "Command", command] = c.split('.').collect::<Vec<_>>().as_slice()
+        && *kind != "Form"
+        && let Some(o) = cfg_object(cx.cfg, kind, object)
+        && let Some(cmd) = o
+            .children
+            .iter()
+            .find(|ch| ch.tag == md_model::ChildTag::Command && ch.name == *command)
+    {
+        leaf(out, "lf:command", &[], &format!("0:{}", cmd.id));
+        out.push_str("<lf:commandParam xsi:nil=\"true\"/>");
+        if let Some(p) = it.props.data_path.as_deref()
+            && let (Some(ids), Some(name), Some(t)) = (
+                path_ids(cx.descr, p),
+                path_names(cx.descr, p),
+                path_type(cx.descr, p),
+            )
+        {
+            out.push_str("<lf:prop>");
+            for i in &ids {
+                leaf(out, "lf:id", &[], i);
+            }
+            out.push_str("</lf:prop>");
+            leaf(out, "lf:propName", &[], &name.to_uppercase());
+            write_tdp(out, cx.cfg, t, cx.depth.get());
+        }
+    }
+    if tag == "lf:button"
+        && let Some(c) = it.props.command_name.as_deref()
         && let Some(uuid) = c
             .strip_prefix("Form.StandardCommand.")
-            .and_then(|n| match n {
-                "CustomizeForm" => Some("198ea630-fda2-4cda-8a23-f999f4c67ee6"),
-                "Help" => Some("39bb0fe9-771d-4dd5-8a6e-2d16984523af"),
-                "Cancel" => Some("679b62d9-ff72-4329-bf3a-c0c32b311dd2"),
-                _ => None,
-            })
+            .and_then(|n| standard_form_command(n, &cx.main_kind))
     {
         leaf(out, "lf:command", &[], &format!("0:{uuid}"));
+        out.push_str("<lf:commandParam xsi:nil=\"true\"/>");
+    }
+    if tag == "lf:button"
+        && let Some(c) = it.props.command_name.as_deref()
+        && let Some((object, command)) = c.split_once(".StandardCommand.")
+        && let Some((kind, name)) = object.split_once('.')
+        && let Some(kind) = match (kind, command) {
+            ("Catalog", "OpenList") => Some(MdKind::Catalog),
+            ("Document", "OpenList") => Some(MdKind::Document),
+            ("DocumentJournal", "OpenList") => Some(MdKind::DocumentJournal),
+            ("InformationRegister", "OpenList") => Some(MdKind::InformationRegister),
+            ("ChartOfAccounts", "OpenList") => Some(MdKind::ChartOfAccounts),
+            ("DataProcessor", "Open") => Some(MdKind::DataProcessor),
+            ("Report", "Open") => Some(MdKind::Report),
+            _ => None,
+        }
+        && let Some(o) = cx.cfg.find(kind, name)
+    {
+        leaf(out, "lf:command", &[], &format!("0:{}", o.id));
+        out.push_str("<lf:commandParam xsi:nil=\"true\"/>");
+    }
+    if tag == "lf:button"
+        && let Some(c) = it.props.command_name.as_deref()
+        && let Some(rest) = c.strip_prefix("Form.Item.")
+        && let Some((item, command)) = rest.split_once(".StandardCommand.")
+        && let Some(id) = cx.item_ids.get(item)
+        && let Some((_, uuid)) = ITEM_COMMANDS.iter().find(|(n, _)| *n == command)
+    {
+        leaf(out, "lf:command", &[], &format!("{id}:{uuid}"));
         out.push_str("<lf:commandParam xsi:nil=\"true\"/>");
     }
     if tag == "lf:button" && !cx.generated {
@@ -1577,13 +2176,15 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             ("TextColor", "lf:txtClr"),
             ("BorderColor", "lf:brdClr"),
         ] {
-            if let Some(style) = cx
-                .prop(&it.name, prop)
-                .and_then(|c| c.strip_prefix("style:"))
-            {
+            let value = cx.prop(&it.name, prop);
+            if let Some(style) = value.and_then(|c| c.strip_prefix("style:")) {
                 out.push_str(&format!(
                     "<{el} xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui/style\">d{n}p1:{style}</{el}>"
                 ));
+            } else if let Some(rgb) = value.filter(|c| c.starts_with('#')) {
+                out.push_str(&format!("<{el}>"));
+                escape(rgb, out);
+                out.push_str(&format!("</{el}>"));
             }
         }
     }
@@ -1608,7 +2209,11 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     {
         leaf(out, "lf:tooltip", &[], t);
     }
+    let in_data = field_data_events(it);
     for (event, handler) in &it.props.events {
+        if in_data.iter().any(|(n, _)| n == event) {
+            continue;
+        }
         let own = match tag {
             "lf:table" => TABLE_EVENTS,
             _ => &[],
@@ -1656,7 +2261,69 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
                 a.push((attr, v));
             }
         }
-        leaf(out, "lf:usualData", &a, "");
+        let back = p("BackColor").and_then(|c| {
+            let (ns, name) = c.split_once(':')?;
+            let ns = match ns {
+                "web" => "http://v8.1c.ru/8.1/data/ui/colors/web",
+                "style" => "http://v8.1c.ru/8.1/data/ui/style",
+                _ => return None,
+            };
+            Some((ns, name))
+        });
+        match back {
+            Some((ns, name)) => {
+                open(out, "lf:usualData", &a, false);
+                let n = cx.depth.get() + 2;
+                out.push_str(&format!(
+                    "<lf:bkClr xmlns:d{n}p1=\"{ns}\">d{n}p1:{name}</lf:bkClr>"
+                ));
+                out.push_str("</lf:usualData>");
+            }
+            None => leaf(out, "lf:usualData", &a, ""),
+        }
+    }
+    if matches!(it.kind, ItemKind::Pages)
+        && let Some(r) = cx.prop(&it.name, "PagesRepresentation")
+    {
+        leaf(
+            out,
+            "lf:pagesData",
+            &[("repres", r), ("clearEvents", "true")],
+            "",
+        );
+    }
+    if matches!(it.kind, ItemKind::Page) {
+        let p = |tag: &str| cx.prop(&it.name, tag);
+        let a: Vec<(&str, &str)> = vec![
+            ("grouping", p("Group").unwrap_or("Vertical")),
+            ("scrollOnCompress", p("ScrollOnCompress").unwrap_or("false")),
+        ];
+        let rows = p("TitleDataPath")
+            .and_then(|t| t.strip_suffix(".RowsCount"))
+            .and_then(|table| Some((path_ids(cx.descr, table)?, path_names(cx.descr, table)?)));
+        match rows {
+            Some((mut ids, name)) => {
+                open(out, "lf:pageData", &a, false);
+                ids.push("100000000".to_string());
+                out.push_str("<lf:prop>");
+                for i in &ids {
+                    leaf(out, "lf:id", &[], i);
+                }
+                out.push_str("</lf:prop>");
+                leaf(
+                    out,
+                    "lf:propName",
+                    &[],
+                    &format!("{name}.RowsCount").to_uppercase(),
+                );
+                out.push_str(
+                    "<lf:tdp><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>10</v8:Digits>\
+<v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Nonnegative</v8:AllowedSign></v8:NumberQualifiers></lf:tdp>",
+                );
+                out.push_str("</lf:pageData>");
+            }
+            None => leaf(out, "lf:pageData", &a, ""),
+        }
     }
     if let Some(f) = free {
         out.push_str(&format!(
@@ -1684,13 +2351,24 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             write_auto(out, cx, a);
         }
     }
+    let h_align = matches!(it.kind, ItemKind::CommandBar)
+        .then(|| cx.prop(&it.name, "HorizontalLocation"))
+        .flatten()
+        .map(|v| {
+            let mut e = String::new();
+            super::xml::escape(v, &mut e);
+            format!(" hAlign=\"{e}\"")
+        })
+        .unwrap_or_default();
+    let mut bar_menu = !h_align.is_empty();
     if matches!(it.kind, ItemKind::CommandBar)
         && let Some(field) = cx
             .prop(&it.name, "CommandSource")
             .and_then(|s| s.strip_prefix("Item."))
         && let Some(field_id) = cx.formatted.get(field)
     {
-        out.push_str("<lf:menuData>");
+        bar_menu = false;
+        out.push_str(&format!("<lf:menuData{h_align}>"));
         leaf(
             out,
             "lf:cmdGroups",
@@ -1701,6 +2379,9 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         for a in super::autoitems::formatted_document_bar(field, *field_id) {
             write_auto(out, cx, &a);
         }
+    }
+    if bar_menu {
+        out.push_str(&format!("<lf:menuData{h_align}/>"));
     }
     match cx.source_bar.filter(|(b, _)| *b == it.name) {
         Some((_, auto)) => write_filled(out, cx, &it.children, auto),
@@ -1715,6 +2396,68 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     {
         out.push_str(list);
     }
+    if matches!(it.kind, ItemKind::SpreadSheetDocumentField) {
+        let p = |tag: &str| cx.prop(&it.name, tag);
+        let mut a: Vec<(&str, &str)> = Vec::new();
+        for (attr, v) in [
+            ("width", p("Width")),
+            ("height", p("Height")),
+            ("showVerScroll", p("VerticalScrollBar")),
+            ("showHorScroll", p("HorizontalScrollBar")),
+            ("selectionMode", p("SelectionShowMode")),
+            ("startDrag", p("EnableStartDrag")),
+            ("drag", p("EnableDrag")),
+        ] {
+            if let Some(v) = v {
+                a.push((attr, v));
+            }
+        }
+        a.push(("clearEvents", "true"));
+        leaf(out, "lf:spereadsheetData", &a, "");
+    }
+    if matches!(it.kind, ItemKind::LabelField) && !cx.generated {
+        let p = |tag: &str| cx.prop(&it.name, tag);
+        let mut attrs: Vec<(&str, &str)> = Vec::new();
+        for (tag, attr) in [
+            ("Width", "width"),
+            ("Height", "rowsCount"),
+            ("AutoMaxWidth", "autoMaxWidth"),
+            ("HorizontalStretch", "horStretch"),
+            ("VerticalStretch", "verStretch"),
+        ] {
+            if let Some(v) = p(tag) {
+                attrs.push((attr, v));
+            }
+        }
+        let color = p("TextColor").and_then(|c| c.strip_prefix("style:"));
+        let font = label_font(cx, &it.name);
+        if !attrs.is_empty() || color.is_some() || font.is_some() {
+            attrs.push(("clearEvents", "true"));
+            if color.is_none() && font.is_none() {
+                leaf(out, "lf:textData", &attrs, "");
+            } else {
+                open(out, "lf:textData", &attrs, false);
+                if let Some(f) = &font {
+                    out.push_str(f);
+                }
+                if let Some(style) = color {
+                    let n = cx.depth.get() + 2;
+                    out.push_str(&format!(
+                        "<lf:txtClr xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui/style\">d{n}p1:{style}</lf:txtClr>"
+                    ));
+                }
+                end(out, "lf:textData");
+            }
+        }
+    }
+    field_data(out, cx, it);
+    if it.kind.xml() == "ProgressBarField" {
+        out.push_str("<lf:progressBarData");
+        if cx.prop(&it.name, "ShowPercent") == Some("true") {
+            out.push_str(" showPercent=\"true\"");
+        }
+        out.push_str("/>");
+    }
     if matches!(it.kind, ItemKind::InputField) && !cx.generated {
         if let Some(multiple) = multiple_values(cx, &it.name) {
             out.push_str(&multiple);
@@ -1724,7 +2467,118 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             out.push_str(&input_data(cx, it));
         }
     }
+    if matches!(it.kind, ItemKind::InputField) && cx.record_form {
+        out.push_str(&record_input_data(cx, it));
+    }
     end(out, tag);
+}
+
+fn record_input_data(cx: &Ctx, it: &Item) -> String {
+    let Some(path) = it.props.data_path.as_deref() else {
+        return String::new();
+    };
+    let Some(uuid) = path_fields(cx.descr, path).and_then(|f| {
+        f.last()
+            .and_then(|f| f.id.strip_prefix("0:").map(str::to_string))
+    }) else {
+        return String::new();
+    };
+    let Some((register, field)) = cx.cfg.objects.iter().find_map(|o| {
+        (o.kind == MdKind::InformationRegister)
+            .then(|| {
+                o.children
+                    .iter()
+                    .find(|c| c.id.to_string() == uuid)
+                    .map(|c| (o, c))
+            })
+            .flatten()
+    }) else {
+        return String::new();
+    };
+    let prefix = path.rsplit_once('.').map_or("", |(p, _)| p);
+    let local = |data: &str| -> Option<String> {
+        let mut steps = data.split('.');
+        let (Some(_), Some(owner), Some(_), Some(other), None) = (
+            steps.next(),
+            steps.next(),
+            steps.next(),
+            steps.next(),
+            steps.next(),
+        ) else {
+            return None;
+        };
+        (owner == register.name).then(|| format!("{prefix}.{other}"))
+    };
+    let xml_text = |n: &md_model::XmlElem, tag: &str| {
+        n.children
+            .iter()
+            .find(|c| c.name.rsplit(':').next() == Some(tag))
+            .and_then(|c| c.text.clone())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let path_parts = |p: &str| -> Option<String> {
+        let ids = path_ids(cx.descr, p)?;
+        let names = path_names(cx.descr, p)?;
+        let mut s = String::new();
+        for i in ids {
+            leaf(&mut s, "pathItem", &[], &i);
+        }
+        leaf(&mut s, "webDataPath", &[], &names.to_uppercase());
+        leaf(&mut s, "strPath", &[], p);
+        Some(s)
+    };
+    let mut items = String::new();
+    if let Some(md_model::Value::Xml(links)) = field.prop("ChoiceParameterLinks") {
+        for l in &links.children {
+            let Some(p) = local(&xml_text(l, "DataPath")) else {
+                continue;
+            };
+            let Some(parts) = path_parts(&p) else {
+                continue;
+            };
+            items.push_str("<item xmlns=\"http://v8.1c.ru/8.2/managed-application/core\">");
+            leaf(&mut items, "name", &[], &xml_text(l, "Name"));
+            leaf(&mut items, "mode", &[], &xml_text(l, "ValueChange"));
+            items.push_str(&parts);
+            items.push_str("</item>");
+        }
+    }
+    let by_type = match field.prop("LinkByType") {
+        Some(md_model::Value::Xml(t)) => local(&xml_text(t, "DataPath"))
+            .and_then(|p| path_parts(&p))
+            .map(|parts| {
+                parts
+                    .replace(
+                        "<pathItem>",
+                        "<pathItem xmlns=\"http://v8.1c.ru/8.2/managed-application/core\">",
+                    )
+                    .replace(
+                        "<webDataPath>",
+                        "<webDataPath xmlns=\"http://v8.1c.ru/8.2/managed-application/core\">",
+                    )
+                    .replace(
+                        "<strPath>",
+                        "<strPath xmlns=\"http://v8.1c.ru/8.2/managed-application/core\">",
+                    )
+            }),
+        _ => None,
+    };
+    if items.is_empty() && by_type.is_none() {
+        return String::new();
+    }
+    let mut out = String::from("<lf:inputData clearEvents=\"true\">");
+    if !items.is_empty() {
+        out.push_str(&format!(
+            "<lf:choiceParamLinks>{items}</lf:choiceParamLinks>"
+        ));
+    }
+    if let Some(t) = by_type {
+        out.push_str(&format!("<lf:linkByType>{t}</lf:linkByType>"));
+    }
+    out.push_str("</lf:inputData>");
+    out
 }
 
 struct ChoiceLink {
@@ -1907,9 +2761,10 @@ fn input_attrs(cx: &Ctx, name: &str) -> String {
     put("choiceBtn", p("ChoiceButton"));
     put("choiceBtnRepresentation", p("ChoiceButtonRepresentation"));
     put("clearBtn", p("ClearButton"));
+    put("createBtn", p("CreateButton"));
     put("editTextUpdateMode", p("EditTextUpdate"));
     put("listChoice", p("ListChoiceMode").filter(|v| *v == "true"));
-    put("quickChoice", p("QuickChoice").filter(|v| *v == "false"));
+    put("quickChoice", p("QuickChoice"));
     put("spinBtn", p("SpinButton").filter(|v| *v == "true"));
     put("inputFormat", p("EditFormat").filter(|v| !v.is_empty()));
     put("textEdit", p("TextEdit").filter(|v| *v == "false"));
@@ -2000,7 +2855,6 @@ fn input_data(cx: &Ctx, it: &Item) -> String {
     }
     let mut data =
         format!("<lf:inputData{spin} extendedEditMultipleValues=\"false\" clearEvents=\"true\">");
-    data.push_str(&border);
     data.push_str(&min);
     if let Some(id) = choice_form {
         leaf(&mut data, "lf:choiceFormId", &[], &id);
@@ -2010,6 +2864,7 @@ fn input_data(cx: &Ctx, it: &Item) -> String {
             "<lf:choiceParamLinks>{items}</lf:choiceParamLinks>"
         ));
     }
+    data.push_str(&border);
     data.push_str("</lf:inputData>");
     data
 }
@@ -2172,6 +3027,8 @@ fn write_section_table(out: &mut String, cx: &Ctx, it: &Item, t: &super::autoite
         let attrs = [("id", id.as_str()), ("name", p.name.as_str())];
         match p.kind {
             ItemKind::ContextMenu | ItemKind::AutoCommandBar => {
+                let _predefined = Deeper::new(cx);
+                let _bar = Deeper::new(cx);
                 let (tag, kind, auto) = if matches!(p.kind, ItemKind::ContextMenu) {
                     ("lf:contextMenu", "ContextMenu", &t.context_menu)
                 } else {
@@ -2262,6 +3119,23 @@ pub(crate) fn elements_with(
     form_id: &str,
     manual: &ManualColumns,
 ) -> Result<String, DescrError> {
+    if manual.is_empty() {
+        static CACHE: super::descr::ConfigCache<String, std::sync::Arc<str>> =
+            super::descr::ConfigCache::new();
+        return CACHE
+            .get_or_try_insert_with(cfg, form_id.to_string(), || {
+                elements_with_uncached(cfg, form_id, manual).map(std::sync::Arc::from)
+            })
+            .map(|s| s.to_string());
+    }
+    elements_with_uncached(cfg, form_id, manual)
+}
+
+fn elements_with_uncached(
+    cfg: &Configuration,
+    form_id: &str,
+    manual: &ManualColumns,
+) -> Result<String, DescrError> {
     let (id, kind, summary) = locate(cfg, form_id)?;
     let desc = form_desc(cfg, id)
         .ok_or_else(|| DescrError::Unobserved("the description of the form is not read".into()))?;
@@ -2274,8 +3148,13 @@ pub(crate) fn elements_with(
                 .collect()
         })
         .unwrap_or_default();
-    let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
-    let props = item_props(&text);
+    let text_arc = super::descr::form_xml_arc(cfg, id);
+    let text = text_arc.as_deref().unwrap_or("");
+    let mut props = item_props(text);
+    if super::generated::of_urn(cfg, form_id).is_none() && super::session::compat_mode(cfg) < 80501
+    {
+        compat_defaults(text, &mut props);
+    }
     if let Some(name) = props.iter().find_map(|(n, p)| {
         (p.iter().any(|(t, _)| t == "MinValue")
             && p.iter()
@@ -2286,11 +3165,11 @@ pub(crate) fn elements_with(
             "{name}: a minimum with links of the choice parameters or a choice form"
         )));
     }
-    let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
-    let auto = auto_items(cfg, id, &desc, &text)?;
-    let group = form_group_items(cfg, &desc, &text)?;
-    let source = source_bar_items(cfg, &desc, &text, shown_bar)?;
-    let tables = table_items(cfg, &desc, &text);
+    let shown_bar = form_prop(text, "CommandBarLocation").as_deref() != Some("None");
+    let auto = auto_items(cfg, id, &desc, text)?;
+    let group = form_group_items(cfg, &desc, text)?;
+    let source = source_bar_items(cfg, &desc, text, shown_bar)?;
+    let tables = table_items(cfg, &desc, text);
     elements_body(
         cfg,
         &desc,
@@ -2304,9 +3183,11 @@ pub(crate) fn elements_with(
             reserved: super::generated::of_urn(cfg, form_id).map_or(0, |g| g.reserved()),
             xml: &props,
             generated: super::generated::of_urn(cfg, form_id).is_some(),
+            record_form: super::generated::of_urn(cfg, form_id)
+                .is_some_and(|g| g.kind == super::generated::GenKind::Record),
             folder: super::generated::of_urn(cfg, form_id)
                 .is_some_and(|g| g.kind == super::generated::GenKind::Folder),
-            text: &text,
+            text,
             manual,
             form_group: group.as_ref(),
             source_bar: source.as_ref(),
@@ -2318,12 +3199,63 @@ pub(crate) fn user_hidden(
     cfg: &Configuration,
     form_id: &str,
 ) -> std::collections::BTreeSet<String> {
-    match locate(cfg, form_id) {
-        Ok((id, _, _)) => {
-            form_desc(cfg, id).map_or_else(Default::default, |d| user_hidden_items(&d.items))
-        }
-        Err(_) => Default::default(),
-    }
+    static CACHE: super::descr::ConfigCache<
+        String,
+        std::sync::Arc<std::collections::BTreeSet<String>>,
+    > = super::descr::ConfigCache::new();
+    (*CACHE.get_or_insert_with(cfg, form_id.to_string(), || {
+        std::sync::Arc::new(match locate(cfg, form_id) {
+            Ok((id, _, _)) => {
+                form_desc(cfg, id).map_or_else(Default::default, |d| user_hidden_items(&d.items))
+            }
+            Err(_) => Default::default(),
+        })
+    }))
+    .clone()
+}
+
+pub(crate) fn bar_hidden(cfg: &Configuration, form_id: &str) -> std::collections::BTreeSet<String> {
+    static CACHE: super::descr::ConfigCache<
+        String,
+        std::sync::Arc<std::collections::BTreeSet<String>>,
+    > = super::descr::ConfigCache::new();
+    (*CACHE.get_or_insert_with(cfg, form_id.to_string(), || {
+        let Ok((id, _, _)) = locate(cfg, form_id) else {
+            return std::sync::Arc::new(Default::default());
+        };
+        let text = super::descr::form_xml_arc(cfg, id);
+        std::sync::Arc::new(bar_hidden_in(text.as_deref().unwrap_or("")))
+    }))
+    .clone()
+}
+
+fn bar_hidden_in(text: &str) -> std::collections::BTreeSet<String> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Default::default();
+    };
+    let child = |n: roxmltree::Node, name: &str| {
+        n.children()
+            .find(|c| c.tag_name().name() == name)
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_string())
+    };
+    doc.descendants()
+        .filter(|n| n.tag_name().name() == "CommandInterface")
+        .filter_map(|ci| ci.children().find(|c| c.tag_name().name() == "CommandBar"))
+        .flat_map(|bar| {
+            bar.children()
+                .filter(|n| n.tag_name().name() == "Item")
+                .collect::<Vec<_>>()
+        })
+        .filter(|n| child(*n, "Type").as_deref() == Some("Added"))
+        .filter(|n| child(*n, "DefaultVisible").as_deref() == Some("false"))
+        .filter_map(|n| {
+            let name = child(n, "Command")?
+                .strip_prefix(super::autoitems::COMMON_COMMAND)?
+                .to_string();
+            Some(format!("ФормаОбщаяКоманда{name}"))
+        })
+        .collect()
 }
 
 fn user_hidden_items(items: &[Item]) -> std::collections::BTreeSet<String> {
@@ -2353,26 +3285,47 @@ fn user_hidden_items(items: &[Item]) -> std::collections::BTreeSet<String> {
 }
 
 pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, String)> {
+    static CACHE: super::descr::ConfigCache<String, std::sync::Arc<Vec<(String, String)>>> =
+        super::descr::ConfigCache::new();
+    (*CACHE.get_or_insert_with(cfg, form_id.to_string(), || {
+        std::sync::Arc::new(field_titles_uncached(cfg, form_id))
+    }))
+    .clone()
+}
+
+fn field_titles_uncached(cfg: &Configuration, form_id: &str) -> Vec<(String, String)> {
     let Ok((id, _, _)) = locate(cfg, form_id) else {
         return Vec::new();
     };
     let Some(desc) = form_desc(cfg, id) else {
         return Vec::new();
     };
-    let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    let text_arc = super::descr::form_xml_arc(cfg, id);
+    let text = text_arc.as_deref().unwrap_or("");
     let object_of = |attr: &str| -> Option<&md_model::MdObject> {
         let a = desc.attributes.iter().find(|a| a.name == attr)?;
         let full = match a.ty.types.iter().find_map(|t| t.strip_prefix("cfg:")) {
-            Some("DynamicList") => super::dlist::list_attr(&text, attr).main_table?,
+            Some("DynamicList") => super::dlist::list_attr(text, attr).main_table?,
             Some(t) => {
                 let (kind, name) = t.split_once('.')?;
-                format!("{}.{name}", kind.strip_suffix("Object")?)
+                let kind = kind
+                    .strip_suffix("Object")
+                    .or_else(|| kind.strip_suffix("RecordManager"))?;
+                format!("{kind}.{name}")
             }
             None => return None,
         };
         let (kind, name) = full.split_once('.')?;
         let kind = match kind {
             "Catalog" | "Справочник" => MdKind::Catalog,
+            "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
+            "AccumulationRegister" | "РегистрНакопления" => {
+                MdKind::AccumulationRegister
+            }
+            "DocumentJournal" | "ЖурналДокументов" => MdKind::DocumentJournal,
+            "ChartOfCharacteristicTypes" | "ПланВидовХарактеристик" => {
+                MdKind::ChartOfCharacteristicTypes
+            }
             _ => return None,
         };
         cfg.objects
@@ -2409,13 +3362,16 @@ pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, S
         let path = it.props.data_path.as_deref()?;
         match path.split_once('.') {
             Some((attr, field)) => {
-                let list = super::dlist::list_attr(&text, attr);
+                let list = super::dlist::list_attr(text, attr);
                 if list.manual_query {
                     let (column, standard) = match field {
-                        "Code" => ("Код", true),
-                        "Description" => ("Наименование", true),
-                        "Parent" => ("Родитель", true),
-                        f => (f, false),
+                        "Code" | "Код" => ("Код", Some("Code")),
+                        "Description" | "Наименование" => {
+                            ("Наименование", Some("Description"))
+                        }
+                        "Parent" | "Родитель" => ("Родитель", Some("Parent")),
+                        "Owner" | "Владелец" => ("Владелец", Some("Owner")),
+                        f => (f, None),
                     };
                     let main = list.query_text.as_deref().zip(object_of(attr));
                     let Some(((_, o), f)) = main.and_then(|(q, o)| {
@@ -2426,8 +3382,10 @@ pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, S
                     }) else {
                         return Some(field.to_string());
                     };
-                    if standard {
-                        return Some(column.to_string());
+                    if let Some(std_en) = standard {
+                        return Some(
+                            standard_synonym(o, std_en, &ru).unwrap_or_else(|| column.to_string()),
+                        );
                     }
                     let own = o
                         .attributes()
@@ -2451,7 +3409,16 @@ pub(crate) fn field_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, S
                     return Some(synonym.unwrap_or_else(|| default_ru.to_string()));
                 }
                 let o = object_of(attr)?;
-                let a = o.attributes().find(|a| a.name == field)?;
+                let a = o.children.iter().find(|a| {
+                    a.name == field
+                        && matches!(
+                            a.tag,
+                            md_model::ChildTag::Attribute
+                                | md_model::ChildTag::Dimension
+                                | md_model::ChildTag::Resource
+                                | md_model::ChildTag::Column
+                        )
+                })?;
                 Some(ru(&a.synonym).unwrap_or_else(|| a.name.clone()))
             }
             None => {
@@ -2551,11 +3518,91 @@ struct Added<'a> {
     reserved: i32,
     xml: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     generated: bool,
+    record_form: bool,
     folder: bool,
     text: &'a str,
     manual: &'a ManualColumns,
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
+}
+
+fn count_tables(items: &[Item]) -> usize {
+    items
+        .iter()
+        .map(|i| usize::from(i.kind.xml() == "Table") + count_tables(&i.children))
+        .sum()
+}
+
+fn form_header(cfg: &Configuration, text: &str) -> String {
+    const MAP: &[(&str, &str)] = &[
+        ("ShowTitle", "showTitle"),
+        ("SaveDataInSettings", "saveFormDataInSettings"),
+        ("AutoSaveDataInSettings", "autoSaveFormDataInSettings"),
+        ("WindowOpeningMode", "lockMode"),
+        ("EnterKeyBehavior", "enterKeyBehavior"),
+        ("Width", "width"),
+        ("Height", "height"),
+        ("AutoTitle", "autoTitle"),
+        ("Group", "grouping"),
+        ("VerticalSpacing", "verticalSpacing"),
+        ("BaseFontVariant", "baseFontVariant"),
+        ("VerticalScroll", "scrollMode"),
+        ("AutoFillCheck", "autoFillCheck"),
+        ("Customizable", "customizable"),
+        ("CommandBarLocation", "commandBarLocation"),
+        ("ShowCommandBar", "showCommandBar"),
+    ];
+    let mut props = form_top_props(text);
+    if super::session::compat_mode(cfg) < 80501 {
+        for (tag, default) in [("WindowOpeningMode", "DontBlock"), ("Group", "Vertical")] {
+            if !props.iter().any(|(n, _)| n == tag) {
+                props.push((tag.to_string(), default.to_string()));
+            }
+        }
+    }
+    let mut out = String::new();
+    for (tag, attr) in MAP {
+        if let Some((_, v)) = props.iter().find(|(n, _)| n == tag) {
+            out.push_str(&format!(" {attr}=\""));
+            escape(v, &mut out);
+            out.push('"');
+        }
+    }
+    out
+}
+
+fn form_top_props(text: &str) -> Vec<(String, String)> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    doc.root_element()
+        .children()
+        .filter(|n| n.is_element() && n.children().all(|c| c.is_text()))
+        .map(|n| {
+            (
+                n.tag_name().name().to_string(),
+                n.text().unwrap_or("").trim().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn document_add_props(text: &str) -> Option<String> {
+    let props = form_top_props(text);
+    let get = |n: &str| props.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    let (auto_time, posting, repost) = (
+        get("AutoTime")?,
+        get("UsePostingMode")?,
+        get("RepostOnWrite")?,
+    );
+    Some(format!(
+        "<lf:addProps><lf:prop><lf:id>2</lf:id><lf:val xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" \
+xsi:type=\"d4p1:AutoTimeMode\">{auto_time}</lf:val></lf:prop><lf:prop><lf:id>3</lf:id><lf:val \
+xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" xsi:type=\"d4p1:PostingModeUse\">{posting}</lf:val></lf:prop>\
+<lf:prop><lf:id>4</lf:id><lf:val xsi:type=\"xs:boolean\">{repost}</lf:val></lf:prop><lf:prop><lf:id>24</lf:id>\
+<lf:val xsi:type=\"xs:boolean\">false</lf:val></lf:prop><lf:prop><lf:id>25</lf:id><lf:val xsi:nil=\"true\"/>\
+</lf:prop><lf:prop><lf:id>26</lf:id><lf:val xsi:type=\"xs:boolean\">true</lf:val></lf:prop></lf:addProps>"
+    ))
 }
 
 fn count_fields(items: &[Item]) -> usize {
@@ -2595,6 +3642,8 @@ fn table_items(
                         "Document" | "Документ" => MdKind::Document,
                         "DocumentJournal" | "ЖурналДокументов" => MdKind::DocumentJournal,
                         "InformationRegister" | "РегистрСведений" => MdKind::InformationRegister,
+                        "AccumulationRegister" | "РегистрНакопления" => MdKind::AccumulationRegister,
+                        "FilterCriterion" | "КритерийОтбора" => MdKind::FilterCriterion,
                         _ => return None,
                     };
                     let object = cfg
@@ -2654,6 +3703,7 @@ fn table_items(
         data_of: &dyn Fn(&str) -> Option<TableData>,
         xml: &[TableXml],
         search_first: &[String],
+        folder_tables: &[String],
         out: &mut Vec<(String, super::autoitems::TableItems)>,
     ) {
         for it in items {
@@ -2687,6 +3737,7 @@ fn table_items(
                     excluded,
                     menu_own,
                     choice: it.props.choice_mode == Some(true),
+                    folders: folder_tables.contains(&it.name),
                     search_first: search_first.contains(&it.name),
                 };
                 out.push((
@@ -2694,12 +3745,29 @@ fn table_items(
                     super::autoitems::table_items(cfg, &it.name, it.id, &shape),
                 ));
             }
-            walk(cfg, &it.children, data_of, xml, search_first, out);
+            walk(
+                cfg,
+                &it.children,
+                data_of,
+                xml,
+                search_first,
+                folder_tables,
+                out,
+            );
         }
     }
     let search_first = search_controls_first(&desc.items, &item_props(text));
     let mut out = Vec::new();
-    walk(cfg, &desc.items, &data_of, &xml, &search_first, &mut out);
+    let folder_tables: Vec<String> = folders_choice_text(text).into_iter().collect();
+    walk(
+        cfg,
+        &desc.items,
+        &data_of,
+        &xml,
+        &search_first,
+        &folder_tables,
+        &mut out,
+    );
     out
 }
 
@@ -2787,18 +3855,19 @@ fn auto_items(
     match &desc.auto_command_bar {
         Some(bar) if bar.props.autofill != Some(false) => {
             let own_object = owner.filter(|o| {
-                let object_type = format!(
-                    "cfg:{}Object.{}",
-                    match o.kind {
-                        MdKind::Catalog => "Catalog",
-                        MdKind::Document => "Document",
-                        _ => "",
-                    },
-                    o.name
-                );
-                desc.attributes
-                    .iter()
-                    .any(|a| a.main && a.ty.types.iter().any(|t| t == &object_type))
+                let object_type = match o.kind {
+                    MdKind::Catalog => format!("cfg:CatalogObject.{}", o.name),
+                    MdKind::Document => format!("cfg:DocumentObject.{}", o.name),
+                    MdKind::InformationRegister => {
+                        format!("cfg:InformationRegisterRecordManager.{}", o.name)
+                    }
+                    _ => String::new(),
+                };
+                !object_type.is_empty()
+                    && desc
+                        .attributes
+                        .iter()
+                        .any(|a| a.main && a.ty.types.iter().any(|t| t == &object_type))
             });
             refuse_common(cfg, &added, own_object.is_some())?;
             let own = !bar.children.is_empty();
@@ -2826,7 +3895,8 @@ fn auto_items(
                         .is_some_and(|g| g.kind == super::generated::GenKind::Folder);
                     super::autoitems::object_form_bar(cfg, o, own, &added, main, folder)
                 }
-                None => match list_bar(cfg, desc, own, &added)
+                None if is_report_form(desc) => Some(report_bar(cfg, desc, bar, text, &added)?),
+                None => match list_bar(cfg, desc, own, &added, folders_choice_text(text).is_some())
                     .or_else(|| processor_bar(cfg, desc, bar, &added))
                 {
                     Some(a) => Some(a),
@@ -2893,7 +3963,13 @@ fn form_group_items(
         return refuse("items of its own");
     }
     let added = added_commands(text);
-    let Some(items) = list_bar(cfg, desc, false, &added) else {
+    let Some(items) = list_bar(
+        cfg,
+        desc,
+        false,
+        &added,
+        folders_choice_text(text).is_some(),
+    ) else {
         return refuse("a form whose main attribute is not a dynamic list");
     };
     let explicit = explicit_standard(&bar.children, &xml);
@@ -3027,6 +4103,7 @@ fn list_bar(
     desc: &FormDesc,
     own: bool,
     added: &[super::autoitems::AddedCommand],
+    folders: bool,
 ) -> Option<Vec<super::autoitems::AutoItem>> {
     let main = desc.attributes.iter().find(|a| a.main)?;
     if !main.ty.types.iter().any(|t| t == "cfg:DynamicList") {
@@ -3044,6 +4121,7 @@ fn list_bar(
         "DocumentJournal" => MdKind::DocumentJournal,
         "InformationRegister" => MdKind::InformationRegister,
         "AccumulationRegister" => MdKind::AccumulationRegister,
+        "FilterCriterion" => MdKind::FilterCriterion,
         _ => return None,
     };
     let o = cfg
@@ -3053,7 +4131,202 @@ fn list_bar(
     let choice =
         form_model::stdcmd::main_table(desc).is_some_and(|t| t.props.choice_mode == Some(true));
     let table = form_model::stdcmd::main_table(desc).map(|t| (t.name.as_str(), t.id));
-    super::autoitems::list_form_bar(cfg, o, choice, own, added, table)
+    super::autoitems::list_form_bar(cfg, o, choice, own, added, table, folders)
+}
+
+fn report_props(cfg: &Configuration, desc: &FormDesc, text: &str) -> Result<String, DescrError> {
+    use md_model::Value as V;
+    let set = |props: &[md_model::Prop], name: &str| {
+        props.iter().any(|p| {
+            p.name == name
+                && match &p.value {
+                    V::Ref(r) => r.id.is_some() || !r.name.is_empty(),
+                    _ => false,
+                }
+        })
+    };
+    for name in [
+        "DefaultReportForm",
+        "DefaultReportVariantForm",
+        "DefaultReportSettingsForm",
+    ] {
+        if set(&cfg.props, name) {
+            return Err(DescrError::Unobserved(format!(
+                "a form of a report with {name} of the configuration"
+            )));
+        }
+    }
+    let report_name = desc
+        .attributes
+        .iter()
+        .filter(|a| a.main)
+        .flat_map(|a| a.ty.types.iter())
+        .find_map(|t| t.strip_prefix("cfg:ReportObject."))
+        .unwrap_or_default();
+    if let Some(o) = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::Report && o.name == report_name)
+    {
+        for name in [
+            "DefaultSettingsForm",
+            "AuxiliarySettingsForm",
+            "DefaultVariantForm",
+            "AuxiliaryVariantForm",
+        ] {
+            if set(&o.props, name) {
+                return Err(DescrError::Unobserved(format!(
+                    "a form of a report with {name} of the report"
+                )));
+            }
+        }
+    }
+    let (variant, presentation) = ("Основной", "Основной");
+    let mut out = String::from("<lf:addProps>");
+    let prop = |out: &mut String, id: u32, val: &str| {
+        out.push_str(&format!("<lf:prop><lf:id>{id}</lf:id>{val}</lf:prop>"));
+    };
+    let path = |name: &str| -> String {
+        match form_prop(text, name).and_then(|n| desc.attributes.iter().find(|a| a.name == n)) {
+            Some(a) => {
+                let mut v = format!(
+                    "<lf:val xsi:type=\"lf:LFEDataPathRuntimeValue\"><lf:dataPath>{}</lf:dataPath><lf:stringDataPath>",
+                    a.id
+                );
+                escape(&a.name, &mut v);
+                v.push_str("</lf:stringDataPath></lf:val>");
+                v
+            }
+            None => "<lf:val xsi:type=\"lf:LFEDataPathRuntimeValue\"/>".to_string(),
+        }
+    };
+    let ent = |ty: &str, v: &str| {
+        format!(
+            "<lf:val xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" xsi:type=\"d4p1:{ty}\">{v}</lf:val>"
+        )
+    };
+    let string = |v: &str| {
+        let mut x = String::from("<lf:val xsi:type=\"xs:string\">");
+        escape(v, &mut x);
+        x.push_str("</lf:val>");
+        x
+    };
+    prop(&mut out, 5, &path("ReportResult"));
+    prop(&mut out, 6, &path("DetailsData"));
+    let form_type = form_prop(text, "ReportFormType").unwrap_or_else(|| "Main".into());
+    prop(
+        &mut out,
+        7,
+        &format!("<lf:val xsi:type=\"lf:ReportFormType\">{form_type}</lf:val>"),
+    );
+    for (id, md) in [(8, 14), (9, 13), (10, 16), (11, 15)] {
+        prop(
+            &mut out,
+            id,
+            &string(&format!("urn:form:md:{md}:{}", cfg.id)),
+        );
+    }
+    prop(&mut out, 12, &string(&format!("Отчет.{report_name}")));
+    prop(&mut out, 13, &string(variant));
+    prop(
+        &mut out,
+        14,
+        "<lf:val xsi:type=\"xs:boolean\">false</lf:val>",
+    );
+    prop(&mut out, 15, "<lf:val xsi:nil=\"true\"/>");
+    prop(
+        &mut out,
+        16,
+        "<lf:val xsi:type=\"xs:boolean\">false</lf:val>",
+    );
+    let mut list = String::from(
+        "<lf:val xsi:type=\"v8:ValueListType\"><v8:valueType/><v8:lastId xsi:type=\"xs:decimal\">0</v8:lastId>\
+<v8:item><v8:value xsi:type=\"xs:string\">",
+    );
+    escape(variant, &mut list);
+    list.push_str("</v8:value><v8:presentation>");
+    escape(presentation, &mut list);
+    list.push_str("</v8:presentation><v8:id xsi:type=\"xs:decimal\">0</v8:id></v8:item></lf:val>");
+    prop(&mut out, 17, &list);
+    prop(&mut out, 18, &string(presentation));
+    prop(&mut out, 19, "<lf:val xsi:type=\"xs:string\"/>");
+    prop(
+        &mut out,
+        20,
+        "<lf:val xsi:type=\"lf:LFEDataPathRuntimeValue\"/>",
+    );
+    let auto = |name: &str| form_prop(text, name).unwrap_or_else(|| "Auto".into());
+    prop(
+        &mut out,
+        21,
+        &ent("AutoShowStateMode", &auto("AutoShowState")),
+    );
+    prop(
+        &mut out,
+        22,
+        "<lf:val xsi:type=\"xs:string\">00000000-0000-0000-0000-000000000000</lf:val>",
+    );
+    let folder = u8::from(form_prop(text, "CustomSettingsFolder").is_some_and(|f| !f.is_empty()));
+    prop(
+        &mut out,
+        23,
+        &format!("<lf:val xsi:type=\"xs:decimal\">{folder}</lf:val>"),
+    );
+    prop(
+        &mut out,
+        27,
+        &ent("ReportResultViewMode", &auto("ReportResultViewMode")),
+    );
+    prop(
+        &mut out,
+        29,
+        &ent(
+            "ViewModeApplicationOnSetReportResult",
+            &auto("ViewModeApplicationOnSetReportResult"),
+        ),
+    );
+    out.push_str("</lf:addProps>");
+    Ok(out)
+}
+
+fn is_report_form(desc: &FormDesc) -> bool {
+    desc.attributes
+        .iter()
+        .filter(|a| a.main)
+        .flat_map(|a| a.ty.types.iter())
+        .any(|t| t.starts_with("cfg:ReportObject."))
+}
+
+fn report_bar(
+    cfg: &Configuration,
+    desc: &FormDesc,
+    bar: &Item,
+    text: &str,
+    added: &[super::autoitems::AddedCommand],
+) -> Result<Vec<super::autoitems::AutoItem>, DescrError> {
+    if !bar.children.is_empty() {
+        return Err(DescrError::Unobserved(
+            "items of its own in the command bar of a form of a report".into(),
+        ));
+    }
+    let result = roxmltree::Document::parse(text).ok().and_then(|d| {
+        d.root_element()
+            .children()
+            .find(|c| c.has_tag_name("ReportResult"))
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_string())
+    });
+    fn by_path(items: &[Item], path: &str) -> Option<i32> {
+        items.iter().find_map(|i| {
+            if i.props.data_path.as_deref() == Some(path) {
+                Some(i.id)
+            } else {
+                by_path(&i.children, path)
+            }
+        })
+    }
+    let id = result.as_deref().and_then(|r| by_path(&desc.items, r));
+    Ok(super::autoitems::report_form_bar(cfg, id, added))
 }
 
 fn processor_bar(
@@ -3110,11 +4383,18 @@ pub(crate) fn added_commands(text: &str) -> Vec<super::autoitems::AddedCommand> 
                 .and_then(|i| i.parse().ok())
                 .unwrap_or(0);
             let title = title_of(&command);
+            let form_id = command.strip_prefix("Form.Command.").and_then(|name| {
+                doc.descendants()
+                    .find(|c| c.tag_name().name() == "Command" && c.attribute("name") == Some(name))
+                    .and_then(|c| c.attribute("id"))
+                    .map(str::to_string)
+            });
             Some(super::autoitems::AddedCommand {
                 command,
                 group,
                 index,
                 title,
+                form_id,
             })
         })
         .collect()
@@ -3135,6 +4415,7 @@ fn elements_body(
         reserved,
         xml,
         generated,
+        record_form,
         folder,
         text,
         manual,
@@ -3152,6 +4433,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             a.main
                 && a.ty.types.iter().any(|t| {
                     t.starts_with("cfg:CatalogObject.")
+                        || t.starts_with("cfg:InformationRegisterRecordManager.")
                         || (t == "cfg:DynamicList"
                             && a.main_table
                                 .as_deref()
@@ -3160,6 +4442,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         });
     if generated_object {
         out.push_str(" lockMode=\"LockOwner\"");
+    }
+    if !generated {
+        out.push_str(&form_header(cfg, text));
     }
     out.push_str(" clearEvents=\"true\">");
     for (event, handler) in &desc.events {
@@ -3178,20 +4463,57 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         end(&mut out, "lf:event");
     }
     let main = desc.attributes.iter().find(|a| a.main);
+    let document_form = main.is_some_and(|a| {
+        a.ty.types
+            .iter()
+            .any(|t| t.starts_with("cfg:DocumentObject."))
+    });
     let object_form = main.is_some_and(|a| {
         a.ty.types
             .iter()
             .any(|t| t.starts_with("cfg:CatalogObject.") || t.starts_with("cfg:DocumentObject."))
     });
     let list_form = main.is_some_and(|a| a.ty.types.iter().any(|t| t == "cfg:DynamicList"));
-    if object_form {
+    let document_props = (document_form && !generated)
+        .then(|| document_add_props(text))
+        .flatten();
+    if let Some(p) = document_props {
+        out.push_str(&p);
+    } else if object_form {
         let usage = if folder { "Folders" } else { "Items" };
         out.push_str(&format!("<lf:addProps><lf:prop><lf:id>0</lf:id><lf:val xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" \
 xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>24</lf:id><lf:val xsi:type=\"xs:boolean\">false</lf:val>\
 </lf:prop><lf:prop><lf:id>25</lf:id><lf:val xsi:nil=\"true\"/></lf:prop><lf:prop><lf:id>26</lf:id>\
 <lf:val xsi:type=\"xs:boolean\">true</lf:val></lf:prop></lf:addProps>"));
-    } else if list_form && generated {
+    } else if list_form {
         out.push_str("<lf:addProps><lf:prop><lf:id>1</lf:id><lf:val xsi:type=\"xs:decimal\">0</lf:val></lf:prop></lf:addProps>");
+        if folders_choice_text(text).is_some() {
+            out.push_str("<lf:commands><lf:uuid>4f834c38-add1-45e4-a9f3-cefe3efac5c9</lf:uuid></lf:commands>");
+        }
+    } else if is_report_form(desc) {
+        out.push_str(&report_props(cfg, desc, text)?);
+    }
+    if !generated {
+        let mut ids: Vec<&str> = excluded_form_commands(text)
+            .iter()
+            .filter_map(|n| {
+                FORM_COMMANDS
+                    .iter()
+                    .find(|(c, _)| c == n)
+                    .map(|(_, id)| *id)
+            })
+            .collect();
+        ids.sort_unstable();
+        if !ids.is_empty() {
+            out.push_str("<lf:commands>");
+            for id in ids {
+                leaf(&mut out, "lf:uuid", &[], id);
+            }
+            out.push_str("</lf:commands>");
+        }
+        if let Some(t) = desc.title.as_ref().and_then(|l| l.any()) {
+            leaf(&mut out, "lf:title", &[], t);
+        }
     }
     let mut top = max_id(&desc.items)
         .max(
@@ -3202,6 +4524,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         .max(reserved);
     if !generated {
         top += count_fields(&desc.items) as i32;
+        top += 8 * count_tables(&desc.items) as i32;
     }
     let cx = Ctx {
         user_hidden: user_hidden_items(&desc.items),
@@ -3212,6 +4535,26 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         tables,
         xml,
         generated,
+        main_kind: desc
+            .attributes
+            .iter()
+            .find(|a| a.main)
+            .and_then(|a| a.ty.types.first())
+            .map(|t| t.split('.').next().unwrap_or(t).to_string())
+            .unwrap_or_default(),
+        item_ids: {
+            fn walk(items: &[Item], out: &mut std::collections::HashMap<String, i32>) {
+                for it in items {
+                    out.insert(it.name.clone(), it.id);
+                    walk(&it.children, out);
+                    walk(&it.parts, out);
+                }
+            }
+            let mut ids = std::collections::HashMap::new();
+            walk(&desc.items, &mut ids);
+            ids
+        },
+        record_form,
         lists: desc
             .attributes
             .iter()
@@ -3221,6 +4564,24 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
                     a.name.clone(),
                     super::dlist::list_attr(text, &a.name).main_table?,
                 ))
+            })
+            .collect(),
+        list_fields: desc
+            .attributes
+            .iter()
+            .filter(|a| a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
+            .filter_map(|a| {
+                let attr = super::dlist::list_attr(text, &a.name);
+                let t = super::dlist::main_table(cfg, attr.main_table.as_deref()?).ok()?;
+                let used = super::dlist::used_fields(
+                    &t,
+                    &desc.items,
+                    &a.name,
+                    &attr.use_always,
+                    !generated,
+                )
+                .ok()?;
+                Some((a.name.clone(), used))
             })
             .collect(),
         own_query: desc
@@ -3305,6 +4666,7 @@ pub(crate) fn manual_columns(
         let Ok(l) = super::dlist::manual_list(ex, cfg, &desc.items, &text, &a.name, None) else {
             continue;
         };
+        let ids = l.ids();
         let mut columns = Vec::new();
         for (i, c) in l.shown.iter().enumerate() {
             let Some((_, t)) = l.columns.iter().find(|(n, _)| n == c) else {
@@ -3318,7 +4680,14 @@ pub(crate) fn manual_columns(
                 date: t.date.filter(|_| has("xs:dateTime")),
                 binary: None,
             };
-            columns.push((c.clone(), md_tdp(&own), u32::try_from(i + 1).unwrap_or(0)));
+            let (used, number) = ids
+                .get(i)
+                .map_or((c.as_str(), 0), |(n, id)| (n.as_str(), *id));
+            let tdp = md_tdp(&own);
+            if used != c {
+                columns.push((used.to_string(), tdp.clone(), number));
+            }
+            columns.push((c.clone(), tdp, number));
         }
         out.push((a.name.clone(), columns));
     }

@@ -1056,16 +1056,29 @@ impl<R: RandomSource> Session<R> {
         folders: bool,
         text: &str,
     ) -> Result<Vec<crate::choice::Hit>, SessionError> {
+        self.choice_by_string_with(ty, folders, &[], &[], text)
+    }
+
+    pub fn choice_by_string_with(
+        &mut self,
+        ty: &crate::value::TypeName,
+        folders: bool,
+        choice_params: &[(String, Value)],
+        add_params: &[(String, Value)],
+        text: &str,
+    ) -> Result<Vec<crate::choice::Hit>, SessionError> {
         let ids = refs::type_ids(&self.session_types("choice data")?)?;
         let clsid = ids.get(ty).ok_or_else(|| {
             SessionError::Protocol(format!("querySearchResult: the type {ty} is not in types"))
         })?;
-        let req = body::zstd_compress(&crate::choice::build_request(
+        let req = body::zstd_compress(&crate::choice::build_request_with(
             &clsid.to_string(),
             folders,
+            choice_params,
+            add_params,
             text,
             10,
-        ));
+        )?);
         let h = self.headers("application/xml", true, true);
         let resp = self.step(
             "querySearchResult",
@@ -1076,6 +1089,33 @@ impl<R: RandomSource> Session<R> {
             &[200],
         )?;
         Ok(crate::choice::parse_answer(&Self::decoded(&resp)?)?)
+    }
+
+    pub fn quick_choice_values(
+        &mut self,
+        ty: &crate::value::TypeName,
+        choice_params: &[(String, Value)],
+    ) -> Result<Vec<(Value, String)>, SessionError> {
+        let ids = refs::type_ids(&self.session_types("quick choice list")?)?;
+        let clsid = ids.get(ty).ok_or_else(|| {
+            SessionError::Protocol(format!("queryValuesList: the type {ty} is not in types"))
+        })?;
+        let req = body::zstd_compress(&crate::choice::build_values_list_request(
+            &clsid.to_string(),
+            choice_params,
+        )?);
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step(
+            "queryValuesList",
+            "POST",
+            "/e1cib/logForm?cmd=queryValuesList",
+            &h,
+            &req,
+            &[200],
+        )?;
+        Ok(crate::choice::parse_values_list_answer(&Self::decoded(
+            &resp,
+        )?)?)
     }
 
     pub fn presentations(&mut self, refs: &[Ref]) -> Result<Presentations, SessionError> {
@@ -1804,6 +1844,85 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             });
         }
         Ok(md)
+    }
+
+    pub fn load_cmi(&mut self) -> Result<Vec<crate::metadata::MdSection>, SessionError> {
+        let conf = self.config_version()?;
+        let roles = self
+            .info
+            .as_ref()
+            .and_then(|i| i.roles_id.clone())
+            .unwrap_or_else(|| "0".to_string());
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "cmiStartData",
+            "GET",
+            &format!(
+                "/e1cib/cmi/cmiStartData?sysver={sysver}&confver={conf}&fover={FOVER}&taxi=1&rolesId={roles}\
+                 &navVer={ZERO_VER}&subsystemVer={ZERO_VER}&actionVer={ZERO_VER}&clang={CLANG}"
+            ),
+            &h,
+            &[],
+            &[200],
+        )?;
+        let cmi = Self::decoded(&resp)?;
+        let empty_types = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\"/>";
+        let tree = Metadata::from_answers(
+            &MdAnswers {
+                types: empty_types,
+                view: None,
+                cmi: &cmi,
+                commands: None,
+                panel: None,
+            },
+            None,
+        )?;
+        let Some(root) = tree.sections.first().map(|s| s.id.clone()) else {
+            return Ok(tree.sections);
+        };
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "cmi/commands",
+            "GET",
+            &format!(
+                "/e1cib/cmi/commands?subtree=true&fover={FOVER}&categories=1&user=26&fo=true&fragment={root}\
+                 &sysver={sysver}&confver={conf}&navVer={ZERO_VER}&rolesId={roles}&clang={CLANG}&taxi=1"
+            ),
+            &h,
+            &[],
+            &[200, 204],
+        )?;
+        let commands = Some(Self::decoded(&resp)?).filter(|b| !b.is_empty());
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "cmi/commands/panel",
+            "GET",
+            &format!(
+                "/e1cib/cmi/commands?subtree=true&fover={FOVER}&categories=4&user=26&fo=true&fragment={root}\
+                 &sysver={sysver}&confver={conf}&navVer={ZERO_VER}&rolesId={roles}&clang={CLANG}&taxi=1"
+            ),
+            &h,
+            &[],
+            &ANY_STATUS,
+        )?;
+        let panel = match resp.status {
+            200 | 204 => Some(Self::decoded(&resp)?).filter(|b| !b.is_empty()),
+            _ => None,
+        };
+        let md = Metadata::from_answers(
+            &MdAnswers {
+                types: empty_types,
+                view: None,
+                cmi: &cmi,
+                commands: commands.as_deref(),
+                panel: panel.as_deref(),
+            },
+            Some(&root),
+        )?;
+        Ok(md.sections)
     }
 
     pub fn run_modules(&mut self) -> Result<ModuleDefs, SessionError> {

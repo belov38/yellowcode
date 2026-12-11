@@ -75,6 +75,7 @@ pub struct OpenOptions {
     pub load_profile: LoadProfile,
     pub warn_write: Option<WarnWrite>,
     pub restore_modules: Option<Arc<dyn mdconf::ModuleRestorer>>,
+    pub lazy_templates: bool,
 }
 
 impl Default for OpenOptions {
@@ -96,6 +97,7 @@ impl OpenOptions {
             load_profile: LoadProfile::Full,
             warn_write: None,
             restore_modules: None,
+            lazy_templates: false,
         }
     }
 }
@@ -445,10 +447,11 @@ impl Infobase {
             write_refusal = Some("raw mode".to_string());
             (StorageMap::from_schema(schema)?, None)
         } else {
-            match crate::config::load_configuration_restoring(
+            match crate::config::load_configuration_with(
                 &raw,
                 "CONFIG",
                 opts.load_profile,
+                opts.lazy_templates,
                 opts.restore_modules.clone(),
             )? {
                 None => (StorageMap::from_schema(schema)?, None),

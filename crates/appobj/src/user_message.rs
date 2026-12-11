@@ -190,6 +190,7 @@ pub struct TakenMessage {
     pub field: String,
     pub data_path: String,
     pub about: Option<Value>,
+    pub data_key: Option<Value>,
 }
 
 pub fn take_messages(ex: &mut Execution) -> Vec<TakenMessage> {
@@ -204,18 +205,24 @@ pub fn take_messages(ex: &mut Execution) -> Vec<TakenMessage> {
             .iter()
             .zip(used.iter_mut())
             .find(|(s, u)| !**u && s.text == m.text);
-        let (field, data_path, about) = match found {
+        let (field, data_path, about, data_key) = match found {
             Some((s, u)) => {
                 *u = true;
-                (s.field.clone(), s.data_path.clone(), s.about.clone())
+                (
+                    s.field.clone(),
+                    s.data_path.clone(),
+                    s.about.clone(),
+                    s.data_key.clone(),
+                )
             }
-            None => (String::new(), String::new(), None),
+            None => (String::new(), String::new(), None, None),
         };
         out.push(TakenMessage {
             text: m.text,
             field,
             data_path,
             about,
+            data_key,
         });
     }
     out
@@ -231,7 +238,7 @@ pub(crate) fn send(
     send_about(ex, text, field, data_path, data_key, None);
 }
 
-fn send_about(
+pub(crate) fn send_about(
     ex: &mut Execution,
     text: String,
     field: String,

@@ -837,6 +837,9 @@ impl Sheet {
             }
         }
         let src_default = src.default_columns().is_some();
+        if self.default_format.is_none() {
+            self.default_format = src.default_format.clone();
+        }
         for (r, row) in &src.rows {
             let target = self.rows.entry(top + r).or_default();
             if columns {

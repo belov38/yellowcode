@@ -97,6 +97,7 @@ pub struct RowField {
     pub ty: FieldType,
     pub service: bool,
     pub fraction: Option<u32>,
+    pub date_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,8 +129,25 @@ pub enum Cell {
     UnknownRef { clsid: Uuid, uuid: Uuid },
     RecordKey(RecordKey),
     Group(GroupKey),
+    Type(TypeName),
+    TypeDescr(Vec<TypeDescrItem>),
     Absent,
     Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeDescrItem {
+    String,
+    Number,
+    Date,
+    Bool,
+    Ref(TypeName),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CellTypeInfo {
+    Type(TypeName),
+    TypeDescr(Vec<TypeDescrItem>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -198,6 +216,7 @@ pub struct Part {
     pub last: bool,
     pub empty: bool,
     pub parent: Option<Ref>,
+    pub group_parent: Option<GroupKey>,
     pub descr: Option<RowDescr>,
     pub roles: Option<Roles>,
 }
@@ -206,6 +225,7 @@ pub struct Part {
 pub struct Portion {
     pub forward: Option<Part>,
     pub backward: Option<Part>,
+    pub extra_forwards: Vec<Part>,
     pub refs: HashMap<(Uuid, Uuid), Presentation>,
     pub not_found: bool,
     pub current: Option<Ref>,
@@ -441,6 +461,13 @@ impl TypeIndex {
         })
     }
 
+    pub(crate) fn ref_type(&self, clsid: Uuid) -> Option<&TypeName> {
+        match self.by_clsid.get(&clsid) {
+            Some(Indexed::Ref(ty)) => Some(ty),
+            _ => None,
+        }
+    }
+
     fn cell(&self, clsid: Uuid, uuid: Uuid) -> Cell {
         match self.by_clsid.get(&clsid) {
             Some(Indexed::Ref(ty)) => match Ref::new(ty.clone(), uuid) {
@@ -568,6 +595,7 @@ fn field(n: &BinNode) -> Option<RowField> {
     }
     let types = pattern.get(1..).unwrap_or(&[]);
     let mut fraction = None;
+    let mut date_only = false;
     let ty = match types {
         [one] => {
             let t = list(one)?;
@@ -579,7 +607,10 @@ fn field(n: &BinNode) -> Option<RowField> {
                     fraction = t.get(2).and_then(int).and_then(|f| u32::try_from(f).ok());
                     FieldType::Number
                 }
-                'D' => FieldType::Date,
+                'D' => {
+                    date_only = t.get(1).and_then(code) == Some('D');
+                    FieldType::Date
+                }
                 _ => FieldType::Other(show(one)),
             }
         }
@@ -593,6 +624,7 @@ fn field(n: &BinNode) -> Option<RowField> {
         ty,
         service: flag == 2,
         fraction,
+        date_only,
     })
 }
 
@@ -760,8 +792,20 @@ fn cell(n: &BinNode, types: &TypeIndex) -> Cell {
             _ => unsupported(),
         },
         ('#', [clsid, key]) if list(key).is_some() => {
-            Cell::RecordKey(record_key(guid(clsid), list(key).unwrap_or(&[]), types))
+            let items = list(key).unwrap_or(&[]);
+            if items.first().and_then(text).as_deref() == Some("Pattern") {
+                match parse_type_descr(&items[1..], types) {
+                    Some(v) => Cell::TypeDescr(v),
+                    None => unsupported(),
+                }
+            } else {
+                Cell::RecordKey(record_key(guid(clsid), items, types))
+            }
         }
+        ('T', [clsid]) => match guid(clsid).and_then(|c| types.ref_type(c).cloned()) {
+            Some(ty) => Cell::Type(ty),
+            None => unsupported(),
+        },
         ('U', []) => Cell::Value(Value::Undefined),
         ('B', [v]) => match atom(v).and_then(Atom::as_bool) {
             Some(b) => Cell::Value(Value::Bool(b)),
@@ -784,6 +828,26 @@ fn cell(n: &BinNode, types: &TypeIndex) -> Cell {
         },
         _ => unsupported(),
     }
+}
+
+fn parse_type_descr(nodes: &[BinNode], types: &TypeIndex) -> Option<Vec<TypeDescrItem>> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let t = list(node)?;
+        match code(t.first()?)? {
+            'S' => out.push(TypeDescrItem::String),
+            'N' => out.push(TypeDescrItem::Number),
+            'D' => out.push(TypeDescrItem::Date),
+            'B' => out.push(TypeDescrItem::Bool),
+            '#' => {
+                let c = t.get(1).and_then(guid)?;
+                let ty = types.ref_type(c)?.clone();
+                out.push(TypeDescrItem::Ref(ty));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn date_of_ticks(t: i128) -> Option<Date> {
@@ -891,8 +955,18 @@ fn portion(
         }
         match name {
             "forward" | "backward" => {
-                let part = part(answer, p, current.as_ref(), types)?;
-                if let Some(d) = &part.descr {
+                let part_descr = if name == "backward" {
+                    out.forward
+                        .as_ref()
+                        .and_then(|f| f.descr.as_ref())
+                        .or(current.as_ref())
+                } else {
+                    current.as_ref()
+                };
+                let part = part(answer, p, part_descr, types)?;
+                if let Some(d) = &part.descr
+                    && (name == "backward" || out.forward.is_none())
+                {
                     current = Some(d.clone());
                 }
                 let slot = if name == "forward" {
@@ -900,7 +974,13 @@ fn portion(
                 } else {
                     &mut out.backward
                 };
-                if slot.is_some() {
+                if let Some(prev) = slot.as_ref() {
+                    if name == "forward"
+                        && (part.parent != prev.parent || part.group_parent != prev.group_parent)
+                    {
+                        out.extra_forwards.push(part);
+                        continue;
+                    }
                     return Err(AnswerError::Duplicate {
                         answer,
                         field: name.to_string(),
@@ -935,16 +1015,17 @@ fn part(
         marked: attr(p, "marked"),
         main_field: attr(p, "mainField"),
     });
-    let parent = match child(p, NS_WS, "rowsParent") {
-        Some(n)
-            if n.attribute((NS_XSI, "nil")) != Some("true")
-                && !n
-                    .attribute((NS_XSI, "type"))
-                    .is_some_and(|t| t.ends_with(":DynamicalListGroupRow")) =>
-        {
-            Some(ref_of(answer, n)?)
+    let (parent, group_parent) = match child(p, NS_WS, "rowsParent") {
+        Some(n) if n.attribute((NS_XSI, "nil")) != Some("true") => {
+            if n.attribute((NS_XSI, "type"))
+                .is_some_and(|t| t.ends_with(":DynamicalListGroupRow"))
+            {
+                (None, parse_group_xml(answer, n))
+            } else {
+                (Some(ref_of(answer, n)?), None)
+            }
         }
-        _ => None,
+        _ => (None, None),
     };
     let rows = match child_text(p, NS_WS, "rowsData") {
         Some(t) => {
@@ -962,8 +1043,43 @@ fn part(
         last: flag(p, "lil"),
         empty: flag(p, "intentionallyEmpty"),
         parent,
+        group_parent,
         descr: own,
         roles,
+    })
+}
+
+fn parse_group_xml(answer: &'static str, n: Node) -> Option<GroupKey> {
+    let field = child_text(n, NS_DL, "GroupName")?;
+    let value = match child(n, NS_DL, "GroupValue") {
+        Some(v) if v.attribute((NS_XSI, "nil")) != Some("true") => {
+            if let Ok(r) = ref_of(answer, v) {
+                Value::Ref(r)
+            } else {
+                let text = v.text().unwrap_or_default();
+                let ty = v.attribute((NS_XSI, "type")).unwrap_or_default();
+                if ty.ends_with(":boolean") {
+                    Value::Bool(text == "true")
+                } else if ty.ends_with(":dateTime") {
+                    Date::parse_xsd(text).map_or_else(|_| Value::String(text.into()), Value::Date)
+                } else if ty.ends_with(":decimal") {
+                    Decimal::parse(text).map_or_else(|_| Value::String(text.into()), Value::Number)
+                } else {
+                    Value::String(text.into())
+                }
+            }
+        }
+        _ => Value::Undefined,
+    };
+    let parent = child(n, NS_DL, "Parent")
+        .filter(|p| p.attribute((NS_XSI, "nil")) != Some("true"))
+        .and_then(|p| parse_group_xml(answer, p))
+        .map(Box::new);
+    Some(GroupKey {
+        field_ru: field.clone(),
+        field,
+        value,
+        parent,
     })
 }
 
@@ -1091,6 +1207,11 @@ pub(crate) struct FormListRows {
     pub(crate) descr: RowDescr,
     pub(crate) roles: Roles,
     pub(crate) depth: u32,
+    pub(crate) first_in_list: bool,
+    pub(crate) last_in_list: bool,
+    pub(crate) searching: bool,
+    pub(crate) tree_mode: bool,
+    pub(crate) ref_type: Option<TypeName>,
     pub(crate) rows: Vec<Vec<Cell>>,
     pub(crate) refs: Vec<(Uuid, String)>,
     pub(crate) levels: Vec<ListLevel>,
@@ -1143,12 +1264,38 @@ pub(crate) fn list_roots(body: &[u8]) -> Vec<(i64, String)> {
         .collect()
 }
 
+fn ref_type_from_objname(root: Node) -> Option<TypeName> {
+    for c in root.children().filter(|c| is(*c, NS_WS, "objname")) {
+        let Some(text) = c.text() else { continue };
+        let Some((kind, name)) = text.split_once('.') else {
+            continue;
+        };
+        let ref_kind = match kind {
+            "Catalog" => "CatalogRef",
+            "Document" => "DocumentRef",
+            "ChartOfCharacteristicTypes" => "ChartOfCharacteristicTypesRef",
+            "ChartOfAccounts" => "ChartOfAccountsRef",
+            "ChartOfCalculationTypes" => "ChartOfCalculationTypesRef",
+            "BusinessProcess" => "BusinessProcessRef",
+            "Task" => "TaskRef",
+            "ExchangePlan" => "ExchangePlanRef",
+            _ => continue,
+        };
+        return Some(TypeName::new(
+            crate::value::NS_CONFIG,
+            &format!("{ref_kind}.{name}"),
+        ));
+    }
+    None
+}
+
 pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows> {
     const A: &str = "logForm/query";
     let text = body_text(body);
     let Ok(doc) = parse_doc(A, &text) else {
         return Vec::new();
     };
+    let ref_type = ref_type_from_objname(doc.root_element());
     let mut out = Vec::new();
     for dsfd in doc
         .root_element()
@@ -1172,6 +1319,9 @@ pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows>
         else {
             continue;
         };
+        let first_in_list =
+            first.forward.iter().any(|p| p.first) || first.backward.iter().any(|p| p.first);
+        let last_in_list = first.forward.iter().any(|p| p.last);
         out.push(FormListRows {
             table,
             fields: descr
@@ -1184,6 +1334,11 @@ pub(crate) fn form_portions(body: &[u8], types: &TypeIndex) -> Vec<FormListRows>
             descr: descr.clone(),
             roles: roles.clone(),
             depth: 0,
+            first_in_list,
+            last_in_list,
+            searching: false,
+            tree_mode: false,
+            ref_type: ref_type.clone(),
             levels: Vec::new(),
             rows: first.rows_in_order().map(|r| r.cells.clone()).collect(),
             refs: first
@@ -1204,6 +1359,9 @@ fn list_of_portion(table: i64, first: &Portion) -> Option<FormListRows> {
     let head = parts.iter().find(|p| p.descr.is_some())?;
     let descr = head.descr.clone()?;
     let roles = head.roles.clone().unwrap_or_default();
+    let first_in_list =
+        first.forward.iter().any(|p| p.first) || first.backward.iter().any(|p| p.first);
+    let last_in_list = first.forward.iter().any(|p| p.last);
     Some(FormListRows {
         table,
         fields: descr
@@ -1216,6 +1374,11 @@ fn list_of_portion(table: i64, first: &Portion) -> Option<FormListRows> {
         descr: descr.clone(),
         roles,
         depth: 0,
+        first_in_list,
+        last_in_list,
+        searching: false,
+        tree_mode: false,
+        ref_type: None,
         levels: Vec::new(),
         rows: parts
             .iter()
@@ -1341,8 +1504,10 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><mw>0</mw><
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Position {
     Top,
+    FirstRow,
     Shown,
     At(Ref),
+    GroupedAt(Ref),
     Parent(Ref),
     InGroup(Ref, u32),
     Root(Ref),
@@ -1352,6 +1517,20 @@ pub enum Position {
     Search(Box<Search>),
     Current(Ref),
     GroupAround(Ref),
+    Next(Ref, Option<Ref>, u32),
+    ViewMode {
+        mode: ListViewMode,
+        at: Ref,
+        parent: Option<Ref>,
+    },
+    CancelFlat(Ref),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListViewMode {
+    Tree,
+    List,
+    HierarchicalList,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1360,6 +1539,7 @@ pub struct Search {
     pub parent: Option<Ref>,
     pub path: String,
     pub value: Value,
+    pub type_value: Option<TypeName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1454,17 +1634,25 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         a.push_str(" backward=\"true\"");
     }
     let autopos = match &q.position {
-        Position::Group(_) | Position::After(_) => false,
+        Position::Group(_)
+        | Position::After(_)
+        | Position::FirstRow
+        | Position::Next(..)
+        | Position::CancelFlat(_) => false,
         Position::Search(s) => s.parent.is_some(),
         _ => true,
     };
     if autopos {
         a.push_str(" autopos=\"true\"");
     }
-    let source = if matches!(q.position, Position::Shown | Position::Search(_)) {
-        0
-    } else {
-        1
+    let source = match &q.position {
+        Position::Shown | Position::FirstRow | Position::Search(_) | Position::CancelFlat(_) => 0,
+        Position::Next(_, parent, _) => usize::from(parent.is_some()),
+        Position::ViewMode {
+            mode: ListViewMode::List,
+            ..
+        } => 0,
+        _ => 1,
     };
     if matches!(q.position, Position::Current(_) | Position::GroupAround(_)) {
         a.push_str(&format!(
@@ -1474,18 +1662,36 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
     } else {
         a.push_str(&format!(" page=\"{}\" source=\"{source}\"", q.page));
     }
-    match q.position {
+    match &q.position {
         Position::Parent(_) => a.push_str(" level=\"0\""),
         Position::InGroup(_, level) => a.push_str(&format!(" level=\"{level}\"")),
+        Position::Next(_, Some(_), level) => a.push_str(&format!(" level=\"{level}\"")),
+        Position::Next(_, None, _) => a.push_str(" level=\"-1\""),
+        Position::ViewMode {
+            mode: ListViewMode::Tree,
+            ..
+        }
+        | Position::GroupedAt(_) => {
+            a.push_str(" showTree=\"true\" autoParent=\"true\" level=\"-1\" autoLevel=\"true\"")
+        }
         Position::Group(_) | Position::GroupAt(..) => a.push_str(" showTree=\"true\" level=\"0\""),
         Position::After(After::Group(_)) => a.push_str(" showTree=\"true\" level=\"-1\""),
-        Position::After(After::Record(_)) | Position::Shown => a.push_str(" level=\"-1\""),
+        Position::After(After::Record(_)) | Position::Shown | Position::FirstRow => {
+            a.push_str(" level=\"-1\"")
+        }
         Position::GroupAround(_) => a.push_str(" autoParent=\"true\" level=\"-1\""),
         _ => a.push_str(" autoParent=\"true\" level=\"-1\" autoLevel=\"true\""),
     }
     a.push_str(" presents=\"true\"");
     let group = matches!(q.position, Position::Group(_) | Position::GroupAt(..));
-    let described = matches!(q.position, Position::Search(_) | Position::Current(_));
+    let described = matches!(
+        q.position,
+        Position::Search(_)
+            | Position::Current(_)
+            | Position::CancelFlat(_)
+            | Position::ViewMode { .. }
+            | Position::GroupedAt(_)
+    );
     match (&q.settings, &f.descr.digest) {
         (None, _) if matches!(q.position, Position::GroupAround(_)) => {}
         (None, Some(d)) if !group && !described => {
@@ -1520,18 +1726,42 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             }
         }
         Position::Current(r) | Position::GroupAround(r) => b.push_str(&ref_xml("current", r)),
+        Position::Next(r, parent, _) => {
+            b.push_str(&ref_xml("current", r));
+            if let Some(p) = parent {
+                b.push_str(&ref_xml("parent", p));
+            }
+        }
         _ => {}
     }
     b.push_str(&q.period.cloned().unwrap_or_else(TablePeriod::none).xml());
     match &q.position {
-        Position::At(r) | Position::GroupAt(_, r) => {
+        Position::At(r)
+        | Position::GroupedAt(r)
+        | Position::GroupAt(_, r)
+        | Position::CancelFlat(r) => {
             b.push_str(&ref_xml("checkSL", r));
             b.push_str(&ref_xml("checkC", r));
+        }
+        Position::ViewMode { at, parent, .. } => {
+            b.push_str(&ref_xml("checkSL", at));
+            b.push_str(&ref_xml("checkC", at));
+            if let Some(p) = parent {
+                b.push_str(&ref_xml("checkCP", p));
+            }
         }
         Position::Root(r) => b.push_str(&ref_xml("checkCP", r)),
         Position::Search(s) => {
             b.push_str(&format!("<search><path>{}</path>", escape_text(&s.path)));
-            b.push_str(&typed_xml("value", &s.value));
+            if let Some(ty) = &s.type_value {
+                b.push_str(&format!(
+                    "<value xsi:type=\"v8:Type\">{{{}}}{}</value>",
+                    escape_text(ty.ns()),
+                    escape_text(ty.local())
+                ));
+            } else {
+                b.push_str(&typed_xml("value", &s.value));
+            }
             b.push_str("</search>");
             b.push_str(&ref_xml("checkSL", &s.at));
             b.push_str(&ref_xml("checkC", &s.at));
@@ -1541,11 +1771,13 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         }
         Position::Current(_) | Position::GroupAround(_) => {}
         Position::Top
+        | Position::FirstRow
         | Position::Shown
         | Position::Parent(_)
         | Position::InGroup(..)
         | Position::Group(_)
-        | Position::After(_) => {}
+        | Position::After(_)
+        | Position::Next(..) => {}
     }
     format!(
         "{REQUEST_HEAD}<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
@@ -2093,6 +2325,33 @@ impl<R: RandomSource> Session<R> {
         Ok(())
     }
 
+    pub fn form_list_first(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+    ) -> Result<(), SessionError> {
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 22,
+            position: Position::FirstRow,
+            settings: None,
+            period: None,
+            refresh: false,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let portion = self.dlist(&q, &types)?;
+        run.replace_list_portion(table, &portion);
+        Ok(())
+    }
+
     pub fn form_list_root(
         &mut self,
         run: &mut crate::formcall::FormRun,
@@ -2137,13 +2396,16 @@ impl<R: RandomSource> Session<R> {
 
     pub fn form_list_search(
         &mut self,
-        run: &crate::formcall::FormRun,
+        run: &mut crate::formcall::FormRun,
         table: i64,
         position: Position,
     ) -> Result<(), SessionError> {
         if !matches!(
             position,
-            Position::Search(_) | Position::Current(_) | Position::GroupAround(_)
+            Position::Search(_)
+                | Position::Current(_)
+                | Position::GroupAround(_)
+                | Position::CancelFlat(_)
         ) {
             return Err(SessionError::Protocol(
                 "form_list_search: not a search of a list".into(),
@@ -2155,6 +2417,8 @@ impl<R: RandomSource> Session<R> {
             ))
         })?;
         let types = run.list_type_index();
+        let is_search = matches!(position, Position::Search(_));
+        let is_cancel = matches!(position, Position::Current(_) | Position::CancelFlat(_));
         let refresh = !matches!(position, Position::GroupAround(_));
         let q = DlistQuery {
             form: &form,
@@ -2167,7 +2431,115 @@ impl<R: RandomSource> Session<R> {
             refresh,
             choice_mode: false,
         };
-        self.dlist(&q, &types)?;
+        let portion = self.dlist(&q, &types)?;
+        if is_search {
+            run.replace_list_rows_only(table, &portion);
+            run.set_list_searching(table, true);
+        } else if is_cancel {
+            run.replace_list_portion(table, &portion);
+            run.set_list_searching(table, false);
+        }
+        Ok(())
+    }
+
+    pub fn form_list_more(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+    ) -> Result<bool, SessionError> {
+        if run.list_at_end(table) {
+            return Ok(false);
+        }
+        let Some(last) = run.list_last_ref(table) else {
+            return Ok(false);
+        };
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let parent = run.list_parent(table);
+        let level = run.list_level(table).saturating_sub(1);
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 22,
+            position: Position::Next(last, parent, level),
+            settings: None,
+            period: None,
+            refresh: false,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let portion = self.dlist(&q, &types)?;
+        Ok(run.append_list_portion(table, &portion) > 0)
+    }
+
+    pub fn form_list_view_mode(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+        mode: ListViewMode,
+        at: &Ref,
+        parent: Option<Ref>,
+    ) -> Result<(), SessionError> {
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: true,
+            page: 22,
+            position: Position::ViewMode {
+                mode,
+                at: at.clone(),
+                parent,
+            },
+            settings: None,
+            period: None,
+            refresh: true,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let portion = self.dlist(&q, &types)?;
+        match mode {
+            ListViewMode::List | ListViewMode::Tree => run.set_list_root_portion(table, &portion),
+            ListViewMode::HierarchicalList => run.replace_list_portion(table, &portion),
+        }
+        run.set_list_tree_mode(table, mode == ListViewMode::Tree);
+        run.set_list_searching(table, false);
+        Ok(())
+    }
+
+    pub fn form_list_expand_group(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+        group: &GroupKey,
+    ) -> Result<(), SessionError> {
+        let form = run.list_form(table).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 22,
+            position: Position::Group(group.clone()),
+            settings: None,
+            period: None,
+            refresh: false,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let portion = self.dlist(&q, &types)?;
+        run.merge_list_refs(table, &portion);
         Ok(())
     }
 

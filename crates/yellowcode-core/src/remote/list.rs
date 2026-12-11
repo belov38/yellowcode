@@ -143,6 +143,18 @@ fn cell_text(v: &ListView, c: &Cell) -> String {
             _ => e.name().to_string(),
         },
         Cell::Value(other) => other.lexical().unwrap_or_default(),
+        Cell::Type(ty) => ty.local().to_string(),
+        Cell::TypeDescr(items) => items
+            .iter()
+            .map(|t| match t {
+                onec_client::dlist::TypeDescrItem::String => "Строка".to_string(),
+                onec_client::dlist::TypeDescrItem::Number => "Число".to_string(),
+                onec_client::dlist::TypeDescrItem::Date => "Дата".to_string(),
+                onec_client::dlist::TypeDescrItem::Bool => "Булево".to_string(),
+                onec_client::dlist::TypeDescrItem::Ref(ty) => ty.local().to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
         Cell::RecordKey(k) => record_text(v, k),
         Cell::Group(g) => cell_text(v, &Cell::Value(g.value.clone())),
         Cell::Absent => String::new(),
@@ -284,6 +296,8 @@ fn list_lines(v: &ListView, r: &ListRequest, skip: usize, steps: &str) -> Vec<St
 fn cell_json(v: &ListView, c: &Cell) -> Json {
     match c {
         Cell::Value(x) => json!({"value": values::to_json(x), "text": cell_text(v, c)}),
+        Cell::Type(ty) => json!({"type": ty.local(), "text": cell_text(v, c)}),
+        Cell::TypeDescr(_) => json!({"type_descr": cell_text(v, c), "text": cell_text(v, c)}),
         Cell::RecordKey(k) => json!({
             "record_key": record_json(k),
             "text": cell_text(v, c),

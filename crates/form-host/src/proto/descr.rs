@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+
 use md_model::{
     ChildTag, Configuration, DateFractions, MdKind, MdObject, SubKind, TypeDescription, Value,
 };
@@ -22,7 +25,7 @@ const CATALOG_M12: &str = UUID;
 const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 const DATA_VERSION_ID: &str = "0:d76ce62e-8a83-411b-a657-26aefb7346c8";
 pub(crate) const SOURCE_LINE_ID: &str = "0:ea567876-4490-492c-9f16-52943bd0db4c";
-const RECORD_TYPE: &str = "5a49abd5-936d-4f46-8499-9cb204efe378";
+pub(crate) const RECORD_TYPE: &str = "5a49abd5-936d-4f46-8499-9cb204efe378";
 const COMPARISON_TYPE: &str = "b1b064f3-ae38-49bf-8c6d-390c65fd94af";
 const RECORD_KEY: &str = "60ea359f-3a6e-48bb-8e71-d2a457572918";
 const FILTER_ITEM: &str = "49010936-bd5c-494c-b1e0-b2d01c5424f1";
@@ -37,6 +40,7 @@ pub(crate) struct FieldType {
     pub(crate) length: Option<u32>,
     pub(crate) number: Option<(u32, u32, bool)>,
     pub(crate) date: Option<DateFractions>,
+    pub(crate) type_set: Option<String>,
 }
 
 impl FieldType {
@@ -196,6 +200,27 @@ fn type_id(cfg: &Configuration, name: &str) -> Option<String> {
 }
 
 fn type_of(cfg: &Configuration, t: &TypeDescription) -> Result<FieldType, DescrError> {
+    if let [r] = t.types.as_slice()
+        && r.set
+        && let Some(chart_name) = r.name.to_string().strip_prefix("cfg:Characteristic.")
+    {
+        let chart = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::ChartOfCharacteristicTypes && o.name == chart_name)
+            .ok_or_else(|| DescrError::Unobserved(format!("type set {}", r.name)))?;
+        let Some(Value::Type(ct)) = chart.prop("Type") else {
+            return Err(DescrError::Unobserved(format!(
+                "type set {} without Type",
+                r.name
+            )));
+        };
+        let mut out = type_of(cfg, ct)?;
+        out.ids.sort();
+        out.ids.dedup();
+        out.type_set = Some(r.name.to_string());
+        return Ok(out);
+    }
     let mut out = FieldType::default();
     for r in &t.types {
         let q = r.name.to_string();
@@ -606,6 +631,25 @@ fn object_structure(
     Ok(())
 }
 
+fn recorders(cfg: &Configuration, register: &str) -> Vec<String> {
+    let mut out: Vec<String> = cfg
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::Document)
+        .filter(|o| {
+            matches!(o.prop("RegisterRecords"), Some(Value::RefList(l)) if l.iter().any(|r| r.name == register))
+        })
+        .filter_map(|o| {
+            o.generated_types
+                .iter()
+                .find(|t| t.category == "Ref")
+                .map(|t| t.type_id.to_string())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 fn register_records(
     cfg: &Configuration,
     o: &MdObject,
@@ -629,6 +673,13 @@ fn register_records(
             _ => return Err(unknown()),
         };
         let r = cfg.find(kind, name).ok_or_else(unknown)?;
+        let recorder_ids = recorders(cfg, &full);
+        let recorder_ids: Vec<&str> = if recorder_ids.is_empty() {
+            doc_ids.clone()
+        } else {
+            recorder_ids.iter().map(String::as_str).collect()
+        };
+        let doc_ids = &recorder_ids;
         let mut items = vec![
             std_field(
                 RECORD_SET_LINE,
@@ -642,7 +693,7 @@ fn register_records(
                 "Recorder",
                 "Регистратор",
                 false,
-                FieldType::of(&doc_ids),
+                FieldType::of(doc_ids),
             ),
             std_field(
                 "-5",
@@ -730,15 +781,9 @@ fn register_records(
                     "ValueFrom",
                     "ЗначениеС",
                     false,
-                    FieldType::of(&doc_ids),
+                    FieldType::of(doc_ids),
                 ),
-                std_field(
-                    "-5",
-                    "ValueTo",
-                    "ЗначениеПо",
-                    false,
-                    FieldType::of(&doc_ids),
-                ),
+                std_field("-5", "ValueTo", "ЗначениеПо", false, FieldType::of(doc_ids)),
                 std_field(
                     "-6",
                     "ComparisonType",
@@ -975,12 +1020,11 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
 fn added_columns(
     cfg: &Configuration,
     text: &str,
-    form: brace::Guid,
     attr: &str,
     path: &str,
     d: &mut Descr,
 ) -> Result<(), DescrError> {
-    for (table, column, ty) in additional_columns(text) {
+    for (table, column, column_id, ty) in additional_columns(text) {
         let Some(section) = table
             .strip_prefix(&format!("{attr}."))
             .filter(|t| !t.contains('.'))
@@ -1002,7 +1046,7 @@ fn added_columns(
         st.fields.insert(
             at,
             Field {
-                id: format!("1:{}", column_uuid(form, &table, &column)),
+                id: format!("{column_id}:{ADDED_COLUMN}"),
                 name: Some(column),
                 name_ru: None,
                 read_only: false,
@@ -1013,7 +1057,7 @@ fn added_columns(
     Ok(())
 }
 
-fn additional_columns(text: &str) -> Vec<(String, String, form_model::TypeDesc)> {
+fn additional_columns(text: &str) -> Vec<(String, String, String, form_model::TypeDesc)> {
     let Ok(doc) = roxmltree::Document::parse(text) else {
         return Vec::new();
     };
@@ -1053,6 +1097,7 @@ fn additional_columns(text: &str) -> Vec<(String, String, form_model::TypeDesc)>
             out.push((
                 table.to_string(),
                 name.to_string(),
+                c.attribute("id").unwrap_or("1").to_string(),
                 form_model::TypeDesc {
                     types,
                     string_len: num(&["StringQualifiers", "Length"]),
@@ -1065,37 +1110,14 @@ fn additional_columns(text: &str) -> Vec<(String, String, form_model::TypeDesc)>
     out
 }
 
-fn column_uuid(form: brace::Guid, table: &str, column: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let h = Sha256::digest(format!("{form}|{table}|{column}").as_bytes());
-    let b = &h[..16];
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        (b[6] & 0x0f) | 0x50,
-        b[7],
-        (b[8] & 0x3f) | 0x80,
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
-    )
-}
+pub(crate) const ADDED_COLUMN: &str = "5bdad865-f2c5-434b-8041-ba4aad3b6687";
 
 fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr, DescrError> {
     let mut root = Vec::new();
-    let text = form_xml_text(cfg, f)
+    let text = form_xml_arc(cfg, f)
         .ok_or_else(|| DescrError::Unobserved("the description of the form is not read".into()))?;
-    let desc = form_model::parse_form_xml(&text)
-        .map_err(|e| DescrError::Unobserved(format!("the description of the form: {e}")))?;
+    let desc = form_desc(cfg, f)
+        .ok_or_else(|| DescrError::Unobserved("the description of the form: parse error".into()))?;
     let ids = column_ids(&text);
     for a in &desc.attributes {
         let path = format!("root.{}", a.name);
@@ -1104,7 +1126,7 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
                 let o = object_of(cfg, t).ok_or(DescrError::UnknownForm)?;
                 let movements = text.contains(&format!("<DataPath>{}.RegisterRecords", a.name));
                 object_structure(cfg, o, &path, movements, &mut d)?;
-                added_columns(cfg, &text, f, &a.name, &path, &mut d)?;
+                added_columns(cfg, &text, &a.name, &path, &mut d)?;
                 FieldKind::Object(path)
             }
             [t] if t == "v8:ValueTable" || t == "v8:ValueTree" => {
@@ -1241,9 +1263,12 @@ fn column_ids(text: &str) -> std::collections::HashMap<String, Vec<(String, i64)
     out
 }
 
-pub(crate) fn form_desc(cfg: &Configuration, id: brace::Guid) -> Option<form_model::FormDesc> {
-    let text = form_xml_text(cfg, id)?;
-    form_model::parse_form_xml(&text).ok()
+pub(crate) fn form_desc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<form_model::FormDesc>> {
+    static CACHE: ConfigCache<brace::Guid, Option<Arc<form_model::FormDesc>>> = ConfigCache::new();
+    CACHE.get_or_insert_with(cfg, id, || {
+        let text = form_xml_arc(cfg, id)?;
+        form_model::parse_form_xml(&text).ok().map(Arc::new)
+    })
 }
 
 pub(crate) fn generated_form_text(cfg: &Configuration, name: &str) -> Option<String> {
@@ -1261,12 +1286,119 @@ pub(crate) fn generated_form_text(cfg: &Configuration, name: &str) -> Option<Str
     super::generated::form_xml(&g).ok()
 }
 
-pub(crate) fn form_xml_text(cfg: &Configuration, id: brace::Guid) -> Option<String> {
-    if let Some(g) = super::generated::of_pseudo(cfg, id) {
-        return super::generated::form_xml(&g).ok();
+struct CachedEntry<V> {
+    owner: Weak<dyn md_model::CodecState>,
+    value: V,
+}
+
+const FORM_CACHE_CAP: usize = 512;
+
+type CacheMap<K, V> = HashMap<(usize, K), CachedEntry<V>>;
+
+pub(crate) struct ConfigCache<K, V> {
+    map: OnceLock<RwLock<CacheMap<K, V>>>,
+}
+
+impl<K: Eq + std::hash::Hash, V: Clone> ConfigCache<K, V> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            map: OnceLock::new(),
+        }
     }
-    if let Some((text, _, _)) = mdconf::forms::form_xml(cfg, id) {
-        return Some(text.trim_start_matches('\u{feff}').to_string());
+
+    pub(crate) fn get_or_insert_with(
+        &self,
+        cfg: &Configuration,
+        key: K,
+        compute: impl FnOnce() -> V,
+    ) -> V {
+        let Some(root_info) = cfg.root_info.as_ref() else {
+            return compute();
+        };
+        let owner_key = Arc::as_ptr(root_info) as *const () as usize;
+        let owner_weak = Arc::downgrade(root_info);
+        let full_key = (owner_key, key);
+        let map = self.map.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(guard) = map.read()
+            && let Some(entry) = guard.get(&full_key)
+            && Weak::ptr_eq(&entry.owner, &owner_weak)
+            && entry.owner.strong_count() > 0
+        {
+            return entry.value.clone();
+        }
+        let value = compute();
+        if let Ok(mut guard) = map.write() {
+            if guard.len() >= FORM_CACHE_CAP {
+                guard.retain(|_, v| v.owner.strong_count() > 0);
+                if guard.len() >= FORM_CACHE_CAP {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                full_key,
+                CachedEntry {
+                    owner: owner_weak,
+                    value: value.clone(),
+                },
+            );
+        }
+        value
+    }
+
+    pub(crate) fn get_or_try_insert_with<E>(
+        &self,
+        cfg: &Configuration,
+        key: K,
+        compute: impl FnOnce() -> Result<V, E>,
+    ) -> Result<V, E> {
+        let Some(root_info) = cfg.root_info.as_ref() else {
+            return compute();
+        };
+        let owner_key = Arc::as_ptr(root_info) as *const () as usize;
+        let owner_weak = Arc::downgrade(root_info);
+        let full_key = (owner_key, key);
+        let map = self.map.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(guard) = map.read()
+            && let Some(entry) = guard.get(&full_key)
+            && Weak::ptr_eq(&entry.owner, &owner_weak)
+            && entry.owner.strong_count() > 0
+        {
+            return Ok(entry.value.clone());
+        }
+        let value = compute()?;
+        if let Ok(mut guard) = map.write() {
+            if guard.len() >= FORM_CACHE_CAP {
+                guard.retain(|_, v| v.owner.strong_count() > 0);
+                if guard.len() >= FORM_CACHE_CAP {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                full_key,
+                CachedEntry {
+                    owner: owner_weak,
+                    value: value.clone(),
+                },
+            );
+        }
+        Ok(value)
+    }
+}
+
+pub(crate) fn mdconf_form_xml_cached(cfg: &Configuration, id: brace::Guid) -> Option<Arc<str>> {
+    static CACHE: ConfigCache<brace::Guid, Option<Arc<str>>> = ConfigCache::new();
+    CACHE.get_or_insert_with(cfg, id, || {
+        mdconf::forms::form_xml(cfg, id)
+            .map(|(text, _, _)| Arc::from(text.trim_start_matches('\u{feff}')))
+    })
+}
+
+pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<str>> {
+    if let Some(g) = super::generated::of_pseudo(cfg, id) {
+        return super::generated::form_xml(&g).ok().map(Arc::from);
+    }
+    if let Some(text) = mdconf_form_xml_cached(cfg, id) {
+        return Some(text);
     }
     if let Some(o) = cfg
         .objects
@@ -1279,7 +1411,7 @@ pub(crate) fn form_xml_text(cfg: &Configuration, id: brace::Guid) -> Option<Stri
             .join("Form.xml");
         let file = cfg.xml_origin.as_ref()?.get(&path)?;
         let text = std::str::from_utf8(file.bytes()).ok()?;
-        return Some(text.trim_start_matches('\u{feff}').to_string());
+        return Some(Arc::from(text.trim_start_matches('\u{feff}')));
     }
     let name = cfg.index.names.get(&id)?;
     let mut parts = name.split('.');
@@ -1296,7 +1428,11 @@ pub(crate) fn form_xml_text(cfg: &Configuration, id: brace::Guid) -> Option<Stri
         .join("Form.xml");
     let file = cfg.xml_origin.as_ref()?.get(&path)?;
     let text = std::str::from_utf8(file.bytes()).ok()?;
-    Some(text.trim_start_matches('\u{feff}').to_string())
+    Some(Arc::from(text.trim_start_matches('\u{feff}')))
+}
+
+pub(crate) fn form_xml_text(cfg: &Configuration, id: brace::Guid) -> Option<String> {
+    form_xml_arc(cfg, id).map(|s| s.to_string())
 }
 
 fn collection(out: &mut String, c: &Collection) {
