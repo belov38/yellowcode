@@ -88,7 +88,7 @@ fn type_elem(tag: &str, t: &TypeDescription, property_element_depth: usize) -> O
     for r in t.types.iter().filter(|r| !r.set) {
         e = e.child(type_member_elem("v8:Type", &r.name, member_depth, false)?);
     }
-    for r in t.types.iter().filter(|r| r.set) {
+    for r in super::type_set_order::type_sets_in_xml_order(&t.types) {
         e = e.child(type_member_elem(
             "v8:TypeSet",
             &r.name,

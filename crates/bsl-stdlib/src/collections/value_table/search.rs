@@ -198,11 +198,43 @@ impl TableState {
         let column = self.total_column(ex, &key, live)?;
         self.check_revision(rev, schema)?;
         ex.charge(self.len() as u64)?;
+        let types: Vec<bsl_vm::TypeId> = column
+            .value_type()
+            .as_object()
+            .and_then(|o| {
+                o.as_any()
+                    .downcast_ref::<crate::typedesc::TypeDescription>()
+            })
+            .map(|td| td.types().to_vec())
+            .unwrap_or_default();
+        let numbers_only = types.is_empty() || types.contains(&bsl_vm::TypeId::NUMBER);
+        if !numbers_only && types.len() > 1 && self.len() > 0 {
+            return Ok(Value::Undefined);
+        }
         let mut sum = Number::from_i64(0);
         for row in self.rows.borrow().iter() {
             let cells = row.cells.borrow();
             ex.charge(cells.0.len() as u64)?;
-            if let Some((_, Value::Number(n))) = cells.0.iter().find(|(id, _)| *id == column.id) {
+            let converted;
+            let cell = cells
+                .0
+                .iter()
+                .find(|(id, _)| *id == column.id)
+                .map(|(_, v)| v);
+            let cell = match cell {
+                Some(Value::Number(n)) => Some(n),
+                Some(v @ (Value::String(_) | Value::Bool(_))) if !numbers_only => {
+                    if let Value::String(s) = v {
+                        let bytes =
+                            super::super::value_list::text_conversion_bytes(ex, s, 1, true)?;
+                        ex.reserve(live.saturating_add(bytes))?;
+                    }
+                    converted = crate::bind::to_number(ex, v).ok();
+                    converted.as_ref()
+                }
+                _ => None,
+            };
+            if let Some(n) = cell {
                 let limbs = sum
                     .size_hint_limbs()
                     .saturating_add(n.size_hint_limbs())

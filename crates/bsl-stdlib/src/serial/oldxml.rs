@@ -369,7 +369,7 @@ fn write_xml(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
                 "имя, пространство имён или явное назначение типа",
             ));
         }
-        if st.lookup_uri("").is_some_and(|uri| !uri.is_empty()) {
+        if st.lookup_uri("").is_some_and(|uri| !uri.is_empty()) || st.namespace_pending() {
             return Err(body_refused("пространство имён по умолчанию у записи"));
         }
         let mut texts = Vec::new();

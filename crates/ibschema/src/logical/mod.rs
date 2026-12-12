@@ -40,6 +40,7 @@ pub struct Table {
     pub tail_s: String,
     pub tail_n1: i64,
     pub tail_n2: i64,
+    pub named_tail: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +104,7 @@ pub struct Index {
     pub flag2: bool,
     pub n3: i64,
     pub list: Vec<i64>,
+    pub included: Vec<String>,
     pub n4: i64,
     pub n5: i64,
 }
@@ -208,6 +210,7 @@ impl Table {
             tail_s: String::new(),
             tail_n1: 0,
             tail_n2: 0,
+            named_tail: None,
         }
     }
 
@@ -240,6 +243,7 @@ impl Index {
             list: vec![0],
             n4: 0,
             n5: 0,
+            included: Vec::new(),
         }
     }
 }

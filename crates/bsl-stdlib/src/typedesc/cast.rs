@@ -36,7 +36,7 @@ pub fn cast_value(ex: &mut Execution, td: &TypeDescription, v: Value) -> Result<
                 return Ok(Value::Number(n));
             }
             ex.reserve(n.size_hint_limbs().saturating_mul(32).saturating_add(256))?;
-            let digits = q.digits.min(32);
+            let digits = q.digits.min(64);
             let fraction = q.fraction.min(digits);
             let mut n = n.round(i64::from(fraction), RoundMode::HalfAwayFromZero);
             let whole = digits - fraction;
@@ -142,9 +142,11 @@ fn convert(ex: &mut Execution, t: TypeId, v: &Value) -> Result<Option<Value>, Ex
                 _ => None,
             }
         }
-        (TypeId::DATE, Value::String(s)) => bsl_intl::calendar::date_from_digits(s.units())
-            .ok()
-            .map(Value::Date),
+        (TypeId::DATE, Value::String(s)) => {
+            bsl_intl::calendar::date_from_digits(bsl_lib::trim::trim(s.units()))
+                .ok()
+                .map(Value::Date)
+        }
         _ => None,
     })
 }

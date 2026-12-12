@@ -1978,6 +1978,80 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             .ok_or_else(|| SessionError::Protocol("logForm/id: no id of a form".into()))
     }
 
+    pub fn types_availability(&mut self, type_id: &str) -> Result<bool, SessionError> {
+        let body = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+             xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+             xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+             <type>{}</type></request>",
+            crate::xml::escape_text(type_id)
+        );
+        let h = self.headers("application/xml", true, true);
+        let req = crate::body::zstd_compress(body.as_bytes());
+        let resp = self.step(
+            "logForm/queryTypesAvailability",
+            "POST",
+            "/e1cib/logForm?cmd=queryTypesAvailability",
+            &h,
+            &req,
+            &[200],
+        )?;
+        let answer = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&answer);
+        let doc = roxmltree::Document::parse(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| SessionError::Protocol(format!("queryTypesAvailability: {e}")))?;
+        doc.descendants()
+            .find(|n| n.tag_name().name() == "avail")
+            .and_then(|n| n.text())
+            .map(|t| t.trim() == "true")
+            .ok_or_else(|| SessionError::Protocol("queryTypesAvailability: no avail".into()))
+    }
+
+    pub fn load_table_marks_appearances(&mut self) -> Result<(), SessionError> {
+        let body = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+             xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+             <shapesFixedColorsKey>Общее/ФиксированныеЦветаТаблицы/Фигуры</shapesFixedColorsKey>\
+             <iconsFixedColorsKey>Общее/ФиксированныеЦветаТаблицы/Значки</iconsFixedColorsKey>\
+             <shapesFixedColorsUserKey>Общее/ФиксированныеЦветаТаблицы/Фигуры</shapesFixedColorsUserKey>\
+             <iconsFixedColorsUserKey>Общее/ФиксированныеЦветаТаблицы/Значки</iconsFixedColorsUserKey>\
+             <shapesKey>Общее/ЦветаТаблицы/Фигуры</shapesKey><iconsKey>Общее/ЦветаТаблицы/Значки</iconsKey></request>";
+        let h = self.headers("application/xml", true, true);
+        let req = crate::body::zstd_compress(body.as_bytes());
+        self.step(
+            "table/loadTableMarksAppearances",
+            "POST",
+            "/e1cib/table?cmd=loadTableMarksAppearances",
+            &h,
+            &req,
+            &[200],
+        )?;
+        Ok(())
+    }
+
+    pub fn new_object_form(&mut self, local: &str) -> Result<String, SessionError> {
+        let Some(name) = local.strip_prefix("DocumentRef.") else {
+            return Err(crate::FormError::Refused(format!(
+                "the creation of a new object of the type {local} from a journal (not observed)"
+            ))
+            .into());
+        };
+        let types = self.session_types("the type of the new object")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == crate::metadata::MdKind::Document && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        if !self.types_availability(&type_id)? {
+            return Err(crate::FormError::Refused(format!(
+                "the user may not create an object of the type {local}"
+            ))
+            .into());
+        }
+        self.form_of_type(&type_id, 0)
+    }
+
     pub fn command_handler(&mut self, id: &str) -> Result<CommandHandler, SessionError> {
         let conf = self.config_version()?;
         let sysver = self.version.clone();

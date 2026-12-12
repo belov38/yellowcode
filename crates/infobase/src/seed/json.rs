@@ -320,6 +320,7 @@ impl JLTable {
                     list: i.rest.1.clone(),
                     n4: i.rest.2,
                     n5: i.rest.3,
+                    included: Vec::new(),
                 })
                 .collect(),
             one: self.one,
@@ -328,6 +329,7 @@ impl JLTable {
             tail_s: self.tail.0.clone(),
             tail_n1: self.tail.1,
             tail_n2: self.tail.2,
+            named_tail: None,
         })
     }
 }

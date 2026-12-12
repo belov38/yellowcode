@@ -310,7 +310,7 @@ fn link(info: &bsl_vm::ErrorInfo) -> String {
     if info.module_name.is_empty() && info.line == 0 {
         info.description.to_string_lossy()
     } else {
-        info.description_text(platform_catalog::messages::Lang::Ru)
+        info.link_text(platform_catalog::messages::Lang::Ru)
     }
 }
 

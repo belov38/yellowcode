@@ -1,6 +1,7 @@
 mod dom;
 mod fi_codec;
 mod html;
+mod read_settings;
 mod reader;
 mod schema;
 mod writer;
@@ -29,6 +30,10 @@ pub(crate) struct Types {
     pub fi_reader: TypeIdx,
     pub node_type: TypeIdx,
     pub assignment: TypeIdx,
+    pub ns_context: TypeIdx,
+    pub reader_settings: TypeIdx,
+    pub space: TypeIdx,
+    pub validation: TypeIdx,
 }
 
 #[allow(
@@ -47,6 +52,10 @@ pub(crate) fn types() -> &'static Types {
             fi_reader: t("FastInfosetReader"),
             node_type: t("XMLNodeType"),
             assignment: t("XMLTypeAssignment"),
+            ns_context: t("XMLNamespaceContext"),
+            reader_settings: t("XMLReaderSettings"),
+            space: t("XMLSpace"),
+            validation: t("XMLValidationType"),
         }
     })
 }
@@ -155,8 +164,126 @@ pub(crate) fn split_qname(s: &str) -> Option<(&str, &str)> {
 pub(crate) fn register(reg: &mut Registry) {
     writer::register(reg);
     reader::register(reg);
+    reg.type_impl(
+        types().reader_settings,
+        bsl_vm::TypeImpl {
+            ctor: Some(std::sync::Arc::new(read_settings::ctor)),
+        },
+    );
     dom::register(reg);
     html::register(reg);
     schema::register(reg);
     xslt::register(reg);
+}
+
+#[derive(Default)]
+pub(crate) struct NsContext {
+    depth: u64,
+    bindings: Vec<(String, String)>,
+}
+
+impl NsContext {
+    pub(crate) fn of<'a>(
+        ex: &mut Execution,
+        depth: u64,
+        decls: impl DoubleEndedIterator<Item = (&'a str, &'a str)>,
+    ) -> bsl_vm::CallResult<NsContext> {
+        let mut bindings: Vec<(String, String)> = Vec::new();
+        let mut bytes = 0u64;
+        for (p, u) in decls.rev() {
+            ex.charge(1 + bindings.len() as u64)?;
+            if !bindings.iter().any(|(q, _)| q == p) {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<(String, String)>() as u64)
+                    .saturating_add(p.len() as u64)
+                    .saturating_add(u.len() as u64);
+                ex.reserve(bytes.saturating_mul(2))?;
+                bindings.push((p.to_string(), u.to_string()));
+            }
+        }
+        Ok(NsContext { depth, bindings })
+    }
+
+    pub(crate) fn into_value(self) -> bsl_vm::Value {
+        bsl_vm::Value::Object(std::rc::Rc::new(self))
+    }
+
+    fn uri(&self, prefix: &str) -> Option<&str> {
+        self.bindings
+            .iter()
+            .find(|(p, _)| p == prefix)
+            .map(|(_, u)| u.as_str())
+            .filter(|u| !u.is_empty())
+    }
+}
+
+impl bsl_vm::HostObject for NsContext {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        bsl_vm::TypeId::of_catalog(types().ns_context)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn presentation(&self, ex: &mut Execution) -> bsl_vm::CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(crate::collections::type_name(ex, types().ns_context)))
+    }
+
+    fn get(&self, _ex: &mut Execution, m: bsl_vm::MemberId) -> bsl_vm::CallResult<bsl_vm::Value> {
+        let t = types().ns_context;
+        match crate::collections::property_name(t, m) {
+            Some("Depth") => Ok(bsl_vm::Value::Number(bsl_prim::Number::from_i64(
+                i64::try_from(self.depth).unwrap_or(i64::MAX),
+            ))),
+            Some("DefaultNamespace") => Ok(bsl_vm::Value::from(self.uri("").unwrap_or_default())),
+            _ => Err(crate::collections::not_implemented(t, m).into()),
+        }
+    }
+
+    fn set(
+        &self,
+        _ex: &mut Execution,
+        m: bsl_vm::MemberId,
+        _v: bsl_vm::Value,
+    ) -> bsl_vm::CallResult<()> {
+        Err(crate::collections::not_implemented(types().ns_context, m).into())
+    }
+
+    fn call(
+        &self,
+        ex: &mut Execution,
+        m: bsl_vm::MemberId,
+        args: &mut [bsl_vm::Arg],
+    ) -> bsl_vm::CallResult<bsl_vm::Value> {
+        let t = types().ns_context;
+        let s = |v: &str| bsl_vm::Value::from(v);
+        match crate::collections::method_name(t, m) {
+            Some("LookupNamespaceURI") => {
+                let prefix = crate::bind::arg_str(ex, args.first())?.to_string_lossy();
+                Ok(self.uri(&prefix).map_or(bsl_vm::Value::Undefined, s))
+            }
+            Some("NamespaceURIs") => {
+                let mut uris: Vec<&str> = Vec::new();
+                for (_, u) in &self.bindings {
+                    if !u.is_empty() && !uris.contains(&u.as_str()) {
+                        uris.push(u);
+                    }
+                }
+                Ok(crate::collections::new_array(
+                    uris.into_iter().map(s).collect(),
+                ))
+            }
+            Some("NamespaceMappings") => {
+                let pairs = self
+                    .bindings
+                    .iter()
+                    .rev()
+                    .map(|(p, u)| (s(p), s(u)))
+                    .collect();
+                Ok(crate::collections::new_map_of(ex, pairs))
+            }
+            _ => Err(crate::collections::not_implemented(t, m).into()),
+        }
+    }
 }

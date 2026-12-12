@@ -1107,6 +1107,7 @@ pub(crate) fn list_form_bar(
             MdKind::InformationRegister
                 | MdKind::AccumulationRegister
                 | MdKind::Document
+                | MdKind::DocumentJournal
                 | MdKind::FilterCriterion
         )
     {
@@ -1448,6 +1449,7 @@ pub(crate) struct TableItems {
     pub bar: Vec<AutoItem>,
     pub search_control: Vec<AutoItem>,
     pub no_std_bar: bool,
+    pub excluded: Vec<&'static str>,
 }
 
 impl TableItems {
@@ -1548,10 +1550,11 @@ fn list_table_bar(
     id: i32,
     choice: bool,
     excluded: &[String],
+    keep: bool,
 ) -> Option<Vec<AutoItem>> {
     let b = |suffix: &str, command: &str| -> Option<AutoItem> {
         if excluded.iter().any(|e| e == command) {
-            return None;
+            return keep.then(|| AutoItem::hidden(format!("{name}{suffix}")));
         }
         let uuid = LIST_COMMANDS
             .iter()
@@ -1622,7 +1625,10 @@ fn list_table_bar(
             if register { "DeleteRecord" } else { "Delete" },
         ));
     }
-    out.push(b("Обновить", "Refresh"));
+    let refresh = b("Обновить", "Refresh");
+    if !(keep && refresh.as_ref().is_some_and(|a| a.hidden)) {
+        out.push(refresh);
+    }
     out.push(Some(AutoItem::hidden(format!("{name}ОбновитьСкрытая"))));
     if catalog && hierarchical {
         out.push(g(
@@ -1719,10 +1725,11 @@ fn list_table_items(
     bar_fill: bool,
     search_first: bool,
     folders: bool,
+    keep: bool,
 ) -> TableItems {
     let b = |suffix: &str, command: &str, search: bool| -> Option<AutoItem> {
         if excluded.iter().any(|e| e == command) {
-            return None;
+            return keep.then(|| AutoItem::hidden(format!("{name}{suffix}")));
         }
         let uuid = LIST_COMMANDS
             .iter()
@@ -1753,12 +1760,10 @@ fn list_table_items(
     if !accum && !criterion {
         if journal && refs(o, "RegisteredDocuments").len() > 1 {
             if !excluded.iter().any(|e| e == "Create") {
-                menu.push(Some(journal_create_popup(
-                    cfg,
-                    o,
-                    &format!("{name}КонтекстноеМеню"),
-                    id,
-                )));
+                menu.push(Some(AutoItem {
+                    degeneratable: true,
+                    ..journal_create_popup(cfg, o, &format!("{name}КонтекстноеМеню"), id)
+                }));
             }
         } else if folders {
             menu.push(Some(AutoItem::hidden(format!(
@@ -1881,7 +1886,7 @@ fn list_table_items(
     ];
     let mut search: Vec<AutoItem> = search.into_iter().flatten().collect();
     let mut bar = if bar_fill {
-        list_table_bar(cfg, o, name, id, choice, excluded)
+        list_table_bar(cfg, o, name, id, choice, excluded, keep)
     } else {
         None
     };
@@ -1893,6 +1898,7 @@ fn list_table_items(
         }
     }
     TableItems {
+        excluded: Vec::new(),
         context_menu: menu.into_iter().flatten().collect(),
         no_std_bar: bar.is_none(),
         bar: bar.unwrap_or_default(),
@@ -1914,6 +1920,8 @@ pub(crate) struct TableShape {
     pub choice: bool,
     pub folders: bool,
     pub search_first: bool,
+    pub platform: bool,
+    pub platform_read_only: bool,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -1938,6 +1946,75 @@ const TABLE_COMMANDS: &[(&str, &str)] = &[
     ("ClearMarks", "daf40cdf-c477-48c5-9627-57d5450e1f3d"),
     ("OutputList", "49602716-fea6-497f-8047-726404038857"),
 ];
+
+pub(crate) fn read_only_list_commands() -> Vec<&'static str> {
+    let mut ids: Vec<&str> = TABLE_COMMANDS
+        .iter()
+        .filter(|(c, _)| {
+            matches!(
+                *c,
+                "Add"
+                    | "Copy"
+                    | "Change"
+                    | "Delete"
+                    | "EndEdit"
+                    | "CheckAll"
+                    | "UncheckAll"
+                    | "MoveUp"
+                    | "MoveDown"
+                    | "Pickup"
+                    | "CopyToClipboard"
+                    | "SortListAsc"
+                    | "SortListDesc"
+            )
+        })
+        .map(|(_, u)| *u)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn read_only_list_items(
+    name: &str,
+    b: Button,
+    g: Group,
+    search: impl Fn(&str, bool, &'static str) -> Vec<Option<AutoItem>>,
+    compact: impl Fn(Option<AutoItem>) -> Option<AutoItem>,
+) -> TableItems {
+    let hidden = |suffix: &str| Some(AutoItem::hidden(format!("{name}{suffix}")));
+    let mut menu = search("", true, "Найти...");
+    menu.push(compact(g(
+        "КонтекстноеМенюПереместить",
+        "Переместить",
+        Vec::new(),
+    )));
+    menu.push(hidden("КонтекстноеМенюПодбор"));
+    menu.push(g(
+        "КонтекстноеМенюКопированиеИВыделение",
+        "Копирование и выделение",
+        vec![
+            hidden("КонтекстноеМенюКопироватьВБуферОбмена"),
+            b(
+                "КонтекстноеМенюНайтиВезде",
+                "Искать везде",
+                "SearchEverywhere",
+            ),
+        ],
+    ));
+    menu.push(hidden("КонтекстноеМенюСкрытая1"));
+    menu.push(hidden("КонтекстноеМенюСкрытая2"));
+    let mut bar = search("1", true, "Найти...");
+    bar.push(compact(g("Переместить", "Переместить", Vec::new())));
+    bar.push(g("Сортировка", "Сортировка", vec![hidden("ВывестиСписок")]));
+    let mut control = search("2", false, "");
+    control.insert(2, hidden("ПоискСкрытая3"));
+    TableItems {
+        context_menu: menu.into_iter().flatten().collect(),
+        bar: bar.into_iter().flatten().collect(),
+        search_control: control.into_iter().flatten().collect(),
+        ..TableItems::default()
+    }
+}
 
 type Button<'a> = &'a dyn Fn(&str, &str, &str) -> Option<AutoItem>;
 type Group<'a> = &'a dyn Fn(&str, &str, Vec<Option<AutoItem>>) -> Option<AutoItem>;
@@ -2032,6 +2109,35 @@ fn record_set_items(
 }
 
 pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
+    let mut items = table_items_of(cfg, name, id, s);
+    let commands: &[(&str, &str)] = if matches!(s.data, TableData::DynamicList { .. }) {
+        LIST_COMMANDS
+    } else {
+        TABLE_COMMANDS
+    };
+    let mut excluded: Vec<&'static str> = s
+        .excluded
+        .iter()
+        .filter_map(|e| {
+            commands
+                .iter()
+                .chain(
+                    [(
+                        "ShowRowRearrangement",
+                        "8af6ebff-cd02-4bfe-a984-44a292623708",
+                    )]
+                    .iter(),
+                )
+                .find(|(c, _)| c == e)
+                .map(|(_, u)| *u)
+        })
+        .collect();
+    excluded.sort_unstable();
+    items.excluded = excluded;
+    items
+}
+
+fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
     if let TableData::DynamicList { object, main } = s.data
         && let Some(o) = cfg.objects.get(object)
     {
@@ -2046,6 +2152,7 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
             s.bar,
             s.search_first,
             s.folders,
+            s.platform,
         );
         if !s.menu {
             items.context_menu.clear();
@@ -2054,7 +2161,9 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
     }
     let b = |suffix: &str, title: &str, command: &str| -> Option<AutoItem> {
         if s.excluded.iter().any(|e| e == command) {
-            return None;
+            return s
+                .platform
+                .then(|| AutoItem::hidden(format!("{name}{suffix}")));
         }
         let uuid = TABLE_COMMANDS
             .iter()
@@ -2145,12 +2254,15 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
     if s.data == TableData::RecordSet {
         return record_set_items(s, &b, &g, moves("КонтекстноеМеню"), copying);
     }
+    if s.platform_read_only && s.data == TableData::ValueList && !s.change_row_set {
+        return read_only_list_items(name, &b, &g, search, compact);
+    }
     let mut menu: Vec<Option<AutoItem>> = Vec::new();
     if s.change_row_set {
         menu.push(b("КонтекстноеМенюДобавить", "Добавить", "Add"));
         menu.push(b("КонтекстноеМенюСкопировать", "Скопировать", "Copy"));
     }
-    if !section {
+    if !section && !(s.platform && !s.change_row_set) {
         menu.push(b("КонтекстноеМенюИзменить", "Изменить", "Change"));
     }
     if s.change_row_set {
@@ -2184,7 +2296,9 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
         "Переместить",
         moves("КонтекстноеМеню"),
     )));
-    if !s.change_row_set && matches!(s.data, TableData::ValueList | TableData::Section) {
+    if (!s.change_row_set || s.platform && s.data == TableData::ValueList)
+        && matches!(s.data, TableData::ValueList | TableData::Section)
+    {
         menu.push(b("КонтекстноеМенюПодбор", "Подбор", "Pickup"));
     }
     menu.push(copying);
@@ -2238,6 +2352,136 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
                     b("ВывестиСписок", "Вывести список...", "OutputList"),
                 ],
             ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+    }
+    let bar_filled = s.bar && s.platform && !section && s.data == TableData::ValueList;
+    let bar_n = if s.menu { "1" } else { "" };
+    if bar_filled {
+        let submenu = |a: Option<AutoItem>| {
+            a.map(|a| AutoItem {
+                location: Some("InAdditionalSubmenu"),
+                ..a
+            })
+        };
+        out.bar = [
+            b("Добавить", "Добавить", "Add"),
+            b("Скопировать", "Скопировать", "Copy"),
+            b("Изменить", "Изменить", "Change"),
+            b("Удалить", "Удалить", "Delete"),
+            b(
+                "ЗакончитьРедактирование",
+                "Закончить редактирование",
+                "EndEdit",
+            ),
+            submenu(b(
+                &format!("ПоискПоТекущемуЗначению{bar_n}"),
+                "Найти по текущему значению",
+                "FindByCurrentValue",
+            )),
+            submenu(b(&format!("Найти{bar_n}"), "Найти...", "Find")),
+            submenu(b(
+                &format!("ОтменитьПоиск{bar_n}"),
+                "Отменить поиск",
+                "CancelSearch",
+            )),
+            Some(AutoItem::hidden(format!("{name}ПоискСкрытая"))),
+            compact(g("Переместить", "Переместить", moves(""))),
+            g(
+                "Сортировка",
+                "Сортировка",
+                vec![
+                    b(
+                        "СортироватьСписокПоВозрастанию",
+                        "Сортировать по возрастанию",
+                        "SortListAsc",
+                    ),
+                    b(
+                        "СортироватьСписокПоУбыванию",
+                        "Сортировать по убыванию",
+                        "SortListDesc",
+                    ),
+                    Some(AutoItem::hidden(format!("{name}СортировкаСкрытая"))),
+                ],
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+    }
+    if s.platform && s.bar && !section && !bar_filled {
+        let n = if s.menu { "1" } else { "" };
+        let in_submenu = |a: Option<AutoItem>| {
+            a.map(|a| AutoItem {
+                location: Some("InAdditionalSubmenu"),
+                ..a
+            })
+        };
+        out.bar = [
+            b(&format!("Добавить{n}"), "Добавить", "Add"),
+            b(&format!("Скопировать{n}"), "Скопировать", "Copy"),
+            b(&format!("Изменить{n}"), "Изменить", "Change"),
+            b(&format!("Удалить{n}"), "Удалить", "Delete"),
+            b(
+                &format!("ЗакончитьРедактирование{n}"),
+                "Закончить редактирование",
+                "EndEdit",
+            ),
+            in_submenu(b(
+                &format!("ПоискПоТекущемуЗначению{n}"),
+                "Найти по текущему значению",
+                "FindByCurrentValue",
+            )),
+            in_submenu(b(&format!("Найти{n}"), "Найти...", "Find")),
+            in_submenu(b(
+                &format!("ОтменитьПоиск{n}"),
+                "Отменить поиск",
+                "CancelSearch",
+            )),
+            Some(AutoItem::hidden(format!("{name}НайтиВезде{n}"))),
+            compact(g("Переместить", "Переместить", moves(""))),
+            g(
+                "Сортировка",
+                "Сортировка",
+                vec![
+                    b(
+                        "СортироватьСписокПоВозрастанию",
+                        "Сортировать по возрастанию",
+                        "SortListAsc",
+                    ),
+                    b(
+                        "СортироватьСписокПоУбыванию",
+                        "Сортировать по убыванию",
+                        "SortListDesc",
+                    ),
+                    b("ВывестиСписок", "Вывести список...", "OutputList"),
+                ],
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+    }
+    if s.platform && !section {
+        let placed = |a: Option<AutoItem>| a.map(|a| AutoItem { search: true, ..a });
+        let filled = [s.menu, s.bar].iter().filter(|f| **f).count();
+        let n = if filled == 0 {
+            String::new()
+        } else {
+            filled.to_string()
+        };
+        let everywhere = Some(AutoItem::hidden(format!("{name}НайтиВезде{n}")));
+        out.search_control = [
+            placed(b(
+                &format!("ПоискПоТекущемуЗначению{n}"),
+                "",
+                "FindByCurrentValue",
+            )),
+            placed(b(&format!("Найти{n}"), "", "Find")),
+            everywhere,
+            placed(b(&format!("ОтменитьПоиск{n}"), "", "CancelSearch")),
         ]
         .into_iter()
         .flatten()

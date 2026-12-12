@@ -34,8 +34,13 @@ pub(crate) fn register_language(reg: &mut Registry) {
         "ErrorDescription",
         Arc::new(|ex, _| {
             let lang = ex.lang();
-            let text = ex.current_error().map(|e| e.description_text(lang));
-            Ok(Value::String(Str::from(text.unwrap_or_default())))
+            let Some(e) = ex.current_error() else {
+                return Ok(Value::String(Str::new()));
+            };
+            let bound = e.description_text_bound();
+            ex.reserve(bound.saturating_mul(2))?;
+            ex.charge(bound / 64 + 1)?;
+            Ok(Value::String(Str::from(e.description_text(lang))))
         }),
     );
     reg.global_fn(
@@ -55,7 +60,10 @@ pub(crate) fn register_language(reg: &mut Registry) {
         "DetailErrorDescription",
         Arc::new(|ex, args| {
             let info = info_arg(ex, args)?;
-            let text = info.detailed(ex.env().compat(), ex.lang());
+            let mut text = info.detailed(ex.env().compat(), ex.lang());
+            if text.is_empty() {
+                text = crate::error::catalog_text(UNEXPECTED, &[], "", ex.lang());
+            }
             Ok(Value::String(Str::from(text)))
         }),
     );

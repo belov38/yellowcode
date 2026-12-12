@@ -309,11 +309,11 @@ fn search_control_title(cx: &Cx<'_>, it: &FormItem) -> String {
 }
 
 fn search_string_seen(cx: &Cx<'_>, it: &FormItem) -> bool {
-    let movements = table_of(cx, it)
-        .and_then(|(_, t)| t)
+    let table = table_of(cx, it).and_then(|(_, t)| t);
+    let movements = table
         .and_then(|t| t.props.data_path.as_deref())
         .is_some_and(|p| p.split('.').nth(1) == Some("RegisterRecords"));
-    !cx.client && !movements
+    !cx.client && !movements && !platform_form(cx)
 }
 
 const LIST_COMMAND_TITLES: &[(&str, &str)] = &[
@@ -1877,6 +1877,7 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         }
         return J::Object(row);
     }
+    let root = tv.row == Some(onec_client::Value::Undefined);
     let mut row = Map::new();
     for o in below {
         let shown = o["t"] == "field" && o["visible"] == json!(true);
@@ -1899,6 +1900,10 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
             .iter()
             .find(|c| crate::names::same(&c.ru, field) || crate::names::same(&c.en, field))
         else {
+            if root {
+                row.insert(title.to_string(), json!(""));
+                continue;
+            }
             return J::Null;
         };
         let Some(text) = cell_text(&cx.presenter, cell) else {
@@ -2203,6 +2208,18 @@ fn shows_button(cx: &Cx<'_>, bar: &FormItem) -> bool {
     onec_client::bar_shows_button(cx.items, bar)
 }
 
+fn platform_usual_group(cx: &Cx<'_>, it: &FormItem) -> bool {
+    it.kind.as_deref() == Some("UsualGroup") && platform_form(cx)
+}
+
+fn platform_form(cx: &Cx<'_>) -> bool {
+    let name = russian_name(cx.view);
+    cx.desc.is_none()
+        && !name.is_empty()
+        && !name.contains('.')
+        && !matches!(name.as_str(), "MessageBox" | "ErrorWindow")
+}
+
 fn generated_group(cx: &Cx<'_>, it: &FormItem) -> bool {
     cx.desc.is_none()
         && !it.created
@@ -2364,7 +2381,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             continue;
         }
         if it.tag == "addition" {
-            let string = kind == "Отображение строки поиска";
+            let string = kind == "Отображение строки поиска" && !platform_form(cx);
             out.push(json!({
                 "d": depth, "t": t, "name": it.name, "kind": kind,
                 "title": it.title.clone().unwrap_or_else(|| it.name.clone()),
@@ -2442,7 +2459,10 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                     it.name.clone()
                 }
                 (_, Some(d)) => default_title(cx.presenter.cfg, d, cx.owner, d_item, &it.name),
-                (_, None) => it.name.clone(),
+                (_, None) => layout
+                    .and_then(|l| l.inv_titles.get(&it.name))
+                    .cloned()
+                    .unwrap_or_else(|| it.name.clone()),
             },
         };
         let mut o = Map::new();
@@ -2495,6 +2515,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                     json!(
                         it.read_only
                             || no_element
+                            || platform_usual_group(cx, it)
                             || hidden
                             || in_hidden
                             || columns_read_only
@@ -2566,6 +2587,11 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
 }
 
 pub(super) fn russian_name(view: &FormView) -> String {
+    if view.form_id.starts_with("urn:form:sys:")
+        && let Some(n) = view.names.first()
+    {
+        return n.clone();
+    }
     view.names
         .iter()
         .find(|n| n.contains(".Форма.") || n.starts_with("ОбщаяФорма."))
@@ -2915,7 +2941,10 @@ fn writes_constants(cfg: &Configuration, name: &str) -> bool {
 }
 
 pub(super) fn writable(cfg: &Configuration, form: &str) -> Result<bool, String> {
-    if form.starts_with("Справочник.") || writes_constants(cfg, form) {
+    if form.starts_with("Справочник.")
+        || writes_constants(cfg, form)
+        || (form.starts_with("РегистрСведений.") && form.ends_with(".ФормаЗаписи"))
+    {
         Ok(false)
     } else if form.starts_with("Документ.") {
         Ok(true)

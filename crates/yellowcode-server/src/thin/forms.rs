@@ -48,6 +48,12 @@ impl FormsWorker {
         Ok(FormsWorker { jobs })
     }
 
+    pub(super) fn set_fover(&self, fover: String) {
+        let _ = self.jobs.send(Box::new(move |forms: &mut FormSession| {
+            forms.set_fover(fover)
+        }));
+    }
+
     pub(super) fn sender(&self) -> Sender<Job> {
         self.jobs.clone()
     }

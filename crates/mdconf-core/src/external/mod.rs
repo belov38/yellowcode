@@ -403,6 +403,14 @@ fn load_module(entries: &Entries<'_>, object: &mut crate::MdObject) -> Result<()
     }
     for form in &mut object.forms {
         let name = format!("{}.0", form.id);
+        if md_xmlout::codec::modules::is_ordinary_form(&form.props) {
+            let raw = entries
+                .raw(&name)?
+                .ok_or_else(|| Error::MissingEntry(name.clone()))?;
+            form.module = ordinary_form_module(&raw, &name)?;
+            object.parts.ordinary_forms.push((form.id, raw.to_vec()));
+            continue;
+        }
         let data = required(entries, &name)?;
         let root = tree(&data, &name)?;
         let module = root
@@ -419,6 +427,30 @@ fn load_module(entries: &Entries<'_>, object: &mut crate::MdObject) -> Result<()
         }
     }
     Ok(())
+}
+#[doc(hidden)]
+pub fn ordinary_form_module(bytes: &[u8], entry: &str) -> Result<Option<crate::Module>> {
+    let container =
+        v8cont::Container::open(bytes).map_err(|_| fail(entry, "ordinary form container"))?;
+    let mut items = Vec::new();
+    for item in container.entries() {
+        let data = container
+            .read_data(item)
+            .map_err(|_| fail(entry, "ordinary form container"))?;
+        items.push((item.name.clone(), data));
+    }
+    let mut names: Vec<&str> = items.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    if names != ["form", "module"] {
+        return Err(fail(entry, "ordinary form container entries"));
+    }
+    if items
+        .iter()
+        .any(|(name, data)| name == "module" && !crate::modules::is_plain_module_text(data))
+    {
+        return Err(fail(entry, "ordinary form module text"));
+    }
+    Ok(crate::modules::ordinary_form_module(&items))
 }
 fn load_help(entries: &Entries<'_>, id: Guid, help: &mut Option<crate::parts::Help>) -> Result<()> {
     let name = format!("{id}.1");

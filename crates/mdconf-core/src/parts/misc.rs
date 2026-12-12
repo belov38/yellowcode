@@ -224,6 +224,36 @@ pub(crate) fn load(cx: &LoadCtx, cfg: &mut Configuration) -> Result<()> {
             None => {}
         }
     }
+    let owners: Vec<(Guid, &str)> = cfg
+        .objects
+        .iter()
+        .filter_map(|o| {
+            Some((
+                o.id,
+                md_xmlout::codec::parts::additional_indexes::entry_suffix(o.kind)?,
+            ))
+        })
+        .collect();
+    for (id, suffix) in owners {
+        let what = ["misc", "additional_indexes"];
+        let Some(node) = fetch_brace(cx, cfg, &format!("{id}.{suffix}"), &what)? else {
+            continue;
+        };
+        let parsed = cfg
+            .objects
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| super::parse_additional_indexes(o, &node));
+        match parsed {
+            Some(Ok(list)) => {
+                if let Some(o) = find_mut(&mut cfg.objects, id) {
+                    o.parts.additional_indexes = Some(list);
+                }
+            }
+            Some(Err(why)) => miss(cfg, &["misc", "additional_indexes", why]),
+            None => {}
+        }
+    }
     for id in ids_of(cfg, MdKind::ExchangePlan) {
         let Some(node) = fetch_brace(cx, cfg, &format!("{id}.1"), &["misc", "content"])? else {
             continue;

@@ -839,19 +839,36 @@ pub fn prepare_with(
         {
             continue;
         }
-        let payload = if form {
-            codecs.form(sub, d, budget, o)?
+        let ordinary = form && md_xmlout::codec::modules::is_ordinary_form(&sub.props);
+        if ordinary {
+            let body = object
+                .parts
+                .ordinary_forms
+                .iter()
+                .find(|(id, _)| *id == sub.id)
+                .map(|(_, body)| body)
+                .ok_or_else(|| bad(&sub.name, "missing ordinary form body"))?;
+            records.bytes(format!("{}.0", sub.id), body)?;
+        }
+        let payload = if ordinary {
+            None
+        } else if form {
+            Some(codecs.form(sub, d, budget, o)?)
         } else {
-            codecs.template(
-                sub.template
-                    .as_ref()
-                    .ok_or_else(|| bad(&sub.name, "missing template content"))?,
-                d,
-                budget,
-                o,
-            )?
+            Some(
+                codecs.template(
+                    sub.template
+                        .as_ref()
+                        .ok_or_else(|| bad(&sub.name, "missing template content"))?,
+                    d,
+                    budget,
+                    o,
+                )?,
+            )
         };
-        records.bytes(format!("{}.0", sub.id), &payload)?;
+        if let Some(payload) = payload {
+            records.bytes(format!("{}.0", sub.id), &payload)?;
+        }
         if form && let Some((_, help)) = object.parts.form_help.iter().find(|(id, _)| *id == sub.id)
         {
             records.bytes(format!("{}.1", sub.id), &codecs.help(help, d, budget, o)?)?;
@@ -1231,6 +1248,40 @@ fn validate(d: &ExternalDocument) -> Result<()> {
             return Err(bad("Help", "unknown form help owner"));
         }
     }
+    for form in &o.forms {
+        let ordinary = md_xmlout::codec::modules::is_ordinary_form(&form.props);
+        let mut bodies = o
+            .parts
+            .ordinary_forms
+            .iter()
+            .filter(|(id, _)| *id == form.id);
+        match (ordinary, bodies.next(), bodies.next()) {
+            (false, None, _) => {}
+            (true, Some((_, body)), None) => {
+                if form.form.is_some() || form.template.is_some() {
+                    return Err(bad(&form.name, "ordinary form with managed content"));
+                }
+                let module = super::ordinary_form_module(body, &form.name)?;
+                if module.as_ref().map(|m| &m.source) != form.module.as_ref().map(|m| &m.source) {
+                    return Err(bad(
+                        &form.name,
+                        "ordinary form module differs from its body",
+                    ));
+                }
+            }
+            _ => {
+                return Err(bad(
+                    &form.name,
+                    "ordinary form body does not match FormType",
+                ));
+            }
+        }
+    }
+    for (id, _) in &o.parts.ordinary_forms {
+        if !o.forms.iter().any(|s| s.id == *id) {
+            return Err(bad("Form.bin", "ordinary form body without its form"));
+        }
+    }
     Ok(())
 }
 pub fn help_node(help: &md_model::parts::Help) -> Result<Node> {
@@ -1361,6 +1412,9 @@ fn estimate(d: &ExternalDocument) -> Result<u64> {
         if let Some(m) = &sub.module {
             n = n.saturating_add(m.source.len() as u64);
         }
+    }
+    for (_, body) in &d.object.parts.ordinary_forms {
+        n = n.saturating_add(body.len() as u64);
     }
     for m in &d.object.modules {
         n = n.saturating_add(m.source.len() as u64);

@@ -26,7 +26,9 @@ pub use cfe::{
     CfeReport, CfeRequest, CfeVersion, ExtensionsReport, ExtensionsRequest, Fail as CfeFail,
     FailKind as CfeFailKind, Listed as ListedExtension,
 };
-pub use client::{Answers, IdleMode, IdleOptions, SelectedRow, Selection, StartMode, Unanswered};
+pub use client::{
+    Answers, ClientMachine, IdleMode, IdleOptions, SelectedRow, Selection, StartMode, Unanswered,
+};
 pub use config_rows::Storage as CfStorage;
 pub use dt::{DtProgress, DtReport, DtRequest, Fail as DtFail, FailKind as DtFailKind};
 pub use eventlog::EventLogRequest;

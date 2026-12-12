@@ -198,6 +198,7 @@ fn codec(name: Option<&str>) -> Codec {
         Some("stdattrs") => Codec::StdAttrs,
         Some("purposes") => Codec::Purposes,
         Some("cacontent") => Codec::CaContent,
+        Some("headers") => Codec::Headers,
         _ => Codec::Unknown,
     }
 }

@@ -359,7 +359,21 @@ impl Loader<'_> {
                             _ => "",
                         }
                     };
-                    if folder.is_empty() {
+                    if let Some(external) = crate::model::ExternalKind::from_name(c.local()) {
+                        let sr = rel
+                            .with_extension("")
+                            .join(external.folder())
+                            .join(format!("{sn}.xml"));
+                        let nested = self.external_object(
+                            external,
+                            &sn,
+                            &sr,
+                            &child_full,
+                            (id, id, name),
+                            depth + 1,
+                        )?;
+                        obj.external.push(nested);
+                    } else if folder.is_empty() {
                         let folder = self
                             .s
                             .folder(c.local())
@@ -410,7 +424,128 @@ impl Loader<'_> {
                 }
             }
         }
+        obj.external.sort_by_key(|e| external_rank(e.kind));
         Ok(Some(obj))
+    }
+    fn external_object(
+        &mut self,
+        kind: crate::model::ExternalKind,
+        name: &str,
+        rel: &Path,
+        full: &str,
+        owner: (Guid, Guid, &str),
+        depth: usize,
+    ) -> Result<ExternalObject> {
+        let (source, parent, qualified) = owner;
+        if depth > self.opts.max_metadata_depth {
+            return Err(err(rel, "metadata depth limit"));
+        }
+        let tag = kind.as_str();
+        let spec = overlay::kind(self.s, tag).ok_or_else(|| err(rel, "missing external table"))?;
+        let bytes = self.read(rel)?;
+        let path = self.real(rel)?;
+        let budget = self.budget.clone();
+        let arena = parse(&bytes, &path, self.opts, &budget, &mut self.text_work)?;
+        let (n, fmt) = description(&arena, tag, &path, &mut self.diag)?;
+        self.version(fmt, &path)?;
+        structure(n, &path)?;
+        check_name(n, name, &path)?;
+        let id = self.ids.identity(n, full, &path)?;
+        self.ix.names.insert(id, full.into());
+        self.ix.external.entry(parent).or_default().push((kind, id));
+        let typename = format!("{qualified}.{name}");
+        let generated_types = self.ids.generated(
+            n,
+            &spec.internal_info,
+            tag,
+            &typename,
+            TypeOwner {
+                object: source,
+                child: None,
+                recalc: None,
+                external: Some(id),
+                category: String::new(),
+            },
+            self.s,
+            &mut self.ix,
+            &mut self.diag,
+            &path,
+        )?;
+        let props = self.properties(n, &spec.props, tag, &format!("{tag}Properties"), &path)?;
+        let (mut synonym, mut comment) = Default::default();
+        objects::headers(&props, &mut synonym, &mut comment);
+        let mut object = ExternalObject {
+            kind,
+            id,
+            name: name.into(),
+            synonym,
+            comment,
+            generated_types,
+            props,
+            children: Vec::new(),
+            nested: Vec::new(),
+            modules: Vec::new(),
+            forms: Vec::new(),
+            templates: Vec::new(),
+        };
+        if let Some(ch) = block(n, MD, "ChildObjects", &path)? {
+            for c in ch.children() {
+                if c.ns() != Some(MD) {
+                    return Err(err(&path, "unknown child namespace"));
+                }
+                if let Some(cs) = spec
+                    .children
+                    .iter()
+                    .find(|(_, cs)| cs.tag == c.local())
+                    .map(|(_, cs)| cs)
+                {
+                    if let Some(child) =
+                        self.child(c, cs, id, &typename, tag, full, &path, depth + 1)?
+                    {
+                        object.children.push(child);
+                    }
+                    continue;
+                }
+                if !spec.subobjects.iter().any(|(t, _)| t == c.local()) {
+                    return Err(err(&path, format!("unknown child {}", c.local())));
+                }
+                let sn = component(&path, leaf(c, &path)?)?;
+                let child_full = self
+                    .ids
+                    .full_name(&[full, ".", c.local(), ".", &sn], &path)?;
+                let folder = match c.local() {
+                    "Form" => "Forms",
+                    "Template" => "Templates",
+                    other => match crate::model::ExternalKind::from_name(other) {
+                        Some(nested) if kind == crate::model::ExternalKind::Cube => nested.folder(),
+                        _ => return Err(err(&path, format!("unknown child {other}"))),
+                    },
+                };
+                let sr = rel
+                    .with_extension("")
+                    .join(folder)
+                    .join(format!("{sn}.xml"));
+                if let Some(nested) = crate::model::ExternalKind::from_name(c.local()) {
+                    let nested = self.external_object(
+                        nested,
+                        &sn,
+                        &sr,
+                        &child_full,
+                        (source, id, &typename),
+                        depth + 1,
+                    )?;
+                    object.nested.push(nested);
+                } else {
+                    let sub = self.subobject(c.local(), &sn, &sr, &child_full, id)?;
+                    if sub.kind == SubKind::Form {
+                        object.forms.push(sub);
+                    } else {
+                        object.templates.push(sub);
+                    }
+                }
+            }
+        }
+        Ok(object)
     }
     fn version(&self, fmt: XmlFormat, path: &Path) -> Result<()> {
         if self.format != Some(fmt) {
@@ -552,3 +687,10 @@ fn check_name(n: N<'_, '_>, name: &str, path: &Path) -> Result<()> {
 
 #[path = "shell_subordinates.rs"]
 mod subordinates;
+fn external_rank(kind: crate::model::ExternalKind) -> u8 {
+    match kind {
+        crate::model::ExternalKind::Table => 0,
+        crate::model::ExternalKind::Cube => 1,
+        crate::model::ExternalKind::DimensionTable => 2,
+    }
+}

@@ -22,6 +22,7 @@ struct Elem {
     scope_mark: usize,
     has_children: bool,
     has_text: bool,
+    tail_inline: bool,
 }
 
 struct Pending {
@@ -40,6 +41,7 @@ pub struct XmlWriter {
     by_prefix: HashMap<String, Vec<String>>,
     by_uri: HashMap<String, Vec<String>>,
     root_closed: bool,
+    indent_attributes: bool,
 }
 
 fn check(s: &str) -> Result<(), XmlWriteError> {
@@ -139,7 +141,16 @@ impl XmlWriter {
             by_prefix: HashMap::new(),
             by_uri: HashMap::new(),
             root_closed: false,
+            indent_attributes: false,
         }
+    }
+
+    pub fn set_newline(&mut self, newline: &str) {
+        self.o.newline = newline.to_string();
+    }
+
+    pub fn set_indent_attributes(&mut self, on: bool) {
+        self.indent_attributes = on;
     }
 
     pub fn set_indent(&mut self, on: bool) {
@@ -220,6 +231,7 @@ impl XmlWriter {
         };
         let qname = match p.ns.as_deref() {
             None => p.local.clone(),
+            Some(uri) if self.resolve("") == Some(uri) => p.local.clone(),
             Some(uri) => match self.find_prefix(uri, true) {
                 Some("") => p.local.clone(),
                 Some(pre) => format!("{pre}:{}", p.local),
@@ -227,11 +239,27 @@ impl XmlWriter {
             },
         };
         let mut tag = format!("<{qname}");
+        let item_break = (self.o.indent && self.indent_attributes).then(|| {
+            let mut b = self.o.newline.clone();
+            for _ in 0..=self.stack.len() {
+                b.push_str(&self.o.indent_chars);
+            }
+            b
+        });
+        let mut items = 0usize;
+        let mut sep = |tag: &mut String| {
+            match &item_break {
+                Some(b) if items > 0 => tag.push_str(b),
+                _ => tag.push(' '),
+            }
+            items += 1;
+        };
         for (pre, uri) in &p.decls {
+            sep(&mut tag);
             if pre.is_empty() {
-                tag.push_str(" xmlns=\"");
+                tag.push_str("xmlns=\"");
             } else {
-                tag.push_str(&format!(" xmlns:{pre}=\""));
+                tag.push_str(&format!("xmlns:{pre}=\""));
             }
             esc(&mut tag, uri, true);
             tag.push('"');
@@ -244,7 +272,8 @@ impl XmlWriter {
                     None => return Err(XmlWriteError::UnboundPrefix),
                 },
             };
-            tag.push_str(&format!(" {name}=\""));
+            sep(&mut tag);
+            tag.push_str(&format!("{name}=\""));
             esc(&mut tag, value, true);
             tag.push('"');
         }
@@ -263,6 +292,7 @@ impl XmlWriter {
         let inline = match self.stack.last_mut() {
             Some(e) => {
                 e.has_children = true;
+                e.tail_inline = false;
                 e.has_text
             }
             None => false,
@@ -275,6 +305,24 @@ impl XmlWriter {
 
     pub fn declaration(&mut self, encoding: Option<&str>) -> Result<(), XmlWriteError> {
         self.declaration_version("1.0", encoding)
+    }
+
+    pub fn declaration_standalone(
+        &mut self,
+        version: &str,
+        encoding: Option<&str>,
+        standalone: bool,
+    ) -> Result<(), XmlWriteError> {
+        self.declaration_version(version, encoding)?;
+        if self.out.ends_with("?>") {
+            self.out.truncate(self.out.len() - 2);
+            self.out.push_str(if standalone {
+                " standalone=\"yes\"?>"
+            } else {
+                " standalone=\"no\"?>"
+            });
+        }
+        Ok(())
     }
 
     pub fn declaration_version(
@@ -304,6 +352,7 @@ impl XmlWriter {
             scope_mark: self.scope_log.len(),
             has_children: false,
             has_text: false,
+            tail_inline: false,
         });
         self.pending = Some(Pending {
             local: local.to_string(),
@@ -378,8 +427,46 @@ impl XmlWriter {
             check(s)?;
             return Ok(());
         }
-        self.content(s)?;
+        check(s)?;
+        if self.stack.is_empty() {
+            self.content(s)?;
+        } else {
+            self.flush(false)?;
+            if let Some(e) = self.stack.last_mut() {
+                e.has_children = true;
+                e.tail_inline = false;
+            }
+        }
         self.out.push_str(s);
+        Ok(())
+    }
+
+    pub fn doctype(
+        &mut self,
+        name: &str,
+        public: &str,
+        system: &str,
+        subset: &str,
+    ) -> Result<(), XmlWriteError> {
+        for s in [name, public, system, subset] {
+            check(s)?;
+        }
+        if !self.stack.is_empty() || self.root_closed {
+            return Err(XmlWriteError::Order);
+        }
+        self.before_child()?;
+        self.out.push_str("<!DOCTYPE ");
+        self.out.push_str(name);
+        if !public.is_empty() {
+            self.out
+                .push_str(&format!(" PUBLIC \"{public}\" \"{system}\""));
+        } else if !system.is_empty() {
+            self.out.push_str(&format!(" SYSTEM \"{system}\""));
+        }
+        if !subset.is_empty() {
+            self.out.push_str(&format!(" [{subset}]"));
+        }
+        self.out.push('>');
         Ok(())
     }
 
@@ -407,9 +494,17 @@ impl XmlWriter {
     }
 
     pub fn cdata(&mut self, s: &str) -> Result<(), XmlWriteError> {
-        self.content(s)?;
+        check(s)?;
+        if self.stack.is_empty() {
+            self.content(s)?;
+        } else {
+            self.before_child()?;
+            if let Some(e) = self.stack.last_mut() {
+                e.tail_inline = true;
+            }
+        }
         self.out.push_str("<![CDATA[");
-        self.out.push_str(&s.replace("]]>", "]]]]><![CDATA[>"));
+        self.out.push_str(&s.replace("]]>", "]]]><![CDATA["));
         self.out.push_str("]]>");
         Ok(())
     }
@@ -422,7 +517,7 @@ impl XmlWriter {
         if self.pending.is_some() {
             self.flush(true)?;
         } else {
-            let inline = e.has_text || !e.has_children;
+            let inline = e.has_text || !e.has_children || e.tail_inline;
             let depth = self.stack.len() - 1;
             if !inline {
                 self.break_line(depth);

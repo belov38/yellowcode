@@ -47,14 +47,30 @@ fn configuration_xml_unscoped(cfg: &Configuration) -> Option<String> {
     }
     w.close("Properties");
     w.open("ChildObjects", &[]);
-    for kind in schema.xdto_props("ConfigurationChildObjects") {
-        for name in by_kind.get(kind.name.as_str()).into_iter().flatten() {
-            w.leaf(&kind.name, Some(name), &[]);
+    for kind in child_kinds(schema) {
+        for name in by_kind.get(kind).into_iter().flatten() {
+            w.leaf(kind, Some(name), &[]);
         }
     }
     w.close("ChildObjects");
     w.close("Configuration");
     Some(document(&w))
+}
+
+pub fn child_kinds(schema: &mdschema::Schema) -> Vec<&str> {
+    let xdto: Vec<&str> = schema
+        .xdto_props("ConfigurationChildObjects")
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    match schema.observed_order("ConfigurationChildObjects") {
+        Some(order)
+            if order.len() == xdto.len() && xdto.iter().all(|k| order.iter().any(|o| o == k)) =>
+        {
+            order.iter().map(String::as_str).collect()
+        }
+        _ => xdto,
+    }
 }
 
 pub fn dump(cfg: &Configuration, sink: &mut DumpSink) -> Result<PartStatus> {

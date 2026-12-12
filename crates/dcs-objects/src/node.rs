@@ -664,6 +664,20 @@ impl HostObject for Node {
                 if let Some(user) = self.child("UserSettings") {
                     apply_user_settings(&copy, &user)?;
                 }
+                if let Some(fixed) = self
+                    .child("FixedSettings")
+                    .and_then(|f| f.child("Filter"))
+                    .and_then(|f| f.child("Items"))
+                    && let Some(dest) = copy.child("Filter").and_then(|f| f.child("Items"))
+                {
+                    for it in fixed.items() {
+                        if let Some(n) = node_of(&it) {
+                            dest.items
+                                .borrow_mut()
+                                .push(Value::Object(n.deep_copy(Some(&dest))));
+                        }
+                    }
+                }
                 Ok(Value::Object(copy))
             }
             "Initialize" => {
@@ -872,6 +886,7 @@ const NAMED_BASE: u32 = 0x4000_0000;
 pub(crate) const VALUE_UNKNOWN: &str = "\u{0}value unknown";
 pub(crate) const INITIAL_VALUE: &str = "\u{0}initial value";
 pub(crate) const NESTED_VALUES: &str = "\u{0}nested parameter values";
+pub(crate) const NESTED_RAW: &str = "\u{0}nested parameter raw values";
 pub(crate) const VALUE_NIL: &str = "\u{0}value nil";
 const WRONG_SOURCE: (&str, &str) = (
     "Неправильные параметры источника доступных настроек",
@@ -1011,7 +1026,10 @@ pub(crate) fn user_setting_sources(settings: &Node) -> Vec<Rc<Node>> {
         "DataCompositionSettingsParameterValue",
         &mut out,
     );
-    top("Filter", "DataCompositionFilterItem", &mut out);
+    whole("Selection", &mut out);
+    if let Some(coll) = settings.child("Filter").and_then(|c| c.child("Items")) {
+        filter_sources(&coll, &mut out);
+    }
     whole("Filter", &mut out);
     whole("Order", &mut out);
     top(
@@ -1020,10 +1038,24 @@ pub(crate) fn user_setting_sources(settings: &Node) -> Vec<Rc<Node>> {
         &mut out,
     );
     whole("ConditionalAppearance", &mut out);
+    whole("Structure", &mut out);
     if let Some(structure) = settings.child("Structure") {
         structure_sources(&structure, &mut out);
     }
     out
+}
+
+fn filter_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
+    for it in coll.items_rc() {
+        if it.spec.id == "DataCompositionFilterItem" && user_id(&it).is_some() {
+            out.push(it.clone());
+        }
+        if it.spec.id == "DataCompositionFilterItemGroup"
+            && let Some(items) = it.child("Items")
+        {
+            filter_sources(&items, out);
+        }
+    }
 }
 
 fn structure_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
@@ -1034,6 +1066,13 @@ fn structure_sources(coll: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
         ) && user_id(&it).is_some()
         {
             out.push(it.clone());
+        }
+        if it.spec.id == "DataCompositionTable" {
+            for prop in ["Rows", "Columns"] {
+                if let Some(c) = it.child(prop).filter(|c| user_id(c).is_some()) {
+                    out.push(c);
+                }
+            }
         }
         for prop in ["Columns", "Rows", "Structure"] {
             if let Some(c) = it.child(prop) {
@@ -1094,6 +1133,18 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
                 );
                 group
             }
+            "DataCompositionSettingStructureItemCollection"
+            | "DataCompositionTableStructureItemCollection" => {
+                let copy = build("DataCompositionSettingStructureItemCollection", Some(&coll))
+                    .and_then(|o| rc_of_obj(&o))
+                    .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                copy.put(
+                    "UserSettingID",
+                    s.get_prop("UserSettingID").unwrap_or(Value::Undefined),
+                );
+                flat_groups(s, &copy)?;
+                copy
+            }
             _ => s.deep_copy(Some(&coll)),
         };
         if s.spec.id == "DataCompositionFilter"
@@ -1108,6 +1159,96 @@ fn user_settings(settings: &Rc<Node>, composer: &Rc<Node>) -> CallResult<Rc<Node
         coll.items.borrow_mut().push(Value::Object(copy));
     }
     Ok(user)
+}
+
+fn flat_groups(from: &Rc<Node>, to: &Rc<Node>) -> CallResult<()> {
+    for it in from.items_rc() {
+        if !matches!(
+            it.spec.id,
+            "DataCompositionGroup" | "DataCompositionTableGroup"
+        ) {
+            return Err(refuse(&format!(
+                "ПользовательскиеНастройки: элемент структуры {} в пользовательской настройке структуры",
+                it.spec.id
+            ))
+            .into());
+        }
+        if user_id(&it).is_some() {
+            continue;
+        }
+        let group = build("DataCompositionGroup", Some(to))
+            .and_then(|o| rc_of_obj(&o))
+            .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+        if let (Some(src), Some(dst)) = (
+            it.child("GroupFields").and_then(|g| g.child("Items")),
+            group.child("GroupFields").and_then(|g| g.child("Items")),
+        ) {
+            for f in src.items_rc() {
+                let c = f.deep_copy(Some(&dst));
+                dst.items.borrow_mut().push(Value::Object(c));
+            }
+        }
+        to.items.borrow_mut().push(Value::Object(group));
+        if let Some(inner) = it.child("Structure") {
+            flat_groups(&inner, to)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_user_settings_xml(ex: &mut Execution, composer: &Value, xml: &str) -> CallResult<()> {
+    let user = ex.get_member(composer, "ПользовательскиеНастройки")?;
+    let Some(user) = user.as_object().and_then(rc_of_obj) else {
+        return Err(refuse("ПользовательскиеНастройки").into());
+    };
+    let items = user
+        .child("Items")
+        .map(|c| c.items_rc())
+        .unwrap_or_default();
+    for u in crate::xml::user_items(ex, xml)? {
+        let Some(t) = items
+            .iter()
+            .find(|t| user_id(t).as_deref() == Some(u.id.as_str()))
+        else {
+            return Err(refuse(&format!(
+                "пользовательская настройка {} ({}) клиента",
+                u.id, u.kind
+            ))
+            .into());
+        };
+        if t.spec_prop("Use").is_some() {
+            t.put("Use", Value::Bool(u.used));
+        }
+        match t.spec.id {
+            "DataCompositionSettingsParameterValue" => {
+                if let Some(v) = u.value {
+                    t.put("Value", v);
+                }
+            }
+            "DataCompositionFilterItem" => {
+                if let Some(c) = &u.comparison
+                    && let Some(v) = catalog_type("DataCompositionComparisonType")
+                        .and_then(|ty| bsl_stdlib::enums::enum_value(ty, c))
+                {
+                    t.put("ComparisonType", v);
+                }
+                let mut rights = u.rights;
+                match rights.len() {
+                    0 => {}
+                    1 => t.put("RightValue", rights.remove(0)),
+                    _ => {
+                        let list = rights
+                            .into_iter()
+                            .map(|v| (v, String::new(), false))
+                            .collect();
+                        t.put("RightValue", bsl_stdlib::new_value_list(list));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl Node {
@@ -1130,6 +1271,15 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
         let value = match t.spec.id {
             "DataCompositionFilterItem" => "RightValue",
             "DataCompositionSettingsParameterValue" => "Value",
+            "DataCompositionGroup"
+            | "DataCompositionTableGroup"
+            | "DataCompositionChart"
+            | "DataCompositionTable" => {
+                if let Some(v) = u.get_prop("Use") {
+                    t.put("Use", v);
+                }
+                continue;
+            }
             _ => {
                 let used = |n: &Node| matches!(n.get_prop("Use"), Some(Value::Bool(true)));
                 if used(u) != used(t) {

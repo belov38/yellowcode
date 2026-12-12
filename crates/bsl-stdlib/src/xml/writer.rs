@@ -118,11 +118,7 @@ fn settings_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         s.encoding = encoding_arg(ex, &enc, 1)?.0;
     }
     if is_given(args.get(1)) && !matches!(arg_value(ex, args.get(1))?, Value::Undefined) {
-        let v = arg_str(ex, args.get(1))?.to_string_lossy();
-        if !matches!(v.as_str(), "1.0" | "1.1") {
-            return Err(xml_error(msg::XML_VERSION).into());
-        }
-        s.version = v;
+        s.version = arg_str(ex, args.get(1))?.to_string_lossy();
     }
     if is_given(args.get(2)) && !matches!(arg_value(ex, args.get(2))?, Value::Undefined) {
         s.indent = arg_bool(ex, args.get(2))?;
@@ -133,7 +129,13 @@ fn settings_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     if is_given(args.get(4)) && !matches!(arg_value(ex, args.get(4))?, Value::Undefined) {
         let c = arg_str(ex, args.get(4))?.to_string_lossy();
         if !c.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r' | '\n')) {
-            return Err(xml_error(msg::XML_INDENT_CHARS).into());
+            let why = platform_catalog::messages::text_key(msg::XML_INDENT_CHARS, ex.lang())
+                .unwrap_or_default();
+            return Err(with_other(
+                key_error(msg::VALUE_MISMATCH, vec!["5".into()], format!(" ({why})")),
+                false,
+            )
+            .into());
         }
         s.indent_chars = c;
     }
@@ -203,6 +205,8 @@ pub(crate) struct XmlWriterState {
     declared: Option<String>,
     file: Option<FileTarget>,
     fi: Option<Box<FiWriter>>,
+    auto_ns: Option<String>,
+    doctype: bool,
 }
 
 fn kernel_options(s: &Settings) -> XmlWriteOptions {
@@ -216,6 +220,7 @@ fn kernel_options(s: &Settings) -> XmlWriteOptions {
 enum Declare<'a> {
     Default,
     Plain,
+    Auto,
     Prefix(&'a str),
 }
 
@@ -317,7 +322,88 @@ impl XmlWriterState {
             declared,
             file: None,
             fi: None,
+            auto_ns: None,
+            doctype: false,
         }
+    }
+
+    fn for_target(
+        settings: Settings,
+        settings_value: Value,
+        declared: Option<String>,
+        file: Option<FileTarget>,
+    ) -> CallResult<XmlWriterState> {
+        if !matches!(settings.version.as_str(), "1.0" | "1.1") {
+            return Err(xml_error(msg::XML_VERSION).into());
+        }
+        let indent_attributes = settings.indent_attributes;
+        let mut st = XmlWriterState::new(settings, settings_value, declared);
+        st.w.set_indent_attributes(indent_attributes);
+        if file.is_some() {
+            st.w.set_newline("\r\n");
+        }
+        st.file = file;
+        Ok(st)
+    }
+
+    fn settle(&mut self) -> CallResult<()> {
+        let Some(uri) = self.auto_ns.take() else {
+            return Ok(());
+        };
+        if self.tag_open && self.w.prefix_of(&uri).is_none() {
+            self.generated += 1;
+            let prefix = format!("d{}p{}", self.depth, self.generated);
+            self.w.namespace(&prefix, &uri).map_err(write_error)?;
+            self.scopes.push((self.depth, prefix, uri));
+        }
+        Ok(())
+    }
+
+    fn doctype(&mut self, ex: &mut Execution, parts: [&str; 4]) -> CallResult<()> {
+        if self.doctype || self.depth > 0 || self.root_done || split_qname(parts[0]).is_none() {
+            return Err(HostError::not_implemented("ЗаписьXML", "ЗаписатьТипДокумента").into());
+        }
+        if !parts[1].is_empty() && parts[2].is_empty() {
+            return Err(xml_error(msg::XML_SYSTEM_LITERAL).into());
+        }
+        self.grow(ex, parts.iter().map(|p| p.len() as u64).sum::<u64>() + 32)?;
+        let [name, public, system, subset] = parts;
+        self.w
+            .doctype(name, public, system, subset)
+            .map_err(write_error)?;
+        self.started = true;
+        self.doctype = true;
+        Ok(())
+    }
+
+    fn find_prefix(&self, uri: &str) -> Option<&str> {
+        self.scopes
+            .iter()
+            .rev()
+            .find(|(_, p, u)| u == uri && self.lookup_uri(p) == Some(uri))
+            .map(|(_, p, _)| p.as_str())
+    }
+
+    fn copy_attribute(&mut self, ex: &mut Execution, a: &bsl_lib::xml::XmlAttr) -> CallResult<()> {
+        if a.ns.is_empty() {
+            return self.attribute(ex, &a.local, None, &a.value);
+        }
+        if !a.prefix.is_empty() && self.lookup_uri(&a.prefix) != Some(a.ns.as_str()) {
+            self.namespace(ex, &a.prefix, &a.ns)?;
+        }
+        self.attribute(ex, &a.local, Some(&a.ns), &a.value)
+    }
+
+    pub(crate) fn namespace_pending(&self) -> bool {
+        self.tag_open && self.auto_ns.is_some()
+    }
+
+    fn context(&self, ex: &mut Execution) -> CallResult<super::NsContext> {
+        super::NsContext::of(
+            ex,
+            self.depth,
+            self.scopes.iter().map(|(_, p, u)| (p.as_str(), u.as_str())),
+        )
     }
 
     fn new_fi() -> XmlWriterState {
@@ -506,8 +592,14 @@ impl XmlWriterState {
             return Err(write_error(bsl_lib::xml::XmlWriteError::Order).into());
         }
         self.grow(ex, (local.len() as u64).saturating_mul(2).saturating_add(8))?;
+        self.settle()?;
         let ns = ns.filter(|u| !u.is_empty());
+        let auto = match (ns, &declare) {
+            (Some(uri), Declare::Auto) if self.w.prefix_of(uri).is_none() => Some(uri.to_string()),
+            _ => None,
+        };
         let decl = match ns {
+            Some(_) if matches!(declare, Declare::Auto) => None,
             Some(uri) if self.w.prefix_of(uri).is_none() => Some((
                 match declare {
                     Declare::Prefix(p) => p.to_string(),
@@ -515,8 +607,10 @@ impl XmlWriterState {
                 },
                 uri.to_string(),
             )),
-            None if matches!(declare, Declare::Default | Declare::Prefix(_))
-                && self.lookup_uri("").is_some_and(|u| !u.is_empty()) =>
+            None if matches!(
+                declare,
+                Declare::Default | Declare::Prefix(_) | Declare::Auto
+            ) && self.lookup_uri("").is_some_and(|u| !u.is_empty()) =>
             {
                 Some((String::new(), String::new()))
             }
@@ -529,6 +623,7 @@ impl XmlWriterState {
         self.last_text = false;
         self.attrs.clear();
         self.generated = 0;
+        self.auto_ns = auto;
         if let Some((prefix, uri)) = decl {
             self.w.namespace(&prefix, &uri).map_err(write_error)?;
             self.scopes.push((self.depth, prefix, uri));
@@ -551,6 +646,9 @@ impl XmlWriterState {
         }
         check_chars(uri)?;
         if !self.tag_open {
+            if self.depth > 0 && !self.last_text {
+                return Ok(());
+            }
             return Err(write_error(bsl_lib::xml::XmlWriteError::Order).into());
         }
         self.grow(ex, (prefix.len() + uri.len()) as u64 + 10)?;
@@ -649,6 +747,7 @@ impl XmlWriterState {
             return self.with_fi(|f| f.text(s));
         }
         self.grow(ex, (s.len() as u64).saturating_mul(5))?;
+        self.settle()?;
         self.w.text(s).map_err(|e| write_error_in(e, s))?;
         if !s.is_empty() {
             self.content_written(true);
@@ -661,6 +760,7 @@ impl XmlWriterState {
             return self.text(ex, s);
         }
         self.grow(ex, s.len() as u64)?;
+        self.settle()?;
         self.w.raw(s).map_err(|e| write_error_in(e, s))?;
         if !s.is_empty() {
             self.content_written(true);
@@ -674,6 +774,7 @@ impl XmlWriterState {
             return self.with_fi(|f| f.comment(s));
         }
         check_chars(s)?;
+        self.settle()?;
         self.grow(ex, s.len() as u64 + 8)?;
         self.w.comment(s).map_err(|e| write_error_in(e, s))?;
         self.started = true;
@@ -687,6 +788,7 @@ impl XmlWriterState {
             return self.with_fi(|f| f.cdata(s));
         }
         self.grow(ex, (s.len() as u64).saturating_mul(2).saturating_add(16))?;
+        self.settle()?;
         self.w.cdata(s).map_err(|e| write_error_in(e, s))?;
         self.content_written(true);
         Ok(())
@@ -714,6 +816,7 @@ impl XmlWriterState {
         }
         check_chars(data)?;
         self.grow(ex, (target.len() + data.len()) as u64 + 8)?;
+        self.settle()?;
         self.w
             .instruction(target, data)
             .map_err(|e| write_error_in(e, data))?;
@@ -728,6 +831,7 @@ impl XmlWriterState {
             return self.with_fi(FiWriter::end_element);
         }
         self.grow(ex, 8)?;
+        self.settle()?;
         self.w.end_element().map_err(write_error)?;
         let depth = self.depth;
         self.scopes.retain(|(d, _, _)| *d < depth);
@@ -818,11 +922,24 @@ impl XmlWriterObject {
 
     fn set_string(&self, ex: &mut Execution, a: Option<&Arg>) -> CallResult<()> {
         self.check_not_writing()?;
-        let given = !matches!(arg_value(ex, a)?, Value::Undefined);
-        let (s, sv, _, _) = Self::settings_arg(ex, a, 1)?;
+        let v = arg_value(ex, a)?;
+        let given = !matches!(v, Value::Undefined);
+        let (s, sv) = match v {
+            Value::String(name) => {
+                let s = Settings {
+                    encoding: name.to_string_lossy(),
+                    ..Settings::default()
+                };
+                (s.clone(), SettingsObject::new_value(s))
+            }
+            _ => {
+                let (s, sv, _, _) = Self::settings_arg(ex, a, 1)?;
+                (s, sv)
+            }
+        };
         let declared = given.then(|| s.encoding.clone());
         *self.st.try_borrow_mut().map_err(|_| no_target())? =
-            Some(XmlWriterState::new(s, sv, declared));
+            Some(XmlWriterState::for_target(s, sv, declared, None)?);
         Ok(())
     }
 
@@ -835,14 +952,15 @@ impl XmlWriterObject {
         } else {
             arg_bool(ex, args.get(2))?
         };
-        let f = fs(ex, &path)?;
-        f.get().write(&path, &[], false).map_err(fs_error)?;
-        let mut st = XmlWriterState::new(s.clone(), sv, Some(s.encoding));
-        st.file = Some(FileTarget {
-            dest: Dest::File(path),
+        let declared = Some(s.encoding.clone());
+        let target = FileTarget {
+            dest: Dest::File(path.clone()),
             enc,
             bom,
-        });
+        };
+        let st = XmlWriterState::for_target(s, sv, declared, Some(target))?;
+        let f = fs(ex, &path)?;
+        f.get().write(&path, &[], false).map_err(fs_error)?;
         *self.st.try_borrow_mut().map_err(|_| no_target())? = Some(st);
         Ok(())
     }
@@ -859,12 +977,13 @@ impl XmlWriterObject {
         } else {
             arg_bool(ex, args.get(2))?
         };
-        let mut st = XmlWriterState::new(s.clone(), sv, Some(s.encoding));
-        st.file = Some(FileTarget {
+        let declared = Some(s.encoding.clone());
+        let target = FileTarget {
             dest: Dest::Stream(stream),
             enc,
             bom,
-        });
+        };
+        let st = XmlWriterState::for_target(s, sv, declared, Some(target))?;
         *self.st.try_borrow_mut().map_err(|_| no_target())? = Some(st);
         Ok(())
     }
@@ -872,6 +991,7 @@ impl XmlWriterObject {
     fn close(&self, ex: &mut Execution) -> CallResult<Value> {
         let mut g = self.st.try_borrow_mut().map_err(|_| no_target())?;
         if let Some(st) = g.as_mut() {
+            st.settle()?;
             st.w.close_start_tag().map_err(write_error)?;
         }
         let Some(st) = g.take() else {
@@ -896,7 +1016,7 @@ impl XmlWriterObject {
                     }
                     Dest::Stream(s) => write_stream(ex, &s, &bytes)?,
                 }
-                Ok(Value::Undefined)
+                Ok(Value::String(Str::from("")))
             }
         }
     }
@@ -941,7 +1061,7 @@ impl HostObject for XmlWriterObject {
         Ok(Some(crate::collections::type_name(ex, self.ty)))
     }
 
-    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let t = self.ty;
         if t == types().fi_writer {
             return Err(not_implemented(t, m).into());
@@ -949,6 +1069,15 @@ impl HostObject for XmlWriterObject {
         match property_name(t, m) {
             Some("Indent") => Ok(Value::Bool(state_of(self)?.settings.indent)),
             Some("Settings") => Ok(state_of(self)?.settings_value.clone()),
+            Some("NamespaceContext") => {
+                Ok(
+                    match self.st.try_borrow().map_err(|_| no_target())?.as_ref() {
+                        Some(st) => st.context(ex)?,
+                        None => super::NsContext::default(),
+                    }
+                    .into_value(),
+                )
+            }
             _ => Err(not_implemented(t, m).into()),
         }
     }
@@ -987,7 +1116,7 @@ impl HostObject for XmlWriterObject {
                 if args.len() >= 2 {
                     let local = name_arg(ex, args.first())?;
                     let ns = uri_arg(ex, args.get(1))?;
-                    state_of(self)?.start_element(ex, &local, ns.as_deref())?;
+                    state_of(self)?.begin(ex, &local, ns.as_deref(), Declare::Auto)?;
                 } else {
                     let full = name_arg(ex, args.first())?;
                     state_of(self)?.start_element_full(ex, &full)?;
@@ -1012,6 +1141,9 @@ impl HostObject for XmlWriterObject {
                 state_of(self)?.namespace(ex, &prefix, &uri)?;
             }
             "WriteText" => {
+                if !matches!(arg_value(ex, args.first())?, Value::String(_)) {
+                    return Err(with_other(type_mismatch(1), true).into());
+                }
                 let s = text_arg(ex, args.first())?;
                 state_of(self)?.text(ex, &s)?;
             }
@@ -1032,9 +1164,109 @@ impl HostObject for XmlWriterObject {
                 let data = text_arg(ex, args.get(1))?;
                 state_of(self)?.instruction(ex, &target, &data)?;
             }
+            "WriteDocumentType" => self.write_doctype(ex, args)?,
+            "WriteCurrent" => self.write_current(ex, args)?,
+            "LookupPrefix" => {
+                let uri = text_arg(ex, args.first())?;
+                return Ok(state_of(self)?
+                    .find_prefix(&uri)
+                    .map_or(Value::Undefined, Value::from));
+            }
             _ => return Err(not_implemented(t, m).into()),
         }
         Ok(Value::Undefined)
+    }
+}
+
+impl XmlWriterObject {
+    fn write_current(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        use bsl_lib::xml::XmlEvent as E;
+        let rv = arg_value(ex, args.first())?;
+        let node = super::xml_reader(ex, &rv)?.current_node();
+        let mut st = state_of(self)?;
+        let unsupported = || HostError::not_implemented("ЗаписьXML", "ЗаписатьТекущий");
+        match node {
+            None => {}
+            Some(Ok(a)) => st.copy_attribute(ex, &a)?,
+            Some(Err(E::Start {
+                prefix,
+                local,
+                ns,
+                attrs,
+                ..
+            })) => {
+                let ns = (!ns.is_empty()).then_some(ns.as_str());
+                let declare = if prefix.is_empty() {
+                    Declare::Default
+                } else {
+                    Declare::Prefix(&prefix)
+                };
+                st.begin(ex, &local, ns, declare)?;
+                for a in &attrs {
+                    if a.qname == "xmlns" {
+                        st.namespace(ex, "", &a.value)?;
+                    } else if let Some(p) = a.qname.strip_prefix("xmlns:") {
+                        st.namespace(ex, p, &a.value)?;
+                    }
+                }
+                for a in attrs
+                    .iter()
+                    .filter(|a| a.qname != "xmlns" && !a.qname.starts_with("xmlns:"))
+                {
+                    st.copy_attribute(ex, a)?;
+                }
+            }
+            Some(Err(E::End { .. })) => st.end_element(ex)?,
+            Some(Err(E::Text(s) | E::Whitespace(s))) => st.text(ex, &s)?,
+            Some(Err(E::CData(s))) => st.cdata(ex, &s)?,
+            Some(Err(E::Comment(s))) => st.comment(ex, &s)?,
+            Some(Err(E::Pi { target, data })) => st.instruction(ex, &target, &data)?,
+            Some(Err(E::Declaration {
+                version,
+                encoding,
+                standalone,
+            })) => {
+                st.grow(
+                    ex,
+                    96u64
+                        .saturating_add(version.len() as u64)
+                        .saturating_add(encoding.as_ref().map_or(0, String::len) as u64),
+                )?;
+                st.w.declaration_standalone(
+                    &version,
+                    encoding.as_deref(),
+                    standalone == Some(true),
+                )
+                .map_err(write_error)?;
+                st.started = true;
+            }
+            Some(Err(E::Doctype(d))) if is_ncname(&d) || split_qname(&d).is_some() => {
+                st.doctype(ex, [&d, "", "", ""])?;
+            }
+            Some(Err(E::Doctype(_))) => return Err(unsupported().into()),
+        }
+        Ok(())
+    }
+
+    fn write_doctype(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        if args.len() < 3 {
+            return Err(HostError::key("bsl:IDS_RTE_PARAMS_NOTENOUGH").raw().into());
+        }
+        if args.len() == 4 && !is_given(args.get(2)) {
+            return Err(with_other(type_mismatch(4), true).into());
+        }
+        let mut parts = Vec::with_capacity(4);
+        for a in args.iter().take(4) {
+            if !is_given(Some(a)) {
+                return Err(HostError::not_implemented("ЗаписьXML", "ЗаписатьТипДокумента").into());
+            }
+            parts.push(text_arg(ex, Some(a))?);
+        }
+        if parts.len() == 3 {
+            parts.insert(1, String::new());
+        }
+        let [name, public, system, subset] = [&parts[0], &parts[1], &parts[2], &parts[3]];
+        state_of(self)?.doctype(ex, [name, public, system, subset])
     }
 }
 

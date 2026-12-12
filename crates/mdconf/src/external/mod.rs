@@ -64,10 +64,12 @@ impl FullContent<'_> {
         document: &mut ExternalDocument,
     ) -> Result<memory_budget::Charged<Vec<crate::templates::Template>>> {
         use mdconf_core::codec::base::allocation::{Allocation, Owned};
-        if !document.object.forms.is_empty() {
+        if document.object.forms.iter().any(|form| !ordinary(form)) {
             let shared = Arc::new(md_forms::forms::shared::external(context, tree, document)?);
             for form in &mut document.object.forms {
-                form.form = Some(md_forms::forms::read_external(context, form.id, &shared)?);
+                if !ordinary(form) {
+                    form.form = Some(md_forms::forms::read_external(context, form.id, &shared)?);
+                }
             }
         }
         let allocation = Allocation::Managed(self.budget);
@@ -135,7 +137,16 @@ fn clear_nondumped_diagnostics(
     tree: &brace::Node,
     document: &mut ExternalDocument,
 ) {
-    if document.object.forms.iter().all(|form| form.form.is_some()) {
+    if document.object.forms.iter().all(|form| {
+        form.form.is_some()
+            || (ordinary(form)
+                && document
+                    .object
+                    .parts
+                    .ordinary_forms
+                    .iter()
+                    .any(|(id, _)| *id == form.id))
+    }) {
         for key in [
             "unknown:FormProperties.ExtendedConfigurationObject",
             "unknown:FormProperties.Form",
@@ -198,6 +209,9 @@ fn clear_nondumped_diagnostics(
             }
         }
     }
+}
+fn ordinary(form: &crate::SubObject) -> bool {
+    crate::xml_out::is_ordinary_form(&form.props)
 }
 fn failure(entry: &str, what: &str) -> crate::Error {
     crate::Error::Format {

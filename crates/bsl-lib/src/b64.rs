@@ -31,6 +31,74 @@ fn sextet(u: u16) -> Option<u8> {
     }
 }
 
+fn scan(text: impl IntoIterator<Item = u16>) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut group = [0u8; 4];
+    let mut n = 0usize;
+    let mut need = 0usize;
+    let mut padded = false;
+    for u in text {
+        if matches!(u, 0x0A | 0x0D) {
+            continue;
+        }
+        if need > 0 {
+            if u != 0x3D {
+                return None;
+            }
+            need -= 1;
+            if need == 0 {
+                let acc = group[..n]
+                    .iter()
+                    .fold(0u32, |a, &s| (a << 6) | u32::from(s))
+                    << (6 * (4 - n));
+                out.extend_from_slice(&acc.to_be_bytes()[1..n]);
+                n = 0;
+                padded = true;
+            }
+            continue;
+        }
+        if let Some(v) = sextet(u) {
+            if padded {
+                return None;
+            }
+            group[n] = v;
+            n += 1;
+            if n == 4 {
+                let acc = group.iter().fold(0u32, |a, &s| (a << 6) | u32::from(s));
+                out.extend_from_slice(&acc.to_be_bytes()[1..]);
+                n = 0;
+            }
+            continue;
+        }
+        if u == 0x3D && !padded && n >= 2 {
+            need = 4 - n - 1;
+            if need == 0 {
+                let acc = group[..n]
+                    .iter()
+                    .fold(0u32, |a, &s| (a << 6) | u32::from(s))
+                    << 6;
+                out.extend_from_slice(&acc.to_be_bytes()[1..n]);
+                n = 0;
+                padded = true;
+            }
+            continue;
+        }
+        if u == 0x3D && padded {
+            continue;
+        }
+        return (n == 0).then_some(out);
+    }
+    (n == 0 && need == 0).then_some(out)
+}
+
+pub fn base64_scan(text: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    scan(text).unwrap_or_default()
+}
+
+pub fn base64_value_global(s: &[u16]) -> Option<Vec<u8>> {
+    scan(s.iter().copied())
+}
+
 pub fn base64_value(s: &[u16]) -> Option<Vec<u8>> {
     let mut sym: Vec<u16> = Vec::with_capacity(s.len());
     for &u in s {

@@ -13,6 +13,7 @@ pub use onec_client::value::{
     Array, Date, Decimal, Kind, MAX_DEPTH, Map, Ref, Structure, TypeName, Uuid, Value,
 };
 pub use onec_client::xml::{XmlError, build_call_response, parse_call_request};
+pub use sha1::Sha1;
 pub use sha2::{Digest, Sha256};
 
 pub struct FileBase {

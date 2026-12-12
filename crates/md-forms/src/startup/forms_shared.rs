@@ -1,7 +1,7 @@
 use super::index::{GuidText, text};
 use super::values::{append, empty};
 use super::{GuidMap, ManagedIndex, Tree, kind_spec};
-use crate::forms::shared::{Shared as FormState, main_table_child, std_with_ru};
+use crate::forms::shared::{Shared as FormState, main_field_of, std_with_ru};
 use crate::forms::tables::{PropRef, TableView};
 use crate::{EntryData, ManagedEntries, ManagedEntriesError, ManagedEntrySource};
 use brace::{Guid, Node};
@@ -34,6 +34,7 @@ struct NamedNodes {
 #[doc(hidden)]
 pub struct ManagedShared {
     v85: bool,
+    dcssch: bool,
     names_order: BudgetedVec<Guid>,
     names: BudgetedVec<(Guid, BudgetedText)>,
     patterns: GuidMap<Option<Charged<Node>>>,
@@ -48,6 +49,9 @@ impl ManagedShared {
     }
     pub(crate) fn v85(&self) -> bool {
         self.v85
+    }
+    pub(crate) fn dcssch(&self) -> bool {
+        self.dcssch
     }
     pub(crate) fn child_patterns(&self) -> impl Iterator<Item = (&Guid, &Node)> {
         self.patterns
@@ -91,23 +95,14 @@ impl ManagedShared {
     pub(crate) fn main_table_fields(&self, full: &str) -> BTreeSet<String> {
         let mut output = self.std_fields(full);
         for (_, name) in self.names.iter() {
-            let mut parts = name.as_str().split('.');
-            match (
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-                parts.next(),
-            ) {
-                (Some(kind), Some(object), Some(tag), Some(child), None)
-                    if full.split_once('.') == Some((kind, object)) && main_table_child(tag) =>
-                {
-                    output.insert(child.to_string());
-                }
-                (Some("CommonAttribute"), Some(name), None, None, None) => {
-                    output.insert(name.to_string());
-                }
-                _ => {}
+            if let Some((owner, child)) = main_field_of(name.as_str())
+                && owner == full
+            {
+                output.insert(child.to_string());
+            } else if let Some(common) = name.as_str().strip_prefix("CommonAttribute.")
+                && !common.contains('.')
+            {
+                output.insert(common.to_string());
             }
         }
         output
@@ -452,17 +447,22 @@ pub fn build_with_retention<S: ManagedEntrySource + ?Sized>(
         return Err(BudgetError::Overflow.into());
     }
     let entry = GuidText::new(index.cfg_id);
+    let mut dcssch = true;
     let v85 = if let Some(data) = recoverable_doc(entries, entry.as_str()?, keep)? {
         match &*data {
-            EntryData::Brace(doc) => doc.root.get(&[3, 1, 1]).is_some_and(|body| match body {
-                Node::List(items) => items
-                    .get(62)
-                    .and_then(Node::text)
-                    .is_some_and(|text| matches!(text, "5" | "6")),
-                Node::Str(text) | Node::Atom(text) => {
-                    text.chars().nth(62).is_some_and(|c| matches!(c, '5' | '6'))
-                }
-            }),
+            EntryData::Brace(doc) => {
+                dcssch = crate::forms::shared::root_compatibility_mode(&doc.root)
+                    .is_none_or(crate::forms::shared::declares_dcssch);
+                doc.root.get(&[3, 1, 1]).is_some_and(|body| match body {
+                    Node::List(items) => items
+                        .get(62)
+                        .and_then(Node::text)
+                        .is_some_and(|text| matches!(text, "5" | "6")),
+                    Node::Str(text) | Node::Atom(text) => {
+                        text.chars().nth(62).is_some_and(|c| matches!(c, '5' | '6'))
+                    }
+                })
+            }
             _ => false,
         }
     } else {
@@ -553,6 +553,7 @@ pub fn build_with_retention<S: ManagedEntrySource + ?Sized>(
     }
     let value = ManagedShared {
         v85,
+        dcssch,
         names_order,
         names,
         patterns: walk.patterns,

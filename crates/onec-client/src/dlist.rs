@@ -1524,6 +1524,7 @@ pub enum Position {
         parent: Option<Ref>,
     },
     CancelFlat(Ref),
+    AtRecord(RecordKey),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1535,11 +1536,12 @@ pub enum ListViewMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Search {
-    pub at: Ref,
+    pub at: Option<Ref>,
     pub parent: Option<Ref>,
     pub path: String,
     pub value: Value,
     pub type_value: Option<TypeName>,
+    pub record: Option<RecordKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1638,7 +1640,8 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         | Position::After(_)
         | Position::FirstRow
         | Position::Next(..)
-        | Position::CancelFlat(_) => false,
+        | Position::CancelFlat(_)
+        | Position::AtRecord(_) => false,
         Position::Search(s) => s.parent.is_some(),
         _ => true,
     };
@@ -1646,7 +1649,11 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         a.push_str(" autopos=\"true\"");
     }
     let source = match &q.position {
-        Position::Shown | Position::FirstRow | Position::Search(_) | Position::CancelFlat(_) => 0,
+        Position::Shown
+        | Position::FirstRow
+        | Position::Search(_)
+        | Position::CancelFlat(_)
+        | Position::AtRecord(_) => 0,
         Position::Next(_, parent, _) => usize::from(parent.is_some()),
         Position::ViewMode {
             mode: ListViewMode::List,
@@ -1691,6 +1698,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             | Position::CancelFlat(_)
             | Position::ViewMode { .. }
             | Position::GroupedAt(_)
+            | Position::AtRecord(_)
     );
     match (&q.settings, &f.descr.digest) {
         (None, _) if matches!(q.position, Position::GroupAround(_)) => {}
@@ -1751,6 +1759,10 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             }
         }
         Position::Root(r) => b.push_str(&ref_xml("checkCP", r)),
+        Position::AtRecord(k) => {
+            b.push_str(&record_xml("checkSL", k));
+            b.push_str(&record_xml("checkC", k));
+        }
         Position::Search(s) => {
             b.push_str(&format!("<search><path>{}</path>", escape_text(&s.path)));
             if let Some(ty) = &s.type_value {
@@ -1763,8 +1775,18 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
                 b.push_str(&typed_xml("value", &s.value));
             }
             b.push_str("</search>");
-            b.push_str(&ref_xml("checkSL", &s.at));
-            b.push_str(&ref_xml("checkC", &s.at));
+            match &s.record {
+                Some(k) => {
+                    b.push_str(&record_xml("checkSL", k));
+                    b.push_str(&record_xml("checkC", k));
+                }
+                None => {
+                    if let Some(at) = &s.at {
+                        b.push_str(&ref_xml("checkSL", at));
+                        b.push_str(&ref_xml("checkC", at));
+                    }
+                }
+            }
             if let Some(p) = &s.parent {
                 b.push_str(&ref_xml("checkCP", p));
             }
@@ -2251,7 +2273,59 @@ struct Read {
     grouped: bool,
 }
 
+pub fn save_element_settings_request(
+    form_id: &str,
+    element: &str,
+    mode: ListViewMode,
+) -> Option<String> {
+    let representation = match mode {
+        ListViewMode::List => String::new(),
+        ListViewMode::Tree => "<dl:representation>Tree</dl:representation>".to_string(),
+        ListViewMode::HierarchicalList => return None,
+    };
+    let sv = if representation.is_empty() {
+        "<sv xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" xsi:type=\"dl:TableExtensionSettings\" \
+         restoreRepresentation=\"true\"/>"
+            .to_string()
+    } else {
+        format!(
+            "<sv xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" xsi:type=\"dl:TableExtensionSettings\" \
+             restoreRepresentation=\"true\">{representation}</sv>"
+        )
+    };
+    Some(format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+         xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><id>{}</id>\
+         <en>{}</en><sn>DinamicListPeriodSettings</sn>{sv}</request>",
+        crate::xml::escape_text(form_id),
+        crate::xml::escape_text(element)
+    ))
+}
+
 impl<R: RandomSource> Session<R> {
+    pub fn save_element_settings(
+        &mut self,
+        form_id: &str,
+        element: &str,
+        mode: ListViewMode,
+    ) -> Result<(), SessionError> {
+        let Some(body) = save_element_settings_request(form_id, element, mode) else {
+            return Ok(());
+        };
+        let h = self.headers("application/xml", true, true);
+        let req = crate::body::zstd_compress(body.as_bytes());
+        self.step(
+            "logForm/saveElementSettings",
+            "POST",
+            "/e1cib/logForm?cmd=saveElementSettings",
+            &h,
+            &req,
+            &[200],
+        )?;
+        Ok(())
+    }
+
     fn dlist(&mut self, q: &DlistQuery, types: &TypeIndex) -> Result<Portion, SessionError> {
         let req = crate::body::zstd_compress(&dlist_query(q));
         let h = self.headers("application/xml", true, true);

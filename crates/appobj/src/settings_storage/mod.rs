@@ -237,6 +237,11 @@ struct Columns {
     version: usize,
     presentation: usize,
     data: usize,
+    hashed: Option<Hashed>,
+}
+
+#[derive(Clone, Copy)]
+struct Hashed {
     changed: usize,
     user_hash: usize,
     settings_hash: usize,
@@ -244,11 +249,17 @@ struct Columns {
 
 impl Columns {
     fn of(table: &TableInfo) -> Result<Self, HostError> {
-        let at = |name: &str| {
-            table
-                .field_by_name(name)
-                .map(|f| usize::from(f.0))
-                .ok_or_else(|| internal("the settings table lacks a column"))
+        let opt = |name: &str| table.field_by_name(name).map(|f| usize::from(f.0));
+        let at =
+            |name: &str| opt(name).ok_or_else(|| internal("the settings table lacks a column"));
+        let hashed = match (opt("ChangeDate"), opt("UserIdHash"), opt("SettingsKeyHash")) {
+            (Some(changed), Some(user_hash), Some(settings_hash)) => Some(Hashed {
+                changed,
+                user_hash,
+                settings_hash,
+            }),
+            (None, None, None) => None,
+            _ => return Err(internal("the settings table lacks a column")),
         };
         Ok(Self {
             user: at("UserId")?,
@@ -257,10 +268,17 @@ impl Columns {
             version: at("Version")?,
             presentation: at("SettingsPresentation")?,
             data: at("SettingsData")?,
-            changed: at("ChangeDate")?,
-            user_hash: at("UserIdHash")?,
-            settings_hash: at("SettingsKeyHash")?,
+            hashed,
         })
+    }
+
+    fn hashed(&self, member: &str) -> Result<Hashed, HostError> {
+        self.hashed
+            .ok_or_else(|| refusal(&format!("{member}: таблица настроек старого формата")))
+    }
+
+    fn changed(&self, row: &[FieldValue]) -> Option<FieldValue> {
+        self.hashed.and_then(|h| row.get(h.changed).cloned())
     }
 }
 
@@ -412,7 +430,7 @@ impl Record {
             object: key_of(row, cols.object)?,
             presentation,
             data,
-            changed: row.get(cols.changed).cloned(),
+            changed: cols.changed(row),
         })
     }
 
@@ -668,6 +686,7 @@ impl Storage {
             .ok_or_else(|| internal("the date of the write of the settings"))?;
         let (id, table) = self.table(member)?;
         let cols = Columns::of(&table)?;
+        let hashed = cols.hashed(member)?;
         let mut row = crate::predefined::blank_row(&self.app, &table, &[]);
         let version = crate::history::random_v4();
         let number = |n: u32| FieldValue::Number(Numeric::from_i64(i64::from(n)));
@@ -704,9 +723,9 @@ impl Storage {
                 },
             ),
             (cols.data, data),
-            (cols.changed, vec![FieldValue::Date(changed)]),
-            (cols.user_hash, vec![number(key_hash(fresh.user))]),
-            (cols.settings_hash, vec![number(key_hash(fresh.settings))]),
+            (hashed.changed, vec![FieldValue::Date(changed)]),
+            (hashed.user_hash, vec![number(key_hash(fresh.user))]),
+            (hashed.settings_hash, vec![number(key_hash(fresh.settings))]),
         ];
         for (at, cands) in fields {
             let value = fitting(&table, at, cands)?;
@@ -733,6 +752,7 @@ impl Storage {
         let user = user_arg(ex, args, 2, MEMBER)?;
         let (id, table) = self.table(MEMBER)?;
         let cols = Columns::of(&table)?;
+        cols.hashed(MEMBER)?;
         let matches = |k: &Keys| {
             user.as_ref().is_none_or(|u| *u == k.user)
                 && object.as_ref().is_none_or(|o| *o == k.object)
@@ -745,6 +765,7 @@ impl Storage {
     fn select(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Выбрать";
         self.admit_read(ex)?;
+        Columns::of(&self.table(MEMBER)?.1)?.hashed(MEMBER)?;
         let filter = match arg_value(ex, args, 0)? {
             Value::Undefined => select::Filter::default(),
             v => {
@@ -780,6 +801,7 @@ impl Storage {
     fn get_list(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "ПолучитьСписок";
         self.admit_read(ex)?;
+        Columns::of(&self.table(MEMBER)?.1)?.hashed(MEMBER)?;
         let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
         let user = user_arg(ex, args, 1, MEMBER)?.unwrap_or_default();
         let list = ex.construct_by_name("СписокЗначений", &mut [])?;

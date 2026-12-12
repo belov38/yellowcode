@@ -1,5 +1,5 @@
 use super::{fs, fs_error};
-use crate::bind::{arg_str, msg as bmsg};
+use crate::bind::{arg_bool, arg_str, msg as bmsg};
 use crate::collections::{
     ctor_not_implemented, method_name, not_implemented, property_name, property_ru,
 };
@@ -34,13 +34,19 @@ pub(crate) struct FileObj {
 }
 
 impl FileObj {
-    fn split(&self) -> (&str, &str) {
-        let (dir, name) = match self.full.rfind(['\\', '/']) {
-            Some(i) => (&self.full[..=i], &self.full[i + 1..]),
-            None => ("", &self.full[..]),
+    fn split(&self) -> (&str, &str, &str) {
+        let body = self.full.trim_end_matches(['\\', '/']);
+        let full = if body.is_empty() {
+            &self.full[..]
+        } else {
+            body
+        };
+        let (dir, name) = match full.rfind(['\\', '/']) {
+            Some(i) => (&full[..=i], &full[i + 1..]),
+            None => ("", full),
         };
         let trimmed = name.trim_end_matches('.');
-        (dir, if trimmed.is_empty() { name } else { trimmed })
+        (dir, if trimmed.is_empty() { name } else { trimmed }, name)
     }
 
     fn extension(name: &str) -> &str {
@@ -74,11 +80,11 @@ impl HostObject for FileObj {
 
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let t = file_type();
-        let (path, name) = self.split();
+        let (path, name, raw) = self.split();
         let text = match property_name(t, m) {
             Some("Name") => name,
-            Some("BaseName") => &name[..name.len() - Self::extension(name).len()],
-            Some("Extension") => Self::extension(name),
+            Some("BaseName") => &raw[..raw.len() - Self::extension(raw).len()],
+            Some("Extension") => Self::extension(raw),
             Some("FullName") => &self.full,
             Some("Path") => path,
             _ => return Err(not_implemented(t, m).into()),
@@ -97,15 +103,47 @@ impl HostObject for FileObj {
         }
     }
 
-    fn call(&self, ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let t = file_type();
         match method_name(t, m) {
             Some("Exists") => Ok(Value::Bool(self.stat(ex)?.is_some())),
-            Some("IsFile") => Ok(Value::Bool(self.stat(ex)?.is_some_and(|s| !s.is_dir))),
-            Some("IsDirectory") => Ok(Value::Bool(self.stat(ex)?.is_some_and(|s| s.is_dir))),
-            Some("Size") => Ok(Value::from(
-                i64::try_from(self.existing(ex)?.size).unwrap_or(i64::MAX),
-            )),
+            Some("IsFile") => Ok(Value::Bool(!self.existing(ex)?.is_dir)),
+            Some("IsDirectory") => Ok(Value::Bool(self.existing(ex)?.is_dir)),
+            Some("Size") => {
+                let st = self.existing(ex)?;
+                if st.is_dir {
+                    return Err(fs_error(FsError {
+                        kind: FsErrorKind::AccessDenied,
+                        path: self.full.clone(),
+                    })
+                    .into());
+                }
+                Ok(Value::from(i64::try_from(st.size).unwrap_or(i64::MAX)))
+            }
+            Some("GetReadOnly") => {
+                let f = fs(ex, &self.full)?;
+                match f.get().read_only(&self.full).map_err(fs_error)? {
+                    Some(on) => Ok(Value::Bool(on)),
+                    None => Err(self.existing(ex).err().unwrap_or_else(|| {
+                        fs_error(FsError {
+                            kind: FsErrorKind::NotFound,
+                            path: self.full.clone(),
+                        })
+                        .into()
+                    })),
+                }
+            }
+            Some("SetReadOnly") => {
+                let on = arg_bool(ex, args.first())?;
+                self.existing(ex)?;
+                let f = fs(ex, &self.full)?;
+                f.get().set_read_only(&self.full, on).map_err(fs_error)?;
+                Ok(Value::Undefined)
+            }
+            Some("GetHidden") => {
+                self.existing(ex)?;
+                Ok(Value::Bool(false))
+            }
             Some("GetModificationUniversalTime") => {
                 Ok(Value::Date(self.existing(ex)?.modified_utc))
             }
@@ -119,6 +157,9 @@ impl HostObject for FileObj {
 }
 
 fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    if args.is_empty() {
+        return Ok(new_file(""));
+    }
     if args.len() != 1 {
         return Err(ctor_not_implemented(file_type()).into());
     }

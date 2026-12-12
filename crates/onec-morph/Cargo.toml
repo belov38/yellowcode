@@ -9,7 +9,7 @@ autoexamples = false
 autobenches = false
 
 [dependencies]
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto", "bzip2"] }
 
 [lints.clippy]
 dbg_macro = "warn"

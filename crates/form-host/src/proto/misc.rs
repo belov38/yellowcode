@@ -21,6 +21,7 @@ pub fn serves_route(method: &str, route: &str, cmd: Option<&str>) -> bool {
             )
         }
         ("POST", "/e1cib/misc") => matches!(cmd, Some("deleteMark" | "delete" | "post")),
+        ("POST", "/e1cib/files") => matches!(cmd, Some("GetInfoBaseFileURL")),
         ("POST", "/e1cib/misc/hierarchy" | "/e1cib/misc/hierarchyKind" | "/e1cib/misc/trdata") => {
             true
         }
@@ -102,6 +103,11 @@ pub fn answer(
             super::hierarchy::hierarchy(&app.model().config, body, folder)
         }
         ("/e1cib/misc/trdata", _) => super::trdata::trdata(app, ex, body),
+        ("/e1cib/files", Some("GetInfoBaseFileURL")) => {
+            super::files::file_url(ex, body).and_then(|b| {
+                String::from_utf8(b).map_err(|e| QueryError::Request(format!("files: {e}")))
+            })
+        }
         _ => return not_implemented(&format!("{method} {route}")),
     };
     done(&what, r)

@@ -251,7 +251,11 @@ impl TableState {
         let rev = self.revision.get();
         let schema = self.columns.revision();
         let i = if insert {
-            self.numeric(ex, args.first(), true)?
+            let n = arg_i64_or_mismatch(ex, args.first(), 0, 1)?;
+            usize::try_from(n)
+                .ok()
+                .filter(|i| *i <= self.len())
+                .unwrap_or(self.len())
         } else {
             self.len()
         };
@@ -639,7 +643,7 @@ impl HostObject for ValueTable {
                             .checked_add(n)
                             .and_then(|n| usize::try_from(n).ok())
                             .filter(|n| *n < state.len())
-                            .ok_or_else(|| value_mismatch(2))
+                            .ok_or_else(|| HostError::key(msg::BAD_OFFSET))
                     })
                     .transpose()?;
                 ex.charge(state.len() as u64)?;

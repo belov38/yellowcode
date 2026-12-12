@@ -157,6 +157,7 @@ core85:IDS_ASYNC_METHOD_USAGE	Использование асинхронных 
 core85:IDS_BADLOCALENAME	Ошибочное имя локализации	Incorrect localization name
 core85:IDS_BADTIMEZONEID	Ошибочный идентификатор часового пояса	Invalid time zone identifier
 core85:IDS_CNVERROR_BADNAME	Неправильное имя кодировки	Invalid encoding name
+core85:IDS_COLLECTION_BADOFFSET	Неправильное смещение внутри коллекции	Incorrect offset within collection
 core85:IDS_DISP_E_GETPICTURETYPE	Невозможно определить тип картинки	Cannot determine picture type
 core85:IDS_ENUM_EXCEPTIONCATEGORY_ACCESS	Нарушение прав доступа	Access violation
 core85:IDS_ENUM_EXCEPTIONCATEGORY_ALL	Все ошибки	All errors
@@ -221,6 +222,7 @@ core85:IDS_VALUE_IS_FILLED_ERROR_DESCR_MUTABLE_TYPE	Проверка мутаб�
 core85:IDS_VS_BADPROPNAME_ERROR	Задано неправильное имя атрибута структуры	Invalid structure attribute name specified
 core85:IDS_VS_UNSERIALIZABLE_VALUE	Переданное значение не может быть помещено в ХранилищеЗначения, поскольку не сериализуется или содержит вложенный несериализуемый элемент	The transferred value cannot be stored in ValueStorage: it is not serialized or includes a nested unserialized item
 core85:IDS_VT_COLUMNCODE_ERROR	Неверное имя колонки	Invalid column name
+core85:IDS_VT_GROUPBY_INTERSECT_ERROR	Колонка '%s' не может одновременно быть колонкой группировки и колонкой суммирования	Column '%s' cannot be both grouping column and summation column
 entext:IDS_HASH_FUNC_CRC32	Хеш функция CRC32	CRC32 hash function
 entext:IDS_HASH_FUNC_MD5	Хеш функция MD5	MD5 hash function
 entext:IDS_HASH_FUNC_PBKDF2SHA256	Хеш функция PBKDF2 SHA-256	PBKDF2 SHA-256 hash function
@@ -241,6 +243,7 @@ ext:IDS_BYTE_ORDER_LITTLE_ENDIAN	Little-endian	Little-endian
 ext:IDS_CANT_READ_STREAM_EXCEPTION	Попытка чтения из потока не поддерживающего чтение	Cannot read from a stream that does not support reading
 ext:IDS_CANT_SEEK_STREAM_EXCEPTION	Попытка изменения позиции в потоке не поддерживающим позиционирование	Cannot seek in a stream that does not support seeking
 ext:IDS_CANT_WRITE_STREAM_EXCEPTION	Попытка записи в поток не поддерживающий запись	Cannot write to a stream that does not support writing
+ext:IDS_ERROR_BUFFER_OVERFLOW	Переполнение при работе с буфером	Buffer overflow
 ext:IDS_ERROR_BUFFER_READONLY	Ошибка записи в буфер, предназначенный только для чтения	Cannot write to a read-only buffer
 ext:IDS_ERROR_BYTE_RANGE_MISMATCH	Значение байта должно быть в дипазоне от 0 до 255	The byte value must be in range 0-255
 ext:IDS_ERROR_COUNT_CANNOT_BE_NEGATIVE	Количество или размер не может быть отрицательным	The number of elements or size cannot be negative
@@ -259,10 +262,12 @@ ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_ALREADY_OPENED	Архив уже отк
 ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_NOT_OPENED	Архив не открыт!	Archive is not open!
 ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_CRC	Ошибка контрольной суммы	Checksum error
 ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_FILE_FORMAT	Некорректный формат файла	Invalid file format
+ext:IDS_EXT_ZIP64_ERROR_DESCR_FILE_ALREADY_ADDED	Файл с таким именем в архиве уже существует	The is a file with this name in archive
 ext:IDS_EXT_ZIP64_ERROR_DESCR_OBJECT_INVALID_FILE_NAME	Некорректное имя файла	Invalid file name
 ext:IDS_EXT_ZIP64_ERROR_DESCR_WRONG_PASSWORD	Некорректный пароль	Invalid password
 ext:IDS_EXT_ZIP64_OBJECT_INVALID_ITEM_TO_EXTRACT	Переданный объект не является элементом ZIP файла	Object passed is not a ZIP file element
 ext:IDS_EXT_ZIP64_OBJECT_INVALID_PARAM	Некорректный параметр	Invalid parameter
+ext:IDS_EXT_ZIP64_OBJECT_INVALID_PASSWORD	Некорректный пароль	Invalid password
 ext:IDS_FILE_NOT_FOUND_EXCEPTION	Файл не найден	The file is not found
 ext:IDS_RTE_COPYFILE_ERROR	Ошибка копирования файлов	Error copying files
 ext:IDS_RTE_DELETEFILES_ERROR	Ошибка удаления файлов	Error deleting files
@@ -379,6 +384,7 @@ xml2:IDS_XMLWRITER_ERR_DUPLICATE_ATTRIBUTES	Дублирование атриб�
 xml2:IDS_XMLWRITER_ERR_INDENTCHARS	Символы отступа должны состоять только из пробельных символов	Padding characters should include space characters only
 xml2:IDS_XMLWRITER_ERR_INVALID_PI_TARGET	Неправильный адрес инструкции обработки	Invalid data processor instruction address
 xml2:IDS_XMLWRITER_ERR_NO_TARGET	Не установлен приемник XML	XML destination is not set
+xml2:IDS_XMLWRITER_ERR_SYSTEM_LITERAL_MISSING	Отсутствует системный идентификатор	System ID missing
 xml2:IDS_XMLWRITER_ERR_UNKNOWN_ENCODING	Неизвестная кодировка	Unknown encoding
 xml2:IDS_XMLWRITER_ERR_WRITING	Операция не может быть выполнена в процессе записи	Cannot perform operation while writing
 xml2:IDS_XML_ERROR	Ошибка: 	Error: 

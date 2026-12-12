@@ -1042,6 +1042,63 @@ struct KeyField {
     value: Option<Value>,
 }
 
+pub(crate) fn create_accum_key(
+    ex: &mut Execution,
+    app: &Arc<Application>,
+    obj: ObjId,
+    args: &[Arg],
+) -> CallResult<Value> {
+    let ty = type_of(app, obj, Category::RecordKey)?;
+    let def = app.model().obj(obj);
+    let given = arg_value(ex, args, 0)?;
+    if !is_structure(&given) {
+        return Err(crate::meta::type_mismatch(1).into());
+    }
+    let Some(entries) = bsl_stdlib::structure_fields(&given) else {
+        return Err(refusal(def, "Менеджер", "СоздатьКлючЗаписи: значение не структура").into());
+    };
+    let mut fields = Vec::with_capacity(2);
+    for std in [StdAttr::Recorder, StdAttr::LineNumber] {
+        let Some(f) = def.fields.iter().find(|f| f.std == Some(std)) else {
+            continue;
+        };
+        let wanted = fold_name(&f.name);
+        let value = match entries.iter().find(|(k, _)| fold_name(k) == wanted) {
+            None => None,
+            Some((_, Value::Undefined)) if std == StdAttr::Recorder => Some(Value::Undefined),
+            Some((_, Value::Undefined)) => Some(Value::from(0i64)),
+            Some((_, v)) if accepts_key_value(app, &f.types, v) => Some(v.clone()),
+            Some(_) => {
+                return Err(refusal(
+                    def,
+                    "Менеджер",
+                    &format!("СоздатьКлючЗаписи: значение поля {}", f.name),
+                )
+                .into());
+            }
+        };
+        fields.push(KeyField {
+            name: f.name.clone(),
+            value,
+        });
+    }
+    let bytes = fields.iter().fold(
+        read_budget::rc_size::<RecordKey>()
+            .saturating_add(read_budget::slots::<KeyField>(fields.capacity())),
+        |n, f| {
+            n.saturating_add(f.name.capacity() as u64)
+                .saturating_add(f.value.as_ref().map_or(0, read_budget::value_heap))
+        },
+    );
+    read_budget::reserve(ex, bytes)?;
+    Ok(Value::Object(Rc::new(RecordKey {
+        app: app.clone(),
+        obj,
+        ty,
+        fields,
+    })))
+}
+
 pub(crate) fn empty_accum_key(
     ex: &mut Execution,
     app: &Arc<Application>,
@@ -1085,6 +1142,10 @@ pub(crate) struct RecordKey {
 }
 
 impl RecordKey {
+    pub(crate) fn of_information_register(&self) -> bool {
+        self.app.model().obj(self.obj).kind == crate::model::ObjKind::InformationRegister
+    }
+
     pub(crate) fn navigation_link(value: &Value) -> Option<Result<String, HostError>> {
         let key = value.as_object()?.as_any().downcast_ref::<RecordKey>()?;
         Some(key.link())

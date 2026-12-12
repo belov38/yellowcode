@@ -231,6 +231,10 @@ impl Dec {
             name: None,
         };
         let (items, name) = self.named_items(n, &bare, "table", 14)?;
+        let (items, named_tail) = match items {
+            [head @ .., a, b] if head.len() == 14 => (head, Some((a, b))),
+            _ => (items, None),
+        };
         let at = bare.named(&name);
         if depth > MAX_TABLE_DEPTH {
             return Err(self.err(
@@ -291,6 +295,14 @@ impl Dec {
         let tail_s = self.string(tail_s, &at, "tail string")?;
         let tail_n1 = self.int(tail_n1, &at, "tail number 1")?;
         let tail_n2 = self.int(tail_n2, &at, "tail number 2")?;
+        let named_tail = named_tail
+            .map(|(a, b)| {
+                Ok::<_, Error>((
+                    self.string(a, &at, "tail name")?,
+                    self.string(b, &at, "tail value")?,
+                ))
+            })
+            .transpose()?;
         Ok(Table {
             name,
             kind,
@@ -305,6 +317,7 @@ impl Dec {
             tail_s,
             tail_n1,
             tail_n2,
+            named_tail,
         })
     }
 
@@ -387,19 +400,19 @@ impl Dec {
         let clustered = self.flag(clustered, &at, "clustered")?;
         let flag2 = self.flag(flag2, &at, "flag2")?;
         let n3 = self.int(n3, &at, "n3")?;
-        let (list, n4, n5) = if let Some((list, n4, n5)) = tail {
-            let list = self
-                .list(list, &at.key("list"), "list")?
-                .iter()
-                .enumerate()
-                .map(|(i, x)| self.int(x, &at.item("list", i), "list item"))
-                .collect::<Result<_>>()?;
-            (list, self.int(n4, &at, "n4")?, self.int(n5, &at, "n5")?)
+        let (list, included, n4, n5) = if let Some((list, n4, n5)) = tail {
+            let (list, included) = self.index_list(list, &at)?;
+            (
+                list,
+                included,
+                self.int(n4, &at, "n4")?,
+                self.int(n5, &at, "n5")?,
+            )
         } else {
             if n3 != 0 {
                 return Err(self.err(&at, "unverified legacy index flag"));
             }
-            (vec![0], 0, 0)
+            (vec![0], Vec::new(), 0, 0)
         };
         Ok(Index {
             name,
@@ -409,9 +422,36 @@ impl Dec {
             flag2,
             n3,
             list,
+            included,
             n4,
             n5,
         })
+    }
+
+    fn index_list<T: TreeNode>(&self, n: &T, up: &At<'_>) -> Result<(Vec<i64>, Vec<String>)> {
+        let at = up.key("list");
+        let items = self.list(n, &at, "list")?;
+        let rest = items.get(1..).unwrap_or_default();
+        let counted = items
+            .first()
+            .and_then(|c| c.int())
+            .and_then(|c| usize::try_from(c).ok())
+            == Some(rest.len());
+        if rest.is_empty() || !counted || rest.iter().any(|x| x.string().is_none()) {
+            let list = items
+                .iter()
+                .enumerate()
+                .map(|(i, x)| self.int(x, &up.item("list", i), "list item"))
+                .collect::<Result<_>>()?;
+            return Ok((list, Vec::new()));
+        }
+        let included = self
+            .counted(n, &at, "included fields")?
+            .iter()
+            .enumerate()
+            .map(|(i, f)| self.string(f, &up.item("list", i), "included field"))
+            .collect::<Result<_>>()?;
+        Ok((vec![int_of_len(items.len().saturating_sub(1))], included))
     }
 
     fn splitter<T: TreeNode>(&self, n: &T, at: &At<'_>) -> Result<Vec<Vec<String>>> {
@@ -469,7 +509,7 @@ fn counted<T: TreeBuild>(items: impl ExactSizeIterator<Item = T>) -> T {
 
 fn table<T: TreeBuild>(t: &Table) -> T {
     let [s0, s1] = &t.splitters;
-    T::list(vec![
+    let mut items = vec![
         T::string(&t.name),
         T::string(t.kind.letter()),
         T::int(i64::from(t.number)),
@@ -484,7 +524,12 @@ fn table<T: TreeBuild>(t: &Table) -> T {
         T::string(&t.tail_s),
         T::int(t.tail_n1),
         T::int(t.tail_n2),
-    ])
+    ];
+    if let Some((a, b)) = &t.named_tail {
+        items.push(T::string(a));
+        items.push(T::string(b));
+    }
+    T::list(items)
 }
 
 fn field<T: TreeBuild>(f: &Field) -> T {
@@ -517,10 +562,20 @@ fn index<T: TreeBuild>(i: &Index) -> T {
         flag(i.clustered),
         flag(i.flag2),
         T::int(i.n3),
-        T::list(i.list.iter().map(|&v| T::int(v)).collect()),
+        index_list(i),
         T::int(i.n4),
         T::int(i.n5),
     ])
+}
+
+fn index_list<T: TreeBuild>(i: &Index) -> T {
+    T::list(
+        i.list
+            .iter()
+            .map(|&v| T::int(v))
+            .chain(i.included.iter().map(|f| T::string(f)))
+            .collect(),
+    )
 }
 
 fn splitter<T: TreeBuild>(groups: &[Vec<String>]) -> T {

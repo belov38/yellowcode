@@ -142,6 +142,16 @@ fn object_to_wire(
         }
         return Ok(Ok(w::Value::Map(out)));
     }
+    if ex.runtime().types().by_name("UUID") == Some(v.type_id()) {
+        let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        return Ok(match w::Uuid::parse(&text) {
+            Ok(u) => Ok(w::Value::Uuid(u)),
+            Err(_) => Err(format!("the unique identifier {text}")),
+        });
+    }
     if let Some(name) = applied_name(ex, v.type_id()).filter(|n| is_reference(n)) {
         let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
             Ok(t) => t,
@@ -253,6 +263,12 @@ pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
                 }
                 map
             }
+        }
+        w::Value::Uuid(u) => {
+            return match ex.runtime().types().by_name("UUID") {
+                Some(t) => fatal(bsl_stdlib::from_xml_string(ex, t, &u.to_string())),
+                None => Ok(Err("the type UUID".into())),
+            };
         }
         other => return Ok(Err(format!("a value of the kind {:?}", other.kind()))),
     }))

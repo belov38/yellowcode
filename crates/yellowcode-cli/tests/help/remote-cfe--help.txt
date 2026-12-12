@@ -18,7 +18,7 @@ Options:
       --name <ИМЯ>                      Имя расширения (регистр букв не важен); список — yellowcode remote extensions
       --out <ФАЙЛ>                      Записать расширение в этот файл CFE
       --view <ВИД>                      applied — применённая версия расширения (как /DumpCfg -Extension); saved — сохранённая, но ещё не применённая версия [default: applied] [possible values: applied, saved]
-      --force                           Заменить существующий файл --out (без флага команда отказывает до подключения)
+      --force                           Заменить существующий файл --out (без флага команда отказывает до подключения; при YELLOWCODE_READONLY с --force отказывает до подключения, код 4)
       --json                            Вывести один объект JSON вместо текста
   -h, --help                            Print help
 

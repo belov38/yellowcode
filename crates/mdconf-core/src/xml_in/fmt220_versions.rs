@@ -23,7 +23,14 @@ fn child_owners(cfg: &Configuration) -> HashMap<Guid, Guid> {
                     owners.insert(dimension.id, recalc.id);
                 }
             }
+            external(&object.external, owners);
             objects(&object.subsystems, owners);
+        }
+    }
+    fn external(items: &[crate::ExternalObject], owners: &mut HashMap<Guid, Guid>) {
+        for object in items {
+            children(&object.children, object.id, owners);
+            external(&object.nested, owners);
         }
     }
     let mut owners = HashMap::new();

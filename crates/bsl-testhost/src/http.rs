@@ -295,3 +295,16 @@ pub fn register_no_transactions(reg: &mut Registry) {
         std::sync::Arc::new(|_, _| Ok(bsl_vm::Value::Bool(false))),
     );
 }
+
+pub fn register_stand_path_separator(reg: &mut Registry) {
+    for (ru, en) in [
+        ("ПолучитьРазделительПути", "GetPathSeparator"),
+        ("ПолучитьРазделительПутиСервера", "GetServerPathSeparator"),
+    ] {
+        reg.global_fn(
+            ru,
+            en,
+            std::sync::Arc::new(|_, _| Ok(bsl_vm::Value::from("\\"))),
+        );
+    }
+}

@@ -342,6 +342,12 @@ impl Schema {
         self.std_pictures.get(key).map(String::as_str)
     }
 
+    pub fn std_pictures(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.std_pictures
+            .iter()
+            .map(|(key, name)| (key.as_str(), name.as_str()))
+    }
+
     pub fn config_props(&self) -> &[ConfigPropSpec] {
         &self.config_props
     }

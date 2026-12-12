@@ -158,6 +158,9 @@ impl Array {
             }
             return Err(no_field(ex, key)?.into());
         };
+        if n.is_negative() {
+            return Err(HostError::key(msg::INDEX_OFFBOUND).into());
+        }
         match position(n) {
             Some(i) if i < self.len() => Ok(i),
             _ => Err(HostError::key(msg::INDEX_OFFBOUND).into()),

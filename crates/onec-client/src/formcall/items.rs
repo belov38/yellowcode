@@ -62,6 +62,8 @@ pub struct FormItem {
     pub source: Option<i64>,
     pub org: Option<String>,
     pub plcm: Option<String>,
+    pub command_param: Option<String>,
+    pub command_type: Option<String>,
     pub user_visible: Option<bool>,
     pub title_location: Option<String>,
     pub show_title: Option<bool>,
@@ -70,6 +72,7 @@ pub struct FormItem {
     pub default_item: bool,
     pub auto_insert: bool,
     pub skip_on_input: bool,
+    pub skip_on_input_off: bool,
 }
 
 impl FormItem {
@@ -98,6 +101,8 @@ impl FormItem {
             source: None,
             org: None,
             plcm: None,
+            command_param: None,
+            command_type: None,
             user_visible: None,
             title_location: None,
             show_title: None,
@@ -106,6 +111,7 @@ impl FormItem {
             default_item: false,
             auto_insert: false,
             skip_on_input: false,
+            skip_on_input_off: false,
         }
     }
 
@@ -448,6 +454,22 @@ impl Dd {
         Dd { parts, current }
     }
 
+    pub(super) fn keep_records(&mut self, prev: &Dd) {
+        for t in &mut self.current.tables {
+            if t.row.is_some() || t.record.is_some() || t.group.is_some() {
+                continue;
+            }
+            let Some(p) = prev.current.tables.iter().find(|p| p.id == t.id) else {
+                continue;
+            };
+            if p.row.is_some() {
+                continue;
+            }
+            t.record = p.record.clone();
+            t.group = p.group.clone();
+        }
+    }
+
     pub(super) fn preserve_missing_tables(&mut self, prev: Dd) {
         let mut prev_parts = prev.parts;
         for t in prev.current.tables {
@@ -625,6 +647,7 @@ pub(super) struct Given {
     show_title: Option<bool>,
     grouping: Option<String>,
     behavior: Option<String>,
+    repres: Option<String>,
 }
 
 fn flag(n: Node, name: &str) -> Option<bool> {
@@ -722,6 +745,7 @@ fn given(n: Node) -> Given {
         grouping: lf_child(n, "usualData")
             .and_then(|d| d.attribute("grouping").map(str::to_string)),
         behavior: lf_child(n, "usualData").and_then(|d| d.attribute("bhv").map(str::to_string)),
+        repres: n.attribute("repres").map(str::to_string),
     }
 }
 
@@ -913,6 +937,27 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         item.predefined = predefined;
         item.org = n.attribute("org").map(str::to_string);
         item.plcm = n.attribute("plcm").map(str::to_string);
+        item.command_param = lf_child(n, "commandParam")
+            .filter(|c| {
+                c.attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with(":UUID"))
+            })
+            .and_then(|c| c.text())
+            .map(|t| t.trim().to_string());
+        item.command_type = lf_child(n, "commandParam")
+            .filter(|c| {
+                c.attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with(":TypeDescription"))
+            })
+            .and_then(|c| {
+                let mut types = c
+                    .children()
+                    .filter(|t| t.is_element() && t.tag_name().name() == "Type");
+                let one = types.next()?;
+                types.next().is_none().then_some(one)
+            })
+            .and_then(|t| t.text())
+            .map(|t| t.trim().rsplit(':').next().unwrap_or_default().to_string());
         if local(&n) == "addition" {
             item.source = lf_child(n, "source")
                 .and_then(|s| lf_child(s, "elementId"))
@@ -923,6 +968,7 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         item.default_item = n.attribute("defItem") == Some("true");
         item.auto_insert = local(&n) == "table" && n.attribute("autoInsert") == Some("true");
         item.skip_on_input = n.attribute("skipOnInput") == Some("true");
+        item.skip_on_input_off = n.attribute("skipOnInput") == Some("false");
         if lf_child(n, "command").and_then(|c| c.text()) == Some(HIERARCHICAL_LIST) {
             item.check = true;
         }
@@ -944,6 +990,32 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         for item in list
             .iter_mut()
             .filter(|i| i.tag == "autoCommandBar" && i.parent.is_none())
+        {
+            item.placed_nowhere = true;
+        }
+    }
+    let nowhere: Vec<(i64, &str)> = doc
+        .descendants()
+        .filter(|n| n.is_element() && local(n) == "table")
+        .filter_map(|n| {
+            let id = n.attribute("id")?.parse::<i64>().ok()?;
+            Some(
+                [
+                    ("commandBarLocation", "autoCommandBar"),
+                    ("searchStringLocation", "searchStringRepresentationRef"),
+                    ("viewStatusLocation", "viewStatusRepresentationRef"),
+                    ("searchControlLocation", "searchControlRef"),
+                ]
+                .into_iter()
+                .filter(move |(a, _)| n.attribute(*a) == Some("None"))
+                .map(move |(_, tag)| (id, tag)),
+            )
+        })
+        .flatten()
+        .collect();
+    for item in &mut list {
+        if let Some(p) = item.parent
+            && nowhere.iter().any(|(t, tag)| *t == p && item.tag == *tag)
         {
             item.placed_nowhere = true;
         }
@@ -1681,6 +1753,47 @@ impl FormRun {
         )
     }
 
+    pub fn list_dlp_attr(&self, table: i64, name: &str) -> Option<String> {
+        let d = self.st.dd.as_ref()?;
+        d.parts.iter().find_map(|p| match p {
+            Part::T { id, rest, .. } if *id == table => rest.iter().find_map(|(n, raw)| {
+                if n != "dlp" {
+                    return None;
+                }
+                let head = raw[..raw.find('>')?].trim_end_matches('/');
+                let text = format!("{head}/>");
+                let doc = roxmltree::Document::parse(&text).ok()?;
+                doc.root_element().attribute(name).map(str::to_string)
+            }),
+            _ => None,
+        })
+    }
+
+    pub fn list_field_type(&self, table: i64, name: &str) -> Option<crate::dlist::FieldType> {
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let i = list.descr.field(name)?;
+        list.descr.fields.get(i).map(|f| f.ty.clone())
+    }
+
+    pub fn list_read_only(&self, table: i64) -> bool {
+        self.st.dd.as_ref().is_some_and(|d| {
+            d.parts.iter().any(|p| match p {
+                Part::T { id, rest, .. } if *id == table => rest
+                    .iter()
+                    .any(|(name, raw)| name == "dlp" && !raw.contains("alAdd=\"true\"")),
+                _ => false,
+            })
+        })
+    }
+
+    pub fn record_cells(&self, table: i64, key: &crate::dlist::RecordKey) -> Option<Vec<RowCell>> {
+        let found = self
+            .list_rows(table)?
+            .into_iter()
+            .find(|r| r.record.as_ref() == Some(key))?;
+        self.list_row_cells(table, found)
+    }
+
     fn current_cells(&self, t: &TableCurrent) -> Option<Vec<RowCell>> {
         match (&t.row, &t.record, &t.group) {
             (Some(r), _, _) => self.row_cells(t.id, r),
@@ -1961,6 +2074,20 @@ impl FormRun {
             },
             crate::dlist::Roles::default(),
         )
+    }
+
+    pub fn list_current_presentation(&self, table: i64) -> Option<(crate::value::Ref, String)> {
+        let r = match self.current().table(table).and_then(|c| c.row.clone()) {
+            Some(Value::Ref(r)) => r,
+            _ => return None,
+        };
+        let list = self.lists.iter().find(|l| l.table == table)?;
+        let t = list
+            .refs
+            .iter()
+            .find(|(u, _)| *u == r.uuid())
+            .map(|(_, t)| t.clone())?;
+        Some((r, t))
     }
 
     pub fn tree_root(&self, table: i64) -> Option<&str> {
@@ -2353,11 +2480,40 @@ impl FormRun {
         let (calls, opening): (Vec<_>, Vec<_>) = early.into_iter().partition(|(call, _)| *call);
         let opening: Vec<ElemChange> = opening.into_iter().map(|(_, c)| c).collect();
         let calls: Vec<ElemChange> = calls.into_iter().map(|(_, c)| c).collect();
+        let kept_views: Vec<(i64, String)> = opening
+            .iter()
+            .filter_map(|c| match c {
+                ElemChange::Changed { id, tag, given } if tag == "table" => {
+                    given.repres.clone().map(|r| (*id, r))
+                }
+                _ => None,
+            })
+            .collect();
         items.apply(&opening, &mut Vec::new(), &mut warnings);
         items.apply(&calls, &mut run.view.items, &mut warnings);
         run.view.warnings.append(&mut warnings);
         run.items = Some(items);
         run.tree_tables = tree_tables(body);
+        for (id, repres) in kept_views {
+            let mode = match repres.as_str() {
+                "Tree" => crate::dlist::ListViewMode::Tree,
+                "List" => crate::dlist::ListViewMode::List,
+                _ => continue,
+            };
+            run.set_list_view_checked(mode);
+            if mode == crate::dlist::ListViewMode::Tree {
+                if let Some(name) = run
+                    .items()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.name.clone())
+                    && !run.tree_tables.contains(&name)
+                {
+                    run.tree_tables.push(name);
+                }
+                run.set_list_tree_mode(id, true);
+            }
+        }
         if !run.view.title_by_code
             && let Some(t) = form_title(body)
         {

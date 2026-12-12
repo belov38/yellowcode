@@ -157,8 +157,38 @@ pub fn table_descr(t: &Table, owner: Option<&Table>, case: NameCase) -> Result<T
             }
         }
     }
+    let additional: Vec<&str> = match &t.named_tail {
+        None => Vec::new(),
+        Some((key, names)) if key == "NewGen.AdditionalIndexes" => names.split(',').collect(),
+        Some((key, _)) => {
+            return Err(bad(t.name.clone(), format!("unknown table tail {key}")));
+        }
+    };
+    if let Some(first) = t
+        .indexes
+        .iter()
+        .position(|ix| additional.contains(&ix.name.as_str()))
+        && t.indexes
+            .iter()
+            .skip(first)
+            .any(|ix| !additional.contains(&ix.name.as_str()))
+    {
+        return Err(bad(
+            t.name.clone(),
+            "an ordinary index after an additional one".into(),
+        ));
+    }
     let mut indexes: Vec<IndexDescr> = implicit_first.into_iter().collect();
     for (k, ix) in t.indexes.iter().enumerate() {
+        if additional.contains(&ix.name.as_str()) {
+            continue;
+        }
+        if !ix.included.is_empty() {
+            return Err(bad(
+                format!("{}.{}", t.name, ix.name),
+                "included fields of an index that is not additional".into(),
+            ));
+        }
         let mut fields = splitters.clone();
         for name in &ix.fields {
             let before = fields.len();

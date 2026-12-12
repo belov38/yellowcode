@@ -26,7 +26,7 @@ mod user_message;
 mod values;
 mod windows;
 
-pub use ui::{Answers, FileDialogs, StartMode, Unanswered};
+pub use ui::{Answers, ClientMachine, FileDialogs, StartMode, Unanswered};
 pub(crate) use ui::{ClientOptions, Coverage, InFormAction, InFormStep};
 
 pub use items::{SelectedRow, Selection};
@@ -3540,6 +3540,7 @@ pub(crate) fn create_value_live(
 pub(crate) fn show_in_list_live(
     mut session: Session,
     live: Live,
+    object: Option<&str>,
     opts: &ClientOptions,
     state: &mut ClientState,
 ) -> (Session, Live, Result<Live, String>) {
@@ -3553,7 +3554,7 @@ pub(crate) fn show_in_list_live(
             ),
         );
     };
-    let mut run = match session.form_open_in_list(&live.run, &reference) {
+    let mut run = match session.form_open_in_list(&live.run, &reference, object) {
         Ok(onec_client::Opening::Opened(run)) => *run,
         Ok(onec_client::Opening::Refused { text, .. }) => return (session, live, Err(text)),
         Err(e) => return (session, live, Err(e.to_string())),

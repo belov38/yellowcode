@@ -20,9 +20,10 @@ pub struct Config {
     pub max_connections: usize,
     pub restore_modules: Option<Arc<yellowcode_core::plain::restored::ReplicaRestorer>>,
     pub platform_data: Option<std::path::PathBuf>,
+    pub on_listening: Option<Box<dyn FnOnce() + Send>>,
 }
 
-pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
+pub fn run(mut config: Config, err: &mut dyn Write) -> Result<(), String> {
     let restorer = config
         .restore_modules
         .clone()
@@ -81,6 +82,9 @@ pub fn run(config: Config, err: &mut dyn Write) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         }
+    }
+    if let Some(on_listening) = config.on_listening.take() {
+        on_listening();
     }
     let seed = std::fs::canonicalize(&config.base).unwrap_or_else(|_| config.base.clone());
     let front = Front::new(

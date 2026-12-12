@@ -123,7 +123,20 @@ pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError>
         .find(|(n, _)| n == "Template.xml")
         .map(|(_, b)| b.clone())
         .ok_or_else(|| refuse("the main schema without Template.xml"))?;
-    params(&xml)
+    let mut out = params(&xml)?;
+    const TAIL: &str = "</item></item></ccd>";
+    const EMPTY_TAIL: &str = "<item/></item></ccd>";
+    if out.ends_with(EMPTY_TAIL)
+        && let Ok(fields) = super::report_fields::cached_fields(cfg, &xml)
+    {
+        out.truncate(out.len() - EMPTY_TAIL.len());
+        out.push_str(&format!("<item>{fields}</item></item></ccd>"));
+    } else if out.ends_with(TAIL)
+        && let Ok(fields) = super::report_fields::cached_fields(cfg, &xml)
+    {
+        out.insert_str(out.len() - TAIL.len(), &fields);
+    }
+    Ok(out)
 }
 
 pub(crate) fn schema_xml(app: &Application, report: &str) -> Result<Option<Vec<u8>>, QueryError> {

@@ -12,7 +12,7 @@ pub(crate) fn encode_builtin_type(value: &Value) -> Result<Node, TypeError> {
     let Value::Type(description) = value else {
         return Err(TypeError::WrongValue);
     };
-    let mut seen = [false; 5];
+    let mut seen = [false; 6];
     let mut items = vec![Node::str("Pattern")];
     for reference in &description.types {
         if reference.set || reference.type_id.is_some() {
@@ -23,6 +23,7 @@ pub(crate) fn encode_builtin_type(value: &Value) -> Result<Node, TypeError> {
             .fixed_local(crate::FixedNamespace::Xs)
             .unwrap_or("")
         {
+            _ if reference.name.fixed_local(crate::FixedNamespace::V8) == Some("Null") => 5,
             "boolean" => 0,
             "string" => 1,
             "decimal" => 2,
@@ -62,6 +63,7 @@ pub(crate) fn encode_builtin_type(value: &Value) -> Result<Node, TypeError> {
                 let q = description.binary.ok_or(TypeError::InvalidShape)?;
                 vec![Node::str("R"), number(q.length), flag(!q.fixed)]
             }
+            5 => vec![Node::str("L")],
             _ => return Err(TypeError::InvalidShape),
         };
         items.push(Node::list(item));

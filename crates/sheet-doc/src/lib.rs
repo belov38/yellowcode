@@ -54,6 +54,24 @@ pub fn sheet_of(v: &Value) -> Option<model::Sheet> {
     obj::doc_of(v).map(|d| d.sheet.borrow().clone())
 }
 
+pub fn set_sheet(v: &Value, sheet: model::Sheet) -> bool {
+    let Some(d) = obj::doc_of(v) else {
+        return false;
+    };
+    *d.sheet_mut() = sheet;
+    true
+}
+
+pub fn set_whole(v: &Value) -> bool {
+    match obj::doc_of(v) {
+        Some(d) => {
+            d.sheet.borrow_mut().whole = true;
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn is_document(v: &Value) -> bool {
     obj::doc_of(v).is_some()
 }
@@ -283,11 +301,26 @@ fn as_output_text(cell: &mut model::Cell, text: String) {
 pub const EMPTY_CALL_CHANGES: &str =
     "<uo:v><changes xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\"/></uo:v>";
 
+pub type DrawingObjects<'a> = &'a mut dyn FnMut(&mut Execution, &Value) -> Option<String>;
+
 fn wire_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> {
+    wire_xml_with(ex, v, &mut |_, _| None)
+}
+
+fn wire_xml_with(
+    ex: &mut Execution,
+    v: &Value,
+    objects: DrawingObjects<'_>,
+) -> Result<Option<String>, Exception> {
     let Some(d) = obj::doc_of(v) else {
         return Ok(None);
     };
     let sheet = d.sheet.borrow().clone();
+    let drawn: Vec<Value> = d.drawings.borrow().iter().map(|x| x.object()).collect();
+    let mut objects_xml: Vec<Option<String>> = Vec::with_capacity(drawn.len());
+    for o in &drawn {
+        objects_xml.push(objects(ex, o));
+    }
     let to_exc = |ex: &mut Execution, e: bsl_vm::CallError| match e {
         bsl_vm::CallError::Exc(e) => e,
         bsl_vm::CallError::Host(h) => ex.error(h),
@@ -322,6 +355,7 @@ fn wire_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exception> 
         &|r, c| shown.get(&(r, c)).cloned(),
         Some(&xml_out::Wire {
             values: &|r, c| values.get(&(r, c)).cloned(),
+            objects: &|i| objects_xml.get(i).cloned().flatten(),
         }),
     );
     ex.reserve((xml.len() as u64).saturating_mul(4))?;
@@ -367,10 +401,28 @@ pub fn to_call_changes_xml(
     doc: &[u8; 16],
     depth: usize,
 ) -> Result<Option<String>, Exception> {
-    let Some(xml) = wire_xml(ex, v)? else {
+    to_call_changes_xml_with(ex, v, id, doc, depth, &mut |_, _| None)
+}
+
+pub fn to_call_changes_xml_with(
+    ex: &mut Execution,
+    v: &Value,
+    id: &str,
+    doc: &[u8; 16],
+    depth: usize,
+    objects: DrawingObjects<'_>,
+) -> Result<Option<String>, Exception> {
+    let Some(xml) = wire_xml_with(ex, v, objects)? else {
         return Ok(None);
     };
     let key = form_xml::distributed_key(id, doc);
+    let composed = obj::doc_of(v).is_some_and(|d| d.sheet.borrow().composed);
+    let whole = obj::doc_of(v).is_some_and(|d| d.sheet.borrow().whole);
+    if composed {
+        return form_xml::write_compose_changes(&xml, &key, depth, whole)
+            .map(Some)
+            .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)));
+    }
     form_xml::write_call_changes(&xml, &key, depth)
         .map(Some)
         .map_err(|e| ex.error(bsl_vm::HostError::text(&e, &e)))

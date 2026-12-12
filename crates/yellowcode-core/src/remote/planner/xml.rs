@@ -183,6 +183,8 @@ pub struct Writer<'a> {
     generated: u32,
     depth: Option<usize>,
     local: u32,
+    scope: Vec<(String, String)>,
+    declared: Vec<(String, String)>,
 }
 
 impl<'a> Writer<'a> {
@@ -193,6 +195,8 @@ impl<'a> Writer<'a> {
             generated: 0,
             depth: None,
             local: 0,
+            scope: Vec::new(),
+            declared: Vec::new(),
         }
     }
 
@@ -216,8 +220,18 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn prefix(&self, ns: &str) -> Option<&'a str> {
-        self.root.iter().find(|(_, n)| *n == ns).map(|(p, _)| *p)
+    fn prefix(&self, ns: &str) -> Option<String> {
+        self.scope
+            .iter()
+            .rev()
+            .find(|(_, n)| n == ns)
+            .map(|(p, _)| p.clone())
+            .or_else(|| {
+                self.root
+                    .iter()
+                    .find(|(_, n)| *n == ns)
+                    .map(|(p, _)| (*p).to_string())
+            })
     }
 
     fn qname_text(&mut self, ns: &str, local: &str, default: &str, decls: &mut String) -> String {
@@ -231,11 +245,13 @@ impl<'a> Writer<'a> {
         decls.push_str(&format!(" xmlns:{p}=\""));
         escape_into(ns, decls, true);
         decls.push('"');
+        self.declared.push((p.clone(), ns.to_string()));
         format!("{p}:{local}")
     }
 
     pub fn element(&mut self, x: &X, default: &str) {
         self.local = 0;
+        self.declared.clear();
         let mut decls = String::new();
         let (tag, inner_default) = if x.ns == default {
             (x.name.clone(), default.to_string())
@@ -260,6 +276,7 @@ impl<'a> Writer<'a> {
                     None => {
                         let p = self.generate();
                         decls.push_str(&format!(" xmlns:{p}=\"{ns}\""));
+                        self.declared.push((p.clone(), ns.to_string()));
                         p
                     }
                 };
@@ -287,9 +304,13 @@ impl<'a> Writer<'a> {
         escape_into(&text, self.out, false);
         let depth = self.depth;
         self.depth = depth.map(|d| d + 1);
+        let declared = std::mem::take(&mut self.declared);
+        let mark = self.scope.len();
+        self.scope.extend(declared);
         for k in &x.kids {
             self.element(k, &inner_default);
         }
+        self.scope.truncate(mark);
         self.depth = depth;
         self.out.push_str("</");
         self.out.push_str(&tag);

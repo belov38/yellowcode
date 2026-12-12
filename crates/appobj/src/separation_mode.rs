@@ -176,3 +176,132 @@ pub(crate) fn register(app: &Arc<Application>, reg: &mut Registry) {
         Arc::new(move |ex, args| get(&a, ex, args)),
     );
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogSeparator {
+    pub uuid: crate::model::Uuid16,
+    pub name: String,
+    pub usage: (crate::model::Uuid16, String),
+    pub value: (crate::model::Uuid16, String),
+}
+
+fn session_param_of(ca: &md_model::MdObject, prop: &str) -> Option<String> {
+    named_prop(ca, prop)?
+        .strip_prefix("SessionParameter.")
+        .map(str::to_owned)
+}
+
+fn named_prop<'a>(ca: &'a md_model::MdObject, prop: &str) -> Option<&'a str> {
+    match ca.prop(prop) {
+        Some(md_model::Value::Text(t)) => Some(t.as_str()),
+        Some(md_model::Value::Ref(r)) => Some(r.name.as_str()),
+        _ => None,
+    }
+}
+
+pub fn separators_conditionally_off(
+    app: &Application,
+    ex: &mut Execution,
+) -> Result<Vec<LogSeparator>, String> {
+    let model = app.model();
+    let config = &model.config;
+    let param = |name: &str| {
+        config
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::SessionParameter && fold_name(&o.name) == fold_name(name))
+    };
+    let param_type = |name: &str| {
+        model
+            .session_params
+            .iter()
+            .find(|p| fold_name(&p.name) == fold_name(name))
+            .and_then(|p| p.types.single().cloned())
+    };
+    let mut out = Vec::new();
+    for ca in config
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::CommonAttribute)
+        .filter(|o| text(o, "DataSeparation") == Some("Separate"))
+    {
+        let name = &ca.name;
+        let Some(cond) =
+            named_prop(ca, "ConditionalSeparation").and_then(|t| t.strip_prefix("Constant."))
+        else {
+            return Err(format!(
+                "the separator {name} without a conditional separation"
+            ));
+        };
+        let (Some(usage), Some(value)) = (
+            session_param_of(ca, "DataSeparationUse"),
+            session_param_of(ca, "DataSeparationValue"),
+        ) else {
+            return Err(format!(
+                "the separator {name} without the session parameters of its use and value"
+            ));
+        };
+        if param_type(&usage) != Some(crate::model::TypeAtom::Bool)
+            || param_type(&value) != Some(crate::model::TypeAtom::Number)
+        {
+            return Err(format!(
+                "the separator {name}: a value of a type other than a number"
+            ));
+        }
+        let (Some(usage_md), Some(value_md)) = (param(&usage), param(&value)) else {
+            return Err(format!("the separator {name}: its session parameters"));
+        };
+        let Some(obj) = model
+            .objects
+            .iter()
+            .position(|o| {
+                o.kind == crate::model::ObjKind::Constant && fold_name(&o.name) == fold_name(cond)
+            })
+            .and_then(|i| u32::try_from(i).ok())
+            .map(crate::model::ObjId)
+        else {
+            return Err(format!(
+                "the separator {name}: the constant {cond} of its condition"
+            ));
+        };
+        match crate::managers::constants::read_value(ex, app, obj, false) {
+            Ok(Value::Bool(false)) => {}
+            Ok(Value::Bool(true)) => {
+                return Err(format!(
+                    "the data separation by {name} is on (the constant {cond} is Истина)"
+                ));
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "the constant {cond} of the separator {name}: not a boolean"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "the constant {cond} of the separator {name} does not read"
+                ));
+            }
+        }
+        out.push(LogSeparator {
+            uuid: ca.id,
+            name: name.clone(),
+            usage: (usage_md.id, usage_md.name.clone()),
+            value: (value_md.id, value_md.name.clone()),
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn drives_separator(app: &Application, param: &str) -> bool {
+    app.model()
+        .config
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::CommonAttribute)
+        .filter(|o| text(o, "DataSeparation") == Some("Separate"))
+        .any(|ca| {
+            ["DataSeparationUse", "DataSeparationValue"]
+                .iter()
+                .any(|p| session_param_of(ca, p).is_some_and(|n| fold_name(&n) == fold_name(param)))
+        })
+}

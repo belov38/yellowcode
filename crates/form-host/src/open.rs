@@ -47,6 +47,8 @@ pub struct FormSpec {
     module: Option<Arc<CompiledModule>>,
     object_options: Vec<String>,
     constants: Vec<(String, Vec<String>)>,
+    record_checks: Vec<(String, String)>,
+    record_fills: Vec<(String, String)>,
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
@@ -352,6 +354,8 @@ impl FormSpec {
             },
             _ => Vec::new(),
         };
+        let record_checks = record_checks(cfg, &desc);
+        let record_fills = record_fills(cfg, &desc);
         Ok(FormSpec {
             name: name.to_string(),
             module_name,
@@ -365,6 +369,8 @@ impl FormSpec {
             module,
             object_options,
             constants,
+            record_checks,
+            record_fills,
         })
     }
 
@@ -433,6 +439,7 @@ fn new_record_period(ex: &mut Execution, v: &Value, name: &str) -> Result<(), Ex
     ex.set_member(v, "Период", start)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn initial(
     ex: &mut Execution,
     ty: &TypeDesc,
@@ -441,6 +448,7 @@ fn initial(
     key: Option<&Value>,
     query: Option<&(String, String, bool)>,
     fill: Option<&Seed>,
+    record_fills: &[(String, String)],
 ) -> Result<Value, Exception> {
     use form_model::TypeKind as K;
     Ok(match ty.kind() {
@@ -538,9 +546,13 @@ fn initial(
                 };
                 let v = ex.call_method(&m, method, &mut [], true)?;
                 let record_key = key.filter(|k| !matches!(k, Value::Undefined));
+                let copied = match fill {
+                    Some(Seed::Copy(c)) if !matches!(c, Value::Undefined) => Some(c),
+                    _ => None,
+                };
                 if suffix == "RecordManager"
                     && kind == ObjKind::InformationRegister
-                    && let Some(k) = record_key
+                    && let Some(k) = record_key.or(copied)
                 {
                     let fields = match data::record_key_fields(ex, k) {
                         Some(f) => f?,
@@ -564,10 +576,35 @@ fn initial(
                             "форма записи с ключом записи, которой нет",
                         )));
                     }
+                    if record_key.is_none() {
+                        return data::to_form(ex, &v);
+                    }
                     return data::to_form_of_record(ex, &v, k);
                 }
                 if suffix == "RecordManager" && kind == ObjKind::InformationRegister {
                     new_record_period(ex, &v, name)?;
+                    if copied.is_none() {
+                        for (field, ty) in record_fills {
+                            if !matches!(ex.get_member(&v, field)?, Value::Undefined) {
+                                continue;
+                            }
+                            let t = ex.call_global(
+                                "ИзXMLТипа",
+                                &mut [
+                                    Arg::Val(Value::from(ty.as_str())),
+                                    Arg::Val(Value::from("")),
+                                ],
+                            )?;
+                            let empty = ex.call_global(
+                                "XMLЗначение",
+                                &mut [
+                                    Arg::Val(t),
+                                    Arg::Val(Value::from("00000000-0000-0000-0000-000000000000")),
+                                ],
+                            )?;
+                            ex.set_member(&v, field, empty)?;
+                        }
+                    }
                 }
                 data::to_form(ex, &v)?
             }
@@ -775,7 +812,7 @@ pub fn open_on_server(
     for a in &spec.desc.attributes {
         let mut columns: Vec<(String, Value)> = Vec::with_capacity(a.columns.len());
         for c in &a.columns {
-            let d = initial(ex, &c.ty, &[], None, None, None, None).unwrap_or_default();
+            let d = initial(ex, &c.ty, &[], None, None, None, None, &[]).unwrap_or_default();
             columns.push((c.name.clone(), d));
         }
         let key = if a.main { params.key.as_ref() } else { None };
@@ -800,6 +837,7 @@ pub fn open_on_server(
                 key,
                 q,
                 fill.as_ref(),
+                if a.main { &spec.record_fills } else { &[] },
             )?
         };
         if a.main {
@@ -829,7 +867,7 @@ pub fn open_on_server(
                     types: types.clone(),
                     ..Default::default()
                 };
-                let d = initial(ex, &ty, &[], None, None, None, None).unwrap_or_default();
+                let d = initial(ex, &ty, &[], None, None, None, None, &[]).unwrap_or_default();
                 c.add_column(col, d);
             }
         }
@@ -838,7 +876,7 @@ pub fn open_on_server(
     let mut pfields: Vec<(String, Value)> = Vec::with_capacity(spec.parameters.len());
     for p in &spec.parameters {
         let v = match spec.parameter_types.iter().find(|(n, _)| n == p) {
-            Some((_, ty)) => initial(ex, ty, &[], None, None, None, None).unwrap_or_default(),
+            Some((_, ty)) => initial(ex, ty, &[], None, None, None, None, &[]).unwrap_or_default(),
             None => Value::Undefined,
         };
         pfields.push((p.clone(), v));
@@ -949,6 +987,7 @@ pub fn open_on_server(
             &m.name,
             spec.desc.events.clone(),
             spec.object_options.clone(),
+            spec.record_checks.clone(),
         );
     }
     form.set_date_parts(
@@ -1093,6 +1132,160 @@ impl ServerForm {
     }
 }
 
+fn record_fills(cfg: &md_model::Configuration, desc: &FormDesc) -> Vec<(String, String)> {
+    let Some(o) = desc
+        .attributes
+        .iter()
+        .find(|a| a.main)
+        .and_then(|a| {
+            a.ty.types
+                .iter()
+                .find_map(|t| t.strip_prefix("cfg:InformationRegisterRecordManager."))
+        })
+        .and_then(|r| {
+            cfg.objects
+                .iter()
+                .find(|o| o.kind == MdKind::InformationRegister && o.name == r)
+        })
+    else {
+        return Vec::new();
+    };
+    o.children
+        .iter()
+        .filter(|c| c.type_desc().is_some_and(|t| t.types.len() > 1))
+        .filter_map(|c| {
+            let Some(md_model::Value::Typed(md_model::TypedValue::DesignTimeRef(r))) =
+                c.prop("FillValue")
+            else {
+                return None;
+            };
+            let (word, rest) = r.strip_suffix(".EmptyRef")?.split_once('.')?;
+            Some((c.name.clone(), format!("{word}Ref.{rest}")))
+        })
+        .collect()
+}
+
+fn record_checks(cfg: &md_model::Configuration, desc: &FormDesc) -> Vec<(String, String)> {
+    let Some(o) = desc
+        .attributes
+        .iter()
+        .find(|a| a.main)
+        .and_then(|a| {
+            a.ty.types
+                .iter()
+                .find_map(|t| t.strip_prefix("cfg:InformationRegisterRecordManager."))
+        })
+        .and_then(|r| {
+            cfg.objects
+                .iter()
+                .find(|o| o.kind == MdKind::InformationRegister && o.name == r)
+        })
+    else {
+        return Vec::new();
+    };
+    o.children
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.tag,
+                md_model::ChildTag::Dimension | md_model::ChildTag::Resource | md_model::ChildTag::Attribute
+            ) && matches!(c.prop("FillChecking"), Some(md_model::Value::Text(t)) if t == "ShowError")
+        })
+        .map(|c| {
+            let shown = c
+                .synonym
+                .0
+                .iter()
+                .find(|(l, _)| l == "ru")
+                .or_else(|| c.synonym.0.first())
+                .map(|(_, t)| t.clone())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| c.name.clone());
+            (c.name.clone(), shown)
+        })
+        .collect()
+}
+
+pub(crate) fn record_key_of(
+    ex: &mut Execution,
+    object: &Value,
+    register: &str,
+) -> Result<Value, Exception> {
+    let key_fields = ex.construct_by_name("Структура", &mut [])?;
+    if let Ok(p) = ex.get_member(object, "Период") {
+        ex.call_method(
+            &key_fields,
+            "Вставить",
+            &mut [Arg::Val(Value::from("Период")), Arg::Val(p)],
+            false,
+        )?;
+    }
+    let md = ex.global_property("Метаданные")?;
+    let coll = ex.get_member(&md, "РегистрыСведений")?;
+    let reg = ex.get_member(&coll, register)?;
+    let rows = ex.get_member(&reg, "Измерения")?;
+    let n = match ex.call_method(&rows, "Количество", &mut [], true)? {
+        Value::Number(n) => n.to_string().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+    for k in 0..n {
+        let r = ex.call_method(&rows, "Получить", &mut [Arg::Val(Value::from(k))], true)?;
+        let dim = ex.get_member(&r, "Имя")?;
+        let dim = ex.present(&dim)?.to_string_lossy();
+        let v = ex.get_member(object, &dim)?;
+        ex.call_method(
+            &key_fields,
+            "Вставить",
+            &mut [Arg::Val(Value::from(dim.as_str())), Arg::Val(v)],
+            false,
+        )?;
+    }
+    let regs = ex.global_property("РегистрыСведений")?;
+    let manager = ex.get_member(&regs, register)?;
+    ex.call_method(
+        &manager,
+        "СоздатьКлючЗаписи",
+        &mut [Arg::Val(key_fields)],
+        true,
+    )
+}
+
+fn record_manager_filled(
+    ex: &mut Execution,
+    object: &Value,
+    checks: &[(String, String)],
+) -> Result<Option<bool>, Exception> {
+    let Some(register) = data::applied_name(ex, object).and_then(|n| {
+        n.strip_prefix("РегистрСведенийМенеджерЗаписи.")
+            .map(str::to_string)
+    }) else {
+        return Ok(None);
+    };
+    let mut ok = true;
+    for (name, shown) in checks {
+        let v = ex.get_member(object, name)?;
+        if matches!(
+            ex.call_global("ЗначениеЗаполнено", &mut [Arg::Val(v)])?,
+            Value::Bool(true)
+        ) {
+            continue;
+        }
+        ok = false;
+        let key = record_key_of(ex, object, &register)?;
+        let text = appobj::errors::render(
+            appobj::errors::keys::VALUE_NOT_FILLED,
+            &[shown.as_str()],
+            ex.lang(),
+        );
+        let m = ex.construct_by_name("СообщениеПользователю", &mut [])?;
+        ex.set_member(&m, "Текст", Value::from(text.as_str()))?;
+        ex.set_member(&m, "Поле", Value::from(name.as_str()))?;
+        ex.set_member(&m, "КлючДанных", key)?;
+        ex.call_method(&m, "Сообщить", &mut [], false)?;
+    }
+    Ok(Some(ok))
+}
+
 fn posting_denied(ex: &mut Execution, object: &Value) -> Result<bool, Exception> {
     let md = ex.call_method(object, "Метаданные", &mut [], true)?;
     let posting = ex.get_member(&md, "Проведение")?;
@@ -1165,13 +1358,17 @@ pub(crate) fn write_form(
             filled = false;
         }
     }
-    if checked
-        && !matches!(
-            ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
-            Value::Bool(true)
-        )
-    {
-        filled = false;
+    if checked {
+        let ok = match record_manager_filled(ex, &object, &form.record_checks())? {
+            Some(ok) => ok,
+            None => matches!(
+                ex.call_method(&object, "ПроверитьЗаполнение", &mut [], true)?,
+                Value::Bool(true)
+            ),
+        };
+        if !ok {
+            filled = false;
+        }
     }
     if !filled {
         return Ok(WriteOutcome::NotFilled);

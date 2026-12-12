@@ -533,7 +533,19 @@ impl HostObject for Map {
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
         ex.with_reuse_check(|ex| {
             if self.fixed {
-                return Err(HostError::key(msg::INDEXED_READONLY).into());
+                let held = {
+                    let table = self.table.borrow();
+                    table
+                        .key(ex, key.clone())
+                        .is_some_and(|k| table.pairs.get(&k).is_some())
+                };
+                if held {
+                    return Err(HostError::key(msg::INDEXED_READONLY).into());
+                }
+                if matches!(key, Value::String(_)) {
+                    return Err(super::no_field(ex, key)?.into());
+                }
+                return Err(HostError::key(msg::MAP_KEY_NOT_FOUND).into());
             }
             self.put(ex, key.clone(), v)
         })

@@ -58,6 +58,7 @@ pub enum Format {
     Xml,
     Epf,
     Erf,
+    Edt,
 }
 #[derive(Clone, Copy)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -214,6 +215,122 @@ fn external_limits(budget: &memory_budget::MemoryBudget) {
     budget.set_limits(memory_budget::Limits::new(budget.snapshot().admission));
 }
 
+fn is_edt_project(path: &std::path::Path) -> bool {
+    path.join("DT-INF").join("PROJECT.PMF").is_file()
+}
+
+fn run_write_edt(
+    args: &Request,
+    base_project: Option<String>,
+    out: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
+) -> Result<i32> {
+    if args.users_layout.is_some() || args.without_users || args.memory_limit.is_some() {
+        return Err(
+            "--users-layout, --without-users and --memory-limit do not apply to writing an EDT project".into(),
+        );
+    }
+    if !args.source.join("Configuration.xml").is_file() && !edt::is_external_dump(&args.source) {
+        return Err("an EDT project is written from a designer XML dump (a directory with Configuration.xml, or \
+                    external data processors: <name>.xml and <name>/)"
+            .into());
+    }
+    match std::fs::symlink_metadata(&args.output) {
+        Ok(_) => return Err(format!("output already exists: {}", args.output.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let name = args
+        .output
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .ok_or("the output needs a directory name: it names the EDT project")?;
+    observe(&Step::Begin("write_edt"));
+    if base_project.is_some() && !edt::is_extension_dump(&args.source) {
+        return Err("--base-project applies only to a dump of an extension".into());
+    }
+    if edt::is_extension_dump(&args.source) && base_project.is_none() {
+        return Err("an extension is written as an EDT project with --base-project <name of the project of its base configuration>".into());
+    }
+    let options = edt::Options {
+        base_project,
+        ..edt::Options::default()
+    };
+    let t = edt::write_project(&args.source, &name, &options)?;
+    if let Some((path, what)) = t.refused.first() {
+        return Err(format!("{path}: not written: {what}").into());
+    }
+    let parent = match args.output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let staging = tempfile::Builder::new()
+        .prefix(".yellowcode-edt-")
+        .tempdir_in(&parent)?;
+    for (rel, bytes) in &t.files {
+        let path = rel
+            .split('/')
+            .fold(staging.path().to_path_buf(), |p, c| p.join(c));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, bytes)?;
+    }
+    std::fs::rename(staging.path(), &args.output)?;
+    let _ = staging.keep();
+    observe(&Step::End("write_edt"));
+    writeln!(out, "XML -> EDT: {} files", t.files.len())?;
+    Ok(0)
+}
+
+fn run_edt(args: &Request, out: &mut dyn Write, observe: &mut dyn FnMut(&Step<'_>)) -> Result<i32> {
+    match args.to {
+        Format::Xml => {}
+        Format::Cf => {
+            return Err(
+                "EDT to CF needs building a configuration from XML, which is not implemented yet"
+                    .into(),
+            );
+        }
+        _ => return Err("unsupported conversion direction for an EDT project".into()),
+    }
+    if args.users_layout.is_some() || args.without_users || args.memory_limit.is_some() {
+        return Err(
+            "--users-layout, --without-users and --memory-limit do not apply to an EDT project"
+                .into(),
+        );
+    }
+    match std::fs::symlink_metadata(&args.output) {
+        Ok(_) => return Err(format!("output already exists: {}", args.output.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    observe(&Step::Begin("edt"));
+    let t = edt::translate(&args.source, &edt::Options::default())?;
+    let parent = match args.output.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let staging = tempfile::Builder::new()
+        .prefix(".yellowcode-edt-")
+        .tempdir_in(&parent)?;
+    for (rel, bytes) in &t.files {
+        let path = rel
+            .split('/')
+            .fold(staging.path().to_path_buf(), |p, c| p.join(c));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, bytes)?;
+    }
+    std::fs::rename(staging.path(), &args.output)?;
+    let _ = staging.keep();
+    observe(&Step::End("edt"));
+    writeln!(out, "EDT -> XML: {} files", t.files.len())?;
+    Ok(0)
+}
+
 fn run_external(
     args: &Request,
     out: &mut dyn Write,
@@ -290,6 +407,21 @@ fn run_external(
     }
 }
 
+pub fn run_write_edt_observed(
+    args: Request,
+    base_project: String,
+    out: &mut dyn Write,
+    observe: &mut dyn FnMut(&Step<'_>),
+) -> Result<i32> {
+    if !matches!(args.to, Format::Edt) || is_edt_project(&args.source) {
+        return Err(
+            "--base-project applies only to writing an EDT project from a designer XML dump".into(),
+        );
+    }
+    observe(&Step::Source("xml_dir"));
+    run_write_edt(&args, Some(base_project), out, observe)
+}
+
 pub fn run(args: Request, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
     run_observed(args, out, err, &mut |_| {})
 }
@@ -304,7 +436,10 @@ pub fn source_tag(kind: SourceKind) -> &'static str {
 }
 
 pub fn detect_source(args: &Request) -> Option<(SourceKind, PathBuf)> {
-    if matches!(args.to, Format::Xml | Format::Epf | Format::Erf) {
+    if matches!(
+        args.to,
+        Format::Xml | Format::Epf | Format::Erf | Format::Edt
+    ) {
         return None;
     }
     let source = source::resolve(&args.source);
@@ -317,6 +452,14 @@ pub fn run_observed(
     err: &mut dyn Write,
     observe: &mut dyn FnMut(&Step<'_>),
 ) -> Result<i32> {
+    if is_edt_project(&args.source) {
+        observe(&Step::Source("edt"));
+        return run_edt(&args, out, observe);
+    }
+    if matches!(args.to, Format::Edt) {
+        observe(&Step::Source("xml_dir"));
+        return run_write_edt(&args, None, out, observe);
+    }
     if matches!(args.to, Format::Xml | Format::Epf | Format::Erf) {
         observe(&Step::Source("external"));
         return run_external(&args, out, observe);
@@ -397,7 +540,7 @@ pub fn run_observed(
             })?;
             observe(&Step::End("write_dt"));
         }
-        Format::Xml | Format::Epf | Format::Erf => {
+        Format::Xml | Format::Epf | Format::Erf | Format::Edt => {
             return Err("unsupported conversion direction".into());
         }
         Format::Infobase => {

@@ -93,6 +93,8 @@ const STR: &str = "ops/OpsStrFuncs";
 const NUM: &str = "ops/OpsNumFuncs";
 const DATE: &str = "ops/OpsDateFuncs";
 const HANDLERS: &str = "ops/OpsHandlers";
+const OBJ_HANDLERS: &str = "ops/OpsObjHandlers";
+const MATH: &str = "ops/OpsMath";
 const ASYNC: &str = "ops/OpsAsync";
 const ASYNC_MORE: &str = "ops/OpsAsyncMore";
 
@@ -205,8 +207,21 @@ static OPS: &[OpInfo] = &[
     op(109, "eval", A::None, (1, 1), &[S4, EXEC]),
     op(110, "format", A::None, (2, 1), &[S1, NUM]),
     op(111, "newdyn", A::None, (2, 1), &[NEW]),
+    op(112, "acos", A::None, (1, 1), &[MATH]),
+    op(113, "asin", A::None, (1, 1), &[MATH]),
+    op(114, "atan", A::None, (1, 1), &[MATH]),
+    op(115, "cos", A::None, (1, 1), &[MATH]),
+    op(116, "exp", A::None, (1, 1), &[MATH]),
+    op(117, "log", A::None, (1, 1), &[MATH]),
+    op(118, "log10", A::None, (1, 1), &[MATH]),
+    op(119, "pow", A::None, (2, 1), &[MATH]),
+    op(120, "sin", A::None, (1, 1), &[MATH]),
+    op(121, "sqrt", A::None, (1, 1), &[MATH]),
+    op(122, "tan", A::None, (1, 1), &[MATH]),
     op(123, "addhandler", A::Method, (2, 0), &[S4, HANDLERS]),
+    op(124, "addhandlerm", A::None, (4, 0), &[OBJ_HANDLERS]),
     op(125, "removehandler", A::Method, (2, 0), &[S4, HANDLERS]),
+    op(126, "removehandlerm", A::None, (4, 0), &[OBJ_HANDLERS]),
     op(127, "title", A::None, (1, 1), &[STR]),
     op(128, "errinfo", A::None, (0, 1), &[TRY]),
     op(129, "await", A::None, (0, 0), &[ASYNC, ASYNC_MORE]),

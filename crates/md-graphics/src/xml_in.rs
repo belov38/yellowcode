@@ -68,8 +68,29 @@ fn load_object(object: &mut MdObject, parent: &Path, origin: &XmlOrigin) -> Resu
             origin,
         )?;
     }
+    for e in &mut object.external {
+        load_external(e, &dir, origin)?;
+    }
     for sub in &mut object.subsystems {
         load_object(sub, &dir, origin)?;
+    }
+    Ok(())
+}
+fn load_external(
+    object: &mut md_model::ExternalObject,
+    parent: &Path,
+    origin: &XmlOrigin,
+) -> Result<()> {
+    let dir = parent.join(object.kind.folder()).join(&object.name);
+    for sub in &mut object.templates {
+        sub.template = template(
+            &sub.props,
+            &dir.join("Templates").join(&sub.name).join("Ext"),
+            origin,
+        )?;
+    }
+    for nested in &mut object.nested {
+        load_external(nested, &dir, origin)?;
     }
     Ok(())
 }

@@ -30,6 +30,7 @@ struct Node {
     display: String,
     kind: Kind,
     modified: BslDate,
+    read_only: bool,
 }
 
 impl Node {
@@ -106,6 +107,12 @@ fn parse(path: &str) -> Option<Parsed> {
             s => segs.push(s),
         }
     }
+    if let Some(last) = segs.last_mut() {
+        let trimmed = last.trim_end_matches([' ', '.']);
+        if !trimmed.is_empty() {
+            *last = trimmed;
+        }
+    }
     let root_display = format!("{drive}:\\");
     let mut chain = vec![(fold(&root_display), root_display)];
     for s in segs {
@@ -161,6 +168,12 @@ fn glob(mask: &[char], name: &[char]) -> bool {
 
 fn mask_matches(mask: &str, name: &str) -> bool {
     let mask = if mask == "*.*" { "*" } else { mask };
+    if let Some(bare) = mask.strip_suffix('.')
+        && !name.contains('.')
+        && glob(&fold_chars(bare), &fold_chars(name))
+    {
+        return true;
+    }
     glob(&fold_chars(mask), &fold_chars(name))
 }
 
@@ -228,6 +241,7 @@ fn make_dirs(st: &mut State, p: &Parsed, limit: u64, create_root: bool) -> Resul
             display: d.clone(),
             kind: Kind::Dir,
             modified: now_utc(),
+            read_only: false,
         };
         let cost = node.cost();
         if st.used.saturating_add(cost) > limit {
@@ -293,6 +307,9 @@ impl FileSystem for MemFs {
         };
         let old_len = match st.nodes.get(&p.key) {
             Some(Node {
+                read_only: true, ..
+            }) => return Err(err(FsErrorKind::AccessDenied, &p)),
+            Some(Node {
                 kind: Kind::File(d),
                 ..
             }) => Some(d.len() as u64),
@@ -331,6 +348,7 @@ impl FileSystem for MemFs {
                     display: format!("{}{}{}", par_display, sep_for(&par_display), p.leaf),
                     kind: Kind::File(data.to_vec()),
                     modified: now_utc(),
+                    read_only: false,
                 };
                 let cost = node.cost();
                 if st.used.saturating_add(cost) > self.limit {
@@ -370,6 +388,11 @@ impl FileSystem for MemFs {
                 if p.parent.is_none() {
                     return Err(err(FsErrorKind::AccessDenied, &p));
                 }
+                if st.nodes.get(&p.key).is_some_and(|n| n.read_only)
+                    || below(&st, &p.key).any(|(_, n)| n.read_only)
+                {
+                    return Err(err(FsErrorKind::AccessDenied, &p));
+                }
                 let keys: Vec<String> = below(&st, &p.key).map(|(k, _)| k.clone()).collect();
                 for k in keys {
                     remove_node(&mut st, &k);
@@ -380,18 +403,44 @@ impl FileSystem for MemFs {
                 let depth = p.key.matches('\\').count() + usize::from(!p.key.ends_with('\\'));
                 let keys: Vec<String> = below(&st, &p.key)
                     .filter(|(k, n)| {
-                        matches!(n.kind, Kind::File(_))
-                            && k.matches('\\').count() == depth
-                            && mask_matches(mask, leaf_of(&n.display))
+                        k.matches('\\').count() == depth && mask_matches(mask, leaf_of(&n.display))
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
+                if keys.iter().any(|k| {
+                    st.nodes.get(k).is_some_and(|n| n.read_only)
+                        || below(&st, k).any(|(_, n)| n.read_only)
+                }) {
+                    return Err(err(FsErrorKind::AccessDenied, &p));
+                }
                 for k in keys {
+                    let inner: Vec<String> = below(&st, &k).map(|(k, _)| k.clone()).collect();
+                    for i in inner {
+                        remove_node(&mut st, &i);
+                    }
                     remove_node(&mut st, &k);
                 }
             }
         }
         Ok(())
+    }
+
+    fn read_only(&self, path: &str) -> Result<Option<bool>, FsError> {
+        let Some(p) = parse(path) else {
+            return Ok(None);
+        };
+        Ok(lock(&self.st).nodes.get(&p.key).map(|n| n.read_only))
+    }
+
+    fn set_read_only(&self, path: &str, on: bool) -> Result<(), FsError> {
+        let p = self.parsed(path)?;
+        match lock(&self.st).nodes.get_mut(&p.key) {
+            Some(n) => {
+                n.read_only = on;
+                Ok(())
+            }
+            None => Err(err(FsErrorKind::NotFound, &p)),
+        }
     }
 
     fn create_dir(&self, path: &str) -> Result<(), FsError> {

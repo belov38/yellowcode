@@ -197,6 +197,7 @@ struct Write<'a> {
     live: u64,
     sizes: Vec<u64>,
     dates: bool,
+    arrays_as_objects: bool,
 }
 
 fn unsupported() -> HostError {
@@ -309,6 +310,25 @@ impl Write<'_> {
             return Err(cycle_fatal(ex).into());
         }
         let (n, frame, is_obj) = match s {
+            Snapshot::Array(items) if self.arrays_as_objects => {
+                ex.reserve(
+                    (items.len() as u64)
+                        .saturating_mul(std::mem::size_of::<(Value, Value)>() as u64 + 20),
+                )?;
+                let pairs: Vec<(Value, Value)> = items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (Value::from(i.to_string().as_str()), v))
+                    .collect();
+                (
+                    pairs.len(),
+                    Frame::Object {
+                        pairs: pairs.into_iter(),
+                        convert,
+                    },
+                    true,
+                )
+            }
             Snapshot::Array(items) => (
                 items.len(),
                 Frame::Array {
@@ -409,10 +429,10 @@ fn write_json(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
     let wv = arg_value(ex, a.first())?;
     drop(crate::json::json_writer(ex, &wv)?);
     let value = arg_value(ex, a.get(1))?;
-    let (format, variant) = match arg_value(ex, a.get(2))? {
-        Value::Undefined => (DateFormat::Iso, DateVariant::Local),
+    let (format, variant, arrays_as_objects) = match arg_value(ex, a.get(2))? {
+        Value::Undefined => (DateFormat::Iso, DateVariant::Local, false),
         v => match SerializerSettings::of(&v) {
-            Some(s) => (s.format.get(), s.variant.get()),
+            Some(s) => (s.format.get(), s.variant.get(), s.arrays_as_objects.get()),
             None => return Err(type_mismatch(3).into()),
         },
     };
@@ -427,6 +447,7 @@ fn write_json(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
         live: 0,
         sizes: Vec::new(),
         dates: true,
+        arrays_as_objects,
     };
     w.run(ex, value)?;
     Ok(Value::Undefined)
@@ -457,6 +478,7 @@ fn write_json_value(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
         live: 0,
         sizes: Vec::new(),
         dates: false,
+        arrays_as_objects: false,
     };
     w.run(ex, value)?;
     ex.call_method(&wv, "Close", &mut [], true)
@@ -744,7 +766,15 @@ fn read_json(ex: &mut Execution, a: &mut [Arg]) -> CallResult<Value> {
     } else {
         false
     };
-    let date_names = names_arg(ex, a.get(2), 3)?.unwrap_or_default();
+    let date_names: Vec<Vec<u16>> = names_arg(ex, a.get(2), 3)?
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|n| {
+            n.split(|&u| u == 0x2C)
+                .map(<[u16]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let date_format = match enum_arg(ex, a.get(3), "ФорматДатыJSON", 4)? {
         Some("Microsoft") => DateFormat::Microsoft,
         Some("JavaScript") => DateFormat::JavaScript,

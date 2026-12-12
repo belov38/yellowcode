@@ -828,7 +828,21 @@ pub(crate) fn on_copy(
 }
 
 fn is_space(c: u16) -> bool {
-    matches!(c, 0x20 | 0x09 | 0x0A | 0x0D | 0x0C | 0x0B | 0xA0 | 0x3000)
+    matches!(
+        c,
+        0x09..=0x0D
+            | 0x1C..=0x20
+            | 0x85
+            | 0xA0
+            | 0x1680
+            | 0x180E
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+    )
 }
 
 pub(crate) fn filled(ex: &mut Execution, v: &Value) -> bool {

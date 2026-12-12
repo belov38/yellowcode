@@ -145,6 +145,9 @@ impl ManagedValueContext<'_> {
                 }
                 root.into_charged().map(Value::Xml)
             }
+            Codec::Headers => present!(self.headers(tag, node)?)
+                .into_charged()
+                .map(Value::Xml),
             Codec::CpLinks => present!(self.cp_links(tag, node, present!(owner))?)
                 .into_charged()
                 .map(Value::Xml),
@@ -225,6 +228,38 @@ impl ManagedValueContext<'_> {
                 .map(|name| MdRef { id: Some(id), name }),
         ))
     }
+    fn headers(&self, tag: &str, node: &Node) -> Result<Option<Xml>, BudgetError> {
+        let budget = self.memory_budget();
+        let list = present!(node.as_list());
+        let n = present!(list.first().and_then(count));
+        if n.checked_mul(2).and_then(|d| d.checked_add(1)) != Some(list.len()) {
+            return Ok(None);
+        }
+        let string = |name: &str, value: &str| -> Result<Xml, BudgetError> {
+            let leaf = Xml::new(budget, name, 1, 0)?.attr(budget, "xsi:type", "xs:string")?;
+            if value.is_empty() {
+                Ok(leaf)
+            } else {
+                leaf.text(budget, value)
+            }
+        };
+        let mut root = Xml::new(budget, tag, 1, n)?.attr(budget, "xsi:type", "xr:ValueList")?;
+        for [key, value] in present!(list.get(1..)).as_chunks::<2>().0 {
+            let (Node::Str(key), Node::Str(value)) = (key, value) else {
+                return Ok(None);
+            };
+            let key_value = Xml::new(budget, "xr:Value", 1, 2)?
+                .attr(budget, "xsi:type", "v8:KeyAndValue")?
+                .child(string("v8:Key", key)?)?
+                .child(string("v8:Value", value)?)?;
+            let item = Xml::new(budget, "xr:Item", 0, 3)?
+                .child(Xml::new(budget, "xr:Presentation", 0, 0)?)?
+                .child(Xml::leaf(budget, "xr:CheckState", "0", 0)?)?
+                .child(key_value)?;
+            root = root.child(item)?;
+        }
+        Ok(Some(root))
+    }
     fn picture(&self, tag: &str, node: &Node) -> Result<Option<Xml>, BudgetError> {
         let list = present!(node.as_list());
         if present!(list.get(1).and_then(Node::text)) == "0" {
@@ -239,19 +274,13 @@ impl ManagedValueContext<'_> {
             } else {
                 text(
                     self.memory_budget(),
-                    &[
-                        "StdPicture.",
-                        present!(ui("std_pictures", raw).filter(|s| !s.is_empty())),
-                    ],
+                    &["StdPicture.", present!(std_picture(raw))],
                 )?
             }
         } else {
             text(
                 self.memory_budget(),
-                &[
-                    "StdPicture.",
-                    present!(ui("std_pictures", first).filter(|s| !s.is_empty())),
-                ],
+                &["StdPicture.", present!(std_picture(first))],
             )?
         };
         let transparent = if present!(list.get(6).and_then(Node::text)) == "1" {
@@ -314,6 +343,17 @@ impl ManagedValueContext<'_> {
         }
         Ok(Some(root))
     }
+}
+fn std_picture(key: &str) -> Option<&'static str> {
+    ui("std_pictures", key)
+        .or_else(|| {
+            mdschema::static_schema()
+                .table("std_pictures.json")?
+                .get("std_pictures")?
+                .get(key)?
+                .as_str()
+        })
+        .filter(|s| !s.is_empty())
 }
 fn ui(table: &str, key: &str) -> Option<&'static str> {
     mdschema::static_schema()

@@ -892,7 +892,7 @@ fn qname_of(ty: &TypeName, prefix: &str) -> (String, String) {
     }
 }
 
-pub(crate) fn escape_text(s: &str) -> String {
+pub fn escape_text(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

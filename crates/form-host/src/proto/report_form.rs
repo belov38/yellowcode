@@ -1,4 +1,4 @@
-use bsl_vm::{Execution, Value};
+use bsl_vm::{Arg, Execution, Value};
 use md_model::{Configuration, MdKind};
 
 use super::query::QueryError;
@@ -36,10 +36,12 @@ struct Ctx<'a> {
     next: i32,
     out: String,
     again: Vec<(i32, &'static str)>,
+    created: Vec<(i32, i32)>,
 }
 
 impl Ctx<'_> {
     fn creation(&mut self, id: i32, parent: i32, name: &str, class: &str) {
+        self.created.push((id, parent));
         self.out.push_str(&format!(
             "<lf:elemcs type=\"0\" id=\"{id}\" pid=\"{parent}\" aid=\"0\" name=\""
         ));
@@ -129,6 +131,115 @@ impl Ctx<'_> {
     }
 }
 
+pub(crate) struct UserSettingItems {
+    pub xml: String,
+    pub again: Vec<(i32, &'static str)>,
+    pub created: Vec<(i32, i32)>,
+    pub folder: i32,
+    pub in_columns: bool,
+    pub next: i32,
+}
+
+impl UserSettingItems {
+    fn as_created(&self) -> String {
+        let mut x = String::new();
+        if self.in_columns {
+            x.push_str(&format!(
+                "<lf:elemcs type=\"3\" id=\"{}\"><lf:group><lf:usualData grouping=\"AlwaysHorizontal\"/></lf:group>\
+</lf:elemcs>",
+                self.folder
+            ));
+        }
+        x.push_str(&self.xml);
+        x
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn user_setting_items(
+    ex: &mut Execution,
+    app: &appobj::Application,
+    cfg: &Configuration,
+    items: &[form_model::Item],
+    text: &str,
+    attr: (i32, &str, &Value),
+    report: &str,
+    first: impl FnOnce() -> Result<i32, QueryError>,
+) -> Result<Option<UserSettingItems>, QueryError> {
+    let Some(folder_name) = form_prop(text, "CustomSettingsFolder").filter(|f| !f.is_empty())
+    else {
+        return Ok(None);
+    };
+    let folder = item_id(items, &folder_name)
+        .ok_or_else(|| refuse(format!("no group {folder_name} of the user settings")))?;
+    let composer = ex
+        .get_member(attr.2, "КомпоновщикНастроек")
+        .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
+    let mut quick = dcs_objects::quick_settings(ex, &composer).map_err(|e| {
+        refuse(format!(
+            "the user settings: {}",
+            crate::proto::exc_text(&ex.call_error(e))
+        ))
+    })?;
+    if quick.iter().any(|q| q.named_field.is_some())
+        && let Some(schema) = super::report_cd::schema_xml(app, report)?
+    {
+        for q in &mut quick {
+            if let Some(path) = &q.named_field
+                && let Some(t) = super::report_fields::source_title(cfg, &schema, path)
+            {
+                q.title = t;
+            }
+        }
+    }
+    let mut cx = Ctx {
+        attr_id: attr.0,
+        attr: attr.1.to_uppercase(),
+        folder: &folder_name,
+        next: first()?,
+        out: String::new(),
+        again: Vec::new(),
+        created: Vec::new(),
+    };
+    let columns: Vec<&[dcs_objects::QuickSetting]> = match quick.len() {
+        0 => Vec::new(),
+        1 => vec![&quick[..]],
+        n @ (2 | 3) => {
+            let (a, b) = quick.split_at(n.div_ceil(2));
+            vec![a, b]
+        }
+        n => {
+            return Err(refuse(format!(
+                "{n} user settings in the quick access (one to three observed)"
+            )));
+        }
+    };
+    let in_columns = columns.len() > 1;
+    for (c, settings) in columns.iter().enumerate() {
+        let parent = if in_columns {
+            cx.group(
+                folder,
+                &format!("Колонка{c}"),
+                &format!("Колонка {c}"),
+                true,
+            )
+        } else {
+            folder
+        };
+        for s in settings.iter() {
+            write_setting(&mut cx, parent, s);
+        }
+    }
+    Ok(Some(UserSettingItems {
+        xml: cx.out,
+        again: cx.again,
+        created: cx.created,
+        folder,
+        in_columns,
+        next: cx.next,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn opening_elchs(
     ex: &mut Execution,
@@ -139,6 +250,7 @@ pub(crate) fn opening_elchs(
     attr: (&form_model::Attribute, &Value),
     report: &str,
     last: Option<i32>,
+    purpose: Option<&str>,
 ) -> Result<String, QueryError> {
     let o = cfg
         .objects
@@ -148,6 +260,12 @@ pub(crate) fn opening_elchs(
     let mut out = String::new();
     main_prop(&mut out, 22, &string(&o.id.to_string()));
     main_prop(&mut out, 8, &string(&format!("urn:form:md:14:{}", cfg.id)));
+    if let Some(k) = purpose {
+        out.push_str("<lf:elemcs type=\"3\" id=\"0\"><lf:main purposeUseKey=\"");
+        escape(k, &mut out);
+        out.push_str("\"/></lf:elemcs>");
+        main_prop(&mut out, 8, &string(&format!("urn:form:md:14:{}", cfg.id)));
+    }
     let variants = super::report_cd::variants(app, report)?;
     let list = |variants: &[(String, String)]| {
         let mut list = format!(
@@ -182,15 +300,7 @@ pub(crate) fn opening_elchs(
             }
         }
     }
-    let title = o
-        .synonym
-        .0
-        .iter()
-        .find(|(l, _)| l == "ru")
-        .or_else(|| o.synonym.0.first())
-        .map(|(_, t)| t.clone())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| o.name.clone());
+    let title = super::query::extended_object_presentation(o);
     main_prop(&mut out, 30, &string(&title));
     let default = [("Основной".to_string(), "Основной".to_string())];
     if let Some(v) = variants
@@ -199,68 +309,23 @@ pub(crate) fn opening_elchs(
     {
         main_prop(&mut out, 17, &list(v));
     }
-    let folder_name = form_prop(text, "CustomSettingsFolder").filter(|f| !f.is_empty());
-    let mut items = String::new();
     let mut again = Vec::new();
-    if let Some(folder_name) = folder_name.as_deref() {
-        let folder = item_id(&desc.items, folder_name)
-            .ok_or_else(|| refuse(format!("no group {folder_name} of the user settings")))?;
-        let composer = ex
-            .get_member(attr.1, "КомпоновщикНастроек")
-            .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
-        let quick = dcs_objects::quick_settings(ex, &composer).map_err(|e| {
-            refuse(format!(
-                "the user settings: {}",
-                crate::proto::exc_text(&ex.call_error(e))
-            ))
-        })?;
-        let mut cx = Ctx {
-            attr_id: attr.0.id,
-            attr: attr.0.name.to_uppercase(),
-            folder: folder_name,
-            next: last.ok_or_else(|| refuse("the items of the form are not given"))? + 1,
-            out: String::new(),
-            again: Vec::new(),
-        };
-        let columns: Vec<&[dcs_objects::QuickSetting]> = match quick.len() {
-            0 => Vec::new(),
-            1 => vec![&quick[..]],
-            n @ (2 | 3) => {
-                let (a, b) = quick.split_at(n.div_ceil(2));
-                vec![a, b]
-            }
-            n => {
-                return Err(refuse(format!(
-                    "{n} user settings in the quick access (one to three observed)"
-                )));
-            }
-        };
-        let in_columns = columns.len() > 1;
-        if in_columns {
-            items.push_str(&format!(
-                "<lf:elemcs type=\"3\" id=\"{folder}\"><lf:group><lf:usualData grouping=\"AlwaysHorizontal\"/></lf:group>\
-</lf:elemcs>"
-            ));
-        }
-        for (c, settings) in columns.iter().enumerate() {
-            let parent = if in_columns {
-                cx.group(
-                    folder,
-                    &format!("Колонка{c}"),
-                    &format!("Колонка {c}"),
-                    true,
-                )
-            } else {
-                folder
-            };
-            for s in settings.iter() {
-                write_setting(&mut cx, parent, s);
-            }
-        }
-        items.push_str(&cx.out);
-        again = cx.again;
+    if let Some(items) = user_setting_items(
+        ex,
+        app,
+        cfg,
+        &desc.items,
+        text,
+        (attr.0.id, &attr.0.name, attr.1),
+        report,
+        || {
+            last.map(|l| l + 1)
+                .ok_or_else(|| refuse("the items of the form are not given"))
+        },
+    )? {
+        out.push_str(&items.as_created());
+        again = items.again;
     }
-    out.push_str(&items);
     main_prop(
         &mut out,
         31,
@@ -318,7 +383,12 @@ clearEvents=\"true\"/>",
                 Some("<lf:tdp/><lf:inputData/>"),
             );
         }
-        K::Filter => {
+        K::Filter { comparison } => {
+            let attrs = if *comparison {
+                "kind=\"InputField\" titleLocation=\"None\""
+            } else {
+                "kind=\"InputField\" userVisible=\"false\" titleLocation=\"None\""
+            };
             let g = cx.group(parent, &format!("Элемент{i}"), &s.title, false);
             cx.use_box(g, i, &s.title);
             cx.field(
@@ -326,7 +396,7 @@ clearEvents=\"true\"/>",
                 i,
                 "ВидСравненияЭлементаОтбора",
                 ("COMPARISONTYPE", 10003),
-                "kind=\"InputField\" userVisible=\"false\" titleLocation=\"None\"",
+                attrs,
                 Some(COMPARISON_TYPE),
                 &s.title,
                 "<lf:inputData horStretch=\"false\" openBtn=\"false\" allowInputEmptyMultipleValues=\"true\" \
@@ -350,6 +420,18 @@ allowInputEmptyMultipleValues=\"true\" clearEvents=\"true\"/>",
             );
         }
         K::Structure => cx.use_box(parent, i, &s.title),
+        K::FilterAll | K::StructureAll => cx.field(
+            parent,
+            i,
+            "Значение",
+            ("VALUE", 10005),
+            "kind=\"InputField\" titleLocation=\"Left\"",
+            None,
+            &s.title,
+            "<lf:inputData autoMaxWidth=\"false\" openBtn=\"false\" allowInputEmptyMultipleValues=\"true\" \
+clearEvents=\"true\"/>",
+            None,
+        ),
     }
 }
 
@@ -370,4 +452,196 @@ fn item_id(items: &[form_model::Item], name: &str) -> Option<i32> {
             item_id(&i.children, name)
         }
     })
+}
+
+pub(crate) fn fix_filter(
+    ex: &mut Execution,
+    data: &Value,
+    items: &[(String, Value)],
+) -> Result<(), QueryError> {
+    let failed = |e: bsl_vm::Exception| {
+        refuse(format!(
+            "the filter of the opening: {}",
+            super::exc_text(&e)
+        ))
+    };
+    let composer = super::query::field_of(ex, data, "КомпоновщикНастроек")?;
+    let fixed = ex
+        .get_member(&composer, "ФиксированныеНастройки")
+        .map_err(failed)?;
+    let filter = ex.get_member(&fixed, "Отбор").map_err(failed)?;
+    let elems = ex.get_member(&filter, "Элементы").map_err(failed)?;
+    let ty = ex
+        .call_global(
+            "Тип",
+            &mut [Arg::Val(Value::from("ЭлементОтбораКомпоновкиДанных"))],
+        )
+        .map_err(failed)?;
+    let equal = bsl_stdlib::api::system_enum_value("ВидСравненияКомпоновкиДанных", "Равно")
+        .ok_or_else(|| refuse("ВидСравненияКомпоновкиДанных.Равно"))?;
+    for (name, v) in items {
+        let item = ex
+            .call_method(&elems, "Добавить", &mut [Arg::Val(ty.clone())], true)
+            .map_err(failed)?;
+        let field = ex
+            .construct_by_name(
+                "ПолеКомпоновкиДанных",
+                &mut [Arg::Val(Value::from(name.as_str()))],
+            )
+            .map_err(failed)?;
+        ex.set_member(&item, "ЛевоеЗначение", field)
+            .map_err(failed)?;
+        ex.set_member(&item, "ВидСравнения", equal.clone())
+            .map_err(failed)?;
+        ex.set_member(&item, "ПравоеЗначение", v.clone())
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
+pub(crate) const LOAD_VARIANT: &str = "controller::loadVariant";
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_variant_elchs(
+    ex: &mut Execution,
+    app: &appobj::Application,
+    cfg: &Configuration,
+    items: &[form_model::Item],
+    text: &str,
+    attr: (i32, &str, &Value),
+    report: &str,
+    last: Option<i32>,
+    key: &str,
+) -> Result<LoadedVariant, QueryError> {
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::Report && o.name == report)
+        .ok_or_else(|| refuse(format!("no report {report}")))?;
+    let variants = super::report_cd::variants(app, report)?
+        .ok_or_else(|| refuse("a report without variants"))?;
+    let at = variants
+        .iter()
+        .position(|(n, _)| n == key)
+        .ok_or_else(|| refuse(format!("no variant {key}")))?;
+    let presentation = variants.get(at).map(|(_, p)| p.clone()).unwrap_or_default();
+    let old = user_setting_items(ex, app, cfg, items, text, attr, report, || {
+        last.map(|l| l + 1)
+            .ok_or_else(|| refuse("the items of the form are not given"))
+    })?;
+    let fail = |ex: &mut Execution, e: bsl_vm::Exception| {
+        let _ = ex;
+        refuse(format!("the variant: {}", crate::proto::exc_text(&e)))
+    };
+    let report_object = match crate::data::from_form(ex, attr.2) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(refuse("the main attribute is no object")),
+        Err(e) => return Err(fail(ex, e)),
+    };
+    let schema = ex
+        .get_member(&report_object, "СхемаКомпоновкиДанных")
+        .map_err(|e| refuse(format!("the schema: {}", crate::proto::exc_text(&e))))?;
+    let list = ex
+        .get_member(&schema, "ВариантыНастроек")
+        .map_err(|e| refuse(format!("the variants: {}", crate::proto::exc_text(&e))))?;
+    let variant = ex
+        .call_method(
+            &list,
+            "Получить",
+            &mut [bsl_vm::Arg::Val(Value::from(
+                i64::try_from(at).unwrap_or(0),
+            ))],
+            true,
+        )
+        .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
+    let settings = ex
+        .get_member(&variant, "Настройки")
+        .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
+    let composer = ex
+        .get_member(attr.2, "КомпоновщикНастроек")
+        .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
+    ex.call_method(
+        &composer,
+        "ЗагрузитьНастройки",
+        &mut [bsl_vm::Arg::Val(settings)],
+        false,
+    )
+    .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
+    let mut out = String::new();
+    if at != 0 {
+        main_prop(&mut out, 18, &string(&presentation));
+    }
+    let next = old.as_ref().map(|i| i.next);
+    let new = user_setting_items(ex, app, cfg, items, text, attr, report, || {
+        next.ok_or_else(|| refuse("the items of the form are not given"))
+    })?;
+    if let (Some(old), Some(new)) = (&old, &new)
+        && old.in_columns != new.in_columns
+    {
+        return Err(refuse(
+            "the user settings of the variant in columns, the old ones not (or the reverse)",
+        ));
+    }
+    if let Some(old) = &old {
+        let depth_of = |id: i32| -> usize {
+            let mut d = 0;
+            let mut cur = id;
+            while let Some((_, p)) = old.created.iter().find(|(i, _)| *i == cur) {
+                if *p == old.folder {
+                    break;
+                }
+                d += 1;
+                cur = *p;
+            }
+            d
+        };
+        let top_of = |id: i32| -> i32 {
+            let mut cur = id;
+            while let Some((_, p)) = old.created.iter().find(|(i, _)| *i == cur) {
+                if *p == old.folder {
+                    return cur;
+                }
+                cur = *p;
+            }
+            cur
+        };
+        for (top, _) in old.created.iter().filter(|(_, p)| *p == old.folder) {
+            let mut sub: Vec<(usize, i32)> = old
+                .created
+                .iter()
+                .filter(|(i, _)| top_of(*i) == *top)
+                .map(|(i, _)| (depth_of(*i), *i))
+                .collect();
+            sub.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, id) in sub {
+                out.push_str(&format!("<lf:elemcs type=\"1\" id=\"{id}\"/>"));
+            }
+        }
+    }
+    if let Some(new) = &new {
+        out.push_str(&new.xml);
+        for (id, a) in &new.again {
+            out.push_str(&format!(
+                "<lf:elemcs type=\"3\" id=\"{id}\"><lf:field>{a}</lf:field></lf:elemcs>"
+            ));
+        }
+    }
+    let mut title = super::query::extended_object_presentation(o);
+    if presentation != "Основной" {
+        title = format!("{title} ({presentation})");
+    }
+    Ok(LoadedVariant {
+        elchs: out,
+        title,
+        items: old
+            .as_ref()
+            .zip(new.as_ref())
+            .map(|(o, n)| (o.as_created(), n.as_created())),
+    })
+}
+
+pub(crate) struct LoadedVariant {
+    pub elchs: String,
+    pub title: String,
+    pub items: Option<(String, String)>,
 }

@@ -644,7 +644,18 @@ pub fn load_xml_with(
         let ext = PathBuf::from(if tag == "Form" { "Forms" } else { "Templates" })
             .join(&subname)
             .join("Ext");
-        if tag == "Form" {
+        if tag == "Form" && md_xmlout::codec::modules::is_ordinary_form(&sub.props) {
+            let path = ext.join("Form.bin");
+            let body = input
+                .asset(&path, true, false)?
+                .ok_or_else(|| err(&path, "missing ordinary form"))?;
+            sub.module = super::ordinary_form_module(&body, &path.to_string_lossy())?;
+            object.parts.ordinary_forms.push((sid, body));
+            if let Some(h) = read_help(&mut input, &ext)? {
+                object.parts.form_help.push((sid, h));
+            }
+            object.forms.push(sub);
+        } else if tag == "Form" {
             let path = ext.join("Form.xml");
             let bytes = input
                 .asset(&path, true, true)?

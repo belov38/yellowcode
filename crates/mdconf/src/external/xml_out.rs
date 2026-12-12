@@ -233,6 +233,18 @@ pub fn dump_xml_to_memory(
             return Err(error(&object.name, "help for an absent form"));
         }
     }
+    for (id, _) in &parts.ordinary_forms {
+        if !object
+            .forms
+            .iter()
+            .any(|form| form.id == *id && crate::xml_out::is_ordinary_form(&form.props))
+        {
+            return Err(error(
+                &object.name,
+                "ordinary form body without an ordinary form",
+            ));
+        }
+    }
     for sub in object.forms.iter().chain(&object.templates) {
         check(options.cancel)?;
         mdconf_core::external::xml_out::check_basename(&sub.name)?;
@@ -266,6 +278,26 @@ pub fn dump_xml_to_memory(
                     check(options.cancel)?;
                     mdconf_core::external::xml_out::check_path(path)?;
                     dump.put(&text(budget, &[&dir, "/Ext/", path])?, bytes)?;
+                }
+            }
+            SubKind::Form if crate::xml_out::is_ordinary_form(&sub.props) => {
+                let mut bodies = parts.ordinary_forms.iter().filter(|(id, _)| *id == sub.id);
+                let (Some((_, body)), None) = (bodies.next(), bodies.next()) else {
+                    return Err(error(&sub.name, "missing or duplicate ordinary form body"));
+                };
+                if sub.template.is_some() || sub.form.is_some() {
+                    return Err(error(&sub.name, "ordinary form with managed content"));
+                }
+                let module = mdconf_core::external::ordinary_form_module(body, &sub.name)?;
+                if module.as_ref().map(|m| &m.source) != sub.module.as_ref().map(|m| &m.source) {
+                    return Err(error(
+                        &sub.name,
+                        "ordinary form module differs from its body",
+                    ));
+                }
+                dump.put(&text(budget, &[&dir, "/Ext/Form.bin"])?, body)?;
+                if let Some((_, value)) = parts.form_help.iter().find(|(id, _)| *id == sub.id) {
+                    help(&mut dump, doc, &dir, value, options)?;
                 }
             }
             SubKind::Form => {

@@ -1,5 +1,5 @@
 use super::idx;
-use crate::bind::{arg_number_or_mismatch, arg_value, type_mismatch, value_mismatch};
+use crate::bind::{arg_number_or_mismatch, arg_value, type_mismatch};
 use crate::collections::{not_implemented, property_name};
 use bsl_vm::{
     Arg, CallResult, Exception, Execution, HostObject, MemberId, Registry, SharedObject,
@@ -181,15 +181,11 @@ fn absent(ex: &mut Execution, args: &[Arg], pos: usize) -> CallResult<bool> {
     Ok(false)
 }
 
-fn integer(ex: &mut Execution, args: &[Arg], pos: usize, max: u32) -> CallResult<u32> {
+fn integer(ex: &mut Execution, args: &[Arg], pos: usize) -> CallResult<i64> {
     if absent(ex, args, pos)? {
         return Ok(0);
     }
-    let n = arg_number_or_mismatch(ex, args.get(pos), pos + 1)?.trunc_to_i64_saturating();
-    u32::try_from(n)
-        .ok()
-        .filter(|n| *n <= max)
-        .ok_or_else(|| value_mismatch(pos + 1).into())
+    Ok(arg_number_or_mismatch(ex, args.get(pos), pos + 1)?.trunc_to_i64_saturating())
 }
 fn enum_name(
     ex: &mut Execution,
@@ -211,11 +207,8 @@ pub(super) fn register(reg: &mut Registry) {
         idx("NumberQualifiers"),
         TypeImpl {
             ctor: Some(Arc::new(|ex, args| {
-                let digits = integer(ex, args, 0, 32)?;
-                let fraction = integer(ex, args, 1, 32)?;
-                if fraction > digits {
-                    return Err(value_mismatch(2).into());
-                }
+                let digits = integer(ex, args, 0)?.clamp(0, 64) as u32;
+                let fraction = integer(ex, args, 1)?.clamp(0, i64::from(digits)) as u32;
                 let sign = match enum_name(ex, args, 2, "AllowedSign")? {
                     None | Some("Any") => AllowedSign::Any,
                     Some(_) => AllowedSign::Nonnegative,
@@ -234,7 +227,7 @@ pub(super) fn register(reg: &mut Registry) {
             idx(id),
             TypeImpl {
                 ctor: Some(Arc::new(move |ex, args| {
-                    let length = integer(ex, args, 0, u32::MAX)?;
+                    let length = integer(ex, args, 0)?.max(0) as u64 as u32;
                     let allowed = match enum_name(ex, args, 1, "AllowedLength")? {
                         Some("Fixed") => AllowedLength::Fixed,
                         _ => AllowedLength::Variable,

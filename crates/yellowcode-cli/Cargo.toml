@@ -18,6 +18,7 @@ yellowcode-http = { path = "../yellowcode-http" }
 clap = { version = "4", features = ["derive"] }
 memory-budget = { path = "../memory-budget" }
 bak-trace = { path = "../bak-trace" }
+yellowcode-telemetry = { path = "../yellowcode-telemetry" }
 
 [lints.clippy]
 dbg_macro = "warn"

@@ -129,7 +129,7 @@ pub struct StaticFormContext {
     overlay: Option<&'static StaticValue>,
     compatibility: Option<&'static StaticValue>,
     v85: bool,
-    compat851: bool,
+    slots: bool,
 }
 impl StaticFormContext {
     pub fn external_order(&self) -> Option<impl Iterator<Item = &'static str> + use<>> {
@@ -152,18 +152,17 @@ impl StaticFormContext {
         let base = self.base.and_then(|value| value.get("props"));
         let overlay = self.overlay.and_then(|value| value.get("props"));
         let v85 = self.v85;
-        let compat851 = self.compat851;
+        let slots = self.slots;
         let compatibility = self.compatibility;
+        let applies = move |value: &'static StaticValue| {
+            v85 || !truthy(value.get("moved")) || (slots && truthy(value.get("slot")))
+        };
         pairs(base)
             .iter()
             .map(move |(key, value)| {
                 let replacement = overlay
                     .and_then(|overlay| overlay.get(key))
-                    .filter(|value| {
-                        v85 || !truthy(value.get("moved"))
-                            || (compat851
-                                && matches!(*key, "ShowTitle" | "Group" | "Representation"))
-                    });
+                    .filter(|value| applies(value));
                 (
                     *key,
                     StaticFormProp(
@@ -178,8 +177,7 @@ impl StaticFormContext {
                 pairs(overlay)
                     .iter()
                     .filter(move |(key, value)| {
-                        base.and_then(|base| base.get(key)).is_none()
-                            && (v85 || !truthy(value.get("moved")))
+                        base.and_then(|base| base.get(key)).is_none() && applies(value)
                     })
                     .map(move |(key, value)| {
                         (
@@ -215,7 +213,7 @@ impl StaticFormTables {
     }
     pub fn contexts(&self) -> impl Iterator<Item = (&'static str, StaticFormContext)> + use<> {
         let v85 = self.v85;
-        let compat851 = !v85 && self.compat == FormCompat::V8_5_1;
+        let slots = crate::forms::reads_new_slots(self.compat);
         let compatibility = self.compatibility();
         MergeObjects {
             base: sorted(Some(table("forms/learned.json"))).peekable(),
@@ -228,7 +226,7 @@ impl StaticFormTables {
                     base,
                     overlay,
                     v85,
-                    compat851: compat851 && key == "UsualGroup",
+                    slots,
                     compatibility: compatibility.and_then(|value| value.get(key)),
                 },
             )
@@ -241,7 +239,7 @@ impl StaticFormTables {
             base,
             overlay,
             v85: self.v85,
-            compat851: !self.v85 && self.compat == FormCompat::V8_5_1 && name == "UsualGroup",
+            slots: crate::forms::reads_new_slots(self.compat),
             compatibility: self.compatibility().and_then(|value| value.get(name)),
         })
     }

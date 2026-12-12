@@ -6,7 +6,7 @@ use crate::fs::{fs, fs_error};
 use crate::globals::data::encoding_from_value;
 use crate::globals::reserve_units;
 use bsl_lib::codec;
-use bsl_lib::json::{OwnedReader, Token};
+use bsl_lib::json::{After, OwnedReader, Token};
 use bsl_prim::Str;
 use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, TypeImpl, Value,
@@ -56,7 +56,7 @@ pub(crate) struct JsonReader {
 }
 
 fn no_source() -> HostError {
-    HostError::key(msg::NO_SOURCE)
+    crate::bind::with_other(HostError::key(msg::NO_SOURCE), false)
 }
 
 pub(crate) fn json_reader<'a>(
@@ -126,10 +126,7 @@ impl JsonReader {
     fn open(&self, ex: &mut Execution, text: &Str) -> CallResult<()> {
         reserve_units(ex, text.len(), 1)?;
         let r = OwnedReader::new(Arc::from(text.units()));
-        *self
-            .st
-            .try_borrow_mut()
-            .map_err(|_| HostError::key(msg::NO_SOURCE))? = Some(JsonReaderState {
+        *self.st.try_borrow_mut().map_err(|_| no_source())? = Some(JsonReaderState {
             reader: r,
             current: None,
             consumed: false,
@@ -146,7 +143,12 @@ impl JsonReader {
             let n = usize::try_from(st.size).unwrap_or(usize::MAX);
             reserve_units(ex, n, 3)?;
         }
-        let bytes = f.get().read(&path).map_err(fs_error)?;
+        let bytes = match f.get().read(&path) {
+            Err(e) if e.kind == bsl_vm::FsErrorKind::NotFound => {
+                return Err(crate::fs::file_not_found(&path).into());
+            }
+            r => r.map_err(fs_error)?,
+        };
         let units = codec::bytes_to_string(&bytes, enc);
         drop(bytes);
         self.open(ex, &Str::from_vec(units))
@@ -188,27 +190,54 @@ impl JsonReader {
         }
     }
 
-    fn skip(&self, ex: &mut Execution) -> CallResult<()> {
+    fn skip(&self, ex: &mut Execution) -> CallResult<bool> {
         let mut s = state(self)?;
-        if !matches!(s.current, Some(Token::StartObject | Token::StartArray)) {
-            return Ok(());
-        }
-        let mut depth = 1usize;
-        while depth > 0 {
-            ex.charge(1)?;
-            match s.reader.next().map_err(lib_error)? {
-                Some(t) => {
-                    match t {
-                        Token::StartObject | Token::StartArray => depth += 1,
-                        Token::EndObject | Token::EndArray => depth -= 1,
-                        _ => {}
+        s.consumed = false;
+        let mut depth: usize = match &s.current {
+            None => return Ok(false),
+            Some(Token::StartObject | Token::StartArray) => 1,
+            Some(Token::PropertyName(_)) => {
+                ex.charge(1)?;
+                match s.reader.next() {
+                    Ok(Some(Token::StartObject | Token::StartArray)) => 1,
+                    Ok(Some(_)) => 0,
+                    Ok(None) | Err(_) => {
+                        s.current = None;
+                        return Ok(false);
                     }
-                    s.current = Some(t);
                 }
-                None => return Err(HostError::key(bsl_lib::msg::BAD_STATE).into()),
+            }
+            Some(_) => 0,
+        };
+        loop {
+            ex.charge(1)?;
+            match s.reader.next() {
+                Ok(Some(t)) if depth == 0 => {
+                    s.current = Some(t);
+                    return Ok(true);
+                }
+                Ok(Some(t)) => match t {
+                    Token::StartObject | Token::StartArray => depth += 1,
+                    Token::EndObject | Token::EndArray => depth -= 1,
+                    _ => {}
+                },
+                Ok(None) | Err(_) => {
+                    s.current = None;
+                    return Ok(false);
+                }
             }
         }
-        Ok(())
+    }
+
+    fn position(&self) -> CallResult<(u64, u64)> {
+        let mut s = state(self)?;
+        let after = match &s.current {
+            None => After::Comma,
+            Some(Token::StartObject | Token::StartArray) => After::Nothing,
+            Some(Token::PropertyName(_)) => After::Colon,
+            Some(_) => After::Comma,
+        };
+        Ok(s.reader.position(after))
     }
 
     fn current_value(&self, ex: &mut Execution) -> CallResult<Value> {
@@ -238,6 +267,11 @@ impl HostObject for JsonReader {
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         match property_name(types().reader, m) {
             Some("CurrentValue") => self.current_value(ex),
+            Some(p @ ("CurrentLine" | "CurrentPosition")) => {
+                let (line, col) = self.position()?;
+                let n = if p == "CurrentLine" { line } else { col };
+                Ok(Value::Number(bsl_prim::Number::from_u64(n)))
+            }
             Some("CurrentValueType") => {
                 let name = token_type(state(self)?.current.as_ref());
                 enum_value(types().value_type, name)
@@ -269,10 +303,7 @@ impl HostObject for JsonReader {
                 Ok(Value::Undefined)
             }
             Some("Read") => Ok(Value::Bool(self.read()?)),
-            Some("Skip") => {
-                self.skip(ex)?;
-                Ok(Value::Undefined)
-            }
+            Some("Skip") => Ok(Value::Bool(self.skip(ex)?)),
             Some("Close") => {
                 if let Ok(mut g) = self.st.try_borrow_mut() {
                     *g = None;

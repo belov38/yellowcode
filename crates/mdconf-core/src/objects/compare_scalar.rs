@@ -10,6 +10,7 @@ use super::encode_cplinks::encode_cplinks;
 use super::encode_enum_dtref::encode_enum_dtref;
 use super::encode_fieldlist::encode_fieldlist;
 use super::encode_focontent::encode_focontent;
+use super::encode_headers::encode_headers;
 use super::encode_linkbytype::encode_linkbytype;
 use super::encode_mdlist::encode_mdlist;
 use super::encode_method::encode_method;
@@ -311,6 +312,12 @@ pub(crate) fn encode_property(
         };
         let schema = mdschema::schema().map_err(|_| ComparisonError::InvalidTypeContext)?;
         return Ok(match encode_shortcut(schema.ui(), value, prefix) {
+            Ok(node) => Encoded::Node(node),
+            Err(_) => Encoded::Refused,
+        });
+    }
+    if spec.codec == Codec::Headers {
+        return Ok(match encode_headers(&v.prop.name, value) {
             Ok(node) => Encoded::Node(node),
             Err(_) => Encoded::Refused,
         });

@@ -13,6 +13,31 @@ struct UnmeteredCache {
     templates: HashMap<(Guid, bool), Option<Template>>,
 }
 
+impl UnmeteredCache {
+    fn build(src: &crate::config::ConfigTxnSource) -> Result<UnmeteredCache> {
+        let list = mdconf::EntrySource::list(src)
+            .map_err(|e| Error::Unsupported(format!("templates entries: {e}")))?;
+        let budget =
+            memory_budget::MemoryBudget::try_new(memory_budget::Limits::new(OWN_BUDGET_BYTES))
+                .map_err(|e| Error::Unsupported(format!("templates: {e}")))?;
+        let own = Unmetered {
+            src,
+            list: &list,
+            budget: &budget,
+        };
+        let entries = mdconf::ManagedEntries::new(&own)
+            .map_err(|e| Error::Unsupported(format!("templates entries: {e:?}")))?;
+        let index = mdconf::startup::ManagedIndex::build(&entries)
+            .map_err(|e| Error::Unsupported(format!("templates index: {e:?}")))?;
+        Ok(UnmeteredCache {
+            budget,
+            list,
+            index,
+            templates: HashMap::new(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct TemplateReader {
     db: Arc<Database>,
@@ -25,6 +50,22 @@ impl TemplateReader {
             db,
             cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn warm(&self) -> Result<()> {
+        let txn = self.db.read();
+        if txn.memory_budget().is_some() {
+            return Ok(());
+        }
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let src = crate::config::ConfigTxnSource::read(&txn, "CONFIG")?;
+            *guard = Some(UnmeteredCache::build(&src)?);
+        }
+        Ok(())
     }
 
     pub fn read(&self, id: Guid, common: bool) -> Result<Option<memory_budget::Charged<Template>>> {
@@ -44,27 +85,7 @@ impl TemplateReader {
             }
             let src = crate::config::ConfigTxnSource::read(&txn, "CONFIG")?;
             if guard.is_none() {
-                let list = mdconf::EntrySource::list(&src)
-                    .map_err(|e| Error::Unsupported(format!("templates entries: {e}")))?;
-                let budget = memory_budget::MemoryBudget::try_new(memory_budget::Limits::new(
-                    OWN_BUDGET_BYTES,
-                ))
-                .map_err(|e| Error::Unsupported(format!("templates: {e}")))?;
-                let own = Unmetered {
-                    src: &src,
-                    list: &list,
-                    budget: &budget,
-                };
-                let entries = mdconf::ManagedEntries::new(&own)
-                    .map_err(|e| Error::Unsupported(format!("templates entries: {e:?}")))?;
-                let index = mdconf::startup::ManagedIndex::build(&entries)
-                    .map_err(|e| Error::Unsupported(format!("templates index: {e:?}")))?;
-                *guard = Some(UnmeteredCache {
-                    budget,
-                    list,
-                    index,
-                    templates: HashMap::new(),
-                });
+                *guard = Some(UnmeteredCache::build(&src)?);
             }
             let Some(cached) = guard.as_mut() else {
                 return Err(Error::Unsupported("templates cache uninitialized".into()));

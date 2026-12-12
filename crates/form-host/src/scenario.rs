@@ -49,9 +49,16 @@ pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub menu: Option<String>,
+    pub menu: Option<MenuArg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_current: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MenuArg {
+    Panel(String),
+    FunctionMenu(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

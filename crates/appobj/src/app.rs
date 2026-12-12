@@ -50,6 +50,7 @@ pub struct AppOptions {
     pub computer_name: Option<String>,
     pub machine: ServerMachine,
     pub server_name: String,
+    pub separator_params_fixed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,6 +116,7 @@ impl Default for AppOptions {
             computer_name: None,
             machine: ServerMachine::default(),
             server_name: String::new(),
+            separator_params_fixed: false,
         }
     }
 }

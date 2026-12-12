@@ -530,7 +530,11 @@ fn load_row(ex: &mut Execution, app: &Application, r: RefValue, live: u64) -> Ca
     })
 }
 
-fn predefined_name(app: &Application, obj: ObjId, stored: &FieldValue) -> Option<String> {
+pub(crate) fn predefined_name(
+    app: &Application,
+    obj: ObjId,
+    stored: &FieldValue,
+) -> Option<String> {
     let pid = match stored {
         FieldValue::Uuid(u) => RefId::from_uuid(*u).0,
         FieldValue::Ref { id, .. } => id.0,

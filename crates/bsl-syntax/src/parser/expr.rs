@@ -329,7 +329,13 @@ impl Parser<'_> {
     fn builtin_call(&mut self, name: Ident, sig: BuiltinSig) -> PExpr {
         let span = name.span;
         let start = span.start;
-        let (vals, end) = self.strict_args(sig)?;
+        let lower = crate::fold_ident(&name.name);
+        let gaps: &[usize] = if lower == "дата" || lower == "date" {
+            &[2, 4, 5]
+        } else {
+            &[]
+        };
+        let (vals, end) = self.strict_args_gaps(sig, gaps)?;
         let callee = Expr {
             kind: ExprKind::Name(name),
             span,
@@ -535,16 +541,20 @@ impl Parser<'_> {
     }
 
     fn strict_args(&mut self, sig: BuiltinSig) -> PList<Expr> {
+        self.strict_args_gaps(sig, &[])
+    }
+
+    fn strict_args_gaps(&mut self, sig: BuiltinSig, gaps: &[usize]) -> PList<Expr> {
         if !self.enter() {
             return Err(Vec::new());
         }
         self.bump();
-        let r = self.strict_args_tail(sig);
+        let r = self.strict_args_tail(sig, gaps);
         self.leave();
         r
     }
 
-    fn strict_args_tail(&mut self, sig: BuiltinSig) -> PList<Expr> {
+    fn strict_args_tail(&mut self, sig: BuiltinSig, gaps: &[usize]) -> PList<Expr> {
         let mut vals = Vec::new();
         let min = usize::from(sig.min);
         if self.kind() == TokenKind::RParen && min == 0 {
@@ -568,13 +578,13 @@ impl Parser<'_> {
             let more = sig.max.is_none_or(|m| n < usize::from(m));
             match self.kind() {
                 TokenKind::Comma if more => self.bump(),
-                TokenKind::RParen if n >= min => {
+                TokenKind::RParen if n >= min && !gaps.contains(&n) => {
                     let end = self.tok().span.end;
                     self.bump();
                     return Ok((vals, end));
                 }
                 _ => {
-                    let m = if n < min {
+                    let m = if n < min || gaps.contains(&n) {
                         msg::EXP_COMMA
                     } else {
                         msg::EXP_RPAR

@@ -28,6 +28,7 @@ mod readonly;
 mod remote;
 mod scope;
 mod server;
+mod telemetry;
 
 pub const VERSION: &str = yellowcode_core::VERSION;
 
@@ -54,12 +55,16 @@ const EXAMPLES: &str = "\
   # Сводка сервера 1С при входе без пользователя
   yellowcode remote info http://server/base
 
+  # Запустить Yellowcode как сервер 1С для тонкого клиента (на копии базы)
+  yellowcode server base-copy
+
   # Открыть конфигурацию в окне приложения
   yellowcode open configuration.cf
 
-Коды выхода: 0 — готово, 1 — ошибка выполнения, 2 — ошибка в аргументах, 3 — у remote create, write, form:
-запрос отправлен, итог неизвестен, 4 — отказ по YELLOWCODE_READONLY (команда меняет данные, ничего не отправлено);
-у yellowcode config grep, как у grep, 1 — нет совпадений, 2 — ошибка.
+Коды выхода: 0 — готово, 1 — ошибка выполнения, 2 — ошибка в аргументах, 3 — у команд remote: запрос отправлен,
+итог неизвестен, 4 — отказ по YELLOWCODE_READONLY (команда меняет данные, ничего не отправлено) или у remote form:
+нужен ответ пользователя, 5 — у remote form: действие недоступно без пользователя; у yellowcode config grep, как у
+grep, 1 — нет совпадений, 2 — ошибка.
 
 Справка по команде: yellowcode <команда> --help";
 
@@ -128,7 +133,7 @@ enum Command {
     Bak(bak::Command),
     #[command(
         subcommand,
-        about = "Сервер 1С по сети, как тонкий клиент: сводка, метаданные, вызовы, модули, объекты, отчёты, запись, формы, печать; конфигурация (CF) и база (DT) по /S, как Конфигуратор",
+        about = "Сервер 1С по сети, как тонкий клиент: сводка, метаданные, вызовы, модули, объекты, списки, отчёты, печать, запись, формы, журнал регистрации; конфигурация (CF), расширения (CFE) и база (DT) по /S, как Конфигуратор",
         after_help = remote::EXAMPLES
     )]
     Remote(remote::Command),
@@ -136,6 +141,8 @@ enum Command {
         about = "Yellowcode как сервер 1С для родного тонкого клиента (1cv8c /WS), пара к remote; экспериментально"
     )]
     Server(server::Args),
+    #[command(about = "Анонимная статистика использования: состояние, включить, выключить")]
+    Telemetry(telemetry::Args),
 }
 
 fn cli_command() -> clap::Command {
@@ -202,7 +209,7 @@ pub fn run_with_terminals(
                 .map(|cli| (cli, matches))
                 .map_err(|error| error.format(&mut cli_command()))
         });
-    let (mut cli, matches) = match parsed {
+    let (cli, matches) = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
             if error.use_stderr() {
@@ -226,13 +233,126 @@ pub fn run_with_terminals(
             } else {
                 let _ = write!(out, "{error}");
             }
-            return error.exit_code();
+            let code = error.exit_code();
+            if error.use_stderr() {
+                let partial = cli_command()
+                    .ignore_errors(true)
+                    .try_get_matches_from(&args);
+                if let Ok(matches) = partial {
+                    count_run(&telemetry::command_words(&matches), err, |_, _| code);
+                }
+            }
+            return code;
         }
     };
+    let words = telemetry::command_words(&matches);
+    count_run(&words, err, |err, refused| {
+        run_parsed(
+            cli,
+            &matches,
+            refused,
+            input,
+            out,
+            err,
+            tty,
+            stdin_terminal,
+            stderr_terminal,
+        )
+    })
+}
+
+fn count_run(
+    words: &[String],
+    err: &mut dyn Write,
+    run: impl FnOnce(&mut dyn Write, &mut bool) -> i32,
+) -> i32 {
+    let mut refused = false;
+    let code = run(err, &mut refused);
+    if refused || matches!(words.first().map(String::as_str), None | Some("telemetry")) {
+        return code;
+    }
+    let product = if words.first().map(String::as_str) == Some("server") {
+        yellowcode_telemetry::Product::Server
+    } else {
+        yellowcode_telemetry::Product::Cli
+    };
+    if let Some(notice) = yellowcode_telemetry::count(
+        yellowcode_telemetry::Program::Console,
+        product,
+        VERSION,
+        yellowcode_telemetry::system_lang(),
+        known_commands(),
+        words.to_vec(),
+        telemetry::outcome(words, code),
+        yellowcode_telemetry::SEND_TIMEOUT,
+    ) {
+        let _ = writeln!(err, "{notice}");
+    }
+    code
+}
+
+fn known_commands() -> yellowcode_telemetry::Known {
+    fn walk(
+        command: &clap::Command,
+        path: &mut Vec<String>,
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        for sub in command.get_subcommands() {
+            path.push(sub.get_name().to_owned());
+            out.insert(path.join(" "));
+            walk(sub, path, out);
+            path.pop();
+        }
+    }
+    let mut paths = std::collections::HashSet::new();
+    walk(&cli_command(), &mut Vec::new(), &mut paths);
+    std::sync::Arc::new(move |product: &str, command: &str| match product {
+        "cli" => command != "server" && paths.contains(command),
+        "server" => matches!(command, "server" | "server day"),
+        _ => false,
+    })
+}
+
+pub(crate) fn server_listening() {
+    let known = known_commands();
+    let _ = std::thread::Builder::new()
+        .name("telemetry-start".into())
+        .spawn(move || {
+            if let Some(telemetry) = yellowcode_telemetry::Telemetry::start(
+                yellowcode_telemetry::Program::Console,
+                VERSION,
+                yellowcode_telemetry::system_lang(),
+                known,
+            ) {
+                if let Some(notice) = telemetry.notice() {
+                    let _ = writeln!(std::io::stderr(), "{notice}");
+                }
+                std::sync::Arc::new(telemetry)
+                    .daily(yellowcode_telemetry::Product::Server, &["server", "day"]);
+            }
+        });
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the streams and terminal flags of run_with_terminals, passed through"
+)]
+fn run_parsed(
+    mut cli: Cli,
+    matches: &clap::ArgMatches,
+    readonly_refused: &mut bool,
+    input: &mut dyn Read,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    tty: bool,
+    stdin_terminal: bool,
+    stderr_terminal: bool,
+) -> i32 {
     let readonly_value = std::env::var_os(readonly::ENV);
     if let Err((code, message)) =
-        readonly::guard(&mut cli.command, &matches, readonly_value.as_deref())
+        readonly::guard(&mut cli.command, matches, readonly_value.as_deref())
     {
+        *readonly_refused = true;
         let _ = writeln!(err, "yellowcode: {message}");
         return code;
     }
@@ -330,6 +450,7 @@ pub fn run_with_terminals(
             progress_style,
         ),
         Some(Command::Server(args)) => server::run(args, err).map(|()| 0),
+        Some(Command::Telemetry(args)) => telemetry::run(args, &mut output),
         None => cli_command()
             .write_long_help(&mut output)
             .map(|()| 0)

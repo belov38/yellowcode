@@ -748,7 +748,7 @@ impl HostObject for FormRow {
     }
 }
 
-fn applied_name(ex: &Execution, v: &Value) -> Option<String> {
+pub(crate) fn applied_name(ex: &Execution, v: &Value) -> Option<String> {
     let t = v.type_id();
     ex.runtime().types().app_type(t).map(|i| i.name_ru.clone())
 }
@@ -810,7 +810,7 @@ fn xml_type_of(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exceptio
     Ok(Some(format!("{prefix}:{}", name.to_string_lossy())))
 }
 
-fn record_manager_names(
+pub(crate) fn record_manager_names(
     ex: &mut Execution,
     v: &Value,
     register: &str,
@@ -988,6 +988,31 @@ fn to_form_read(ex: &mut Execution, v: &Value, source: Option<&Value>) -> Result
         fields.push((REPORT_TYPE_ID.to_string(), Value::from(id.as_str())));
     }
     Ok(Value::Object(new_struct(fields, Some(v.clone()))))
+}
+
+pub(crate) fn has_source_key(data: &Value) -> bool {
+    let Value::Object(o) = data else {
+        return false;
+    };
+    o.as_any()
+        .downcast_ref::<FormStruct>()
+        .is_some_and(|s| s.fields.find("ИсходныйКлючЗаписи").is_some())
+}
+
+pub(crate) fn set_source_key(data: &Value, key: Value) -> bool {
+    let Value::Object(o) = data else {
+        return false;
+    };
+    let Some(s) = o.as_any().downcast_ref::<FormStruct>() else {
+        return false;
+    };
+    match s.fields.find("ИсходныйКлючЗаписи") {
+        Some(i) => {
+            s.fields.set(i, key);
+            true
+        }
+        None => false,
+    }
 }
 
 const MOVEMENTS: &str = "Движения";

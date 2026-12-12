@@ -55,6 +55,15 @@ pub struct OwnedReader {
     st: St,
     failed: Option<LibError>,
     padding_left: u64,
+    started: bool,
+    line_cache: (usize, u64, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    Colon,
+    Comma,
 }
 
 fn bad_state() -> LibError {
@@ -63,6 +72,13 @@ fn bad_state() -> LibError {
 
 fn unexpected() -> LibError {
     LibError::new(msg::UNEXPECTED)
+}
+
+fn starts_value(c: u16) -> bool {
+    matches!(
+        char::from_u32(u32::from(c)),
+        Some('{' | '[' | '"' | '\'' | '-' | '0'..='9' | 't' | 'f' | 'n')
+    )
 }
 
 fn is_digit(c: u16) -> bool {
@@ -90,7 +106,41 @@ impl OwnedReader {
             padding_left: units
                 .saturating_mul(PADDING_PER_UNIT)
                 .saturating_add(MAX_PADDING),
+            started: false,
+            line_cache: (0, 1, 0),
         }
+    }
+
+    pub fn position(&mut self, after: After) -> (u64, u64) {
+        if !self.started {
+            return (0, 0);
+        }
+        let mut p = self.pos;
+        if after != After::Nothing {
+            let mut j = p;
+            while matches!(self.text.get(j), Some(0x20 | 0x09 | 0x0A | 0x0D)) {
+                j += 1;
+            }
+            let sep = if after == After::Colon { 0x3A } else { 0x2C };
+            p = if self.text.get(j) == Some(&sep) {
+                j + 1
+            } else {
+                j
+            };
+        }
+        let (mut i, mut line, mut start) = self.line_cache;
+        if p < i {
+            (i, line, start) = (0, 1, 0);
+        }
+        while i < p {
+            if self.text.get(i) == Some(&0x0A) {
+                line += 1;
+                start = i + 1;
+            }
+            i += 1;
+        }
+        self.line_cache = (i, line, start);
+        (line, (p - start) as u64)
     }
 
     pub fn retained_bytes(&self) -> Option<u64> {
@@ -128,7 +178,10 @@ impl OwnedReader {
             return Err(e.clone());
         }
         match self.step() {
-            Ok(t) => Ok(t),
+            Ok(t) => {
+                self.started |= t.is_some();
+                Ok(t)
+            }
             Err(e) => {
                 self.failed = Some(e.clone());
                 Err(e)
@@ -139,7 +192,7 @@ impl OwnedReader {
     pub fn next_value_token(&mut self) -> Result<Option<Token>, LibError> {
         if self.failed.is_none() && self.st == St::Done {
             self.skip_ws();
-            if self.peek().is_some() {
+            if self.peek().is_some_and(|c| c != 0x2C) {
                 self.st = St::Value;
             }
         }
@@ -200,7 +253,16 @@ impl OwnedReader {
     fn step(&mut self) -> Result<Option<Token>, LibError> {
         loop {
             if self.st == St::Done {
-                return Ok(None);
+                let mut j = self.pos;
+                while matches!(self.text.get(j), Some(0x20 | 0x09 | 0x0A | 0x0D)) {
+                    j += 1;
+                }
+                if self.text.get(j) != Some(&0x2C) {
+                    return Ok(None);
+                }
+                self.pos = j + 1;
+                self.st = St::Value;
+                continue;
             }
             self.skip_ws();
             let c = self.peek();
@@ -210,6 +272,9 @@ impl OwnedReader {
                     if self.st == St::ArrItem && c == Some(u16::from(b']')) {
                         return Ok(self.close(Token::EndArray));
                     }
+                    if c == Some(0x2C) {
+                        return Err(unexpected());
+                    }
                     return self.value(c).map(Some);
                 }
                 St::ArrAfter => match c {
@@ -218,6 +283,8 @@ impl OwnedReader {
                         self.st = St::ArrItem;
                     }
                     Some(0x5D) => return Ok(self.close(Token::EndArray)),
+                    Some(c) if starts_value(c) => self.st = St::ArrItem,
+                    Some(0x3A) => return Err(unexpected()),
                     _ => return Err(self.misplaced(c)),
                 },
                 St::ObjKey => match c {
@@ -306,7 +373,7 @@ impl OwnedReader {
         let mut out = Vec::new();
         loop {
             let Some(c) = self.peek() else {
-                return Err(bad_state());
+                return Err(unexpected());
             };
             self.pos += 1;
             if c == quote {

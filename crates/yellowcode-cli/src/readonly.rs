@@ -51,6 +51,7 @@ impl Command {
                 },
             },
             Command::Server(_) => Effect::Change,
+            Command::Telemetry(_) => Effect::Read,
             Command::Remote(command) => match command {
                 remote::Command::Info { .. }
                 | remote::Command::Metadata { .. }

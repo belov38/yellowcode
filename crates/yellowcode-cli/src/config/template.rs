@@ -52,8 +52,7 @@ macro_rules! show_examples {
 }
 
 const SOURCE_HELP: &str = "Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы";
-const MEMORY_LIMIT_HELP: &str =
-    "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него";
+const MEMORY_LIMIT_HELP: &str = super::DT_MEMORY_LIMIT_HELP;
 const FORMAT_HELP: &str = "Формат вывода";
 
 #[derive(clap::Subcommand)]

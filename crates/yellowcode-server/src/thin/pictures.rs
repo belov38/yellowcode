@@ -15,10 +15,12 @@ pub struct Picture {
 struct Variant {
     name: Option<String>,
     scale: &'static str,
+    iface: Option<&'static str>,
     mask: bool,
     width: u32,
     height: u32,
-    glyph: u32,
+    glyph: (u32, u32),
+    theme: Option<&'static str>,
 }
 
 fn png_size(data: &[u8]) -> Option<(u32, u32)> {
@@ -41,24 +43,41 @@ fn attribute<'t>(text: &'t str, tag: &str, name: &str) -> Option<&'t str> {
 
 fn svg_size(data: &[u8]) -> Option<(u32, u32)> {
     let text = std::str::from_utf8(data).ok()?;
-    let w = attribute(text, "svg", "width")?.parse().ok()?;
-    let h = attribute(text, "svg", "height")?.parse().ok()?;
+    let w = attribute(text, "svg", "width")?
+        .trim_end_matches("px")
+        .parse()
+        .ok()?;
+    let h = attribute(text, "svg", "height")?
+        .trim_end_matches("px")
+        .parse()
+        .ok()?;
     Some((w, h))
 }
 
 fn file_size(name: &str, ext: &str, data: &[u8]) -> Result<(u32, u32, u32), Refusal> {
-    let (w, h) = match ext {
-        "png" => png_size(data),
-        "svg" => svg_size(data).filter(|(w, h)| w == h),
-        _ => None,
+    let (w, h) = if data.starts_with(b"\x89PNG") {
+        png_size(data)
+    } else if data.starts_with(b"GIF8") {
+        gif_size(data)
+    } else if data.starts_with(&[0, 0, 1, 0]) {
+        ico_size(data)
+    } else {
+        svg_size(data)
     }
     .ok_or_else(|| Refusal(format!("the common picture {name} of the form {ext}")))?;
-    if w < h {
-        return Err(Refusal(format!(
-            "the common picture {name} of {w}×{h}, higher than wide"
-        )));
-    }
     Ok((w, h, h))
+}
+
+fn gif_size(data: &[u8]) -> Option<(u32, u32)> {
+    Some((
+        u32::try_from(u16_at(data, 6)?).ok()?,
+        u32::try_from(u16_at(data, 8)?).ok()?,
+    ))
+}
+
+fn ico_size(data: &[u8]) -> Option<(u32, u32)> {
+    let side = |b: u8| if b == 0 { 256 } else { u32::from(b) };
+    Some((side(*data.get(6)?), side(*data.get(7)?)))
 }
 
 fn u16_at(data: &[u8], at: usize) -> Option<usize> {
@@ -149,15 +168,29 @@ fn scale(density: &str) -> Option<&'static str> {
         "mdpi" | "m" => "MediumDPI",
         "hdpi" | "h" => "HighDPI",
         "xdpi" | "x" => "ExtraHighDPI",
+        "bldpi" => "BelowLowDPI",
+        "aldpi" => "AboveLowDPI",
+        "amdpi" => "AboveMediumDPI",
+        "udpi" => "UnltraHighDPI",
         _ => return None,
     })
+}
+
+#[derive(Default)]
+struct Wanted {
+    file: String,
+    scale: &'static str,
+    iface: Option<&'static str>,
+    theme: Option<&'static str>,
+    mask: bool,
+    glyph: Option<(u32, u32)>,
 }
 
 fn package(name: &str, data: &[u8]) -> Result<Vec<Variant>, Refusal> {
     let bad = |what: &str| Refusal(format!("the package of the common picture {name}: {what}"));
     let files = zip_files(data).map_err(bad)?;
     let mut unpack = Unpack { left: MAX_UNPACKED };
-    let mut wanted: Vec<(String, &'static str, bool)> = Vec::new();
+    let mut wanted: Vec<Wanted> = Vec::new();
     match files.iter().find(|f| f.name == "manifest.xml") {
         Some(manifest) => {
             let manifest = unpack.read(manifest).map_err(|e| bad(&e))?;
@@ -166,21 +199,54 @@ fn package(name: &str, data: &[u8]) -> Result<Vec<Variant>, Refusal> {
                 let element = part
                     .get(..part.find("/>").ok_or_else(|| bad("manifest.xml"))?)
                     .unwrap_or_default();
-                let mut file = None;
+                let mut w = Wanted::default();
                 let mut density = None;
-                let mut mask = false;
+                let mut glyph = (None, None);
                 for attr in element.split_whitespace() {
                     let (key, value) = attr.split_once('=').ok_or_else(|| bad(attr))?;
                     let value = value.trim_matches('"');
                     match key {
-                        "name" => file = Some(value.to_owned()),
+                        "name" => w.file = value.to_owned(),
                         "screenDensity" => density = scale(value),
-                        "isTemplate" if value == "true" => mask = true,
+                        "isTemplate" if value == "true" => w.mask = true,
+                        "isTemplate" if value == "false" => {}
+                        "interfaceVariant" => {
+                            w.iface = match value {
+                                "" => None,
+                                "version8_0" => Some("Version8_0"),
+                                "version8_2" => Some("Version8_2"),
+                                "version8_2_OrdinaryApp" => Some("Version8_2_OrdinaryApp"),
+                                "version8_5" => Some("Version8_5"),
+                                _ => {
+                                    return Err(bad(&format!("the attribute {attr} of a variant")));
+                                }
+                            }
+                        }
+                        "theme" => {
+                            w.theme = match value {
+                                "" => None,
+                                "dark" => Some("Dark"),
+                                "light" => Some("Light"),
+                                _ => {
+                                    return Err(bad(&format!("the attribute {attr} of a variant")));
+                                }
+                            }
+                        }
+                        "glyphWidth" => glyph.0 = value.parse().ok(),
+                        "glyphHeight" => glyph.1 = value.parse().ok(),
                         _ => return Err(bad(&format!("the attribute {attr} of a variant"))),
                     }
                 }
-                match (file, density) {
-                    (Some(f), Some(d)) => wanted.push((f, d, mask)),
+                w.glyph = match glyph {
+                    (Some(gw), Some(gh)) => Some((gw, gh)),
+                    (None, None) => None,
+                    _ => return Err(bad("a variant with one side of its glyph")),
+                };
+                match density {
+                    Some(d) if !w.file.is_empty() => {
+                        w.scale = d;
+                        wanted.push(w);
+                    }
                     _ => return Err(bad("a variant without its file or density")),
                 }
             }
@@ -193,26 +259,32 @@ fn package(name: &str, data: &[u8]) -> Result<Vec<Variant>, Refusal> {
                     .next()
                     .and_then(scale)
                     .ok_or_else(|| bad(&format!("the file {}", f.name)))?;
-                wanted.push((f.name.clone(), density, false));
+                wanted.push(Wanted {
+                    file: f.name.clone(),
+                    scale: density,
+                    ..Wanted::default()
+                });
             }
         }
     }
     let mut out = Vec::new();
-    for (file, density, mask) in wanted {
+    for w in wanted {
         let found = files
             .iter()
-            .find(|f| f.name == file)
-            .ok_or_else(|| bad(&format!("the variant {file} not in it")))?;
+            .find(|f| f.name == w.file)
+            .ok_or_else(|| bad(&format!("the variant {} not in it", w.file)))?;
         let content = unpack.read(found).map_err(|e| bad(&e))?;
-        let ext = file.rsplit('.').next().unwrap_or_default();
+        let ext = w.file.rsplit('.').next().unwrap_or_default();
         let (width, height, glyph) = file_size(name, ext, &content)?;
         out.push(Variant {
-            name: Some(file),
-            scale: density,
-            mask,
+            name: Some(w.file),
+            scale: w.scale,
+            iface: w.iface,
+            mask: w.mask,
             width,
             height,
-            glyph,
+            glyph: w.glyph.unwrap_or((glyph, glyph)),
+            theme: w.theme,
         });
     }
     if out.is_empty() {
@@ -243,10 +315,12 @@ pub fn pictures(c: &Configuration) -> Result<Vec<Picture>, Refusal> {
                 vec![Variant {
                     name: None,
                     scale: "LowDPI",
+                    iface: None,
                     mask: false,
                     width,
                     height,
-                    glyph,
+                    glyph: (glyph, glyph),
+                    theme: None,
                 }]
             }
         };
@@ -257,7 +331,7 @@ pub fn pictures(c: &Configuration) -> Result<Vec<Picture>, Refusal> {
             descr: if comment.is_empty() {
                 o.name.clone()
             } else {
-                comment.to_owned()
+                o.comment.clone()
             },
             file: p.data.clone(),
             variants,
@@ -270,6 +344,16 @@ pub fn pictures(c: &Configuration) -> Result<Vec<Picture>, Refusal> {
 
 fn bool_text(b: bool) -> &'static str {
     if b { "true" } else { "false" }
+}
+
+pub const PLATFORM_PICTURES: &str = include_str!("platform_pictures.txt");
+
+fn platform_pictures(manifests: bool) -> &'static str {
+    PLATFORM_PICTURES
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .nth(usize::from(manifests))
+        .unwrap_or_default()
 }
 
 pub fn info_xml(pictures: &[Picture]) -> String {
@@ -293,7 +377,9 @@ availabilityForAppearance=\"{}\"><descr>{}</descr><id>0:{}</id></item>",
     }
     format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{items}{manifests}</request>"
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{items}{}{manifests}{}</request>",
+        platform_pictures(false),
+        platform_pictures(true)
     )
 }
 
@@ -302,16 +388,19 @@ pub fn variants_xml(p: &Picture) -> String {
         .iter()
         .map(|v| {
                 format!(
-                    "<item {}scale=\"{}\"{} width=\"{}\" height=\"{}\" glyphWidth=\"{g}\" glyphHeight=\"{g}\"/>",
+                    "<item {}scale=\"{}\"{}{}{} width=\"{}\" height=\"{}\" glyphWidth=\"{}\" glyphHeight=\"{}\"/>",
                     v.name
                         .as_ref()
                         .map(|n| format!("name=\"{}\" ", esc(n)))
                         .unwrap_or_default(),
                     v.scale,
+                    v.iface.map(|i| format!(" iface=\"{i}\"")).unwrap_or_default(),
+                    v.theme.map(|t| format!(" theme=\"{t}\"")).unwrap_or_default(),
                     if v.mask { " mask=\"true\"" } else { "" },
                     v.width,
                     v.height,
-                    g = v.glyph
+                    v.glyph.0,
+                    v.glyph.1
                 )
         })
         .collect()

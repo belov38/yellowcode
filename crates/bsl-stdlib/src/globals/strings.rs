@@ -1,6 +1,7 @@
 use super::{enum_arg, int_value, reserve_units, str_value};
 use crate::bind::{
-    arg_bool, arg_i64, arg_str, arg_value, global, is_given, lib_error, type_mismatch,
+    arg_bool, arg_i64, arg_str, arg_value, global, is_given, lib_error, to_number, type_mismatch,
+    value_mismatch,
 };
 use crate::collections::{array_items, new_array};
 use bsl_lib::strings::{self, Direction};
@@ -173,14 +174,36 @@ fn map_text(
 fn str_find(ex: &mut Execution, a: Args) -> CallResult<Value> {
     let s = arg_str(ex, a.first())?;
     let sub = arg_str(ex, a.get(1))?;
+    if is_given(a.get(2)) && matches!(arg_value(ex, a.get(2))?, Value::Undefined) {
+        return Err(type_mismatch(3).into());
+    }
     let dir = match enum_arg(ex, a.get(2), "НаправлениеПоиска", 3)? {
         Some("СКонца") => Direction::FromEnd,
         _ => Direction::FromStart,
     };
-    let start = opt_i64(ex, a.get(3), 4)?;
-    let occurrence = opt_i64(ex, a.get(4), 5)?;
+    let start = find_number(ex, a.get(3), 4, true)?;
+    let occurrence = find_number(ex, a.get(4), 5, false)?;
     let r = strings::find(s.units(), sub.units(), dir, start, occurrence).map_err(lib_error)?;
     Ok(int_value(r))
+}
+
+fn find_number(
+    ex: &mut Execution,
+    a: Option<&Arg>,
+    param: usize,
+    undefined_omits: bool,
+) -> CallResult<Option<i64>> {
+    if !is_given(a) {
+        return Ok(None);
+    }
+    let v = arg_value(ex, a)?;
+    if undefined_omits && matches!(v, Value::Undefined) {
+        return Ok(None);
+    }
+    match to_number(ex, &v) {
+        Ok(n) => Ok(Some(n.trunc_to_i64_saturating())),
+        Err(_) => Err(value_mismatch(param).into()),
+    }
 }
 
 fn str_replace(ex: &mut Execution, a: Args) -> CallResult<Value> {
@@ -205,7 +228,10 @@ fn str_split(ex: &mut Execution, a: Args) -> CallResult<Value> {
     let s = arg_str(ex, a.first())?;
     let delims = arg_str(ex, a.get(1))?;
     let keep_empty = if is_given(a.get(2)) {
-        arg_bool(ex, a.get(2))?
+        match arg_value(ex, a.get(2))? {
+            Value::Undefined | Value::Null | Value::Date(_) => false,
+            _ => arg_bool(ex, a.get(2))?,
+        }
     } else {
         true
     };

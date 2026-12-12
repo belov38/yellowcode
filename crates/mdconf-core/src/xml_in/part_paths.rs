@@ -1,5 +1,5 @@
 use super::{ObjectDump, walk::err};
-use crate::{MdKind, MdObject, Result};
+use crate::{ChildTag, ExternalObject, MdKind, MdObject, Result};
 use md_model::xml_origin::XmlPart;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,7 +38,24 @@ impl Paths {
                 for c in o.commands() {
                     out.insert(dir.join("Commands").join(&c.name), Owner::Other);
                 }
+                external(&o.external, &dir, out);
                 objects(&o.subsystems, &dir, out);
+            }
+        }
+        fn external(list: &[ExternalObject], parent: &Path, out: &mut BTreeMap<PathBuf, Owner>) {
+            for o in list {
+                let dir = parent.join(o.kind.folder()).join(&o.name);
+                out.insert(dir.clone(), Owner::Other);
+                for f in &o.forms {
+                    out.insert(dir.join("Forms").join(&f.name), Owner::Form);
+                }
+                for t in &o.templates {
+                    out.insert(dir.join("Templates").join(&t.name), Owner::Template);
+                }
+                for c in o.children.iter().filter(|c| c.tag == ChildTag::Command) {
+                    out.insert(dir.join("Commands").join(&c.name), Owner::Other);
+                }
+                external(&o.nested, &dir, out);
             }
         }
         let mut owners = BTreeMap::new();
@@ -100,6 +117,13 @@ impl Paths {
             "Content.xml" if object(MdKind::ExchangePlan) && !nested => XmlPart::Misc,
             "Schedule.xml" if object(MdKind::ScheduledJob) && !nested => XmlPart::Misc,
             "Aggregates.xml" if object(MdKind::AccumulationRegister) && !nested => XmlPart::Misc,
+            "AdditionalIndexes.xml"
+                if !nested
+                    && matches!(owner, Owner::Object(k)
+                        if md_xmlout::codec::parts::additional_indexes::entry_suffix(*k).is_some()) =>
+            {
+                XmlPart::Misc
+            }
             "Style.xml" if object(MdKind::Style) && !nested => XmlPart::Misc,
             "Form.xml" | "Form"
                 if (!nested || stem == "Form")

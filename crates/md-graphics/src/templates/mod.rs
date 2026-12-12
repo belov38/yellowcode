@@ -27,12 +27,24 @@ pub use md_model::templates::{Template, TemplateType};
 
 type Fail = &'static str;
 
+#[derive(Debug)]
+struct Failure {
+    why: Fail,
+    detail: Option<String>,
+}
+
+impl From<Fail> for Failure {
+    fn from(why: Fail) -> Self {
+        Self { why, detail: None }
+    }
+}
+
 fn convert(
     cfg: &Configuration,
     data: &crate::entries::EntryData,
     raw: &[u8],
     kind: TemplateType,
-) -> std::result::Result<Vec<(String, Vec<u8>)>, Fail> {
+) -> std::result::Result<Vec<(String, Vec<u8>)>, Failure> {
     const FAILED: Fail = "failed";
     match kind {
         TemplateType::ActiveDocument | TemplateType::GeographicalSchema => Ok(Vec::new()),
@@ -44,7 +56,10 @@ fn convert(
                 allocation::Allocation::Native,
                 mxlxml::RowCoverage::Stored,
             )
-            .map_err(|_| FAILED)?
+            .map_err(|error| Failure {
+                why: FAILED,
+                detail: Some(error.legacy().0),
+            })?
             .native()
             .map_err(|_| FAILED)?;
             Ok(vec![("Template.xml".to_string(), xml)])
@@ -58,7 +73,20 @@ fn convert(
             let xml = dcs::convert(cfg, bytes).ok_or(FAILED)?;
             Ok(vec![("Template.xml".to_string(), xml)])
         }
-        _ => simple::convert_simple(cfg, data, raw, kind),
+        _ => simple::convert_simple(cfg, data, raw, kind).map_err(Failure::from),
+    }
+}
+
+fn failed(
+    kind: TemplateType,
+    name: impl FnOnce() -> String,
+    failure: Failure,
+    misses: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    misses.push(format!("templates:{}:{}", kind.name(), failure.why));
+    if let Some(detail) = failure.detail {
+        notes.push(format!("template {} not converted: {detail}", name()));
     }
 }
 
@@ -125,8 +153,9 @@ fn collect(
     path: &mut Vec<usize>,
     out: &mut Vec<(Slot, Template)>,
     misses: &mut Vec<String>,
+    notes: &mut Vec<String>,
 ) -> Result<()> {
-    let mut one = |id: brace::Guid, common: bool| -> Result<Option<Template>> {
+    let mut one = |id: brace::Guid, common: bool, title: &str| -> Result<Option<Template>> {
         let Some(kind) = kind::template_type(cfg, cx.entries, id, common) else {
             return Ok(None);
         };
@@ -134,8 +163,15 @@ fn collect(
         let files = match (cx.entries.get(&name)?, cx.entries.raw(&name)?) {
             (Some(data), Some(raw)) => match convert(cfg, &data, &raw, kind) {
                 Ok(files) => files,
-                Err(why) => {
-                    misses.push(format!("templates:{}:{why}", kind.name()));
+                Err(failure) => {
+                    let name = || {
+                        if common {
+                            format!("{}.{}", o.kind.as_str(), o.name)
+                        } else {
+                            format!("{}.{}.Template.{title}", o.kind.as_str(), o.name)
+                        }
+                    };
+                    failed(kind, name, failure, misses, notes);
                     Vec::new()
                 }
             },
@@ -150,18 +186,18 @@ fn collect(
         }))
     };
     if o.kind == MdKind::CommonTemplate
-        && let Some(t) = one(o.id, true)?
+        && let Some(t) = one(o.id, true, "")?
     {
         out.push(((path.clone(), None), t));
     }
     for (i, s) in o.templates.iter().enumerate() {
-        if let Some(t) = one(s.id, false)? {
+        if let Some(t) = one(s.id, false, &s.name)? {
             out.push(((path.clone(), Some(i)), t));
         }
     }
     for (i, s) in o.subsystems.iter().enumerate() {
         path.push(i);
-        collect(cfg, cx, s, path, out, misses)?;
+        collect(cfg, cx, s, path, out, misses, notes)?;
         path.pop();
     }
     Ok(())
@@ -173,6 +209,7 @@ fn collect_external(
     o: &md_model::ExternalObject,
     found: &mut Vec<(brace::Guid, Template)>,
     misses: &mut Vec<String>,
+    notes: &mut Vec<String>,
 ) -> Result<()> {
     for sub in &o.templates {
         let Some(kind) = kind::template_type(cfg, cx.entries, sub.id, false) else {
@@ -182,8 +219,9 @@ fn collect_external(
         let files = match (cx.entries.get(&name)?, cx.entries.raw(&name)?) {
             (Some(data), Some(raw)) => match convert(cfg, &data, &raw, kind) {
                 Ok(files) => files,
-                Err(why) => {
-                    misses.push(format!("templates:{}:{why}", kind.name()));
+                Err(failure) => {
+                    let name = || format!("{}.Template.{}", o.name, sub.name);
+                    failed(kind, name, failure, misses, notes);
                     Vec::new()
                 }
             },
@@ -201,7 +239,7 @@ fn collect_external(
         ));
     }
     for n in &o.nested {
-        collect_external(cfg, cx, n, found, misses)?;
+        collect_external(cfg, cx, n, found, misses, notes)?;
     }
     Ok(())
 }
@@ -246,15 +284,25 @@ fn dump_external(
 pub fn load(cx: &LoadCtx, cfg: &mut Configuration) -> Result<()> {
     let mut found = Vec::new();
     let mut misses = Vec::new();
+    let mut notes = Vec::new();
     for (i, o) in cfg.objects.iter().enumerate() {
-        collect(cfg, cx, o, &mut vec![i], &mut found, &mut misses)?;
+        collect(
+            cfg,
+            cx,
+            o,
+            &mut vec![i],
+            &mut found,
+            &mut misses,
+            &mut notes,
+        )?;
     }
     let mut external = Vec::new();
     for o in &cfg.objects {
         for e in &o.external {
-            collect_external(cfg, cx, e, &mut external, &mut misses)?;
+            collect_external(cfg, cx, e, &mut external, &mut misses, &mut notes)?;
         }
     }
+    cfg.diagnostics.notes.extend(notes);
     for o in &mut cfg.objects {
         for e in &mut o.external {
             install_external(e, &mut external);

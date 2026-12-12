@@ -934,6 +934,29 @@ fn skin_root(app: &AppHandle) -> tauri::Result<PathBuf> {
         .join("skins"))
 }
 
+fn start_telemetry(lang: Lang) {
+    let lang = match lang {
+        Lang::Ru => "ru",
+        Lang::En => "en",
+    };
+    let _ = std::thread::Builder::new()
+        .name("telemetry-launch".into())
+        .spawn(move || {
+            yellowcode_telemetry::count(
+                yellowcode_telemetry::Program::Window,
+                yellowcode_telemetry::Product::Desktop,
+                yellowcode_core::VERSION,
+                lang,
+                Arc::new(|product: &str, command: &str| {
+                    product == "desktop" && command == "launch"
+                }),
+                vec!["launch".to_owned()],
+                yellowcode_telemetry::Outcome::Ok,
+                yellowcode_telemetry::SEND_TIMEOUT,
+            );
+        });
+}
+
 fn run(
     opts: Options,
     lang: Lang,
@@ -942,6 +965,9 @@ fn run(
 ) -> tauri::Result<()> {
     process_start();
     let smoke = opts.smoke;
+    if !smoke {
+        start_telemetry(lang);
+    }
     let source = opts.source.clone();
     let names = opts.names.map(PathBuf::from);
     let url = if cfg!(windows) {

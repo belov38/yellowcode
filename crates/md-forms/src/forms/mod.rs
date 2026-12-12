@@ -16,6 +16,7 @@ mod section_codecs;
 mod sections;
 #[doc(hidden)]
 pub mod shared;
+mod std_commands;
 pub(crate) mod upgrade;
 pub(crate) mod variant;
 mod visible;

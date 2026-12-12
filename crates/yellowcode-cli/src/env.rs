@@ -9,19 +9,22 @@ pub const PUBLIC: &[EnvVar] = &[
     EnvVar {
         name: "YELLOWCODE_READONLY",
         about: "1 или true: отказ с кодом 4 командам, которые меняют данные (ib\u{a0}users\u{a0}create, edit, \
-                delete, clear-password, bak\u{a0}convert\u{a0}--server, remote\u{a0}call, \
-                remote\u{a0}create и remote\u{a0}write без\u{a0}--dry-run, remote\u{a0}form\u{a0}--command/--call, \
-                remote\u{a0}report\u{a0}--call/--before/--variant, --init-call любой команды remote); \
+                delete, clear-password, bak\u{a0}convert\u{a0}--server, server, remote\u{a0}call, \
+                remote\u{a0}create и remote\u{a0}write без\u{a0}--dry-run, \
+                remote\u{a0}form\u{a0}--command/--event/--call/--client-start\u{a0}on, \
+                remote\u{a0}report\u{a0}--call/--before/--variant, remote\u{a0}cf/cfe/dt\u{a0}--force, \
+                --init-call любой команды remote); \
                 защита от ошибок, а не граница безопасности: переменную можно снять",
     },
     EnvVar {
         name: "YELLOWCODE_PROGRESS",
-        about: "ход работы в stderr без --progress (config, ext, convert): auto, always или never",
+        about: "ход работы в stderr без --progress (config, ext, convert кроме --to\u{a0}1cd, remote\u{a0}dt): \
+                auto, always или never",
     },
     EnvVar {
         name: "YELLOWCODE_MEMORY_LIMIT",
-        about: "бюджет памяти без --memory-limit: ib\u{a0}query, ib\u{a0}table, ib\u{a0}serve, convert\u{a0}в\u{a0}1CD, \
-                bak\u{a0}convert\u{a0}--to\u{a0}1cd",
+        about: "бюджет памяти без --memory-limit: open, config, ib\u{a0}query, ib\u{a0}table, ib\u{a0}serve, \
+                convert, bak\u{a0}convert\u{a0}--to\u{a0}dt/1cd",
     },
     EnvVar {
         name: "YELLOWCODE_CACHE_LIMIT",
@@ -41,8 +44,8 @@ pub const PUBLIC: &[EnvVar] = &[
     },
     EnvVar {
         name: "YELLOWCODE_CONTAINER_MEMORY_BYTES",
-        about: "память контейнера в байтах; ограничивает бюджет памяти auto (ib\u{a0}query, ib\u{a0}table, ib\u{a0}serve, \
-                convert\u{a0}в\u{a0}1CD, bak\u{a0}convert\u{a0}--to\u{a0}1cd)",
+        about: "память контейнера в байтах; ограничивает бюджет памяти auto (open, config, ib\u{a0}query, \
+                ib\u{a0}table, ib\u{a0}serve, convert, bak\u{a0}convert\u{a0}--to\u{a0}dt/1cd)",
     },
     EnvVar {
         name: "YELLOWCODE_TRACE",
@@ -61,10 +64,16 @@ pub const PUBLIC: &[EnvVar] = &[
         name: "YELLOWCODE_DESKTOP",
         about: "исполняемый файл окна для open; по умолчанию yellowcode-desktop рядом с yellowcode",
     },
+    EnvVar {
+        name: "YELLOWCODE_TELEMETRY",
+        about: "off, 0, false или no: не отправлять анонимную статистику использования (все команды, окно и \
+                server); то же — yellowcode\u{a0}telemetry\u{a0}off",
+    },
 ];
 
 pub const INTERNAL: &[&str] = &[
     "YELLOWCODE_VERSION",
+    "YELLOWCODE_TELEMETRY_URL",
     "YELLOWCODE_EXTERNAL_INTERRUPT_CHILD",
     "YELLOWCODE_MEMORY_PROFILE",
 ];

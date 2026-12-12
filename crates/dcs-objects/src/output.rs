@@ -51,13 +51,16 @@ fn run(ex: &mut Execution, obj: &Value, name: &str, args: Vec<Value>) -> CallRes
     Ok(())
 }
 
-fn shown(ex: &mut Execution, v: &Value) -> CallResult<String> {
+pub(crate) fn shown(ex: &mut Execution, v: &Value) -> CallResult<String> {
     if !crate::compose::is(v, "StandardPeriod") {
         return Ok(ex.present(v)?.to_string_lossy());
     }
     let variant = ex.get_member(v, "Вариант")?;
-    if crate::compose::enum_name(&variant) != Some("Custom") {
-        return Err(refuse(OUTPUT, "Вывести: период не произвольный"));
+    if !matches!(
+        crate::compose::enum_name(&variant),
+        Some("Custom" | "ThisYear" | "ThisMonth")
+    ) {
+        return Err(refuse(OUTPUT, "Вывести: вариант периода"));
     }
     let begin = ex.get_member(v, "ДатаНачала")?;
     let end = ex.get_member(v, "ДатаОкончания")?;
@@ -119,8 +122,49 @@ impl HostObject for Output {
                 let Some(t) = template_of(&template) else {
                     return Err(refuse(OUTPUT, "Вывести: макет"));
                 };
-                match (&t.plan.records, &computed.records) {
-                    (Some(plan), Some(records)) => crate::records::write(ex, &doc, plan, records)?,
+                match (
+                    &t.plan.records,
+                    &computed.records,
+                    &t.plan.table,
+                    &computed.table,
+                ) {
+                    (Some(plan), Some(records), _, _) => {
+                        crate::records::write(ex, &doc, plan, records)?;
+                    }
+                    _ if t.plan.pivot.is_some() => {
+                        let (Some(p), Some(c)) = (&t.plan.pivot, &computed.pivot) else {
+                            return Err(refuse(OUTPUT, "Вывести: таблица ресурсов"));
+                        };
+                        let [(title, v)] = t.plan.data_params.as_slice() else {
+                            return Err(refuse(
+                                OUTPUT,
+                                "Вывести: таблица ресурсов не под одним параметром данных",
+                            ));
+                        };
+                        let text = format!("{title}: {}", shown(ex, v)?);
+                        let details = crate::details::of(&computed.details);
+                        crate::pivot::write(ex, &doc, p, c, &text, details)?;
+                    }
+                    _ if t.plan.detail.is_some() => {
+                        let (Some(d), Some(c)) = (&t.plan.detail, &computed.detail) else {
+                            return Err(refuse(OUTPUT, "Вывести: детальные записи"));
+                        };
+                        if !t.plan.data_params.is_empty() {
+                            return Err(refuse(
+                                OUTPUT,
+                                "Вывести: параметры данных над детальными записями",
+                            ));
+                        }
+                        let details = crate::details::of(&computed.details);
+                        crate::detail::write(&doc, d, c, details)?;
+                    }
+                    (_, _, Some(table), Some(c)) => {
+                        if !t.plan.data_params.is_empty() {
+                            return Err(refuse(OUTPUT, "Вывести: параметры данных над таблицей"));
+                        }
+                        let details = crate::details::of(&computed.details);
+                        crate::table::write(ex, &doc, &t.plan, table, c, details)?;
+                    }
                     _ => write(ex, &doc, &t.plan, &computed)?,
                 }
                 Ok(doc)
@@ -178,24 +222,82 @@ fn write(
         set(ex, &drawing, "Расшифровка", Value::Undefined)?;
         let chart = ex.get_member(&drawing, "Объект")?;
         set(ex, &chart, "ТипДиаграммы", c.chart_type.clone())?;
+        crate::charts::remember(
+            &chart,
+            crate::charts::ChartScales {
+                points: c.points_scale.clone(),
+                values: c.values_scale.clone(),
+                spline: c.spline.map(str::to_string),
+                marker: c.marker.map(str::to_string),
+                trendlines: c.trendlines.clone(),
+                series_color: c.save_colors.then(|| "#4CC8FF".to_string()),
+                palette: c.palette.map(str::to_string),
+                values_title: (crate::compose::enum_name(&c.chart_type) == Some("Scatter")
+                    && c.values_scale.is_none())
+                .then(|| {
+                    c.resources
+                        .first()
+                        .and_then(|r| plan.resources.get(*r))
+                        .map(|r| r.title.clone())
+                })
+                .flatten(),
+            },
+        );
+        match c.legend {
+            None => {}
+            Some("None") => {
+                let legend = ex.get_member(&chart, "ОбластьЛегенды")?;
+                let none =
+                    bsl_stdlib::api::system_enum_value("РасположениеЛегендыДиаграммы", "Нет")
+                        .unwrap_or(Value::Undefined);
+                set(ex, &legend, "Расположение", none)?;
+            }
+            Some(other) => {
+                return Err(refuse(
+                    OUTPUT,
+                    &format!("Вывести: расположение легенды {other}"),
+                ));
+            }
+        }
         let series_set = ex.get_member(&chart, "Серии")?;
         let mut series = Vec::new();
+        let grouped = computed.series.get(i).cloned().flatten();
         for r in &c.resources {
-            let title = plan
-                .resources
-                .get(*r)
-                .map_or(String::new(), |r| r.title.clone());
+            let (title, key) = match &grouped {
+                Some((v, t)) => (t.clone(), v.clone()),
+                None => {
+                    let t = plan
+                        .resources
+                        .get(*r)
+                        .map_or(String::new(), |r| r.title.clone());
+                    let v = Value::from(t.as_str());
+                    (t, v)
+                }
+            };
             let s = call(
                 ex,
                 &series_set,
                 "Добавить",
                 vec![Value::from(title.as_str())],
             )?;
-            set(ex, &s, "Значение", Value::from(title.as_str()))?;
+            set(ex, &s, "Значение", key)?;
             set(ex, &s, "Расшифровка", Value::Undefined)?;
+            let scale = computed.scales.get(*r).copied().unwrap_or(0);
+            if scale > 0 {
+                let f = Value::from(format!("ЧДЦ={scale}").as_str());
+                set(ex, &s, "ФорматЗначенийВПодписях", f.clone())?;
+                set(ex, &s, "ФорматВТаблицеДанных", f)?;
+            }
             series.push(s);
         }
+        if let Some(d) = details {
+            let _chart = d.new_id();
+            for _ in &series {
+                let _series = d.new_id();
+            }
+        }
         let point_set = ex.get_member(&chart, "Точки")?;
+        let mut values: Vec<(Value, Vec<Option<Value>>)> = Vec::new();
         for p in points {
             let point = call(
                 ex,
@@ -204,8 +306,18 @@ fn write(
                 vec![Value::from(p.text.as_str())],
             )?;
             set(ex, &point, "Значение", p.value.clone())?;
+            if c.color_priority {
+                set(ex, &point, "ПриоритетЦвета", Value::Bool(true))?;
+            }
             if let Some(d) = details {
                 set(ex, &point, "Расшифровка", d.new_id())?;
+            }
+            if grouped.is_some() {
+                if let Some(d) = details {
+                    let _group = d.new_id();
+                }
+                values.push((point, p.sums.clone()));
+                continue;
             }
             for (s, sum) in series.iter().zip(&p.sums) {
                 let Some(sum) = sum else { continue };
@@ -218,6 +330,209 @@ fn write(
                 )?;
             }
         }
+        if grouped.is_some() {
+            if let Some(d) = details {
+                let _group = d.new_id();
+                for s in &series {
+                    set(ex, s, "Расшифровка", d.new_id())?;
+                }
+            }
+            for (point, sums) in values {
+                for (s, sum) in series.iter().zip(&sums) {
+                    let Some(sum) = sum else { continue };
+                    let id = details.map_or(Value::Undefined, |d| d.new_id());
+                    run(
+                        ex,
+                        &chart,
+                        "УстановитьЗначение",
+                        vec![point.clone(), s.clone(), sum.clone(), id],
+                    )?;
+                }
+            }
+        }
+    }
+    match (plan.charts.as_slice(), plan.data_params.as_slice()) {
+        ([_], [(title, v)]) => {
+            let text = format!("{title}: {}", shown(ex, v)?);
+            chart_layout(ex, doc, Some(&text))?;
+        }
+        ([_], []) => chart_layout(ex, doc, None)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn params_block(
+    ex: &mut Execution,
+    sheet: &mut sheet_doc::model::Sheet,
+    text: &str,
+) -> CallResult<()> {
+    use sheet_doc::model::{Cell, ColumnSet, Format, FormatItem, Row};
+    let raw = |n: &str, v: &str| (n.to_string(), FormatItem::Raw(format!("<{n}>{v}</{n}>")));
+    let fmt = |items| Rc::new(Format { items });
+    let tall = fmt(vec![raw("height", "40")]);
+    let top = fmt(vec![raw("verticalAlignment", "Top")]);
+    let label = fmt(vec![
+        (
+            "font".to_string(),
+            FormatItem::Font(crate::table::FONT.to_string()),
+        ),
+        raw("verticalAlignment", "Top"),
+    ]);
+    let block_id = crate::table::columns_id(ex)?;
+    let gap_id = crate::table::columns_id(ex)?;
+    let cell = |f: &Rc<Format>, t: &str| Cell {
+        fmt: Some(f.clone()),
+        text: vec![(String::new(), t.to_string())],
+        ..Cell::default()
+    };
+    let mut first = Row {
+        fmt: Some(tall.clone()),
+        ..Row::default()
+    };
+    first.cells.insert(0, cell(&top, ""));
+    sheet.rows.insert(0, first);
+    let mut line = Row {
+        columns_id: Some(block_id.clone()),
+        ..Row::default()
+    };
+    line.cells.insert(0, cell(&label, "Параметры:"));
+    line.cells.insert(1, cell(&label, text));
+    sheet.rows.insert(1, line);
+    let mut gap = Row {
+        columns_id: Some(gap_id.clone()),
+        fmt: Some(tall),
+        ..Row::default()
+    };
+    gap.cells.insert(0, cell(&top, ""));
+    sheet.rows.insert(2, gap);
+    sheet.columns.push(ColumnSet {
+        size: 1,
+        ..ColumnSet::default()
+    });
+    let mut block = ColumnSet {
+        id: Some(block_id),
+        size: 2,
+        ..ColumnSet::default()
+    };
+    block.items.insert(
+        0,
+        crate::table::width_format(crate::table::width_of(&[("Параметры:".to_string(), false)])),
+    );
+    block.items.insert(
+        1,
+        crate::table::width_format(crate::table::width_of(&[(text.to_string(), false)])),
+    );
+    sheet.columns.push(block);
+    sheet.columns.push(ColumnSet {
+        id: Some(gap_id),
+        size: 1,
+        ..ColumnSet::default()
+    });
+    Ok(())
+}
+
+fn chart_layout(ex: &mut Execution, doc: &Value, text: Option<&str>) -> CallResult<()> {
+    use sheet_doc::model::{ColumnSet, DrawingPlace, Format, FormatItem, Row, Sheet};
+    let raw = |n: &str, v: &str| (n.to_string(), FormatItem::Raw(format!("<{n}>{v}</{n}>")));
+    let fmt = |items| Rc::new(Format { items });
+    let area_row = fmt(vec![raw("width", "2")]);
+    let auto = fmt(vec![raw("autoWidthCalculation", "true")]);
+    let drawing = fmt(vec![
+        (
+            "drawingBorder".to_string(),
+            FormatItem::Line(
+                "<line width=\"0\" gap=\"false\"><v8ui:style xsi:type=\"v8ui:SpreadsheetDocumentDrawingLineType\">None</v8ui:style></line>"
+                    .to_string(),
+            ),
+        ),
+        raw("verticalAlignment", "Top"),
+        raw("backColor", "style:FieldBackColor"),
+    ]);
+    let mut sheet = Sheet {
+        composed: true,
+        default_format: Some(crate::table::width_format(72)),
+        height: if text.is_some() { 34 } else { 31 },
+        ..Sheet::default()
+    };
+    let top: u32 = match text {
+        Some(text) => {
+            params_block(ex, &mut sheet, text)?;
+            3
+        }
+        None => {
+            sheet.columns.push(ColumnSet {
+                size: 1,
+                ..ColumnSet::default()
+            });
+            0
+        }
+    };
+    let area_id = crate::table::columns_id(ex)?;
+    for r in top..top + 30 {
+        sheet.rows.insert(
+            r,
+            Row {
+                columns_id: Some(area_id.clone()),
+                fmt: Some(area_row.clone()),
+                ..Row::default()
+            },
+        );
+    }
+    sheet.rows.insert(
+        top + 30,
+        Row {
+            columns_id: Some(area_id.clone()),
+            ..Row::default()
+        },
+    );
+    let mut area = ColumnSet {
+        id: Some(area_id),
+        size: 5,
+        ..ColumnSet::default()
+    };
+    for c in 0..5 {
+        area.items.insert(c, auto.clone());
+    }
+    sheet.columns.push(area);
+    sheet.drawing_places.push(DrawingPlace {
+        begin_row: top,
+        begin_row_offset: 8,
+        end_row: top + 30,
+        end_row_offset: 0,
+        begin_col: 0,
+        begin_col_offset: 8,
+        end_col: 5,
+        end_col_offset: 0,
+        fmt: drawing,
+    });
+    if text.is_some() {
+        sheet
+            .other
+            .push(("vgLevels".to_string(), "<vgLevels>1</vgLevels>".to_string()));
+        sheet.other.push((
+            "vg".to_string(),
+            "<vg><b>1</b><g>Begin</g></vg>".to_string(),
+        ));
+    }
+    sheet.other.push((
+        "viewSettings".to_string(),
+        "<viewSettings><currentColumn>0</currentColumn><currentRow>0</currentRow><scale>100</scale>\
+<showGrid>true</showGrid><showHeaders>true</showHeaders><showNames>false</showNames><showGroups>true</showGroups>\
+<showGroupsText>true</showGroupsText><showPageBreaks>false</showPageBreaks><blackAndWhite>false</blackAndWhite>\
+<fixationPointColumn>0</fixationPointColumn><fixationPointRow>0</fixationPointRow><topFixationPointColumn>0</topFixationPointColumn>\
+<topFixationPointRow>0</topFixationPointRow><screenBeginPointColumn>0</screenBeginPointColumn>\
+<screenBeginPointRow>0</screenBeginPointRow><showNamedRowsAndColumns>false</showNamedRowsAndColumns>\
+<showNamedRowsAndColumnsText>false</showNamedRowsAndColumnsText><currentLanguage/>\
+<showComments>false</showComments></viewSettings>"
+            .to_string(),
+    ));
+    sheet.other.push((
+        "savedPicturesDensity".to_string(),
+        "<savedPicturesDensity>High</savedPicturesDensity>".to_string(),
+    ));
+    if !sheet_doc::set_sheet(doc, sheet) {
+        return Err(refuse(OUTPUT, "Вывести: не табличный документ"));
     }
     Ok(())
 }

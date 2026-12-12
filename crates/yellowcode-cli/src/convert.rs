@@ -3,15 +3,29 @@ use yellowcode_core::plain::convert::{self, Format, Layout, Request};
 
 #[derive(clap::Args)]
 #[command(after_help = "\
-Поддерживаемые преобразования: EPF/ERF -> XML, XML -> EPF/ERF, DT -> CF, 1CD -> CF, 1CD -> DT, DT -> 1CD.
+Поддерживаемые преобразования: EPF/ERF -> XML, XML -> EPF/ERF, проект EDT -> XML, XML -> проект EDT, DT -> CF, 1CD -> CF, 1CD -> DT, DT -> 1CD.
 
 Результат — новый файл либо новый каталог XML: существующие файлы и каталоги не заменяются. Для DT -> 1CD каталог новой базы \
 создайте заранее. Для EPF/ERF -> XML укажите путь к ещё не существующему каталогу. Сборка XML не требует исходного бинарника или 1С; \
 вид EPF/ERF должен соответствовать корню XML.
 
-Память (--memory-limit, для DT и EPF/ERF <-> XML): загрузка DT в 1CD открывает получившуюся базу для проверки \
+Память (--memory-limit, для DT -> CF, DT -> 1CD и EPF/ERF <-> XML): загрузка DT в 1CD открывает получившуюся базу для проверки \
 под тем же бюджетом, и проверочному открытию базам уровня УНФ нужно около 1792 МиБ, уровня ERP около 3 ГиБ. Это нижняя \
 граница, а не память всей загрузки. Если памяти не хватает, команда отказывает с MEMORY_LIMIT: поднимите --memory-limit.
+
+Проект 1C:EDT (каталог с DT-INF/PROJECT.PMF) переводится в выгрузку XML конфигуратора 2.21: описания объектов, \
+модули, предопределённые данные, права, расписания, командный интерфейс, начальная страница, пакеты XDTO, формы, \
+макеты, справка и общие картинки. Формы с картинками, табличными документами или условным оформлением в отдельных \
+файлах пока не переводятся: проект с ними отклоняется с именем файла. Проект внешних обработок EDT переводится в \
+выгрузку каждой обработки (<имя>.xml и каталог <имя>); обычные формы и внешние отчёты пока отклоняются.
+
+Выгрузка XML конфигуратора (--to edt) записывается проектом 1C:EDT, как его делает импорт EDT: описания объектов с \
+вложенными формами и макетами, содержимое, картинки и модули форм, настройки динамических списков, начальная \
+страница, предопределённые данные, состав планов обмена, модули, права, расписания, командные интерфейсы, пакеты \
+XDTO, справка, макеты и картинки; имя проекта — имя каталога --output. Выгрузка внешних обработок (<имя>.xml и \
+каталог <имя>) записывается проектом внешних объектов, выгрузка расширения — проектом расширения с \
+--base-project. Схемы бизнес-процессов, стили, агрегаты регистров, интерфейс клиентского приложения, расширяемые \
+формы, внешние отчёты и обычные формы пока не записываются: выгрузка с ними отклоняется с именем файла.
 
 Примеры:
   # Выгрузить внешнюю обработку или отчёт вместе с формами и макетами
@@ -20,6 +34,12 @@ use yellowcode_core::plain::convert::{self, Format, Layout, Request};
   # Собрать внешнюю обработку или отчёт из XML
   yellowcode convert new-xml/Processing.xml --to epf --output new-processing.epf
   yellowcode convert Report.xml --to erf --output new-report.erf
+
+  # Перевести проект EDT в выгрузку XML конфигуратора
+  yellowcode convert edt-project --to xml --output new-xml
+
+  # Записать выгрузку XML конфигуратора проектом EDT
+  yellowcode convert xml-dump --to edt --output edt-project
 
   # Сохранить конфигурацию из DT в CF
   yellowcode convert backup.dt --to cf --output configuration.cf
@@ -37,7 +57,7 @@ use yellowcode_core::plain::convert::{self, Format, Layout, Request};
   yellowcode convert backup.dt --to 1cd --output new-base/1Cv8.1CD --without-users")]
 pub(crate) struct Args {
     #[arg(
-        help = "Исходный файл: EPF, ERF, корневой XML, CF, DT, файл 1Cv8.1CD или каталог базы; формат определяется по содержимому"
+        help = "Исходный файл: EPF, ERF, корневой XML, DT, файл 1Cv8.1CD, каталог базы или проекта EDT; формат определяется по содержимому"
     )]
     source: PathBuf,
     #[arg(long, value_enum, help = "Формат результата")]
@@ -58,7 +78,7 @@ pub(crate) struct Args {
     #[arg(
         long,
         allow_hyphen_values = true,
-        help = "Бюджет памяти для DT и EPF/ERF <-> XML: auto или целое число байт с суффиксом B/KiB/MiB/GiB \
+        help = "Бюджет памяти для DT -> CF, DT -> 1CD и EPF/ERF <-> XML: auto или целое число байт с суффиксом B/KiB/MiB/GiB \
                 (как у yellowcode ib query и yellowcode ib serve; переменная YELLOWCODE_MEMORY_LIMIT)"
     )]
     memory_limit: Option<String>,
@@ -68,6 +88,13 @@ pub(crate) struct Args {
                 Такая база открывается без входа, с полными правами"
     )]
     without_users: bool,
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "Только XML -> EDT для расширения: имя проекта базовой конфигурации в рабочей области EDT \
+                (Base-Project проекта расширения)"
+    )]
+    base_project: Option<String>,
     #[arg(
         long,
         value_name = "FILE",
@@ -131,7 +158,17 @@ pub(crate) fn run(
     err: &mut dyn Write,
     report: Option<&crate::convert_report::Session>,
 ) -> yellowcode_core::Result<i32> {
+    let base_project = args.base_project.clone();
     let request: Request = args.into();
+    if let Some(base) = base_project {
+        return match report {
+            Some(report) => {
+                report.survey_before(&request);
+                convert::run_write_edt_observed(request, base, out, &mut |step| report.step(step))
+            }
+            None => convert::run_write_edt_observed(request, base, out, &mut |_| {}),
+        };
+    }
     match report {
         Some(report) => {
             report.survey_before(&request);

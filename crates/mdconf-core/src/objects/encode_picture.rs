@@ -37,7 +37,19 @@ fn select(found: &mut Option<Candidate>, next: Candidate) -> Result<(), PictureE
 fn resolve(ui: &Ui, index: &Index, name: &str) -> Result<Candidate, PictureEncodeError> {
     let mut found = None;
     if let Some(standard) = name.strip_prefix("StdPicture.").filter(|s| !s.is_empty()) {
-        for (key, value) in &ui.std_pictures {
+        let ui_rows: Vec<(&str, &str)> = ui
+            .std_pictures
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        let rows: Vec<(&str, &str)> = if ui_rows.iter().any(|(_, value)| *value == standard) {
+            ui_rows
+        } else {
+            mdschema::schema()
+                .map(|schema| schema.std_pictures().collect())
+                .unwrap_or_default()
+        };
+        for (key, value) in rows {
             if value != standard {
                 continue;
             }

@@ -223,7 +223,10 @@ impl HostObject for Manager {
             }
             Some("ПодробноеПредставлениеОшибки") => {
                 let info = info_arg(ex, args)?;
-                let text = info.detailed(ex.env().compat(), lang);
+                let mut text = info.detailed(ex.env().compat(), lang);
+                if text.is_empty() {
+                    text = text_key(UNEXPECTED, lang).unwrap_or_default().to_string();
+                }
                 Ok(Value::String(Str::from(text)))
             }
             Some(member @ "КатегорияОшибкиДляПользователя") => {

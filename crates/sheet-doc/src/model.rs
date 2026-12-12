@@ -166,6 +166,7 @@ pub struct Cell {
     pub zero_format: bool,
     pub value: Option<Value>,
     pub props: Vec<(&'static str, Value)>,
+    pub details_id: Option<u32>,
 }
 
 impl Cell {
@@ -517,6 +518,22 @@ pub struct Sheet {
     pub merges: Vec<Merge>,
     pub other: Vec<(String, String)>,
     pub cursor: (u32, u32),
+    pub composed: bool,
+    pub drawing_places: Vec<DrawingPlace>,
+    pub whole: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct DrawingPlace {
+    pub begin_row: u32,
+    pub begin_row_offset: u32,
+    pub end_row: u32,
+    pub end_row_offset: u32,
+    pub begin_col: u32,
+    pub begin_col_offset: u32,
+    pub end_col: u32,
+    pub end_col_offset: u32,
+    pub fmt: Rc<Format>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

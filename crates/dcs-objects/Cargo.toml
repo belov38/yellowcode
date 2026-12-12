@@ -19,6 +19,7 @@ bsl-lib = { path = "../bsl-lib" }
 platform-catalog = { path = "../platform-catalog" }
 query-builder = { path = "../query-builder" }
 query-syntax = { path = "../query-syntax" }
+sheet-doc = { path = "../sheet-doc" }
 
 [lints.clippy]
 dbg_macro = "warn"

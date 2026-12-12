@@ -23,6 +23,7 @@ tempfile = "3"
 process-containment = { path = "../process-containment" }
 v8users = { path = "../v8users" }
 zraw = { path = "../zraw" }
+edt = { path = "../edt" }
 x-qbuilder = { path = "../x-qbuilder" }
 brace = { path = "../brace" }
 code-console = { path = "../code-console" }

@@ -130,6 +130,15 @@ pub(crate) fn catalog(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRo
     };
     if cx.hier && code {
         b.rule(cx, names, "ParentCode", true, &parent(f::CODE), None)?;
+    } else if cx.hier && !descr {
+        if owners {
+            return Err(Error::Unsupported(format!(
+                "{}: an owned hierarchy without a code and a description, not observed",
+                cx.full_name
+            )));
+        }
+        let toks = [F(f::PARENT_ID), folder.clone(), F(f::ID)];
+        b.rule(cx, names, "ParentCode", true, &toks, None)?;
     }
     if cx.hier && descr {
         let toks = parent(f::DESCRIPTION);
@@ -167,19 +176,12 @@ fn folders_on_top(cx: &Ctx) -> bool {
 }
 
 pub(super) fn presentation_field(cx: &Ctx) -> Option<&'static str> {
-    let as_code = cx.obj.text("DefaultPresentation") == Some("AsCode");
-    let (first, second) = if as_code {
-        ((cx.code_len, f::CODE), (cx.descr_len, f::DESCRIPTION))
+    let (len, field) = if cx.obj.text("DefaultPresentation") == Some("AsCode") {
+        (cx.code_len, f::CODE)
     } else {
-        ((cx.descr_len, f::DESCRIPTION), (cx.code_len, f::CODE))
+        (cx.descr_len, f::DESCRIPTION)
     };
-    if first.0 > 0 {
-        Some(first.1)
-    } else if second.0 > 0 {
-        Some(second.1)
-    } else {
-        None
-    }
+    (len > 0).then_some(field)
 }
 
 fn field_indexes(b: &mut TableBuilder, cx: &Ctx, names: &mut Names, numbered: bool) -> Result<()> {
@@ -259,8 +261,7 @@ fn field_indexes(b: &mut TableBuilder, cx: &Ctx, names: &mut Names, numbered: bo
         if cx.hier && own_indexing {
             let mut fields: Vec<String> = owner.iter().cloned().collect();
             fields.push(f::PARENT_ID.to_string());
-            let catalog_without = cx.kind == MdKind::Catalog && !folders_on_top(cx);
-            if b.table.field(f::FOLDER).is_some() && !catalog_without {
+            if b.table.field(f::FOLDER).is_some() && folders_on_top(cx) {
                 fields.push(f::FOLDER.to_string());
             }
             fields.extend(tail.clone());
@@ -301,7 +302,12 @@ pub(crate) fn chrc(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRole)
         let toks = [F(f::DESCRIPTION), F(f::ID)];
         b.rule(cx, names, "ByDescr", true, &toks, None)?;
     }
-    let parent = |last| [F(f::PARENT_ID), F(f::FOLDER), F(last), F(f::ID)];
+    let folder = if folders_on_top(cx) {
+        F(f::FOLDER)
+    } else {
+        Tok::List(Vec::new())
+    };
+    let parent = |last| [F(f::PARENT_ID), folder.clone(), F(last), F(f::ID)];
     if cx.hier && code {
         b.rule(cx, names, "ByParentCode", true, &parent(f::CODE), None)?;
     }

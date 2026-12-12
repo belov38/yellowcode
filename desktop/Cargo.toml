@@ -1,6 +1,6 @@
 [package]
 name = "onec-desktop"
-version = "0.1.0-alpha.48"
+version = "0.1.0-alpha.49"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
@@ -19,6 +19,7 @@ tempfile = "3"
 memory-budget = { path = "../crates/memory-budget" }
 yellowcode-core = { path = "../crates/yellowcode-core" }
 yellowcode-http = { path = "../crates/yellowcode-http" }
+yellowcode-telemetry = { path = "../crates/yellowcode-telemetry" }
 tauri = { version = "2.12", features = [] }
 serde = { version = "1", features = ["derive"] }
 ui-style = { path = "../crates/ui-style", features = ["skin"] }

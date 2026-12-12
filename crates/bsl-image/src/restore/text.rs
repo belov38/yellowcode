@@ -1,5 +1,5 @@
 use super::print::Out;
-use super::{Anchor, BinOp, Expr, LogicOp, Role, Stmt, StmtKind, UnOp};
+use super::{Anchor, BinOp, Expr, HandlerTarget, LogicOp, Role, Stmt, StmtKind, UnOp};
 use crate::RestoreError;
 use crate::image::{Const, ProcImage};
 use std::cell::Cell;
@@ -367,7 +367,14 @@ impl Names<'_> {
                 });
                 self.expr(event, PREC_CHAIN, out);
                 out.push(", ");
-                out.push(handler);
+                match handler {
+                    HandlerTarget::Proc(name) => out.push(name),
+                    HandlerTarget::Method { obj, name } => {
+                        self.expr(obj, PREC_CHAIN, out);
+                        out.push(".");
+                        out.push(name);
+                    }
+                }
             }
             StmtKind::Break => out.push("Прервать"),
             StmtKind::Continue => out.push("Продолжить"),
@@ -480,7 +487,12 @@ impl Mentions {
                         self.expr(v);
                     }
                 }
-                StmtKind::Handler { event, .. } => self.expr(event),
+                StmtKind::Handler { event, handler, .. } => {
+                    self.expr(event);
+                    if let HandlerTarget::Method { obj, .. } = handler {
+                        self.expr(obj);
+                    }
+                }
                 StmtKind::If { branches, els, .. } => {
                     for b in branches {
                         self.expr(&b.cond);

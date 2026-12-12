@@ -107,10 +107,13 @@ impl BslDate {
     }
 
     pub fn add_seconds(self, n: &Number) -> BslDate {
-        let delta = n
+        let ticks = n
             .mul(&Number::from_i64(TPS))
-            .round(0, RoundMode::HalfAwayFromZero)
-            .trunc_to_i64_saturating();
+            .round(0, RoundMode::HalfAwayFromZero);
+        let delta = match ticks.to_i64() {
+            Some(v) => v,
+            None => wrap_i64(&ticks),
+        };
         BslDate(self.0.saturating_add(delta).clamp(0, MAX_TICKS))
     }
 
@@ -143,4 +146,15 @@ impl BslDate {
     pub fn boost_hash(self) -> i32 {
         self.whole_seconds() as u32 as i32
     }
+}
+
+fn wrap_i64(n: &Number) -> i64 {
+    let modulus = Number::from_u64(u64::MAX).add(&Number::one());
+    let Ok(r) = n.rem(&modulus) else {
+        return 0;
+    };
+    let digits = r.int_digits();
+    let v: i128 = digits.parse().unwrap_or(0);
+    let v = if r.is_negative() { -v } else { v };
+    v as u64 as i64
 }

@@ -32,6 +32,11 @@ impl Decode<'_> {
         if depth > super::tree::MAX_TABLE_DEPTH {
             return Err(b.bad("tables nested deeper than eight levels"));
         }
+        let items = b.list(node)?;
+        let (items, named_tail) = match items {
+            [head @ .., a, c] if head.len() == 14 => (head, Some((a, c))),
+            _ => (items, None),
+        };
         let [
             name,
             kind,
@@ -47,7 +52,7 @@ impl Decode<'_> {
             tail_s,
             tail_n1,
             tail_n2,
-        ] = b.list(node)?
+        ] = items
         else {
             return Err(b.bad("table must contain fourteen elements"));
         };
@@ -73,7 +78,18 @@ impl Decode<'_> {
             tail_s: String::new(),
             tail_n1,
             tail_n2,
+            named_tail: None,
         });
+        if let Some((a, c)) = named_tail {
+            output =
+                output
+                    .try_zip(b.string(a)?)?
+                    .try_zip(b.string(c)?)?
+                    .map(|((mut table, a), c)| {
+                        table.named_tail = Some((a, c));
+                        table
+                    });
+        }
         output = output
             .try_zip(b.string(parent)?)?
             .map(|(mut table, parent)| {
@@ -180,6 +196,7 @@ impl Decode<'_> {
             flag2,
             n3,
             list: Vec::new(),
+            included: Vec::new(),
             n4,
             n5,
         });
@@ -188,10 +205,29 @@ impl Decode<'_> {
             index.fields = fields;
             index
         });
+        let items = b.list(list)?;
+        let rest = items.get(1..).unwrap_or_default();
+        let counted = items
+            .first()
+            .and_then(|c| c.as_atom())
+            .and_then(|c| c.parse::<usize>().ok())
+            == Some(rest.len());
+        if rest.is_empty() || !counted || rest.iter().any(|x| x.as_str().is_none()) {
+            return Ok(output
+                .try_zip(b.integers(items)?)?
+                .map(|(mut index, list)| {
+                    index.list = list;
+                    index
+                }));
+        }
+        let included = b.vector(b.counted(list)?, |node| b.string(node))?;
+        let count = b.integers(items.get(..1).unwrap_or(&[]))?;
         Ok(output
-            .try_zip(b.integers(b.list(list)?)?)?
-            .map(|(mut index, list)| {
+            .try_zip(count)?
+            .try_zip(included)?
+            .map(|((mut index, list), included)| {
                 index.list = list;
+                index.included = included;
                 index
             }))
     }

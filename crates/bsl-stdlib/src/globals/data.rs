@@ -1,8 +1,8 @@
 use super::tz::{session_offset_of_local, utc_to_session};
 use super::{enum_arg, enum_of, int_value, reserve_units, str_value};
 use crate::bind::{
-    arg_bool, arg_date, arg_i64, arg_str, arg_value, global, is_given, lib_error, type_mismatch,
-    with_other,
+    arg_bool, arg_i64, arg_str, arg_value, global, is_given, lib_error, type_mismatch,
+    value_mismatch, with_other,
 };
 use crate::collections::array_items;
 use crate::values::{binary_data_bytes, new_binary_data};
@@ -37,21 +37,64 @@ pub(super) fn register(reg: &mut Registry) {
             ))
         });
     }
-    for (ru, en) in [
-        ("Base64Значение", "Base64Value"),
-        (
-            "ПолучитьДвоичныеДанныеИзBase64Строки",
-            "GetBinaryDataFromBase64String",
-        ),
-    ] {
-        global(reg, ru, en, |ex, a| {
-            let s = arg_str(ex, a.first())?;
-            Ok(match b64::base64_value(s.units()) {
-                Some(b) => new_binary_data(b),
-                None => Value::Undefined,
-            })
-        });
-    }
+    global(reg, "Base64Значение", "Base64Value", |ex, a| {
+        let s = arg_str(ex, a.first())?;
+        Ok(match b64::base64_value_global(s.units()) {
+            Some(b) => new_binary_data(b),
+            None => Value::Undefined,
+        })
+    });
+    global(
+        reg,
+        "ПолучитьДвоичныеДанныеИзBase64Строки",
+        "GetBinaryDataFromBase64String",
+        |ex, a| {
+            let units = base64_text_arg(ex, a.first())?;
+            Ok(new_binary_data(b64::base64_scan(units)))
+        },
+    );
+    global(
+        reg,
+        "ПолучитьBase64ДвоичныеДанныеИзДвоичныхДанных",
+        "GetBase64BinaryDataFromBinaryData",
+        |ex, a| {
+            let b = binary_arg(ex, a.first(), 1)?;
+            reserve_units(ex, b.len(), 3)?;
+            Ok(new_binary_data(base64_bytes(&b)))
+        },
+    );
+    global(
+        reg,
+        "ПолучитьДвоичныеДанныеИзBase64ДвоичныхДанных",
+        "GetBinaryDataFromBase64BinaryData",
+        |ex, a| {
+            let b = binary_arg(ex, a.first(), 1)?;
+            ex.charge(b.len() as u64 / 64)?;
+            Ok(new_binary_data(b64::base64_scan(
+                b.iter().map(|&x| u16::from(x)),
+            )))
+        },
+    );
+    global(
+        reg,
+        "ПолучитьHexДвоичныеДанныеИзДвоичныхДанных",
+        "GetHexBinaryDataFromBinaryData",
+        |ex, a| {
+            let b = binary_arg(ex, a.first(), 1)?;
+            reserve_units(ex, b.len(), 2)?;
+            Ok(new_binary_data(hex::hex_string(&b).into_bytes()))
+        },
+    );
+    global(
+        reg,
+        "ПолучитьДвоичныеДанныеИзHexДвоичныхДанных",
+        "GetBinaryDataFromHexBinaryData",
+        |ex, a| {
+            let b = binary_arg(ex, a.first(), 1)?;
+            ex.charge(b.len() as u64 / 64)?;
+            Ok(new_binary_data(hex_scan(&b)))
+        },
+    );
     global(
         reg,
         "ПолучитьДвоичныеДанныеИзСтроки",
@@ -74,9 +117,9 @@ pub(super) fn register(reg: &mut Registry) {
         "GetStringFromBinaryData",
         |ex, a| {
             let b = binary_arg(ex, a.first(), 1)?;
-            let enc = encoding_arg(ex, a.get(1), 2)?.unwrap_or(Encoding::Utf8);
+            let enc = decode_encoding_arg(ex, a.get(1), 2)?.unwrap_or(Encoding::Utf8);
             reserve_units(ex, b.len(), 1)?;
-            Ok(str_value(codec::bytes_to_string(&b, enc)))
+            Ok(str_value(codec::binary_to_string(&b, enc)))
         },
     );
     global(
@@ -130,6 +173,56 @@ pub(crate) fn hex_arg(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Vec<u8>
     let is_digit = |u: &u16| char::from_u32(u32::from(*u)).is_some_and(|c| c.is_ascii_hexdigit());
     let digits: Vec<u16> = s.units().iter().copied().filter(is_digit).collect();
     hex::hex_bytes(&digits).map_err(|e| with_other(lib_error(e), false).into())
+}
+
+pub(super) fn base64_text_arg(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Vec<u16>> {
+    match arg_value(ex, a)? {
+        Value::String(s) => {
+            ex.charge(s.len() as u64 / 64)?;
+            reserve_units(ex, s.len(), 1)?;
+            Ok(s.units().to_vec())
+        }
+        _ => Err(with_other(type_mismatch(1), true).into()),
+    }
+}
+
+pub(super) fn base64_bytes(bytes: &[u8]) -> Vec<u8> {
+    crate::serial::xmlvalue::wrapped_base64(bytes).into_bytes()
+}
+
+pub(super) fn hex_scan(bytes: &[u8]) -> Vec<u8> {
+    let digits: Vec<u8> = bytes
+        .iter()
+        .filter_map(|&b| {
+            char::from(b)
+                .to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+        })
+        .collect();
+    digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| (p[0] << 4) | p[1])
+        .collect()
+}
+
+pub(super) fn decode_encoding_arg(
+    ex: &mut Execution,
+    a: Option<&Arg>,
+    param: usize,
+) -> CallResult<Option<Encoding>> {
+    let v = arg_value(ex, a)?;
+    let enc = encoding_value(ex, &v, param)?.map(|(e, _)| e);
+    let Value::String(s) = &v else {
+        return Ok(enc);
+    };
+    let name = String::from_utf16_lossy(s.units()).to_ascii_lowercase();
+    Ok(match name.as_str() {
+        "utf-16" => Some(Encoding::Utf16Be),
+        "utf-32" => Some(Encoding::Utf32Be),
+        _ => enc,
+    })
 }
 
 pub(super) fn binary_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<Vec<u8>> {
@@ -209,26 +302,45 @@ fn concat_binary(ex: &mut Execution, a: Args) -> CallResult<Value> {
 }
 
 fn url_mode(ex: &mut Execution, a: Option<&Arg>) -> CallResult<UrlMode> {
-    match enum_arg(ex, a, "СпособКодированияСтроки", 2)? {
-        Some("URLВКодировкеURL") => Ok(UrlMode::UrlInUrl),
-        Some(_) => Ok(UrlMode::Url),
-        None => Err(type_mismatch(2).into()),
+    let v = arg_value(ex, a)?;
+    match enum_of(&v, "СпособКодированияСтроки", 2) {
+        Ok(Some("URLВКодировкеURL")) => Ok(UrlMode::UrlInUrl),
+        Ok(Some(_)) => Ok(UrlMode::Url),
+        _ => Err(value_mismatch(2).into()),
     }
+}
+
+fn url_encoding(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Encoding> {
+    if !is_given(a) {
+        return Ok(Encoding::Utf8);
+    }
+    let v = match arg_value(ex, a)? {
+        Value::Number(n) => Value::String(ex.present(&Value::Number(n))?),
+        v => v,
+    };
+    if let Value::String(s) = &v {
+        let (e, _) = codec::resolve(EncodingName::Named(s.units()), &PAGES)
+            .map_err(|e| with_other(lib_error(e), false))?;
+        return Ok(e);
+    }
+    Ok(encoding_value(ex, &v, 3)?.map_or(Encoding::Utf8, |(e, _)| e))
 }
 
 fn encode_string(ex: &mut Execution, a: Args) -> CallResult<Value> {
     let s = arg_str(ex, a.first())?;
     let mode = url_mode(ex, a.get(1))?;
-    encoding_arg(ex, a.get(2), 3)?;
-    reserve_units(ex, s.len(), 9)?;
-    Ok(Value::from(url::url_encode(s.units(), mode).as_str()))
+    let enc = url_encoding(ex, a.get(2))?;
+    reserve_units(ex, s.len(), 12)?;
+    Ok(Value::from(
+        url::url_encode_in(s.units(), mode, enc).as_str(),
+    ))
 }
 
 fn decode_string(ex: &mut Execution, a: Args) -> CallResult<Value> {
     let s = arg_str(ex, a.first())?;
     let mode = url_mode(ex, a.get(1))?;
-    encoding_arg(ex, a.get(2), 3)?;
-    Ok(str_value(url::url_decode(s.units(), mode)))
+    let enc = url_encoding(ex, a.get(2))?;
+    Ok(str_value(url::url_decode_in(s.units(), mode, enc)))
 }
 
 fn xml_version(ex: &mut Execution, a: Option<&Arg>) -> CallResult<bool> {
@@ -264,7 +376,9 @@ fn date_format(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<
 }
 
 fn write_json_date(ex: &mut Execution, a: Args) -> CallResult<Value> {
-    let d = arg_date(ex, a.first())?;
+    let Value::Date(d) = arg_value(ex, a.first())? else {
+        return Err(type_mismatch(1).into());
+    };
     let f = date_format(ex, a.get(1), 2)?;
     let v = match enum_arg(ex, a.get(2), "ВариантЗаписиДатыJSON", 3)? {
         Some("ЛокальнаяДатаСоСмещением") => DateVariant::LocalWithOffset,

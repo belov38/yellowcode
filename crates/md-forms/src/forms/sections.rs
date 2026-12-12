@@ -269,7 +269,7 @@ pub(crate) fn unchunk(raw: &[u8]) -> Py<Vec<u8>> {
     Ok(out)
 }
 
-fn server_state_xml(v: &Node) -> Py<XmlNode> {
+pub(crate) fn server_state_xml(v: &Node) -> Py<XmlNode> {
     let s = str_item(v, 1)?;
     let raw = b64_decode_raw(&s)?;
     parse_bytes(&unchunk(&raw)?).ok_or(Raised)
@@ -277,6 +277,12 @@ fn server_state_xml(v: &Node) -> Py<XmlNode> {
 
 fn b64_doc(v: &Node) -> Py<XmlNode> {
     b64_xml_text(&b64_of(v).ok_or(Raised)?).ok_or(Raised)
+}
+
+fn is_calculated_field(e: &E) -> bool {
+    e.attrs.iter().any(|(k, v)| {
+        k == "xsi:type" && v.rsplit_once(':').map_or(v.as_str(), |(_, l)| l) == "CalculatedField"
+    })
 }
 
 fn dl_settings(fc: &FormCtx<'_>, prop: &str, ai: usize) -> Py<Emit> {
@@ -308,6 +314,10 @@ fn dl_settings(fc: &FormCtx<'_>, prop: &str, ai: usize) -> Py<Emit> {
         for c in &root.children {
             let mut e = conv(cfg, c, &[&root], Some(&c.local), None);
             if e.tag == "Parameter" {
+                e.attrs.retain(|(k, _)| k != "xsi:type");
+            }
+            if e.tag == "ExpressionField" && is_calculated_field(&e) {
+                e.tag = "CalculatedField".to_string();
                 e.attrs.retain(|(k, _)| k != "xsi:type");
             }
             kids.push(e);

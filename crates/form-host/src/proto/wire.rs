@@ -277,16 +277,11 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
         _ if super::misc::serves(&req.method, &req.path) => {
             super::misc::answer(app, &mut st.lazy, &req.method, &req.path, &req.body)
         }
-        ("POST", "/e1cib/files", Some("GetInfoBaseFileURL"))
-        | ("PUT", "/e1cib/files", Some("SaveFilesToArchive")) => {
+        ("PUT", "/e1cib/files", Some("SaveFilesToArchive")) => {
             let Ok(ex) = st.lazy.start(app) else {
                 return text(500, b"no execution".to_vec());
             };
-            let r = if req.method == "POST" {
-                super::files::file_url(ex, &req.body)
-            } else {
-                super::files::archive(ex, &req.body)
-            };
+            let r = super::files::archive(ex, &req.body);
             match r {
                 Ok(body) => Response {
                     status: 200,

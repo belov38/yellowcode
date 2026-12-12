@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const V8UI: &str = "http://v8.1c.ru/8.1/data/ui";
+const CFG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 const XS: &str = "http://www.w3.org/2001/XMLSchema";
 const DCSCOR: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
 const DCSSET: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
@@ -258,6 +259,20 @@ const ELEMS: &[(&str, &str, &str, &str, &str)] = &[
         "DataCompositionTableGroup",
     ),
     (
+        "DataCompositionSettingStructureItemCollection",
+        "item",
+        "StructureItemGroup",
+        "",
+        "DataCompositionGroup",
+    ),
+    (
+        "DataCompositionTableGroup",
+        "item",
+        "",
+        "Structure",
+        "DataCompositionTableGroup",
+    ),
+    (
         "DataCompositionChart",
         "point",
         "",
@@ -322,6 +337,7 @@ pub(crate) const TEMPLATES: &str = "\u{0}layout templates";
 pub(crate) const TEMPLATES_UNREAD: &str = "\u{0}layout templates unread";
 
 pub(crate) const LINKS: &str = "\u{0}data set links";
+pub(crate) const ROLE: &str = "\u{0}field role";
 
 const TEMPLATE_ELEMS: &[&str] = &[
     "template",
@@ -362,6 +378,59 @@ pub fn settings_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
     let node = Node::new_rc("DataCompositionSettings").ok_or_else(|| fail("тип"))?;
     read_into(ex, X(doc.root_element()), &node)?;
     Ok(node.into_value())
+}
+
+pub(crate) struct UserItem {
+    pub id: String,
+    pub kind: String,
+    pub used: bool,
+    pub value: Option<Value>,
+    pub comparison: Option<String>,
+    pub rights: Vec<Value>,
+}
+
+pub(crate) fn user_items(ex: &mut Execution, xml: &str) -> CallResult<Vec<UserItem>> {
+    let doc = parse(xml.as_bytes())?;
+    let mut out = Vec::new();
+    for it in doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "item")
+    {
+        let kid = |n: &str| {
+            it.children()
+                .find(|c| c.is_element() && c.tag_name().name() == n)
+        };
+        let kind = X(it).xsi().map(|(_, l)| l).unwrap_or_default();
+        let id = kid("userSettingID")
+            .and_then(|c| c.text())
+            .unwrap_or("")
+            .to_string();
+        let used = kid("use").and_then(|c| c.text()) != Some("false");
+        let given = match kid("value") {
+            Some(v) => Some(value(ex, X(v))?),
+            None => None,
+        };
+        let comparison = kid("comparisonType")
+            .and_then(|c| c.text())
+            .map(str::to_string);
+        let mut rights = Vec::new();
+        for r in it
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "right")
+        {
+            rights.push(value(ex, X(r))?);
+        }
+        out.push(UserItem {
+            id,
+            kind,
+            used,
+            value: given,
+            comparison,
+            rights,
+        });
+    }
+    Ok(out)
 }
 
 fn parse(xml: &[u8]) -> CallResult<roxmltree::Document<'_>> {
@@ -441,7 +510,7 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
     let Some((ns, local)) = el.xsi() else {
         return Ok(Value::from(text.as_str()));
     };
-    if matches!(ns.as_str(), V8UI | DCSSET | CHART)
+    if matches!(ns.as_str(), V8UI | DCSSET | CHART | DCSCOR)
         && let Some(t) = platform_catalog::catalog().find_type(&local)
         && platform_catalog::catalog()
             .type_info(t)
@@ -449,6 +518,11 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
             .as_ref()
             .is_some_and(|x| x.namespace == ns && x.name == local)
         && let Some(v) = bsl_stdlib::enums::enum_value(t, &text)
+    {
+        return Ok(v);
+    }
+    if ns == CFG
+        && let Some(v) = config_ref(ex, &local, &text)?
     {
         return Ok(v);
     }
@@ -481,9 +555,66 @@ fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
     }
 }
 
+pub(crate) fn collection_prop(key: &str, name: &str) -> Option<(&'static str, &'static str)> {
+    let (coll, rest) = match key {
+        "DataCompositionSettings" => ("Structure", name.strip_prefix("items")?),
+        "DataCompositionTable" => match name.strip_prefix("rows") {
+            Some(r) => ("Rows", r),
+            None => ("Columns", name.strip_prefix("columns")?),
+        },
+        _ => return None,
+    };
+    let en = match rest {
+        "ViewMode" => "ViewMode",
+        "UserSettingID" => "UserSettingID",
+        "UserSettingPresentation" => "UserSettingPresentation",
+        _ => return None,
+    };
+    Some((coll, en))
+}
+
+fn config_ref(ex: &mut Execution, local: &str, text: &str) -> CallResult<Option<Value>> {
+    let Some((kind, name)) = local.split_once('.') else {
+        return Ok(None);
+    };
+    let managers = match kind {
+        "CatalogRef" => "Справочники",
+        "DocumentRef" => "Документы",
+        "EnumRef" => "Перечисления",
+        _ => return Ok(None),
+    };
+    let all = ex.global_property(managers)?;
+    let manager = ex.get_member(&all, name)?;
+    let text = text.trim();
+    let empty = text.is_empty() || text == "00000000-0000-0000-0000-000000000000";
+    if empty {
+        return Ok(Some(ex.call_method(
+            &manager,
+            "ПустаяСсылка",
+            &mut [],
+            true,
+        )?));
+    }
+    if kind == "EnumRef" {
+        return Ok(Some(ex.get_member(&manager, text)?));
+    }
+    let uuid = ex.construct_by_name(
+        "УникальныйИдентификатор",
+        &mut [Arg::Val(Value::from(text))],
+    )?;
+    Ok(Some(ex.call_method(
+        &manager,
+        "ПолучитьСсылку",
+        &mut [Arg::Val(uuid)],
+        true,
+    )?))
+}
+
 fn plain_value(v: &Value) -> bool {
     match v {
-        Value::Object(_) => bsl_stdlib::enums::as_enum_value(v).is_some(),
+        Value::Object(_) => {
+            bsl_stdlib::enums::as_enum_value(v).is_some() || crate::field::field_path(v).is_some()
+        }
         _ => true,
     }
 }
@@ -508,19 +639,33 @@ fn style_prefix<S: Src>(el: S, text: &str) -> Option<String> {
 
 fn xdto_value(ex: &mut Execution, el: roxmltree::Node) -> CallResult<Value> {
     let text = fragment(el)?;
-    let ty = platform_catalog::catalog()
-        .find_type("XMLReader")
-        .ok_or_else(|| fail("ЧтениеXML"))?;
-    let reader = ex.construct(ty, &mut [])?;
-    ex.call_method(
-        &reader,
-        "УстановитьСтроку",
-        &mut [Arg::Val(Value::from(text.as_str()))],
-        false,
-    )?;
-    ex.call_method(&reader, "Прочитать", &mut [], true)?;
-    let serializer = ex.global_property("СериализаторXDTO")?;
-    Ok(ex.call_method(&serializer, "ПрочитатьXML", &mut [Arg::Val(reader)], true)?)
+    let read = |ex: &mut Execution, global: &str| -> CallResult<Value> {
+        let ty = platform_catalog::catalog()
+            .find_type("XMLReader")
+            .ok_or_else(|| fail("ЧтениеXML"))?;
+        let reader = ex.construct(ty, &mut [])?;
+        ex.call_method(
+            &reader,
+            "УстановитьСтроку",
+            &mut [Arg::Val(Value::from(text.as_str()))],
+            false,
+        )?;
+        ex.call_method(&reader, "Прочитать", &mut [], true)?;
+        let with = ex.global_property(global)?;
+        Ok(ex.call_method(&with, "ПрочитатьXML", &mut [Arg::Val(reader)], true)?)
+    };
+    match read(ex, "СериализаторXDTO") {
+        Ok(v) => Ok(v),
+        Err(e)
+            if el
+                .attribute((XSI, "type"))
+                .and_then(|t| t.split_once(':'))
+                .is_some_and(|(p, _)| el.lookup_namespace_uri(Some(p)) == Some(CHART)) =>
+        {
+            read(ex, "ФабрикаXDTO").map_err(|_| e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn fragment(el: roxmltree::Node) -> CallResult<String> {
@@ -636,6 +781,28 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                 item.assign("Use", Value::Bool(true));
                 read_into(ex, c, &item)?;
                 if item.prop_value("Value").is_some_and(|v| !plain_value(&v)) {
+                    let pname = item
+                        .prop_value("Parameter")
+                        .and_then(|v| crate::field::path_of(&v, crate::field::Kind::Parameter))
+                        .unwrap_or_default();
+                    if let Some(raw) = c
+                        .kids()
+                        .into_iter()
+                        .find(|k| k.name() == "value")
+                        .and_then(Src::raw)
+                    {
+                        let mut all = match node.prop_value(crate::node::NESTED_RAW) {
+                            Some(Value::String(s)) => s.to_string_lossy(),
+                            _ => String::new(),
+                        };
+                        if !all.is_empty() {
+                            all.push('\u{2}');
+                        }
+                        all.push_str(&pname);
+                        all.push('\u{1}');
+                        all.push_str(&raw);
+                        node.assign(crate::node::NESTED_RAW, Value::from(all.as_str()));
+                    }
                     coll.pop_item();
                 }
             }
@@ -698,6 +865,32 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             node.assign("Title", Value::from(local_string(c).as_str()));
             continue;
         }
+        if key == "DataCompositionSchemaDataSetField" && name == "role" {
+            let kid = |n: &str| {
+                c.kids()
+                    .into_iter()
+                    .find(|k| k.name() == n)
+                    .map(Src::text)
+                    .unwrap_or_default()
+            };
+            let mut parts = Vec::new();
+            if kid("dimension") == "true" {
+                parts.push("dimension".to_string());
+            }
+            if kid("balance") == "true" {
+                parts.push(format!(
+                    "balance:{}:{}",
+                    kid("balanceType"),
+                    kid("balanceGroupName")
+                ));
+            }
+            let n = kid("periodNumber");
+            if !n.is_empty() {
+                parts.push(format!("period:{n}:{}", kid("periodType")));
+            }
+            node.assign(ROLE, Value::from(parts.join(";").as_str()));
+            continue;
+        }
         if key == "DataCompositionSchema" && name == "dataSetLink" {
             node.assign(LINKS, Value::Bool(true));
             continue;
@@ -726,6 +919,22 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             }
             v.push_str(xsi);
             node.assign(SKIPPED, Value::from(v.as_str()));
+            continue;
+        }
+        if let Some((coll, en)) = collection_prop(key, name) {
+            if let Some(child) = node.child(coll) {
+                match en {
+                    "ViewMode" => {
+                        if let Some(v) = platform_catalog::catalog()
+                            .find_type("DataCompositionSettingsItemViewMode")
+                            .and_then(|t| bsl_stdlib::enums::enum_value(t, &c.text()))
+                        {
+                            child.assign(en, v);
+                        }
+                    }
+                    _ => child.assign(en, Value::from(local_string(c).as_str())),
+                }
+            }
             continue;
         }
         let Some(en) = prop_name_of(key, name) else {

@@ -133,6 +133,10 @@ pub(crate) struct Setting {
     pub(crate) has_items: bool,
 }
 
+fn has_user_settings(attr: &ListAttr) -> bool {
+    attr.list_settings.iter().any(|s| s.user_id.is_some())
+}
+
 pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
     let mut out = ListAttr::default();
     let Ok(doc) = roxmltree::Document::parse(text) else {
@@ -449,6 +453,7 @@ pub(crate) struct ListField {
     pub(crate) id: u32,
     pub(crate) en: Option<&'static str>,
     pub(crate) ru: String,
+    pub(crate) always: bool,
 }
 
 impl ListField {
@@ -641,8 +646,6 @@ pub(crate) fn journal_column_type(
 
 pub(crate) const REF_FIELD: u32 = 9000;
 
-pub(crate) const OWNER_FIELD: u32 = 4;
-
 pub(crate) fn main_table<'a>(
     cfg: &'a Configuration,
     name: &str,
@@ -693,6 +696,7 @@ pub(crate) fn main_table<'a>(
                 id,
                 en: None,
                 ru: n.to_string(),
+                always: false,
             });
         }
         out
@@ -701,6 +705,7 @@ pub(crate) fn main_table<'a>(
         id,
         en: Some(en),
         ru: ru.to_string(),
+        always: false,
     };
     if kind == MdKind::ChartOfCharacteristicTypes && bool_prop(o, "Hierarchical") {
         return Err(unobserved(format!(
@@ -725,14 +730,11 @@ pub(crate) fn main_table<'a>(
         MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => {
             let owned = matches!(o.prop("Owners"), Some(MdValue::RefList(l)) if !l.is_empty());
             let hierarchical = bool_prop(o, "Hierarchical");
-            let mut fields = Vec::new();
             let mut standard = Vec::new();
             if num_prop(o, "CodeLength") > 0 {
-                fields.push(std(1, "Code", "Код"));
                 standard.push(("Code", "Код"));
             }
             if num_prop(o, "DescriptionLength") > 0 {
-                fields.push(std(3, "Description", "Наименование"));
                 standard.push(("Description", "Наименование"));
             }
             standard.push(("DeletionMark", "ПометкаУдаления"));
@@ -750,21 +752,45 @@ pub(crate) fn main_table<'a>(
                 standard.push(("ValueType", "ТипЗначения"));
             }
             standard.sort_by_key(|(en, _)| *en);
+            let place = |en: &str| {
+                standard
+                    .iter()
+                    .position(|(e, _)| *e == en)
+                    .and_then(|p| u32::try_from(p + 1).ok())
+                    .unwrap_or(0)
+            };
+            let mut fields = Vec::new();
+            if num_prop(o, "CodeLength") > 0 {
+                fields.push(std(place("Code"), "Code", "Код"));
+            }
+            if num_prop(o, "DescriptionLength") > 0 {
+                fields.push(std(place("Description"), "Description", "Наименование"));
+            }
             fields.push(std(REF_FIELD, "Ref", "Ссылка"));
             if owned && !hierarchical {
-                fields.push(std(OWNER_FIELD, "Owner", "Владелец"));
+                fields.push(std(place("Owner"), "Owner", "Владелец"));
             }
-            let first_attribute = if hierarchical {
-                9
-            } else if owned {
-                8
-            } else if kind == MdKind::ChartOfCharacteristicTypes {
-                fields.push(std(7, "ValueType", "ТипЗначения"));
-                8
-            } else {
-                7
-            };
-            fields.extend(attrs(first_attribute, &[ChildTag::Attribute]));
+            if kind == MdKind::ChartOfCharacteristicTypes {
+                fields.push(std(place("ValueType"), "ValueType", "ТипЗначения"));
+            }
+            let first_attribute = u32::try_from(standard.len() + 1).unwrap_or(u32::MAX);
+            let mut names: Vec<(&str, bool)> = o
+                .children
+                .iter()
+                .filter(|c| matches!(c.tag, ChildTag::Attribute | ChildTag::TabularSection))
+                .map(|c| (c.name.as_str(), c.tag == ChildTag::Attribute))
+                .collect();
+            names.sort_by_key(|(n, _)| collation_key(n));
+            for (id, (n, attribute)) in (first_attribute..).zip(names) {
+                if attribute {
+                    fields.push(ListField {
+                        id,
+                        en: None,
+                        ru: n.to_string(),
+                        always: false,
+                    });
+                }
+            }
             let order = if num_prop(o, "DescriptionLength") > 0 {
                 "Наименование"
             } else {
@@ -1009,6 +1035,11 @@ fn fields_of(
     walk(items, false, &mut paths);
     let mut shown = Vec::new();
     walk(items, true, &mut shown);
+    let in_items: Vec<String> = paths
+        .iter()
+        .filter_map(|p| p.strip_prefix(attr).and_then(|r| r.strip_prefix('.')))
+        .map(|r| r.split('.').next().unwrap_or(r).to_string())
+        .collect();
     for f in use_always {
         let field = f.split('.').next().unwrap_or(f);
         if t.missing(field) {
@@ -1039,7 +1070,12 @@ fn fields_of(
             visible.push(f.id);
         }
         if !used.iter().any(|u| u.id == f.id) {
-            used.push(f.clone());
+            used.push(ListField {
+                always: !in_items
+                    .iter()
+                    .any(|i| *i == f.ru || f.en == Some(i.as_str())),
+                ..f.clone()
+            });
         }
     }
     let ids: Vec<u32> = if own {
@@ -1125,11 +1161,21 @@ fn additional_data(t: &MainTable, used: &[ListField], table: Option<i32>) -> Vec
             }
         }
     };
-    for f in used {
+    let journal = t.object.kind == MdKind::DocumentJournal;
+    let shown: Vec<&ListField> = used.iter().filter(|f| f.en != Some("Ref")).collect();
+    let mut standard_used: Vec<&ListField> =
+        shown.iter().copied().filter(|f| f.en.is_some()).collect();
+    standard_used.sort_by_key(|f| f.en.unwrap_or(""));
+    let mut own_used: Vec<&ListField> = shown.iter().copied().filter(|f| f.en.is_none()).collect();
+    own_used.sort_by_key(|f| collation_key(&f.ru));
+    for f in standard_used.iter().chain(own_used.iter()) {
         push(&mut names, f.en, &f.ru);
     }
     for (en, ru) in &t.standard {
-        if !used.iter().any(|f| f.en == Some(*en)) {
+        if journal && *en == "PointInTime" {
+            continue;
+        }
+        if !shown.iter().any(|f| f.en == Some(*en)) {
             push(&mut names, Some(en), ru);
         }
     }
@@ -1139,22 +1185,27 @@ fn additional_data(t: &MainTable, used: &[ListField], table: Option<i32>) -> Vec
     let mut own: Vec<&str> = t
         .fields
         .iter()
-        .filter(|f| f.en.is_none() && !used.iter().any(|u| u.id == f.id))
+        .filter(|f| f.en.is_none())
         .map(|f| f.ru.as_str())
+        .chain(
+            t.object
+                .children
+                .iter()
+                .filter(|c| matches!(c.tag, ChildTag::Attribute | ChildTag::Column))
+                .map(|c| c.name.as_str()),
+        )
+        .filter(|n| !used.iter().any(|u| u.en.is_none() && u.ru == *n))
+        .chain(
+            t.object
+                .children
+                .iter()
+                .filter(|c| c.tag == ChildTag::TabularSection)
+                .map(|c| c.name.as_str()),
+        )
         .collect();
     own.sort_by_key(|n| collation_key(n));
+    own.dedup();
     for n in own {
-        push(&mut names, None, n);
-    }
-    let mut sections: Vec<&str> = t
-        .object
-        .children
-        .iter()
-        .filter(|c| c.tag == ChildTag::TabularSection)
-        .map(|c| c.name.as_str())
-        .collect();
-    sections.sort_by_key(|n| collation_key(n));
-    for n in sections {
         push(&mut names, None, n);
     }
     let mut list = vec![i(count)];
@@ -1173,6 +1224,11 @@ fn additional_data(t: &MainTable, used: &[ListField], table: Option<i32>) -> Vec
             })
         })
         .map(|f| f.ru.as_str())
+        .collect();
+    let unlimited: Vec<&str> = (journal && used.iter().any(|f| f.en == Some("Type")))
+        .then_some("Тип")
+        .into_iter()
+        .chain(unlimited)
         .collect();
     let mut first = vec![i(unlimited.len() as i128)];
     first.extend(unlimited.iter().map(|n| l(vec![s(n), i(2), i(0)])));
@@ -1374,17 +1430,24 @@ pub(crate) fn write(
     };
     let (fixed, cache) = if criterion {
         criterion_settings(t.object, open_filter)?
+    } else if !attr.user_filter_items.is_empty() {
+        let fields =
+            super::dcs::cached_filter_fields(cfg, &t).unwrap_or_else(|_| "<item/>".to_string());
+        (fixed, fields)
     } else {
         (fixed, "<item/>".to_string())
     };
     out.push_str(&composer(&attr, t.order, fid, name, &cache, &fixed)?);
     out.push_str("<dl:AdditionalData>");
-    out.push_str(&base64_lines(&additional_data(&t, &used, table)));
+    let rows = row_fields(&t, &desc.items, name, &[], !generated)?;
+    out.push_str(&base64_lines(&additional_data(&t, &rows, table)));
     out.push_str("</dl:AdditionalData>");
     out.push_str("<dl:EmptyParentValue xsi:nil=\"true\"/>");
     out.push_str(if criterion {
         "<dl:ChangesVersion>30</dl:ChangesVersion>"
-    } else if generated {
+    } else if generated && t.order.is_empty() {
+        "<dl:ChangesVersion>28</dl:ChangesVersion>"
+    } else if generated || has_user_settings(&attr) {
         "<dl:ChangesVersion>34</dl:ChangesVersion>"
     } else {
         "<dl:ChangesVersion>32</dl:ChangesVersion>"
@@ -1580,7 +1643,8 @@ fn write_manual(
     out.push_str(&base64_lines(&manual_additional_data(l, table)));
     out.push_str("</dl:AdditionalData>");
     out.push_str("<dl:EmptyParentValue xsi:nil=\"true\"/>");
-    out.push_str("<dl:ChangesVersion>32</dl:ChangesVersion>");
+    let version = 32 + 2 * l.fixed.len() + if l.implicit_service { 2 } else { 0 };
+    out.push_str(&format!("<dl:ChangesVersion>{version}</dl:ChangesVersion>"));
     out.push_str("</uo:v>");
     Ok(())
 }
@@ -1610,9 +1674,50 @@ fn numbered_structure_item(xml: &str, outer_id: Option<usize>) -> String {
 fn numbered_part(s: &Setting, xml: &str) -> String {
     if matches!(s.name.as_str(), "filter" | "order") && s.has_items {
         numbered_items(xml)
+    } else if s.name == "conditionalAppearance" && s.has_items {
+        numbered_nested_items(xml)
     } else {
         xml.to_string()
     }
+}
+
+fn numbered_nested_items(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() + 64);
+    let mut counts: Vec<u32> = vec![0];
+    let mut rest = xml;
+    while let Some(a) = rest.find('<') {
+        out.push_str(&rest[..a]);
+        rest = &rest[a..];
+        let Some(b) = rest.find('>') else {
+            break;
+        };
+        let tag = &rest[..=b];
+        rest = &rest[b + 1..];
+        if tag.starts_with("</") {
+            counts.pop();
+            out.push_str(tag);
+            continue;
+        }
+        let closed = tag.ends_with("/>") || tag.starts_with("<?") || tag.starts_with("<!");
+        if (tag.starts_with("<dcsset:item ") || tag.starts_with("<dcsset:item>"))
+            && !closed
+            && !tag.contains(" iID=")
+        {
+            let k = counts.last_mut().map_or(1, |c| {
+                *c += 1;
+                *c
+            });
+            out.push_str(&tag[..tag.len() - 1]);
+            out.push_str(&format!(" iID=\"{k}\">"));
+        } else {
+            out.push_str(tag);
+        }
+        if !closed {
+            counts.push(0);
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn numbered_items(xml: &str) -> String {
@@ -1850,6 +1955,14 @@ fn composer(
 <item><setupObject/>{cache}</item></dl:availableSettingsCache></dcsset:sourceID></dcsset:source>",
         source_data(fid, &opening)
     ));
+    c.push_str(&user_settings(attr, order)?);
+    c.push_str(fixed);
+    c.push_str("</dl:SettingsComposer>");
+    Ok(c)
+}
+
+fn user_settings(attr: &ListAttr, order: &str) -> Result<String, QueryError> {
+    let mut c = String::new();
     let user: Vec<&Setting> = attr
         .list_settings
         .iter()
@@ -1889,7 +2002,7 @@ fn composer(
                 }
             };
             let items = if s.name == "filter" && !attr.user_filter_items.is_empty() {
-                items_without_user_items(&items_of(&s.xml))
+                items_of(&items_without_user_items(&s.xml))
             } else {
                 items_of(&numbered_part(s, &with_order(s, order)))
             };
@@ -1916,9 +2029,68 @@ fn composer(
         }
         c.push_str("</dcsset:userSettings>");
     }
-    c.push_str(fixed);
-    c.push_str("</dl:SettingsComposer>");
     Ok(c)
+}
+
+pub(crate) fn standard_settings_value(
+    cfg: &Configuration,
+    form_text: &str,
+    l: &super::rows::ListRef,
+) -> Result<String, QueryError> {
+    let attr = list_attr(form_text, &l.attr);
+    let t = main_table(cfg, &l.main)?;
+    let journal = match t.object.kind {
+        MdKind::Catalog
+        | MdKind::Document
+        | MdKind::InformationRegister
+        | MdKind::AccumulationRegister => false,
+        MdKind::DocumentJournal => true,
+        other => {
+            return Err(unobserved(format!(
+                "the standard settings of a list of {other:?}"
+            )));
+        }
+    };
+    let opened = user_settings(&attr, t.order)?;
+    let Some(inner) = opened
+        .strip_prefix(&format!("<dcsset:userSettings{UI_NS}>"))
+        .and_then(|r| r.strip_suffix("</dcsset:userSettings>"))
+    else {
+        return Err(unobserved(
+            "the standard settings of a list without user settings",
+        ));
+    };
+    let inner = inner
+        .replace("<dcsset:", "<")
+        .replace("</dcsset:", "</")
+        .replace("xsi:type=\"dcsset:", "xsi:type=\"");
+    let mut v = String::from(
+        "<DynamicList xmlns=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\" ChangeState=\"",
+    );
+    v.push_str(if journal { "41\">" } else { "1\">" });
+    if journal && l.picture {
+        v.push_str("<DataPaths><id>10000000</id></DataPaths>");
+    }
+    v.push_str(&format!(
+        "<SettingsComposer><userSettings xmlns=\"{NS_DCS_SETTINGS}\" \
+xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
+xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" \
+xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" \
+xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\">{inner}</userSettings></SettingsComposer>"
+    ));
+    if journal {
+        v.push_str("<AdditionalData>");
+        v.push_str(&base64_lines(&additional_data(&t, &l.used, Some(l.table))));
+        v.push_str("</AdditionalData><ChangesVersion>56</ChangesVersion>");
+    } else {
+        v.push_str(if l.group_field.is_some() {
+            "<ChangesVersion>46</ChangesVersion>"
+        } else {
+            "<ChangesVersion>50</ChangesVersion>"
+        });
+    }
+    v.push_str("</DynamicList>");
+    Ok(v)
 }
 
 fn items_without_user_items(items_xml: &str) -> String {
@@ -1946,18 +2118,23 @@ pub(crate) fn user_settings_elchs(
     cfg: &Configuration,
     desc: &form_model::FormDesc,
     form_text: &str,
-) -> String {
+    only: Option<&str>,
+    last_id: impl FnOnce() -> Option<i32>,
+) -> (String, Vec<QuickItems>) {
     const GROUP_GUID: &str = "2883b55c-ecd7-431a-9da5-46fb5127d8ee";
     const FIELD_GUID: &str = "fd61cb9e-92dc-4c31-950a-c5105c637e71";
+    const USER_SETTINGS: &str = "e67e2953-cebe-4d97-bb93-12b17e6384f8";
     const BASE_ID: i32 = 20_000;
 
+    let mut made = Vec::new();
     if form_text.is_empty() {
-        return String::new();
+        return (String::new(), made);
     }
     let Ok(doc) = roxmltree::Document::parse(form_text) else {
-        return String::new();
+        return (String::new(), made);
     };
     let mut out = String::new();
+    let mut last_id = Some(last_id);
     let mut next_id = BASE_ID;
     for tbl in doc
         .descendants()
@@ -1981,6 +2158,9 @@ pub(crate) fn user_settings_elchs(
         else {
             continue;
         };
+        if only.is_some_and(|o| o != data_path) {
+            continue;
+        }
         let Some(group_item) = desc.find(group_name) else {
             continue;
         };
@@ -2000,6 +2180,10 @@ pub(crate) fn user_settings_elchs(
             .and_then(|mt| main_table_object(cfg, mt));
         let attr_upper = data_path.to_uppercase();
         let attr_id = attr_desc.id;
+        if let Some(f) = last_id.take() {
+            next_id = f().map_or(BASE_ID, |l| l + 1);
+        }
+        let first = next_id;
         for (idx, f) in attr.user_filter_items.iter().enumerate() {
             let title = owner
                 .and_then(|o| o.children.iter().find(|c| c.name == f.field))
@@ -2017,7 +2201,7 @@ pub(crate) fn user_settings_elchs(
             let use_id = next_id + 2;
             let cmp_id = next_id + 6;
             let val_id = next_id + 10;
-            next_id += 12;
+            next_id += 14;
             let prefix = format!("КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}");
             let pid = group_item.id;
             out.push_str(&format!(
@@ -2035,7 +2219,7 @@ pub(crate) fn user_settings_elchs(
                  <lf:guid>{FIELD_GUID}</lf:guid></lf:elemcs>\
                  <lf:elemcs type=\"3\" id=\"{use_id}\">\
                  <lf:field org=\"AutoGenerated\" kind=\"CheckBoxField\" titleLocation=\"Left\" clearEvents=\"true\">\
-                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>10000</lf:id></lf:prop>"
+                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>{idx}:{USER_SETTINGS}</lf:id><lf:id>10000</lf:id></lf:prop>"
             ));
             leaf(
                 &mut out,
@@ -2051,7 +2235,7 @@ pub(crate) fn user_settings_elchs(
                  <lf:guid>{FIELD_GUID}</lf:guid></lf:elemcs>\
                  <lf:elemcs type=\"3\" id=\"{cmp_id}\">\
                  <lf:field org=\"AutoGenerated\" kind=\"InputField\" userVisible=\"false\" titleLocation=\"None\" clearEvents=\"true\">\
-                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>10003</lf:id></lf:prop>"
+                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>{idx}:{USER_SETTINGS}</lf:id><lf:id>10003</lf:id></lf:prop>"
             ));
             leaf(
                 &mut out,
@@ -2073,7 +2257,7 @@ pub(crate) fn user_settings_elchs(
                  <lf:guid>{FIELD_GUID}</lf:guid></lf:elemcs>\
                  <lf:elemcs type=\"3\" id=\"{val_id}\">\
                  <lf:field org=\"AutoGenerated\" kind=\"InputField\" titleLocation=\"None\" clearEvents=\"true\">\
-                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>10005</lf:id></lf:prop>"
+                 <lf:prop><lf:id>{attr_id}</lf:id><lf:id>-6</lf:id><lf:id>1</lf:id><lf:id>{idx}:{USER_SETTINGS}</lf:id><lf:id>10005</lf:id></lf:prop>"
             ));
             leaf(
                 &mut out,
@@ -2086,9 +2270,42 @@ pub(crate) fn user_settings_elchs(
                 "<lf:inputData autoMaxWidth=\"false\" openBtn=\"false\" choice=\"FoldersAndItems\" allowInputEmptyMultipleValues=\"true\" clearEvents=\"true\"/>\
                  </lf:field></lf:elemcs>",
             );
+            out.push_str(&format!(
+                "<lf:elemcs type=\"3\" id=\"{use_id}\"><lf:field><lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>\
+                 <lf:checkData/></lf:field></lf:elemcs><lf:elemcs type=\"3\" id=\"{cmp_id}\"><lf:field><lf:tdp>\
+                 <v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">\
+                 dcsset:DataCompositionComparisonType</v8:Type></lf:tdp><lf:inputData/></lf:field></lf:elemcs>"
+            ));
         }
+        made.push(QuickItems {
+            data_path: data_path.to_string(),
+            first,
+            count: attr.user_filter_items.len(),
+        });
     }
-    out
+    (out, made)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct QuickItems {
+    pub(crate) data_path: String,
+    pub(crate) first: i32,
+    pub(crate) count: usize,
+}
+
+impl QuickItems {
+    pub(crate) fn deleted(&self) -> Vec<i32> {
+        let mut out = Vec::new();
+        for k in 0..self.count {
+            let g = self.first + 14 * i32::try_from(k).unwrap_or(0);
+            out.extend([g + 2, g + 6, g + 10, g]);
+        }
+        out
+    }
+
+    pub(crate) fn next(&self) -> i32 {
+        self.first + 14 * i32::try_from(self.count).unwrap_or(0)
+    }
 }
 
 fn main_table_object<'a>(cfg: &'a Configuration, main_table: &str) -> Option<&'a MdObject> {
@@ -2944,7 +3161,7 @@ pub(crate) fn manual_list<'a>(
         single_group_field(&attr)?
     };
     let rows_order = if plain && implicit_service && attr.order_items.is_empty() {
-        None
+        field_of_column(select, alias.as_deref(), &description).map(|f| (f, false))
     } else if plain {
         let [(ty, field, order)] = attr.order_items.as_slice() else {
             return Err(unobserved(

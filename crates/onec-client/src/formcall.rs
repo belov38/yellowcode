@@ -2258,6 +2258,22 @@ impl FormRun {
         }
     }
 
+    pub fn set_attr_local(&mut self, name: &str, v: Value) -> Result<(), String> {
+        let a = self
+            .st
+            .attrs
+            .iter_mut()
+            .find(|a| crate::write::same_name(a.attribute.field.display_name(), name))
+            .ok_or_else(|| format!("no attribute {name}"))?;
+        match &a.value {
+            AttrValue::Cell(_) | AttrValue::Other(_) => {
+                a.value = AttrValue::Cell(Cell::Value(v));
+                Ok(())
+            }
+            _ => Err(format!("the attribute {name} has no plain value")),
+        }
+    }
+
     pub fn main_reference(&self) -> Option<crate::value::Ref> {
         let main = self.st.attrs.iter().find(|a| a.main)?;
         match self.value_of(&format!("{}.Ссылка", main.attribute.field.display_name()))? {
@@ -2539,6 +2555,51 @@ impl<R: RandomSource> Session<R> {
         self.form_open_request(from, &req)
     }
 
+    pub fn ref_form_id(
+        &mut self,
+        of: &crate::value::Ref,
+        kind: u32,
+    ) -> Result<String, SessionError> {
+        let ty = of.type_name();
+        let local = ty.local();
+        let (stem, name) = local
+            .split_once('.')
+            .ok_or_else(|| SessionError::Protocol(format!("the type {local} names no object")))?;
+        let md = crate::metadata::MdKind::of_stem(stem.strip_suffix("Ref").unwrap_or(stem));
+        let types = self.session_types("the type of the form")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == md && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        self.form_of_type(&type_id, kind)
+    }
+
+    pub fn catalog_form_id(
+        &mut self,
+        of: &crate::value::Ref,
+        kind: u32,
+    ) -> Result<String, SessionError> {
+        let ty = of.type_name();
+        let local = ty.local();
+        let Some(name) = local.strip_prefix("CatalogRef.") else {
+            return Err(
+                FormError::Refused(format!("the form of the type {local} (not observed)")).into(),
+            );
+        };
+        let types = self.session_types("the type of the form")?;
+        let type_id = types
+            .iter()
+            .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
+            .map(|t| t.type_id.clone())
+            .ok_or_else(|| {
+                SessionError::Protocol(format!("no type {local} in the types of the session"))
+            })?;
+        self.form_of_type(&type_id, kind)
+    }
+
     pub fn form_open_choice_form(
         &mut self,
         from: &FormRun,
@@ -2655,24 +2716,32 @@ impl<R: RandomSource> Session<R> {
         &mut self,
         from: &FormRun,
         value: &crate::value::Ref,
+        object: Option<&str>,
     ) -> Result<Opening, SessionError> {
         let ty = value.type_name();
         let local = ty.local();
-        let Some(name) = local.strip_prefix("CatalogRef.") else {
-            return Err(FormError::Refused(format!(
-                "ПоказатьВСписке of a value of the type {local} (not observed)"
-            ))
-            .into());
+        let id = match object {
+            Some(uuid) if !local.starts_with("CatalogRef.") => self.form_of_type(uuid, 4)?,
+            _ => {
+                let Some(name) = local.strip_prefix("CatalogRef.") else {
+                    return Err(FormError::Refused(format!(
+                        "ПоказатьВСписке of a value of the type {local} (not observed)"
+                    ))
+                    .into());
+                };
+                let types = self.session_types("the type of the list form")?;
+                let type_id = types
+                    .iter()
+                    .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
+                    .map(|t| t.type_id.clone())
+                    .ok_or_else(|| {
+                        SessionError::Protocol(format!(
+                            "no type {local} in the types of the session"
+                        ))
+                    })?;
+                self.form_of_type(&type_id, 4)?
+            }
         };
-        let types = self.session_types("the type of the list form")?;
-        let type_id = types
-            .iter()
-            .find(|t| t.kind == crate::metadata::MdKind::Catalog && t.name == name)
-            .map(|t| t.type_id.clone())
-            .ok_or_else(|| {
-                SessionError::Protocol(format!("no type {local} in the types of the session"))
-            })?;
-        let id = self.form_of_type(&type_id, 4)?;
         let req = crate::object::open_request_with(
             &id,
             None,

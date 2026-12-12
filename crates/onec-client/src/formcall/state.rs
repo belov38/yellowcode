@@ -635,6 +635,7 @@ impl FormState {
         if let Some(dd) = ws_children(root, "dd").next() {
             let mut next = Dd::read(dd);
             if let Some(prev) = self.dd.take() {
+                next.keep_records(&prev);
                 next.preserve_missing_tables(prev);
             }
             self.dd = Some(next);

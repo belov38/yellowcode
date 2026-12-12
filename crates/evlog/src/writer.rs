@@ -12,6 +12,7 @@ use crate::{BslDate, Error, Event, TxStatus, TxnToken, Uuid16};
 pub enum Period {
     Day,
     Hour,
+    None,
 }
 
 pub struct WriterOptions {
@@ -23,8 +24,34 @@ const SEP: &[u8] = b",\r\n";
 
 pub fn lgp_name(t: BslDate, p: Period) -> String {
     let d = t.parts();
-    let h = if p == Period::Hour { d.hour } else { 0 };
-    format!("{:04}{:02}{:02}{:02}0000.lgp", d.year, d.month, d.day, h)
+    let (h, m, s) = match p {
+        Period::Day => (0, 0, 0),
+        Period::Hour => (d.hour, 0, 0),
+        Period::None => (d.hour, d.minute, d.second),
+    };
+    format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}.lgp",
+        d.year, d.month, d.day, h, m, s
+    )
+}
+
+fn single_lgp(dir: &Path) -> Result<Option<String>, Error> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".lgp") && entry.file_type()?.is_file() {
+            names.push(name);
+        }
+    }
+    match names.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        _ => Err(bad(&format!(
+            "{} .lgp files in a log not split by period",
+            names.len()
+        ))),
+    }
 }
 
 struct Current {
@@ -47,6 +74,7 @@ pub struct Writer {
     lgf: File,
     lgf_has_records: bool,
     cur: Option<Current>,
+    single: Option<String>,
     txns: HashMap<TxnToken, OpenTxn>,
     stale: bool,
     checked: HashSet<String>,
@@ -102,6 +130,10 @@ impl Writer {
             }
         };
         let lgf = OpenOptions::new().append(true).open(&path)?;
+        let single = match o.period {
+            Period::None => single_lgp(dir)?,
+            Period::Day | Period::Hour => None,
+        };
         Ok(Writer {
             dir: dir.to_owned(),
             guid,
@@ -110,6 +142,7 @@ impl Writer {
             lgf,
             lgf_has_records: has_records,
             cur: None,
+            single,
             txns: HashMap::new(),
             stale: false,
             checked: HashSet::new(),
@@ -279,7 +312,15 @@ impl Writer {
     }
 
     fn select_lgp(&mut self, e: &Event) -> Result<(), Error> {
-        let name = lgp_name(e.time, self.period);
+        let name = match (&self.single, self.period) {
+            (Some(single), _) => single.clone(),
+            (None, Period::None) => {
+                let name = lgp_name(e.time, Period::None);
+                self.single = Some(name.clone());
+                name
+            }
+            (None, period) => lgp_name(e.time, period),
+        };
         if self.cur.as_ref().is_some_and(|c| c.name == name) {
             return Ok(());
         }

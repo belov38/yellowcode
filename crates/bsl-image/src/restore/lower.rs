@@ -5,7 +5,7 @@ use super::expr::{
     OP_NEXT, OP_OR, OP_RESULT, OP_SETRES, OP_SLOT, OP_TRY,
 };
 use super::text::RAISE_METHOD;
-use super::{Anchor, BinOp, Expr, LogicOp, OP_END, Role, Stmt, StmtKind, UnOp};
+use super::{Anchor, BinOp, Expr, HandlerTarget, LogicOp, OP_END, Role, Stmt, StmtKind, UnOp};
 use crate::RestoreError;
 use crate::image::Const;
 use std::collections::BTreeMap;
@@ -281,7 +281,19 @@ impl Lowerer {
                 self.line(start);
                 self.expr(obj);
                 self.emit(4, Arg::Const(Const::Str(name.clone())));
-                self.emit(if *add { 123 } else { 125 }, Arg::Proc(handler.clone()));
+                match handler {
+                    HandlerTarget::Proc(proc_name) => {
+                        self.emit(if *add { 123 } else { 125 }, Arg::Proc(proc_name.clone()));
+                    }
+                    HandlerTarget::Method {
+                        obj: target,
+                        name: method,
+                    } => {
+                        self.expr(target);
+                        self.emit(4, Arg::Const(Const::Str(method.clone())));
+                        self.op(if *add { 124 } else { 126 });
+                    }
+                }
             }
             StmtKind::If { branches, els, .. } => {
                 let exit = self.sym();

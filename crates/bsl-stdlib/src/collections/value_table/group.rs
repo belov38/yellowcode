@@ -59,6 +59,9 @@ impl TableState {
         ex.reserve(live)?;
         let mut columns: Vec<Rc<ColumnRecord>> = vec_with_capacity(ex, count)?;
         for clause in selector.units().split(|u| *u == 44) {
+            if clause.is_empty() {
+                continue;
+            }
             let blank = |u: &u16| matches!(*u, 9 | 10 | 13 | 32);
             let first = clause
                 .iter()
@@ -142,11 +145,17 @@ impl TableState {
             sum_columns.capacity() as u64
         ));
         ex.charge((key_columns.len() as u64).saturating_mul(sum_columns.len() as u64))?;
-        if key_columns
+        if let Some(k) = key_columns
             .iter()
-            .any(|k| sum_columns.iter().any(|s| k.id == s.id))
+            .find(|k| sum_columns.iter().any(|s| k.id == s.id))
         {
-            return Err(value_mismatch(2).into());
+            let name = match k.current_name(ex, live)? {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            return Err(
+                crate::bind::key_error(msg::GROUPBY_INTERSECT, vec![name], String::new()).into(),
+            );
         }
         let mut selected = self.columns.records(ex, live)?;
         live = live.saturating_add(vector_bytes::<Rc<ColumnRecord>>(selected.capacity() as u64));
@@ -307,6 +316,7 @@ impl TableState {
         drop(groups);
         self.retire_into(None, &mut retired);
         prepared.commit();
+        self.indexes.drop_all();
         *self.rows.borrow_mut() = output;
         self.records_bytes.set(total);
         self.next_id.set(next_id);

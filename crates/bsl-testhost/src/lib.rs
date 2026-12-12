@@ -16,7 +16,10 @@ pub mod wrapper;
 mod xml;
 
 pub use env::StandEnv;
-pub use http::{new_request, register_http, register_no_transactions, response_parts};
+pub use http::{
+    new_request, register_http, register_no_transactions, register_stand_path_separator,
+    response_parts,
+};
 pub use kinds::module_kind_by_path;
 pub use repr::repr;
 pub use runner::{EVAL_MODULE, RunResult, RunnerError, VmRunner, stand_object};

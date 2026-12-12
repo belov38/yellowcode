@@ -440,7 +440,7 @@ fn read_qualifier(
             ) else {
                 return Err(s.mismatch(ex));
             };
-            if digits > 32 || fraction > digits {
+            if digits > 64 || fraction > digits {
                 return Err(s.mismatch(ex));
             }
             Qualifier::Number(NumberQualifiers {

@@ -1,5 +1,5 @@
 use super::cfg::{OP_LINE, ProcCfg};
-use super::{BinOp, Expr, LogicOp, StmtKind, UnOp};
+use super::{BinOp, Expr, HandlerTarget, LogicOp, StmtKind, UnOp};
 use crate::RestoreError;
 use crate::image::{Const, Instr};
 use crate::ops::ArgKind;
@@ -63,6 +63,17 @@ pub(crate) const BUILTINS: &[(u16, &str, Option<usize>)] = &[
     (108, "Тип", Some(1)),
     (109, "Вычислить", Some(1)),
     (110, "Формат", Some(2)),
+    (112, "ACos", Some(1)),
+    (113, "ASin", Some(1)),
+    (114, "ATan", Some(1)),
+    (115, "Cos", Some(1)),
+    (116, "Exp", Some(1)),
+    (117, "Log", Some(1)),
+    (118, "Log10", Some(1)),
+    (119, "Pow", Some(2)),
+    (120, "Sin", Some(1)),
+    (121, "Sqrt", Some(1)),
+    (122, "Tan", Some(1)),
     (127, "ТРег", Some(1)),
     (128, "ИнформацияОбОшибке", Some(0)),
 ];
@@ -306,7 +317,31 @@ impl<'c, 'a> Eval<'c, 'a> {
                         obj: Box::new(obj),
                         name: event,
                     },
-                    handler: img.procs[k].name.clone(),
+                    handler: HandlerTarget::Proc(img.procs[k].name.clone()),
+                };
+                return self.stmt(addr, kind).map(Some);
+            }
+            124 | 126 => {
+                let Expr::Lit(Const::Str(method)) = self.value(addr)? else {
+                    return Err(
+                        self.stack_err(addr, "handler method name is not a string constant")
+                    );
+                };
+                let target = self.value(addr)?;
+                let Expr::Lit(Const::Str(event)) = self.value(addr)? else {
+                    return Err(self.stack_err(addr, "event name is not a string constant"));
+                };
+                let obj = self.value(addr)?;
+                let kind = StmtKind::Handler {
+                    add: ins.op == 124,
+                    event: Expr::Prop {
+                        obj: Box::new(obj),
+                        name: event,
+                    },
+                    handler: HandlerTarget::Method {
+                        obj: target,
+                        name: method,
+                    },
                 };
                 return self.stmt(addr, kind).map(Some);
             }

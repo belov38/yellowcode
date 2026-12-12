@@ -134,7 +134,8 @@ impl Identities {
                     return Err(err(path, "unknown or duplicate generated category"));
                 }
                 let prefix = s
-                    .gt_name(category)
+                    .nested_gt_prefix(tag, category)
+                    .or_else(|| s.gt_name(category))
                     .map_or_else(|| format!("{tag}{category}"), String::from);
                 let full = self.full_name(&[&prefix, ".", name], path)?;
                 if attr(gt, None, "name").map(nfc).as_deref() != Some(full.as_str()) {

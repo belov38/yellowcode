@@ -381,14 +381,8 @@ pub(crate) fn business_process(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table
     let toks = [F(f::STARTED), F(f::DATE_TIME), F(f::ID)];
     b.rule(cx, names, "ByStarted", true, &toks, None)?;
     for a in indexed_attributes(cx) {
-        b.rule(
-            cx,
-            names,
-            "ByField{n}",
-            true,
-            &[Tok::Attr, F(f::ID)],
-            Some(a),
-        )?;
+        let toks = [Tok::Attr, Tok::AddOrder(f::DATE_TIME), F(f::ID)];
+        b.rule(cx, names, "ByField{n}", true, &toks, Some(a))?;
     }
     let mut out = vec![b.finish()];
 
@@ -504,14 +498,8 @@ pub(crate) fn task(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRole)
         b.rule(cx, names, "ByNameExec", true, &toks, None)?;
     }
     for a in indexed_attributes(cx) {
-        b.rule(
-            cx,
-            names,
-            "ByField{n}",
-            true,
-            &[Tok::Attr, F(f::ID)],
-            Some(a),
-        )?;
+        let toks = [Tok::Attr, Tok::AddOrder(f::DATE_TIME), F(f::ID)];
+        b.rule(cx, names, "ByField{n}", true, &toks, Some(a))?;
     }
     let main_addr: Option<&Child> = cx
         .obj

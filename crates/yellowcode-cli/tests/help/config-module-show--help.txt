@@ -6,10 +6,10 @@ Usage: yellowcode config module show [OPTIONS] <SOURCE> <MODULE>
 
 Arguments:
   <SOURCE>  Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы
-  <MODULE>  Путь модуля из `yellowcode config module list` или объект с единственным модулем, например Справочник.Пользователи.МодульОбъекта
+  <MODULE>  Путь модуля из `yellowcode config module list` (для --restore нужен полный путь с видом модуля) или объект с единственным модулем, например Справочник.Пользователи.МодульОбъекта
 
 Options:
-      --memory-limit <MEMORY_LIMIT>  Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него
+      --memory-limit <MEMORY_LIMIT>  Бюджет памяти на чтение конфигурации из DT (auto или число байт с суффиксом B/KiB/MiB/GiB; по умолчанию YELLOWCODE_MEMORY_LIMIT, иначе auto); память самой модели расходуется сверх него
       --platform-build <BUILD>       Точная версия эмулируемой платформы (не режим совместимости конфигурации) [default: 8.5.1.1529]
       --lines <A:B>                  Только строки с A по B (с единицы); `A:` — до конца модуля
       --progress <MODE>              Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
@@ -17,7 +17,7 @@ Options:
   -n, --line-numbers                 Начинать каждую строку с её номера в модуле
       --format <FORMAT>              Формат вывода [default: text] [possible values: json, text]
       --restore                      Модуль, поставленный без исходного текста, показать восстановленным из скомпилированного образа: первая строка — `// Восстановлено из образа yellowcode; сверка: <статус>` (вне нумерации строк), в JSON — `restored` и `roundtrip`. Статус: `equal`, `differ`, `empty`, `refused` по отчёту сверки, `empty` для образа без кода, иначе `unknown`. Образ, из которого текст не восстанавливается, — ошибка, код 1. Модуль с текстом показывается как обычно
-      --roundtrip-report <FILE>      Отчёт круговой сверки (`tools/bsl-image/roundtrip.py`, JSON): статус берётся по sha256 образа; запись другого образа не применяется
+      --roundtrip-report <FILE>      Отчёт круговой сверки (JSON): статус берётся по пути модуля, sha256 образа и восстановленного текста; запись другого образа, модуля или текста не применяется; вместе с --restore
   -h, --help                         Print help
 
 Примеры:
@@ -34,5 +34,5 @@ Options:
   yellowcode config module show backup.dt ОбщийМодуль.Пользователи > Пользователи.bsl
 
   # Модуль, поставленный без исходного текста, восстановленным из образа, со статусом сверки из отчёта
-  yellowcode config module show backup.dt ОбщийМодуль.Пользователи --restore --roundtrip-report report.json
+  yellowcode config module show backup.dt ОбщийМодуль.Пользователи.Модуль --restore --roundtrip-report report.json
 --- stderr

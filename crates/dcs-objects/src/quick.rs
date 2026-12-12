@@ -5,8 +5,10 @@ use std::rc::Rc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickKind {
     Parameter { always: bool, deny_incomplete: bool },
-    Filter,
+    Filter { comparison: bool },
     Structure,
+    FilterAll,
+    StructureAll,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +16,7 @@ pub struct QuickSetting {
     pub index: usize,
     pub kind: QuickKind,
     pub title: String,
+    pub named_field: Option<String>,
 }
 
 fn refuse(what: &str) -> bsl_vm::CallError {
@@ -38,7 +41,7 @@ fn enum_name(n: &Node, en: &str) -> Option<&'static str> {
         .map(|e| e.name_en())
 }
 
-fn title_of_name(name: &str) -> String {
+pub(crate) fn title_of_name(name: &str) -> String {
     let mut out = String::new();
     let mut prev_lower = false;
     for c in name.chars() {
@@ -89,6 +92,7 @@ pub fn quick_settings(ex: &mut Execution, composer: &Value) -> CallResult<Vec<Qu
             continue;
         }
         let presentation = text(&s, "UserSettingPresentation");
+        let mut named = None;
         let (kind, title) = match s.key() {
             "DataCompositionSettingsParameterValue" => {
                 let name = s
@@ -141,11 +145,6 @@ pub fn quick_settings(ex: &mut Execution, composer: &Value) -> CallResult<Vec<Qu
                         "пользовательская настройка отбора по полю {path}"
                     )));
                 }
-                if !presentation.is_empty() {
-                    return Err(refuse(&format!(
-                        "представление пользовательской настройки отбора по полю {path}"
-                    )));
-                }
                 let field = schema
                     .as_ref()
                     .and_then(|sc| sc.child("DataSets"))
@@ -156,13 +155,24 @@ pub fn quick_settings(ex: &mut Execution, composer: &Value) -> CallResult<Vec<Qu
                         ))
                     })?;
                 let title = match text(&field, "Title") {
-                    t if t.is_empty() => title_of_name(&path),
+                    _ if !presentation.is_empty() => presentation,
+                    t if t.is_empty() => {
+                        named = Some(path.clone());
+                        title_of_name(&path)
+                    }
                     t => t,
                 };
-                (QuickKind::Filter, title)
+                let comparison = enum_name(&s, "ComparisonType").is_some_and(|c| c != "Equal");
+                (QuickKind::Filter { comparison }, title)
             }
             "DataCompositionGroup" | "DataCompositionTableGroup" if !presentation.is_empty() => {
                 (QuickKind::Structure, presentation)
+            }
+            "DataCompositionFilter" if presentation.is_empty() => {
+                (QuickKind::FilterAll, "Отбор".to_string())
+            }
+            "DataCompositionSettingStructureItemCollection" if presentation.is_empty() => {
+                (QuickKind::StructureAll, "Группировка".to_string())
             }
             other => {
                 return Err(refuse(&format!(
@@ -170,7 +180,12 @@ pub fn quick_settings(ex: &mut Execution, composer: &Value) -> CallResult<Vec<Qu
                 )));
             }
         };
-        out.push(QuickSetting { index, kind, title });
+        out.push(QuickSetting {
+            index,
+            kind,
+            title,
+            named_field: named,
+        });
     }
     Ok(out)
 }

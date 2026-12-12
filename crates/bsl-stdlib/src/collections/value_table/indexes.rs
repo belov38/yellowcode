@@ -74,6 +74,11 @@ impl Indexes {
         Ok(Rc::new(Self { state }))
     }
 }
+impl Indexes {
+    pub(super) fn drop_all(&self) {
+        self.state.drop_all();
+    }
+}
 impl IndexState {
     fn len(&self) -> usize {
         self.entries.borrow().len()
@@ -200,9 +205,6 @@ impl IndexState {
                 )?
                 .ok_or_else(|| HostError::key("core85:IDS_VT_COLUMNCODE_ERROR"))?;
             ex.charge(columns.len() as u64 + 1)?;
-            if columns.iter().any(|c| c.id == record.id) {
-                return Err(value_mismatch(1).into());
-            }
             columns.push(record);
         }
         let id = self.next_id.get();
@@ -252,8 +254,11 @@ impl IndexState {
                 let record = o
                     .as_any()
                     .downcast_ref::<CollectionIndex>()
-                    .filter(|r| Rc::ptr_eq(&r.state, self) && r.record.member.get())
+                    .filter(|r| Rc::ptr_eq(&r.state, self))
                     .ok_or_else(|| value_mismatch(1))?;
+                if !record.record.member.get() {
+                    return Err(HostError::key(msg::RANGE).into());
+                }
                 ex.charge(self.len() as u64)?;
                 self.entries
                     .borrow()
@@ -275,6 +280,10 @@ impl IndexState {
     fn clear(&self, ex: &mut Execution) -> CallResult<Value> {
         self.live(ex, None)?;
         ex.charge(self.len() as u64 + 1)?;
+        self.drop_all();
+        Ok(Value::Undefined)
+    }
+    fn drop_all(&self) {
         let mut entries = self.entries.borrow_mut();
         for record in entries.iter() {
             record.member.set(false)
@@ -284,8 +293,8 @@ impl IndexState {
             Indexes::allocation_bytes()
                 .saturating_add(vector::<Rc<Definition>>(entries.capacity())),
         );
+        drop(entries);
         self.bump_source();
-        Ok(Value::Undefined)
     }
 }
 struct PreparedIndexes {
@@ -406,6 +415,17 @@ impl HostObject for Indexes {
             _ => Err(not_implemented(idx("CollectionIndexes"), m).into()),
         }
     }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        number_work(ex, key)?;
+        let Value::Number(n) = key else {
+            return Err(type_mismatch(1).into());
+        };
+        let i = integral(n, self.state.len()).ok_or_else(|| HostError::key(msg::INDEX_OFFBOUND))?;
+        self.state.at(ex, i)
+    }
+    fn index_set(&self, _: &mut Execution, _: &Value, _: Value) -> CallResult<()> {
+        Err(HostError::key(msg::INDEXED_READONLY).into())
+    }
     fn iter_len(&self, _: &mut Execution) -> Option<usize> {
         Some(self.state.len())
     }
@@ -489,7 +509,18 @@ impl HostObject for CollectionIndex {
         self.at(ex, &Value::from(i as i64))
     }
     fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
-        Ok(Some(type_name(ex, idx("CollectionIndex"))))
+        let live = self.state.live(ex, Some(&self.record))?;
+        let mut out: Vec<u16> = Vec::new();
+        for (i, column) in self.record.columns.iter().enumerate() {
+            if let Value::String(name) = column.current_name(ex, live)? {
+                if i > 0 {
+                    out.extend_from_slice(&[44, 32]);
+                }
+                ex.reserve(live.saturating_add((out.len() + name.len()) as u64 * 2))?;
+                out.extend_from_slice(name.units());
+            }
+        }
+        Ok(Some(Str::from_vec(out)))
     }
     fn boost_hash(&self) -> Option<i32> {
         Some(self.record.hash)

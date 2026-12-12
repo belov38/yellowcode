@@ -163,6 +163,19 @@ pub(super) fn register(reg: &mut Registry) {
     );
     add(
         reg,
+        "ПолучитьСкоростьКлиентскогоСоединения",
+        Arc::new(|_ex, _args| {
+            bsl_stdlib::api::system_enum_value("ClientConnectionSpeed", "Normal").ok_or_else(|| {
+                HostError::text(
+                    "Нет значения СкоростьКлиентскогоСоединения.Обычная",
+                    "No value ClientConnectionSpeed.Normal",
+                )
+                .into()
+            })
+        }),
+    );
+    add(
+        reg,
         "КаталогПрограммы",
         Arc::new(|_ex, _args| Ok(Value::String("".into()))),
     );
@@ -299,10 +312,23 @@ fn platform_type_of(os: &str, arch: &str) -> &'static str {
 }
 
 pub(super) fn system_info(ex: &mut Execution, name: &str) -> Option<Value> {
+    let machine = host_data(ex)
+        .map(|d| d.bridge.borrow().ui.answers.profile.machine.clone())
+        .unwrap_or_default();
     match name {
-        "PlatformType" => bsl_stdlib::api::system_enum_value("ТипПлатформы", platform_type()),
+        "PlatformType" => bsl_stdlib::api::system_enum_value(
+            "ТипПлатформы",
+            machine.platform_type.as_deref().unwrap_or(platform_type()),
+        ),
         "ClientID" => host_data(ex).map(|d| bsl_stdlib::values::new_uuid(d.client_id)),
-        "RAM" => Some(Value::Number(bsl_prim::Number::from(0))),
+        "RAM" => Some(Value::Number(bsl_prim::Number::from_i64(
+            machine
+                .ram_mb
+                .map_or(0, |mb| i64::try_from(mb).unwrap_or(i64::MAX)),
+        ))),
+        "OSVersion" => machine.os_version.map(|v| Value::from(v.as_str())),
+        "Processor" => machine.processor.map(|v| Value::from(v.as_str())),
+        "UserAgentInformation" => Some(Value::from("")),
         _ => None,
     }
 }

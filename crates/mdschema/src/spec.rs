@@ -35,6 +35,7 @@ pub enum Codec {
     StdAttrs,
     Purposes,
     CaContent,
+    Headers,
     #[serde(other)]
     #[default]
     Unknown,

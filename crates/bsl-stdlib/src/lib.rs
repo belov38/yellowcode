@@ -33,6 +33,7 @@ pub mod values;
 mod xdto;
 mod xml;
 mod ziparc;
+mod zipwrite;
 
 pub use binary::{binary_buffer_bytes, new_binary_buffer, stream_bytes};
 pub use collections::{
@@ -92,6 +93,7 @@ pub fn register(reg: &mut Registry) {
     xml::register(reg);
     xdto::register(reg);
     ziparc::register(reg);
+    zipwrite::register(reg);
     http_request::register(reg);
     values::placeholder::register(reg);
 }

@@ -437,6 +437,22 @@ impl SessionParams {
         }
     }
 
+    fn refuse_fixed_separator(&self, i: usize) -> CallResult<()> {
+        let name = self.name_of(i);
+        if self.app.options().separator_params_fixed
+            && crate::separation_mode::drives_separator(&self.app, &name)
+        {
+            return Err(HostError::not_implemented(
+                "ПараметрыСеанса",
+                &format!(
+                    "{name}: смена параметра разделителя при журнале регистрации с разделением данных"
+                ),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     fn write(&self, ex: &mut Execution, i: usize, v: Value) -> CallResult<()> {
         let ok = self
             .app
@@ -448,6 +464,7 @@ impl SessionParams {
             return Err(type_mismatch().into());
         }
         self.check_set(ex, i)?;
+        self.refuse_fixed_separator(i)?;
         crate::separation_mode::guard_session_param(&self.app, ex, &self.name_of(i))?;
         let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
         if let Some(s) = c.params.get_mut(i) {
@@ -499,6 +516,7 @@ impl SessionParams {
         }
         for &i in &indexes {
             self.check_set(ex, i)?;
+            self.refuse_fixed_separator(i)?;
         }
         let c = call_ctx(ex).ok_or_else(|| internal("session parameters outside of a call"))?;
         for i in indexes {

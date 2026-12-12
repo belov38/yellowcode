@@ -67,6 +67,7 @@ impl Tables {
 
 pub(crate) struct Wire<'a> {
     pub values: &'a dyn Fn(u32, u32) -> Option<(&'static str, String)>,
+    pub objects: &'a dyn Fn(usize) -> Option<String>,
 }
 
 pub fn write(sheet: &Sheet, shown: Shown) -> String {
@@ -75,6 +76,35 @@ pub fn write(sheet: &Sheet, shown: Shown) -> String {
 
 fn wire_tables(sheet: &Sheet) -> Tables {
     let mut t = Tables::default();
+    if sheet.composed {
+        if let Some(f) = &sheet.default_format {
+            t.format(f);
+        }
+        for row in sheet.rows.values() {
+            if let Some(f) = &row.fmt {
+                t.format(f);
+            }
+            for cell in row.cells.values() {
+                if let Some(f) = &cell.fmt {
+                    t.format(f);
+                }
+            }
+        }
+        let width_only = |f: &Format| f.items.iter().all(|(n, _)| n == "width");
+        for pass in [false, true] {
+            for set in &sheet.columns {
+                for f in set.default.iter().chain(set.items.values()) {
+                    if width_only(f) == pass {
+                        t.format(f);
+                    }
+                }
+            }
+        }
+        for d in &sheet.drawing_places {
+            t.format(&d.fmt);
+        }
+        return t;
+    }
     for set in &sheet.columns {
         if let Some(f) = &set.default {
             t.format(f);
@@ -172,6 +202,41 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
                 continue;
             }
         }
+        if sheet.composed && row.cells.is_empty() {
+            let same = |a: &crate::model::Row, b: &crate::model::Row| {
+                b.cells.is_empty()
+                    && a.columns_id == b.columns_id
+                    && match (&a.fmt, &b.fmt) {
+                        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            };
+            let mut to = *r;
+            if row.fmt.is_some() {
+                while let Some((n, next)) = rows.get(k)
+                    && **n == to + 1
+                    && same(row, next)
+                {
+                    to += 1;
+                    k += 1;
+                }
+            }
+            let _ = write!(body, "<rowsItem><index>{r}</index>");
+            if to > *r {
+                let _ = write!(body, "<indexTo>{to}</indexTo>");
+            }
+            body.push_str("<row>");
+            if let Some(id) = &row.columns_id {
+                let _ = write!(body, "<columnsID>{}</columnsID>", esc(id));
+            }
+            if let Some(f) = &row.fmt {
+                let n = t.format(f);
+                let _ = write!(body, "<formatIndex>{n}</formatIndex><empty>true</empty>");
+            }
+            body.push_str("</row></rowsItem>");
+            continue;
+        }
         let _ = write!(body, "<rowsItem><index>{r}</index><row>");
         if let Some(id) = &row.columns_id {
             let _ = write!(body, "<columnsID>{}</columnsID>", esc(id));
@@ -248,6 +313,9 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
                 }
                 body.push_str("</tfl>");
             }
+            if let Some(n) = cell.details_id {
+                let _ = write!(body, "<r>{n}</r>");
+            }
             if let Some(p) = &cell.parameter {
                 let _ = write!(body, "<parameter>{}</parameter>", esc(p));
             }
@@ -274,6 +342,33 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         }
     };
     others("drawing", &mut body);
+    if sheet.composed
+        && let Some(w) = wire
+    {
+        for (i, d) in sheet.drawing_places.iter().enumerate() {
+            let Some(object) = (w.objects)(i) else {
+                continue;
+            };
+            let n = t.format(&d.fmt);
+            let _ = write!(
+                body,
+                "<drawing><drawingType>Chart</drawingType><id>{}</id><formatIndex>{n}</formatIndex>\
+<beginRow>{}</beginRow><beginRowOffset>{}</beginRowOffset><endRow>{}</endRow><endRowOffset>{}</endRowOffset>\
+<beginColumn>{}</beginColumn><beginColumnOffset>{}</beginColumnOffset><endColumn>{}</endColumn><endColumnOffset>{}</endColumnOffset>\
+<autoSize>false</autoSize><pictureSize>Stretch</pictureSize><zOrder>{}</zOrder>{object}</drawing>",
+                i + 1,
+                d.begin_row,
+                d.begin_row_offset,
+                d.end_row,
+                d.end_row_offset,
+                d.begin_col,
+                d.begin_col_offset,
+                d.end_col,
+                d.end_col_offset,
+                i + 1
+            );
+        }
+    }
     if sheet.template_mode && wire.is_none() {
         body.push_str("<templateMode>true</templateMode>");
     }
@@ -282,10 +377,18 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         let _ = write!(body, "<defaultFormatIndex>{n}</defaultFormatIndex>");
     }
     let _ = write!(body, "<height>{}</height>", sheet.height);
-    if call && !sheet.other.iter().any(|(n, _)| n == "vgRows") {
+    if sheet.composed && sheet.whole {
+        others("vgLevels", &mut body);
+        let _ = write!(body, "<vgRows>{}</vgRows>", sheet.height);
+        others("vg", &mut body);
+    } else if call && !sheet.other.iter().any(|(n, _)| n == "vgRows") {
         let _ = write!(body, "<vgRows>{}</vgRows>", sheet.height);
     } else {
         others("vgRows", &mut body);
+    }
+    if !(sheet.composed && sheet.whole) {
+        others("vgLevels", &mut body);
+        others("vg", &mut body);
     }
     for m in &sheet.merges {
         let at = |v: Option<u32>| v.map_or(-1, i64::from);
@@ -323,7 +426,7 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         body.push_str("</area></namedItem>");
     }
     others("namedItem", &mut body);
-    if call {
+    if call || sheet.composed {
         if sheet.other.iter().any(|(n, _)| n == "viewSettings") {
             others("viewSettings", &mut body);
         } else if let Some(v) = view {
@@ -340,8 +443,10 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         t.write_format(&mut body, f);
     }
     for (n, raw) in &sheet.other {
-        if !matches!(n.as_str(), "drawing" | "vgRows" | "namedItem")
-            && !(call && n == "viewSettings")
+        if !matches!(
+            n.as_str(),
+            "drawing" | "vgRows" | "vgLevels" | "vg" | "namedItem"
+        ) && !((call || sheet.composed) && n == "viewSettings")
         {
             body.push_str(raw);
         }

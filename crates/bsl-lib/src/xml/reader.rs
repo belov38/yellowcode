@@ -73,6 +73,7 @@ pub struct XmlReader {
     pending_end: bool,
     seen_root: bool,
     seen_doctype: bool,
+    external_subset: bool,
     seen_content: bool,
     done: bool,
     failed: Option<XmlError>,
@@ -121,6 +122,7 @@ impl XmlReader {
             pending_end: false,
             seen_root: false,
             seen_doctype: false,
+            external_subset: false,
             seen_content: false,
             done: false,
             failed: None,
@@ -200,6 +202,17 @@ impl XmlReader {
             .get(prefix)
             .and_then(|v| v.last())
             .map(String::as_str)
+    }
+
+    pub fn at_character_data(&self) -> bool {
+        if self.failed.is_some() || self.done || self.pending_end || self.stack.is_empty() {
+            return false;
+        }
+        match self.peek() {
+            None => false,
+            Some('<') => self.starts_with("<![CDATA["),
+            Some(_) => true,
+        }
     }
 
     fn bind(&mut self, prefix: &str, uri: &str) {
@@ -448,6 +461,9 @@ impl XmlReader {
             "amp" => '&',
             "apos" => '\'',
             "quot" => '"',
+            _ if self.external_subset => {
+                return self.ns_err(format!("Entity '{name}' not defined"));
+            }
             _ => return self.err(format!("Entity '{name}' not defined")),
         };
         out.push(c);
@@ -579,6 +595,10 @@ impl XmlReader {
                 (None, '>') if depth == 0 => {
                     self.bump();
                     self.seen_content = true;
+                    let head = s.split('[').next().unwrap_or_default();
+                    self.external_subset = head
+                        .split_whitespace()
+                        .any(|w| matches!(w, "SYSTEM" | "PUBLIC"));
                     return Ok(XmlEvent::Doctype(s.trim().to_string()));
                 }
                 _ => {}

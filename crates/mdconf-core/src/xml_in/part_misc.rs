@@ -70,6 +70,86 @@ pub(super) fn aggregates(object: &crate::MdObject, root: N<'_, '_>) -> Option<Ve
     Some(out)
 }
 
+pub(super) fn additional_indexes(
+    object: &crate::MdObject,
+    root: N<'_, '_>,
+    path: &Path,
+) -> Result<Vec<AdditionalIndex>> {
+    use md_xmlout::codec::parts::additional_indexes::{
+        is_index_field, standard_field_code, table_fields, table_name,
+    };
+    if root.local() != "AdditionalIndexes"
+        || root.ns() != Some("http://v8.1c.ru/8.3/xcf/extrnprops")
+    {
+        return Err(err(path, "wrong additional indexes root"));
+    }
+    let mut tables = vec![object.id];
+    tables.extend(
+        object
+            .children
+            .iter()
+            .filter(|c| c.tag == md_model::ChildTag::TabularSection)
+            .map(|c| c.id),
+    );
+    let mut out = Vec::new();
+    for ix in root.children() {
+        if ix.local() != "AdditionalIndex" {
+            return Err(err(path, "wrong additional index record"));
+        }
+        let tags: Vec<&str> = ix.children().map(|c| c.local()).collect();
+        if tags != ["Name", "Table", "IndexedFields", "AdditionalFields"] {
+            return Err(err(path, "wrong additional index fields"));
+        }
+        let id = attr(ix, None, "id")
+            .and_then(brace::Guid::parse)
+            .ok_or_else(|| err(path, "invalid additional index id"))?;
+        let table_text = text(ix, "Table");
+        let table = tables
+            .iter()
+            .copied()
+            .find(|t| table_name(object, *t).as_deref() == Some(table_text))
+            .ok_or_else(|| err(path, "unknown additional index table"))?;
+        let own = table == object.id;
+        let columns = table_fields(object, table).unwrap_or_default();
+        let list = |tag: &str| -> Result<Vec<IndexField>> {
+            let mut fields = Vec::new();
+            for f in ix
+                .children()
+                .filter(|c| c.local() == tag)
+                .flat_map(|c| c.children())
+            {
+                if f.local() != "Field" || f.attrs().next().is_some() {
+                    return Err(err(path, "wrong additional index field"));
+                }
+                let name = f.text().unwrap_or_default();
+                let field = match columns
+                    .iter()
+                    .find(|c| c.name == name && is_index_field(c.tag))
+                {
+                    Some(c) => IndexField::Field(c.id),
+                    None => IndexField::Standard(
+                        standard_field_code(object.kind, own, name)
+                            .ok_or_else(|| err(path, "unknown additional index field"))?,
+                    ),
+                };
+                fields.push(field);
+            }
+            Ok(fields)
+        };
+        out.push(AdditionalIndex {
+            id,
+            name: text(ix, "Name").to_owned(),
+            table,
+            indexed: list("IndexedFields")?,
+            additional: list("AdditionalFields")?,
+        });
+    }
+    if out.is_empty() {
+        return Err(err(path, "empty additional indexes"));
+    }
+    Ok(out)
+}
+
 pub(super) fn schedule(n: N<'_, '_>, path: &Path) -> Result<Schedule> {
     if n.local() != "JobSchedule" || n.ns() != Some("http://v8.1c.ru/8.3/xcf/extrnprops") {
         return Err(err(path, "wrong schedule root"));

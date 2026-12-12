@@ -38,7 +38,7 @@ impl Default for WriteOptions {
             double_quotes: true,
             escape: Escape::None,
             escape_angle: false,
-            escape_line_separators: false,
+            escape_line_separators: true,
             escape_ampersand: false,
             escape_single_quotes: false,
             escape_slash: false,
@@ -260,12 +260,12 @@ impl Writer {
                             self.uescape(lo);
                         }
                     }
-                    _ => self.out.push(u16::from(b'?')),
+                    _ => self.lone_surrogate(u),
                 }
                 continue;
             }
             if (0xDC00..0xE000).contains(&u) {
-                self.out.push(u16::from(b'?'));
+                self.lone_surrogate(u);
                 continue;
             }
             self.unit(u);
@@ -290,13 +290,20 @@ impl Writer {
         if let Some(e) = esc {
             self.push_str(e);
         } else if u < 0x20
-            || u == 0x2028
-            || u == 0x2029
+            || ((u == 0x2028 || u == 0x2029) && o.escape_line_separators)
             || (u > 0x7F && o.escape == Escape::NonAscii)
         {
             self.uescape(u);
         } else {
             self.out.push(u);
+        }
+    }
+
+    fn lone_surrogate(&mut self, u: u16) {
+        if self.o.escape == Escape::NonAscii {
+            self.uescape(u);
+        } else {
+            self.out.push(u16::from(b'?'));
         }
     }
 

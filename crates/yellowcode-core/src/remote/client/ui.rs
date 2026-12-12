@@ -40,6 +40,31 @@ pub struct ClientProfile {
     pub file_extension: bool,
     pub crypto_extension: bool,
     pub crypto_provider: bool,
+    pub machine: ClientMachine,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientMachine {
+    pub platform_type: Option<String>,
+    pub os_version: Option<String>,
+    pub processor: Option<String>,
+    pub ram_mb: Option<u64>,
+}
+
+impl ClientMachine {
+    pub fn from_json(text: &str) -> Result<ClientMachine, String> {
+        let m: ClientMachine =
+            serde_json::from_str(text).map_err(|e| format!("the client machine profile: {e}"))?;
+        if let Some(t) = &m.platform_type
+            && bsl_stdlib::api::system_enum_value("PlatformType", t).is_none()
+        {
+            return Err(format!(
+                "the client machine profile: {t} is not a value of ТипПлатформы"
+            ));
+        }
+        Ok(m)
+    }
 }
 
 impl Default for ClientProfile {
@@ -49,6 +74,7 @@ impl Default for ClientProfile {
             file_extension: true,
             crypto_extension: true,
             crypto_provider: false,
+            machine: ClientMachine::default(),
         }
     }
 }

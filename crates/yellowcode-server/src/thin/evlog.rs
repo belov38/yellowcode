@@ -14,15 +14,20 @@ pub(super) struct Plan {
     pub write: bool,
     pub level: u32,
     pub guid: Option<evlog::Uuid16>,
+    pub period: evlog::Period,
 }
 
 pub(super) fn plan(settings: Option<&LogSettings>) -> Result<Plan, String> {
-    let (level, period) = settings.map_or((0, 5), |s| (s.level, s.period));
-    if period != 5 {
-        return Err(format!(
-            "the event log of the base is split by the period of code {period} (only a day is served)"
-        ));
-    }
+    let level = settings.map_or(0, |s| s.level);
+    let period = match settings {
+        None => evlog::Period::Day,
+        Some(s) => s.split().ok_or_else(|| {
+            format!(
+                "the event log of the base is split by the period of code {} (a day, an hour or none is served)",
+                s.period
+            )
+        })?,
+    };
     let write = match level {
         0 => true,
         100 => false,
@@ -36,6 +41,7 @@ pub(super) fn plan(settings: Option<&LogSettings>) -> Result<Plan, String> {
         write,
         level,
         guid: settings.map(|s| s.id),
+        period,
     })
 }
 
@@ -54,7 +60,7 @@ pub(super) fn open_sink(base: &FileBase) -> Result<(Arc<dyn EventSink>, u32), St
     let writer = evlog::Writer::open(
         &base.dir().join(LOG_DIR),
         evlog::WriterOptions {
-            period: evlog::Period::Day,
+            period: plan.period,
             guid: plan.guid,
         },
     )
@@ -224,5 +230,75 @@ pub(super) fn write_log_event(
     match process.log_client_event(context, handle, &e.event, evlog::Level::Error, &e.comment) {
         Ok(()) => empty(200),
         Err(err) => exception(err.status(), &err.to_string()),
+    }
+}
+
+pub(crate) struct SeparatingSink {
+    inner: Arc<dyn EventSink>,
+    pairs: std::sync::OnceLock<Vec<evlog::SeparatorValue>>,
+    startup: std::sync::Mutex<std::collections::HashSet<u32>>,
+}
+
+impl SeparatingSink {
+    pub(crate) fn new(inner: Arc<dyn EventSink>) -> SeparatingSink {
+        SeparatingSink {
+            inner,
+            pairs: std::sync::OnceLock::new(),
+            startup: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    pub(crate) fn set_separators(&self, separators: &[appobj::LogSeparator]) {
+        let pairs = separators
+            .iter()
+            .map(|s| evlog::SeparatorValue {
+                separator: evlog::SeparatorRef {
+                    uuid: s.uuid,
+                    name: s.name.clone(),
+                },
+                value: evlog::data::number("0"),
+            })
+            .collect();
+        let _ = self.pairs.set(pairs);
+    }
+
+    pub(crate) fn startup_session(&self, number: u32) {
+        self.startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(number);
+    }
+
+    fn mark(&self, mut e: evlog::Event) -> evlog::Event {
+        let startup = self
+            .startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&e.session);
+        if !startup
+            && e.event != "_$Session$_.AuthenticationError"
+            && let Some(pairs) = self.pairs.get()
+        {
+            e.separators = pairs.clone();
+        }
+        e
+    }
+}
+
+impl EventSink for SeparatingSink {
+    fn write(&self, e: evlog::Event) {
+        self.inner.write(self.mark(e));
+    }
+    fn begin_txn(&self, token: TxnToken, e: evlog::Event) {
+        self.inner.begin_txn(token, self.mark(e));
+    }
+    fn end_txn(&self, token: TxnToken, status: TxStatus, e: evlog::Event) {
+        self.inner.end_txn(token, status, self.mark(e));
+    }
+    fn events(&self) -> Option<Vec<evlog::Event>> {
+        self.inner.events()
+    }
+    fn enabled(&self) -> bool {
+        self.inner.enabled()
     }
 }

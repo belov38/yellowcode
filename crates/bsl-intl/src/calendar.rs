@@ -74,10 +74,7 @@ pub fn add_months(d: BslDate, months: &Number) -> BslDate {
     let n = months.trunc_to_i64_saturating();
     let p = d.parts();
     let idx = i64::from(p.year) * 12 + i64::from(p.month) - 1;
-    let target = idx.saturating_add(n);
-    if target < 12 {
-        return d;
-    }
+    let target = idx.saturating_add(n).max(12);
     if target >= 10_000 * 12 {
         return BslDate::EMPTY;
     }

@@ -5,6 +5,7 @@ use brace::{Guid, Node};
 use memory_budget::profile::{Phase, phase};
 use std::sync::Arc;
 
+pub(crate) mod additional_indexes;
 mod cmdi;
 pub(crate) mod configdump;
 mod configuration;
@@ -16,12 +17,13 @@ mod pictures;
 mod predefined;
 pub(crate) mod rights;
 
+pub(crate) use additional_indexes::parse_additional_indexes;
 pub(crate) use md_model::parts::MiscSource;
 pub use md_model::parts::{
-    AccountData, AccountType, Aggregate, AggregatePeriodicity, AggregateUse, CalcTypeData,
-    CommandInterface, ConfigDumpInfo, ConfigParts, ContentItem, ExtDimensionType, Help,
-    ObjectParts, ObjectRights, Picture, Predefined, PredefinedCode, PredefinedItem, RawPart,
-    Restriction, Right, RightTarget, RightValue, Rights, Schedule, Style,
+    AccountData, AccountType, AdditionalIndex, Aggregate, AggregatePeriodicity, AggregateUse,
+    CalcTypeData, CommandInterface, ConfigDumpInfo, ConfigParts, ContentItem, ExtDimensionType,
+    Help, IndexField, ObjectParts, ObjectRights, Picture, Predefined, PredefinedCode,
+    PredefinedItem, RawPart, Restriction, Right, RightTarget, RightValue, Rights, Schedule, Style,
 };
 use md_xmlout::codec::parts::{R, count, int, uint};
 pub(crate) use misc::{parse_aggregates, parse_content};

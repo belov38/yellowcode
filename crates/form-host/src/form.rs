@@ -41,6 +41,7 @@ struct WriteSpec {
     main: String,
     events: Vec<(String, String)>,
     options: Vec<String>,
+    record_checks: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -145,12 +146,22 @@ impl ServerFormObject {
         main: &str,
         events: Vec<(String, String)>,
         options: Vec<String>,
+        record_checks: Vec<(String, String)>,
     ) {
         *self.write_spec.borrow_mut() = Some(WriteSpec {
             main: main.to_string(),
             events,
             options,
+            record_checks,
         });
+    }
+
+    pub(crate) fn record_checks(&self) -> Vec<(String, String)> {
+        self.write_spec
+            .borrow()
+            .as_ref()
+            .map(|s| s.record_checks.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn object_options(&self) -> Vec<String> {

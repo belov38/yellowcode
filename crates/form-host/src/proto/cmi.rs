@@ -232,27 +232,13 @@ pub fn command_body(cfg: &Configuration, id: &str) -> Result<String, String> {
             .ok_or_else(|| format!("the command {id} has no command module"));
     }
     let (kind, object) = navigation(cfg, id)?;
-    let (text, tooltip, types) = match kind {
-        Navigation::Owned => (
-            presentation(object, "ListPresentation")?,
-            presentation(object, "Explanation")?,
-            owners(object)?,
-        ),
-        Navigation::Register => (
-            presentation(object, "ListPresentation")?,
-            presentation(object, "Explanation")?,
-            master_dimensions(object)?,
-        ),
-        Navigation::ByRecorder => (
-            presentation(object, "ListPresentation")?,
-            presentation(object, "Explanation")?,
-            recorder_types(cfg, object)?,
-        ),
-        Navigation::Criterion => (
-            presentation(object, "ListPresentation")?,
-            presentation(object, "Explanation")?,
-            criterion_types(object)?,
-        ),
+    let text = presentation(object, "ListPresentation").unwrap_or_else(|_| object_synonym(object));
+    let tooltip = presentation(object, "Explanation").unwrap_or_else(|_| text.clone());
+    let types = match kind {
+        Navigation::Owned => owners(object)?,
+        Navigation::Register => master_dimensions(object)?,
+        Navigation::ByRecorder => recorder_types(cfg, object)?,
+        Navigation::Criterion => criterion_types(object)?,
     };
     let mut out = String::from(PROLOG);
     out.push_str(&format!(
@@ -450,6 +436,14 @@ fn criterion_types(o: &MdObject) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn object_synonym(o: &MdObject) -> String {
+    o.synonym
+        .0
+        .iter()
+        .find(|(l, t)| l == "ru" && !t.is_empty())
+        .map_or_else(|| o.name.clone(), |(_, t)| t.clone())
+}
+
 fn presentation(o: &MdObject, name: &str) -> Result<String, String> {
     let text = match o.prop(name) {
         Some(Value::LStr(l)) => {
@@ -579,7 +573,7 @@ defGroupCat=\"navigator\"><cmi:formId>urn:form:md:4:{uuid}</cmi:formId><cmi:list
 pub fn create_handler_body(
     cfg: &Configuration,
     id: &str,
-    section: (&str, &str),
+    section: Option<(&str, &str)>,
 ) -> Option<Result<String, String>> {
     let uuid = id.strip_prefix("1:")?.to_lowercase();
     let o = cfg.objects.iter().find(|o| o.id.to_string() == uuid)?;
@@ -595,21 +589,30 @@ pub fn create_handler_body(
             o.name
         )));
     }
-    let (point, shown) = section;
+    if section.is_none() && o.kind != MdKind::Catalog {
+        return Some(Err(format!(
+            "the command Создать of {ru}.{} out of a section (not observed)",
+            o.name
+        )));
+    }
     let mut out = String::from(PROLOG);
     out.push_str(&format!(
         "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:cmi=\"{NS_CMI}\" xmlns:v8=\"{NS_V8}\" \
 xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" standard=\"true\" \
 defGroupCat=\"panel\"><cmi:formId>urn:form:md:{md}:{uuid}</cmi:formId><cmi:listFilter>false</cmi:listFilter>\
 <cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
-<cmi:createGroupCommand>false</cmi:createGroupCommand><cmi:url>e1cib/navigationpoint/"
+<cmi:createGroupCommand>false</cmi:createGroupCommand>"
     ));
-    escape(point, &mut out);
-    out.push_str("</cmi:url><cmi:presentation>");
-    escape(shown, &mut out);
-    out.push_str("</cmi:presentation><cmi:shortPresentation>");
-    escape(shown, &mut out);
-    out.push_str("</cmi:shortPresentation></response>");
+    if let Some((point, shown)) = section {
+        out.push_str("<cmi:url>e1cib/navigationpoint/");
+        escape(point, &mut out);
+        out.push_str("</cmi:url><cmi:presentation>");
+        escape(shown, &mut out);
+        out.push_str("</cmi:presentation><cmi:shortPresentation>");
+        escape(shown, &mut out);
+        out.push_str("</cmi:shortPresentation>");
+    }
+    out.push_str("</response>");
     Some(Ok(out))
 }
 
@@ -640,12 +643,6 @@ pub fn open_handler_body(
             Some(Value::Text(t)) => !t.is_empty(),
             _ => false,
         };
-    let Some((point, shown)) = section else {
-        return Some(Err(format!(
-            "the command Открыть of {word}.{} out of a section (not observed)",
-            o.name
-        )));
-    };
     if own || matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
         return Some(Err(format!(
             "the command Открыть of {word}.{} with a form of its own or without its standard commands (not observed)",
@@ -658,8 +655,13 @@ pub fn open_handler_body(
 xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" theme=\"false\" subTheme=\"false\" standard=\"true\" \
 defGroupCat=\"panel\"><cmi:formId>urn:form:md:{md}:{uuid}</cmi:formId><cmi:listFilter>false</cmi:listFilter>\
 <cmi:usageMode>Single</cmi:usageMode><cmi:modifiesData>false</cmi:modifiesData>\
-<cmi:createGroupCommand>false</cmi:createGroupCommand><cmi:url>e1cib/navigationpoint/"
+<cmi:createGroupCommand>false</cmi:createGroupCommand>"
     ));
+    let Some((point, shown)) = section else {
+        out.push_str("</response>");
+        return Some(Ok(out));
+    };
+    out.push_str("<cmi:url>e1cib/navigationpoint/");
     escape(point, &mut out);
     out.push_str("</cmi:url><cmi:presentation>");
     escape(shown, &mut out);

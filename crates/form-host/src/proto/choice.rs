@@ -46,7 +46,7 @@ pub(crate) fn search(
         ));
     }
     let pick = match child("items").map(text_of).as_deref() {
-        None => Pick::FoldersAndItems,
+        None | Some("FoldersAndItems") => Pick::FoldersAndItems,
         Some("Folders") => Pick::Folders,
         Some(other) => return Err(unobserved(format!("querySearchResult items {other}"))),
     };

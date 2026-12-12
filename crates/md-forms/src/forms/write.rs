@@ -9,7 +9,6 @@ use super::decode::{DecodedForm, Item, Rec, decode_form, in_kind, item_tag, nest
 use super::fe::{E, from_json, ser};
 use super::py::{Py, Raised, py_str};
 use super::shared::Shared;
-use mdschema::forms::FormCompat;
 
 pub(crate) const ABSENT: &str = "\u{0}";
 
@@ -256,6 +255,7 @@ pub(crate) const CUSTOM: &[(&str, &str, &str, Custom)] = {
         ("CommandBar", "CommandSource", "c_cmd_source", a::c_cmd_source),
         ("Popup", "CommandSource", "c_cmd_source", a::c_cmd_source),
         ("Button", "CommandName", "c_command_name", a::c_command_name),
+        ("Button", "ButtonImportance", "c_button_importance", a::c_button_importance),
         ("*", "CommandSet", "c_cmdset", a::c_cmdset),
         ("*", "Picture", "c_picture", b::c_picture),
         ("*", "HeaderPicture", "c_picture", b::c_picture),
@@ -781,9 +781,10 @@ pub(crate) fn form_to_xml_from_source(
         return None;
     }
     let src = Src::Form(&df);
-    let mut lines = vec![match shared.compat() {
-        FormCompat::V8_3_12 => HEAD.replacen(DCSSCH, "", 1),
-        FormCompat::Base | FormCompat::V8_5_1 => HEAD.to_string(),
+    let mut lines = vec![if shared.dcssch() {
+        HEAD.to_string()
+    } else {
+        HEAD.replacen(DCSSCH, "", 1)
     }];
     for el in shared
         .order_for("Form", fc_external_owner(fc.info.owner))

@@ -168,13 +168,18 @@ pub(crate) struct JsonWriter {
 }
 
 struct FileTarget {
-    path: String,
+    dest: Dest,
     enc: Encoding,
     bom: bool,
 }
 
+enum Dest {
+    File(String),
+    Stream(crate::binary::SharedStream),
+}
+
 fn no_target() -> HostError {
-    HostError::key(msg::NO_TARGET)
+    crate::bind::with_other(HostError::key(msg::NO_TARGET), false)
 }
 
 pub(crate) fn json_writer<'a>(_ex: &mut Execution, v: &'a Value) -> CallResult<RefMut<'a, Writer>> {
@@ -226,24 +231,78 @@ fn writer_of(w: &JsonWriter) -> CallResult<RefMut<'_, Writer>> {
 impl JsonWriter {
     fn set_target(&self, ex: &mut Execution, a: Option<&Arg>) -> CallResult<()> {
         let sv = Self::settings_value(ex, a)?;
-        *self.file.borrow_mut() = None;
+        self.flush_target(ex)?;
         self.apply_settings(sv)
     }
 
-    fn open_file(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
-        let path = arg_str(ex, args.first())?.to_string_lossy();
+    fn flush_target(&self, ex: &mut Execution) -> CallResult<()> {
+        let Some(t) = self.file.borrow_mut().take() else {
+            return Ok(());
+        };
+        let Some(w) = self.w.try_borrow_mut().map_err(|_| no_target())?.take() else {
+            return Ok(());
+        };
+        let text = w.finish().map_err(lib_error)?;
+        let n = (text.len() as u64).saturating_mul(4);
+        ex.charge(n / 64)?;
+        ex.reserve(n)?;
+        let bytes = codec::string_to_bytes(&text, t.enc, t.bom);
+        match t.dest {
+            Dest::File(path) => {
+                let f = fs(ex, &path)?;
+                f.get().write(&path, &bytes, false).map_err(fs_error)?;
+            }
+            Dest::Stream(st) => crate::binary::write_stream(ex, &st, &bytes)?,
+        }
+        Ok(())
+    }
+
+    fn encoding_args(
+        ex: &mut Execution,
+        args: &[Arg],
+        stream: bool,
+    ) -> CallResult<(Encoding, bool)> {
         let ev = arg_value(ex, args.get(1))?;
         let (enc, default_bom) = encoding_from_value(ex, &ev, 2)?;
+        let default_bom = default_bom && !stream && !matches!(ev, Value::Undefined);
         let bom = if matches!(arg_value(ex, args.get(2))?, Value::Undefined) {
             default_bom
         } else {
             arg_bool(ex, args.get(2))?
         };
+        Ok((enc, bom))
+    }
+
+    fn open_stream(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        let first = arg_value(ex, args.first())?;
+        let Some(stream) = crate::binary::stream_of(&first) else {
+            return Err(type_mismatch(1).into());
+        };
+        let (enc, bom) = Self::encoding_args(ex, args, true)?;
         let sv = Self::settings_value(ex, args.get(3))?;
+        self.flush_target(ex)?;
+        self.apply_settings(sv)?;
+        *self.file.borrow_mut() = Some(FileTarget {
+            dest: Dest::Stream(stream),
+            enc,
+            bom,
+        });
+        Ok(())
+    }
+
+    fn open_file(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<()> {
+        let path = arg_str(ex, args.first())?.to_string_lossy();
+        let (enc, bom) = Self::encoding_args(ex, args, false)?;
+        let sv = Self::settings_value(ex, args.get(3))?;
+        self.flush_target(ex)?;
         let f = fs(ex, &path)?;
         f.get().write(&path, &[], false).map_err(fs_error)?;
         self.apply_settings(sv)?;
-        *self.file.borrow_mut() = Some(FileTarget { path, enc, bom });
+        *self.file.borrow_mut() = Some(FileTarget {
+            dest: Dest::File(path),
+            enc,
+            bom,
+        });
         Ok(())
     }
 
@@ -337,7 +396,7 @@ impl JsonWriter {
                 self.grow(ex, 4)?;
                 writer_of(self)?.null().map_err(lib_error)?;
             }
-            _ => return Err(HostError::key(msg::UNSUPPORTED).into()),
+            _ => return Err(crate::bind::with_other(type_mismatch(1), true).into()),
         }
         Ok(())
     }
@@ -356,11 +415,11 @@ impl HostObject for JsonWriter {
         let t = types().writer;
         match property_name(t, m) {
             Some("ValidateStructure") => Ok(Value::Bool(self.validate.get())),
-            Some("Settings") => self
+            Some("Settings") => Ok(self
                 .settings
                 .borrow()
                 .clone()
-                .ok_or_else(|| no_target().into()),
+                .unwrap_or_else(|| WriterSettings::new_value(default_options()))),
             _ => Err(not_implemented(t, m).into()),
         }
     }
@@ -426,24 +485,18 @@ impl HostObject for JsonWriter {
             "OpenFile" => {
                 self.open_file(ex, args)?;
             }
+            "OpenStream" => {
+                self.open_stream(ex, args)?;
+            }
             "Close" => {
+                if self.file.borrow().is_some() {
+                    self.flush_target(ex)?;
+                    return Ok(Value::Undefined);
+                }
                 let w = self.w.try_borrow_mut().map_err(|_| no_target())?.take();
-                let target = self.file.borrow_mut().take();
-                return match (w, target) {
-                    (Some(w), Some(t)) => {
-                        let text = w.finish().map_err(lib_error)?;
-                        let n = (text.len() as u64).saturating_mul(4);
-                        ex.charge(n / 64)?;
-                        ex.reserve(n)?;
-                        let bytes = codec::string_to_bytes(&text, t.enc, t.bom);
-                        let f = fs(ex, &t.path)?;
-                        f.get().write(&t.path, &bytes, false).map_err(fs_error)?;
-                        Ok(Value::Undefined)
-                    }
-                    (Some(w), None) => {
-                        Ok(Value::String(Str::from_vec(w.finish().map_err(lib_error)?)))
-                    }
-                    _ => Ok(Value::Undefined),
+                return match w {
+                    Some(w) => Ok(Value::String(Str::from_vec(w.finish().map_err(lib_error)?))),
+                    None => Ok(Value::Undefined),
                 };
             }
             _ => return Err(not_implemented(t, m).into()),

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 pub(super) fn array_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let src = arg_value(ex, args.first())?;
-    if Array::of(&src).is_none() {
+    if Array::of(&src).is_none_or(Array::is_fixed) {
         return Err(type_mismatch(1).into());
     }
     Ok(freeze(ex, &src)?)
@@ -53,13 +53,13 @@ fn freeze(ex: &mut Execution, src: &Value) -> Result<Value, Exception> {
 }
 
 pub(super) fn structure_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
-    let fields = fields_of_args(ex, args, |_| true, true)?;
+    let fields = fields_of_args(ex, args, |s| !s.is_fixed(), true)?;
     Ok(Structure::new_value(fields, true))
 }
 
 pub(super) fn map_ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let src = arg_value(ex, args.first())?;
-    if Map::of(&src).is_none() {
+    if Map::of(&src).is_none_or(Map::is_fixed) {
         return Err(type_mismatch(1).into());
     }
     let map = copy_of_arg(ex, args, |_| true)?;

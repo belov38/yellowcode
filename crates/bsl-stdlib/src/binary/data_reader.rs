@@ -140,7 +140,7 @@ fn char_width(b: &[u8], enc: Encoding) -> usize {
             }
         }
         Encoding::Utf32Le | Encoding::Utf32Be => 4,
-        Encoding::Single(_) => 1,
+        Encoding::Ascii | Encoding::Single(_) => 1,
     };
     w.min(b.len()).max(1)
 }
@@ -247,7 +247,9 @@ impl DataReader {
     }
 
     fn skip_bom(&self, ex: &mut Execution, enc: Encoding) -> CallResult<()> {
-        if !self.bom_pending.replace(false) || matches!(enc, Encoding::Utf8 | Encoding::Single(_)) {
+        if !self.bom_pending.replace(false)
+            || matches!(enc, Encoding::Utf8 | Encoding::Ascii | Encoding::Single(_))
+        {
             return Ok(());
         }
         let bom = codec::bom(enc);
@@ -369,8 +371,9 @@ impl DataReader {
         let n = if is_given(args.first()) {
             strict_count(ex, args.first(), 1, true)?
         } else {
-            u64::MAX
+            0
         };
+        let n = if n == 0 { u64::MAX } else { n };
         let (start, bytes) = self.peek(ex, n.saturating_mul(4))?;
         let (mut at, mut seen) = (0usize, 0u64);
         while seen < n && at < bytes.len() {

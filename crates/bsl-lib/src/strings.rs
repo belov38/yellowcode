@@ -147,24 +147,21 @@ pub fn find(
             Direction::FromStart => 1,
             Direction::FromEnd => len.max(1),
         },
-        Some(p) if p >= 1 && p <= len => p,
-        Some(p) if len == 0 && p >= 1 && occurrence.is_none_or(|o| o >= 1) => {
-            if !sub.is_empty() {
-                return Ok(0);
-            }
-            if p == 1 {
-                return Ok(1);
-            }
-            return Err(param_err(4));
-        }
+        Some(p) if p >= 1 && (p <= len || len == 0) => p,
         Some(_) => return Err(param_err(4)),
     };
     let occ = occurrence.unwrap_or(1);
-    if occ < 1 {
+    if occ == 0 {
         return Err(param_err(5));
     }
+    if occ < 0 {
+        return Ok(0);
+    }
+    if len == 0 {
+        return Ok(i64::from(sub.is_empty()));
+    }
     if sub.is_empty() {
-        return Ok(pos);
+        return Ok(if occ == 1 { 1 } else { pos });
     }
     let pos0 = usize::try_from(pos - 1).unwrap_or(0);
     let m = sub.len();

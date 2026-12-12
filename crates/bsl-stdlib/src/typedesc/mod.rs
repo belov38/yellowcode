@@ -327,14 +327,11 @@ fn type_list(ex: &mut Execution, v: &Value, param: usize) -> CallResult<Vec<Type
             };
             let types = items
                 .into_iter()
-                .map(|v| {
-                    if let Value::Type(t) = v {
-                        Ok(t)
-                    } else {
-                        Err(type_mismatch(param))
-                    }
+                .filter_map(|v| match v {
+                    Value::Type(t) => Some(t),
+                    _ => None,
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect();
             Ok(types)
         }
     }

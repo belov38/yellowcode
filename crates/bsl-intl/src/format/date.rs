@@ -10,6 +10,19 @@ enum Tok {
     Field(char, usize),
 }
 
+fn latin(c: char) -> char {
+    match c {
+        'д' => 'd',
+        'М' => 'M',
+        'г' => 'y',
+        'ч' => 'h',
+        'Ч' => 'H',
+        'м' => 'm',
+        'с' => 's',
+        c => c,
+    }
+}
+
 fn tokenize(p: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut lit = String::new();
@@ -22,12 +35,16 @@ fn tokenize(p: &str) -> Vec<Tok> {
                 }
                 lit.push(q);
             }
-        } else if matches!(c, 'd' | 'M' | 'y' | 'h' | 'H' | 'm' | 's' | 't' | 'к') {
+        } else if matches!(
+            latin(c),
+            'd' | 'M' | 'y' | 'h' | 'H' | 'm' | 's' | 't' | 'к'
+        ) {
             let mut n = 1;
             while it.peek() == Some(&c) {
                 it.next();
                 n += 1;
             }
+            let c = latin(c);
             if c == 't' && n < 2 {
                 lit.push(c);
                 continue;
@@ -95,7 +112,15 @@ fn render_df(pattern: &str, d: BslDate, loc: &Locale) -> String {
 fn render_dlf(code: &str, d: BslDate, loc: &Locale) -> Option<String> {
     let data = loc.data();
     let long = || render_date_pattern(&data.date_patterns[1], d, loc);
-    Some(match code {
+    let code: String = code
+        .chars()
+        .map(|c| match c {
+            'Д' | 'д' | 'd' => 'D',
+            'В' | 'в' | 't' => 'T',
+            c => c,
+        })
+        .collect();
+    Some(match code.as_str() {
         "D" => short_date(d, loc),
         "DD" => long(),
         "T" => medium_time(d, loc),

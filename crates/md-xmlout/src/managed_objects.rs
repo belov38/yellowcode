@@ -105,9 +105,25 @@ pub fn managed_configuration_xml<'a>(
     writer.close("InternalInfo")?;
     props(&mut writer, values)?;
     writer.open("ChildObjects", &[])?;
-    for prop in xdto("ConfigurationChildObjects").unwrap_or(&[]) {
-        let tag = prop
-            .at(0)
+    let xdto_kinds = xdto("ConfigurationChildObjects").unwrap_or(&[]);
+    let observed = static_schema()
+        .table("order.json")
+        .and_then(|table| table.get("order"))
+        .and_then(|order| order.get("ConfigurationChildObjects"))
+        .and_then(StaticValue::as_array)
+        .filter(|order| {
+            order.len() == xdto_kinds.len()
+                && xdto_kinds.iter().all(|prop| {
+                    let kind = prop.at(0).and_then(StaticValue::as_str);
+                    order.iter().any(|o| o.as_str() == kind)
+                })
+        });
+    for i in 0..observed.map_or(xdto_kinds.len(), <[StaticValue]>::len) {
+        let kind = match observed {
+            Some(order) => order.get(i),
+            None => xdto_kinds.get(i).and_then(|prop| prop.at(0)),
+        };
+        let tag = kind
             .and_then(StaticValue::as_str)
             .ok_or(BudgetError::Overflow)?;
         for (_, name) in names.clone().filter(|(kind, _)| *kind == tag) {

@@ -384,12 +384,14 @@ impl Diffs<'_, '_> {
             picture,
             schedule,
             aggregates,
+            additional_indexes,
             exchange_content,
             exchange_content_stream: _,
             style,
             binary_modules,
             ws_definition,
             xdto_package,
+            ordinary_forms,
         } = m;
         let checks = [
             ("parts.rights", *rights != b.rights),
@@ -403,10 +405,15 @@ impl Diffs<'_, '_> {
             ("parts.picture", *picture != b.picture),
             ("parts.schedule", *schedule != b.schedule),
             ("parts.aggregates", *aggregates != b.aggregates),
+            (
+                "parts.additional_indexes",
+                *additional_indexes != b.additional_indexes,
+            ),
             ("parts.style", *style != b.style),
             ("parts.binary_modules", *binary_modules != b.binary_modules),
             ("parts.ws_definition", *ws_definition != b.ws_definition),
             ("parts.xdto_package", *xdto_package != b.xdto_package),
+            ("parts.ordinary_forms", *ordinary_forms != b.ordinary_forms),
         ];
         for (path, differ) in checks {
             if differ {

@@ -151,6 +151,7 @@ impl LogSettings {
         match self.split_period()? {
             SplitPeriod::Day => Some(Period::Day),
             SplitPeriod::Hour => Some(Period::Hour),
+            SplitPeriod::None => Some(Period::None),
             _ => None,
         }
     }

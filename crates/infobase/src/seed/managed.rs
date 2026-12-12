@@ -499,6 +499,7 @@ fn logical_index(p: &mut Cursor<'_>) -> Result<Index> {
         list,
         n4,
         n5,
+        included: Vec::new(),
     })
 }
 fn logical(p: &mut Cursor<'_>) -> Result<Table> {
@@ -558,6 +559,7 @@ fn logical(p: &mut Cursor<'_>) -> Result<Table> {
         tail_s,
         tail_n1,
         tail_n2,
+        named_tail: None,
     })
 }
 fn name(p: &mut Cursor<'_>) -> Result<DbName> {

@@ -214,7 +214,7 @@ fn read_number(fields: &[Node]) -> Option<NumberQualifiers> {
     };
     let digits = read_u32(digits)?;
     let fraction = read_u32(fraction)?;
-    if digits > 32 || fraction > digits {
+    if digits > 64 || fraction > digits {
         return None;
     }
     let sign = match sign.as_atom()? {

@@ -369,6 +369,9 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
         if kind == GenKind::List && (is_uuid(a) || is_value_storage(a)) {
             continue;
         }
+        if kind == GenKind::Object && is_value_storage(a) {
+            continue;
+        }
         out.push(Field {
             name: a.name.clone(),
             path: a.name.clone(),

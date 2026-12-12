@@ -357,7 +357,11 @@ fn state(t: &Table, owner: Option<&str>, base: Option<&Table>, flag2: bool) -> R
             if t.one != base.one {
                 return refuse(format!(": table flag {} instead of {}", t.one, base.one));
             }
-            if t.tail_s != base.tail_s || t.tail_n1 != base.tail_n1 || t.tail_n2 != base.tail_n2 {
+            if t.tail_s != base.tail_s
+                || t.tail_n1 != base.tail_n1
+                || t.tail_n2 != base.tail_n2
+                || t.named_tail != base.named_tail
+            {
                 return refuse(": table tail differs from the main table".into());
             }
         }
@@ -368,7 +372,7 @@ fn state(t: &Table, owner: Option<&str>, base: Option<&Table>, flag2: bool) -> R
             if t.one != 1 {
                 return refuse(format!(": table flag {} instead of 1", t.one));
             }
-            if !t.tail_s.is_empty() || t.tail_n1 != 0 || t.tail_n2 != 0 {
+            if !t.tail_s.is_empty() || t.tail_n1 != 0 || t.tail_n2 != 0 || t.named_tail.is_some() {
                 return refuse(": nonempty table tail".into());
             }
         }

@@ -2,7 +2,7 @@ use super::file::new_file;
 use super::{
     copy_error, delete_error, fs, fs_error, is_held, is_held_under, move_error, same_path,
 };
-use crate::bind::{arg_bool, arg_str, global, is_given};
+use crate::bind::{arg_bool, arg_str, arg_value, global, is_given, type_mismatch};
 use crate::collections::{new_array, reserve_values};
 use bsl_vm::{CallResult, Execution, FsError, FsErrorKind, Registry, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,13 +49,20 @@ pub(super) fn register(reg: &mut Registry) {
         "ПолучитьИмяВременногоФайла",
         "GetTempFileName",
         |ex, a| {
-            let ext = if is_given(a.first()) {
-                arg_str(ex, a.first())?
-                    .to_string_lossy()
-                    .trim_start_matches('.')
-                    .to_owned()
-            } else {
-                "tmp".to_owned()
+            let ext = match a.first().filter(|_| is_given(a.first())) {
+                None => ".tmp".to_owned(),
+                Some(_) => match arg_value(ex, a.first())? {
+                    Value::Undefined => ".tmp".to_owned(),
+                    Value::String(s) => {
+                        let s = s.to_string_lossy();
+                        if s.is_empty() {
+                            String::new()
+                        } else {
+                            format!(".{}", s.strip_prefix('.').unwrap_or(&s))
+                        }
+                    }
+                    _ => return Err(crate::bind::with_other(type_mismatch(1), true).into()),
+                },
             };
             let ext = ext.as_str();
             let f = fs(ex, "")?;
@@ -64,7 +71,7 @@ pub(super) fn register(reg: &mut Registry) {
             let mut previous_key = None;
             loop {
                 let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-                let name = format!("{dir}v8_{:X}_{n:x}.{ext}", session_tag());
+                let name = format!("{dir}v8_{:X}_{n:x}{ext}", session_tag());
                 ex.charge(1)?;
                 if f.get().stat(&name).map_err(fs_error)?.is_none() {
                     return Ok(Value::from(name.as_str()));
@@ -101,7 +108,7 @@ pub(super) fn register(reg: &mut Registry) {
                 .list(&dir, m, false)
                 .map_err(fs_error)?
                 .into_iter()
-                .find(|p| is_held(f.get(), p)),
+                .find(|p| is_held(f.get(), p) || is_held_under(f.get(), p)),
         };
         if let Some(p) = held {
             return Err(delete_error(&p).into());
@@ -134,8 +141,8 @@ pub(super) fn register(reg: &mut Registry) {
         let f = fs(ex, &path)?;
         let (dir, mask) = if !mask.is_empty() {
             (path, mask)
-        } else if let Some(split) = split_mask(&path, &f.get().temp_dir()) {
-            split
+        } else if has_wildcard(&path) {
+            return Ok(new_array(Vec::new()));
         } else if f
             .get()
             .stat(&path)

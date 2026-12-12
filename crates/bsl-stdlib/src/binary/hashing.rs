@@ -103,10 +103,21 @@ impl DataHashing {
                 ex.charge(s.units().len() as u64 * 3 / 64)?;
                 self.h.borrow_mut().update_str(s.units());
             }
-            _ => match binary_data_bytes(&v) {
-                Some(b) => self.feed(ex, b)?,
-                None => return Err(type_mismatch(1).into()),
-            },
+            _ => {
+                if let Some(b) = binary_data_bytes(&v) {
+                    self.feed(ex, b)?;
+                } else if let Some(st) = super::stream::stream_of(&v) {
+                    let max = if crate::bind::is_given(args.get(1)) {
+                        crate::bind::strict_count(ex, args.get(1), 2, true)?
+                    } else {
+                        u64::MAX
+                    };
+                    let bytes = super::stream::read_stream(ex, &st, max)?;
+                    self.h.borrow_mut().update(&bytes);
+                } else {
+                    return Err(type_mismatch(1).into());
+                }
+            }
         }
         Ok(Value::Undefined)
     }

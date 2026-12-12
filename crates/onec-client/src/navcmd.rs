@@ -153,3 +153,94 @@ impl<R: RandomSource> Session<R> {
         read_form(&parse("cmi/handler", &Self::decoded(&resp)?)?)
     }
 }
+
+impl<R: RandomSource> Session<R> {
+    pub fn standard_command_form(&mut self, id: &str) -> Result<Option<CommandForm>, SessionError> {
+        let id = checked_id(id)?;
+        let conf = self.config_version()?;
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "cmi/handlerEx",
+            "GET",
+            &format!("/e1cib/cmi/handlerEx/{id}?sysver={sysver}&confver={conf}&fover={FOVER}"),
+            &h,
+            &[],
+            &[200],
+        )?;
+        let text = parse("cmi/handlerEx", &Self::decoded(&resp)?)?;
+        let standard = Document::parse(&text)
+            .map_err(|e| SessionError::Protocol(format!("cmi/handlerEx: {e}")))?
+            .root_element()
+            .attribute("standard")
+            == Some("true");
+        if !standard {
+            return Ok(None);
+        }
+        read_form(&text).map(Some)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncCommand {
+    pub id: String,
+    pub url: Option<String>,
+    pub text: String,
+}
+
+pub fn read_func_menu(text: &str) -> Result<Vec<FuncCommand>, SessionError> {
+    let doc =
+        Document::parse(text).map_err(|e| SessionError::Protocol(format!("cmi/funcMenu: {e}")))?;
+    let field = |n: Node, name: &str| {
+        n.children()
+            .find(|c| {
+                c.is_element()
+                    && c.tag_name().namespace() == Some(NS_CMI)
+                    && c.tag_name().name() == name
+            })
+            .and_then(|c| c.text())
+            .map(str::to_string)
+    };
+    Ok(doc
+        .descendants()
+        .filter(|n| n.tag_name().namespace() == Some(NS_CMI) && n.tag_name().name() == "command")
+        .filter_map(|c| {
+            Some(FuncCommand {
+                id: field(c, "id")?,
+                url: field(c, "url"),
+                text: field(c, "text").unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+
+impl<R: RandomSource> Session<R> {
+    pub fn section_func_menu(&mut self, fragment: &str) -> Result<Vec<FuncCommand>, SessionError> {
+        let fragment = checked_id(fragment)?;
+        let conf = self.config_version()?;
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        self.step(
+            "cmi/commands",
+            "GET",
+            &format!(
+                "/e1cib/cmi/commands?fover={FOVER}&categories=5&user=30&fo=true&sysver={sysver}&asList=true\
+                 &fragment={fragment}&confver={conf}&navVer=00000000-0000-0000-0000-000000000000&rolesId=0\
+                 &actionVer=00000000-0000-0000-0000-000000000000&clang=ru&taxi=1"
+            ),
+            &h,
+            &[],
+            &[200],
+        )?;
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "cmi/funcMenu",
+            "GET",
+            &format!("/e1cib/cmi/funcMenu?sysver={sysver}&fragment={fragment}"),
+            &h,
+            &[],
+            &[200],
+        )?;
+        read_func_menu(&parse("cmi/funcMenu", &Self::decoded(&resp)?)?)
+    }
+}

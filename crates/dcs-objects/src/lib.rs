@@ -9,24 +9,34 @@
 )]
 #![forbid(unsafe_code)]
 
+mod charts;
 mod compose;
+mod detail;
 mod details;
 mod field;
 mod node;
 mod output;
+mod pivot;
 mod process;
 mod quick;
 mod records;
 mod spec;
 mod storage;
+mod table;
 mod vc_output;
+mod widths;
 mod xdto;
 mod xml;
 
+pub use charts::{ChartScales, chart_scales};
 pub use field::{field_path, new_field, new_parameter};
-pub use node::{new_conditional_appearance, new_filter, new_settings};
+pub use node::{apply_user_settings_xml, new_conditional_appearance, new_filter, new_settings};
 pub use quick::{QuickKind, QuickSetting, quick_settings};
 pub use xml::{schema_from_xml, settings_from_xml};
+
+pub fn details_number(v: &bsl_vm::Value) -> Option<u32> {
+    details::number(v)
+}
 
 use bsl_vm::{Registry, TypeImpl};
 use std::sync::Arc;

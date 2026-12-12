@@ -35,6 +35,7 @@ pub struct Configuration {
 pub struct Diagnostics {
     pub misses: BTreeMap<String, u32>,
     pub unsupported: Vec<String>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -31,6 +31,22 @@ pub(crate) fn main_table_child(tag: &str) -> bool {
     tag != "ExtDimensionAccountingFlag"
 }
 
+pub(crate) fn main_field_of(name: &str) -> Option<(String, &str)> {
+    let p: Vec<&str> = name.split('.').collect();
+    match p.as_slice() {
+        [k, o, tag, c] if main_table_child(tag) => Some((format!("{k}.{o}"), *c)),
+        [
+            "ExternalDataSource",
+            s,
+            "Cube",
+            cube,
+            "Dimension" | "Resource",
+            c,
+        ] => Some((format!("ExternalDataSource.{s}.Cube.{cube}"), *c)),
+        _ => None,
+    }
+}
+
 pub(super) enum TableOwner {
     Native(Arc<FormTables>),
     Embedded(bool, FormCompat),
@@ -49,6 +65,7 @@ impl TableOwner {
 pub struct LegacyShared {
     pub v85: bool,
     pub compat: FormCompat,
+    pub dcssch: bool,
     pub(super) tables: TableOwner,
     pub names_order: Vec<Guid>,
     pub child_patterns: HashMap<Guid, Node>,
@@ -253,6 +270,12 @@ impl Shared {
             Self::Managed(_) => FormCompat::Base,
         }
     }
+    pub(crate) fn dcssch(&self) -> bool {
+        match self {
+            Self::Legacy(v) => v.dcssch && v.compat != FormCompat::V8_3_12,
+            Self::Managed(v) => v.dcssch(),
+        }
+    }
     pub(crate) fn tables(&self) -> TableView<'_> {
         match self {
             Self::Legacy(v) => v.tables(),
@@ -354,21 +377,30 @@ fn source_doc(cx: &LoadCtx, name: &str) -> Result<Option<Arc<EntryData>>> {
     result
 }
 
-fn interface_mode(cx: &LoadCtx, cfg: &Configuration) -> String {
+fn root_modes(cx: &LoadCtx, cfg: &Configuration) -> (String, bool) {
     let Ok(Some(data)) = source_doc(cx, &cfg.index.cfg_id.to_string()) else {
-        return String::new();
+        return (String::new(), true);
     };
-    let Some(body) = doc_tree(&data).and_then(|t| t.get(&[3, 1, 1])) else {
-        return String::new();
+    let Some(root) = doc_tree(&data) else {
+        return (String::new(), true);
     };
-    match body {
-        Node::List(l) => l
+    let dcssch = root_compatibility_mode(root).is_none_or(declares_dcssch);
+    let interface = match root.get(&[3, 1, 1]) {
+        Some(Node::List(l)) => l
             .get(62)
             .and_then(Node::text)
             .map(String::from)
             .unwrap_or_default(),
-        Node::Str(s) | Node::Atom(s) => s.chars().nth(62).map(String::from).unwrap_or_default(),
-    }
+        Some(Node::Str(s) | Node::Atom(s)) => {
+            s.chars().nth(62).map(String::from).unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    (interface, dcssch)
+}
+
+pub(crate) fn root_compatibility_mode(root: &Node) -> Option<u32> {
+    root.get(&[3, 1, 1, 26])?.as_u32()
 }
 
 pub(crate) fn first_pattern(node: &Node, depth: usize) -> Option<&Node> {
@@ -501,9 +533,14 @@ pub fn form_compat(compatibility_mode: u32, v85: bool) -> FormCompat {
     }
 }
 
+pub fn declares_dcssch(compatibility_mode: u32) -> bool {
+    compatibility_mode >= 80319
+}
+
 #[doc(hidden)]
 pub fn build(cx: &LoadCtx, cfg: &Configuration) -> Result<Shared> {
-    let v85 = V85_MODES.contains(&interface_mode(cx, cfg).as_str());
+    let (interface, dcssch) = root_modes(cx, cfg);
+    let v85 = V85_MODES.contains(&interface.as_str());
     let compat = form_compat(cfg.settings.compatibility_mode.0, v85);
     let tables = if compat == FormCompat::Base
         && cx.opts.private_forms.is_none()
@@ -560,6 +597,7 @@ pub fn build(cx: &LoadCtx, cfg: &Configuration) -> Result<Shared> {
     );
     if let Shared::Legacy(l) = &mut shared {
         l.compat = compat;
+        l.dcssch = dcssch;
     }
     Ok(shared)
 }
@@ -596,6 +634,7 @@ impl LegacyShared {
         let mut sh = LegacyShared {
             v85,
             compat,
+            dcssch: true,
             tables,
             names_order,
             child_patterns,
@@ -617,17 +656,14 @@ impl LegacyShared {
         for u in &sh.names_order {
             let Some(n) = name(u) else { continue };
             let p: Vec<&str> = n.split('.').collect();
-            match p.as_slice() {
-                [k, o, tag, c] if main_table_child(tag) => {
-                    sh.main_fields
-                        .entry(format!("{k}.{o}"))
-                        .or_default()
-                        .insert((*c).to_string());
-                }
-                ["CommonAttribute", c] => {
-                    sh.common_fields.insert((*c).to_string());
-                }
-                _ => {}
+            if let Some((owner, c)) = main_field_of(n) {
+                sh.main_fields
+                    .entry(owner)
+                    .or_default()
+                    .insert(c.to_string());
+            }
+            if let ["CommonAttribute", c] = p.as_slice() {
+                sh.common_fields.insert((*c).to_string());
             }
             if p.len() >= 4 {
                 let parent = p.get(..p.len().saturating_sub(2)).unwrap_or_default();

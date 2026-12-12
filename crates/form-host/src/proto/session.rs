@@ -187,8 +187,19 @@ fn el(out: &mut String, name: &str, text: &str) {
     leaf(out, name, &[], text);
 }
 
-pub(crate) fn compat_mode(cfg: &Configuration) -> u32 {
-    compat_number(cfg).parse().unwrap_or(80501)
+pub(crate) fn window_interface(cfg: &Configuration) -> &'static str {
+    if text_prop(&cfg.props, "InterfaceCompatibilityMode") == "Version8_5EnableTaxi" {
+        "Версия8_5"
+    } else {
+        "Такси"
+    }
+}
+
+pub(crate) fn wokey(cfg: &Configuration, name: &str) -> String {
+    format!(
+        "{name}/{}/НастройкиОкнаТонкогоКлиента",
+        window_interface(cfg)
+    )
 }
 
 fn compat_number(cfg: &Configuration) -> String {
@@ -673,12 +684,7 @@ pub fn start_info_body(cfg: &Configuration, s: &ServerInfo) -> String {
         &[("fragment", &cfg_id), ("subTheme", &format!("0:{cfg_id}"))],
         "",
     );
-    leaf(
-        &mut out,
-        "app:desktop",
-        &[("state", "1"), ("availFormCount", "0")],
-        "",
-    );
+    out.push_str(&desktop_xml(cfg, "app:"));
     el(&mut out, "app:styleEntries", "");
     el(&mut out, "app:fullConfName", &format!("{name} ({version})"));
     el(&mut out, "app:extensionLicensingText", "");
@@ -882,6 +888,16 @@ fn thin_client_text(text: &str) -> (String, Vec<bool>) {
             }
         }
     };
+    let mut marks: Vec<(u32, u32, bool)> = Vec::with_capacity(lexed.tokens.len());
+    for t in &lexed.tokens {
+        let blanked = match t.kind {
+            TokenKind::Directive => true,
+            _ => !kept.contains(&t.span.start),
+        };
+        let first = src.pos(t.span.start).line;
+        let last = src.pos(t.span.end.saturating_sub(1).max(t.span.start)).line;
+        marks.push((first, last, blanked));
+    }
     for t in &lexed.tokens {
         match t.kind {
             TokenKind::Directive => {
@@ -914,10 +930,19 @@ fn thin_client_text(text: &str) -> (String, Vec<bool>) {
         }
     }
     let out = String::from_utf16_lossy(&units);
+    let between_blanked = |line: u32| {
+        let before = marks.iter().rev().find(|(_, last, _)| *last < line);
+        let after = marks.iter().find(|(first, _, _)| *first > line);
+        matches!((before, after), (Some((_, _, true)), Some((_, _, true))))
+    };
     let flags = source_lines(text)
         .into_iter()
         .zip(source_lines(&out))
-        .map(|((a, _), (b, _))| !a.trim().is_empty() && b.trim().is_empty())
+        .enumerate()
+        .map(|(i, ((a, _), (b, _)))| {
+            (!a.trim().is_empty() && b.trim().is_empty())
+                || (a.trim().is_empty() && u32::try_from(i + 1).is_ok_and(&between_blanked))
+        })
         .collect();
     (out, flags)
 }
@@ -988,7 +1013,12 @@ pub fn form_module_part(text: &str, ext: &str) -> String {
         let variables_kept = variables && pending.take() == Some(true);
         let directive_kept = t.starts_with('&') && pending == Some(true);
         if keep || directive_kept || variables_kept {
-            out.push_str(&line);
+            let indent = line.len() - line.trim_start().len();
+            if line[indent..].starts_with("//") {
+                out.push_str(&line[..indent]);
+            } else {
+                out.push_str(&line);
+            }
         }
         out.push_str(&end);
         if t.starts_with("конецпроцедуры")
@@ -1219,5 +1249,76 @@ fn as_served(text: &[u8]) -> Vec<u8> {
         out.push(b);
         prev = b;
     }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesktopForm {
+    pub side: &'static str,
+    pub id: String,
+    pub height: String,
+    pub visible: bool,
+}
+
+pub fn desktop_forms(cfg: &Configuration) -> Vec<DesktopForm> {
+    let Some(part) = cfg.parts.home_page.as_ref() else {
+        return Vec::new();
+    };
+    let Some(l) = part.node.as_list() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut i = 2usize;
+    for side in ["left", "right"] {
+        let Some(n) = l
+            .get(i)
+            .and_then(|n| n.text())
+            .and_then(|t| t.parse::<usize>().ok())
+        else {
+            break;
+        };
+        i += 1;
+        for it in l.get(i..i + n).unwrap_or_default() {
+            let uuid = it.at(1).and_then(|f| f.at(1)).and_then(|u| u.text());
+            let height = it.at(2).and_then(|h| h.text());
+            let visible = it
+                .at(3)
+                .and_then(|v| v.at(1))
+                .and_then(|v| v.at(1))
+                .and_then(|v| v.at(1))
+                .and_then(|v| v.text())
+                .is_none_or(|v| v == "1");
+            if let (Some(uuid), Some(height)) = (uuid, height) {
+                out.push(DesktopForm {
+                    side,
+                    id: format!("urn:form:md:0:{uuid}"),
+                    height: height.to_string(),
+                    visible,
+                });
+            }
+        }
+        i += n;
+    }
+    out
+}
+
+pub fn desktop_xml(cfg: &Configuration, prefix: &str) -> String {
+    let forms = desktop_forms(cfg);
+    let mut out = format!(
+        "<{prefix}desktop state=\"1\" availFormCount=\"{}\"",
+        forms.len()
+    );
+    if forms.is_empty() {
+        out.push_str("/>");
+        return out;
+    }
+    out.push('>');
+    for f in &forms {
+        out.push_str(&format!(
+            "<{prefix}{} id=\"{}\" height=\"{}\" visible=\"{}\"/>",
+            f.side, f.id, f.height, f.visible
+        ));
+    }
+    out.push_str(&format!("</{prefix}desktop>"));
     out
 }

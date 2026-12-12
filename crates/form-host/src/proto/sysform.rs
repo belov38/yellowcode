@@ -60,7 +60,15 @@ pub(crate) fn module_src(id: &str) -> Option<Vec<u8>> {
     } else if base.eq_ignore_ascii_case(SPREADSHEET_MOD_WOC) {
         Some(CLIENT_MODULE_WOC.as_bytes().to_vec())
     } else {
-        super::sysform_lock::module_src(id)
+        super::sysform_find::module_src(id)
+            .or_else(|| super::sysform_output::module_src(id))
+            .or_else(|| super::sysform_storage::module_src(id))
+            .or_else(|| super::sysform_period::module_src(id))
+            .or_else(|| super::sysform_lock::module_src(id))
+            .or_else(|| super::sysform_url::module_src(id))
+            .or_else(|| super::sysform_history::module_src(id))
+            .or_else(|| super::sysform_help::module_src(id))
+            .or_else(|| super::sysform_home::module_src(id))
     }
 }
 
@@ -1753,7 +1761,7 @@ showHorScroll=\"true\" selectionMode=\"WhenActive\" edit=\"true\" clearEvents=\"
     out
 }
 
-fn picture_manifest(url: &str) -> Option<&'static str> {
+pub(crate) fn picture_manifest(url: &str) -> Option<&'static str> {
     PICTURES
         .lines()
         .filter(|l| !l.starts_with('#'))

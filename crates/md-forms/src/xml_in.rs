@@ -344,8 +344,36 @@ pub fn load(cfg: &mut Configuration, opts: &PartsOptions) -> Result<()> {
                 names,
             )?;
         }
+        for e in &mut o.external {
+            external(e, &dir, origin, opts, budget, work, names)?;
+        }
         for s in &mut o.subsystems {
             object(s, &dir, origin, opts, budget, work, names)?;
+        }
+        Ok(())
+    }
+    fn external(
+        o: &mut md_model::ExternalObject,
+        parent: &Path,
+        origin: &XmlOrigin,
+        opts: &PartsOptions,
+        budget: &MemoryBudget,
+        work: &mut u64,
+        names: &TypeNames,
+    ) -> Result<()> {
+        let dir = parent.join(o.kind.folder()).join(&o.name);
+        for f in &mut o.forms {
+            f.form = form(
+                origin,
+                &dir.join("Forms").join(&f.name).join("Ext").join("Form.xml"),
+                opts,
+                budget,
+                work,
+                names,
+            )?;
+        }
+        for n in &mut o.nested {
+            external(n, &dir, origin, opts, budget, work, names)?;
         }
         Ok(())
     }

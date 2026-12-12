@@ -107,11 +107,11 @@ fn run_mode(ex: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
             "ТекущийРежимЗапуска (CLI)",
         )
         .into()),
-        AppKind::ThinClient => Err(HostError::not_implemented(
-            "Глобальный контекст",
-            "ТекущийРежимЗапуска (тонкий клиент)",
-        )
-        .into()),
+        AppKind::ThinClient => {
+            bsl_stdlib::api::system_enum_value("ClientRunMode", "ManagedApplication").ok_or_else(
+                || HostError::not_implemented("Глобальный контекст", "ТекущийРежимЗапуска").into(),
+            )
+        }
     }
 }
 

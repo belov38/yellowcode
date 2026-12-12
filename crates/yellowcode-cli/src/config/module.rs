@@ -57,7 +57,7 @@ const SHOW_EXAMPLES: &str = "\
   yellowcode config module show backup.dt ОбщийМодуль.Пользователи > Пользователи.bsl
 
   # Модуль, поставленный без исходного текста, восстановленным из образа, со статусом сверки из отчёта
-  yellowcode config module show backup.dt ОбщийМодуль.Пользователи --restore --roundtrip-report report.json";
+  yellowcode config module show backup.dt ОбщийМодуль.Пользователи.Модуль --restore --roundtrip-report report.json";
 
 const OUTLINE_EXAMPLES: &str = "\
 Примеры:
@@ -71,15 +71,14 @@ const OUTLINE_EXAMPLES: &str = "\
   yellowcode config module show configuration.cf ОбщийМодуль.Пользователи --procedure ТекущийПользователь";
 
 const SOURCE_HELP: &str = "Конфигурация: CF, DT, файл 1Cv8.1CD или каталог базы";
-const MEMORY_LIMIT_HELP: &str =
-    "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него";
+const MEMORY_LIMIT_HELP: &str = super::DT_MEMORY_LIMIT_HELP;
 const FORMAT_HELP: &str = "Формат вывода";
 const RESTORE_HELP: &str = "Модуль, поставленный без исходного текста, показать восстановленным из скомпилированного образа: \
 первая строка — `// Восстановлено из образа yellowcode; сверка: <статус>` (вне нумерации строк), в JSON — `restored` и \
 `roundtrip`. Статус: `equal`, `differ`, `empty`, `refused` по отчёту сверки, `empty` для образа без кода, иначе `unknown`. \
 Образ, из которого текст не восстанавливается, — ошибка, код 1. Модуль с текстом показывается как обычно";
-pub(crate) const REPORT_HELP: &str = "Отчёт круговой сверки (`tools/bsl-image/roundtrip.py`, JSON): статус берётся по sha256 образа; \
-запись другого образа не применяется";
+pub(crate) const REPORT_HELP: &str = "Отчёт круговой сверки (JSON): статус берётся по пути модуля, sha256 образа и \
+восстановленного текста; запись другого образа, модуля или текста не применяется; вместе с --restore";
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
@@ -115,7 +114,7 @@ pub(crate) enum Command {
         #[arg(long, allow_hyphen_values = true, help = MEMORY_LIMIT_HELP)]
         memory_limit: Option<String>,
         #[arg(
-            help = "Путь модуля из `yellowcode config module list` или объект с единственным модулем, например Справочник.Пользователи.МодульОбъекта"
+            help = "Путь модуля из `yellowcode config module list` (для --restore нужен полный путь с видом модуля) или объект с единственным модулем, например Справочник.Пользователи.МодульОбъекта"
         )]
         module: String,
         #[arg(

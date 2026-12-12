@@ -37,6 +37,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("ОтобразитьИзменениеДанных", "RepresentDataChange"),
     ("ПроверитьЗаполнение", "CheckFilling"),
     ("SaveDocument", "SaveDocument"),
+    ("Прочитать", "Read"),
     ("ВладелецФормы", "FormOwner"),
     ("КлючУникальности", "UniqueKey"),
     ("РежимОткрытияОкна", "WindowOpeningMode"),
@@ -49,7 +50,7 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Модифицированность", "Modified"),
 ];
 
-const FIRST_PROPERTY: usize = 12;
+const FIRST_PROPERTY: usize = 13;
 
 pub(super) const MEMBER_BASE: u32 = 1 << 20;
 
@@ -924,6 +925,12 @@ pub(super) fn call(
         "ВыбратьИзМенюАсинх" => Err(stop(
             ex,
             "ВыбратьИзМенюАсинх: the menu of a form is not implemented on this client",
+            false,
+        )
+        .into()),
+        "Прочитать" => Err(stop(
+            ex,
+            "Прочитать: the reread of the object of a form is not implemented on this client",
             false,
         )
         .into()),

@@ -10,6 +10,15 @@ pub trait FileSystem: Send + Sync {
     }
     fn remove(&self, path: &str, mask: Option<&str>) -> Result<(), FsError>;
     fn create_dir(&self, path: &str) -> Result<(), FsError>;
+    fn read_only(&self, path: &str) -> Result<Option<bool>, FsError> {
+        Ok(self.stat(path)?.map(|_| false))
+    }
+    fn set_read_only(&self, path: &str, _on: bool) -> Result<(), FsError> {
+        Err(FsError {
+            kind: FsErrorKind::AccessDenied,
+            path: path.to_owned(),
+        })
+    }
     fn list(&self, dir: &str, mask: &str, recursive: bool) -> Result<Vec<String>, FsError>;
 }
 

@@ -317,6 +317,7 @@ fn object_parts(object: &mut crate::MdObject, parent: &Path, cx: &mut Context<'_
         "Content.xml",
         "Schedule.xml",
         "Aggregates.xml",
+        "AdditionalIndexes.xml",
     ] {
         let path = ext.join(stem);
         if let Some(file) = cx.origin.get(&path) {
@@ -331,6 +332,10 @@ fn object_parts(object: &mut crate::MdObject, parent: &Path, cx: &mut Context<'_
                 }
                 "Aggregates.xml" => {
                     object.kind == crate::MdKind::AccumulationRegister
+                        && file.part() == XmlPart::Misc
+                }
+                "AdditionalIndexes.xml" => {
+                    md_xmlout::codec::parts::additional_indexes::entry_suffix(object.kind).is_some()
                         && file.part() == XmlPart::Misc
                 }
                 _ => false,
@@ -376,6 +381,11 @@ fn object_parts(object: &mut crate::MdObject, parent: &Path, cx: &mut Context<'_
                         return Err(err(&path, "wrong aggregates root"));
                     }
                     object.parts.aggregates = super::part_misc::aggregates(object, root);
+                }
+                "AdditionalIndexes.xml" => {
+                    let root = arena.root().ok_or_else(|| err(&path, "missing XML root"))?;
+                    object.parts.additional_indexes =
+                        Some(super::part_misc::additional_indexes(object, root, &path)?);
                 }
                 _ => {}
             }

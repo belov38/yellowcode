@@ -166,6 +166,8 @@ fn decode_strict(body: &[u8], enc: Encoding) -> (String, Option<XmlError>) {
             }
             (text, None)
         }
-        Encoding::Single(_) => (String::from_utf16_lossy(&codec::decode(body, enc)), None),
+        Encoding::Ascii | Encoding::Single(_) => {
+            (String::from_utf16_lossy(&codec::decode(body, enc)), None)
+        }
     }
 }

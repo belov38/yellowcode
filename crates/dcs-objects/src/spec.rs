@@ -884,6 +884,7 @@ static SPECS: &[Spec] = &[
             &[
                 p("Settings", Init::Child("DataCompositionSettings")),
                 p("UserSettings", Init::Child("DataCompositionUserSettings")),
+                p("FixedSettings", Init::Child("DataCompositionSettings")),
             ],
         )
     },

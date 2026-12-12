@@ -109,6 +109,12 @@ pub(crate) struct Branch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HandlerTarget {
+    Proc(String),
+    Method { obj: Expr, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StmtKind {
     Assign {
         place: Expr,
@@ -122,7 +128,7 @@ pub(crate) enum StmtKind {
     Handler {
         add: bool,
         event: Expr,
-        handler: String,
+        handler: HandlerTarget,
     },
     If {
         branches: Vec<Branch>,

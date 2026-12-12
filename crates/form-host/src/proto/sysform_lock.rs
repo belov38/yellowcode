@@ -542,7 +542,7 @@ const FORM_COMMANDS: &str = "\
 <lf:uuid>f3613d5c-20c6-46e5-b4d5-7d712ece1296</lf:uuid>\
 </lf:commands>";
 
-fn write_navigator(out: &mut String, base_id: u32) {
+pub(crate) fn write_navigator(out: &mut String, base_id: u32) {
     out.push_str(&format!(
         "<lf:navigator id=\"0\" name=\"Navigator\" kind=\"Navigator\">\
 <lf:predefined><lf:extTooltipRef id=\"0\" name=\"NavigatorExtendedTooltip\"/></lf:predefined>\

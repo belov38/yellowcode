@@ -1,6 +1,8 @@
 use md_model::{Child, ChildTag, MdKind, MdObject, Value};
 
-use super::catalog::{attributes, indexed_attributes, main_table, tabular_sections};
+use super::catalog::{
+    attributes, indexed_attributes, main_table, presentation_field, tabular_sections,
+};
 use super::common::{common_group, separators_group};
 use super::ctx::{Ctx, Props, full_name};
 use super::document::table_of;
@@ -162,12 +164,27 @@ pub(crate) fn chart_of_accounts(cx: &Ctx, names: &mut Names) -> Result<Vec<(Tabl
         b.rule(cx, names, with_parent, true, &toks, None)?;
     }
     let items = indexed_attributes(cx);
+    let present = if cx.order_len > 0 {
+        Some(f::ORDER_FIELD)
+    } else {
+        presentation_field(cx)
+    };
+    let ao = match present {
+        Some(p) => Tok::AddOrder(p),
+        None if items.iter().any(|a| add_order(a)) => {
+            return Err(Error::Unsupported(format!(
+                "{}: an attribute indexed with additional order without an order and a presentation, not observed",
+                cx.full_name
+            )));
+        }
+        None => Tok::List(Vec::new()),
+    };
     for a in items.iter().filter(|a| indexed(a)) {
-        let toks = [par.clone(), Tok::Attr, id.clone()];
+        let toks = [par.clone(), Tok::Attr, ao.clone(), id.clone()];
         b.rule(cx, names, "ByParentField{n}", true, &toks, Some(a))?;
     }
     for a in &items {
-        let toks = [Tok::Attr, id.clone()];
+        let toks = [Tok::Attr, ao.clone(), id.clone()];
         b.rule(cx, names, "ByField{n}", true, &toks, Some(a))?;
     }
     let mut out = vec![b.finish()];

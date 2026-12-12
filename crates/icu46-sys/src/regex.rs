@@ -469,9 +469,17 @@ impl Regex {
             )
         };
         if code != 15 {
-            self.check(code)?;
+            self.check_partial(code)?;
         }
         usize::try_from(need).map_err(|_| RegexError::new(7))
+    }
+
+    fn check_partial(&mut self, code: i32) -> Result<(), RegexError> {
+        if code == ffi::U_INDEX_OUTOFBOUNDS_ERROR {
+            self.failed = Some(code);
+            return Ok(());
+        }
+        self.check(code)
     }
 
     pub fn replace_into(
@@ -500,7 +508,7 @@ impl Regex {
                 &mut code,
             )
         };
-        self.check(code)?;
+        self.check_partial(code)?;
         usize::try_from(written).map_err(|_| RegexError::new(5))
     }
 }

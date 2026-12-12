@@ -20,6 +20,7 @@ pub(crate) const DATE: &str = "aae38c48-a877-411c-a6d3-fbaa1f83c4bd";
 pub(crate) const DYNAMIC_LIST: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
 pub(crate) const VALUE_LIST: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 pub(crate) const STANDARD_PERIOD: &str = "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88";
+pub(crate) const PICTURE: &str = "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1";
 const UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
 const CATALOG_M12: &str = UUID;
 const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
@@ -38,6 +39,7 @@ const SECTION_LINE: &str = "-2";
 pub(crate) struct FieldType {
     pub(crate) ids: Vec<String>,
     pub(crate) length: Option<u32>,
+    pub(crate) fixed_length: bool,
     pub(crate) number: Option<(u32, u32, bool)>,
     pub(crate) date: Option<DateFractions>,
     pub(crate) type_set: Option<String>,
@@ -187,6 +189,10 @@ pub(crate) fn planner_type_id() -> Option<String> {
     yellowcode_core::remote::planner::type_guid()
 }
 
+pub(crate) fn is_chart(t: &FieldType) -> bool {
+    t.ids.len() == 1 && platform_type_id("d5p1:Chart").is_some_and(|c| t.ids[0] == c)
+}
+
 pub(crate) fn is_planner(t: &FieldType) -> bool {
     t.ids.len() == 1 && planner_type_id().is_some_and(|p| t.ids[0] == p)
 }
@@ -227,6 +233,7 @@ fn type_of(cfg: &Configuration, t: &TypeDescription) -> Result<FieldType, DescrE
         let id = match q.as_str() {
             "xs:string" => {
                 out.length = Some(t.string.map_or(0, |s| s.length));
+                out.fixed_length = t.string.is_some_and(|s| s.fixed);
                 STRING.to_string()
             }
             "xs:decimal" => {
@@ -359,8 +366,12 @@ fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType,
             "v8:ValueStorage" => VALUE_STORAGE.to_string(),
             "v8:ValueListType" => VALUE_LIST.to_string(),
             "v8:StandardPeriod" => STANDARD_PERIOD.to_string(),
+            "v8ui:Picture" => PICTURE.to_string(),
             "cfg:AnyIBRef" => {
                 out.ids.extend(any_ref_ids(cfg));
+                if t.types.len() == 1 {
+                    out.type_set = Some("cfg:AnyRef".to_string());
+                }
                 continue;
             }
             q => match q.strip_prefix("cfg:") {
@@ -956,10 +967,19 @@ fn record_structure(
 }
 
 pub fn describe(cfg: &Configuration, form_id: &str, editable: bool) -> Result<String, DescrError> {
-    Ok(render(&descr_of(cfg, form_id)?, editable))
+    Ok(render(
+        &descr_of(cfg, form_id)?,
+        editable,
+        super::pform::is_platform(form_id),
+    ))
 }
 
 pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, DescrError> {
+    if let Some(f) = super::pform::by_key(form_id)
+        && let Some(id) = brace::Guid::parse(f.uuid)
+    {
+        return described(cfg, id, Descr::default());
+    }
     let rest = form_id
         .strip_prefix("urn:form:md:")
         .ok_or(DescrError::UnknownForm)?;
@@ -1394,6 +1414,9 @@ pub(crate) fn mdconf_form_xml_cached(cfg: &Configuration, id: brace::Guid) -> Op
 }
 
 pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<str>> {
+    if let Some(text) = super::pform::form_xml(id) {
+        return Some(text);
+    }
     if let Some(g) = super::generated::of_pseudo(cfg, id) {
         return super::generated::form_xml(&g).ok().map(Arc::from);
     }
@@ -1447,10 +1470,16 @@ fn collection(out: &mut String, c: &Collection) {
     leaf(out, "uo:collection", &a, "");
 }
 
-fn render(d: &Descr, editable: bool) -> String {
+fn render(d: &Descr, editable: bool, collections_first: bool) -> String {
     let mut out = String::new();
     response_open(&mut out);
     out.push_str(&format!("<descr xmlns:uo=\"{NS_UO}\">"));
+    let unpaired = |c: &&Collection| !d.structures.iter().any(|s| s.name == c.name);
+    if collections_first {
+        for c in d.collections.iter().filter(unpaired) {
+            collection(&mut out, c);
+        }
+    }
     let paired = |name: &str| d.collections.iter().find(|c| c.name == name);
     for s in &d.structures {
         let pair = paired(&s.name);
@@ -1495,8 +1524,8 @@ fn render(d: &Descr, editable: bool) -> String {
             end(&mut out, "uo:structureAndCollection");
         }
     }
-    for c in &d.collections {
-        if !d.structures.iter().any(|s| s.name == c.name) {
+    if !collections_first {
+        for c in d.collections.iter().filter(unpaired) {
             collection(&mut out, c);
         }
     }

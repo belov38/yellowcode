@@ -13,6 +13,7 @@ pub struct FormLayout {
     pub titles: BTreeMap<String, String>,
     pub quick_choice: BTreeSet<String>,
     pub folder_choice: BTreeSet<String>,
+    pub inv_titles: BTreeMap<String, String>,
 }
 
 fn form_item(name: &str) -> &str {
@@ -122,6 +123,26 @@ impl FormLayout {
                         }
                         None => {}
                     }
+                }
+            }
+            for elem in item
+                .descendants()
+                .filter(|n| n.tag_name().namespace() == Some(NS_HIPPO))
+                .filter(|n| n.tag_name().name() == "elem")
+            {
+                let Some(t) = elem
+                    .children()
+                    .find(|n| n.tag_name().name() == "invTitle")
+                    .and_then(|n| n.text())
+                else {
+                    continue;
+                };
+                if let Some(of) = elem
+                    .children()
+                    .find(|n| n.tag_name().name() == "e")
+                    .and_then(|e| e.attribute("formItem"))
+                {
+                    self.inv_titles.insert(of.to_string(), t.to_string());
                 }
             }
             for e in item

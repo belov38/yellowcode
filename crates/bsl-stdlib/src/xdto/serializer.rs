@@ -165,6 +165,7 @@ fn write_root_xml(
 struct WriteArgs {
     root: Option<QName>,
     explicit: bool,
+    form: &'static str,
 }
 
 impl Serializer {
@@ -172,32 +173,40 @@ impl Serializer {
         &self.f.model
     }
 
-    fn write_args(&self, ex: &mut Execution, args: &[Arg], m: MemberId) -> CallResult<WriteArgs> {
-        let mut names: Vec<String> = Vec::new();
-        let mut explicit = false;
-        for (i, a) in args.iter().enumerate().skip(2) {
-            let x = arg_value(ex, Some(a))?;
-            match (&x, as_enum_value(&x)) {
-                (_, Some(e)) if e.type_idx() == crate::xml::types().assignment => {
-                    explicit = e.name_en() == "Explicit";
-                }
-                (_, Some(e)) if e.type_idx() == types().form => {
-                    if e.name_en() != "Element" {
-                        return Err(not_implemented(types().serializer, m).into());
-                    }
-                }
-                (Value::Undefined, _) => names.push(String::new()),
-                (Value::String(s), _) => names.push(s.to_string_lossy()),
-                _ => return Err(type_mismatch(i + 1).into()),
-            }
-        }
-        let root = match names.as_slice() {
-            [] => None,
-            [n] if n.is_empty() => None,
-            [n] => Some(QName::new("", n)),
-            [n, u, ..] => Some(QName::new(u, n)),
+    fn write_args(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<WriteArgs> {
+        let value = |ex: &mut Execution, i: usize| arg_value(ex, args.get(i));
+        let third = value(ex, 2)?;
+        let name = match &third {
+            Value::String(n) => Some(n.to_string_lossy()),
+            Value::Undefined if args.len() > 3 => Some(String::new()),
+            _ => None,
         };
-        Ok(WriteArgs { root, explicit })
+        let (root, first_enum) = match name {
+            Some(n) => match value(ex, 3)? {
+                Value::String(u) => (Some(QName::new(&u.to_string_lossy(), &n)), 4),
+                _ => (Some(QName::new("", &n)), 3),
+            },
+            None => (None, 2),
+        };
+        let root = root.filter(|q| !q.name.is_empty());
+        let enum_at = |ex: &mut Execution,
+                       i: usize,
+                       t: platform_catalog::TypeIdx|
+         -> CallResult<Option<&'static str>> {
+            let x = arg_value(ex, args.get(i))?;
+            match (&x, as_enum_value(&x)) {
+                (Value::Undefined, _) => Ok(None),
+                (_, Some(e)) if e.type_idx() == t => Ok(Some(e.name_en())),
+                _ => Err(type_mismatch(i + 1).into()),
+            }
+        };
+        let explicit = enum_at(ex, first_enum, crate::xml::types().assignment)? == Some("Explicit");
+        let form = enum_at(ex, first_enum + 1, types().form)?.unwrap_or("Element");
+        Ok(WriteArgs {
+            root,
+            explicit,
+            form,
+        })
     }
 
     fn host_root(&self, ex: &Execution, o: &bsl_vm::ObjRef) -> Option<XdtoName> {
@@ -400,7 +409,10 @@ impl Serializer {
     fn write_xml(&self, ex: &mut Execution, args: &[Arg], m: MemberId) -> CallResult<Value> {
         let wv = arg_value(ex, args.first())?;
         let item = arg_value(ex, args.get(1))?;
-        let a = self.write_args(ex, args, m)?;
+        let a = self.write_args(ex, args)?;
+        if a.form != "Element" {
+            return self.write_simple_form(ex, &wv, &item, &a, m);
+        }
         if a.explicit
             && a.root.is_none()
             && let Some((ty, text)) = root_xml_of(ex, &item)
@@ -443,6 +455,32 @@ impl Serializer {
             },
             table,
         )?;
+        Ok(Value::Undefined)
+    }
+
+    fn write_simple_form(
+        &self,
+        ex: &mut Execution,
+        wv: &Value,
+        item: &Value,
+        a: &WriteArgs,
+        m: MemberId,
+    ) -> CallResult<Value> {
+        drop(xml_writer(ex, wv)?);
+        let f = self.write_factory(ex, item, 2)?;
+        let (d, _, _) = self.data(ex, &f, item, 2, true, false, 0, Some(wv))?;
+        let XdtoData::Value { ty, lexical, .. } = &d else {
+            return Err(not_implemented(types().serializer, m).into());
+        };
+        if a.root.is_some() {
+            return Err(not_implemented(types().serializer, m).into());
+        }
+        let mut st = xml_writer(ex, wv)?;
+        if a.form == "Text" {
+            st.text(ex, lexical)?;
+        } else {
+            st.attribute(ex, &ty.name, Some(&ty.ns), lexical)?;
+        }
         Ok(Value::Undefined)
     }
 

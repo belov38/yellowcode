@@ -22,6 +22,9 @@ pub fn write_date(
     f: DateFormat,
     v: DateVariant,
 ) -> Result<String, LibError> {
+    let utc = utc_date(local, offset);
+    let offset =
+        i32::try_from((local.ticks() - utc.ticks()) / BslDate::TICKS_PER_SECOND).unwrap_or(offset);
     match f {
         DateFormat::Iso => Ok(match v {
             DateVariant::Local => local.to_xml_string(),

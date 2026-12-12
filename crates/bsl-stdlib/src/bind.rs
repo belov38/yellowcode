@@ -27,6 +27,7 @@ pub mod msg {
     pub const RANGE: &str = "core85:IDS_INDEX_OFFBOUND";
     pub const BAD_KEY: &str = "core85:IDS_VS_BADPROPNAME_ERROR";
     pub const INDEXED_READONLY: &str = "bsl:IDS_RTE_INDEXED_READONLY";
+    pub const MAP_KEY_NOT_FOUND: &str = "bsl:IDS_RTE_MAP_KEYNOTFOUND";
     pub const BUFFER_READONLY: &str = "ext:IDS_ERROR_BUFFER_READONLY";
     pub const BYTE_RANGE: &str = "ext:IDS_ERROR_BYTE_RANGE_MISMATCH";
     pub const NEGATIVE_SIZE: &str = "ext:IDS_ERROR_COUNT_CANNOT_BE_NEGATIVE";
@@ -39,6 +40,9 @@ pub mod msg {
     pub const CANT_WRITE: &str = "ext:IDS_CANT_WRITE_STREAM_EXCEPTION";
     pub const CANT_SEEK: &str = "ext:IDS_CANT_SEEK_STREAM_EXCEPTION";
     pub const BUFFER_OVERFLOW: &str = "core85:IDS_EXCP_BUFFER_OVERFLOW";
+    pub const BUFFER_RANGE_OVERFLOW: &str = "ext:IDS_ERROR_BUFFER_OVERFLOW";
+    pub const BAD_OFFSET: &str = "core85:IDS_COLLECTION_BADOFFSET";
+    pub const GROUPBY_INTERSECT: &str = "core85:IDS_VT_GROUPBY_INTERSECT_ERROR";
     pub const PROPERTY_VALUE_MISMATCH: &str = "core85:IDS_PROPERTY_VALUE_MISMATCH";
     pub const FILE_OPERATION: &str = "core85:IDS_FERROR_FAILURE";
     pub const FILE_NOT_FOUND: &str = "core85:IDS_FERROR_FILENOTFOUND";
@@ -53,6 +57,8 @@ pub mod msg {
     pub const MOVE_FILES: &str = "ext:IDS_RTE_MOVEFILE_ERROR";
     pub const DELETE_FILES: &str = "ext:IDS_RTE_DELETEFILES_ERROR";
     pub const HASH_CRC32: &str = "entext:IDS_HASH_FUNC_CRC32";
+    pub const ZIP_FILE_ALREADY_ADDED: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_FILE_ALREADY_ADDED";
+    pub const ZIP_INVALID_PASSWORD: &str = "ext:IDS_EXT_ZIP64_OBJECT_INVALID_PASSWORD";
     pub const HASH_MD5: &str = "entext:IDS_HASH_FUNC_MD5";
     pub const HASH_SHA1: &str = "entext:IDS_HASH_FUNC_SHA1";
     pub const HASH_SHA256: &str = "entext:IDS_HASH_FUNC_SHA256";
@@ -77,6 +83,7 @@ pub mod msg {
     pub const XML_WRITE_ORDER: &str = "xml2:IDS_XMLWRITER_ERR_BAD_WRITE_ORDER";
     pub const XML_DUP_ATTR: &str = "xml2:IDS_XMLWRITER_ERR_DUPLICATE_ATTRIBUTES";
     pub const XML_INDENT_CHARS: &str = "xml2:IDS_XMLWRITER_ERR_INDENTCHARS";
+    pub const XML_SYSTEM_LITERAL: &str = "xml2:IDS_XMLWRITER_ERR_SYSTEM_LITERAL_MISSING";
     pub const XML_PI_TARGET: &str = "xml2:IDS_XMLWRITER_ERR_INVALID_PI_TARGET";
     pub const XML_WRITING: &str = "xml2:IDS_XMLWRITER_ERR_WRITING";
     pub const XML_NO_TARGET: &str = "xml2:IDS_XMLWRITER_ERR_NO_TARGET";
@@ -133,6 +140,8 @@ pub mod msg {
 }
 
 pub const MESSAGE_KEYS: &[&str] = &[
+    msg::ZIP_FILE_ALREADY_ADDED,
+    msg::ZIP_INVALID_PASSWORD,
     msg::BAD_LOCALE_NAME,
     msg::SET_IB_LOCALE,
     msg::CONVERT_2NUMERIC,
@@ -162,6 +171,9 @@ pub const MESSAGE_KEYS: &[&str] = &[
     msg::CANT_WRITE,
     msg::CANT_SEEK,
     msg::BUFFER_OVERFLOW,
+    msg::BUFFER_RANGE_OVERFLOW,
+    msg::BAD_OFFSET,
+    msg::GROUPBY_INTERSECT,
     msg::PROPERTY_VALUE_MISMATCH,
     msg::FILE_NOT_FOUND,
     msg::FILE_OPERATION,
@@ -200,6 +212,7 @@ pub const MESSAGE_KEYS: &[&str] = &[
     msg::XML_WRITE_ORDER,
     msg::XML_DUP_ATTR,
     msg::XML_INDENT_CHARS,
+    msg::XML_SYSTEM_LITERAL,
     msg::XML_PI_TARGET,
     msg::XML_NO_TARGET,
     msg::XML_WRITING,
@@ -311,9 +324,8 @@ pub fn arg_number_or_mismatch(
 pub fn arg_date(ex: &mut Execution, a: Option<&Arg>) -> CallResult<BslDate> {
     match arg_value(ex, a)? {
         Value::Date(d) => Ok(d),
-        Value::String(s) => {
-            bsl_intl::calendar::date_from_digits(s.units()).map_err(|e| intl_error(e).raw().into())
-        }
+        Value::String(s) => bsl_intl::calendar::date_from_digits(bsl_lib::trim::trim(s.units()))
+            .map_err(|e| intl_error(e).raw().into()),
         _ => Err(raw(msg::CONVERT_2DATE)),
     }
 }

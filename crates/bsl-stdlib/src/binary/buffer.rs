@@ -195,6 +195,8 @@ impl BinBuf {
         let room = self.len - pos as usize;
         if matches!(op, Op::Copy) {
             count = count.min(room as i64);
+        } else if count > room as i64 {
+            return Err(HostError::key(msg::BUFFER_RANGE_OVERFLOW).into());
         }
         let n = count as usize;
         let at = self.span(pos, n as i64)?;
@@ -347,7 +349,11 @@ impl BinBuf {
         let mut ranges = Vec::new();
         let (mut start, mut i) = (0usize, 0usize);
         while i < bytes.len() {
-            match seps.iter().find(|s| bytes[i..].starts_with(s)) {
+            match seps
+                .iter()
+                .filter(|s| bytes[i..].starts_with(s))
+                .max_by_key(|s| s.len())
+            {
                 Some(s) => {
                     ranges.push(start..i);
                     i += s.len();

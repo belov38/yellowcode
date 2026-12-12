@@ -9,7 +9,21 @@ fn bad() -> LibError {
 }
 
 fn is_space(u: u16) -> bool {
-    matches!(u, 0x20 | 0x09 | 0x0A | 0x0D | 0xA0)
+    matches!(
+        u,
+        0x09..=0x0D
+            | 0x1C..=0x20
+            | 0x85
+            | 0xA0
+            | 0x1680
+            | 0x180E
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+    )
 }
 
 fn starts_with(s: &[u16], i: usize, pat: &[u16]) -> bool {
@@ -22,16 +36,23 @@ pub fn parse_number(s: &[u16], loc: &Locale) -> Result<Number, LibError> {
         .iter()
         .rposition(|&u| !is_space(u))
         .map_or(start, |p| p + 1);
-    if start == end && !s.is_empty() {
-        return Ok(Number::zero());
+    if start == end {
+        return match s.first() {
+            Some(0x20 | 0x09 | 0x0A | 0x0D) => Ok(Number::zero()),
+            _ => Err(bad()),
+        };
     }
     let s = &s[start..end];
     let group: Vec<u16> = loc.data().group.encode_utf16().collect();
     let decimal: Vec<u16> = loc.data().decimal.encode_utf16().collect();
     let mut i = 0;
     let mut negative = false;
+    let mut no_exponent = false;
     match s.first() {
-        Some(&0x2B) => i = 1,
+        Some(&0x2B) => {
+            i = 1;
+            no_exponent = true;
+        }
         Some(&0x2D) => {
             negative = true;
             i = 1;
@@ -58,11 +79,17 @@ pub fn parse_number(s: &[u16], loc: &Locale) -> Result<Number, LibError> {
                 return Err(bad());
             }
             in_frac = true;
+            if u == 0x2E && decimal != [0x2E] {
+                no_exponent = true;
+            }
             i += if u == 0x2E { 1 } else { decimal.len() };
         } else if u == 0x45 {
+            if no_exponent {
+                return Err(bad());
+            }
             let mut j = i + 1;
             let neg = s.get(j) == Some(&0x2D);
-            j += usize::from(neg);
+            j += usize::from(neg || s.get(j) == Some(&0x2B));
             let digits: Option<String> = s[j..]
                 .iter()
                 .map(|&d| (0x30..=0x39).contains(&d).then(|| char::from(d as u8)))

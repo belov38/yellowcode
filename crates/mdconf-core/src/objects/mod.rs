@@ -41,6 +41,7 @@ pub(crate) mod encode_fieldlist;
     reason = "C7 partial FoContent backend awaits separately reviewed integration"
 )]
 pub(crate) mod encode_focontent;
+pub(crate) mod encode_headers;
 #[allow(
     dead_code,
     reason = "C7 partial MdList backend awaits separately reviewed integration"
@@ -51,10 +52,6 @@ pub(crate) mod encode_mdlist;
     reason = "C7 partial Method backend awaits separately reviewed integration"
 )]
 pub(crate) mod encode_method;
-#[allow(
-    dead_code,
-    reason = "C7 named EmptyRef backend awaits separately reviewed integration"
-)]
 pub(crate) mod encode_named_emptyref;
 #[allow(
     dead_code,

@@ -1,12 +1,14 @@
-use super::catalog::{attributes, indexed_attributes, main_table, tabular_sections};
+use super::catalog::{
+    attributes, indexed_attributes, main_table, presentation_field, tabular_sections,
+};
 use super::common::{common_group, separators_group};
 use super::ctx::Ctx;
 use super::document::table_of;
 use super::fields;
-use super::index::Tok;
+use super::index::{Tok, add_order};
 use super::types::main_target;
 use super::{Names, TableBuilder, TableRole};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::logical::{KeyKind, LType, Table, TableKind, TypeCode};
 use crate::names::{StdField, field as f, purpose, role};
 use crate::values::Uuid16;
@@ -156,13 +158,29 @@ pub(crate) fn exchange_plan(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, T
             None,
         )?;
     }
-    for a in indexed_attributes(cx) {
+    let items = indexed_attributes(cx);
+    let present = presentation_field(cx);
+    if present.is_none() && items.iter().any(|a| add_order(a)) {
+        return Err(Error::Unsupported(format!(
+            "{}: an attribute indexed with additional order without a presentation, not observed",
+            cx.full_name
+        )));
+    }
+    let present = present.map_or(Tok::List(Vec::new()), Tok::AddOrder);
+    for a in items {
         let tmpl = if names.get(a.id, "ByField").is_some() {
             "ByField{n}"
         } else {
             "ByField{F}"
         };
-        b.rule(cx, names, tmpl, true, &[Tok::Attr, F(f::ID)], Some(a))?;
+        let toks = [
+            Tok::Attr,
+            present.clone(),
+            F(f::ID),
+            Tok::AddOrder(f::MARKED),
+            Tok::AddOrderOther,
+        ];
+        b.rule(cx, names, tmpl, true, &toks, Some(a))?;
     }
     let mut out = vec![b.finish()];
     out.extend(tabular_sections(cx, names)?);

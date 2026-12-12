@@ -22,6 +22,7 @@ const NS: &str = concat!(
 );
 const ZERO: &str = "00000000-0000-0000-0000-000000000000";
 const T_DETAIL_ROW: &str = "3031edd8-c3df-47b2-98ca-47f628d4ec18";
+const T_STRUCTURE: &str = "4238019d-7e49-4fc9-91db-b6b951d5cf8e";
 const HEADER_SLOTS: [&str; 6] = [
     "leftHeader",
     "leftFooter",
@@ -82,6 +83,30 @@ fn write_local(writer: &mut XmlEmit<'_>, tag: &str, node: &Node, read: Read<'_>)
 }
 fn write_typed(writer: &mut XmlEmit<'_>, tag: &str, node: &Node, read: Read<'_>) -> F<()> {
     crate::graph::tvalue::TypedValue::read(node, read, Grammar::Spreadsheet)?.write(writer, tag)
+}
+fn write_structure(writer: &mut XmlEmit<'_>, tag: &str, node: &Node, read: Read<'_>) -> F<()> {
+    let values = read.list(node)?;
+    let count = read
+        .scalar(read.index(values, 0)?)?
+        .parse::<usize>()
+        .map_err(|_| read.invalid("structure count"))?;
+    let pairs = values.get(1..).unwrap_or_default();
+    if pairs.len() != count {
+        return Err(read.invalid("structure count"));
+    }
+    writer.open(tag, [("xsi:type", "v8:Structure")])?;
+    for pair in pairs {
+        let pair = read.list(pair)?;
+        let key = read.list(read.index(pair, 0)?)?;
+        if !is(read.index(key, 0)?, "S") || pair.len() != 2 {
+            return Err(read.invalid("structure key"));
+        }
+        writer.open("v8:Property", [("name", read.scalar(read.index(key, 1)?)?)])?;
+        write_typed(writer, "v8:Value", read.index(pair, 1)?, read)?;
+        writer.close("v8:Property")?;
+    }
+    writer.close(tag)?;
+    Ok(())
 }
 fn first_text_with<'n>(node: &'n Node, read: Read<'_>) -> F<Option<&'n str>> {
     match node {
@@ -756,6 +781,8 @@ impl<'a> Writer<'a> {
                     "r",
                     read.scalar(read.index(read.list(read.index(dl, 2)?)?, 0)?)?,
                 )?;
+            } else if is(read.index(dl, 0)?, "#") && is(read.index(dl, 1)?, T_STRUCTURE) {
+                write_structure(&mut self.w, "d", read.index(dl, 2)?, read)?;
             } else {
                 write_typed(&mut self.w, "d", dv, read)?;
             }

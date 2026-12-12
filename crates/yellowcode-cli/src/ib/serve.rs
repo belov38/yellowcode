@@ -5,7 +5,14 @@ use yellowcode_http::service::serve::{self, Config};
 #[derive(clap::Args)]
 #[command(after_help = "\
 Сервис открывает базу один раз и не видит последующих изменений: запускайте его на неизменной копии
-и перезапускайте после её обновления.
+и перезапускайте после её обновления. Запросы выполняются по одному (при занятости — 503).
+
+Эндпоинты:
+  POST /query        — JSON: text (обязательно), params, sessionParams, timeout (по умолчанию 60),
+                       maxRows (по умолчанию 10000), lang (ru|en)
+  GET /table/{kind}  — query-параметры: name (обязательно), limit (1..10000, по умолчанию 1000),
+                       cursor, index, eq (JSON-массив), range (JSON {gt,gte,lt,lte}), order (asc|desc),
+                       posted (true|false), deletionMark (true|false)
 
 Примеры:
   # Сервис на 127.0.0.1:8080

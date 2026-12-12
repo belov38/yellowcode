@@ -106,6 +106,24 @@ impl From<bsl_vm::Exception> for ProcessError {
     }
 }
 
+#[derive(Debug)]
+pub enum StartError<R> {
+    Process(ProcessError),
+    Raised(R),
+}
+
+#[derive(Debug)]
+enum Started {
+    Process(ProcessError),
+    Session(SessionError),
+}
+
+impl From<ProcessError> for Started {
+    fn from(error: ProcessError) -> Self {
+        Self::Process(error)
+    }
+}
+
 impl From<appobj::SessionError> for ProcessError {
     fn from(error: appobj::SessionError) -> Self {
         match error {
@@ -153,6 +171,12 @@ pub struct RuntimeProcess {
     >,
     notice: OnceLock<Notice>,
     idle_clock_offset_ns: std::sync::atomic::AtomicU64,
+    separation: OnceLock<LogSeparation>,
+}
+
+struct LogSeparation {
+    separators: Vec<appobj::LogSeparator>,
+    sink: Arc<crate::thin::evlog::SeparatingSink>,
 }
 
 pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
@@ -246,6 +270,7 @@ impl RuntimeProcess {
                 planner: Mutex::new(planner),
                 notice: OnceLock::new(),
                 idle_clock_offset_ns: std::sync::atomic::AtomicU64::new(0),
+                separation: OnceLock::new(),
             })
         }))
         .unwrap_or(Err(ProcessError::Internal))
@@ -375,6 +400,27 @@ impl RuntimeProcess {
     }
 
     pub fn log_start(&self) -> Result<(), ProcessError> {
+        if let Some(sep) = self.separation.get() {
+            let number = self.next_number()?;
+            sep.sink.startup_session(number);
+            for mut e in self.zone_records(&sep.separators, AppKind::BackgroundJob, number) {
+                e.app = "ImplAppID".to_owned();
+                self.app.event_sink().write(e);
+            }
+            let number = self.next_number()?;
+            sep.sink.startup_session(number);
+            for e in self.zone_records(&sep.separators, AppKind::BackgroundJob, number) {
+                self.app.event_sink().write(e);
+            }
+            let e = self.record(
+                AppKind::BackgroundJob,
+                number,
+                Some(evlog::UserRef::nobody()),
+                "_$Session$_.Start",
+            );
+            self.app.event_sink().write(e);
+            return Ok(());
+        }
         let number = self.next_number()?;
         let e = self.record(
             AppKind::BackgroundJob,
@@ -384,6 +430,33 @@ impl RuntimeProcess {
         );
         self.app.event_sink().write(e);
         Ok(())
+    }
+
+    fn zone_records(
+        &self,
+        separators: &[appobj::LogSeparator],
+        app: AppKind,
+        number: u32,
+    ) -> Vec<evlog::Event> {
+        zone_changes(separators, || {
+            self.record(app, number, Some(evlog::UserRef::nobody()), "")
+        })
+    }
+
+    pub(crate) fn set_log_separation(
+        &self,
+        separators: Vec<appobj::LogSeparator>,
+        sink: Arc<crate::thin::evlog::SeparatingSink>,
+    ) {
+        sink.set_separators(&separators);
+        let _ = self.separation.set(LogSeparation { separators, sink });
+    }
+
+    pub fn with_execution<T>(&self, run: impl FnOnce(&Application, &mut Execution) -> T) -> T {
+        let mut ex = self
+            .runtime
+            .execution(self.config.env.clone(), self.config.exec.clone());
+        run(&self.app, &mut ex)
     }
 
     pub fn log_authentication_error(&self, name: &str, app: AppKind) -> Result<(), ProcessError> {
@@ -436,7 +509,32 @@ impl RuntimeProcess {
         context: &NativeContext,
         credentials: Option<Credentials<'_>>,
     ) -> Result<SessionHandle, ProcessError> {
-        self.open_session_of(context, credentials, AppKind::ThinClient, Login::Rehashed)
+        self.open_client_session_raising(context, credentials, |_| ())
+            .map_err(|e| match e {
+                StartError::Process(e) => e,
+                StartError::Raised(()) => ProcessError::Call,
+            })
+    }
+
+    pub fn open_client_session_raising<R: Send>(
+        &self,
+        context: &NativeContext,
+        credentials: Option<Credentials<'_>>,
+        raised: impl FnOnce(&bsl_vm::Exception) -> R,
+    ) -> Result<SessionHandle, StartError<R>> {
+        match self.open_session_raising(context, credentials, AppKind::ThinClient, Login::Rehashed)
+        {
+            Ok(handle) => Ok(handle),
+            Err(Started::Process(e)) => Err(StartError::Process(e)),
+            Err(Started::Session(
+                SessionError::GlobalModule(e) | SessionError::SessionModule(e),
+            )) if matches!(&e, bsl_vm::Exception::Catchable(_))
+                || matches!(&e, bsl_vm::Exception::Fatal(f) if f.kind == bsl_vm::FatalKind::ModuleInit) =>
+            {
+                Err(StartError::Raised(raised(&e)))
+            }
+            Err(Started::Session(e)) => Err(StartError::Process(e.into())),
+        }
     }
 
     fn open_session_of(
@@ -446,6 +544,20 @@ impl RuntimeProcess {
         app: AppKind,
         login: Login,
     ) -> Result<SessionHandle, ProcessError> {
+        self.open_session_raising(context, credentials, app, login)
+            .map_err(|e| match e {
+                Started::Process(e) => e,
+                Started::Session(e) => e.into(),
+            })
+    }
+
+    fn open_session_raising(
+        &self,
+        context: &NativeContext,
+        credentials: Option<Credentials<'_>>,
+        app: AppKind,
+        login: Login,
+    ) -> Result<SessionHandle, Started> {
         let user = self.admit(context, credentials)?;
         let number = self.next_number()?;
         if let Some(credentials) = credentials {
@@ -465,14 +577,14 @@ impl RuntimeProcess {
                 state
             }
             (Ok(Err(error)), Ok(None), Ok(())) => return Err(error),
-            _ => return Err(ProcessError::Internal),
+            _ => return Err(ProcessError::Internal.into()),
         };
         let mut sessions = self.lock();
         if !sessions.accepting {
-            return Err(ProcessError::Stopped);
+            return Err(ProcessError::Stopped.into());
         }
         if sessions.slots.contains_key(&handle) {
-            return Err(ProcessError::Internal);
+            return Err(ProcessError::Internal.into());
         }
         sessions.slots.insert(
             handle,
@@ -493,14 +605,16 @@ impl RuntimeProcess {
         user: SessionUser,
         number: u32,
         app: AppKind,
-    ) -> Result<SessionState, ProcessError> {
+    ) -> Result<SessionState, Started> {
         let mut init_options = self.config.exec.clone();
         init_options.safe_mode_disabled = false;
         *execution = Some(
             self.runtime
                 .execution(self.config.env.clone(), init_options),
         );
-        let ex = execution.as_mut().ok_or(ProcessError::Internal)?;
+        let ex = execution
+            .as_mut()
+            .ok_or(Started::Process(ProcessError::Internal))?;
         let start = SessionStart {
             user,
             number,
@@ -510,7 +624,7 @@ impl RuntimeProcess {
         };
         self.app
             .start_session(ex, start, &mut SessionEvents { process: self })
-            .map_err(Into::into)
+            .map_err(Started::Session)
     }
 
     pub fn call<T: Send>(
@@ -1177,6 +1291,14 @@ struct SessionEvents<'a> {
 }
 impl SessionHooks for SessionEvents<'_> {
     fn zones_set(&mut self, state: &SessionState) -> Result<(), SessionError> {
+        if let Some(sep) = self.process.separation.get() {
+            let now = self.process.local_now();
+            for e in zone_changes(&sep.separators, || {
+                appobj::log_events::session_event(&self.process.app, state, now, "")
+            }) {
+                self.process.app.event_sink().write(e);
+            }
+        }
         if state.user().no_users {
             return Ok(());
         }
@@ -1238,4 +1360,27 @@ impl SessionEnv for ErrorLanguage {
     fn code_pages(&self) -> [&str; 3] {
         self.inner.code_pages()
     }
+}
+
+fn zone_changes(
+    separators: &[appobj::LogSeparator],
+    base: impl Fn() -> evlog::Event,
+) -> Vec<evlog::Event> {
+    let mut out = Vec::with_capacity(separators.len() * 2);
+    for s in separators {
+        for (param, data) in [
+            (&s.usage, evlog::data::boolean(false)),
+            (&s.value, evlog::data::number("0")),
+        ] {
+            let mut e = base();
+            e.event = "_$Session$_.DataZoneChange".to_owned();
+            e.metadata = evlog::Meta::One(evlog::MetaRef {
+                uuid: param.0,
+                name: format!("ПараметрСеанса.{}", param.1),
+            });
+            e.data = data;
+            out.push(e);
+        }
+    }
+    out
 }

@@ -65,7 +65,12 @@ fn get_by_manager(ex: &mut Execution, app: &Application, obj: ObjId) -> CallResu
     read_value(ex, app, obj, false)
 }
 
-fn read_value(ex: &mut Execution, app: &Application, obj: ObjId, get: bool) -> CallResult<Value> {
+pub(crate) fn read_value(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    get: bool,
+) -> CallResult<Value> {
     let model = app.model();
     let (Some(st), Some(field)) = (model.storage_of(obj), model.obj(obj).value.as_ref()) else {
         return Err(internal("the constant is not bound to a table").into());

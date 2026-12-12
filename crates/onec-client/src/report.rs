@@ -135,6 +135,7 @@ pub struct OpenedForm {
     pub fover: Option<String>,
     pub fop: Vec<(String, String)>,
     pub names: Vec<String>,
+    pub class: Option<String>,
     prms: Option<String>,
     dd: Option<String>,
     namespaces: Vec<(String, String)>,
@@ -149,6 +150,7 @@ impl OpenedForm {
             fover: None,
             fop: Vec::new(),
             names: Vec::new(),
+            class: None,
             prms: None,
             dd: None,
             namespaces: Vec::new(),
@@ -572,6 +574,13 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
             .into_iter()
             .filter_map(text_of)
             .collect();
+        let class = r.one(NS_WS, "cd")?.and_then(|cd| {
+            cd.children()
+                .filter(|m| m.is_element() && m.tag_name().name() == "m")
+                .flat_map(|m| m.children())
+                .find(|n| n.is_element() && n.tag_name().name() == "ccn")
+                .and_then(text_of)
+        });
         let raw = |local: &'static str| -> Result<Option<String>, AnswerError> {
             Ok(r.one(NS_WS, local)?.map(|n| text[n.range()].to_string()))
         };
@@ -582,6 +591,7 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
             fover,
             fop,
             names,
+            class,
             prms: raw("prms")?,
             dd: raw("dd")?,
             namespaces: r

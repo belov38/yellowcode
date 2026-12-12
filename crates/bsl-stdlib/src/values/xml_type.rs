@@ -176,6 +176,7 @@ pub(crate) fn from_xml_type(ex: &mut Execution, args: &mut [Arg]) -> CallResult<
             arg_str(ex, args.first())?.to_string_lossy(),
             arg_str(ex, args.get(1))?.to_string_lossy(),
         ),
+        None if matches!(first, Value::String(_)) => return Err(type_mismatch(2).into()),
         None => return Err(type_mismatch(1).into()),
     };
     Ok(match type_from_xml(ex, &uri, &name) {

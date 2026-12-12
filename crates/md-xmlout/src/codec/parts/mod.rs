@@ -2,6 +2,7 @@ use crate::{DumpSink, Part, PartStatus, Result};
 use brace::Node;
 use md_model::{Configuration, MdObject};
 
+pub mod additional_indexes;
 pub mod cmdi;
 pub mod configdump;
 pub mod configuration;

@@ -86,6 +86,7 @@ fn type_desc_with_platform<'p>(
                     _ => DateFractions::DateTime,
                 });
             }
+            "L" => d.types.push(simple("v8:Null")?),
             "R" => {
                 d.types.push(simple("xs:base64Binary")?);
                 let (length, fixed) = len_fixed(it)?;

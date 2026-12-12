@@ -9,19 +9,19 @@ Arguments:
 
 Options:
       --memory-limit <MEMORY_LIMIT>
-          Общий бюджет памяти: auto или целое число байт с суффиксом B/KiB/MiB/GiB. Без лимита контейнера — 1GiB; конфигурациям уровня УНФ нужно --memory-limit не меньше 1792MiB, уровня ERP — около 3GiB
+          Общий бюджет памяти: auto или целое число байт (можно с суффиксом B/KiB/MiB/GiB, от 256MiB; по умолчанию переменная YELLOWCODE_MEMORY_LIMIT, иначе auto). В режиме auto — 70% лимита контейнера или памяти хоста (до 16GiB), иначе 1GiB; для УНФ нужно от 1792MiB, для ERP — около 3GiB
       --platform-build <BUILD>
           Точная версия эмулируемой платформы (не режим совместимости конфигурации) [default: 8.5.1.1529]
       --cache-limit <CACHE_LIMIT>
-          Предел кэша страниц; 0 отключает кэш
+          Предел кэша страниц; 0 отключает кэш (переменная YELLOWCODE_CACHE_LIMIT)
       --progress <MODE>
           Ход работы в stderr: auto — строка на терминале, always — строки для журнала, never — без него (по умолчанию переменная YELLOWCODE_PROGRESS, иначе auto) [possible values: auto, always, never]
       --query-memory-limit <QUERY_MEMORY_LIMIT>
-          Предел памяти на компиляцию, выполнение, пакет и временные таблицы запроса
+          Предел памяти на компиляцию, выполнение, пакет и временные таблицы запроса (переменная YELLOWCODE_QUERY_MEMORY_LIMIT)
       --result-memory-limit <RESULT_MEMORY_LIMIT>
-          Предел памяти на хранимые результаты всех операторов запроса
+          Предел памяти на хранимые результаты всех операторов запроса (переменная YELLOWCODE_RESULT_MEMORY_LIMIT)
       --response-limit <RESPONSE_LIMIT>
-          Предел размера всего ответа, включая экранирование и схему
+          Предел размера всего ответа, включая экранирование и схему (переменная YELLOWCODE_RESPONSE_LIMIT)
       --listen <LISTEN>
           Адрес HTTP (контроль доступа и TLS — на стороне инфраструктуры) [default: 127.0.0.1:8080]
       --schema-notes
@@ -30,7 +30,14 @@ Options:
           Print help
 
 Сервис открывает базу один раз и не видит последующих изменений: запускайте его на неизменной копии
-и перезапускайте после её обновления.
+и перезапускайте после её обновления. Запросы выполняются по одному (при занятости — 503).
+
+Эндпоинты:
+  POST /query        — JSON: text (обязательно), params, sessionParams, timeout (по умолчанию 60),
+                       maxRows (по умолчанию 10000), lang (ru|en)
+  GET /table/{kind}  — query-параметры: name (обязательно), limit (1..10000, по умолчанию 1000),
+                       cursor, index, eq (JSON-массив), range (JSON {gt,gte,lt,lte}), order (asc|desc),
+                       posted (true|false), deletionMark (true|false)
 
 Примеры:
   # Сервис на 127.0.0.1:8080

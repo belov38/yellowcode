@@ -51,7 +51,11 @@ impl HostObject for ResultValue {
         Err(not_implemented(ty(self.group), member).into())
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
-        Ok((!self.group).then(|| Str::from("РезультатПоискаПоРегулярномуВыражению")))
+        Ok(Some(Str::from(if self.group {
+            "ГруппаРезультатаПоискаПоРегулярномуВыражению"
+        } else {
+            "РезультатПоискаПоРегулярномуВыражению"
+        })))
     }
     fn retained_memory(&self, visit: &mut dyn RetainedMemory) -> Result<bool, Exception> {
         visit.string(&self.value)?;

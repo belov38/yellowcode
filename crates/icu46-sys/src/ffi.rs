@@ -5,6 +5,8 @@ pub type UErrorCode = i32;
 pub const U_ZERO_ERROR: UErrorCode = 0;
 pub const U_ILLEGAL_ARGUMENT_ERROR: UErrorCode = 1;
 pub const U_MEMORY_ALLOCATION_ERROR: UErrorCode = 7;
+#[cfg(feature = "regex")]
+pub const U_INDEX_OUTOFBOUNDS_ERROR: UErrorCode = 8;
 #[cfg(feature = "managed")]
 pub const U_INVALID_STATE_ERROR: UErrorCode = 27;
 #[cfg(all(feature = "managed", feature = "regex"))]

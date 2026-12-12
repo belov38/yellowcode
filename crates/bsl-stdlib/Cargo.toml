@@ -13,6 +13,7 @@ collate = []
 
 [dependencies]
 rand = "0.9"
+crc32fast = "1"
 icu46-sys = { path = "../icu46-sys", features = ["regex", "managed"] }
 bsl-vm = { path = "../bsl-vm" }
 bsl-prim = { path = "../bsl-prim", default-features = false }
@@ -22,7 +23,7 @@ bsl-intl = { path = "../bsl-intl" }
 onec-morph = { path = "../onec-morph" }
 brace = { path = "../brace" }
 zraw = { path = "../zraw" }
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate", "aes-crypto", "bzip2"] }
 
 [lints.clippy]
 dbg_macro = "warn"

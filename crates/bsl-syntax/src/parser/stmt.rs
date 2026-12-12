@@ -211,6 +211,11 @@ impl Parser<'_> {
             TokenKind::Kw(Kw::Try) => self.try_stmt(),
             TokenKind::Kw(k) => self.keyword_stmt(k, start, b),
             TokenKind::Amp => self.annotated_stmt(start),
+            TokenKind::Question if self.kind_at(1) == TokenKind::LParen => {
+                self.bump();
+                self.fail_after(msg::BLTNFUNC_BAD_USE, Some("?".to_string()));
+                StmtKind::Incomplete(Vec::new())
+            }
             TokenKind::Unknown => self.bad_start(b.expect, start),
             TokenKind::Bad(m) if m == msg::BAD_NUMCONST || m == msg::BAD_DATECONST => {
                 self.fail_exact(msg::UNRECOGN_STMT, None, start);
@@ -646,9 +651,17 @@ impl Parser<'_> {
 
     #[inline(never)]
     fn label(&mut self) -> StmtKind {
-        let name = self.label_name();
+        let tilde = self.tok().span.start;
+        let Some(name) = self.label_name() else {
+            return StmtKind::Incomplete(Vec::new());
+        };
         if self.kind() != TokenKind::Colon {
             self.fail_after(msg::EXP_COLON, None);
+            return StmtKind::Incomplete(Vec::new());
+        }
+        let key = fold_ident(&name.name);
+        if self.body.labels.iter().any(|l| l.key == key) {
+            self.fail_at(msg::LABEL_DEFINED, None, tilde);
             return StmtKind::Incomplete(Vec::new());
         }
         self.bump();
@@ -660,29 +673,48 @@ impl Parser<'_> {
     fn goto_stmt(&mut self) -> StmtKind {
         self.bump();
         if self.kind() != TokenKind::Tilde {
-            self.fail_after(msg::EXP_LABEL, None);
+            let at = self.tok().span.start;
+            self.fail_at(msg::EXP_LABEL, None, at);
             return StmtKind::Incomplete(Vec::new());
         }
-        let name = self.label_name();
+        let Some(name) = self.label_name() else {
+            return StmtKind::Incomplete(Vec::new());
+        };
         self.mark(true, &name);
         StmtKind::Goto(name)
     }
 
-    fn label_name(&mut self) -> Ident {
+    fn label_name(&mut self) -> Option<Ident> {
         let tilde = self.tok().span;
         self.bump();
         let t = self.tok();
         if matches!(t.kind, TokenKind::Ident | TokenKind::Kw(_)) && t.span.start == tilde.end {
             self.bump();
-            return self.ident(t);
+            return Some(self.ident(t));
         }
-        Ident {
+        if t.kind == TokenKind::Number && t.span.start == tilde.end {
+            let units = self.units(t.span);
+            let digits = units
+                .iter()
+                .take_while(|u| (0x30..=0x39).contains(*u))
+                .count();
+            if digits < units.len() {
+                self.fail_at(msg::EXP_COLON, None, t.span.start + digits as u32);
+                return None;
+            }
+            self.bump();
+            return Some(Ident {
+                name: String::from_utf16_lossy(units),
+                span: t.span,
+            });
+        }
+        Some(Ident {
             name: String::new(),
             span: Span {
                 start: tilde.end,
                 end: tilde.end,
             },
-        }
+        })
     }
 
     fn mark(&mut self, goto: bool, name: &Ident) {

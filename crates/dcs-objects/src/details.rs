@@ -28,6 +28,13 @@ pub(crate) fn construct(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
     })))
 }
 
+pub(crate) fn number(v: &Value) -> Option<u32> {
+    v.as_object()?
+        .as_any()
+        .downcast_ref::<DetailsId>()
+        .map(|d| d.n)
+}
+
 pub(crate) fn of(v: &Value) -> Option<&DetailsData> {
     v.as_object()?.as_any().downcast_ref::<DetailsData>()
 }
@@ -40,6 +47,12 @@ impl DetailsData {
             Some(ty) => Value::Object(Rc::new(DetailsId { ty, n })),
             None => Value::Undefined,
         }
+    }
+
+    pub(crate) fn new_number(&self) -> u32 {
+        let n = self.ids.get().saturating_add(1);
+        self.ids.set(n);
+        n
     }
 
     fn refuse(&self, what: &str) -> bsl_vm::CallError {

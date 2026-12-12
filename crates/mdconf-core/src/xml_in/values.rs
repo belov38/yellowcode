@@ -212,6 +212,15 @@ pub(super) fn property_scoped_as(
     if codec == Codec::Purposes && known_purposes(el, &context) {
         return Value::Xml(xml_elem(el));
     }
+    if codec == Codec::Headers {
+        let elem = xml_elem(el);
+        if known_qnames(el, &context)
+            && crate::objects::encode_headers::headers_pairs(tag, &elem).is_ok()
+        {
+            return Value::Xml(elem);
+        }
+        return raw_value(cx, codec, el);
+    }
     let mut diagnostics = Diagnostics::default();
     let mut attempt = XCtx {
         schema: cx.schema,
@@ -276,6 +285,27 @@ fn known_purposes(el: &XmlNode, scope: &dyn NamespaceScope) -> bool {
         })
 }
 
+fn known_qnames(el: &XmlNode, scope: &dyn NamespaceScope) -> bool {
+    let context = NamespaceContext::extend(el, scope);
+    el.attrs.iter().all(|attr| {
+        let Some((prefix, local)) = attr.value.split_once(':') else {
+            return false;
+        };
+        let ns = match prefix {
+            "xr" => READABLE_NS,
+            "v8" => CORE_NS,
+            "xs" => XS_NS,
+            _ => return false,
+        };
+        expanded(&context, &attr_qname(attr)) == Some((XSI_NS, "type"))
+            && expanded(&context, &attr.value) == Some((ns, local))
+    }) && el
+        .children
+        .iter()
+        .all(|child| known_qnames(child, &context))
+}
+
+const READABLE_NS: &str = "http://v8.1c.ru/8.3/xcf/readable";
 const APP_NS: &str = "http://v8.1c.ru/8.2/managed-application/core";
 const CORE_NS: &str = "http://v8.1c.ru/8.1/data/core";
 const XSI_NS: &str = "http://www.w3.org/2001/XMLSchema-instance";

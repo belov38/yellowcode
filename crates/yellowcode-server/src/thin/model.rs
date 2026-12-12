@@ -7,7 +7,7 @@ use super::wire::{esc, hex};
 use ibschema::storage::StorageMap;
 use md_model::{Configuration, LocalString, MdKind, MdObject, ModuleKind, Value};
 use std::collections::HashMap;
-use yellowcode_core::service::thin::{Digest, Sha256};
+use yellowcode_core::service::thin::{Digest, Sha1, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal(pub String);
@@ -126,11 +126,7 @@ const TAIL_SETS: [(&str, &str, Option<MdKind>); 10] = [
         Some(MdKind::ChartOfCalculationTypes),
     ),
 ];
-const UNSERVED: [MdKind; 3] = [
-    MdKind::ChartOfCalculationTypes,
-    MdKind::AccountingRegister,
-    MdKind::CalculationRegister,
-];
+const UNSERVED: [MdKind; 2] = [MdKind::ChartOfCalculationTypes, MdKind::CalculationRegister];
 
 pub struct ClientModule {
     pub id: String,
@@ -150,6 +146,7 @@ pub struct Window {
     pub cmi_xml: String,
     pub main: sections::MainSection,
     pub main_picture: Option<(Vec<u8>, String)>,
+    pub main_unserved: Option<String>,
 }
 
 pub const CONFVER_SLOT: &str = "\u{1}confver\u{1}";
@@ -159,6 +156,10 @@ pub struct Model {
     pub name: String,
     pub vendor: String,
     pub version: String,
+    pub copyright: String,
+    pub vendor_url: String,
+    pub separators: usize,
+    pub supported: bool,
     pub presentation: String,
     pub compat: u32,
     pub langs: String,
@@ -173,6 +174,8 @@ pub struct Model {
     pub servers: Vec<ServerModule>,
     pub ref_types: HashMap<String, String>,
     pub window: Result<Window, Refusal>,
+    pub desktop: String,
+    pub desktop_plain: String,
     pub splash: Result<Option<(Vec<u8>, String)>, Refusal>,
     pub panels: Result<Option<String>, Refusal>,
     pub hiding_options: Result<Vec<(String, Vec<String>)>, Refusal>,
@@ -187,6 +190,7 @@ pub enum Interface {
     Taxi,
     TaxiEnableVersion82,
     Version82,
+    Version85EnableTaxi,
 }
 
 pub(crate) fn text(v: Option<&Value>) -> Option<&str> {
@@ -255,9 +259,7 @@ fn interface(c: &Configuration) -> Result<Interface, Refusal> {
         "Taxi" => Ok(Interface::Taxi),
         "TaxiEnableVersion8_2" => Ok(Interface::TaxiEnableVersion82),
         "Version8_2" => Ok(Interface::Version82),
-        "Version8_5" => Err(Refusal(
-            "InterfaceCompatibilityMode = Version8_5 (the system form sysForm:G5HomePlaceholder at the start)".into(),
-        )),
+        "Version8_5EnableTaxi" => Ok(Interface::Version85EnableTaxi),
         other => Err(Refusal(format!("InterfaceCompatibilityMode = {other}"))),
     }
 }
@@ -273,11 +275,6 @@ fn modality(c: &Configuration) -> Result<u8, Refusal> {
 
 impl Model {
     pub fn build(c: &Configuration, storage: &StorageMap) -> Result<Model, Refusal> {
-        if let Some(name) = data_separator(c) {
-            return Err(Refusal(format!(
-                "the data separation (the common attribute {name}) in the event log of the thin client"
-            )));
-        }
         if config_text(c, "ScriptVariant").is_some_and(|v| v != "Russian") {
             return Err(Refusal("a script variant other than Russian".into()));
         }
@@ -292,7 +289,7 @@ impl Model {
         }
         .unwrap_or_else(|| name.clone());
         let compat = compat(c)?;
-        let types_xml = unserved(c).and_then(|()| types_xml(c, storage, &lang));
+        let types_xml = unserved(c).and_then(|()| types_xml(c, storage, &lang, compat));
         let any_ref_xml = unserved(c).and_then(|()| any_ref_xml(c));
         let characteristic_types = characteristic_types(c);
         let types_hash = hex(Sha256::digest(answer_bytes(&types_xml))
@@ -379,6 +376,8 @@ impl Model {
             *to = from;
         }
         Ok(Model {
+            desktop: form_host::proto::session::desktop_xml(c, "app:"),
+            desktop_plain: form_host::proto::session::desktop_xml(c, ""),
             confver: format!("{}00000000", hex(&confver_bytes)),
             confver_bytes,
             langs,
@@ -386,6 +385,23 @@ impl Model {
             name,
             vendor: config_text(c, "Vendor").unwrap_or_default().to_owned(),
             version: config_text(c, "Version").unwrap_or_default().to_owned(),
+            copyright: match config_prop(c, "Copyright") {
+                Some(Value::LStr(t)) => local(t, &lang).unwrap_or_default(),
+                _ => String::new(),
+            },
+            vendor_url: match config_prop(c, "VendorInformationAddress") {
+                Some(Value::LStr(t)) => local(t, &lang).unwrap_or_default(),
+                _ => String::new(),
+            },
+            separators: c
+                .of_kind(MdKind::CommonAttribute)
+                .filter(|o| text(o.prop("DataSeparation")) == Some("Separate"))
+                .count(),
+            supported: c
+                .parts
+                .binaries
+                .iter()
+                .any(|(n, _)| n.starts_with("ParentConfigurations")),
             presentation,
             compat,
             types_hash,
@@ -452,11 +468,19 @@ impl Model {
     }
 
     pub fn full_name(&self) -> String {
-        if self.version.is_empty() {
+        let mut out = if self.version.is_empty() {
             self.presentation.clone()
         } else {
             format!("{} ({})", self.presentation, self.version)
+        };
+        if !self.copyright.is_empty() {
+            out.push('\n');
+            out.push_str(&self.copyright);
         }
+        if !self.vendor_url.is_empty() {
+            out.push_str(&format!("\n({})", self.vendor_url));
+        }
+        out
     }
 }
 
@@ -499,9 +523,15 @@ fn window(
 ) -> Result<Window, Refusal> {
     let settings = sections::configuration_settings(c.parts.command_interface.as_ref())?;
     let main = sections::main_section(c, lang, c.parts.main_section.as_ref())?;
-    let main_picture = config_png(c, "MainSectionPicture")?;
-    if interface != Interface::Taxi
-        && (!main.is_empty() || main_picture.is_some() || !settings.subsystems_order.is_empty())
+    let (main_picture, main_unserved) = match config_png(c, "MainSectionPicture") {
+        Ok(p) => (p, None),
+        Err(r) => (None, Some(r.0)),
+    };
+    if !matches!(interface, Interface::Taxi | Interface::Version85EnableTaxi)
+        && (!main.is_empty()
+            || main_picture.is_some()
+            || main_unserved.is_some()
+            || !settings.subsystems_order.is_empty())
     {
         return Err(Refusal(format!(
             "the command interface or the picture of the main section in the interface {interface:?}"
@@ -537,7 +567,7 @@ fn window(
         config_id,
         &sections,
         &main,
-        main_picture.is_some(),
+        main_picture.is_some() || main_unserved.is_some(),
         interface,
     );
     let main_picture = main_picture.map(|png| {
@@ -552,6 +582,7 @@ fn window(
         cmi_xml,
         main,
         main_picture,
+        main_unserved,
     })
 }
 
@@ -673,44 +704,129 @@ fn route_points_table(o: &MdObject, storage: &StorageMap) -> Result<u32, Refusal
         })
 }
 
-fn dimension_type(register: &MdObject, d: &md_model::Child) -> Result<String, Refusal> {
+fn common_applies(ca: &MdObject, full: &str) -> bool {
+    let auto = text(ca.prop("AutoUse")).is_none_or(|u| u == "Use");
+    let Some(Value::Xml(content)) = ca.prop("Content") else {
+        return auto;
+    };
+    for item in content.children.iter().filter(|c| c.name == "xr:Item") {
+        let part = |name: &str| {
+            item.children
+                .iter()
+                .find(|c| c.name == name)
+                .and_then(|c| c.text.as_deref())
+        };
+        if part("xr:Metadata") != Some(full) {
+            continue;
+        }
+        return match part("xr:Use") {
+            Some("Use") => true,
+            Some("DontUse") => false,
+            _ => auto,
+        };
+    }
+    auto
+}
+
+fn separators_of(c: &Configuration, full: &str) -> Result<String, Refusal> {
+    let mut out = String::new();
+    for ca in c.of_kind(MdKind::CommonAttribute) {
+        if text(ca.prop("DataSeparation")) != Some("Separate")
+            || text(ca.prop("SeparatedDataUse")) != Some("IndependentlyAndSimultaneously")
+            || !common_applies(ca, full)
+        {
+            continue;
+        }
+        let number = matches!(ca.prop("Type"), Some(Value::Type(t))
+            if matches!(t.types.as_slice(), [one] if one.name.legacy_qname().as_deref() == Some("xs:decimal")));
+        if !number {
+            return Err(Refusal(format!(
+                "the separator {} of {full} not of the type Number",
+                ca.name
+            )));
+        }
+        out.push_str(&format!(
+            "<app:sep name=\"{}\" type=\"xs:decimal\"/>",
+            esc(&ca.name)
+        ));
+    }
+    Ok(out)
+}
+
+fn set_members(c: &Configuration, set: &str) -> Option<Vec<String>> {
+    let kind = match set {
+        "cfg:CatalogRef" => MdKind::Catalog,
+        "cfg:DocumentRef" => MdKind::Document,
+        "cfg:EnumRef" => MdKind::Enum,
+        "cfg:ExchangePlanRef" => MdKind::ExchangePlan,
+        "cfg:ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+        "cfg:ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+        "cfg:ChartOfCalculationTypesRef" => MdKind::ChartOfCalculationTypes,
+        "cfg:BusinessProcessRef" => MdKind::BusinessProcess,
+        "cfg:TaskRef" => MdKind::Task,
+        _ => return None,
+    };
+    Some(
+        c.of_kind(kind)
+            .map(|o| format!("{set}.{}", o.name))
+            .collect(),
+    )
+}
+
+fn dimension_type(
+    c: &Configuration,
+    register: &MdObject,
+    d: &md_model::Child,
+    compat: u32,
+) -> Result<String, Refusal> {
     let refused = || {
         Refusal(format!(
             "the type of the dimension {} of InformationRegister.{}",
             d.name, register.name
         ))
     };
-    let t = d.type_desc().ok_or_else(refused)?;
-    let one = match t.types.as_slice() {
+    let t = c.expand_type(d.type_desc().ok_or_else(refused)?);
+    let mut types = Vec::new();
+    for one in &t.types {
+        let name = one.name.legacy_qname().ok_or_else(refused)?;
+        if !one.set {
+            types.push(name);
+        } else if name == "cfg:AnyIBRef" && t.types.len() == 1 {
+            let what = format!(
+                "the dimension {} of InformationRegister.{}",
+                d.name, register.name
+            );
+            return Ok(format!(" type=\"{}\"", any_ib_ref(compat, &what)?));
+        } else {
+            types.extend(set_members(c, &name).ok_or_else(refused)?);
+        }
+    }
+    let one = match types.as_slice() {
         [one] => one,
         [] => return Err(refused()),
         _ => return Ok(String::new()),
     };
-    let name = one.name.legacy_qname().ok_or_else(refused)?;
-    let reference = name
+    let reference = one
         .strip_prefix("cfg:")
         .and_then(|n| n.split_once('.'))
-        .is_some_and(|(set, _)| set.ends_with("Ref") && !one.set);
-    if name == "xs:string" || name == "xs:decimal" || reference {
-        Ok(format!(" type=\"{}\"", esc(&name)))
+        .is_some_and(|(set, _)| set.ends_with("Ref"));
+    if matches!(
+        one.as_str(),
+        "xs:string" | "xs:decimal" | "xs:boolean" | "xs:dateTime" | "v8:UUID"
+    ) || reference
+    {
+        Ok(format!(" type=\"{}\"", esc(one)))
     } else {
         Err(refused())
     }
 }
 
 fn record_presentation(o: &MdObject, lang: &str) -> Result<String, Refusal> {
-    let of = |p: &str| match o.prop(p) {
+    let record = match o.prop("RecordPresentation") {
         Some(Value::LStr(t)) => local(t, lang),
         _ => None,
     };
-    let record = of("RecordPresentation");
-    match of("ExtendedRecordPresentation") {
-        Some(ext) if record.as_deref() != Some(ext.as_str()) => Err(Refusal(format!(
-            "ExtendedRecordPresentation of InformationRegister.{}",
-            o.name
-        ))),
-        _ => Ok(record.unwrap_or_else(|| o.name.clone())),
-    }
+    Ok(record.unwrap_or_else(|| o.name.clone()))
 }
 
 pub const ANY_REF: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
@@ -840,7 +956,36 @@ clsid=\"{}\" name=\"cfg:Characteristic.{}\">",
     Ok(r)
 }
 
-fn types_xml(c: &Configuration, storage: &StorageMap, lang: &str) -> Result<String, Refusal> {
+fn recorders<'a>(c: &'a Configuration, o: &MdObject, full: &str) -> Vec<&'a MdObject> {
+    c.of_kind(MdKind::Document)
+        .filter(|d| {
+            matches!(d.prop("RegisterRecords"), Some(Value::RefList(r))
+                if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
+        })
+        .collect()
+}
+
+const ANY_REF_UNTIL: u32 = 80312;
+const ANY_IB_REF_FROM: u32 = 80327;
+
+fn any_ib_ref(compat: u32, what: &str) -> Result<&'static str, Refusal> {
+    if compat <= ANY_REF_UNTIL {
+        Ok("ent:AnyRef")
+    } else if compat >= ANY_IB_REF_FROM {
+        Ok("ent:AnyIBRef")
+    } else {
+        Err(Refusal(format!(
+            "{what}: a reference of any object in the compatibility mode {compat}"
+        )))
+    }
+}
+
+fn types_xml(
+    c: &Configuration,
+    storage: &StorageMap,
+    lang: &str,
+    compat: u32,
+) -> Result<String, Refusal> {
     let mut r = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
@@ -921,18 +1066,36 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
         );
         for o in registers {
             let full = format!("AccumulationRegister.{}", o.name);
-            let recorders: Vec<&MdObject> = c
-                .of_kind(MdKind::Document)
-                .filter(|d| {
-                    matches!(d.prop("RegisterRecords"), Some(Value::RefList(r))
-                        if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
-                })
-                .collect();
-            let recorder = match recorders.as_slice() {
+            let recorder = match recorders(c, o, &full).as_slice() {
                 [] => return Err(Refusal(format!("{full} with 0 recorders"))),
                 [one] => format!("cfg:DocumentRef.{}", esc(&one.name)),
-                _ => "ent:AnyIBRef".to_owned(),
+                _ => any_ib_ref(compat, &full)?.to_owned(),
             };
+            r.push_str(&format!(
+                "<app:type clsid=\"{}\" code=\"{}\" recorder=\"{recorder}\"/>",
+                type_of(o, "RecordKey")?.type_id,
+                esc(&o.name),
+            ));
+        }
+        r.push_str("</app:regs>");
+    }
+    let registers: Vec<&MdObject> = c.of_kind(MdKind::AccountingRegister).collect();
+    if !registers.is_empty() {
+        r.push_str(
+            "<app:regs en=\"AccountingRegisterRecordKey\" ru=\"РегистрБухгалтерииКлючЗаписи\">",
+        );
+        for o in registers {
+            let full = format!("AccountingRegister.{}", o.name);
+            let found = recorders(c, o, &full).len();
+            if found < 2 {
+                return Err(Refusal(format!("{full} with {found} recorders")));
+            }
+            if compat > ANY_REF_UNTIL {
+                return Err(Refusal(format!(
+                    "{full} of several recorders in the compatibility mode {compat}"
+                )));
+            }
+            let recorder = any_ib_ref(compat, &full)?;
             r.push_str(&format!(
                 "<app:type clsid=\"{}\" code=\"{}\" recorder=\"{recorder}\"/>",
                 type_of(o, "RecordKey")?.type_id,
@@ -948,21 +1111,41 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
         r.push_str("<app:infoRegs clsid=\"07a69271-b204-40d7-842e-a5ce48c0c9bc\" name=\"cfg:InformationRegisterRecordSet\" en=\"InformationRegisterRecordKey\" ru=\"РегистрСведенийКлючЗаписи\">");
         for o in registers {
             let full = format!("InformationRegister.{}", o.name);
-            if text(o.prop("WriteMode")).is_some_and(|m| m != "Independent") {
-                return Err(Refusal(format!("{full} subordinate to a recorder")));
-            }
-            if o.dimensions().next().is_none() {
+            let recorder = match text(o.prop("WriteMode")) {
+                None | Some("Independent") => String::new(),
+                Some("RecorderSubordinate") => {
+                    let recorders: Vec<&MdObject> = c
+                        .of_kind(MdKind::Document)
+                        .filter(|d| {
+                            matches!(d.prop("RegisterRecords"), Some(Value::RefList(r))
+                                if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
+                        })
+                        .collect();
+                    match recorders.as_slice() {
+                        [] => return Err(Refusal(format!("{full} with 0 recorders"))),
+                        [one] => format!(" recorder=\"cfg:DocumentRef.{}\"", esc(&one.name)),
+                        _ => format!(" recorder=\"{}\"", any_ib_ref(compat, &full)?),
+                    }
+                }
+                Some(m) => return Err(Refusal(format!("{full} of the write mode {m}"))),
+            };
+            let seps = separators_of(c, &full)?;
+            if o.dimensions().next().is_none() && seps.is_empty() {
                 return Err(Refusal(format!("{full} without dimensions")));
             }
-            let period = if text(o.prop("InformationRegisterPeriodicity"))
-                .is_some_and(|p| p != "Nonperiodical")
-            {
+            let periodicity = text(o.prop("InformationRegisterPeriodicity"));
+            let period = if periodicity.is_some_and(|p| p != "Nonperiodical") {
                 " period=\"true\""
             } else {
                 ""
             };
+            let time = if periodicity == Some("Second") {
+                " timePeriodicity=\"true\""
+            } else {
+                ""
+            };
             r.push_str(&format!(
-                "<app:type clsid=\"{}\" code=\"{}\"{period} present=\"{}\">",
+                "<app:type clsid=\"{}\" code=\"{}\"{recorder}{period} present=\"{}\"{time}>",
                 type_of(o, "RecordKey")?.type_id,
                 esc(&o.name),
                 esc(&record_presentation(o, lang)?)
@@ -971,12 +1154,20 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
                 r.push_str(&format!(
                     "<app:dim name=\"{}\"{}/>",
                     esc(&d.name),
-                    dimension_type(o, d)?
+                    dimension_type(c, o, d, compat)?
                 ));
             }
+            r.push_str(&seps);
             r.push_str("</app:type>");
         }
         r.push_str("</app:infoRegs>");
+    }
+    for o in c.of_kind(MdKind::DefinedType) {
+        r.push_str(&format!(
+            "<app:typeSet clsid=\"{}\" name=\"cfg:DefinedType.{}\"/>",
+            type_of(o, "DefinedType")?.type_id,
+            esc(&o.name)
+        ));
     }
     r.push_str(&empty_refs);
     for (clsid, name, kind) in TAIL_SETS {
@@ -1001,16 +1192,42 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
     } else {
         r.push_str("<app:constValueKeys en=\"ConstantValueKey\" ru=\"КонстантаКлючЗначения\">");
         for o in constants {
-            r.push_str(&format!(
-                "<app:type clsid=\"{}\" code=\"{}\"/>",
-                type_of(o, "ValueKey")?.type_id,
-                esc(&o.name)
-            ));
+            let seps = separators_of(c, &format!("Constant.{}", o.name))?;
+            let clsid = value_key_type(o);
+            let code = esc(&o.name);
+            if seps.is_empty() {
+                r.push_str(&format!("<app:type clsid=\"{clsid}\" code=\"{code}\"/>"));
+            } else {
+                r.push_str(&format!(
+                    "<app:type clsid=\"{clsid}\" code=\"{code}\">{seps}</app:type>"
+                ));
+            }
         }
         r.push_str("</app:constValueKeys>");
     }
     r.push_str("</response>");
     Ok(r)
+}
+
+fn value_key_type(o: &MdObject) -> String {
+    match o.generated_types.iter().find(|t| t.category == "ValueKey") {
+        Some(t) => t.type_id.to_string(),
+        None => uuid5(o.id.as_bytes(), "typeId"),
+    }
+}
+
+fn uuid5(namespace: &[u8; 16], name: &str) -> String {
+    let digest = Sha1::new()
+        .chain_update(namespace)
+        .chain_update(name.as_bytes())
+        .finalize();
+    let mut b = [0u8; 16];
+    for (to, from) in b.iter_mut().zip(digest.iter()) {
+        *to = *from;
+    }
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    brace::Guid::from_bytes(b).to_string()
 }
 
 fn cached(o: &MdObject) -> Result<u8, Refusal> {

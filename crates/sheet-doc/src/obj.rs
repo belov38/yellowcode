@@ -1305,6 +1305,12 @@ pub(crate) struct Drawing {
 
 const DRAWING_PROPS: &[&str] = &["Name", "Left", "Top", "Width", "Height", "Details"];
 
+impl Drawing {
+    pub(crate) fn object(&self) -> Value {
+        self.object.clone()
+    }
+}
+
 impl HostObject for Drawing {
     fn type_id(&self) -> TypeId {
         TypeId::of_catalog(self.ty)

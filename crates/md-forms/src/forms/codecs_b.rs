@@ -133,31 +133,11 @@ pub(crate) fn picture_el(
     v: Option<&Node>,
     item_name: Option<&str>,
 ) -> Py<Emit> {
-    let Some(l) = v
-        .and_then(Node::as_list)
-        .filter(|l| l.len() >= 7 && l.first().is_some_and(|x| py_str(x) == "4"))
-    else {
+    let Some(l) = picture_list(v) else {
         return Ok(Emit::Cannot);
     };
-    let kind = text(at(l, Some(1))?);
-    if kind == "0" {
-        return Ok(Emit::Absent);
-    }
-    let transparent = py_str(at(l, Some(6))?) == "1";
-    let lt = E::leaf(
-        "xr:LoadTransparent",
-        if transparent { "true" } else { "false" },
-    );
-    let (x, y) = (text(at(l, Some(4))?), text(at(l, Some(5))?));
-    let tp = (x != "-1" || y != "-1").then(|| {
-        E::new(
-            "xr:TransparentPixel",
-            None,
-            vec![attr("x", x), attr("y", y)],
-            Vec::new(),
-        )
-    });
-    if kind == "3" {
+    if text(at(l, Some(1))?) == "3" {
+        let (lt, tp) = picture_flags(l)?;
         let mut x = at(l, Some(7))?;
         while let Some(first) = x.as_list().and_then(<[Node]>::first) {
             x = first;
@@ -177,6 +157,41 @@ pub(crate) fn picture_el(
         kids.extend(tp);
         return Ok(parent(prop, kids));
     }
+    picture_ref_el(fc, prop, l)
+}
+
+fn picture_list(v: Option<&Node>) -> Option<&[Node]> {
+    v.and_then(Node::as_list)
+        .filter(|l| l.len() >= 7 && l.first().is_some_and(|x| py_str(x) == "4"))
+}
+
+fn picture_flags(l: &[Node]) -> Py<(E, Option<E>)> {
+    let transparent = py_str(at(l, Some(6))?) == "1";
+    let lt = E::leaf(
+        "xr:LoadTransparent",
+        if transparent { "true" } else { "false" },
+    );
+    let (x, y) = (text(at(l, Some(4))?), text(at(l, Some(5))?));
+    let tp = (x != "-1" || y != "-1").then(|| {
+        E::new(
+            "xr:TransparentPixel",
+            None,
+            vec![attr("x", x), attr("y", y)],
+            Vec::new(),
+        )
+    });
+    Ok((lt, tp))
+}
+
+fn picture_ref_el(fc: &FormCtx<'_>, prop: &str, l: &[Node]) -> Py<Emit> {
+    let kind = text(at(l, Some(1))?);
+    if kind == "0" {
+        return Ok(Emit::Absent);
+    }
+    if kind == "3" {
+        return Ok(Emit::Cannot);
+    }
+    let (lt, tp) = picture_flags(l)?;
     let r = at(l, Some(2))?;
     let r0 = str_item(r, 0)?;
     let key = if r0 == "0" && py_len(r) > 1 {
@@ -711,7 +726,15 @@ fn destime_kids(fc: &FormCtx<'_>, d: &Node) -> Py<Option<Vec<E>>> {
         };
         v
     };
-    Ok(Some(vec![pres, val]))
+    let mut kids = vec![pres, val];
+    if let Some(pic) = picture_list(l.get(6)) {
+        match picture_ref_el(fc, "Picture", pic)? {
+            Emit::Absent => {}
+            Emit::Cannot => return Ok(None),
+            Emit::El(e) => kids.push(e),
+        }
+    }
+    Ok(Some(kids))
 }
 
 fn is_hash_of(v: &Node, t: &str) -> Py<bool> {

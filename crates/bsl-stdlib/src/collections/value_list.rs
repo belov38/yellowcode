@@ -201,7 +201,7 @@ fn adjust(ex: &mut Execution, policy: &Policy, v: Value, live: u64) -> Result<Va
         None => Ok(v),
     }
 }
-fn text_conversion_bytes(
+pub(super) fn text_conversion_bytes(
     ex: &mut Execution,
     s: &Str,
     attempts: u64,
@@ -484,7 +484,7 @@ fn item_text(ex: &mut Execution, value: &Value, presentation: &Str, live: u64) -
     if !presentation.is_empty() {
         return Ok(presentation.clone());
     }
-    if matches!(value, Value::Undefined) {
+    if matches!(value, Value::Undefined | Value::Null) {
         return Ok(Str::from(if ex.script_variant() == bsl_vm::Lang::Ru {
             "<Пустое значение>"
         } else {

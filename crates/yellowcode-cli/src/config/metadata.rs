@@ -63,7 +63,7 @@ pub(crate) enum Command {
         #[arg(
             long,
             allow_hyphen_values = true,
-            help = "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него"
+            help = super::DT_MEMORY_LIMIT_HELP
         )]
         memory_limit: Option<String>,
         #[arg(
@@ -84,7 +84,7 @@ pub(crate) enum Command {
         #[arg(
             long = "subsystem",
             value_name = "SUBSYSTEM",
-            help = "Только объекты подсистемы и её вложенных подсистем, например Продажи.Заказы; можно повторять"
+            help = "Только объекты подсистемы и её вложенных подсистем, полный (Подсистема.А.Подсистема.Б) или краткий (А.Б) путь; флаг можно повторять"
         )]
         subsystems: Vec<String>,
         #[arg(
@@ -102,7 +102,7 @@ pub(crate) enum Command {
         #[arg(
             long,
             allow_hyphen_values = true,
-            help = "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него"
+            help = super::DT_MEMORY_LIMIT_HELP
         )]
         memory_limit: Option<String>,
         #[arg(help = "Путь к объекту, например Справочник.Контрагенты.Реквизит.ИНН")]

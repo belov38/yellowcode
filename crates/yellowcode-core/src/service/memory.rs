@@ -10,17 +10,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg_attr(feature = "clap", derive(clap::Args))]
 #[cfg_attr(feature = "clap", group(id = "MemorySettings"))]
 pub struct Settings {
-    /// Managed memory budget: auto or integer bytes with B/KiB/MiB/GiB suffix. Without a container
-    /// limit the fixed fallback is 1GiB; UNF-class configurations need --memory-limit >= 1792MiB,
-    /// ERP-class about 3GiB.
+    /// Managed memory budget: auto or integer bytes (optional B/KiB/MiB/GiB suffix, at least 256MiB).
+    /// In auto mode: 70% of the container limit or host RAM (up to 16GiB), otherwise 1GiB;
+    /// UNF-class configurations need --memory-limit >= 1792MiB, ERP-class about 3GiB.
     #[cfg_attr(
         feature = "clap",
         arg(
             long,
             allow_hyphen_values = true,
-            help = "Общий бюджет памяти: auto или целое число байт с суффиксом B/KiB/MiB/GiB. Без лимита \
-                    контейнера — 1GiB; конфигурациям уровня УНФ нужно --memory-limit не меньше 1792MiB, \
-                    уровня ERP — около 3GiB"
+            help = "Общий бюджет памяти: auto или целое число байт (можно с суффиксом B/KiB/MiB/GiB, от 256MiB; \
+                    по умолчанию переменная YELLOWCODE_MEMORY_LIMIT, иначе auto). В режиме auto — 70% лимита \
+                    контейнера или памяти хоста (до 16GiB), иначе 1GiB; для УНФ нужно от 1792MiB, \
+                    для ERP — около 3GiB"
         )
     )]
     memory_limit: Option<String>,
@@ -30,7 +31,7 @@ pub struct Settings {
         arg(
             long,
             allow_hyphen_values = true,
-            help = "Предел кэша страниц; 0 отключает кэш"
+            help = "Предел кэша страниц; 0 отключает кэш (переменная YELLOWCODE_CACHE_LIMIT)"
         )
     )]
     cache_limit: Option<String>,
@@ -40,7 +41,8 @@ pub struct Settings {
         arg(
             long,
             allow_hyphen_values = true,
-            help = "Предел памяти на компиляцию, выполнение, пакет и временные таблицы запроса"
+            help = "Предел памяти на компиляцию, выполнение, пакет и временные таблицы запроса \
+                    (переменная YELLOWCODE_QUERY_MEMORY_LIMIT)"
         )
     )]
     query_memory_limit: Option<String>,
@@ -50,7 +52,8 @@ pub struct Settings {
         arg(
             long,
             allow_hyphen_values = true,
-            help = "Предел памяти на хранимые результаты всех операторов запроса"
+            help = "Предел памяти на хранимые результаты всех операторов запроса \
+                    (переменная YELLOWCODE_RESULT_MEMORY_LIMIT)"
         )
     )]
     result_memory_limit: Option<String>,
@@ -60,7 +63,8 @@ pub struct Settings {
         arg(
             long,
             allow_hyphen_values = true,
-            help = "Предел размера всего ответа, включая экранирование и схему"
+            help = "Предел размера всего ответа, включая экранирование и схему \
+                    (переменная YELLOWCODE_RESPONSE_LIMIT)"
         )
     )]
     response_limit: Option<String>,

@@ -8,6 +8,7 @@ pub enum Encoding {
     Utf16Be,
     Utf32Le,
     Utf32Be,
+    Ascii,
     Single(&'static encoding_rs::Encoding),
 }
 
@@ -76,6 +77,7 @@ pub fn resolve(name: EncodingName<'_>, pages: &CodePages) -> Result<(Encoding, b
                     "utf-32" | "utf32" => Some((Encoding::Utf32Le, true)),
                     "utf-32le" => Some((Encoding::Utf32Le, false)),
                     "utf-32be" => Some((Encoding::Utf32Be, false)),
+                    "ascii" | "us-ascii" => Some((Encoding::Ascii, false)),
                     l => by_label(l).map(|e| (e, false)),
                 },
             }
@@ -140,6 +142,12 @@ pub fn encode(text: &[u16], enc: Encoding) -> Vec<u8> {
             }
             out
         }
+        Encoding::Ascii => units_to_chars(text)
+            .map(|c| match c {
+                Ok(c) if c.is_ascii() => c as u8,
+                _ => b'?',
+            })
+            .collect(),
         Encoding::Single(e) => encode_single(text, e),
     }
 }
@@ -196,6 +204,10 @@ pub fn decode(bytes: &[u8], enc: Encoding) -> Vec<u16> {
             .0
             .encode_utf16()
             .collect(),
+        Encoding::Ascii => bytes
+            .iter()
+            .map(|&b| if b < 0x80 { u16::from(b) } else { 0xFFFD })
+            .collect(),
         Encoding::Single(e) => e
             .decode_without_bom_handling(bytes)
             .0
@@ -230,7 +242,7 @@ pub fn bom(enc: Encoding) -> &'static [u8] {
         Encoding::Utf16Be => &[0xFE, 0xFF],
         Encoding::Utf32Le => &[0xFF, 0xFE, 0, 0],
         Encoding::Utf32Be => &[0, 0, 0xFE, 0xFF],
-        Encoding::Single(_) => &[],
+        Encoding::Ascii | Encoding::Single(_) => &[],
     }
 }
 
@@ -254,6 +266,15 @@ pub fn string_to_bytes(s: &[u16], enc: Encoding, with_bom: bool) -> Vec<u8> {
     };
     out.extend(encode(s, enc));
     out
+}
+
+pub fn binary_to_string(b: &[u8], enc: Encoding) -> Vec<u16> {
+    for e in [Encoding::Utf32Le, Encoding::Utf32Be] {
+        if let Some(rest) = b.strip_prefix(bom(e)) {
+            return decode(rest, e);
+        }
+    }
+    bytes_to_string(b, enc)
 }
 
 pub fn bytes_to_string(b: &[u8], enc: Encoding) -> Vec<u16> {

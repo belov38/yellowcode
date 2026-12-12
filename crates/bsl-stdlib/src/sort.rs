@@ -5,16 +5,18 @@ use std::cmp::Ordering;
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SortKey {
     Undefined,
+    Null,
     Bool(bool),
     Number(Number),
     String(Vec<u8>),
     Date(BslDate),
     Other(Vec<u8>),
+    Type(Vec<u8>),
 }
 impl SortKey {
     pub(crate) fn payload_work(&self) -> u64 {
         match self {
-            Self::String(bytes) | Self::Other(bytes) => bytes.len() as u64 / 64,
+            Self::String(bytes) | Self::Other(bytes) | Self::Type(bytes) => bytes.len() as u64 / 64,
             Self::Number(n) => n.size_hint_limbs() / 64,
             _ => 0,
         }
@@ -73,6 +75,11 @@ pub(crate) fn sort_key(
         }
         Value::String(s) => SortKey::String(text_key(ex, s.units(), cache_bytes)?),
         Value::Date(d) => SortKey::Date(*d),
+        Value::Null => SortKey::Null,
+        Value::Type(_) => {
+            let text = crate::present::present_for_collection(ex, value, *cache_bytes)?;
+            SortKey::Type(text_key(ex, text.units(), cache_bytes)?)
+        }
         other => {
             let text = crate::present::present_for_collection(ex, other, *cache_bytes)?;
             SortKey::Other(text_key(ex, text.units(), cache_bytes)?)

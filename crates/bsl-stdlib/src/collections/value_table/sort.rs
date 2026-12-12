@@ -67,14 +67,13 @@ impl TableState {
                     match bsl_prim::fold_name(&Str::from_units(direction).to_string_lossy())
                         .as_str()
                     {
-                        "возр" | "asc" => false,
                         "убыв" | "desc" => true,
-                        _ => return Err(bad_name().into()),
+                        _ => false,
                     }
                 }
             };
             if words.next().is_some() {
-                return Err(bad_name().into());
+                return Err(value_mismatch(1).into());
             }
             let name = Str::from_units(name);
             let column = self

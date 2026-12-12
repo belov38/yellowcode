@@ -21,6 +21,9 @@ const REPORT_TYPE_ID: &str = "ReportObjectTypeID";
 const CATALOG_EXTENSION: &str = "Extension for catalogs";
 const DOCUMENT_EXTENSION: &str = "Extension for documents";
 
+const CONSTANTS_EXTENSION: &str = "Extension for constants";
+const CONSTANTS_CLASS: &str = "constObject";
+
 const COMPOSER_TYPE: &str = "DataCompositionSettingsComposer";
 
 pub(crate) const APPLICATION_MODULE: &str = "МодульУправляемогоПриложения";
@@ -139,6 +142,9 @@ pub(crate) fn extensions_of(run: &FormRun) -> Vec<&'static str> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    if run.opened_form().class.as_deref() == Some(CONSTANTS_CLASS) {
+        out.push(CONSTANTS_EXTENSION);
+    }
     if matches!(&main.value, AttrValue::Object { .. }) {
         let name = run.view().names.last().map(String::as_str).unwrap_or("");
         if name.starts_with("Справочник.") {

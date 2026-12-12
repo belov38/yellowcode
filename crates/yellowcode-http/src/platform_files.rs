@@ -75,7 +75,10 @@ pub(crate) fn system_files(dir: &Path) -> Result<SystemFiles, String> {
     }
     let root: PathBuf = dir.to_path_buf();
     Ok(Arc::new(move |package: &str, file: &str| {
-        let e = index.get(&(format!("bin/{package}_root.res"), file.to_owned()))?;
+        let bundle = if package == "core" { "core85" } else { package };
+        let e = ["ru", "root"]
+            .iter()
+            .find_map(|lang| index.get(&(format!("bin/{bundle}_{lang}.res"), file.to_owned())))?;
         let data = std::fs::read(root.join(&e.path)).ok()?;
         let hex: String = Sha256::digest(&data)
             .iter()

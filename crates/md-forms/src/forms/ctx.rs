@@ -74,15 +74,45 @@ pub(crate) const ADDCOL: &str = "5bdad865-f2c5-434b-8041-ba4aad3b6687";
 pub(crate) const DL_SPECIAL: [(&str, &str); 1] = [("10000000", "DefaultPicture")];
 const SYS_ANY: [(&str, &str); 1] = [("100000000", "RowsCount")];
 const SYS_EXTRA: [(&str, &str); 1] = [("v8:StandardPeriod|0", "Variant")];
-const STD_EXTRA: [(&str, &str); 3] = [
+const STD_EXTRA: [(&str, &str); 7] = [
     ("cfg:ChartOfAccountsObject|-12", "ExtDimensionTypes"),
     ("ChartOfAccountsExtDimensionTypes|-13", "ExtDimensionType"),
     ("ChartOfAccountsExtDimensionTypes|-15", "TurnoversOnly"),
+    (
+        "cfg:ChartOfCalculationTypesObject|-10",
+        "BaseCalculationTypes",
+    ),
+    (
+        "cfg:ChartOfCalculationTypesObject|-20",
+        "DisplacingCalculationTypes",
+    ),
+    (
+        "ChartOfCalculationTypesCalculationTypes|-101",
+        "CalculationType",
+    ),
+    (
+        "cfg:ExternalDataSourceCubeDimensionTableObject|-4",
+        "Parent",
+    ),
 ];
-const STD_TABLES: [(&str, &str); 1] = [(
-    "cfg:ChartOfAccountsObject|-12",
-    "ChartOfAccountsExtDimensionTypes",
-)];
+const STD_TABLES: [(&str, &str); 4] = [
+    (
+        "cfg:ChartOfAccountsObject|-12",
+        "ChartOfAccountsExtDimensionTypes",
+    ),
+    (
+        "cfg:ChartOfCalculationTypesObject|-10",
+        "ChartOfCalculationTypesCalculationTypes",
+    ),
+    (
+        "cfg:ChartOfCalculationTypesObject|-20",
+        "ChartOfCalculationTypesCalculationTypes",
+    ),
+    (
+        "cfg:ChartOfCalculationTypesObject|-30",
+        "ChartOfCalculationTypesCalculationTypes",
+    ),
+];
 pub(crate) fn is_std_table_type(tname: Option<&str>) -> bool {
     tname.is_some_and(|t| STD_TABLES.iter().any(|(_, row)| *row == t))
 }
@@ -125,6 +155,7 @@ pub(crate) struct Attr<'a> {
     pub dl_fields: Dict<String, String>,
     pub secondary: HashMap<String, String>,
     qf: Option<BTreeSet<String>>,
+    calculated: Option<BTreeSet<String>>,
 }
 
 impl<'a> Attr<'a> {
@@ -171,7 +202,39 @@ impl<'a> Attr<'a> {
             dl_fields,
             secondary,
             qf: None,
+            calculated: None,
         })
+    }
+
+    fn calculated_fields(&mut self) -> Py<&BTreeSet<String>> {
+        if self.calculated.is_none() {
+            let mut out = BTreeSet::new();
+            let root = self
+                .settings
+                .get("ServerState")
+                .and_then(|v| super::sections::server_state_xml(v).ok());
+            if let Some(root) = root {
+                for c in &root.children {
+                    let calculated = c.attrs.iter().any(|a| {
+                        a.local == "type"
+                            && a.value
+                                .rsplit_once(':')
+                                .map_or(a.value.as_str(), |(_, l)| l)
+                                == "CalculatedField"
+                    });
+                    if c.local == "ExpressionField" && calculated {
+                        out.extend(
+                            c.children
+                                .iter()
+                                .filter(|k| k.local == "dataPath")
+                                .filter_map(|k| k.text.clone()),
+                        );
+                    }
+                }
+            }
+            self.calculated = Some(out);
+        }
+        self.calculated.as_ref().ok_or(Raised)
     }
 
     fn query_fields(&mut self) -> Py<&BTreeSet<String>> {
@@ -650,6 +713,9 @@ impl<'a> FormInfo<'a> {
             None => None,
         };
         let first = name.split('.').next().unwrap_or_default();
+        if attr.calculated_fields()?.contains(first) {
+            return Ok(false);
+        }
         let manual = match attr.settings.get("ManualQuery") {
             Some(v) => str_at(v, 1)? == "1",
             None => false,
@@ -709,9 +775,17 @@ impl<'a> FormInfo<'a> {
             let base = self
                 .item_node_py(&id)?
                 .unwrap_or_else(|| PathNode::new(NodeKind::Unknown, String::new(), String::new()));
-            node = PathNode {
-                chain: text.clone(),
-                ..base
+            let settings_row = base
+                .tname
+                .as_deref()
+                .is_some_and(|t| t.starts_with("u|") && t.ends_with("/Settings"));
+            node = if settings_row {
+                PathNode::new(NodeKind::Unknown, text.clone(), String::new())
+            } else {
+                PathNode {
+                    chain: text.clone(),
+                    ..base
+                }
             };
         } else if py_len(s0) == 1 {
             let id = str_at(s0, 0)?;

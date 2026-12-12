@@ -2,9 +2,7 @@ mod cache;
 mod result;
 
 use super::{enum_arg, reserve_units, str_value};
-use crate::bind::{
-    arg_bool, arg_i64, arg_value, global, is_given, key_error, type_mismatch, value_mismatch,
-};
+use crate::bind::{arg_i64, arg_value, global, is_given, key_error, type_mismatch, value_mismatch};
 use crate::collections::new_array;
 use bsl_prim::Str;
 use bsl_vm::{Arg, CallError, CallResult, Execution, Registry, Value};
@@ -69,9 +67,12 @@ fn native_error(ex: &Execution, pattern: &Str, error: RegexError) -> CallError {
 }
 
 fn flags(ex: &mut Execution, args: &[Arg], offset: usize) -> CallResult<RegexFlags> {
-    let mut boolean = |index| {
+    let mut boolean = |index: usize| -> CallResult<bool> {
         if is_given(args.get(index)) {
-            arg_bool(ex, args.get(index))
+            match arg_value(ex, args.get(index))? {
+                Value::Bool(b) => Ok(b),
+                _ => Err(type_mismatch(index + 1).into()),
+            }
         } else {
             Ok(false)
         }
@@ -167,6 +168,10 @@ fn like(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
 fn find(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let text = strict_str(ex, args.first(), 1)?;
     let pattern = strict_str(ex, args.get(1), 2)?;
+    if text.is_empty() {
+        let mut live = 0;
+        return result::make(ex, &text, None, &mut live);
+    }
     let reverse = enum_arg(ex, args.get(2), "НаправлениеПоиска", 3)? == Some("СКонца");
     let start = if is_given(args.get(3)) {
         let start = arg_i64(ex, args.get(3), 4)?;
@@ -238,6 +243,9 @@ fn find(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
 fn find_all(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let text = strict_str(ex, args.first(), 1)?;
     let pattern = strict_str(ex, args.get(1), 2)?;
+    if text.is_empty() {
+        return Ok(new_array(Vec::new()));
+    }
     let flags = flags(ex, args, 2)?;
     let mut values = Vec::new();
     if pattern.is_empty() {

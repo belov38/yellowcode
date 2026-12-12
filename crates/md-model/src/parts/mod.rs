@@ -1,5 +1,6 @@
 use brace::Guid;
 
+mod additional_indexes;
 mod aggregates;
 mod cmdi;
 mod configdump;
@@ -9,6 +10,7 @@ mod pictures;
 mod predefined;
 mod rights;
 
+pub use additional_indexes::{AdditionalIndex, IndexField};
 pub use aggregates::{Aggregate, AggregatePeriodicity, AggregateUse};
 pub use cmdi::CommandInterface;
 pub use configdump::ConfigDumpInfo;
@@ -38,12 +40,14 @@ pub struct ObjectParts {
     pub picture: Option<Picture>,
     pub schedule: Option<Schedule>,
     pub aggregates: Option<Vec<Aggregate>>,
+    pub additional_indexes: Option<Vec<AdditionalIndex>>,
     pub exchange_content: Option<Vec<ContentItem>>,
     pub exchange_content_stream: Option<Vec<u32>>,
     pub style: Option<Style>,
     pub binary_modules: Vec<(String, Vec<u8>)>,
     pub ws_definition: Vec<(String, Vec<u8>)>,
     pub xdto_package: Option<Vec<u8>>,
+    pub ordinary_forms: Vec<(Guid, Vec<u8>)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

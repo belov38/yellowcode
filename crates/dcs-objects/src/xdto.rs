@@ -207,7 +207,121 @@ fn value_data(
             value: Value::from(e.name_en()),
         });
     }
+    if crate::compose::is(v, "XDTODataObject") {
+        return factory_object_data(ex, s, v);
+    }
     s.to_data(ex, v)
+}
+
+const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+fn factory_object_data(
+    ex: &mut Execution,
+    s: &mut XdtoCtx,
+    v: &Value,
+) -> Result<XdtoData, Exception> {
+    let fail = |ex: &mut Execution, what: String| -> Exception {
+        ex.call_error(
+            bsl_vm::HostError::not_implemented(
+                "НастройкиКомпоновкиДанных",
+                &format!("an object of the XDTO factory in the settings: {what}"),
+            )
+            .into(),
+        )
+    };
+    let ty = platform_catalog::catalog()
+        .find_type("XMLWriter")
+        .ok_or_else(|| fail(ex, "ЗаписьXML".into()))?;
+    let w = ex.construct(ty, &mut [])?;
+    ex.call_method(&w, "УстановитьСтроку", &mut [], false)?;
+    let factory = ex.global_property("ФабрикаXDTO")?;
+    let explicit = {
+        let t = platform_catalog::catalog()
+            .find_type("XMLTypeAssignment")
+            .ok_or_else(|| fail(ex, "НазначениеТипаXML".into()))?;
+        bsl_stdlib::enums::enum_value(t, "Explicit")
+            .ok_or_else(|| fail(ex, "НазначениеТипаXML.Явное".into()))?
+    };
+    ex.call_method(
+        &factory,
+        "ЗаписатьXML",
+        &mut [
+            bsl_vm::Arg::Val(w.clone()),
+            bsl_vm::Arg::Val(v.clone()),
+            bsl_vm::Arg::Val(Value::from("value")),
+            bsl_vm::Arg::Val(Value::from(DCSCOR)),
+            bsl_vm::Arg::Val(Value::Undefined),
+            bsl_vm::Arg::Val(explicit),
+        ],
+        false,
+    )?;
+    let text = match ex.call_method(&w, "Закрыть", &mut [], true)? {
+        Value::String(t) => t.to_string_lossy(),
+        _ => String::new(),
+    };
+    let doc = roxmltree::Document::parse(&text).map_err(|e| fail(ex, e.to_string()))?;
+    let root = doc.root_element();
+    let ty = xsi_type(root).ok_or_else(|| fail(ex, "a value without its type".into()))?;
+    let m = s.model().clone();
+    element_data(&m, root, ty).map_err(|what| fail(ex, what))
+}
+
+fn xsi_type(n: roxmltree::Node) -> Option<QName> {
+    let t = n.attribute((XSI, "type"))?;
+    let (p, local) = t.split_once(':').unwrap_or(("", t));
+    let ns = n.lookup_namespace_uri(if p.is_empty() { None } else { Some(p) })?;
+    Some(QName::new(ns, local))
+}
+
+fn element_data(m: &Model, n: roxmltree::Node, ty: QName) -> Result<XdtoData, String> {
+    if n.attribute((XSI, "nil")) == Some("true") {
+        return Ok(XdtoData::Nil);
+    }
+    let ty = xsi_type(n).unwrap_or(ty);
+    if !matches!(m.type_def(&ty), Some(TypeDef::Object(_))) {
+        let text = n.text().unwrap_or("").to_string();
+        return Ok(scalar_data(ty, text));
+    }
+    let props = props_of(m, &ty);
+    let mut found: Vec<(String, Vec<XdtoData>)> = Vec::new();
+    let mut put = |name: &str, d: XdtoData| match found.iter_mut().find(|(n, _)| n == name) {
+        Some((_, list)) => list.push(d),
+        None => found.push((name.to_string(), vec![d])),
+    };
+    for a in n.attributes() {
+        if a.namespace().is_some() {
+            continue;
+        }
+        let (_, pty, _) = props
+            .iter()
+            .find(|(p, _, _)| p == a.name())
+            .ok_or_else(|| format!("the attribute {} of {}", a.name(), ty.name))?;
+        put(a.name(), scalar_data(pty.clone(), a.value().to_string()));
+    }
+    for c in n.children().filter(|c| c.is_element()) {
+        let name = c.tag_name().name();
+        let (_, pty, _) = props
+            .iter()
+            .find(|(p, _, _)| p == name)
+            .ok_or_else(|| format!("the element {name} of {}", ty.name))?;
+        put(name, element_data(m, c, pty.clone())?);
+    }
+    let mut ordered = Vec::new();
+    for (p, _, _) in &props {
+        if let Some(i) = found.iter().position(|(n, _)| n == p) {
+            ordered.push(found.remove(i));
+        }
+    }
+    Ok(XdtoData::Object { ty, props: ordered })
+}
+
+fn scalar_data(ty: QName, lexical: String) -> XdtoData {
+    XdtoData::Value {
+        projection: None,
+        ty,
+        value: Value::from(lexical.as_str()),
+        lexical,
+    }
 }
 
 fn param_set(it: &Rc<Node>) -> bool {
@@ -290,6 +404,13 @@ fn write(
             let mut list = Vec::new();
             let params = node.spec_methods().contains(&"SetParameterValue");
             for it in coll {
+                if key == "DataCompositionTableGroup" && it.key() == "DataCompositionTableGroup" {
+                    list.push(write(ex, s, &it, &pty)?.unwrap_or(XdtoData::Object {
+                        ty: pty.clone(),
+                        props: Vec::new(),
+                    }));
+                    continue;
+                }
                 let Some(t) = item_type(it.key()) else {
                     if it.key().starts_with("DataCompositionChart")
                         || it.key().starts_with("DataCompositionTable")
@@ -339,6 +460,16 @@ fn write(
             }
             continue;
         }
+        if let Some((coll, en)) = crate::xml::collection_prop(key, &name) {
+            if let Some(child) = node.child(coll)
+                && let Some(prop) = child.spec_prop(en)
+                && let Some(v) = child.prop_value(en)
+                && let Some(d) = scalar(ex, s, &v, &pty, &prop.init, false)?
+            {
+                out.push((name, vec![d]));
+            }
+            continue;
+        }
         let Some(en) = crate::xml::prop_name_of(key, &name) else {
             continue;
         };
@@ -350,10 +481,22 @@ fn write(
         };
         match &prop.init {
             Init::Child(_) => {
-                if let Some(child) = node.child(en)
-                    && let Some(d) = write(ex, s, &child, &pty)?
-                {
-                    out.push((name, vec![d]));
+                if let Some(child) = node.child(en) {
+                    match write(ex, s, &child, &pty)? {
+                        Some(d) => out.push((name, vec![d])),
+                        None if key == "DataCompositionConditionalAppearanceItem"
+                            && matches!(name.as_str(), "selection" | "filter") =>
+                        {
+                            out.push((
+                                name,
+                                vec![XdtoData::Object {
+                                    ty: pty.clone(),
+                                    props: Vec::new(),
+                                }],
+                            ));
+                        }
+                        None => {}
+                    }
                 }
             }
             Init::Structure => {}
@@ -361,6 +504,7 @@ fn write(
                 if en == "RightValue"
                     && let Some(items) =
                         crate::xml::list_items(ex, &v).map_err(|e| ex.call_error(e))?
+                    && !items.is_empty()
                 {
                     let mut list = Vec::new();
                     for x in items {
@@ -430,6 +574,8 @@ fn user_item_type(key: &str) -> Option<QName> {
         "DataCompositionFilter" => "Filter",
         "DataCompositionOrder" => "Order",
         "DataCompositionConditionalAppearance" => "ConditionalAppearance",
+        "DataCompositionSelectedFields" => "Selection",
+        "DataCompositionSettingStructureItemCollection" => "SettingStructure",
         other => return item_type(other),
     };
     Some(q(SETTINGS, t))

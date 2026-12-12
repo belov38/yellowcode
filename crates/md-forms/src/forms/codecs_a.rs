@@ -767,15 +767,58 @@ pub(crate) fn md_command(fc: &FormCtx<'_>, full: &str, k: &str) -> Py<Option<Str
     Ok(Some(format!("{p0}.{p1}.StandardCommand.{nm}.{last}")))
 }
 
-pub(crate) fn cmdset_el(tables: TableView<'_>, prop: &str, v: &Node, cat: &str) -> Py<Emit> {
+enum Excluded<'t> {
+    Name(&'t str),
+    Skip,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TableBinding {
+    pub(crate) dynamic: bool,
+    pub(crate) single_row: bool,
+}
+
+fn excluded<'t>(
+    tables: TableView<'t>,
+    cat: &str,
+    binding: Option<TableBinding>,
+    id: &str,
+) -> Py<Excluded<'t>> {
+    if let Some(b) = binding
+        && super::std_commands::table_drops(id, b.dynamic, b.single_row)
+    {
+        return Ok(Excluded::Skip);
+    }
+    if let Some(name) = std_cmd(tables, &format!("{cat}|{id}"))? {
+        return Ok(Excluded::Name(name));
+    }
+    let name = if cat.starts_with("T:") {
+        super::std_commands::table_command(id)
+    } else if let Some(tag) = cat.strip_prefix("F:") {
+        super::std_commands::field_command(tag, id)
+    } else {
+        super::std_commands::form_command(cat, id)
+    };
+    Ok(name.map_or(Excluded::Unknown, Excluded::Name))
+}
+
+pub(crate) fn cmdset_el(
+    tables: TableView<'_>,
+    prop: &str,
+    v: &Node,
+    cat: &str,
+    binding: Option<TableBinding>,
+) -> Py<Emit> {
     let seq = py_seq(v);
     let n = py_int(&py_str(seq.first().ok_or(Raised)?))?;
     let mut names = Vec::new();
     for g in py_slice(&seq, 1, Some(n.saturating_add(1))) {
-        let Some(nm) = std_cmd(tables, &format!("{cat}|{}", py_str(g)))? else {
-            return Ok(Emit::Cannot);
-        };
-        names.push(nm);
+        match excluded(tables, cat, binding, &py_str(g))? {
+            Excluded::Name(nm) => names.push(nm),
+            Excluded::Skip => {}
+            Excluded::Unknown => return Ok(Emit::Cannot),
+        }
     }
     if names.is_empty() {
         return Ok(Emit::Absent);
@@ -855,6 +898,37 @@ pub(crate) fn c_search_control_width(
     checked(fc, result)
 }
 
+const OLD_BUTTON_IMPORTANCE: i64 = 11;
+
+pub(crate) fn c_button_importance(
+    fc: &mut FormCtx<'_>,
+    _ctx: &str,
+    prop: &str,
+    src: &Src<'_>,
+    ent: Option<PropRef<'_>>,
+) -> Option<Emit> {
+    let ent = ent?;
+    if ent.raw.get("slot").and_then(JsonRef::as_bool) != Some(true) {
+        return None;
+    }
+    let path = path_segs(ent)?;
+    let auto = match value_at(src, &path) {
+        Ok(value) => value.and_then(Node::as_i64) == Some(1),
+        Err(Raised) => return checked(fc, Err(Raised)),
+    };
+    if !auto {
+        return None;
+    }
+    let result = value_at(src, &[Seg::Int(OLD_BUTTON_IMPORTANCE)]).map(|old| {
+        if old.and_then(Node::as_i64) == Some(1) {
+            leaf(prop, "Main")
+        } else {
+            Emit::Absent
+        }
+    });
+    checked(fc, result)
+}
+
 pub(crate) fn c_cmdset(
     fc: &mut FormCtx<'_>,
     ctx: &str,
@@ -865,6 +939,8 @@ pub(crate) fn c_cmdset(
     let r = cmdset(fc, ctx, prop, src);
     checked(fc, r)
 }
+
+const TABLE_SELECTION_MODE: usize = 24;
 
 fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit> {
     let tables = fc.tables();
@@ -886,7 +962,7 @@ fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit
                 |id, name| policy.unavailable(id, name).map_err(|_| Raised),
             );
         }
-        return cmdset_el(tables, prop, v, &fc.form_cat);
+        return cmdset_el(tables, prop, v, &fc.form_cat, None);
     }
     match src.cls()? {
         "Table" => {
@@ -923,7 +999,11 @@ fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit
                     },
                 )
             } else {
-                cmdset_el(tables, prop, v, &category)
+                let binding = TableBinding {
+                    dynamic: cat == "DynamicList",
+                    single_row: py_str(src.body()?.get(TABLE_SELECTION_MODE).ok_or(Raised)?) == "0",
+                };
+                cmdset_el(tables, prop, v, &category, Some(binding))
             }
         }
         "Field" => {
@@ -933,6 +1013,7 @@ fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit
                 prop,
                 v,
                 &format!("F:{}", src.tag().unwrap_or_default()),
+                None,
             )
         }
         _ => Ok(Emit::Cannot),

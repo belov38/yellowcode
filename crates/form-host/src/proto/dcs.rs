@@ -9,6 +9,7 @@ use super::xml::{PROLOG, escape};
 pub(crate) const SETTINGS_FORM_ID: &str = "urn:form:md:21";
 
 const QUERY_TEMPLATE: &str = include_str!("dcs/settings_query.xml");
+const BLOCKS: &str = include_str!("dcs/settings_blocks.txt");
 const ELEMENTS: &str = include_str!("dcs/settings_elements.xml");
 const LAYOUTER: &str = include_str!("dcs/settings_layouter.xml");
 const DATA_DESCR: &str = include_str!("dcs/settings_data_descr.xml");
@@ -48,13 +49,6 @@ const PREFIXES: &[(&str, &str)] = &[
     ("sys", "http://v8.1c.ru/8.1/data/ui/fonts/system"),
     ("web", "http://v8.1c.ru/8.1/data/ui/colors/web"),
     ("win", "http://v8.1c.ru/8.1/data/ui/colors/windows"),
-];
-
-const USER_SETTINGS: &[&str] = &[
-    "Filter",
-    "Order",
-    "ConditionalAppearance",
-    "SettingStructure",
 ];
 
 fn unobserved(what: impl Into<String>) -> QueryError {
@@ -151,18 +145,30 @@ pub(crate) fn source_form(body: &[u8]) -> Result<String, QueryError> {
 
 pub(crate) fn open_settings(
     cfg: &Configuration,
+    t: &MainTable,
     body: &[u8],
     seq: u64,
     tokens: &Tokens,
 ) -> Result<(String, SettingsForm), QueryError> {
-    open_with(&bar_group(cfg)?, body, seq, tokens)
+    let field = |path: &str| {
+        fields_of(cfg, t).ok().and_then(|fields| {
+            fields
+                .into_iter()
+                .find(|f| f.int == path || f.rus == Some(path))
+                .map(|f| (f.title, f.kind, f.folders))
+        })
+    };
+    open_with(&bar_group(cfg)?, body, seq, tokens, &field)
 }
+
+type FieldOf<'a> = dyn Fn(&str) -> Option<(String, Kind, Option<String>)> + 'a;
 
 fn open_with(
     group: &BarGroup,
     body: &[u8],
     seq: u64,
     tokens: &Tokens,
+    field: &FieldOf<'_>,
 ) -> Result<(String, SettingsForm), QueryError> {
     let text =
         std::str::from_utf8(body).map_err(|_| QueryError::Request("query: not UTF-8".into()))?;
@@ -190,11 +196,11 @@ fn open_with(
                 .unwrap_or("")
         })
         .collect();
-    if kinds != USER_SETTINGS {
-        return Err(unobserved(format!(
-            "the settings form of a list with the user settings {kinds:?}"
-        )));
-    }
+    let comparison = match kinds.first() {
+        Some(&"FilterItemComparison") => Some(comparison_item(p.settings, p.user, field)?),
+        _ => None,
+    };
+    let generated = generated_items(&kinds, comparison.as_ref())?;
     if p.fixed.children().any(|c| c.is_element()) {
         return Err(unobserved(
             "the settings form of a list with fixed settings",
@@ -220,7 +226,262 @@ xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind><dl:formUU
         .replace("{FOVER}", &tokens.fover)
         .replace("{CONFVER}", &tokens.confver)
         .replace("{PROPS}", &props);
+    let answer = with_group(
+        &answer
+            .replace("{ELEMCS}", &generated.elemcs)
+            .replace("{CD}", &generated.cd)
+            .replace("{DD}", &generated.dd)
+            .replace("{PICMNF}", &generated.picmnf)
+            .replace("{HIPPO}", &generated.hippo()),
+        group,
+    );
     Ok((format!("{PROLOG}{answer}"), SettingsForm { fid, list_fid }))
+}
+
+struct Comparison {
+    title: String,
+    choice: String,
+}
+
+fn comparison_item(
+    settings: Node,
+    user: Node,
+    field: &FieldOf<'_>,
+) -> Result<Comparison, QueryError> {
+    let item = user
+        .children()
+        .find(|c| c.is_element())
+        .ok_or_else(|| unobserved("a filter item of the user settings without itself"))?;
+    let id = kid_text(item, "userSettingID");
+    let own = settings
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "item")
+        .find(|n| {
+            n.attribute((NS_XSI, "type"))
+                .is_some_and(|t| t.ends_with("FilterItemComparison"))
+                && kid_text(*n, "userSettingID") == id
+        })
+        .ok_or_else(|| unobserved("a filter item of the user settings not in the settings"))?;
+    let left = kid_text(own, "left");
+    let (title, kind, folders) = field(left).ok_or_else(|| {
+        unobserved(format!(
+            "a filter item of the user settings of the field {left}"
+        ))
+    })?;
+    match (kind, folders) {
+        (Kind::Ref(_), Some(choice)) => Ok(Comparison { title, choice }),
+        _ => Err(unobserved(format!(
+            "a filter item of the user settings of the field {left} other than a reference"
+        ))),
+    }
+}
+
+struct Generated {
+    elemcs: String,
+    cd: String,
+    dd: String,
+    picmnf: String,
+    pre: String,
+    post: String,
+}
+
+impl Generated {
+    fn hippo(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.pre.as_bytes());
+        h.update(self.post.as_bytes());
+        let d = h.finalize();
+        let mut key: String = d[..16].iter().map(|b| format!("{b:02X}")).collect();
+        let len = u32::try_from(self.pre.len() + self.post.len()).unwrap_or(u32::MAX);
+        key.extend(len.to_le_bytes().iter().map(|b| format!("{b:02X}")));
+        key.push_str("00000000");
+        format!(
+            "<key>{key}</key><pre>{}</pre><post>{}</post>",
+            self.pre, self.post
+        )
+    }
+}
+
+fn block(name: &str) -> Result<&'static str, QueryError> {
+    let mut lines = BLOCKS.lines();
+    while let Some(l) = lines.next() {
+        if l.strip_prefix('@') == Some(name) {
+            return lines
+                .next()
+                .ok_or_else(|| unobserved(format!("the block {name} of the settings form")));
+        }
+    }
+    Err(unobserved(format!("the block {name} of the settings form")))
+}
+
+fn placed(text: &str, n: usize, a: usize, b: usize, f: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let end = tail.find('}').map_or(0, |e| e + 1);
+        let tag = &tail[..end];
+        let based =
+            |base: usize, off: &str| off.parse::<usize>().ok().map(|o| (base + o).to_string());
+        let value = match tag {
+            "{N}" => Some(n.to_string()),
+            _ => tag
+                .strip_prefix("{A+")
+                .and_then(|o| based(a, o.trim_end_matches('}')))
+                .or_else(|| {
+                    tag.strip_prefix("{B+")
+                        .and_then(|o| based(b, o.trim_end_matches('}')))
+                })
+                .or_else(|| {
+                    tag.strip_prefix("{F+")
+                        .and_then(|o| based(f, o.trim_end_matches('}')))
+                }),
+        };
+        match value {
+            Some(v) => {
+                out.push_str(&v);
+                rest = &tail[end..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn generated_items(
+    kinds: &[&str],
+    comparison: Option<&Comparison>,
+) -> Result<Generated, QueryError> {
+    const ORDER: [&str; 5] = [
+        "FilterItemComparison",
+        "Filter",
+        "Order",
+        "ConditionalAppearance",
+        "SettingStructure",
+    ];
+    let refuse = || {
+        unobserved(format!(
+            "the settings form of a list with the user settings {kinds:?}"
+        ))
+    };
+    let mut last = None;
+    for k in kinds {
+        let at = ORDER.iter().position(|o| o == k).ok_or_else(refuse)?;
+        if last.is_some_and(|l| l >= at) {
+            return Err(refuse());
+        }
+        last = Some(at);
+    }
+    let first = kinds
+        .iter()
+        .position(|k| !matches!(*k, "ConditionalAppearance" | "FilterItemComparison"))
+        .ok_or_else(refuse)?;
+    let mut variants = Vec::new();
+    for (n, k) in kinds.iter().enumerate() {
+        variants.push(match (*k, n == first) {
+            ("FilterItemComparison", _) if n == 0 => "comparison",
+            ("Filter", true) => "filter",
+            ("Order", true) => "order.first",
+            ("Order", false) => "order",
+            ("ConditionalAppearance", _) => "appearance",
+            ("SettingStructure", false) => "structure",
+            _ => return Err(refuse()),
+        });
+    }
+    let size = |v: &str| -> Result<(usize, usize), QueryError> {
+        let t = block(&format!("size.{v}"))?;
+        let mut it = t.split(' ').filter_map(|x| x.parse().ok());
+        match (it.next(), it.next()) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            _ => Err(unobserved(format!("the size of the block {v}"))),
+        }
+    };
+    let mut a_bases = Vec::new();
+    let mut next = 29;
+    for v in &variants {
+        a_bases.push(next);
+        next += size(v)?.0;
+    }
+    let mut b_bases = Vec::new();
+    for v in &variants {
+        b_bases.push(next);
+        next += size(v)?.1;
+    }
+    let f = next;
+    let put = |phase: &str, out: &mut String| -> Result<(), QueryError> {
+        for (n, v) in variants.iter().enumerate() {
+            let text = placed(
+                block(&format!("{phase}.{v}"))?,
+                n,
+                a_bases[n],
+                b_bases[n],
+                f,
+            );
+            out.push_str(&match comparison {
+                Some(c) if *v == "comparison" => {
+                    let mut title = String::new();
+                    escape(&c.title, &mut title);
+                    let mut choice = String::new();
+                    escape(&c.choice, &mut choice);
+                    text.replace("{TITLE}", &title).replace("{CHOICE}", &choice)
+                }
+                _ => text,
+            });
+        }
+        Ok(())
+    };
+    let mut elemcs = block("elemcs.head")?.to_string();
+    put("elemcs.A", &mut elemcs)?;
+    elemcs.push_str(block("elemcs.t1")?);
+    put("elemcs.B", &mut elemcs)?;
+    elemcs.push_str(&placed(block("elemcs.F")?, 0, 0, 0, f));
+    put("elemcs.T", &mut elemcs)?;
+    let mut cd = block("cd.head")?.to_string();
+    put("cd", &mut cd)?;
+    let mut pre = block("pre.head")?.to_string();
+    if comparison.is_some() {
+        pre.push_str(block("pre.main")?);
+    }
+    put("pre", &mut pre)?;
+    let mut post = String::new();
+    put("post", &mut post)?;
+    let (focus, page) = match variants[0] {
+        "comparison" => (a_bases[0] + 4, "Основные".to_string()),
+        _ => (a_bases[0] + 6, "Элемент0".to_string()),
+    };
+    let dd = format!(
+        "<m ce=\"{focus}\"/><g id=\"1\" cp=\"КомпоновщикНастроекПользовательскиеНастройки{page}\"/>"
+    );
+    let mut urls: Vec<&str> = Vec::new();
+    for part in [pre.as_str(), post.as_str()] {
+        for (at, _) in part.match_indices("url=\"") {
+            let u = &part[at + 5..];
+            let u = &u[..u.find('"').unwrap_or(0)];
+            if !urls.contains(&u) {
+                urls.push(u);
+            }
+        }
+    }
+    let head = if urls.len() <= 8 { 0 } else { 9 };
+    let (first_urls, rest) = urls.split_at(head);
+    let mut picmnf = String::new();
+    for u in rest.iter().rev().chain(first_urls.iter()) {
+        picmnf.push_str(block(&format!("manifest.{u}"))?);
+    }
+    Ok(Generated {
+        elemcs,
+        cd,
+        dd,
+        picmnf,
+        pre,
+        post,
+    })
 }
 
 fn raw_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
@@ -367,7 +628,12 @@ pub(super) enum Kind {
     Date(&'static str),
     Bool,
     Ref(String),
+    Refs(Vec<String>),
+    DocType(Vec<(String, String)>),
     Table,
+    Uuid,
+    RecordType,
+    Characteristic(String),
 }
 
 pub(super) struct Field {
@@ -380,6 +646,7 @@ pub(super) struct Field {
     pub(super) folders: Option<String>,
     pub(super) links: Vec<(String, String, String)>,
     pub(super) inputs: bool,
+    pub(super) type_link: Option<String>,
 }
 
 pub(crate) fn child_fields(
@@ -412,8 +679,10 @@ pub(crate) fn child_fields(
     let mut fields = fields_of(cfg, t)?;
     fields.retain(|f| match usage {
         FieldUse::Filter => true,
-        FieldUse::Order => !matches!(f.kind, Kind::Table | Kind::Str(0)) && !f.predefined_name,
-        FieldUse::Selection => !matches!(f.kind, Kind::Table | Kind::Str(0)),
+        FieldUse::Order => {
+            !matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_)) && !f.predefined_name
+        }
+        FieldUse::Selection => !matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_)),
     });
     fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
     let mut out = String::new();
@@ -424,7 +693,39 @@ pub(crate) fn child_fields(
 }
 
 pub(super) fn write_field(out: &mut String, f: &Field, usage: FieldUse) {
-    out.push_str("<item><dataPathInt>");
+    write_field_as(out, f, usage, false);
+}
+
+pub(crate) fn cached_filter_fields(
+    cfg: &Configuration,
+    t: &MainTable,
+) -> Result<String, QueryError> {
+    let mut fields = fields_of(cfg, t)?;
+    fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
+    let mut out = String::from("<item><fields><use>4</use>");
+    for f in &fields {
+        if matches!(f.kind, Kind::Table) {
+            return Err(unobserved("a cached available field of a tabular section"));
+        }
+        if matches!(f.kind, Kind::Uuid) {
+            return Err(unobserved(
+                "a cached available field of a unique identifier",
+            ));
+        }
+        if matches!(f.kind, Kind::Characteristic(_)) {
+            return Err(unobserved(
+                "a cached available field of the value of a characteristic",
+            ));
+        }
+        write_field_as(&mut out, f, FieldUse::Filter, true);
+    }
+    out.push_str("</fields></item>");
+    Ok(out)
+}
+
+pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache: bool) {
+    let tag = if cache { "field" } else { "item" };
+    out.push_str(&format!("<{tag}><dataPathInt>"));
     escape(&f.int, out);
     out.push_str("</dataPathInt>");
     if let Some(r) = f.rus {
@@ -435,34 +736,81 @@ pub(super) fn write_field(out: &mut String, f: &Field, usage: FieldUse) {
     out.push_str("<title>");
     escape(&f.title, out);
     out.push_str("</title>");
-    let core = format!(" xmlns=\"{NS_CORE}\"");
+    let core = if cache {
+        String::new()
+    } else {
+        format!(" xmlns=\"{NS_CORE}\"")
+    };
+    let v = if cache { "v8:" } else { "" };
+    let reference = |out: &mut String, r: &str| {
+        if cache {
+            out.push_str("<v8:Type>cfg:");
+        } else {
+            out.push_str(&format!("<Type{core} xmlns:d4p1=\"{NS_CFG}\">d4p1:"));
+        }
+        escape(r, out);
+        out.push_str(&format!("</{v}Type>"));
+    };
     match &f.kind {
         Kind::Table => {
             out.push_str("<isFolder>true</isFolder><isTable>true</isTable><availableCompareKind>1048575</availableCompareKind>");
-            out.push_str("</item>");
+            out.push_str(&format!("</{tag}>"));
             return;
         }
         Kind::Str(len) => out.push_str(&format!(
-            "<valueType><Type{core}>xs:string</Type><StringQualifiers{core}><Length>{len}</Length>\
-<AllowedLength>Variable</AllowedLength></StringQualifiers></valueType>"
+            "<valueType><{v}Type{core}>xs:string</{v}Type><{v}StringQualifiers{core}><{v}Length>{len}</{v}Length>\
+<{v}AllowedLength>Variable</{v}AllowedLength></{v}StringQualifiers></valueType>"
         )),
         Kind::Num { digits, fraction, nonnegative } => out.push_str(&format!(
-            "<valueType><Type{core}>xs:decimal</Type><NumberQualifiers{core}><Digits>{digits}</Digits>\
-<FractionDigits>{fraction}</FractionDigits><AllowedSign>{}</AllowedSign></NumberQualifiers></valueType>",
+            "<valueType><{v}Type{core}>xs:decimal</{v}Type><{v}NumberQualifiers{core}><{v}Digits>{digits}</{v}Digits>\
+<{v}FractionDigits>{fraction}</{v}FractionDigits><{v}AllowedSign>{}</{v}AllowedSign></{v}NumberQualifiers></valueType>",
             if *nonnegative { "Nonnegative" } else { "Any" }
         )),
         Kind::Date(fr) => out.push_str(&format!(
-            "<valueType><Type{core}>xs:dateTime</Type><DateQualifiers{core}><DateFractions>{fr}</DateFractions>\
-</DateQualifiers></valueType>"
+            "<valueType><{v}Type{core}>xs:dateTime</{v}Type><{v}DateQualifiers{core}><{v}DateFractions>{fr}</{v}DateFractions>\
+</{v}DateQualifiers></valueType>"
         )),
-        Kind::Bool => out.push_str(&format!("<valueType><Type{core}>xs:boolean</Type></valueType>")),
+        Kind::Bool => out.push_str(&format!("<valueType><{v}Type{core}>xs:boolean</{v}Type></valueType>")),
         Kind::Ref(r) => {
-            out.push_str(&format!("<valueType><Type{core} xmlns:d4p1=\"{NS_CFG}\">d4p1:"));
-            escape(r, out);
-            out.push_str("</Type></valueType>");
+            out.push_str("<valueType>");
+            reference(out, r);
+            out.push_str("</valueType>");
+        }
+        Kind::Refs(rs) => {
+            out.push_str("<valueType>");
+            for r in rs {
+                reference(out, r);
+            }
+            out.push_str("</valueType>");
+        }
+        Kind::DocType(_) => out.push_str(&format!(
+            "<valueType><{v}Type{core}>{v}Type</{v}Type></valueType>"
+        )),
+        Kind::Uuid => out.push_str(&format!("<valueType><{v}Type{core}>UUID</{v}Type></valueType>")),
+        Kind::Characteristic(c) => {
+            out.push_str(&format!("<valueType><TypeSet{core} xmlns:d4p1=\"{NS_CFG}\">d4p1:"));
+            escape(c, out);
+            out.push_str("</TypeSet></valueType>");
+        }
+        Kind::RecordType => {
+            if cache {
+                out.push_str("<valueType><v8:Type>ent:AccumulationRecordType</v8:Type></valueType>");
+            } else {
+                out.push_str(&format!(
+                    "<valueType><Type{core} xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\">d4p1:AccumulationRecordType</Type></valueType>"
+                ));
+            }
         }
     }
-    if matches!(f.kind, Kind::Str(_) | Kind::Num { .. } | Kind::Bool) {
+    if matches!(
+        f.kind,
+        Kind::Str(_)
+            | Kind::Num { .. }
+            | Kind::Bool
+            | Kind::DocType(_)
+            | Kind::Uuid
+            | Kind::RecordType
+    ) {
         out.push_str("<isLeaf>true</isLeaf>");
     }
     if usage == FieldUse::Selection && matches!(f.kind, Kind::Date(_)) {
@@ -471,23 +819,64 @@ pub(super) fn write_field(out: &mut String, f: &Field, usage: FieldUse) {
         );
     }
     if usage != FieldUse::Filter {
-        out.push_str("</item>");
+        out.push_str(&format!("</{tag}>"));
         return;
     }
     let compare = match &f.kind {
         _ if f.predefined_name => 51331,
+        Kind::DocType(_) | Kind::Uuid => 51331,
+        Kind::Refs(_) => 64387,
         Kind::Str(0) => 1_033_280,
         Kind::Str(_) => 1_035_519,
-        Kind::Num { .. } | Kind::Date(_) => 51391,
+        Kind::Num { .. } | Kind::Date(_) | Kind::RecordType => 51391,
         Kind::Bool => 49155,
         Kind::Ref(_) => 64387,
-        Kind::Table => 1_048_575,
+        Kind::Table | Kind::Characteristic(_) => 1_048_575,
     };
     out.push_str(&format!(
         "<availableCompareKind>{compare}</availableCompareKind>"
     ));
+    if let Kind::DocType(docs) = &f.kind
+        && !cache
+    {
+        let last = docs.len();
+        out.push_str(&format!(
+            "<availableValue><valueType xmlns=\"{NS_CORE}\"/><lastId xmlns=\"{NS_CORE}\" xsi:type=\"xs:decimal\">{last}</lastId>\
+<item xmlns=\"{NS_CORE}\"><value xmlns:d5p1=\"http://v8.1c.ru/8.2/data/types\" xsi:type=\"Type\">d5p1:Undefined</value>\
+<id xsi:type=\"xs:decimal\">{last}</id></item>"
+        ));
+        for (k, (ty, title)) in docs.iter().enumerate() {
+            out.push_str(&format!(
+                "<item xmlns=\"{NS_CORE}\"><value xmlns:d5p1=\"{NS_CFG}\" xsi:type=\"Type\">d5p1:"
+            ));
+            escape(ty, out);
+            out.push_str("</value><presentation>");
+            escape(title, out);
+            out.push_str(&format!(
+                "</presentation><id xsi:type=\"xs:decimal\">{k}</id></item>"
+            ));
+        }
+        out.push_str("</availableValue>");
+    } else if let Kind::DocType(docs) = &f.kind {
+        let last = docs.len();
+        out.push_str(&format!(
+            "<availableValue><v8:valueType/><v8:lastId xsi:type=\"xs:decimal\">{last}</v8:lastId><v8:item>\
+<v8:value xmlns:d14p1=\"http://v8.1c.ru/8.2/data/types\" xsi:type=\"v8:Type\">d14p1:Undefined</v8:value>\
+<v8:id xsi:type=\"xs:decimal\">{last}</v8:id></v8:item>"
+        ));
+        for (k, (ty, title)) in docs.iter().enumerate() {
+            out.push_str("<v8:item><v8:value xsi:type=\"v8:Type\">cfg:");
+            escape(ty, out);
+            out.push_str("</v8:value><v8:presentation>");
+            escape(title, out);
+            out.push_str(&format!(
+                "</v8:presentation><v8:id xsi:type=\"xs:decimal\">{k}</v8:id></v8:item>"
+            ));
+        }
+        out.push_str("</availableValue>");
+    }
     if !f.inputs {
-        out.push_str("</item>");
+        out.push_str(&format!("</{tag}>"));
         return;
     }
     out.push_str("<inputParameters>");
@@ -500,16 +889,21 @@ pub(super) fn write_field(out: &mut String, f: &Field, usage: FieldUse) {
         escape(mode, out);
         out.push_str("</mode></choiceParameter>");
     }
+    if let Some(l) = &f.type_link {
+        out.push_str("<typeLink xsi:type=\"xs:string\">");
+        escape(l, out);
+        out.push_str("</typeLink>");
+    }
     out.push_str(&format!("<quickChoice>{}</quickChoice>", f.quick));
     if let Some(c) = &f.folders {
         out.push_str("<choiceFoldersAndItems>");
         escape(c, out);
         out.push_str("</choiceFoldersAndItems>");
     }
-    out.push_str("</inputParameters></item>");
+    out.push_str(&format!("</inputParameters></{tag}>"));
 }
 
-fn standard_synonym(o: &MdObject, name: &str) -> Option<String> {
+pub(super) fn standard_synonym(o: &MdObject, name: &str) -> Option<String> {
     fn xml_ru(x: &md_model::XmlElem) -> Option<String> {
         x.children
             .iter()
@@ -594,6 +988,32 @@ pub(super) fn quick_choice(
     }
 }
 
+fn owner_refs(o: &MdObject) -> Result<Vec<String>, QueryError> {
+    let Some(MdValue::RefList(list)) = o.prop("Owners") else {
+        return Err(unobserved(
+            "an available field Owner of a catalog without owners",
+        ));
+    };
+    let mut refs = list
+        .iter()
+        .map(|r| {
+            r.name
+                .strip_prefix("Catalog.")
+                .map(|n| format!("CatalogRef.{n}"))
+                .ok_or_else(|| {
+                    unobserved(format!("an available field Owner of the owner {}", r.name))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if refs.is_empty() {
+        return Err(unobserved(
+            "an available field Owner of a catalog without owners",
+        ));
+    }
+    refs.sort();
+    Ok(refs)
+}
+
 pub(super) fn kind_of(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
     let [one] = t.types.as_slice() else {
         return Err(unobserved(format!(
@@ -626,6 +1046,7 @@ pub(super) fn kind_of(name: &str, t: &TypeDescription) -> Result<Kind, QueryErro
             _ => "DateTime",
         }),
         "xs:boolean" => Kind::Bool,
+        "v8:UUID" => Kind::Uuid,
         _ => match ty.strip_prefix("cfg:") {
             Some(r) if r.contains("Ref.") => Kind::Ref(r.to_string()),
             _ => {
@@ -637,7 +1058,10 @@ pub(super) fn kind_of(name: &str, t: &TypeDescription) -> Result<Kind, QueryErro
     })
 }
 
-fn links(o: &MdObject, a: &md_model::Child) -> Result<Vec<(String, String, String)>, QueryError> {
+pub(super) fn links(
+    o: &MdObject,
+    a: &md_model::Child,
+) -> Result<Vec<(String, String, String)>, QueryError> {
     if let Some(MdValue::Xml(p)) = a.prop("ChoiceParameters")
         && !p.children.is_empty()
     {
@@ -665,6 +1089,7 @@ fn links(o: &MdObject, a: &md_model::Child) -> Result<Vec<(String, String, Strin
         let field = match steps.as_slice() {
             [_, owner, "StandardAttribute", "Ref"] if *owner == o.name => "Ссылка".to_string(),
             [_, owner, "Attribute", f] if *owner == o.name => (*f).to_string(),
+            [_, owner, "Dimension", f] if *owner == o.name => (*f).to_string(),
             _ => {
                 return Err(unobserved(format!(
                     "the link {path} of the choice parameters of the available field {}",
@@ -678,6 +1103,15 @@ fn links(o: &MdObject, a: &md_model::Child) -> Result<Vec<(String, String, Strin
 }
 
 fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryError> {
+    if t.object.kind == MdKind::DocumentJournal {
+        return journal_fields(cfg, t);
+    }
+    if matches!(
+        t.object.kind,
+        MdKind::InformationRegister | MdKind::AccumulationRegister
+    ) {
+        return register_fields(cfg, t.object);
+    }
     let o = t.object;
     let own_ref = t
         .object
@@ -744,6 +1178,11 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                     None,
                 )
             }
+            "Owner" => (
+                Kind::Refs(owner_refs(o)?),
+                "Владелец",
+                Some("FoldersAndItems"),
+            ),
             "Date" => (Kind::Date("DateTime"), "Дата", None),
             "DeletionMark" => (Kind::Bool, "Пометка удаления", None),
             "Predefined" => (Kind::Bool, "Предопределенный", None),
@@ -764,6 +1203,7 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
             kind,
             links: Vec::new(),
             inputs: true,
+            type_link: None,
         });
     }
     for c in &o.children {
@@ -779,6 +1219,10 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                 let ty = c.type_desc().ok_or_else(|| {
                     unobserved(format!("an available field {} without a type", c.name))
                 })?;
+                if matches!(ty.types.as_slice(), [one] if one.name.to_string() == "v8:ValueStorage")
+                {
+                    continue;
+                }
                 let kind = kind_of(&c.name, ty)?;
                 let own = match c.prop("QuickChoice") {
                     Some(MdValue::Text(t)) => Some(t.trim()),
@@ -804,6 +1248,7 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                     folders,
                     links: links(o, c)?,
                     inputs: true,
+                    type_link: None,
                 });
             }
             ChildTag::TabularSection => out.push(Field {
@@ -816,9 +1261,330 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                 folders: None,
                 links: Vec::new(),
                 inputs: true,
+                type_link: None,
             }),
             _ => {}
         }
+    }
+    Ok(out)
+}
+
+fn register_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, QueryError> {
+    let std = |int: &str, rus: &'static str, title: &str, kind: Kind| Field {
+        int: int.to_string(),
+        rus: Some(rus),
+        title: standard_synonym(o, int).unwrap_or_else(|| title.to_string()),
+        kind,
+        predefined_name: false,
+        quick: false,
+        folders: None,
+        links: Vec::new(),
+        inputs: true,
+        type_link: None,
+    };
+    let mut out = Vec::new();
+    if o.kind == MdKind::InformationRegister {
+        if text_of(o, "WriteMode").is_some_and(|m| m != "Independent") {
+            return Err(unobserved(
+                "the available fields of a register of information written by a recorder",
+            ));
+        }
+        match text_of(o, "InformationRegisterPeriodicity") {
+            Some("Nonperiodical") | None => {}
+            Some("Day") => out.push(std("Period", "Период", "Период", Kind::Date("Date"))),
+            Some("Second") => out.push(std("Period", "Период", "Период", Kind::Date("DateTime"))),
+            Some(p) => {
+                return Err(unobserved(format!(
+                    "the available field Period of the periodicity {p}"
+                )));
+            }
+        }
+    } else {
+        out.push(std("Period", "Период", "Период", Kind::Date("DateTime")));
+        let mut recorders: Vec<(String, String)> = cfg
+            .objects
+            .iter()
+            .filter(|d| d.kind == MdKind::Document)
+            .filter(|d| match d.prop("RegisterRecords") {
+                Some(MdValue::RefList(l)) => l.iter().any(|r| {
+                    r.id == Some(o.id) || r.name == format!("AccumulationRegister.{}", o.name)
+                }),
+                _ => false,
+            })
+            .filter_map(|d| {
+                d.generated_types
+                    .iter()
+                    .find(|g| g.category == "Ref")
+                    .map(|g| (g.type_id.to_string(), format!("DocumentRef.{}", d.name)))
+            })
+            .collect();
+        recorders.sort();
+        if recorders.is_empty() {
+            return Err(unobserved(
+                "the available fields of a register of accumulation without recorders",
+            ));
+        }
+        let mut recorder = std(
+            "Recorder",
+            "Регистратор",
+            "Регистратор",
+            Kind::Refs(recorders.into_iter().map(|(_, r)| r).collect()),
+        );
+        recorder.folders = Some("FoldersAndItems".to_string());
+        out.push(recorder);
+        out.push(std(
+            "LineNumber",
+            "НомерСтроки",
+            "Номер строки",
+            Kind::Num {
+                digits: 9,
+                fraction: 0,
+                nonnegative: true,
+            },
+        ));
+        out.push(std("Active", "Активность", "Активность", Kind::Bool));
+        if text_of(o, "RegisterType") != Some("Turnovers") {
+            out.push(std(
+                "RecordType",
+                "ВидДвижения",
+                "Вид движения",
+                Kind::RecordType,
+            ));
+        }
+    }
+    for c in &o.children {
+        if !matches!(
+            c.tag,
+            ChildTag::Dimension | ChildTag::Resource | ChildTag::Attribute
+        ) {
+            continue;
+        }
+        let title = c
+            .synonym
+            .0
+            .iter()
+            .find(|(l, t)| l == "ru" && !t.is_empty())
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| c.name.clone());
+        let ty = c
+            .type_desc()
+            .ok_or_else(|| unobserved(format!("an available field {} without a type", c.name)))?;
+        let kind = register_kind(&c.name, ty)?;
+        let own = match c.prop("QuickChoice") {
+            Some(MdValue::Text(t)) => Some(t.trim()),
+            _ => None,
+        };
+        let folders = || match c.prop("ChoiceFoldersAndItems") {
+            Some(MdValue::Text(t)) => t.trim().to_string(),
+            _ => "Items".to_string(),
+        };
+        let (quick, folders) = match &kind {
+            Kind::Ref(r) => (quick_choice(cfg, r, own)?, Some(folders())),
+            Kind::Refs(rs) => {
+                let mut quick = rs.iter().map(|r| quick_choice(cfg, r, own));
+                let first = quick.next().transpose()?.unwrap_or(false);
+                for q in quick {
+                    if q? != first {
+                        return Err(unobserved(format!(
+                            "an available field {} of references of different quick choices",
+                            c.name
+                        )));
+                    }
+                }
+                (first, Some(folders()))
+            }
+            Kind::Characteristic(_) => match own.unwrap_or("Auto") {
+                "Auto" | "DontUse" => (false, Some(folders())),
+                v => {
+                    return Err(unobserved(format!(
+                        "the quick choice {v} of the value of a characteristic"
+                    )));
+                }
+            },
+            _ => (false, None),
+        };
+        out.push(Field {
+            int: c.name.clone(),
+            rus: None,
+            title,
+            kind,
+            predefined_name: false,
+            quick,
+            folders,
+            links: links(o, c)?,
+            inputs: true,
+            type_link: type_link(o, c)?,
+        });
+    }
+    Ok(out)
+}
+
+fn register_kind(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
+    match t.types.as_slice() {
+        [one] if one.set => match one.name.to_string().strip_prefix("cfg:Characteristic.") {
+            Some(c) => Ok(Kind::Characteristic(format!("Characteristic.{c}"))),
+            None => Err(unobserved(format!(
+                "an available field {name} of the set of types {}",
+                one.name
+            ))),
+        },
+        [_] => kind_of(name, t),
+        many => many
+            .iter()
+            .map(|r| match r.name.to_string().strip_prefix("cfg:") {
+                Some(n) if !r.set && n.contains("Ref.") => Ok(n.to_string()),
+                _ => Err(unobserved(format!(
+                    "an available field {name} of a composite type with {}",
+                    r.name
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Kind::Refs),
+    }
+}
+
+fn type_link(o: &MdObject, a: &md_model::Child) -> Result<Option<String>, QueryError> {
+    let Some(MdValue::Xml(l)) = a.prop("LinkByType") else {
+        return Ok(None);
+    };
+    let get = |tag: &str| {
+        l.children
+            .iter()
+            .find(|c| c.name.rsplit(':').next() == Some(tag))
+            .and_then(|c| c.text.clone())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let path = get("DataPath");
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let steps: Vec<&str> = path.split('.').collect();
+    match (steps.as_slice(), get("LinkItem").as_str()) {
+        ([_, owner, "Dimension", f], "0" | "") if *owner == o.name => Ok(Some((*f).to_string())),
+        _ => Err(unobserved(format!(
+            "the link by type {path} of the available field {}",
+            a.name
+        ))),
+    }
+}
+
+fn journal_fields(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryError> {
+    let o = t.object;
+    let mut docs = super::dlist::journal_documents(cfg, o);
+    docs.sort_by_cached_key(|d| {
+        d.generated_types
+            .iter()
+            .find(|g| g.category == "Ref")
+            .map(|g| g.type_id.to_string())
+            .unwrap_or_default()
+    });
+    if docs.is_empty() {
+        return Err(unobserved(
+            "the available fields of a journal without documents",
+        ));
+    }
+    let mut number = None;
+    for d in &docs {
+        if text_of(d, "NumberType").is_some_and(|t| t != "String") {
+            return Err(unobserved("an available field Number of a number"));
+        }
+        let n = super::dlist::num_prop(d, "NumberLength");
+        if number.is_some_and(|x| x != n) {
+            return Err(unobserved(
+                "the documents of a journal numbered by numbers of other lengths",
+            ));
+        }
+        number = Some(n);
+    }
+    let refs: Vec<String> = docs
+        .iter()
+        .map(|d| format!("DocumentRef.{}", d.name))
+        .collect();
+    let title_of = |d: &MdObject| {
+        let object = match d.prop("ObjectPresentation") {
+            Some(MdValue::LStr(l)) => {
+                l.0.iter()
+                    .find(|(lang, t)| lang == "ru" && !t.is_empty())
+                    .map(|(_, t)| t.clone())
+            }
+            _ => None,
+        };
+        object.unwrap_or_else(|| {
+            d.synonym
+                .0
+                .iter()
+                .find(|(l, t)| l == "ru" && !t.is_empty())
+                .map_or_else(|| d.name.clone(), |(_, t)| t.clone())
+        })
+    };
+    let field =
+        |int: &str, rus: Option<&'static str>, title: &str, kind: Kind, folders: Option<&str>| {
+            Field {
+                int: int.to_string(),
+                rus,
+                title: title.to_string(),
+                kind,
+                predefined_name: false,
+                quick: false,
+                folders: folders.map(str::to_string),
+                links: Vec::new(),
+                inputs: true,
+                type_link: None,
+            }
+        };
+    let mut out = Vec::new();
+    for (en, ru) in &t.standard {
+        out.push(match *en {
+            "Date" => field(en, Some(ru), "Дата", Kind::Date("DateTime"), None),
+            "Number" => field(en, Some(ru), "Номер", Kind::Str(number.unwrap_or(0)), None),
+            "DeletionMark" => field(en, Some(ru), "Пометка удаления", Kind::Bool, None),
+            "Posted" => field(en, Some(ru), "Проведен", Kind::Bool, None),
+            "Ref" => field(
+                en,
+                Some(ru),
+                "Ссылка",
+                Kind::Refs(refs.clone()),
+                Some("FoldersAndItems"),
+            ),
+            "Type" => field(
+                en,
+                Some(ru),
+                "Тип документа",
+                Kind::DocType(
+                    docs.iter()
+                        .map(|d| (format!("DocumentRef.{}", d.name), title_of(d)))
+                        .collect(),
+                ),
+                None,
+            ),
+            "PointInTime" => continue,
+            other => {
+                return Err(unobserved(format!(
+                    "the available field {other} of a journal"
+                )));
+            }
+        });
+    }
+    for c in o.children.iter().filter(|c| c.tag == ChildTag::Column) {
+        let ty = super::dlist::journal_column_type(cfg, o, &c.name).ok_or_else(|| {
+            unobserved(format!("a column {} of a journal without a type", c.name))
+        })?;
+        let kind = kind_of(&c.name, &ty)?;
+        let title = c
+            .synonym
+            .0
+            .iter()
+            .find(|(l, t)| l == "ru" && !t.is_empty())
+            .map_or_else(|| c.name.clone(), |(_, t)| t.clone());
+        let (quick, folders) = match &kind {
+            Kind::Ref(r) => (quick_choice(cfg, r, None)?, Some("FoldersAndItems")),
+            _ => (false, None),
+        };
+        let mut f = field(&c.name, None, &title, kind, folders);
+        f.quick = quick;
+        out.push(f);
     }
     Ok(out)
 }

@@ -153,7 +153,7 @@ t=\"false\" ref=\"d2p1:{}\"/>",
             })
             .unwrap_or_default();
         command_answer(
-            &self.id,
+            &format!("0:{}", self.id),
             &format!("Subsystem.{}", self.name),
             &format!("Подсистема.{}", self.name),
             &self.name,
@@ -346,9 +346,7 @@ impl Section {
         Some(match (&c.unseen, &c.url_answer) {
             (None, Some(a)) => Ok(a.clone()),
             (Some(u), _) => Err(u.clone()),
-            (None, None) => Err(format!(
-                "the command {url} of an index other than 0 or without a tooltip"
-            )),
+            (None, None) => Err(format!("the command {url} of an index other than 0")),
         })
     }
 }
@@ -447,6 +445,12 @@ fn func_menu(
             actions.len()
         ));
     }
+    if nav.is_empty() && blocks.is_empty() && actions.is_empty() {
+        return Ok("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
+            .into());
+    }
     if nav.is_empty() {
         return Err("a menu of functions without commands of navigation".into());
     }
@@ -505,6 +509,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     ))
 }
 
+const NO_TOOLTIP: &str =
+    "<tooltip xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"></tooltip>";
+
 pub fn command_answer(
     id: &str,
     name_int: &str,
@@ -520,7 +527,7 @@ pub fn command_answer(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-id=\"0:{id}\" nameInt=\"{}\" nameRus=\"{}\" md=\"{}\" url=\"{}\"><text xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{shown}</text>\
+id=\"{id}\" nameInt=\"{}\" nameRus=\"{}\" md=\"{}\" url=\"{}\"><text xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{shown}</text>\
 <tooltip xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{tooltip}</tooltip>{more}</response>",
         esc(name_int),
         esc(name_rus),
@@ -678,7 +685,7 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
         searched: Ok(true),
         url_answer: match (p.index, p.tooltip.as_deref()) {
             ("0", Some(tooltip)) => Some(command_answer(
-                &p.id,
+                &format!("0:{}", p.id),
                 &p.name_int,
                 &p.name_rus,
                 p.md,
@@ -686,6 +693,18 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
                 (&p.text, tooltip),
                 "",
             )),
+            ("0", None) => Some(
+                command_answer(
+                    &format!("0:{}", p.id),
+                    &p.name_int,
+                    &p.name_rus,
+                    p.md,
+                    &format!("e1cib/command/{}", p.name_rus),
+                    (&p.text, ""),
+                    "",
+                )
+                .replace(NO_TOOLTIP, ""),
+            ),
             _ => None,
         },
         group: p.group,
@@ -705,6 +724,9 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
     let standard = !matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false)));
     let id = o.id.to_string();
     let mut out = Vec::new();
+    if o.kind == MdKind::CommonPicture {
+        return Ok(out);
+    }
     match o.kind {
         MdKind::Enum => {
             if standard {
@@ -778,6 +800,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 explanation.as_deref().unwrap_or(&object),
                 1,
             );
+            let create_tooltip = tooltip.clone();
             let mut create = part(
                 o,
                 Part {
@@ -794,6 +817,17 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                     menu_text: Some(object.clone()),
                 },
             );
+            if o.kind == MdKind::Catalog && create.unseen.is_none() {
+                create.url_answer = Some(command_answer(
+                    &format!("1:{id}"),
+                    &format!("{en}.{}.Create", o.name),
+                    &format!("{ru}.{}.Создать", o.name),
+                    &o.name,
+                    &format!("e1cib/command/{ru}.{}.Создать", o.name),
+                    (&create.text, &create_tooltip),
+                    "",
+                ));
+            }
             create.searched = match o.kind {
                 MdKind::Catalog
                 | MdKind::Document
@@ -883,17 +917,27 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
     }
     if o.kind == MdKind::CommonCommand {
         let group = text(o.prop("Group"));
+        let group_name = group;
         let group = group
             .and_then(Group::of)
-            .filter(|g| matches!(g, Group::Navigator | Group::Reports | Group::Tools))
+            .filter(|g| {
+                matches!(
+                    g,
+                    Group::Navigator | Group::Reports | Group::Tools | Group::Create
+                )
+            })
             .ok_or_else(|| Refusal(format!("the group {} of {full}", group.unwrap_or("(none)"))))?;
         if is_set(o.prop("CommandParameterType"), lang) {
             return Err(Refusal(format!("CommandParameterType of {full}")));
         }
-        let unseen = ["ToolTip", "Picture"]
-            .into_iter()
-            .find(|p| is_set(o.prop(p), lang))
-            .map(|p| format!("{p} of {full}"));
+        let unseen = (group == Group::Create)
+            .then(|| format!("the group {} of {full}", group_name.unwrap_or_default()))
+            .or_else(|| {
+                ["ToolTip", "Picture"]
+                    .into_iter()
+                    .find(|p| is_set(o.prop(p), lang))
+                    .map(|p| format!("{p} of {full}"))
+            });
         out.push(part(
             o,
             Part {
@@ -1353,7 +1397,7 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
             }
         };
         let mut objects = Vec::new();
-        for name in names {
+        for name in &names {
             let mut parts = name.split('.');
             let (Some(kind), Some(object), None) = (parts.next(), parts.next(), parts.next())
             else {
@@ -1367,15 +1411,18 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
                         option.name
                     ))
                 })?;
-            let id = found.id.to_string();
-            if out.iter().any(|(_, o)| o.contains(&id)) {
-                return Err(Refusal(format!(
-                    "{name} in the content of two functional options"
-                )));
-            }
-            objects.push(id);
+            objects.push(found.id.to_string());
         }
         if objects.is_empty() {
+            continue;
+        }
+        let form_commands = names.iter().filter(|n| n.split('.').count() == 2).all(|n| {
+            n.strip_prefix("CommonCommand.").is_some_and(|cmd| {
+                c.find(MdKind::CommonCommand, cmd)
+                    .is_some_and(|o| text(o.prop("Group")).is_some_and(|g| g.starts_with("Form")))
+            })
+        });
+        if form_commands {
             continue;
         }
         if matches!(option.prop("Location"), Some(Value::Ref(r))
@@ -1632,6 +1679,10 @@ pub(crate) fn settings(ci: &md_model::parts::CommandInterface) -> Option<Setting
         for _ in 0..n {
             let item = items.get(i..i.checked_add(width)?)?;
             i += width;
+            let dangling = |r: &Tree| matches!(r, Tree::List(x) if matches!(x.as_slice(), [only] if only.text() == Some("0")));
+            if matches!((section, item), (0 | 1, [r, ..]) | (2, [_, r]) if dangling(r)) {
+                continue;
+            }
             match (section, item) {
                 (0, [r, v]) => out.visibility.push((cmd_ref(r)?, visibility(v)?)),
                 (1, [r, g, m]) => out.placement.push((

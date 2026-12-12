@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use yellowcode_core::remote::ClientMachine;
 use yellowcode_core::remote::live::{FieldChange, FormOwner, ListChosen, RowAction};
 
 use appobj::Application;
@@ -67,6 +68,7 @@ impl Window {
 enum Platform {
     Reread,
     Mark(bool),
+    Delete,
     ListMark {
         table: String,
         reference: onec_client::Ref,
@@ -96,8 +98,11 @@ struct Side<'a> {
     row_ids: bool,
     cmi_sections: Option<Vec<onec_client::metadata::MdSection>>,
     active_section: Option<String>,
+    func_menu: Vec<onec_client::navcmd::FuncCommand>,
     section_menu_open: bool,
+    form_settings_open: bool,
     cmi_form_ids: std::collections::HashMap<usize, String>,
+    record_forms: std::collections::HashMap<usize, onec_client::dlist::RecordKey>,
 }
 
 pub fn replay(r: &Replica, s: &Scenario) -> Vec<J> {
@@ -118,7 +123,23 @@ pub fn replay_over(
     wire: impl onec_client::Wire + 'static,
     side_name: &str,
 ) -> Vec<J> {
-    let mut side = Side::start(r, wire, opens_home_page(r.home_page, s), !by_client(s));
+    replay_over_on(r, s, wire, side_name, &ClientMachine::default())
+}
+
+pub fn replay_over_on(
+    r: &Replica,
+    s: &Scenario,
+    wire: impl onec_client::Wire + 'static,
+    side_name: &str,
+    machine: &ClientMachine,
+) -> Vec<J> {
+    let mut side = Side::start(
+        r,
+        wire,
+        opens_home_page(r.home_page, s),
+        !by_client(s),
+        machine,
+    );
     side.row_ids = by_client(s);
     let mut out = vec![json!({
         "format": crate::scenario::OBSERVATION_FORMAT, "id": s.id, "side": side_name,
@@ -212,6 +233,31 @@ fn answers_of(a: &Action) -> Vec<String> {
     }
 }
 
+fn object_of_title(title: &str) -> &str {
+    match title.rsplit_once(" (") {
+        Some((head, tail)) if tail.ends_with(')') => head,
+        _ => title,
+    }
+}
+
+const FORM_SETTINGS: &str = "0:198ea630-fda2-4cda-8a23-f999f4c67ee6";
+
+const OBJECT_DELETE: &str = "0:c32d43de-b820-49d0-bf7a-d70829f48f40";
+
+fn list_standard_command(command: &str) -> Option<&'static str> {
+    let uuid = command.strip_prefix("0:")?;
+    Some(match uuid {
+        "6886601d-276c-4d3f-af0a-05c586025608" => "Change",
+        "342c531d-dc73-458a-8ac4-6a746916a33b" => "Copy",
+        "2e86453d-8958-4c9a-a1b4-b15215eedc2e" => "SetDeletionMark",
+        "3dd3bd8a-ac1e-44d6-ac83-e7802642a5e2" => "Delete",
+        "1cc781aa-f32b-4dc7-996a-6c38c3deda5c" => "Delete",
+        "fd8f031f-c168-4e1b-8b0c-15eb3057e688" => "Refresh",
+        "d603a249-6eb3-4e38-bb2d-a8a86a8ab156" => "StandardSettings",
+        _ => return None,
+    })
+}
+
 fn window_locks(
     opened: &[(Option<usize>, bool, bool, Option<usize>)],
     owner: impl Fn(usize) -> FormOwner,
@@ -264,6 +310,18 @@ fn block_forms(w: &mut J) {
 
 fn question_window(text: &str, title: &str, buttons: &[String]) -> Window {
     dialog_window("MessageBox", Some(text), title, buttons)
+}
+
+fn platform_message(text: &str) -> Window {
+    let mut w = question_window(text, ERROR_CAPTION, &["OK".to_string()]);
+    if let Some(J::Array(items)) = w.forms.first_mut().and_then(|f| f.get_mut("items")) {
+        for i in 1..=9 {
+            items.push(json!({"check": false, "d": 3, "enabled": true, "kind": "Обычная кнопка",
+                "name": format!("Button{i}"), "t": "button", "title": format!("Command{}", i.min(8)),
+                "visible": false}));
+        }
+    }
+    w
 }
 
 fn choice_window(title: &str, buttons: &[String]) -> Window {
@@ -370,7 +428,7 @@ fn no_such_button(w: &Window, answer: Option<&String>) -> Result<(), String> {
         .forms
         .iter()
         .flat_map(|f| f["items"].as_array().into_iter().flatten())
-        .filter(|i| i["t"] == "button" && i["visible"] == true)
+        .filter(|i| i["t"] == "button")
         .filter_map(|i| i["title"].as_str())
         .collect();
     if titles.is_empty() {
@@ -555,6 +613,7 @@ impl<'a> Side<'a> {
         wire: impl onec_client::Wire + 'static,
         home_page: bool,
         start_client: bool,
+        machine: &ClientMachine,
     ) -> Side<'a> {
         let cfg = &r.app.model().config;
         let mut side = Side {
@@ -579,8 +638,11 @@ impl<'a> Side<'a> {
             row_ids: false,
             cmi_sections: None,
             active_section: None,
+            func_menu: Vec::new(),
             section_menu_open: false,
+            form_settings_open: false,
             cmi_form_ids: std::collections::HashMap::new(),
+            record_forms: std::collections::HashMap::new(),
         };
         let mut session = onec_client::Session::new(wire);
         let logged = session.login_plain(&onec_client::session::login_query(
@@ -592,6 +654,7 @@ impl<'a> Side<'a> {
             let mut forms =
                 yellowcode_core::remote::live::LiveForms::new(session, r.client_coverage.clone());
             forms.set_clock(r.env.clone());
+            forms.set_client_machine(machine.clone());
             let app = r.app.clone();
             forms.set_input_filter(std::sync::Arc::new(move |v| {
                 observe::hidden_for_input(&app, v)
@@ -756,7 +819,7 @@ impl<'a> Side<'a> {
         let question = opened.first().is_some_and(Window::modal_dialog);
         let under_error = opened.first().is_some_and(|w| w.error.is_some());
         let choosing = self.blind.is_some() || choosing_element(opened.first());
-        if self.section_menu_open {
+        if self.section_menu_open || self.form_settings_open {
             for w in &mut windows {
                 block_forms(w);
             }
@@ -793,7 +856,13 @@ impl<'a> Side<'a> {
         windows.push(self.window_json(&main, &mut messages));
         if !self.home.forms.is_empty() {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
-            if question || under_error || home_locked || choosing || self.section_menu_open {
+            if question
+                || under_error
+                || home_locked
+                || choosing
+                || self.section_menu_open
+                || self.form_settings_open
+            {
                 block_forms(&mut home);
             }
             windows.push(home);
@@ -826,7 +895,10 @@ impl<'a> Side<'a> {
     }
 
     fn blocked(&self) -> bool {
-        self.under_error() || self.under_question() || self.section_menu_open
+        self.under_error()
+            || self.under_question()
+            || self.section_menu_open
+            || self.form_settings_open
     }
 
     fn window_locked(&self, at: usize) -> bool {
@@ -1111,6 +1183,11 @@ impl<'a> Side<'a> {
         if let Some(k) = self.blind {
             return Err(self.blind_failure(k));
         }
+        if self.form_settings_open {
+            return Err(
+                "Недоступный пользователю элемент управления не может выполнять интерактивные действия.".into(),
+            );
+        }
         if let Ok(at) = self.window_of(a)
             && self.opened[at].name == observe::LIST_SETTINGS_NAME
             && (a.form.is_some() || a.item.is_some())
@@ -1130,6 +1207,39 @@ impl<'a> Side<'a> {
             ));
         }
         match a.kind.as_str() {
+            "open"
+                if a.link.as_deref().is_some_and(|l| {
+                    l.strip_prefix("e1cib/command/")
+                        .is_some_and(|n| n.split('.').count() == 3)
+                }) =>
+            {
+                if self.blocked() {
+                    return Err("the form is blocked by a modal window".into());
+                }
+                let link = a.link.clone().unwrap_or_default();
+                let forms = self
+                    .forms
+                    .as_mut()
+                    .ok_or("the session of the client did not start")?;
+                match forms.standard_command(&link)? {
+                    Some(cf) => {
+                        let w = self
+                            .open_target(onec_client::FormTarget::Form(cf.form_id.clone()), &[])?;
+                        if let Some(k) = w.live {
+                            self.cmi_form_ids.insert(k, cf.form_id);
+                        }
+                        self.opened.insert(0, w);
+                        if let Some(e) = self.pending_error.take() {
+                            self.opened.insert(0, e);
+                        }
+                        Ok(())
+                    }
+                    None => Err(format!(
+                        "the link {link} of a command that is not a standard one of an object: open is not \
+                         implemented in the replica"
+                    )),
+                }
+            }
             "open" => {
                 let target = match (a.link.as_deref(), a.form.as_deref()) {
                     (Some(link), _) => {
@@ -1288,7 +1398,7 @@ impl<'a> Side<'a> {
                 Ok(())
             }
             "close_all" => {
-                if self.section_menu_open && !self.opened.is_empty() {
+                if (self.section_menu_open || self.form_settings_open) && !self.opened.is_empty() {
                     return Err(
                         "Недоступный пользователю элемент управления не может выполнять интерактивные действия."
                             .into(),
@@ -1331,7 +1441,17 @@ impl<'a> Side<'a> {
                     Err(format!("windows left after {max}"))
                 }
             }
-            "click" => self.click(a),
+            "click" => {
+                let k = self.window_of(a).ok().and_then(|at| self.opened[at].live);
+                let r = self.click(a);
+                if r.is_ok()
+                    && let (Some(k), Some(item), Some(forms)) =
+                        (k, a.item.as_deref(), self.forms.as_mut())
+                {
+                    forms.focus_after_bar_click(k, item);
+                }
+                r
+            }
             "set" => {
                 let change = match (&a.value, &a.text) {
                     (Some(v), _) => FieldChange::Value(
@@ -1380,6 +1500,45 @@ impl<'a> Side<'a> {
         record: &onec_client::dlist::RecordKey,
         copy: bool,
     ) -> Result<(), String> {
+        let prm = if copy {
+            "ЗначениеКопирования"
+        } else {
+            "Ключ"
+        };
+        let (reg, key) = self.record_key_prm(prm, record)?;
+        let mut params = vec![key];
+        if copy {
+            params.push(
+                "<prm><name>ЗначенияЗаполнения</name><val xsi:type=\"v8:Structure\"/></prm>"
+                    .to_string(),
+            );
+        }
+        let target = onec_client::FormTarget::Form(format!("urn:form:md:3:{reg}"));
+        self.forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?
+            .set_next_form_params(params);
+        let w = self.open_target(target, &[])?;
+        if let Some(new) = w.live
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_owner(new, FormOwner::Form(owner));
+            if !copy {
+                self.record_forms.insert(new, record.clone());
+            }
+        }
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(())
+    }
+
+    fn record_key_prm(
+        &self,
+        prm: &str,
+        record: &onec_client::dlist::RecordKey,
+    ) -> Result<(String, String), String> {
         let cfg = &self.r.app.model().config;
         let refused = || {
             format!(
@@ -1408,30 +1567,36 @@ impl<'a> Side<'a> {
                 .is_some_and(|t| t.types.len() > 1);
             parts.push((xdto, p.value.clone(), typed));
         }
-        let prm = if copy {
-            "ЗначениеКопирования"
-        } else {
-            "Ключ"
-        };
         let key =
             onec_client::record::record_key_prm(prm, name, &parts).map_err(|e| e.to_string())?;
-        let mut params = vec![key];
-        if copy {
-            params.push(
-                "<prm><name>ЗначенияЗаполнения</name><val xsi:type=\"v8:Structure\"/></prm>"
-                    .to_string(),
-            );
-        }
-        let target = onec_client::FormTarget::Form(format!("urn:form:md:3:{}", reg.id));
-        self.forms
+        Ok((reg.id.to_string(), key))
+    }
+
+    fn copy_record_form(
+        &mut self,
+        k: usize,
+        record: &onec_client::dlist::RecordKey,
+    ) -> Result<(), String> {
+        let (reg, key) = self.record_key_prm("ЗначениеКопирования", record)?;
+        let cfg = &self.r.app.model().config;
+        let type_id = cfg
+            .objects
+            .iter()
+            .find(|o| o.id.to_string() == reg)
+            .and_then(|o| o.type_id("RecordKey"))
+            .map(|t| t.to_string())
+            .ok_or_else(|| format!("no type of the record key of the register {reg}"))?;
+        let forms = self
+            .forms
             .as_mut()
-            .ok_or("the session of the client did not start")?
-            .set_next_form_params(params);
-        let w = self.open_target(target, &[])?;
+            .ok_or("the session of the client did not start")?;
+        let id = forms.form_of_type(&type_id, 3)?;
+        forms.set_next_form_params(vec![key]);
+        let w = self.open_target(onec_client::FormTarget::Form(id), &[])?;
         if let Some(new) = w.live
             && let Some(forms) = self.forms.as_mut()
         {
-            forms.set_owner(new, FormOwner::Form(owner));
+            forms.set_owner(new, FormOwner::Form(k));
         }
         self.opened.insert(0, w);
         if let Some(e) = self.pending_error.take() {
@@ -1487,7 +1652,15 @@ impl<'a> Side<'a> {
         if let Some(v @ onec_client::Value::Bool(_)) = field("IsFolder") {
             params.push(("ЭтоГруппа".to_string(), v));
         }
-        let w = self.open_target(onec_client::FormTarget::Form(alt), &params)?;
+        let mut w = self.open_target(onec_client::FormTarget::Form(alt), &params)?;
+        if let Some(new) = w.live
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_owner(new, FormOwner::Form(k));
+            if w.lock_owner {
+                w.opener = Some(k);
+            }
+        }
         self.opened.insert(0, w);
         if let Some(e) = self.pending_error.take() {
             self.opened.insert(0, e);
@@ -1495,17 +1668,46 @@ impl<'a> Side<'a> {
         Ok(())
     }
 
-    fn create_based_on(&mut self, k: usize, target: &str) -> Result<(), String> {
+    fn create_based_on(&mut self, k: usize, target: &str, item: &str) -> Result<(), String> {
         let forms = self
             .forms
             .as_mut()
             .ok_or("the session of the client did not start")?;
         let view = forms.view(k).ok_or("the form is closed")?;
-        let object = view
+        let Some(object) = view
             .attributes
             .iter()
             .find(|a| a.main && matches!(a.value, onec_client::AttrValue::Object { .. }))
-            .ok_or("the creation on the basis from a form without an object (a list) is not implemented in the replica")?;
+        else {
+            let command = view
+                .item_states
+                .iter()
+                .find(|i| i.name == item)
+                .and_then(|i| i.command.clone())
+                .ok_or_else(|| format!("the item {item} has no command"))?;
+            let table = forms
+                .main_list_table(k)
+                .ok_or("the creation on the basis from a form without a dynamic list")?;
+            if forms.list_current_is_group(k, &table) {
+                forms.based_on_group(&command)?;
+                self.opened.insert(
+                    0,
+                    platform_message("Команда не может быть выполнена для указанного объекта!"),
+                );
+                return Ok(());
+            }
+            let reference = forms.list_current_ref(k, &table).or_else(|| forms.tree_root_ref(k, &table)).ok_or_else(|| {
+                format!("the creation on the basis from the list {table} without a current reference row")
+            })?;
+            let form_id = forms.based_on_form(&command)?;
+            let params = [("Основание".to_string(), onec_client::Value::Ref(reference))];
+            let w = self.open_target(onec_client::FormTarget::Form(form_id), &params)?;
+            self.opened.insert(0, w);
+            if let Some(e) = self.pending_error.take() {
+                self.opened.insert(0, e);
+            }
+            return Ok(());
+        };
         let reference = Some(object)
             .and_then(|a| match &a.value {
                 onec_client::AttrValue::Object { fields, .. } => {
@@ -1582,6 +1784,9 @@ impl<'a> Side<'a> {
         match act {
             Platform::Reread => forms.reread(k),
             Platform::Mark(new) => forms.set_deletion_mark(k, new),
+            Platform::Delete => Err(
+                "the deletion of an object at once («Удалить», «Да») is not implemented in the replica".into(),
+            ),
             Platform::ListMark {
                 table,
                 reference,
@@ -1785,7 +1990,96 @@ impl<'a> Side<'a> {
             return Err(format!("the item {item} is not available"));
         }
         forms.button_clicked(k, item);
-        let spec = crate::FormSpec::of(&self.r.app, &name).ok();
+        if it.command.as_deref() == Some(OBJECT_DELETE) {
+            let title = view.title.clone().unwrap_or_default();
+            let title = title.strip_suffix(" *").unwrap_or(&title);
+            if title.ends_with("(создание)") {
+                return Err(format!("the item {item} is not available"));
+            }
+            let shown = object_of_title(title);
+            self.opened.insert(
+                0,
+                question_window(
+                    &format!("Удалить \"{shown}\"?"),
+                    ERROR_CAPTION,
+                    &["Да".to_string(), "Нет".to_string()],
+                ),
+            );
+            self.platform = Some((k, Platform::Delete));
+            return Ok(());
+        }
+        if let Some(cmd) = it.command.as_deref().and_then(list_standard_command)
+            && let Some(table) = forms.main_list_table(k)
+        {
+            if matches!(cmd, "Change" | "Copy") && forms.list_current_is_group(k, &table) {
+                self.opened.insert(
+                    0,
+                    platform_message("Действие недоступно для строки группировки списка!"),
+                );
+                return Ok(());
+            }
+            if cmd != "Refresh"
+                && cmd != "StandardSettings"
+                && !forms.list_has_current_row(k, &table)
+            {
+                return Err(format!("the item {item} is not available"));
+            }
+            let mut b = a.clone();
+            b.item = Some(table.clone());
+            b.form = Some(name.clone());
+            return match cmd {
+                "Change" => {
+                    b.kind = "table_change".into();
+                    self.table_row(&b)
+                }
+                "Copy" => match forms.list_copy_target(k, &table)? {
+                    Some((id, params)) => {
+                        let mut w = self.open_target(onec_client::FormTarget::Form(id), &params)?;
+                        if let Some(new) = w.live
+                            && let Some(forms) = self.forms.as_mut()
+                        {
+                            forms.set_owner(new, FormOwner::Form(k));
+                            if w.lock_owner {
+                                w.opener = Some(k);
+                            }
+                        }
+                        self.opened.insert(0, w);
+                        if let Some(e) = self.pending_error.take() {
+                            self.opened.insert(0, e);
+                        }
+                        Ok(())
+                    }
+                    None => {
+                        b.kind = "table_copy".into();
+                        self.table_row(&b)
+                    }
+                },
+                "SetDeletionMark" => self.table_mark(&b),
+                "Delete" => {
+                    let text = if forms.current_record(k, &table).is_some() {
+                        "Удалить запись?".to_string()
+                    } else {
+                        format!("Удалить \"{}\"?", forms.list_current_text(k, &table)?)
+                    };
+                    self.opened.insert(
+                        0,
+                        question_window(
+                            &text,
+                            ERROR_CAPTION,
+                            &["Да".to_string(), "Нет".to_string()],
+                        ),
+                    );
+                    self.platform = Some((k, Platform::Delete));
+                    Ok(())
+                }
+                "StandardSettings" => forms.list_standard_settings(k, &table),
+                _ => forms.refresh_list(k, &table),
+            };
+        }
+        let spec = crate::FormSpec::of(&self.r.app, &name).ok().or_else(|| {
+            crate::proto::descr::generated_form_text(&self.r.app.model().config, &name)
+                .and_then(|t| crate::FormSpec::from_text(&self.r.app, &name, &t).ok())
+        });
         let command = spec
             .as_ref()
             .and_then(|s| s.desc.find(item))
@@ -1808,10 +2102,72 @@ impl<'a> Side<'a> {
                         .map(|t| t.name.clone())
                 })
         {
+            let has_row = view.current.as_ref().is_some_and(|c| {
+                c.tables
+                    .iter()
+                    .any(|t| t.table == table_name && t.row.is_some())
+            });
+            if !has_row {
+                return Err(format!("the item {item} is not available"));
+            }
             let mut del = a.clone();
             del.kind = "table_delete".into();
             del.item = Some(table_name);
             return self.table_delete(&del);
+        }
+        if command.is_none()
+            && view
+                .item_states
+                .iter()
+                .find(|i| i.name == item)
+                .and_then(|i| i.command.as_deref())
+                == Some(FORM_SETTINGS)
+        {
+            self.form_settings_open = true;
+            return Ok(());
+        }
+        if command.is_none()
+            && let Some(t) = forms.platform_form_target(k, item)?
+        {
+            if !t.raw.is_empty() {
+                forms.set_next_form_params(t.raw);
+            }
+            let find = t.target == "sysForm:UniversalListFindExtForm";
+            let mut w = self.open_target(onec_client::FormTarget::Form(t.target), &t.params)?;
+            if t.modal {
+                w.modal = true;
+            }
+            if find
+                && let Some(new) = w.live
+                && let Some(forms) = self.forms.as_mut()
+            {
+                forms.fill_find_form(k, new)?;
+            }
+            if let Some(new) = w.live
+                && let Some(forms) = self.forms.as_mut()
+            {
+                forms.set_owner(new, FormOwner::Form(k));
+            }
+            self.opened.insert(0, w);
+            if let Some(e) = self.pending_error.take() {
+                self.opened.insert(0, e);
+            }
+            return Ok(());
+        }
+        if command.is_none()
+            && let Some((id, params)) = forms.create_by_type_target(k, item)?
+        {
+            let w = self.open_target(onec_client::FormTarget::Form(id), &params)?;
+            if let Some(new) = w.live
+                && let Some(forms) = self.forms.as_mut()
+            {
+                forms.set_owner(new, FormOwner::Form(k));
+            }
+            self.opened.insert(0, w);
+            if let Some(e) = self.pending_error.take() {
+                self.opened.insert(0, e);
+            }
+            return Ok(());
         }
         if command.is_none()
             && let Some(id) = forms.object_command_of(k, item)
@@ -1830,6 +2186,8 @@ impl<'a> Side<'a> {
             let action = match cmd {
                 "MoveUp" => RowAction::MoveUp,
                 "MoveDown" => RowAction::MoveDown,
+                "Add" => RowAction::Add,
+                "ClearMarks" => return forms.load_table_marks_appearances(),
                 _ => {
                     return Err(format!(
                         "the table command {cmd} of {item} is not implemented in the replica"
@@ -1846,7 +2204,7 @@ impl<'a> Side<'a> {
                     &name,
                     item,
                 ) {
-                    return self.create_based_on(k, &target);
+                    return self.create_based_on(k, &target, item);
                 }
                 return Err(format!(
                     "the item {item} has no command known to the replica"
@@ -1944,7 +2302,10 @@ impl<'a> Side<'a> {
                 }
                 Ok(())
             }
-            Some("Copy") => self.copy(k, &name),
+            Some("Copy") => match self.record_forms.get(&k).cloned() {
+                Some(record) => self.copy_record_form(k, &record),
+                None => self.copy(k, &name),
+            },
             Some(c @ ("Post" | "PostAndClose" | "UndoPosting")) => {
                 let is_list = spec.as_ref().is_some_and(|s| {
                     s.desc
@@ -2109,6 +2470,9 @@ impl<'a> Side<'a> {
         let Some((object, kind)) = target else {
             return Ok(false);
         };
+        if kind == md_model::MdKind::InformationRegister && !is_group {
+            return self.new_list_record(at, table, &object);
+        }
         if !matches!(kind, md_model::MdKind::Catalog | md_model::MdKind::Document) {
             return Err(format!(
                 "the addition of a row to the dynamic list {table} of a {kind:?} is not implemented in the replica"
@@ -2142,6 +2506,49 @@ impl<'a> Side<'a> {
             onec_client::FormTarget::Form(format!("urn:form:md:{md_kind}:{object}")),
             &params,
         )?;
+        if let (Some(list), Some(new)) = (self.opened[at].live, w.live)
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_owner(new, FormOwner::Form(list));
+        }
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(true)
+    }
+
+    fn new_list_record(&mut self, at: usize, table: &str, object: &str) -> Result<bool, String> {
+        let cfg = &self.r.app.model().config;
+        let reg = cfg
+            .objects
+            .iter()
+            .find(|o| {
+                o.kind == md_model::MdKind::InformationRegister
+                    && o.id.to_string().eq_ignore_ascii_case(object)
+            })
+            .ok_or_else(|| format!("{table}: no information register {object}"))?;
+        if matches!(reg.prop("WriteMode"), Some(md_model::Value::Text(m)) if m != "Independent") {
+            return Err(format!(
+                "the addition of a row to the dynamic list {table} of the register {} written by a recorder is not \
+                 implemented in the replica (not observed)",
+                reg.name
+            ));
+        }
+        let name = reg.name.clone();
+        let key = onec_client::record::record_key_prm("ЗначениеКопирования", &name, &[])
+            .map_err(|e| e.to_string())?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let id = forms.form_of_type(object, 3)?;
+        forms.set_next_form_params(vec![
+            key,
+            "<prm><name>ЗначенияЗаполнения</name><val xsi:type=\"v8:Structure\"/></prm>"
+                .to_string(),
+        ]);
+        let w = self.open_target(onec_client::FormTarget::Form(id), &[])?;
         if let (Some(list), Some(new)) = (self.opened[at].live, w.live)
             && let Some(forms) = self.forms.as_mut()
         {
@@ -2201,12 +2608,26 @@ impl<'a> Side<'a> {
             }
             None
         }
-        if let Some(sec) = find_sec(sections, title) {
-            self.active_section = Some(sec.id.clone());
+        let menu_only = a.menu == Some(crate::scenario::MenuArg::FunctionMenu(true));
+        if !menu_only && let Some(sec) = find_sec(sections, title) {
+            let id = sec.id.clone();
+            let forms = self
+                .forms
+                .as_mut()
+                .ok_or("the session of the client did not start")?;
+            self.func_menu = forms.section_func_menu(&id)?;
+            self.active_section = Some(id);
             self.section_menu_open = true;
             return Ok(());
         }
-        let (cmd_id, cmd_url) = find_cmd_in(sections, title, self.active_section.as_deref(), false)
+        let in_menu = self
+            .func_menu
+            .iter()
+            .rev()
+            .find(|c| c.text == title)
+            .map(|c| (c.id.clone(), c.url.clone()));
+        let (cmd_id, cmd_url) = in_menu
+            .or_else(|| find_cmd_in(sections, title, self.active_section.as_deref(), false))
             .or_else(|| find_cmd_in(sections, title, None, true))
             .ok_or_else(|| format!("section not found: {title}"))?;
         let forms = self
@@ -2646,6 +3067,35 @@ than an enumeration without presentations or strings with presentations)"
             && let Some(k) = self.opened[at].live
             && let Some(record) = self.forms.as_ref().and_then(|f| f.current_record(k, table))
         {
+            if action == RowAction::StartEdit
+                && record
+                    .type_name
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("AccumulationRegisterRecordKey."))
+                && let Some(onec_client::Value::Ref(reference)) = record
+                    .parts
+                    .iter()
+                    .find(|p| p.name.as_deref() == Some("Recorder"))
+                    .map(|p| p.value.clone())
+            {
+                let w = self.open_target(
+                    onec_client::FormTarget::Object {
+                        reference,
+                        key: None,
+                    },
+                    &[],
+                )?;
+                if let Some(new) = w.live
+                    && let Some(forms) = self.forms.as_mut()
+                {
+                    forms.set_owner(new, FormOwner::Form(k));
+                }
+                self.opened.insert(0, w);
+                if let Some(e) = self.pending_error.take() {
+                    self.opened.insert(0, e);
+                }
+                return Ok(());
+            }
             return self.copy_record(k, &record, action == RowAction::Copy);
         }
         if action == RowAction::StartEdit

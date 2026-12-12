@@ -1,7 +1,8 @@
 use crate::compose::{Plan, catalog_type, refuse, template_of};
 use bsl_prim::{BslDate, Str};
 use bsl_vm::{
-    Arg, BinOp, CallResult, CmpOp, Execution, HostObject, MemberId, TypeId, TypeIdx, Value,
+    Arg, BinOp, CallResult, CmpOp, Execution, HostError, HostObject, MemberId, TypeId, TypeIdx,
+    Value,
 };
 use std::any::Any;
 use std::cell::RefCell;
@@ -20,8 +21,13 @@ pub(crate) struct Point {
 
 pub(crate) struct Computed {
     pub charts: Vec<Vec<Point>>,
+    pub series: Vec<Option<(Value, String)>>,
     pub details: Value,
     pub records: Option<crate::records::Computed>,
+    pub table: Option<crate::table::Computed>,
+    pub detail: Option<crate::detail::Computed>,
+    pub pivot: Option<crate::pivot::Computed>,
+    pub scales: Vec<u32>,
 }
 
 pub(crate) struct Processor {
@@ -111,19 +117,74 @@ impl HostObject for Processor {
                 template.clone(),
                 Rc::new(Computed {
                     charts: Vec::new(),
+                    series: Vec::new(),
                     details,
                     records: Some(records),
+                    table: None,
+                    detail: None,
+                    pivot: None,
+                    scales: Vec::new(),
                 }),
             ));
             return Ok(Value::Undefined);
         }
-        let charts = compute(ex, &t.plan)?;
+        if let Some(p) = &t.plan.pivot {
+            let pivot = crate::pivot::compute(ex, &t.plan, p)?;
+            *self.state.borrow_mut() = Some((
+                template.clone(),
+                Rc::new(Computed {
+                    charts: Vec::new(),
+                    series: Vec::new(),
+                    details,
+                    records: None,
+                    table: None,
+                    detail: None,
+                    pivot: Some(pivot),
+                    scales: Vec::new(),
+                }),
+            ));
+            return Ok(Value::Undefined);
+        }
+        if let Some(d) = &t.plan.detail {
+            let detail = crate::detail::compute(ex, &t.plan, d)?;
+            *self.state.borrow_mut() = Some((
+                template.clone(),
+                Rc::new(Computed {
+                    charts: Vec::new(),
+                    series: Vec::new(),
+                    details,
+                    records: None,
+                    table: None,
+                    detail: Some(detail),
+                    pivot: None,
+                    scales: Vec::new(),
+                }),
+            ));
+            return Ok(Value::Undefined);
+        }
+        let (charts, series, table, scales) = match &t.plan.table {
+            Some(table) => (
+                Vec::new(),
+                Vec::new(),
+                Some(crate::table::compute(ex, &t.plan, table)?),
+                Vec::new(),
+            ),
+            None => {
+                let (charts, series, scales) = compute(ex, &t.plan)?;
+                (charts, series, None, scales)
+            }
+        };
         *self.state.borrow_mut() = Some((
             template.clone(),
             Rc::new(Computed {
                 charts,
+                series,
                 details,
                 records: None,
+                table,
+                detail: None,
+                pivot: None,
+                scales,
             }),
         ));
         Ok(Value::Undefined)
@@ -133,7 +194,7 @@ impl HostObject for Processor {
     }
 }
 
-fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Vec<Vec<Point>>> {
+pub(crate) fn execute(ex: &mut Execution, plan: &Plan) -> CallResult<Value> {
     let q = ex.construct_by_name("Запрос", &mut [Arg::Val(Value::from(plan.query.as_str()))])?;
     for (name, v) in &plan.params {
         ex.call_method(
@@ -143,13 +204,29 @@ fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Vec<Vec<Point>>> {
             false,
         )?;
     }
-    let result = ex.call_method(&q, "Выполнить", &mut [], true)?;
+    Ok(ex.call_method(&q, "Выполнить", &mut [], true)?)
+}
+
+type Charts = (Vec<Vec<Point>>, Vec<Option<(Value, String)>>, Vec<u32>);
+
+fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Charts> {
+    let result = execute(ex, plan)?;
+    let mut scales = Vec::with_capacity(plan.resources.len());
+    for r in &plan.resources {
+        scales.push(crate::table::fraction_digits(ex, &result, &r.path)?);
+    }
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
     let mut columns: Vec<String> = Vec::new();
     for c in &plan.charts {
         columns.push(c.group.clone());
         if let Some(p) = &c.presentation {
             columns.push(p.clone());
+        }
+        if let Some((s, p)) = &c.series {
+            columns.push(s.clone());
+            if let Some(p) = p {
+                columns.push(p.clone());
+            }
         }
     }
     columns.extend(plan.resources.iter().map(|r| r.path.clone()));
@@ -166,7 +243,32 @@ fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Vec<Vec<Point>>> {
     }
     let at = |name: &str| columns.iter().position(|c| c == name);
     let mut out = Vec::new();
+    let mut series_out = Vec::new();
     for c in &plan.charts {
+        let mut series_value: Option<(Value, String)> = None;
+        if let Some((s, p)) = &c.series {
+            let si = at(s).unwrap_or(0);
+            let spi = p.as_deref().and_then(at);
+            for row in &records {
+                let v = row.get(si).cloned().unwrap_or(Value::Undefined);
+                match &series_value {
+                    Some((known, _)) if bsl_vm::ops::equal(known, &v) => {}
+                    Some(_) => {
+                        return Err(HostError::not_implemented(
+                            "ПроцессорКомпоновкиДанных",
+                            "Инициализировать: несколько серий диаграммы",
+                        )
+                        .into());
+                    }
+                    None => {
+                        let shown = spi.and_then(|i| row.get(i).cloned()).unwrap_or(v.clone());
+                        let text = ex.present(&shown)?.to_string_lossy();
+                        series_value = Some((v, text));
+                    }
+                }
+            }
+        }
+        series_out.push(series_value);
         let gi = at(&c.group).unwrap_or(0);
         let pi = c.presentation.as_deref().and_then(at);
         let ri: Vec<usize> = c
@@ -222,7 +324,7 @@ fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Vec<Vec<Point>>> {
         }
         out.push(chart);
     }
-    Ok(out)
+    Ok((out, series_out, scales))
 }
 
 fn add_days(points: &mut Vec<Group>, n: usize) {

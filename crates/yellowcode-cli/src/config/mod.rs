@@ -6,6 +6,9 @@ pub(crate) mod metadata;
 pub(crate) mod module;
 pub(crate) mod template;
 
+pub(crate) const DT_MEMORY_LIMIT_HELP: &str = "Бюджет памяти на чтение конфигурации из DT (auto или число байт с \
+    суффиксом B/KiB/MiB/GiB; по умолчанию YELLOWCODE_MEMORY_LIMIT, иначе auto); память самой модели расходуется сверх него";
+
 pub(crate) const EXAMPLES: &str = "\
 Источник — файл CF или DT, файл 1Cv8.1CD или каталог файловой базы. Источник только читается.
 

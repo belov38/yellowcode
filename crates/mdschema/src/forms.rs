@@ -137,7 +137,13 @@ fn merge_paths(pubv: &mut Value, privv: &Value, file: &str) -> Result<(), Schema
     Ok(())
 }
 
-fn apply_overlay(base: &mut Value, ov: &Value, v85: bool, file: &str) -> Result<(), SchemaError> {
+fn apply_overlay(
+    base: &mut Value,
+    ov: &Value,
+    v85: bool,
+    slots: bool,
+    file: &str,
+) -> Result<(), SchemaError> {
     let basem = obj_mut(base, file)?;
     let Some(ovm) = ov.as_object() else {
         return Err(err(file, "overlay: object expected"));
@@ -164,8 +170,7 @@ fn apply_overlay(base: &mut Value, ov: &Value, v85: bool, file: &str) -> Result<
             .or_insert_with(|| Value::Object(Map::new()));
         let cp = obj_mut(cp, file)?;
         for (prop, e) in props {
-            let moved = e.get("moved").is_some_and(truthy);
-            if v85 || !moved {
+            if overlay_applies(e, v85, slots) {
                 cp.insert(prop.clone(), e.clone());
             }
         }
@@ -205,6 +210,14 @@ fn apply_compat(base: &mut Value, compat: &Value) -> Result<(), SchemaError> {
         }
     }
     Ok(())
+}
+
+fn overlay_applies(e: &Value, v85: bool, slots: bool) -> bool {
+    v85 || !e.get("moved").is_some_and(truthy) || (slots && e.get("slot").is_some_and(truthy))
+}
+
+pub fn reads_new_slots(compat: FormCompat) -> bool {
+    compat != FormCompat::V8_3_12
 }
 
 fn truthy(v: &Value) -> bool {
@@ -309,24 +322,7 @@ fn build(
             merge_paths(&mut paths, &p, "paths")?;
         }
     }
-    apply_overlay(&mut learned, &ov, v85, "learned")?;
-    if compat == FormCompat::V8_5_1 && !v85 {
-        let source = ov
-            .get("UsualGroup")
-            .and_then(|c| c.get("props"))
-            .ok_or_else(|| err("learned85", "UsualGroup props missing"))?;
-        let target = learned
-            .get_mut("UsualGroup")
-            .and_then(|c| c.get_mut("props"))
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| err("learned", "UsualGroup props missing"))?;
-        for prop in ["ShowTitle", "Group", "Representation"] {
-            let entry = source
-                .get(prop)
-                .ok_or_else(|| err("learned85", format!("UsualGroup.{prop} missing")))?;
-            target.insert(prop.into(), entry.clone());
-        }
-    }
+    apply_overlay(&mut learned, &ov, v85, reads_new_slots(compat), "learned")?;
     let mut types = parse("types", resource.json("forms/types.json")?)?;
     if compat == FormCompat::V8_3_12 {
         let c = parse("compat8312", resource.json("forms/compat8312.json")?)?;

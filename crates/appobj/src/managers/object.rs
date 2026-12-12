@@ -472,6 +472,9 @@ impl HostObject for ObjMgr {
             "СоздатьКлючЗаписи" if self.kind() == ObjKind::InformationRegister => {
                 crate::recordset::create_key(ex, &self.app, self.obj, args)
             }
+            "СоздатьКлючЗаписи" if self.kind() == ObjKind::AccumulationRegister => {
+                crate::recordset::create_accum_key(ex, &self.app, self.obj, args)
+            }
             "ПустойКлюч" if self.kind() == ObjKind::InformationRegister => {
                 let empty = [bsl_vm::Arg::Val(bsl_stdlib::new_structure(Vec::new()))];
                 crate::recordset::create_key(ex, &self.app, self.obj, &empty)

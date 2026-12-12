@@ -48,7 +48,7 @@ pub(crate) struct Args {
     #[arg(
         long,
         allow_hyphen_values = true,
-        help = "Бюджет памяти на чтение конфигурации из DT; память самой модели расходуется сверх него"
+        help = super::DT_MEMORY_LIMIT_HELP
     )]
     memory_limit: Option<String>,
     #[command(flatten)]

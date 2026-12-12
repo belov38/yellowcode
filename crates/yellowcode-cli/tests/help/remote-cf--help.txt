@@ -17,7 +17,7 @@ Options:
       --answer-timeout <СЕКУНДЫ>        Сколько ждать ответа сервера на каждый запрос, в секундах; 0 — без ограничения. По умолчанию переменная YELLOWCODE_REMOTE_ANSWER_TIMEOUT, иначе 3600
       --out <ФАЙЛ>                      Записать конфигурацию в этот файл CF
       --view <ВИД>                      main — основная конфигурация вместе с изменениями, не сохранёнными в базу данных (как /DumpCfg); db — конфигурация базы данных (как /DumpDBCfg) [default: main] [possible values: main, db]
-      --force                           Заменить существующий файл --out (без флага команда отказывает до подключения)
+      --force                           Заменить существующий файл --out (без флага команда отказывает до подключения; при YELLOWCODE_READONLY с --force отказывает до подключения, код 4)
       --storage <ХРАНЕНИЕ>              Где база хранит таблицы: dbms — СУБД (кластер; по умолчанию), file — файловая база (ibsrv). Влияет только на базу с остатками динамического обновления: поле storage_ver заголовка CF и раскладку страниц [possible values: dbms, file]
       --json                            Вывести один объект JSON вместо текста
   -h, --help                            Print help
@@ -34,7 +34,7 @@ Options:
   --view main совпадает с /DumpCfg побайтно, кроме времён записей, которые добавило динамическое обновление (у платформы — момент выгрузки); порядок блоков приблизителен, если в имени файла ConfigSave есть заглавная буква;
   после динамического обновления поле storage_ver заголовка файла и раскладка страниц зависят от того, где база хранит таблицы, а по /S этого не видно: по умолчанию команда пишет файл как у базы в СУБД (кластер), для файловой базы под ibsrv нужен --storage file. PostgreSQL и другие СУБД считаются как Microsoft SQL Server, это не сверено с платформой;
   если ConfigSave имеет вид, который ещё не сверен с платформой (файлы динамического обновления в самой ConfigSave, удаление объекта, который остался после динамического обновления), --view main отказывает с объяснением, а --view db работает;
-  расширения конфигурации не выгружаются.
+  расширения конфигурации не выгружаются (для них — yellowcode remote cfe).
 
 Вывод: сборка, вид, был ли вход, был ли повтор по версии, число файлов таблиц и записей CF, размер, вид хранения (по умолчанию или из --storage) и storage_ver, время; --json — один объект с этими полями. Ошибка — строка RESULT FAIL kind=<вид> в stdout (в --json — объект с полями kind и error) и текст в stderr, код выхода 1. Виды: infobase_not_found, login_failed, access_denied, version_mismatch, table_not_found, file_gone, main_refused, output_exists и другие.
 
@@ -46,7 +46,7 @@ Options:
   yellowcode remote cf tcp://server/base --view db --user Администратор --password-env YC_PASSWORD --out db.cf
 
   # Напрямую к ibsrv --direct-regport через туннель, с заменой файла
-  yellowcode remote cf tcp://127.0.0.1:28730/base --worker 127.0.0.1:28731 --out base.cf --force
+  yellowcode remote cf tcp://127.0.0.1:28730/base --worker server:1561=127.0.0.1:28731 --out base.cf --force
 
   # Сервер другой версии, сводка в JSON
   yellowcode remote cf tcp://server/base --server-version 8.3.27.2342 --out base.cf --json

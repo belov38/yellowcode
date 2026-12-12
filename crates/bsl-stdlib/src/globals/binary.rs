@@ -1,8 +1,11 @@
-use super::data::{binary_arg, encoding_arg};
+use super::data::{
+    base64_bytes, base64_text_arg, binary_arg, decode_encoding_arg, encoding_arg, hex_scan,
+};
 use super::{reserve_units, str_value};
 use crate::binary::{binary_buffer_bytes, new_ordered};
 use crate::bind::{
     arg_bool, arg_i64, arg_str, arg_value, global, is_given, type_mismatch, value_mismatch,
+    with_other,
 };
 use crate::collections::{array_items, new_array, reserve_values};
 use crate::globals::enum_arg;
@@ -19,6 +22,17 @@ fn buffer_arg(ex: &mut Execution, a: Option<&Arg>, param: usize) -> CallResult<V
             Ok(b)
         }
         None => Err(type_mismatch(param).into()),
+    }
+}
+
+fn coded_buffer_arg(ex: &mut Execution, a: Option<&Arg>) -> CallResult<Vec<u8>> {
+    let v = arg_value(ex, a)?;
+    match binary_buffer_bytes(&v) {
+        Some(b) => {
+            ex.charge(b.len() as u64 / 64)?;
+            Ok(b)
+        }
+        None => Err(with_other(type_mismatch(1), true).into()),
     }
 }
 
@@ -53,11 +67,46 @@ pub(super) fn register(reg: &mut Registry) {
         "ПолучитьБуферДвоичныхДанныхИзBase64Строки",
         "GetBinaryDataBufferFromBase64String",
         |ex, a| {
-            let s = arg_str(ex, a.first())?;
-            match b64::base64_value(s.units()) {
-                Some(b) => buffer(ex, b),
-                None => Ok(Value::Undefined),
-            }
+            let units = base64_text_arg(ex, a.first())?;
+            buffer(ex, b64::base64_scan(units))
+        },
+    );
+    global(
+        reg,
+        "ПолучитьBase64БуферДвоичныхДанныхИзБуфераДвоичныхДанных",
+        "GetBase64BinaryDataBufferFromBinaryDataBuffer",
+        |ex, a| {
+            let b = coded_buffer_arg(ex, a.first())?;
+            reserve_units(ex, b.len(), 3)?;
+            buffer(ex, base64_bytes(&b))
+        },
+    );
+    global(
+        reg,
+        "ПолучитьБуферДвоичныхДанныхИзBase64БуфераДвоичныхДанных",
+        "GetBinaryDataBufferFromBase64BinaryDataBuffer",
+        |ex, a| {
+            let b = coded_buffer_arg(ex, a.first())?;
+            buffer(ex, b64::base64_scan(b.iter().map(|&x| u16::from(x))))
+        },
+    );
+    global(
+        reg,
+        "ПолучитьHexБуферДвоичныхДанныхИзБуфераДвоичныхДанных",
+        "GetHexBinaryDataBufferFromBinaryDataBuffer",
+        |ex, a| {
+            let b = coded_buffer_arg(ex, a.first())?;
+            reserve_units(ex, b.len(), 2)?;
+            buffer(ex, hex::hex_string(&b).into_bytes())
+        },
+    );
+    global(
+        reg,
+        "ПолучитьБуферДвоичныхДанныхИзHexБуфераДвоичныхДанных",
+        "GetBinaryDataBufferFromHexBinaryDataBuffer",
+        |ex, a| {
+            let b = coded_buffer_arg(ex, a.first())?;
+            buffer(ex, hex_scan(&b))
         },
     );
     global(
@@ -103,9 +152,9 @@ pub(super) fn register(reg: &mut Registry) {
         "GetStringFromBinaryDataBuffer",
         |ex, a| {
             let b = buffer_arg(ex, a.first(), 1)?;
-            let enc = encoding_arg(ex, a.get(1), 2)?.unwrap_or(Encoding::Utf8);
+            let enc = decode_encoding_arg(ex, a.get(1), 2)?.unwrap_or(Encoding::Utf8);
             reserve_units(ex, b.len(), 1)?;
-            Ok(str_value(codec::bytes_to_string(&b, enc)))
+            Ok(str_value(codec::binary_to_string(&b, enc)))
         },
     );
     global(
@@ -161,9 +210,15 @@ pub(super) fn register(reg: &mut Registry) {
                 return Err(type_mismatch(1).into());
             };
             let size = arg_i64(ex, a.get(1), 2)?;
+            if size < 0 {
+                return Err(bsl_vm::HostError::key(crate::bind::msg::INTEGER_RANGE).into());
+            }
             let Some(size) = usize::try_from(size).ok().filter(|s| *s > 0) else {
                 return Err(value_mismatch(2).into());
             };
+            if data.is_empty() {
+                return Ok(new_array(vec![new_binary_data(Vec::new())]));
+            }
             let count = data.len().div_ceil(size);
             reserve_values(ex, count as u64)?;
             ex.charge(count as u64 + data.len() as u64 / 64)?;

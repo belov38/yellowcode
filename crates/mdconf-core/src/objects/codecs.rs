@@ -160,7 +160,13 @@ pub(crate) fn decode(
                 return Some(Value::Xml(XmlElem::new(tag)));
             }
             let r = l.get(2)?.as_list()?;
-            let std = |k: &str| ui.std_pictures.get(k).filter(|s| !s.is_empty());
+            let std = |k: &str| {
+                ui.std_pictures
+                    .get(k)
+                    .map(String::as_str)
+                    .or_else(|| ctx.schema.std_picture(k))
+                    .filter(|s| !s.is_empty())
+            };
             let first = r.first()?.text()?;
             let nm = if first == "0" && r.len() > 1 {
                 let id = r.get(1)?.text()?;
@@ -244,6 +250,7 @@ pub(crate) fn decode(
             }
             Some(Value::Xml(e))
         }
+        Codec::Headers => super::encode_headers::decode_headers(tag, v).map(Value::Xml),
         Codec::Type => type_desc(ctx, v).map(Value::Type),
         Codec::TValue => typed_value(ctx, v).map(Value::Typed),
         Codec::CpLinks => cp_links(ctx, tag, v, owner?).map(Value::Xml),

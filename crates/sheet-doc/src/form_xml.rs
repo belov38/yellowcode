@@ -29,6 +29,14 @@ const CALL_OPEN_UI: &str = "<uo:v><changes xmlns=\"http://v8.1c.ru/8.2/data/spre
 xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
 xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\"><fullDocument>";
 
+const COMPOSE_OPEN: &str = "<uo:v><changes xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\"><fullDocumentWithoutContent \
+xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">";
+
+const COMPOSE_WHOLE_OPEN: &str = "<uo:v><changes xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\"><fullDocument \
+xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\">";
+
 pub fn distributed_key(id: &str, doc: &[u8; 16]) -> String {
     let mut key = String::with_capacity(104);
     for b in id.to_uppercase().bytes().chain(doc.iter().copied()) {
@@ -83,6 +91,30 @@ pub(crate) fn write_call_changes(doc_xml: &str, key: &str, depth: usize) -> Resu
         element(&mut out, c, depth + 1, &HashMap::new(), None)?;
     }
     out.push_str("</fullDocument></changes></uo:v>");
+    Ok(out)
+}
+
+pub(crate) fn write_compose_changes(
+    doc_xml: &str,
+    key: &str,
+    depth: usize,
+    whole: bool,
+) -> Result<String, String> {
+    let d = Document::parse(doc_xml).map_err(|e| e.to_string())?;
+    let (open, close) = if whole {
+        (COMPOSE_WHOLE_OPEN, "</fullDocument></changes></uo:v>")
+    } else {
+        (
+            COMPOSE_OPEN,
+            "</fullDocumentWithoutContent></changes></uo:v>",
+        )
+    };
+    let mut out = String::from(open);
+    let _ = write!(out, "<distributedKey>{key}</distributedKey>");
+    for c in d.root_element().children().filter(Node::is_element) {
+        element(&mut out, c, depth + 1, &HashMap::new(), None)?;
+    }
+    out.push_str(close);
     Ok(out)
 }
 
@@ -176,7 +208,11 @@ fn element(
         {
             continue;
         }
-        let p = format!("d{depth}p{}", decls.len() + 1);
+        let p = if uri == "http://v8.1c.ru/8.1/data-composition-system/details" {
+            "dcsdet".to_string()
+        } else {
+            format!("d{depth}p{}", decls.len() + 1)
+        };
         decls.push((p.clone(), uri.to_owned()));
         own.insert(uri.to_owned(), p);
     }

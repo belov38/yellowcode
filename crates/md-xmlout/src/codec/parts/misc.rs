@@ -269,6 +269,17 @@ pub fn dump(cfg: &Configuration, sink: &mut DumpSink) -> Result<PartStatus> {
                 )?;
             }
         }
+        if let Some(xml) = p
+            .additional_indexes
+            .as_deref()
+            .and_then(|list| super::additional_indexes::additional_indexes_xml(o, list))
+        {
+            sink.put(
+                Part::Misc,
+                &format!("{}/AdditionalIndexes.xml", dir()),
+                xml.as_bytes(),
+            )?;
+        }
         if let Some(items) = &p.exchange_content {
             let xml = content_xml(cfg, items);
             sink.put(

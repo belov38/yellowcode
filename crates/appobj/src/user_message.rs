@@ -54,15 +54,16 @@ fn data_key(m: &Message, ru: &str, v: Value) -> CallResult<Value> {
     if matches!(v, Value::Undefined) || crate::values::refs::as_ref(&v).is_some() {
         return Ok(v);
     }
-    let record_key = v.as_object().is_some_and(|o| {
+    let record_key = v.as_object().and_then(|o| {
         o.as_any()
             .downcast_ref::<crate::recordset::RecordKey>()
-            .is_some()
+            .map(|k| k.of_information_register())
     });
-    if record_key {
-        return Err(m.refuse(&format!("{ru}: ключ записи")).into());
+    match record_key {
+        Some(true) => Ok(v),
+        Some(false) => Err(m.refuse(&format!("{ru}: ключ записи")).into()),
+        None => Err(crate::session::type_mismatch().into()),
     }
-    Err(crate::session::type_mismatch().into())
 }
 
 fn text_of(v: &Option<Value>) -> Value {

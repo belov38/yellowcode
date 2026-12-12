@@ -16,7 +16,7 @@ pub(crate) fn write_notice(err: &mut dyn Write) {
 }
 
 pub(crate) const EXAMPLES: &str = "\
-Linux и macOS: установка пустого пароля. Windows: создание, изменение, установка пустого пароля и удаление пользователей.
+Linux и macOS: установка пустого пароля. Windows: создание, изменение, установка пустого пароля и удаление пользователей. При YELLOWCODE_READONLY=1 команда отказывает с кодом 4.
 
 Примеры:
   # Список пользователей
@@ -49,7 +49,7 @@ macro_rules! mutation_help {
             "\
 Изменения записываются напрямую в файл базы. Сначала закройте базу в 1С и сделайте резервную копию: при сбое записи или питания база может быть повреждена. Автоматической резервной копии и восстановления нет.
 
-Linux и macOS: установка пустого пароля. Windows: создание, изменение, установка пустого пароля и удаление пользователей.
+Linux и macOS: установка пустого пароля. Windows: создание, изменение, установка пустого пароля и удаление пользователей. При YELLOWCODE_READONLY=1 команда отказывает с кодом 4.
 
 Примеры:
 ",
@@ -136,7 +136,7 @@ pub(crate) struct RoleNames {
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
     #[command(
-        about = "Список пользователей базы без служебной строки и секретов",
+        about = "Список пользователей базы (без паролей и других секретов)",
         after_help = LIST_EXAMPLES
     )]
     List {
@@ -177,7 +177,7 @@ pub(crate) enum Command {
             value_delimiter = ',',
             required_unless_present = "clear_roles",
             conflicts_with = "clear_roles",
-            help = "UUID ролей текущей конфигурации через запятую; параметр можно повторять"
+            help = "UUID ролей текущей конфигурации через запятую; параметр можно повторять (обязательно указать --roles или --clear-roles)"
         )]
         roles: Option<Vec<String>>,
         /// Explicitly assign an empty role set.

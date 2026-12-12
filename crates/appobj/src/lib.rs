@@ -82,6 +82,7 @@ mod rights;
 mod sched;
 mod select;
 mod separation_mode;
+pub use separation_mode::{LogSeparator, separators_conditionally_off};
 mod serial;
 mod server_env;
 pub mod session;

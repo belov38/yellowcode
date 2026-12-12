@@ -809,7 +809,9 @@ impl<'a> Queue<'a> {
                         FieldValue::Binary(b) if b.iter().all(|x| *x == 0) => {
                             Ok(Val::Str(String::new()))
                         }
-                        _ => Err("предопределённый элемент".into()),
+                        _ => crate::read::predefined_name(self.app, self.def.id, cell)
+                            .map(Val::Str)
+                            .ok_or_else(|| "предопределённый элемент".into()),
                     };
                 }
                 self.value(self.main, at, cell)

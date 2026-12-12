@@ -565,6 +565,7 @@ impl ManagedValueContext<'_> {
             | Codec::Picture
             | Codec::Purposes
             | Codec::CaContent
+            | Codec::Headers
             | Codec::CpLinks
             | Codec::LinkByType
             | Codec::CParams => self.collection_value(spec.codec(), name, node, owner),

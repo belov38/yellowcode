@@ -37,7 +37,7 @@ impl ErrorInfo {
         out
     }
 
-    pub fn description_text(&self, lang: Lang) -> String {
+    pub fn link_text(&self, lang: Lang) -> String {
         let module = if self.module_name.is_empty() {
             format!(
                 "<{}>",
@@ -51,6 +51,41 @@ impl ErrorInfo {
             self.line,
             self.description.to_string_lossy()
         )
+    }
+
+    pub fn description_text_bound(&self) -> u64 {
+        let mut total = 0u64;
+        let mut cur = Some(self);
+        while let Some(info) = cur {
+            let link = (info.description.len() as u64)
+                .saturating_add(info.module_name.len() as u64)
+                .saturating_mul(3)
+                .saturating_add(64);
+            total = total.saturating_add(link);
+            cur = info.cause.as_deref();
+        }
+        total
+    }
+
+    pub fn description_text(&self, lang: Lang) -> String {
+        let mut out = String::new();
+        let mut cur = Some(self);
+        while let Some(info) = cur {
+            let outer = out.is_empty();
+            if !outer {
+                out.push_str(": ");
+            }
+            if outer || info.line > 0 {
+                out.push_str(&info.link_text(lang));
+            } else {
+                out.push_str(&info.description.to_string_lossy());
+            }
+            cur = info
+                .cause
+                .as_deref()
+                .filter(|c| !(c.description.is_empty() && c.cause.is_none()));
+        }
+        out
     }
 
     pub fn is_category(&self, c: Category, with_causes: bool) -> bool {
