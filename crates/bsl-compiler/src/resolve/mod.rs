@@ -10,8 +10,8 @@ pub(crate) use scope::{Labels, Scope};
 
 use crate::error::CompileError;
 use crate::ir::{
-    Callee, Const, IrArm, IrBody, IrExpr, IrExprKind, IrMethod, IrModule, IrParam, IrStmt,
-    IrStmtKind, IrVar, Place,
+    Callee, Const, Directive, IrArm, IrBody, IrExpr, IrExprKind, IrMethod, IrModule, IrParam,
+    IrStmt, IrStmtKind, IrVar, Place,
 };
 use crate::options::CompileOptions;
 use crate::split::{MethodRole, ModuleView, directive_of, intercept_of};
@@ -36,6 +36,10 @@ const ASYNC_INVALID: MsgId = MsgId("IDS_STX_ASYNC_INVALID");
 
 pub(crate) trait GlobalLookup {
     fn value(&mut self, name: &ast::Ident, sym: &Sym) -> Option<Place>;
+    fn value_without_context(&mut self, name: &ast::Ident, sym: &Sym) -> Option<Place> {
+        self.value(name, sym)
+            .filter(|p| !matches!(p, Place::Context(_)))
+    }
     fn method(&mut self, name: &ast::Ident, sym: &Sym) -> Option<(Callee, Arity)>;
     fn method_name_taken(&mut self, _name: &ast::Ident, _with_context: bool) -> bool {
         false
@@ -149,6 +153,7 @@ pub(crate) struct Resolver<'a> {
     labels: Labels,
     checks: Vec<CompileError>,
     unknown: Vec<CompileError>,
+    no_context: bool,
 }
 
 fn hole(span: Span) -> IrExpr {
@@ -178,6 +183,7 @@ impl<'a> Resolver<'a> {
             labels: Labels::default(),
             checks: Vec::new(),
             unknown: Vec::new(),
+            no_context: false,
         }
     }
 
@@ -252,7 +258,13 @@ impl<'a> Resolver<'a> {
             MethodRole::Compiled => {
                 let names = m.params.iter().map(|p| &p.name);
                 let locals = m.vars.iter().flat_map(|v| &v.items).map(|i| &i.name);
-                self.body(names.chain(locals), &m.body)
+                self.no_context = matches!(
+                    directive_of(&m.annotations),
+                    Some(Directive::AtServerNoContext | Directive::AtClientAtServerNoContext)
+                );
+                let body = self.body(names.chain(locals), &m.body);
+                self.no_context = false;
+                body
             }
         };
         IrMethod {
@@ -427,8 +439,10 @@ impl<'a> Resolver<'a> {
         let sym = self.interner.sym(&id.name);
         let place = if let Some(i) = self.scope.get(&sym) {
             Some(Place::Local(i))
-        } else if let Some(&i) = self.modvars.get(&sym) {
+        } else if let Some(&i) = self.modvars.get(&sym).filter(|_| !self.no_context) {
             Some(Place::ModVar(i))
+        } else if self.no_context {
+            self.globals.value_without_context(id, &sym)
         } else {
             self.globals.value(id, &sym)
         };

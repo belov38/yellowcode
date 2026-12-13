@@ -23,6 +23,7 @@ const LIST_VIEW_TREE: &str = "0:0b83270d-7f95-4cdd-93c3-342d7991fed5";
 const LIST_VIEW_LIST: &str = "0:a2b927a1-35af-43e3-af73-4af22ac2c0fa";
 const LIST_VIEW_HIERARCHICAL: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
 const LIST_SETTINGS: &str = "0:1c00edb8-a826-4855-9bde-94dbc5f620e5";
+const REPORT_STANDARD_SETTINGS: &str = "0:c8f1bd8c-b4d1-46d5-97b3-929b5606b6c3";
 const LOAD_SETTINGS: &str = "0:952c2984-9955-415a-8235-5c710aabe732";
 const SAVE_SETTINGS: &str = "0:d5c3842d-7252-4370-9174-756a6cc553e5";
 const GET_URL: &str = "0:9885f4b6-d830-435f-a0e3-6b70ffe0f85c";
@@ -35,7 +36,7 @@ pub struct PlatformTarget {
     pub modal: bool,
 }
 
-const PLATFORM_FORMS: [(&str, &str); 2] = [
+const PLATFORM_FORMS: [(&str, &str); 3] = [
     (
         "0:bdefa701-6685-453e-a02a-3683d0cc16d3",
         "sysForm:UniversalListFindExtForm",
@@ -43,6 +44,10 @@ const PLATFORM_FORMS: [(&str, &str); 2] = [
     (
         "0:9758d344-4b1d-4dc9-80bd-81060bc18b2a",
         "sysForm:UniversalListOutput",
+    ),
+    (
+        "0:eb880cb2-a91f-4ad6-afb7-f0e6d7a1b111",
+        "sysForm:PeriodList",
     ),
 ];
 const CREATE_BY_TYPE: &str = "0:0ce53bd5-a3c5-43e0-b051-54c835a87be5";
@@ -82,12 +87,14 @@ pub struct LiveForms {
     for_choice: Vec<usize>,
     deferred: Vec<onec_client::FormRun>,
     close_notify: Vec<(usize, usize, CloseNotify)>,
+    start_unrun: Vec<usize>,
     code_modal: Vec<usize>,
     opened_by: Vec<(usize, usize)>,
     created: Vec<usize>,
     selecting: bool,
     search_history: Vec<(String, String, String)>,
     view_modes: Vec<(usize, String, onec_client::dlist::ListViewMode)>,
+    command_events: Vec<onec_client::ClientEvent>,
 }
 
 pub type CopyTarget = (String, Vec<(String, onec_client::Value)>);
@@ -124,12 +131,14 @@ impl LiveForms {
             for_choice: Vec::new(),
             deferred: Vec::new(),
             close_notify: Vec::new(),
+            start_unrun: Vec::new(),
             code_modal: Vec::new(),
             opened_by: Vec::new(),
             created: Vec::new(),
             selecting: false,
             search_history: Vec::new(),
             view_modes: Vec::new(),
+            command_events: Vec::new(),
         }
     }
 
@@ -156,6 +165,41 @@ impl LiveForms {
         self.opts.answers.profile.machine = machine;
     }
 
+    pub fn set_home_forms(&mut self, forms: Vec<super::client::HomeForm>) {
+        self.state.home_forms = Some(forms);
+    }
+
+    pub fn home_form_of(&self, k: usize) -> Option<super::client::HomeForm> {
+        let live = self.forms.get(k)?.as_ref()?;
+        let v = live.run.view();
+        let id = live.run.opened_form().id.rsplit(':').next()?.to_string();
+        Some(super::client::HomeForm {
+            name: v.names.last().cloned().unwrap_or_default(),
+            id,
+            title: Some(v.title.clone().unwrap_or_default()),
+        })
+    }
+
+    fn note_windows(&mut self, current: Option<usize>) {
+        self.state.windows = self
+            .forms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let live = f.as_ref()?;
+                if !live.shown {
+                    return None;
+                }
+                let v = live.run.view();
+                Some(super::client::WindowInfo {
+                    title: v.title.clone().unwrap_or_default(),
+                    name: v.names.last().cloned().unwrap_or_default(),
+                    current: Some(i) == current,
+                })
+            })
+            .collect();
+    }
+
     pub fn path_separator(&self) -> &str {
         &self.opts.answers.profile.path_separator
     }
@@ -171,10 +215,22 @@ impl LiveForms {
         if let Some(f) = filter {
             self.state.set_input_filter(f);
         }
+        self.state.keep_opened = true;
+        self.state.keep_start = true;
         let session = self.take().map_err(|e| e.to_string())?;
         let (session, r) = start_live(session, &self.opts, &mut self.state);
         self.session = Some(session);
+        self.state.keep_opened = false;
+        self.state.keep_start = false;
+        let opts = self.opts.clone();
+        let mut state = std::mem::take(&mut self.state);
+        self.adopt(&mut state, &opts, None);
+        self.state = state;
         r
+    }
+
+    pub fn app_title(&self) -> &str {
+        self.state.app_title.as_deref().unwrap_or_default()
     }
 
     pub fn error_display(
@@ -215,6 +271,7 @@ impl LiveForms {
         params: &[(String, onec_client::Value)],
     ) -> Result<Opened, SessionError> {
         let session = self.take()?;
+        self.note_windows(None);
         let (session, live) = open_live(session, target, params, &self.opts, &mut self.state);
         self.session = Some(session);
         let live = live?;
@@ -313,6 +370,7 @@ impl LiveForms {
         k: usize,
         f: impl FnOnce(Session, Live) -> (Session, Live, Result<(), String>),
     ) -> Result<(), String> {
+        self.note_windows(Some(k));
         let live = self
             .forms
             .get_mut(k)
@@ -715,12 +773,17 @@ impl LiveForms {
                 return Err(e.to_string());
             }
         };
-        let (session, r) = command_link_live(session, link, &opts, &mut state);
+        let (session, events, r) = command_link_live(session, link, &opts, &mut state);
         self.session = Some(session);
         state.keep_opened = false;
         self.adopt(&mut state, &opts, None);
         self.state = state;
+        self.command_events = events;
         r
+    }
+
+    pub fn take_command_events(&mut self) -> Vec<onec_client::ClientEvent> {
+        std::mem::take(&mut self.command_events)
     }
 
     pub fn load_cmi(&mut self) -> Result<Vec<onec_client::metadata::MdSection>, String> {
@@ -1134,13 +1197,35 @@ impl LiveForms {
                 let table = self
                     .main_list_table(k)
                     .ok_or_else(|| refused("the link of a form without a list"))?;
-                let text = self.list_current_text(k, &table)?;
+                let record = {
+                    let run = &self
+                        .forms
+                        .get(k)
+                        .and_then(Option::as_ref)
+                        .ok_or("the form is closed")?
+                        .run;
+                    run.find_item(&table)
+                        .map(|i| i.id)
+                        .filter(|t| run.current().table(*t).is_some_and(|c| c.record.is_some()))
+                };
+                let (text, variant) = if let Some(tid) = record {
+                    let mut session = self.take().map_err(|e| e.to_string())?;
+                    let r = match self.forms.get(k).and_then(Option::as_ref) {
+                        Some(l) => session.list_record_link(&l.run, tid),
+                        None => Ok(Err("the form is closed".to_string())),
+                    };
+                    self.session = Some(session);
+                    (r.map_err(|e| e.to_string())??, "ListCurrentRowRecord")
+                } else {
+                    (self.list_current_text(k, &table)?, "ListCurrentRowObject")
+                };
                 let raw = vec![
                     "<prm><name>AskUserPresentation</name><val xsi:type=\"xs:boolean\">false</val></prm>"
                         .to_string(),
-                    "<prm><name>URLKey</name><val xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" \
-                     xsi:type=\"lf:FormStandardURLVariant\">ListCurrentRowObject</val></prm>"
-                        .to_string(),
+                    format!(
+                        "<prm><name>URLKey</name><val xmlns:lf=\"http://v8.1c.ru/8.2/managed-application/logform\" \
+                         xsi:type=\"lf:FormStandardURLVariant\">{variant}</val></prm>"
+                    ),
                     format!(
                         "<prm><name>URLPresentation</name><val xsi:type=\"xs:string\">{}</val></prm>",
                         onec_client::xml::escape_text(&text)
@@ -1154,33 +1239,118 @@ impl LiveForms {
                 }))
             }
             DATA_HISTORY | OBJECT_DATA_HISTORY => {
-                let reference = if command == OBJECT_DATA_HISTORY {
-                    self.forms
-                        .get(k)
-                        .and_then(Option::as_ref)
-                        .and_then(|l| l.run.main_reference())
-                        .filter(|r| !r.is_empty())
-                } else {
-                    self.main_list_table(k)
-                        .and_then(|t| self.list_current_ref(k, &t))
-                };
-                let Some(reference) = reference else {
-                    return Ok(None);
-                };
-                let mut session = self.take().map_err(|e| e.to_string())?;
-                let id = session
-                    .ref_form_id(&reference, 23)
-                    .map_err(|e| e.to_string());
-                self.session = Some(session);
-                Ok(Some(PlatformTarget {
-                    target: id?,
-                    params: vec![("Данные".to_string(), onec_client::Value::Ref(reference))],
-                    raw: Vec::new(),
-                    modal: false,
-                }))
+                self.history_target(k, command == OBJECT_DATA_HISTORY)
             }
             _ => Ok(None),
         }
+    }
+
+    pub fn history_target(
+        &mut self,
+        k: usize,
+        object: bool,
+    ) -> Result<Option<PlatformTarget>, String> {
+        let reference = if object {
+            self.forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .and_then(|l| l.run.main_reference())
+                .filter(|r| !r.is_empty())
+        } else {
+            self.main_list_table(k)
+                .and_then(|t| self.list_current_ref(k, &t))
+        };
+        let Some(reference) = reference else {
+            return Ok(None);
+        };
+        let mut session = self.take().map_err(|e| e.to_string())?;
+        let id = session
+            .ref_form_id(&reference, 23)
+            .map_err(|e| e.to_string());
+        self.session = Some(session);
+        Ok(Some(PlatformTarget {
+            target: id?,
+            params: vec![("Данные".to_string(), onec_client::Value::Ref(reference))],
+            raw: Vec::new(),
+            modal: false,
+        }))
+    }
+
+    pub fn history_record(
+        &self,
+        k: usize,
+        item: &str,
+        object: Option<&onec_client::dlist::RecordKey>,
+    ) -> Option<onec_client::dlist::RecordKey> {
+        let command = self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .and_then(|l| l.run.find_item(item))
+            .and_then(|i| i.command.clone())?;
+        match command.as_str() {
+            OBJECT_DATA_HISTORY => object.cloned(),
+            DATA_HISTORY => {
+                let table = self.main_list_table(k)?;
+                self.current_record(k, &table)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn fill_output_form(&mut self, k: usize, output: usize) -> Result<(), String> {
+        let with_children = self.main_list_table(k).is_some_and(|table| {
+            self.forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .map(|l| &l.run)
+                .and_then(|run| run.find_item(&table).map(|i| (run, i.id)))
+                .is_some_and(|(run, tid)| {
+                    run.list_dlp_attr(tid, "pfni").is_some() || run.list_is_grouped(tid)
+                })
+        });
+        let run = &mut self
+            .forms
+            .get_mut(output)
+            .and_then(Option::as_mut)
+            .ok_or("the form «Вывести список» is closed")?
+            .run;
+        run.set_attr_local(
+            "DocumentTypeString",
+            onec_client::Value::String("Табличный документ".into()),
+        )?;
+        let _ = run.set_item_local(
+            "OptionsControlGroup",
+            onec_client::ItemProp::Visible,
+            onec_client::PropValue::Bool(true),
+        );
+        let _ = run.set_item_local(
+            "OptionsControlGroup",
+            onec_client::ItemProp::Enabled,
+            onec_client::PropValue::Bool(false),
+        );
+        for (item, on) in [
+            ("OnlySelectedElement", true),
+            ("AvailableColumnsElementCommandsV85", false),
+        ] {
+            for p in [
+                onec_client::ItemProp::Visible,
+                onec_client::ItemProp::Enabled,
+            ] {
+                let _ = run.set_item_local(item, p, onec_client::PropValue::Bool(on));
+            }
+        }
+        for p in [
+            onec_client::ItemProp::Visible,
+            onec_client::ItemProp::Enabled,
+        ] {
+            let _ = run.set_item_local(
+                "WithChildrenElement",
+                p,
+                onec_client::PropValue::Bool(with_children),
+            );
+        }
+        Ok(())
     }
 
     pub fn fill_find_form(&mut self, k: usize, found: usize) -> Result<(), String> {
@@ -1445,6 +1615,33 @@ impl LiveForms {
         Ok(())
     }
 
+    pub fn report_standard_settings(&mut self, k: usize) -> Result<(), String> {
+        self.with_live(k, |mut s, mut l| {
+            let method = onec_client::ServerMethod {
+                name: "controller::standardSettings".into(),
+                function: false,
+                params: 0,
+                required: 0,
+                place: onec_client::MethodPlace::Server,
+            };
+            let r = s
+                .form_method_call(
+                    &mut l.run,
+                    &onec_client::ObjectChange::default(),
+                    &method,
+                    &[],
+                    None,
+                    false,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|at| match l.run.view().calls.get(at).map(|c| &c.outcome) {
+                    Some(onec_client::CallOutcome::Done { .. }) => Ok(()),
+                    other => Err(format!("controller::standardSettings: {other:?}")),
+                });
+            (s, l, r)
+        })
+    }
+
     pub fn compose_report(&mut self, k: usize) -> Result<(), String> {
         self.with_live(k, compose_report_live)
     }
@@ -1493,6 +1690,9 @@ impl LiveForms {
         }
         if id == LIST_SETTINGS {
             return self.list_settings(k);
+        }
+        if id == REPORT_STANDARD_SETTINGS {
+            return self.report_standard_settings(k);
         }
         if id == SEARCH_BY_CURRENT_VALUE || id == CANCEL_SEARCH {
             self.with_live(k, |mut s, mut l| {
@@ -1710,9 +1910,13 @@ impl LiveForms {
         let owners = std::mem::take(&mut state.kept_owners);
         let notifies = std::mem::take(&mut state.kept_notify);
         let modal = std::mem::take(&mut state.kept_modal);
+        let unrun = std::mem::take(&mut state.kept_unrun);
         for (m, live) in std::mem::take(&mut state.kept).into_iter().enumerate() {
             if modal.get(m).copied().unwrap_or(false) {
                 self.code_modal.push(self.forms.len());
+            }
+            if unrun.get(m).copied().unwrap_or(false) {
+                self.start_unrun.push(self.forms.len());
             }
             if let Some(r) = run {
                 self.opened_by.push((self.forms.len(), r));
@@ -2295,6 +2499,7 @@ impl LiveForms {
         all: bool,
         result: CloseResult,
     ) -> Result<bool, String> {
+        self.start_unrun.retain(|x| *x != k);
         let opts = ClientOptions {
             answers: self.opts.answers.clone(),
             in_form: Vec::new(),

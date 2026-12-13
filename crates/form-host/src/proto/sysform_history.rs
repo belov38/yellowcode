@@ -291,17 +291,19 @@ fn presentation(
     let Some(register) = ty.strip_prefix("cfg:InformationRegisterRecordKey.") else {
         return Ok(ex.present(data).map_err(failed)?.to_string_lossy());
     };
-    let periodicity = app
+    let object = app
         .model()
         .config
         .objects
         .iter()
-        .find(|o| o.kind == md_model::MdKind::InformationRegister && o.name == register)
+        .find(|o| o.kind == md_model::MdKind::InformationRegister && o.name == register);
+    let periodicity = object
         .and_then(|o| match o.prop("InformationRegisterPeriodicity") {
             Some(md_model::Value::Text(t)) => Some(t.clone()),
             _ => None,
         })
         .unwrap_or_default();
+
     let fields = crate::data::record_key_fields(ex, data)
         .ok_or_else(|| QueryError::Unobserved(format!("the history of a value of the type {ty}")))?
         .map_err(failed)?;
@@ -324,9 +326,31 @@ fn presentation(
         } else {
             ex.present(&value).map_err(failed)?.to_string_lossy()
         };
-        parts.push(format!("{ru}={text}"));
+        let label = if en == "Period" {
+            ru
+        } else {
+            dimension_label(object, &ru)
+        };
+        parts.push(format!("{label}={text}"));
     }
     Ok(parts.join(";"))
+}
+
+fn dimension_label(register: Option<&md_model::MdObject>, name: &str) -> String {
+    register
+        .and_then(|o| {
+            o.children
+                .iter()
+                .find(|c| c.tag == md_model::ChildTag::Dimension && c.name == name)
+        })
+        .and_then(|c| {
+            c.synonym
+                .0
+                .iter()
+                .find(|(lang, t)| lang == "ru" && !t.is_empty())
+                .map(|(_, t)| t.clone())
+        })
+        .unwrap_or_else(|| name.to_string())
 }
 
 const CALL_NS: &str = "xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \

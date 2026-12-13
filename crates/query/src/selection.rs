@@ -202,9 +202,9 @@ impl HostObject for Selection {
     }
     fn find_member(&self, name: &str) -> Option<MemberId> {
         self.data
-            .names
-            .iter()
-            .position(|n| fold_name(n) == fold_name(name))
+            .folded_names
+            .get(&fold_name(name))
+            .copied()
             .and_then(|i| u32::try_from(i).ok())
             .map(|i| MemberId(i + 10000))
     }

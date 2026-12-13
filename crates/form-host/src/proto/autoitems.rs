@@ -24,6 +24,9 @@ pub(crate) struct AutoItem {
     pub user_hidden: bool,
     pub text_menu: bool,
     pub location: Option<&'static str>,
+    pub repres: Option<&'static str>,
+    pub picture_ref: Option<(String, bool)>,
+    pub own_tooltip: Option<String>,
     pub after_tail: bool,
     pub degeneratable: bool,
 }
@@ -105,6 +108,11 @@ const STANDARD: &[(&str, Option<Main>, &str)] = &[
         "СоздатьГруппу",
         Some(Main::List),
         "d8772fd1-a3bf-417d-8334-c49968dbb45e",
+    ),
+    (
+        "РедактироватьСписок",
+        Some(Main::List),
+        "a781782f-46c4-49e7-8ad0-16a17e179c58",
     ),
     (
         "Скопировать",
@@ -425,6 +433,892 @@ pub(crate) fn formatted_document_bar(field: &str, field_id: i32) -> Vec<AutoItem
     out
 }
 
+type SheetRow = (
+    u8,
+    &'static str,
+    &'static str,
+    &'static str,
+    bool,
+    &'static str,
+);
+
+const SPREADSHEET_DOCUMENT_BAR: &[SheetRow] = &[
+    (0, "КомандыПечать", "ButtonGroup", "Печать", false, ""),
+    (0, "КомандыПрочее", "ButtonGroup", "Прочее", false, ""),
+    (0, "КомандыВид", "Popup", "Вид", false, ""),
+    (
+        1,
+        "ЗафиксироватьТаблицу",
+        "",
+        "",
+        false,
+        "b34f83ab-1cd7-41b1-89bd-dd0804a47b26",
+    ),
+    (
+        1,
+        "ОтображатьСетку",
+        "",
+        "",
+        false,
+        "83c3121e-60cc-4b47-a296-0c1976f0d766",
+    ),
+    (
+        1,
+        "ОтображатьЗаголовки",
+        "",
+        "",
+        false,
+        "4a9ec98e-c814-47b6-911f-694effc10fc5",
+    ),
+    (
+        1,
+        "ОтображатьГруппировки",
+        "",
+        "",
+        false,
+        "b55ad06a-ee91-4435-a747-6f51884772d9",
+    ),
+    (
+        1,
+        "Редактирование",
+        "",
+        "",
+        false,
+        "5c52ec51-6000-4190-b8c8-bd6201a271f5",
+    ),
+    (
+        1,
+        "ОтображатьПримечания",
+        "",
+        "",
+        false,
+        "95dbc17e-d11e-4008-b9a9-24d5f5b1d061",
+    ),
+    (
+        1,
+        "ЧерноБелыйПросмотр",
+        "",
+        "",
+        false,
+        "9e525e9b-99ed-4d89-9f02-2bf449ba65e6",
+    ),
+    (
+        1,
+        "РежимПросмотраСтраниц",
+        "",
+        "",
+        false,
+        "1c7e6bb5-54ac-4ebf-8823-e92b3cf629da",
+    ),
+    (
+        0,
+        "КомандыФорматирование",
+        "Popup",
+        "Форматирование",
+        false,
+        "",
+    ),
+    (1, "КомандыШрифт", "ButtonGroup", "Шрифт", true, ""),
+    (
+        2,
+        "Шрифт",
+        "",
+        "",
+        false,
+        "05e95a55-947e-4dde-a657-16ec11750a2f",
+    ),
+    (
+        2,
+        "ФорматированнаяСтрока",
+        "",
+        "",
+        false,
+        "96a49a89-ccb4-4b16-8e6e-1b0e678f67a1",
+    ),
+    (
+        2,
+        "Жирный",
+        "",
+        "",
+        false,
+        "f20eefc2-f819-4ab1-be67-87b3ca2e26e6",
+    ),
+    (
+        2,
+        "Наклонный",
+        "",
+        "",
+        false,
+        "a8631f01-318a-4da2-80a9-9075c7524463",
+    ),
+    (
+        2,
+        "Подчеркивание",
+        "",
+        "",
+        false,
+        "85bd789b-0047-46f9-9b2e-845907fc1b1d",
+    ),
+    (1, "КомандыГраницы", "Popup", "Границы", false, ""),
+    (
+        2,
+        "ГраницаСлева",
+        "",
+        "",
+        false,
+        "635136cc-3a47-43d1-8893-d7d536bf37c4",
+    ),
+    (
+        2,
+        "ГраницаСверху",
+        "",
+        "",
+        false,
+        "81be7ad1-a93f-4936-92d0-d59c10213f28",
+    ),
+    (
+        2,
+        "ГраницаСправа",
+        "",
+        "",
+        false,
+        "e05dddd1-40ad-44a2-8ae7-0a551f0b1809",
+    ),
+    (
+        2,
+        "ГраницаСнизу",
+        "",
+        "",
+        false,
+        "5ff37d88-ba18-428c-bf49-9ccde4c46268",
+    ),
+    (
+        2,
+        "ГраницаВезде",
+        "",
+        "",
+        false,
+        "4efdcc95-9f24-4652-a5ed-febfaa51f135",
+    ),
+    (
+        2,
+        "ГраницаВокруг",
+        "",
+        "",
+        false,
+        "05183b65-aa1f-401c-ac34-d99a6ff4ff60",
+    ),
+    (
+        2,
+        "ГраницаВнутри",
+        "",
+        "",
+        false,
+        "c4713141-07d1-411f-8804-172d4b8c4f01",
+    ),
+    (
+        2,
+        "ТолстаяГраницаВокруг",
+        "",
+        "",
+        false,
+        "08872d94-c57a-470f-a050-0d4d81765df2",
+    ),
+    (
+        2,
+        "ТолстаяГраницаСверху",
+        "",
+        "",
+        false,
+        "a01654df-d7f1-4ec5-8b03-258d953de2e7",
+    ),
+    (
+        2,
+        "ТолстаяГраницаСнизу",
+        "",
+        "",
+        false,
+        "65ee8b9b-8a0a-4de8-9a71-3a7a8c43c4ba",
+    ),
+    (
+        2,
+        "НетГраницы",
+        "",
+        "",
+        false,
+        "1177792e-7da2-4755-81a9-997f2d0e3dce",
+    ),
+    (
+        1,
+        "ЦветТекста",
+        "",
+        "",
+        false,
+        "71007f7d-1995-44aa-9125-9926e70a35b5",
+    ),
+    (
+        1,
+        "ЦветФона",
+        "",
+        "",
+        false,
+        "17724105-6e59-4d52-8a42-cf0fb4838037",
+    ),
+    (
+        1,
+        "ЦветГраницы",
+        "",
+        "",
+        false,
+        "c1c95e8a-37b4-477c-9df1-7bc0fdbc1bd3",
+    ),
+    (
+        1,
+        "КомандыВыравнивание",
+        "ButtonGroup",
+        "Выравнивание",
+        true,
+        "",
+    ),
+    (
+        2,
+        "ВыровнятьВлево",
+        "",
+        "",
+        false,
+        "87ecfbdd-8e2b-4ba2-a315-0897020f382f",
+    ),
+    (
+        2,
+        "ВыровнятьПоЦентру",
+        "",
+        "",
+        false,
+        "ab0ebc39-68ee-4034-b2f4-43eee55bd651",
+    ),
+    (
+        2,
+        "ВыровнятьВправо",
+        "",
+        "",
+        false,
+        "e428af27-c4f7-4577-b80e-95a79f94322d",
+    ),
+    (
+        2,
+        "ВыровнятьПоШирине",
+        "",
+        "",
+        false,
+        "56ae90b6-588f-406e-919c-cc5cc7f86297",
+    ),
+    (0, "КомандыГруппы", "Popup", "Группы", false, ""),
+    (
+        1,
+        "ОбъединитьВГруппу",
+        "",
+        "",
+        false,
+        "4402cb7a-f68e-44cd-9478-52a695b18a25",
+    ),
+    (
+        1,
+        "ИсключитьИзГруппы",
+        "",
+        "",
+        false,
+        "69333d9f-28d1-446b-bd9a-cf8f85cf1704",
+    ),
+    (0, "КомандыИмена", "Popup", "Имена", false, ""),
+    (
+        1,
+        "Имена",
+        "",
+        "",
+        false,
+        "feb51db7-bc1f-4b9f-a6e6-db24d5f812ab",
+    ),
+    (
+        1,
+        "ОтображатьИменаСтрокИКолонок",
+        "",
+        "",
+        false,
+        "08fdfb5b-192a-41a9-b57a-9781cd3ef7b6",
+    ),
+    (
+        1,
+        "ОтображатьИменаЯчеек",
+        "",
+        "",
+        false,
+        "0c66c888-7512-402c-941d-96bec0e5749a",
+    ),
+    (
+        1,
+        "НазначитьИмя",
+        "",
+        "",
+        false,
+        "5ce7de77-4796-41a0-beb3-7dc420053639",
+    ),
+    (
+        1,
+        "УбратьИмя",
+        "",
+        "",
+        false,
+        "adc3d2d0-4d84-4038-a453-ab5d693a60bd",
+    ),
+    (
+        0,
+        "КомандыНастройкиПечати",
+        "Popup",
+        "Настройки печати",
+        false,
+        "",
+    ),
+    (
+        1,
+        "Колонтитулы",
+        "",
+        "",
+        false,
+        "2da58c85-ae4d-403f-b0e2-c50027a5467f",
+    ),
+    (
+        1,
+        "УстановитьОбластьПечати",
+        "",
+        "",
+        false,
+        "6728e5c7-8f67-4b0d-bd6f-90b728218fe3",
+    ),
+    (
+        1,
+        "УдалитьОбластьПечати",
+        "",
+        "",
+        false,
+        "41f3fbde-476a-4984-bd12-b32e990af811",
+    ),
+    (
+        1,
+        "ПовторятьНаКаждомЛисте",
+        "",
+        "",
+        false,
+        "c50fd6b2-51a1-47e0-8cd3-84b16823287c",
+    ),
+    (
+        1,
+        "УдалитьПовторение",
+        "",
+        "",
+        false,
+        "0e8c7cb4-f146-4208-af36-b3f8c7d71b66",
+    ),
+    (
+        1,
+        "ВставитьРазрывСтраницы",
+        "",
+        "",
+        false,
+        "952af05e-0771-4c26-adb6-a3418a262e4a",
+    ),
+    (
+        1,
+        "УдалитьРазрывСтраницы",
+        "",
+        "",
+        false,
+        "3a7ef674-f589-4734-9b22-954ea64dc79f",
+    ),
+    (0, "КомандыРисунки", "Popup", "Рисунки", false, ""),
+    (
+        1,
+        "Картинка",
+        "",
+        "",
+        false,
+        "a97ea34e-7af2-412c-aa9d-b3393b1914ac",
+    ),
+    (
+        1,
+        "Текст",
+        "",
+        "",
+        false,
+        "80455469-5f1c-4817-a992-756dfee9138f",
+    ),
+    (
+        1,
+        "Прямоугольник",
+        "",
+        "",
+        false,
+        "852f0fba-4338-4c43-a2da-851fcffd07bb",
+    ),
+    (
+        1,
+        "Прямая",
+        "",
+        "",
+        false,
+        "c9b9e671-7c9b-44b5-97e9-dd1ee51a1bfd",
+    ),
+    (
+        1,
+        "Эллипс",
+        "",
+        "",
+        false,
+        "93d90e38-02a4-42f8-828a-2798f51c4500",
+    ),
+    (
+        1,
+        "Сгруппировать",
+        "",
+        "",
+        false,
+        "e406e2a0-f06b-4402-b8c3-9017c95df44c",
+    ),
+    (
+        1,
+        "Разгруппировать",
+        "",
+        "",
+        false,
+        "88a56d46-abff-4925-91a2-6592a4664912",
+    ),
+    (
+        0,
+        "КомандыВыравниваниеРисунков",
+        "Popup",
+        "Выравнивание",
+        false,
+        "",
+    ),
+    (
+        1,
+        "ВыровнятьРисунокВлево",
+        "",
+        "",
+        false,
+        "ee0aab77-fd5f-4594-9c5e-e989a953642f",
+    ),
+    (
+        1,
+        "ВыровнятьРисунокПоЦентру",
+        "",
+        "",
+        false,
+        "f2b6b156-d929-4be2-af5b-9c9b792524bb",
+    ),
+    (
+        1,
+        "ВыровнятьРисунокВправо",
+        "",
+        "",
+        false,
+        "80a0b41c-24df-40e4-8269-683fb557214d",
+    ),
+    (
+        1,
+        "ВыровнятьРисунокВверх",
+        "",
+        "",
+        false,
+        "f9395bfa-9301-4cec-8c1e-e2b62fb3abd6",
+    ),
+    (
+        1,
+        "ВыровнятьРисунокПоСередине",
+        "",
+        "",
+        false,
+        "719daaab-c2d0-473d-b373-faf18ebe7d9d",
+    ),
+    (
+        1,
+        "ВыровнятьРисунокВниз",
+        "",
+        "",
+        false,
+        "9f71febd-8c22-4471-8410-31f455bb3c57",
+    ),
+    (0, "КомандыРазмер", "Popup", "Размер", false, ""),
+    (
+        1,
+        "ОдинаковаяШиринаРисунков",
+        "",
+        "",
+        false,
+        "5ccf1fce-3fab-4fb6-ac04-a9b2cf689cee",
+    ),
+    (
+        1,
+        "ОдинаковаяВысотаРисунков",
+        "",
+        "",
+        false,
+        "f5773ab5-4036-49ca-8286-7a4ea2c354d7",
+    ),
+    (
+        1,
+        "ОдинаковыйРазмерРисунков",
+        "",
+        "",
+        false,
+        "fd523437-4160-4a52-a70b-9166c7eebcf0",
+    ),
+    (0, "КомандыРаспределить", "Popup", "Распределить", false, ""),
+    (
+        1,
+        "РаспределитьПоВертикалиРисунки",
+        "",
+        "",
+        false,
+        "7f3f496d-506c-4239-98fb-58e1ea6ba54a",
+    ),
+    (
+        1,
+        "РаспределитьПоГоризонталиРисунки",
+        "",
+        "",
+        false,
+        "60abcc40-dc62-4d03-833b-7b8ab8232d2c",
+    ),
+    (0, "КомандыПорядок", "Popup", "Порядок", false, ""),
+    (
+        1,
+        "ПереместитьВпередРисунок",
+        "",
+        "",
+        false,
+        "49a22a23-d2cf-4f84-97ae-66f94f863145",
+    ),
+    (
+        1,
+        "ПереместитьНазадРисунок",
+        "",
+        "",
+        false,
+        "7e79f8d3-6cab-49d5-aac0-43f5056ed958",
+    ),
+    (
+        1,
+        "ПереместитьНаПереднийПланРисунок",
+        "",
+        "",
+        false,
+        "b383fa5a-2324-4e7e-a166-aabb5d64aea3",
+    ),
+    (
+        1,
+        "ПереместитьНаЗаднийПланРисунок",
+        "",
+        "",
+        false,
+        "14bd1c58-da9d-41db-a515-75f8b39fdc52",
+    ),
+    (0, "КомандыПримечания", "Popup", "Примечания", false, ""),
+    (
+        1,
+        "ВставитьПримечание",
+        "",
+        "",
+        false,
+        "ed6630f2-c296-43dd-b408-d370513fcebc",
+    ),
+    (
+        1,
+        "УдалитьПримечание",
+        "",
+        "",
+        false,
+        "531b9a9b-e4b3-4fe2-9562-1ff678c6d73d",
+    ),
+    (
+        1,
+        "ПредыдущееПримечание",
+        "",
+        "",
+        false,
+        "e1ae173a-22c3-4909-a72c-5454b64c6446",
+    ),
+    (
+        1,
+        "СледующееПримечание",
+        "",
+        "",
+        false,
+        "3e15759b-551a-46c4-8d24-8d6df22a1a64",
+    ),
+    (0, "КомандыЯчейки", "Popup", "Ячейки", false, ""),
+    (
+        1,
+        "ПерейтиКЯчейке",
+        "",
+        "",
+        false,
+        "25d773e7-9961-49fc-a9c8-527079090143",
+    ),
+    (
+        1,
+        "КомандыОбъединение",
+        "ButtonGroup",
+        "Объединение",
+        false,
+        "",
+    ),
+    (
+        2,
+        "Объединить",
+        "",
+        "",
+        false,
+        "f4df676f-eefb-48bd-9117-83ee6c207cb5",
+    ),
+    (1, "КомандыВставить", "ButtonGroup", "Вставить", false, ""),
+    (
+        2,
+        "Раздвинуть",
+        "",
+        "",
+        false,
+        "e5c3a5a6-695d-41bf-9c88-4367fd2a2a6e",
+    ),
+    (
+        2,
+        "РазбитьЯчейку",
+        "",
+        "",
+        false,
+        "02bdf755-7bc7-4e41-a199-f65cef10e6bc",
+    ),
+    (
+        1,
+        "КомандыВставкаСтрок",
+        "ButtonGroup",
+        "Вставка строк",
+        false,
+        "",
+    ),
+    (
+        2,
+        "ВставитьСтрокиСверху",
+        "",
+        "",
+        false,
+        "4ecc8cf1-2a26-446f-9fb6-93db4ffee068",
+    ),
+    (
+        2,
+        "ВставитьСтрокиСнизу",
+        "",
+        "",
+        false,
+        "1d6dbce7-a813-437b-89b8-450319ed13bd",
+    ),
+    (
+        2,
+        "УдалитьСтроки",
+        "",
+        "",
+        false,
+        "7b63d2c2-5b6b-472e-8f6c-7438d952be73",
+    ),
+    (
+        1,
+        "КомандыВставкаКолонок",
+        "ButtonGroup",
+        "Вставка колонок",
+        false,
+        "",
+    ),
+    (
+        2,
+        "ВставитьКолонкиСлева",
+        "",
+        "",
+        false,
+        "468dca2b-17be-4657-bae8-64b94fcf6187",
+    ),
+    (
+        2,
+        "ВставитьКолонкиСправа",
+        "",
+        "",
+        false,
+        "0a2d962b-5178-4fce-983b-19068b919f41",
+    ),
+    (
+        2,
+        "УдалитьКолонки",
+        "",
+        "",
+        false,
+        "202efa3a-32e6-482c-8bc9-1a596bdd57f4",
+    ),
+    (1, "КомандыОчистка", "ButtonGroup", "Очистка", false, ""),
+    (
+        2,
+        "ОчиститьВсе",
+        "",
+        "",
+        false,
+        "59e67a77-8141-42cf-b062-7cb92e210b6d",
+    ),
+    (
+        2,
+        "ОчиститьСодержимое",
+        "",
+        "",
+        false,
+        "7eae9c22-db31-4f27-a56a-b4dd62d21a2c",
+    ),
+    (
+        1,
+        "КомандыОтобразитьСкрытьЯчейки",
+        "ButtonGroup",
+        "Скрытие/отображение ячеек",
+        false,
+        "",
+    ),
+    (
+        2,
+        "Скрыть",
+        "",
+        "",
+        false,
+        "b573b54a-ce87-4078-bd21-4f06709157c6",
+    ),
+    (
+        2,
+        "Отобразить",
+        "",
+        "",
+        false,
+        "1b680da5-a5ca-4ea7-8db9-df079de39b61",
+    ),
+    (1, "КомандыРазмеры", "ButtonGroup", "Размеры", false, ""),
+    (
+        2,
+        "ВысотаСтрок",
+        "",
+        "",
+        false,
+        "17b9f6bb-74b3-439d-b719-eb236b2fe001",
+    ),
+    (
+        2,
+        "ШиринаКолонок",
+        "",
+        "",
+        false,
+        "97407339-2c9f-400b-bd5b-3d97b6d00c21",
+    ),
+    (
+        0,
+        "КомандыПрочееОткат",
+        "ButtonGroup",
+        "Прочее: откат",
+        false,
+        "",
+    ),
+    (
+        1,
+        "Отменить",
+        "",
+        "",
+        false,
+        "f5814962-2bef-43dd-b633-a193d4b0970e",
+    ),
+    (
+        1,
+        "Вернуть",
+        "",
+        "",
+        false,
+        "6f1ea963-0807-4de8-b544-b5666f500b05",
+    ),
+    (
+        0,
+        "КомандыПрочееБуферОбмена",
+        "ButtonGroup",
+        "Прочее: буфер обмена",
+        false,
+        "",
+    ),
+    (
+        1,
+        "КопироватьВБуферОбмена",
+        "",
+        "",
+        false,
+        "1ba33890-92e9-42a3-95bd-a5c783f46d55",
+    ),
+    (
+        1,
+        "ВставитьИзБуфераОбмена",
+        "",
+        "",
+        false,
+        "edf14e37-e755-4d1c-970c-48ed776e3a0e",
+    ),
+    (
+        1,
+        "НайтиВезде",
+        "",
+        "",
+        false,
+        "ff533ae0-46a9-4e1d-aa3a-6dffa27e076b",
+    ),
+    (
+        0,
+        "КомандыПрочееСвойства",
+        "ButtonGroup",
+        "Прочее: свойства",
+        false,
+        "",
+    ),
+    (
+        1,
+        "Свойства",
+        "",
+        "",
+        false,
+        "be8800c3-8ccf-444a-bbf0-8f3078ff0ded",
+    ),
+];
+
+pub(crate) fn spreadsheet_document_bar(field: &str, field_id: i32) -> Vec<AutoItem> {
+    fn place(level: &mut Vec<AutoItem>, depth: u8, item: AutoItem) {
+        match depth {
+            0 => level.push(item),
+            _ => match level.last_mut() {
+                Some(g) => place(&mut g.children, depth - 1, item),
+                None => level.push(item),
+            },
+        }
+    }
+    let mut out = Vec::new();
+    for (depth, name, kind, title, compact, uuid) in SPREADSHEET_DOCUMENT_BAR {
+        let item = if kind.is_empty() {
+            let mut b = AutoItem::button(format!("{field}{name}"), "");
+            b.command = Some(format!("{field_id}:{uuid}"));
+            b
+        } else {
+            let mut g = AutoItem::group(format!("{field}{name}"), kind, title, Vec::new());
+            g.compact = *compact;
+            g
+        };
+        place(&mut out, *depth, item);
+    }
+    out
+}
+
 impl AutoItem {
     pub(crate) fn button(name: String, title: &str) -> AutoItem {
         AutoItem {
@@ -450,6 +1344,9 @@ impl AutoItem {
             text_menu: false,
             user_hidden: false,
             location: None,
+            repres: None,
+            picture_ref: None,
+            own_tooltip: None,
             after_tail: false,
             degeneratable: false,
         }
@@ -483,6 +1380,9 @@ impl AutoItem {
             text_menu: false,
             user_hidden: false,
             location: None,
+            repres: None,
+            picture_ref: None,
+            own_tooltip: None,
             after_tail: false,
             degeneratable: false,
         }
@@ -711,6 +1611,11 @@ fn group_menus(
             let mut menu =
                 AutoItem::group(format!("{p}{}", g.name), "Popup", &synonym(g), children);
             menu.cmd_groups = Some(format!("0:{}", g.id).into());
+            menu.picture_ref = group_picture(g);
+            menu.own_tooltip = match g.prop("ToolTip") {
+                Some(Value::LStr(l)) => Some(ru_or(l, "")).filter(|t| !t.is_empty()),
+                _ => None,
+            };
             menu
         })
         .collect()
@@ -1180,6 +2085,106 @@ pub(crate) fn list_form_bar(
     Some(out)
 }
 
+pub(crate) fn list_form_bar_85(
+    cfg: &Configuration,
+    o: Option<&MdObject>,
+    choice: bool,
+    own: bool,
+    added: &[AddedCommand],
+    choose_folders: bool,
+    explicit: &[String],
+) -> Result<Vec<AutoItem>, String> {
+    let p = "Форма";
+    let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
+    if !added.is_empty() {
+        return Err("commands the form puts into its command bar".to_string());
+    }
+    if choose_folders {
+        return Err("a list to choose a group".to_string());
+    }
+    if let Some(c) = explicit.iter().find(|c| *c != "Create") {
+        return Err(format!("a button of the standard command {c} in the bar"));
+    }
+    let (editable, journal) = match o {
+        None => (false, None),
+        Some(o) => match o.kind {
+            MdKind::Catalog => (true, None),
+            MdKind::Document => (true, None),
+            MdKind::DocumentJournal if refs(o, "RegisteredDocuments").len() > 1 => (true, Some(o)),
+            MdKind::InformationRegister if !text_is(o, "WriteMode", "RecorderSubordinate") => {
+                (true, None)
+            }
+            MdKind::AccumulationRegister => (false, None),
+            _ => return Err(format!("a list of {}", full_name_en(o))),
+        },
+    };
+    if choice && !o.is_some_and(|o| o.kind == MdKind::Catalog) {
+        return Err("a list shown to choose not of a catalog".to_string());
+    }
+    let create = editable && !explicit.iter().any(|c| c == "Create");
+    let mut out = Vec::new();
+    if choice {
+        out.push(AutoItem {
+            default_button: true,
+            ..b("Выбрать", "Выбрать")
+        });
+    }
+    if let Some(o) = journal.filter(|_| create) {
+        let docs = refs(o, "RegisteredDocuments");
+        let children = cfg
+            .objects
+            .iter()
+            .filter(|d| docs.contains(&full_name_en(d)))
+            .map(|d| AutoItem {
+                command: Some(format!("0:{FORM_CREATE_BY_PARAM}")),
+                param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
+                ..b(&format!("СоздатьПоПараметру{}", d.name), &synonym(d))
+            })
+            .collect();
+        out.push(AutoItem {
+            picture: Some("v8res://core/_plus.zip"),
+            degeneratable: true,
+            ..AutoItem::group(format!("{p}Создать"), "Popup", "Создать", children)
+        });
+    } else if create {
+        out.push(AutoItem {
+            untitled: true,
+            ..AutoItem::group(
+                format!("{p}ГруппаКомандТаблица"),
+                "ButtonGroup",
+                "",
+                vec![AutoItem {
+                    location: Some("InCommandBar"),
+                    ..b("Создать", "Создать")
+                }],
+            )
+        });
+    }
+    if choice {
+        out.push(AutoItem {
+            untitled: true,
+            ..AutoItem::group(
+                format!("{p}ГруппаКомандОбновить"),
+                "ButtonGroup",
+                "",
+                vec![b("РедактироватьСписок", "Редактировать список")],
+            )
+        });
+    }
+    out.extend(
+        menus_and_tail(
+            Vec::new(),
+            empty_based_on(),
+            group_menus(cfg, None, added),
+            own,
+        )
+        .into_iter()
+        .filter(|a| a.name != "ФормаСоздатьНаОсновании"),
+    );
+    commands(&mut out, Main::List);
+    Ok(out)
+}
+
 const EXPLICIT_STANDARD: &[(&str, &str)] = &[
     ("Create", "ФормаСоздать"),
     ("Copy", "ФормаСкопировать"),
@@ -1398,6 +2403,83 @@ pub(crate) fn report_form_bar(
         b.location = *location;
         b.default_button =
             *name == "Сформировать" || (result_field.is_none() && *name == "ИзменитьВариант");
+        match group {
+            Some((g, title)) => {
+                let gname = format!("{p}{g}");
+                match out.iter_mut().find(|a| a.name == gname) {
+                    Some(at) => at.children.push(b),
+                    None => out.push(AutoItem::group(gname, "ButtonGroup", title, vec![b])),
+                }
+            }
+            None => out.push(b),
+        }
+    }
+    let mut tail = menus_and_tail(
+        Vec::new(),
+        empty_based_on(),
+        group_menus(cfg, None, added),
+        false,
+    );
+    commands(&mut tail, Main::Processor);
+    let taken = item_names(&out);
+    numbered(&mut tail, &taken);
+    out.extend(tail);
+    out
+}
+
+const SETTINGS_COMMANDS: &[ReportCommand] = &[
+    (
+        Some((
+            "ЗавершениеРедактированияНастроек",
+            "Завершение редактирования",
+        )),
+        "ЗакончитьРедактирование",
+        "0:74c1abd6-b274-4654-baf0-7b8418b792ea",
+        None,
+    ),
+    (
+        Some((
+            "ЗавершениеРедактированияНастроек",
+            "Завершение редактирования",
+        )),
+        "ОтменитьРедактирование",
+        "0:8149a06a-dbf3-4d4d-a275-5385a4196fc7",
+        None,
+    ),
+    (
+        Some(("Настройки", "Настройки")),
+        "СтандартныеНастройки",
+        "0:c8f1bd8c-b4d1-46d5-97b3-929b5606b6c3",
+        IN_SUBMENU,
+    ),
+    (
+        Some(("Настройки", "Настройки")),
+        "ИзменитьСоставНастроек",
+        "0:3ea8bf45-5f33-4545-a3bb-29f80666b627",
+        IN_SUBMENU,
+    ),
+];
+
+pub(crate) fn settings_form_bar(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
+    editing_bar(cfg, SETTINGS_COMMANDS, added)
+}
+
+pub(crate) fn variant_form_bar(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
+    editing_bar(cfg, &SETTINGS_COMMANDS[..2], added)
+}
+
+fn editing_bar(
+    cfg: &Configuration,
+    list: &[ReportCommand],
+    added: &[AddedCommand],
+) -> Vec<AutoItem> {
+    let p = "Форма";
+    let mut out: Vec<AutoItem> = Vec::new();
+    for (group, name, command, location) in list {
+        let mut b = AutoItem::button(format!("{p}{name}"), "");
+        b.command = Some((*command).to_string());
+        b.location = *location;
+        b.default_button = *name == "ЗакончитьРедактирование";
         match group {
             Some((g, title)) => {
                 let gname = format!("{p}{g}");
@@ -1906,6 +2988,359 @@ fn list_table_items(
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "the shape of the table")]
+fn list_table_items_85(
+    cfg: &Configuration,
+    o: &MdObject,
+    name: &str,
+    id: i32,
+    s: &TableShape,
+    main: bool,
+) -> Option<TableItems> {
+    if o.kind != MdKind::Catalog
+        || s.choice
+        || !main
+        || !s.excluded.is_empty()
+        || !s.bar
+        || !s.menu
+        || s.folders
+        || s.search_first
+        || s.platform
+        || !s.menu_own.is_empty()
+    {
+        return None;
+    }
+    let folders = matches!(o.prop("Hierarchical"), Some(Value::Bool(true)))
+        && !text_is(o, "HierarchyType", "HierarchyOfItems");
+    let deletable = s.delete_right != Some(false);
+    let cmd = |suffix: &str, command: &str, location: Option<&'static str>| -> Option<AutoItem> {
+        let uuid = LIST_COMMANDS
+            .iter()
+            .find(|(c, _)| *c == command)
+            .map(|(_, u)| *u)?;
+        Some(AutoItem {
+            command: Some(format!("{id}:{uuid}")),
+            location,
+            ..AutoItem::button(format!("{name}{suffix}"), "")
+        })
+    };
+    let select_all = |suffix: &str| AutoItem {
+        command: Some(format!("{id}:{}", table_command("SelectAll"))),
+        ..AutoItem::button(format!("{name}{suffix}"), "")
+    };
+    let clear_marks = |suffix: &str| AutoItem {
+        command: Some(format!("{id}:{}", table_command("ClearMarks"))),
+        location: Some(MORE),
+        ..AutoItem::button(format!("{name}{suffix}"), "")
+    };
+    let group = |suffix: &str, title: &str, children: Vec<Option<AutoItem>>| {
+        let mut g = AutoItem::group(
+            format!("{name}{suffix}"),
+            "ButtonGroup",
+            title,
+            children.into_iter().flatten().collect(),
+        );
+        g.untitled = title.is_empty();
+        g
+    };
+    let tail = |prefix: &str| -> Vec<AutoItem> {
+        let me = format!("CatalogRef.{}", o.name);
+        let mut important = Vec::new();
+        let mut grouped: Vec<(String, AutoItem)> = Vec::new();
+        for x in cfg.objects.iter().filter(|x| {
+            matches!(
+                x.kind,
+                MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
+            )
+        }) {
+            for c in x
+                .children
+                .iter()
+                .filter(|c| c.tag == md_model::ChildTag::Command)
+            {
+                let takes = match c.prop("CommandParameterType") {
+                    Some(Value::Type(t)) => t.types.iter().any(|r| r.name.local == me),
+                    _ => false,
+                };
+                if !takes {
+                    continue;
+                }
+                let b = AutoItem {
+                    command: Some(format!("0:{}", c.id)),
+                    auto_cmds: true,
+                    current_data: Some((name.to_string(), id)),
+                    ..AutoItem::button(
+                        format!("{prefix}{}{}{}", kind_word(x), x.name, c.name),
+                        &ru_or(&c.synonym, &c.name),
+                    )
+                };
+                match c.prop("Group") {
+                    Some(Value::Text(g)) if g == IMPORTANT_GROUP => important.push(b),
+                    Some(Value::Text(g)) if g.starts_with("CommandGroup.") => {
+                        grouped.push((g.clone(), b));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = important;
+        let mut based = based_on(cfg, o, prefix);
+        for c in based.children.iter_mut() {
+            if let Some(x) = based_on_objects(cfg, o)
+                .find(|x| c.name == format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name))
+            {
+                c.command = Some(format!("2:{}", x.id));
+                c.auto_cmds = true;
+                c.current_data = Some((name.to_string(), id));
+            }
+        }
+        out.push(based);
+        for g in cfg.objects.iter().filter(|g| {
+            g.kind == MdKind::CommandGroup
+                && matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormCommandBar")
+        }) {
+            let key = format!("CommandGroup.{}", g.name);
+            let mut children: Vec<AutoItem> = grouped
+                .iter()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, b)| b.clone())
+                .collect();
+            children.sort_by(|a, b| a.title.cmp(&b.title));
+            let mut menu = AutoItem::group(
+                format!("{prefix}{}", g.name),
+                "Popup",
+                &synonym(g),
+                children,
+            );
+            menu.cmd_groups = Some(format!("0:{}", g.id).into());
+            menu.picture_ref = group_picture(g);
+            menu.own_tooltip = match g.prop("ToolTip") {
+                Some(Value::LStr(l)) => Some(ru_or(l, "")).filter(|t| !t.is_empty()),
+                _ => None,
+            };
+            out.push(menu);
+        }
+        out
+    };
+    let m = |suffix: &str| format!("КонтекстноеМеню{suffix}");
+    let mut menu: Vec<Option<AutoItem>> = vec![
+        cmd(&m("Скопировать"), "Copy", None),
+        cmd(&m("Изменить"), "Change", None),
+        cmd(&m("КопироватьВБуферОбмена"), "CopyToClipboard", None),
+        cmd(&m("УстановитьПометкуУдаления"), "SetDeletionMark", None),
+        deletable
+            .then(|| cmd(&m("Удалить"), "Delete", None))
+            .flatten(),
+    ];
+    if folders {
+        menu.push(Some(group(
+            &m("Группы"),
+            "",
+            vec![
+                cmd(&m("УровеньВверх"), "LevelUp", None),
+                cmd(&m("УровеньВниз"), "LevelDown", None),
+            ],
+        )));
+        menu.push(Some(group(
+            &m("Переместить"),
+            "",
+            vec![cmd(&m("ПеренестиЭлемент"), "MoveItem", None)],
+        )));
+    }
+    menu.push(Some(group(
+        &m("Поиск"),
+        "",
+        vec![
+            cmd(&m("ПоискПоТекущемуЗначению"), "FindByCurrentValue", None),
+            cmd(&m("НайтиВезде"), "SearchEverywhere", None),
+            cmd(&m("ОтменитьПоиск"), "CancelSearch", None),
+        ],
+    )));
+    menu.push(Some(group(
+        &m("Прочее"),
+        "",
+        vec![
+            if history(cfg, o) {
+                cmd(&m("ИсторияИзменений"), "ChangeHistory", None)
+            } else {
+                None
+            },
+            cmd(&m("ПолучитьНавигационнуюСсылку"), "GetURL", None),
+            Some(select_all(&m("ВыделитьВсе"))),
+            cmd(&m("ВывестиСписок"), "OutputList", None),
+        ],
+    )));
+    menu.extend(
+        tail(&format!("{name}КонтекстноеМеню"))
+            .into_iter()
+            .map(Some),
+    );
+    let mut bar: Vec<Option<AutoItem>> = vec![
+        Some(group(
+            "ГруппаКомандТаблица",
+            "",
+            vec![
+                cmd("Создать", "Create", Some(BAR)),
+                if folders {
+                    cmd("СоздатьГруппу", "CreateFolder", Some(BAR))
+                } else {
+                    None
+                },
+            ],
+        )),
+        Some(group(
+            "ГруппаКомандСтрока",
+            "",
+            vec![cmd("Скопировать", "Copy", Some(BAR)).map(|mut a| {
+                a.repres = Some("Picture");
+                a
+            })],
+        )),
+    ];
+    if folders {
+        bar.push(Some(AutoItem {
+            picture: Some("v8res://basic/_lineItemFolderFill.zip"),
+            ..AutoItem::group(
+                format!("{name}РежимПросмотра"),
+                "Popup",
+                "Режим просмотра",
+                [
+                    cmd("ИерархическийСписок", "HierarchicalList", Some(MORE)),
+                    cmd("Список", "List", Some(MORE)),
+                    cmd("Дерево", "Tree", Some(MORE)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            )
+        }));
+        bar.push(Some(group(
+            "ГруппаКомандУровни",
+            "",
+            vec![
+                cmd("УровеньВниз", "LevelDown", Some(MORE)),
+                cmd("УровеньВверх", "LevelUp", Some(MORE)),
+            ],
+        )));
+    }
+    bar.push(Some(group(
+        "ГруппаКомандНастройкиИВывод",
+        "",
+        vec![
+            Some(AutoItem::group(
+                format!("{name}Настройки"),
+                "Popup",
+                "Настройки списка",
+                [
+                    cmd("НастройкаСписка", "ListSettings", Some(MORE)),
+                    cmd(
+                        "ЗагрузитьНастройкиДинамическогоСписка",
+                        "LoadDynamicListSettings",
+                        Some(MORE),
+                    ),
+                    cmd(
+                        "СохранитьНастройкиДинамическогоСписка",
+                        "SaveDynamicListSettings",
+                        Some(MORE),
+                    ),
+                    cmd(
+                        "СтандартныеНастройкиДинамическогоСписка",
+                        "DynamicListStandardSettings",
+                        Some(MORE),
+                    ),
+                    Some(clear_marks("ОчиститьОформлениеОтметокТаблицы")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            )),
+            cmd("ВывестиСписок", "OutputList", Some(MORE)),
+        ],
+    )));
+    bar.push(Some(group(
+        "ГруппаКомандОбновить",
+        "",
+        vec![cmd("Обновить", "Refresh", Some(MORE))],
+    )));
+    bar.push(Some(group(
+        "Редактирование",
+        "",
+        vec![
+            cmd("Изменить", "Change", Some(MORE)),
+            cmd("КопироватьВБуферОбмена", "CopyToClipboard", Some(MORE)),
+            cmd("УстановитьПометкуУдаления", "SetDeletionMark", Some(MORE)),
+            deletable
+                .then(|| cmd("Удалить", "Delete", Some(MORE)))
+                .flatten(),
+        ],
+    )));
+    if folders {
+        bar.push(Some(group(
+            "Переместить",
+            "",
+            vec![cmd("ПеренестиЭлемент", "MoveItem", Some(MORE))],
+        )));
+    }
+    bar.push(Some(group(
+        "Прочее",
+        "",
+        vec![cmd("ПолучитьНавигационнуюСсылку", "GetURL", Some(MORE))],
+    )));
+    bar.push(Some(select_all("ВыделитьВсе")));
+    bar.extend(tail(name).into_iter().map(Some));
+    let search = vec![
+        cmd("ПоискПоТекущемуЗначению", "FindByCurrentValue", Some(BAR)),
+        cmd("НайтиВезде", "SearchEverywhere", Some(BAR)),
+        cmd("Найти", "Find", Some(BAR)),
+        Some(AutoItem::group(
+            format!("{name}Интервал"),
+            "ButtonGroup",
+            "Период данных",
+            cmd("ИсторияПоиска", "SearchHistory", Some(BAR))
+                .into_iter()
+                .collect(),
+        )),
+        cmd("ОтменитьПоиск", "CancelSearch", Some(BAR)),
+    ];
+    Some(TableItems {
+        excluded: Vec::new(),
+        context_menu: menu.into_iter().flatten().collect(),
+        no_std_bar: false,
+        bar: bar.into_iter().flatten().collect(),
+        search_control: search.into_iter().flatten().collect(),
+    })
+}
+
+fn group_picture(g: &MdObject) -> Option<(String, bool)> {
+    let Some(Value::Xml(x)) = g.prop("Picture") else {
+        return None;
+    };
+    let child = |n: &str| {
+        x.children
+            .iter()
+            .find(|c| c.name.rsplit(':').next() == Some(n))
+            .and_then(|c| c.text.as_deref())
+            .map(str::trim)
+    };
+    let r = child("Ref")?;
+    if let Some(n) = r.strip_prefix("CommonPicture.") {
+        Some((n.to_string(), child("LoadTransparent") == Some("false")))
+    } else {
+        r.strip_prefix("StdPicture.")
+            .map(|n| (n.to_string(), false))
+    }
+}
+
+const BAR: &str = "InCommandBar";
+const MORE: &str = "InAdditionalSubmenu";
+
+fn table_command(command: &str) -> &'static str {
+    TABLE_COMMANDS
+        .iter()
+        .find(|(c, _)| *c == command)
+        .map_or("", |(_, u)| *u)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TableShape {
     pub data: TableData,
@@ -1922,6 +3357,8 @@ pub(crate) struct TableShape {
     pub search_first: bool,
     pub platform: bool,
     pub platform_read_only: bool,
+    pub v85: bool,
+    pub delete_right: Option<bool>,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -2141,6 +3578,11 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
     if let TableData::DynamicList { object, main } = s.data
         && let Some(o) = cfg.objects.get(object)
     {
+        if s.v85
+            && let Some(items) = list_table_items_85(cfg, o, name, id, s, main)
+        {
+            return items;
+        }
         let mut items = list_table_items(
             cfg,
             o,
@@ -2156,6 +3598,10 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
         );
         if !s.menu {
             items.context_menu.clear();
+        }
+        if s.delete_right == Some(false) {
+            let delete = format!("{name}Удалить");
+            items.bar.retain(|a| a.name != delete);
         }
         return items;
     }

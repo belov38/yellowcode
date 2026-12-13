@@ -211,6 +211,9 @@ pub(crate) fn obj_get(
             };
             return super::http::methods(cx, s, u);
         }
+        "характеристики" if tab.is_none() => {
+            return super::chars::characteristics(cx, path, ru);
+        }
         s if is_undefined_prop(s) => return Ok(Value::Undefined),
         s if is_unmodeled_collection(s) => return Err(not_implemented(ru).into()),
         _ => {}
@@ -683,7 +686,11 @@ fn typed(cx: &MdCtx, ex: &mut Execution, t: &TypedValue, ru: &str) -> CallResult
     })
 }
 
-fn design_time_ref(cx: &MdCtx, ex: &mut Execution, text: &str) -> CallResult<Option<Value>> {
+pub(super) fn design_time_ref(
+    cx: &MdCtx,
+    ex: &mut Execution,
+    text: &str,
+) -> CallResult<Option<Value>> {
     let seg: Vec<&str> = text.split('.').collect();
     let (Some(head), Some(rest)) = (seg.get(..2), seg.get(2..)) else {
         return Ok(None);

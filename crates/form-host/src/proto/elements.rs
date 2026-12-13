@@ -752,6 +752,7 @@ struct Ctx<'a> {
     descr: &'a Descr,
     commands: &'a [(String, i32)],
     next_id: std::cell::Cell<i32>,
+    row_actions: bool,
     tables: &'a [(String, super::autoitems::TableItems)],
     xml: &'a std::collections::HashMap<String, Vec<(String, String)>>,
     generated: bool,
@@ -766,6 +767,7 @@ struct Ctx<'a> {
     user_hidden: std::collections::BTreeSet<String>,
     manual: &'a ManualColumns,
     formatted: std::collections::HashMap<String, i32>,
+    spreadsheets: std::collections::HashMap<String, i32>,
     free_additions: std::collections::HashMap<String, FreeAddition>,
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
@@ -800,17 +802,21 @@ impl Ctx<'_> {
 }
 
 fn formatted_fields(items: &[Item]) -> std::collections::HashMap<String, i32> {
-    fn walk(items: &[Item], out: &mut std::collections::HashMap<String, i32>) {
+    fields_of_kind(items, "FormattedDocumentField")
+}
+
+fn fields_of_kind(items: &[Item], kind: &str) -> std::collections::HashMap<String, i32> {
+    fn walk(items: &[Item], kind: &str, out: &mut std::collections::HashMap<String, i32>) {
         for it in items {
-            if it.kind.xml() == "FormattedDocumentField" {
+            if it.kind.xml() == kind {
                 out.insert(it.name.clone(), it.id);
             }
-            walk(&it.children, out);
-            walk(&it.parts, out);
+            walk(&it.children, kind, out);
+            walk(&it.parts, kind, out);
         }
     }
     let mut out = std::collections::HashMap::new();
-    walk(items, &mut out);
+    walk(items, kind, &mut out);
     out
 }
 
@@ -927,6 +933,21 @@ fn item_props(text: &str) -> std::collections::HashMap<String, Vec<(String, Stri
             {
                 props.push((format!("{}#std", c.tag_name().name()), r.to_string()));
             }
+            let text_of = |tag: &str| {
+                c.children()
+                    .find(|r| r.is_element() && r.tag_name().name() == tag)
+                    .and_then(|r| r.text())
+                    .map(str::trim)
+            };
+            if let Some(r) = text_of("Ref").and_then(|t| t.strip_prefix("CommonPicture.")) {
+                props.push((format!("{}#common", c.tag_name().name()), r.to_string()));
+                if let Some(t) = text_of("LoadTransparent") {
+                    props.push((
+                        format!("{}#transparent", c.tag_name().name()),
+                        t.to_string(),
+                    ));
+                }
+            }
         }
         if let Some(t) = n
             .children()
@@ -974,7 +995,16 @@ fn table_attrs<'i>(cx: &'i Ctx, it: &'i Item, attrs: &mut Vec<(&'i str, &'i str)
     put("repres", p("Representation"));
     put("showFooter", p("Footer").filter(|v| *v == "true"));
     put("titleLocation", p("TitleLocation"));
-    put("commandBarLocation", p("CommandBarLocation"));
+    let v85 = super::session::window_interface(cx.cfg) == "Версия8_5";
+    let bar85 = v85 && p("ShowCommandBar").is_none();
+    if bar85 {
+        put(
+            "commandBarLocation",
+            Some(p("CommandBarLocation").unwrap_or("Top")),
+        );
+    } else {
+        put("commandBarLocation", p("CommandBarLocation"));
+    }
     let value_table = it.props.data_path.as_deref().is_some_and(|d| {
         let root = format!("root.{d}");
         cx.descr.collections.iter().any(|c| c.name == root)
@@ -1006,6 +1036,7 @@ fn table_attrs<'i>(cx: &'i Ctx, it: &'i Item, attrs: &mut Vec<(&'i str, &'i str)
     put("rowsSelection", p("SelectionMode"));
     put("rowSelection", p("RowSelectionMode"));
     put("showHeader", p("Header").filter(|v| *v == "false"));
+    put("verScroll", p("VerticalScrollBar"));
     put("showHorLinesBWA", p("HorizontalLinesBWA"));
     put("showVerLinesBWA", p("VerticalLinesBWA"));
     put("useAltRowColorBWA", p("UseAlternationRowColorBWA"));
@@ -1034,6 +1065,19 @@ fn table_attrs<'i>(cx: &'i Ctx, it: &'i Item, attrs: &mut Vec<(&'i str, &'i str)
     put("clearEvents", Some("true"));
     put("currentRowUse", p("CurrentRowUse"));
     put("fileDragMode", p("FileDragMode"));
+    if v85 {
+        if bar85 {
+            put(
+                "showCommandBar",
+                Some(if p("CommandBarLocation") == Some("None") {
+                    "false"
+                } else {
+                    "true"
+                }),
+            );
+        }
+        return;
+    }
     put(
         "showCommandBarNeedDereferenced",
         (!cx.generated).then_some("false"),
@@ -1243,6 +1287,9 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
     if a.degeneratable || a.text_menu {
         attrs.push(("degeneratable", "true"));
     }
+    if let Some(r) = a.repres {
+        attrs.push(("repres", r));
+    }
     if !a.is_group() && a.command.is_some() {
         if a.default_button {
             attrs.push(("defButton", "true"));
@@ -1316,6 +1363,8 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
     }
     if let Some(t) = a.tooltip {
         leaf(out, "lf:tooltip", &[], t);
+    } else if let Some(t) = &a.own_tooltip {
+        leaf(out, "lf:tooltip", &[], t);
     }
     out.push_str("<lf:predefined>");
     leaf(
@@ -1331,7 +1380,7 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
     if a.compact {
         out.push_str("<lf:buttonsData><lf:repres>Compact</lf:repres></lf:buttonsData>");
     }
-    if a.cmd_groups.is_some() || a.picture.is_some() {
+    if a.cmd_groups.is_some() || a.picture.is_some() || a.picture_ref.is_some() {
         out.push_str(if a.text_menu {
             "<lf:subMenuData repres=\"Text\">"
         } else {
@@ -1344,6 +1393,15 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
             Some(p) => leaf(out, "lf:pic", &[("url", p)], ""),
             None => {}
         }
+        if let Some((name, opaque)) = &a.picture_ref {
+            let n = cx.depth.get() + PIC_DEPTH;
+            out.push_str(&format!(
+                "<lf:pic xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui\"{} ref=\"d{n}p1:",
+                if *opaque { " t=\"false\"" } else { "" }
+            ));
+            escape(name, out);
+            out.push_str("\"/>");
+        }
         if let Some(g) = &a.cmd_groups {
             leaf(out, "lf:cmdGroups", &[], g);
         }
@@ -1354,6 +1412,8 @@ fn write_auto(out: &mut String, cx: &Ctx, a: &super::autoitems::AutoItem) {
     }
     end(out, tag);
 }
+
+const PIC_DEPTH: usize = 3;
 
 fn write_navigator(out: &mut String, cx: &Ctx, goto: Vec<super::autoitems::AutoItem>) {
     const GROUPS: [(&str, &str, &str, &str, &str); 3] = [
@@ -1706,7 +1766,7 @@ fn max_id(items: &[Item]) -> i32 {
         .unwrap_or(0)
 }
 
-fn form_prop(text: &str, name: &str) -> Option<String> {
+pub(crate) fn form_prop(text: &str, name: &str) -> Option<String> {
     let doc = roxmltree::Document::parse(text).ok()?;
     doc.root_element()
         .children()
@@ -1759,6 +1819,16 @@ const ITEM_COMMANDS: [(&str, &str); 11] = [
     ("OutputList", "49602716-fea6-497f-8047-726404038857"),
 ];
 
+const DYNAMIC_LIST_COMMANDS: [(&str, &str); 1] =
+    [("Create", "0f8d6d98-2f8b-405a-b8b3-0538e9d95da5")];
+
+const SPREADSHEET_COMMANDS: [(&str, &str); 4] = [
+    ("Find", "0cf34151-92d3-42fd-954f-5938433908a4"),
+    ("ExpandAllGroups", "12acffde-8389-4e5e-bd86-ff248262d84a"),
+    ("CollapseAllGroups", "ff5c34f8-b172-4ef2-91d3-48283a66a725"),
+    ("Save", "d8e20c4d-3519-49aa-80e5-d6d66fee741a"),
+];
+
 fn label_font(cx: &Ctx, name: &str) -> Option<String> {
     let attrs: Vec<(&str, &str)> = cx
         .xml
@@ -1778,6 +1848,11 @@ fn label_font(cx: &Ctx, name: &str) -> Option<String> {
     leaf(&mut out, "lf:fnt", &all, "");
     Some(out)
 }
+
+const PAGES_EVENTS: &[(&str, &str)] = &[(
+    "OnCurrentPageChange",
+    "526c501f-ed3f-4db4-8731-fd0324707501",
+)];
 
 const CALENDAR_EVENTS: &[(&str, &str)] = &[
     ("Selection", "2feb1ee9-b750-4352-bb4c-67ba1c608dc6"),
@@ -2174,6 +2249,19 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         leaf(out, tag, &attrs, "");
         return;
     }
+    if cx.platform
+        && matches!(tag, "lf:table" | "lf:button")
+        && let Some(at) = attrs
+            .iter()
+            .position(|(a, v)| *a == "visible" && *v == "false")
+    {
+        let v = attrs.remove(at);
+        let after = attrs
+            .iter()
+            .position(|(a, _)| matches!(*a, "kind" | "repres"))
+            .map_or(0, |i| i + 1);
+        attrs.insert(after, v);
+    }
     open(out, tag, &attrs, false);
     let column = it
         .props
@@ -2405,12 +2493,20 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         && let Some(rest) = c.strip_prefix("Form.Item.")
         && let Some((item, command)) = rest.split_once(".StandardCommand.")
         && let Some(id) = cx.item_ids.get(item)
-        && let Some((_, uuid)) = ITEM_COMMANDS.iter().find(|(n, _)| *n == command)
-    {
-        let dynamic_list = cx
+        && let dynamic_list = cx
             .prop(item, "DataPath")
             .and_then(|p| path_type(cx.descr, p))
-            .is_some_and(|t| t.ids.iter().any(|i| i == super::descr::DYNAMIC_LIST));
+            .is_some_and(|t| t.ids.iter().any(|i| i == super::descr::DYNAMIC_LIST))
+        && let Some((_, uuid)) = ITEM_COMMANDS
+            .iter()
+            .chain(
+                SPREADSHEET_COMMANDS
+                    .iter()
+                    .filter(|_| cx.spreadsheets.contains_key(item)),
+            )
+            .chain(DYNAMIC_LIST_COMMANDS.iter().filter(|_| dynamic_list))
+            .find(|(n, _)| *n == command)
+    {
         let uuid = if dynamic_list && command == "Delete" {
             "ec576e13-1e76-4c33-98aa-a33204514227"
         } else {
@@ -2438,7 +2534,14 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             }
         }
     }
-    if cx.platform
+    let sheet_command = it
+        .props
+        .command_name
+        .as_deref()
+        .and_then(|c| c.strip_prefix("Form.Item."))
+        .and_then(|r| r.split_once(".StandardCommand."))
+        .is_some_and(|(item, _)| cx.spreadsheets.contains_key(item));
+    if (cx.platform || sheet_command)
         && tag == "lf:button"
         && let Some(pic) = cx.prop(&it.name, "Picture#std")
     {
@@ -2485,6 +2588,9 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     let in_data = field_data_events(it, cx.platform);
     for (event, handler) in &it.props.events {
         if in_data.iter().any(|(n, _)| n == event) {
+            continue;
+        }
+        if matches!(it.kind, ItemKind::Pages) && PAGES_EVENTS.iter().any(|(n, _)| n == event) {
             continue;
         }
         if cx.platform
@@ -2558,6 +2664,17 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         && let Some(g) = cx.prop(&it.name, "Group")
     {
         leaf(out, "lf:columnsData", &[("grouping", g)], "");
+    } else if !cx.platform && matches!(it.kind, ItemKind::ColumnGroup) {
+        let mut a: Vec<(&str, &str)> = Vec::new();
+        if let Some(g) = cx.prop(&it.name, "Group") {
+            a.push(("grouping", g));
+        }
+        if let Some(h) = cx.prop(&it.name, "ShowInHeader") {
+            a.push(("showInHeader", h));
+        }
+        if !a.is_empty() {
+            leaf(out, "lf:columnsData", &a, "");
+        }
     }
     if cx.platform
         && matches!(it.kind, ItemKind::ButtonGroup)
@@ -2625,15 +2742,45 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             None => leaf(out, "lf:usualData", &a, ""),
         }
     }
-    if matches!(it.kind, ItemKind::Pages)
-        && let Some(r) = cx.prop(&it.name, "PagesRepresentation")
-    {
-        leaf(
-            out,
-            "lf:pagesData",
-            &[("repres", r), ("clearEvents", "true")],
-            "",
-        );
+    if matches!(it.kind, ItemKind::Pages) {
+        let repres = cx.prop(&it.name, "PagesRepresentation");
+        let mut events: Vec<(&str, &str)> = it
+            .props
+            .events
+            .iter()
+            .filter_map(|(e, h)| {
+                PAGES_EVENTS
+                    .iter()
+                    .find(|(n, _)| n == e)
+                    .map(|(_, id)| (*id, h.as_str()))
+            })
+            .collect();
+        events.sort_unstable();
+        if repres.is_some() || !events.is_empty() {
+            let mut a: Vec<(&str, &str)> = Vec::new();
+            if let Some(r) = repres {
+                a.push(("repres", r));
+            }
+            a.push(("clearEvents", "true"));
+            if events.is_empty() {
+                leaf(out, "lf:pagesData", &a, "");
+            } else {
+                open(out, "lf:pagesData", &a, false);
+                for (id, handler) in events {
+                    open(out, "lf:event", &[("id", id)], false);
+                    out.push_str("<lf:handlers>");
+                    leaf(
+                        out,
+                        "lf:handler",
+                        &[("handlerName", handler), ("callType", "Before")],
+                        "",
+                    );
+                    out.push_str("</lf:handlers>");
+                    end(out, "lf:event");
+                }
+                end(out, "lf:pagesData");
+            }
+        }
     }
     if matches!(it.kind, ItemKind::Page) {
         let p = |tag: &str| cx.prop(&it.name, tag);
@@ -2734,6 +2881,35 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         for a in super::autoitems::formatted_document_bar(field, *field_id) {
             write_auto(out, cx, &a);
         }
+    } else if matches!(it.kind, ItemKind::CommandBar)
+        && let Some(field) = cx
+            .prop(&it.name, "CommandSource")
+            .and_then(|s| s.strip_prefix("Item."))
+        && let Some(field_id) = cx.spreadsheets.get(field)
+    {
+        bar_menu = false;
+        out.push_str(&format!("<lf:menuData{h_align}>"));
+        leaf(
+            out,
+            "lf:cmdGroups",
+            &[],
+            &format!("{field_id}:{}", super::autoitems::FORMATTED_DOCUMENT_GROUPS),
+        );
+        out.push_str("</lf:menuData>");
+        for a in super::autoitems::spreadsheet_document_bar(field, *field_id) {
+            write_auto(out, cx, &a);
+        }
+    }
+    if cx.main_kind == "cfg:DynamicList" && cx.source_bar.is_some_and(|(b, _)| *b == it.name) {
+        bar_menu = false;
+        out.push_str(&format!("<lf:menuData{h_align}>"));
+        leaf(
+            out,
+            "lf:cmdGroups",
+            &[],
+            &format!("0:{}", super::autoitems::FORM_GROUPS),
+        );
+        out.push_str("</lf:menuData>");
     }
     if bar_menu {
         out.push_str(&format!("<lf:menuData{h_align}/>"));
@@ -2795,14 +2971,7 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         }
         let font = label_font(cx, &it.name);
         let click = it.props.events.iter().find(|(e, _)| e == "Click");
-        let bare = attrs.is_empty()
-            && click.is_none()
-            && font.is_none()
-            && !it
-                .props
-                .data_path
-                .as_deref()
-                .is_some_and(|d| d.contains('.'));
+        let bare = attrs.is_empty() && click.is_none() && font.is_none();
         attrs.push(("clearEvents", "true"));
         match click {
             None if bare => {}
@@ -2869,6 +3038,24 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         && let Some(v) = cx.prop(&it.name, "CheckBoxType")
     {
         leaf(out, "lf:checkData", &[("checkBoxType", v)], "");
+    }
+    if !cx.platform
+        && matches!(it.kind, ItemKind::PictureDecoration)
+        && let Some(pic) = cx.prop(&it.name, "Picture#common")
+        && cx.prop(&it.name, "Picture#transparent") == Some("true")
+    {
+        let mut a: Vec<(&str, &str)> = vec![("clearEvents", "true")];
+        if let Some(v) = cx.prop(&it.name, "FileDragMode") {
+            a.push(("fileDragMode", v));
+        }
+        open(out, "lf:pictureData", &a, false);
+        let n = cx.depth.get() + 2;
+        out.push_str(&format!(
+            "<lf:pic xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui\" ref=\"d{n}p1:"
+        ));
+        escape(pic, out);
+        out.push_str("\"/>");
+        end(out, "lf:pictureData");
     }
     if cx.platform && matches!(it.kind, ItemKind::PictureField) {
         let mut a: Vec<(&str, &str)> = vec![("clearEvents", "true")];
@@ -3489,6 +3676,9 @@ fn multiple_values(cx: &Ctx, name: &str) -> Option<String> {
 }
 
 fn write_section_table(out: &mut String, cx: &Ctx, it: &Item, t: &super::autoitems::TableItems) {
+    if cx.row_actions {
+        cx.next_id.set(cx.next_id.get() + 2);
+    }
     for c in &it.children {
         write_item(out, cx, c);
     }
@@ -3614,7 +3804,7 @@ pub(crate) fn locate<'c>(
     ),
     DescrError,
 > {
-    if form_id.starts_with("urn:form:sys:")
+    if super::pform::is_platform(form_id)
         && let Some(f) = super::pform::by_key(form_id)
         && let Some(id) = brace::Guid::parse(f.uuid)
     {
@@ -3651,7 +3841,62 @@ pub(crate) fn locate<'c>(
 }
 
 pub(crate) fn elements(cfg: &Configuration, form_id: &str) -> Result<String, DescrError> {
-    elements_with(cfg, form_id, &Vec::new())
+    elements_with(cfg, form_id, &Vec::new(), &Vec::new())
+}
+
+pub(crate) type ListRights = Vec<(String, bool)>;
+
+pub(crate) fn list_rights(
+    cfg: &Configuration,
+    ex: &mut bsl_vm::Execution,
+    form_id: &str,
+) -> ListRights {
+    let v85 = super::session::window_interface(cfg) == "Версия8_5";
+    let Ok((id, _, _)) = locate(cfg, form_id) else {
+        return Vec::new();
+    };
+    let Some(desc) = form_desc(cfg, id) else {
+        return Vec::new();
+    };
+    let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    let mut out = Vec::new();
+    for a in desc
+        .attributes
+        .iter()
+        .filter(|a| a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
+    {
+        let Some(main) = super::dlist::list_attr(&text, &a.name).main_table else {
+            continue;
+        };
+        let Some(name) = main
+            .strip_prefix("Catalog.")
+            .or_else(|| main.strip_prefix("Справочник."))
+        else {
+            continue;
+        };
+        if out.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        let right = (|| -> Result<bool, bsl_vm::Exception> {
+            let md = ex.global_property("Метаданные")?;
+            let catalogs = ex.get_member(&md, "Справочники")?;
+            let o = ex.get_member(&catalogs, name)?;
+            let v = ex.call_global(
+                "ПравоДоступа",
+                &mut [
+                    bsl_vm::Arg::Val(bsl_vm::Value::from("ИнтерактивноеУдаление")),
+                    bsl_vm::Arg::Val(o),
+                ],
+            )?;
+            Ok(matches!(v, bsl_vm::Value::Bool(true)))
+        })();
+        if let Ok(r) = right
+            && (v85 || !r)
+        {
+            out.push((name.to_string(), r));
+        }
+    }
+    out
 }
 
 pub(crate) type ManualColumns = Vec<(String, Vec<(String, String, u32)>)>;
@@ -3660,29 +3905,31 @@ pub(crate) fn elements_with(
     cfg: &Configuration,
     form_id: &str,
     manual: &ManualColumns,
+    rights: &ListRights,
 ) -> Result<String, DescrError> {
-    if manual.is_empty() {
+    if manual.is_empty() && rights.is_empty() {
         static CACHE: super::descr::ConfigCache<String, std::sync::Arc<str>> =
             super::descr::ConfigCache::new();
         return CACHE
             .get_or_try_insert_with(cfg, form_id.to_string(), || {
-                elements_with_uncached(cfg, form_id, manual).map(std::sync::Arc::from)
+                elements_with_uncached(cfg, form_id, manual, rights).map(std::sync::Arc::from)
             })
             .map(|s| s.to_string());
     }
-    elements_with_uncached(cfg, form_id, manual)
+    elements_with_uncached(cfg, form_id, manual, rights)
 }
 
 fn elements_with_uncached(
     cfg: &Configuration,
     form_id: &str,
     manual: &ManualColumns,
+    rights: &ListRights,
 ) -> Result<String, DescrError> {
     let (id, kind, summary) = locate(cfg, form_id)?;
     let desc = form_desc(cfg, id)
         .ok_or_else(|| DescrError::Unobserved("the description of the form is not read".into()))?;
     let descr = descr_of(cfg, form_id)?;
-    let platform = super::pform::by_key(form_id).filter(|_| form_id.starts_with("urn:form:sys:"));
+    let platform = super::pform::by_key(form_id).filter(|_| super::pform::is_platform(form_id));
     let commands: Vec<(String, i32)> = match platform {
         Some(f) => super::pform::commands(f),
         None => summary
@@ -3722,8 +3969,8 @@ fn elements_with_uncached(
         items.retain(|a| a.name != "ФормаИзменитьФорму");
     }
     let group = form_group_items(cfg, &desc, text)?;
-    let source = source_bar_items(cfg, &desc, text, shown_bar)?;
-    let tables = table_items(cfg, &desc, text, platform.is_some() || storage);
+    let source = source_bar_items(cfg, &desc, text, shown_bar, rights)?;
+    let tables = table_items(cfg, &desc, text, platform.is_some() || storage, rights);
     elements_body(
         cfg,
         &desc,
@@ -3739,7 +3986,9 @@ fn elements_with_uncached(
                 |f| f.last_id,
             ),
             platform: platform.is_some(),
+            row_actions: platform.is_some_and(|f| f.row_actions),
             storage,
+            form: id,
             xml: &props,
             generated: super::generated::of_urn(cfg, form_id).is_some(),
             record_form: super::generated::of_urn(cfg, form_id)
@@ -4087,11 +4336,11 @@ pub(crate) fn auto_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, St
         flat(&auto, &mut out);
     }
     let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
-    if let Ok(Some((_, auto))) = source_bar_items(cfg, &desc, &text, shown_bar) {
+    if let Ok(Some((_, auto))) = source_bar_items(cfg, &desc, &text, shown_bar, &Vec::new()) {
         flat(&auto, &mut out);
     }
-    let platform = form_id.starts_with("urn:form:sys:") && super::pform::by_key(form_id).is_some();
-    for (_, t) in table_items(cfg, &desc, &text, platform) {
+    let platform = super::pform::is_platform(form_id);
+    for (_, t) in table_items(cfg, &desc, &text, platform, &Vec::new()) {
         out.extend(t.all().map(|a| (a.name.clone(), a.title.clone())));
     }
     out
@@ -4110,7 +4359,9 @@ struct Added<'a> {
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
     platform: bool,
+    row_actions: bool,
     storage: bool,
+    form: brace::Guid,
 }
 
 fn count_tables(items: &[Item]) -> usize {
@@ -4200,6 +4451,7 @@ fn table_items(
     desc: &FormDesc,
     text: &str,
     platform: bool,
+    rights: &ListRights,
 ) -> Vec<(String, super::autoitems::TableItems)> {
     use super::autoitems::{TableData, TableShape};
     let xml = table_xml_props(text);
@@ -4293,6 +4545,7 @@ fn table_items(
         search_first: &[String],
         folder_tables: &[String],
         platform: bool,
+        rights: &ListRights,
         out: &mut Vec<(String, super::autoitems::TableItems)>,
     ) {
         for it in items {
@@ -4331,6 +4584,15 @@ fn table_items(
                     menu_own,
                     choice: it.props.choice_mode == Some(true),
                     platform_read_only: platform && it.props.read_only == Some(true),
+                    v85: super::session::window_interface(cfg) == "Версия8_5",
+                    delete_right: match &data {
+                        TableData::DynamicList { object, .. } => cfg
+                            .objects
+                            .get(*object)
+                            .and_then(|o| rights.iter().find(|(n, _)| *n == o.name))
+                            .map(|(_, r)| *r),
+                        _ => None,
+                    },
                     folders: folder_tables.contains(&it.name),
                     search_first: search_first.contains(&it.name),
                     platform,
@@ -4348,6 +4610,7 @@ fn table_items(
                 search_first,
                 folder_tables,
                 platform,
+                rights,
                 out,
             );
         }
@@ -4363,6 +4626,7 @@ fn table_items(
         &search_first,
         &folder_tables,
         platform,
+        rights,
         &mut out,
     );
     out
@@ -4493,8 +4757,23 @@ fn auto_items(
                     super::autoitems::object_form_bar(cfg, o, own, &added, main, folder)
                 }
                 None if is_report_form(desc) => Some(report_bar(cfg, desc, bar, text, &added)?),
-                None => match list_bar(cfg, desc, own, &added, folders_choice_text(text).is_some())
-                    .or_else(|| processor_bar(cfg, desc, bar, &added))
+                None if is_settings_form(desc) => {
+                    Some(super::autoitems::settings_form_bar(cfg, &added))
+                }
+                None => match list_bar(
+                    cfg,
+                    desc,
+                    own,
+                    &added,
+                    folders_choice_text(text).is_some(),
+                    &explicit_standard(&bar.children, &item_props(text)),
+                )
+                .map_err(|why| {
+                    DescrError::Unobserved(format!(
+                        "the command bar of a list form in the interface 8.5: {why}"
+                    ))
+                })?
+                .or_else(|| processor_bar(cfg, desc, bar, &added))
                 {
                     Some(a) => Some(a),
                     None if !desc.attributes.iter().any(|a| a.main) => {
@@ -4560,12 +4839,16 @@ fn form_group_items(
         return refuse("items of its own");
     }
     let added = added_commands(text);
-    let Some(items) = list_bar(
+    if super::session::window_interface(cfg) == "Версия8_5" {
+        return refuse("the interface 8.5");
+    }
+    let Ok(Some(items)) = list_bar(
         cfg,
         desc,
         false,
         &added,
         folders_choice_text(text).is_some(),
+        &[],
     ) else {
         return refuse("a form whose main attribute is not a dynamic list");
     };
@@ -4614,6 +4897,7 @@ fn source_bar_items(
     desc: &FormDesc,
     text: &str,
     shown_bar: bool,
+    rights: &ListRights,
 ) -> Result<Option<(String, Vec<super::autoitems::AutoItem>)>, DescrError> {
     let xml = item_props(text);
     fn walk<'i>(items: &'i [Item], out: &mut Vec<&'i Item>) {
@@ -4645,20 +4929,54 @@ fn source_bar_items(
     if bars.len() > 1 {
         return refuse("two such bars");
     }
-    if shown_bar {
+    let form_unfilled = desc
+        .auto_command_bar
+        .as_ref()
+        .is_some_and(|b| b.props.autofill == Some(false));
+    if shown_bar && !form_unfilled {
         return refuse("the command bar of the form shown too");
     }
     if bar.props.autofill == Some(false) {
         return refuse("not filled");
     }
     let added = added_commands(text);
-    let Some(items) = processor_bar(cfg, desc, bar, &added) else {
-        return refuse("a form not of a data processor");
+    let explicit = explicit_standard(&bar.children, &xml);
+    let items = match processor_bar(cfg, desc, bar, &added) {
+        Some(items) => items,
+        None => {
+            if super::session::window_interface(cfg) == "Версия8_5" {
+                return refuse("a list form in the interface 8.5");
+            }
+            let Ok(Some(items)) = list_bar(
+                cfg,
+                desc,
+                !bar.children.is_empty(),
+                &added,
+                folders_choice_text(text).is_some(),
+                &[],
+            ) else {
+                return refuse("a form not of a data processor or a list");
+            };
+            let denied =
+                list_catalog(desc).is_some_and(|c| rights.iter().any(|(n, r)| *n == c && !*r));
+            items
+                .into_iter()
+                .filter(|a| !(denied && a.name == "ФормаУдалить"))
+                .collect()
+        }
     };
-    match super::autoitems::without_explicit(items, &explicit_standard(&bar.children, &xml)) {
+    match super::autoitems::without_explicit(items, &explicit) {
         Ok(items) => Ok(Some((bar.name.clone(), items))),
         Err(c) => refuse(&format!("a button of the standard command {c}")),
     }
+}
+
+fn list_catalog(desc: &FormDesc) -> Option<&str> {
+    let main = desc.attributes.iter().find(|a| a.main)?;
+    if !main.ty.types.iter().any(|t| t == "cfg:DynamicList") {
+        return None;
+    }
+    main.main_table.as_deref()?.strip_prefix("Catalog.")
 }
 
 fn refuse_common(
@@ -4701,15 +5019,44 @@ fn list_bar(
     own: bool,
     added: &[super::autoitems::AddedCommand],
     folders: bool,
-) -> Option<Vec<super::autoitems::AutoItem>> {
-    let main = desc.attributes.iter().find(|a| a.main)?;
-    if !main.ty.types.iter().any(|t| t == "cfg:DynamicList") {
-        return None;
-    }
-    let Some(table) = main.main_table.as_deref() else {
-        return Some(super::autoitems::free_list_form_bar(cfg, own, added));
+    explicit: &[String],
+) -> Result<Option<Vec<super::autoitems::AutoItem>>, String> {
+    let Some(main) = desc.attributes.iter().find(|a| a.main) else {
+        return Ok(None);
     };
-    let (kind, rest) = table.split_once('.')?;
+    if !main.ty.types.iter().any(|t| t == "cfg:DynamicList") {
+        return Ok(None);
+    }
+    let v85 = super::session::window_interface(cfg) == "Версия8_5";
+    let choice =
+        form_model::stdcmd::main_table(desc).is_some_and(|t| t.props.choice_mode == Some(true));
+    let Some(table) = main.main_table.as_deref() else {
+        if v85 {
+            return super::autoitems::list_form_bar_85(
+                cfg, None, choice, own, added, folders, explicit,
+            )
+            .map(Some);
+        }
+        return Ok(Some(super::autoitems::free_list_form_bar(cfg, own, added)));
+    };
+    list_bar_of(cfg, desc, own, added, folders, explicit, table, choice, v85)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_bar_of(
+    cfg: &Configuration,
+    desc: &FormDesc,
+    own: bool,
+    added: &[super::autoitems::AddedCommand],
+    folders: bool,
+    explicit: &[String],
+    table: &str,
+    choice: bool,
+    v85: bool,
+) -> Result<Option<Vec<super::autoitems::AutoItem>>, String> {
+    let Some((kind, rest)) = table.split_once('.') else {
+        return Ok(None);
+    };
     let name = rest.split('.').next().unwrap_or(rest);
     let kind = match kind {
         "Catalog" => MdKind::Catalog,
@@ -4719,16 +5066,32 @@ fn list_bar(
         "InformationRegister" => MdKind::InformationRegister,
         "AccumulationRegister" => MdKind::AccumulationRegister,
         "FilterCriterion" => MdKind::FilterCriterion,
-        _ => return None,
+        _ if v85 => return Err(format!("a list of {table}")),
+        _ => return Ok(None),
     };
-    let o = cfg
+    let Some(o) = cfg
         .objects
         .iter()
-        .find(|o| o.kind == kind && o.name == name)?;
-    let choice =
-        form_model::stdcmd::main_table(desc).is_some_and(|t| t.props.choice_mode == Some(true));
+        .find(|o| o.kind == kind && o.name == name)
+    else {
+        return Ok(None);
+    };
+    if v85 {
+        return super::autoitems::list_form_bar_85(
+            cfg,
+            Some(o),
+            choice,
+            own,
+            added,
+            folders,
+            explicit,
+        )
+        .map(Some);
+    }
     let table = form_model::stdcmd::main_table(desc).map(|t| (t.name.as_str(), t.id));
-    super::autoitems::list_form_bar(cfg, o, choice, own, added, table, folders)
+    Ok(super::autoitems::list_form_bar(
+        cfg, o, choice, own, added, table, folders,
+    ))
 }
 
 fn report_props(cfg: &Configuration, desc: &FormDesc, text: &str) -> Result<String, DescrError> {
@@ -4886,6 +5249,23 @@ fn report_props(cfg: &Configuration, desc: &FormDesc, text: &str) -> Result<Stri
     Ok(out)
 }
 
+fn is_settings_form(desc: &FormDesc) -> bool {
+    desc.attributes
+        .iter()
+        .filter(|a| a.main)
+        .flat_map(|a| a.ty.types.iter())
+        .any(|t| t == "dcsset:SettingsComposer")
+}
+
+fn settings_props(text: &str) -> String {
+    let folder = u8::from(form_prop(text, "CustomSettingsFolder").is_some_and(|f| !f.is_empty()));
+    format!(
+        "<lf:addProps><lf:prop><lf:id>12</lf:id><lf:val xsi:type=\"xs:string\"/></lf:prop><lf:prop><lf:id>16</lf:id>\
+<lf:val xsi:type=\"xs:boolean\">false</lf:val></lf:prop><lf:prop><lf:id>23</lf:id><lf:val xsi:type=\"xs:decimal\">{folder}\
+</lf:val></lf:prop><lf:prop><lf:id>28</lf:id><lf:val xsi:type=\"xs:boolean\">false</lf:val></lf:prop></lf:addProps>"
+    )
+}
+
 fn is_report_form(desc: &FormDesc) -> bool {
     desc.attributes
         .iter()
@@ -4921,6 +5301,11 @@ fn report_bar(
                 by_path(&i.children, path)
             }
         })
+    }
+    match form_prop(text, "ReportFormType").as_deref() {
+        Some("Settings") => return Ok(super::autoitems::settings_form_bar(cfg, added)),
+        Some("Variant") => return Ok(super::autoitems::variant_form_bar(cfg, added)),
+        _ => {}
     }
     let id = result.as_deref().and_then(|r| by_path(&desc.items, r));
     Ok(super::autoitems::report_form_bar(cfg, id, added))
@@ -5019,7 +5404,9 @@ fn elements_body(
         form_group,
         source_bar,
         platform,
+        row_actions,
         storage,
+        form,
     } = added;
     let mut out = String::from(PROLOG);
     out.push_str(
@@ -5043,7 +5430,16 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         out.push_str(" lockMode=\"LockOwner\"");
     }
     if !generated {
-        out.push_str(&form_header(text));
+        let header = form_header(text);
+        if is_settings_form(desc) {
+            out.push_str(
+                &header
+                    .replace(" commandBarLocation=\"Bottom\"", "")
+                    .replace(" convRepresentation=\"DontShow\"", ""),
+            );
+        } else {
+            out.push_str(&header);
+        }
     }
     out.push_str(" clearEvents=\"true\">");
     for (event, handler) in &desc.events {
@@ -5091,6 +5487,8 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         }
     } else if is_report_form(desc) {
         out.push_str(&report_props(cfg, desc, text)?);
+    } else if is_settings_form(desc) {
+        out.push_str(&settings_props(text));
     }
     if !generated {
         let mut ids: Vec<&str> = excluded_form_commands(text)
@@ -5133,6 +5531,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         descr,
         commands,
         next_id: std::cell::Cell::new(top + 1),
+        row_actions,
         tables,
         xml,
         generated,
@@ -5180,6 +5579,9 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
                     &a.name,
                     &attr.use_always,
                     !generated,
+                    super::descr::stored_field_map(cfg, form, &a.name)
+                        .ok()?
+                        .as_deref(),
                 )
                 .ok()?;
                 Some((a.name.clone(), used))
@@ -5193,6 +5595,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
             .collect(),
         manual,
         formatted: formatted_fields(&desc.items),
+        spreadsheets: fields_of_kind(&desc.items, "SpreadSheetDocumentField"),
         free_additions: free_additions(&desc.items, xml),
         radio: radio_lists(text, platform),
         links: choice_links(text),
@@ -5240,7 +5643,7 @@ pub(crate) fn last_id(
     form_id: &str,
 ) -> Option<i32> {
     let manual = manual_columns(cfg, ex, form_id);
-    let body = elements_with(cfg, form_id, &manual).ok()?;
+    let body = elements_with(cfg, form_id, &manual, &Vec::new()).ok()?;
     body.split(" id=\"")
         .skip(1)
         .filter_map(|r| r.split('"').next()?.parse::<i32>().ok())
@@ -5268,9 +5671,14 @@ pub(crate) fn manual_columns(
         if !super::dlist::list_attr(&text, &a.name).manual_query {
             continue;
         }
-        let Ok(l) = super::dlist::manual_list(ex, cfg, &desc.items, &text, &a.name, None) else {
+        let Ok(mut l) = super::dlist::manual_list(ex, cfg, &desc.items, &text, &a.name, None)
+        else {
             continue;
         };
+        let Ok(stored) = super::descr::stored_field_map(cfg, id, &a.name) else {
+            continue;
+        };
+        l.stored = stored;
         let ids = l.ids();
         let mut columns = Vec::new();
         for (i, c) in l.shown.iter().enumerate() {

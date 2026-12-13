@@ -388,6 +388,17 @@ impl HostObject for Doc {
                     .ok_or_else(|| refuse(DOC, en))
             }
             "Area" => {
+                if !args.iter().skip(1).any(|a| is_given(Some(a)))
+                    && let Value::String(s) = arg_value(ex, args.first())?
+                    && let Some(d) = self.sheet.borrow().find_picture(&s.to_string_lossy())
+                {
+                    let ty = catalog_type(DRAWING).ok_or_else(|| refuse(DOC, en))?;
+                    return Ok(Value::Object(Rc::new(PictureRef {
+                        ty,
+                        doc: self.rc()?,
+                        id: d.id,
+                    })));
+                }
                 let (area, name) = self.area_of(ex, args)?;
                 let name = (!name.is_empty()).then_some(name);
                 Ok(Value::Object(Rc::new(Range::new(self.rc()?, area, name))))
@@ -1351,6 +1362,49 @@ impl HostObject for Drawing {
             None => props.push((name, v)),
         }
         Ok(())
+    }
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(refuse(DRAWING, member(self.ty, m, true)))
+    }
+    fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(None)
+    }
+}
+
+pub(crate) struct PictureRef {
+    ty: TypeIdx,
+    doc: Rc<Doc>,
+    id: u32,
+}
+
+impl HostObject for PictureRef {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        Err(refuse(DRAWING, member(self.ty, m, false)))
+    }
+    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let en = member(self.ty, m, false);
+        if en != "Picture" {
+            return Err(refuse(DRAWING, en));
+        }
+        let picture = match bsl_stdlib::picture_bytes(&v) {
+            Some((Some(data), transparent)) => Some((data, transparent)),
+            _ => return Err(refuse(DRAWING, "Картинка (не картинка из данных)")),
+        };
+        self.doc.forget_source();
+        let mut sheet = self.doc.sheet_mut();
+        match sheet.pictures.iter_mut().find(|d| d.id == self.id) {
+            Some(d) => {
+                d.picture = picture;
+                Ok(())
+            }
+            None => Err(refuse(DRAWING, "Картинка (рисунок удален)")),
+        }
     }
     fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
         Err(refuse(DRAWING, member(self.ty, m, true)))

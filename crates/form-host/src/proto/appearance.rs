@@ -14,17 +14,68 @@ pub(crate) fn opening_part(form_text: &str, d: &Descr, offset: i64) -> String {
     let Ok(doc) = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')) else {
         return String::new();
     };
-    let Some(ca) = doc.root_element().descendants().find(|n| {
-        n.is_element()
-            && n.tag_name().name() == "ConditionalAppearance"
-            && n.parent_element()
-                .is_some_and(|p| p == doc.root_element() || p.tag_name().name() == "Attributes")
-    }) else {
-        return String::new();
-    };
-    if !ca.children().any(|n| n.is_element()) {
-        return String::new();
+    match described_node(&doc) {
+        Some(ca) => part_of(ca, d, offset),
+        None => String::new(),
     }
+}
+
+fn described_node<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Option<roxmltree::Node<'a, 'i>> {
+    doc.root_element()
+        .descendants()
+        .find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "ConditionalAppearance"
+                && n.parent_element()
+                    .is_some_and(|p| p == doc.root_element() || p.tag_name().name() == "Attributes")
+        })
+        .filter(|ca| ca.children().any(|n| n.is_element()))
+}
+
+pub(crate) fn described(form_text: &str) -> bool {
+    roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}'))
+        .is_ok_and(|doc| described_node(&doc).is_some())
+}
+
+pub(crate) fn code_part(
+    ex: &mut bsl_vm::Execution,
+    appearance: &bsl_vm::Value,
+    d: &Descr,
+    offset: i64,
+) -> Result<String, bsl_vm::CallError> {
+    let Some(settings) = dcs_objects::settings_with_appearance(appearance) else {
+        return Ok(String::new());
+    };
+    let w = ex.construct_by_name("ЗаписьXML", &mut [])?;
+    ex.call_method(&w, "УстановитьСтроку", &mut [], false)?;
+    let s = ex.global_property("СериализаторXDTO")?;
+    ex.call_method(
+        &s,
+        "ЗаписатьXML",
+        &mut [bsl_vm::Arg::Val(w.clone()), bsl_vm::Arg::Val(settings)],
+        false,
+    )?;
+    let text = match ex.call_method(&w, "Закрыть", &mut [], true)? {
+        bsl_vm::Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let Ok(doc) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+        return Ok(String::new());
+    };
+    let Some(ca) = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((NS_SET, "conditionalAppearance")))
+    else {
+        return Ok(String::new());
+    };
+    if !ca.children().any(|n| n.has_tag_name((NS_SET, "item"))) {
+        return Ok(String::new());
+    }
+    Ok(part_of(ca, d, offset))
+}
+
+fn part_of(ca: roxmltree::Node, d: &Descr, offset: i64) -> String {
     let mut out = String::new();
     let mut seen: Vec<String> = Vec::new();
     for left in ca
@@ -39,9 +90,13 @@ pub(crate) fn opening_part(form_text: &str, d: &Descr, offset: i64) -> String {
             continue;
         }
         seen.push(name.to_string());
-        if let Some((path, tpath)) = field_path(d, name) {
+        if let Some((path, tpath, internal)) = field_path(d, name) {
             out.push_str("<fmi name=\"");
             escape(name, &mut out);
+            if internal != name {
+                out.push_str("\" nameInt=\"");
+                escape(&internal, &mut out);
+            }
             out.push_str("\"><path>");
             for id in &path {
                 out.push_str("<lf:id>");
@@ -73,10 +128,11 @@ pub(crate) fn opening_part(form_text: &str, d: &Descr, offset: i64) -> String {
     out
 }
 
-fn field_path(d: &Descr, name: &str) -> Option<(Vec<String>, Vec<String>)> {
+fn field_path(d: &Descr, name: &str) -> Option<(Vec<String>, Vec<String>, String)> {
     let mut structure = "root".to_string();
     let mut path = Vec::new();
     let mut tpath = Vec::new();
+    let mut internal: Vec<String> = Vec::new();
     for part in name.split('.') {
         let st = d.structure(&structure)?;
         let f = st
@@ -84,6 +140,7 @@ fn field_path(d: &Descr, name: &str) -> Option<(Vec<String>, Vec<String>)> {
             .iter()
             .find(|f| f.name.as_deref() == Some(part) || f.name_ru.as_deref() == Some(part))?;
         path.push(f.id.clone());
+        internal.push(f.name.clone().unwrap_or_else(|| part.to_string()));
         match &f.ty {
             FieldKind::Object(p) if d.collection(p).is_some() => {
                 tpath = path.clone();
@@ -93,7 +150,7 @@ fn field_path(d: &Descr, name: &str) -> Option<(Vec<String>, Vec<String>)> {
             FieldKind::Value(_) => structure = String::new(),
         }
     }
-    Some((path, tpath))
+    Some((path, tpath, internal.join(".")))
 }
 
 fn write_node(out: &mut String, n: roxmltree::Node) {

@@ -1,7 +1,7 @@
 use super::style::{self, item_text};
 use super::{
-    NS_STYLE, NS_UI, SharedOf, data_bool, data_decimal, data_text, enum_val, prop, prop_text,
-    tenths, to_tenths, types,
+    NS_STYLE, NS_UI, SharedOf, WirePart, data_bool, data_decimal, data_text, enum_val, prop,
+    prop_text, tenths, to_tenths, types,
 };
 use crate::bind::{arg_value, msg, type_mismatch};
 use crate::collections::{
@@ -691,49 +691,22 @@ impl XdtoCodec for FontCodec {
         let Some(f) = v.as_any().downcast_ref::<Font>() else {
             return Err(s.mismatch(ex));
         };
-        let d = &f.data;
-        let mut props: Vec<(String, Vec<XdtoData>)> = Vec::new();
-        let mut put = |name: &str, data: XdtoData| props.push((name.to_string(), vec![data]));
-        let abs = d.kind == FontKind::Absolute;
-        if d.kind == FontKind::Style {
-            let name = d
-                .style
-                .as_ref()
-                .and_then(|s| s.name.or_else(|| s.id.and_then(style_font_name)));
-            let Some(name) = name else {
-                return Err(s.fail(HostError::not_implemented("Шрифт", "Сериализация")));
-            };
-            put(
-                "ref",
-                data_text(ui("StyleRef"), &QName::new(NS_STYLE, name).clark()),
-            );
-        }
-        if abs || d.face.is_some() {
-            put(
-                "faceName",
-                data_text(
-                    QName::new(crate::xdto::XS, "string"),
-                    d.face.as_deref().unwrap_or(""),
-                ),
-            );
-        }
-        if abs || d.size.is_some() {
-            put("height", data_decimal(tenths(d.size.unwrap_or(0))));
-        }
-        for (name, f) in [
-            ("bold", d.bold),
-            ("italic", d.italic),
-            ("underline", d.underline),
-            ("strikeout", d.strike),
-        ] {
-            if abs || f.is_some() {
-                put(name, data_bool(f == Some(true)));
-            }
-        }
-        put("kind", data_text(ui("FontType"), d.kind_name()));
-        if abs || d.scale != 100 {
-            put("scale", data_decimal(Number::from_i64(d.scale)));
-        }
+        let Some(fields) = fields(&f.data) else {
+            return Err(s.fail(HostError::not_implemented("Шрифт", "Сериализация")));
+        };
+        let props = fields
+            .into_iter()
+            .map(|(name, field)| {
+                let data = match field {
+                    Field::Ref(n) => data_text(ui("StyleRef"), &QName::new(NS_STYLE, n).clark()),
+                    Field::Face(t) => data_text(QName::new(crate::xdto::XS, "string"), &t),
+                    Field::Number(n) => data_decimal(n),
+                    Field::Flag(b) => data_bool(b),
+                    Field::Kind(k) => data_text(ui("FontType"), k),
+                };
+                (name.to_string(), vec![data])
+            })
+            .collect();
         s.account(ex, 256)?;
         Ok(XdtoData::Object {
             ty: ui("Font"),
@@ -810,4 +783,64 @@ impl XdtoCodec for FontCodec {
     fn xdto_type(&self) -> QName {
         ui("Font")
     }
+}
+
+enum Field {
+    Ref(&'static str),
+    Face(String),
+    Number(Number),
+    Flag(bool),
+    Kind(&'static str),
+}
+
+fn fields(d: &FontData) -> Option<Vec<(&'static str, Field)>> {
+    let mut out = Vec::new();
+    let abs = d.kind == FontKind::Absolute;
+    if d.kind == FontKind::Style {
+        let name = d
+            .style
+            .as_ref()
+            .and_then(|s| s.name.or_else(|| s.id.and_then(style_font_name)))?;
+        out.push(("ref", Field::Ref(name)));
+    }
+    if abs || d.face.is_some() {
+        out.push(("faceName", Field::Face(d.face.clone().unwrap_or_default())));
+    }
+    if abs || d.size.is_some() {
+        out.push(("height", Field::Number(tenths(d.size.unwrap_or(0)))));
+    }
+    for (name, f) in [
+        ("bold", d.bold),
+        ("italic", d.italic),
+        ("underline", d.underline),
+        ("strikeout", d.strike),
+    ] {
+        if abs || f.is_some() {
+            out.push((name, Field::Flag(f == Some(true))));
+        }
+    }
+    out.push(("kind", Field::Kind(d.kind_name())));
+    if abs || d.scale != 100 {
+        out.push(("scale", Field::Number(Number::from_i64(d.scale))));
+    }
+    Some(out)
+}
+
+pub(crate) fn wire_attrs(v: &Value) -> Option<Vec<(&'static str, WirePart)>> {
+    let fields = fields(font_data(v)?)?;
+    Some(
+        fields
+            .into_iter()
+            .map(|(name, field)| {
+                let part = match field {
+                    Field::Ref(n) => WirePart::Name(NS_STYLE, n),
+                    Field::Face(t) => WirePart::Plain(t),
+                    Field::Number(n) => WirePart::Plain(n.to_string()),
+                    Field::Flag(b) => WirePart::Plain(b.to_string()),
+                    Field::Kind(k) => WirePart::Plain(k.to_string()),
+                };
+                (name, part)
+            })
+            .collect(),
+    )
 }

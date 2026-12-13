@@ -110,6 +110,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "G5HomePlaceholder",
     form_xml: PLATFORM_FORM_XML,
     last_id: 26,
+    row_actions: false,
 };
 
 const MOD_CTX: &str = "urn:module:sysform:8b2419ec-619b-45de-9bbb-dc92d652aefc@property='cc423ad5-7989-4cd4-9c57-40c6bc40a53b';ext='3'";

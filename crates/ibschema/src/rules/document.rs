@@ -1,7 +1,7 @@
 use md_model::{Child, ChildTag, MdKind, MdRef};
 
 use super::catalog::{attributes, indexed_attributes, main_table, tabular_sections};
-use super::common::{common_group, separators_group};
+use super::common::{common_group, journal_separators_group, separators_group};
 use super::ctx::{Ctx, Props, tag_name};
 use super::exchange;
 use super::fields::{self, RefForm};
@@ -154,6 +154,11 @@ fn push_merged_class(classes: &mut Vec<Class>, c: Class) {
 
 pub(crate) fn journal(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRole)>> {
     use Tok::F;
+    let targets = cx
+        .docs
+        .iter()
+        .map(|d| main_target(d, names))
+        .collect::<Result<Vec<_>>>()?;
     let mut b = table_of(
         cx,
         names,
@@ -163,7 +168,7 @@ pub(crate) fn journal(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRo
     )?;
     b.std(
         StdField::Document,
-        fields::reference(f::DOCUMENT, &[], RefForm::T, false),
+        fields::reference(f::DOCUMENT, &targets, RefForm::T, false),
     );
     b.std(StdField::DateTime, fields::date_time());
     b.std(StdField::Marked, fields::marked());
@@ -209,7 +214,7 @@ pub(crate) fn journal(cx: &Ctx, names: &mut Names) -> Result<Vec<(Table, TableRo
         let null = rs.len() < cx.docs.len();
         b.item(fields::field(name, null, types), col.id, at);
     }
-    separators_group(&mut b, cx, names)?;
+    journal_separators_group(&mut b, cx, names)?;
 
     let mut ao_cols: Vec<(&Child, String)> = Vec::new();
     for &col in &columns {

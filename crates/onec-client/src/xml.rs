@@ -3,11 +3,13 @@ mod tabular;
 use roxmltree::{Document, Node};
 
 use crate::value::{
-    Array, Date, Decimal, EnumRef, Map, NS_CONFIG, NS_CORE, NS_XS, Ref, Structure, TypeName, Uuid,
-    Value, ValueError, config_ref_class, fits_depth,
+    Array, Date, Decimal, EnumRef, Map, NS_CONFIG, NS_CORE, NS_XS, Ref, Structure, TypeName,
+    UiPart, Uuid, Value, ValueError, config_ref_class, fits_depth,
 };
 
 const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
+const APP_ENUMS: &[&str] = &["ErrorReportingMode"];
+const NS_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
 const NS_MODULES: &str = "http://v8.1c.ru/8.2/managed-application/modules";
 const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
@@ -264,6 +266,13 @@ fn value_in(n: Node, depth: usize, implied: Option<&TypeName>) -> Result<Value, 
         .attributes()
         .find(|a| a.namespace() != Some(NS_XSI) || !matches!(a.name(), "type" | "nil"))
     {
+        if let Some(ty) = n
+            .attribute((NS_XSI, "type"))
+            .and_then(|q| resolve_qname(n, q))
+            .filter(|t| t.ns() == crate::tabular::NS_UI && t.local() == "Font")
+        {
+            return font_of(n, &ty);
+        }
         return Err(XmlError::Shape(format!(
             "attribute {} on <{local}>",
             a.name()
@@ -475,6 +484,101 @@ fn leaf_text<'a>(n: Node<'a, '_>) -> Result<std::borrow::Cow<'a, str>, XmlError>
     })
 }
 
+const FONT_ATTRS: &[&str] = &[
+    "ref",
+    "faceName",
+    "height",
+    "bold",
+    "italic",
+    "underline",
+    "strikeout",
+    "kind",
+    "scale",
+];
+
+const COLOR_NAMESPACES: &[&str] = &[
+    "http://v8.1c.ru/8.1/data/ui/colors/web",
+    NS_STYLE,
+    "http://v8.1c.ru/8.1/data/ui/colors/palette",
+];
+
+fn font_of(n: Node, ty: &TypeName) -> Result<Value, XmlError> {
+    if n.children().any(|c| c.is_element() || c.is_text()) {
+        return Err(XmlError::Shape(format!(
+            "content in a font <{}>",
+            n.tag_name().name()
+        )));
+    }
+    let mut attrs = Vec::new();
+    for a in n.attributes() {
+        if a.namespace() == Some(NS_XSI) && a.name() == "type" {
+            continue;
+        }
+        if a.namespace().is_some() || !FONT_ATTRS.contains(&a.name()) {
+            return Err(XmlError::UnsupportedType(format!(
+                "{{{}}}{} with the attribute {}",
+                ty.ns(),
+                ty.local(),
+                a.name()
+            )));
+        }
+        let part = if a.name() == "ref" {
+            match resolve_qname(n, a.value()) {
+                Some(t) if t.ns() == NS_STYLE && a.value().contains(':') => UiPart::Name {
+                    ns: t.ns().to_string(),
+                    local: t.local().to_string(),
+                },
+                _ => {
+                    return Err(XmlError::UnsupportedType(format!(
+                        "{{{}}}{} with ref {:?}",
+                        ty.ns(),
+                        ty.local(),
+                        a.value()
+                    )));
+                }
+            }
+        } else {
+            UiPart::Plain(a.value().to_string())
+        };
+        attrs.push((a.name().to_string(), part));
+    }
+    Ok(Value::Ui {
+        local: "Font".into(),
+        attrs,
+        text: None,
+    })
+}
+
+fn color_of(n: Node) -> Result<Value, XmlError> {
+    let text = leaf_text(n)?;
+    let rgb = text.len() == 7
+        && text.starts_with('#')
+        && text[1..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase());
+    let part = if rgb {
+        UiPart::Plain(text.into_owned())
+    } else {
+        match resolve_qname(n, &text) {
+            Some(t) if text.contains(':') && COLOR_NAMESPACES.contains(&t.ns()) => UiPart::Name {
+                ns: t.ns().to_string(),
+                local: t.local().to_string(),
+            },
+            _ => {
+                return Err(XmlError::UnsupportedType(format!(
+                    "{{{}}}Color {text:?}",
+                    crate::tabular::NS_UI
+                )));
+            }
+        }
+    };
+    Ok(Value::Ui {
+        local: "Color".into(),
+        attrs: Vec::new(),
+        text: Some(part),
+    })
+}
+
 fn value_of_type(n: Node, ty: &TypeName, depth: usize) -> Result<Value, XmlError> {
     let (ns, local) = (ty.ns(), ty.local());
     let unsupported = || XmlError::UnsupportedType(format!("{{{ns}}}{local}"));
@@ -486,6 +590,18 @@ fn value_of_type(n: Node, ty: &TypeName, depth: usize) -> Result<Value, XmlError
         } else {
             Value::Ref(Ref::new(ty.clone(), Uuid::parse(&text)?)?)
         });
+    }
+    if ns == crate::tabular::NS_UI && local == "Font" {
+        return font_of(n, ty);
+    }
+    if ns == crate::tabular::NS_UI && local == "Color" {
+        return color_of(n);
+    }
+    if ns == NS_APP {
+        if !APP_ENUMS.contains(&local) {
+            return Err(unsupported());
+        }
+        return Ok(Value::SysEnum(ty.clone(), leaf_text(n)?.into_owned()));
     }
     let collection = matches!(
         (ns, local),
@@ -713,7 +829,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ",
     Ok(r.into_bytes())
 }
 
-pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Value>), XmlError> {
+pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Option<Value>>), XmlError> {
     let text = value_text(body);
     let doc = Document::parse(&text)?;
     let root = doc.root_element();
@@ -735,7 +851,8 @@ pub fn parse_call_request(body: &[u8]) -> Result<(String, Vec<Value>), XmlError>
                 n.tag_name().name()
             )));
         }
-        params.push(value_of(n)?);
+        let omitted = n.attributes().len() == 0 && !n.has_children();
+        params.push(if omitted { None } else { Some(value_of(n)?) });
     }
     Ok((name.to_string(), params))
 }
@@ -832,10 +949,61 @@ fn push_value_as(r: &mut String, elem: &str, v: &Value, implied: Option<&TypeNam
         ));
         return;
     }
+    if let Value::Ui { local, attrs, text } = v {
+        let mut prefixes: Vec<(String, String)> = Vec::new();
+        let mut lexical = |part: &UiPart, attr: bool| -> String {
+            match part {
+                UiPart::Plain(t) => t.clone(),
+                UiPart::Name { ns, local } => {
+                    let style = attr && ns == NS_STYLE;
+                    let found = prefixes
+                        .iter()
+                        .find(|(n, p)| n == ns && (p == "style") == style);
+                    let prefix = match found {
+                        Some((_, p)) => p.clone(),
+                        None => {
+                            let p = if style {
+                                "style".to_string()
+                            } else {
+                                let others = prefixes.iter().filter(|(_, p)| p != "style").count();
+                                format!("d3p{}", others + 2)
+                            };
+                            prefixes.push((ns.clone(), p.clone()));
+                            p
+                        }
+                    };
+                    format!("{prefix}:{local}")
+                }
+            }
+        };
+        let attrs: String = attrs
+            .iter()
+            .map(|(k, a)| format!(" {k}=\"{}\"", escape_attr(&lexical(a, true))))
+            .collect();
+        let text = text.as_ref().map(|t| lexical(t, false));
+        let decls: String = prefixes
+            .iter()
+            .map(|(ns, p)| format!(" xmlns:{p}=\"{}\"", escape_attr(ns)))
+            .collect();
+        let head = format!(
+            "<{elem} xmlns:d3p1=\"{}\"{decls} xsi:type=\"d3p1:{local}\"{attrs}",
+            crate::tabular::NS_UI
+        );
+        match text {
+            Some(t) => r.push_str(&format!("{head}>{}</{elem}>", escape_text(&t))),
+            None => r.push_str(&format!("{head}/>")),
+        }
+        return;
+    }
     let attr = if implied == Some(&ty) {
         String::new()
     } else {
-        let (decl, qname) = qname_of(&ty, "d3p1");
+        let prefix = if matches!(v, Value::SysEnum(..)) {
+            "app"
+        } else {
+            "d3p1"
+        };
+        let (decl, qname) = qname_of(&ty, prefix);
         format!("{decl} xsi:type=\"{qname}\"")
     };
     let text = v.lexical().unwrap_or_default();

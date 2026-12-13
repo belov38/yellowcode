@@ -145,6 +145,14 @@ pub struct ExtensionRow {
 pub struct ExtensionStructure {
     pub own: Vec<Guid>,
     pub changed: Vec<(String, String)>,
+    pub tops: Vec<ExtensionTop>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionTop {
+    pub kind: String,
+    pub name: String,
+    pub own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +164,58 @@ pub struct Intercept {
 }
 
 impl ExtensionLogic {
+    pub fn served_refusal(&self) -> Option<String> {
+        let [e] = self.extensions.as_slice() else {
+            return Some(format!("{} extensions", self.extensions.len()));
+        };
+        let name = &e.name;
+        if let Some(why) = &e.unreadable {
+            return Some(format!("{name}: {why}"));
+        }
+        let (row, info, structure) = match (&e.row, &e.info, &e.structure) {
+            (Ok(r), Ok(i), Ok(s)) => (r, i, s),
+            (Err(why), _, _) | (_, Err(why), _) | (_, _, Err(why)) => {
+                return Some(format!("{name}: {why}"));
+            }
+        };
+        if row.purpose_code != 2 || row.scope_code != 1 || row.distributed {
+            return Some(format!(
+                "{name}: purpose {}, scope {}, distributed {}",
+                row.purpose_code, row.scope_code, row.distributed
+            ));
+        }
+        if !info.active
+            || !info.safe_mode
+            || !info.unsafe_action_warnings
+            || !info.main_roles
+            || !info.security_profile.is_empty()
+        {
+            return Some(format!(
+                "{name}: not active, not in the safe mode or with a security profile"
+            ));
+        }
+        if !structure.changed.is_empty() || !e.intercepts.is_empty() || !e.subscriptions.is_empty()
+        {
+            return Some(format!("{name}: it changes, intercepts or subscribes"));
+        }
+        const OWN: [&str; 5] = [
+            "Role",
+            "CommonModule",
+            "DataProcessor",
+            "WebService",
+            "XDTOPackage",
+        ];
+        structure.tops.iter().find_map(|t| {
+            let observed = if t.own {
+                OWN.contains(&t.kind.as_str())
+            } else {
+                t.kind == "Language"
+            };
+            let whose = if t.own { "own" } else { "borrowed" };
+            (!observed).then(|| format!("{name}: its {whose} {} {}", t.kind, t.name))
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.extensions.is_empty()
     }
@@ -778,6 +838,14 @@ fn structure(
     Ok(ExtensionStructure {
         own: own.into_iter().collect(),
         changed,
+        tops: tops
+            .iter()
+            .map(|t| ExtensionTop {
+                kind: t.kind.clone(),
+                name: t.name.clone(),
+                own: t.belonging == ObjectBelonging::Own,
+            })
+            .collect(),
     })
 }
 

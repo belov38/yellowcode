@@ -14,6 +14,7 @@ pub mod collections;
 mod convert;
 pub mod enums;
 mod errproc;
+mod errproc_settings;
 mod fs;
 mod globals;
 mod http_request;
@@ -76,6 +77,7 @@ pub fn register(reg: &mut Registry) {
     convert::register(reg);
     enums::register(reg);
     errproc::register(reg);
+    errproc_settings::register(reg);
     symbols::register(reg);
     collections::register(reg);
     values::register(reg);

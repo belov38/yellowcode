@@ -182,6 +182,19 @@ fn by_id<'a>(cfg: &'a Configuration, id: &str) -> Option<Found<'a>> {
     commands(cfg).find(|f| f.id() == id)
 }
 
+pub fn command_module_ids(cfg: &Configuration) -> Vec<(String, String)> {
+    commands(cfg)
+        .filter(|f| matches!(f, Found::Object { .. }))
+        .filter_map(|f| {
+            let module = f.module()?;
+            Some((
+                format!("{}.МодульКоманды", f.name(Lang::Ru)),
+                module_id(&f.raw_id(), PROP_COMMAND_MODULE, Some("1"), &module.source),
+            ))
+        })
+        .collect()
+}
+
 pub fn command_module(cfg: &Configuration, id: &str) -> Option<(String, String)> {
     let f = by_id(cfg, id)?;
     let text = f.module_text()?;

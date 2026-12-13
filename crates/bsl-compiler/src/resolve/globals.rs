@@ -135,10 +135,14 @@ impl<'a> Globals<'a> {
     }
 }
 
-impl GlobalLookup for Globals<'_> {
-    fn value(&mut self, id: &Ident, sym: &Sym) -> Option<Place> {
+impl Globals<'_> {
+    fn value_in(&mut self, id: &Ident, sym: &Sym, with_context: bool) -> Option<Place> {
         let name = id.name.as_str();
-        match self.app.context_value(self.module, name) {
+        match self
+            .app
+            .context_value(self.module, name)
+            .filter(|_| with_context)
+        {
             Some(ContextValue::Module(g)) if this_module_here(self.platform.ctx) => {
                 return Some(Place::Global(GlobalRef::App(g)));
             }
@@ -158,6 +162,16 @@ impl GlobalLookup for Globals<'_> {
             GlobalRef::SystemEnum(self.platform.system_enum(name)?)
         };
         Some(Place::Global(global))
+    }
+}
+
+impl GlobalLookup for Globals<'_> {
+    fn value(&mut self, id: &Ident, sym: &Sym) -> Option<Place> {
+        self.value_in(id, sym, true)
+    }
+
+    fn value_without_context(&mut self, id: &Ident, sym: &Sym) -> Option<Place> {
+        self.value_in(id, sym, false)
     }
 
     fn method_name_taken(&mut self, id: &Ident, with_context: bool) -> bool {

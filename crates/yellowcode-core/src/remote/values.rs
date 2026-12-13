@@ -309,6 +309,15 @@ pub(super) fn to_json(v: &Value) -> Json {
         Value::Ref(r) => json!({"ref": [r.type_name().to_string(), r.uuid().to_string()]}),
         Value::EnumRef(e) => json!({"enum": [e.type_name().to_string(), e.name()]}),
         Value::Picture(name) => json!({ "picture": name }),
+        Value::SysEnum(t, name) => json!({"sysenum": [t.to_string(), name]}),
+        Value::Ui { local, attrs, text } => {
+            let part = |p: &onec_client::UiPart| match p {
+                onec_client::UiPart::Plain(t) => json!(t),
+                onec_client::UiPart::Name { ns, local } => json!({"ns": ns, "name": local}),
+            };
+            let attrs: Vec<_> = attrs.iter().map(|(k, a)| json!([k, part(a)])).collect();
+            json!({"ui": [local, attrs, text.as_ref().map(part)]})
+        }
         Value::Array(a) => {
             let items: Vec<Json> = a.items.iter().map(to_json).collect();
             if a.fixed {

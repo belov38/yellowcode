@@ -93,7 +93,9 @@ pub(crate) struct ClientNames {
 
 const SPREADSHEET_FORM_MODULE: &str = "mngbase/spreadsheetdocument.lf";
 
-fn form_members(extensions: &[&str]) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+pub(crate) fn form_members(
+    extensions: &[&str],
+) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
     let prefix = format!("{FORM_TEMPLATE}.<");
     let exact = fold_name(FORM_TEMPLATE);
     let (mut props, mut methods, mut ext) = (HashSet::new(), HashSet::new(), HashSet::new());

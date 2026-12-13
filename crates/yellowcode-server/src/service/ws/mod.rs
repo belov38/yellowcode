@@ -86,6 +86,7 @@ pub struct WsService {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WsTable {
     pub services: Vec<WsService>,
+    pub extension: Vec<String>,
 }
 
 fn text(value: Option<&Value>) -> String {
@@ -146,7 +147,10 @@ impl WsTable {
                     .collect(),
             })
             .collect();
-        Self { services }
+        Self {
+            services,
+            extension: Vec::new(),
+        }
     }
 
     pub fn service<'a>(&'a self, path: &str) -> Result<&'a WsService, WsError> {
@@ -158,6 +162,11 @@ impl WsTable {
         if name.contains('/') {
             return Err(WsError::Unimplemented(Unimplemented(
                 "a web service path below /ws/<name>",
+            )));
+        }
+        if self.extension.iter().any(|e| e == name) {
+            return Err(WsError::Unimplemented(Unimplemented(
+                "a web service of a configuration extension",
             )));
         }
         self.services

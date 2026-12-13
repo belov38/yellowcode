@@ -60,6 +60,15 @@ fn add(reg: &mut Registry, ru: &str, f: bsl_vm::GlobalFn) {
     }
 }
 
+fn infobase_url(connection: &str) -> String {
+    connection
+        .strip_prefix("ws=\"")
+        .and_then(|r| r.split_once('"'))
+        .map_or_else(String::new, |(url, _)| {
+            format!("{}/", url.trim_end_matches('/'))
+        })
+}
+
 fn predefined_value(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
     let path = text_of(ex, args, 0)?;
     match predefined_of(ex, &path) {
@@ -163,6 +172,39 @@ pub(super) fn register(reg: &mut Registry) {
     );
     add(
         reg,
+        "УстановитьЗаголовокКлиентскогоПриложения",
+        Arc::new(|ex, args| {
+            if matches!(args.first(), None | Some(Arg::Omitted)) {
+                return Err(super::stop(
+                    ex,
+                    "УстановитьЗаголовокКлиентскогоПриложения without its parameter: ibsrv does not compile it \
+                     (Недостаточно фактических параметров), not implemented on this client",
+                    false,
+                )
+                .into());
+            }
+            let t = text_of(ex, args, 0)?;
+            if let Some(d) = host_data(ex) {
+                d.app_title = Some(t);
+            }
+            Ok(Value::Undefined)
+        }),
+    );
+    add(
+        reg,
+        "ПолучитьЗаголовокКлиентскогоПриложения",
+        Arc::new(|ex, _args| Ok(Value::String(app_title(ex).as_str().into()))),
+    );
+    add(
+        reg,
+        "ПолучитьОкна",
+        Arc::new(|ex, _args| {
+            let title = app_title(ex);
+            super::windows::windows_value(ex, title)
+        }),
+    );
+    add(
+        reg,
         "ПолучитьСкоростьКлиентскогоСоединения",
         Arc::new(|_ex, _args| {
             bsl_stdlib::api::system_enum_value("ClientConnectionSpeed", "Normal").ok_or_else(|| {
@@ -185,6 +227,14 @@ pub(super) fn register(reg: &mut Registry) {
         Arc::new(|ex, _args| {
             let c = host_data(ex).map_or_else(String::new, |d| d.connection.clone());
             Ok(Value::String(c.as_str().into()))
+        }),
+    );
+    add(
+        reg,
+        "ПолучитьНавигационнуюСсылкуИнформационнойБазы",
+        Arc::new(|ex, _args| {
+            let c = host_data(ex).map_or_else(String::new, |d| d.connection.clone());
+            Ok(Value::String(infobase_url(&c).as_str().into()))
         }),
     );
     add(
@@ -278,6 +328,18 @@ pub(super) fn register(reg: &mut Registry) {
             Arc::new(|ex| {
                 let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.app);
                 Ok(Value::Object(std::rc::Rc::new(WorkHistory { ty })))
+            }),
+        );
+    }
+    let notifications = "УведомленияКлиента";
+    if let Some(p) = platform_catalog::catalog().find_global_property(notifications) {
+        let en = p.name_en.clone();
+        reg.global_prop(
+            notifications,
+            &en,
+            Arc::new(|ex| {
+                let ty = host_data(ex).map_or(TypeId::UNDEFINED, |d| d.types.app);
+                Ok(Value::Object(std::rc::Rc::new(ClientNotifications { ty })))
             }),
         );
     }
@@ -396,6 +458,103 @@ impl HostObject for WorkHistory {
     }
 }
 
+struct ClientNotifications {
+    ty: TypeId,
+}
+
+impl HostObject for ClientNotifications {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let n = bsl_prim::fold_name(name);
+        (n == bsl_prim::fold_name("ПодключитьОбработчик")
+            || n == bsl_prim::fold_name("AttachHandler"))
+        .then_some(MemberId(0))
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        match self.find_member(name) {
+            Some(m) => Ok(Some(m)),
+            None => Err(super::stop(
+                ex,
+                &format!("УведомленияКлиента.{name}: not implemented on this client"),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Method {
+            is_function: false,
+            min_args: 2,
+            max_args: Some(2),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<Value> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: Value) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let key = match args.first() {
+            Some(a) => super::values::arg_value(ex, a)?,
+            None => Value::Undefined,
+        };
+        if !matches!(key, Value::Undefined | Value::String(_)) {
+            return Err(super::stop(
+                ex,
+                "УведомленияКлиента.ПодключитьОбработчик: a key that is not a string is not implemented on this client",
+                false,
+            )
+            .into());
+        }
+        let handler = callback_arg(ex, args, 1)?;
+        if matches!(handler, Value::Undefined) {
+            return Err(HostError::text(
+                "Неверный тип параметра (2)",
+                "Invalid parameter type (2)",
+            )
+            .into());
+        }
+        let registered = match host_data(ex) {
+            Some(d) => d
+                .bridge
+                .borrow_mut()
+                .session
+                .register_client_notifications(),
+            None => return Err(HostError::text("Нет сеанса", "No session").into()),
+        };
+        registered.map_err(|e| {
+            super::stop(
+                ex,
+                &format!("УведомленияКлиента.ПодключитьОбработчик: {e}"),
+                false,
+            )
+        })?;
+        Ok(Value::Undefined)
+    }
+}
+
+fn app_title(ex: &mut Execution) -> String {
+    host_data(ex).map_or_else(String::new, |d| match &d.app_title {
+        Some(t) => t.clone(),
+        None => d
+            .bridge
+            .borrow()
+            .session
+            .conf_caption()
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
 const CLIENT_APPLICATION: [(&str, &str); 3] = [
     ("ПолучитьЗаголовок", "GetCaption"),
     ("УстановитьЗаголовок", "SetCaption"),
@@ -451,16 +610,11 @@ impl HostObject for ClientApplication {
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         match m.0 {
-            0 => Ok(Value::String(
-                host_data(ex)
-                    .map_or_else(String::new, |d| d.app_title.clone())
-                    .as_str()
-                    .into(),
-            )),
+            0 => Ok(Value::String(app_title(ex).as_str().into())),
             1 => {
                 let t = text_of(ex, args, 0)?;
                 if let Some(d) = host_data(ex) {
-                    d.app_title = t;
+                    d.app_title = Some(t);
                 }
                 Ok(Value::Undefined)
             }

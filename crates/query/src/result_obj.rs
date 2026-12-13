@@ -1,4 +1,5 @@
 use crate::{QueryHostProvider, columns, errors, query_obj::member, selection, values};
+use bsl_prim::fold_name;
 use bsl_vm::{Arg, CallResult, Execution, HostObject, MemberId, TypeId, TypeIdx, Value};
 use query_exec::{
     QueryResult,
@@ -6,12 +7,13 @@ use query_exec::{
     walk::{self, Walk},
 };
 use query_ir::{ColumnInfo, QValue};
-use std::{any::Any, rc::Rc, sync::Arc};
+use std::{any::Any, collections::HashMap, rc::Rc, sync::Arc};
 
 pub(crate) struct ResultData {
     identity: u32,
     pub columns: Value,
     pub names: Vec<String>,
+    pub folded_names: HashMap<String, usize>,
     pub result: Arc<QueryResult>,
     rows: Vec<Vec<Value>>,
     totals: Vec<Vec<Value>>,
@@ -78,7 +80,11 @@ pub(crate) fn materialized(
         Some(t) => convert(&t.totals)?,
         None => Vec::new(),
     };
-    let names = cols.iter().map(|c| c.name.clone()).collect();
+    let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
+    let mut folded_names = HashMap::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        folded_names.entry(fold_name(name)).or_insert(i);
+    }
     let type_code_columns = cols
         .iter()
         .map(|c| c.ty.clone().without_null() == query_ir::QType::other(query_ir::Other::Type))
@@ -87,6 +93,7 @@ pub(crate) fn materialized(
         identity: bsl_vm::creation_number(),
         columns,
         names,
+        folded_names,
         rows,
         totals,
         result,

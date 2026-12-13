@@ -443,6 +443,34 @@ xmlns:v8ui=\"{NS_V8UI}\" xmlns:web=\"{NS_WEB_COLORS}\"><userSettings>{items}</us
     }
 }
 
+pub fn user_setting_types(query: &[u8]) -> Option<Vec<Vec<String>>> {
+    let text = utf8(query);
+    let doc = Document::parse(&text).ok()?;
+    let root = doc.root_element();
+    let composer = uo_child(root, NS_WS, "props")?
+        .descendants()
+        .find(|n| n.children().any(|c| is(c, NS_SETTINGS, "userSettings")))?;
+    let (parameters, fields) = available(root);
+    let settings = settings_of(&text, composer, &parameters, &fields).ok()?;
+    let types_of = |list: &[Available], name: &str| {
+        let k = fold_key(name);
+        list.iter()
+            .find(|a| a.is_path(&k))
+            .map(|a| a.types.clone())
+            .unwrap_or_default()
+    };
+    Some(
+        settings
+            .iter()
+            .map(|s| match &s.kind {
+                SettingKind::Parameter { name } => types_of(&parameters, name),
+                SettingKind::Filter { field: Some(f), .. } => types_of(&fields, f),
+                _ => Vec::new(),
+            })
+            .collect(),
+    )
+}
+
 pub fn find_variant<'v>(variants: &'v [Variant], name: &str) -> Result<&'v Variant, DcsError> {
     let k = fold_key(name.trim());
     variants

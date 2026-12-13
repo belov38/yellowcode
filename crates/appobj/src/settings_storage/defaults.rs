@@ -153,7 +153,7 @@ impl Storage {
             ex,
             id,
             |r| Ok(fold_name(&key_of(r, object)?) == folded),
-            Some(row),
+            super::Put::Insert(Some(row)),
         )?;
         Ok(Value::Undefined)
     }
@@ -215,7 +215,7 @@ impl Storage {
                 let stored = fold_name(&key_of(r, object)?);
                 Ok(key.as_ref().is_none_or(|k| *k == stored))
             },
-            None,
+            super::Put::Insert(None),
         )?;
         Ok(Value::Undefined)
     }

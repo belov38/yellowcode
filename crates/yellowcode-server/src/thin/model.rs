@@ -146,6 +146,7 @@ pub struct Window {
     pub cmi_xml: String,
     pub main: sections::MainSection,
     pub main_picture: Option<(Vec<u8>, String)>,
+    pub main_picture_zip: bool,
     pub main_unserved: Option<String>,
 }
 
@@ -297,7 +298,7 @@ impl Model {
             .unwrap_or_default());
         let (defs_xml, clients, servers) = modules(c, &config_id)?;
         let module_ids = server_module_ids(c, &config_id);
-        let window = unserved(c).and_then(|()| window(c, &config_id, &lang, interface));
+        let window = unserved(c).and_then(|()| window(c, &config_id, &lang, interface, compat));
         let splash = splash(c, &lang);
         let hiding_options = sections::hiding_options(c);
         let panels = panels(c, &window);
@@ -520,18 +521,22 @@ fn window(
     config_id: &str,
     lang: &str,
     interface: Interface,
+    compat: u32,
 ) -> Result<Window, Refusal> {
     let settings = sections::configuration_settings(c.parts.command_interface.as_ref())?;
     let main = sections::main_section(c, lang, c.parts.main_section.as_ref())?;
-    let (main_picture, main_unserved) = match config_png(c, "MainSectionPicture") {
-        Ok(p) => (p, None),
-        Err(r) => (None, Some(r.0)),
+    let (main_picture, main_picture_zip, main_unserved) = match main_section_picture(c) {
+        Ok(Some((p, zip))) => (Some(p), zip, None),
+        Ok(None) => (None, false, None),
+        Err(r) => (None, false, Some(r.0)),
     };
-    if !matches!(interface, Interface::Taxi | Interface::Version85EnableTaxi)
-        && (!main.is_empty()
-            || main_picture.is_some()
-            || main_unserved.is_some()
-            || !settings.subsystems_order.is_empty())
+    if !matches!(
+        interface,
+        Interface::Taxi | Interface::Version85EnableTaxi | Interface::TaxiEnableVersion82
+    ) && (!main.is_empty()
+        || main_picture.is_some()
+        || main_unserved.is_some()
+        || !settings.subsystems_order.is_empty())
     {
         return Err(Refusal(format!(
             "the command interface or the picture of the main section in the interface {interface:?}"
@@ -541,6 +546,7 @@ fn window(
     let pictures = pictures::pictures(c);
     for s in &sections {
         if let Some(p) = &s.picture
+            && !s.picture_std
             && c.find(MdKind::CommonPicture, p).is_none()
         {
             return Err(Refusal(format!(
@@ -551,24 +557,27 @@ fn window(
     }
     let pictures_xml = pictures
         .as_ref()
-        .map(|p| pictures::info_xml(p))
-        .map_err(Refusal::clone);
+        .map_err(Refusal::clone)
+        .and_then(|p| pictures::info_xml(p, compat));
     let picture_variants = std::sync::Arc::new(
         pictures
             .as_ref()
             .map(|ps| {
                 ps.iter()
+                    .filter(|p| !p.transparent)
                     .map(|p| (p.name.clone(), pictures::variants_xml(p)))
                     .collect()
             })
             .unwrap_or_default(),
     );
+    let shortcuts = sections::shortcuts_xml(c, lang)?;
     let cmi_xml = cmi_xml(
         config_id,
         &sections,
         &main,
         main_picture.is_some() || main_unserved.is_some(),
         interface,
+        &shortcuts,
     );
     let main_picture = main_picture.map(|png| {
         let version = version_of(&png);
@@ -582,8 +591,20 @@ fn window(
         cmi_xml,
         main,
         main_picture,
+        main_picture_zip,
         main_unserved,
     })
+}
+
+fn main_section_picture(c: &Configuration) -> Result<Option<(Vec<u8>, bool)>, Refusal> {
+    if let Some(p) = c.config_picture("MainSectionPicture")
+        && p.ext == "zip"
+        && !p.load_transparent
+        && p.transparent_pixel.is_none()
+    {
+        return Ok(Some((p.data.clone(), true)));
+    }
+    Ok(config_png(c, "MainSectionPicture")?.map(|png| (png, false)))
 }
 
 fn config_png(c: &Configuration, name: &str) -> Result<Option<Vec<u8>>, Refusal> {
@@ -604,18 +625,12 @@ fn splash(c: &Configuration, lang: &str) -> Result<Option<(Vec<u8>, String)>, Re
     let Some(png) = config_png(c, "Splash")? else {
         return Ok(None);
     };
-    let texts: Vec<Option<String>> = ["Synonym", "BriefInformation", "DetailedInformation"]
-        .into_iter()
-        .map(|p| match config_prop(c, p) {
-            Some(Value::LStr(t)) => local(t, lang),
-            _ => None,
-        })
-        .collect();
-    match texts.first() {
-        Some(Some(t)) if texts.iter().all(|x| x.as_ref() == Some(t)) => Ok(Some((png, t.clone()))),
-        _ => Err(Refusal(
-            "a splash whose synonym, BriefInformation and DetailedInformation differ".into(),
-        )),
+    match config_prop(c, "BriefInformation") {
+        Some(Value::LStr(t)) => match local(t, lang) {
+            Some(text) if !text.is_empty() => Ok(Some((png, text))),
+            _ => Err(Refusal("a splash without BriefInformation".into())),
+        },
+        _ => Err(Refusal("a splash without BriefInformation".into())),
     }
 }
 
@@ -1297,6 +1312,7 @@ fn server_module_ids(c: &Configuration, config_id: &str) -> HashMap<String, Stri
             }
         }
     }
+    out.extend(form_host::proto::cmi::command_module_ids(c));
     out
 }
 
@@ -1384,6 +1400,7 @@ fn cmi_xml(
     main_section: &sections::MainSection,
     main_picture: bool,
     interface: Interface,
+    shortcuts: &str,
 ) -> String {
     let main = esc(texts::text(if interface == Interface::Version82 {
         texts::DESKTOP
@@ -1402,7 +1419,14 @@ fn cmi_xml(
         let pic = s
             .picture
             .as_ref()
-            .map(|p| format!("<pic t=\"false\" ref=\"v8ui:{}\"/>", esc(p)))
+            .map(|p| {
+                let opaque = if s.picture_transparent {
+                    ""
+                } else {
+                    " t=\"false\""
+                };
+                format!("<pic{opaque} ref=\"v8ui:{}\"/>", esc(p))
+            })
             .unwrap_or_default();
         items.push_str(&format!(
             "<section id=\"{}\" name=\"Подсистема.{}\" include=\"true\"><text>{shown}</text><tooltip>{tooltip}</tooltip>{pic}</section>",
@@ -1441,6 +1465,6 @@ standard=\"true\" defGroupCat=\"navigator\"><listFilter>false</listFilter><usage
 <section id=\"{config_id}\" name=\"Конфигурация\" include=\"true\"><text>{main}</text><tooltip>{main}</tooltip>\
 {main_pic}{items}</section></toplevelSubsystems>\
 <urls xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{urls}</urls>{panels}\
-<commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"/></response>"
+{shortcuts}</response>"
     )
 }

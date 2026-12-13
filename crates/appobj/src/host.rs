@@ -36,7 +36,10 @@ impl AppHost for AppHostImpl {
             .module_ref(&format!("ОбщийМодуль.{name}.Модуль"))
         {
             Some(r) => ex.module_value(r),
-            None => Err(internal_error(format!("internal: no common module {name}"))),
+            None => match self.app.extension_object("CommonModule", name) {
+                Some(refusal) => Err(ex.error(refusal)),
+                None => Err(internal_error(format!("internal: no common module {name}"))),
+            },
         }
     }
 

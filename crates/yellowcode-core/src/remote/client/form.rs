@@ -309,6 +309,21 @@ impl HostObject for FormObject {
             None => items::form_member(name).or_else(|| super::windows::member(name)),
         }
     }
+    fn lacks_property(&self, name: &str) -> bool {
+        if self.find_member(name).is_some() {
+            return false;
+        }
+        let Some(bridge) = self.bridge.upgrade() else {
+            return false;
+        };
+        let b = bridge.borrow();
+        let Some(run) = b.run_at(self.form) else {
+            return false;
+        };
+        let (props, methods, _) = super::names::form_members(&super::names::extensions_of(run));
+        let n = fold_name(name).to_string();
+        !props.contains(&n) && !methods.contains(&n)
+    }
     fn find_member_guarded(
         &self,
         ex: &mut Execution,

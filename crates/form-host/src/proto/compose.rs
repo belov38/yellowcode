@@ -8,6 +8,8 @@ pub(crate) const STANDARD: &str = "controller::standardSettings";
 
 pub(crate) const DELETE_USER_SETTINGS: &str = "controller::deleteCurrentUserSettings";
 
+pub(crate) const SAVE_SELECTED: &str = "controller::saveCurrentSelectedSettings";
+
 fn unobserved(what: impl Into<String>) -> QueryError {
     QueryError::Unobserved(format!("controller::composeResult: {}", what.into()))
 }
@@ -51,7 +53,15 @@ pub(crate) fn compose(
         return Err(unobserved(format!("the user settings {user:?}")));
     }
     let document = run(ex, cfg, o)?;
-    if number(rows) == Some(0) && !sheet_doc::set_whole(&document) {
+    let given = match number(rows) {
+        Some(0) => sheet_doc::set_whole(&document),
+        Some(n) => match u32::try_from(n) {
+            Ok(n) => sheet_doc::set_content_rows(&document, n),
+            Err(_) => return Err(unobserved(format!("the first rows {n}"))),
+        },
+        None => return Err(unobserved(format!("the first rows {rows:?}"))),
+    };
+    if !given {
         return Err(unobserved("the result of a composition not a document"));
     }
     Ok(())

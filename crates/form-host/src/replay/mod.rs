@@ -69,6 +69,7 @@ enum Platform {
     Reread,
     Mark(bool),
     Delete,
+    CopyNew,
     ListMark {
         table: String,
         reference: onec_client::Ref,
@@ -328,30 +329,7 @@ fn choice_window(title: &str, buttons: &[String]) -> Window {
     dialog_window("ValueListChoice", None, title, buttons)
 }
 
-fn period_window() -> Window {
-    let f: J = serde_json::from_str(include_str!("period_form.json")).unwrap_or(J::Null);
-    let title = f["title"].as_str().unwrap_or_default().to_string();
-    Window {
-        caption: title,
-        main: false,
-        home: false,
-        forms: vec![f],
-        live: None,
-        error: None,
-        modal: false,
-        lock_owner: false,
-        question: true,
-        blocks_all: false,
-        name: "Period".into(),
-        under: Vec::new(),
-        opener: None,
-    }
-}
-
 fn asked_window(kind: &str, text: &str, title: &str, buttons: &[String]) -> Window {
-    if kind == "ДиалогРедактированияСтандартногоПериода" {
-        return period_window();
-    }
     if is_choice(kind) {
         choice_window(title, buttons)
     } else {
@@ -664,18 +642,24 @@ impl<'a> Side<'a> {
                     .push(format!("the start of the client: {e}"));
             }
             side.forms = Some(forms);
+            if let Err(e) = side.adopt_windows() {
+                side.home_errors
+                    .push(format!("the start of the client: {e}"));
+            }
         }
         let home = if home_page {
             observe::home_forms(cfg)
         } else {
             Vec::new()
         };
+        let mut home_known = Vec::new();
         for name in home {
             match side.open_target(onec_client::FormTarget::Form(name.clone()), &[]) {
                 Ok(w) if w.error.is_none() => {
                     let (form, _) = side.form_json(&w);
                     side.home.forms.extend(form);
                     if let (Some(k), Some(f)) = (w.live, side.forms.as_mut()) {
+                        home_known.extend(f.home_form_of(k));
                         f.close(k);
                     }
                 }
@@ -688,6 +672,20 @@ impl<'a> Side<'a> {
         }
         if let Some(f) = side.forms.as_mut() {
             let _ = f.take_interface_refreshed();
+            if home_page {
+                f.set_home_forms(home_known);
+            } else {
+                f.set_home_forms(
+                    observe::home_form_ids(cfg)
+                        .into_iter()
+                        .map(|(name, id)| yellowcode_core::remote::HomeForm {
+                            name,
+                            id,
+                            title: None,
+                        })
+                        .collect(),
+                );
+            }
         }
         side
     }
@@ -829,10 +827,27 @@ impl<'a> Side<'a> {
                 block_forms(w);
             }
         }
+        if self.blind.is_some() {
+            for w in &mut windows {
+                let choice = w["forms"]
+                    .as_array()
+                    .is_some_and(|fs| fs.iter().any(|f| f["name"] == "ValueListChoice"));
+                if !choice {
+                    block_forms(w);
+                }
+            }
+        }
         let (locked, home_locked) = window_locks(
             &opened
                 .iter()
-                .map(|w| (w.live, w.modal, w.lock_owner, w.opener))
+                .map(|w| {
+                    (
+                        w.under.first().copied().or(w.live),
+                        w.modal,
+                        w.lock_owner,
+                        w.opener,
+                    )
+                })
                 .collect::<Vec<_>>(),
             |k| self.forms.as_ref().map_or(FormOwner::Other, |f| f.owner(k)),
         );
@@ -847,10 +862,22 @@ impl<'a> Side<'a> {
             .as_ref()
             .map(|f| f.short_title().to_string())
             .unwrap_or_default();
-        let caption = if short.is_empty() {
+        let title = self
+            .forms
+            .as_ref()
+            .map(|f| f.app_title().to_string())
+            .unwrap_or_default();
+        let caption = if !title.is_empty() {
+            title
+        } else if short.is_empty() {
             self.main.caption.clone()
         } else {
             format!("{short}.{}", self.main.caption)
+        };
+        let active = if interface_85(self.r.app.model().config.as_ref()) {
+            J::String(caption.clone())
+        } else {
+            active
         };
         let main = Window::plain(&caption, true, false);
         windows.push(self.window_json(&main, &mut messages));
@@ -1043,38 +1070,53 @@ impl<'a> Side<'a> {
         let Some(forms) = self.forms.as_ref() else {
             return;
         };
-        let events: Vec<(String, String, String, Vec<String>)> = forms
+        let events: Vec<onec_client::ClientEvent> = forms
             .view(k)
             .map(|v| {
                 v.clients
                     .iter()
                     .skip(before)
-                    .flat_map(|c| c.events.iter())
-                    .filter_map(|e| match e {
-                        onec_client::ClientEvent::Dialog {
-                            kind,
-                            text,
-                            title,
-                            buttons,
-                            ..
-                        } if !buttons.is_empty() => {
-                            Some((kind.clone(), text.clone(), title.clone(), buttons.clone()))
-                        }
-                        _ => None,
-                    })
+                    .flat_map(|c| c.events.iter().cloned())
                     .collect()
             })
             .unwrap_or_default();
+        self.show_asked_events(Some(k), &events);
+    }
+
+    fn show_asked_events(&mut self, form_k: Option<usize>, events: &[onec_client::ClientEvent]) {
+        let dialogs = events.iter().filter_map(|e| match e {
+            onec_client::ClientEvent::Dialog {
+                kind,
+                text,
+                title,
+                buttons,
+                ..
+            } if !buttons.is_empty() => {
+                Some((kind.as_str(), text.as_str(), title.as_str(), buttons))
+            }
+            _ => None,
+        });
         let mut asked = Vec::new();
-        for (kind, text, title, buttons) in events {
-            if !self.row_ids && is_choice(&kind) {
-                self.blind = Some(k);
+        for (kind, text, title, buttons) in dialogs {
+            if !self.row_ids && is_choice(kind) {
+                if let Some(k) = form_k {
+                    self.blind = Some(k);
+                }
                 continue;
             }
             if asked.is_empty() {
                 self.get_file_shown = kind == "ПолучитьФайл";
             }
-            asked.push(asked_window(&kind, &text, &title, &buttons));
+            let win = if matches!(
+                kind,
+                "НачатьУстановкуРасширенияРаботыСФайлами"
+                    | "НачатьУстановкуРасширенияРаботыСКриптографией"
+            ) {
+                platform_message(text)
+            } else {
+                asked_window(kind, text, title, buttons)
+            };
+            asked.push(win);
         }
         if !asked.is_empty() {
             self.opened.insert(0, asked.remove(0));
@@ -1337,7 +1379,9 @@ impl<'a> Side<'a> {
                 forms.set_answers(std::mem::take(&mut self.answers));
                 let r = forms.command_link(link);
                 forms.set_answers(Vec::new());
+                let cmd_events = forms.take_command_events();
                 self.adopt_windows()?;
+                self.show_asked_events(None, &cmd_events);
                 r
             }
             "section" => self.section(a),
@@ -1572,6 +1616,39 @@ impl<'a> Side<'a> {
         Ok((reg.id.to_string(), key))
     }
 
+    fn record_history(
+        &mut self,
+        k: usize,
+        record: &onec_client::dlist::RecordKey,
+    ) -> Result<(), String> {
+        let (reg, key) = self.record_key_prm("Данные", record)?;
+        let cfg = &self.r.app.model().config;
+        let type_id = cfg
+            .objects
+            .iter()
+            .find(|o| o.id.to_string() == reg)
+            .and_then(|o| o.type_id("RecordKey"))
+            .map(|t| t.to_string())
+            .ok_or_else(|| format!("no type of the record key of the register {reg}"))?;
+        let forms = self
+            .forms
+            .as_mut()
+            .ok_or("the session of the client did not start")?;
+        let id = forms.form_of_type(&type_id, 23)?;
+        forms.set_next_form_params(vec![key]);
+        let w = self.open_target(onec_client::FormTarget::Form(id), &[])?;
+        if let Some(new) = w.live
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_owner(new, FormOwner::Form(k));
+        }
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(())
+    }
+
     fn copy_record_form(
         &mut self,
         k: usize,
@@ -1643,7 +1720,18 @@ impl<'a> Side<'a> {
         };
         let reference = match field("Ref") {
             Some(onec_client::Value::Ref(r)) if !r.is_empty() => r,
-            _ => return Err("the copy of a new object is not implemented in the replica".into()),
+            _ => {
+                self.opened.insert(
+                    0,
+                    question_window(
+                        "Для копирования необходимо выполнить запись данных",
+                        ERROR_CAPTION,
+                        &["Записать и скопировать".to_string(), "Отмена".to_string()],
+                    ),
+                );
+                self.platform = Some((k, Platform::CopyNew));
+                return Ok(());
+            }
         };
         let mut params = vec![(
             "ЗначениеКопирования".to_string(),
@@ -1786,6 +1874,10 @@ impl<'a> Side<'a> {
             Platform::Mark(new) => forms.set_deletion_mark(k, new),
             Platform::Delete => Err(
                 "the deletion of an object at once («Удалить», «Да») is not implemented in the replica".into(),
+            ),
+            Platform::CopyNew => Err(
+                "the write and the copy of a new object («Записать и скопировать») is not implemented in the replica"
+                    .into(),
             ),
             Platform::ListMark {
                 table,
@@ -2127,12 +2219,18 @@ impl<'a> Side<'a> {
             return Ok(());
         }
         if command.is_none()
+            && let Some(record) = forms.history_record(k, item, self.record_forms.get(&k))
+        {
+            return self.record_history(k, &record);
+        }
+        if command.is_none()
             && let Some(t) = forms.platform_form_target(k, item)?
         {
             if !t.raw.is_empty() {
                 forms.set_next_form_params(t.raw);
             }
             let find = t.target == "sysForm:UniversalListFindExtForm";
+            let output = t.target == "sysForm:UniversalListOutput";
             let mut w = self.open_target(onec_client::FormTarget::Form(t.target), &t.params)?;
             if t.modal {
                 w.modal = true;
@@ -2142,6 +2240,12 @@ impl<'a> Side<'a> {
                 && let Some(forms) = self.forms.as_mut()
             {
                 forms.fill_find_form(k, new)?;
+            }
+            if output
+                && let Some(new) = w.live
+                && let Some(forms) = self.forms.as_mut()
+            {
+                forms.fill_output_form(k, new)?;
             }
             if let Some(new) = w.live
                 && let Some(forms) = self.forms.as_mut()
@@ -2169,15 +2273,49 @@ impl<'a> Side<'a> {
             }
             return Ok(());
         }
-        if command.is_none()
+        if command
+            .as_deref()
+            .is_none_or(|c| c.contains(".Command.") && !c.starts_with("Form."))
             && let Some(id) = forms.object_command_of(k, item)
         {
             let before = forms.view(k).map_or(0, |v| v.clients.len());
             forms.set_answers(std::mem::take(&mut self.answers));
             let r = forms.object_command(k, item, &id);
             forms.set_answers(Vec::new());
+            let raised = match (
+                &r,
+                forms.view(k).as_ref().and_then(|v| v.clients.get(before..)),
+            ) {
+                (Err(_), Some(runs)) => runs.iter().rev().find_map(|c| match &c.outcome {
+                    onec_client::ClientOutcome::Failed {
+                        text,
+                        module,
+                        line,
+                        cause,
+                    } => {
+                        let placed = text
+                            .split_once(": ")
+                            .filter(|(code, _)| {
+                                !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit())
+                            })
+                            .map_or(text.as_str(), |(_, rest)| rest);
+                        server_placed(placed)
+                            .then(|| (placed.to_string(), module.clone(), *line, cause.clone()))
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            };
             self.adopt_windows()?;
             self.show_asked(k, before);
+            if let Some((text, module, line, cause)) = raised {
+                self.log_client_error(&text, &module, line);
+                let w = self.error_window(&raised_text(&text, &module, line), cause.as_deref());
+                let mut w = self.error_displayed(w)?;
+                w.blocks_all = true;
+                self.opened.insert(0, w);
+                return Ok(());
+            }
             return r;
         }
         if command.is_none()
@@ -2280,6 +2418,27 @@ impl<'a> Side<'a> {
             };
         }
         match command.strip_prefix("Form.StandardCommand.") {
+            Some("ChangeHistory") => {
+                if let Some(record) = self.record_forms.get(&k).cloned() {
+                    return self.record_history(k, &record);
+                }
+                let Some(t) = forms.history_target(k, true)? else {
+                    return Err(format!(
+                        "the command {command} of a form without a reference is not implemented in the replica"
+                    ));
+                };
+                let w = self.open_target(onec_client::FormTarget::Form(t.target), &t.params)?;
+                if let Some(new) = w.live
+                    && let Some(forms) = self.forms.as_mut()
+                {
+                    forms.set_owner(new, FormOwner::Form(k));
+                }
+                self.opened.insert(0, w);
+                if let Some(e) = self.pending_error.take() {
+                    self.opened.insert(0, e);
+                }
+                Ok(())
+            }
             Some("Write") => {
                 let document = observe::writable(&self.r.app.model().config, &name)?;
                 let before = forms.view(k).map_or(0, |v| v.clients.len());
@@ -2374,6 +2533,13 @@ impl<'a> Side<'a> {
                 Ok(())
             }
             Some("Reread") => {
+                if forms.view(k).is_some_and(|v| {
+                    v.title
+                        .as_deref()
+                        .is_some_and(|t| t.trim_end_matches(" *").ends_with("(создание)"))
+                }) {
+                    return Err(format!("the item {item} is not available"));
+                }
                 if !forms.view(k).is_some_and(|v| v.modified) {
                     return forms.reread(k);
                 }
@@ -2665,8 +2831,10 @@ impl<'a> Side<'a> {
                     forms.set_answers(std::mem::take(&mut self.answers));
                     let r = forms.command_link(&url);
                     forms.set_answers(Vec::new());
+                    let cmd_events = forms.take_command_events();
                     self.section_menu_open = false;
                     self.adopt_windows()?;
+                    self.show_asked_events(None, &cmd_events);
                     r
                 } else {
                     Err(e)
@@ -3858,4 +4026,11 @@ fn through_ref_cells(
             }
         }
     }
+}
+
+fn interface_85(cfg: &md_model::Configuration) -> bool {
+    cfg.props.iter().any(|p| {
+        p.name == "InterfaceCompatibilityMode"
+            && matches!(&p.value, md_model::Value::Text(t) if t.starts_with("Version8_5"))
+    })
 }

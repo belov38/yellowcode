@@ -107,6 +107,7 @@ pub struct SessionState {
     pub(crate) temp: crate::temp_storage::TempStorage,
     pub(crate) presence: Option<crate::exclusive::SessionPresence>,
     pub(crate) edit_locks: Option<crate::object_locks::SessionLocks>,
+    pub(crate) addins: Vec<(String, crate::addin::AddIn)>,
 }
 
 impl std::fmt::Debug for SessionState {
@@ -134,6 +135,7 @@ impl SessionState {
             temp: crate::temp_storage::TempStorage::default(),
             presence: None,
             edit_locks: None,
+            addins: Vec::new(),
         }
     }
 

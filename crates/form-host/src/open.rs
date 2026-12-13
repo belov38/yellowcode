@@ -12,7 +12,7 @@ use md_model::{MdKind, SubKind};
 use platform_catalog::messages::Lang;
 
 use crate::data;
-use crate::form::ServerFormObject;
+use crate::form::{FormParts, ServerFormObject};
 use crate::items;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +36,16 @@ impl std::error::Error for OpenError {}
 
 pub struct FormSpec {
     pub name: String,
+    config_form: bool,
+    command_actions: Vec<(String, String)>,
+    pub(crate) described_appearance: bool,
+    pub(crate) item_extras: std::collections::HashMap<String, crate::described::Extras>,
     pub module_name: String,
     pub desc: FormDesc,
     pub parameters: Vec<String>,
     parameter_types: Vec<(String, TypeDesc)>,
     key_parameters: Vec<String>,
-    list_queries: Vec<(String, String, bool)>,
+    list_queries: Vec<ListSpec>,
     additional_columns: Vec<(String, String, Vec<String>)>,
     planner_settings: Vec<(String, String)>,
     module: Option<Arc<CompiledModule>>,
@@ -49,6 +53,7 @@ pub struct FormSpec {
     constants: Vec<(String, Vec<String>)>,
     record_checks: Vec<(String, String)>,
     record_fills: Vec<(String, String)>,
+    data_settings: Option<Vec<String>>,
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
@@ -80,7 +85,34 @@ fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
     out
 }
 
-fn list_queries(text: &str) -> Vec<(String, String, bool)> {
+pub(crate) struct ListSpec {
+    pub(crate) name: String,
+    pub(crate) text: String,
+    pub(crate) manual: bool,
+    pub(crate) user_ids: crate::items::ListUserIds,
+}
+
+fn command_actions(text: &str) -> Vec<(String, String)> {
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return Vec::new();
+    };
+    doc.descendants()
+        .filter(|n| {
+            n.tag_name().name() == "Command"
+                && n.parent()
+                    .is_some_and(|p| p.tag_name().name() == "Commands")
+        })
+        .filter_map(|c| {
+            let action = c
+                .children()
+                .find(|x| x.tag_name().name() == "Action")
+                .and_then(|x| x.text())?;
+            Some((c.attribute("name")?.to_string(), action.to_string()))
+        })
+        .collect()
+}
+
+fn list_queries(text: &str) -> Vec<ListSpec> {
     let Ok(doc) = roxmltree::Document::parse(text) else {
         return Vec::new();
     };
@@ -106,11 +138,36 @@ fn list_queries(text: &str) -> Vec<(String, String, bool)> {
         }) {
             continue;
         }
-        out.push((
-            a.attribute("name").unwrap_or("").to_string(),
-            child("QueryText"),
-            child("ManualQuery") == "true",
-        ));
+        let list = s.children().find(|c| c.tag_name().name() == "ListSettings");
+        let part_id = |part: &str| {
+            list.and_then(|l| l.children().find(|c| c.tag_name().name() == part))
+                .and_then(|p| {
+                    p.children()
+                        .find(|c| c.tag_name().name() == "userSettingID")
+                })
+                .and_then(|c| c.text())
+                .unwrap_or("")
+                .to_string()
+        };
+        let items_id = list
+            .and_then(|l| {
+                l.children()
+                    .find(|c| c.tag_name().name() == "itemsUserSettingID")
+            })
+            .and_then(|c| c.text())
+            .unwrap_or("")
+            .to_string();
+        out.push(ListSpec {
+            name: a.attribute("name").unwrap_or("").to_string(),
+            text: child("QueryText"),
+            manual: child("ManualQuery") == "true",
+            user_ids: crate::items::ListUserIds {
+                filter: part_id("filter"),
+                order: part_id("order"),
+                appearance: part_id("conditionalAppearance"),
+                items: items_id,
+            },
+        });
     }
     out
 }
@@ -285,6 +342,7 @@ impl FormSpec {
             &text,
             cached_desc.as_deref(),
             summary,
+            true,
         )
     }
 
@@ -293,7 +351,7 @@ impl FormSpec {
         name: &str,
         text: &str,
     ) -> Result<FormSpec, OpenError> {
-        Self::build(app, name, format!("{name}.Форма"), text, None, None)
+        Self::build(app, name, format!("{name}.Форма"), text, None, None, false)
     }
 
     fn build(
@@ -303,6 +361,7 @@ impl FormSpec {
         text: &str,
         cached_desc: Option<&FormDesc>,
         summary: Option<&md_model::forms::Form>,
+        config_form: bool,
     ) -> Result<FormSpec, OpenError> {
         let desc = match cached_desc {
             Some(d) => d.clone(),
@@ -358,6 +417,10 @@ impl FormSpec {
         let record_fills = record_fills(cfg, &desc);
         Ok(FormSpec {
             name: name.to_string(),
+            config_form,
+            command_actions: command_actions(text),
+            described_appearance: crate::proto::appearance::described(text),
+            item_extras: crate::described::of_text(text),
             module_name,
             desc,
             parameters,
@@ -371,7 +434,12 @@ impl FormSpec {
             constants,
             record_checks,
             record_fills,
+            data_settings: crate::data_settings::fields_of(text),
         })
+    }
+
+    pub(crate) fn data_settings(&self) -> Option<&[String]> {
+        self.data_settings.as_deref()
     }
 
     pub fn module(&self) -> Option<&Arc<CompiledModule>> {
@@ -446,7 +514,7 @@ fn initial(
     columns: &[(String, Value)],
     main_table: Option<&str>,
     key: Option<&Value>,
-    query: Option<&(String, String, bool)>,
+    query: Option<&ListSpec>,
     fill: Option<&Seed>,
     record_fills: &[(String, String)],
 ) -> Result<Value, Exception> {
@@ -618,8 +686,9 @@ fn initial(
         },
         K::DynamicList => Value::Object(items::dynamic_list(
             main_table,
-            query.map_or("", |q| q.1.as_str()),
-            query.is_some_and(|q| q.2),
+            query.map_or("", |q| q.text.as_str()),
+            query.is_some_and(|q| q.manual),
+            query.map(|q| q.user_ids.clone()).unwrap_or_default(),
         )),
         K::None | K::Composite => Value::Undefined,
     })
@@ -827,7 +896,7 @@ pub fn open_on_server(
         } else if a.ty.types.len() == 1 && a.ty.types[0].ends_with(":Planner") {
             planner(ex, spec.planner_settings.iter().find(|(n, _)| *n == a.name))?
         } else {
-            let q = spec.list_queries.iter().find(|q| q.0 == a.name);
+            let q = spec.list_queries.iter().find(|q| q.name == a.name);
             let fill = if a.main { fill_data(params) } else { None };
             initial(
                 ex,
@@ -968,11 +1037,46 @@ pub fn open_on_server(
             .iter()
             .any(|a| a.name == name && a.ty.kind() == form_model::TypeKind::DynamicList)
     };
-    let items = Value::Object(items::all_items(
+    let all = items::all_items(
         &spec.desc.items,
         spec.desc.auto_command_bar.as_ref(),
         &lists,
-    ));
+        &spec.item_extras,
+    );
+    let command_bar = spec
+        .desc
+        .auto_command_bar
+        .as_ref()
+        .and_then(|b| all.by_name(&b.name))
+        .map(|b| Value::Object(b as bsl_vm::ObjRef));
+    let top_names: Vec<&str> = spec.desc.items.iter().map(|i| i.name.as_str()).collect();
+    let children = Value::Object(all.top(&top_names));
+    let all_items = all.clone();
+    let items = Value::Object(all);
+    let described: Vec<(String, String, String, bool)> = spec
+        .desc
+        .commands
+        .iter()
+        .map(|c| {
+            let action = spec
+                .command_actions
+                .iter()
+                .find(|(n, _)| *n == c.name)
+                .map(|(_, a)| a.clone())
+                .unwrap_or_default();
+            (
+                c.name.clone(),
+                c.title
+                    .as_ref()
+                    .and_then(|t| t.any())
+                    .unwrap_or("")
+                    .to_string(),
+                action,
+                c.modifies_saved_data,
+            )
+        })
+        .collect();
+    let commands = Value::Object(crate::commands::form_commands(ex, &described)?);
     let title = spec.desc.title.as_ref().and_then(|t| t.any()).unwrap_or("");
     let uuid = match &params.uuid {
         Some(u) => ex.construct_by_name(
@@ -981,7 +1085,37 @@ pub fn open_on_server(
         )?,
         None => ex.construct_by_name("УникальныйИдентификатор", &mut [])?,
     };
-    let form = ServerFormObject::new(attrs, items, parameters, title, uuid);
+    let form_name = spec.config_form.then_some(spec.name.as_str());
+    let form = ServerFormObject::new(
+        attrs,
+        items,
+        parameters,
+        title,
+        uuid,
+        FormParts {
+            name: form_name,
+            command_bar,
+            children,
+            commands,
+            purpose: params
+                .params
+                .iter()
+                .find(|(n, _)| {
+                    crate::names::same(n, "КлючНазначенияИспользования")
+                        || crate::names::same(n, "PurposeUseKey")
+                })
+                .and_then(|(_, v)| match v {
+                    Value::String(s) => Some(s.to_string_lossy()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            described_appearance: spec.described_appearance,
+        },
+    );
+    {
+        let o: Rc<dyn bsl_vm::HostObject> = form.clone();
+        all_items.set_form(Rc::downgrade(&o));
+    }
     if let Some(m) = main {
         form.set_write_spec(
             &m.name,
@@ -1000,6 +1134,14 @@ pub fn open_on_server(
                 }
                 _ => None,
             })
+            .collect(),
+    );
+    form.set_only_dates(
+        spec.desc
+            .attributes
+            .iter()
+            .filter(|a| a.ty.date.is_some() && a.ty.types.len() == 1)
+            .map(|a| a.name.clone())
             .collect(),
     );
     form.set_string_columns(
@@ -1037,6 +1179,11 @@ pub fn open_on_server(
             .collect(),
     );
     let Some(module) = &spec.module else {
+        let existing = params
+            .key
+            .as_ref()
+            .is_some_and(|k| !matches!(k, Value::Undefined));
+        load_data_settings(ex, spec, &form, None, existing)?;
         return Ok(OpenOutcome::Opened(ServerForm {
             form,
             instance: None,
@@ -1053,6 +1200,7 @@ pub fn open_on_server(
         .key
         .as_ref()
         .is_some_and(|k| !matches!(k, Value::Undefined));
+    load_data_settings(ex, spec, &form, Some(&inst), existing)?;
     if existing && let Some(h) = spec.handler("OnReadAtServer") {
         let current = match &main_object {
             Some(v) => data::from_form(ex, v)?.unwrap_or_default(),
@@ -1064,6 +1212,35 @@ pub fn open_on_server(
         form,
         instance: Some(inst),
     }))
+}
+
+fn load_data_settings(
+    ex: &mut Execution,
+    spec: &FormSpec,
+    form: &crate::form::ServerFormObject,
+    inst: Option<&ModuleInstanceRef>,
+    existing: bool,
+) -> Result<(), Exception> {
+    let Some(fields) = spec.data_settings() else {
+        return Ok(());
+    };
+    let Some(settings) = crate::data_settings::stored(ex, &spec.name)? else {
+        return Ok(());
+    };
+    if existing && spec.handler("OnReadAtServer").is_some() {
+        return Err(ex.error(bsl_vm::HostError::not_implemented(
+            "СохранениеДанныхВНастройках",
+            "загрузка данных из настроек в форме объекта с ПриЧтенииНаСервере",
+        )));
+    }
+    if let (Some(inst), Some(h)) = (inst, spec.handler("BeforeLoadDataFromSettingsAtServer")) {
+        call_handler(ex, inst, h, vec![settings.clone()])?;
+    }
+    crate::data_settings::restore(ex, form, fields, &settings)?;
+    if let (Some(inst), Some(h)) = (inst, spec.handler("OnLoadDataFromSettingsAtServer")) {
+        call_handler(ex, inst, h, vec![settings])?;
+    }
+    Ok(())
 }
 
 pub enum WriteOutcome {
@@ -1112,6 +1289,10 @@ impl ServerForm {
         ev: &WriteEvents,
     ) -> Result<WriteOutcome, Exception> {
         write_form(ex, &self.form, self.instance.clone(), main, mode, ev)
+    }
+
+    pub(crate) fn instance(&self) -> Option<ModuleInstanceRef> {
+        self.instance.clone()
     }
 
     pub fn call(

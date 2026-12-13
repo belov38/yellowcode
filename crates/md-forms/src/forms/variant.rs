@@ -107,6 +107,25 @@ pub(crate) const V4_59: Layout = Layout {
     command: &[],
 };
 
+pub(crate) const V3_38: Layout = Layout {
+    serialization: s(3, 38),
+    strict: true,
+    items: &[
+        (G, "19", 26),
+        (F, "32", 53),
+        (D, "8", 27),
+        (B, "25", 44),
+        (T, "48", 84),
+        (N, "19", 25),
+        (N, "8", 25),
+        (N, "3", 21),
+        (Some("Addition"), "3", 21),
+    ],
+    table_bag: &["48"],
+    tails: &[12],
+    command: &["7"],
+};
+
 pub(crate) const V3_48: Layout = Layout {
     serialization: s(3, 48),
     strict: true,
@@ -260,12 +279,12 @@ pub(crate) const V3_42: Layout = Layout {
     command: &["7", "8"],
 };
 
-const LAYOUTS: [&Layout; 9] = [
-    &V4_59, &V2_35, &V2_37, &V3_42, &V3_48, &V3_49, &V4_49, &V4_50, &V4_55,
+const LAYOUTS: [&Layout; 10] = [
+    &V4_59, &V2_35, &V3_38, &V2_37, &V3_42, &V3_48, &V3_49, &V4_49, &V4_50, &V4_55,
 ];
 
-const STRICT: [&Layout; 8] = [
-    &V2_35, &V2_37, &V3_42, &V3_48, &V3_49, &V4_49, &V4_50, &V4_55,
+const STRICT: [&Layout; 9] = [
+    &V2_35, &V2_37, &V3_38, &V3_42, &V3_48, &V3_49, &V4_49, &V4_50, &V4_55,
 ];
 
 const STRICT_EXTRA: [(Option<&str>, &str, usize); 2] = [(Some("Addition"), "5", 24), (B, "30", 51)];

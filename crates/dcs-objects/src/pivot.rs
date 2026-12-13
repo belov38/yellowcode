@@ -4,8 +4,9 @@ use crate::compose::{
 };
 use crate::field::{Kind, path_of};
 use crate::table::{
-    Axis, Key, Look, add, columns_id, format_of, fraction_digits, group_path, key_of, number_text,
-    sorted, title_of, used_items, width_format, width_of,
+    Axis, Key, KeyIndex, Look, add, columns_id, format_of, fraction_digits, group_path,
+    number_text, read_sel, result_column_indices, sorted, title_of, used_items, width_format,
+    width_of,
 };
 use bsl_vm::{CallResult, Execution, Value};
 use sheet_doc::model::{Cell, ColumnSet, Format, Merge, Row, Sheet};
@@ -289,13 +290,48 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallRes
             .unwrap_or_default();
         scales.push(fraction_digits(ex, &result, &path)?);
     }
+    let col_idx = result_column_indices(ex, &result)?;
     let axes: Vec<&Axis> = t
         .rows
         .iter()
         .map(|l| &l.axis)
         .chain(std::iter::once(&t.col))
         .collect();
-    let mut keys: Vec<Vec<Key>> = vec![Vec::new(); axes.len()];
+    let axis_indices: Vec<(Option<Value>, Option<Value>)> = axes
+        .iter()
+        .map(|a| {
+            (
+                col_idx.get(&fold(&a.path)).cloned(),
+                a.presentation
+                    .as_deref()
+                    .and_then(|p| col_idx.get(&fold(p)).cloned()),
+            )
+        })
+        .collect();
+    let res_cols: Vec<(String, Option<Value>)> = t
+        .res
+        .iter()
+        .map(|(i, _, _)| {
+            let path = plan
+                .resources
+                .get(*i)
+                .map(|r| r.path.clone())
+                .unwrap_or_default();
+            let idx = col_idx.get(&fold(&path)).cloned();
+            (path, idx)
+        })
+        .collect();
+    let dim_cols: Vec<(&str, Option<Value>)> = t
+        .dims
+        .iter()
+        .map(|d| (d.as_str(), col_idx.get(&fold(d)).cloned()))
+        .collect();
+    let period_cols: Vec<(&str, Option<Value>)> = t
+        .periods
+        .iter()
+        .map(|p| (p.as_str(), col_idx.get(&fold(p)).cloned()))
+        .collect();
+    let mut key_indexes: Vec<KeyIndex> = (0..axes.len()).map(|_| KeyIndex::default()).collect();
     let mut recs = Vec::new();
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
     while matches!(
@@ -303,31 +339,28 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallRes
         Value::Bool(true)
     ) {
         let mut ks = Vec::with_capacity(axes.len());
-        for (axis, list) in axes.iter().zip(keys.iter_mut()) {
-            let value = ex.get_member(&sel, &axis.path)?;
+        for ((axis, (v_idx, p_idx)), list) in
+            axes.iter().zip(&axis_indices).zip(key_indexes.iter_mut())
+        {
+            let value = read_sel(ex, &sel, v_idx.as_ref(), &axis.path)?;
             let shown = match &axis.presentation {
-                Some(p) => ex.get_member(&sel, p)?,
+                Some(p) => read_sel(ex, &sel, p_idx.as_ref(), p)?,
                 None => value.clone(),
             };
             let text = ex.present(&shown)?.to_string_lossy();
-            ks.push(key_of(list, value, text));
+            ks.push(list.insert(value, text));
         }
-        let mut vals = Vec::new();
-        for (i, _, _) in &t.res {
-            let path = plan
-                .resources
-                .get(*i)
-                .map(|r| r.path.clone())
-                .unwrap_or_default();
-            vals.push(ex.get_member(&sel, &path)?);
+        let mut vals = Vec::with_capacity(res_cols.len());
+        for (path, idx) in &res_cols {
+            vals.push(read_sel(ex, &sel, idx.as_ref(), path)?);
         }
-        let mut dims = Vec::new();
-        for d in &t.dims {
-            dims.push(ex.get_member(&sel, d)?);
+        let mut dims = Vec::with_capacity(dim_cols.len());
+        for (d, idx) in &dim_cols {
+            dims.push(read_sel(ex, &sel, idx.as_ref(), d)?);
         }
-        let mut periods = Vec::new();
-        for p in &t.periods {
-            periods.push(ex.get_member(&sel, p)?);
+        let mut periods = Vec::with_capacity(period_cols.len());
+        for (p, idx) in &period_cols {
+            periods.push(read_sel(ex, &sel, idx.as_ref(), p)?);
         }
         recs.push(Rec {
             keys: ks,
@@ -336,6 +369,7 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallRes
             periods,
         });
     }
+    let keys: Vec<Vec<Key>> = key_indexes.into_iter().map(KeyIndex::into_keys).collect();
     let mut order = Vec::new();
     for (axis, list) in axes.iter().zip(&keys) {
         order.push(sorted(ex, list, axis)?);
@@ -492,16 +526,16 @@ pub(crate) fn write(
     crate::output::params_block(ex, &mut sheet, param)?;
     let table_id = columns_id(ex)?;
     let width = 1 + ncols * nres;
-    let mut texts: Vec<Vec<(String, bool)>> = vec![Vec::new(); width];
+    let mut texts: Vec<Vec<(String, bool, bool)>> = vec![Vec::new(); width];
     let put = |row: &mut Row,
-               texts: &mut Vec<Vec<(String, bool)>>,
+               texts: &mut Vec<Vec<(String, bool, bool)>>,
                col: usize,
                text: &str,
                fmt: &Rc<Format>,
                id: Option<u32>,
                wrapped: bool| {
         if let Some(list) = texts.get_mut(col) {
-            list.push((text.to_string(), wrapped));
+            list.push((text.to_string(), wrapped, crate::table::big_font(fmt)));
         }
         row.cells.insert(
             u32::try_from(col).unwrap_or(u32::MAX),
@@ -579,7 +613,7 @@ pub(crate) fn write(
     let mut came_all: Vec<usize> = Vec::new();
     let cells = |ex: &mut Execution,
                  row: &mut Row,
-                 texts: &mut Vec<Vec<(String, bool)>>,
+                 texts: &mut Vec<Vec<(String, bool, bool)>>,
                  set: &[usize],
                  total: Option<&[usize]>|
      -> CallResult<Vec<usize>> {

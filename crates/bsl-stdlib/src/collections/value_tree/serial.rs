@@ -266,6 +266,17 @@ impl ValueTree {
         state.update_bytes(&record);
         Ok(true)
     }
+    pub(crate) fn serial_materialize(
+        &self,
+        ex: &mut Execution,
+        id: usize,
+    ) -> Result<(), Exception> {
+        let node = self.state.node(id).ok_or_else(|| ex.error(changed()))?;
+        node.materialized.set(true);
+        self.state.update_bytes(&node);
+        Ok(())
+    }
+
     pub(crate) fn serial_restore_cell(
         &self,
         ex: &mut Execution,

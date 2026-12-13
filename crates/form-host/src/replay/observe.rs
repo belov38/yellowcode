@@ -56,6 +56,10 @@ fn form_name_of(cfg: &Configuration, id: brace::Guid) -> Option<String> {
 }
 
 pub(super) fn home_forms(cfg: &Configuration) -> Vec<String> {
+    home_form_ids(cfg).into_iter().map(|(n, _)| n).collect()
+}
+
+pub(super) fn home_form_ids(cfg: &Configuration) -> Vec<(String, String)> {
     let Some(part) = cfg.parts.home_page.as_ref() else {
         return Vec::new();
     };
@@ -75,11 +79,11 @@ pub(super) fn home_forms(cfg: &Configuration) -> Vec<String> {
         i += 1;
         for it in list.iter().skip(i).take(n) {
             let uuid = it.at(1).and_then(|x| x.at(1)).and_then(|x| x.text());
-            if let Some(name) = uuid
+            if let Some((g, name)) = uuid
                 .and_then(brace::Guid::parse)
-                .and_then(|g| form_name_of(cfg, g))
+                .and_then(|g| form_name_of(cfg, g).map(|n| (g, n)))
             {
-                out.push(name);
+                out.push((name, g.to_string()));
             }
         }
         i += n;
@@ -183,6 +187,12 @@ fn listed(it: &FormItem, items: &[FormItem]) -> bool {
         return true;
     }
     let parent = it.parent.and_then(|p| items.iter().find(|x| x.id == p));
+    if matches!(it.tag.as_str(), "contextMenu" | "autoCommandBar")
+        && parent.is_some_and(|p| p.tag == "table" && p.created)
+        && !items.iter().any(|c| c.parent == Some(it.id))
+    {
+        return false;
+    }
     parent.is_some_and(|p| p.tag == "table")
         || (matches!(it.tag.as_str(), "button" | "group") && in_search_control(it, items))
 }
@@ -545,7 +555,7 @@ fn in_search_control(it: &FormItem, items: &[FormItem]) -> bool {
         if p.tag == "searchControlRef" || free_search_control_table(p, items).is_some() {
             return true;
         }
-        if p.tag != "group" || !p.predefined {
+        if p.tag != "group" || !(p.predefined || p.created) {
             return false;
         }
         cur = p.parent;
@@ -1235,7 +1245,14 @@ fn field_text(
         None if let Some(t) = formatted_value_text(view, path) => json!(t),
         None if sheet_attribute(view, path) => json!("ТабличныйДокумент"),
         None if let Some(t) = type_description_text(p, view, path) => json!(t),
+        None if let Some(t) = onec_client::user_setting_value(view, path)
+            .filter(|v| matches!(v, Value::Ref(r) if !r.is_empty()))
+            .and_then(|v| value_text(p, &v)) =>
+        {
+            json!(t)
+        }
         None if let Some(t) = user_setting_text(view, path) => json!(t),
+        None if let Some(t) = period_text(view, path) => json!(t),
         None => match platform_value_text(view, path) {
             Some(t) => json!(t),
             None => json!(format!("<not known: {path}>")),
@@ -1602,6 +1619,32 @@ fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
     }
 }
 
+fn period_text(view: &FormView, path: &str) -> Option<String> {
+    let (name, part) = match path.split_once('.') {
+        Some((n, p)) => (n, Some(p)),
+        None => (path, None),
+    };
+    let a = view.attributes.iter().find(|a| {
+        a.attribute
+            .field
+            .name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    })?;
+    let AttrValue::Period(p) = &a.value else {
+        return None;
+    };
+    let empty = |d: &Option<String>| d.as_deref().is_none_or(|d| d == "0001-01-01T00:00:00");
+    if p.variant != "Custom" || !empty(&p.start) || !empty(&p.end) {
+        return None;
+    }
+    match part.map(str::to_ascii_uppercase).as_deref() {
+        None => Some(String::new()),
+        Some("STARTDATE" | "ENDDATE") => Some("01.01.0001 0:00:00".to_string()),
+        Some(_) => None,
+    }
+}
+
 fn platform_value_text(view: &FormView, path: &str) -> Option<String> {
     let a = view
         .attributes
@@ -1845,6 +1888,13 @@ pub(crate) fn hidden_for_input(app: &Application, view: &FormView) -> Vec<i64> {
 }
 
 fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
+    if !table.visible {
+        let text = crate::proto::platform_text(
+            "testbase:IDS_TESTBASE_ERROR_DESCR_IMCOMPATIBLE_CONTROL_TYPE",
+        )
+        .unwrap_or_default();
+        return json!(format!("error: {text}"));
+    }
     if let Some(row) = list_row_of(cx, table, below) {
         return row;
     }
@@ -2200,6 +2250,10 @@ fn enabled(cx: &Cx<'_>, it: &FormItem, d: Option<&Item>) -> bool {
         }
         Some(d) if matches!(d.kind, ItemKind::CommandBar) => it.enabled && shows_button(cx, it),
         None if generated_group(cx, it) => it.enabled && created_group_has_element(cx, it),
+        None if platform_usual_group(cx, it) => {
+            it.enabled
+                && (it.separation.as_deref() == Some("None") || created_group_has_element(cx, it))
+        }
         _ => it.enabled,
     }
 }
@@ -2309,11 +2363,14 @@ fn shown_page(cx: &Cx<'_>, it: &FormItem) -> bool {
     let Some(group) = it.parent.and_then(|p| cx.items.iter().find(|x| x.id == p)) else {
         return true;
     };
-    let tabless = cx
-        .desc
-        .and_then(|d| d.find(&group.name))
-        .and_then(|g| g.props.pages_representation.as_deref())
-        == Some("None");
+    let tabless = match cx.desc {
+        Some(d) => {
+            d.find(&group.name)
+                .and_then(|g| g.props.pages_representation.as_deref())
+                == Some("None")
+        }
+        None => group.separation.as_deref() == Some("None"),
+    };
     if !tabless {
         return true;
     }
@@ -2409,14 +2466,21 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         let off_column = off_layout && in_table && it.tag == "field" && user_hidden_column(cx, it);
         let off = (off_layout && !off_column) || no_window;
         let folded = in_collapsed(cx, it) || emptied_group(cx, it) || empty_titled_group(cx, it);
+        let plain_platform_group =
+            platform_usual_group(cx, it) && it.separation.as_deref() == Some("None");
         let in_hidden = !in_table
+            && !plain_platform_group
             && (matches!(t, "field" | "decoration")
                 || it.kind.as_deref() == Some("UsualGroup")
                 || (t == "button" && matches!(kind, "Обычная кнопка" | "Гиперссылка")))
             && in_hidden_group(cx, it);
-        let veiled = (in_hidden && t != "group") || user_hidden_created(it);
+        let bar_veiled = platform_form(cx)
+            && it.kind.as_deref() == Some("CommandBar")
+            && in_hidden_group(cx, it);
+        let veiled = (in_hidden && t != "group") || bar_veiled || user_hidden_created(it);
         let hidden = ((!it.visible || folded)
             && !in_table
+            && !plain_platform_group
             && !matches!(
                 kind,
                 "Кнопка командной панели" | "Гиперссылка командной панели" | "Страница"
@@ -2535,16 +2599,24 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 let column_read_only = in_table
                     && user_hidden_column(cx, it)
                     && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
+                let in_hidden_table =
+                    in_table && table_of(cx, it).is_some_and(|(table, _)| !table.visible);
                 o.insert(
                     "readonly".into(),
                     json!(
-                        (off_layout && !off_column) || hidden || it.read_only || column_read_only
+                        (off_layout && !off_column)
+                            || hidden
+                            || it.read_only
+                            || column_read_only
+                            || in_hidden_table
                     ),
                 );
                 let formatted = !cx.client && it.kind.as_deref() == Some("FormattedDocumentField");
                 o.insert(
                     "text".into(),
-                    if let Some(t) = in_table.then(|| editor_text(cx, it)).flatten() {
+                    if in_hidden_table {
+                        json!("")
+                    } else if let Some(t) = in_table.then(|| editor_text(cx, it)).flatten() {
                         json!(t)
                     } else if let Some(t) =
                         in_table.then(|| list_check_text(cx, it, d_item)).flatten()
@@ -2618,8 +2690,6 @@ fn form_owner<'c>(cfg: &'c Configuration, name: &str) -> Option<&'c md_model::Md
 
 pub(super) const LIST_SETTINGS_NAME: &str = "ФормаНастроекДинамическихСписков";
 
-const LIST_SETTINGS_FORM: &str = include_str!("list_settings_form.json");
-
 pub(super) fn form(
     app: &Application,
     view: &FormView,
@@ -2628,9 +2698,6 @@ pub(super) fn form(
 ) -> J {
     let cfg = &app.model().config;
     let name = russian_name(view);
-    if name == LIST_SETTINGS_NAME {
-        return serde_json::from_str(LIST_SETTINGS_FORM).unwrap_or(J::Null);
-    }
     let generated = crate::proto::descr::generated_form_text(cfg, &name);
     let spec = FormSpec::of(app, &name).ok().or_else(|| {
         generated
@@ -2655,7 +2722,11 @@ pub(super) fn form(
     walk(&cx, &mut out, None, 0, false);
     let current = view.current.as_ref().and_then(|c| c.item.clone());
     let mut title = view.title.clone().unwrap_or_default();
+    if name == LIST_SETTINGS_NAME && title.is_empty() {
+        title = crate::proto::sysform_settings::client_title().to_string();
+    }
     if view.title_by_code
+        && !view.no_auto_title
         && let Some(spec) = spec.as_ref()
         && let Some(shown) = crate::proto::query::shown_code_title(cfg, spec, &name, &title)
     {
@@ -2808,6 +2879,16 @@ pub fn platform_form_compared(f: &J) -> Option<J> {
 
 pub(super) fn refs_of(view: &FormView) -> Vec<onec_client::Ref> {
     let mut out = row_refs(view);
+    for it in &view.item_states {
+        if let Some(Value::Ref(r)) = it
+            .data_path
+            .as_deref()
+            .and_then(|d| onec_client::user_setting_value(view, d))
+            && !r.is_empty()
+        {
+            out.push(r);
+        }
+    }
     for a in &view.attributes {
         match &a.value {
             AttrValue::Cell(onec_client::Cell::Value(Value::Ref(r))) => out.push(r.clone()),

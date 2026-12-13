@@ -272,7 +272,9 @@ impl Shared {
     }
     pub(crate) fn dcssch(&self) -> bool {
         match self {
-            Self::Legacy(v) => v.dcssch && v.compat != FormCompat::V8_3_12,
+            Self::Legacy(v) => {
+                v.dcssch && !matches!(v.compat, FormCompat::V8_3_12 | FormCompat::V8_3_11)
+            }
             Self::Managed(v) => v.dcssch(),
         }
     }
@@ -528,6 +530,7 @@ fn external_shared(w: &mut Walk, cx: &LoadCtx, o: &md_model::ExternalObject) {
 pub fn form_compat(compatibility_mode: u32, v85: bool) -> FormCompat {
     match (compatibility_mode, v85) {
         (80312, false) => FormCompat::V8_3_12,
+        (80311, false) => FormCompat::V8_3_11,
         (80501, false) => FormCompat::V8_5_1,
         _ => FormCompat::Base,
     }

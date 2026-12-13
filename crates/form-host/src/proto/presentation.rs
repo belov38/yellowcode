@@ -65,18 +65,39 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"LogFormElemen
         }
         match n.tag_name().name() {
             "button" => {
+                let look = command_uuid(n).and_then(|u| {
+                    let place = if n
+                        .ancestors()
+                        .any(|a| a.has_tag_name((NS_LF, "contextMenu")))
+                    {
+                        "menu"
+                    } else if n.ancestors().any(|a| {
+                        a.has_tag_name((NS_LF, "predefined"))
+                            && a.parent().is_some_and(|t| t.has_tag_name((NS_LF, "table")))
+                    }) {
+                        "tablebar"
+                    } else {
+                        "bar"
+                    };
+                    super::hippo::command_title_and_importance(u, place)
+                        .or_else(|| super::hippo::command_title_and_importance(u, "bar"))
+                });
                 let present = lay_title(name)
                     .or_else(|| lf_text(n, "title"))
+                    .or_else(|| look.and_then(|(t, _)| t).map(str::to_string))
                     .unwrap_or_else(|| name.to_string());
-                let unimportant = lay_item(name).is_some_and(|it| {
+                let laid_unimportant = lay_item(name).is_some_and(|it| {
                     it.descendants()
                         .find(|d| d.has_tag_name((NS_HL, "elem")))
                         .and_then(|e| e.attribute("important"))
                         == Some("false")
-                }) || n.ancestors().any(|a| {
-                    a.has_tag_name((NS_LF, "addition"))
-                        && a.attribute("kind") == Some("SearchControl")
                 });
+                let unimportant = laid_unimportant
+                    || n.ancestors().any(|a| {
+                        a.has_tag_name((NS_LF, "addition"))
+                            && a.attribute("kind") == Some("SearchControl")
+                    })
+                    || look.is_some_and(|(_, important)| !important);
                 item(
                     &mut out,
                     name,
@@ -84,7 +105,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"LogFormElemen
                     Some(if unimportant { "false" } else { "true" }),
                 );
             }
-            "group" if n.attribute("kind") == Some("Popup") && lf_text(n, "title").is_some() => {
+            "group" if submenu_of_command_groups(n) => {
                 item(&mut out, name, None, None);
             }
             "group" | "table" => item(&mut out, name, Some(name), None),
@@ -244,10 +265,25 @@ fn numbered(prefix: &str) -> Option<&str> {
 }
 
 fn qname_text<'a>(n: Node<'a, '_>) -> Option<&'a str> {
-    (n.tag_name().name() == "Type" && n.children().all(|c| c.is_text()))
+    (n.has_children() && n.children().all(|c| c.is_text()))
         .then(|| n.text())
         .flatten()
-        .filter(|t| t.contains(':'))
+        .filter(|t| {
+            t.split_once(':').is_some_and(|(p, local)| {
+                !p.is_empty()
+                    && !local.is_empty()
+                    && !t.contains(char::is_whitespace)
+                    && n.lookup_namespace_uri(Some(p)).is_some()
+            })
+        })
+}
+
+fn command_uuid<'a>(n: Node<'a, '_>) -> Option<&'a str> {
+    n.children()
+        .find(|c| c.has_tag_name((NS_LF, "command")))
+        .and_then(|c| c.text())
+        .and_then(|t| t.split_once(':'))
+        .map(|(_, u)| u)
 }
 
 fn rebound(n: Node, q: &str, scope: &[(String, String)]) -> String {

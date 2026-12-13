@@ -666,6 +666,9 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         return Ok(None);
     };
     if l.len() == 1 {
+        if fc.strict_source() {
+            return Ok(Some(py_str(l.first().ok_or(Raised)?).into_owned()));
+        }
         return Ok(Some("0".to_string()));
     }
     let k = py_str(l.first().ok_or(Raised)?);
@@ -684,6 +687,12 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         return Ok(None);
     }
     if let Some(full) = md_name(fc.cfg, &g) {
+        if fc.strict_source()
+            && full.split('.').count() == 2
+            && fc.cfg.without_standard_commands(full)
+        {
+            return Ok(Some(format!("{k}:{g}")));
+        }
         return md_command(fc, full, &k);
     }
     if k == "0" {
@@ -710,7 +719,32 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         return Err(Raised);
     }
     let nm = std_cmd(fc.tables(), &format!("T:{cat}|{g}"))?;
+    if fc.strict_source() && it.class == Some("Table") && table_lacks_338(it, &cat, &g, nm)? {
+        return Ok(Some(format!("{k}:{g}")));
+    }
     Ok(nm.map(|nm| format!("Form.Item.{}.StandardCommand.{nm}", name_fmt(it))))
+}
+
+fn table_lacks_338(it: &Item, cat: &str, g: &str, nm: Option<&str>) -> Py<bool> {
+    let set = py_seq(it.body.get(56).ok_or(Raised)?);
+    let n = py_int(&py_str(set.first().ok_or(Raised)?))?;
+    if py_slice(&set, 1, Some(n.saturating_add(1)))
+        .iter()
+        .any(|x| py_str(x) == g)
+    {
+        return Ok(true);
+    }
+    let flag = |i: usize| -> Py<String> { Ok(py_str(it.body.get(i).ok_or(Raised)?).into_owned()) };
+    let dynamic = cat == "DynamicList";
+    if super::std_commands::table_drops(g, dynamic, flag(TABLE_SELECTION_MODE)? == "0") {
+        return Ok(true);
+    }
+    let name = nm.or_else(|| super::std_commands::table_command(g));
+    let change_row_set = flag(TABLE_CHANGE_ROW_SET)? != "0";
+    let choice_mode = flag(TABLE_CHOICE_MODE)? == "1";
+    Ok(name.is_some_and(|name| {
+        super::std_commands::upgrade_338_drops(name, dynamic, change_row_set, choice_mode)
+    }))
 }
 
 pub(crate) fn c_command_name(
@@ -777,6 +811,13 @@ enum Excluded<'t> {
 pub(crate) struct TableBinding {
     pub(crate) dynamic: bool,
     pub(crate) single_row: bool,
+    pub(crate) upgraded_338: Option<Rows338>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rows338 {
+    pub(crate) change_row_set: bool,
+    pub(crate) choice_mode: bool,
 }
 
 fn excluded<'t>(
@@ -790,16 +831,25 @@ fn excluded<'t>(
     {
         return Ok(Excluded::Skip);
     }
-    if let Some(name) = std_cmd(tables, &format!("{cat}|{id}"))? {
-        return Ok(Excluded::Name(name));
-    }
-    let name = if cat.starts_with("T:") {
-        super::std_commands::table_command(id)
-    } else if let Some(tag) = cat.strip_prefix("F:") {
-        super::std_commands::field_command(tag, id)
-    } else {
-        super::std_commands::form_command(cat, id)
+    let name = match std_cmd(tables, &format!("{cat}|{id}"))? {
+        Some(name) => Some(name),
+        None if cat.starts_with("T:") => super::std_commands::table_command(id),
+        None => match cat.strip_prefix("F:") {
+            Some(tag) => super::std_commands::field_command(tag, id),
+            None => super::std_commands::form_command(cat, id),
+        },
     };
+    if let (Some(name), Some(b)) = (name, binding)
+        && let Some(rows) = b.upgraded_338
+        && super::std_commands::upgrade_338_drops(
+            name,
+            b.dynamic,
+            rows.change_row_set,
+            rows.choice_mode,
+        )
+    {
+        return Ok(Excluded::Skip);
+    }
     Ok(name.map_or(Excluded::Unknown, Excluded::Name))
 }
 
@@ -941,6 +991,8 @@ pub(crate) fn c_cmdset(
 }
 
 const TABLE_SELECTION_MODE: usize = 24;
+const TABLE_CHANGE_ROW_SET: usize = 17;
+const TABLE_CHOICE_MODE: usize = 22;
 
 fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit> {
     let tables = fc.tables();
@@ -1002,6 +1054,17 @@ fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit
                 let binding = TableBinding {
                     dynamic: cat == "DynamicList",
                     single_row: py_str(src.body()?.get(TABLE_SELECTION_MODE).ok_or(Raised)?) == "0",
+                    upgraded_338: if fc.strict_source() {
+                        Some(Rows338 {
+                            change_row_set: py_str(
+                                src.body()?.get(TABLE_CHANGE_ROW_SET).ok_or(Raised)?,
+                            ) != "0",
+                            choice_mode: py_str(src.body()?.get(TABLE_CHOICE_MODE).ok_or(Raised)?)
+                                == "1",
+                        })
+                    } else {
+                        None
+                    },
                 };
                 cmdset_el(tables, prop, v, &category, Some(binding))
             }

@@ -260,7 +260,6 @@ pub(crate) fn files_refused(ex: &Execution) -> HostError {
 const IMPOSSIBLE: &[&str] = &[
     "НачатьПодключениеРасширенияРаботыСФайлами",
     "ПодключитьРасширениеРаботыСФайлами",
-    "НачатьУстановкуРасширенияРаботыСФайлами",
     "УстановитьРасширениеРаботыСФайлами",
     "РабочийКаталогДанныхПользователя",
     "НачатьПолучениеРабочегоКаталогаДанныхПользователя",
@@ -286,7 +285,6 @@ const IMPOSSIBLE: &[&str] = &[
     "УстановитьВнешнююКомпоненту",
     "НачатьУстановкуВнешнейКомпоненты",
     "НачатьПодключениеРасширенияРаботыСКриптографией",
-    "НачатьУстановкуРасширенияРаботыСКриптографией",
     "ПолучитьCOMОбъект",
     "ОткрытьСправку",
     "ОткрытьСодержаниеСправки",
@@ -312,13 +310,23 @@ pub(crate) fn client_time_zone() -> String {
     zone_name(
         std::env::var("TZ").ok().as_deref(),
         jiff::tz::TimeZone::try_system().ok().as_ref(),
+        system_zone_file().as_deref(),
         jiff::Timestamp::now(),
     )
+}
+
+fn system_zone_file() -> Option<String> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let path = std::fs::canonicalize("/etc/localtime").ok()?;
+    path.to_str().map(str::to_string)
 }
 
 fn zone_name(
     tz: Option<&str>,
     system: Option<&jiff::tz::TimeZone>,
+    file: Option<&str>,
     now: jiff::Timestamp,
 ) -> String {
     let known = |name: &str| {
@@ -332,6 +340,13 @@ fn zone_name(
         return "UTC".to_string();
     };
     if let Some(name) = sys.iana_name().filter(|n| known(n)) {
+        return name.to_string();
+    }
+    if let Some(name) = file
+        .and_then(|f| f.split_once("/zoneinfo/"))
+        .map(|(_, n)| n)
+        .filter(|n| known(n))
+    {
         return name.to_string();
     }
     let secs = sys.to_offset(now).seconds();

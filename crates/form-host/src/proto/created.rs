@@ -4,7 +4,9 @@ use form_model::Item;
 use super::descr::{Descr, FieldKind};
 use super::query::QueryError;
 use super::xml::{end, escape, leaf, open};
-use crate::items::ItemsObject;
+use std::rc::Rc;
+
+use crate::items::{Created, ItemObject, ItemsObject};
 
 const CREATED_CLASS: &str = "fd61cb9e-92dc-4c31-950a-c5105c637e71";
 
@@ -16,7 +18,7 @@ fn id_in(items: &[Item], name: &str) -> Option<i32> {
         if i.name == name {
             return Some(i.id);
         }
-        if let Some(id) = id_in(&i.children, name) {
+        if let Some(id) = id_in(&i.children, name).or_else(|| id_in(&i.parts, name)) {
             return Some(id);
         }
     }
@@ -146,13 +148,29 @@ fn items_of(form: &crate::ServerForm) -> Option<&ItemsObject> {
         .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
 }
 
-fn created_id(base: Option<i32>, items: &[Item], k: usize) -> i32 {
-    match base {
-        Some(last) => last + 1 + CREATED_STEP * k as i32,
+fn created_id(
+    base: Option<i32>,
+    items: &[Item],
+    created: &[(Rc<ItemObject>, Created)],
+    k: usize,
+) -> i32 {
+    let start = match base {
+        Some(last) => last + 1,
         None => {
             let max_id = items.iter().map(|i| i.id).max().unwrap_or(0);
-            max_id.max(0) + CREATED_BASE + CREATED_STEP * k as i32
+            max_id.max(0) + CREATED_BASE
         }
+    };
+    start + created.iter().take(k).map(|(it, _)| step(it)).sum::<i32>()
+}
+
+fn step(it: &ItemObject) -> i32 {
+    if it.is_type("ГруппаФормы") || it.is_type("КнопкаФормы") {
+        2
+    } else if it.is_type("ДекорацияФормы") {
+        3
+    } else {
+        CREATED_STEP
     }
 }
 
@@ -164,12 +182,13 @@ pub(crate) fn created_id_of(
     base: Option<i32>,
 ) -> Option<i32> {
     let all = items_of(form)?;
-    all.created()
+    let created = all.created();
+    created
         .iter()
         .enumerate()
         .skip(from)
         .find(|(_, (it, _))| crate::names::same(it.name(), name))
-        .map(|(k, _)| created_id(base, items, k))
+        .map(|(k, _)| created_id(base, items, &created, k))
 }
 
 pub(crate) fn created_with_choice(
@@ -182,7 +201,8 @@ pub(crate) fn created_with_choice(
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    for (k, (it, _)) in all.created().iter().enumerate() {
+    let created = all.created();
+    for (k, (it, _)) in created.iter().enumerate() {
         let Some(params @ Value::Object(_)) = it.property("ПараметрыВыбора") else {
             continue;
         };
@@ -194,7 +214,7 @@ pub(crate) fn created_with_choice(
             _ => 0,
         };
         if n > 0 {
-            out.push(created_id(base, items, k));
+            out.push(created_id(base, items, &created, k));
         }
     }
     Ok(out)
@@ -210,6 +230,7 @@ pub(crate) fn created_layout(
     all.created()
         .into_iter()
         .skip(from)
+        .filter(|(it, _)| !it.is_type("ГруппаФормы") && !it.is_type("КнопкаФормы"))
         .map(|(it, c)| {
             let title = match it.property("Заголовок") {
                 Some(Value::String(t)) => Some(t.to_string_lossy()).filter(|t| !t.is_empty()),
@@ -248,14 +269,30 @@ pub(crate) fn created_since(
         })
     };
     let mut out = String::new();
+    let id_of = |name: &str| -> Option<i32> {
+        id_in(items, name).or_else(|| {
+            created
+                .iter()
+                .position(|(x, _)| x.name() == name)
+                .map(|k| created_id(base, items, &created, k))
+        })
+    };
     for (k, (it, c)) in created.iter().enumerate().skip(from) {
-        let id = created_id(base, items, k).to_string();
-        let pid = c
-            .parent
-            .as_deref()
-            .and_then(|p| id_in(items, p))
-            .unwrap_or(0)
-            .to_string();
+        let id = created_id(base, items, &created, k).to_string();
+        let pid = c.parent.as_deref().and_then(id_of).unwrap_or(0).to_string();
+        let aid = c.before.as_deref().and_then(id_of).unwrap_or(0).to_string();
+        if it.is_type("ГруппаФормы") {
+            created_group(ex, &mut out, it, &id, &pid, &aid)?;
+            continue;
+        }
+        if it.is_type("КнопкаФормы") {
+            created_button(form, &mut out, it, &id, &pid, &aid)?;
+            continue;
+        }
+        if it.is_type("ДекорацияФормы") {
+            created_decoration(&mut out, it, &id, &pid, &aid)?;
+            continue;
+        }
         open(
             &mut out,
             "lf:elemcs",
@@ -263,7 +300,7 @@ pub(crate) fn created_since(
                 ("type", "0"),
                 ("id", &id),
                 ("pid", &pid),
-                ("aid", "0"),
+                ("aid", &aid),
                 ("name", it.name()),
             ],
             false,
@@ -389,4 +426,600 @@ pub(crate) fn created_since(
         }
     }
     Ok(out)
+}
+
+const GROUP_CLASS: &str = "2883b55c-ecd7-431a-9da5-46fb5127d8ee";
+
+const BUTTON_CLASS: &str = "b7adf1e3-d997-4e79-b49c-e190276230ad";
+
+fn enum_name(v: &Value, ty: &str) -> Option<&'static str> {
+    match bsl_stdlib::api::system_enum_names(v) {
+        Some((t, n)) if t == ty => Some(n),
+        _ => None,
+    }
+}
+
+fn creation(out: &mut String, it: &ItemObject, class: &str, id: &str, pid: &str, aid: &str) {
+    open(
+        out,
+        "lf:elemcs",
+        &[
+            ("type", "0"),
+            ("id", id),
+            ("pid", pid),
+            ("aid", aid),
+            ("name", it.name()),
+        ],
+        false,
+    );
+    leaf(out, "lf:guid", &[], class);
+    end(out, "lf:elemcs");
+}
+
+fn part(out: &mut String, tag: &str, id: &str, attrs: &[(&str, &str)], inner: &str) {
+    open(out, "lf:elemcs", &[("type", "3"), ("id", id)], false);
+    open(out, tag, attrs, inner.is_empty());
+    if !inner.is_empty() {
+        out.push_str(inner);
+        end(out, tag);
+    }
+    end(out, "lf:elemcs");
+}
+
+fn library_pic(ex: &mut Execution, v: &Value, item: &str) -> Result<String, QueryError> {
+    let refuse =
+        || QueryError::Unobserved(format!("the picture of the item {item} the code added"));
+    let text = match ex
+        .call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())])
+        .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?
+    {
+        Value::String(s) => s.to_string_lossy(),
+        _ => return Err(refuse()),
+    };
+    let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let inner = flat
+        .split_once("{4,1,{")
+        .and_then(|(_, r)| r.split_once('}'))
+        .map(|(x, _)| x)
+        .ok_or_else(refuse)?;
+    let name = match inner.split_once(',') {
+        Some(("0", g)) => {
+            brace::Guid::parse(g).and_then(|u| appobj::std_picture_name(u.as_bytes()))
+        }
+        None => inner
+            .parse::<i32>()
+            .ok()
+            .and_then(appobj::std_picture_name_by_id),
+        _ => None,
+    }
+    .ok_or_else(refuse)?;
+    let mut out = String::from("<lf:pic t=\"false\" ref=\"v8ui:");
+    escape(&name, &mut out);
+    out.push_str("\"/>");
+    Ok(out)
+}
+
+type GroupChange = (&'static str, Vec<(&'static str, String)>, String);
+
+fn created_group(
+    ex: &mut Execution,
+    out: &mut String,
+    it: &ItemObject,
+    id: &str,
+    pid: &str,
+    aid: &str,
+) -> Result<(), QueryError> {
+    let name = it.name();
+    let refuse =
+        |what: &str| QueryError::Unobserved(format!("{what} of the group {name} the code added"));
+    let kind = it
+        .property("Вид")
+        .and_then(|v| enum_name(&v, "FormGroupType"))
+        .filter(|k| matches!(*k, "Popup" | "ButtonGroup" | "CommandBar" | "UsualGroup"))
+        .ok_or_else(|| refuse("the kind"))?;
+    let mut changes: Vec<GroupChange> = Vec::new();
+    let (mut title, mut pic, mut importance) = (None, None, None);
+    let (mut show_title, mut grouping) = (None, None);
+    let (mut sub_repres, mut usual_repres, mut h_spacing, mut v_spacing): (
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+    ) = (None, None, None, None);
+    for (prop, v) in it.changes() {
+        match prop.as_str() {
+            "Вид" => changes.push(("kind", vec![("kind", kind.to_string())], String::new())),
+            "Заголовок" => {
+                let t = match &v {
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => return Err(refuse("a title not a string")),
+                };
+                let mut inner = String::new();
+                leaf(&mut inner, "lf:title", &[], &t);
+                changes.push(("title", Vec::new(), inner.clone()));
+                title = Some(inner);
+            }
+            "Картинка" if kind == "Popup" => {
+                let p = library_pic(ex, &v, name)?;
+                changes.push((
+                    "pic",
+                    Vec::new(),
+                    format!("<lf:subMenuData>{p}</lf:subMenuData>"),
+                ));
+                pic = Some(p);
+            }
+            "Отображение" if kind == "Popup" => {
+                let n = enum_name(&v, "ButtonRepresentation")
+                    .ok_or_else(|| refuse("the representation"))?;
+                changes.push((
+                    "repres",
+                    Vec::new(),
+                    format!("<lf:subMenuData repres=\"{n}\"/>"),
+                ));
+                sub_repres = Some(n);
+            }
+            "Отображение" if kind == "UsualGroup" => {
+                let n = enum_name(&v, "UsualGroupRepresentation")
+                    .ok_or_else(|| refuse("the representation"))?;
+                changes.push((
+                    "usual",
+                    Vec::new(),
+                    format!("<lf:usualData repres=\"{n}\"/>"),
+                ));
+                usual_repres = Some(n);
+            }
+            "ГоризонтальныйИнтервал" if kind == "UsualGroup" => {
+                let n = enum_name(&v, "FormItemSpacing").ok_or_else(|| refuse("the spacing"))?;
+                changes.push((
+                    "usual",
+                    Vec::new(),
+                    format!("<lf:usualData horizontalSpacing=\"{n}\"/>"),
+                ));
+                h_spacing = Some(n);
+            }
+            "ВертикальныйИнтервал" if kind == "UsualGroup" => {
+                let n = enum_name(&v, "FormItemSpacing").ok_or_else(|| refuse("the spacing"))?;
+                changes.push((
+                    "usual",
+                    Vec::new(),
+                    format!("<lf:usualData verticalSpacing=\"{n}\"/>"),
+                ));
+                v_spacing = Some(n);
+            }
+            "ВажностьПриОтображении" if kind == "Popup" => {
+                let n =
+                    enum_name(&v, "DisplayImportance").ok_or_else(|| refuse("the importance"))?;
+                changes.push((
+                    "importance",
+                    vec![("displayImportance", n.to_string())],
+                    String::new(),
+                ));
+                importance = Some(n);
+            }
+            "ОтображатьЗаголовок" if kind == "UsualGroup" => {
+                let b = matches!(v, Value::Bool(true));
+                let a = if b { "true" } else { "false" };
+                changes.push((
+                    "usual",
+                    Vec::new(),
+                    format!("<lf:usualData showTitle=\"{a}\"/>"),
+                ));
+                show_title = Some(a);
+            }
+            "Группировка" if kind == "UsualGroup" => {
+                let n =
+                    enum_name(&v, "ChildFormItemsGroup").ok_or_else(|| refuse("the grouping"))?;
+                changes.push((
+                    "usual",
+                    Vec::new(),
+                    format!("<lf:usualData grouping=\"{n}\"/>"),
+                ));
+                grouping = Some(n);
+            }
+            other => return Err(refuse(&format!("the property {other}"))),
+        }
+    }
+    creation(out, it, GROUP_CLASS, id, pid, aid);
+    let mut attrs = vec![("org", "AddedFromContext"), ("kind", kind)];
+    if let Some(n) = importance {
+        attrs.push(("displayImportance", n));
+    }
+    let mut inner = String::new();
+    if let Some(t) = &title {
+        inner.push_str(t);
+    }
+    if pic.is_some() || sub_repres.is_some() {
+        inner.push_str("<lf:subMenuData");
+        if let Some(r) = sub_repres {
+            inner.push_str(&format!(" repres=\"{r}\""));
+        }
+        match &pic {
+            Some(p) => inner.push_str(&format!(">{p}</lf:subMenuData>")),
+            None => inner.push_str("/>"),
+        }
+    }
+    let usual: Vec<(&str, &str)> = [
+        ("repres", usual_repres),
+        ("showTitle", show_title),
+        ("grouping", grouping),
+        ("horizontalSpacing", h_spacing),
+        ("verticalSpacing", v_spacing),
+    ]
+    .into_iter()
+    .filter_map(|(a, v)| v.map(|v| (a, v)))
+    .collect();
+    if !usual.is_empty() {
+        inner.push_str("<lf:usualData");
+        for (a, v) in usual {
+            inner.push_str(&format!(" {a}=\"{v}\""));
+        }
+        inner.push_str("/>");
+    }
+    part(out, "lf:group", id, &attrs, &inner);
+    part(out, "lf:group", id, &[("kind", kind)], "");
+    part(out, "lf:group", id, &[("org", "AddedFromContext")], "");
+    for (_, a, inner) in &changes {
+        let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        part(out, "lf:group", id, &a, inner);
+    }
+    Ok(())
+}
+
+fn created_button(
+    form: &crate::ServerForm,
+    out: &mut String,
+    it: &ItemObject,
+    id: &str,
+    pid: &str,
+    aid: &str,
+) -> Result<(), QueryError> {
+    let name = it.name();
+    let refuse =
+        |what: &str| QueryError::Unobserved(format!("{what} of the button {name} the code added"));
+    let command = match it.property("ИмяКоманды") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    if command.is_empty() {
+        return Ok(());
+    }
+    let commands = form.form.property("Команды");
+    let n = commands
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>())
+        .and_then(|c| c.number_of(&command))
+        .ok_or_else(|| refuse(&format!("the command {command}")))?;
+    let command_id = format!("{n}:{}", super::elements::COMMAND_CLASS);
+    let kind = it
+        .property("Вид")
+        .and_then(|v| enum_name(&v, "FormButtonType"))
+        .filter(|k| matches!(*k, "UsualButton" | "CommandBarButton"))
+        .ok_or_else(|| refuse("the kind"))?;
+    let location = it
+        .property("ПоложениеВКоманднойПанели")
+        .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"))
+        .ok_or_else(|| refuse("the location"))?;
+    let mut changes: Vec<(Vec<(&'static str, String)>, String)> = Vec::new();
+    for (prop, _) in it.changes() {
+        match prop.as_str() {
+            "Вид" => changes.push((vec![("kind", kind.to_string())], String::new())),
+            "ИмяКоманды" => {
+                let mut inner = String::new();
+                leaf(&mut inner, "lf:command", &[], &command_id);
+                changes.push((Vec::new(), inner));
+            }
+            "ПоложениеВКоманднойПанели" => changes.push((
+                vec![("locationInCommandBar", location.to_string())],
+                String::new(),
+            )),
+            other => return Err(refuse(&format!("the property {other}"))),
+        }
+    }
+    creation(out, it, BUTTON_CLASS, id, pid, aid);
+    let mut attrs = vec![("org", "AddedFromContext"), ("kind", kind)];
+    if location != "Auto" {
+        attrs.push(("locationInCommandBar", location));
+    }
+    let mut inner = String::new();
+    leaf(&mut inner, "lf:command", &[], &command_id);
+    inner.push_str("<lf:commandParam xsi:nil=\"true\"/>");
+    part(out, "lf:button", id, &attrs, &inner);
+    part(out, "lf:button", id, &[("org", "AddedFromContext")], "");
+    for (a, inner) in &changes {
+        let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        part(out, "lf:button", id, &a, inner);
+    }
+    Ok(())
+}
+
+pub(crate) fn added_commands(
+    form: &crate::ServerForm,
+    items: &[Item],
+) -> Result<String, QueryError> {
+    let commands = form.form.property("Команды");
+    let Some(commands) = commands
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>())
+    else {
+        return Ok(String::new());
+    };
+    let mut out = String::new();
+    for (n, c) in commands.added_numbered() {
+        let name = c.name();
+        let refuse = |what: &str| {
+            QueryError::Unobserved(format!("{what} of the command {name} the code added"))
+        };
+        let action = match c.prop("Действие") {
+            Some(Value::String(s)) if !s.is_empty() => s.to_string_lossy(),
+            _ => return Err(refuse("no action")),
+        };
+        let id = format!("{n}:{}", super::elements::COMMAND_CLASS);
+        let mut attrs: Vec<(&str, String)> = vec![("id", id), ("name", name.to_string())];
+        if matches!(c.prop("ИзменяетСохраняемыеДанные"), Some(Value::Bool(true)))
+        {
+            attrs.push(("modifiesData", "true".to_string()));
+        }
+        let usage = |prop: &str, ty: &str| -> Result<Option<String>, QueryError> {
+            match c.prop(prop).and_then(|v| enum_name(&v, ty)) {
+                Some("Auto") => Ok(None),
+                Some(u @ ("Use" | "DontUse")) => Ok(Some(u.to_string())),
+                _ => Err(refuse(prop)),
+            }
+        };
+        if let Some(u) = usage("ИспользованиеТекущейСтроки", "CurrentRowUse")?
+        {
+            attrs.push(("currentRowUse", u));
+        }
+        match c.prop("ИспользуемаяТаблица") {
+            None | Some(Value::Undefined) => {}
+            Some(Value::Object(o)) => {
+                let table = o
+                    .as_any()
+                    .downcast_ref::<ItemObject>()
+                    .and_then(|t| id_in(items, t.name()))
+                    .ok_or_else(|| refuse("the table"))?;
+                attrs.push(("associatedTableElementId", table.to_string()));
+            }
+            Some(_) => return Err(refuse("the table")),
+        }
+        if let Some(u) = usage("ИспользованиеВыделенныхСтрок", "SelectedRowsUse")?
+        {
+            attrs.push(("selectedRowsUse", u));
+        }
+        let a: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        open(&mut out, "command", &a, false);
+        out.push_str("<lf:handlers>");
+        leaf(
+            &mut out,
+            "lf:handler",
+            &[("handlerName", &action), ("callType", "Before")],
+            "",
+        );
+        out.push_str("</lf:handlers>");
+        end(&mut out, "command");
+    }
+    Ok(out)
+}
+
+pub(crate) fn created_bar_layout(
+    form: &crate::ServerForm,
+    items: &[Item],
+    auto_bar: Option<&str>,
+    layout: &str,
+    from: usize,
+) -> Result<(String, String), QueryError> {
+    let Some(all) = items_of(form) else {
+        return Ok(Default::default());
+    };
+    let created = all.created();
+    let commands = form.form.property("Команды");
+    let commands = commands
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>());
+    let root_of = |c: &Created| -> (Option<String>, bool) {
+        let mut parent = c.parent.clone();
+        let mut direct = true;
+        while let Some(p) = parent.clone() {
+            match created.iter().find(|(x, _)| x.name() == p) {
+                Some((_, pc)) => {
+                    parent = pc.parent.clone();
+                    direct = false;
+                }
+                None => return (Some(p), direct),
+            }
+        }
+        (None, direct)
+    };
+    let laid_out = |name: &str| layout.contains(&format!("name=\"{name}\""));
+    let order: Vec<String> = auto_bar
+        .and_then(|b| all.by_name(b))
+        .map(|b| b.child_names())
+        .unwrap_or_default();
+    let mut parts: Vec<(usize, String, String)> = Vec::new();
+    for (it, c) in created.iter().skip(from) {
+        let (mut pre, mut post) = (String::new(), String::new());
+        let group = it.is_type("ГруппаФормы");
+        let button = it.is_type("КнопкаФормы");
+        if it.is_type("ДекорацияФормы") {
+            return Err(QueryError::Unobserved(format!(
+                "the layout of the decoration {} the code added",
+                it.name()
+            )));
+        }
+        if !group && !button {
+            continue;
+        }
+        let command = match it.property("ИмяКоманды") {
+            Some(Value::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        if button && command.is_empty() {
+            continue;
+        }
+        let name = it.name();
+        let refuse = |what: &str| {
+            QueryError::Unobserved(format!(
+                "the layout of the item {name} the code added {what}"
+            ))
+        };
+        let (root, direct) = root_of(c);
+        let in_table_bar = root.as_deref().is_some_and(|r| {
+            fn find<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
+                items.iter().find_map(|i| {
+                    if i.name == name {
+                        Some(i)
+                    } else {
+                        find(&i.children, name).or_else(|| find(&i.parts, name))
+                    }
+                })
+            }
+            find(items, r).is_some_and(|i| i.kind == form_model::ItemKind::AutoCommandBar)
+        });
+        let in_form_bar = root.is_some() && root.as_deref() == auto_bar;
+        if in_table_bar && !in_form_bar {
+            if laid_out(root.as_deref().unwrap_or("")) {
+                return Err(refuse("in a command bar of a table that is laid out"));
+            }
+            continue;
+        }
+        if group {
+            let has_items = created
+                .iter()
+                .any(|(_, x)| x.parent.as_deref() == Some(name));
+            if !has_items && !in_form_bar {
+                continue;
+            }
+            return Err(refuse(
+                "(a group with items or in the command bar of the form)",
+            ));
+        }
+        if !(in_form_bar && direct) {
+            return Err(refuse("(a button not in a command bar)"));
+        }
+        let kind = it
+            .property("Вид")
+            .and_then(|v| enum_name(&v, "FormButtonType"));
+        let location = it
+            .property("ПоложениеВКоманднойПанели")
+            .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"));
+        if kind != Some("UsualButton") || location != Some("Auto") {
+            return Err(refuse("(a kind or a location of the button)"));
+        }
+        if !laid_out("ФормаВерхняяКоманднаяПанель") {
+            return Err(refuse("(the command bar of the form not laid out)"));
+        }
+        let Some(cmd) = commands.and_then(|cs| cs.command(&command)) else {
+            return Err(refuse("(its command)"));
+        };
+        let text = |p: &str| match cmd.prop(p) {
+            Some(Value::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        let title = Some(text("Заголовок"))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| command.clone());
+        let repres = cmd
+            .prop("Отображение")
+            .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+        if !matches!(repres, None | Some("Auto" | "Text")) {
+            return Err(refuse("(the representation of its command)"));
+        }
+        let pictured = cmd
+            .prop("Картинка")
+            .is_some_and(|v| bsl_stdlib::picture_bytes(&v).is_none_or(|(data, _)| data.is_some()));
+        if pictured {
+            return Err(refuse("(the picture of its command)"));
+        }
+        let mut n = String::new();
+        escape(name, &mut n);
+        pre.push_str(&format!(
+            "<hlfl:item name=\"{n}\" create=\"true\"><hlfl:parent>ФормаВерхняяКоманднаяПанель</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:Command\" repres=\"Text\" locationInCommandBar=\"InCommandBar\" right=\"true\">\
+<hlfl:e formItem=\"{n}\"><hlfl:title>"
+        ));
+        escape(&title, &mut pre);
+        pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
+        let tip = text("Подсказка");
+        if !tip.is_empty() {
+            post.push_str(&format!(
+                "<hlfl:item name=\"{n}\"><hlfl:elem xsi:type=\"hlfl:Command\"><hlfl:tooltip>"
+            ));
+            escape(&tip, &mut post);
+            post.push_str("</hlfl:tooltip></hlfl:elem></hlfl:item>");
+        }
+        let at = order.iter().position(|x| x == name).unwrap_or(usize::MAX);
+        parts.push((at, pre, post));
+    }
+    parts.sort_by_key(|(at, _, _)| *at);
+    let pre = parts.iter().map(|(_, p, _)| p.as_str()).collect();
+    let post = parts.iter().map(|(_, _, q)| q.as_str()).collect();
+    Ok((pre, post))
+}
+
+const DECORATION_CLASS: &str = "291020d4-f904-41fe-8b69-24c27060ac6e";
+
+fn created_decoration(
+    out: &mut String,
+    it: &ItemObject,
+    id: &str,
+    pid: &str,
+    aid: &str,
+) -> Result<(), QueryError> {
+    let name = it.name();
+    let refuse = |what: &str| {
+        QueryError::Unobserved(format!("{what} of the decoration {name} the code added"))
+    };
+    let kind = it
+        .property("Вид")
+        .and_then(|v| enum_name(&v, "FormDecorationType"))
+        .unwrap_or("Label");
+    if kind != "Label" {
+        return Err(refuse("the kind"));
+    }
+    let title = match it.property("Заголовок") {
+        Some(Value::String(t)) if !t.is_empty() => t.to_string_lossy(),
+        _ => return Err(refuse("the title")),
+    };
+    let mut title_part = String::from("<lf:title><lf:str>");
+    escape(&title, &mut title_part);
+    title_part.push_str("</lf:str></lf:title>");
+    let mut changes = Vec::new();
+    for (prop, v) in it.changes() {
+        match prop.as_str() {
+            "Вид" => {}
+            "Заголовок" if matches!(v, Value::String(_)) => {
+                let t = match &v {
+                    Value::String(t) => t.to_string_lossy(),
+                    _ => String::new(),
+                };
+                let mut p = String::from("<lf:title><lf:str>");
+                escape(&t, &mut p);
+                p.push_str("</lf:str></lf:title><lf:textData/>");
+                changes.push(p);
+            }
+            other => return Err(refuse(&format!("the property {other}"))),
+        }
+    }
+    creation(out, it, DECORATION_CLASS, id, pid, aid);
+    part(
+        out,
+        "lf:decoration",
+        id,
+        &[("org", "AddedFromContext"), ("kind", "Label")],
+        &format!("{title_part}<lf:textData clearEvents=\"true\"/>"),
+    );
+    part(
+        out,
+        "lf:decoration",
+        id,
+        &[("org", "AddedFromContext")],
+        &format!("{title_part}<lf:textData/>"),
+    );
+    for p in &changes {
+        part(out, "lf:decoration", id, &[], p);
+    }
+    Ok(())
 }

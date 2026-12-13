@@ -136,6 +136,8 @@ pub struct Section {
     pub shown: String,
     pub explanation: Option<String>,
     pub picture: Option<String>,
+    pub picture_transparent: bool,
+    pub picture_std: bool,
     root: Result<Node, Refusal>,
 }
 
@@ -932,12 +934,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
         }
         let unseen = (group == Group::Create)
             .then(|| format!("the group {} of {full}", group_name.unwrap_or_default()))
-            .or_else(|| {
-                ["ToolTip", "Picture"]
-                    .into_iter()
-                    .find(|p| is_set(o.prop(p), lang))
-                    .map(|p| format!("{p} of {full}"))
-            });
+            .or_else(|| is_set(o.prop("Picture"), lang).then(|| format!("Picture of {full}")));
         out.push(part(
             o,
             Part {
@@ -949,7 +946,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 name_rus: format!("ОбщаяКоманда.{}", o.name),
                 md: &o.name,
                 text: shown.clone(),
-                tooltip: None,
+                tooltip: local_prop(o, "ToolTip", lang),
                 unseen,
                 menu_text: None,
             },
@@ -971,7 +968,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 "the group {} of {name}",
                 text(cmd.prop("Group")).unwrap_or("(none)")
             )),
-            Some(_) => ["ToolTip", "Picture", "Shortcut"]
+            Some(_) => ["Picture", "Shortcut"]
                 .into_iter()
                 .find(|p| is_set(cmd.prop(p), lang))
                 .map(|p| format!("{p} of {name}"))
@@ -996,7 +993,10 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 name_rus: format!("{ru}.{}.Команда.{}", o.name, cmd.name),
                 md: &o.name,
                 text: local(&cmd.synonym, lang).unwrap_or_else(|| cmd.name.clone()),
-                tooltip: None,
+                tooltip: match cmd.prop("ToolTip") {
+                    Some(Value::LStr(t)) => local(t, lang),
+                    _ => None,
+                },
                 unseen,
                 menu_text: None,
             },
@@ -1069,6 +1069,28 @@ fn content<'c>(ix: &Index<'c>, s: &MdObject) -> Result<Vec<&'c MdObject>, Refusa
     Ok(out)
 }
 
+pub(crate) fn picture_transparent(s: &MdObject) -> bool {
+    let Some(Value::Xml(x)) = s.prop("Picture") else {
+        return false;
+    };
+    x.children.iter().any(|c| {
+        c.name.rsplit(':').next() == Some("LoadTransparent")
+            && c.text.as_deref().map(str::trim) == Some("true")
+    })
+}
+
+pub(crate) fn picture_std(s: &MdObject) -> bool {
+    let Some(Value::Xml(x)) = s.prop("Picture") else {
+        return false;
+    };
+    x.children.iter().any(|c| {
+        c.name.rsplit(':').next() == Some("Ref")
+            && c.text
+                .as_deref()
+                .is_some_and(|t| t.trim().starts_with("StdPicture."))
+    })
+}
+
 pub(crate) fn picture(s: &MdObject) -> Result<Option<String>, Refusal> {
     let Some(Value::Xml(x)) = s.prop("Picture") else {
         return Ok(None);
@@ -1081,8 +1103,13 @@ pub(crate) fn picture(s: &MdObject) -> Result<Option<String>, Refusal> {
         let tag = child.name.rsplit(':').next().unwrap_or_default();
         let value = child.text.as_deref().unwrap_or_default().trim();
         match tag {
-            "Ref" => name = value.strip_prefix("CommonPicture.").map(str::to_owned),
-            "LoadTransparent" if value == "false" => {}
+            "Ref" => {
+                name = value
+                    .strip_prefix("CommonPicture.")
+                    .or_else(|| value.strip_prefix("StdPicture."))
+                    .map(str::to_owned)
+            }
+            "LoadTransparent" if value == "false" || value == "true" => {}
             _ => {
                 return Err(Refusal(format!(
                     "the picture of the subsystem {} ({tag})",
@@ -1377,6 +1404,8 @@ pub(crate) fn sections(
             shown,
             explanation: explanation(s, lang),
             picture: picture(s)?,
+            picture_transparent: picture_transparent(s),
+            picture_std: picture_std(s),
             root: root.map_err(|r| Refusal(format!("the section {}: {}", s.name, r.0))),
         });
     }
@@ -1770,6 +1799,7 @@ struct RootCommand {
     md: String,
     text: String,
     tooltip: Option<String>,
+    option_object: Option<String>,
 }
 
 impl PanelGroup {
@@ -1814,6 +1844,13 @@ pub struct MainSection {
 impl MainSection {
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
+    }
+
+    pub fn option_objects(&self) -> impl Iterator<Item = &str> {
+        self.groups
+            .iter()
+            .flat_map(|g| &g.commands)
+            .filter_map(|c| c.option_object.as_deref())
     }
 
     pub fn func_menu_xml(&self) -> Result<String, String> {
@@ -1915,7 +1952,8 @@ fn root_command(
     }
     if let Some(o) = ix.by_id.get(&r.id) {
         let full = format!("{}.{}", o.kind.as_str(), o.name);
-        if optional.contains(&full) {
+        let option_object = optional.contains(&full).then(|| o.id.to_string());
+        if option_object.is_some() && list_words(o.kind).is_none() {
             return Err(Refusal(format!(
                 "{full} of a functional option in the main section"
             )));
@@ -1943,6 +1981,36 @@ fn root_command(
                 md: o.name.clone(),
                 text: shown,
                 tooltip: Some(tooltip),
+                option_object,
+            });
+        }
+        let open = match o.kind {
+            MdKind::Report => Some(("Report", "Отчет")),
+            MdKind::DataProcessor => Some(("DataProcessor", "Обработка")),
+            _ => None,
+        };
+        if let Some((en, ru)) = open {
+            if option_object.is_some() {
+                return Err(Refusal(format!(
+                    "{full} of a functional option in the main section"
+                )));
+            }
+            if is_set(o.prop("ExtendedPresentation"), lang) {
+                return Err(Refusal(format!("ExtendedPresentation of {full}")));
+            }
+            if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
+                return Err(Refusal(format!("{full} without its standard commands")));
+            }
+            let shown = local(&o.synonym, lang).unwrap_or_else(|| o.name.clone());
+            let tooltip = explanation(o, lang).unwrap_or_else(|| shown.clone());
+            return Ok(RootCommand {
+                id: format!("0:{}", o.id),
+                name_int: format!("{en}.{}.Open", o.name),
+                name_rus: format!("{ru}.{}.Открыть", o.name),
+                md: o.name.clone(),
+                text: shown,
+                tooltip: Some(tooltip),
+                option_object: None,
             });
         }
         if o.kind == MdKind::CommonCommand {
@@ -1959,6 +2027,7 @@ fn root_command(
                     md: o.name.clone(),
                     text: local(&o.synonym, lang).unwrap_or_else(|| o.name.clone()),
                     tooltip: None,
+                    option_object: None,
                 }
             });
         }
@@ -1993,6 +2062,7 @@ fn root_command(
             md: o.name.clone(),
             text: local(&cmd.synonym, lang).unwrap_or_else(|| cmd.name.clone()),
             tooltip: None,
+            option_object: None,
         });
     }
     Err(unknown())
@@ -2022,6 +2092,18 @@ fn panel_group(ix: &Index<'_>, id: &str, lang: &str) -> Result<PanelGroup, Refus
             text: texts::text(texts::NAVIGATOR_GROUP).to_owned(),
             tooltip: Some(texts::text(texts::NAVIGATOR_GROUP).to_owned()),
             picture: Some(NAVIGATOR_GROUP_PICTURE),
+            commands: Vec::new(),
+        });
+    }
+    if let Some(group) = Group::of(id).filter(|g| g.is_panel()) {
+        let (gid, text, picture, cat, order) = group.spec();
+        return Ok(PanelGroup {
+            id: gid.to_owned(),
+            cat,
+            order,
+            text: texts::line(text, 0).to_owned(),
+            tooltip: Some(texts::line(text, 1).to_owned()),
+            picture: Some(picture),
             commands: Vec::new(),
         });
     }
@@ -2055,6 +2137,12 @@ fn panel_group(ix: &Index<'_>, id: &str, lang: &str) -> Result<PanelGroup, Refus
     })
 }
 
+fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
 fn optional_names(c: &Configuration) -> HashSet<String> {
     let mut out = HashSet::new();
     for option in c.of_kind(MdKind::FunctionalOption) {
@@ -2081,12 +2169,17 @@ pub(crate) fn main_section(
     let ix = Index::new(c);
     let optional = optional_names(c);
     let mut groups: Vec<PanelGroup> = Vec::new();
+    let mut hidden: Vec<&CmdRef> = Vec::new();
     for (r, v) in &s.visibility {
-        if !v.common || v.roles > 0 {
+        if v.roles > 0 {
             return Err(Refusal(format!(
-                "the visibility of the command {}:{} by roles or off in {what}",
+                "the visibility of the command {}:{} by roles in {what}",
                 r.index, r.id
             )));
+        }
+        if !v.common {
+            hidden.push(r);
+            continue;
         }
         let (_, group, manual) = s.placement.iter().find(|(p, _, _)| p == r).ok_or_else(|| {
             Refusal(format!(
@@ -2105,10 +2198,10 @@ pub(crate) fn main_section(
             Some(at) => at,
             None => {
                 let g = panel_group(&ix, group, lang)?;
-                if groups.iter().any(|x| x.cat == g.cat) {
+                if groups.iter().any(|x| x.cat == g.cat && x.order == g.order) {
                     return Err(Refusal(format!(
-                        "two groups of the category {} in {what}",
-                        g.cat
+                        "two groups of the category {} and the order {} in {what}",
+                        g.cat, g.order
                     )));
                 }
                 groups.push(g);
@@ -2128,6 +2221,9 @@ pub(crate) fn main_section(
         }
     }
     for (group, r) in &s.order {
+        if hidden.contains(&r) {
+            continue;
+        }
         let placed = s.placement.iter().any(|(p, g, _)| p == r && g == group);
         if !placed {
             return Err(Refusal(format!(
@@ -2140,9 +2236,34 @@ pub(crate) fn main_section(
         let ordered: Vec<&CmdRef> = s
             .order
             .iter()
-            .filter(|(group, _)| *group == g.id)
+            .filter(|(group, r)| *group == g.id && !hidden.contains(&r))
             .map(|(_, r)| r)
             .collect();
+        if g.commands.len() > 1 && ordered.is_empty() {
+            let by_text = g.commands.windows(2).all(|w| match w {
+                [a, b] => text_order(&a.text, &b.text) != std::cmp::Ordering::Greater,
+                _ => true,
+            });
+            let placed: Vec<&CmdRef> = s
+                .placement
+                .iter()
+                .filter(|(_, group, _)| *group == g.id)
+                .map(|(r, _, _)| r)
+                .collect();
+            let shown: Vec<&CmdRef> = s
+                .visibility
+                .iter()
+                .map(|(r, _)| r)
+                .filter(|r| placed.contains(r))
+                .collect();
+            if !by_text || placed != shown {
+                return Err(Refusal(format!(
+                    "the commands of the group {} without an order in {what}",
+                    g.text
+                )));
+            }
+            continue;
+        }
         if g.commands.len() > 1 && ordered.len() != g.commands.len() {
             return Err(Refusal(format!(
                 "the commands of the group {} not all ordered in {what}",
@@ -2167,6 +2288,92 @@ pub(crate) fn main_section(
             )));
         }
     }
-    groups.sort_by_key(|g| g.order);
+    groups.sort_by_key(|g| (g.cat != "navigator", g.order));
     Ok(MainSection { groups })
+}
+
+pub(crate) fn shortcuts_xml(c: &Configuration, lang: &str) -> Result<String, Refusal> {
+    fn walk<'c>(s: &'c MdObject, out: &mut Vec<&'c MdObject>) {
+        if out.iter().any(|o| o.id == s.id) {
+            return;
+        }
+        out.push(s);
+        for n in &s.subsystems {
+            walk(n, out);
+        }
+    }
+    let mut subsystems = Vec::new();
+    for s in c.of_kind(MdKind::Subsystem) {
+        walk(s, &mut subsystems);
+    }
+    let mut infos = Vec::new();
+    for o in &c.objects {
+        let full = format!("{}.{}", o.kind.as_str(), o.name);
+        for cmd in o.commands() {
+            if !is_set(cmd.prop("Shortcut"), lang) || is_set(cmd.prop("CommandParameterType"), lang)
+            {
+                continue;
+            }
+            if o.kind == MdKind::CommonCommand {
+                return Err(Refusal(format!(
+                    "the shortcut of the common command {}",
+                    o.name
+                )));
+            }
+            let name = format!("{full}.Command.{}", cmd.name);
+            if text(cmd.prop("Group")) != Some("ActionsPanelTools") {
+                return Err(Refusal(format!(
+                    "the shortcut of {name} in the group {}",
+                    text(cmd.prop("Group")).unwrap_or("(none)")
+                )));
+            }
+            let shortcut = text(cmd.prop("Shortcut")).unwrap_or_default();
+            let modifiers = [
+                ("Ctrl+Shift+", "Ctrl=\"true\" Shift=\"true\""),
+                ("Ctrl+Alt+", "Alt=\"true\" Ctrl=\"true\""),
+            ];
+            let found = modifiers.iter().find_map(|(prefix, attrs)| {
+                shortcut
+                    .strip_prefix(prefix)
+                    .filter(|k| k.len() == 1 && k.bytes().all(|b| b.is_ascii_uppercase()))
+                    .map(|k| (k, attrs))
+            });
+            let Some((key, attrs)) = found else {
+                return Err(Refusal(format!("the shortcut {shortcut} of {name}")));
+            };
+            let holders: Vec<&MdObject> = subsystems
+                .iter()
+                .copied()
+                .filter(|s| {
+                    matches!(s.prop("Content"), Some(Value::RefList(r))
+                        if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
+                })
+                .collect();
+            let [holder] = holders.as_slice() else {
+                return Err(Refusal(format!(
+                    "the shortcut of {name}: the object in {} subsystems",
+                    holders.len()
+                )));
+            };
+            infos.push(format!(
+                "<info><commandId>0:{}</commandId><shortCut {attrs}><Key \
+xmlns=\"http://v8.1c.ru/8.1/data/ui\" xsi:type=\"xs:string\">{key}</Key></shortCut><fragments><subsystem>{}</subsystem>\
+<panel>4</panel></fragments></info>",
+                cmd.id, holder.id
+            ));
+        }
+    }
+    match infos.as_slice() {
+        [] => Ok(
+            "<commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"/>"
+                .to_owned(),
+        ),
+        [one] => Ok(format!(
+            "<commandsWithShortCuts xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\">{one}</commandsWithShortCuts>"
+        )),
+        _ => Err(Refusal(format!(
+            "{} commands of objects with a shortcut",
+            infos.len()
+        ))),
+    }
 }

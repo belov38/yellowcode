@@ -15,7 +15,11 @@ fn is_zero_pair(n: &Node) -> bool {
         .is_some_and(|l| l.len() == 2 && l.iter().all(|x| x.text() == Some("0")))
 }
 
-pub(crate) fn attributes(section: &Node, cx: &mut Cx<'_>) -> Result<Node, Refusal> {
+pub(crate) fn attributes(
+    section: &Node,
+    sorted_groups: bool,
+    cx: &mut Cx<'_>,
+) -> Result<Node, Refusal> {
     const W: &str = "attributes";
     let dl = cx
         .tables
@@ -47,8 +51,161 @@ pub(crate) fn attributes(section: &Node, cx: &mut Cx<'_>) -> Result<Node, Refusa
             cx.stats.hit("attr: DL UseAlways cleared");
         }
     }
+    if sorted_groups {
+        sort_additional_columns(&mut out, n, cx)?;
+    }
     Ok(Node::list(out))
 }
+
+const VALUE_TABLE: &str = "acf6192e-81ca-46ef-93a6-5a6968b78663";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GroupKey {
+    attr: i64,
+    sub: GroupSub,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum GroupSub {
+    Column(i64),
+    Section(String),
+}
+
+fn sort_additional_columns(out: &mut Vec<Node>, k: usize, cx: &mut Cx<'_>) -> Result<(), Refusal> {
+    const W: &str = "additional columns";
+    let at_n = k.checked_add(2).ok_or(Refusal::Record(W))?;
+    let Some(n) = out.get(at_n).and_then(Node::as_i64) else {
+        return Ok(());
+    };
+    let n = usize::try_from(n).map_err(|_| Refusal::Record(W))?;
+    let groups = out
+        .get(at_n + 1..at_n + 1 + n)
+        .ok_or(Refusal::Record(W))?
+        .to_vec();
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let int = |x: Option<&Node>| -> Result<i64, Refusal> {
+        x.and_then(Node::as_list)
+            .filter(|l| l.len() == 1)
+            .and_then(|l| l.first())
+            .and_then(Node::as_i64)
+            .ok_or(Refusal::Record(W))
+    };
+    let mut kept = Vec::with_capacity(groups.len());
+    for g in groups.iter() {
+        let path = g
+            .as_list()
+            .and_then(|l| l.get(1))
+            .and_then(Node::as_list)
+            .filter(|p| p.len() == 3 && p.first().and_then(Node::as_i64) == Some(2))
+            .ok_or(Refusal::Record(W))?;
+        let attr = int(path.get(1))?;
+        let key = match path.get(2).and_then(Node::as_list) {
+            Some(t) if t.len() == 2 && t.first().and_then(Node::text) == Some("0") => GroupKey {
+                attr,
+                sub: GroupSub::Section(
+                    t.get(1)
+                        .and_then(Node::text)
+                        .ok_or(Refusal::Record(W))?
+                        .to_string(),
+                ),
+            },
+            _ => {
+                let col = int(path.get(2))?;
+                match column_is_value_table(out, k, attr, col)? {
+                    Some(true) => {}
+                    Some(false) => {
+                        cx.stats
+                            .hit("attr: additional columns of a non-table column dropped");
+                        continue;
+                    }
+                    None => {
+                        return Err(Refusal::Record(
+                            "additional columns of a column of another table type",
+                        ));
+                    }
+                }
+                GroupKey {
+                    attr,
+                    sub: GroupSub::Column(col),
+                }
+            }
+        };
+        kept.push((key, g.clone()));
+    }
+    let mixed = kept.iter().any(|(a, _)| {
+        kept.iter().any(|(b, _)| {
+            a.attr == b.attr
+                && matches!(
+                    (&a.sub, &b.sub),
+                    (GroupSub::Column(_), GroupSub::Section(_))
+                )
+        })
+    });
+    if mixed {
+        return Err(Refusal::Record(
+            "additional columns of a column and a section of one attribute",
+        ));
+    }
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    let sorted: Vec<Node> = kept.into_iter().map(|(_, g)| g).collect();
+    if sorted != groups {
+        cx.stats.hit("attr: additional columns sorted");
+    }
+    let count = Node::int(i64::try_from(sorted.len()).map_err(|_| Refusal::Record(W))?);
+    out.splice(at_n..at_n + 1 + n, std::iter::once(count).chain(sorted));
+    Ok(())
+}
+
+fn column_is_value_table(
+    out: &[Node],
+    k: usize,
+    attr: i64,
+    col: i64,
+) -> Result<Option<bool>, Refusal> {
+    const W: &str = "additional columns";
+    let first_int = |n: Option<&Node>| {
+        n.and_then(Node::as_list)
+            .and_then(|l| l.first())
+            .and_then(Node::as_i64)
+    };
+    let row = out
+        .iter()
+        .skip(2)
+        .take(k)
+        .filter_map(Node::as_list)
+        .find(|r| first_int(r.get(1)) == Some(attr))
+        .ok_or(Refusal::Record(W))?;
+    let nc = usize::try_from(int_at(row, 13, W)?).map_err(|_| Refusal::Record(W))?;
+    let column = row
+        .iter()
+        .skip(14)
+        .take(nc)
+        .filter_map(Node::as_list)
+        .find(|c| c.get(1).and_then(Node::as_i64) == Some(col))
+        .ok_or(Refusal::Record(W))?;
+    let types = column
+        .get(5)
+        .and_then(Node::as_list)
+        .ok_or(Refusal::Record(W))?;
+    let refs: Vec<&str> = types
+        .iter()
+        .skip(1)
+        .filter_map(Node::as_list)
+        .filter(|t| t.first().and_then(Node::as_str) == Some("#"))
+        .filter_map(|t| t.get(1).and_then(Node::text))
+        .collect();
+    let simple = types.len() == 2;
+    Ok(match (simple, refs.as_slice()) {
+        (true, [VALUE_TABLE]) => Some(true),
+        (true, [t]) if *t == VALUE_LIST => Some(false),
+        (true, []) => Some(false),
+        _ => None,
+    })
+}
+
+const VALUE_LIST: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 
 pub(crate) fn commands(section: &Node, cx: &mut Cx<'_>) -> Result<Node, Refusal> {
     const W: &str = "commands";

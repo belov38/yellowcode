@@ -3,6 +3,8 @@ use bsl_vm::{Exception, Execution, TypeId, Value};
 use md_model::{Configuration, MdKind};
 use yellowcode_core::service::thin as w;
 
+const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
+
 pub type Converted<T> = Result<Result<T, String>, ProcessError>;
 
 fn fatal<T>(r: Result<T, Exception>) -> Result<Result<T, String>, ProcessError> {
@@ -142,6 +144,25 @@ fn object_to_wire(
         }
         return Ok(Ok(w::Value::Map(out)));
     }
+    if let Some((ty, name)) = bsl_stdlib::api::system_enum_names(v) {
+        return Ok(match ty {
+            "ErrorReportingMode" => Ok(w::Value::SysEnum(
+                w::TypeName::new(NS_APP, ty),
+                name.to_owned(),
+            )),
+            _ => Err(format!("a value of the system enumeration {ty}")),
+        });
+    }
+    if let Some((local, attrs, text)) = bsl_stdlib::api::ui_wire_parts(v) {
+        return Ok(Ok(w::Value::Ui {
+            local: local.to_owned(),
+            attrs: attrs
+                .into_iter()
+                .map(|(k, a)| (k.to_owned(), ui_part(a)))
+                .collect(),
+            text: text.map(ui_part),
+        }));
+    }
     if ex.runtime().types().by_name("UUID") == Some(v.type_id()) {
         let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
             Ok(t) => t,
@@ -150,6 +171,16 @@ fn object_to_wire(
         return Ok(match w::Uuid::parse(&text) {
             Ok(u) => Ok(w::Value::Uuid(u)),
             Err(_) => Err(format!("the unique identifier {text}")),
+        });
+    }
+    if let Some(name) = applied_name(ex, v.type_id()).filter(|n| n.starts_with("EnumRef.")) {
+        let text = match fatal(bsl_stdlib::to_xml_string(ex, v))? {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        };
+        return Ok(match w::EnumRef::new(w::TypeName::config(&name), &text) {
+            Ok(e) => Ok(w::Value::EnumRef(e)),
+            Err(_) => Err(format!("the value {text} of {name}")),
         });
     }
     if let Some(name) = applied_name(ex, v.type_id()).filter(|n| is_reference(n)) {
@@ -186,6 +217,16 @@ fn object_to_wire(
         }
     }
     Ok(Err(format!("a value of the type {}", type_name(ex, v))))
+}
+
+fn ui_part(p: bsl_stdlib::api::WirePart) -> w::UiPart {
+    match p {
+        bsl_stdlib::api::WirePart::Plain(t) => w::UiPart::Plain(t),
+        bsl_stdlib::api::WirePart::Name(ns, local) => w::UiPart::Name {
+            ns: ns.to_owned(),
+            local: local.to_owned(),
+        },
+    }
 }
 
 pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
@@ -269,6 +310,22 @@ pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
                 Some(t) => fatal(bsl_stdlib::from_xml_string(ex, t, &u.to_string())),
                 None => Ok(Err("the type UUID".into())),
             };
+        }
+        w::Value::EnumRef(e) => {
+            let name = e.type_name().local();
+            let t = ex
+                .runtime()
+                .types()
+                .by_name(name)
+                .filter(|t| applied_name(ex, *t).as_deref() == Some(name));
+            return match t {
+                Some(t) => fatal(bsl_stdlib::from_xml_string(ex, t, e.name())),
+                None => Ok(Err(format!("the enumeration type {name}"))),
+            };
+        }
+        w::Value::SysEnum(t, name) if t.ns() == NS_APP && t.local() == "ErrorReportingMode" => {
+            return Ok(bsl_stdlib::api::system_enum_value(t.local(), name)
+                .ok_or_else(|| format!("the value {name} of {}", t.local())));
         }
         other => return Ok(Err(format!("a value of the kind {:?}", other.kind()))),
     }))

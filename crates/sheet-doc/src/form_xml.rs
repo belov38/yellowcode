@@ -242,7 +242,7 @@ fn element(
     if only_text {
         let text: String = children.iter().filter_map(|c| c.text()).collect();
         let text = esc(&qvalue(n, &text, &own, false, sd), false);
-        if sd == Some("mxl")
+        if sd != Some("sd")
             && n.tag_name().namespace() == Some(SD)
             && n.tag_name().name() == "picture"
         {

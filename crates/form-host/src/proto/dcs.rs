@@ -6,13 +6,7 @@ use super::host::Tokens;
 use super::query::QueryError;
 use super::xml::{PROLOG, escape};
 
-pub(crate) const SETTINGS_FORM_ID: &str = "urn:form:md:21";
-
-const QUERY_TEMPLATE: &str = include_str!("dcs/settings_query.xml");
-const BLOCKS: &str = include_str!("dcs/settings_blocks.txt");
-const ELEMENTS: &str = include_str!("dcs/settings_elements.xml");
-const LAYOUTER: &str = include_str!("dcs/settings_layouter.xml");
-const DATA_DESCR: &str = include_str!("dcs/settings_data_descr.xml");
+pub(crate) use super::sysform_settings::SETTINGS_FORM_ID;
 
 const NS_WS: &str = "http://v8.1c.ru/8.2/mngsrv/ws";
 const NS_DCS_SETTINGS: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
@@ -158,13 +152,16 @@ pub(crate) fn open_settings(
                 .map(|f| (f.title, f.kind, f.folders))
         })
     };
-    open_with(&bar_group(cfg)?, body, seq, tokens, &field)
+    let elements = super::elements::elements(cfg, SETTINGS_FORM_ID)
+        .map_err(|e| unobserved(format!("the items of the settings form of a list: {e:?}")))?;
+    open_with(cfg, &elements, body, seq, tokens, &field)
 }
 
 type FieldOf<'a> = dyn Fn(&str) -> Option<(String, Kind, Option<String>)> + 'a;
 
 fn open_with(
-    group: &BarGroup,
+    cfg: &Configuration,
+    elements: &str,
     body: &[u8],
     seq: u64,
     tokens: &Tokens,
@@ -200,7 +197,7 @@ fn open_with(
         Some(&"FilterItemComparison") => Some(comparison_item(p.settings, p.user, field)?),
         _ => None,
     };
-    let generated = generated_items(&kinds, comparison.as_ref())?;
+    let generated = generated_items(cfg, &kinds, comparison.as_ref(), elements)?;
     if p.fixed.children().any(|c| c.is_element()) {
         return Err(unobserved(
             "the settings form of a list with fixed settings",
@@ -220,22 +217,18 @@ xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind><dl:formUU
     props.push_str(&format!("<fixedSettings{SETTINGS_DECLS}/>"));
     props.push_str("</uo:v></props>");
     let fid = super::session::uuid_of(format!("list-settings:{seq}:{list_fid}").as_bytes());
-    let answer = with_group(QUERY_TEMPLATE, group)
-        .replace("{FID}", &fid)
-        .replace("{REMOTEKEY}", &fid.to_uppercase())
-        .replace("{FOVER}", &tokens.fover)
-        .replace("{CONFVER}", &tokens.confver)
-        .replace("{PROPS}", &props);
-    let answer = with_group(
-        &answer
-            .replace("{ELEMCS}", &generated.elemcs)
-            .replace("{CD}", &generated.cd)
-            .replace("{DD}", &generated.dd)
-            .replace("{PICMNF}", &generated.picmnf)
-            .replace("{HIPPO}", &generated.hippo()),
-        group,
-    );
-    Ok((format!("{PROLOG}{answer}"), SettingsForm { fid, list_fid }))
+    let answer = super::sysform_settings::opening_answer(&super::sysform_settings::Opening {
+        fid: &fid,
+        fover: &tokens.fover,
+        confver: &tokens.confver,
+        elchs: &generated.elemcs,
+        props: &props,
+        cd: &generated.cd,
+        dd: &generated.dd,
+        picmnf: &generated.picmnf,
+        hippo: &generated.hippo(),
+    });
+    Ok((answer, SettingsForm { fid, list_fid }))
 }
 
 struct Comparison {
@@ -303,60 +296,310 @@ impl Generated {
     }
 }
 
-fn block(name: &str) -> Result<&'static str, QueryError> {
-    let mut lines = BLOCKS.lines();
-    while let Some(l) = lines.next() {
-        if l.strip_prefix('@') == Some(name) {
-            return lines
-                .next()
-                .ok_or_else(|| unobserved(format!("the block {name} of the settings form")));
-        }
-    }
-    Err(unobserved(format!("the block {name} of the settings form")))
+struct PageIds {
+    a: usize,
+    b: usize,
+    prefix: String,
+    data_ids: Vec<String>,
+    data_name: String,
+    title: String,
+    choice: String,
 }
 
-fn placed(text: &str, n: usize, a: usize, b: usize, f: usize) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('{') {
-        out.push_str(&rest[..at]);
-        let tail = &rest[at..];
-        let end = tail.find('}').map_or(0, |e| e + 1);
-        let tag = &tail[..end];
-        let based =
-            |base: usize, off: &str| off.parse::<usize>().ok().map(|o| (base + o).to_string());
-        let value = match tag {
-            "{N}" => Some(n.to_string()),
-            _ => tag
-                .strip_prefix("{A+")
-                .and_then(|o| based(a, o.trim_end_matches('}')))
-                .or_else(|| {
-                    tag.strip_prefix("{B+")
-                        .and_then(|o| based(b, o.trim_end_matches('}')))
-                })
-                .or_else(|| {
-                    tag.strip_prefix("{F+")
-                        .and_then(|o| based(f, o.trim_end_matches('}')))
-                }),
+impl super::composer_items::Ids for PageIds {
+    fn id(&self, at: super::composer_items::At) -> String {
+        let base = match at.0 {
+            super::composer_items::Phase::A => self.a,
+            super::composer_items::Phase::B => self.b,
         };
-        match value {
-            Some(v) => {
-                out.push_str(&v);
-                rest = &tail[end..];
+        (base + usize::from(at.1)).to_string()
+    }
+    fn root(&self) -> String {
+        "1".into()
+    }
+    fn prefix(&self) -> &str {
+        &self.prefix
+    }
+    fn data_ids(&self) -> &[String] {
+        &self.data_ids
+    }
+    fn data_name(&self) -> &str {
+        &self.data_name
+    }
+    fn root_name(&self) -> &str {
+        "КомпоновщикНастроекПользовательскиеНастройки"
+    }
+    fn item_title(&self) -> &str {
+        &self.title
+    }
+    fn item_choice(&self) -> &str {
+        &self.choice
+    }
+}
+
+fn bar_items<'a, 'i>(n: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+    n.children()
+        .filter(|c| matches!(c.tag_name().name(), "group" | "button"))
+        .collect()
+}
+
+fn bar_again(elements: &str, from: usize) -> Result<(String, String), QueryError> {
+    let d = roxmltree::Document::parse(elements.trim_start_matches('\u{feff}'))
+        .map_err(|e| unobserved(format!("the items of the settings form: {e}")))?;
+    let bar = d
+        .descendants()
+        .find(|n| n.tag_name().name() == "autoCommandBar")
+        .ok_or_else(|| unobserved("the settings form without its command bar"))?;
+    fn removed(n: Node<'_, '_>, out: &mut String) {
+        for c in bar_items(n) {
+            removed(c, out);
+            out.push_str(&format!(
+                "<lf:elemcs type=\"1\" id=\"{}\"/>",
+                c.attribute("id").unwrap_or_default()
+            ));
+        }
+    }
+    let mut gone = String::new();
+    removed(bar, &mut gone);
+    let text = d.input_text();
+    let mut again = String::new();
+    let mut next = from;
+    fn create(n: Node<'_, '_>, pid: &str, next: &mut usize, out: &mut String, text: &str) {
+        for c in bar_items(n) {
+            let id = next.to_string();
+            *next += 2;
+            let tag = c.tag_name().name();
+            let class = if tag == "group" {
+                "2883b55c-ecd7-431a-9da5-46fb5127d8ee"
+            } else {
+                "b7adf1e3-d997-4e79-b49c-e190276230ad"
+            };
+            let mut name = String::new();
+            escape(c.attribute("name").unwrap_or_default(), &mut name);
+            out.push_str(&format!(
+                "<lf:elemcs type=\"0\" id=\"{id}\" pid=\"{pid}\" aid=\"0\" name=\"{name}\"><lf:guid>{class}</lf:guid></lf:elemcs>"
+            ));
+            out.push_str(&format!("<lf:elemcs type=\"3\" id=\"{id}\"><lf:{tag}"));
+            for a in c
+                .attributes()
+                .filter(|a| !matches!(a.name(), "id" | "name"))
+            {
+                out.push_str(&format!(" {}=\"", a.name()));
+                escape(a.value(), out);
+                out.push('"');
             }
-            None => {
-                out.push('{');
-                rest = &tail[1..];
+            let kept: Vec<_> = c
+                .children()
+                .filter(|k| k.is_element())
+                .filter(|k| !matches!(k.tag_name().name(), "predefined" | "group" | "button"))
+                .collect();
+            if kept.is_empty() {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                for k in kept {
+                    out.push_str(&text[k.range()]);
+                }
+                out.push_str(&format!("</lf:{tag}>"));
+            }
+            out.push_str("</lf:elemcs>");
+            create(c, &id, next, out, text);
+        }
+    }
+    create(bar, "-1", &mut next, &mut again, text);
+    Ok((gone, again))
+}
+
+fn layout_patch(
+    cfg: &Configuration,
+    elements: &str,
+    pages: &[(Vec<super::composer_items::Node>, Option<&str>)],
+    ids: &[PageIds],
+) -> Result<(String, String), QueryError> {
+    use super::composer_items as ci;
+    const ROOT: &str = "КомпоновщикНастроекПользовательскиеНастройки";
+    let mut inner = String::new();
+    let mut titles = super::elements::field_titles(cfg, SETTINGS_FORM_ID);
+    for ((p, _), i) in pages.iter().zip(ids) {
+        ci::write_elements(&mut inner, i, p);
+        titles.extend(ci::titles_of(i, p));
+    }
+    let start = elements
+        .find("<lf:group id=\"1\" ")
+        .ok_or_else(|| unobserved("the settings form without the group of its user settings"))?;
+    let end = elements[start..]
+        .find("</lf:group>")
+        .map(|e| start + e + "</lf:group>".len())
+        .ok_or_else(|| unobserved("the settings form without the group of its user settings"))?;
+    let full = format!(
+        "{}<lf:group id=\"1\" name=\"{ROOT}\" kind=\"Pages\">{inner}</lf:group>{}",
+        &elements[..start],
+        &elements[end..]
+    );
+    let hidden = std::collections::BTreeSet::new();
+    let pictures = std::collections::BTreeMap::new();
+    let form = super::hippo::Form {
+        titles: &titles,
+        hidden: &hidden,
+        cfg,
+        id: SETTINGS_FORM_ID,
+        pictures: &pictures,
+    };
+    let layout = super::hippo::layouter(&full, &form)
+        .map_err(|e| unobserved(format!("the layout of the user settings: {e}")))?;
+    let mut pre = String::new();
+    let mut post = String::new();
+    let mut rest = layout.as_str();
+    while let Some(at) = rest.find("<hlfl:item name=\"") {
+        let tail = &rest[at..];
+        let end = item_end(tail).ok_or_else(|| unobserved("a layout item without its end"))?;
+        let item = &tail[..end];
+        rest = &tail[end..];
+        let name = &item["<hlfl:item name=\"".len()..];
+        let name = &name[..name.find('"').unwrap_or(0)];
+        if name.starts_with(ROOT) && item.contains(" create=\"true\"") {
+            let (p, q) = split_created(item, name);
+            pre.push_str(&p);
+            post.push_str(&q);
+        }
+    }
+    Ok((pre, post))
+}
+
+fn item_end(t: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < t.len() {
+        let r = &t[i..];
+        if r.starts_with("</hlfl:item>") {
+            depth = depth.checked_sub(1)?;
+            i += "</hlfl:item>".len();
+            if depth == 0 {
+                return Some(i);
+            }
+        } else if r.starts_with("<hlfl:item>") || r.starts_with("<hlfl:item ") {
+            let close = r.find('>')?;
+            if !r[..close].ends_with('/') {
+                depth += 1;
+            }
+            i += close + 1;
+        } else {
+            i += r.chars().next()?.len_utf8();
+        }
+    }
+    None
+}
+
+fn post_attrs(ty: &str) -> &'static [&'static str] {
+    match ty {
+        "CommandBar" => &["source"],
+        "Table" => &[
+            "inplEdit",
+            "initTreeView",
+            "rowSel",
+            "horLines",
+            "horLinesBWD",
+            "verLinesBWD",
+            "startDrag",
+            "drag",
+        ],
+        "TableColumn" => &[
+            "editMode",
+            "choice",
+            "finalInputByStringChoiceDataGetMode",
+            "searchOnInput",
+        ],
+        "TextBox" => &[
+            "choice",
+            "choiceHistory",
+            "finalInputByStringChoiceDataGetMode",
+            "searchOnInput",
+        ],
+        _ => &[],
+    }
+}
+
+fn split_created(item: &str, name: &str) -> (String, String) {
+    let Some(at) = item.find("<hlfl:elem xsi:type=\"hlfl:") else {
+        return (item.to_string(), String::new());
+    };
+    let ty_start = at + "<hlfl:elem xsi:type=\"hlfl:".len();
+    let ty = &item[ty_start..ty_start + item[ty_start..].find('"').unwrap_or(0)];
+    let open_end = at + item[at..].find('>').unwrap_or(0);
+    let self_closing = item[..open_end].ends_with('/');
+    let attrs_text =
+        &item[ty_start + ty.len() + 1..if self_closing { open_end - 1 } else { open_end }];
+    let post_set = post_attrs(ty);
+    let mut keep = String::new();
+    let mut moved = String::new();
+    let mut r = attrs_text;
+    while let Some(eq) = r.find("=\"") {
+        let key = r[..eq].trim();
+        let after = &r[eq + 2..];
+        let close = after.find('"').unwrap_or(0);
+        let attr = format!(" {key}=\"{}\"", &after[..close]);
+        if post_set.contains(&key) {
+            moved.push_str(&attr);
+        } else {
+            keep.push_str(&attr);
+        }
+        r = &after[close + 1..];
+    }
+    let mut body = item[open_end + 1..].to_string();
+    let mut inside = String::new();
+    if ty == "Command" {
+        for (open, close) in [
+            ("<hlfl:tooltip>", "</hlfl:tooltip>"),
+            ("<hlfl:shortCut", "</hlfl:shortCut>"),
+        ] {
+            if let Some(a) = body.find(open)
+                && let Some(b) = body[a..].find(close)
+            {
+                let part = body[a..a + b + close.len()].to_string();
+                body.replace_range(a..a + b + close.len(), "");
+                inside.push_str(
+                    &part
+                        .replace("<Key xmlns=\"http://v8.1c.ru/8.1/data/ui\" ", "<v8ui:Key ")
+                        .replace("</Key>", "</v8ui:Key>"),
+                );
             }
         }
     }
-    out.push_str(rest);
-    out
+    if matches!(ty, "Table" | "TableColumn")
+        && let Some(e) = body.find("<hlfl:e formItem=")
+        && let Some(close) = body[e..].find('>')
+        && let Some(ro) = body[e..e + close].find(" readOnly=\"true\"")
+    {
+        body.replace_range(e + ro..e + ro + " readOnly=\"true\"".len(), "");
+        inside.push_str("<hlfl:e readOnly=\"true\"/>");
+    }
+    let pre = format!(
+        "{}{keep}{}{body}",
+        &item[..ty_start + ty.len() + 1],
+        if self_closing { "/>" } else { ">" }
+    );
+    if moved.is_empty() && inside.is_empty() {
+        return (pre, String::new());
+    }
+    let mut esc_name = String::new();
+    escape(name, &mut esc_name);
+    let post = if inside.is_empty() {
+        format!(
+            "<hlfl:item name=\"{esc_name}\"><hlfl:elem xsi:type=\"hlfl:{ty}\"{moved}/></hlfl:item>"
+        )
+    } else {
+        format!(
+            "<hlfl:item name=\"{esc_name}\"><hlfl:elem xsi:type=\"hlfl:{ty}\"{moved}>{inside}</hlfl:elem></hlfl:item>"
+        )
+    };
+    (pre, post)
 }
 
 fn generated_items(
+    cfg: &Configuration,
     kinds: &[&str],
     comparison: Option<&Comparison>,
+    elements: &str,
 ) -> Result<Generated, QueryError> {
     const ORDER: [&str; 5] = [
         "FilterItemComparison",
@@ -394,63 +637,77 @@ fn generated_items(
             _ => return Err(refuse()),
         });
     }
-    let size = |v: &str| -> Result<(usize, usize), QueryError> {
-        let t = block(&format!("size.{v}"))?;
-        let mut it = t.split(' ').filter_map(|x| x.parse().ok());
-        match (it.next(), it.next()) {
-            (Some(a), Some(b)) => Ok((a, b)),
-            _ => Err(unobserved(format!("the size of the block {v}"))),
-        }
-    };
+    use super::composer_items as ci;
+    let pages: Vec<(Vec<ci::Node>, Option<&str>)> = variants
+        .iter()
+        .map(|v| match *v {
+            "comparison" => (ci::filter_item(), None),
+            "filter" => (ci::filter(true), Some("10007:FILTER")),
+            "order.first" => (ci::order(true), Some("10008:ORDER")),
+            "order" => (ci::order(false), Some("10008:ORDER")),
+            "appearance" => (ci::appearance(), Some("10010:CONDITIONALAPPEARANCE")),
+            _ => (ci::structure(), Some("10011:STRUCTURE")),
+        })
+        .collect();
     let mut a_bases = Vec::new();
     let mut next = 29;
-    for v in &variants {
+    for (p, _) in &pages {
         a_bases.push(next);
-        next += size(v)?.0;
+        next += usize::from(ci::span(p, ci::Phase::A));
     }
     let mut b_bases = Vec::new();
-    for v in &variants {
+    for (p, _) in &pages {
         b_bases.push(next);
-        next += size(v)?.1;
+        next += usize::from(ci::span(p, ci::Phase::B));
     }
     let f = next;
-    let put = |phase: &str, out: &mut String| -> Result<(), QueryError> {
-        for (n, v) in variants.iter().enumerate() {
-            let text = placed(
-                block(&format!("{phase}.{v}"))?,
-                n,
-                a_bases[n],
-                b_bases[n],
-                f,
-            );
-            out.push_str(&match comparison {
-                Some(c) if *v == "comparison" => {
-                    let mut title = String::new();
-                    escape(&c.title, &mut title);
-                    let mut choice = String::new();
-                    escape(&c.choice, &mut choice);
-                    text.replace("{TITLE}", &title).replace("{CHOICE}", &choice)
-                }
-                _ => text,
-            });
+    let page_ids: Vec<PageIds> = pages
+        .iter()
+        .enumerate()
+        .map(|(n, (_, part))| {
+            let mut data_ids = vec![
+                "1".to_string(),
+                "1".to_string(),
+                format!("{n}:e67e2953-cebe-4d97-bb93-12b17e6384f8"),
+            ];
+            let mut data_name = format!("КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{n}]");
+            if let Some((id, name)) = part.and_then(|p| p.split_once(':')) {
+                data_ids.push(id.into());
+                data_name.push('.');
+                data_name.push_str(name);
+            }
+            PageIds {
+                a: a_bases[n],
+                b: b_bases[n],
+                prefix: format!("КомпоновщикНастроекПользовательскиеНастройкиЭлемент{n}"),
+                data_ids,
+                data_name,
+                title: comparison.map(|c| c.title.clone()).unwrap_or_default(),
+                choice: comparison.map(|c| c.choice.clone()).unwrap_or_default(),
+            }
+        })
+        .collect();
+    let created = |phase: ci::Phase, out: &mut String| {
+        for ((p, _), ids) in pages.iter().zip(&page_ids) {
+            let part: Vec<ci::Node> = p.iter().filter(|n| n.at.0 == phase).cloned().collect();
+            ci::write_created(out, ids, &part);
         }
-        Ok(())
     };
-    let mut elemcs = block("elemcs.head")?.to_string();
-    put("elemcs.A", &mut elemcs)?;
-    elemcs.push_str(block("elemcs.t1")?);
-    put("elemcs.B", &mut elemcs)?;
-    elemcs.push_str(&placed(block("elemcs.F")?, 0, 0, 0, f));
-    put("elemcs.T", &mut elemcs)?;
-    let mut cd = block("cd.head")?.to_string();
-    put("cd", &mut cd)?;
-    let mut pre = block("pre.head")?.to_string();
-    if comparison.is_some() {
-        pre.push_str(block("pre.main")?);
+    let mut elemcs =
+        String::from("<lf:elemcs type=\"3\" id=\"1\"><lf:group kind=\"Pages\"/></lf:elemcs>");
+    created(ci::Phase::A, &mut elemcs);
+    let (removed, again) = bar_again(elements, f)?;
+    elemcs.push_str(&removed);
+    created(ci::Phase::B, &mut elemcs);
+    elemcs.push_str(&again);
+    for ((p, _), ids) in pages.iter().zip(&page_ids) {
+        ci::write_types(&mut elemcs, ids, p);
     }
-    put("pre", &mut pre)?;
-    let mut post = String::new();
-    put("post", &mut post)?;
+    let mut cd = String::from("<m><ccn>settingsComposer</ccn></m>");
+    for ((p, _), ids) in pages.iter().zip(&page_ids) {
+        ci::write_controls(&mut cd, ids, p);
+    }
+    let (pre, post) = layout_patch(cfg, elements, &pages, &page_ids)?;
     let (focus, page) = match variants[0] {
         "comparison" => (a_bases[0] + 4, "Основные".to_string()),
         _ => (a_bases[0] + 6, "Элемент0".to_string()),
@@ -472,7 +729,11 @@ fn generated_items(
     let (first_urls, rest) = urls.split_at(head);
     let mut picmnf = String::new();
     for u in rest.iter().rev().chain(first_urls.iter()) {
-        picmnf.push_str(block(&format!("manifest.{u}"))?);
+        picmnf.push_str(super::hippo::picture_manifest(u).ok_or_else(|| {
+            unobserved(format!(
+                "the manifest of the picture {u} of the settings form"
+            ))
+        })?);
     }
     Ok(Generated {
         elemcs,
@@ -523,64 +784,6 @@ fn write_settings(out: &mut String, name: &str, val: Node, user: bool) -> Result
     Ok(())
 }
 
-struct BarGroup {
-    id: String,
-    name: String,
-    title: String,
-}
-
-fn bar_group(cfg: &Configuration) -> Result<BarGroup, QueryError> {
-    let groups: Vec<&MdObject> = cfg
-        .objects
-        .iter()
-        .filter(|o| o.kind == MdKind::CommandGroup)
-        .filter(|o| matches!(o.prop("Category"), Some(MdValue::Text(c)) if c.trim() == "FormCommandBar"))
-        .collect();
-    let [g] = groups.as_slice() else {
-        return Err(unobserved(format!(
-            "the settings form of a list in a configuration with {} command groups of the form command bar",
-            groups.len()
-        )));
-    };
-    let title = g
-        .synonym
-        .0
-        .iter()
-        .find(|(l, t)| l == "ru" && !t.is_empty())
-        .map(|(_, t)| t.clone())
-        .unwrap_or_else(|| g.name.clone());
-    Ok(BarGroup {
-        id: g.id.to_string(),
-        name: g.name.clone(),
-        title,
-    })
-}
-
-fn with_group(t: &str, g: &BarGroup) -> String {
-    let mut name = String::new();
-    escape(&g.name, &mut name);
-    let mut title = String::new();
-    escape(&g.title, &mut title);
-    t.replace("{GROUP_ID}", &g.id)
-        .replace("{GROUP_TITLE}", &title)
-        .replace("{GROUP}", &name)
-}
-
-pub(crate) fn elements(cfg: &Configuration) -> Result<String, QueryError> {
-    Ok(format!(
-        "{PROLOG}{}",
-        with_group(ELEMENTS, &bar_group(cfg)?)
-    ))
-}
-
-pub(crate) fn layouter() -> String {
-    format!("{PROLOG}{LAYOUTER}")
-}
-
-pub(crate) fn data_descr() -> String {
-    format!("{PROLOG}{DATA_DESCR}")
-}
-
 pub(crate) fn ul_form(body: &[u8]) -> Result<String, QueryError> {
     let d = parse(body)?;
     let r = d.root_element();
@@ -629,6 +832,7 @@ pub(super) enum Kind {
     Bool,
     Ref(String),
     Refs(Vec<String>),
+    RefOrFixedStr(String, u32),
     DocType(Vec<(String, String)>),
     Table,
     Uuid,
@@ -717,6 +921,11 @@ pub(crate) fn cached_filter_fields(
                 "a cached available field of the value of a characteristic",
             ));
         }
+        if matches!(f.kind, Kind::RefOrFixedStr(..)) {
+            return Err(unobserved(
+                "a cached available field of a reference or a fixed string",
+            ));
+        }
         write_field_as(&mut out, f, FieldUse::Filter, true);
     }
     out.push_str("</fields></item>");
@@ -783,6 +992,14 @@ pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache
             }
             out.push_str("</valueType>");
         }
+        Kind::RefOrFixedStr(r, len) => {
+            out.push_str("<valueType>");
+            reference(out, r);
+            out.push_str(&format!(
+                "<{v}Type{core}>xs:string</{v}Type><{v}StringQualifiers{core}><{v}Length>{len}</{v}Length>\
+<{v}AllowedLength>Fixed</{v}AllowedLength></{v}StringQualifiers></valueType>"
+            ));
+        }
         Kind::DocType(_) => out.push_str(&format!(
             "<valueType><{v}Type{core}>{v}Type</{v}Type></valueType>"
         )),
@@ -831,7 +1048,7 @@ pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache
         Kind::Num { .. } | Kind::Date(_) | Kind::RecordType => 51391,
         Kind::Bool => 49155,
         Kind::Ref(_) => 64387,
-        Kind::Table | Kind::Characteristic(_) => 1_048_575,
+        Kind::Table | Kind::Characteristic(_) | Kind::RefOrFixedStr(..) => 1_048_575,
     };
     out.push_str(&format!(
         "<availableCompareKind>{compare}</availableCompareKind>"
@@ -1012,6 +1229,23 @@ fn owner_refs(o: &MdObject) -> Result<Vec<String>, QueryError> {
     }
     refs.sort();
     Ok(refs)
+}
+
+fn attribute_kind(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
+    if let [a, b] = t.types.as_slice() {
+        let (a, b) = (a.name.to_string(), b.name.to_string());
+        let reference = [&a, &b]
+            .into_iter()
+            .find_map(|x| x.strip_prefix("cfg:").filter(|r| r.contains("Ref.")));
+        let string = a == "xs:string" || b == "xs:string";
+        if let (Some(r), true, Some(q)) = (reference, string, t.string)
+            && q.fixed
+            && q.length > 0
+        {
+            return Ok(Kind::RefOrFixedStr(r.to_string(), q.length));
+        }
+    }
+    kind_of(name, t)
 }
 
 pub(super) fn kind_of(name: &str, t: &TypeDescription) -> Result<Kind, QueryError> {
@@ -1223,13 +1457,13 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
                 {
                     continue;
                 }
-                let kind = kind_of(&c.name, ty)?;
+                let kind = attribute_kind(&c.name, ty)?;
                 let own = match c.prop("QuickChoice") {
                     Some(MdValue::Text(t)) => Some(t.trim()),
                     _ => None,
                 };
                 let (quick, folders) = match &kind {
-                    Kind::Ref(r) => {
+                    Kind::Ref(r) | Kind::RefOrFixedStr(r, _) => {
                         let folders = match c.prop("ChoiceFoldersAndItems") {
                             Some(MdValue::Text(t)) => t.trim().to_string(),
                             _ => "Items".to_string(),

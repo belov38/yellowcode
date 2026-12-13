@@ -10,7 +10,8 @@ pub use onec_client::refs::{
     Presentation, build_answer as build_refs_answer, parse_request as parse_refs_request,
 };
 pub use onec_client::value::{
-    Array, Date, Decimal, Kind, MAX_DEPTH, Map, Ref, Structure, TypeName, Uuid, Value,
+    Array, Date, Decimal, EnumRef, Kind, MAX_DEPTH, Map, Ref, Structure, TypeName, UiPart, Uuid,
+    Value,
 };
 pub use onec_client::xml::{XmlError, build_call_response, parse_call_request};
 pub use sha1::Sha1;
@@ -105,6 +106,35 @@ impl UserRowWriter for UserRows {
     }
 }
 
+pub fn parameter_default(
+    module: &bsl_vm::CompiledModule,
+    method: &str,
+    index: usize,
+) -> Option<bsl_vm::Value> {
+    use bsl_compiler::ir::Const;
+    let (_, m) = module.method(method)?;
+    let c = module.consts.get(m.params.get(index)?.default? as usize)?;
+    Some(match c {
+        Const::Number(n) => bsl_vm::Value::Number(n.clone()),
+        Const::String(s) => bsl_vm::Value::String(bsl_vm::Str::from_units(s)),
+        Const::Date(d) => bsl_vm::Value::Date(*d),
+        Const::Bool(b) => bsl_vm::Value::Bool(*b),
+        Const::Undefined => bsl_vm::Value::Undefined,
+        Const::Null => bsl_vm::Value::Null,
+    })
+}
+
+pub use infobase::extensions::{ExtensionFacts, ExtensionLogic};
+
+fn served_extensions(base: &infobase::Infobase) -> Result<(), String> {
+    match base.extension_logic().served_refusal() {
+        None => Ok(()),
+        Some(why) => Err(format!(
+            "a base with configuration extensions is not served yet: {why}"
+        )),
+    }
+}
+
 impl FileBase {
     pub fn template_reader(&self) -> TemplateReader {
         self.base.template_reader()
@@ -132,7 +162,7 @@ impl FileBase {
         for w in base.warnings() {
             match w {
                 infobase::Warning::Extensions => {
-                    return Err("a base with configuration extensions is not served yet".to_owned());
+                    served_extensions(&base)?;
                 }
                 infobase::Warning::PendingConfiguration => {
                     return Err(
@@ -167,6 +197,16 @@ impl FileBase {
 
     pub fn configuration(&self) -> Arc<mdconf::Configuration> {
         Arc::clone(&self.config)
+    }
+
+    pub fn extensions(&self) -> (&infobase::extensions::ExtensionLogic, Option<&str>, bool) {
+        (
+            self.base.extension_logic(),
+            self.base.extension_model_refusal(),
+            self.base
+                .warnings()
+                .contains(&infobase::Warning::Extensions),
+        )
     }
 
     pub fn user_rows(&self) -> UserRows {
@@ -206,6 +246,36 @@ impl FileBase {
         infobase::raw::inflate_raw(&file.data)
             .map(Some)
             .map_err(|e| format!("PARAMS/{name}: {e}"))
+    }
+
+    pub fn password_policy_rows(&self) -> Option<Vec<Vec<u8>>> {
+        const MAX_POLICIES: usize = 1000;
+        const MAX_POLICY_BYTES: usize = 64 * 1024;
+        let read = self.base.raw().db().read();
+        let table = read.table("V8USERPWDPLCS").ok()?;
+        let (col, _) = table.descr().field("DATA")?;
+        let mut rows = Vec::new();
+        for item in table.scan() {
+            if rows.len() >= MAX_POLICIES {
+                return None;
+            }
+            let (_, values) = item.ok()?;
+            let data = match values.get(col)? {
+                onecd::Value::Image(onecd::BlobVal::Ref(r))
+                    if (r.len as usize) <= MAX_POLICY_BYTES =>
+                {
+                    table.blob_bytes(*r).ok()?
+                }
+                onecd::Value::Image(onecd::BlobVal::Data(b)) | onecd::Value::Binary(b)
+                    if b.len() <= MAX_POLICY_BYTES =>
+                {
+                    b.clone()
+                }
+                _ => return None,
+            };
+            rows.push(data);
+        }
+        Some(rows)
     }
 
     pub fn locale(&self) -> String {

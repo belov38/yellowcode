@@ -14,19 +14,6 @@ type Props = &'static [(&'static str, Option<&'static str>)];
 
 const BATCH_PROPS: Props = &[("Collate", None)];
 
-const CLIENT_SETTINGS_PROPS: Props = &[
-    ("ShowNavigationAndActionsPanels", None),
-    ("ShowSectionsPanel", None),
-    (
-        "ApplicationFormsOpenningMode",
-        Some("ApplicationFormsOpenningMode"),
-    ),
-    (
-        "ClientApplicationInterfaceVariant",
-        Some("ClientApplicationInterfaceVariant"),
-    ),
-];
-
 struct Kept {
     ty: TypeIdx,
     props: Props,
@@ -266,24 +253,7 @@ pub(crate) fn register(reg: &mut Registry) {
                     if !args.is_empty() {
                         return Err(not_implemented(ty, "Новый: параметры").into());
                     }
-                    let (Some(mode), Some(variant)) = (
-                        enum_value("ApplicationFormsOpenningMode", "Tabs"),
-                        enum_value("ClientApplicationInterfaceVariant", "Version8_2"),
-                    ) else {
-                        return Err(not_implemented(ty, "Новый").into());
-                    };
-                    Ok(new_kept(
-                        ty,
-                        CLIENT_SETTINGS_PROPS,
-                        false,
-                        false,
-                        vec![
-                            ("ShowNavigationAndActionsPanels", Value::Bool(true)),
-                            ("ShowSectionsPanel", Value::Bool(true)),
-                            ("ApplicationFormsOpenningMode", mode),
-                            ("ClientApplicationInterfaceVariant", variant),
-                        ],
-                    ))
+                    Ok(new_client_settings(ty, CLIENT_SETTINGS_NEW))
                 })),
             },
         );
@@ -668,7 +638,6 @@ fn items_of(body: &str) -> Vec<brace::Node> {
 const COMMAND_INTERFACE_TEXT: &str = "\n{5,0,\n{0},2,1,2,0}\n";
 const INTERFACE_EMPTY_TEXT: &str = "\n{0,\n{0},\n{0},\n{0},\n{0}\n}\n";
 const INTERFACE_LEFT_PANEL_TEXT: &str = "\n{0,\n{0},\n{1,b2735bd3-d822-4430-ba59-c9e869693b24},\n{1,\n{\n{0,00000000-0000-0000-0000-000000000000,b553047f-c9aa-4157-978d-448ecad24248,2,0}\n},3,1,0,0},\n{0}\n}\n";
-const CLIENT_SETTINGS_TEXT: &str = "\n{2,8240,\"\",\n{0}\n}\n";
 
 fn refused(ex: &mut Execution, ty: &str, what: &str) -> bsl_vm::Exception {
     ex.error(HostError::not_implemented(ty, what))
@@ -773,21 +742,202 @@ impl bsl_stdlib::ValueCodec for InterfaceCodec {
     }
 }
 
-struct ClientSettingsCodec;
-
-fn is_initial_client_settings(k: &Kept) -> bool {
-    let values = k.values.borrow();
-    let flag =
-        |name: &str, want: bool| matches!(values.get(name), Some(Value::Bool(b)) if *b == want);
-    flag("ShowNavigationAndActionsPanels", false)
-        && flag("ShowSectionsPanel", true)
-        && values
-            .get("ApplicationFormsOpenningMode")
-            .is_some_and(|v| is_enum(v, "ApplicationFormsOpenningMode", "Tabs"))
-        && values
-            .get("ClientApplicationInterfaceVariant")
-            .is_some_and(|v| is_enum(v, "ClientApplicationInterfaceVariant", "Version8_5"))
+struct Field {
+    prop: &'static str,
+    enumeration: Option<&'static str>,
+    mask: u32,
+    values: &'static [(&'static str, u32)],
+    zero: Option<&'static str>,
 }
+
+const CLIENT_SETTINGS_FIELDS: &[Field] = &[
+    Field {
+        prop: "ClientConnectionSpeed",
+        enumeration: Some("ClientConnectionSpeed"),
+        mask: 0x4,
+        values: &[("Normal", 0), ("Low", 0x4)],
+        zero: None,
+    },
+    Field {
+        prop: "ApplicationFormsOpenningMode",
+        enumeration: Some("ApplicationFormsOpenningMode"),
+        mask: 0x10,
+        values: &[("SingleWindows", 0), ("Tabs", 0x10)],
+        zero: None,
+    },
+    Field {
+        prop: "ShowNavigationAndActionsPanels",
+        enumeration: None,
+        mask: 0x20,
+        values: &[("true", 0), ("false", 0x20)],
+        zero: None,
+    },
+    Field {
+        prop: "ShowSectionsPanel",
+        enumeration: None,
+        mask: 0x40,
+        values: &[("true", 0), ("false", 0x40)],
+        zero: None,
+    },
+    Field {
+        prop: "ClientApplicationInterfaceVariant",
+        enumeration: Some("ClientApplicationInterfaceVariant"),
+        mask: 0x2080,
+        values: &[("Version8_2", 0), ("Taxi", 0x80), ("Version8_5", 0x2000)],
+        zero: None,
+    },
+    Field {
+        prop: "ClientApplicationFormScaleVariant",
+        enumeration: Some("ClientApplicationFormScaleVariant"),
+        mask: 0x600,
+        values: &[
+            ("Auto", 0),
+            ("Normal", 0x200),
+            ("Compact", 0x600),
+            ("NormalIfPossible", 0x600),
+        ],
+        zero: None,
+    },
+    Field {
+        prop: "ClientApplicationTheme",
+        enumeration: Some("ClientApplicationTheme"),
+        mask: 0xC000,
+        values: &[("Auto", 0), ("Light", 0x4000), ("Dark", 0xC000)],
+        zero: None,
+    },
+    Field {
+        prop: "MainClientApplicationWindowInterfaceVariant",
+        enumeration: Some("MainClientApplicationWindowInterfaceVariant"),
+        mask: 0x3_0000,
+        values: &[("NavigationLeft", 0x2_0000), ("NavigationTop", 0x3_0000)],
+        zero: Some("NavigationLeft"),
+    },
+    Field {
+        prop: "ClientApplicationWindowsOpenVariant",
+        enumeration: Some("ClientApplicationWindowsOpenVariant"),
+        mask: 0xC_0000,
+        values: &[
+            ("OpenDataInDialogs", 0x8_0000),
+            ("OpenDataInTabs", 0xC_0000),
+        ],
+        zero: Some("OpenDataInDialogs"),
+    },
+    Field {
+        prop: "ClientApplicationScaleVariant",
+        enumeration: Some("ClientApplicationScaleVariant"),
+        mask: 0x30_0000,
+        values: &[("Auto", 0), ("Normal", 0x10_0000), ("Compact", 0x30_0000)],
+        zero: None,
+    },
+];
+
+const CLIENT_SETTINGS_NEW: u32 = 16;
+
+impl Field {
+    fn read(&self, code: u32) -> Option<&'static str> {
+        let bits = code & self.mask;
+        self.values
+            .iter()
+            .find(|(_, b)| *b == bits)
+            .map(|(name, _)| *name)
+            .or(if bits == 0 { self.zero } else { None })
+    }
+
+    fn value(&self, name: &str) -> Option<Value> {
+        match self.enumeration {
+            None => Some(Value::Bool(name == "true")),
+            Some(e) => enum_value(e, name),
+        }
+    }
+
+    fn bits(&self, v: &Value) -> Option<u32> {
+        let name = match (self.enumeration, v) {
+            (None, Value::Bool(b)) => {
+                if *b {
+                    "true"
+                } else {
+                    "false"
+                }
+            }
+            (None, _) => return None,
+            (Some(e), v) => {
+                let (ty, value) = bsl_stdlib::api::system_enum_names(v)?;
+                if ty != e {
+                    return None;
+                }
+                value
+            }
+        };
+        self.values
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, b)| *b)
+    }
+}
+
+fn known_client_code(code: u32) -> bool {
+    let mask = CLIENT_SETTINGS_FIELDS.iter().fold(0, |m, f| m | f.mask);
+    code & !mask == 0
+        && CLIENT_SETTINGS_FIELDS
+            .iter()
+            .all(|f| f.read(code).is_some())
+}
+
+fn client_settings_text(code: u32) -> String {
+    format!("\n{{2,{code},\"\",\n{{0}}\n}}\n")
+}
+
+struct ClientSettings {
+    ty: TypeIdx,
+    code: std::cell::Cell<u32>,
+}
+
+fn new_client_settings(ty: TypeIdx, code: u32) -> Value {
+    Value::Object(Rc::new(ClientSettings {
+        ty,
+        code: std::cell::Cell::new(code),
+    }))
+}
+
+impl ClientSettings {
+    fn field(&self, m: MemberId) -> Result<&'static Field, HostError> {
+        match member_name(catalog(), self.ty, m) {
+            Some((false, ru, en)) => CLIENT_SETTINGS_FIELDS
+                .iter()
+                .find(|f| f.prop == en)
+                .ok_or_else(|| not_implemented(self.ty, ru)),
+            _ => Err(refuse_member(self.ty, m)),
+        }
+    }
+}
+
+impl HostObject for ClientSettings {
+    host_basics!();
+
+    fn get(&self, _: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let field = self.field(m)?;
+        field
+            .read(self.code.get())
+            .and_then(|name| field.value(name))
+            .ok_or_else(|| refuse_member(self.ty, m).into())
+    }
+
+    fn set(&self, _: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let field = self.field(m)?;
+        let Some(bits) = field.bits(&v) else {
+            let ru = member_name(catalog(), self.ty, m).map_or("", |(_, ru, _)| ru);
+            return Err(not_implemented(self.ty, &format!("{ru}: значение другого типа")).into());
+        };
+        self.code.set(self.code.get() & !field.mask | bits);
+        Ok(())
+    }
+
+    fn call(&self, _: &mut Execution, m: MemberId, _: &mut [Arg]) -> CallResult<Value> {
+        Err(refuse_member(self.ty, m).into())
+    }
+}
+
+struct ClientSettingsCodec;
 
 impl bsl_stdlib::ValueCodec for ClientSettingsCodec {
     fn internal_write(
@@ -796,19 +946,16 @@ impl bsl_stdlib::ValueCodec for ClientSettingsCodec {
         v: &bsl_vm::ObjRef,
         w: &mut bsl_stdlib::InternalWriter,
     ) -> Result<Option<Vec<brace::Node>>, bsl_vm::Exception> {
-        if !v
-            .as_any()
-            .downcast_ref::<Kept>()
-            .is_some_and(is_initial_client_settings)
-        {
+        let Some(settings) = v.as_any().downcast_ref::<ClientSettings>() else {
             return Err(refused(
                 ex,
                 "НастройкиКлиентскогоПриложения",
-                "ЗначениеВСтрокуВнутр: другие значения",
+                "ЗначениеВСтрокуВнутр",
             ));
-        }
-        w.account(ex, CLIENT_SETTINGS_TEXT.len() as u64)?;
-        Ok(Some(items_of(CLIENT_SETTINGS_TEXT)))
+        };
+        let text = client_settings_text(settings.code.get());
+        w.account(ex, text.len() as u64)?;
+        Ok(Some(items_of(&text)))
     }
 
     fn internal_read(
@@ -817,31 +964,33 @@ impl bsl_stdlib::ValueCodec for ClientSettingsCodec {
         items: &[brace::Node],
         r: &mut bsl_stdlib::InternalReader,
     ) -> Result<Value, bsl_vm::Exception> {
-        if items != items_of(CLIENT_SETTINGS_TEXT).as_slice() {
+        let code = match items.first() {
+            Some(brace::Node::List(inner)) => match inner.get(1) {
+                Some(brace::Node::Atom(a)) if a.bytes().all(|b| b.is_ascii_digit()) => {
+                    a.parse::<u32>().ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(code) = code.filter(|c| items == items_of(&client_settings_text(*c)).as_slice())
+        else {
             return Err(r.format_error(ex));
-        }
-        let (Some(ty), Some(mode), Some(variant)) = (
-            catalog().find_type("ClientSettings"),
-            enum_value("ApplicationFormsOpenningMode", "Tabs"),
-            enum_value("ClientApplicationInterfaceVariant", "Version8_5"),
-        ) else {
+        };
+        if !known_client_code(code) {
             return Err(refused(
                 ex,
                 "НастройкиКлиентскогоПриложения",
-                "ЗначениеИзСтрокиВнутр",
+                &format!("ЗначениеИзСтрокиВнутр: код {code}"),
             ));
-        };
-        Ok(new_kept(
-            ty,
-            CLIENT_SETTINGS_PROPS,
-            false,
-            false,
-            vec![
-                ("ShowNavigationAndActionsPanels", Value::Bool(false)),
-                ("ShowSectionsPanel", Value::Bool(true)),
-                ("ApplicationFormsOpenningMode", mode),
-                ("ClientApplicationInterfaceVariant", variant),
-            ],
-        ))
+        }
+        let ty = catalog().find_type("ClientSettings").ok_or_else(|| {
+            refused(
+                ex,
+                "НастройкиКлиентскогоПриложения",
+                "ЗначениеИзСтрокиВнутр",
+            )
+        })?;
+        Ok(new_client_settings(ty, code))
     }
 }

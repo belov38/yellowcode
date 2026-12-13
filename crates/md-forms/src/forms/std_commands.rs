@@ -49,6 +49,26 @@ pub(crate) fn table_drops(id: &str, dynamic: bool, single_row: bool) -> bool {
     }
 }
 
+const FIXED_ROWS_338: [&str; 6] = [
+    "Copy",
+    "Create",
+    "CreateFolder",
+    "Delete",
+    "MoveItem",
+    "SetDeletionMark",
+];
+
+pub(crate) fn upgrade_338_drops(
+    name: &str,
+    dynamic: bool,
+    change_row_set: bool,
+    choice_mode: bool,
+) -> bool {
+    dynamic
+        && ((!change_row_set && FIXED_ROWS_338.contains(&name))
+            || (!choice_mode && name == "Choose"))
+}
+
 pub(crate) fn table_command(id: &str) -> Option<&'static str> {
     table_row(id)
         .filter(|(_, _, b)| *b != Binding::Unproven)

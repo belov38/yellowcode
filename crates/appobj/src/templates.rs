@@ -155,6 +155,39 @@ fn get_common(ex: &mut Execution, app: &Application, args: &mut [Arg]) -> CallRe
     body(ex, app, id, true, MEMBER)
 }
 
+pub(crate) fn common_binary(
+    app: &Application,
+    name: &str,
+    member: &str,
+) -> CallResult<Option<Vec<u8>>> {
+    let key = fold_name(name);
+    let Some(id) = app
+        .model()
+        .config
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::CommonTemplate && fold_name(&o.name) == key)
+        .map(|o| o.id)
+    else {
+        return Ok(None);
+    };
+    let reader = app
+        .options()
+        .templates
+        .as_ref()
+        .ok_or_else(|| refuse(member, "тела макетов недоступны"))?;
+    let t = reader
+        .read(id, true)
+        .map_err(|e| refuse(member, &e))?
+        .ok_or_else(|| refuse(member, "макет не прочитан"))?;
+    match t.kind {
+        Some(TemplateType::BinaryData | TemplateType::AddIn) => {
+            Ok(Some(file(&t, "Template.bin").unwrap_or(&[]).to_vec()))
+        }
+        other => Err(refuse(member, &format!("макет вида {other:?}")).into()),
+    }
+}
+
 fn file<'a>(t: &'a Template, suffix: &str) -> Option<&'a [u8]> {
     t.files
         .iter()

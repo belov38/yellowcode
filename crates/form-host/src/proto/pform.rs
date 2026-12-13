@@ -6,10 +6,14 @@ pub(crate) struct PlatformForm {
     pub(crate) name: &'static str,
     pub(crate) form_xml: &'static str,
     pub(crate) last_id: i32,
+    pub(crate) row_actions: bool,
 }
 
 impl PlatformForm {
     pub(crate) fn id(&self) -> String {
+        if self.key.starts_with("urn:form:") {
+            return self.key.to_string();
+        }
         format!("urn:form:sys:{}", self.uuid)
     }
 }
@@ -23,8 +27,10 @@ pub(crate) const FORMS: &[PlatformForm] = &[
     super::sysform_storage::REPORT_LOAD,
     super::sysform_storage::REPORT_SAVE,
     super::sysform_period::FORM,
+    super::sysform_period::DIALOG,
     super::sysform_home::FORM,
     super::sysform_url::FORM,
+    super::sysform_settings::FORM,
 ];
 
 pub(crate) fn by_key(key: &str) -> Option<&'static PlatformForm> {
@@ -45,6 +51,9 @@ pub(crate) fn is_platform(form_id: &str) -> bool {
     form_id
         .strip_prefix("urn:form:sys:")
         .is_some_and(|u| FORMS.iter().any(|f| f.uuid.eq_ignore_ascii_case(u)))
+        || FORMS
+            .iter()
+            .any(|f| f.key == form_id && form_id.starts_with("urn:form:"))
 }
 
 pub(crate) fn commands(f: &PlatformForm) -> Vec<(String, i32)> {

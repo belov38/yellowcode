@@ -367,6 +367,8 @@ fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType,
             "v8:ValueListType" => VALUE_LIST.to_string(),
             "v8:StandardPeriod" => STANDARD_PERIOD.to_string(),
             "v8ui:Picture" => PICTURE.to_string(),
+            "dcsset:SettingsComposer" => settings_composer_type_id()
+                .ok_or_else(|| DescrError::Unobserved("the type of a settings composer".into()))?,
             "cfg:AnyIBRef" => {
                 out.ids.extend(any_ref_ids(cfg));
                 if t.types.len() == 1 {
@@ -1411,6 +1413,28 @@ pub(crate) fn mdconf_form_xml_cached(cfg: &Configuration, id: brace::Guid) -> Op
         mdconf::forms::form_xml(cfg, id)
             .map(|(text, _, _)| Arc::from(text.trim_start_matches('\u{feff}')))
     })
+}
+
+pub(crate) fn stored_field_map(
+    cfg: &Configuration,
+    id: brace::Guid,
+    attr: &str,
+) -> Result<Option<Vec<(String, u32)>>, super::query::QueryError> {
+    type Maps = Option<Result<Arc<Vec<mdconf::forms::FieldMap>>, String>>;
+    static CACHE: ConfigCache<brace::Guid, Maps> = ConfigCache::new();
+    let maps = CACHE.get_or_insert_with(cfg, id, || {
+        mdconf::forms::dl_field_maps(cfg, id).map(|r| r.map(Arc::new))
+    });
+    match maps {
+        None => Ok(None),
+        Some(Err(e)) => Err(super::query::QueryError::Unobserved(format!(
+            "the field map the form stores: {e}"
+        ))),
+        Some(Ok(maps)) => Ok(maps
+            .iter()
+            .find(|(a, _)| crate::names::same(a, attr))
+            .map(|(_, f)| f.clone())),
+    }
 }
 
 pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<str>> {

@@ -203,6 +203,11 @@ const SHOWN_TYPES: &[(&str, &str, &str)] = &[
         "Application window",
     ),
     (
+        "ОкнаКлиентскогоПриложения",
+        "Окна приложения",
+        "ClientApplicationWindows",
+    ),
+    (
         "ФормаКлиента",
         "Форма клиентского приложения",
         "Client application form",
@@ -228,12 +233,29 @@ pub(crate) struct Types {
     dom: TypeId,
     cmd_params: TypeId,
     window: TypeId,
+    windows: TypeId,
     items: items::ItemTypes,
     coll: collections::CollTypes,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeForm {
+    pub name: String,
+    pub id: String,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowInfo {
+    pub(crate) title: String,
+    pub(crate) name: String,
+    pub(crate) current: bool,
+}
+
 pub(crate) struct HostData {
     bridge: Shared,
+    home_forms: Option<Vec<HomeForm>>,
+    windows: Vec<WindowInfo>,
     module_body: Vec<bsl_vm::Value>,
     vars_restored: bool,
     instances: Vec<(u32, bsl_vm::ModuleInstanceRef)>,
@@ -245,7 +267,7 @@ pub(crate) struct HostData {
     server_reuse: ServerReuse,
     connection: String,
     client_id: [u8; 16],
-    app_title: String,
+    app_title: Option<String>,
     pub(crate) short_title: String,
     pub(crate) interface_refreshed: bool,
     attr_values: Vec<((usize, usize), String, bsl_vm::Value)>,
@@ -457,6 +479,7 @@ fn registry(catalogs: &[String]) -> (Registry, Types, Vec<(String, TypeId)>) {
         dom: app("ДокументПоляHTMLКлиента", "ClientHTMLFieldDocument"),
         cmd_params: app("ПараметрыВыполненияКоманды", "CommandExecuteParameters"),
         window: app("ОкноКлиентскогоПриложения", "ClientApplicationWindow"),
+        windows: app("ОкнаКлиентскогоПриложения", "ClientApplicationWindows"),
         items: items::ItemTypes {
             all: app("ЭлементыФормыКлиента", "ClientFormItems"),
             item: app("ЭлементФормыКлиента", "ClientFormItem"),
@@ -605,6 +628,8 @@ pub(crate) type ServerReuse = Vec<(String, String, Vec<Value>, Option<Value>)>;
 #[derive(Default)]
 pub(crate) struct ClientState {
     pub(crate) text_left: bool,
+    pub(crate) home_forms: Option<Vec<HomeForm>>,
+    pub(crate) windows: Vec<WindowInfo>,
     start: StartMode,
     code: Option<Rc<Code>>,
     app: Option<bsl_vm::ModuleInstanceRef>,
@@ -613,7 +638,7 @@ pub(crate) struct ClientState {
     compiled: Vec<(String, Arc<bsl_compiler::CompiledModule>)>,
     connection: String,
     client_id: [u8; 16],
-    app_title: String,
+    pub(crate) app_title: Option<String>,
     pub(crate) short_title: String,
     pub(crate) interface_refreshed: bool,
     planners: Vec<((String, usize), String)>,
@@ -621,6 +646,8 @@ pub(crate) struct ClientState {
     clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
     input_filter: Option<super::live::InputFilter>,
     pub(crate) keep_opened: bool,
+    pub(crate) keep_start: bool,
+    pub(crate) kept_unrun: Vec<bool>,
     detached: Option<FormRun>,
     pub(crate) kept: Vec<Live>,
     owned: Vec<String>,
@@ -1052,6 +1079,7 @@ fn run_command(
     compiled: &Arc<bsl_compiler::CompiledModule>,
     c: &CommandRun,
     types: Types,
+    form: &bsl_vm::ObjRef,
 ) -> Result<bsl_vm::Value, Exception> {
     let inst = ex.instantiate(compiled, ModuleContext::None)?;
     let params = inst
@@ -1067,7 +1095,7 @@ fn run_command(
             ty: types.cmd_params,
             window: types.window,
             link: c.link.clone(),
-            by_form: c.param.is_some(),
+            source: c.param.is_some().then(|| form.clone()),
         }))),
     ];
     args.truncate(params);
@@ -1080,7 +1108,7 @@ struct CommandParams {
     ty: TypeId,
     window: TypeId,
     link: String,
-    by_form: bool,
+    source: Option<bsl_vm::ObjRef>,
 }
 
 const COMMAND_PARAMS: &[(&str, &str)] = &[
@@ -1102,7 +1130,9 @@ impl bsl_vm::HostObject for CommandParams {
         ex: &mut Execution,
         name: &str,
     ) -> Result<Option<bsl_vm::MemberId>, Exception> {
-        if self.by_form {
+        if self.source.is_some()
+            && matches!(fold_name(name).as_str(), "навигационнаяссылка" | "url")
+        {
             return Err(stop(
                 ex,
                 &format!(
@@ -1134,7 +1164,10 @@ impl bsl_vm::HostObject for CommandParams {
     }
     fn get(&self, _: &mut Execution, m: bsl_vm::MemberId) -> bsl_vm::CallResult<bsl_vm::Value> {
         Ok(match m.0 {
-            0 => bsl_vm::Value::Object(Rc::new(MainWindow { ty: self.window })),
+            0 => match &self.source {
+                Some(form) => bsl_vm::Value::Object(form.clone()),
+                None => bsl_vm::Value::Object(Rc::new(MainWindow { ty: self.window })),
+            },
             1 => bsl_vm::Value::Bool(false),
             3 => bsl_vm::Value::from(self.link.as_str()),
             _ => bsl_vm::Value::Undefined,
@@ -1687,7 +1720,7 @@ fn exec_handler(
         }),
         None => Arc::new(own),
     };
-    let mut windowed: Vec<(bool, bool, Owner, Option<CloseNotify>, bool)> = Vec::new();
+    let mut windowed: Vec<(bool, bool, Owner, Option<CloseNotify>, bool, bool)> = Vec::new();
     let result = {
         let mut ex = rt.execution(
             env,
@@ -1701,6 +1734,8 @@ fn exec_handler(
         let form = form::form_value(Rc::downgrade(&bridge), types, 0);
         ex.set_host_data(Box::new(HostData {
             bridge: bridge.clone(),
+            home_forms: state.home_forms.clone(),
+            windows: state.windows.clone(),
             instances: Vec::new(),
             forms: Vec::new(),
             ui_forms: Vec::new(),
@@ -1779,7 +1814,7 @@ fn exec_handler(
             Entry::GlobalSearch(text) => {
                 run_global_search(&mut ex, state, &code, &app_names, &bridge, text, types.server)
             }
-            Entry::Command(c) => run_command(&mut ex, &compiled, c, types),
+            Entry::Command(c) => run_command(&mut ex, &compiled, c, types, &form),
             Entry::Notify(n) => ex
                 .instantiate(&compiled, ModuleContext::Form(form))
                 .and_then(|inst| {
@@ -1958,6 +1993,9 @@ fn exec_handler(
                         clear_rows(&mut ex)?;
                     }
                     let v = ex.call(&inst, handler, &mut args)?;
+                    if opening {
+                        bridge.borrow_mut().run.view_mut().opening = false;
+                    }
                     if let Entry::Item { click: Some(_), .. } = entry
                         && matches!(standard.temp_value(), Some(bsl_vm::Value::Bool(true)))
                     {
@@ -2075,13 +2113,15 @@ fn exec_handler(
                     };
                     let notify = close_notify(&mut ex, &f.on_close, &f.object, &d.main);
                     let modal = lock_whole_interface(&f.mode);
+                    let unrun = state.keep_start && matches!(notify, Some(Err(_)));
                     (
                         (matches!(f.mode, bsl_vm::Value::Undefined) || modal)
-                            && notify.as_ref().is_none_or(Result::is_ok),
+                            && (unrun || notify.as_ref().is_none_or(Result::is_ok)),
                         !matches!(f.owner, bsl_vm::Value::Undefined),
                         owner,
                         notify.and_then(Result::ok),
                         modal,
+                        unrun,
                     )
                 })
                 .collect();
@@ -2160,6 +2200,7 @@ fn exec_handler(
                 .kept_notify
                 .push(windowed.get(i).and_then(|w| w.3.clone()));
             state.kept_modal.push(windowed.get(i).is_some_and(|w| w.4));
+            state.kept_unrun.push(windowed.get(i).is_some_and(|w| w.5));
             let modified = f.run.view().modified;
             let mut run = f.run;
             if run.current().item.is_none() {
@@ -2438,6 +2479,7 @@ pub(super) fn run_form(
         .map(str::to_string)
     {
         session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, &mut state);
+        run.view_mut().opening = true;
         let (s, r, ran, left) = exec_handler(
             session,
             run,
@@ -2450,6 +2492,7 @@ pub(super) fn run_form(
             opts.coverage.0.clone(),
         );
         (session, run) = (s, r);
+        run.view_mut().opening = false;
         pending = left;
         let shown = ran.outcome == ClientOutcome::Done
             && !ran.events.iter().any(
@@ -2802,6 +2845,7 @@ fn opened_live(
         .map(str::to_string)
     {
         session = start_before_handler(session, &mut run, dialogs, &opts.idle, state);
+        run.view_mut().opening = true;
         let (s, r, ran, left) = exec_handler(
             session,
             run,
@@ -2814,6 +2858,7 @@ fn opened_live(
             opts.coverage.0.clone(),
         );
         (session, run) = (s, r);
+        run.view_mut().opening = false;
         pending = left;
         shown = !ran
             .events
@@ -4688,14 +4733,15 @@ pub(crate) fn command_link_live(
     link: &str,
     opts: &ClientOptions,
     state: &mut ClientState,
-) -> (Session, Result<(), String>) {
+) -> (Session, Vec<ClientEvent>, Result<(), String>) {
     let command = match session.command_by_url(link) {
         Ok(c) => c,
-        Err(e) => return (session, Err(e.to_string())),
+        Err(e) => return (session, Vec::new(), Err(e.to_string())),
     };
     if !command.param.is_empty() {
         return (
             session,
+            Vec::new(),
             Err(format!(
                 "the command {link} takes a parameter ({}): its run by a link, without a value of it, is not \
                  implemented (not observed)",
@@ -4705,11 +4751,12 @@ pub(crate) fn command_link_live(
     }
     let handler = match session.command_handler(&command.id) {
         Ok(h) => h,
-        Err(e) => return (session, Err(e.to_string())),
+        Err(e) => return (session, Vec::new(), Err(e.to_string())),
     };
     let Some(run) = state.detached.as_ref().map(FormRun::detached_like) else {
         return (
             session,
+            Vec::new(),
             Err("a command run by its link before the start of the client: not implemented".into()),
         );
     };
@@ -4741,7 +4788,7 @@ pub(crate) fn command_link_live(
         ClientOutcome::Done => Ok(()),
         other => Err(outcome_text(other)),
     };
-    (session, result)
+    (session, ran.events, result)
 }
 
 pub(crate) fn object_command_live(

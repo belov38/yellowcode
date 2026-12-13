@@ -78,6 +78,13 @@ pub fn std_picture_name(g: &[u8; 16]) -> Option<String> {
         .map(|(name, _)| name)
 }
 
+pub fn std_picture_name_by_id(id: i32) -> Option<String> {
+    platform_picture_ids()
+        .into_iter()
+        .find(|(_, x)| *x == id)
+        .map(|(name, _)| name)
+}
+
 fn platform_picture_ids() -> Vec<(String, i32)> {
     std_picture_rows()
         .into_iter()

@@ -691,7 +691,34 @@ pub fn write_card(out: &mut dyn Write, card: &Card) -> crate::Result<()> {
     Ok(())
 }
 
+pub fn write_clear_all_outcome(
+    out: &mut dyn Write,
+    outcome: &ClearAllPasswordsOutcome,
+) -> crate::Result<()> {
+    writeln!(out, "Cleared passwords: {}", outcome.cleared.len())?;
+    for card in &outcome.cleared {
+        writeln!(out, "  - {} ({})", cell(&card.name), card.id)?;
+    }
+    writeln!(out, "Skipped: {}", outcome.skipped.len())?;
+    for skipped in &outcome.skipped {
+        writeln!(
+            out,
+            "  - {} ({}): {}",
+            cell(&skipped.name),
+            skipped.id,
+            cell(&skipped.message)
+        )?;
+    }
+    writeln!(out, "Users remaining: {}", outcome.users_remaining)?;
+    writeln!(out, "Revision: {}", outcome.revision)?;
+    Ok(())
+}
+
 mod write;
+pub use mutation::{
+    ClearAllPasswordsOutcome, ClearAllPasswordsRequest, ClearPasswordSkipReason, SkippedUser,
+    clear_all_passwords,
+};
 pub use write::*;
 
 #[cfg(all(feature = "testing", unix))]

@@ -10,6 +10,7 @@
 )]
 
 mod access_right;
+mod addin;
 mod aggregates;
 pub mod app;
 mod auth_settings;
@@ -65,7 +66,7 @@ mod object_locks;
 pub mod objects;
 mod objtab;
 mod picture_lib;
-pub use picture_lib::std_picture_name;
+pub use picture_lib::{std_picture_name, std_picture_name_by_id};
 mod platform_values;
 mod posting;
 mod predefined;

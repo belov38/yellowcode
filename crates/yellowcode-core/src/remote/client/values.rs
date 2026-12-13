@@ -9,6 +9,8 @@ use bsl_vm::{
 use onec_client::{Array, Date, Decimal, Map, RawValue, Structure, Value};
 
 pub(super) const SERVER_VALUE_RU: &str = "ЗначениеСервера";
+const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
+
 pub(super) const SERVER_VALUE_EN: &str = "ServerValue";
 
 pub(super) struct ServerValue {
@@ -271,6 +273,8 @@ pub(super) fn to_vm(ex: &Execution, v: &Value, server: TypeId) -> VmValue {
                 .unwrap_or(server);
             server_value(ty, Some(v.clone()), &what_of(v))
         }
+        Value::SysEnum(t, name) => bsl_stdlib::api::system_enum_value(t.local(), name)
+            .unwrap_or_else(|| server_value(server, Some(v.clone()), &what_of(v))),
         Value::ValueList(_) => {
             super::value_list::list_value(v, server).unwrap_or(VmValue::Undefined)
         }
@@ -366,6 +370,17 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
             }
             if let Some(b) = bsl_stdlib::values::uuid_bytes(v) {
                 return Ok(Value::Uuid(onec_client::Uuid::from_bytes(b)));
+            }
+            if let Some((ty, name)) = bsl_stdlib::api::system_enum_names(v) {
+                return match ty {
+                    "ErrorReportingMode" => Ok(Value::SysEnum(
+                        onec_client::TypeName::new(NS_APP, ty),
+                        name.to_owned(),
+                    )),
+                    _ => Err(format!(
+                        "a value of the system enumeration {ty} is not sent to the server by this client"
+                    )),
+                };
             }
             if let Some(items) = bsl_stdlib::array_items(v) {
                 let items = items

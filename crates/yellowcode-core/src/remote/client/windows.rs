@@ -48,6 +48,12 @@ const MEMBERS: &[(&str, &str)] = &[
     ("Заголовок", "Title"),
     ("УникальныйИдентификатор", "UUID"),
     ("Модифицированность", "Modified"),
+    (
+        "СохраняемыеВНастройкахДанныеМодифицированы",
+        "SavedInSettingsDataModified",
+    ),
+    ("Окно", "Window"),
+    ("КлючТекущегоВарианта", "CurrentVariantKey"),
 ];
 
 const FIRST_PROPERTY: usize = 13;
@@ -77,6 +83,7 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
                 | "ЗакрыватьПриВыборе"
                 | "Заголовок"
                 | "Модифицированность"
+                | "СохраняемыеВНастройкахДанныеМодифицированы"
         );
         return Some(MemberKind::Property {
             readable: true,
@@ -278,6 +285,47 @@ enum Open {
 pub(crate) fn open_form_named(ex: &mut Execution, name: &str) -> CallResult<VmValue> {
     let mut args = [Arg::Val(VmValue::from(name))];
     open_form(ex, &mut args, Open::Show)
+}
+
+pub(crate) fn open_platform_dialog(ex: &mut Execution, key: &str) -> CallResult<usize> {
+    super::flush_messages(ex);
+    let b = bridge(ex)?;
+    let opened = {
+        let mut bb = b.borrow_mut();
+        let bb = &mut *bb;
+        bb.session.form_open_with(&bb.run, key, &[])
+    };
+    let run = match opened {
+        Ok(Opening::Opened(run)) => *run,
+        Ok(Opening::Refused { text, .. })
+        | Err(onec_client::SessionError::Step { message: text, .. }) => {
+            return Err(CallError::Exc(ex.error(HostError::text(&text, &text))));
+        }
+        Err(e) => {
+            let t = format!("{key}: the form was not opened: {e}");
+            return Err(CallError::Exc(stop(ex, &t, false)));
+        }
+    };
+    let mode = platform_catalog::catalog()
+        .find_type("РежимОткрытияОкнаФормы")
+        .and_then(|t| {
+            bsl_stdlib::enums::enum_value(t, "БлокироватьВесьИнтерфейс")
+                .or_else(|| bsl_stdlib::enums::client_enum_value(t, "БлокироватьВесьИнтерфейс"))
+        })
+        .unwrap_or(VmValue::Undefined);
+    let k = instantiate(
+        ex,
+        &b,
+        run,
+        key.to_string(),
+        VmValue::Undefined,
+        VmValue::Undefined,
+        mode,
+        VmValue::Undefined,
+    )?;
+    journal(ex, "opened", k, None);
+    show(ex, k)?;
+    Ok(k)
 }
 
 fn open_form(ex: &mut Execution, args: &mut [Arg], how: Open) -> CallResult<VmValue> {
@@ -484,7 +532,10 @@ fn show(ex: &mut Execution, k: usize) -> CallResult<()> {
     }
     let cancel = flag(false);
     let mut args = [Arg::Place(cancel.clone())];
-    run_event(ex, k, FormEvent::OnOpen, &mut args)?;
+    b.borrow_mut().frm_mut(k).view_mut().opening = true;
+    let ran = run_event(ex, k, FormEvent::OnOpen, &mut args);
+    b.borrow_mut().frm_mut(k).view_mut().opening = false;
+    ran?;
     if flag_value(&cancel) {
         if let Some(f) = b.borrow_mut().ui.forms.get_mut(k - 1) {
             f.open = false;
@@ -806,6 +857,46 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
             let bb = b.borrow();
             VmValue::Bool(bb.run_at(k).is_some_and(|r| r.view().modified))
         }
+        ("СохраняемыеВНастройкахДанныеМодифицированы", _) =>
+        {
+            let b = bridge(ex)?;
+            let bb = b.borrow();
+            VmValue::Bool(
+                bb.run_at(k)
+                    .is_some_and(|r| r.view().settings_data_modified),
+            )
+        }
+        ("Окно", _) => {
+            let b = bridge(ex)?;
+            let bb = b.borrow();
+            let Some(run) = bb.run_at(k) else {
+                return Ok(VmValue::Undefined);
+            };
+            if run.view().opening {
+                return Ok(VmValue::Undefined);
+            }
+            let name = run.view().names.last().cloned().unwrap_or_default();
+            drop(bb);
+            let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.window);
+            VmValue::Object(Rc::new(FormWindow::of_form(name, ty)))
+        }
+        ("КлючТекущегоВарианта", _) => {
+            let key = {
+                let b = bridge(ex)?;
+                let bb = b.borrow();
+                bb.run_at(k).and_then(|r| r.view().variant_key.clone())
+            };
+            match key {
+                Some(key) => VmValue::from(key.as_str()),
+                None => {
+                    return Err(CallError::Exc(stop(
+                        ex,
+                        "КлючТекущегоВарианта: the server did not give the key of the current variant of this form (not implemented)",
+                        false,
+                    )));
+                }
+            }
+        }
         ("ИмяФормы", _) => {
             let b = bridge(ex)?;
             let bb = b.borrow();
@@ -877,6 +968,23 @@ pub(super) fn set(ex: &mut Execution, k: usize, m: MemberId, v: VmValue) -> Call
         };
         let b = bridge(ex)?;
         b.borrow_mut().frm_mut(k).view_mut().modified = modified;
+        return Ok(());
+    }
+    if name == "СохраняемыеВНастройкахДанныеМодифицированы"
+    {
+        let modified = match v {
+            VmValue::Bool(b) => b,
+            _ => {
+                return Err(super::refused(
+                    ex,
+                    "ФормаКлиентскогоПриложения",
+                    "СохраняемыеВНастройкахДанныеМодифицированы (не Булево)",
+                )
+                .into());
+            }
+        };
+        let b = bridge(ex)?;
+        b.borrow_mut().frm_mut(k).view_mut().settings_data_modified = modified;
         return Ok(());
     }
     if k == 0 {
@@ -1403,4 +1511,393 @@ fn show_data_change(ex: &mut Execution, args: &mut [Arg]) -> CallResult<VmValue>
     let shown = ex.present(&v)?.to_string_lossy();
     journal(ex, "data changed", 0, Some(shown));
     Ok(VmValue::Undefined)
+}
+
+pub(super) struct FormWindow {
+    pub(super) name: String,
+    pub(super) ty: bsl_vm::TypeId,
+    pub(super) title: Option<String>,
+    pub(super) main: bool,
+    pub(super) home: bool,
+    pub(super) link: Option<Option<String>>,
+    pub(super) content: Option<Vec<VmValue>>,
+}
+
+impl FormWindow {
+    pub(super) fn of_form(name: String, ty: bsl_vm::TypeId) -> FormWindow {
+        FormWindow {
+            name,
+            ty,
+            title: None,
+            main: false,
+            home: false,
+            link: None,
+            content: None,
+        }
+    }
+
+    fn link(&self) -> Option<String> {
+        match &self.link {
+            Some(l) => l.clone(),
+            None => window_link(&self.name),
+        }
+    }
+}
+
+pub(super) fn window_link(name: &str) -> Option<String> {
+    match name.split('.').collect::<Vec<_>>().as_slice() {
+        ["Отчет", report, "Форма"] | ["Отчет", report, "Форма", _] => {
+            Some(format!("e1cib/app/Отчет.{report}"))
+        }
+        ["Обработка", _, "Форма"] | ["Обработка", _, "Форма", _] => {
+            Some(String::new())
+        }
+        _ => None,
+    }
+}
+
+const WINDOW_LINK: MemberId = MemberId(0);
+const WINDOW_TITLE: MemberId = MemberId(1);
+const WINDOW_MAIN: MemberId = MemberId(2);
+const WINDOW_HOME: MemberId = MemberId(3);
+const WINDOW_CONTENT: MemberId = MemberId(4);
+
+fn window_refused(ex: &mut Execution, what: &str) -> bsl_vm::CallError {
+    bsl_vm::CallError::Exc(super::stop(
+        ex,
+        &format!(
+            "ОкноКлиентскогоПриложения.{what}: not supported on this client (not implemented)"
+        ),
+        false,
+    ))
+}
+
+impl bsl_vm::HostObject for FormWindow {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        match bsl_prim::fold_name(name).as_ref() {
+            "получитьнавигационнуюссылку" | "getnavigationlink" => {
+                Ok(Some(WINDOW_LINK))
+            }
+            "заголовок" | "caption" => Ok(Some(WINDOW_TITLE)),
+            "основное" | "ismain" => Ok(Some(WINDOW_MAIN)),
+            "начальнаястраница" | "homepage" => Ok(Some(WINDOW_HOME)),
+            "содержимое" | "content" => Ok(Some(WINDOW_CONTENT)),
+            _ => Err(super::stop(
+                ex,
+                &format!(
+                    "ОкноКлиентскогоПриложения.{name}: not supported on this client (not implemented)"
+                ),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<bsl_vm::MemberKind> {
+        Some(if m == WINDOW_LINK {
+            bsl_vm::MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: Some(0),
+            }
+        } else {
+            bsl_vm::MemberKind::Property {
+                readable: true,
+                writable: false,
+            }
+        })
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        match m {
+            WINDOW_TITLE => match &self.title {
+                Some(t) => Ok(VmValue::from(t.as_str())),
+                None => Err(window_refused(ex, "Заголовок")),
+            },
+            WINDOW_MAIN => Ok(VmValue::Bool(self.main)),
+            WINDOW_HOME => Ok(VmValue::Bool(self.home)),
+            WINDOW_CONTENT => match &self.content {
+                Some(c) => Ok(bsl_stdlib::new_fixed_array_of(c.clone())),
+                None => Err(window_refused(ex, "Содержимое")),
+            },
+            _ => Err(bsl_vm::HostError::text("Нет свойства", "No property").into()),
+        }
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(bsl_vm::HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        match self.link() {
+            Some(l) => Ok(VmValue::from(l.as_str())),
+            None => Err(bsl_vm::CallError::Exc(super::stop(
+                ex,
+                &format!(
+                    "ОкноКлиентскогоПриложения.ПолучитьНавигационнуюСсылку of the window of {}: not observed (not implemented)",
+                    self.name
+                ),
+                false,
+            ))),
+        }
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(bsl_prim::Str::from("Окно приложения")))
+    }
+}
+
+pub(super) struct FormStub {
+    pub(super) name: String,
+    pub(super) key: Option<VmValue>,
+    pub(super) ty: bsl_vm::TypeId,
+}
+
+const STUB_NAME: MemberId = MemberId(0);
+const STUB_KEY: MemberId = MemberId(1);
+
+impl bsl_vm::HostObject for FormStub {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        match bsl_prim::fold_name(name).as_ref() {
+            "имяформы" | "formname" => Ok(Some(STUB_NAME)),
+            "ключуникальности" | "uniquekey" => Ok(Some(STUB_KEY)),
+            _ => Err(super::stop(
+                ex,
+                &format!(
+                    "{}.{name}: a member of a form of another window is not supported on this client (not implemented)",
+                    self.name
+                ),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<bsl_vm::MemberKind> {
+        Some(bsl_vm::MemberKind::Property {
+            readable: true,
+            writable: false,
+        })
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        match m {
+            STUB_NAME => Ok(VmValue::from(self.name.as_str())),
+            STUB_KEY => match &self.key {
+                Some(k) => Ok(k.clone()),
+                None => Err(bsl_vm::CallError::Exc(super::stop(
+                    ex,
+                    &format!(
+                        "{}.КлючУникальности: the key of this form of another window was not observed (not implemented)",
+                        self.name
+                    ),
+                    false,
+                ))),
+            },
+            _ => Err(bsl_vm::HostError::text("Нет свойства", "No property").into()),
+        }
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(bsl_vm::HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, _ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        Err(bsl_vm::HostError::text("Метод не найден", "No method").into())
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(bsl_prim::Str::from(self.name.as_str())))
+    }
+}
+
+pub(super) struct WindowsObject {
+    pub(super) items: Vec<VmValue>,
+    pub(super) ty: bsl_vm::TypeId,
+}
+
+const WINDOWS_COUNT: MemberId = MemberId(0);
+
+impl bsl_vm::HostObject for WindowsObject {
+    fn type_id(&self) -> bsl_vm::TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        match bsl_prim::fold_name(name).as_ref() {
+            "количество" | "count" => Ok(Some(WINDOWS_COUNT)),
+            _ => Err(super::stop(
+                ex,
+                &format!(
+                    "ОкнаКлиентскогоПриложения.{name}: not supported on this client (not implemented)"
+                ),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<bsl_vm::MemberKind> {
+        Some(bsl_vm::MemberKind::Method {
+            is_function: true,
+            min_args: 0,
+            max_args: Some(0),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(bsl_vm::HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(bsl_vm::HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, _ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        Ok(VmValue::Number(bsl_prim::Number::from_i64(
+            i64::try_from(self.items.len()).unwrap_or(i64::MAX),
+        )))
+    }
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        Some(self.items.len())
+    }
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<VmValue> {
+        self.items.get(i).cloned().ok_or_else(|| {
+            bsl_vm::HostError::text(
+                "Индекс находится за границами диапазона",
+                "Index out of range",
+            )
+            .into()
+        })
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(bsl_prim::Str::from("Окна приложения")))
+    }
+}
+
+pub(super) fn windows_value(ex: &mut Execution, app_title: String) -> CallResult<VmValue> {
+    let (home, windows, types) = match host_data(ex) {
+        Some(d) => (d.home_forms.clone(), d.windows.clone(), d.types),
+        None => return Err(HostError::text("Нет данных клиента", "No client data").into()),
+    };
+    let Some(home) = home else {
+        return Err(CallError::Exc(stop(
+            ex,
+            "ПолучитьОкна: the home page of this client is not known (not implemented)",
+            false,
+        )));
+    };
+    let window = |name: String,
+                  title: Option<String>,
+                  main: bool,
+                  home: bool,
+                  link: Option<Option<String>>,
+                  content| {
+        VmValue::Object(Rc::new(FormWindow {
+            name,
+            ty: types.window,
+            title,
+            main,
+            home,
+            link,
+            content,
+        }))
+    };
+    let stub = |name: &str, key: Option<VmValue>| {
+        VmValue::Object(Rc::new(FormStub {
+            name: name.to_string(),
+            key,
+            ty: types.form,
+        }))
+    };
+    let mut items = vec![window(
+        String::new(),
+        Some(app_title),
+        true,
+        false,
+        Some(Some(String::new())),
+        Some(Vec::new()),
+    )];
+    let one = home.first().filter(|_| home.len() == 1).cloned();
+    let content = home
+        .iter()
+        .map(|h| {
+            let key = one
+                .as_ref()
+                .map(|o| VmValue::from(format!("Home-0-0:{}", o.id).as_str()));
+            stub(&h.name, key)
+        })
+        .collect();
+    items.push(window(
+        one.as_ref().map(|o| o.name.clone()).unwrap_or_default(),
+        one.as_ref().and_then(|o| o.title.clone()),
+        false,
+        true,
+        one.is_none().then_some(None),
+        Some(content),
+    ));
+    let (opening, title, name) = {
+        let b = bridge(ex)?;
+        let bb = b.borrow();
+        let run = bb.frm(0);
+        let v = run.view();
+        (
+            v.opening,
+            v.title.clone().unwrap_or_default(),
+            v.names.last().cloned().unwrap_or_default(),
+        )
+    };
+    let current = |stub_of: &dyn Fn(&str, Option<VmValue>) -> VmValue| {
+        if opening {
+            window(
+                name.clone(),
+                Some(String::new()),
+                false,
+                false,
+                None,
+                Some(Vec::new()),
+            )
+        } else {
+            window(
+                name.clone(),
+                Some(title.clone()),
+                false,
+                false,
+                None,
+                Some(vec![stub_of(&name, Some(VmValue::Undefined))]),
+            )
+        }
+    };
+    let mut placed = false;
+    for w in &windows {
+        if w.current {
+            items.push(current(&stub));
+            placed = true;
+        } else {
+            items.push(window(
+                w.name.clone(),
+                Some(w.title.clone()),
+                false,
+                false,
+                None,
+                Some(vec![stub(&w.name, None)]),
+            ));
+        }
+    }
+    if !placed {
+        items.push(current(&stub));
+    }
+    Ok(VmValue::Object(Rc::new(WindowsObject {
+        items,
+        ty: types.windows,
+    })))
 }

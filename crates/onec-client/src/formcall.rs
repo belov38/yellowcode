@@ -32,6 +32,7 @@ mod items;
 mod layout;
 mod list_settings;
 mod state;
+mod user_settings;
 pub use coll::{Coll, FragmentAsk};
 pub use event::EventPlan;
 pub use handlers::{EventHandler, HandlerPlace, ReportHint};
@@ -42,6 +43,7 @@ pub use items::{
 pub use layout::FormLayout;
 pub use list_settings::{LIST_SETTINGS_FORM, ListComposer, ListSource, composer_of};
 use state::{FormState, Kind, Place};
+pub use user_settings::user_setting_value;
 
 const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
 
@@ -227,6 +229,11 @@ pub struct FormView {
     pub names: Vec<String>,
     pub title: Option<String>,
     pub title_by_code: bool,
+    pub no_auto_title: bool,
+    pub auto_save_settings: bool,
+    pub settings_data_modified: bool,
+    pub opening: bool,
+    pub variant_key: Option<String>,
     pub read_only: bool,
     pub modified: bool,
     pub editing: Vec<(String, String, Option<String>)>,
@@ -932,6 +939,33 @@ fn form_value(
     Ok((FormValue::Cell(Cell::Value(v)), x))
 }
 
+fn composer_of_main<'a>(
+    head: &str,
+    st: &'a FormState,
+    d: &Described,
+) -> Option<(usize, usize, &'a str)> {
+    let at = st
+        .attrs
+        .iter()
+        .position(|a| a.main && named(&a.attribute.field, head))?;
+    let data = d.data.as_ref()?;
+    let is_composer = |f: &FormField| {
+        f.name.as_deref() == Some("SettingsComposer")
+            || f.name_ru.as_deref() == Some("КомпоновщикНастроек")
+    };
+    let (slot, field) = data.layout.iter().enumerate().find_map(|(p, s)| match s {
+        Slot::Field(i) if is_composer(&data.fields[*i]) => Some((p, &data.fields[*i])),
+        _ => None,
+    })?;
+    let AttrValue::Object { fields, .. } = &st.attrs[at].value else {
+        return None;
+    };
+    match fields.iter().find(|(f, _)| f.id == field.id)? {
+        (_, Cell::Raw(raw)) => Some((at, slot, raw.as_str())),
+        _ => None,
+    }
+}
+
 fn value_now(st: &FormState, at: usize, f: Option<&FormField>) -> Option<FormValue> {
     match (&st.attrs[at].value, f) {
         (AttrValue::Cell(c), None) => Some(FormValue::Cell(c.clone())),
@@ -1010,6 +1044,7 @@ fn pchs_of(
     if change.set.is_empty()
         && change.tables.is_empty()
         && st.journal.iter().all(|(_, j)| j.is_empty())
+        && st.sheet_trees.iter().all(|(_, t)| !t.modified)
     {
         return Ok((report::EMPTY_PCHS.to_string(), Vec::new()));
     }
@@ -1020,7 +1055,55 @@ fn pchs_of(
     let mut main_at = None;
     let mut objects: Vec<(usize, Vec<(usize, String)>)> = Vec::new();
     let mut applied = Vec::new();
+    let mut settings: Vec<(&str, usize, user_settings::Part, Value)> = Vec::new();
     for a in &change.set {
+        let Some((head, i, part)) = user_settings::parse_path(&a.name) else {
+            continue;
+        };
+        let Input::Value(v) = &a.input else {
+            return Err(user_settings::refused(
+                &a.name,
+                "a value typed as a text is found before the call",
+            ));
+        };
+        settings.push((head, i, part, v.clone()));
+    }
+    if let Some((head, _, _, _)) = settings.first() {
+        if settings.iter().any(|(h, _, _, _)| !same_name(h, head)) {
+            return Err(refused(
+                "the user settings of two composers in one call (not observed)",
+            ));
+        }
+        let (at, slot, raw) = composer_of_main(head, st, d)
+            .ok_or_else(|| refused(format!("{head}: no composer of the main attribute")))?;
+        let edits: Vec<(usize, user_settings::Part, Value)> = settings
+            .iter()
+            .map(|(_, i, p, v)| (*i, *p, v.clone()))
+            .collect();
+        let composer = user_settings::composer_with(raw, &edits)
+            .map_err(|e| refused(format!("{head}: {e}")))?;
+        main_at = Some(at);
+        main.push((slot, format!("<uo:v>{composer}</uo:v>")));
+        for (_, i, part, v) in &settings {
+            let path = format!(
+                "{head}.SETTINGSCOMPOSER.USERSETTINGS[{i}].{}",
+                match part {
+                    user_settings::Part::Use => "USE",
+                    user_settings::Part::Value => "VALUE",
+                }
+            );
+            applied.push(SetValue {
+                old: user_settings::current(raw, *i, *part)
+                    .map(|v| FormValue::Cell(Cell::Value(v))),
+                path,
+                new: Some(FormValue::Cell(Cell::Value(v.clone()))),
+            });
+        }
+    }
+    for a in &change.set {
+        if user_settings::parse_path(&a.name).is_some() {
+            continue;
+        }
         let (at, in_main, field) = target_of(&a.name, st, d)?;
         settable(field, &a.name).map_err(|e| match e {
             ObjectError::Change(m) => refused(m),
@@ -1145,6 +1228,12 @@ fn pchs_of(
         }
     }
     let mut values: Vec<(usize, String)> = own;
+    for (at, t) in &st.sheet_trees {
+        if t.modified && !values.iter().any(|(q, _)| q == at) {
+            let common = t.common_part().map_err(refused)?;
+            values.push((*at, format!("<uo:v>{common}</uo:v>")));
+        }
+    }
     for (at, fs) in objects {
         let Some((_, slots)) = st.object_slots.iter().find(|(q, _)| *q == at) else {
             return Err(refused("the value of the attribute is not known whole"));
@@ -1968,6 +2057,7 @@ pub struct FormRun {
     modifying: Vec<String>,
     presented: std::collections::HashMap<crate::value::Ref, String>,
     early_elchs: Vec<(bool, items::ElemChange)>,
+    opening_layout: Option<String>,
     conf: String,
     lists: Vec<crate::dlist::FormListRows>,
     list_versions: Vec<(u32, u64)>,
@@ -1976,6 +2066,7 @@ pub struct FormRun {
     defs: Vec<u8>,
     events: Option<Vec<(FormEvent, String)>>,
     sheet_answers: Vec<Vec<u8>>,
+    user_types: Option<Vec<Vec<String>>>,
     states: Vec<String>,
     view: FormView,
 }
@@ -2024,6 +2115,7 @@ impl FormRun {
             modifying: Vec::new(),
             presented: Default::default(),
             early_elchs: Vec::new(),
+            opening_layout: None,
             conf: conf.to_string(),
             lists: Vec::new(),
             list_versions: Vec::new(),
@@ -2032,6 +2124,7 @@ impl FormRun {
             defs: defs.to_vec(),
             events: None,
             sheet_answers: Vec::new(),
+            user_types: None,
             states: Vec::new(),
             view,
         }
@@ -2160,6 +2253,9 @@ impl FormRun {
     }
 
     pub fn typed(&self, a: &Assign) -> Result<(String, Value), FormError> {
+        if let Some((_, i, part)) = user_settings::parse_path(&a.name) {
+            return self.user_setting_typed(&a.name, i, part, &a.input);
+        }
         let path = self.path_of(&a.name)?;
         let (_, _, field) = target_of(&a.name, &self.st, &self.d)?;
         let (v, _) = form_value(&a.input, field, &self.types)
@@ -2174,9 +2270,65 @@ impl FormRun {
     }
 
     pub fn catalog_ref_type(&self, name: &str) -> Option<crate::value::TypeName> {
+        if let Some((_, i, user_settings::Part::Value)) = user_settings::parse_path(name) {
+            return self.user_setting_catalog(i);
+        }
         let (_, _, field) = target_of(name, &self.st, &self.d).ok()?;
         let t = crate::object::implied_type(&field.ty, &self.types)?;
         (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("CatalogRef.")).then_some(t)
+    }
+
+    fn user_setting_catalog(&self, i: usize) -> Option<crate::value::TypeName> {
+        let types = self.user_types.as_ref()?.get(i)?;
+        let [one] = types.as_slice() else {
+            return None;
+        };
+        let t = crate::value::TypeName::parse(one)?;
+        (t.ns() == crate::value::NS_CONFIG && t.local().starts_with("CatalogRef.")).then_some(t)
+    }
+
+    fn user_setting_typed(
+        &self,
+        name: &str,
+        i: usize,
+        part: user_settings::Part,
+        input: &Input,
+    ) -> Result<(String, Value), FormError> {
+        if self.user_types.as_ref().is_none_or(|t| i >= t.len()) {
+            return Err(user_settings::refused(
+                name,
+                "no such user setting of the composer",
+            ));
+        }
+        match (part, input) {
+            (user_settings::Part::Use, Input::Value(v @ Value::Bool(_))) => {
+                Ok((name.to_string(), v.clone()))
+            }
+            (user_settings::Part::Value, Input::Value(v @ Value::Ref(r)))
+                if self
+                    .user_types
+                    .as_ref()
+                    .and_then(|t| t.get(i))
+                    .is_some_and(|t| {
+                        t.iter()
+                            .any(|x| TypeName::parse(x).as_ref() == Some(r.type_name()))
+                    }) =>
+            {
+                Ok((name.to_string(), v.clone()))
+            }
+            (user_settings::Part::Value, Input::Text(_))
+                if self.user_setting_catalog(i).is_some() =>
+            {
+                Err(user_settings::refused(
+                    name,
+                    "a reference is found by its text in the choice data",
+                ))
+            }
+            _ => Err(user_settings::refused(
+                name,
+                "this value of a user setting (not observed)",
+            )),
+        }
     }
 
     pub fn number_field(&self, name: &str) -> bool {
@@ -2283,6 +2435,10 @@ impl FormRun {
     }
 
     pub fn value_of(&self, name: &str) -> Option<Value> {
+        if let Some((head, i, part)) = user_settings::parse_path(name) {
+            let (_, _, raw) = composer_of_main(head, &self.st, &self.d)?;
+            return user_settings::current(raw, i, part);
+        }
         let (at, in_main, _) = target_of(name, &self.st, &self.d).ok()?;
         match value_now(&self.st, at, in_main.map(|(_, f)| f))? {
             FormValue::Cell(Cell::Value(v)) => Some(v),
@@ -2292,7 +2448,40 @@ impl FormRun {
 
     pub fn snapshot_with(&self, changes: &[(String, Value)]) -> FormView {
         let mut v = self.snapshot();
+        let settings: Vec<(&str, usize, user_settings::Part, Value)> = changes
+            .iter()
+            .filter_map(|(n, value)| {
+                user_settings::parse_path(n).map(|(h, i, p)| (h, i, p, value.clone()))
+            })
+            .collect();
+        if let Some((head, _, _, _)) = settings.first()
+            && let Some((at, slot, raw)) = composer_of_main(head, &self.st, &self.d)
+            && let Some(composer) =
+                self.d
+                    .data
+                    .as_ref()
+                    .and_then(|data| match data.layout.get(slot) {
+                        Some(Slot::Field(i)) => Some(&data.fields[*i]),
+                        _ => None,
+                    })
+        {
+            let edits: Vec<(usize, user_settings::Part, Value)> = settings
+                .iter()
+                .filter(|(h, _, _, _)| same_name(h, head))
+                .map(|(_, i, p, v)| (*i, *p, v.clone()))
+                .collect();
+            if let Ok(x) = user_settings::composer_with(raw, &edits)
+                && let Some(a) = v.attributes.get_mut(at)
+                && let AttrValue::Object { fields, .. } = &mut a.value
+                && let Some((_, c)) = fields.iter_mut().find(|(f, _)| f.id == composer.id)
+            {
+                *c = Cell::Raw(x);
+            }
+        }
         for (name, value) in changes {
+            if user_settings::parse_path(name).is_some() {
+                continue;
+            }
             let Ok((at, in_main, _)) = target_of(name, &self.st, &self.d) else {
                 continue;
             };
@@ -2313,6 +2502,9 @@ impl FormRun {
     }
 
     pub fn path_of(&self, name: &str) -> Result<String, FormError> {
+        if user_settings::parse_path(name).is_some() {
+            return Ok(name.to_string());
+        }
         let (at, in_main, field) = target_of(name, &self.st, &self.d)?;
         Ok(match in_main {
             Some((_, f)) => format!(
@@ -2862,6 +3054,7 @@ impl<R: RandomSource> Session<R> {
         if run.is_detached() {
             return run.view;
         }
+        self.save_setting_before_close(&mut run);
         if let Err(e) = self.close_form(&run.opened.fid) {
             run.view
                 .warnings
@@ -2874,6 +3067,9 @@ impl<R: RandomSource> Session<R> {
         let mut runs = runs;
         for r in &mut runs {
             r.close_items();
+            if !r.is_detached() {
+                self.save_setting_before_close(r);
+            }
         }
         let fids: Vec<&str> = runs
             .iter()
@@ -3016,6 +3212,9 @@ impl<R: RandomSource> Session<R> {
             commands,
             warnings,
             module,
+            variant_key: Document::parse(&xml::value_text(answer))
+                .ok()
+                .and_then(|d| items::form_variant_key(d.root_element())),
             ..FormView::default()
         };
         let lists = crate::dlist::form_portions(answer, &crate::dlist::TypeIndex::new(&types));
@@ -3028,6 +3227,7 @@ impl<R: RandomSource> Session<R> {
             .into_iter()
             .map(|c| (false, c))
             .collect();
+        let opening_layout = text.contains("<hippo").then(|| text.to_string());
         Ok(FormRun {
             form,
             opened,
@@ -3044,6 +3244,7 @@ impl<R: RandomSource> Session<R> {
             modifying,
             presented: Default::default(),
             early_elchs,
+            opening_layout,
             conf: conf.to_string(),
             lists,
             list_versions,
@@ -3052,6 +3253,7 @@ impl<R: RandomSource> Session<R> {
             defs: defs.to_vec(),
             events: None,
             sheet_answers: Vec::new(),
+            user_types: crate::dcs::user_setting_types(answer),
             states: Vec::new(),
             view,
         })
@@ -3167,6 +3369,61 @@ impl<R: RandomSource> Session<R> {
         self.call_with(run, change, &method, &shown, Some(&raw), None, false)
     }
 
+    pub fn form_save_setting(&mut self, run: &mut FormRun) -> Result<usize, SessionError> {
+        let name = run
+            .view
+            .names
+            .last()
+            .cloned()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| refused("form::saveSetting of a form without its name"))?;
+        let method = ServerMethod {
+            name: "form::saveSetting".into(),
+            function: false,
+            params: 4,
+            required: 4,
+            place: MethodPlace::Server,
+        };
+        let shown = [
+            Value::String(name.clone()),
+            Value::Null,
+            Value::Null,
+            Value::Bool(true),
+        ];
+        let raw = format!(
+            "<m:param xsi:type=\"xs:string\">{}</m:param><m:param xsi:nil=\"true\"/><m:param xsi:nil=\"true\"/>\
+             <m:param xsi:type=\"xs:boolean\">true</m:param>",
+            xml::escape_text(&name)
+        );
+        self.call_with(
+            run,
+            &ObjectChange::default(),
+            &method,
+            &shown,
+            Some(&raw),
+            None,
+            false,
+        )
+    }
+
+    fn save_setting_before_close(&mut self, run: &mut FormRun) {
+        if !(run.view.settings_data_modified && run.view.auto_save_settings) {
+            return;
+        }
+        let failed = match self.form_save_setting(run) {
+            Ok(at) => match run.view.calls.get(at).map(|c| &c.outcome) {
+                Some(CallOutcome::Done { .. }) => None,
+                other => Some(format!("{other:?}")),
+            },
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(e) = failed {
+            run.view.warnings.push(format!(
+                "the data of the form were not saved in the settings: {e}"
+            ));
+        }
+    }
+
     pub fn form_read_call(
         &mut self,
         run: &mut FormRun,
@@ -3279,6 +3536,9 @@ impl<R: RandomSource> Session<R> {
                     )?,
                 };
                 run.st.journal.clear();
+                for (_, t) in &mut run.st.sheet_trees {
+                    t.modified = false;
+                }
                 if let Some(items) = run.items.as_mut() {
                     items.take_elchs();
                 }
@@ -3369,6 +3629,12 @@ impl<R: RandomSource> Session<R> {
                         run.current_mut().item = Some(group);
                     }
                     run.answer_items(&text, warnings);
+                    if let Some(k) = Document::parse(&text)
+                        .ok()
+                        .and_then(|d| items::form_variant_key(d.root_element()))
+                    {
+                        run.view.variant_key = Some(k);
+                    }
                     if let Some(t) = Document::parse(&text)
                         .ok()
                         .and_then(|d| code_title(d.root_element()))

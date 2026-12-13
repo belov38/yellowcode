@@ -53,6 +53,9 @@ pub struct FormSession {
     searches: std::collections::HashMap<String, String>,
     settings_forms: Vec<super::dcs::SettingsForm>,
     layout_options: std::collections::HashMap<String, Vec<(String, String)>>,
+    customizations: Vec<super::customize::Customization>,
+    customization_changes: u64,
+    form_changes: std::collections::HashMap<String, u32>,
 }
 
 fn xml(status: u16, body: String) -> Response {
@@ -328,6 +331,9 @@ impl FormSession {
             searches: std::collections::HashMap::new(),
             settings_forms: Vec::new(),
             layout_options: std::collections::HashMap::new(),
+            customizations: Vec::new(),
+            customization_changes: 0,
+            form_changes: std::collections::HashMap::new(),
         }
     }
 
@@ -341,6 +347,39 @@ impl FormSession {
 
     pub fn set_fover(&mut self, fover: String) {
         self.tokens.fover = fover;
+    }
+
+    fn changed_lists(
+        &mut self,
+        cfg: &Configuration,
+        req: &super::customize::Request,
+        hidden: &[String],
+        what: &str,
+    ) -> Result<String, Response> {
+        let n = self.form_changes.entry(req.id.to_lowercase()).or_insert(0);
+        *n += 1;
+        let version = 34 + 8 * *n;
+        let Some(o) = self
+            .forms
+            .iter()
+            .find(|o| o.fid.eq_ignore_ascii_case(&req.fid))
+        else {
+            return Err(not_implemented(&format!("{what} of a form not opened")));
+        };
+        let [list] = o.lists.as_slice() else {
+            return Err(not_implemented(&format!(
+                "{what} of a form with {} dynamic lists",
+                o.lists.len()
+            )));
+        };
+        super::dlist::customized_value(cfg, list, &o.spec_items, hidden, version)
+            .map_err(|e| failed(e, what, "Отказ"))
+    }
+
+    fn customization(&self, id: &str) -> Option<&super::customize::Customization> {
+        self.customizations
+            .iter()
+            .find(|c| c.form_id.eq_ignore_ascii_case(id))
     }
 
     pub fn set_common_pictures(
@@ -575,6 +614,12 @@ impl FormSession {
                 match self.open(app, exs, body, seq) {
                     Ok((body, opened)) => {
                         self.forms.push(opened);
+                        let body = match super::customize::answer_form_id(&body)
+                            .and_then(|id| self.customization(id))
+                        {
+                            Some(c) => super::customize::with_usver(&body, &c.usver),
+                            None => body,
+                        };
                         xml(200, body)
                     }
                     Err(Ok(QueryError::Cancelled)) => form_unavailable(),
@@ -682,7 +727,8 @@ impl FormSession {
                     .get(&o.form_id)
                     .cloned()
                     .unwrap_or_default();
-                let layout = self.layout_answer(app, exs, &o.form_id, &fop);
+                let custom = self.customization(&o.form_id).cloned();
+                let layout = self.layout_answer(app, exs, &o.form_id, &fop, custom.as_ref());
                 let layout = (layout.status == 200)
                     .then(|| String::from_utf8_lossy(&layout.body).into_owned());
                 let ex = match exs.execution(app) {
@@ -715,6 +761,101 @@ impl FormSession {
                     Err(e) => failed(e, "logForm?cmd=queryTypeRestriction", "Отказ"),
                 }
             }
+            ("POST", "/e1cib/logForm", Some("queryLayouter")) => {
+                let what = "logForm?cmd=queryLayouter";
+                self.customization_changes += 1;
+                let (req, custom) = match super::customize::read(&String::from_utf8_lossy(body), "")
+                {
+                    Ok((r, Some(c))) => (r, c),
+                    Ok((_, None)) => return not_implemented(&format!("{what} without the items")),
+                    Err(e) => return not_implemented(&format!("{what}: {e}")),
+                };
+                let usver = super::customize::version(&req.id, self.customization_changes);
+                let custom = super::customize::Customization {
+                    usver: usver.clone(),
+                    ..custom
+                };
+                let prev = self.customization(&req.id).cloned();
+                let fop = self
+                    .layout_options
+                    .get(&req.id.to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                let elements =
+                    match self.elements_and_layout(app, exs, &req.id, &fop, prev.as_ref()) {
+                        Ok((e, _)) => e,
+                        Err(r) => return r,
+                    };
+                let (std_elements, layout) =
+                    match self.elements_and_layout(app, exs, &req.id, &fop, Some(&custom)) {
+                        Ok((_, l)) => match self.elements_and_layout(app, exs, &req.id, &fop, None)
+                        {
+                            Ok((e, _)) => (e, l),
+                            Err(r) => return r,
+                        },
+                        Err(r) => return r,
+                    };
+                let (pre, post) =
+                    match super::customize::delta(&elements, prev.as_ref(), &custom, &layout) {
+                        Ok(p) => p,
+                        Err(e) => return not_implemented(&format!("{what}: {e}")),
+                    };
+                let standard = custom.hidden.is_empty()
+                    && super::customize::apply(&std_elements, &custom)
+                        .ok()
+                        .as_deref()
+                        == Some(std_elements.trim_start_matches('\u{feff}'));
+                let props = match self.changed_lists(cfg, &req, &custom.hidden, what) {
+                    Ok(p) => p,
+                    Err(r) => return r,
+                };
+                let key = super::customize::delta_key(&usver, self.customization_changes);
+                self.customizations
+                    .retain(|c| !c.form_id.eq_ignore_ascii_case(&req.id));
+                let usver = (!standard).then_some(usver);
+                if !standard {
+                    self.customizations.push(custom);
+                }
+                xml(
+                    200,
+                    super::customize::query_layouter_answer(
+                        &req,
+                        usver.as_deref(),
+                        &props,
+                        &key,
+                        &pre,
+                        &post,
+                    ),
+                )
+            }
+            ("POST", "/e1cib/logForm", Some("clearUserSettings")) => {
+                let what = "logForm?cmd=clearUserSettings";
+                let req = match super::customize::read(&String::from_utf8_lossy(body), "") {
+                    Ok((r, _)) => r,
+                    Err(e) => return not_implemented(&format!("{what}: {e}")),
+                };
+                let fop = self
+                    .layout_options
+                    .get(&req.id.to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                let layout = match self.elements_and_layout(app, exs, &req.id, &fop, None) {
+                    Ok((_, l)) => l,
+                    Err(r) => return r,
+                };
+                let props = match self.changed_lists(cfg, &req, &[], what) {
+                    Ok(p) => p,
+                    Err(r) => return r,
+                };
+                match super::customize::clear_answer(&req, &props, &layout) {
+                    Ok(b) => {
+                        self.customizations
+                            .retain(|c| !c.form_id.eq_ignore_ascii_case(&req.id));
+                        xml(200, b)
+                    }
+                    Err(e) => not_implemented(&format!("{what}: {e}")),
+                }
+            }
             ("POST", "/e1cib/logForm", Some("queryElementsPresentation")) => {
                 let Some(id) = super::presentation::form_id(&String::from_utf8_lossy(body)) else {
                     return not_implemented(
@@ -726,7 +867,8 @@ impl FormSession {
                     .get(&id.to_lowercase())
                     .cloned()
                     .unwrap_or_default();
-                match self.elements_and_layout(app, exs, &id, &fop) {
+                let custom = self.customization(&id).cloned();
+                match self.elements_and_layout(app, exs, &id, &fop, custom.as_ref()) {
                     Ok((elements, layout)) => match super::presentation::answer(&elements, &layout)
                     {
                         Ok(b) => xml(200, b),
@@ -850,12 +992,6 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "elements") {
                     return r;
                 }
-                if id == super::dcs::SETTINGS_FORM_ID {
-                    return match super::dcs::elements(cfg) {
-                        Ok(body) => xml(200, body),
-                        Err(e) => failed(e, "logForm?cmd=elements", "Отказ"),
-                    };
-                }
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::elements_spreadsheet(cfg));
                 }
@@ -865,18 +1001,21 @@ impl FormSession {
                 if let Some(body) = super::sysform_history::elements(id, &self.tokens, cfg) {
                     return xml(200, body);
                 }
-                let manual = match exs.execution(app) {
+                let (manual, rights) = match exs.execution(app) {
                     Ok(ex) => {
                         if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
                             return not_implemented(&format!(
                                 "elements of {c} in the command bar of the form with the functional option {o} on"
                             ));
                         }
-                        super::elements::manual_columns(cfg, ex, id)
+                        (
+                            super::elements::manual_columns(cfg, ex, id),
+                            super::elements::list_rights(cfg, ex, id),
+                        )
                     }
                     Err(e) => return text(500, e.into_bytes()),
                 };
-                match super::elements::elements_with(cfg, id, &manual) {
+                match super::elements::elements_with(cfg, id, &manual, &rights) {
                     Ok(body) => xml(200, body),
                     Err(DescrError::UnknownForm) => xml(400, unknown_form_body(BASE)),
                     Err(DescrError::Unobserved(what)) => {
@@ -890,9 +1029,6 @@ impl FormSession {
                 };
                 if let Some(r) = self.unopened(id, "layouter") {
                     return r;
-                }
-                if id == super::dcs::SETTINGS_FORM_ID {
-                    return xml(200, super::dcs::layouter());
                 }
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::layouter_spreadsheet());
@@ -914,7 +1050,11 @@ impl FormSession {
                             .map(|n| (percent_decode(n), percent_decode(v)))
                     })
                     .collect();
-                let r = self.layout_answer(app, exs, id, &fop);
+                let custom = self
+                    .customization(id)
+                    .filter(|c| query(path, "usver") == Some(c.usver.as_str()))
+                    .cloned();
+                let r = self.layout_answer(app, exs, id, &fop, custom.as_ref());
                 self.layout_options.insert(id.to_lowercase(), fop);
                 r
             }
@@ -924,9 +1064,6 @@ impl FormSession {
                 };
                 if let Some(r) = self.unopened(id, "dataDescrWMethods") {
                     return r;
-                }
-                if id == super::dcs::SETTINGS_FORM_ID {
-                    return xml(200, super::dcs::data_descr());
                 }
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::describe_spreadsheet());
@@ -958,8 +1095,9 @@ impl FormSession {
         exs: &mut dyn ExecSource,
         id: &str,
         fop: &[(String, String)],
+        custom: Option<&super::customize::Customization>,
     ) -> Response {
-        match self.elements_and_layout(app, exs, id, fop) {
+        match self.elements_and_layout(app, exs, id, fop, custom) {
             Ok((_, layout)) => xml(200, layout),
             Err(r) => r,
         }
@@ -971,21 +1109,35 @@ impl FormSession {
         exs: &mut dyn ExecSource,
         id: &str,
         fop: &[(String, String)],
+        custom: Option<&super::customize::Customization>,
     ) -> Result<(String, String), Response> {
         let cfg: &Configuration = &app.model().config;
-        let manual = match exs.execution(app) {
+        let (manual, rights) = match exs.execution(app) {
             Ok(ex) => {
                 if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
                     return Err(not_implemented(&format!(
                         "elements of {c} in the command bar of the form with the functional option {o} on"
                     )));
                 }
-                super::elements::manual_columns(cfg, ex, id)
+                (
+                    super::elements::manual_columns(cfg, ex, id),
+                    super::elements::list_rights(cfg, ex, id),
+                )
             }
             Err(e) => return Err(text(500, e.into_bytes())),
         };
-        let elements = match super::elements::elements_with(cfg, id, &manual) {
-            Ok(body) => body,
+        let elements = match super::elements::elements_with(cfg, id, &manual, &rights) {
+            Ok(body) => match custom {
+                Some(c) => match super::customize::apply(&body, c) {
+                    Ok(b) => b,
+                    Err(what) => {
+                        return Err(not_implemented(&format!(
+                            "the settings of the form: {what}"
+                        )));
+                    }
+                },
+                None => body,
+            },
             Err(DescrError::UnknownForm) => return Err(xml(400, unknown_form_body(BASE))),
             Err(DescrError::Unobserved(what)) => {
                 return Err(not_implemented(&format!("layouter of {what}")));
@@ -999,6 +1151,9 @@ impl FormSession {
         let mut hidden = super::fo::hidden(cfg, ex, id, &params);
         hidden.extend(super::elements::user_hidden(cfg, id));
         hidden.extend(super::elements::bar_hidden(cfg, id));
+        if let Some(c) = custom {
+            hidden.extend(c.hidden.iter().cloned());
+        }
         let titles = super::elements::field_titles(cfg, id);
         let form = super::hippo::Form {
             titles: &titles,
@@ -1050,6 +1205,9 @@ impl FormSession {
                 "the settings of a list with a query of its own".into(),
             ));
         }
+        if l.restricted {
+            return Err(QueryError::Unobserved(RESTRICTED.into()));
+        }
         let t = super::dlist::main_table(cfg, &l.main)?;
         let (answer, opened) = super::dcs::open_settings(cfg, &t, body, seq, &self.tokens)?;
         self.settings_forms.push(opened);
@@ -1100,6 +1258,9 @@ impl FormSession {
                 "the settings of a list with a query of its own".into(),
             ));
         }
+        if l.restricted {
+            return Err(QueryError::Unobserved(RESTRICTED.into()));
+        }
         if cmd == "getInitialInfo" {
             return Ok(super::dcs::initial_info());
         }
@@ -1114,3 +1275,5 @@ impl FormSession {
         self.layout_options.clear();
     }
 }
+
+pub(crate) const RESTRICTED: &str = "the available fields of a list with restrictions of the use of its fields (УстановитьОграниченияИспользованияВ…)";

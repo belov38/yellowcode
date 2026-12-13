@@ -328,13 +328,15 @@ fn apply_structure(
                             "userSettings" => {
                                 let text = k.document().input_text();
                                 let xml = text.get(k.range()).unwrap_or("");
+                                let head = &xml[..xml.find('>').unwrap_or(xml.len())];
                                 let mut decls = String::new();
                                 for ns in k.namespaces() {
-                                    match ns.name() {
-                                        Some(p) => {
-                                            decls.push_str(&format!(" xmlns:{p}=\"{}\"", ns.uri()))
-                                        }
-                                        None => decls.push_str(&format!(" xmlns=\"{}\"", ns.uri())),
+                                    let decl = match ns.name() {
+                                        Some(p) => format!(" xmlns:{p}="),
+                                        None => " xmlns=".to_string(),
+                                    };
+                                    if !head.contains(&decl) {
+                                        decls.push_str(&format!("{decl}\"{}\"", ns.uri()));
                                     }
                                 }
                                 let head_end = xml.find(['>', ' ', '/']).unwrap_or(0);
@@ -1626,7 +1628,12 @@ const ITEM_PROPS: &[(&str, &str)] = &[
     ("ТолькоПросмотр", "readOnly"),
     ("Пометка", "check"),
     ("Заголовок", ""),
+    ("Гиперссылка", "hyper"),
 ];
+
+fn carried(p: &str, kind: &ItemKind) -> bool {
+    p != "Гиперссылка" || *kind == ItemKind::LabelField
+}
 
 fn item_tag(kind: &ItemKind) -> Option<(&'static str, Option<&'static str>)> {
     use ItemKind as K;
@@ -1681,12 +1688,14 @@ fn items_of(o: &Opened) -> Option<&ItemsObject> {
 fn item_state(o: &Opened, flat: &[(i32, String, ItemKind)]) -> Vec<(i32, &'static str, Value)> {
     let mut out = Vec::new();
     let Some(all) = items_of(o) else { return out };
-    for (id, name, _) in flat {
+    for (id, name, kind) in flat {
         let Some(it) = all.by_name(name) else {
             continue;
         };
         for (p, _) in ITEM_PROPS {
-            if let Some(v) = it.property(p) {
+            if carried(p, kind)
+                && let Some(v) = it.property(p)
+            {
                 out.push((*id, *p, v));
             }
         }
@@ -1702,8 +1711,13 @@ fn choice_list_parts(
 ) -> Result<Vec<(i32, String)>, QueryError> {
     let mut out = Vec::new();
     for (id, name, kind) in flat {
-        let Some(value) = all.by_name(name).and_then(|it| it.property("СписокВыбора"))
-        else {
+        let Some(it) = all.by_name(name) else {
+            continue;
+        };
+        if it.choice_list_as_described() {
+            continue;
+        }
+        let Some(value) = it.property("СписокВыбора") else {
             continue;
         };
         let Some(list) = bsl_stdlib::value_list_items(&value) else {
@@ -1997,9 +2011,11 @@ fn bool_text(v: &Value) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_elchs(
     out: &mut String,
     ex: &mut Execution,
+    opening: bool,
     flat: &[(i32, String, ItemKind)],
     before: &[(i32, &'static str, Value)],
     after: &[(i32, &'static str, Value)],
@@ -2012,6 +2028,7 @@ fn write_elchs(
             .find(|(i, q, _)| i == id && q == p)
             .map(|(_, _, v)| v);
         let same_text = match old {
+            Some(o) if *p == "Заголовок" => title_of(ex, o)? == title_of(ex, v)?,
             Some(o) => value_text(ex, o)? == value_text(ex, v)?,
             None => false,
         };
@@ -2031,13 +2048,27 @@ fn write_elchs(
             .find(|(q, _)| q == p)
             .map(|(_, a)| *a)
             .unwrap_or("");
+        if attr == "hyper" {
+            if !(opening && data == Some("lf:textData") && matches!(v, Value::Bool(true))) {
+                return Err(unobserved(format!(
+                    "the hyperlink of the item {name} changed by a call or to {}",
+                    bool_text(v)
+                )));
+            }
+            parts.push_str(&format!(
+                "<lf:elemcs type=\"3\" id=\"{id}\"><lf:field><lf:textData hyper=\"true\"/></lf:field></lf:elemcs>"
+            ));
+            continue;
+        }
         if attr.is_empty() {
-            if tag != "lf:decoration" && tag != "lf:field" {
+            if !matches!(tag, "lf:decoration" | "lf:field" | "lf:group" | "lf:button") {
                 return Err(unobserved(format!(
                     "a title of the item {name} changed by a call"
                 )));
             }
-        } else if !observed_attr(tag, attr) {
+        } else if !observed_attr(tag, attr)
+            && !(opening && tag == "lf:decoration" && attr == "visible")
+        {
             return Err(unobserved(format!(
                 "the property {p} of the item {name} changed by a call"
             )));
@@ -2045,18 +2076,56 @@ fn write_elchs(
         parts.push_str(&format!("<lf:elemcs type=\"3\" id=\"{id}\">"));
         let a = [(attr, bool_text(v))];
         let attrs: &[(&str, &str)] = if attr.is_empty() { &[] } else { &a };
-        if tag == "lf:decoration" {
-            let t = value_text(ex, v)?.unwrap_or_default();
+        if tag == "lf:decoration" && !attr.is_empty() {
+            let described = before
+                .iter()
+                .find(|(i, q, _)| i == id && *q == "Заголовок")
+                .map(|(_, _, t)| t);
+            let title = match described {
+                Some(t) => value_text(ex, t)?,
+                None => None,
+            };
+            for (i, q, w) in after {
+                if i == id && *q == "Заголовок" && value_text(ex, w)? != title {
+                    return Err(unobserved(format!(
+                        "the title and the property {p} of the decoration {name} changed by a call"
+                    )));
+                }
+            }
+            let title = title.unwrap_or_default();
+            parts.push_str(&format!(
+                "<lf:decoration {attr}=\"{}\"><lf:title><lf:str>",
+                bool_text(v)
+            ));
+            escape(&title, &mut parts);
+            parts.push_str("</lf:str></lf:title><lf:textData/></lf:decoration>");
+        } else if tag == "lf:decoration" {
+            let (t, formatted) = title_of(ex, v)?;
             parts.push_str("<lf:decoration><lf:title><lf:str>");
             escape(&t, &mut parts);
-            parts.push_str("</lf:str></lf:title><lf:textData/></lf:decoration>");
+            parts.push_str("</lf:str>");
+            if formatted {
+                parts.push_str("<lf:formatted>true</lf:formatted>");
+            }
+            parts.push_str("</lf:title><lf:textData/></lf:decoration>");
         } else if let Some(data) = data {
             open(&mut parts, tag, attrs, false);
             if attr.is_empty() {
-                let t = value_text(ex, v)?.unwrap_or_default();
+                let (t, formatted) = title_of(ex, v)?;
+                if formatted {
+                    return Err(unobserved(format!("a formatted title of the field {name}")));
+                }
                 leaf(&mut parts, "lf:title", &[], &t);
             }
             parts.push_str(&format!("<{data}/></{tag}>"));
+        } else if attr.is_empty() {
+            let (t, formatted) = title_of(ex, v)?;
+            if formatted {
+                return Err(unobserved(format!("a formatted title of the item {name}")));
+            }
+            open(&mut parts, tag, &[], false);
+            leaf(&mut parts, "lf:title", &[], &t);
+            parts.push_str(&format!("</{tag}>"));
         } else {
             open(&mut parts, tag, attrs, true);
         }
@@ -2118,7 +2187,7 @@ pub(crate) fn opening_item_changes(
     ex: &mut Execution,
     form: &crate::ServerForm,
     items: &[Item],
-) -> Result<String, QueryError> {
+) -> Result<(String, String), QueryError> {
     let mut flat = Vec::new();
     flat_items(items, &mut flat);
     let Some(all) = form
@@ -2127,7 +2196,7 @@ pub(crate) fn opening_item_changes(
         .as_object()
         .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
     else {
-        return Ok(String::new());
+        return Ok(Default::default());
     };
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -2150,41 +2219,96 @@ pub(crate) fn opening_item_changes(
                     Value::Bool(i.props.read_only.unwrap_or(false)),
                 ));
                 out.push((i.id, "Пометка", Value::Bool(false)));
-                if let Some(t) = i.props.title.as_ref().and_then(|t| t.any()) {
-                    out.push((i.id, "Заголовок", Value::from(t)));
-                }
+                let t = i.props.title.as_ref().and_then(|t| t.any()).unwrap_or("");
+                out.push((i.id, "Заголовок", Value::from(t)));
             }
             described(&i.children, out);
             described(&i.parts, out);
         }
     }
     described(items, &mut before);
-    for (id, name, _) in &flat {
+    for (id, name, kind) in &flat {
+        if *kind == ItemKind::LabelField
+            && let Some(it) = all.by_name(name)
+        {
+            before.push((*id, "Гиперссылка", Value::Bool(it.described_link())));
+        }
+    }
+    for (id, name, kind) in &flat {
         let Some(it) = all.by_name(name) else {
             continue;
         };
         for (p, _) in ITEM_PROPS {
-            if let Some(v) = it.property(p) {
+            if carried(p, kind)
+                && let Some(v) = it.property(p)
+            {
                 after.push((*id, *p, v));
             }
         }
     }
-    after.retain(|(_, p, _)| *p != "Заголовок");
     let flat: Vec<_> = flat
         .into_iter()
         .filter(|(_, _, k)| item_tag(k).is_some())
         .collect();
     after.retain(|(id, _, _)| flat.iter().any(|(i, _, _)| i == id));
     let mut out = String::new();
-    write_elchs(&mut out, ex, &flat, &before, &after, "")?;
-    Ok(out
-        .strip_prefix("<elchs>")
-        .and_then(|r| r.strip_suffix("</elchs>"))
-        .unwrap_or("")
-        .to_string())
+    write_elchs(&mut out, ex, true, &flat, &before, &after, "")?;
+    let layout = title_layout(ex, items, &flat, &before, &after)?;
+    Ok((
+        out.strip_prefix("<elchs>")
+            .and_then(|r| r.strip_suffix("</elchs>"))
+            .unwrap_or("")
+            .to_string(),
+        layout,
+    ))
 }
 
 const WRITE: &str = "controller::write";
+const SAVE_SETTING: &str = "form::saveSetting";
+
+fn save_setting(
+    app: &Application,
+    ex: &mut Execution,
+    o: &Opened,
+    args: &[Arg],
+) -> Result<(), QueryError> {
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| match a {
+            Arg::Val(v) => v.clone(),
+            Arg::Place(p) => p.temp_value().unwrap_or_default(),
+            _ => Value::Undefined,
+        })
+        .collect();
+    let name = match vals.as_slice() {
+        [
+            Value::String(n),
+            Value::Undefined,
+            Value::Undefined,
+            Value::Bool(true),
+        ] => n.to_string_lossy(),
+        _ => return Err(unobserved("form::saveSetting with other parameters")),
+    };
+    let own = o.form.form.property("ИмяФормы");
+    if !matches!(&own, Some(Value::String(s)) if s.to_string_lossy() == name) {
+        return Err(unobserved("form::saveSetting of another form"));
+    }
+    let spec = crate::open::FormSpec::of(app, &name)
+        .map_err(|e| QueryError::Request(format!("form::saveSetting: {e}")))?;
+    let Some(fields) = spec.data_settings() else {
+        return Err(unobserved(
+            "form::saveSetting of a form that does not save its data in the settings",
+        ));
+    };
+    let settings =
+        crate::data_settings::collect(ex, &o.form.form, fields).map_err(|e| raised(o, &e))?;
+    if let Some(h) = spec.handler("OnSaveDataInSettingsAtServer") {
+        o.form
+            .call(ex, h, &mut [Arg::Val(settings.clone())])
+            .map_err(|e| raised(o, &e))?;
+    }
+    crate::data_settings::store(ex, &name, settings).map_err(|e| raised(o, &e))
+}
 
 const SPREADSHEET_TYPE: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
 
@@ -2376,6 +2500,7 @@ xsi:type=\"d5p1:DocumentPostingMode\">{}</v8:Value></v8:Property></m:param>",
     write_elchs(
         &mut out,
         ex,
+        false,
         flat,
         &items_before,
         &items_after,
@@ -2727,7 +2852,9 @@ pub(crate) fn call(
         && method != super::compose::CHECK
         && method != super::compose::STANDARD
         && method != super::compose::DELETE_USER_SETTINGS
+        && method != super::compose::SAVE_SELECTED
         && method != super::report_form::LOAD_VARIANT
+        && method != SAVE_SETTING
         && !save_list_settings
         && standard.is_none()
         && !o.declares(&method, true)
@@ -2860,11 +2987,18 @@ pub(crate) fn call(
                         }
                     }
                     FieldKind::Value(t) if t.ids.len() == 1 && t.ids[0] == SPREADSHEET_TYPE => {
-                        let empty = v
+                        let changes = v
                             .children()
-                            .find(|c| c.is_element() && c.tag_name().name() == "changes")
-                            .is_some_and(|c| !c.children().any(|k| k.is_element()));
-                        if !empty {
+                            .find(|c| c.is_element() && c.tag_name().name() == "changes");
+                        let empty = changes.is_some_and(|c| !c.children().any(|k| k.is_element()));
+                        let common_part = method == SAVE_SETTING
+                            && changes.is_some_and(|c| {
+                                c.children().any(|k| k.is_element())
+                                    && c.children()
+                                        .filter(|k| k.is_element())
+                                        .all(|k| k.tag_name().name() == "commonPart")
+                            });
+                        if !empty && !common_part {
                             return Err(unobserved(format!(
                                 "the spreadsheet document {name} changed on the client"
                             )));
@@ -2893,6 +3027,10 @@ pub(crate) fn call(
     }
     let before = snapshot(ex, o)?;
     let items_before = item_state(o, &flat);
+    let appearance_before = form_appearance(ex, o)?;
+    let commands_before = o.form.form.added_commands_count();
+    let actions_before = actions_count(o);
+    let members_before = member_state(o);
     let mut variant: Option<super::report_form::LoadedVariant> = None;
     let title_before = o.form.form.title_now();
     let created_before = super::created::created_count(&o.form);
@@ -2927,6 +3065,11 @@ pub(crate) fn call(
     } else if method == super::report_form::LOAD_VARIANT {
         variant = Some(load_variant(app, ex, o, &args)?);
         Value::Undefined
+    } else if method == super::compose::SAVE_SELECTED {
+        if !args.is_empty() {
+            return Err(unobserved("saveCurrentSelectedSettings with parameters"));
+        }
+        Value::Undefined
     } else if method == super::compose::DELETE_USER_SETTINGS {
         if !args.is_empty() {
             return Err(unobserved("deleteCurrentUserSettings with parameters"));
@@ -2942,6 +3085,9 @@ pub(crate) fn call(
             })
             .collect();
         super::compose::compose(ex, cfg, o, &vals)?;
+        Value::Undefined
+    } else if method == SAVE_SETTING {
+        save_setting(app, ex, o, &args)?;
         Value::Undefined
     } else if save_list_settings || standard.is_some() {
         Value::Undefined
@@ -2988,7 +3134,9 @@ pub(crate) fn call(
         || method == super::compose::CHECK
         || method == super::compose::STANDARD
         || method == super::compose::DELETE_USER_SETTINGS
+        || method == super::compose::SAVE_SELECTED
         || method == super::report_form::LOAD_VARIANT
+        || method == SAVE_SETTING
         || save_list_settings
         || standard.is_some()
     {
@@ -2998,6 +3146,35 @@ pub(crate) fn call(
     }
     write_params(&mut out, ex, cfg, prm, &args)?;
     out.push_str("</prm>");
+    if let Some(name) = o.form.form.picture_changed() {
+        return Err(unobserved(format!(
+            "the picture of the item {name} the code changed"
+        )));
+    }
+    if o.form.form.items_reordered() {
+        return Err(unobserved(
+            "the items the code moved (Элементы.Переместить)",
+        ));
+    }
+    if o.form.form.added_commands_count() != commands_before {
+        let name = o.form.form.last_added_command().unwrap_or_default();
+        return Err(unobserved(format!(
+            "the command {name} the code added to the form by a call"
+        )));
+    }
+    if actions_count(o) != actions_before {
+        return Err(unobserved("a handler of an item the code set by a call"));
+    }
+    if member_state(o) != members_before {
+        return Err(unobserved(
+            "a member of a button, a submenu or a usual group the code changed by a call",
+        ));
+    }
+    if form_appearance(ex, o)? != appearance_before {
+        return Err(unobserved(
+            "the conditional appearance of the form changed by a call",
+        ));
+    }
     let (added_after, removed_after) = attribute_counts(o);
     if removed_after != removed_before {
         return Err(unobserved("an attribute of the form removed by a call"));
@@ -3016,9 +3193,11 @@ pub(crate) fn call(
         Some(l) => quick_items_again(cfg, l)?,
         None => String::new(),
     };
+    let title_pre = title_layout(ex, &o.spec_items, &flat, &items_before, &items_after)?;
     write_elchs(
         &mut out,
         ex,
+        false,
         &flat,
         &items_before,
         &items_after,
@@ -3026,7 +3205,9 @@ pub(crate) fn call(
             "{}{quick}{lists}{created}{}{}",
             variant.as_ref().map_or("", |v| v.elchs.as_str()),
             title_change(o, &title_before),
-            if generating && method == super::compose::COMPOSE {
+            if generating
+                && (method == super::compose::COMPOSE || method == super::compose::SAVE_SELECTED)
+            {
                 GENERATED
             } else if method == super::compose::STANDARD {
                 STANDARD_MARK
@@ -3178,9 +3359,31 @@ pub(crate) fn call(
         }
         None => by_options,
     };
-    out.push_str(&super::fo::with_created(
+    let hippo = super::fo::with_created(
         by_options,
         &super::created::created_layout(&o.form, created_before),
+    );
+    let bars = if created.is_empty() {
+        Default::default()
+    } else {
+        let layout = super::query::opening_layout(cfg, &o.form_id)
+            .map(|(_, l)| l)
+            .unwrap_or_default();
+        super::created::created_bar_layout(
+            &o.form,
+            &o.spec_items,
+            o.spec_items
+                .iter()
+                .find(|i| i.kind == ItemKind::AutoCommandBar && i.id == -1)
+                .map(|i| i.name.as_str()),
+            &layout,
+            created_before,
+        )?
+    };
+    out.push_str(&with_bar_layout(
+        hippo,
+        &format!("{title_pre}{}", bars.0),
+        &bars.1,
     ));
     out.push_str("</request>");
     Ok(out)
@@ -3678,10 +3881,13 @@ fn with_current_item(dd: &str, id: i32) -> String {
 const SET_FO_PARAMS: &str = "form::setFuncOptionsParams";
 const FORCE_LOCK: &str = "form::forceLockProperties";
 
-const VERSION_MISMATCH_RU: &str = "Операция не может быть выполнена из-за несоответствия версии или отсутствия записи базы данных (возможно, запись была изменена или удалена)!";
-const VERSION_MISMATCH_EN: &str = "Operation cannot be performed due to version mismatch or lack of database record (entry may have been modified or deleted)!";
-const OBJECT_LOCKED_RU: &str = "Ошибка блокировки объекта. Объект уже заблокирован:";
-const OBJECT_LOCKED_EN: &str = "Object lock error. Object already locked:";
+fn is_message(d: &str, key: &str, prefix: bool) -> bool {
+    appobj::errors::msg(key).is_some_and(|m| {
+        [m.ru, m.en]
+            .iter()
+            .any(|t| if prefix { d.starts_with(t) } else { d == *t })
+    })
+}
 
 fn arg_val(a: &Arg) -> Value {
     match a {
@@ -3697,11 +3903,11 @@ fn is_version_mismatch(e: &bsl_vm::Exception) -> bool {
     };
     let mut cur = Some(info.as_ref());
     while let Some(i) = cur {
-        if i.key == Some("backend:IDS_DBOBJERROR_VERSION") {
+        if i.key == Some(appobj::errors::keys::OBJECT_VERSION_MISMATCH) {
             return true;
         }
         let d = i.description.to_string_lossy();
-        if d == VERSION_MISMATCH_RU || d == VERSION_MISMATCH_EN {
+        if is_message(&d, appobj::errors::keys::OBJECT_VERSION_MISMATCH, false) {
             return true;
         }
         cur = i.cause.as_deref();
@@ -3716,7 +3922,7 @@ fn object_locked_descr(e: &bsl_vm::Exception) -> Option<String> {
     let mut cur = Some(info.as_ref());
     while let Some(i) = cur {
         let d = i.description.to_string_lossy();
-        if d.starts_with(OBJECT_LOCKED_RU) || d.starts_with(OBJECT_LOCKED_EN) {
+        if is_message(&d, appobj::errors::keys::OBJECT_LOCKED, true) {
             return Some(d);
         }
         cur = i.cause.as_deref();
@@ -4990,4 +5196,484 @@ fn synch_layout(layout: &str) -> String {
         .replace("xsi:type=\"hlfl:", "xsi:type=\"")
         .replace("</hlfl:", "</")
         .replace("<hlfl:", "<")
+}
+
+pub(crate) fn opening_hyperlinks(form: &crate::ServerForm, items: &[Item]) -> Vec<(String, bool)> {
+    let Some(all) = form
+        .form
+        .items()
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
+    else {
+        return Vec::new();
+    };
+    fn walk(items: &[Item], all: &ItemsObject, in_table: bool, out: &mut Vec<(String, bool)>) {
+        for i in items {
+            if i.kind == ItemKind::LabelField
+                && let Some(it) = all.by_name(&i.name)
+                && !it.described_link()
+                && matches!(it.property("Гиперссылка"), Some(Value::Bool(true)))
+            {
+                out.push((i.name.clone(), in_table));
+            }
+            let table = in_table || i.kind == ItemKind::Table;
+            walk(&i.children, all, table, out);
+            walk(&i.parts, all, table, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, all, false, &mut out);
+    out
+}
+
+fn form_appearance(ex: &mut Execution, o: &Opened) -> Result<String, QueryError> {
+    let Some(made) = o.form.form.property(crate::form::APPEARANCE) else {
+        return Ok(String::new());
+    };
+    match super::appearance::code_part(ex, &made, &o.descr, 0) {
+        Ok(p) => Ok(p),
+        Err(bsl_vm::CallError::Exc(e)) => Err(code(e)),
+        Err(bsl_vm::CallError::Host(h)) => {
+            let e = ex.error(h);
+            Err(code(e))
+        }
+    }
+}
+
+fn with_bar_layout(hippo: String, pre: &str, post: &str) -> String {
+    if pre.is_empty() && post.is_empty() {
+        return hippo;
+    }
+    let post_part = if post.is_empty() {
+        String::new()
+    } else {
+        format!("<post>{post}</post>")
+    };
+    if hippo.is_empty() {
+        return format!("<hippo><key/><pre>{pre}</pre>{post_part}</hippo>");
+    }
+    let mut h = hippo;
+    if !pre.is_empty() {
+        match h.find("</pre>") {
+            Some(k) => h.insert_str(k, pre),
+            None => {
+                if let Some(k) = h.find("<post>").or_else(|| h.find("</hippo>")) {
+                    h.insert_str(k, &format!("<pre>{pre}</pre>"));
+                }
+            }
+        }
+    }
+    if !post.is_empty() {
+        match h.find("</post>") {
+            Some(k) => h.insert_str(k, post),
+            None => {
+                if let Some(k) = h.find("</hippo>") {
+                    h.insert_str(k, &post_part);
+                }
+            }
+        }
+    }
+    h
+}
+
+pub(crate) fn opening_actions(
+    form: &crate::ServerForm,
+    items: &[Item],
+) -> Result<String, QueryError> {
+    let Some(all) = form
+        .form
+        .items()
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
+    else {
+        return Ok(String::new());
+    };
+    let mut out = String::new();
+    for (it, _) in all.created() {
+        if let Some((event, _)) = it.actions().first() {
+            return Err(unobserved(format!(
+                "the handler of {event} of the item {} the code added",
+                it.name()
+            )));
+        }
+    }
+    let mut flat = Vec::new();
+    flat_items(items, &mut flat);
+    for (id, name, kind) in &flat {
+        let Some(it) = all.by_name(name) else {
+            continue;
+        };
+        for (event, action) in it.actions() {
+            let (en, guid, data) = match (kind, event.as_str()) {
+                (ItemKind::InputField, "ПриИзменении") => {
+                    ("OnChange", "fe115cc8-9e33-4684-a166-bd5136fe7a9f", false)
+                }
+                (ItemKind::LabelField, "Нажатие") => {
+                    ("Click", "eba5f295-c611-4dd9-84b5-22911ad60c53", true)
+                }
+                _ => {
+                    return Err(unobserved(format!(
+                        "the handler of {event} of the item {name} the code set"
+                    )));
+                }
+            };
+            let described = items_named(items, name)
+                .is_some_and(|i| i.props.events.iter().any(|(e, _)| e == en));
+            if described {
+                return Err(unobserved(format!(
+                    "the handler of {event} of the item {name} the code set over that of the description"
+                )));
+            }
+            let mut handlers = format!("<lf:event id=\"{guid}\"><lf:handlers>");
+            leaf(
+                &mut handlers,
+                "lf:handler",
+                &[("handlerName", &action), ("callType", "Before")],
+                "",
+            );
+            handlers.push_str("</lf:handlers></lf:event>");
+            out.push_str(&format!(
+                "<lf:elemcs type=\"3\" id=\"{id}\"><lf:field clearEvents=\"true\">"
+            ));
+            if data {
+                out.push_str(&format!(
+                    "<lf:textData clearEvents=\"true\">{handlers}</lf:textData>"
+                ));
+            } else {
+                out.push_str(&format!("{handlers}<lf:inputData clearEvents=\"true\"/>"));
+            }
+            out.push_str("</lf:field></lf:elemcs>");
+        }
+    }
+    Ok(out)
+}
+
+fn items_named<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
+    items.iter().find_map(|i| {
+        if i.name == name {
+            Some(i)
+        } else {
+            items_named(&i.children, name).or_else(|| items_named(&i.parts, name))
+        }
+    })
+}
+
+fn member_state(o: &Opened) -> Vec<String> {
+    let Some(all) = items_of(o) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for it in all.all() {
+        for (m, _) in it.described_members() {
+            let v = it.property(m);
+            let text = match &v {
+                Some(Value::Bool(b)) => b.to_string(),
+                Some(v) => bsl_stdlib::api::system_enum_names(v)
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                None => String::new(),
+            };
+            out.push(format!("{}.{m}={text}", it.name()));
+        }
+    }
+    out
+}
+
+fn actions_count(o: &Opened) -> usize {
+    items_of(o).map_or(0, |all| all.all().iter().map(|i| i.actions().len()).sum())
+}
+
+fn title_of(ex: &mut Execution, v: &Value) -> Result<(String, bool), QueryError> {
+    match v {
+        Value::String(s) => Ok((s.to_string_lossy(), false)),
+        _ => match bsl_stdlib::formatted_string_markup(v) {
+            Some(m) => Ok((m.to_string(), true)),
+            None => {
+                let t = value_text(ex, v)?.unwrap_or_default();
+                Err(unobserved(format!("a title that is not a string ({t})")))
+            }
+        },
+    }
+}
+
+pub(crate) fn title_layout(
+    ex: &mut Execution,
+    items: &[Item],
+    flat: &[(i32, String, ItemKind)],
+    before: &[(i32, &'static str, Value)],
+    after: &[(i32, &'static str, Value)],
+) -> Result<String, QueryError> {
+    fn columns(items: &[Item], in_table: bool, out: &mut Vec<String>) {
+        for i in items {
+            if in_table {
+                out.push(i.name.clone());
+            }
+            let t = in_table || i.kind == ItemKind::Table;
+            columns(&i.children, t, out);
+        }
+    }
+    let mut in_tables = Vec::new();
+    columns(items, false, &mut in_tables);
+    let mut out = String::new();
+    for (id, name, kind) in flat {
+        let Some((_, _, v)) = after.iter().find(|(i, p, _)| i == id && *p == "Заголовок")
+        else {
+            continue;
+        };
+        let old = before
+            .iter()
+            .find(|(i, p, _)| i == id && *p == "Заголовок")
+            .map(|(_, _, v)| v);
+        if let Some(o) = old
+            && title_of(ex, o)? == title_of(ex, v)?
+        {
+            continue;
+        }
+        let (t, formatted) = title_of(ex, v)?;
+        let mut n = String::new();
+        escape(name, &mut n);
+        let column = in_tables.iter().any(|c| c == name);
+        let (item, ty, attrs) = match kind {
+            _ if column && matches!(kind, ItemKind::InputField | ItemKind::LabelField) => {
+                (n.clone(), "hlfl:TableColumn", "")
+            }
+            ItemKind::InputField | ItemKind::LabelField => (format!("{n}#title"), "hlfl:Label", ""),
+            ItemKind::LabelDecoration if formatted => {
+                (n.clone(), "hlfl:Label", " formatted=\"true\"")
+            }
+            ItemKind::LabelDecoration => (n.clone(), "hlfl:Label", ""),
+            ItemKind::Button
+                if items_named(items, name)
+                    .is_some_and(|i| i.props.button_type.as_deref() == Some("UsualButton")) =>
+            {
+                (n.clone(), "hlfl:Button", "")
+            }
+            ItemKind::UsualGroup => continue,
+            _ => {
+                return Err(unobserved(format!(
+                    "the layout of the title of the item {name} of the kind {kind:?}"
+                )));
+            }
+        };
+        out.push_str(&format!(
+            "<hlfl:item name=\"{item}\"><hlfl:elem xsi:type=\"{ty}\"{attrs}><hlfl:e><hlfl:title>"
+        ));
+        escape(&t, &mut out);
+        out.push_str("</hlfl:title></hlfl:e></hlfl:elem></hlfl:item>");
+    }
+    Ok(out)
+}
+
+pub(crate) fn opening_member_changes(
+    form: &crate::ServerForm,
+    items: &[Item],
+    commands: &[form_model::Command],
+) -> Result<(String, String), QueryError> {
+    let Some(all) = form
+        .form
+        .items()
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<ItemsObject>())
+    else {
+        return Ok(Default::default());
+    };
+    let mut flat = Vec::new();
+    flat_items(items, &mut flat);
+    let name_of = |v: &Value| bsl_stdlib::api::system_enum_names(v).map(|(_, n)| n);
+    let (mut elchs, mut pre) = (String::new(), String::new());
+    for (id, name, kind) in &flat {
+        let Some(it) = all.by_name(name) else {
+            continue;
+        };
+        let refuse = |what: &str| {
+            unobserved(format!(
+                "{what} of the item {name} the opening code changed"
+            ))
+        };
+        let mut changed: Vec<(&'static str, Value, Value)> = Vec::new();
+        for (member, before) in it.described_members() {
+            let Some(now) = it.property(member) else {
+                continue;
+            };
+            if !bsl_vm::ops::equal(before, &now) {
+                changed.push((member, before.clone(), now));
+            }
+        }
+        if changed.is_empty() {
+            continue;
+        }
+        let enum_of = |v: &Value| name_of(v).ok_or_else(|| refuse("a value"));
+        match kind {
+            ItemKind::Button => {
+                let get = |m: &str| changed.iter().find(|(x, _, _)| *x == m);
+                let mut repres = None;
+                let mut location = None;
+                for (m, before, now) in &changed {
+                    match *m {
+                        "Отображение" => {
+                            let n = enum_of(now)?;
+                            elchs.push_str(&format!("<lf:elemcs type=\"3\" id=\"{id}\"><lf:button repres=\"{n}\"/></lf:elemcs>"));
+                            repres = Some((enum_of(before)?, n));
+                        }
+                        "ПоложениеВКоманднойПанели" => {
+                            let n = enum_of(now)?;
+                            elchs.push_str(&format!(
+                                "<lf:elemcs type=\"3\" id=\"{id}\"><lf:button locationInCommandBar=\"{n}\"/></lf:elemcs>"
+                            ));
+                            location = Some(n);
+                        }
+                        "ТолькоВоВсехДействиях" if get("ПоложениеВКоманднойПанели").is_some() =>
+                            {}
+                        other => return Err(refuse(other)),
+                    }
+                }
+                let described = items_named(items, name);
+                let usual = described
+                    .is_some_and(|i| i.props.button_type.as_deref() == Some("UsualButton"));
+                let mut n = String::new();
+                escape(name, &mut n);
+                if usual {
+                    if location.is_some() {
+                        return Err(refuse("the place of a usual button"));
+                    }
+                    match repres {
+                        Some((_, "PictureAndText")) => pre.push_str(&format!(
+                            "<hlfl:item name=\"{n}\"><hlfl:elem xsi:type=\"hlfl:Button\" representation=\"PictureAndText\"/></hlfl:item>"
+                        )),
+                        Some((_, "Picture")) => {
+                            let title = button_title(&it, described, commands).ok_or_else(|| refuse("the title"))?;
+                            pre.push_str(&format!(
+                                "<hlfl:item name=\"{n}\"><hlfl:elem xsi:type=\"hlfl:Button\" representation=\"Picture\"><hlfl:pictTitle>"
+                            ));
+                            escape(&title, &mut pre);
+                            pre.push_str("</hlfl:pictTitle><hlfl:e><hlfl:title/></hlfl:e></hlfl:elem></hlfl:item>");
+                        }
+                        _ => return Err(refuse("the layout of the representation")),
+                    }
+                } else {
+                    let pictured = button_pictured(&it, described, commands);
+                    let shown = |r: &str| -> Result<&'static str, QueryError> {
+                        match (r, pictured) {
+                            ("Auto", Some(false)) => Ok("Text"),
+                            ("Auto", Some(true)) => Ok("Picture"),
+                            ("Auto", None) => Ok("?"),
+                            ("Text", _) => Ok("Text"),
+                            ("Picture", _) => Ok("Picture"),
+                            ("PictureAndText", _) => Ok("TextPicture"),
+                            _ => Err(refuse("the representation")),
+                        }
+                    };
+                    let repres_changed = match repres {
+                        Some((b, a)) => {
+                            let (b, a) = (shown(b)?, shown(a)?);
+                            if a == "?" || (b == "?" && a == "Picture") {
+                                return Err(refuse(
+                                    "the representation of a button with a picture",
+                                ));
+                            }
+                            (b != a).then_some(a)
+                        }
+                        None => None,
+                    };
+                    match (location, repres_changed) {
+                        (None, None) => {}
+                        (None, Some(r)) => pre.push_str(&format!(
+                            "<hlfl:item name=\"{n}\"><hlfl:elem xsi:type=\"hlfl:Command\" repres=\"{r}\"/></hlfl:item>"
+                        )),
+                        (Some(l), r) => {
+                            let (important, shown_place) = match l {
+                                "InAdditionalSubmenu" => ("false", "InAdditionalSubmenu"),
+                                "InCommandBar" | "InCommandBarAndInAdditionalSubmenu" => ("true", "InCommandBar"),
+                                _ => return Err(refuse("the layout of the place")),
+                            };
+                            pre.push_str(&format!(
+                                "<hlfl:item name=\"{n}\"><hlfl:elem xsi:type=\"hlfl:Command\" important=\"{important}\""
+                            ));
+                            if let Some(r) = r {
+                                pre.push_str(&format!(" repres=\"{r}\""));
+                            }
+                            pre.push_str(&format!(" locationInCommandBar=\"{shown_place}\"/></hlfl:item>"));
+                        }
+                    }
+                }
+            }
+            ItemKind::Popup => {
+                for (m, _, now) in &changed {
+                    match *m {
+                        "Отображение" => elchs.push_str(&format!(
+                            "<lf:elemcs type=\"3\" id=\"{id}\"><lf:group><lf:subMenuData repres=\"{}\"/></lf:group></lf:elemcs>",
+                            enum_of(now)?
+                        )),
+                        other => return Err(refuse(other)),
+                    }
+                }
+            }
+            ItemKind::UsualGroup => {
+                for (m, _, now) in &changed {
+                    let attr = match *m {
+                        "ГоризонтальныйИнтервал" => "horizontalSpacing",
+                        "ВертикальныйИнтервал" => "verticalSpacing",
+                        "Отображение" => "repres",
+                        "Группировка" => "grouping",
+                        "ОтображатьЗаголовок" => "showTitle",
+                        other => return Err(refuse(other)),
+                    };
+                    let v = match now {
+                        Value::Bool(b) => b.to_string(),
+                        v => enum_of(v)?.to_string(),
+                    };
+                    elchs.push_str(&format!(
+                        "<lf:elemcs type=\"3\" id=\"{id}\"><lf:group><lf:usualData {attr}=\"{v}\"/></lf:group></lf:elemcs>"
+                    ));
+                }
+            }
+            _ => return Err(refuse("a member")),
+        }
+    }
+    Ok((elchs, pre))
+}
+
+fn button_title(
+    it: &crate::items::ItemObject,
+    described: Option<&Item>,
+    commands: &[form_model::Command],
+) -> Option<String> {
+    if let Some(Value::String(t)) = it.property("Заголовок")
+        && !t.is_empty()
+    {
+        return Some(t.to_string_lossy());
+    }
+    let command = described?
+        .props
+        .command_name
+        .as_deref()?
+        .strip_prefix("Form.Command.")?;
+    let c = commands.iter().find(|c| c.name == command)?;
+    Some(
+        c.title
+            .as_ref()
+            .and_then(|t| t.any())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&c.name)
+            .to_string(),
+    )
+}
+
+fn button_pictured(
+    it: &crate::items::ItemObject,
+    described: Option<&Item>,
+    commands: &[form_model::Command],
+) -> Option<bool> {
+    let _ = it;
+    let d = described?;
+    if d.props.picture.is_some() {
+        return Some(true);
+    }
+    let command = d
+        .props
+        .command_name
+        .as_deref()?
+        .strip_prefix("Form.Command.")?;
+    let c = commands.iter().find(|c| c.name == command)?;
+    Some(c.picture.is_some())
 }

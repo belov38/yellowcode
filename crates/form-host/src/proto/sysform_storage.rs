@@ -59,6 +59,7 @@ pub(crate) const LIST_LOAD: super::pform::PlatformForm = super::pform::PlatformF
     name: "UniversalListSettingsStorageLoadForm",
     form_xml: include_str!("sysform_storage/ul_load.xml"),
     last_id: 53,
+    row_actions: false,
 };
 pub(crate) const LIST_SAVE: super::pform::PlatformForm = super::pform::PlatformForm {
     key: "sysForm:UniversalListSettingsStorageSaveForm",
@@ -66,6 +67,7 @@ pub(crate) const LIST_SAVE: super::pform::PlatformForm = super::pform::PlatformF
     name: "UniversalListSettingsStorageSaveForm",
     form_xml: include_str!("sysform_storage/ul_save.xml"),
     last_id: 46,
+    row_actions: false,
 };
 pub(crate) const REPORT_LOAD: super::pform::PlatformForm = super::pform::PlatformForm {
     key: "sysForm:ReportSettingsStorageLoadForm",
@@ -73,6 +75,7 @@ pub(crate) const REPORT_LOAD: super::pform::PlatformForm = super::pform::Platfor
     name: "ReportSettingsStorageLoadForm",
     form_xml: include_str!("sysform_storage/report_load.xml"),
     last_id: 47,
+    row_actions: false,
 };
 pub(crate) const REPORT_SAVE: super::pform::PlatformForm = super::pform::PlatformForm {
     key: "sysForm:ReportSettingsStorageSaveForm",
@@ -80,6 +83,7 @@ pub(crate) const REPORT_SAVE: super::pform::PlatformForm = super::pform::Platfor
     name: "ReportSettingsStorageSaveForm",
     form_xml: include_str!("sysform_storage/report_save.xml"),
     last_id: 41,
+    row_actions: false,
 };
 
 const STORAGES: [Storage; 4] = [

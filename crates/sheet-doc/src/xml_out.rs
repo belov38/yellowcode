@@ -1,4 +1,5 @@
 use crate::model::{Format, FormatItem, Sheet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -132,8 +133,167 @@ fn wire_tables(sheet: &Sheet) -> Tables {
     t
 }
 
+fn skeleton(sheet: &Sheet, r: u32, row: &crate::model::Row) -> bool {
+    let Some(n) = sheet
+        .content_rows
+        .filter(|_| sheet.composed && !sheet.whole)
+    else {
+        return false;
+    };
+    r >= n
+        && if row.cells.is_empty() {
+            row.fmt.is_none() && row.columns_id.is_some()
+        } else {
+            no_gap(row)
+        }
+}
+
+fn no_gap(row: &crate::model::Row) -> bool {
+    row.cells.keys().zip(0u32..).all(|(c, i)| *c == i)
+}
+
+fn same_format(a: &Option<Rc<Format>>, b: &Option<Rc<Format>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn row_contents(
+    sheet: &Sheet,
+    shown: Shown,
+    wire: &Wire,
+) -> BTreeMap<u32, Option<String>> {
+    let mut t = wire_tables(sheet);
+    let mut out = BTreeMap::new();
+    for (r, row) in &sheet.rows {
+        if row.cells.is_empty() {
+            out.insert(*r, Some("<row/>".to_string()));
+            continue;
+        }
+        if !no_gap(row) {
+            out.insert(*r, None);
+            continue;
+        }
+        let mut body = String::from("<row>");
+        write_cells(&mut body, &mut t, *r, row, shown, Some(wire), false, true);
+        body.push_str("</row>");
+        let body = body.replace("<t></t>", "<h>true</h>");
+        let body = body.replace("&quot;", "\"");
+        out.insert(*r, (!body.contains("<v8:")).then_some(body));
+    }
+    out
+}
+
 fn plain_empty(row: &crate::model::Row) -> bool {
     row.cells.is_empty() && row.fmt.is_none() && row.columns_id.is_none()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_cells(
+    body: &mut String,
+    t: &mut Tables,
+    r: u32,
+    row: &crate::model::Row,
+    shown: Shown,
+    wire: Option<&Wire>,
+    call: bool,
+    flat: bool,
+) {
+    let mut prev: Option<u32> = None;
+    for (c, cell) in &row.cells {
+        body.push_str("<c>");
+        if !flat {
+            if prev.map_or(*c != 0, |p| p + 1 != *c) {
+                let _ = write!(body, "<i>{c}</i>");
+            }
+            body.push_str("<c>");
+        }
+        prev = Some(*c);
+        if let Some(f) = &cell.fmt {
+            let n = t.format(f);
+            let _ = write!(body, "<f>{n}</f>");
+        } else if (wire.is_some() || call) && cell.zero_format {
+            body.push_str("<f>0</f>");
+        }
+        let value = wire.and_then(|w| (w.values)(r, *c));
+        let text = shown(r, *c);
+        match (&text, cell.text.as_slice()) {
+            _ if value.is_some() => {}
+            _ if cell.markup.is_some() => {
+                let _ = write!(
+                    body,
+                    "<tf>{}</tf>",
+                    esc(cell.markup.as_deref().unwrap_or(""))
+                );
+            }
+            (None, [(l, content)]) if wire.is_some() && !l.is_empty() => {
+                let _ = write!(body, "<t>{}</t>", esc(content));
+            }
+            (Some(s), _) if !s.is_empty() => {
+                let _ = write!(body, "<t>{}</t>", esc(s));
+            }
+            (None, []) if call && cell.empty_text && cell.formatted.is_empty() => {
+                body.push_str("<tl/>");
+            }
+            (Some(_), _) | (None, []) => {}
+            (None, items) if items.iter().all(|(l, _)| l.is_empty()) => {
+                let s: String = items.iter().map(|(_, c)| c.as_str()).collect();
+                let _ = write!(body, "<t>{}</t>", esc(&s));
+            }
+            (None, items) => {
+                body.push_str("<tl>");
+                for (l, content) in items {
+                    let _ = write!(
+                        body,
+                        "<v8:item><v8:lang>{}</v8:lang><v8:content>{}</v8:content></v8:item>",
+                        esc(l),
+                        esc(content)
+                    );
+                }
+                body.push_str("</tl>");
+            }
+        }
+        if call && !cell.formatted.is_empty() && value.is_none() && text.is_none() {
+            body.push_str("<tfl>");
+            for (l, content) in &cell.formatted {
+                if l.is_empty() {
+                    let _ = write!(
+                        body,
+                        "<v8:item><v8:lang/><v8:content>{}</v8:content></v8:item>",
+                        esc(content)
+                    );
+                } else {
+                    let _ = write!(
+                        body,
+                        "<v8:item><v8:lang>{}</v8:lang><v8:content>{}</v8:content></v8:item>",
+                        esc(l),
+                        esc(content)
+                    );
+                }
+            }
+            body.push_str("</tfl>");
+        }
+        if let Some(n) = cell.details_id {
+            let _ = write!(body, "<r>{n}</r>");
+        }
+        if let Some(p) = &cell.parameter {
+            let _ = write!(body, "<parameter>{}</parameter>", esc(p));
+        }
+        if let Some(p) = &cell.detail_parameter {
+            let _ = write!(body, "<detailParameter>{}</detailParameter>", esc(p));
+        }
+        if let Some(p) = &cell.picture_parameter {
+            let _ = write!(body, "<pictureParameter>{}</pictureParameter>", esc(p));
+        }
+        if let Some((ty, v)) = &value {
+            let _ = write!(body, "<v xsi:type=\"{ty}\">{}</v>", esc(v));
+        } else if let Some(v) = &cell.raw_value {
+            body.push_str(v);
+        }
+        body.push_str(if flat { "</c>" } else { "</c></c>" });
+    }
 }
 
 pub(crate) fn write_call(sheet: &Sheet, shown: Shown, view: Option<&str>) -> String {
@@ -156,8 +316,14 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
     if let Some(l) = &sheet.languages {
         body.push_str(l);
     }
-    for set in &sheet.columns {
-        if set.id.is_none() && set.size == 0 && set.items.is_empty() && set.default.is_none() {
+    for (k, set) in sheet.columns.iter().enumerate() {
+        let kept = sheet.composed && k == 0 && sheet.columns.len() > 1;
+        if !kept
+            && set.id.is_none()
+            && set.size == 0
+            && set.items.is_empty()
+            && set.default.is_none()
+        {
             continue;
         }
         body.push_str("<columns>");
@@ -185,6 +351,32 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
     let mut k = 0;
     while let Some(&(r, row)) = rows.get(k) {
         k += 1;
+        if skeleton(sheet, *r, row) {
+            let mut to = *r;
+            while let Some((n, next)) = rows.get(k)
+                && **n == to + 1
+                && skeleton(sheet, **n, next)
+                && next.columns_id == row.columns_id
+                && same_format(&row.fmt, &next.fmt)
+            {
+                to += 1;
+                k += 1;
+            }
+            let _ = write!(body, "<rowsItem><index>{r}</index>");
+            if to > *r {
+                let _ = write!(body, "<indexTo>{to}</indexTo>");
+            }
+            body.push_str("<row>");
+            if let Some(id) = &row.columns_id {
+                let _ = write!(body, "<columnsID>{}</columnsID>", esc(id));
+            }
+            if let Some(f) = &row.fmt {
+                let n = t.format(f);
+                let _ = write!(body, "<formatIndex>{n}</formatIndex>");
+            }
+            body.push_str("</row></rowsItem>");
+            continue;
+        }
         if wire.is_some() && plain_empty(row) {
             let mut to = *r;
             while let Some((n, next)) = rows.get(k)
@@ -248,90 +440,7 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         if row.cells.is_empty() && row.fmt.is_none() {
             body.push_str("<empty>true</empty>");
         }
-        let mut prev: Option<u32> = None;
-        for (c, cell) in &row.cells {
-            body.push_str("<c>");
-            if prev.map_or(*c != 0, |p| p + 1 != *c) {
-                let _ = write!(body, "<i>{c}</i>");
-            }
-            prev = Some(*c);
-            body.push_str("<c>");
-            if let Some(f) = &cell.fmt {
-                let n = t.format(f);
-                let _ = write!(body, "<f>{n}</f>");
-            } else if (wire.is_some() || call) && cell.zero_format {
-                body.push_str("<f>0</f>");
-            }
-            let value = wire.and_then(|w| (w.values)(*r, *c));
-            let text = shown(*r, *c);
-            match (&text, cell.text.as_slice()) {
-                _ if value.is_some() => {}
-                (None, [(l, content)]) if wire.is_some() && !l.is_empty() => {
-                    let _ = write!(body, "<t>{}</t>", esc(content));
-                }
-                (Some(s), _) if !s.is_empty() => {
-                    let _ = write!(body, "<t>{}</t>", esc(s));
-                }
-                (None, []) if call && cell.empty_text && cell.formatted.is_empty() => {
-                    body.push_str("<tl/>");
-                }
-                (Some(_), _) | (None, []) => {}
-                (None, items) if items.iter().all(|(l, _)| l.is_empty()) => {
-                    let s: String = items.iter().map(|(_, c)| c.as_str()).collect();
-                    let _ = write!(body, "<t>{}</t>", esc(&s));
-                }
-                (None, items) => {
-                    body.push_str("<tl>");
-                    for (l, content) in items {
-                        let _ = write!(
-                            body,
-                            "<v8:item><v8:lang>{}</v8:lang><v8:content>{}</v8:content></v8:item>",
-                            esc(l),
-                            esc(content)
-                        );
-                    }
-                    body.push_str("</tl>");
-                }
-            }
-            if call && !cell.formatted.is_empty() && value.is_none() && text.is_none() {
-                body.push_str("<tfl>");
-                for (l, content) in &cell.formatted {
-                    if l.is_empty() {
-                        let _ = write!(
-                            body,
-                            "<v8:item><v8:lang/><v8:content>{}</v8:content></v8:item>",
-                            esc(content)
-                        );
-                    } else {
-                        let _ = write!(
-                            body,
-                            "<v8:item><v8:lang>{}</v8:lang><v8:content>{}</v8:content></v8:item>",
-                            esc(l),
-                            esc(content)
-                        );
-                    }
-                }
-                body.push_str("</tfl>");
-            }
-            if let Some(n) = cell.details_id {
-                let _ = write!(body, "<r>{n}</r>");
-            }
-            if let Some(p) = &cell.parameter {
-                let _ = write!(body, "<parameter>{}</parameter>", esc(p));
-            }
-            if let Some(p) = &cell.detail_parameter {
-                let _ = write!(body, "<detailParameter>{}</detailParameter>", esc(p));
-            }
-            if let Some(p) = &cell.picture_parameter {
-                let _ = write!(body, "<pictureParameter>{}</pictureParameter>", esc(p));
-            }
-            if let Some((ty, v)) = &value {
-                let _ = write!(body, "<v xsi:type=\"{ty}\">{}</v>", esc(v));
-            } else if let Some(v) = &cell.raw_value {
-                body.push_str(v);
-            }
-            body.push_str("</c></c>");
-        }
+        write_cells(&mut body, &mut t, *r, row, shown, wire, call, false);
         body.push_str("</row></rowsItem>");
     }
     let others = |name: &str, out: &mut String| {
@@ -342,6 +451,30 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         }
     };
     others("drawing", &mut body);
+    for d in &sheet.pictures {
+        let n = t.format(&d.place.fmt);
+        let p = &d.place;
+        let _ = write!(
+            body,
+            "<drawing><drawingType>Picture</drawingType><id>{}</id><formatIndex>{n}</formatIndex>\
+<beginRow>{}</beginRow><beginRowOffset>{}</beginRowOffset><endRow>{}</endRow><endRowOffset>{}</endRowOffset>\
+<beginColumn>{}</beginColumn><beginColumnOffset>{}</beginColumnOffset><endColumn>{}</endColumn><endColumnOffset>{}</endColumnOffset>\
+<autoSize>{}</autoSize><pictureSize>{}</pictureSize><zOrder>{}</zOrder><pictureIndex>{}</pictureIndex></drawing>",
+            d.id,
+            p.begin_row,
+            p.begin_row_offset,
+            p.end_row,
+            p.end_row_offset,
+            p.begin_col,
+            p.begin_col_offset,
+            p.end_col,
+            p.end_col_offset,
+            d.auto_size,
+            esc(&d.picture_size),
+            d.z_order,
+            d.picture_index
+        );
+    }
     if sheet.composed
         && let Some(w) = wire
     {
@@ -401,7 +534,30 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         }
         body.push_str("</merge>");
     }
+    let drawing_name = |name: &str, id: u32| {
+        format!(
+            "<namedItem xsi:type=\"NamedItemDrawing\"><name>{}</name><drawingID>{id}</drawingID></namedItem>",
+            esc(name)
+        )
+    };
+    let mut drawing_names: Vec<(&str, u32)> = sheet
+        .pictures
+        .iter()
+        .filter_map(|d| d.name.as_deref().map(|n| (n, d.id)))
+        .collect();
+    drawing_names.sort_by_cached_key(|(n, _)| bsl_prim::fold_name(n));
+    if !call {
+        for (name, id) in drawing_names.drain(..) {
+            body.push_str(&drawing_name(name, id));
+        }
+    }
     for n in &sheet.named {
+        while let Some(&(name, id)) = drawing_names.first()
+            && bsl_prim::fold_name(name) <= bsl_prim::fold_name(&n.name)
+        {
+            body.push_str(&drawing_name(name, id));
+            drawing_names.remove(0);
+        }
         let a = &n.area;
         let (top, bottom) = if a.has_rows() {
             (i64::from(a.top), i64::from(a.bottom))
@@ -425,6 +581,9 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
         }
         body.push_str("</area></namedItem>");
     }
+    for (name, id) in drawing_names {
+        body.push_str(&drawing_name(name, id));
+    }
     others("namedItem", &mut body);
     if call || sheet.composed {
         if sheet.other.iter().any(|(n, _)| n == "viewSettings") {
@@ -441,6 +600,23 @@ fn write_with(sheet: &Sheet, shown: Shown, wire: Option<&Wire>, call: Option<&st
     }
     for f in &t.formats {
         t.write_format(&mut body, f);
+    }
+    if !call {
+        for d in &sheet.pictures {
+            let i = d.picture_index.saturating_sub(1);
+            match &d.picture {
+                Some((data, transparent)) => {
+                    let _ = write!(
+                        body,
+                        "<picture><index>{i}</index><picture t=\"{transparent}\">{}</picture></picture>",
+                        crate::wrapped_base64(data)
+                    );
+                }
+                None => {
+                    let _ = write!(body, "<picture><index>{i}</index><picture/></picture>");
+                }
+            }
+        }
     }
     for (n, raw) in &sheet.other {
         if !matches!(

@@ -1,4 +1,5 @@
 use crate::meta::member_name;
+use crate::session::{AppKind, call_ctx};
 use bsl_vm::{
     Arg, CallResult, Execution, HostError, HostObject, MemberId, Registry, TypeId, TypeIdx, Value,
 };
@@ -29,6 +30,7 @@ impl Kind {
 struct ServerObject {
     ty: TypeIdx,
     kind: Kind,
+    interface: Option<Arc<str>>,
 }
 
 impl ServerObject {
@@ -60,17 +62,31 @@ impl HostObject for ServerObject {
         }
     }
 
-    fn call(&self, _: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
         let Some((true, ru, en)) = member_name(catalog(), self.ty, m) else {
             return Err(self.refuse(&m.0.to_string()).into());
         };
         match (self.kind, en, args.is_empty()) {
             (Kind::ClientApplication, "CurrentInterfaceVariant", true) => {
-                bsl_stdlib::api::system_enum_value(
-                    "ClientApplicationInterfaceVariant",
-                    "Version8_2",
-                )
-                .ok_or_else(|| self.refuse(ru).into())
+                let thin = call_ctx(ex).is_some_and(|c| c.sess.app() == AppKind::ThinClient);
+                let variant = if thin {
+                    match self.interface.as_deref() {
+                        Some("Version8_5EnableTaxi") => "Version8_5",
+                        Some("Taxi") => "Taxi",
+                        other => {
+                            return Err(self
+                                .refuse(&format!(
+                                    "{ru} (режим совместимости интерфейса {})",
+                                    other.unwrap_or("не задан")
+                                ))
+                                .into());
+                        }
+                    }
+                } else {
+                    "Version8_2"
+                };
+                bsl_stdlib::api::system_enum_value("ClientApplicationInterfaceVariant", variant)
+                    .ok_or_else(|| self.refuse(ru).into())
             }
             (Kind::BinaryDataStorage, "GetBinaryDataStorageAvailability", true) => {
                 Ok(Value::Bool(false))
@@ -81,17 +97,21 @@ impl HostObject for ServerObject {
     }
 }
 
-fn server_object(kind: Kind) -> Option<Value> {
+fn server_object(kind: Kind, interface: Option<Arc<str>>) -> Option<Value> {
     let ty = catalog().find_type(kind.type_en())?;
-    Some(Value::Object(Rc::new(ServerObject { ty, kind })))
+    Some(Value::Object(Rc::new(ServerObject {
+        ty,
+        kind,
+        interface,
+    })))
 }
 
-fn object_property(reg: &mut Registry, en: &str, kind: Kind) {
+fn object_property(reg: &mut Registry, en: &str, kind: Kind, interface: Option<Arc<str>>) {
     let Some(property) = reg.catalog().find_global_property(en) else {
         return;
     };
     let (ru, en) = (property.name_ru.clone(), property.name_en.clone());
-    if server_object(kind).is_none() {
+    if server_object(kind, None).is_none() {
         return;
     }
     let name = ru.clone();
@@ -99,7 +119,7 @@ fn object_property(reg: &mut Registry, en: &str, kind: Kind) {
         &ru,
         &en,
         Arc::new(move |_| {
-            server_object(kind)
+            server_object(kind, interface.clone())
                 .ok_or_else(|| HostError::not_implemented("Глобальный контекст", &name).into())
         }),
     );
@@ -128,15 +148,30 @@ fn constant_function(reg: &mut Registry, en: &str, value: fn() -> Value) {
     );
 }
 
-pub(crate) fn register(reg: &mut Registry) {
+pub(crate) fn register(app: &crate::Application, reg: &mut Registry) {
+    let interface: Option<Arc<str>> = app
+        .model()
+        .config
+        .props
+        .iter()
+        .find(|p| p.name == "InterfaceCompatibilityMode")
+        .and_then(|p| match &p.value {
+            md_model::Value::Text(t) => Some(Arc::from(t.as_str())),
+            _ => None,
+        });
     reg.global_fn(
         "ПолучитьИнформациюЭкрановКлиента",
         "GetClientDisplaysInformation",
         Arc::new(|_, _| Ok(Value::Undefined)),
     );
-    object_property(reg, "ClientApplication", Kind::ClientApplication);
-    object_property(reg, "BinaryDataStorage", Kind::BinaryDataStorage);
-    object_property(reg, "BinaryDataExternalStorages", Kind::ExternalStorages);
+    object_property(reg, "ClientApplication", Kind::ClientApplication, interface);
+    object_property(reg, "BinaryDataStorage", Kind::BinaryDataStorage, None);
+    object_property(
+        reg,
+        "BinaryDataExternalStorages",
+        Kind::ExternalStorages,
+        None,
+    );
     for en in [
         "GetAllFilesMask",
         "GetClientAllFilesMask",

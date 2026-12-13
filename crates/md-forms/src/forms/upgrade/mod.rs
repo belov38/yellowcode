@@ -138,7 +138,8 @@ pub(crate) fn translate(d: &DecodedForm, stats: &mut Stats) -> Result<Node, Refu
     cx.stats.hit_owned(format!("form v{}", d.form.version));
     let t = d.root.as_list().ok_or(Refusal::Shape("entry"))?;
     let section = |i: usize| t.get(i).ok_or(Refusal::Shape("entry"));
-    let attrs = records::attributes(section(3)?, &mut cx)?;
+    let s = d.layout.serialization;
+    let attrs = records::attributes(section(3)?, s.outer == 3 && s.form == 38, &mut cx)?;
     let params = section(4)?.clone();
     let commands = records::commands(section(5)?, &mut cx)?;
     let acb = d.acb().ok_or(Refusal::Shape("acb"))?;

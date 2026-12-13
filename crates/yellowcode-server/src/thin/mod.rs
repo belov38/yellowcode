@@ -1,5 +1,6 @@
 mod errors;
 pub(crate) mod evlog;
+mod extensions;
 mod forms;
 mod help;
 mod model;
@@ -158,7 +159,10 @@ pub struct ThinServer {
     sequence: AtomicU64,
     system_files: OnceLock<SystemFiles>,
     history: Mutex<HashMap<String, Vec<HistoryItem>>>,
+    user_settings: Mutex<HashMap<SettingsKey, (String, Vec<u8>)>>,
 }
+
+type SettingsKey = (String, String, String, String);
 
 #[derive(Clone, Debug)]
 struct HistoryItem {
@@ -239,6 +243,16 @@ fn query<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.as_str())
+}
+
+fn settings_key(req: &RequestData, live: &Live<'_>) -> SettingsKey {
+    let part = |name| query(req, name).unwrap_or_default().to_owned();
+    (
+        live.user_id.to_owned(),
+        part("objectKey"),
+        part("settingsKey"),
+        part("storageKind"),
+    )
 }
 
 fn query_encode(s: &str) -> String {
@@ -360,7 +374,14 @@ impl ThinServer {
             sequence: AtomicU64::new(1),
             system_files: OnceLock::new(),
             history: Mutex::new(HashMap::new()),
+            user_settings: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn settings(&self) -> std::sync::MutexGuard<'_, HashMap<SettingsKey, (String, Vec<u8>)>> {
+        self.user_settings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn reap_idle(&self) -> usize {
@@ -493,7 +514,9 @@ impl ThinServer {
         let free = matches!(
             (req.method.as_str(), req.path.as_str()),
             ("POST", "/e1cib/login") | ("POST", "/e1cib/additionalAuthSettings")
-        );
+        ) || (req.method == "GET"
+            && req.path.starts_with("/e1csys/")
+            && req.path != "/e1csys/cn");
         let Some(id) = named_seance(req).filter(|_| !free) else {
             if !free && self.process.has_users() {
                 return refused(&format!(
@@ -647,6 +670,9 @@ impl ThinServer {
             ("GET", p) if p.starts_with("/e1cib/helpservice/topics/") => {
                 let sysver = query(req, "sysver").unwrap_or("8.5.1.1529");
                 let topic = &p["/e1cib/helpservice/topics/".len()..];
+                if let Some(t) = topic.strip_prefix("v8help/") {
+                    return self.platform_help(t, sysver, query(req, "taxi").is_some());
+                }
                 let config = &self.process.application().model().config;
                 match help::object_page(config, topic, sysver) {
                     Some(Ok(page)) => {
@@ -674,6 +700,20 @@ impl ThinServer {
             },
             ("GET", "/e1cib/metadata/MainSectionPicture") => match &self.model.window {
                 Ok(w) => match &w.main_picture {
+                    Some((zip, version)) if w.main_picture_zip => {
+                        let mut r = answer(200, Some("application/octet-stream"), zip.clone());
+                        r.headers.push((
+                            "Content-Disposition".to_owned(),
+                            "attachment; filename*=\"utf-8'en'picture.zip\"".to_owned(),
+                        ));
+                        r.headers
+                            .push(("ETag".to_owned(), format!("\"{version}\"")));
+                        r.headers.push((
+                            "Cache-Control".to_owned(),
+                            "private, max-age=259200".to_owned(),
+                        ));
+                        r
+                    }
                     Some((png, version)) => {
                         picture_file(png.clone(), "private, max-age=259200", Some(version))
                     }
@@ -697,7 +737,12 @@ impl ThinServer {
                 Some(l) => self.call(req, l),
                 None => refused("серверный вызов вне сеанса"),
             },
-            ("GET", "/e1cib/userSettings") if cmd == Some("delete") => empty(200),
+            ("GET", "/e1cib/userSettings") if cmd == Some("delete") => {
+                if let Some(l) = live {
+                    self.settings().remove(&settings_key(req, l));
+                }
+                empty(200)
+            }
             ("POST", "/e1cib/table") if cmd == Some("loadTableMarksAppearances") => {
                 xml(String::from(
                     "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
@@ -707,7 +752,16 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 ))
             }
             ("GET", "/e1cib/userSettings") => {
-                let mut r = empty(204);
+                let saved = live.and_then(|l| self.settings().get(&settings_key(req, l)).cloned());
+                let (mut r, version) = match saved {
+                    Some((version, body)) => (xml(body), version),
+                    None => (
+                        empty(204),
+                        "00000000-0000-0000-0000-000000000000".to_owned(),
+                    ),
+                };
+                r.headers
+                    .push(("ETag".to_owned(), format!("\"{version}\"")));
                 r.headers.push((
                     "Cache-Control".to_owned(),
                     "private, must-revalidate, max-age=0".to_owned(),
@@ -715,6 +769,21 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 r
             }
             ("POST", "/e1cib/userSettings") if cmd == Some("saveArray") => empty(200),
+            ("POST", "/e1cib/userSettings") if cmd == Some("save") => match live {
+                Some(l) => match random_guid() {
+                    Ok(version) => {
+                        self.settings()
+                            .insert(settings_key(req, l), (version, req.body.clone()));
+                        empty(200)
+                    }
+                    Err(_) => {
+                        refused("версия пользовательских настроек без источника случайных чисел")
+                    }
+                },
+                None => refused(
+                    "сохранение пользовательских настроек вне сеанса (userSettings?cmd=save)",
+                ),
+            },
             ("POST", "/e1cib/misc")
                 if cmd == Some("syncLFEFChoiceHistory") && query(req, "saveOnly").is_some() =>
             {
@@ -725,6 +794,20 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     ),
                 }
             }
+            ("POST", "/e1cib/refresh") => match live {
+                Some(l) => {
+                    match self
+                        .process
+                        .client_call_in(&self.context(), l.handle, None, |_, ex| {
+                            ex.refresh_reusable_values();
+                            Ok(())
+                        }) {
+                        Ok(()) => empty(200),
+                        Err(e) => exception(e.status(), &e.to_string()),
+                    }
+                }
+                None => refused("сброс повторно используемых значений вне сеанса (/e1cib/refresh)"),
+            },
             ("POST", "/e1cib/misc") if cmd == Some("updateInterface") => match live {
                 Some(l) => self.update_interface(l),
                 None => refused("обновление интерфейса вне сеанса (misc?cmd=updateInterface)"),
@@ -838,10 +921,15 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         w: &Window,
     ) -> ResponseData {
         match path {
-            "/e1cib/cmi/cmiStartData" => cached(
-                xml(w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver)),
-                "private",
-            ),
+            "/e1cib/cmi/cmiStartData" => {
+                if let Err(r) = self.main_options(live, w) {
+                    return r;
+                }
+                cached(
+                    xml(w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver)),
+                    "private",
+                )
+            }
             "/e1cib/cmi/cmiUpdateInterface" => match live {
                 Some(l) => self.cmi_update_interface(req, l, w),
                 None => refused("командный интерфейс вне сеанса (cmi/cmiUpdateInterface)"),
@@ -936,8 +1024,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             }
         };
         eprintln!(
-            "yellowcode: the start of a session raised: {}",
-            error_chain(info)
+            "yellowcode: the start of a session raised: {}; stack: {}",
+            error_chain(info),
+            error_stack(info)
         );
         let language = request_language(req);
         let lang = match &language {
@@ -1241,6 +1330,9 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
             Ok(o) => o.version,
             Err(r) => return r,
         };
+        if let Err(r) = self.main_options(Some(live), w) {
+            return r;
+        }
         let start = w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver);
         let Some(body) = start
             .find("<response")
@@ -1358,13 +1450,23 @@ clientId=\"\" admin=\"true\"/>"
         let styles = styles::style_entries(&self.process.application().model().config, m.interface);
         let desktop = &m.desktop;
         let templates = self.message_templates();
+        let ext = extensions::start_info(&self.process.application().options().extensions, "ru");
+        let has_ext = if ext.is_some() { "true" } else { "false" };
+        let ext_name = ext
+            .as_ref()
+            .map(|e| format!("<app:extName>{}</app:extName>", esc(&e.name)))
+            .unwrap_or_default();
+        let ext_version = ext
+            .as_ref()
+            .map(|e| format!("<app:extensionVersion>{}</app:extensionVersion>", e.version))
+            .unwrap_or_default();
         let body = format!(
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
 xmlns:cmi=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:us=\"http://v8.1c.ru/8.2/managed-application/user-settings\" \
 xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-hasConfigExt=\"false\" mainWindowMode=\"Normal\" infoBaseInstanceID=\"{}\" confName=\"{shown}\" commConfName=\"{shown}\" \
+hasConfigExt=\"{has_ext}\" mainWindowMode=\"Normal\" infoBaseInstanceID=\"{}\" confName=\"{shown}\" commConfName=\"{shown}\" \
 commConfURL=\"\" commProvName=\"{}\" commProvURL=\"{vendor_url}\" subsystemsPanelVer=\"{zero}\" foVer=\"{fo_version}\" \
 mainWindowOptionsVer=\"{zero}\" notifyWindowOptionsVer=\"{zero}\" stateWindowOptionsVer=\"{zero}\" \
 desktopSpliterPosVer=\"{zero}\" desktopFormsWindowSettingsVerHash=\"{EMPTY_MD5}\" enableOutput=\"true\" \
@@ -1372,7 +1474,7 @@ allowAllFunctionsMode=\"true\" allowSaveUserData=\"true\" clientSettings=\"{clie
 allowFullTextSearch=\"true\" {interface} searchFormPresent=\"false\" allowMWMNormal=\"true\" \
 allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreenWorkplace=\"true\" allowMWMKiosk=\"true\">\
 <app:navStartPoint fragment=\"{id}\" subTheme=\"0:{id}\"/>{desktop}\
-{styles}<app:fullConfName>{}</app:fullConfName><app:extensionLicensingText/>\
+{styles}<app:fullConfName>{}</app:fullConfName>{ext_name}<app:extensionLicensingText/>\
 <app:configLicenseInfo>{}</app:configLicenseInfo><app:compress>{}</app:compress>{panels}<app:choiceHistory/>\
 {}{}<app:externalResourceMode/><app:deploymentType>2</app:deploymentType>\
 <app:errorProcessingSettings><app:createReportMode>AskUser</app:createReportMode>\
@@ -1381,7 +1483,7 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
 <app:addErrorFullDescription>AskUser</app:addErrorFullDescription><app:addConfigInfo>AskUser</app:addConfigInfo>\
 <app:sendCrashReportTo1C>Send</app:sendCrashReportTo1C>{templates}</app:errorProcessingSettings>\
 <app:configHash>{}</app:configHash><app:configCode>{name}</app:configCode><app:configVersion>{}</app:configVersion>\
-{data_zone}<app:configChangeEnabled>{change}</app:configChangeEnabled><app:serverVersion>{}</app:serverVersion>\
+{data_zone}<app:configChangeEnabled>{change}</app:configChangeEnabled>{ext_version}<app:serverVersion>{}</app:serverVersion>\
 <app:serverType>{server_type}</app:serverType><app:serverDBMS>DBEng8</app:serverDBMS><app:serverNeedFunctionalities/>\
 <app:urlExtDataSupport>true</app:urlExtDataSupport><app:startupErrorProcessingSettings>\
 <app:helpTextFormatted>false</app:helpTextFormatted><app:helpText/><app:helpUrl/><app:serviceUrl/><app:additionalInfo/>\
@@ -1499,6 +1601,33 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
                 }
             },
         )
+    }
+
+    fn main_options(&self, live: Option<&Live<'_>>, w: &Window) -> Result<(), ResponseData> {
+        let objects: Vec<&str> = w.main.option_objects().collect();
+        if objects.is_empty() {
+            return Ok(());
+        }
+        if let Err(r) = &self.model.hiding_options {
+            return Err(refused(&format!(
+                "главный раздел с командами функциональных опций (cmi/cmiStartData): {r}"
+            )));
+        }
+        let hidden = match live.map(|l| self.session_options(l)) {
+            Some(Ok(o)) => o.hidden,
+            Some(Err(r)) => return Err(r),
+            None => {
+                return Err(refused(
+                    "главный раздел с командами функциональных опций вне сеанса (cmi/cmiStartData)",
+                ));
+            }
+        };
+        match objects.iter().find(|id| hidden.contains(**id)) {
+            Some(id) => Err(refused(&format!(
+                "команда главного раздела, скрытая функциональной опцией (объект {id}, cmi/cmiStartData)"
+            ))),
+            None => Ok(()),
+        }
     }
 
     fn func_menu(&self, req: &RequestData, live: Option<&Live<'_>>, w: &Window) -> ResponseData {
@@ -1812,6 +1941,16 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             );
         }
         match self.model.section(id) {
+            Some(s) if !id.is_empty() && s.picture.is_some() && s.picture_transparent => {
+                refused(&format!(
+                    "команда раздела {} с прозрачной картинкой (cmi/command)",
+                    s.name
+                ))
+            }
+            Some(s) if !id.is_empty() && s.picture_std => refused(&format!(
+                "команда раздела {} с картинкой платформы (cmi/command)",
+                s.name
+            )),
             Some(s) if !id.is_empty() => cached(xml(s.command_xml()), "private"),
             _ => {
                 let config = &self.process.application().model().config;
@@ -1845,6 +1984,16 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             .strip_prefix("0:")
             .or_else(|| of.starts_with('-').then_some(of));
         if let Some(url) = std.and_then(pictures::std_url) {
+            if self.model.compat < pictures::OWN_PICTURES_FROM
+                && ["_calendar.zip", "_calculator.zip", "_circleHelp.zip"]
+                    .iter()
+                    .any(|f| url.ends_with(f))
+            {
+                return refused(&format!(
+                    "стандартная картинка {url} в режиме совместимости {} (pictureCollection/item)",
+                    self.model.compat
+                ));
+            }
             return cached(xml(pictures::std_item_xml(url)), "private");
         }
         if let Ok(Err(r)) = self.model.window.as_ref().map(|w| &w.pictures) {
@@ -1857,6 +2006,10 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                 .flat_map(|w| w.pictures.iter().flatten())
                 .find(|p| p.id.eq_ignore_ascii_case(id))
         }) {
+            Some(p) if p.transparent => refused(&format!(
+                "картинка {} с прозрачностью (pictureCollection/item)",
+                p.name
+            )),
             Some(p) => cached(xml(pictures::item_xml(p)), "private"),
             None => refused(&format!("картинка {of} (pictureCollection/item)")),
         }
@@ -2328,7 +2481,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         target: appobj::ModuleTarget,
         method_name: &str,
         name: &str,
-        params: Vec<w::Value>,
+        params: Vec<Option<w::Value>>,
         by_val: &[bool],
         is_function: bool,
     ) -> ResponseData {
@@ -2350,8 +2503,28 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         let result = self
             .process
             .client_call_in(&self.context(), handle, lang, |app, ex| {
+                let instance = app.module_instance(ex, target)?;
                 let mut args = Vec::with_capacity(params.len());
-                for (p, by_val) in params.iter().zip(by_val) {
+                for (i, (p, by_val)) in params.iter().zip(by_val).enumerate() {
+                    let Some(p) = p else {
+                        if *by_val {
+                            args.push(bsl_vm::Arg::Omitted);
+                            continue;
+                        }
+                        let default = yellowcode_core::service::thin::parameter_default(
+                            instance.module(),
+                            method_name,
+                            i,
+                        );
+                        let Some(default) = default else {
+                            return Ok(Called::Refused(format!(
+                                "пропущенный параметр {} серверного вызова без значения по умолчанию",
+                                i + 1
+                            )));
+                        };
+                        args.push(bsl_vm::Arg::Place(bsl_vm::Place::temp(default)));
+                        continue;
+                    };
                     let v = match values::from_wire(ex, p)? {
                         Ok(v) => v,
                         Err(e) => return Ok(Called::Refused(e)),
@@ -2362,7 +2535,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                         bsl_vm::Arg::Place(bsl_vm::Place::temp(v))
                     });
                 }
-                let instance = app.module_instance(ex, target)?;
                 let ret = match ex.call(&instance, method_name, &mut args) {
                     Ok(v) => v,
                     Err(bsl_vm::Exception::Fatal(f))
@@ -2390,7 +2562,17 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                         }
                         return Ok(match raised::answer(&info, &place) {
                             Ok(r) => Called::Raised(r),
-                            Err(refusal) => Called::Refused(refusal),
+                            Err(refusal) => {
+                                eprintln!(
+                                    "yellowcode: a server call raised: {}; stack: {}",
+                                    error_chain(&info),
+                                    error_stack(&info)
+                                );
+                                Called::Refused(format!(
+                                    "{refusal}; исключение серверного вызова: {}",
+                                    error_chain(&info)
+                                ))
+                            }
                         });
                     }
                 };
@@ -2518,6 +2700,42 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             "private, must-revalidate".to_owned(),
         ));
         r
+    }
+
+    fn platform_help(&self, topic: &str, sysver: &str, taxi: bool) -> ResponseData {
+        let what = format!("GET /e1cib/helpservice/topics/v8help/{topic}");
+        let name_ok = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('.')
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        };
+        let Some((book, page)) = topic
+            .split_once('/')
+            .filter(|(b, p)| name_ok(b) && name_ok(p))
+        else {
+            return refused(&what);
+        };
+        let files = self.system_files.get();
+        let read = |name: &str| files.and_then(|f| f(&format!("help:{book}"), name));
+        let Some(raw) = taxi
+            .then(|| read(&format!("{page}-taxi")))
+            .flatten()
+            .or_else(|| read(page))
+        else {
+            return refused(&what);
+        };
+        match help::platform_page(&raw, sysver) {
+            Ok(page) => {
+                let mut r = answer(200, Some("text/html; charset=UTF-8"), page.into_bytes());
+                r.headers.push((
+                    "Cache-Control".to_owned(),
+                    "private, max-age=31536000".to_owned(),
+                ));
+                r
+            }
+            Err(why) => refused(&format!("справка платформы {topic}: {why}")),
+        }
     }
 
     fn help_object_url(&self, path: &str) -> ResponseData {
@@ -2907,6 +3125,34 @@ pub fn open_process(
             templates: Some(Arc::new(BaseTemplates(base.template_reader()))),
             separator_params_fixed: separating.is_some(),
             data_area,
+            ibparams: base.params_file("ibparams.inf").unwrap_or_else(|e| {
+                eprintln!("yellowcode: the parameters of the base are not read: {e}");
+                None
+            }),
+            password_policies: base.password_policy_rows(),
+            extensions: {
+                let (logic, refusal, _) = base.extensions();
+                extensions::facts(logic, refusal)
+            },
+            extension_model: {
+                let (_, refusal, has) = base.extensions();
+                appobj::ExtensionModel::of_open(false, refusal, has)
+            },
+            extension_objects: {
+                let (logic, refusal, _) = base.extensions();
+                if refusal.is_some() {
+                    logic
+                        .extensions
+                        .iter()
+                        .filter_map(|e| e.structure.as_ref().ok())
+                        .flat_map(|s| s.tops.iter())
+                        .filter(|t| t.own)
+                        .map(|t| (t.kind.clone(), t.name.clone()))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            },
             ..app_options(base.locale(), level, &computer, alias)
         },
     };
@@ -2917,7 +3163,27 @@ pub fn open_process(
         computer,
         schedule_jobs: None,
     };
+    if let (logic, Some(why), true) = base.extensions() {
+        let names: Vec<&str> = logic.extensions.iter().map(|e| e.name.as_str()).collect();
+        eprintln!(
+            "yellowcode: the base is served with the main model, without its extensions {names:?}: {why}; a use of their objects is refused by name"
+        );
+    }
+    let extension_services: Vec<String> = base
+        .extensions()
+        .0
+        .extensions
+        .iter()
+        .filter_map(|e| e.structure.as_ref().ok())
+        .flat_map(|s| s.tops.iter())
+        .filter(|t| t.own && t.kind == "WebService")
+        .map(|t| t.name.clone())
+        .collect();
     let process = RuntimeProcess::open(open, users, config)
+        .map(|mut p| {
+            p.refuse_web_services(extension_services);
+            p
+        })
         .map(Arc::new)
         .map_err(|e| format!("cannot open the application: {e}"))?;
     if let Some(sink) = separating {
@@ -3022,12 +3288,16 @@ fn error_chain(info: &bsl_vm::ErrorInfo) -> String {
         });
         cur = i.cause.as_deref();
     }
+    parts.join(" <- ")
+}
+
+fn error_stack(info: &bsl_vm::ErrorInfo) -> String {
     let stack: Vec<String> = info
         .stack
         .iter()
         .map(|f| format!("{}({})", f.module_name.to_string_lossy(), f.line))
         .collect();
-    format!("{}; stack: {}", parts.join(" <- "), stack.join(" < "))
+    stack.join(" < ")
 }
 
 fn platform_text(info: &bsl_vm::ErrorInfo) -> bool {

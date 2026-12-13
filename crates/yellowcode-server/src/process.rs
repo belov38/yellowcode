@@ -101,9 +101,44 @@ impl From<bsl_vm::Exception> for ProcessError {
             bsl_vm::Exception::Fatal(fatal) if fatal.kind == bsl_vm::FatalKind::Budget => {
                 Self::InstructionBudget
             }
-            _ => Self::Call,
+            bsl_vm::Exception::Fatal(fatal) => {
+                let cause = fatal.cause.as_deref().map(exception_chain);
+                match cause {
+                    Some(cause) => {
+                        eprintln!(
+                            "yellowcode: an application call failed: {} <- {cause}",
+                            fatal.text
+                        )
+                    }
+                    None => eprintln!("yellowcode: an application call failed: {}", fatal.text),
+                }
+                Self::Call
+            }
+            bsl_vm::Exception::Catchable(info) => {
+                eprintln!(
+                    "yellowcode: an application call failed: {}",
+                    exception_chain(&info)
+                );
+                Self::Call
+            }
         }
     }
+}
+
+fn exception_chain(info: &bsl_vm::ErrorInfo) -> String {
+    let mut parts = Vec::new();
+    let mut cur = Some(info);
+    while let Some(i) = cur {
+        let module = i.module_name.to_string_lossy();
+        let text = i.description.to_string_lossy().replace(['\r', '\n'], " ");
+        parts.push(if module.is_empty() {
+            text
+        } else {
+            format!("{text} {{{module}({})}}", i.line)
+        });
+        cur = i.cause.as_deref();
+    }
+    parts.join(" <- ")
 }
 
 #[derive(Debug)]
@@ -201,6 +236,10 @@ fn opaque_id() -> Result<[u8; 16], ProcessError> {
 }
 
 impl RuntimeProcess {
+    pub fn refuse_web_services(&mut self, names: Vec<String>) {
+        self.ws.extension = names;
+    }
+
     pub fn open(
         open: AppOpen,
         directory: UserDirectory,

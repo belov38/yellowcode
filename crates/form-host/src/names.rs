@@ -38,6 +38,14 @@ pub(crate) fn type_en(name: &str) -> Option<TypeIdx> {
         .find(|t| c.type_info(*t).name_en == name)
 }
 
+pub(crate) fn type_en_having(name: &str, member: &str) -> Option<TypeIdx> {
+    let c = catalog();
+    c.find_types(&fold_name(name))
+        .iter()
+        .copied()
+        .find(|t| c.type_info(*t).name_en == name && c.find_property(*t, member).is_some())
+}
+
 pub(crate) fn ext_member(ext: TypeIdx, name: &str) -> Option<(MemberId, Option<MemberKind>)> {
     let c = catalog();
     let info = c.types().get(usize::from(ext.0))?;

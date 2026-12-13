@@ -414,6 +414,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "Help",
     form_xml: PLATFORM_FORM_XML,
     last_id: 330,
+    row_actions: false,
 };
 
 const MOD_CTX: &str = "urn:module:sysform:47d51d53-9b9a-4d91-8b48-4f8945fd16ca@property='cc423ad5-7989-4cd4-9c57-40c6bc40a53b';ext='3'";

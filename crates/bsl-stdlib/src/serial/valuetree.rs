@@ -198,8 +198,13 @@ fn read_tree(
         let width = fields
             .get(2)
             .and_then(unsigned_field)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n == 0 || *n == cols.len());
+            .and_then(|n| usize::try_from(n).ok());
+        if width.is_some_and(|n| n > cols.len()) {
+            return Err(ex.error(HostError::not_implemented(
+                "ДеревоЗначений",
+                "Строка с ячейками сверх колонок",
+            )));
+        }
         let (Some(id), Some(width)) = (id, width) else {
             return Err(r.format_error(ex));
         };
@@ -228,7 +233,14 @@ fn read_tree(
             .saturating_mul(std::mem::size_of::<(u32, Value)>() as u64 + word)
             .saturating_add((children.len() as u64).saturating_mul(word));
         census(ex, None, row_bytes.saturating_add(1024))?;
-        if !tree.serial_restore_row(ex, id, parent, children.len(), width != 0)? {
+        let partial = width != 0 && width < cols.len();
+        if !tree.serial_restore_row(
+            ex,
+            id,
+            parent,
+            children.len(),
+            width == cols.len() && width != 0,
+        )? {
             return Err(r.format_error(ex));
         }
         for (i, node) in fields[3..3 + width].iter().enumerate() {
@@ -242,6 +254,9 @@ fn read_tree(
                 )));
             }
             tree.serial_restore_cell(ex, id, i, value)?;
+        }
+        if partial {
+            tree.serial_materialize(ex, id)?;
         }
         if !children.is_empty() {
             stack.try_reserve(1).map_err(|_| ex.out_of_memory())?;

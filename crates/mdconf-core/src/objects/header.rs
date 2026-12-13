@@ -167,7 +167,8 @@ impl<'a> InstalledHeader<'a> {
         let Some([one, zero, id]) = identity.as_list() else {
             return Err(HeaderError::Identity);
         };
-        if one.as_atom() != Some(identity_version) || zero.as_atom() != Some("0") {
+        let legacy_one = installed && version.as_atom() == Some("1") && one.as_atom() == Some("1");
+        if (one.as_atom() != Some(identity_version) && !legacy_one) || zero.as_atom() != Some("0") {
             return Err(HeaderError::Identity);
         }
         let id = id.as_guid().ok_or(HeaderError::Identity)?;

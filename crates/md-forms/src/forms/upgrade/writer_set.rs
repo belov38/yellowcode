@@ -15,12 +15,15 @@ pub(crate) fn for_writer(d: &DecodedForm, stats: &mut Stats) -> Result<Node, Ref
     let translated = translate(d, stats)?;
     let tables = upgrade_tables().map_err(|e| Refusal::Table(e.0))?;
     let t = decode::decode_form(&translated).ok_or(Refusal::Shape("translated entry"))?;
-    apply(&t, tables, stats)
+    let s = d.layout.serialization;
+    let english_dcs = !(s.outer == 3 && s.form == 38);
+    apply(&t, tables, english_dcs, stats)
 }
 
 pub(crate) fn apply(
     d: &DecodedForm,
     tables: &UpgradeTables,
+    english_dcs: bool,
     stats: &mut Stats,
 ) -> Result<Node, Refusal> {
     let ws = &tables.writer_set;
@@ -67,7 +70,12 @@ pub(crate) fn apply(
     set(
         &mut out,
         3,
-        attributes_rules(t.get(3).ok_or(Refusal::Shape("entry"))?, ws, stats),
+        attributes_rules(
+            t.get(3).ok_or(Refusal::Shape("entry"))?,
+            ws,
+            english_dcs,
+            stats,
+        ),
     )?;
     for i in [6, 7] {
         set(
@@ -446,7 +454,7 @@ fn base64_xml_atom(text: &str) -> Node {
     brace::base64_atom(&data, brace::Newline::CrLf, false)
 }
 
-pub(crate) fn ca_upgrade(xml: &str, ws: &WriterSet) -> Option<String> {
+pub(crate) fn ca_upgrade(xml: &str, ws: &WriterSet, english_dcs: bool) -> Option<String> {
     let root_re = Regex::new(r"<Settings[^>]*>").ok()?;
     let root = root_re.find(xml)?.as_str().to_string();
     let mut x = xml.to_string();
@@ -475,7 +483,7 @@ pub(crate) fn ca_upgrade(xml: &str, ws: &WriterSet) -> Option<String> {
     x = out_re.replace_all(&x, "").into_owned();
     let empty_re = Regex::new(r"(<Settings[^>]*?)>\s*</Settings>").ok()?;
     x = empty_re.replace_all(&x, "${1}/>").into_owned();
-    Some(dcs_names(&x, ws))
+    Some(if english_dcs { dcs_names(&x, ws) } else { x })
 }
 
 fn dcs_names(x: &str, ws: &WriterSet) -> String {
@@ -494,7 +502,7 @@ fn dcs_names(x: &str, ws: &WriterSet) -> String {
     .into_owned()
 }
 
-fn attributes_rules(section: &Node, ws: &WriterSet, stats: &mut Stats) -> Node {
+fn attributes_rules(section: &Node, ws: &WriterSet, english_dcs: bool, stats: &mut Stats) -> Node {
     let Some(l) = section.as_list() else {
         return section.clone();
     };
@@ -504,7 +512,7 @@ fn attributes_rules(section: &Node, ws: &WriterSet, stats: &mut Stats) -> Node {
         && ca.len() == 1
         && let Some(atom) = ca.first()
     {
-        match base64_xml_text(atom).and_then(|x| ca_upgrade(&x, ws)) {
+        match base64_xml_text(atom).and_then(|x| ca_upgrade(&x, ws, english_dcs)) {
             Some(x) => {
                 let encoded = base64_xml_atom(&x);
                 if encoded != *atom {
@@ -520,7 +528,7 @@ fn attributes_rules(section: &Node, ws: &WriterSet, stats: &mut Stats) -> Node {
         .and_then(Node::as_i64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(0);
-    for row in out.iter_mut().skip(2).take(n) {
+    for row in out.iter_mut().skip(2).take(if english_dcs { n } else { 0 }) {
         let Some(a) = row.as_list_mut() else {
             continue;
         };

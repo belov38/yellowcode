@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const OUTPUT: &str = "DataCompositionResultSpreadsheetDocumentOutputProcessor";
+const PIE_COLORS: &[&str] = &["#4CC8FF", "#FF8779", "#FFC000", "#5FC26E"];
 
 pub(crate) struct Output {
     ty: TypeIdx,
@@ -145,6 +146,20 @@ impl HostObject for Output {
                         let details = crate::details::of(&computed.details);
                         crate::pivot::write(ex, &doc, p, c, &text, details)?;
                     }
+                    _ if t.plan.hier.is_some() => {
+                        let (Some(h), Some(c)) = (&t.plan.hier, &computed.hier) else {
+                            return Err(refuse(OUTPUT, "Вывести: группировка иерархии"));
+                        };
+                        let [(title, v)] = t.plan.data_params.as_slice() else {
+                            return Err(refuse(
+                                OUTPUT,
+                                "Вывести: группировка иерархии не под одним параметром данных",
+                            ));
+                        };
+                        let text = format!("{title}: {}", shown(ex, v)?);
+                        let details = crate::details::of(&computed.details);
+                        crate::hier::write(ex, &doc, h, c, &text, details)?;
+                    }
                     _ if t.plan.detail.is_some() => {
                         let (Some(d), Some(c)) = (&t.plan.detail, &computed.detail) else {
                             return Err(refuse(OUTPUT, "Вывести: детальные записи"));
@@ -222,6 +237,9 @@ fn write(
         set(ex, &drawing, "Расшифровка", Value::Undefined)?;
         let chart = ex.get_member(&drawing, "Объект")?;
         set(ex, &chart, "ТипДиаграммы", c.chart_type.clone())?;
+        set(ex, &chart, "ПрозрачныйФон", Value::Bool(true))?;
+        let plot = ex.get_member(&chart, "ОбластьПостроения")?;
+        set(ex, &plot, "ПрозрачныйФон", Value::Bool(true))?;
         crate::charts::remember(
             &chart,
             crate::charts::ChartScales {
@@ -241,16 +259,17 @@ fn write(
                         .map(|r| r.title.clone())
                 })
                 .flatten(),
+                ..crate::charts::ChartScales::default()
             },
         );
         match c.legend {
             None => {}
-            Some("None") => {
+            Some(l @ ("None" | "Top")) => {
                 let legend = ex.get_member(&chart, "ОбластьЛегенды")?;
-                let none =
-                    bsl_stdlib::api::system_enum_value("РасположениеЛегендыДиаграммы", "Нет")
-                        .unwrap_or(Value::Undefined);
-                set(ex, &legend, "Расположение", none)?;
+                let name = if l == "None" { "Нет" } else { "Верх" };
+                let v = bsl_stdlib::api::system_enum_value("РасположениеЛегендыДиаграммы", name)
+                    .unwrap_or(Value::Undefined);
+                set(ex, &legend, "Расположение", v)?;
             }
             Some(other) => {
                 return Err(refuse(
@@ -258,6 +277,78 @@ fn write(
                     &format!("Вывести: расположение легенды {other}"),
                 ));
             }
+        }
+        if crate::compose::enum_name(&c.chart_type) == Some("Pie") && c.series.is_none() {
+            let [r] = c.resources.as_slice() else {
+                return Err(refuse(
+                    OUTPUT,
+                    "Вывести: круговая диаграмма не одного ресурса",
+                ));
+            };
+            if points.len() > PIE_COLORS.len() {
+                return Err(refuse(
+                    OUTPUT,
+                    "Вывести: круговая диаграмма с цветами палитры дальше четвертого",
+                ));
+            }
+            let title = plan
+                .resources
+                .get(*r)
+                .map_or(String::new(), |r| r.title.clone());
+            if let Some(d) = details {
+                let _chart = d.new_id();
+                let _resource = d.new_id();
+            }
+            let point_set = ex.get_member(&chart, "Точки")?;
+            let point = call(
+                ex,
+                &point_set,
+                "Добавить",
+                vec![Value::from(title.as_str())],
+            )?;
+            set(ex, &point, "Значение", Value::from(title.as_str()))?;
+            set(ex, &point, "Расшифровка", Value::Undefined)?;
+            let series_set = ex.get_member(&chart, "Серии")?;
+            for p in points {
+                let s = call(
+                    ex,
+                    &series_set,
+                    "Добавить",
+                    vec![Value::from(p.text.as_str())],
+                )?;
+                set(ex, &s, "Значение", p.value.clone())?;
+                let (sid, vid) = match details {
+                    Some(d) => {
+                        let _point = d.new_id();
+                        (d.new_id(), d.new_id())
+                    }
+                    None => (Value::Undefined, Value::Undefined),
+                };
+                set(ex, &s, "Расшифровка", sid)?;
+                if let Some(Some(sum)) = p.sums.first() {
+                    run(
+                        ex,
+                        &chart,
+                        "УстановитьЗначение",
+                        vec![point.clone(), s.clone(), sum.clone(), vid],
+                    )?;
+                }
+            }
+            if c.save_colors {
+                crate::charts::remember(
+                    &chart,
+                    crate::charts::ChartScales {
+                        series_colors: PIE_COLORS
+                            .iter()
+                            .take(points.len())
+                            .map(|c| (*c).to_string())
+                            .collect(),
+                        values_title: Some(title.clone()),
+                        ..crate::charts::chart_scales(&chart).unwrap_or_default()
+                    },
+                );
+            }
+            continue;
         }
         let series_set = ex.get_member(&chart, "Серии")?;
         let mut series = Vec::new();
@@ -354,9 +445,28 @@ fn write(
     match (plan.charts.as_slice(), plan.data_params.as_slice()) {
         ([_], [(title, v)]) => {
             let text = format!("{title}: {}", shown(ex, v)?);
-            chart_layout(ex, doc, Some(&text))?;
+            if plan.grid.is_some() {
+                return Err(refuse(
+                    OUTPUT,
+                    "Вывести: детальные записи под параметром данных",
+                ));
+            }
+            chart_layout(ex, doc, Some(&text), None)?;
         }
-        ([_], []) => chart_layout(ex, doc, None)?,
+        ([_], []) => {
+            let grid = match (&plan.grid, &computed.grid) {
+                (Some(g), Some(c)) => Some((g, c, details)),
+                (None, None) => None,
+                _ => return Err(refuse(OUTPUT, "Вывести: детальные записи")),
+            };
+            chart_layout(ex, doc, None, grid)?;
+        }
+        _ if plan.grid.is_some() => {
+            return Err(refuse(
+                OUTPUT,
+                "Вывести: детальные записи не после одной диаграммы",
+            ));
+        }
         _ => {}
     }
     Ok(())
@@ -367,18 +477,35 @@ pub(crate) fn params_block(
     sheet: &mut sheet_doc::model::Sheet,
     text: &str,
 ) -> CallResult<()> {
+    let font = crate::appearance::Font {
+        height: 10,
+        ..crate::appearance::Font::default()
+    };
+    params_block_font(ex, sheet, text, Some(&font))
+}
+
+pub(crate) fn params_block_font(
+    ex: &mut Execution,
+    sheet: &mut sheet_doc::model::Sheet,
+    text: &str,
+    font: Option<&crate::appearance::Font>,
+) -> CallResult<()> {
     use sheet_doc::model::{Cell, ColumnSet, Format, FormatItem, Row};
     let raw = |n: &str, v: &str| (n.to_string(), FormatItem::Raw(format!("<{n}>{v}</{n}>")));
     let fmt = |items| Rc::new(Format { items });
     let tall = fmt(vec![raw("height", "40")]);
     let top = fmt(vec![raw("verticalAlignment", "Top")]);
-    let label = fmt(vec![
-        (
-            "font".to_string(),
-            FormatItem::Font(crate::table::FONT.to_string()),
-        ),
-        raw("verticalAlignment", "Top"),
-    ]);
+    let label = match font {
+        Some(f) => fmt(vec![
+            ("font".to_string(), FormatItem::Font(f.xml())),
+            raw("verticalAlignment", "Top"),
+        ]),
+        None => top.clone(),
+    };
+    let width = |t: &str| match font {
+        Some(f) if f.height >= 10 => crate::widths::text_width(crate::widths::Face::Arial10, t),
+        _ => crate::widths::text_width(crate::widths::Face::Arial8, t).saturating_sub(1),
+    };
     let block_id = crate::table::columns_id(ex)?;
     let gap_id = crate::table::columns_id(ex)?;
     let cell = |f: &Rc<Format>, t: &str| Cell {
@@ -415,14 +542,12 @@ pub(crate) fn params_block(
         size: 2,
         ..ColumnSet::default()
     };
-    block.items.insert(
-        0,
-        crate::table::width_format(crate::table::width_of(&[("Параметры:".to_string(), false)])),
-    );
-    block.items.insert(
-        1,
-        crate::table::width_format(crate::table::width_of(&[(text.to_string(), false)])),
-    );
+    block
+        .items
+        .insert(0, crate::table::width_format(width("Параметры:")));
+    block
+        .items
+        .insert(1, crate::table::width_format(width(text)));
     sheet.columns.push(block);
     sheet.columns.push(ColumnSet {
         id: Some(gap_id),
@@ -432,7 +557,16 @@ pub(crate) fn params_block(
     Ok(())
 }
 
-fn chart_layout(ex: &mut Execution, doc: &Value, text: Option<&str>) -> CallResult<()> {
+fn chart_layout(
+    ex: &mut Execution,
+    doc: &Value,
+    text: Option<&str>,
+    grid: Option<(
+        &crate::grid::GridPlan,
+        &crate::grid::Computed,
+        Option<&crate::details::DetailsData>,
+    )>,
+) -> CallResult<()> {
     use sheet_doc::model::{ColumnSet, DrawingPlace, Format, FormatItem, Row, Sheet};
     let raw = |n: &str, v: &str| (n.to_string(), FormatItem::Raw(format!("<{n}>{v}</{n}>")));
     let fmt = |items| Rc::new(Format { items });
@@ -462,7 +596,7 @@ fn chart_layout(ex: &mut Execution, doc: &Value, text: Option<&str>) -> CallResu
         }
         None => {
             sheet.columns.push(ColumnSet {
-                size: 1,
+                size: if grid.is_some() { 0 } else { 1 },
                 ..ColumnSet::default()
             });
             0
@@ -495,6 +629,9 @@ fn chart_layout(ex: &mut Execution, doc: &Value, text: Option<&str>) -> CallResu
         area.items.insert(c, auto.clone());
     }
     sheet.columns.push(area);
+    if let Some((g, c, details)) = grid {
+        sheet.height = crate::grid::write(ex, &mut sheet, top + 31, g, c, details)?;
+    }
     sheet.drawing_places.push(DrawingPlace {
         begin_row: top,
         begin_row_offset: 8,

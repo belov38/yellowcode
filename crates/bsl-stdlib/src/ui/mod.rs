@@ -1,6 +1,6 @@
-mod color;
+pub(crate) mod color;
 pub(crate) mod fdoc;
-mod font;
+pub(crate) mod font;
 pub(crate) mod formatted;
 mod frame;
 pub(crate) mod picture;
@@ -22,6 +22,22 @@ use std::sync::{Arc, OnceLock};
 pub(crate) const NS_UI: &str = "http://v8.1c.ru/8.1/data/ui";
 pub(crate) const NS_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
 pub(crate) const NS_WEB: &str = "http://v8.1c.ru/8.1/data/ui/colors/web";
+pub(crate) const NS_PALETTE: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WirePart {
+    Plain(String),
+    Name(&'static str, &'static str),
+}
+
+impl WirePart {
+    pub(crate) fn lexical(&self) -> String {
+        match self {
+            WirePart::Plain(t) => t.clone(),
+            WirePart::Name(ns, local) => QName::new(ns, local).clark(),
+        }
+    }
+}
 
 pub(crate) struct Types {
     pub color: TypeIdx,

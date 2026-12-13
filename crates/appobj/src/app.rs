@@ -36,6 +36,7 @@ pub struct AppOptions {
     pub compile_cache: Option<Arc<CompileCache>>,
     pub uuid_node: Option<[u8; 6]>,
     pub extensions: Vec<ExtensionFacts>,
+    pub extension_objects: Vec<(String, String)>,
     pub query_mem_limit: u64,
     pub memory_budget: Option<memory_budget::MemoryBudget>,
     pub locale: String,
@@ -102,6 +103,7 @@ impl Default for AppOptions {
             compile_cache: None,
             uuid_node: None,
             extensions: Vec::new(),
+            extension_objects: Vec::new(),
             query_mem_limit: 1 << 30,
             memory_budget: None,
             locale: "ru_RU".to_string(),
@@ -379,7 +381,15 @@ impl Application {
         let compat = compat_of(&model)?;
         let rights = RightsMatrix::build(&model.config);
         let model = Arc::new(model);
-        let names = Arc::new(AppNamesImpl::new(model.clone()));
+        let names = Arc::new(
+            AppNamesImpl::new(model.clone()).with_extension_commons(
+                o.options
+                    .extension_objects
+                    .iter()
+                    .filter(|(k, _)| k == "CommonModule")
+                    .map(|(_, n)| n.clone()),
+            ),
+        );
         let cache = o.options.compile_cache.clone().unwrap_or_default();
         let modules = Modules::new(names.clone(), cache, compat)
             .with_extensions(&model, &o.options.extensions);
@@ -671,6 +681,24 @@ impl Application {
         &self.options
     }
 
+    pub fn extension_object(&self, kind: &str, name: &str) -> Option<bsl_vm::HostError> {
+        let folded = bsl_prim::fold_name(name);
+        let (_, own) = self
+            .options
+            .extension_objects
+            .iter()
+            .find(|(k, n)| k == kind && bsl_prim::fold_name(n) == folded)?;
+        let why = self
+            .options
+            .extension_model
+            .refusal()
+            .unwrap_or_else(|| "модель без расширений".to_string());
+        Some(bsl_vm::HostError::not_implemented(
+            &format!("объект расширения {own}"),
+            &why,
+        ))
+    }
+
     pub fn extension_model(&self) -> &ExtensionModel {
         &self.options.extension_model
     }
@@ -744,7 +772,7 @@ impl Application {
         crate::password_policies::register(self, reg);
         crate::server_env::register(self, reg);
         crate::misc_globals::register(self, reg);
-        crate::client_env::register(reg);
+        crate::client_env::register(self, reg);
         crate::client_types::register(reg);
         crate::separation_mode::register(self, reg);
         crate::txn_globals::register(self, reg);
@@ -766,6 +794,7 @@ impl Application {
         crate::history::register(self, reg);
         crate::picture_lib::register(self, reg);
         crate::templates::register(self, reg);
+        crate::addin::register(self, reg);
         query::register(reg, query);
         dcs_objects::register(reg);
         sheet_doc::register(reg);

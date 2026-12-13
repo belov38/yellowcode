@@ -47,6 +47,9 @@ impl Fields {
     pub(crate) fn value(&self, name: &str) -> Option<Value> {
         self.find(name).and_then(|i| self.get(i))
     }
+    pub(crate) fn snapshot(&self) -> Vec<(String, Value)> {
+        self.0.borrow().clone()
+    }
     fn names(&self) -> Vec<String> {
         self.0.borrow().iter().map(|(n, _)| n.clone()).collect()
     }

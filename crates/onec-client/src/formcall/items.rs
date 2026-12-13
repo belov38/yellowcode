@@ -8,6 +8,9 @@ use crate::value::{NS_CORE, TypeName, Value};
 use crate::write::same_name;
 use crate::xml::{self, escape_attr, escape_text};
 
+const SHEET_FIX_TABLE: &str = "b34f83ab-1cd7-41b1-89bd-dd0804a47b26";
+const SHEET_SHOW_GROUPS: &str = "b55ad06a-ee91-4435-a747-6f51884772d9";
+
 pub(super) const ITEM_TAGS: &[&str] = &[
     "field",
     "group",
@@ -69,6 +72,7 @@ pub struct FormItem {
     pub show_title: Option<bool>,
     pub grouping: Option<String>,
     pub behavior: Option<String>,
+    pub separation: Option<String>,
     pub default_item: bool,
     pub auto_insert: bool,
     pub skip_on_input: bool,
@@ -108,6 +112,7 @@ impl FormItem {
             show_title: None,
             grouping: None,
             behavior: None,
+            separation: None,
             default_item: false,
             auto_insert: false,
             skip_on_input: false,
@@ -647,6 +652,7 @@ pub(super) struct Given {
     show_title: Option<bool>,
     grouping: Option<String>,
     behavior: Option<String>,
+    separation: Option<String>,
     repres: Option<String>,
 }
 
@@ -745,6 +751,9 @@ fn given(n: Node) -> Given {
         grouping: lf_child(n, "usualData")
             .and_then(|d| d.attribute("grouping").map(str::to_string)),
         behavior: lf_child(n, "usualData").and_then(|d| d.attribute("bhv").map(str::to_string)),
+        separation: lf_child(n, "usualData")
+            .or_else(|| lf_child(n, "pagesData"))
+            .and_then(|d| d.attribute("repres").map(str::to_string)),
         repres: n.attribute("repres").map(str::to_string),
     }
 }
@@ -755,6 +764,15 @@ pub(super) enum ElemChange {
         id: i64,
         parent: Option<i64>,
         name: String,
+        class: Option<String>,
+    },
+    Removed {
+        id: i64,
+    },
+    Moved {
+        id: i64,
+        parent: Option<i64>,
+        anchor: i64,
     },
     Changed {
         id: i64,
@@ -770,6 +788,66 @@ pub(super) enum ElemChange {
     },
 }
 
+const TABLE_CLASS: &str = "ac6acc42-89af-4e17-aa9a-6ccb93387a95";
+
+const TABLE_PARTS: [(i64, i64, &str, &str); 12] = [
+    (1, 0, "contextMenu", "КонтекстноеМеню"),
+    (2, 0, "autoCommandBar", "КоманднаяПанель"),
+    (3, 0, "extTooltipRef", "РасширеннаяПодсказка"),
+    (4, 0, "searchStringRepresentationRef", "СтрокаПоиска"),
+    (5, 4, "contextMenuRef", "СтрокаПоискаКонтекстноеМеню"),
+    (6, 4, "extTooltipRef", "СтрокаПоискаРасширеннаяПодсказка"),
+    (7, 0, "viewStatusRepresentationRef", "СостояниеПросмотра"),
+    (8, 7, "contextMenuRef", "СостояниеПросмотраКонтекстноеМеню"),
+    (
+        9,
+        7,
+        "extTooltipRef",
+        "СостояниеПросмотраРасширеннаяПодсказка",
+    ),
+    (10, 0, "searchControlRef", "УправлениеПоиском"),
+    (11, 10, "contextMenuRef", "УправлениеПоискомКонтекстноеМеню"),
+    (
+        12,
+        10,
+        "extTooltipRef",
+        "УправлениеПоискомРасширеннаяПодсказка",
+    ),
+];
+
+pub(super) fn form_variant_key(root: Node) -> Option<String> {
+    ws_children(root, "elchs")
+        .flat_map(|e| e.children())
+        .filter(|e| {
+            e.is_element()
+                && local(e) == "elemcs"
+                && e.attribute("type") == Some("3")
+                && e.attribute("id") == Some("0")
+        })
+        .filter_map(|e| e.children().find(|c| c.is_element() && local(c) == "main"))
+        .filter_map(|m| {
+            m.children()
+                .find(|c| c.is_element() && local(c) == "addProps")
+        })
+        .flat_map(|a| {
+            a.children()
+                .filter(|c| c.is_element() && local(c) == "prop")
+        })
+        .filter(|p| {
+            p.children()
+                .find(|c| c.is_element() && local(c) == "id")
+                .and_then(|c| c.text())
+                == Some("13")
+        })
+        .filter_map(|p| {
+            let v = p.children().find(|c| c.is_element() && local(c) == "val")?;
+            v.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+                .is_some_and(|t| t.ends_with(":string"))
+                .then(|| v.text().unwrap_or("").to_string())
+        })
+        .last()
+}
+
 pub(super) fn elchs_of(root: Node) -> Vec<ElemChange> {
     let mut out = Vec::new();
     for e in ws_children(root, "elchs").flat_map(|e| e.children()) {
@@ -780,8 +858,19 @@ pub(super) fn elchs_of(root: Node) -> Vec<ElemChange> {
         match (e.attribute("type"), id) {
             (Some("0"), Some(id)) => out.push(ElemChange::Created {
                 id,
-                parent: id_of(e, "pid"),
+                parent: id_of(e, "pid").filter(|p| *p != 0),
                 name: e.attribute("name").unwrap_or("").to_string(),
+                class: e
+                    .children()
+                    .find(|c| c.is_element() && local(c) == "guid")
+                    .and_then(|c| c.text())
+                    .map(|t| t.trim().to_string()),
+            }),
+            (Some("1"), Some(id)) => out.push(ElemChange::Removed { id }),
+            (Some("2"), Some(id)) => out.push(ElemChange::Moved {
+                id,
+                parent: id_of(e, "pid").filter(|p| *p != 0),
+                anchor: id_of(e, "aid").unwrap_or(0),
             }),
             (Some("3"), Some(id)) => {
                 if let Some(body) = e.children().find(|c| c.is_element()) {
@@ -1039,7 +1128,7 @@ pub fn first_input(items: &[FormItem], layout: Option<&super::FormLayout>) -> Op
         .find(|i| {
             let input = match i.tag.as_str() {
                 "table" => true,
-                "field" => i.kind.as_deref() == Some("InputField"),
+                "field" => matches!(i.kind.as_deref(), Some("InputField" | "CheckBoxField")),
                 _ => false,
             };
             let laid_out = i.created || i.tag != "field" || layout.is_none_or(|l| l.shows(&i.name));
@@ -1107,6 +1196,9 @@ impl Items {
 
 fn apply_given(item: &mut FormItem, g: &Given) {
     if let Some(k) = &g.kind {
+        if item.kind.as_deref().is_some_and(|old| old != k) {
+            item.separation = None;
+        }
         item.kind = Some(k.clone());
     }
     if let Some(p) = &g.data_path {
@@ -1151,6 +1243,7 @@ fn apply_given(item: &mut FormItem, g: &Given) {
         (&mut item.title_location, &g.title_location),
         (&mut item.grouping, &g.grouping),
         (&mut item.behavior, &g.behavior),
+        (&mut item.separation, &g.separation),
     ] {
         if let Some(v) = from {
             *to = Some(v.clone());
@@ -1286,7 +1379,12 @@ impl Items {
     ) {
         for c in changes {
             match c {
-                ElemChange::Created { id, parent, name } => {
+                ElemChange::Created {
+                    id,
+                    parent,
+                    name,
+                    class,
+                } => {
                     if self.get(*id).is_some() {
                         continue;
                     }
@@ -1299,7 +1397,117 @@ impl Items {
                         kind: None,
                         parent: self.name(*parent),
                     });
-                    self.list.push(item);
+                    let at = parent
+                        .and_then(|p| self.list.iter().position(|i| i.id == p))
+                        .map(|p| {
+                            let under = |i: &FormItem| {
+                                let mut up = i.parent;
+                                while let Some(x) = up {
+                                    if Some(x) == *parent {
+                                        return true;
+                                    }
+                                    up =
+                                        self.list.iter().find(|j| j.id == x).and_then(|j| j.parent);
+                                }
+                                false
+                            };
+                            p + 1 + self.list[p + 1..].iter().take_while(|i| under(i)).count()
+                        });
+                    let mut at = at.unwrap_or(self.list.len());
+                    self.list.insert(at, item);
+                    if class.as_deref() == Some(TABLE_CLASS) {
+                        for (offset, parent_offset, tag, part) in TABLE_PARTS {
+                            let mut part_item = FormItem::new(
+                                id + offset,
+                                format!("{name}{part}"),
+                                (*tag).to_string(),
+                            );
+                            part_item.parent = Some(id + parent_offset);
+                            part_item.predefined = true;
+                            at += 1;
+                            self.list.insert(at, part_item);
+                        }
+                    }
+                }
+                ElemChange::Removed { id } => {
+                    let mut gone = vec![*id];
+                    let mut at = 0;
+                    while at < gone.len() {
+                        let p = gone[at];
+                        gone.extend(
+                            self.list
+                                .iter()
+                                .filter(|i| i.parent == Some(p))
+                                .map(|i| i.id),
+                        );
+                        at += 1;
+                    }
+                    self.list.retain(|i| !gone.contains(&i.id));
+                }
+                ElemChange::Moved { id, parent, anchor } => {
+                    if *anchor != 0 {
+                        warnings.push(format!(
+                            "the server moved the item {id} after the item {anchor}: not observed, not followed by the client"
+                        ));
+                        continue;
+                    }
+                    if !self.list.iter().any(|i| i.id == *id) {
+                        warnings.push(format!(
+                            "the server moved the item {id}, which the client does not know"
+                        ));
+                        continue;
+                    }
+                    let mut moved = vec![*id];
+                    let mut at = 0;
+                    while at < moved.len() {
+                        let p = moved[at];
+                        moved.extend(
+                            self.list
+                                .iter()
+                                .filter(|i| i.parent == Some(p))
+                                .map(|i| i.id),
+                        );
+                        at += 1;
+                    }
+                    let (mut sub, rest): (Vec<FormItem>, Vec<FormItem>) =
+                        std::mem::take(&mut self.list)
+                            .into_iter()
+                            .partition(|i| moved.contains(&i.id));
+                    self.list = rest;
+                    if let Some(top) = sub.iter_mut().find(|i| i.id == *id) {
+                        top.parent = *parent;
+                    }
+                    let place = match parent {
+                        None => self.list.len(),
+                        Some(p) => match self.list.iter().position(|i| i.id == *p) {
+                            Some(pi) => {
+                                let under = |i: &FormItem| {
+                                    let mut up = i.parent;
+                                    while let Some(x) = up {
+                                        if x == *p {
+                                            return true;
+                                        }
+                                        up = self
+                                            .list
+                                            .iter()
+                                            .find(|j| j.id == x)
+                                            .and_then(|j| j.parent);
+                                    }
+                                    false
+                                };
+                                pi + 1 + self.list[pi + 1..].iter().take_while(|i| under(i)).count()
+                            }
+                            None => {
+                                warnings.push(format!(
+                                    "the server moved the item {id} under the item {p}, which the client does not know"
+                                ));
+                                self.list.len()
+                            }
+                        },
+                    };
+                    for (k, it) in sub.into_iter().enumerate() {
+                        self.list.insert(place + k, it);
+                    }
                 }
                 ElemChange::Changed { id, tag, given } => {
                     let Some(at) = self.list.iter().position(|i| i.id == *id) else {
@@ -1682,6 +1890,83 @@ impl FormRun {
             .ok_or_else(|| {
                 format!("{attr_name}.Область({name}): no named area of the cells of this name")
             })
+    }
+
+    pub fn sheet_size(&self, attr: usize) -> Result<(u32, u32), String> {
+        let (_, s) = self.sheet_doc(attr)?;
+        Ok((s.height, s.width))
+    }
+
+    pub fn sheet_cell_text(&self, attr: usize, row: u32, column: u32) -> Result<String, String> {
+        let (asked, s) = self.sheet_doc(attr)?;
+        let (r, c) = (row.saturating_sub(1), column.saturating_sub(1));
+        if asked.contains(&r) {
+            let name = self.attr_display(attr);
+            return Err(format!(
+                "{name}: the cells of the row {row} of the document are not received (they are asked by rows)"
+            ));
+        }
+        Ok(s.cells
+            .iter()
+            .find(|x| x.row == r && x.column == c)
+            .map(|x| x.text.clone())
+            .unwrap_or_default())
+    }
+
+    pub fn sheet_group_levels(&self, attr: usize) -> Result<u32, String> {
+        Ok(self.sheet_tree(attr)?.group_levels())
+    }
+
+    pub fn sheet_show_level(&mut self, attr: usize, level: u32) -> Result<(), String> {
+        let name = self.attr_display(attr);
+        let t = self
+            .st
+            .sheet_trees
+            .iter_mut()
+            .find(|(p, _)| *p == attr)
+            .map(|(_, t)| t)
+            .ok_or_else(|| format!("{name}: the document is not known after an earlier answer"))?;
+        t.show_level(level).map_err(|e| format!("{name}: {e}"))
+    }
+
+    pub fn sheet_row_hidden(&self, attr: usize, row: u32) -> Result<bool, String> {
+        Ok(self.sheet_tree(attr)?.row_hidden(row.saturating_sub(1)))
+    }
+
+    fn sheet_tree(&self, attr: usize) -> Result<&crate::spreadsheet_common::SheetTree, String> {
+        self.st
+            .sheet_trees
+            .iter()
+            .find(|(p, _)| *p == attr)
+            .map(|(_, t)| t)
+            .ok_or_else(|| {
+                format!(
+                    "{}: the document is not known after an earlier answer",
+                    self.attr_display(attr)
+                )
+            })
+    }
+
+    fn attr_display(&self, attr: usize) -> String {
+        self.st
+            .attrs
+            .get(attr)
+            .map(|a| a.attribute.field.display_name().to_string())
+            .unwrap_or_default()
+    }
+
+    fn sheet_doc(&self, attr: usize) -> Result<(&[u32], &crate::spreadsheet::Sheet), String> {
+        use crate::spreadsheet::SheetChanges;
+        match self.st.sheet_docs.iter().find(|(p, _)| *p == attr) {
+            Some((_, SheetChanges::Full(s))) => Ok((&[], s)),
+            Some((_, SheetChanges::WithoutContent { sheet, rows, .. })) => {
+                Ok((rows.as_slice(), sheet))
+            }
+            None => Err(format!(
+                "{}: the document is not known after an earlier answer",
+                self.attr_display(attr)
+            )),
+        }
     }
 
     pub fn sheet_area_at(&self, attr: usize, rect: [u32; 4]) -> Option<String> {
@@ -2090,6 +2375,16 @@ impl FormRun {
         Some((r, t))
     }
 
+    pub fn list_ref_text(&self, table: i64, r: &crate::value::Ref) -> Option<String> {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)?
+            .refs
+            .iter()
+            .find(|(u, _)| *u == r.uuid())
+            .map(|(_, t)| t.clone())
+    }
+
     pub fn tree_root(&self, table: i64) -> Option<&str> {
         let item = self.items().iter().find(|i| i.id == table)?;
         if !self.tree_tables.contains(&item.name) || !self.shown_list_without_rows(table) {
@@ -2418,6 +2713,70 @@ impl FormRun {
                 .early_elchs
                 .extend(changes.into_iter().map(|c| (true, c))),
         }
+        self.sync_sheet_checks(warnings);
+    }
+
+    pub(super) fn sheet_checks_of(
+        &self,
+        field: i64,
+        command: &str,
+    ) -> Option<(bool, Option<String>)> {
+        let fix = command == SHEET_FIX_TABLE;
+        if !fix && command != SHEET_SHOW_GROUPS {
+            return None;
+        }
+        let tree = self
+            .items
+            .as_ref()?
+            .list
+            .iter()
+            .find(|i| i.id == field)
+            .and_then(|i| i.data_path.as_deref())
+            .and_then(|p| self.sheet_attribute(p))
+            .and_then(|at| self.st.sheet_trees.iter().find(|(p, _)| *p == at))
+            .map(|(_, t)| t);
+        let setting = |n: &str| tree.and_then(|t| t.view_setting(n));
+        if fix {
+            let fixed = |n: &str| setting(n).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) > 0;
+            return Some((fixed("fixedRow") || fixed("fixedColumn"), None));
+        }
+        match setting("showGroups").as_deref() {
+            None | Some("true") => Some((true, None)),
+            Some(v) => Some((
+                false,
+                Some(format!(
+                    "the document of a spreadsheet field with showGroups {v}: «Отображать группировки» shown \
+                     unchecked, not observed"
+                )),
+            )),
+        }
+    }
+
+    pub(super) fn sync_sheet_checks(&mut self, warnings: &mut Vec<String>) {
+        let Some(items) = self.items.as_ref() else {
+            return;
+        };
+        let found: Vec<(usize, bool, Option<String>)> = items
+            .list
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.tag == "button")
+            .filter_map(|(at, i)| {
+                let (field, command) = i.command.as_deref()?.split_once(':')?;
+                let (check, warn) = self.sheet_checks_of(field.parse().ok()?, command)?;
+                Some((at, check, warn))
+            })
+            .collect();
+        for (at, check, warn) in found {
+            if let Some(i) = self.items.as_mut().and_then(|x| x.list.get_mut(at)) {
+                i.check = check;
+            }
+            if let Some(w) = warn
+                && !warnings.contains(&w)
+            {
+                warnings.push(w);
+            }
+        }
     }
 
     pub fn snapshot(&self) -> super::FormView {
@@ -2473,6 +2832,12 @@ impl<R: RandomSource> Session<R> {
 impl FormRun {
     pub(super) fn items_from(&mut self, body: &[u8]) -> Result<(), SessionError> {
         let run = self;
+        if no_auto_title(body) {
+            run.view.no_auto_title = true;
+        }
+        if auto_save_settings(body) {
+            run.view.auto_save_settings = true;
+        }
         let mut items = read_elements(body)
             .map_err(|e| SessionError::Protocol(format!("logForm/elements: {e}")))?;
         let early = std::mem::take(&mut run.early_elchs);
@@ -2491,8 +2856,9 @@ impl FormRun {
             .collect();
         items.apply(&opening, &mut Vec::new(), &mut warnings);
         items.apply(&calls, &mut run.view.items, &mut warnings);
-        run.view.warnings.append(&mut warnings);
         run.items = Some(items);
+        run.sync_sheet_checks(&mut warnings);
+        run.view.warnings.append(&mut warnings);
         run.tree_tables = tree_tables(body);
         for (id, repres) in kept_views {
             let mode = match repres.as_str() {
@@ -2515,7 +2881,8 @@ impl FormRun {
             }
         }
         if !run.view.title_by_code
-            && let Some(t) = form_title(body)
+            && let Some((t, auto)) = form_title(body)
+            && (!auto || run.view.title.as_deref().is_none_or(str::is_empty))
         {
             run.view.title = Some(t);
             run.opened.own_title = true;
@@ -2535,17 +2902,27 @@ fn tree_tables(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn form_title(body: &[u8]) -> Option<String> {
+fn form_title(body: &[u8]) -> Option<(String, bool)> {
     let text = xml::value_text(body);
     let doc = roxmltree::Document::parse(&text).ok()?;
     let root = doc.root_element();
-    if root.attribute("autoTitle") != Some("false") {
-        return None;
-    }
+    let auto = root.attribute("autoTitle") != Some("false");
     root.children()
         .find(|c| c.is_element() && c.tag_name().namespace() == Some(NS_LF) && local(c) == "title")
         .and_then(|c| c.text())
-        .map(str::to_string)
+        .map(|t| (t.to_string(), auto))
+}
+
+fn no_auto_title(body: &[u8]) -> bool {
+    let text = xml::value_text(body);
+    roxmltree::Document::parse(&text)
+        .is_ok_and(|d| d.root_element().attribute("autoTitle") == Some("false"))
+}
+
+fn auto_save_settings(body: &[u8]) -> bool {
+    let text = xml::value_text(body);
+    roxmltree::Document::parse(&text)
+        .is_ok_and(|d| d.root_element().attribute("autoSaveFormDataInSettings") == Some("Use"))
 }
 
 fn list_tables_of_type_in(

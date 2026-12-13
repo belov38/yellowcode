@@ -175,11 +175,12 @@ impl SchemaResource {
             upgrade: crate::managed::Cell::new(),
         };
         let required = crate::static_schema().tables();
-        if usize::from(count) != required.len() + 4
+        if usize::from(count) != required.len() + 5
             || required
                 .iter()
                 .any(|(name, _)| resource.table(name).is_none())
             || resource.table("forms/compat8312.json").is_none()
+            || resource.table("forms/compat8311.json").is_none()
             || resource.table("forms/upgrade.json").is_none()
             || resource.table("forms/build.json").is_none()
             || resource.table("forms/templates.json").is_none()

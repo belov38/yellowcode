@@ -10,6 +10,7 @@ pub enum FormCompat {
     #[default]
     Base,
     V8_3_12,
+    V8_3_11,
     V8_5_1,
 }
 
@@ -178,8 +179,7 @@ fn apply_overlay(
     Ok(())
 }
 
-fn apply_compat(base: &mut Value, compat: &Value) -> Result<(), SchemaError> {
-    let file = "compat8312";
+fn apply_compat(base: &mut Value, compat: &Value, file: &str) -> Result<(), SchemaError> {
     let basem = obj_mut(base, file)?;
     let Some(cm) = compat.as_object() else {
         return Err(err(file, "object expected"));
@@ -324,9 +324,14 @@ fn build(
     }
     apply_overlay(&mut learned, &ov, v85, reads_new_slots(compat), "learned")?;
     let mut types = parse("types", resource.json("forms/types.json")?)?;
-    if compat == FormCompat::V8_3_12 {
+    if matches!(compat, FormCompat::V8_3_12 | FormCompat::V8_3_11) {
         let c = parse("compat8312", resource.json("forms/compat8312.json")?)?;
-        apply_compat(&mut learned, &c)?;
+        if compat == FormCompat::V8_3_12 {
+            apply_compat(&mut learned, &c, "compat8312")?;
+        } else {
+            let c11 = parse("compat8311", resource.json("forms/compat8311.json")?)?;
+            apply_compat(&mut learned, &c11, "compat8311")?;
+        }
         if let Some(t) = c.get("_types").and_then(Value::as_object) {
             let tm = obj_mut(&mut types, "types")?;
             for (k, v) in t {

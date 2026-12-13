@@ -9,11 +9,14 @@
 )]
 #![forbid(unsafe_code)]
 
+mod appearance;
 mod charts;
 mod compose;
 mod detail;
 mod details;
 mod field;
+mod grid;
+mod hier;
 mod node;
 mod output;
 mod pivot;
@@ -30,7 +33,10 @@ mod xml;
 
 pub use charts::{ChartScales, chart_scales};
 pub use field::{field_path, new_field, new_parameter};
-pub use node::{apply_user_settings_xml, new_conditional_appearance, new_filter, new_settings};
+pub use node::{
+    apply_user_settings_xml, new_conditional_appearance, new_filter, new_list_composer,
+    new_settings, settings_with_appearance,
+};
 pub use quick::{QuickKind, QuickSetting, quick_settings};
 pub use xml::{schema_from_xml, settings_from_xml};
 

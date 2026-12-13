@@ -121,6 +121,18 @@ pub enum Value {
     ValueTree(ValueTree),
     ValueList(ValueList),
     Picture(String),
+    SysEnum(TypeName, String),
+    Ui {
+        local: String,
+        attrs: Vec<(String, UiPart)>,
+        text: Option<UiPart>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UiPart {
+    Plain(String),
+    Name { ns: String, local: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -141,6 +153,8 @@ pub enum Kind {
     ValueTree,
     ValueList,
     Picture,
+    SysEnum,
+    Ui,
 }
 
 impl Kind {
@@ -154,6 +168,7 @@ impl Kind {
                 | Kind::ValueTree
                 | Kind::ValueList
                 | Kind::Picture
+                | Kind::Ui
         )
     }
 }
@@ -177,6 +192,8 @@ impl Value {
             Value::ValueTree(_) => Kind::ValueTree,
             Value::ValueList(_) => Kind::ValueList,
             Value::Picture(_) => Kind::Picture,
+            Value::SysEnum(..) => Kind::SysEnum,
+            Value::Ui { .. } => Kind::Ui,
         }
     }
 
@@ -202,6 +219,8 @@ impl Value {
             Value::ValueTree(_) => core("ValueTree"),
             Value::ValueList(_) => core("ValueListType"),
             Value::Picture(_) => TypeName::new(crate::tabular::NS_UI, "Picture"),
+            Value::SysEnum(t, _) => t.clone(),
+            Value::Ui { local, .. } => TypeName::new(crate::tabular::NS_UI, local),
         })
     }
 
@@ -214,9 +233,11 @@ impl Value {
             | Value::ValueTable(_)
             | Value::ValueTree(_)
             | Value::ValueList(_)
-            | Value::Picture(_) => None,
+            | Value::Picture(_)
+            | Value::Ui { .. } => None,
             Value::Ref(r) => Some(r.uuid().to_string()),
             Value::EnumRef(e) => Some(e.name().to_string()),
+            Value::SysEnum(_, name) => Some(name.clone()),
             Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
             Value::Number(n) => Some(n.as_str().to_string()),
             Value::String(s) => Some(s.clone()),
@@ -233,10 +254,11 @@ impl Value {
             | Kind::ValueTable
             | Kind::ValueTree
             | Kind::ValueList
-            | Kind::Picture => {
+            | Kind::Picture
+            | Kind::Ui => {
                 return Err(ValueError::NotPrimitive(kind));
             }
-            Kind::Ref | Kind::EnumRef => return Err(ValueError::NeedsType(kind)),
+            Kind::Ref | Kind::EnumRef | Kind::SysEnum => return Err(ValueError::NeedsType(kind)),
             Kind::Undefined => Value::Undefined,
             Kind::Null => Value::Null,
             Kind::Bool => match text {

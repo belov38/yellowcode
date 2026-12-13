@@ -566,6 +566,10 @@ fn cmdinterface(fc: &mut FormCtx<'_>) -> Py<Option<E>> {
             continue;
         }
         let Some(items) = ci_items(fc, l)? else {
+            if fc.strict_source() {
+                fc.raise_strict("strict338:unnamed-command-interface-item");
+                return Err(Raised);
+            }
             return Ok(None);
         };
         parts.push(E::new(tag, None, Vec::new(), items));

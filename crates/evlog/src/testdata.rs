@@ -280,7 +280,33 @@ pub fn replay(log: &LogData, dir: &Path) -> Result<Replayed, Error> {
 }
 
 pub fn log_inf_files(out: &Path) -> Vec<PathBuf> {
-    let skip = [out.join("brace/unf"), out.join("brace/private")];
+    let skip = [
+        out.join("brace/unf"),
+        out.join("brace/private"),
+        out.join("corpus/erp"),
+        out.join("remote-build"),
+        out.join("full-gate"),
+        out.join("ext"),
+        out.join("cache"),
+        out.join("hbk"),
+        out.join("bsp-ladder"),
+        out.join("demo-ladder"),
+        out.join("native-protocol"),
+        out.join("fullgate-unf-snapshot-r1"),
+        out.join("q5"),
+        out.join("x1"),
+        out.join("configurator"),
+        out.join("dt"),
+        out.join("coverage"),
+        out.join("appobj"),
+        out.join("query"),
+        out.join("ui"),
+        out.join("t3"),
+        out.join("version-open"),
+        out.join("yellowcode-daily"),
+        out.join("thin-server"),
+        out.join("conformance"),
+    ];
     let is = |p: &Path, name: &str| {
         p.file_name()
             .and_then(|n| n.to_str())

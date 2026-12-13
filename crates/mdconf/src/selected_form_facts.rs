@@ -52,6 +52,7 @@ pub fn write_form_facts_checked<S: ManagedEntrySource, E: From<BudgetError>>(
             mdschema::forms::FormCompat::Base => 0,
             mdschema::forms::FormCompat::V8_3_12 => 1,
             mdschema::forms::FormCompat::V8_5_1 => 2,
+            mdschema::forms::FormCompat::V8_3_11 => 3,
         },
         0,
         0,

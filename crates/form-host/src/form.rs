@@ -14,6 +14,12 @@ use crate::data;
 use crate::names::{member_ru, own, own_index, refuse, same, type_idx};
 
 pub(crate) const FORM: &str = "ФормаКлиентскогоПриложения";
+
+pub(crate) const APPEARANCE: &str = "УсловноеОформление";
+
+pub(crate) const PURPOSE_KEY: &str = "КлючНазначенияИспользования";
+
+pub(crate) const WINDOW_KEY: &str = "КлючСохраненияПоложенияОкна";
 const WRITE_MEMBER: MemberId = MemberId(u32::MAX);
 const MODIFIED: &str = "Модифицированность";
 const CURRENT_ITEM: &str = "ТекущийЭлемент";
@@ -24,7 +30,9 @@ pub struct ServerFormObject {
     items: Value,
     params: Value,
     props: RefCell<Vec<(String, Value)>>,
+    described_appearance: bool,
     dates: RefCell<Vec<(String, form_model::DateParts)>>,
+    only_dates: RefCell<Vec<String>>,
     string_columns: RefCell<Vec<(String, Vec<String>)>>,
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
@@ -57,6 +65,15 @@ pub struct AttributeChanges {
     pub removed: Vec<String>,
 }
 
+pub(crate) struct FormParts<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) command_bar: Option<Value>,
+    pub(crate) children: Value,
+    pub(crate) commands: Value,
+    pub(crate) purpose: String,
+    pub(crate) described_appearance: bool,
+}
+
 impl ServerFormObject {
     pub(crate) fn fo_params(&self) -> Value {
         self.prop("ПараметрыФункциональныхОпцийФормы")
@@ -69,6 +86,10 @@ impl ServerFormObject {
 
     pub(crate) fn set_date_parts(&self, dates: Vec<(String, form_model::DateParts)>) {
         *self.dates.borrow_mut() = dates;
+    }
+
+    pub(crate) fn set_only_dates(&self, names: Vec<String>) {
+        *self.only_dates.borrow_mut() = names;
     }
 
     pub(crate) fn set_string_columns(&self, columns: Vec<(String, Vec<String>)>) {
@@ -105,11 +126,40 @@ impl ServerFormObject {
         params: Value,
         title: &str,
         uuid: Value,
+        parts: FormParts<'_>,
     ) -> Rc<ServerFormObject> {
+        let FormParts {
+            name: form_name,
+            command_bar,
+            children,
+            commands,
+            purpose,
+            described_appearance,
+        } = parts;
+        let mut props = vec![
+            ("Заголовок".into(), Value::from(title)),
+            ("ТолькоПросмотр".into(), Value::Bool(false)),
+            ("КлючУникальности".into(), Value::Undefined),
+            ("ВладелецФормы".into(), Value::Undefined),
+            ("ЗакрыватьПриВыборе".into(), Value::Bool(true)),
+            ("ЗакрыватьПриЗакрытииВладельца".into(), Value::Bool(false)),
+            ("УникальныйИдентификатор".into(), uuid),
+        ];
+        if let Some(n) = form_name {
+            props.push(("ИмяФормы".into(), Value::from(n)));
+        }
+        if let Some(b) = command_bar {
+            props.push(("КоманднаяПанель".into(), b));
+        }
+        props.push(("ПодчиненныеЭлементы".into(), children));
+        props.push(("Команды".into(), commands));
+        props.push((PURPOSE_KEY.into(), Value::from(purpose.as_str())));
+        props.push((WINDOW_KEY.into(), Value::from("")));
         Rc::new(ServerFormObject {
             t: type_idx(FORM),
             attrs: RefCell::new(attrs),
             dates: RefCell::new(Vec::new()),
+            only_dates: RefCell::new(Vec::new()),
             string_columns: RefCell::new(Vec::new()),
             composite_columns: RefCell::new(Vec::new()),
             changed: RefCell::new(AttributeChanges::default()),
@@ -121,15 +171,8 @@ impl ServerFormObject {
             current_set: std::cell::Cell::new(false),
             items,
             params,
-            props: RefCell::new(vec![
-                ("Заголовок".into(), Value::from(title)),
-                ("ТолькоПросмотр".into(), Value::Bool(false)),
-                ("КлючУникальности".into(), Value::Undefined),
-                ("ВладелецФормы".into(), Value::Undefined),
-                ("ЗакрыватьПриВыборе".into(), Value::Bool(true)),
-                ("ЗакрыватьПриЗакрытииВладельца".into(), Value::Bool(false)),
-                ("УникальныйИдентификатор".into(), uuid),
-            ]),
+            props: RefCell::new(props),
+            described_appearance,
         })
     }
 
@@ -350,6 +393,40 @@ impl ServerFormObject {
         }
     }
 
+    pub(crate) fn picture_changed(&self) -> Option<String> {
+        self.items
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>())
+            .and_then(|i| i.picture_changed())
+    }
+
+    pub(crate) fn items_reordered(&self) -> bool {
+        self.items
+            .as_object()
+            .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>())
+            .is_some_and(|i| i.reordered())
+    }
+
+    pub(crate) fn last_added_command(&self) -> Option<String> {
+        self.prop("Команды")
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>())
+            .and_then(|c| c.added_numbered().last().map(|(_, x)| x.name().to_string()))
+    }
+
+    pub(crate) fn added_commands_count(&self) -> usize {
+        self.prop("Команды")
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.as_any().downcast_ref::<crate::commands::FormCommands>())
+            .map_or(0, |c| c.added_numbered().len())
+    }
+
+    pub(crate) fn property(&self, name: &str) -> Option<Value> {
+        self.prop(name)
+    }
+
     fn prop(&self, name: &str) -> Option<Value> {
         self.props
             .borrow()
@@ -458,6 +535,21 @@ impl HostObject for ServerFormObject {
             "Элементы" => Ok(self.items.clone()),
             "Параметры" => Ok(self.params.clone()),
             CURRENT_ITEM => Ok(self.current.borrow().clone()),
+            APPEARANCE => {
+                if let Some(v) = self.prop(APPEARANCE) {
+                    return Ok(v);
+                }
+                if self.described_appearance {
+                    return Err(HostError::not_implemented(
+                        FORM,
+                        "УсловноеОформление (оформление описания)",
+                    )
+                    .into());
+                }
+                let v = dcs_objects::new_conditional_appearance();
+                self.put_prop(APPEARANCE, v.clone());
+                Ok(v)
+            }
             MODIFIED => {
                 Err(HostError::not_implemented(FORM, "Модифицированность (на сервере)").into())
             }
@@ -469,6 +561,11 @@ impl HostObject for ServerFormObject {
             let mut a = self.attrs.borrow_mut();
             let v = match (a.get(i), v) {
                 (Some((name, _)), Value::Date(d)) => Value::Date(self.fit_date(name, d)),
+                (Some((name, _)), Value::Undefined)
+                    if self.only_dates.borrow().iter().any(|n| same(n, name)) =>
+                {
+                    Value::Date(bsl_prim::BslDate::EMPTY)
+                }
                 (_, v) => v,
             };
             let old = a.get_mut(i).map(|x| std::mem::replace(&mut x.1, v));
@@ -510,6 +607,19 @@ impl HostObject for ServerFormObject {
             return self.write_on_server(ex, args);
         }
         match member_ru(self.t, m).unwrap_or("") {
+            "ПолучитьРеквизиты" => {
+                if !matches!(args::value(ex, args, 0)?, Value::Undefined) {
+                    return Err(
+                        HostError::not_implemented(FORM, "ПолучитьРеквизиты: по пути").into(),
+                    );
+                }
+                let list = ex.construct_by_name("Массив", &mut [])?;
+                for name in self.attribute_names() {
+                    let a = Value::Object(Rc::new(AttributeInfo { name }) as bsl_vm::ObjRef);
+                    ex.call_method(&list, "Добавить", &mut [Arg::Val(a)], false)?;
+                }
+                Ok(list)
+            }
             "ИзменитьРеквизиты" => {
                 let added = args::value(ex, args, 0)?;
                 let removed = args::value(ex, args, 1)?;
@@ -597,5 +707,31 @@ impl HostObject for ServerFormObject {
             Some(Value::String(s)) => Some(s),
             _ => None,
         })
+    }
+}
+
+struct AttributeInfo {
+    name: String,
+}
+
+impl HostObject for AttributeInfo {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(type_idx("РеквизитФормы"))
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let t = type_idx("РеквизитФормы");
+        match member_ru(t, m) {
+            Some("Имя") => Ok(Value::from(self.name.as_str())),
+            _ => Err(refuse(t, m).into()),
+        }
+    }
+    fn set(&self, _ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
+        Err(refuse(type_idx("РеквизитФормы"), m).into())
+    }
+    fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+        Err(refuse(type_idx("РеквизитФормы"), m).into())
     }
 }

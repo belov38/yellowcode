@@ -1128,7 +1128,20 @@ impl<'scope> Analyzer<'scope> {
         ctx: ExprCtx,
         span: Span,
     ) -> R<mem::ExprValue<'scope>> {
-        let x = self.operand_value(x, ctx, Hint::Plain)?;
+        let string_hint = match to {
+            CastType::String { len: Some(l) } if matches!(x.kind, ExprKind::Param(_)) => {
+                Some(QType::str_(StrQ {
+                    len: l.digits.parse::<u32>().unwrap_or(u32::MAX),
+                    fixed: false,
+                }))
+            }
+            _ => None,
+        };
+        let x = self.operand_value(
+            x,
+            ctx,
+            string_hint.as_ref().map_or(Hint::Plain, Hint::Required),
+        )?;
         let mut num = None;
         let target = match to {
             CastType::Boolean => QType::boolean(),

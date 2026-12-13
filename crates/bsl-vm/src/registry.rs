@@ -14,6 +14,8 @@ use std::sync::Arc;
 pub type GlobalFn = Arc<dyn Fn(&mut Execution, &mut [Arg]) -> CallResult<Value> + Send + Sync>;
 pub type GlobalProp = Arc<dyn Fn(&mut Execution) -> CallResult<Value> + Send + Sync>;
 pub type CtorFn = Arc<dyn Fn(&mut Execution, &mut [Arg]) -> CallResult<Value> + Send + Sync>;
+pub type AddInCtor =
+    Arc<dyn Fn(&mut Execution, &str, &mut [Arg]) -> Option<CallResult<Value>> + Send + Sync>;
 pub type Presenter = Arc<dyn Fn(&mut Execution, &Value) -> Result<Str, Exception> + Send + Sync>;
 
 pub struct TypeImpl {
@@ -40,6 +42,7 @@ pub struct Registry {
     pub(crate) system_enums: HashMap<TypeIdx, GlobalProp>,
     pub(crate) app_types: Vec<AppTypeInfo>,
     pub(crate) presenter: Option<Presenter>,
+    addin_ctor: Option<AddInCtor>,
     data: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
@@ -67,6 +70,7 @@ impl Registry {
             system_enums: HashMap::new(),
             app_types: Vec::new(),
             presenter: None,
+            addin_ctor: None,
             data: HashMap::new(),
         }
     }
@@ -186,6 +190,14 @@ impl Registry {
         );
         self.app_types.push(info);
         TypeId::app(self.app_types.len() - 1)
+    }
+
+    pub fn set_addin_ctor(&mut self, f: AddInCtor) {
+        self.addin_ctor = Some(f);
+    }
+
+    pub(crate) fn addin_ctor(&self) -> Option<AddInCtor> {
+        self.addin_ctor.clone()
     }
 
     pub fn set_presenter(&mut self, p: Presenter) {

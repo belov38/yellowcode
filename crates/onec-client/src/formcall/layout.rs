@@ -205,7 +205,12 @@ impl<R: RandomSource> Session<R> {
             .step("logForm/layouter", "GET", &path, &h, &[], &[200])
             .and_then(|resp| Self::decoded(&resp));
         match read.map(|body| FormLayout::read(&body)) {
-            Ok(Some(l)) => run.view.layout = Some(l),
+            Ok(Some(mut l)) => {
+                if let Some(t) = run.opening_layout.take() {
+                    l.apply_answer(&t);
+                }
+                run.view.layout = Some(l);
+            }
             Ok(None) => run
                 .view
                 .warnings

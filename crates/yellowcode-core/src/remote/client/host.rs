@@ -281,19 +281,20 @@ impl AppHost for ClientHost {
         let Some(bridge) = Self::bridge(ex) else {
             return Err(stop(ex, "the client code runs without its session", false));
         };
-        let command = bridge.borrow().command_id.clone();
-        if let Some(id) = command {
+        let form_k = inst.and_then(|i| {
+            host_data(ex)?
+                .forms
+                .iter()
+                .find(|(_, f)| Arc::ptr_eq(f.module(), i.module()))
+                .map(|(k, _)| *k)
+        });
+        let command_id = bridge.borrow().command_id.clone();
+        if form_k.is_none()
+            && let Some(id) = command_id
+        {
             return command_method(ex, &bridge, &id, name, args, &params);
         }
-        let k = inst
-            .and_then(|i| {
-                host_data(ex)?
-                    .forms
-                    .iter()
-                    .find(|(_, f)| Arc::ptr_eq(f.module(), i.module()))
-                    .map(|(k, _)| *k)
-            })
-            .unwrap_or(0);
+        let k = form_k.unwrap_or(0);
         let method = bridge
             .borrow()
             .run_at(k)

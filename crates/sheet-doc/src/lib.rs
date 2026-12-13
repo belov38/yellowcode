@@ -62,6 +62,16 @@ pub fn set_sheet(v: &Value, sheet: model::Sheet) -> bool {
     true
 }
 
+pub fn set_content_rows(v: &Value, rows: u32) -> bool {
+    match obj::doc_of(v) {
+        Some(d) => {
+            d.sheet.borrow_mut().content_rows = Some(rows);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn set_whole(v: &Value) -> bool {
     match obj::doc_of(v) {
         Some(d) => {
@@ -116,6 +126,7 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
         .any(|c| c.picture_parameter.is_some());
     let has_pic = |f: &model::Format| f.items.iter().any(|(n, _)| n == "picIndex");
     let own = sheet.other.iter().any(|(n, _)| n == "picture")
+        || !sheet.pictures.is_empty()
         || sheet.default_format.as_deref().is_some_and(has_pic)
         || sheet.columns.iter().any(|set| {
             set.default.as_deref().is_some_and(has_pic) || set.items.values().any(|f| has_pic(f))
@@ -158,6 +169,34 @@ pub fn to_call_xml(ex: &mut Execution, v: &Value) -> Result<Option<String>, Exce
                 })?;
                 as_output_text(cell, text);
             }
+        }
+    }
+    if !sheet.composed {
+        for k in 0..sheet.columns.len() {
+            let id = sheet.columns.get(k).and_then(|c| c.id.clone());
+            let size = sheet
+                .rows
+                .values()
+                .filter(|r| r.columns_id == id)
+                .filter_map(|r| r.cells.keys().next_back())
+                .max()
+                .map_or(0, |c| c.saturating_add(1));
+            if let Some(set) = sheet.columns.get_mut(k) {
+                set.size = size;
+            }
+        }
+    }
+    for i in 0..sheet.pictures.len() {
+        let Some((data, transparent)) = sheet.pictures.get(i).and_then(|d| d.picture.clone())
+        else {
+            return Err(refuse(
+                ex,
+                "рисунок без картинки из данных (результат вызова)",
+            ));
+        };
+        let index = table_index(ex, &mut pictures, (Some(data), transparent))?;
+        if let Some(d) = sheet.pictures.get_mut(i) {
+            d.picture_index = u32::try_from(index + 1).unwrap_or(u32::MAX);
         }
     }
     let total = pictures.iter().fold(0u64, |t, (data, _)| {
@@ -204,33 +243,7 @@ fn put_picture(
             "параметр картинки {p} без картинки из данных (результат вызова)"
         )));
     };
-    let mut found = None;
-    for (i, x) in pictures.iter().enumerate() {
-        ex.charge(1)?;
-        if x.1 != picture.1 {
-            continue;
-        }
-        let same = match (&x.0, &picture.0) {
-            (None, None) => true,
-            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => true,
-            (Some(a), Some(b)) if a.len() == b.len() => {
-                ex.charge(a.len() as u64 / 64 + 1)?;
-                a == b
-            }
-            _ => false,
-        };
-        if same {
-            found = Some(i);
-            break;
-        }
-    }
-    let index = match found {
-        Some(i) => i,
-        None => {
-            pictures.push(picture);
-            pictures.len() - 1
-        }
-    };
+    let index = table_index(ex, pictures, picture)?;
     let item = (
         "picIndex".to_owned(),
         model::FormatItem::Raw(format!("<picIndex>{}</picIndex>", index + 1)),
@@ -251,7 +264,41 @@ fn put_picture(
     Ok(Ok(()))
 }
 
-fn wrapped_base64(bytes: &[u8]) -> String {
+fn table_index(
+    ex: &mut Execution,
+    pictures: &mut Vec<(Option<std::sync::Arc<[u8]>>, bool)>,
+    picture: (Option<std::sync::Arc<[u8]>>, bool),
+) -> Result<usize, Exception> {
+    let mut found = None;
+    for (i, x) in pictures.iter().enumerate() {
+        ex.charge(1)?;
+        if x.1 != picture.1 {
+            continue;
+        }
+        let same = match (&x.0, &picture.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => true,
+            (Some(a), Some(b)) if a.len() == b.len() => {
+                ex.charge(a.len() as u64 / 64 + 1)?;
+                a == b
+            }
+            _ => false,
+        };
+        if same {
+            found = Some(i);
+            break;
+        }
+    }
+    Ok(match found {
+        Some(i) => i,
+        None => {
+            pictures.push(picture);
+            pictures.len() - 1
+        }
+    })
+}
+
+pub fn wrapped_base64(bytes: &[u8]) -> String {
     let plain = bsl_lib::b64::base64_plain(bytes);
     if plain.len() <= 64 {
         return plain;
@@ -359,6 +406,18 @@ fn wire_xml_with(
         }),
     );
     ex.reserve((xml.len() as u64).saturating_mul(4))?;
+    if sheet.composed && !sheet.whole && sheet.content_rows.is_some() {
+        ex.reserve((xml.len() as u64).saturating_mul(2))?;
+        let rows = xml_out::row_contents(
+            &sheet,
+            &|r, c| shown.get(&(r, c)).cloned(),
+            &xml_out::Wire {
+                values: &|r, c| values.get(&(r, c)).cloned(),
+                objects: &|i| objects_xml.get(i).cloned().flatten(),
+            },
+        );
+        d.sheet.borrow_mut().row_contents = Some(Rc::new(rows));
+    }
     Ok(Some(xml))
 }
 

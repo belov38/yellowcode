@@ -12,7 +12,21 @@ pub(crate) enum GenKind {
     Folder,
     Report,
     FolderChoice,
+    ReportSettings,
+    ReportVariant,
 }
+
+const KINDS: [GenKind; 9] = [
+    GenKind::Object,
+    GenKind::Record,
+    GenKind::List,
+    GenKind::Choice,
+    GenKind::Folder,
+    GenKind::Report,
+    GenKind::FolderChoice,
+    GenKind::ReportSettings,
+    GenKind::ReportVariant,
+];
 
 impl GenKind {
     pub(crate) fn md(self) -> u8 {
@@ -24,6 +38,8 @@ impl GenKind {
             GenKind::Choice => 5,
             GenKind::Report => 8,
             GenKind::FolderChoice => 6,
+            GenKind::ReportSettings => 9,
+            GenKind::ReportVariant => 12,
         }
     }
 
@@ -36,6 +52,8 @@ impl GenKind {
             GenKind::Folder => ("FolderForm", "ФормаГруппы"),
             GenKind::Report => ("Form", "Форма"),
             GenKind::FolderChoice => ("FolderChoiceForm", "ФормаВыбораГруппы"),
+            GenKind::ReportSettings => ("SettingsForm", "ФормаНастроек"),
+            GenKind::ReportVariant => ("VariantForm", "ФормаВарианта"),
         }
     }
 
@@ -50,6 +68,8 @@ impl GenKind {
             "ФормаВыбораГруппы" | "FolderChoiceForm" => {
                 Some(GenKind::FolderChoice)
             }
+            "ФормаНастроек" | "SettingsForm" => Some(GenKind::ReportSettings),
+            "ФормаВарианта" | "VariantForm" => Some(GenKind::ReportVariant),
             _ => None,
         }
     }
@@ -69,6 +89,8 @@ impl Generated<'_> {
             GenKind::Object | GenKind::Folder | GenKind::Record => 4 * fields,
             GenKind::List | GenKind::Choice | GenKind::FolderChoice => 23 + 4 * fields,
             GenKind::Report => 6,
+            GenKind::ReportSettings => super::sysform_report::SETTINGS_RESERVED,
+            GenKind::ReportVariant => super::sysform_report::VARIANT_RESERVED,
         }
     }
 }
@@ -103,11 +125,14 @@ fn served(o: &MdObject, kind: GenKind) -> bool {
                 && hierarchy_type(o) != Some("HierarchyOfItems")
         }
         GenKind::Choice => o.kind == MdKind::ChartOfCharacteristicTypes,
-        GenKind::Report => {
-            o.kind == MdKind::Report
-                && !matches!(o.prop("DefaultForm"), Some(Value::Ref(r)) if r.id.is_some() || !r.name.is_empty())
-        }
+        GenKind::Report => o.kind == MdKind::Report && !names(o, "DefaultForm"),
+        GenKind::ReportSettings => o.kind == MdKind::Report && !names(o, "DefaultSettingsForm"),
+        GenKind::ReportVariant => o.kind == MdKind::Report && !names(o, "DefaultVariantForm"),
     }
+}
+
+fn names(o: &MdObject, prop: &str) -> bool {
+    matches!(o.prop(prop), Some(Value::Ref(r)) if r.id.is_some() || !r.name.is_empty())
 }
 
 pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<'c>> {
@@ -121,6 +146,8 @@ pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<
         "4" => GenKind::List,
         "5" => GenKind::Choice,
         "8" => GenKind::Report,
+        "9" => GenKind::ReportSettings,
+        "12" => GenKind::ReportVariant,
         _ => return None,
     };
     let object = cfg
@@ -136,22 +163,14 @@ pub(crate) fn of_urn<'c>(cfg: &'c Configuration, urn: &str) -> Option<Generated<
 
 pub(crate) fn of_pseudo(cfg: &Configuration, id: brace::Guid) -> Option<Generated<'_>> {
     cfg.objects.iter().find_map(|o| {
-        [
-            GenKind::Object,
-            GenKind::Record,
-            GenKind::List,
-            GenKind::Choice,
-            GenKind::Folder,
-            GenKind::Report,
-            GenKind::FolderChoice,
-        ]
-        .into_iter()
-        .find(|k| served(o, *k) && pseudo_id(o.id, *k) == id)
-        .map(|kind| Generated {
-            object: o,
-            kind,
-            pseudo: id,
-        })
+        KINDS
+            .into_iter()
+            .find(|k| served(o, *k) && pseudo_id(o.id, *k) == id)
+            .map(|kind| Generated {
+                object: o,
+                kind,
+                pseudo: id,
+            })
     })
 }
 
@@ -168,7 +187,10 @@ pub(crate) fn of_role<'c>(object: &'c MdObject, word: &str) -> Option<Generated<
 }
 
 pub(crate) fn refusal(object: &MdObject, kind: GenKind) -> Option<String> {
-    if kind == GenKind::Report {
+    if matches!(
+        kind,
+        GenKind::Report | GenKind::ReportSettings | GenKind::ReportVariant
+    ) {
         let schema = matches!(object.prop("MainDataCompositionSchema"),
             Some(Value::Ref(r)) if r.id.is_some() || !r.name.is_empty());
         return (!schema).then(|| {
@@ -217,8 +239,10 @@ pub(crate) fn refusal(object: &MdObject, kind: GenKind) -> Option<String> {
     };
     let code_len = len("CodeLength", 9);
     let descr_len = len("DescriptionLength", 25);
+    let no_description =
+        descr_len == 0 && (code_len == 0 || kind != GenKind::List || hierarchical(object));
     let why =
-        if descr_len == 0 || (code_len == 0 && (kind != GenKind::List || hierarchical(object))) {
+        if no_description || (code_len == 0 && (kind != GenKind::List || hierarchical(object))) {
             "without a code or a description"
         } else if object.tabular_sections().next().is_some()
             && (kind != GenKind::List || hierarchical(object))
@@ -322,6 +346,10 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
         Some(Value::Text(t)) => t.trim().parse().unwrap_or(9u32),
         _ => 9,
     };
+    let descr_len = |o: &MdObject| match o.prop("DescriptionLength") {
+        Some(Value::Text(t)) => t.trim().parse().unwrap_or(25u32),
+        _ => 25,
+    };
     if o.kind == MdKind::FilterCriterion {
         return vec![std("Ссылка", "Ref")];
     }
@@ -335,7 +363,11 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
             vec![std("Дата", "Date"), std("Номер", "Number")]
         }
         GenKind::List => {
-            let mut v = vec![std("Наименование", "Description")];
+            let mut v = if descr_len(o) > 0 {
+                vec![std("Наименование", "Description")]
+            } else {
+                Vec::new()
+            };
             if code_len(o) > 0 {
                 v.push(std("Код", "Code"));
             }
@@ -353,7 +385,7 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
                 std("Родитель", "Parent"),
             ];
         }
-        GenKind::Report => return Vec::new(),
+        GenKind::Report | GenKind::ReportSettings | GenKind::ReportVariant => return Vec::new(),
         GenKind::Object | GenKind::Record => {
             let mut v = vec![std("Код", "Code"), std("Наименование", "Description")];
             if has_owners(o) {
@@ -451,6 +483,8 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
     let mut items = String::new();
     let attributes = match g.kind {
         GenKind::Report => return Ok(report_form_xml(o)),
+        GenKind::ReportSettings => return Ok(super::sysform_report::settings_form_xml(&o.name)),
+        GenKind::ReportVariant => return Ok(super::sysform_report::variant_form_xml(&o.name)),
         GenKind::Object | GenKind::Folder | GenKind::Record => {
             let (main_attr, main_type) = if g.kind == GenKind::Record {
                 ("Запись", "cfg:InformationRegisterRecordManager")

@@ -34,10 +34,12 @@ pub mod report;
 pub mod session;
 pub mod sheetfile;
 pub mod spreadsheet;
+pub(crate) mod spreadsheet_common;
 pub mod tabular;
 mod tls;
 pub mod transport;
 mod trdata;
+pub mod url_refs;
 pub mod value;
 pub mod wire;
 pub mod write;
@@ -61,7 +63,7 @@ pub use formcall::{
     FormModule, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView, HandlerPlace,
     ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran, ReportHint,
     ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button, command_bar_alone,
-    first_input, read_form_events,
+    first_input, read_form_events, user_setting_value,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};
@@ -90,7 +92,8 @@ pub use tabular::{
 };
 pub use transport::{HttpTransport, TransportError};
 pub use value::{
-    Array, Date, Decimal, EnumRef, Kind, Map, Ref, Structure, TypeName, Uuid, Value, ValueError,
+    Array, Date, Decimal, EnumRef, Kind, Map, Ref, Structure, TypeName, UiPart, Uuid, Value,
+    ValueError,
 };
 pub use wire::Wire;
 pub use write::{

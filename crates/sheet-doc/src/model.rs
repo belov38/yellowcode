@@ -155,6 +155,7 @@ pub struct Cell {
     pub fmt: Option<Rc<Format>>,
     pub text: Vec<(String, String)>,
     pub formatted: Vec<(String, String)>,
+    pub markup: Option<String>,
     pub empty_text: bool,
     pub parameter: Option<String>,
     pub detail_parameter: Option<String>,
@@ -521,6 +522,21 @@ pub struct Sheet {
     pub composed: bool,
     pub drawing_places: Vec<DrawingPlace>,
     pub whole: bool,
+    pub content_rows: Option<u32>,
+    pub row_contents: Option<Rc<BTreeMap<u32, Option<String>>>>,
+    pub pictures: Vec<PictureDrawing>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PictureDrawing {
+    pub id: u32,
+    pub name: Option<String>,
+    pub place: DrawingPlace,
+    pub auto_size: bool,
+    pub picture_size: String,
+    pub z_order: u32,
+    pub picture_index: u32,
+    pub picture: Option<(std::sync::Arc<[u8]>, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -605,6 +621,15 @@ impl Sheet {
             .max()
             .unwrap_or(0);
         cells.max(self.default_columns().map_or(0, |c| c.size))
+    }
+
+    pub fn find_picture(&self, name: &str) -> Option<&PictureDrawing> {
+        let key = bsl_prim::fold_name(name.trim());
+        self.pictures.iter().find(|d| {
+            d.name
+                .as_ref()
+                .is_some_and(|n| bsl_prim::fold_name(n) == key)
+        })
     }
 
     pub fn find_named(&self, name: &str) -> Option<&Named> {
@@ -790,6 +815,19 @@ impl Sheet {
                 });
             }
         }
+        for d in &self.pictures {
+            let p = &d.place;
+            let rows = !a.has_rows() || (a.row_in(p.begin_row) && a.row_in(p.end_row));
+            let cols = !a.has_columns() || (a.col_in(p.begin_col) && a.col_in(p.end_col));
+            if rows && cols {
+                let mut d = d.clone();
+                d.place.begin_row -= dr;
+                d.place.end_row -= dr;
+                d.place.begin_col -= dc;
+                d.place.end_col -= dc;
+                out.pictures.push(d);
+            }
+        }
         for m in &self.merges {
             let rows = m
                 .row
@@ -890,6 +928,23 @@ impl Sheet {
                 name: n.name.clone(),
                 area,
             });
+        }
+        for d in &src.pictures {
+            let mut d = d.clone();
+            if let Some(name) = &d.name {
+                let key = bsl_prim::fold_name(name);
+                self.pictures.retain(|p| {
+                    p.name
+                        .as_ref()
+                        .is_none_or(|n| bsl_prim::fold_name(n) != key)
+                });
+            }
+            d.id = self.pictures.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            d.place.begin_row += top;
+            d.place.end_row += top;
+            d.place.begin_col += left;
+            d.place.end_col += left;
+            self.pictures.push(d);
         }
         for m in &src.merges {
             self.merges.push(Merge {

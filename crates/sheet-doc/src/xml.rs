@@ -200,11 +200,114 @@ pub fn read(text: &str) -> Result<Sheet, XmlError> {
         sheet.columns.push(default_columns.unwrap_or_default());
         sheet.columns.extend(sets);
     }
+    if let Some(pictures) = read_pictures(root, &format)? {
+        let named_drawing = |raw: &str| raw.contains("NamedItemDrawing");
+        sheet.other.retain(|(n, raw)| {
+            !(n == "drawing" || n == "picture" || (n == "namedItem" && named_drawing(raw)))
+        });
+        sheet.pictures = pictures;
+    }
     sheet.height = sheet.height.max(last_row.map_or(0, |l| l + 1));
     Ok(sheet)
 }
 
 type FormatOf<'f> = dyn Fn(Node, &str) -> Result<Option<Rc<Format>>, XmlError> + 'f;
+
+const PICTURE_FIELDS: [&str; 15] = [
+    "drawingType",
+    "id",
+    "formatIndex",
+    "beginRow",
+    "beginRowOffset",
+    "endRow",
+    "endRowOffset",
+    "beginColumn",
+    "beginColumnOffset",
+    "endColumn",
+    "endColumnOffset",
+    "autoSize",
+    "pictureSize",
+    "zOrder",
+    "pictureIndex",
+];
+
+fn read_pictures(
+    root: Node,
+    format: &FormatOf,
+) -> Result<Option<Vec<crate::model::PictureDrawing>>, XmlError> {
+    let elements = |name: &'static str| {
+        root.children()
+            .filter(move |n| n.is_element() && n.tag_name().name() == name)
+    };
+    let mut out = Vec::new();
+    for d in elements("drawing") {
+        let fields: Vec<Node> = d.children().filter(Node::is_element).collect();
+        if fields.len() != PICTURE_FIELDS.len()
+            || fields
+                .iter()
+                .zip(PICTURE_FIELDS)
+                .any(|(f, name)| f.tag_name().name() != name)
+            || child(d, "drawingType").map(text_of).as_deref() != Some("Picture")
+        {
+            return Ok(None);
+        }
+        let field =
+            |name: &str| child(d, name).ok_or_else(|| bad(format!("drawing without {name}")));
+        let at = |name: &str, max: u32| -> Result<u32, XmlError> { index(field(name)?, name, max) };
+        let picture_index = at("pictureIndex", u32::MAX)?;
+        let empty = elements("picture").any(|p| {
+            child(p, "index").map(text_of) == Some(picture_index.saturating_sub(1).to_string())
+                && child(p, "picture").is_some_and(|x| {
+                    x.children().next().is_none() && x.attributes().next().is_none()
+                })
+        });
+        let Some(fmt) = format(field("formatIndex")?, "drawing format")? else {
+            return Ok(None);
+        };
+        if picture_index == 0 || !empty {
+            return Ok(None);
+        }
+        out.push(crate::model::PictureDrawing {
+            id: at("id", u32::MAX)?,
+            name: None,
+            place: crate::model::DrawingPlace {
+                begin_row: at("beginRow", MAX_ROWS)?,
+                begin_row_offset: at("beginRowOffset", u32::MAX)?,
+                end_row: at("endRow", MAX_ROWS)?,
+                end_row_offset: at("endRowOffset", u32::MAX)?,
+                begin_col: at("beginColumn", MAX_COLUMNS)?,
+                begin_col_offset: at("beginColumnOffset", u32::MAX)?,
+                end_col: at("endColumn", MAX_COLUMNS)?,
+                end_col_offset: at("endColumnOffset", u32::MAX)?,
+                fmt,
+            },
+            auto_size: text_of(field("autoSize")?) == "true",
+            picture_size: text_of(field("pictureSize")?),
+            z_order: at("zOrder", u32::MAX)?,
+            picture_index,
+            picture: None,
+        });
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    for n in elements("namedItem").filter(|n| child(*n, "area").is_none()) {
+        let is_drawing = n
+            .attributes()
+            .any(|a| a.name() == "type" && a.value().ends_with("NamedItemDrawing"));
+        let id = child(n, "drawingID").map(|i| index(i, "drawingID", u32::MAX));
+        let name = child(n, "name").map(text_of);
+        let (true, Some(id), Some(name)) = (is_drawing, id, name) else {
+            return Ok(None);
+        };
+        let id = id?;
+        match out.iter_mut().find(|d| d.id == id && d.name.is_none()) {
+            Some(d) => d.name = Some(name),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(out))
+}
 
 fn read_row(text: &str, row: Node, format: &FormatOf) -> Result<Row, XmlError> {
     let mut out = Row {

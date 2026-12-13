@@ -182,9 +182,14 @@ pub(crate) struct FormCtx<'a> {
     pub source_serialization: super::Serialization,
     pub prop_depth: usize,
     raised: bool,
+    pub(crate) strict_code: Option<&'static str>,
 }
 
 impl<'a> FormCtx<'a> {
+    pub(crate) fn strict_source(&self) -> bool {
+        self.source_serialization.outer == 3 && self.source_serialization.form == 38
+    }
+
     pub(crate) fn new(cfg: &'a dyn FormResolution, shared: &'a Shared, info: FormInfo<'a>) -> Self {
         let mut fc = FormCtx {
             cfg,
@@ -196,6 +201,7 @@ impl<'a> FormCtx<'a> {
             form_cat: String::new(),
             prop_depth: 0,
             raised: false,
+            strict_code: None,
         };
         codecs_a::prepare(&mut fc);
         fc
@@ -207,6 +213,11 @@ impl<'a> FormCtx<'a> {
 
     pub(crate) fn raise(&mut self) {
         self.raised = true;
+    }
+
+    pub(crate) fn raise_strict(&mut self, code: &'static str) {
+        self.raised = true;
+        self.strict_code.get_or_insert(code);
     }
 
     pub(crate) fn check<T>(&mut self, r: Py<T>) -> Option<T> {
@@ -610,6 +621,9 @@ pub(crate) fn emit_prop(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'
                 r = Emit::Absent;
             }
         }
+        if fc.strict_source() && matches!(r, Emit::Cannot) {
+            fc.raise_strict("strict338:unwritten-property");
+        }
         return r;
     }
     let Some(ent) = ent else {
@@ -626,7 +640,9 @@ pub(crate) fn emit_prop(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'
         return Emit::Cannot;
     };
     let result = emit_generic(fc, prop, ent, v);
-    if (external_only || external_strict) && matches!(result, Emit::Cannot) {
+    if fc.strict_source() && matches!(result, Emit::Cannot) {
+        fc.raise_strict("strict338:unwritten-value");
+    } else if (external_only || external_strict) && matches!(result, Emit::Cannot) {
         fc.raise();
     }
     result
@@ -759,8 +775,19 @@ pub(crate) fn form_to_xml_from_source(
     owner: Option<&str>,
     source: super::Serialization,
 ) -> Option<FormXml> {
+    form_to_xml_coded(cfg, shared, entry, owner, source, &mut None)
+}
+
+pub(crate) fn form_to_xml_coded(
+    cfg: &dyn FormResolution,
+    shared: &Shared,
+    entry: &Node,
+    owner: Option<&str>,
+    source: super::Serialization,
+    code: &mut Option<&'static str>,
+) -> Option<FormXml> {
     let mut df = decode_form(entry)?;
-    if fc_external_owner(owner) {
+    {
         let tail = super::upgrade::form::xml_tail(df.tail()).ok()?;
         let begin = df.form.children_at?.checked_add(1)?;
         df.form.body.truncate(begin);
@@ -791,6 +818,7 @@ pub(crate) fn form_to_xml_from_source(
         .iter()
     {
         if fc.raised() {
+            *code = fc.strict_code;
             return None;
         }
         match el {
@@ -817,6 +845,7 @@ pub(crate) fn form_to_xml_from_source(
         }
     }
     if fc.raised() {
+        *code = fc.strict_code;
         return None;
     }
     lines.push("</Form>".to_string());

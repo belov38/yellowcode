@@ -23,7 +23,7 @@ pub const ENV: &str = "YELLOWCODE_TELEMETRY";
 
 pub const PAGE: &str = "https://yellowcode.dev/telemetry/";
 
-pub const SEND_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const SEND_TIMEOUT: Duration = Duration::from_millis(2500);
 
 const KEEP_DAYS: i64 = 35;
 const MAX_PENDING: usize = 2000;

@@ -16,6 +16,14 @@ pub(crate) struct Opaque {
     document: Option<String>,
     paras: html::SharedParagraphs,
     unseen: html::UnseenHtml,
+    sheet: RefCell<Option<Value>>,
+}
+
+pub(crate) fn sheet(v: &Value) -> Option<Value> {
+    let Value::Object(o) = v else { return None };
+    o.as_any()
+        .downcast_ref::<Opaque>()
+        .and_then(|d| d.sheet.borrow().clone())
 }
 
 const DOCUMENT_METHODS: [(&str, &str); 4] = [
@@ -32,6 +40,7 @@ pub(crate) fn value(type_name: &str) -> Value {
         document: None,
         paras: Rc::new(RefCell::new(None)),
         unseen: Rc::new(std::cell::Cell::new((None, 0))),
+        sheet: RefCell::new(None),
     }) as ObjRef)
 }
 
@@ -41,6 +50,7 @@ pub(crate) fn formatted_document(type_name: &str, id: String) -> Value {
         document: Some(id),
         paras: Rc::new(RefCell::new(None)),
         unseen: Rc::new(std::cell::Cell::new((None, 0))),
+        sheet: RefCell::new(None),
     }) as ObjRef)
 }
 
@@ -72,10 +82,37 @@ impl Opaque {
     fn refuse(&self, what: &str) -> HostError {
         HostError::not_implemented(&format!("РеквизитФормы<{}>", self.name), what)
     }
+
+    fn is_sheet(&self) -> bool {
+        self.name.rsplit(':').next() == Some("SpreadsheetDocument")
+    }
+
+    fn sheet_doc(&self, ex: &mut Execution) -> Result<ObjRef, Exception> {
+        if let Some(Value::Object(o)) = self.sheet.borrow().as_ref() {
+            return Ok(o.clone());
+        }
+        let doc = ex.construct_by_name("ТабличныйДокумент", &mut [])?;
+        let Value::Object(o) = &doc else {
+            return Err(ex.error(self.refuse("ТабличныйДокумент")));
+        };
+        let o = o.clone();
+        *self.sheet.borrow_mut() = Some(doc);
+        Ok(o)
+    }
+
+    fn made_sheet(&self) -> Option<ObjRef> {
+        match self.sheet.borrow().as_ref() {
+            Some(Value::Object(o)) => Some(o.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl HostObject for Opaque {
     fn type_id(&self) -> TypeId {
+        if self.is_sheet() {
+            return TypeId::of_catalog(type_idx("ТабличныйДокумент"));
+        }
         TypeId::of_catalog(type_idx("Структура"))
     }
     fn as_any(&self) -> &dyn Any {
@@ -92,6 +129,10 @@ impl HostObject for Opaque {
         ex: &mut Execution,
         name: &str,
     ) -> Result<Option<MemberId>, Exception> {
+        if self.is_sheet() {
+            let doc = self.sheet_doc(ex)?;
+            return doc.find_member_guarded(ex, name);
+        }
         if self.document.is_some() {
             let n = bsl_prim::fold_name(name);
             if let Some(i) = DOCUMENT_METHODS
@@ -104,6 +145,9 @@ impl HostObject for Opaque {
         Err(ex.error(self.refuse(name)))
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if let Some(doc) = self.made_sheet() {
+            return doc.member_kind(m);
+        }
         let (min, max) = match m.0.checked_sub(DOCUMENT_BASE)? {
             3 => {
                 return Some(MemberKind::Property {
@@ -122,7 +166,10 @@ impl HostObject for Opaque {
             max_args: Some(max),
         })
     }
-    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if self.is_sheet() {
+            return self.sheet_doc(ex)?.get(ex, m);
+        }
         if self.document.is_some() && m.0 == DOCUMENT_BASE + 3 {
             return Ok(html::paragraph_items(
                 self.paras.clone(),
@@ -131,10 +178,16 @@ impl HostObject for Opaque {
         }
         Err(self.refuse(member(m)).into())
     }
-    fn set(&self, _ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        if self.is_sheet() {
+            return self.sheet_doc(ex)?.set(ex, m, v);
+        }
         Err(self.refuse(member(m)).into())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if self.is_sheet() {
+            return self.sheet_doc(ex)?.call(ex, m, args);
+        }
         match m.0.checked_sub(DOCUMENT_BASE) {
             Some(0) if self.document.is_some() => {
                 let (paras, plain) = html::set_html_args(ex, args)?;

@@ -112,10 +112,7 @@ fn constant_value(
     if ex.effective_flags().safe_mode {
         return Err(refused("привилегированное получение в безопасном режиме").into());
     }
-    ex.set_privileged_mode(true)?;
-    let got = constants::get(ex, app, constant);
-    ex.set_privileged_mode(false)?;
-    got
+    constants::read_value(ex, app, constant, true)
 }
 
 fn admit_catalog(ex: &mut Execution, app: &Application, catalog: ObjId) -> CallResult<()> {

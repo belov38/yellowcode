@@ -1,0 +1,120 @@
+# The values of a new chart of the platform 8.5.1.1529 (`Новый Диаграмма`, СериализаторXDTO of ibsrv,
+# LIVE-DOC probe 2026-12-13) by the kinds of the types of the XDTO model chart_root, made by
+# tools/form-host/chart_defaults.py: <name> <kind> <value> (see the script).
+seriesCurId	text	1
+pointsCurId	text	0
+isSeriesDesign	text	true
+realSeriesCount	text	0
+realExSeriesData	series	1;auto;2,false,Solid;Auto;Сводная;false;false;false;false
+isPointsDesign	text	true
+realPointCount	text	0
+curSeries	text	-1
+curPoint	text	0
+chartType	text	Column
+circleLabelType	text	None
+labelsDelimiter	text	, 
+labelsLocation	text	Auto
+lbFormat	empty	
+lbpFormat	empty	
+labelsColor	color	style:FormTextColor
+labelsFont	font	kind=AutoFont
+transparentLabelsBkg	text	true
+labelsBkgColor	color	auto
+labelsBorder	border	1;Single
+labelsBorderColor	color	auto
+circleExpandMode	text	None
+chart3Dcrd	text	SouthWest
+title	empty	
+isShowTitle	text	true
+isShowLegend	text	true
+ttlBorder	border	0;WithoutBorder
+ttlBorderColor	color	style:BorderColor
+lgBorder	border	0;WithoutBorder
+lgBorderColor	color	style:BorderColor
+chBorder	border	0;WithoutBorder
+chBorderColor	color	style:BorderColor
+transparent	text	false
+bkgColor	color	style:FormBackColor
+isTrnspTtl	text	true
+ttlColor	color	style:FormBackColor
+isTrnspLeg	text	true
+legColor	color	style:FormBackColor
+isTrnspCh	text	false
+chColor	color	#FFFFFF
+ttlTxtColor	color	style:FormTextColor
+legTxtColor	color	style:FormTextColor
+chTxtColor	color	style:FormTextColor
+ttlFont	font	kind=AutoFont
+legFont	font	kind=AutoFont
+chFont	font	kind=AutoFont
+isShowScale	text	true
+isShowScaleVL	text	true
+isShowSeriesScale	text	true
+isShowPointsScale	text	true
+isShowValuesScale	text	true
+vsFormat	empty	
+xLabelsOrientation	text	Auto
+scaleLine	line	1;false;Solid
+scaleColor	color	auto
+isAutoSeriesName	text	true
+isAutoPointName	text	true
+maxMode	text	NotDefined
+maxSeries	text	4
+maxSeriesPrc	text	30
+spaceMode	text	Half
+baseVal	text	0
+isOutline	text	false
+realPiePoint	text	0
+realStockSeries	text	0
+isLight	text	true
+isGradient	text	false
+isTransposition	text	false
+hideBaseVal	text	false
+dataTable	text	false
+dtVerLines	text	true
+dtHorLines	text	true
+dtHAlign	text	Right
+dtFormat	empty	
+dtKeys	text	true
+paletteKind	text	Auto
+animation	text	Auto
+rebuildTime	text	0
+isTransposed	text	false
+autoTransposition	text	false
+legendScrollEnable	text	false
+surfaceColor	color	#A90000
+radarScaleType	text	Circle
+gaugeValuesPresentation	text	Needle
+gaugeQualityBands	attrs	useTextStr=false;useTooltipStr=false
+beginGaugeAngle	text	0
+endGaugeAngle	text	180
+gaugeThickness	text	5
+gaugeLabelsLocation	text	InsideScale
+gaugeLabelsArcDirection	text	false
+gaugeBushThickness	text	4
+gaugeBushColor	color	#A9A9A9
+autoMaxValue	text	true
+userMaxValue	text	0
+autoMinValue	text	true
+userMinValue	text	0
+elementsIsInit	text	false
+titleIsInit	text	true
+legendIsInit	text	true
+chartIsInit	text	true
+elementsChart	rect	0;0.17;0;0
+elementsLegend	rect	0.83;0;0.08;0
+elementsTitle	rect	0.83;0;0;0.92
+borderColor	color	style:BorderColor
+border	border	0;WithoutBorder
+dataSourceDescription	empty	
+isDataSourceMode	text	false
+isRandomizedNewValues	text	true
+splineStrain	text	95
+translucencePercent	text	0
+funnelNeckHeightPercent	text	10
+funnelNeckWidthPercent	text	10
+funnelGapSumPercent	text	3
+multiStageLinkLine	line	1;false;Solid
+multiStageLinkColor	color	#000000
+valuesAxis	empty	
+pointsAxis	empty	

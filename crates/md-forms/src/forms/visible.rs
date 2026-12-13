@@ -106,8 +106,12 @@ pub(crate) fn mapping(tables: TableView<'_>) -> std::result::Result<Mapping, Str
     })
 }
 
-pub(crate) const COMPAT_MODES: [FormCompat; 3] =
-    [FormCompat::Base, FormCompat::V8_3_12, FormCompat::V8_5_1];
+pub(crate) const COMPAT_MODES: [FormCompat; 4] = [
+    FormCompat::Base,
+    FormCompat::V8_3_12,
+    FormCompat::V8_3_11,
+    FormCompat::V8_5_1,
+];
 
 fn embedded_mappings() -> Vec<std::result::Result<Mapping, String>> {
     [false, true]

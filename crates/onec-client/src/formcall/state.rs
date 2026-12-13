@@ -217,6 +217,8 @@ pub(super) struct FormState {
     pub(super) trees: Vec<(usize, Option<Tree>)>,
     pub(super) partial: Vec<(usize, Partial)>,
     pub(super) sheet_areas: Vec<(usize, Vec<NamedArea>)>,
+    pub(super) sheet_docs: Vec<(usize, crate::spreadsheet::SheetChanges)>,
+    pub(super) sheet_trees: Vec<(usize, crate::spreadsheet_common::SheetTree)>,
     pub(super) journal: Vec<(CollKey, Journal)>,
     pub(super) object_slots: Vec<(usize, Vec<String>)>,
     pub(super) sin: u64,
@@ -501,6 +503,8 @@ impl FormState {
         let mut trees = Vec::new();
         let mut partial = Vec::new();
         let mut sheet_areas = Vec::new();
+        let mut sheet_docs = Vec::new();
+        let mut sheet_trees = Vec::new();
         let mut object_slots = Vec::new();
         for (place, (a, v)) in attrs.iter_mut().zip(values).enumerate() {
             a.value = match v {
@@ -519,6 +523,18 @@ impl FormState {
             };
             if let (Kind::Sheet, Some(n)) = (&kinds[place], v) {
                 sheet_areas.push((place, named_areas(*n)));
+                let mut count = crate::spreadsheet::CellCount::default();
+                if let Ok(doc) = crate::spreadsheet::read_document(
+                    *n,
+                    false,
+                    crate::spreadsheet::DEFAULT_LIMITS,
+                    &mut count,
+                ) {
+                    sheet_docs.push((place, doc));
+                }
+                if let Ok(t) = crate::spreadsheet_common::SheetTree::read(*n) {
+                    sheet_trees.push((place, t));
+                }
             }
             if let (Kind::Object(id), Some(n)) = (&kinds[place], v)
                 && let Some(d) = data.objects.get(id)
@@ -539,6 +555,8 @@ impl FormState {
             trees,
             partial,
             sheet_areas,
+            sheet_docs,
+            sheet_trees,
             journal: Vec::new(),
             object_slots,
             sin: 0,
@@ -599,6 +617,33 @@ impl FormState {
             rows: cells,
         };
         Ok(())
+    }
+
+    fn apply_sheet(&mut self, place: usize, v: Node) {
+        if crate::spreadsheet_common::is_common_part(v)
+            || crate::spreadsheet_common::is_unchanged(v)
+        {
+            return;
+        }
+        self.sheet_areas.retain(|(p, _)| *p != place);
+        self.sheet_docs.retain(|(p, _)| *p != place);
+        self.sheet_trees.retain(|(p, _)| *p != place);
+        let Some(full) = crate::spreadsheet_common::full_document_of(v) else {
+            return;
+        };
+        self.sheet_areas.push((place, named_areas(full)));
+        let mut count = crate::spreadsheet::CellCount::default();
+        if let Ok(doc) = crate::spreadsheet::read_document(
+            full,
+            full.tag_name().name() == "fullDocument",
+            crate::spreadsheet::DEFAULT_LIMITS,
+            &mut count,
+        ) {
+            self.sheet_docs.push((place, doc));
+        }
+        if let Ok(t) = crate::spreadsheet_common::SheetTree::read(full) {
+            self.sheet_trees.push((place, t));
+        }
     }
 
     pub(super) fn apply(
@@ -747,7 +792,7 @@ impl FormState {
                 (Kind::Tree(columns), _) => {
                     self.apply_tree(place, v, &columns, types, warnings, &name)
                 }
-                (Kind::Sheet, _) => self.sheet_areas.retain(|(p, _)| *p != place),
+                (Kind::Sheet, _) => self.apply_sheet(place, v),
                 (Kind::Object(id), _) => {
                     let Some(d) = data.objects.get(&id) else {
                         continue;

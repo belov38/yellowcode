@@ -41,7 +41,10 @@ Linux и macOS: установка пустого пароля. Windows: соз�
   yellowcode ib users delete base Оператор --confirm
 
   # Очистить пароль выбранного пользователя с подтверждением
-  yellowcode ib users clear-password base Администратор --confirm";
+  yellowcode ib users clear-password base Администратор --confirm
+
+  # Очистить пароли всех подходящих пользователей с подтверждением
+  yellowcode ib users clear-password base --all --confirm";
 
 macro_rules! mutation_help {
     ($examples:literal) => {
@@ -106,6 +109,9 @@ const DELETE_HELP: &str = mutation_help!(
 const CLEAR_PASSWORD_HELP: &str = mutation_help!(
     "  # Пустой пароль пользователю
   yellowcode ib users clear-password base Администратор --confirm
+
+  # Пустой пароль всем подходящим пользователям базы
+  yellowcode ib users clear-password base --all --confirm
 
   # То же в файловой базе, загруженной из DT
   yellowcode convert backup.dt --to 1cd --output new-base/1Cv8.1CD
@@ -246,23 +252,30 @@ pub(crate) enum Command {
         )]
         allow_last_user: bool,
     },
-    /// Clear the selected user's password with explicit confirmation.
+    /// Clear the selected user's password or all eligible users' passwords with explicit confirmation.
     #[command(
-        about = "Очистить пароль выбранного пользователя с явным подтверждением",
+        about = "Очистить пароль выбранного пользователя или всех подходящих пользователей с явным подтверждением",
         after_help = CLEAR_PASSWORD_HELP
     )]
     ClearPassword {
         #[command(flatten)]
         base: Base,
         /// User name or UUID; use UUID when names are ambiguous.
-        #[arg(help = "Имя или UUID пользователя; при совпадении имён укажите UUID")]
-        identity: String,
-        /// Confirm the explicit password operation for the selected user.
+        #[arg(
+            required_unless_present = "all",
+            conflicts_with = "all",
+            help = "Имя или UUID пользователя; при совпадении имён укажите UUID (не используется с --all)"
+        )]
+        identity: Option<String>,
+        /// Clear passwords for all eligible users in one transaction.
         #[arg(
             long,
-            required = true,
-            help = "Подтвердить установку пустого пароля выбранному пользователю"
+            conflicts_with = "identity",
+            help = "Очистить пароли всех подходящих пользователей базы (неподходящие пропускаются со сводкой)"
         )]
+        all: bool,
+        /// Confirm the explicit password operation.
+        #[arg(long, required = true, help = "Подтвердить установку пустого пароля")]
         confirm: bool,
     },
 }
@@ -343,15 +356,23 @@ pub(crate) fn run(command: Command, out: &mut dyn Write, tty: bool) -> yellowcod
         Command::ClearPassword {
             base,
             identity,
+            all,
             confirm,
-        } => write(
-            base,
-            users::UserAction::ClearPassword { identity },
-            confirm,
-            false,
-            out,
-            tty,
-        ),
+        } => {
+            if all {
+                clear_all(base, confirm, out, tty)
+            } else {
+                let identity = identity.ok_or(users::UserWriteError::InvalidInput("identity"))?;
+                write(
+                    base,
+                    users::UserAction::ClearPassword { identity },
+                    confirm,
+                    false,
+                    out,
+                    tty,
+                )
+            }
+        }
     }
 }
 
@@ -384,6 +405,39 @@ fn write(
         },
     )?;
     publish_outcome(&outcome, base.json(tty), out)
+}
+
+fn clear_all(
+    base: Base,
+    confirmed: bool,
+    out: &mut dyn Write,
+    tty: bool,
+) -> yellowcode_core::Result<()> {
+    let snapshot = users::write_snapshot(&base.base)?;
+    let outcome = users::clear_all_passwords(
+        &base.base,
+        &users::ClearAllPasswordsRequest {
+            revision: snapshot.revision,
+            confirmed,
+        },
+    )?;
+    publish_clear_all_outcome(&outcome, base.json(tty), out)
+}
+
+fn publish_clear_all_outcome(
+    outcome: &users::ClearAllPasswordsOutcome,
+    json: bool,
+    out: &mut dyn Write,
+) -> yellowcode_core::Result<()> {
+    let result = (|| -> yellowcode_core::Result<()> {
+        if json {
+            users::write_json(out, outcome)?;
+        } else {
+            users::write_clear_all_outcome(out, outcome)?;
+        }
+        Ok(())
+    })();
+    result.map_err(|_| committed_output_error())
 }
 
 fn publish_outcome(

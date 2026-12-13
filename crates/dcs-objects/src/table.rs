@@ -3,8 +3,12 @@ use crate::compose::{
     no, order_items_of, resource_of, selected_kind, skipped, used,
 };
 use crate::field::{Kind, path_of};
+use bsl_prim::{Number, Str, Strength};
 use bsl_vm::{Arg, BinOp, CallResult, CmpOp, Execution, Value};
 use sheet_doc::model::{Cell, ColumnSet, Format, FormatItem, Merge, Sheet};
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 #[derive(Clone, Debug)]
@@ -320,16 +324,109 @@ pub(crate) fn add(ex: &mut Execution, slot: &mut Option<Value>, v: &Value) -> Ca
     Ok(())
 }
 
-pub(crate) fn key_of(keys: &mut Vec<Key>, value: Value, text: String) -> usize {
-    match keys
-        .iter()
-        .position(|k| bsl_vm::ops::equal(&k.value, &value))
-    {
-        Some(i) => i,
-        None => {
-            keys.push(Key { value, text });
-            keys.len() - 1
+fn value_hash(v: &Value) -> Option<u64> {
+    fn mix<H: Hash>(tag: u8, val: H) -> u64 {
+        let mut h = DefaultHasher::new();
+        tag.hash(&mut h);
+        val.hash(&mut h);
+        h.finish()
+    }
+    match v {
+        Value::Undefined => Some(mix(0, 0u8)),
+        Value::Null => Some(mix(1, 0u8)),
+        Value::Bool(b) => Some(mix(2, i64::from(*b))),
+        Value::Number(n) => {
+            if *n == Number::from_i64(0) {
+                Some(mix(2, 0i64))
+            } else if *n == Number::from_i64(1) {
+                Some(mix(2, 1i64))
+            } else {
+                Some(mix(3, n.to_xml_string()))
+            }
         }
+        Value::String(s) => Some(mix(4, s.units())),
+        Value::Date(d) => Some(mix(5, d)),
+        Value::Type(t) => Some(mix(6, t)),
+        Value::Object(o) => o.boost_hash().map(|bh| mix(7, bh)),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct KeyIndex {
+    keys: Vec<Key>,
+    buckets: HashMap<u64, Vec<usize>>,
+    unhashed: Vec<usize>,
+}
+
+impl KeyIndex {
+    pub(crate) fn insert(&mut self, value: Value, text: String) -> usize {
+        if let Some(h) = value_hash(&value) {
+            if let Some(bucket) = self.buckets.get(&h) {
+                for &idx in bucket {
+                    if self
+                        .keys
+                        .get(idx)
+                        .is_some_and(|k| bsl_vm::ops::equal(&k.value, &value))
+                    {
+                        return idx;
+                    }
+                }
+            }
+            let idx = self.keys.len();
+            self.keys.push(Key { value, text });
+            self.buckets.entry(h).or_default().push(idx);
+            idx
+        } else {
+            for &idx in &self.unhashed {
+                if self
+                    .keys
+                    .get(idx)
+                    .is_some_and(|k| bsl_vm::ops::equal(&k.value, &value))
+                {
+                    return idx;
+                }
+            }
+            let idx = self.keys.len();
+            self.keys.push(Key { value, text });
+            self.unhashed.push(idx);
+            idx
+        }
+    }
+
+    pub(crate) fn into_keys(self) -> Vec<Key> {
+        self.keys
+    }
+}
+
+pub(crate) fn result_column_indices(
+    ex: &mut Execution,
+    result: &Value,
+) -> CallResult<HashMap<String, Value>> {
+    let columns = get(ex, result, "Колонки")?;
+    let ncols = match ex.call_method(&columns, "Количество", &mut [], true)? {
+        Value::Number(n) => usize::try_from(n.to_i64().unwrap_or(0)).unwrap_or(0),
+        _ => 0,
+    };
+    let mut map = HashMap::with_capacity(ncols);
+    for j in 0..ncols {
+        let col = ex.index_get(&columns, &Value::from(j as i64))?;
+        if let Value::String(name) = get(ex, &col, "Имя")? {
+            map.entry(fold(&name.to_string_lossy()))
+                .or_insert_with(|| Value::from(j as i64));
+        }
+    }
+    Ok(map)
+}
+
+pub(crate) fn read_sel(
+    ex: &mut Execution,
+    sel: &Value,
+    idx: Option<&Value>,
+    name: &str,
+) -> CallResult<Value> {
+    match idx {
+        Some(i) => Ok(ex.index_get(sel, i)?),
+        None => get(ex, sel, name),
     }
 }
 
@@ -341,36 +438,65 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &TablePlan) -> CallRes
         .map(|r| r.path.clone())
         .unwrap_or_default();
     let scale = fraction_digits(ex, &result, &resource)?;
+    let col_idx = result_column_indices(ex, &result)?;
+    let row_val_idx = col_idx.get(&fold(&t.row.path)).cloned();
+    let row_pres_idx = t
+        .row
+        .presentation
+        .as_deref()
+        .and_then(|p| col_idx.get(&fold(p)).cloned());
+    let col_val_idx = col_idx.get(&fold(&t.col.path)).cloned();
+    let col_pres_idx = t
+        .col
+        .presentation
+        .as_deref()
+        .and_then(|p| col_idx.get(&fold(p)).cloned());
+    let res_idx = col_idx.get(&fold(&resource)).cloned();
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
-    let mut rows: Vec<Key> = Vec::new();
-    let mut cols: Vec<Key> = Vec::new();
+    let mut rows = KeyIndex::default();
+    let mut cols = KeyIndex::default();
     let mut records: Vec<(usize, usize, Value)> = Vec::new();
     while matches!(
         ex.call_method(&sel, "Следующий", &mut [], true)?,
         Value::Bool(true)
     ) {
         let mut keys = [0usize; 2];
-        for (k, (axis, list)) in [(&t.row, &mut rows), (&t.col, &mut cols)]
-            .into_iter()
-            .enumerate()
-            .take(if t.no_columns { 1 } else { 2 })
+        for (k, (axis, v_idx, p_idx, list)) in [
+            (
+                &t.row,
+                row_val_idx.as_ref(),
+                row_pres_idx.as_ref(),
+                &mut rows,
+            ),
+            (
+                &t.col,
+                col_val_idx.as_ref(),
+                col_pres_idx.as_ref(),
+                &mut cols,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        .take(if t.no_columns { 1 } else { 2 })
         {
-            let value = ex.get_member(&sel, &axis.path)?;
+            let value = read_sel(ex, &sel, v_idx, &axis.path)?;
             let shown = match &axis.presentation {
-                Some(p) => ex.get_member(&sel, p)?,
+                Some(p) => read_sel(ex, &sel, p_idx, p)?,
                 None => value.clone(),
             };
             let text = ex.present(&shown)?.to_string_lossy();
             if let Some(slot) = keys.get_mut(k) {
-                *slot = key_of(list, value, text);
+                *slot = list.insert(value, text);
             }
         }
-        let v = ex.get_member(&sel, &resource)?;
+        let v = read_sel(ex, &sel, res_idx.as_ref(), &resource)?;
         if matches!(v, Value::Null | Value::Undefined) {
             continue;
         }
         records.push((keys[0], keys[1], v));
     }
+    let rows = rows.into_keys();
+    let cols = cols.into_keys();
     let row_order = sorted(ex, &rows, &t.row)?;
     let col_order = sorted(ex, &cols, &t.col)?;
     let row_at = position_map(&row_order, rows.len());
@@ -436,41 +562,145 @@ fn position_map(order: &[usize], n: usize) -> Vec<usize> {
     at
 }
 
-pub(crate) fn sorted(ex: &mut Execution, keys: &[Key], axis: &Axis) -> CallResult<Vec<usize>> {
-    let by_text = axis.presentation.is_some();
-    let key = |k: &Key| {
-        if by_text {
-            Value::from(k.text.as_str())
-        } else {
-            k.value.clone()
+pub(crate) fn merge_sort_indices<F>(n: usize, mut less: F) -> CallResult<Vec<usize>>
+where
+    F: FnMut(usize, usize) -> CallResult<bool>,
+{
+    let mut cur: Vec<usize> = (0..n).collect();
+    if n <= 1 {
+        return Ok(cur);
+    }
+    let mut buf: Vec<usize> = Vec::with_capacity(n);
+    let mut width = 1usize;
+    while width < n {
+        buf.clear();
+        let mut left = 0usize;
+        while left < n {
+            let mid = (left + width).min(n);
+            let right = (mid + width).min(n);
+            let (mut i, mut j) = (left, mid);
+            while i < mid && j < right {
+                let (Some(&ci), Some(&cj)) = (cur.get(i), cur.get(j)) else {
+                    break;
+                };
+                if less(cj, ci)? {
+                    buf.push(cj);
+                    j += 1;
+                } else {
+                    buf.push(ci);
+                    i += 1;
+                }
+            }
+            if let Some(tail) = cur.get(i..mid) {
+                buf.extend_from_slice(tail);
+            }
+            if let Some(tail) = cur.get(j..right) {
+                buf.extend_from_slice(tail);
+            }
+            left = right;
         }
-    };
-    let mut order: Vec<usize> = (0..keys.len()).collect();
-    for i in 1..order.len() {
-        let mut j = i;
-        while j > 0 {
-            let (Some(a), Some(b)) = (
-                order.get(j - 1).and_then(|i| keys.get(*i)),
-                order.get(j).and_then(|i| keys.get(*i)),
-            ) else {
-                break;
-            };
-            let (x, y) = (key(a), key(b));
-            let (x, y) = if axis.desc { (x, y) } else { (y, x) };
-            let before = match (&x, &y) {
-                _ if bsl_vm::ops::equal(&x, &y) => false,
-                (Value::Null, _) => true,
-                (_, Value::Null) => false,
-                _ => bsl_vm::ops::compare(ex, CmpOp::Lt, &x, &y)?,
-            };
-            if !before {
+        std::mem::swap(&mut cur, &mut buf);
+        width <<= 1;
+    }
+    Ok(cur)
+}
+
+pub(crate) fn merge_sort_by<T, F>(items: &mut [T], mut less: F) -> CallResult<()>
+where
+    F: FnMut(&T, &T) -> CallResult<bool>,
+{
+    let n = items.len();
+    if n <= 1 {
+        return Ok(());
+    }
+    let mut order = merge_sort_indices(n, |a, b| match (items.get(a), items.get(b)) {
+        (Some(x), Some(y)) => less(x, y),
+        _ => Ok(false),
+    })?;
+    for i in 0..n {
+        if order.get(i) == Some(&i) {
+            continue;
+        }
+        let mut cur = i;
+        while let Some(&next) = order.get(cur) {
+            if let Some(slot) = order.get_mut(cur) {
+                *slot = cur;
+            }
+            if next == i {
                 break;
             }
-            order.swap(j - 1, j);
-            j -= 1;
+            items.swap(cur, next);
+            cur = next;
         }
     }
-    Ok(order)
+    Ok(())
+}
+
+pub(crate) fn sorted(ex: &mut Execution, keys: &[Key], axis: &Axis) -> CallResult<Vec<usize>> {
+    if keys.len() <= 1 {
+        return Ok((0..keys.len()).collect());
+    }
+    let by_text = axis.presentation.is_some();
+    if by_text {
+        let mut sks: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+        for k in keys {
+            let s = Str::from(k.text.as_str());
+            ex.charge(s.len().max(1) as u64)?;
+            let sk = ex
+                .env()
+                .collation()
+                .try_sort_key(Strength::Tertiary, s.units())
+                .map_err(|e| ex.collation_error(e))?;
+            sks.push(sk);
+        }
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (ka, kb) = (sks.get(a), sks.get(b));
+            if axis.desc { kb.cmp(&ka) } else { ka.cmp(&kb) }
+        });
+        return Ok(order);
+    }
+    if keys
+        .iter()
+        .all(|k| matches!(k.value, Value::Null | Value::String(_)))
+    {
+        let mut sks: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Value::String(s) = &k.value {
+                ex.charge(s.len().max(1) as u64)?;
+                let sk = ex
+                    .env()
+                    .collation()
+                    .try_sort_key(Strength::Tertiary, s.units())
+                    .map_err(|e| ex.collation_error(e))?;
+                sks.push(Some(sk));
+            } else {
+                sks.push(None);
+            }
+        }
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (ka, kb) = (sks.get(a), sks.get(b));
+            if axis.desc { kb.cmp(&ka) } else { ka.cmp(&kb) }
+        });
+        return Ok(order);
+    }
+    merge_sort_indices(keys.len(), |b, a| {
+        let (Some(ka), Some(kb)) = (keys.get(a), keys.get(b)) else {
+            return Ok(false);
+        };
+        let (x, y) = if axis.desc {
+            (&ka.value, &kb.value)
+        } else {
+            (&kb.value, &ka.value)
+        };
+        Ok(match (x, y) {
+            _ if bsl_vm::ops::equal(x, y) => false,
+            (Value::Null, _) => true,
+            (_, Value::Null) => false,
+            _ => bsl_vm::ops::compare(ex, CmpOp::Lt, x, y)?,
+        })
+    })
 }
 
 pub(crate) fn fraction_digits(ex: &mut Execution, result: &Value, name: &str) -> CallResult<u32> {
@@ -561,18 +791,22 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(crate) fn width_of(texts: &[(String, bool)]) -> u32 {
-    let mut chars = 0usize;
-    for (t, wrapped) in texts {
-        let n = if *wrapped {
-            t.split(' ').map(|w| w.chars().count()).max().unwrap_or(0)
-        } else {
-            t.chars().count()
-        };
-        chars = chars.max(n);
-    }
-    let w = u32::try_from(chars).unwrap_or(u32::MAX).saturating_mul(89) / 10;
-    w.max(53)
+pub(crate) fn width_of(texts: &[(String, bool, bool)]) -> u32 {
+    texts
+        .iter()
+        .map(|(t, wrapped, big)| match (big, wrapped) {
+            (true, true) => crate::widths::title_width(crate::widths::Face::Arial10, t),
+            (true, false) => crate::widths::heading_width(t),
+            (false, _) => crate::widths::text_width(crate::widths::Face::Arial8, t),
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn big_font(f: &Format) -> bool {
+    f.items
+        .iter()
+        .any(|(n, i)| n == "font" && matches!(i, FormatItem::Font(s) if s == FONT))
 }
 
 fn cmp_holds(ex: &mut Execution, v: &Value, c: Compare, right: &Value) -> CallResult<bool> {
@@ -675,9 +909,9 @@ pub(crate) fn write(
         ..Sheet::default()
     };
     let nc = c.cols.len();
-    let mut texts: Vec<Vec<(String, bool)>> = vec![Vec::new(); nc + 2];
+    let mut texts: Vec<Vec<(String, bool, bool)>> = vec![Vec::new(); nc + 2];
     let put = |sheet: &mut Sheet,
-               texts: &mut Vec<Vec<(String, bool)>>,
+               texts: &mut Vec<Vec<(String, bool, bool)>>,
                r: u32,
                col: usize,
                text: &str,
@@ -685,7 +919,7 @@ pub(crate) fn write(
                id: Option<u32>,
                wrapped: bool| {
         if let Some(list) = texts.get_mut(col) {
-            list.push((text.to_string(), wrapped));
+            list.push((text.to_string(), wrapped, big_font(fmt)));
         }
         let cell = Cell {
             fmt: Some(fmt.clone()),
@@ -1020,12 +1254,13 @@ fn filter_block(
         size: 2,
         ..ColumnSet::default()
     };
+    block.items.insert(
+        0,
+        width_format(width_of(&[("Отбор:".to_string(), false, true)])),
+    );
     block
         .items
-        .insert(0, width_format(width_of(&[("Отбор:".to_string(), false)])));
-    block
-        .items
-        .insert(1, width_format(width_of(&[(text, false)])));
+        .insert(1, width_format(width_of(&[(text, false, true)])));
     sheet.columns.push(block);
     sheet.columns.push(ColumnSet {
         id: Some(gap_id),

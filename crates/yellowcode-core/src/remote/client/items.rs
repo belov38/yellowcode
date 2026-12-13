@@ -45,7 +45,13 @@ pub(crate) struct ItemTypes {
 
 #[derive(Debug, Default)]
 pub(crate) struct ItemsHost {
-    local: Vec<(usize, i64, String, Value)>,
+    local: Vec<(usize, i64, String, Local)>,
+}
+
+#[derive(Debug, Clone)]
+enum Local {
+    Server(Value),
+    Client(VmValue),
 }
 
 fn shared(w: &WeakShared) -> CallResult<Shared> {
@@ -133,6 +139,13 @@ pub(super) fn set_current_item(
         )
         .into());
     };
+    if b.borrow()
+        .frm(form)
+        .item(id)
+        .is_some_and(|i| i.kind.as_deref() == Some("CommandBarButton"))
+    {
+        return Ok(());
+    }
     b.borrow_mut().frm_mut(form).current_mut().item = Some(id);
     Ok(())
 }
@@ -387,6 +400,7 @@ enum Member {
     Document,
     CurrentArea,
     SelectionBounds,
+    SelectedAreas,
 }
 
 const MEMBERS: &[(&str, &str, Member)] = &[
@@ -445,6 +459,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("Шрифт", "font", Member::Local),
     ("Отображение", "representation", Member::Local),
     ("Формат", "format", Member::Local),
+    ("ФорматРедактирования", "editformat", Member::Local),
     ("Редактирование", "edit", Member::Local),
     (
         "ГиперссылкаПеренесенногоЗаголовкаШкалыВремени",
@@ -473,7 +488,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     (
         "ПолучитьВыделенныеОбласти",
         "getselectedareas",
-        Member::Refused,
+        Member::SelectedAreas,
     ),
     (
         "ПолучитьГраницыВыделения",
@@ -506,6 +521,7 @@ fn is_method(m: Member) -> bool {
             | Member::Popup
             | Member::Refused
             | Member::SelectionBounds
+            | Member::SelectedAreas
     )
 }
 
@@ -648,6 +664,11 @@ impl HostObject for ItemObject {
                 min_args: 2,
                 max_args: Some(2),
             },
+            Member::SelectedAreas => MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: Some(0),
+            },
             Member::Refused => MemberKind::Method {
                 is_function: true,
                 min_args: 0,
@@ -710,7 +731,7 @@ impl HostObject for ItemObject {
                         .and_then(|(a, r)| run.sheet_area_at(a, r).map(|n| (a, n, r)))
                 };
                 match found {
-                    Some((a, n, r)) => Ok(super::sheet::area_value(self.form, a, n, r, t.server)),
+                    Some((a, n, r)) => Ok(super::sheet::area_value(self.form, a, n, r)),
                     None => Err(self.refuse(ex, "ТекущаяОбласть not set by the code")),
                 }
             }
@@ -847,7 +868,8 @@ impl HostObject for ItemObject {
                     .find(|(f, id, n, _)| *f == self.form && *id == self.id && n == name)
                     .map(|(_, _, _, v)| v.clone());
                 match v {
-                    Some(v) => Ok(row_value(ex, &v, t)),
+                    Some(Local::Server(v)) => Ok(row_value(ex, &v, t)),
+                    Some(Local::Client(v)) => Ok(v),
                     None => Err(self.refuse(
                         ex,
                         &format!("{name} (the value the server gave is not read; set by the code it stays on the client)"),
@@ -1032,14 +1054,18 @@ impl HostObject for ItemObject {
                 Ok(())
             }
             Member::Local => {
-                let value = kept(ex, &v, member_name(i))?;
+                let unread = matches!(&v, VmValue::Object(o)
+                    if o.as_any().downcast_ref::<super::values::ServerValue>().is_some_and(|s| s.value.is_none()));
+                let (local, value) = if unread {
+                    (Local::Client(v.clone()), None)
+                } else {
+                    let value = kept(ex, &v, member_name(i))?;
+                    (Local::Server(value.clone()), Some(value))
+                };
                 let mut bb = b.borrow_mut();
-                bb.items.local.push((
-                    self.form,
-                    self.id,
-                    member_name(i).to_string(),
-                    value.clone(),
-                ));
+                bb.items
+                    .local
+                    .push((self.form, self.id, member_name(i).to_string(), local));
                 bb.frm_mut(self.form)
                     .view_mut()
                     .items
@@ -1047,7 +1073,7 @@ impl HostObject for ItemObject {
                         item: item.name.clone(),
                         property: member_name(i).to_string(),
                         before: PropValue::Value(None),
-                        after: PropValue::Value(Some(value)),
+                        after: PropValue::Value(value),
                         by_server: false,
                         sent: false,
                     });
@@ -1164,6 +1190,48 @@ impl HostObject for ItemObject {
                     }
                 }
                 Ok(VmValue::Undefined)
+            }
+            Member::SelectedAreas => {
+                if item.kind.as_deref() != Some("SpreadsheetDocumentField") {
+                    return Err(self.refuse(
+                        ex,
+                        "ПолучитьВыделенныеОбласти of an item that is no spreadsheet document field",
+                    ));
+                }
+                let (opening, area) = {
+                    let run = b.borrow();
+                    let run = run.frm(self.form);
+                    let attr = item
+                        .data_path
+                        .as_deref()
+                        .and_then(|p| run.sheet_attribute(p));
+                    (
+                        run.view().opening,
+                        attr.map(|a| (a, run.current_area(self.id))),
+                    )
+                };
+                if opening {
+                    return Ok(bsl_stdlib::new_array(Vec::new()));
+                }
+                let area = match area {
+                    Some((_, Some(_))) => {
+                        return Err(self.refuse(
+                            ex,
+                            "ПолучитьВыделенныеОбласти after the code set ТекущаяОбласть",
+                        ));
+                    }
+                    Some((a, None)) => Some((a, [0, 0, 0, 0])),
+                    None => None,
+                };
+                let Some((attr, rect)) = area else {
+                    return Err(self.refuse(
+                        ex,
+                        "ПолучитьВыделенныеОбласти of a field whose document is not known",
+                    ));
+                };
+                Ok(bsl_stdlib::new_array(vec![super::sheet::selected_area(
+                    self.form, attr, rect,
+                )]))
             }
             Member::Refresh => {
                 b.borrow_mut()

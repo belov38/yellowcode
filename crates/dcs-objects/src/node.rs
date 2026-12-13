@@ -69,6 +69,33 @@ pub fn new_conditional_appearance() -> Value {
     build("DataCompositionConditionalAppearance", None).map_or(Value::Undefined, Value::Object)
 }
 
+pub fn settings_with_appearance(appearance: &Value) -> Option<Value> {
+    let src = rc_of(appearance).filter(|n| n.key() == "DataCompositionConditionalAppearance")?;
+    let settings = Value::Object(build("DataCompositionSettings", None)?);
+    let holder = rc_of(&settings)?;
+    let copy = src.deep_copy(Some(&holder));
+    holder.put("ConditionalAppearance", Value::Object(copy));
+    Some(settings)
+}
+
+pub fn new_list_composer(ids: &[(&str, &str)]) -> Value {
+    let Some(o) = build("DataCompositionSettingsComposer", None) else {
+        return Value::Undefined;
+    };
+    let composer = Value::Object(o);
+    if let Some(n) = node_of(&composer) {
+        if let Some(settings) = n.child("Settings") {
+            for (part, id) in ids {
+                if let Some(p) = settings.child(part).filter(|_| !id.is_empty()) {
+                    p.put("UserSettingID", Value::from(*id));
+                }
+            }
+        }
+        n.put("UserSettings", Value::Undefined);
+    }
+    composer
+}
+
 pub fn new_filter() -> Value {
     build("DataCompositionFilter", None).map_or(Value::Undefined, Value::Object)
 }
@@ -942,17 +969,39 @@ pub(crate) fn construct_source(ex: &mut Execution, args: &mut [Arg]) -> CallResu
 }
 
 fn param_in(items: &[Value], name: &str) -> Option<Value> {
-    let key = bsl_prim::fold_name(name);
-    items
-        .iter()
-        .find(|it| {
-            node_of(it)
-                .and_then(|n| n.get_prop("Parameter"))
-                .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
-                .is_some_and(|p| bsl_prim::fold_name(&p) == key)
-        })
-        .cloned()
+    let named = |name: &str| {
+        let key = bsl_prim::fold_name(name);
+        items
+            .iter()
+            .find(|it| {
+                node_of(it)
+                    .and_then(|n| n.get_prop("Parameter"))
+                    .and_then(|p| crate::field::path_of(&p, crate::field::Kind::Parameter))
+                    .is_some_and(|p| bsl_prim::fold_name(&p) == key)
+            })
+            .cloned()
+    };
+    named(name).or_else(|| {
+        APPEARANCE_EN
+            .iter()
+            .find(|(en, _)| en.eq_ignore_ascii_case(name))
+            .and_then(|(_, ru)| named(ru))
+    })
 }
+
+const APPEARANCE_EN: &[(&str, &str)] = &[
+    ("TextColor", "ЦветТекста"),
+    ("BackColor", "ЦветФона"),
+    ("Font", "Шрифт"),
+    ("Text", "Текст"),
+    ("Visible", "Видимость"),
+    ("Enabled", "Доступность"),
+    ("ReadOnly", "ТолькоПросмотр"),
+    ("Show", "Отображать"),
+    ("Format", "Формат"),
+    ("MarkIncomplete", "ОтметкаНезаполненного"),
+    ("Picture", "Картинка"),
+];
 
 fn add_schema_params(settings: &Rc<Node>, source: &Value) {
     let Some(params) = node_of(source)

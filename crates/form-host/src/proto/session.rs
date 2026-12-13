@@ -188,7 +188,11 @@ fn el(out: &mut String, name: &str, text: &str) {
 }
 
 pub(crate) fn window_interface(cfg: &Configuration) -> &'static str {
-    if text_prop(&cfg.props, "InterfaceCompatibilityMode") == "Version8_5EnableTaxi" {
+    interface_of(text_prop(&cfg.props, "InterfaceCompatibilityMode"))
+}
+
+fn interface_of(mode: &str) -> &'static str {
+    if mode == "Version8_5EnableTaxi" {
         "Версия8_5"
     } else {
         "Такси"
@@ -196,10 +200,17 @@ pub(crate) fn window_interface(cfg: &Configuration) -> &'static str {
 }
 
 pub(crate) fn wokey(cfg: &Configuration, name: &str) -> String {
-    format!(
-        "{name}/{}/НастройкиОкнаТонкогоКлиента",
-        window_interface(cfg)
-    )
+    wokey_in(text_prop(&cfg.props, "InterfaceCompatibilityMode"), name)
+}
+
+fn wokey_in(mode: &str, name: &str) -> String {
+    let interface = interface_of(mode);
+    let settings = if mode == "TaxiEnableVersion8_2" {
+        "НастройкиОкна"
+    } else {
+        "НастройкиОкнаТонкогоКлиента"
+    };
+    format!("{name}/{interface}/{settings}")
 }
 
 fn compat_number(cfg: &Configuration) -> String {

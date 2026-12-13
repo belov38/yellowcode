@@ -17,6 +17,7 @@ mod sections;
 #[doc(hidden)]
 pub mod shared;
 mod std_commands;
+mod strict338;
 pub(crate) mod upgrade;
 pub(crate) mod variant;
 mod visible;
@@ -45,10 +46,27 @@ pub use md_graphics::graph::FormSettingsLookup;
 
 pub trait FormResolution: FormSettingsLookup {
     fn predefined_name(&self, id: &Guid) -> Option<&str>;
+    fn without_standard_commands(&self, full: &str) -> bool {
+        let _ = full;
+        false
+    }
 }
 impl FormResolution for Configuration {
     fn predefined_name(&self, id: &Guid) -> Option<&str> {
         self.predef.get(id).map(String::as_str)
+    }
+    fn without_standard_commands(&self, full: &str) -> bool {
+        let Some((kind, name)) = full.split_once('.') else {
+            return false;
+        };
+        md_model::MdKind::from_name(kind)
+            .and_then(|k| self.find(k, name))
+            .is_some_and(|o| {
+                matches!(
+                    o.prop("UseStandardCommands"),
+                    Some(md_model::Value::Bool(false))
+                )
+            })
     }
 }
 
@@ -148,6 +166,112 @@ pub fn form_xml(cfg: &Configuration, id: Guid) -> Option<FormXml> {
     write_form(cfg, id, find_form(cfg, id)?)
 }
 
+pub type FieldMap = (String, Vec<(String, u32)>);
+
+pub fn dl_field_maps(
+    cfg: &Configuration,
+    id: Guid,
+) -> Option<std::result::Result<Vec<FieldMap>, String>> {
+    let source = find_form(cfg, id)?.source.as_ref()?;
+    let parsed;
+    let root = if let Some(data) = source.entry() {
+        let EntryData::Brace(doc) = data else {
+            return Some(Err("the form is not a brace entry".into()));
+        };
+        &doc.root
+    } else {
+        parsed = match brace::parse_doc(source.bytes()?) {
+            Ok(d) => d,
+            Err(_) => return Some(Err("the form does not parse".into())),
+        };
+        &parsed.root
+    };
+    Some(field_maps(root))
+}
+
+fn field_maps(root: &brace::Node) -> std::result::Result<Vec<FieldMap>, String> {
+    let d = decode::decode_form(root).ok_or("the form does not decode")?;
+    let mut out = Vec::new();
+    for rec in &d.attrs {
+        let Some(bag) = rec.body.get(14) else {
+            continue;
+        };
+        let settings = ctx::bag_dict(bag)
+            .map_err(|_| format!("the settings of the attribute {} do not read", rec.name))?;
+        let fields = stored_map(&settings, "Fields", &rec.name)?;
+        let fileds = stored_map(&settings, "Fileds", &rec.name)?;
+        if fields != fileds {
+            return Err(format!(
+                "the field map of the attribute {} differs from its second spelling FiledsMapItem",
+                rec.name
+            ));
+        }
+        if !fields.is_empty() {
+            out.push((rec.name.clone(), fields));
+        }
+    }
+    Ok(out)
+}
+
+fn stored_map(
+    settings: &py::Dict<String, &brace::Node>,
+    spelling: &str,
+    attr: &str,
+) -> std::result::Result<Vec<(String, u32)>, String> {
+    let id_key = format!("{spelling}MapItemId");
+    let name_key = format!("{spelling}MapItemName");
+    let bad = |what: &str| format!("the field map of the attribute {attr}: {what}");
+    let index = |k: &str, prefix: &str| -> Option<std::result::Result<usize, String>> {
+        let rest = k.strip_prefix(prefix)?;
+        Some(
+            (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| rest.parse().ok())
+                .flatten()
+                .ok_or_else(|| bad(&format!("the key {k} has no number"))),
+        )
+    };
+    let ids: Vec<usize> = settings
+        .keys()
+        .filter_map(|k| index(k, &id_key))
+        .collect::<std::result::Result<_, _>>()?;
+    let names: Vec<usize> = settings
+        .keys()
+        .filter_map(|k| index(k, &name_key))
+        .collect::<std::result::Result<_, _>>()?;
+    if ids.len() != names.len() {
+        return Err(bad("a number or a name without its pair"));
+    }
+    let typed = |n: &brace::Node, tag: &str| -> Option<String> {
+        let l = n.as_list()?;
+        let [t, v] = l else {
+            return None;
+        };
+        if v.as_list().is_some() || t.as_list().is_some() || py::py_str(t) != tag {
+            return None;
+        }
+        Some(py::py_str(v).into_owned())
+    };
+    let mut out = Vec::with_capacity(ids.len());
+    for i in 0..ids.len() {
+        let (Some(fid), Some(name)) = (
+            settings.get(&format!("{id_key}{i}")),
+            settings.get(&format!("{name_key}{i}")),
+        ) else {
+            return Err(bad(&format!(
+                "the pair {i} missing (a gap in the numbering)"
+            )));
+        };
+        let fid = typed(fid, "N")
+            .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|t| t.parse::<u32>().ok())
+            .ok_or_else(|| bad(&format!("the number {i} is not {{\"N\",<digits>}}")))?;
+        let name = typed(name, "S")
+            .ok_or_else(|| bad(&format!("the name {i} is not {{\"S\",<string>}}")))?;
+        out.push((name, fid));
+    }
+    Ok(out)
+}
+
 fn write_form(cfg: &Configuration, id: Guid, f: &Form) -> Option<FormXml> {
     let owner = cfg
         .index
@@ -163,6 +287,19 @@ pub fn form_xml_resolved(
     f: &Form,
     owner: Option<&str>,
 ) -> Option<FormXml> {
+    let (xml, serialization) = render(cfg, f, owner, &mut None)?;
+    if serialization == variant::V3_38.serialization && strict338::refusal(&xml.0).is_some() {
+        return None;
+    }
+    Some(xml)
+}
+
+fn render(
+    cfg: &dyn FormResolution,
+    f: &Form,
+    owner: Option<&str>,
+    code: &mut Option<&'static str>,
+) -> Option<(FormXml, Serialization)> {
     let shared = form_shared(f.shared.as_ref()?)?;
     let source = f.source.as_ref()?;
     let parsed;
@@ -176,12 +313,20 @@ pub fn form_xml_resolved(
         &parsed.root
     };
     if Serialization::of(root).is_some_and(Serialization::is_4_59) {
-        return write::form_to_xml(cfg, shared, root, owner);
+        return write::form_to_xml(cfg, shared, root, owner)
+            .map(|x| (x, variant::V4_59.serialization));
     }
     let d = decode::decode_form(root)?;
     let mut stats = upgrade::Stats::default();
     let entry = upgrade::writer_set::for_writer(&d, &mut stats).ok()?;
-    write::form_to_xml_from_source(cfg, shared, &entry, owner, d.layout.serialization)
+    let mut xml =
+        write::form_to_xml_coded(cfg, shared, &entry, owner, d.layout.serialization, code)?;
+    if d.layout.serialization == variant::V3_38.serialization
+        && let Some(c) = strict338::entry_refusal(&entry)
+    {
+        xml.0 = format!("<!--{c}-->");
+    }
+    Some((xml, d.layout.serialization))
 }
 
 pub fn form_refusal(cfg: &Configuration, id: Guid) -> Option<String> {
@@ -212,9 +357,14 @@ pub fn form_refusal_resolved(
     if refusal.is_some() {
         return refusal;
     }
-    form_xml_resolved(cfg, f, owner)
-        .is_none()
-        .then(|| "writer-failed".to_string())
+    let mut code = None;
+    match render(cfg, f, owner, &mut code) {
+        None => Some(code.unwrap_or("writer-failed").to_string()),
+        Some((xml, s)) if s == variant::V3_38.serialization => {
+            strict338::refusal(&xml.0).map(str::to_string)
+        }
+        Some(_) => None,
+    }
 }
 
 #[doc(hidden)]

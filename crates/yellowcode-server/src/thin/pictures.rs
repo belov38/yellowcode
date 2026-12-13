@@ -10,6 +10,7 @@ pub struct Picture {
     variants: Vec<Variant>,
     choice: bool,
     appearance: bool,
+    pub transparent: bool,
 }
 
 struct Variant {
@@ -302,12 +303,7 @@ pub fn pictures(c: &Configuration) -> Result<Vec<Picture>, Refusal> {
                 o.name
             )));
         };
-        if p.load_transparent || p.transparent_pixel.is_some() {
-            return Err(Refusal(format!(
-                "the common picture {} of the form {} (transparent: {})",
-                o.name, p.ext, p.load_transparent
-            )));
-        }
+        let transparent = p.load_transparent || p.transparent_pixel.is_some();
         let variants = match p.ext.as_str() {
             "zip" => package(&o.name, &p.data)?,
             ext => {
@@ -334,6 +330,7 @@ pub fn pictures(c: &Configuration) -> Result<Vec<Picture>, Refusal> {
                 o.comment.clone()
             },
             file: p.data.clone(),
+            transparent,
             variants,
             choice: flag(o, "AvailabilityForChoice"),
             appearance: flag(o, "AvailabilityForAppearance"),
@@ -356,7 +353,7 @@ fn platform_pictures(manifests: bool) -> &'static str {
         .unwrap_or_default()
 }
 
-pub fn info_xml(pictures: &[Picture]) -> String {
+pub fn info_xml(pictures: &[Picture], compat: u32) -> Result<String, Refusal> {
     let mut items = String::new();
     let mut manifests = String::new();
     for p in pictures {
@@ -375,12 +372,54 @@ availabilityForAppearance=\"{}\"><descr>{}</descr><id>0:{}</id></item>",
 <extended>false</extended>{variants}</manifest>"
         ));
     }
-    format!(
+    Ok(format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{items}{}{manifests}{}</request>",
         platform_pictures(false),
-        platform_pictures(true)
-    )
+        platform_manifests(compat)?
+    ))
+}
+
+pub const OLD_PICTURES_UNTIL: u32 = 80312;
+pub const OWN_PICTURES_FROM: u32 = 80327;
+pub const OLD_PICTURES: [(&str, &str); 3] = [
+    ("Calendar", "InputFieldCalendar"),
+    ("Calculator", "InputFieldCalculator"),
+    ("Help", "FormHelp"),
+];
+
+fn platform_manifest<'t>(line: &'t str, name: &str) -> Option<&'t str> {
+    let at = line.find(&format!("ref=\"d3p1:{name}\"/>"))?;
+    let start = line.get(..at)?.rfind("<manifest>")?;
+    let end = at + line.get(at..)?.find("</manifest>")? + "</manifest>".len();
+    line.get(start..end)
+}
+
+fn platform_manifests(compat: u32) -> Result<std::borrow::Cow<'static, str>, Refusal> {
+    let line = platform_pictures(true);
+    if compat >= OWN_PICTURES_FROM {
+        return Ok(line.into());
+    }
+    if compat > OLD_PICTURES_UNTIL {
+        return Err(Refusal(format!(
+            "the standard pictures Calendar, Calculator, Help in the compatibility mode {compat}"
+        )));
+    }
+    let mut out = line.to_owned();
+    for (name, from) in OLD_PICTURES {
+        let (Some(own), Some(other)) =
+            (platform_manifest(line, name), platform_manifest(line, from))
+        else {
+            return Err(Refusal(format!("the standard picture {name} or {from}")));
+        };
+        let taken = other.replacen(
+            &format!("ref=\"d3p1:{from}\"/>"),
+            &format!("ref=\"d3p1:{name}\"/>"),
+            1,
+        );
+        out = out.replacen(own, &taken, 1);
+    }
+    Ok(out.into())
 }
 
 pub fn variants_xml(p: &Picture) -> String {

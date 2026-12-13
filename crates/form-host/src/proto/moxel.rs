@@ -58,10 +58,19 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             .text()
             .and_then(|t| t.trim().parse().ok())
             .ok_or_else(|| QueryError::Request("getRowContents: a row not a number".into()))?;
-        if sheet.rows.get(&n).is_some_and(|row| !row.cells.is_empty()) {
-            return Err(unobserved(format!("the cells of the row {n}")));
+        match sheet.row_contents.as_ref().map(|m| m.get(&n)) {
+            Some(Some(Some(row))) => out.push_str(row),
+            Some(Some(None)) => {
+                return Err(unobserved(format!(
+                    "the cells of the row {n} with a gap of the columns"
+                )));
+            }
+            Some(None) => out.push_str("<row/>"),
+            None if sheet.rows.get(&n).is_some_and(|row| !row.cells.is_empty()) => {
+                return Err(unobserved(format!("the cells of the row {n}")));
+            }
+            None => out.push_str("<row/>"),
         }
-        out.push_str("<row/>");
     }
     out.push_str("</response>");
     Ok(out)

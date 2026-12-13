@@ -69,6 +69,7 @@ pub(crate) fn module_src(id: &str) -> Option<Vec<u8>> {
             .or_else(|| super::sysform_history::module_src(id))
             .or_else(|| super::sysform_help::module_src(id))
             .or_else(|| super::sysform_home::module_src(id))
+            .or_else(|| super::sysform_report::module_src(id))
     }
 }
 

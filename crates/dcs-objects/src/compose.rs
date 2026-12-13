@@ -135,6 +135,8 @@ pub(crate) struct Plan {
     pub table: Option<crate::table::TablePlan>,
     pub detail: Option<crate::detail::DetailPlan>,
     pub pivot: Option<crate::pivot::PivotPlan>,
+    pub grid: Option<crate::grid::GridPlan>,
+    pub hier: Option<crate::hier::HierPlan>,
     pub filters: Vec<FilterPlan>,
 }
 
@@ -299,6 +301,8 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             table: None,
             detail: None,
             pivot: None,
+            grid: None,
+            hier: None,
             filters: Vec::new(),
         });
     }
@@ -309,6 +313,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         return Err(no("набор данных не запрос"));
     }
     let query = text(ex, set, "Запрос")?;
+    let query = drop_optional_conditions(ex, schema, settings, &query)?;
     let mut fields = Vec::new();
     for f in items_of(ex, set, "Поля")? {
         fields.push(SetField {
@@ -397,13 +402,53 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     let top_selection = selected(ex, settings)?;
     let mut resources: Vec<Resource> = Vec::new();
     let top_order = order_items_of(ex, settings, "Порядок")?;
-    let top_type = output_type(ex, settings)?;
+    let top_type = output_type(ex, settings, true)?;
+    let appearance = appearance_template(ex, settings)?;
+    let template = match appearance.as_deref() {
+        Some("БезОформления") | None => None,
+        Some(a) => Some(crate::appearance::by_name(a).map_err(|w| no(&w))?),
+    };
+    if template.is_some_and(|t| t.name == "Main") {
+        return Err(no(&format!(
+            "МакетОформления {}",
+            appearance.as_deref().unwrap_or_default()
+        )));
+    }
     let mut charts: Vec<ChartPlan> = Vec::new();
     let mut table: Option<crate::table::TablePlan> = None;
     let mut detail: Option<crate::detail::DetailPlan> = None;
     let mut pivot: Option<crate::pivot::PivotPlan> = None;
+    let mut grid: Option<crate::grid::GridPlan> = None;
+    let mut hier: Option<crate::hier::HierPlan> = None;
     for item in items_of(ex, settings, "Структура")? {
         if !used(ex, &item)? {
+            continue;
+        }
+        if hier.is_some() {
+            return Err(no("элемент структуры после группировки иерархии"));
+        }
+        if crate::hier::is_hier(ex, &item)? {
+            let Some(t) = template else {
+                return Err(no("группировка иерархии без оформления Antique"));
+            };
+            if !charts.is_empty() || table.is_some() || detail.is_some() || pivot.is_some() {
+                return Err(no("группировка иерархии с другими элементами структуры"));
+            }
+            hier = Some(crate::hier::plan(ex, schema, &item, settings, &fields, t)?);
+            continue;
+        }
+        if grid.is_some() {
+            return Err(no(
+                "элемент структуры после детальных записей без оформления",
+            ));
+        }
+        if appearance.is_some() && crate::detail::is_detail(ex, &item)? {
+            if charts.is_empty() {
+                return Err(no("детальные записи без оформления не после диаграммы"));
+            }
+            grid = Some(crate::grid::plan(
+                ex, schema, &item, settings, &query, &fields, &totals,
+            )?);
             continue;
         }
         if crate::detail::is_detail(ex, &item)? {
@@ -614,7 +659,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         let (m, t) = chart_appearance(ex, &item)?;
         marker = m.or(marker);
         trendlines = t.or(trendlines);
-        let chart_type = match output_type(ex, &item)? {
+        let chart_type = match output_type(ex, &item, false)? {
             Some(t) => t,
             None => match &top_type {
                 Some(t) => t.clone(),
@@ -658,6 +703,28 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     }
     if detail.is_some() && (table.is_some() || !charts.is_empty()) {
         return Err(no("детальные записи с другими элементами структуры"));
+    }
+    if hier.is_none() && attributes_separately(ex, settings)? {
+        return Err(no("параметр вывода РасположениеРеквизитов"));
+    }
+    if template.is_some() && hier.is_none() {
+        return Err(no(&format!(
+            "МакетОформления {} не над группировкой иерархии",
+            appearance.as_deref().unwrap_or_default()
+        )));
+    }
+    if hier.is_some() && !filter_items.is_empty() {
+        return Err(no("группировка иерархии с отбором настроек"));
+    }
+    if appearance.is_some() && template.is_none() && grid.is_none() {
+        return Err(no("МакетОформления БезОформления без детальных записей"));
+    }
+    if grid.is_some()
+        && (table.is_some() || pivot.is_some() || detail.is_some() || !filter_items.is_empty())
+    {
+        return Err(no(
+            "детальные записи без оформления с другими элементами структуры",
+        ));
     }
     if detail.is_some() && !filter_items.is_empty() {
         return Err(no("отбор настроек над детальными записями"));
@@ -704,6 +771,21 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     if let Some(d) = &detail {
         groups.extend(d.columns.iter().map(|c| c.path.clone()));
     }
+    if let Some(g) = &grid {
+        for p in g.paths() {
+            if !groups.iter().any(|x| fold(x) == fold(&p)) {
+                groups.push(p);
+            }
+        }
+    }
+    if let Some(h) = &hier {
+        let columns = h.columns.iter().filter(|c| c.chrc.is_none());
+        for p in std::iter::once(&h.group).chain(columns.map(|c| &c.path)) {
+            if !groups.iter().any(|x| fold(x) == fold(p)) {
+                groups.push(p.clone());
+            }
+        }
+    }
     if let Some(p) = &pivot {
         groups.extend(p.rows.iter().map(|l| l.axis.path.clone()));
         groups.push(p.col.path.clone());
@@ -743,6 +825,14 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             c.presentation = presentation(&c.path);
         }
     }
+    if let Some(g) = &mut grid {
+        g.set_presentations(presentation);
+    }
+    if let Some(h) = &mut hier {
+        for c in h.columns.iter_mut().filter(|c| c.chrc.is_none()) {
+            c.presentation = presentation(&c.path);
+        }
+    }
     if let Some(p) = &mut pivot {
         for l in &mut p.rows {
             l.axis.presentation = presentation(&l.axis.path);
@@ -774,6 +864,8 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
         table,
         detail,
         pivot,
+        grid,
+        hier,
         filters,
     })
 }
@@ -849,6 +941,8 @@ fn vc_plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<P
         table: None,
         detail: None,
         pivot: None,
+        grid: None,
+        hier: None,
         filters: Vec::new(),
     })
 }
@@ -953,7 +1047,7 @@ pub(crate) fn selected_kind(ex: &mut Execution, owner: &Value) -> CallResult<Sel
     Ok(kind)
 }
 
-fn selected(ex: &mut Execution, owner: &Value) -> CallResult<Vec<String>> {
+pub(crate) fn selected(ex: &mut Execution, owner: &Value) -> CallResult<Vec<String>> {
     let mut out = Vec::new();
     for s in elements(ex, owner, "Выбор")? {
         if !used(ex, &s)? || is(&s, "DataCompositionAutoSelectedField") {
@@ -967,13 +1061,48 @@ fn selected(ex: &mut Execution, owner: &Value) -> CallResult<Vec<String>> {
     Ok(out)
 }
 
-fn output_type(ex: &mut Execution, owner: &Value) -> CallResult<Option<Value>> {
+fn appearance_template(ex: &mut Execution, settings: &Value) -> CallResult<Option<String>> {
+    for p in elements(ex, settings, "ПараметрыВывода")? {
+        if !used(ex, &p)? {
+            continue;
+        }
+        let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
+        if name == "МакетОформления" {
+            let v = get(ex, &p, "Значение")?;
+            return Ok(Some(ex.present(&v)?.to_string_lossy()));
+        }
+    }
+    Ok(None)
+}
+
+fn attributes_separately(ex: &mut Execution, settings: &Value) -> CallResult<bool> {
+    for p in elements(ex, settings, "ПараметрыВывода")? {
+        if used(ex, &p)?
+            && path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).as_deref()
+                == Some("РасположениеРеквизитов")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn output_type(ex: &mut Execution, owner: &Value, template: bool) -> CallResult<Option<Value>> {
     let mut found = None;
     for p in elements(ex, owner, "ПараметрыВывода")? {
         if !used(ex, &p)? {
             continue;
         }
         let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
+        if template && name == "МакетОформления" {
+            continue;
+        }
+        if template
+            && name == "РасположениеРеквизитов"
+            && enum_name(&get(ex, &p, "Значение")?) == Some("Separately")
+        {
+            continue;
+        }
         if name == "ВыводитьОтбор" && enum_name(&get(ex, &p, "Значение")?) == Some("DontOutput")
         {
             continue;
@@ -1240,6 +1369,91 @@ fn filled_period(ex: &mut Execution, v: &Value) -> CallResult<bool> {
     Ok(filled(v))
 }
 
+fn drop_optional_conditions(
+    ex: &mut Execution,
+    schema: &Value,
+    settings: &Value,
+    query: &str,
+) -> CallResult<String> {
+    let parsed = parse(query)?;
+    let blocks: Vec<ast::DcsBlock> = parsed
+        .batch
+        .iter()
+        .filter_map(|st| match st {
+            query_builder::Stmt::Select(q) => Some(q),
+            _ => None,
+        })
+        .flat_map(|q| q.operators.iter().flat_map(|o| o.dcs.iter().cloned()))
+        .collect();
+    if blocks.is_empty() {
+        return Ok(query.to_string());
+    }
+    let mut in_settings: Vec<(String, bool)> = Vec::new();
+    for p in elements(ex, settings, "ПараметрыДанных")? {
+        let name = path_of(&get(ex, &p, "Параметр")?, Kind::Parameter).unwrap_or_default();
+        let u = used(ex, &p)?;
+        in_settings.push((name, u));
+    }
+    let not_used = |n: &str| in_settings.iter().any(|(s, u)| fold(s) == fold(n) && !u);
+    let mut expressions: Vec<(String, String)> = Vec::new();
+    for p in items_of(ex, schema, "Параметры")? {
+        expressions.push((text(ex, &p, "Имя")?, text(ex, &p, "Выражение")?));
+    }
+    let params_in = |t: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = t;
+        while let Some(i) = rest.find('&') {
+            let tail = rest.get(i + 1..).unwrap_or("");
+            let n: String = tail
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            rest = tail.get(n.len()..).unwrap_or("");
+            if !n.is_empty() {
+                out.push(n);
+            }
+        }
+        out
+    };
+    let mut out = query.to_string();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for b in &blocks {
+        let refuse = || no("необязательный блок запроса набора");
+        if !matches!(b.kind, ast::DcsKind::Where(_)) {
+            return Err(refuse());
+        }
+        let (start, end) = (b.span.start as usize, b.span.end as usize);
+        let body = query.get(start..end).ok_or_else(refuse)?;
+        let names = params_in(body);
+        if names.is_empty() {
+            return Err(refuse());
+        }
+        for n in &names {
+            let expr = expressions
+                .iter()
+                .find(|(e, _)| fold(e) == fold(n))
+                .map(|(_, x)| x.clone())
+                .ok_or_else(refuse)?;
+            let inner = params_in(&expr);
+            if inner.is_empty()
+                || !inner
+                    .iter()
+                    .all(|x| not_used(x.split('.').next().unwrap_or(x)))
+            {
+                return Err(no(
+                    "условие необязательного блока с используемым параметром",
+                ));
+            }
+        }
+        spans.push((start, end));
+    }
+    spans.sort_unstable();
+    for (start, end) in spans.into_iter().rev() {
+        out.replace_range(start..end, "");
+    }
+    Ok(out)
+}
+
 fn parse(query: &str) -> CallResult<query_builder::Schema> {
     query_builder::parse(query, ParseMode::Dcs)
         .map_err(|e| no(&format!("текст запроса набора: {e:?}")))
@@ -1395,6 +1609,21 @@ fn generate_with(
     }
     fields.extend(presentations);
     op.fields = fields;
+    if args.is_empty() && (op.sources.len() != 1 || op.sources.iter().any(|s| !s.joins.is_empty()))
+    {
+        if probe {
+            op.top = Some("1".to_string());
+        }
+        if let Some(query_builder::Stmt::Select(q)) = schema.batch.first_mut() {
+            q.names = q
+                .operators
+                .first()
+                .map(|o| o.fields.iter().map(alias_of).collect())
+                .unwrap_or_default();
+        }
+        let batch = query_builder::to_ast(&schema, query_builder::Conventions::OneC);
+        return Ok(query_builder::pretty(&batch, ScriptVariant::Russian));
+    }
     let [source] = op.sources.as_mut_slice() else {
         return Err(no("не один источник в запросе набора"));
     };

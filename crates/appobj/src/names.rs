@@ -82,6 +82,7 @@ pub struct AppNamesImpl {
     global_index: Mutex<HashMap<ExecContext, ExportIndex>>,
     application_vars: application::VariableCache,
     templates: Mutex<HashMap<String, Arc<Members>>>,
+    extension_commons: HashMap<String, String>,
     module_ctx: Mutex<HashMap<String, Option<Arc<ModuleCtx>>>>,
     fingerprint: OnceLock<[u8; 32]>,
 }
@@ -347,7 +348,21 @@ impl AppNamesImpl {
             module_ctx: Mutex::new(HashMap::new()),
             application_vars: Mutex::new(HashMap::new()),
             fingerprint: OnceLock::new(),
+            extension_commons: HashMap::new(),
         }
+    }
+
+    pub fn with_extension_commons(
+        mut self,
+        names: impl IntoIterator<Item = String>,
+    ) -> AppNamesImpl {
+        for n in names {
+            let folded = fold_name(&n);
+            if !self.commons.contains_key(&folded) {
+                self.extension_commons.insert(folded, n);
+            }
+        }
+        self
     }
 
     fn source_of(&self, loc: Loc) -> &[u8] {
@@ -415,6 +430,14 @@ impl AppNamesImpl {
         }) {
             put(&mut h, &format!("{:?}", application.kind));
             h.update(Sha256::digest(&application.source));
+        }
+        if !self.extension_commons.is_empty() {
+            let mut names: Vec<&String> = self.extension_commons.values().collect();
+            names.sort();
+            section(&mut h, "extension-common", names.len());
+            for n in names {
+                put(&mut h, n);
+            }
         }
         section(&mut h, "common", m.common_modules.len());
         for c in &m.common_modules {
@@ -738,6 +761,9 @@ impl AppNames for AppNamesImpl {
     }
 
     fn global_value(&self, name: &str, ctx: ExecContext) -> Option<AppGlobal> {
+        if let Some(own) = self.extension_commons.get(&fold_name(name)) {
+            return Some(AppGlobal::CommonModule { name: own.clone() });
+        }
         let m = self.commons.get(&fold_name(name))?;
         (!m.flags.global && reach(m.flags, ctx).is_some()).then(|| AppGlobal::CommonModule {
             name: m.name.clone(),

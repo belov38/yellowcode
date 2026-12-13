@@ -202,14 +202,14 @@ pub fn static_form_tables_mode(v85: bool, compat: FormCompat) -> StaticFormTable
 }
 impl StaticFormTables {
     fn compatibility(&self) -> Option<&'static StaticValue> {
-        (self.compat == FormCompat::V8_3_12)
-            .then(|| {
-                data::COMPAT_FORM_PROPERTIES
-                    .iter()
-                    .find(|(v85, _)| *v85 == self.v85)
-                    .map(|(_, value)| value)
-            })
-            .flatten()
+        let rows = match self.compat {
+            FormCompat::V8_3_12 => data::COMPAT_FORM_PROPERTIES,
+            FormCompat::V8_3_11 => data::COMPAT8311_FORM_PROPERTIES,
+            _ => return None,
+        };
+        rows.iter()
+            .find(|(v85, _)| *v85 == self.v85)
+            .map(|(_, value)| value)
     }
     pub fn contexts(&self) -> impl Iterator<Item = (&'static str, StaticFormContext)> + use<> {
         let v85 = self.v85;
@@ -253,7 +253,7 @@ impl StaticFormTables {
         table("forms/misc.json")
     }
     pub fn types(&self) -> &'static StaticValue {
-        if self.compat == FormCompat::V8_3_12 {
+        if matches!(self.compat, FormCompat::V8_3_12 | FormCompat::V8_3_11) {
             &data::COMPAT_FORM_TYPES
         } else {
             table("forms/types.json")

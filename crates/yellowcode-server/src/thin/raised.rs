@@ -5,10 +5,7 @@ use platform_catalog::messages::Lang;
 const RUNTIME: &str = "8d366056-4d5a-4d88-a207-0ae535b7d28e";
 const EXCEPTION: &str = "f08d92f8-9eb2-4e19-9dd9-977d907cec2d";
 const RUNTIME_HELPER: &str = "0e0832cd-62d9-46f9-8635-3173f9cf7bba";
-const MISMATCH: (&str, &str) = (
-    "core85:IDS_PARAMETER_N_TYPE_MISMATCH",
-    "ab1674df-d2d4-4e38-b24d-fc5ac6cc7c9e",
-);
+const EXCEPTION_HELPER: &str = "ab1674df-d2d4-4e38-b24d-fc5ac6cc7c9e";
 const CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -73,7 +70,8 @@ fn runtime(
         ));
     }
     let reason = reason(info, place.lang)?;
-    let bits = bits(own_categories(info, reason)?)?;
+    let own = own_categories(info, reason)?;
+    let bits = bits(own)?;
     let text = info.description.to_string_lossy();
     let line = info.line;
     let core = if root {
@@ -88,7 +86,7 @@ fn runtime(
         text_of(&format!("{{{module}({line})}}: {text}"))
     ));
     if let Some(cause) = info.cause.as_deref() {
-        inner(cause, place, out)?;
+        inner(cause, own, place, out)?;
     }
     module_id(&module, place, out)?;
     out.push_str(&format!(
@@ -147,22 +145,31 @@ fn runtime(
     Ok(())
 }
 
-fn inner(cause: &ErrorInfo, place: &Place<'_>, out: &mut String) -> Result<(), String> {
+fn inner(
+    cause: &ErrorInfo,
+    outer: CategorySet,
+    place: &Place<'_>,
+    out: &mut String,
+) -> Result<(), String> {
     out.push_str(&format!("<inner xmlns=\"{CORE}\""));
     if !cause.module_name.is_empty() || cause.line != 0 {
         runtime(cause, place, false, out)?;
         out.push_str("</inner>");
         return Ok(());
     }
-    let (key, helper) = MISMATCH;
-    if !is_message(cause, key, place.lang) || cause.cause.is_some() {
+    let helper = EXCEPTION_HELPER;
+    let own = CategorySet(cause.categories.0 & !outer.0);
+    let use_only = CategorySet::of(&[Category::ScriptUseError]);
+    if cause.cause.is_some()
+        || CategorySet(own.0 & !CategorySet::of(&[Category::AllErrors]).0) != use_only
+    {
         return Err(format!(
             "исключение серверного вызова с причиной без модуля и строки ({})",
             cause.description.to_string_lossy()
         ));
     }
     let text = cause.description.to_string_lossy();
-    let bits = bits(cause.categories)?;
+    let bits = bits(own)?;
     out.push_str(&format!(
         " xsi:type=\"Exception\" clsid=\"{EXCEPTION}\"><descr>{}</descr><data>{}</data><category>{bits}</category>\
 <uiHelperUUID>{helper}</uiHelperUUID><creationStack/></inner>",

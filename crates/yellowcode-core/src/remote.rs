@@ -27,7 +27,8 @@ pub use cfe::{
     FailKind as CfeFailKind, Listed as ListedExtension,
 };
 pub use client::{
-    Answers, ClientMachine, IdleMode, IdleOptions, SelectedRow, Selection, StartMode, Unanswered,
+    Answers, ClientMachine, HomeForm, IdleMode, IdleOptions, SelectedRow, Selection, StartMode,
+    Unanswered,
 };
 pub use config_rows::Storage as CfStorage;
 pub use dt::{DtProgress, DtReport, DtRequest, Fail as DtFail, FailKind as DtFailKind};
@@ -1429,6 +1430,8 @@ fn show(v: &Value, inner: bool, pres: Option<&Shown>) -> String {
         Value::Date(d) => format!("d:{d}"),
         Value::Uuid(u) => format!("u:{u}"),
         Value::Picture(name) => format!("picture:{name}"),
+        Value::SysEnum(t, name) => format!("sysenum:{t}.{name}"),
+        Value::Ui { local, attrs, text } => format!("ui:{local}{attrs:?}{text:?}"),
         Value::Array(a) => format!(
             "{}[{}]",
             fix(a.fixed),

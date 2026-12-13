@@ -135,6 +135,29 @@ pub(crate) fn separators_group(b: &mut TableBuilder, cx: &Ctx, names: &mut Names
     add(b, cx, names, separators(cx))
 }
 
+pub(crate) fn journal_separators_group(
+    b: &mut TableBuilder,
+    cx: &Ctx,
+    names: &mut Names,
+) -> Result<()> {
+    let mut docs = cx.docs.iter();
+    let Some(first) = docs.next() else {
+        return separators_group(b, cx, names);
+    };
+    let seps = separators(&Ctx::new(cx.md, first)?);
+    for d in docs {
+        let other = separators(&Ctx::new(cx.md, d)?);
+        let same = other.len() == seps.len() && other.iter().zip(&seps).all(|(x, y)| x.id == y.id);
+        if !same {
+            return Err(Error::Unsupported(format!(
+                "{}: registered documents with different data separators",
+                cx.full_name
+            )));
+        }
+    }
+    add(b, cx, names, seps)
+}
+
 fn add(b: &mut TableBuilder, cx: &Ctx, names: &mut Names, cas: Vec<&MdObject>) -> Result<()> {
     let mut cols = Vec::with_capacity(cas.len());
     for ca in cas {

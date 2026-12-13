@@ -192,6 +192,15 @@ impl Execution {
     pub fn construct_by_name(&mut self, name: &str, args: &mut [Arg]) -> Result<Value, Exception> {
         let types = self.runtime().types();
         let Some(t) = types.by_name(name) else {
+            if let Some(f) = self.runtime().registry().addin_ctor()
+                && let Some(r) = f(self, name, args)
+            {
+                return match r {
+                    Ok(value) => Ok(value),
+                    Err(CallError::Exc(error)) => Err(error),
+                    Err(error @ CallError::Host(_)) => self.finish(Err(error), CallKind::Vm, ""),
+                };
+            }
             return Err(self.vm_error(TYPE_NOT_DEFINED, Some(name)));
         };
         let platform = match types.app_type(t) {

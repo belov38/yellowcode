@@ -87,7 +87,7 @@ pub(super) fn object_url(cfg: &Configuration, full: &str) -> Result<String, Stri
             }
         }
         None if help_page(o).is_some() => Ok(object_path(o.id)),
-        None => Err(format!("the help of the object without help {full}")),
+        None => Ok(String::new()),
     }
 }
 
@@ -205,6 +205,152 @@ pub(super) fn missing_style(sysver: &str) -> String {
         2,
         sysver,
     )
+}
+
+const HIDDEN_BLOCKS: [&str; 2] = ["ENTERPRISE", "MOB_ENTERPRISE"];
+
+fn serialize(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            out.push_str(&rest.replace("&nbsp;", "\u{a0}"));
+            break;
+        };
+        out.push_str(&rest[..lt].replace("&nbsp;", "\u{a0}"));
+        rest = &rest[lt..];
+        if let Some(c) = rest.strip_prefix("<!--") {
+            let end = c.find("-->").ok_or("a comment without its end")? + 4 + 3;
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        let (tag, after) = tag_of(rest)?;
+        rest = after;
+        let close = tag.starts_with("</");
+        let inner = tag
+            .trim_start_matches('<')
+            .trim_start_matches('/')
+            .trim_end_matches('>')
+            .trim_end_matches('/');
+        let name_end = inner
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(inner.len());
+        let name = inner[..name_end].to_ascii_lowercase();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(format!("the tag {tag}"));
+        }
+        if close {
+            out.push_str(&format!("</{name}>"));
+            continue;
+        }
+        let mut attrs = Vec::new();
+        for (k, v) in attributes(&inner[name_end..])? {
+            let k = k.to_ascii_lowercase();
+            match v {
+                None => attrs.push(k),
+                Some(v) => {
+                    let v = match (k.as_str(), v.strip_prefix("v8help://")) {
+                        ("href", Some(t)) => format!("../../v8help/{t}"),
+                        _ => v.to_string(),
+                    };
+                    if v.contains('"') {
+                        return Err(format!("the value of {k} with a quote"));
+                    }
+                    attrs.push(format!("{k}=\"{v}\""));
+                }
+            }
+        }
+        if name == "div"
+            && attrs
+                .iter()
+                .any(|a| HIDDEN_BLOCKS.iter().any(|h| *a == format!("id=\"{h}\"")))
+        {
+            if attrs.iter().any(|a| a.starts_with("style=")) {
+                return Err("a hidden block with its own style".into());
+            }
+            attrs.push("style=\"display: none;\"".into());
+        }
+        out.push('<');
+        out.push_str(&name);
+        for a in &attrs {
+            out.push(' ');
+            out.push_str(a);
+        }
+        out.push('>');
+    }
+    Ok(out)
+}
+
+fn tag_of(s: &str) -> Result<(&str, &str), String> {
+    let mut quote = None;
+    for (i, c) in s.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Ok((&s[..=i], &s[i + 1..])),
+            _ => {}
+        }
+    }
+    Err("a tag without its end".into())
+}
+
+fn attributes(s: &str) -> Result<Vec<(&str, Option<&str>)>, String> {
+    let mut out = Vec::new();
+    let mut rest = s.trim_start();
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || c == '=')
+            .unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() {
+            return Err(format!("the attributes {s}"));
+        }
+        rest = rest[end..].trim_start();
+        let Some(v) = rest.strip_prefix('=') else {
+            out.push((name, None));
+            continue;
+        };
+        let v = v.trim_start();
+        let (value, after) = match v.chars().next() {
+            Some(q @ ('"' | '\'')) => {
+                let z = v[1..]
+                    .find(q)
+                    .ok_or_else(|| format!("the attributes {s}"))?
+                    + 1;
+                (&v[1..z], &v[z + 1..])
+            }
+            _ => {
+                let z = v.find(|c: char| c.is_ascii_whitespace()).unwrap_or(v.len());
+                (&v[..z], &v[z..])
+            }
+        };
+        out.push((name, Some(value)));
+        rest = after.trim_start();
+    }
+    Ok(out)
+}
+
+pub(super) fn platform_page(raw: &[u8], sysver: &str) -> Result<String, String> {
+    let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))
+        .map_err(|_| "a page not in UTF-8")?;
+    let upper = text.to_ascii_uppercase();
+    let start = upper.find("<BODY>").ok_or("a page without its body")? + "<BODY>".len();
+    let end = upper
+        .rfind("</BODY>")
+        .ok_or("a page without the end of its body")?;
+    if end < start {
+        return Err("a page without its body".into());
+    }
+    let body = &text[start..end];
+    let up = &upper[start..end];
+    let h1 = up.find("<H1>").ok_or("a page without its heading")?;
+    let h1_end = up[h1..].find("</H1>").ok_or("a heading without its end")? + h1;
+    let title = serialize(&body[h1 + "<H1>".len()..h1_end])?;
+    let after = body[h1_end + "</H1>".len()..].trim_start();
+    let text = serialize(&format!("{}{after}", &body[..h1]))?;
+    Ok(page(&title, &format!("<body>\r\n{text}</body>"), 2, sysver))
 }
 
 pub(super) fn object_page(

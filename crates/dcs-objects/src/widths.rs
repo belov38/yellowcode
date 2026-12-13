@@ -7,6 +7,7 @@ const DATA: &str = include_str!("glyph_widths.txt");
 pub(crate) enum Face {
     Arial8,
     Arial10,
+    Arial10Bold,
 }
 
 impl Face {
@@ -14,6 +15,7 @@ impl Face {
         match self {
             Face::Arial8 => "arial8",
             Face::Arial10 => "arial10",
+            Face::Arial10Bold => "arial10bold",
         }
     }
 }
@@ -52,15 +54,20 @@ pub(crate) fn text_width(face: Face, text: &str) -> u32 {
         return 0;
     };
     let fallback = t.glyphs.get(&'а').copied().unwrap_or(0);
+    let space = if face == Face::Arial8 { 4 } else { 5 };
     let mut px: u32 = text
         .chars()
         .map(|ch| match ch {
-            ' ' | '\u{a0}' => 4,
+            ' ' | '\u{a0}' => space,
             _ => t.glyphs.get(&ch).copied().unwrap_or(fallback),
         })
         .sum();
     px = px.saturating_sub(u32::try_from(text.matches("11").count()).unwrap_or(0));
     (11 * px).div_ceil(12) + t.c
+}
+
+pub(crate) fn heading_width(text: &str) -> u32 {
+    text_width(Face::Arial10, text) + 1
 }
 
 pub(crate) fn title_width(face: Face, text: &str) -> u32 {

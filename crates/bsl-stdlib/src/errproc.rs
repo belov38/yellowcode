@@ -248,6 +248,13 @@ impl HostObject for Manager {
                     None => text,
                 }))
             }
+            Some(member @ ("ПолучитьНастройкиПользователя" | "ПолучитьОбщиеНастройки")) =>
+            {
+                if !args.is_empty() {
+                    return Err(self.refuse(&format!("{member}: с параметрами")).into());
+                }
+                crate::errproc_settings::new_settings().ok_or_else(|| self.refuse(member).into())
+            }
             Some("ПоказатьИнформациюОбОшибке") => {
                 Err(HostError::key(NOT_ON_SERVER).into())
             }

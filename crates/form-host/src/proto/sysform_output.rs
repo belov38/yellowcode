@@ -219,6 +219,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "UniversalListOutput",
     form_xml: PLATFORM_FORM_XML,
     last_id: 90,
+    row_actions: false,
 };
 
 const OUTPUT_FORM_ID: &str = "urn:form:sys:d48a6079-b477-4f4e-b4f0-5b7f2cc77903";

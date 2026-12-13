@@ -1,5 +1,8 @@
 use super::style::{self, item_text, web_text};
-use super::{NS_STYLE, NS_UI, NS_WEB, SharedOf, data_text, enum_presentation, enum_val, types};
+use super::{
+    NS_PALETTE, NS_STYLE, NS_UI, NS_WEB, SharedOf, WirePart, data_text, enum_presentation,
+    enum_val, types,
+};
 use crate::bind::{arg_number, msg, value_mismatch};
 use crate::collections::{
     ctor_not_implemented, method_name, not_implemented, property_name, property_ru,
@@ -585,22 +588,8 @@ impl XdtoCodec for ColorCodec {
         let Some(kind) = Self::of(v) else {
             return Err(s.mismatch(ex));
         };
-        let text = match kind {
-            ColorKind::Abs(r, g, b) => format!("#{r:02X}{g:02X}{b:02X}"),
-            ColorKind::Auto => "auto".to_string(),
-            ColorKind::Web(n) => QName::new(NS_WEB, n).clark(),
-            ColorKind::Style { name, id } => {
-                let name = name.or_else(|| id.and_then(style_color_name));
-                match name {
-                    Some(n) => QName::new(NS_STYLE, n).clark(),
-                    None => {
-                        return Err(s.fail(HostError::not_implemented("Цвет", "Сериализация")));
-                    }
-                }
-            }
-            ColorKind::Item(_) | ColorKind::Palette(_) => {
-                return Err(s.fail(HostError::not_implemented("Цвет", "Сериализация")));
-            }
+        let Some(text) = text_of(kind, false).map(|p| p.lexical()) else {
+            return Err(s.fail(HostError::not_implemented("Цвет", "Сериализация")));
         };
         s.account(ex, text.len() as u64)?;
         Ok(data_text(color_type(), &text))
@@ -645,4 +634,26 @@ impl XdtoCodec for ColorCodec {
     fn xdto_type(&self) -> QName {
         color_type()
     }
+}
+
+fn text_of(kind: ColorKind, palette: bool) -> Option<WirePart> {
+    Some(match kind {
+        ColorKind::Abs(r, g, b) => WirePart::Plain(format!("#{r:02X}{g:02X}{b:02X}")),
+        ColorKind::Auto => WirePart::Plain("auto".to_string()),
+        ColorKind::Web(n) => WirePart::Name(NS_WEB, n),
+        ColorKind::Style { name, id } => {
+            WirePart::Name(NS_STYLE, name.or_else(|| id.and_then(style_color_name))?)
+        }
+        ColorKind::Palette(id) if palette => {
+            WirePart::Name(NS_PALETTE, PALETTE_IDS.iter().find(|(_, i)| *i == id)?.0)
+        }
+        ColorKind::Palette(_) | ColorKind::Item(_) => return None,
+    })
+}
+
+pub(crate) fn wire_text(v: &Value) -> Option<WirePart> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    text_of(ColorCodec::of(o)?, true)
 }

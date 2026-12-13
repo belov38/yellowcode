@@ -897,6 +897,16 @@ impl Manager {
                 out.push(KeyValue::Str(s.to_string_lossy().to_string()));
                 continue;
             }
+            if let Value::Number(n) = &v {
+                let k = n
+                    .to_i64()
+                    .filter(|k| *k >= 0 && Number::from_i64(*k) == *n)
+                    .and_then(|k| u64::try_from(k).ok())
+                    .filter(|k| *k <= super::KEY_INT_MAX)
+                    .ok_or_else(|| bad(&name))?;
+                out.push(KeyValue::Int(k));
+                continue;
+            }
             let r = as_ref(&v)
                 .filter(|r| !r.is_empty())
                 .ok_or_else(|| bad(&name))?;

@@ -342,6 +342,7 @@ struct State {
     refresh: Cell<bool>,
     chart_type: RefCell<Option<Value>>,
     demo: Cell<bool>,
+    transparent: Cell<bool>,
 }
 
 impl State {
@@ -405,7 +406,12 @@ pub(crate) fn new_chart() -> Value {
         ],
         Vec::new(),
     );
-    let plot = Props::new(PLOT, PLOT, Vec::new(), vec![("ШкалаЗначений", obj(&scale))]);
+    let plot = Props::new(
+        PLOT,
+        PLOT,
+        vec![("ПрозрачныйФон", Some(Value::Bool(false)), Takes::Same)],
+        vec![("ШкалаЗначений", obj(&scale))],
+    );
     let legend = Props::new(
         LEGEND,
         LEGEND,
@@ -438,6 +444,7 @@ pub(crate) fn new_chart() -> Value {
         refresh: Cell::new(true),
         chart_type: RefCell::new(None),
         demo: Cell::new(true),
+        transparent: Cell::new(false),
     });
     Value::Object(Rc::new(Chart { st }) as ObjRef)
 }
@@ -465,6 +472,7 @@ impl HostObject for Chart {
                 st.edit_mode.borrow().clone()
             }
             "Обновление" => Value::Bool(st.refresh.get()),
+            "ПрозрачныйФон" => Value::Bool(st.transparent.get()),
             "ТипДиаграммы" => match st.chart_type.borrow().clone() {
                 Some(v) => v,
                 None => return Err(refuse(CHART, "ТипДиаграммы").into()),
@@ -480,6 +488,7 @@ impl HostObject for Chart {
                 *self.st.edit_mode.borrow_mut() = v
             }
             ("Обновление", Value::Bool(b)) => self.st.refresh.set(b),
+            ("ПрозрачныйФон", Value::Bool(b)) => self.st.transparent.set(b),
             ("ТипДиаграммы", v)
                 if v.type_id() == Value::type_id(&enum_value("ТипДиаграммы", "Гистограмма")) =>
             {
@@ -711,12 +720,80 @@ pub(crate) fn register(reg: &mut Registry) {
 
 const NS_CHART: &str = "http://v8.1c.ru/8.2/data/chart";
 
-const EX_SERIES: &str = r#"<realExSeriesData xmlns="http://v8.1c.ru/8.2/data/chart"><id>1</id><color>auto</color><line width="2" gap="false"><v8ui:style xsi:type="v8ui:ChartLineType">Solid</v8ui:style></line><marker>Auto</marker><text><v8:item><v8:lang>#</v8:lang><v8:content>Сводная</v8:content></v8:item></text><strIsChanged>false</strIsChanged><isExpand>false</isExpand><isIndicator>false</isIndicator><colorPriority>false</colorPriority></realExSeriesData>"#;
-const MID1: &str = r#"<circleLabelType xmlns="http://v8.1c.ru/8.2/data/chart">None</circleLabelType><labelsDelimiter xmlns="http://v8.1c.ru/8.2/data/chart">, </labelsDelimiter><labelsLocation xmlns="http://v8.1c.ru/8.2/data/chart">Auto</labelsLocation><lbFormat xmlns="http://v8.1c.ru/8.2/data/chart"/><lbpFormat xmlns="http://v8.1c.ru/8.2/data/chart"/><labelsColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:FormTextColor</labelsColor><labelsFont xmlns="http://v8.1c.ru/8.2/data/chart" kind="AutoFont"/><transparentLabelsBkg xmlns="http://v8.1c.ru/8.2/data/chart">true</transparentLabelsBkg><labelsBkgColor xmlns="http://v8.1c.ru/8.2/data/chart">auto</labelsBkgColor><labelsBorder xmlns="http://v8.1c.ru/8.2/data/chart" width="1"><v8ui:style xsi:type="v8ui:ControlBorderType">Single</v8ui:style></labelsBorder><labelsBorderColor xmlns="http://v8.1c.ru/8.2/data/chart">auto</labelsBorderColor><circleExpandMode xmlns="http://v8.1c.ru/8.2/data/chart">None</circleExpandMode><chart3Dcrd xmlns="http://v8.1c.ru/8.2/data/chart">SouthWest</chart3Dcrd><title xmlns="http://v8.1c.ru/8.2/data/chart"/><isShowTitle xmlns="http://v8.1c.ru/8.2/data/chart">true</isShowTitle>"#;
-const MID2: &str = r#"<ttlBorder xmlns="http://v8.1c.ru/8.2/data/chart" width="0"><v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style></ttlBorder><ttlBorderColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:BorderColor</ttlBorderColor><lgBorder xmlns="http://v8.1c.ru/8.2/data/chart" width="0"><v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style></lgBorder><lgBorderColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:BorderColor</lgBorderColor><chBorder xmlns="http://v8.1c.ru/8.2/data/chart" width="0"><v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style></chBorder><chBorderColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:BorderColor</chBorderColor><transparent xmlns="http://v8.1c.ru/8.2/data/chart">true</transparent><bkgColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:FormBackColor</bkgColor><isTrnspTtl xmlns="http://v8.1c.ru/8.2/data/chart">true</isTrnspTtl><ttlColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:FormBackColor</ttlColor><isTrnspLeg xmlns="http://v8.1c.ru/8.2/data/chart">true</isTrnspLeg><legColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:FormBackColor</legColor><isTrnspCh xmlns="http://v8.1c.ru/8.2/data/chart">true</isTrnspCh><chColor xmlns="http://v8.1c.ru/8.2/data/chart">#FFFFFF</chColor><ttlTxtColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:FormTextColor</ttlTxtColor><legTxtColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:FormTextColor</legTxtColor><chTxtColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:FormTextColor</chTxtColor><ttlFont xmlns="http://v8.1c.ru/8.2/data/chart" kind="AutoFont"/><legFont xmlns="http://v8.1c.ru/8.2/data/chart" kind="AutoFont"/><chFont xmlns="http://v8.1c.ru/8.2/data/chart" kind="AutoFont"/><isShowScale xmlns="http://v8.1c.ru/8.2/data/chart">true</isShowScale><isShowScaleVL xmlns="http://v8.1c.ru/8.2/data/chart">{VL}</isShowScaleVL><isShowSeriesScale xmlns="http://v8.1c.ru/8.2/data/chart">true</isShowSeriesScale><isShowPointsScale xmlns="http://v8.1c.ru/8.2/data/chart">true</isShowPointsScale><isShowValuesScale xmlns="http://v8.1c.ru/8.2/data/chart">true</isShowValuesScale><vsFormat xmlns="http://v8.1c.ru/8.2/data/chart"/>"#;
-const MID3: &str = r#"<scaleLine xmlns="http://v8.1c.ru/8.2/data/chart" width="1" gap="false"><v8ui:style xsi:type="v8ui:ChartLineType">Solid</v8ui:style></scaleLine><scaleColor xmlns="http://v8.1c.ru/8.2/data/chart">auto</scaleColor><isAutoSeriesName xmlns="http://v8.1c.ru/8.2/data/chart">true</isAutoSeriesName><isAutoPointName xmlns="http://v8.1c.ru/8.2/data/chart">true</isAutoPointName><maxMode xmlns="http://v8.1c.ru/8.2/data/chart">NotDefined</maxMode><maxSeries xmlns="http://v8.1c.ru/8.2/data/chart">4</maxSeries><maxSeriesPrc xmlns="http://v8.1c.ru/8.2/data/chart">30</maxSeriesPrc><spaceMode xmlns="http://v8.1c.ru/8.2/data/chart">Half</spaceMode><baseVal xmlns="http://v8.1c.ru/8.2/data/chart">0</baseVal><isOutline xmlns="http://v8.1c.ru/8.2/data/chart">false</isOutline><realPiePoint xmlns="http://v8.1c.ru/8.2/data/chart">0</realPiePoint><realStockSeries xmlns="http://v8.1c.ru/8.2/data/chart">0</realStockSeries><isLight xmlns="http://v8.1c.ru/8.2/data/chart">true</isLight><isGradient xmlns="http://v8.1c.ru/8.2/data/chart">false</isGradient><isTransposition xmlns="http://v8.1c.ru/8.2/data/chart">false</isTransposition><hideBaseVal xmlns="http://v8.1c.ru/8.2/data/chart">false</hideBaseVal><dataTable xmlns="http://v8.1c.ru/8.2/data/chart">false</dataTable><dtVerLines xmlns="http://v8.1c.ru/8.2/data/chart">true</dtVerLines><dtHorLines xmlns="http://v8.1c.ru/8.2/data/chart">true</dtHorLines><dtHAlign xmlns="http://v8.1c.ru/8.2/data/chart">Right</dtHAlign><dtFormat xmlns="http://v8.1c.ru/8.2/data/chart"/><dtKeys xmlns="http://v8.1c.ru/8.2/data/chart">true</dtKeys><paletteKind xmlns="http://v8.1c.ru/8.2/data/chart">Auto</paletteKind><animation xmlns="http://v8.1c.ru/8.2/data/chart">Auto</animation>"#;
-const MID4: &str = r#"<isTransposed xmlns="http://v8.1c.ru/8.2/data/chart">false</isTransposed><autoTransposition xmlns="http://v8.1c.ru/8.2/data/chart">false</autoTransposition><legendScrollEnable xmlns="http://v8.1c.ru/8.2/data/chart">false</legendScrollEnable><surfaceColor xmlns="http://v8.1c.ru/8.2/data/chart">#A90000</surfaceColor><radarScaleType xmlns="http://v8.1c.ru/8.2/data/chart">Circle</radarScaleType><gaugeValuesPresentation xmlns="http://v8.1c.ru/8.2/data/chart">Needle</gaugeValuesPresentation><gaugeQualityBands xmlns="http://v8.1c.ru/8.2/data/chart" useTextStr="false" useTooltipStr="false"/><beginGaugeAngle xmlns="http://v8.1c.ru/8.2/data/chart">0</beginGaugeAngle><endGaugeAngle xmlns="http://v8.1c.ru/8.2/data/chart">180</endGaugeAngle><gaugeThickness xmlns="http://v8.1c.ru/8.2/data/chart">5</gaugeThickness><gaugeLabelsLocation xmlns="http://v8.1c.ru/8.2/data/chart">InsideScale</gaugeLabelsLocation><gaugeLabelsArcDirection xmlns="http://v8.1c.ru/8.2/data/chart">false</gaugeLabelsArcDirection><gaugeBushThickness xmlns="http://v8.1c.ru/8.2/data/chart">4</gaugeBushThickness><gaugeBushColor xmlns="http://v8.1c.ru/8.2/data/chart">#A9A9A9</gaugeBushColor><autoMaxValue xmlns="http://v8.1c.ru/8.2/data/chart">true</autoMaxValue><userMaxValue xmlns="http://v8.1c.ru/8.2/data/chart">0</userMaxValue><autoMinValue xmlns="http://v8.1c.ru/8.2/data/chart">true</autoMinValue><userMinValue xmlns="http://v8.1c.ru/8.2/data/chart">0</userMinValue><elementsIsInit xmlns="http://v8.1c.ru/8.2/data/chart">false</elementsIsInit><titleIsInit xmlns="http://v8.1c.ru/8.2/data/chart">true</titleIsInit><legendIsInit xmlns="http://v8.1c.ru/8.2/data/chart">true</legendIsInit><chartIsInit xmlns="http://v8.1c.ru/8.2/data/chart">true</chartIsInit><elementsChart xmlns="http://v8.1c.ru/8.2/data/chart"><left>0</left><right>0.17</right><top>0</top><bottom>0</bottom></elementsChart><elementsLegend xmlns="http://v8.1c.ru/8.2/data/chart"><left>0.83</left><right>0</right><top>0.08</top><bottom>0</bottom></elementsLegend><elementsTitle xmlns="http://v8.1c.ru/8.2/data/chart"><left>0.83</left><right>0</right><top>0</top><bottom>0.92</bottom></elementsTitle><borderColor xmlns="http://v8.1c.ru/8.2/data/chart" xmlns:{P}="http://v8.1c.ru/8.1/data/ui/style">{P}:BorderColor</borderColor><border xmlns="http://v8.1c.ru/8.2/data/chart" width="0"><v8ui:style xsi:type="v8ui:ControlBorderType">WithoutBorder</v8ui:style></border><dataSourceDescription xmlns="http://v8.1c.ru/8.2/data/chart"/><isDataSourceMode xmlns="http://v8.1c.ru/8.2/data/chart">false</isDataSourceMode><isRandomizedNewValues xmlns="http://v8.1c.ru/8.2/data/chart">{RND}</isRandomizedNewValues>"#;
-const TAIL: &str = r#"<splineStrain xmlns="http://v8.1c.ru/8.2/data/chart">95</splineStrain><translucencePercent xmlns="http://v8.1c.ru/8.2/data/chart">0</translucencePercent><funnelNeckHeightPercent xmlns="http://v8.1c.ru/8.2/data/chart">10</funnelNeckHeightPercent><funnelNeckWidthPercent xmlns="http://v8.1c.ru/8.2/data/chart">10</funnelNeckWidthPercent><funnelGapSumPercent xmlns="http://v8.1c.ru/8.2/data/chart">3</funnelGapSumPercent><multiStageLinkLine xmlns="http://v8.1c.ru/8.2/data/chart" width="1" gap="false"><v8ui:style xsi:type="v8ui:ChartLineType">Solid</v8ui:style></multiStageLinkLine><multiStageLinkColor xmlns="http://v8.1c.ru/8.2/data/chart">#000000</multiStageLinkColor><valuesAxis xmlns="http://v8.1c.ru/8.2/data/chart"/><pointsAxis xmlns="http://v8.1c.ru/8.2/data/chart"/>"#;
+fn defaults() -> &'static [(&'static str, &'static str, &'static str)] {
+    static ROWS: std::sync::OnceLock<Vec<(&'static str, &'static str, &'static str)>> =
+        std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        include_str!("chart_defaults.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let mut f = l.splitn(3, '\t');
+                Some((f.next()?, f.next()?, f.next().unwrap_or("")))
+            })
+            .collect()
+    })
+}
+
+fn defaults_xml(from: &str, to: &str, p: &str, set: &[(&str, &str)]) -> Option<String> {
+    let rows = defaults();
+    let a = rows.iter().position(|r| r.0 == from)?;
+    let b = rows.iter().position(|r| r.0 == to)?;
+    let ns = NS_CHART;
+    let mut out = String::new();
+    for &(name, kind, value) in rows.get(a..=b)? {
+        let value = set
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(value, |(_, v)| *v);
+        let parts: Vec<&str> = value.split(';').collect();
+        let style =
+            |t: &str, s: &str| format!("<v8ui:style xsi:type=\"v8ui:{t}\">{s}</v8ui:style>");
+        match (kind, parts.as_slice()) {
+            ("text", _) => out.push_str(&format!("<{name} xmlns=\"{ns}\">{}</{name}>", esc(value))),
+            ("empty", _) => out.push_str(&format!("<{name} xmlns=\"{ns}\"/>")),
+            ("color", _) => match value.strip_prefix("style:") {
+                Some(c) => out.push_str(&format!(
+                    "<{name} xmlns=\"{ns}\" xmlns:{p}=\"http://v8.1c.ru/8.1/data/ui/style\">{p}:{c}</{name}>"
+                )),
+                None => out.push_str(&format!("<{name} xmlns=\"{ns}\">{}</{name}>", esc(value))),
+            },
+            ("font" | "attrs", _) => {
+                out.push_str(&format!("<{name} xmlns=\"{ns}\""));
+                for kv in &parts {
+                    let (k, v) = kv.split_once('=')?;
+                    out.push_str(&format!(" {k}=\"{}\"", esc(v)));
+                }
+                out.push_str("/>");
+            }
+            ("border", [w, s]) => out.push_str(&format!(
+                "<{name} xmlns=\"{ns}\" width=\"{w}\">{}</{name}>",
+                style("ControlBorderType", s)
+            )),
+            ("line", [w, g, s]) => out.push_str(&format!(
+                "<{name} xmlns=\"{ns}\" width=\"{w}\" gap=\"{g}\">{}</{name}>",
+                style("ChartLineType", s)
+            )),
+            ("rect", [l, r, t, b]) => out.push_str(&format!(
+                "<{name} xmlns=\"{ns}\"><left>{l}</left><right>{r}</right><top>{t}</top><bottom>{b}</bottom></{name}>"
+            )),
+            ("series", [id, color, line, marker, text, changed, expand, indicator, priority]) => {
+                let [w, g, s] = line.split(',').collect::<Vec<_>>()[..] else {
+                    return None;
+                };
+                out.push_str(&format!(
+                    "<{name} xmlns=\"{ns}\"><id>{id}</id><color>{color}</color><line width=\"{w}\" gap=\"{g}\">{}</line>\
+<marker>{marker}</marker>{}<strIsChanged>{changed}</strIsChanged><isExpand>{expand}</isExpand>\
+<isIndicator>{indicator}</isIndicator><colorPriority>{priority}</colorPriority></{name}>",
+                    style("ChartLineType", s),
+                    text_xml(text)
+                ));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
 
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -776,6 +853,13 @@ fn details_xml(v: &Value) -> Option<String> {
     ))
 }
 
+fn optional_details_xml(v: &Value) -> Option<String> {
+    if matches!(v, Value::Undefined) {
+        return Some(String::new());
+    }
+    details_xml(v)
+}
+
 fn enum_en(v: &Value) -> Option<&'static str> {
     bsl_stdlib::enums::as_enum_value(v).map(|e| e.name_en())
 }
@@ -831,70 +915,88 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
         .as_object()
         .and_then(|o| o.as_any().downcast_ref::<Props>())?
         .read("Расположение")?;
-    let legend_none = match enum_en(&legend) {
-        Some("None") => true,
-        Some("Auto") => false,
+    let (legend_none, legend_top) = match enum_en(&legend) {
+        Some("None") => (true, false),
+        Some("Auto") => (false, false),
+        Some("Top") => (false, true),
         _ => return None,
     };
     let series = st.series.items.borrow().clone();
     let points = st.points.items.borrow().clone();
-    let [s] = series.as_slice() else { return None };
-    if s.read("Цвет").is_some() || points.iter().any(|p| p.read("Цвет").is_some()) {
+    let extras = dcs_objects::chart_scales(v).unwrap_or_default();
+    if series.is_empty() || (series.len() > 1 && extras.series_colors.len() != series.len()) {
         return None;
     }
-    let extras = dcs_objects::chart_scales(v).unwrap_or_default();
+    if series.iter().any(|s| s.read("Цвет").is_some())
+        || points.iter().any(|p| p.read("Цвет").is_some())
+    {
+        return None;
+    }
     let mut out = String::new();
     let ns = NS_CHART;
     out.push_str(&format!(
-        "<seriesCurId xmlns=\"{ns}\">2</seriesCurId><pointsCurId xmlns=\"{ns}\">{}</pointsCurId>\
-<isSeriesDesign xmlns=\"{ns}\">true</isSeriesDesign><realSeriesCount xmlns=\"{ns}\">1</realSeriesCount>",
-        points.len()
+        "<seriesCurId xmlns=\"{ns}\">{}</seriesCurId><pointsCurId xmlns=\"{ns}\">{}</pointsCurId>\
+<isSeriesDesign xmlns=\"{ns}\">true</isSeriesDesign><realSeriesCount xmlns=\"{ns}\">{}</realSeriesCount>",
+        series.len() + 1,
+        points.len(),
+        series.len()
     ));
-    let s_text = match s.read("Текст")? {
-        Value::String(t) => t.to_string_lossy(),
-        _ => return None,
-    };
-    let (key_ty, key) = typed(ex, &s.read("Значение")?)?;
-    let fmt = |name: &str| match s.read(name) {
-        Some(Value::String(f)) => Some(f.to_string_lossy()),
-        _ => None,
-    };
-    let color = extras
-        .series_color
-        .clone()
-        .unwrap_or_else(|| "auto".to_string());
-    let marker = extras.marker.clone().unwrap_or_else(|| "Auto".to_string());
-    out.push_str(&format!(
-        "<realSeriesData xmlns=\"{ns}\"><id>2</id><color>{}</color><line width=\"2\" gap=\"false\">\
+    for (i, s) in series.iter().enumerate() {
+        let s_text = match s.read("Текст")? {
+            Value::String(t) => t.to_string_lossy(),
+            _ => return None,
+        };
+        let (key_ty, key) = typed(ex, &s.read("Значение")?)?;
+        let fmt = |name: &str| match s.read(name) {
+            Some(Value::String(f)) => Some(f.to_string_lossy()),
+            _ => None,
+        };
+        let color = match extras.series_colors.get(i) {
+            Some(c) => c.clone(),
+            None => extras
+                .series_color
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+        };
+        let marker = extras.marker.clone().unwrap_or_else(|| "Auto".to_string());
+        let sd = s
+            .read("Расшифровка")
+            .and_then(|d| details_xml(&d))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "<realSeriesData xmlns=\"{ns}\"><id>{}</id><color>{}</color><line width=\"2\" gap=\"false\">\
 <v8ui:style xsi:type=\"v8ui:ChartLineType\">Solid</v8ui:style></line><marker>{}</marker>{}<strIsChanged>true</strIsChanged>\
-<isExpand>false</isExpand><isIndicator>false</isIndicator><colorPriority>false</colorPriority><key xsi:type=\"{key_ty}\">{}</key>",
-        esc(&color),
-        esc(&marker),
-        text_xml(&s_text),
-        esc(&key)
-    ));
-    let s_details = s.read("Расшифровка").and_then(|d| details_xml(&d));
-    if let Some(d) = &s_details {
-        out.push_str(d);
-    }
-    if let Some(t) = &extras.trendlines {
-        let mut tl = trendline_xml(t)?;
-        if let Some(d) = &s_details {
-            let details = d
-                .replace("<valInfo ", "<details ")
-                .replace("</valInfo>", "</details>");
-            tl = tl.replace("<details xsi:nil=\"true\"/>", &details);
+<isExpand>false</isExpand><isIndicator>false</isIndicator><colorPriority>false</colorPriority><key xsi:type=\"{key_ty}\">{}</key>{sd}",
+            i + 2,
+            esc(&color),
+            esc(&marker),
+            text_xml(&s_text),
+            esc(&key)
+        ));
+        if let Some(t) = &extras.trendlines {
+            let mut tl = trendline_xml(t)?;
+            if !sd.is_empty() {
+                let details = sd
+                    .replace("<valInfo ", "<details ")
+                    .replace("</valInfo>", "</details>");
+                tl = tl.replace("<details xsi:nil=\"true\"/>", &details);
+            }
+            out.push_str(&tl);
         }
-        out.push_str(&tl);
+        if let Some(f) = fmt("ФорматЗначенийВПодписях") {
+            out.push_str(&format_xml("valueLabelFormat", &f));
+        }
+        if let Some(f) = fmt("ФорматВТаблицеДанных") {
+            out.push_str(&format_xml("dataTableLabelFormat", &f));
+        }
+        out.push_str("</realSeriesData>");
     }
-    if let Some(f) = fmt("ФорматЗначенийВПодписях") {
-        out.push_str(&format_xml("valueLabelFormat", &f));
-    }
-    if let Some(f) = fmt("ФорматВТаблицеДанных") {
-        out.push_str(&format_xml("dataTableLabelFormat", &f));
-    }
-    out.push_str("</realSeriesData>");
-    out.push_str(EX_SERIES);
+    out.push_str(&defaults_xml(
+        "realExSeriesData",
+        "realExSeriesData",
+        p,
+        &[],
+    )?);
     out.push_str(&format!(
         "<isPointsDesign xmlns=\"{ns}\">true</isPointsDesign><realPointCount xmlns=\"{ns}\">{}</realPointCount>",
         points.len()
@@ -906,7 +1008,7 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
             _ => return None,
         };
         let (kt, kv) = typed(ex, &pt.read("Значение")?)?;
-        let details = details_xml(&pt.read("Расшифровка")?)?;
+        let details = optional_details_xml(&pt.read("Расшифровка")?)?;
         let priority = matches!(pt.read("ПриоритетЦвета"), Some(Value::Bool(true)));
         out.push_str(&format!(
             "<realPointData xmlns=\"{ns}\"><id>{}</id><color>auto</color><line width=\"2\" gap=\"false\">\
@@ -916,26 +1018,29 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
             text_xml(&text),
             esc(&kv)
         ));
-        let cell = st.found(pt, s)?;
-        let value = cell.read("Значение")?;
-        if !matches!(value, Value::Number(_)) {
-            return None;
+        for s in &series {
+            let cell = st.found(pt, s)?;
+            let value = cell.read("Значение")?;
+            if !matches!(value, Value::Number(_)) {
+                return None;
+            }
+            let (vt, vv) = typed(ex, &value)?;
+            let vd = details_xml(&cell.read("Расшифровка")?)?;
+            if !matches!(cell.read("Подсказка"), Some(Value::String(t)) if t.is_empty()) {
+                return None;
+            }
+            items.push_str(&format!(
+                "<item><valData xsi:type=\"{vt}\">{}</valData>{vd}<toolTip/></item>",
+                esc(&vv)
+            ));
         }
-        let (vt, vv) = typed(ex, &value)?;
-        let vd = details_xml(&cell.read("Расшифровка")?)?;
-        if !matches!(cell.read("Подсказка"), Some(Value::String(t)) if t.is_empty()) {
-            return None;
-        }
-        items.push_str(&format!(
-            "<item><valData xsi:type=\"{vt}\">{}</valData>{vd}<toolTip/></item>",
-            esc(&vv)
-        ));
     }
     out.push_str(&format!(
-        "<curSeries xmlns=\"{ns}\">0</curSeries><curPoint xmlns=\"{ns}\">{}</curPoint><chartType xmlns=\"{ns}\">{chart_type}</chartType>",
+        "<curSeries xmlns=\"{ns}\">{}</curSeries><curPoint xmlns=\"{ns}\">{}</curPoint><chartType xmlns=\"{ns}\">{chart_type}</chartType>",
+        series.len().saturating_sub(1),
         points.len().saturating_sub(1)
     ));
-    out.push_str(&MID1.replace("{P}", p));
+    out.push_str(&defaults_xml("circleLabelType", "isShowTitle", p, &[])?);
     out.push_str(&format!(
         "<isShowLegend xmlns=\"{ns}\">{}</isShowLegend>",
         !legend_none
@@ -945,11 +1050,25 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
         .as_deref()
         .and_then(|x| scale_text(x, "gridLinesShowMode"))
         .is_some_and(|m| m == "DontShow");
-    out.push_str(
-        &MID2
-            .replace("{P}", p)
-            .replace("{VL}", if grid_hidden { "false" } else { "true" }),
-    );
+    let plot_transparent = st
+        .plot
+        .as_object()
+        .and_then(|o| o.as_any().downcast_ref::<Props>())
+        .and_then(|pl| pl.read("ПрозрачныйФон"));
+    let flag = |b: bool| if b { "true" } else { "false" };
+    out.push_str(&defaults_xml(
+        "ttlBorder",
+        "vsFormat",
+        p,
+        &[
+            ("transparent", flag(st.transparent.get())),
+            (
+                "isTrnspCh",
+                flag(matches!(plot_transparent, Some(Value::Bool(true)))),
+            ),
+            ("isShowScaleVL", flag(!grid_hidden)),
+        ],
+    )?);
     let points_scale = match &extras.points {
         Some(x) => Some(scale_children(x)?),
         None => None,
@@ -967,18 +1086,18 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
         "<xLabelsOrientation xmlns=\"{ns}\">{}</xLabelsOrientation>",
         esc(&orientation)
     ));
-    let mid3 = MID3.replace("{P}", p);
-    let mid3 = match &extras.palette {
-        Some(k) => mid3.replace(">Auto</paletteKind>", &format!(">{}</paletteKind>", esc(k))),
-        None => mid3,
+    let palette: &[(&str, &str)] = match &extras.palette {
+        Some(k) => &[("paletteKind", k.as_str())],
+        None => &[],
     };
-    out.push_str(&mid3);
+    out.push_str(&defaults_xml("scaleLine", "animation", p, palette)?);
     out.push_str(&format!("<rebuildTime xmlns=\"{ns}\">0</rebuildTime>"));
-    out.push_str(
-        &MID4
-            .replace("{P}", p)
-            .replace("{RND}", if st.demo.get() { "true" } else { "false" }),
-    );
+    out.push_str(&defaults_xml(
+        "isTransposed",
+        "isRandomizedNewValues",
+        p,
+        &[("isRandomizedNewValues", flag(st.demo.get()))],
+    )?);
     if !items.is_empty() {
         out.push_str(&format!(
             "<realDataItems xmlns=\"{ns}\">{items}</realDataItems>"
@@ -990,7 +1109,7 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
             esc(sp)
         ));
     }
-    out.push_str(&TAIL.replace("{P}", p));
+    out.push_str(&defaults_xml("splineStrain", "pointsAxis", p, &[])?);
     if let Some(x) = &points_scale {
         out.push_str(&format!("<pointsScale xmlns=\"{ns}\">{x}</pointsScale>"));
     }
@@ -1014,6 +1133,11 @@ fn chart_body(ex: &mut Execution, v: &Value, p: &str) -> Option<String> {
     if legend_none {
         out.push_str(&format!(
             "<legendPlacement xmlns=\"{ns}\">None</legendPlacement>"
+        ));
+    }
+    if legend_top {
+        out.push_str(&format!(
+            "<legendPlacement xmlns=\"{ns}\">Top</legendPlacement>"
         ));
     }
     Some(out)

@@ -973,11 +973,6 @@ fn type_name(v: &FieldValue) -> &'static str {
     }
 }
 
-const COMPRESSED_STORAGE: [u8; 18] = [
-    0x02, 0x01, 0x53, 0x4B, 0x6F, 0xF4, 0x88, 0x8D, 0xC1, 0x4E, 0xA0, 0xD5, 0xEB, 0xB6, 0xBD, 0xA0,
-    0xA7, 0x0D,
-];
-
 fn value_of(cell: &FieldValue) -> Result<Val, String> {
     match cell {
         FieldValue::Bool(b) => Ok(Val::Bool(*b)),
@@ -1001,17 +996,7 @@ fn value_of(cell: &FieldValue) -> Result<Val, String> {
             id: id.0,
             table: *table,
         }),
-        FieldValue::Storage(b) if b.as_slice() == crate::values::field::EMPTY_STORAGE => {
-            Ok(Val::Storage(b.clone()))
-        }
-        FieldValue::Storage(b)
-            if b.starts_with(&COMPRESSED_STORAGE) && b.len() > COMPRESSED_STORAGE.len() =>
-        {
-            Ok(Val::Storage(b.clone()))
-        }
-        FieldValue::Storage(b) if !b.is_empty() => {
-            Err("непустое ХранилищеЗначения в версии".into())
-        }
+        FieldValue::Storage(b) if !b.is_empty() => Ok(Val::Storage(b.clone())),
         FieldValue::Storage(_) => Err("пустой блоб ХранилищеЗначения".into()),
         FieldValue::Uuid(u) => Ok(Val::Uuid(ibschema::values::RefId::from_uuid(*u).0)),
         other => Err(type_name(other).to_string()),

@@ -544,6 +544,93 @@ impl Templates {
     }
 }
 
+pub(crate) fn presentation_template(schema: &Value, path: &str) -> CallResult<bool> {
+    let templates = Templates::of(schema)?;
+    templates.with(|doc| {
+        for e in doc
+            .root_element()
+            .children()
+            .filter(|e| e.has_tag_name("fieldTemplate"))
+        {
+            if fold(&child_text(e, "field")) != fold(path) {
+                continue;
+            }
+            let name = child_text(e, "template");
+            let refuse = || no(&format!("макет поля {path}"));
+            let tpl = template_of_name(doc, &name).ok_or_else(refuse)?;
+            let body = child(tpl, "template").ok_or_else(refuse)?;
+            if xsi_local(body) != "AreaTemplate" {
+                return Err(refuse());
+            }
+            let rows: Vec<_> = elems(body, "item").collect();
+            let [row] = rows.as_slice() else {
+                return Err(refuse());
+            };
+            let cells: Vec<_> = elems(*row, "tableCell").collect();
+            let [cell] = cells.as_slice() else {
+                return Err(refuse());
+            };
+            let items: Vec<_> = elems(*cell, "item").collect();
+            let [field] = items.as_slice() else {
+                return Err(refuse());
+            };
+            let value = child(*field, "value").ok_or_else(refuse)?;
+            if xsi_local(*row) != "TableRow"
+                || xsi_local(*field) != "Field"
+                || xsi_local(value) != "Parameter"
+            {
+                return Err(refuse());
+            }
+            let value_param = value.text().unwrap_or("").trim().to_string();
+            let mut details_param = None;
+            for item in child(*cell, "appearance")
+                .map(|a| elems(a, "item").collect::<Vec<_>>())
+                .unwrap_or_default()
+            {
+                let v = child(item, "value").ok_or_else(refuse)?;
+                match child_text(item, "parameter").as_str() {
+                    "Размещение" if v.text().unwrap_or("").trim() == "Wrap" => {}
+                    "Расшифровка" if xsi_local(v) == "Parameter" => {
+                        details_param = Some(v.text().unwrap_or("").trim().to_string());
+                    }
+                    _ => return Err(refuse()),
+                }
+            }
+            let details_param = details_param.ok_or_else(refuse)?;
+            let params: Vec<_> = elems(tpl, "parameter").collect();
+            if params.len() != 2 {
+                return Err(refuse());
+            }
+            for p in params {
+                let name = child_text(p, "name");
+                if name == value_param {
+                    let expr: String = child_text(p, "expression")
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    if xsi_local(p) != "ExpressionAreaTemplateParameter"
+                        || fold(&expr) != fold(&format!("Представление({path})"))
+                    {
+                        return Err(refuse());
+                    }
+                } else if name == details_param {
+                    let fe = child(p, "fieldExpression").ok_or_else(refuse)?;
+                    if xsi_local(p) != "DetailsAreaTemplateParameter"
+                        || child_text(p, "mainAction") != "OpenValue"
+                        || fold(&child_text(fe, "field")) != fold(&child_text(fe, "expression"))
+                    {
+                        return Err(refuse());
+                    }
+                } else {
+                    return Err(refuse());
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    })
+}
+
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 fn child_text(e: roxmltree::Node, name: &str) -> String {
@@ -802,20 +889,7 @@ fn sort(ex: &mut Execution, rows: &mut [Vec<Value>], order: &[(usize, bool)]) ->
     if order.is_empty() {
         return Ok(());
     }
-    for i in 1..rows.len() {
-        let mut j = i;
-        while j > 0 {
-            let (Some(a), Some(b)) = (rows.get(j - 1), rows.get(j)) else {
-                break;
-            };
-            if !less(ex, b, a, order)? {
-                break;
-            }
-            rows.swap(j - 1, j);
-            j -= 1;
-        }
-    }
-    Ok(())
+    crate::table::merge_sort_by(rows, |a, b| less(ex, a, b, order))
 }
 
 fn less(ex: &mut Execution, a: &[Value], b: &[Value], order: &[(usize, bool)]) -> CallResult<bool> {

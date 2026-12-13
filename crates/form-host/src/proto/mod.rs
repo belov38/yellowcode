@@ -1,4 +1,4 @@
-mod appearance;
+pub(crate) mod appearance;
 pub(crate) mod autoitems;
 mod call;
 pub use call::{
@@ -8,7 +8,9 @@ pub use call::{
 mod choice;
 pub mod cmi;
 mod compose;
+pub(crate) mod composer_items;
 mod created;
+mod customize;
 mod dcs;
 pub mod descr;
 mod dlist;
@@ -19,6 +21,7 @@ mod generated;
 pub mod gsearch;
 mod hierarchy;
 mod hippo;
+pub(crate) use hippo::platform_text;
 pub mod host;
 pub mod misc;
 mod moxel;
@@ -39,6 +42,8 @@ pub(crate) mod sysform_home;
 pub(crate) mod sysform_lock;
 pub(crate) mod sysform_output;
 pub(crate) mod sysform_period;
+pub(crate) mod sysform_report;
+pub(crate) mod sysform_settings;
 pub(crate) mod sysform_storage;
 pub(crate) mod sysform_url;
 mod trdata;

@@ -310,19 +310,23 @@ pub(crate) fn opening_elchs(
         main_prop(&mut out, 17, &list(v));
     }
     let mut again = Vec::new();
-    if let Some(items) = user_setting_items(
-        ex,
-        app,
-        cfg,
-        &desc.items,
-        text,
-        (attr.0.id, &attr.0.name, attr.1),
-        report,
-        || {
-            last.map(|l| l + 1)
-                .ok_or_else(|| refuse("the items of the form are not given"))
-        },
-    )? {
+    let settings_form =
+        super::elements::form_prop(text, "ReportFormType").as_deref() == Some("Settings");
+    if !settings_form
+        && let Some(items) = user_setting_items(
+            ex,
+            app,
+            cfg,
+            &desc.items,
+            text,
+            (attr.0.id, &attr.0.name, attr.1),
+            report,
+            || {
+                last.map(|l| l + 1)
+                    .ok_or_else(|| refuse("the items of the form are not given"))
+            },
+        )?
+    {
         out.push_str(&items.as_created());
         again = items.again;
     }

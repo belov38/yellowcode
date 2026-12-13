@@ -198,6 +198,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "UniversalListFindExtForm",
     form_xml: PLATFORM_FORM_XML,
     last_id: 69,
+    row_actions: false,
 };
 
 const CLIENT_MODULE_CTX: &str = "\u{feff}&AtClient\r\n\

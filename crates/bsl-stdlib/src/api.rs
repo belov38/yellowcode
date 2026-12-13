@@ -37,6 +37,32 @@ pub fn system_enum_value(type_name: &str, value_name: &str) -> Option<Value> {
     )
 }
 
+pub fn system_enum_names(v: &Value) -> Option<(&'static str, &'static str)> {
+    let e = crate::enums::as_enum_value(v)?;
+    let info = platform_catalog::catalog()
+        .types()
+        .get(usize::from(e.type_idx().0))?;
+    Some((
+        info.name_en.as_str(),
+        info.values.get(e.index())?.name_en.as_str(),
+    ))
+}
+
+pub use crate::ui::WirePart;
+
+pub type UiWireParts = (
+    &'static str,
+    Vec<(&'static str, WirePart)>,
+    Option<WirePart>,
+);
+
+pub fn ui_wire_parts(v: &Value) -> Option<UiWireParts> {
+    if let Some(attrs) = crate::ui::font::wire_attrs(v) {
+        return Some(("Font", attrs, None));
+    }
+    crate::ui::color::wire_text(v).map(|t| ("Color", Vec::new(), Some(t)))
+}
+
 pub fn new_value_table(ex: &mut Execution) -> Result<Value, Exception> {
     ex.construct(crate::typedesc::idx("ValueTable"), &mut [])
 }

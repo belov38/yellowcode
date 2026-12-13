@@ -113,6 +113,7 @@ pub fn decode_facts(bytes: &[u8]) -> Result<Facts> {
         0 => FormCompat::Base,
         1 => FormCompat::V8_3_12,
         2 if !v85 => FormCompat::V8_5_1,
+        3 if !v85 => FormCompat::V8_3_11,
         _ => return Err(ProtocolError),
     };
     if cur.take(2)? != [0, 0] {

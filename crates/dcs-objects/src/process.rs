@@ -27,6 +27,8 @@ pub(crate) struct Computed {
     pub table: Option<crate::table::Computed>,
     pub detail: Option<crate::detail::Computed>,
     pub pivot: Option<crate::pivot::Computed>,
+    pub grid: Option<crate::grid::Computed>,
+    pub hier: Option<crate::hier::Computed>,
     pub scales: Vec<u32>,
 }
 
@@ -123,6 +125,8 @@ impl HostObject for Processor {
                     table: None,
                     detail: None,
                     pivot: None,
+                    grid: None,
+                    hier: None,
                     scales: Vec::new(),
                 }),
             ));
@@ -140,6 +144,27 @@ impl HostObject for Processor {
                     table: None,
                     detail: None,
                     pivot: Some(pivot),
+                    grid: None,
+                    hier: None,
+                    scales: Vec::new(),
+                }),
+            ));
+            return Ok(Value::Undefined);
+        }
+        if let Some(h) = &t.plan.hier {
+            let hier = crate::hier::compute(ex, &t.plan, h)?;
+            *self.state.borrow_mut() = Some((
+                template.clone(),
+                Rc::new(Computed {
+                    charts: Vec::new(),
+                    series: Vec::new(),
+                    details,
+                    records: None,
+                    table: None,
+                    detail: None,
+                    pivot: None,
+                    grid: None,
+                    hier: Some(hier),
                     scales: Vec::new(),
                 }),
             ));
@@ -157,6 +182,8 @@ impl HostObject for Processor {
                     table: None,
                     detail: Some(detail),
                     pivot: None,
+                    grid: None,
+                    hier: None,
                     scales: Vec::new(),
                 }),
             ));
@@ -174,6 +201,10 @@ impl HostObject for Processor {
                 (charts, series, None, scales)
             }
         };
+        let grid = match &t.plan.grid {
+            Some(g) => Some(crate::grid::compute(ex, &t.plan, g)?),
+            None => None,
+        };
         *self.state.borrow_mut() = Some((
             template.clone(),
             Rc::new(Computed {
@@ -184,6 +215,8 @@ impl HostObject for Processor {
                 table,
                 detail: None,
                 pivot: None,
+                grid,
+                hier: None,
                 scales,
             }),
         ));
@@ -364,20 +397,7 @@ fn sort(
         keys.push((r, *desc));
     }
     keys.push((None, false));
-    for i in 1..points.len() {
-        let mut j = i;
-        while j > 0 {
-            let (Some(a), Some(b)) = (points.get(j - 1), points.get(j)) else {
-                break;
-            };
-            if !less(ex, b, a, &keys)? {
-                break;
-            }
-            points.swap(j - 1, j);
-            j -= 1;
-        }
-    }
-    Ok(())
+    crate::table::merge_sort_by(points, |a, b| less(ex, a, b, &keys))
 }
 
 fn key_value(p: &Group, k: Option<usize>) -> Value {

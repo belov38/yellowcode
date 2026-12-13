@@ -1,5 +1,7 @@
 use super::{metadata::Facts, snapshot, *};
 use onecd::{Numeric, RowId, TableDescr, WriteTxn};
+use serde::Serialize;
+use std::collections::HashMap;
 #[cfg(any(not(unix), test))]
 use std::sync::Arc;
 use v8users::{
@@ -317,15 +319,26 @@ impl Mirror {
     }
 }
 
+fn card_policy_refusal(c: &Card) -> Option<&'static str> {
+    if !c.authentication.standard {
+        Some("standard authentication is disabled")
+    } else if !c.password_policy.is_empty() {
+        Some("password policy is assigned to the user")
+    } else if c.password_hash_algorithm != 0 {
+        Some("unsupported password hash algorithm")
+    } else if c.password_does_not_satisfy_requirements {
+        Some("password does not satisfy requirements")
+    } else if c.cannot_change_password {
+        Some("user is prohibited from changing password")
+    } else if c.second_factor_processing > 1 {
+        Some("second-factor authentication settings are not qualified")
+    } else {
+        None
+    }
+}
+
 fn policy(tx: &onecd::ReadTxn, card: Option<&Card>) -> Result<()> {
-    if card.is_some_and(|c| {
-        !c.authentication.standard
-            || !c.password_policy.is_empty()
-            || c.password_hash_algorithm != 0
-            || c.password_does_not_satisfy_requirements
-            || c.cannot_change_password
-            || c.second_factor_processing > 1
-    }) {
+    if card.is_some_and(|c| card_policy_refusal(c).is_some()) {
         return Err(UserWriteError::UnsupportedPolicy);
     }
     for name in ["V8USERPWDPLCS", "V8CMSDPWDS"] {
@@ -510,6 +523,46 @@ thread_local! {
 }
 pub(super) fn apply(base: &Path, request: &UserWriteRequest) -> Result<UserWriteOutcome> {
     apply_transaction(base, request, ClearAdmission::Public)
+}
+
+#[derive(Debug, Clone)]
+pub struct ClearAllPasswordsRequest {
+    pub revision: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearPasswordSkipReason {
+    AlreadyEmpty,
+    NoStandardAuth,
+    DataAreaReadOnly,
+    UnsupportedPolicy,
+    UnsupportedLayout,
+    FuturePasswordDate,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SkippedUser {
+    pub id: String,
+    pub name: String,
+    pub reason: ClearPasswordSkipReason,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClearAllPasswordsOutcome {
+    pub revision: String,
+    pub cleared: Vec<Card>,
+    pub skipped: Vec<SkippedUser>,
+    pub users_remaining: usize,
+}
+
+pub fn clear_all_passwords(
+    base: &Path,
+    request: &ClearAllPasswordsRequest,
+) -> Result<ClearAllPasswordsOutcome> {
+    apply_clear_all_transaction(base, request, ClearAdmission::Public)
 }
 #[cfg(any(test, feature = "testing"))]
 pub(super) fn apply_fixture_clear(
@@ -1066,6 +1119,412 @@ fn verify_committed(
         if !matched {
             return Err(UserWriteError::CommittedUnverified);
         }
+    }
+    Ok(())
+}
+
+struct PlannedClear {
+    slot: RowId,
+    id: String,
+    data_id: Option<Uuid16>,
+    prepared: UserRow,
+    card: Card,
+}
+
+fn apply_clear_all_transaction(
+    base: &Path,
+    request: &ClearAllPasswordsRequest,
+    clear_admission: ClearAdmission,
+) -> Result<ClearAllPasswordsOutcome> {
+    #[cfg(test)]
+    TRANSACTION_ENTRIES.with(|n| n.set(n.get() + 1));
+    if request.revision.len() > 128 {
+        return Err(UserWriteError::StaleRevision);
+    }
+    if !clear_admission.admitted()
+        || (!cfg!(windows) && !cfg!(any(target_os = "linux", target_os = "macos")))
+    {
+        return Err(UserWriteError::UnsupportedPlatform);
+    }
+    let path = snapshot::path(base)?;
+    #[cfg(test)]
+    tests::transaction_event("before-open");
+    #[cfg(unix)]
+    let source = super::source::Source::open(&path, onecd::Mode::ReadWrite)?;
+    #[cfg(unix)]
+    let db = source.database(onecd::Mode::ReadWrite)?;
+    #[cfg(not(unix))]
+    let db = Database::open(&path, OpenOptions::read_write()).map_err(storage)?;
+    #[cfg(test)]
+    tests::transaction_event("opened");
+    #[cfg(unix)]
+    let witness = {
+        source.verify_path()?;
+        source.witness()?
+    };
+    #[cfg(not(unix))]
+    let witness = snapshot::witness(&path)?;
+    #[cfg(all(feature = "testing", unix))]
+    if let ClearAdmission::SealedInput(pin) = &clear_admission
+        && !snapshot::matches_pin(&witness, pin)
+    {
+        return Err(UserWriteError::UnsupportedSource);
+    }
+    snapshot::consume(&request.revision, &path, &witness)?;
+    let tx = db.read();
+    if !db.verify().map_err(storage)?.violations.is_empty() {
+        return Err(UserWriteError::UnsupportedLayout("integrity check failed"));
+    }
+    let facts = Facts::read(&tx)?;
+    let directory = Directory::read(&tx)?;
+    let mut mirror = legacy(&tx, &directory)?;
+    let mut cards: Vec<_> = directory.rows.iter().map(|r| r.card.clone()).collect();
+    resolve_roles(&mut cards, &facts.cfg).map_err(|e| {
+        UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
+    })?;
+    if facts.separated {
+        return Err(UserWriteError::UnsupportedLayout(
+            "global user semantics in a separated configuration require native qualification",
+        ));
+    }
+    if !request.confirmed {
+        return Err(UserWriteError::ConfirmationRequired);
+    }
+    let counter = directory
+        .service
+        .as_ref()
+        .and_then(|r| r.data.rolesid())
+        .unwrap_or(0);
+    let sets: Vec<_> = directory
+        .rows
+        .iter()
+        .map(|r| (r.data.roles(), r.card.role_set))
+        .collect();
+    let sets = v8users::roles::RoleSets::from_rows(&sets, counter);
+    if directory.service.is_none() || sets.max() > counter {
+        return Err(UserWriteError::UnsupportedLayout(
+            "служебный счётчик ролей не согласован с наборами ролей — требуется проверка в 1С",
+        ));
+    }
+    policy(&tx, None)?;
+    let utc = now()?;
+    let local_ts = local_now()?;
+    let mut planned = Vec::new();
+    let mut skipped = Vec::new();
+    for row in &directory.rows {
+        if !row.card.data_separation.is_empty() {
+            skipped.push(SkippedUser {
+                id: row.card.id.clone(),
+                name: row.card.name.clone(),
+                reason: ClearPasswordSkipReason::DataAreaReadOnly,
+                message: UserWriteError::DataAreaReadOnly.to_string(),
+            });
+            continue;
+        }
+        if !row.card.authentication.standard {
+            skipped.push(SkippedUser {
+                id: row.card.id.clone(),
+                name: row.card.name.clone(),
+                reason: ClearPasswordSkipReason::NoStandardAuth,
+                message: "standard authentication is disabled".into(),
+            });
+            continue;
+        }
+        if !row.card.password_set {
+            skipped.push(SkippedUser {
+                id: row.card.id.clone(),
+                name: row.card.name.clone(),
+                reason: ClearPasswordSkipReason::AlreadyEmpty,
+                message: "password is already empty".into(),
+            });
+            continue;
+        }
+        if let Some(msg) = card_policy_refusal(&row.card) {
+            skipped.push(SkippedUser {
+                id: row.card.id.clone(),
+                name: row.card.name.clone(),
+                reason: ClearPasswordSkipReason::UnsupportedPolicy,
+                message: msg.into(),
+            });
+            continue;
+        }
+        if row
+            .data
+            .password_changed_utc()
+            .is_some_and(|previous| previous > utc)
+        {
+            skipped.push(SkippedUser {
+                id: row.card.id.clone(),
+                name: row.card.name.clone(),
+                reason: ClearPasswordSkipReason::FuturePasswordDate,
+                message: "password change date is in the future".into(),
+            });
+            continue;
+        }
+        let cleared_data = match clear(&row.data, utc) {
+            Ok(data) => data,
+            Err(UserWriteError::UnsupportedLayout(msg)) => {
+                skipped.push(SkippedUser {
+                    id: row.card.id.clone(),
+                    name: row.card.name.clone(),
+                    reason: ClearPasswordSkipReason::UnsupportedLayout,
+                    message: msg.into(),
+                });
+                continue;
+            }
+            Err(UserWriteError::UnsupportedPolicy) => {
+                skipped.push(SkippedUser {
+                    id: row.card.id.clone(),
+                    name: row.card.name.clone(),
+                    reason: ClearPasswordSkipReason::UnsupportedPolicy,
+                    message: UserWriteError::UnsupportedPolicy.to_string(),
+                });
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let changed = row.changed.max(local_ts);
+        let prepared = rebuild(&cleared_data, changed, &facts)?;
+        let mut card = Card::from_blob(&prepared.data).map_err(layout)?;
+        resolve_roles(std::slice::from_mut(&mut card), &facts.cfg).map_err(|e| {
+            UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
+        })?;
+        planned.push(PlannedClear {
+            slot: row.slot,
+            id: row.card.id.clone(),
+            data_id: row.data.id(),
+            prepared,
+            card,
+        });
+    }
+    let users_remaining = cards.len();
+    if planned.is_empty() {
+        let outcome = ClearAllPasswordsOutcome {
+            revision: snapshot::nonce(),
+            cleared: Vec::new(),
+            skipped,
+            users_remaining,
+        };
+        serde_json::to_writer(OutputBudget::new(), &outcome)
+            .map_err(|_| UserWriteError::InvalidInput(LimitKind::Json.write_text()))?;
+        snapshot::register(outcome.revision.clone(), path, witness)?;
+        return Ok(outcome);
+    }
+    let cleared_by_id: HashMap<&str, &PlannedClear> =
+        planned.iter().map(|p| (p.id.as_str(), p)).collect();
+    let remaining: Vec<&Card> = cards
+        .iter()
+        .map(|c| {
+            cleared_by_id
+                .get(c.id.as_str())
+                .map_or(c, |planned| &planned.card)
+        })
+        .collect();
+    if !remaining.is_empty() && !remaining.iter().any(|c| facts.is_admin(c)) {
+        return Err(UserWriteError::LastAdministrator);
+    }
+    let mut output = OutputBudget::new();
+    for card in &remaining {
+        output
+            .admit(card)
+            .map_err(|kind| UserWriteError::InvalidInput(kind.write_text()))?;
+    }
+    drop(remaining);
+    let update_mirror = if let Some(modern) = mirror.as_ref().and_then(|m| {
+        planned
+            .iter()
+            .find(|p| p.data_id == Some(m.id))
+            .map(|p| &p.prepared)
+    }) {
+        mirror
+            .as_mut()
+            .ok_or_else(legacy_refusal)?
+            .prepare(&tx, modern)?;
+        true
+    } else {
+        false
+    };
+    let service_size = directory.service.as_ref().map_or(0, |s| s.size);
+    let data_total = directory.rows.iter().try_fold(service_size, |n, r| {
+        let size = cleared_by_id
+            .get(r.card.id.as_str())
+            .map_or(r.size, |p| p.prepared.data.len());
+        n.checked_add(size)
+    });
+    if data_total.is_none_or(|n| n > MAX_TOTAL_DATA) {
+        return Err(UserWriteError::InvalidInput(
+            LimitKind::TotalData.write_text(),
+        ));
+    }
+    drop(cleared_by_id);
+    let cleared: Vec<Card> = planned.iter().map(|p| p.card.clone()).collect();
+    let outcome = ClearAllPasswordsOutcome {
+        revision: snapshot::nonce(),
+        cleared,
+        skipped,
+        users_remaining,
+    };
+    serde_json::to_writer(OutputBudget::new(), &outcome)
+        .map_err(|_| UserWriteError::InvalidInput(LimitKind::Json.write_text()))?;
+    let related = Related::new(sets.max(), None)?;
+    let mut write = db.write().map_err(storage)?;
+    if update_mirror {
+        let mirror = mirror.as_ref().ok_or_else(legacy_refusal)?;
+        write
+            .table("PARAMS")
+            .map_err(storage)?
+            .update(mirror.slot, &mirror.row)
+            .map_err(storage)?;
+    }
+    let descr = write
+        .read_table("V8USERS")
+        .map_err(storage)?
+        .descr()
+        .clone();
+    {
+        let mut table = write.table("V8USERS").map_err(storage)?;
+        for item in &planned {
+            let row = project(&item.prepared, &descr)?;
+            table.update(item.slot, &row).map_err(storage)?;
+        }
+    }
+    #[cfg(unix)]
+    let current = {
+        source.verify_path()?;
+        source.witness()?
+    };
+    #[cfg(not(unix))]
+    let current = snapshot::witness(&path)?;
+    if current != witness {
+        return Err(UserWriteError::StaleRevision);
+    }
+    #[cfg(test)]
+    tests::transaction_event("commit");
+    let prepared_rows: Vec<&UserRow> = planned.iter().map(|p| &p.prepared).collect();
+    let result = finish(write, || {
+        #[cfg(unix)]
+        source
+            .sync_parent()
+            .map_err(|_| UserWriteError::CommittedUnverified)?;
+        #[cfg(unix)]
+        let reopened = source
+            .database(onecd::Mode::ReadOnly)
+            .map_err(|_| UserWriteError::CommittedUnverified)?;
+        #[cfg(not(unix))]
+        let raw = onecd::FileStorage::open(&path, false)
+            .map_err(|_| UserWriteError::CommittedUnverified)?;
+        #[cfg(not(unix))]
+        let reopened = Database::open_storage(Arc::new(raw), OpenOptions::read_only())
+            .map_err(|_| UserWriteError::CommittedUnverified)?;
+        verify_committed_all(&reopened, &outcome, &prepared_rows, &related)?;
+        if let Some(mirror) = &mirror {
+            mirror
+                .verify(&reopened.read())
+                .map_err(|_| UserWriteError::CommittedUnverified)?;
+        }
+        #[cfg(unix)]
+        let after = {
+            source
+                .verify_path()
+                .map_err(|_| UserWriteError::CommittedUnverified)?;
+            source
+                .witness()
+                .map_err(|_| UserWriteError::CommittedUnverified)?
+        };
+        #[cfg(not(unix))]
+        let after = snapshot::witness(&path).map_err(|_| UserWriteError::CommittedUnverified)?;
+        snapshot::register(outcome.revision.clone(), path.clone(), after)
+            .map_err(|_| UserWriteError::CommittedUnverified)
+    });
+    #[cfg(unix)]
+    if matches!(result, Err(UserWriteError::CommitUnknown)) && source.refused_before_write() {
+        return Err(UserWriteError::StaleRevision);
+    }
+    result?;
+    Ok(outcome)
+}
+
+fn verify_committed_all(
+    db: &Database,
+    outcome: &ClearAllPasswordsOutcome,
+    prepared: &[&UserRow],
+    related: &Related,
+) -> Result<()> {
+    if !db
+        .verify()
+        .map_err(|_| UserWriteError::CommittedUnverified)?
+        .violations
+        .is_empty()
+    {
+        return Err(UserWriteError::CommittedUnverified);
+    }
+    let actual = read_cards(&db.read()).map_err(|_| UserWriteError::CommittedUnverified)?;
+    if actual.len() != outcome.users_remaining {
+        return Err(UserWriteError::CommittedUnverified);
+    }
+    let actual_by_id: HashMap<&str, &Card> = actual.iter().map(|c| (c.id.as_str(), c)).collect();
+    for wanted in &outcome.cleared {
+        let Some(card) = actual_by_id.get(wanted.id.as_str()) else {
+            return Err(UserWriteError::CommittedUnverified);
+        };
+        if card.name != wanted.name
+            || card.full_name != wanted.full_name
+            || card.role_set != wanted.role_set
+            || card.password_set != wanted.password_set
+        {
+            return Err(UserWriteError::CommittedUnverified);
+        }
+    }
+    related
+        .verify(&db.read())
+        .map_err(|_| UserWriteError::CommittedUnverified)?;
+    let expected: HashMap<[u8; 16], &[u8]> = prepared
+        .iter()
+        .map(|row| {
+            (
+                ibschema::values::RefId::from_uuid(row.id).0,
+                row.data.as_slice(),
+            )
+        })
+        .collect();
+    let txn = db.read();
+    let table = txn
+        .table("V8USERS")
+        .map_err(|_| UserWriteError::CommittedUnverified)?;
+    let id = table
+        .descr()
+        .field("ID")
+        .ok_or(UserWriteError::CommittedUnverified)?
+        .0;
+    let data = table
+        .descr()
+        .field("DATA")
+        .ok_or(UserWriteError::CommittedUnverified)?
+        .0;
+    let mut matched = 0usize;
+    for row in table.scan() {
+        let (_, row) = row.map_err(|_| UserWriteError::CommittedUnverified)?;
+        let Some(Value::Binary(raw_id)) = row.get(id) else {
+            continue;
+        };
+        let Ok(key) = <[u8; 16]>::try_from(raw_id.as_slice()) else {
+            continue;
+        };
+        if let Some(expected_data) = expected.get(&key) {
+            let bytes = match row.get(data) {
+                Some(Value::Image(BlobVal::Ref(r))) => table
+                    .blob_bytes(*r)
+                    .map_err(|_| UserWriteError::CommittedUnverified)?,
+                _ => return Err(UserWriteError::CommittedUnverified),
+            };
+            if bytes.as_slice() != *expected_data {
+                return Err(UserWriteError::CommittedUnverified);
+            }
+            matched += 1;
+        }
+    }
+    if matched != expected.len() {
+        return Err(UserWriteError::CommittedUnverified);
     }
     Ok(())
 }

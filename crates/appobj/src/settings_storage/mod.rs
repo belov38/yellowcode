@@ -478,6 +478,13 @@ fn too_long(text: &str, render: fn(&str, platform_catalog::messages::Lang) -> St
     storage_error(crate::errors::keys::SETTINGS_BAD_KEY, Some((&ru, &en)))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    Read,
+    Save,
+    Write,
+}
+
 impl Storage {
     fn table(&self, member: &str) -> CallResult<(TableId, TableInfo)> {
         let storage = self.app.store().storage();
@@ -499,6 +506,58 @@ impl Storage {
             );
         }
         Ok(())
+    }
+
+    fn own_user(
+        &self,
+        ex: &mut Execution,
+        member: &str,
+        given: Option<String>,
+        access: Access,
+    ) -> CallResult<String> {
+        let Some(user) = crate::session::call_ctx(ex).map(|c| c.sess.user().clone()) else {
+            return Err(match access {
+                Access::Read => {
+                    HostError::not_implemented("P6", "application read security provider")
+                }
+                Access::Save | Access::Write => {
+                    HostError::not_implemented("P6", "application write security provider")
+                }
+            }
+            .into());
+        };
+        if user.no_users {
+            return Ok(given.unwrap_or_default());
+        }
+        let right = |name: &str| -> CallResult<bool> {
+            let r = md_model::parts::Right::from_name(name)
+                .ok_or_else(|| internal(&format!("the right {name}")))?;
+            Ok(self
+                .app
+                .has_right(&user, crate::RightTarget::Configuration, crate::Right(r)))
+        };
+        if access != Access::Read && !right("SaveUserData")? {
+            return Err(match access {
+                Access::Save => crate::rights::access_violation(),
+                _ => refusal(&format!("{member}: без права СохранениеДанныхПользователя")),
+            }
+            .into());
+        }
+        match given {
+            Some(other) if other != user.name => {
+                if right("Administration")? {
+                    Ok(other)
+                } else if access == Access::Read {
+                    Err(crate::rights::access_violation().into())
+                } else {
+                    Err(refusal(&format!(
+                        "{member}: настройки другого пользователя без права Администрирование"
+                    ))
+                    .into())
+                }
+            }
+            _ => Ok(user.name.clone()),
+        }
     }
 
     fn records(
@@ -550,7 +609,7 @@ impl Storage {
 
     fn load(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Загрузить";
-        self.admit_read(ex)?;
+        self.admit_own_read(ex)?;
         let object = fold_name(&key_arg(ex, args, 0, MEMBER, "ключ объекта")?.unwrap_or_default());
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
         let description = match arg_value(ex, args, 2)? {
@@ -558,7 +617,8 @@ impl Storage {
             v if as_description(&v).is_some() => Some(v),
             _ => return Err(refusal("Загрузить: описание настроек").into()),
         };
-        let user = user_arg(ex, args, 3, MEMBER)?.unwrap_or_default();
+        let named = user_arg(ex, args, 3, MEMBER)?;
+        let user = self.own_user(ex, MEMBER, named, Access::Read)?;
         self.table(MEMBER)?;
         let Some(record) = self.find(ex, MEMBER, &object, &settings, &user)? else {
             return Ok(Value::Undefined);
@@ -577,10 +637,11 @@ impl Storage {
 
     fn get_description(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "ПолучитьОписание";
-        self.admit_read(ex)?;
+        self.admit_own_read(ex)?;
         let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?.unwrap_or_default();
-        let user = user_arg(ex, args, 2, MEMBER)?.unwrap_or_default();
+        let named = user_arg(ex, args, 2, MEMBER)?;
+        let user = self.own_user(ex, MEMBER, named, Access::Read)?;
         self.table(MEMBER)?;
         let Some(object) = object else {
             return Ok(Value::Undefined);
@@ -599,7 +660,7 @@ impl Storage {
 
     fn save(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Сохранить";
-        self.admit_write(ex, MEMBER)?;
+        self.admit_own_write(ex, MEMBER)?;
         let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.unwrap_or_default();
         if object.chars().count() > OBJECT_KEY_LEN {
             return Err(too_long(&object, key_too_long).into());
@@ -618,7 +679,8 @@ impl Storage {
         {
             return Err(too_long(p, presentation_too_long).into());
         }
-        let user = user_arg(ex, args, 4, MEMBER)?.unwrap_or_default();
+        let named = user_arg(ex, args, 4, MEMBER)?;
+        let user = self.own_user(ex, MEMBER, named, Access::Save)?;
         let (text, parts) = settings_text(ex, &value)?;
         let now = now(ex)?;
         let container = container::build(&text, &parts, now)
@@ -644,7 +706,7 @@ impl Storage {
 
     fn set_description(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "УстановитьОписание";
-        self.admit_write(ex, MEMBER)?;
+        self.admit_own_write(ex, MEMBER)?;
         let description = arg_value(ex, args, 2)?;
         let Some(d) = as_description(&description) else {
             return Err(value_mismatch(3).into());
@@ -663,7 +725,8 @@ impl Storage {
             Some(s) if !s.is_empty() => s,
             _ => crate::history::random_v4().to_string(),
         };
-        let user = user_arg(ex, args, 3, MEMBER)?.unwrap_or_default();
+        let named = user_arg(ex, args, 3, MEMBER)?;
+        let user = self.own_user(ex, MEMBER, named, Access::Write)?;
         let now = now(ex)?;
         let folded = fold_name(&object);
         let data = self
@@ -686,7 +749,17 @@ impl Storage {
             .ok_or_else(|| internal("the date of the write of the settings"))?;
         let (id, table) = self.table(member)?;
         let cols = Columns::of(&table)?;
-        let hashed = cols.hashed(member)?;
+        let old = cols.hashed.is_none();
+        let object = fold_name(fresh.object);
+        let mut in_place = false;
+        if old {
+            if member != "Сохранить" {
+                cols.hashed(member)?;
+            }
+            in_place = self
+                .find(ex, member, &object, fresh.settings, fresh.user)?
+                .is_some();
+        }
         let mut row = crate::predefined::blank_row(&self.app, &table, &[]);
         let version = crate::history::random_v4();
         let number = |n: u32| FieldValue::Number(Numeric::from_i64(i64::from(n)));
@@ -716,49 +789,90 @@ impl Storage {
             ),
             (
                 cols.presentation,
-                if fresh.presentation.is_empty() {
-                    vec![FieldValue::Null, FieldValue::String(String::new())]
-                } else {
+                if !fresh.presentation.is_empty() {
                     vec![FieldValue::String(fresh.presentation.to_string())]
+                } else if old {
+                    vec![FieldValue::String(String::new())]
+                } else {
+                    vec![FieldValue::Null, FieldValue::String(String::new())]
                 },
             ),
             (cols.data, data),
-            (hashed.changed, vec![FieldValue::Date(changed)]),
-            (hashed.user_hash, vec![number(key_hash(fresh.user))]),
-            (hashed.settings_hash, vec![number(key_hash(fresh.settings))]),
         ];
-        for (at, cands) in fields {
-            let value = fitting(&table, at, cands)?;
+        let record = fields
+            .into_iter()
+            .map(|(at, cands)| Ok((at, fitting(&table, at, cands)?)))
+            .collect::<Result<Vec<_>, HostError>>()?;
+        let keys =
+            |k: &Keys| k.user == fresh.user && k.object == object && k.settings == fresh.settings;
+        if in_place {
+            self.change(ex, id, &cols, keys, Put::InPlace(&record))?;
+            return Ok(Value::Undefined);
+        }
+        for (at, value) in record {
             if let Some(slot) = row.get_mut(at) {
                 *slot = value;
             }
         }
-        let object = fold_name(fresh.object);
-        self.change(
-            ex,
-            id,
-            &cols,
-            |k| k.user == fresh.user && k.object == object && k.settings == fresh.settings,
-            Some(row),
-        )?;
+        if let Some(hashed) = cols.hashed {
+            let fields = [
+                (hashed.changed, vec![FieldValue::Date(changed)]),
+                (hashed.user_hash, vec![number(key_hash(fresh.user))]),
+                (hashed.settings_hash, vec![number(key_hash(fresh.settings))]),
+            ];
+            for (at, cands) in fields {
+                let value = fitting(&table, at, cands)?;
+                if let Some(slot) = row.get_mut(at) {
+                    *slot = value;
+                }
+            }
+        } else {
+            for s in &table.separators {
+                if let Some(use_field) = s.use_field
+                    && let Some(slot) = row.get_mut(usize::from(use_field.0))
+                {
+                    *slot = FieldValue::Bool(true);
+                }
+            }
+        }
+        self.change(ex, id, &cols, keys, Put::Insert(Some(row)))?;
         Ok(Value::Undefined)
     }
 
     fn delete(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "Удалить";
-        self.admit_write(ex, MEMBER)?;
+        self.admit_own_write(ex, MEMBER)?;
         let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?;
-        let user = user_arg(ex, args, 2, MEMBER)?;
+        let named = user_arg(ex, args, 2, MEMBER)?;
+        let users = crate::session::call_ctx(ex).is_some_and(|c| !c.sess.user().no_users);
+        let user = match named {
+            None if users => {
+                return Err(refusal(&format!(
+                    "{MEMBER}: записи всех пользователей в сеансе с пользователями"
+                ))
+                .into());
+            }
+            None => None,
+            Some(n) => Some(self.own_user(ex, MEMBER, Some(n), Access::Write)?),
+        };
         let (id, table) = self.table(MEMBER)?;
         let cols = Columns::of(&table)?;
-        cols.hashed(MEMBER)?;
         let matches = |k: &Keys| {
             user.as_ref().is_none_or(|u| *u == k.user)
                 && object.as_ref().is_none_or(|o| *o == k.object)
                 && settings.as_ref().is_none_or(|s| *s == k.settings)
         };
-        self.change(ex, id, &cols, matches, None)?;
+        if cols.hashed.is_none() {
+            if self.records(ex, MEMBER, true, matches)?.is_empty() {
+                return Ok(Value::Undefined);
+            }
+            return Err(refusal(&format!(
+                "{MEMBER}: удаление записи в таблице настроек старого формата"
+            ))
+            .into());
+        }
+        self.change(ex, id, &cols, matches, Put::Insert(None))?;
         Ok(Value::Undefined)
     }
 
@@ -800,10 +914,11 @@ impl Storage {
 
     fn get_list(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
         const MEMBER: &str = "ПолучитьСписок";
-        self.admit_read(ex)?;
+        self.admit_own_read(ex)?;
         Columns::of(&self.table(MEMBER)?.1)?.hashed(MEMBER)?;
         let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
-        let user = user_arg(ex, args, 1, MEMBER)?.unwrap_or_default();
+        let named = user_arg(ex, args, 1, MEMBER)?;
+        let user = self.own_user(ex, MEMBER, named, Access::Read)?;
         let list = ex.construct_by_name("СписокЗначений", &mut [])?;
         let Some(object) = object else {
             return Ok(list);
@@ -819,6 +934,27 @@ impl Storage {
             ex.call_method(&list, "Добавить", &mut add, false)?;
         }
         Ok(list)
+    }
+
+    fn admit_own_read(&self, ex: &mut Execution) -> CallResult<()> {
+        if crate::session::call_ctx(ex).is_none() {
+            return Err(
+                HostError::not_implemented("P6", "application read security provider").into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn admit_own_write(&self, ex: &mut Execution, member: &str) -> CallResult<()> {
+        if self.app.options().read_only_scope.is_some() {
+            return Err(refusal(&format!("{member}: приложение только для чтения")).into());
+        }
+        if crate::session::call_ctx(ex).is_none() {
+            return Err(
+                HostError::not_implemented("P6", "application write security provider").into(),
+            );
+        }
+        Ok(())
     }
 
     fn admit_write(&self, ex: &mut Execution, member: &str) -> CallResult<()> {
@@ -839,9 +975,9 @@ impl Storage {
         id: TableId,
         cols: &Columns,
         doomed: impl Fn(&Keys) -> bool,
-        row: Option<Vec<FieldValue>>,
+        put: Put<'_>,
     ) -> CallResult<()> {
-        self.change_rows(ex, id, |r| Keys::of(r, cols).map(|k| doomed(&k)), row)
+        self.change_rows(ex, id, |r| Keys::of(r, cols).map(|k| doomed(&k)), put)
     }
 
     fn change_rows(
@@ -849,7 +985,7 @@ impl Storage {
         ex: &mut Execution,
         id: TableId,
         doomed: impl Fn(&[FieldValue]) -> Result<bool, HostError>,
-        row: Option<Vec<FieldValue>>,
+        put: Put<'_>,
     ) -> CallResult<()> {
         let app = &*self.app;
         let txn =
@@ -861,16 +997,35 @@ impl Storage {
             for item in w.scan(id)? {
                 let (h, stored) = item?;
                 match doomed(&stored) {
-                    Ok(true) => handles.push(h),
+                    Ok(true) => handles.push((h, matches!(put, Put::InPlace(_)).then_some(stored))),
                     Ok(false) => {}
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            for h in handles {
-                w.delete(id, h)?;
-            }
-            if let Some(row) = &row {
-                w.insert(id, row)?;
+            match put {
+                Put::Insert(row) => {
+                    for (h, _) in handles {
+                        w.delete(id, h)?;
+                    }
+                    if let Some(row) = &row {
+                        w.insert(id, row)?;
+                    }
+                }
+                Put::InPlace(fields) => {
+                    let mut found = handles.into_iter();
+                    let (Some((h, Some(stored))), None) = (found.next(), found.next()) else {
+                        return Ok(Err(refusal(
+                            "Сохранить: несколько записей одного ключа в таблице настроек старого формата",
+                        )));
+                    };
+                    let mut row = stored;
+                    for (at, value) in fields {
+                        if let Some(slot) = row.get_mut(*at) {
+                            *slot = value.clone();
+                        }
+                    }
+                    w.update(id, h, &row)?;
+                }
             }
             Ok(Ok(()))
         });
@@ -895,6 +1050,11 @@ impl Storage {
             None => internal("unknown member of a settings storage").into(),
         }
     }
+}
+
+enum Put<'a> {
+    Insert(Option<Vec<FieldValue>>),
+    InPlace(&'a [(usize, FieldValue)]),
 }
 
 struct Fresh<'a> {

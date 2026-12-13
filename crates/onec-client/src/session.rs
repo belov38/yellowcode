@@ -359,6 +359,8 @@ pub struct Session<R: RandomSource = OsRandom> {
     rng: R,
     vrs: Option<String>,
     sync: u32,
+    notifications_registered: bool,
+    conf_caption: Option<String>,
     info: Option<LoginInfo>,
     login_body: Vec<u8>,
     types: Option<Vec<u8>>,
@@ -436,6 +438,8 @@ impl<R: RandomSource> Session<R> {
             rng,
             vrs: None,
             sync: 0,
+            notifications_registered: false,
+            conf_caption: None,
             info: None,
             login_body: Vec::new(),
             types: None,
@@ -998,6 +1002,7 @@ impl<R: RandomSource> Session<R> {
             &[200],
         )?;
         let start_info = Self::decoded(&resp)?;
+        self.conf_caption = conf_name_of(&start_info);
 
         let sysver = self.version.clone();
         let h = self.headers("*/*", false, false);
@@ -1414,6 +1419,20 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
             &body,
             &[200],
         )?;
+        Ok(())
+    }
+
+    pub fn conf_caption(&self) -> Option<&str> {
+        self.conf_caption.as_deref()
+    }
+
+    pub fn register_client_notifications(&mut self) -> Result<(), SessionError> {
+        if self.notifications_registered {
+            return Ok(());
+        }
+        let h = self.headers("*/*", false, false);
+        self.step("cn", "POST", "/e1cib/cn?cmd=register", &h, &[], &[200])?;
+        self.notifications_registered = true;
         Ok(())
     }
 
@@ -3300,4 +3319,10 @@ pub fn writable(
 
 fn clear_history_body() -> &'static str {
     "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+}
+
+fn conf_name_of(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    doc.root_element().attribute("confName").map(str::to_string)
 }

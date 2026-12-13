@@ -11,6 +11,8 @@ use platform_catalog::{TypeIdx, messages::Lang};
 use std::any::Any;
 use std::sync::Arc;
 
+const EXTENSION_MEMBERS: u32 = 1 << 30;
+
 pub(crate) struct CollMgr {
     app: Arc<Application>,
     kind: ObjKind,
@@ -43,6 +45,25 @@ impl CollMgr {
 
     fn at(&self, i: usize) -> Option<ObjId> {
         self.ids().nth(i)
+    }
+
+    fn extension_member(&self, name: &str) -> Option<MemberId> {
+        let kind = self.kind.md_kind();
+        let i = self
+            .app
+            .options()
+            .extension_objects
+            .iter()
+            .position(|(k, n)| k == kind.as_str() && same_name(n, name))?;
+        u32::try_from(i)
+            .ok()
+            .map(|i| MemberId(EXTENSION_MEMBERS + i))
+    }
+
+    fn extension_refusal(&self, m: MemberId) -> Option<HostError> {
+        let i = m.0.checked_sub(EXTENSION_MEMBERS)? as usize;
+        let (kind, name) = self.app.options().extension_objects.get(i)?;
+        self.app.extension_object(kind, name)
     }
 
     fn position(&self, name: &str) -> Option<usize> {
@@ -108,6 +129,9 @@ impl HostObject for CollMgr {
     }
 
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if let Some(refusal) = self.extension_refusal(m) {
+            return Err(refusal.into());
+        }
         self.object(ex, m.0 as usize)
     }
 
@@ -170,15 +194,16 @@ impl HostObject for CollMgr {
         self.position(name)
             .and_then(|i| u32::try_from(i).ok())
             .map(MemberId)
+            .or_else(|| self.extension_member(name))
     }
 
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
-        self.at(m.0 as usize)
-            .is_some()
-            .then_some(MemberKind::Property {
+        (self.at(m.0 as usize).is_some() || self.extension_refusal(m).is_some()).then_some(
+            MemberKind::Property {
                 readable: true,
                 writable: false,
-            })
+            },
+        )
     }
 
     fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
@@ -188,7 +213,13 @@ impl HostObject for CollMgr {
         let name = s.to_string_lossy();
         match self.position(&name) {
             Some(i) => self.object(ex, i),
-            None => Err(no_field(&name).into()),
+            None => match self
+                .extension_member(&name)
+                .and_then(|m| self.extension_refusal(m))
+            {
+                Some(refusal) => Err(refusal.into()),
+                None => Err(no_field(&name).into()),
+            },
         }
     }
 

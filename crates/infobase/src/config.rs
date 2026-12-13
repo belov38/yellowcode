@@ -290,6 +290,8 @@ pub enum Equivalence {
 pub fn table_equivalence(ours: &Table, actual: &Table) -> Option<Equivalence> {
     let mut a = actual.clone();
     legacy_slice_last_index(ours, &mut a);
+    legacy_journal_add_order(ours, &mut a);
+    legacy_by_field_name(ours, &mut a);
     if same_but_order(ours, &a) {
         return Some(Equivalence::Same);
     }
@@ -391,6 +393,81 @@ fn not_null_ext_dimension_value(ours: &Table, actual: &mut Table) -> bool {
         }
         _ => false,
     }
+}
+
+fn legacy_journal_add_order(ours: &Table, actual: &mut Table) {
+    use ibschema::names::purpose;
+    if !numbered(&actual.name, purpose::DOCUMENT_JOURNAL) {
+        return;
+    }
+    for a in actual.indexes.iter_mut() {
+        let Some(o) = ours.indexes.iter().find(|o| o.name == a.name) else {
+            continue;
+        };
+        if a.fields == o.fields || a.fields.len() != o.fields.len() || !same_index_flags(o, a) {
+            continue;
+        }
+        let p = a
+            .fields
+            .iter()
+            .zip(&o.fields)
+            .take_while(|(x, y)| x == y)
+            .count();
+        let (Some(at), Some(ot)) = (a.fields.get(p..), o.fields.get(p..)) else {
+            continue;
+        };
+        let (mut at, mut ot) = (at.to_vec(), ot.to_vec());
+        if !at.iter().all(|n| n.starts_with("Fld")) {
+            continue;
+        }
+        at.sort();
+        ot.sort();
+        if at == ot {
+            a.fields = o.fields.clone();
+        }
+    }
+}
+
+fn legacy_by_field_name(ours: &Table, actual: &mut Table) {
+    for a in actual.indexes.iter_mut() {
+        let Some(fld) = a.name.strip_prefix("ByField") else {
+            continue;
+        };
+        if !numbered(fld, "Fld") || ours.indexes.iter().any(|o| o.name == a.name) {
+            continue;
+        }
+        let mut cands = ours.indexes.iter().filter(|o| {
+            numbered(&o.name, "ByField")
+                && o.fields == a.fields
+                && o.fields.first().map(String::as_str) == Some(fld)
+                && same_index_flags(o, a)
+        });
+        if let (Some(o), None) = (cands.next(), cands.next()) {
+            a.name = o.name.clone();
+        }
+    }
+}
+
+fn same_index_flags(o: &ibschema::logical::Index, a: &ibschema::logical::Index) -> bool {
+    (
+        o.unique,
+        o.clustered,
+        o.flag2,
+        o.n3,
+        &o.list,
+        &o.included,
+        o.n4,
+        o.n5,
+    ) == (
+        a.unique,
+        a.clustered,
+        a.flag2,
+        a.n3,
+        &a.list,
+        &a.included,
+        a.n4,
+        a.n5,
+    )
 }
 
 fn legacy_slice_last_index(ours: &Table, actual: &mut Table) {

@@ -10,6 +10,7 @@ pub struct ChartScales {
     pub marker: Option<String>,
     pub trendlines: Option<String>,
     pub series_color: Option<String>,
+    pub series_colors: Vec<String>,
     pub palette: Option<String>,
     pub values_title: Option<String>,
 }
@@ -25,7 +26,9 @@ pub(crate) fn remember(chart: &Value, scales: ChartScales) {
     let w: Weak<dyn bsl_vm::HostObject> = Rc::downgrade(o);
     SCALES.with(|s| {
         let mut s = s.borrow_mut();
-        s.retain(|(w, _)| w.strong_count() > 0);
+        s.retain(|(w, _)| {
+            w.strong_count() > 0 && !w.upgrade().is_some_and(|x: ObjRef| Rc::ptr_eq(&x, o))
+        });
         s.push((w, scales));
     });
 }

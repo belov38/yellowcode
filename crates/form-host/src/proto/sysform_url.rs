@@ -322,6 +322,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "GetURLForm",
     form_xml: PLATFORM_FORM_XML,
     last_id: 113,
+    row_actions: false,
 };
 
 const FORM_XML: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.21">

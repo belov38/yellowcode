@@ -47,7 +47,9 @@ pub use object::{CallError, CallResult, HostObject, RetainedMemory, creation_num
 pub use ops::{BinOp, CmpOp};
 pub use place::{Arg, Place};
 pub use promise::{Outcome as PromiseOutcome, Promise, Resumable};
-pub use registry::{AppTypeInfo, CtorFn, GlobalFn, GlobalProp, Presenter, Registry, TypeImpl};
+pub use registry::{
+    AddInCtor, AppTypeInfo, CtorFn, GlobalFn, GlobalProp, Presenter, Registry, TypeImpl,
+};
 pub use retained_workspace::{RetainedWorkspace, retained_hash_bytes};
 pub use reuse::watch::{Watch, WatchedCell};
 pub use runtime::{

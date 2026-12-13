@@ -98,7 +98,7 @@ pub(crate) fn plan(
     Ok(DetailPlan { columns })
 }
 
-fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResult<Option<String>> {
+pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResult<Option<String>> {
     let Ok(schema) = query_builder::parse(query, query_syntax::ParseMode::Dcs) else {
         return Ok(None);
     };

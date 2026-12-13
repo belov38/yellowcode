@@ -1,4 +1,5 @@
 mod ca_content;
+mod chars;
 mod children;
 mod coll;
 mod fo_content;

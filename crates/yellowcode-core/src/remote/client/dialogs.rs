@@ -198,6 +198,44 @@ fn got_unless(
     got(ex, kind, text, options).map(Some)
 }
 
+fn extension_always_available(
+    ex: &mut Execution,
+    args: &[Arg],
+    kind: &str,
+    text: &str,
+    available: impl Fn(&super::ui::ClientProfile) -> bool,
+) -> CallResult<Value> {
+    let scenario = host_data(ex)
+        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
+    if !scenario {
+        return Err(super::ui::unsupported(ex, kind));
+    }
+    if !matches!(arg(ex, args, 0)?, Value::Undefined) {
+        return Err(super::refused(ex, kind, "с описанием оповещения о завершении").into());
+    }
+    let built_in = host_data(ex).is_some_and(|d| available(&d.bridge.borrow().ui.answers.profile));
+    if !built_in {
+        return Err(super::refused(ex, kind, "без встроенного расширения клиента").into());
+    }
+    let waits = host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(text));
+    let (answer, by) = match got_unless(ex, kind, text, "OK", waits)? {
+        None => (String::new(), "waits"),
+        Some(Got::Timeout) => ("OK".to_string(), "timeout"),
+        Some(Got::Default) => ("OK".to_string(), "default"),
+        Some(Got::Answer { by, .. }) => ("OK".to_string(), by),
+    };
+    journal_question(
+        ex,
+        kind,
+        text,
+        answer,
+        by,
+        vec!["OK".to_string()],
+        WARNING_TITLE.to_string(),
+    );
+    Ok(Value::Undefined)
+}
+
 const WARNING_TITLE: &str = "1С:Предприятие";
 
 fn warning(ex: &mut Execution, args: &[Arg]) -> CallResult<bool> {
@@ -539,6 +577,7 @@ fn get_file(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
 }
 
 pub(crate) const PERIOD_DIALOG: &str = "ДиалогРедактированияСтандартногоПериода";
+const PERIOD_FORM: &str = "sysForm:Period";
 
 struct PeriodDialog {
     period: std::cell::RefCell<Option<Value>>,
@@ -593,14 +632,13 @@ fn edit_period(ex: &mut Execution, period: Option<Value>) -> CallResult<Value> {
         ));
     }
     let title = "Выберите период";
-    let buttons = vec!["Выбрать".to_string(), "Отмена".to_string()];
     let waits = host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(title));
-    let (settled, answer, by) = match got_unless(ex, PERIOD_DIALOG, title, "Отмена", waits)? {
-        None => (false, String::new(), "waits"),
-        Some(Got::Answer { text: a, by }) => {
+    let settled = match got_unless(ex, PERIOD_DIALOG, title, "Отмена", waits)? {
+        None => false,
+        Some(Got::Answer { text: a, .. }) => {
             let (closed, a) = closing(&a);
             if closed || is_cancel(&a) || a.trim() == "2" {
-                (true, "Отмена".to_string(), by)
+                true
             } else {
                 return Err(period_refused(
                     ex,
@@ -615,15 +653,7 @@ fn edit_period(ex: &mut Execution, period: Option<Value>) -> CallResult<Value> {
             ));
         }
     };
-    journal_question(
-        ex,
-        PERIOD_DIALOG,
-        "",
-        answer,
-        by,
-        buttons,
-        title.to_string(),
-    );
+    super::windows::open_platform_dialog(ex, PERIOD_FORM)?;
     let p = ex.new_promise();
     if settled {
         super::queue::settle_later(ex, p.clone(), Ok(Value::Undefined));
@@ -692,6 +722,32 @@ pub(super) fn register(reg: &mut Registry) {
         );
     }
     add(reg, "ПолучитьФайл", Arc::new(|ex, args| get_file(ex, args)));
+    add(
+        reg,
+        "НачатьУстановкуРасширенияРаботыСФайлами",
+        Arc::new(|ex, args| {
+            extension_always_available(
+                ex,
+                args,
+                "НачатьУстановкуРасширенияРаботыСФайлами",
+                "Расширение для работы с файлами постоянно доступно в данном режиме запуска.",
+                |p| p.file_extension,
+            )
+        }),
+    );
+    add(
+        reg,
+        "НачатьУстановкуРасширенияРаботыСКриптографией",
+        Arc::new(|ex, args| {
+            extension_always_available(
+                ex,
+                args,
+                "НачатьУстановкуРасширенияРаботыСКриптографией",
+                "Расширение работы с криптографией постоянно доступно в данном режиме запуска.",
+                |p| p.crypto_extension,
+            )
+        }),
+    );
     reg.set_data(bsl_stdlib::collections::ValueListChoice(Arc::new(choose)));
     add(
         reg,

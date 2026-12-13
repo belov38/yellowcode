@@ -339,6 +339,10 @@ pub(crate) const TEMPLATES_UNREAD: &str = "\u{0}layout templates unread";
 pub(crate) const LINKS: &str = "\u{0}data set links";
 pub(crate) const ROLE: &str = "\u{0}field role";
 
+pub(crate) const USER_FIELDS: &str = "\u{0}user fields";
+pub(crate) const PLACEMENT: &str = "\u{0}selected field group placement";
+pub(crate) const VALUE_RAW: &str = "\u{0}value raw";
+
 const TEMPLATE_ELEMS: &[&str] = &[
     "template",
     "fieldTemplate",
@@ -408,6 +412,7 @@ pub(crate) fn user_items(ex: &mut Execution, xml: &str) -> CallResult<Vec<UserIt
             .to_string();
         let used = kid("use").and_then(|c| c.text()) != Some("false");
         let given = match kid("value") {
+            Some(v) if X(v).nil() && kind == "SettingsParameterValue" => Some(Value::Undefined),
             Some(v) => Some(value(ex, X(v))?),
             None => None,
         };
@@ -890,6 +895,27 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             }
             node.assign(ROLE, Value::from(parts.join(";").as_str()));
             continue;
+        }
+        if key == "DataCompositionSettings" && name == "userFields" {
+            if let Some(xml) = c.raw() {
+                node.assign(USER_FIELDS, Value::from(xml.as_str()));
+            }
+            continue;
+        }
+        if key == "DataCompositionSelectedFieldGroup" && name == "placement" {
+            node.assign(PLACEMENT, Value::from(c.text().as_str()));
+            continue;
+        }
+        if name == "value"
+            && matches!(
+                key,
+                "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+            )
+            && c.xsi()
+                .is_some_and(|(ns, l)| ns == V8UI && matches!(l.as_str(), "Font" | "Color"))
+            && let Some(xml) = c.raw()
+        {
+            node.assign(VALUE_RAW, Value::from(xml.as_str()));
         }
         if key == "DataCompositionSchema" && name == "dataSetLink" {
             node.assign(LINKS, Value::Bool(true));
