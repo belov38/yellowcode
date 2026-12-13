@@ -273,6 +273,7 @@ pub(crate) struct HostData {
     attr_values: Vec<((usize, usize), String, bsl_vm::Value)>,
     item_values: Vec<((usize, i64), &'static str, bsl_vm::Value)>,
     planners: Vec<((String, usize), String)>,
+    pub(super) notification_handlers: Vec<NotificationHandler>,
     field_doms: html_dom::FieldDoms,
     compiled: Vec<(String, Arc<bsl_compiler::CompiledModule>)>,
     types: Types,
@@ -625,6 +626,13 @@ fn client_code(session: &mut Session, run: &FormRun, with_app: bool) -> Code {
 
 pub(crate) type ServerReuse = Vec<(String, String, Vec<Value>, Option<Value>)>;
 
+#[derive(Clone)]
+pub(crate) struct NotificationHandler {
+    pub(crate) key: Option<String>,
+    pub(crate) notify: bsl_vm::Value,
+    pub(crate) module: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct ClientState {
     pub(crate) text_left: bool,
@@ -642,6 +650,7 @@ pub(crate) struct ClientState {
     pub(crate) short_title: String,
     pub(crate) interface_refreshed: bool,
     planners: Vec<((String, usize), String)>,
+    notification_handlers: Vec<NotificationHandler>,
     field_doms: html_dom::FieldDoms,
     clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
     input_filter: Option<super::live::InputFilter>,
@@ -1746,6 +1755,7 @@ fn exec_handler(
             attr_values: Vec::new(),
             item_values: Vec::new(),
             planners: std::mem::take(&mut state.planners),
+            notification_handlers: std::mem::take(&mut state.notification_handlers),
             field_doms: std::mem::take(&mut state.field_doms),
             connection: state.connection.clone(),
             client_id: state.client_id,
@@ -2091,6 +2101,7 @@ fn exec_handler(
             state.short_title = d.short_title;
             state.interface_refreshed |= d.interface_refreshed;
             state.planners = d.planners;
+            state.notification_handlers = d.notification_handlers;
             state.field_doms = d.field_doms;
             let same = |a: &bsl_vm::Value, b: &bsl_vm::Value| match (a, b) {
                 (bsl_vm::Value::Object(x), bsl_vm::Value::Object(y)) => Rc::ptr_eq(x, y),

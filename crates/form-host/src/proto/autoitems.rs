@@ -3359,6 +3359,7 @@ pub(crate) struct TableShape {
     pub platform_read_only: bool,
     pub v85: bool,
     pub delete_right: Option<bool>,
+    pub denied: Vec<&'static str>,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -3547,6 +3548,11 @@ fn record_set_items(
 
 pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
     let mut items = table_items_of(cfg, name, id, s);
+    if !s.denied.is_empty() {
+        let prefixes = [name.to_string(), format!("{name}КонтекстноеМеню")];
+        drop_denied(&mut items.context_menu, &prefixes, &s.denied);
+        drop_denied(&mut items.bar, &prefixes, &s.denied);
+    }
     let commands: &[(&str, &str)] = if matches!(s.data, TableData::DynamicList { .. }) {
         LIST_COMMANDS
     } else {
@@ -3939,4 +3945,119 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
         out.search_control = control.into_iter().flatten().collect();
     }
     out
+}
+
+pub(crate) struct CommandRights {
+    pub command: &'static str,
+    pub button: &'static str,
+    pub rights: &'static [&'static str],
+    pub any: bool,
+    pub configuration: bool,
+    pub condition: Option<(&'static str, bool)>,
+}
+
+const fn cr(
+    command: &'static str,
+    button: &'static str,
+    rights: &'static [&'static str],
+) -> CommandRights {
+    CommandRights {
+        command,
+        button,
+        rights,
+        any: false,
+        configuration: false,
+        condition: None,
+    }
+}
+
+pub(crate) const LIST_COMMAND_RIGHTS: &[CommandRights] = &[
+    cr("Create", "Создать", &["InteractiveInsert", "Update"]),
+    cr("CreateFolder", "СоздатьГруппу", &["InteractiveInsert"]),
+    cr("Copy", "Скопировать", &["InteractiveInsert", "Update"]),
+    cr("Change", "Изменить", &["View"]),
+    CommandRights {
+        any: true,
+        condition: Some(("InteractiveSetDeletionMark", true)),
+        ..cr(
+            "SetDeletionMark",
+            "УстановитьПометкуУдаления",
+            &["InteractiveSetDeletionMark", "InteractiveClearDeletionMark"],
+        )
+    },
+    CommandRights {
+        condition: Some(("InteractiveSetDeletionMark", true)),
+        ..cr("Delete", "Удалить", &["InteractiveDelete"])
+    },
+    CommandRights {
+        condition: Some(("InteractiveSetDeletionMark", false)),
+        ..cr("DeleteRecord", "Удалить", &["InteractiveDelete", "Update"])
+    },
+    cr("MoveItem", "ПеренестиЭлемент", &["Update"]),
+    cr("Post", "Провести", &["InteractivePosting"]),
+    cr(
+        "UndoPosting",
+        "ОтменаПроведения",
+        &["InteractiveUndoPosting"],
+    ),
+    cr("ChangeHistory", "ИсторияИзменений", &["ViewDataHistory"]),
+    CommandRights {
+        configuration: true,
+        ..cr(
+            "LoadDynamicListSettings",
+            "ЗагрузитьНастройкиДинамическогоСписка",
+            &["SaveUserData"],
+        )
+    },
+    CommandRights {
+        configuration: true,
+        ..cr(
+            "SaveDynamicListSettings",
+            "СохранитьНастройкиДинамическогоСписка",
+            &["SaveUserData"],
+        )
+    },
+    CommandRights {
+        configuration: true,
+        ..cr("OutputList", "ВывестиСписок", &["Output"])
+    },
+];
+
+pub(crate) fn command_allowed(
+    c: &CommandRights,
+    kind: MdKind,
+    has: &mut dyn FnMut(&str, bool) -> bool,
+) -> bool {
+    let applicable =
+        |name: &str| md_model::parts::Right::from_name(name).is_some_and(|r| r.is_applicable(kind));
+    if let Some((right, wanted)) = c.condition
+        && applicable(right) != wanted
+    {
+        return true;
+    }
+    if c.any {
+        return c.rights.iter().any(|r| has(r, c.configuration));
+    }
+    match c.rights.iter().find(|r| c.configuration || applicable(r)) {
+        Some(r) => has(r, c.configuration),
+        None => true,
+    }
+}
+
+pub(crate) fn drop_denied(items: &mut Vec<AutoItem>, prefixes: &[String], denied: &[&'static str]) {
+    let names: Vec<String> = LIST_COMMAND_RIGHTS
+        .iter()
+        .filter(|c| denied.contains(&c.command))
+        .flat_map(|c| prefixes.iter().map(move |p| format!("{p}{}", c.button)))
+        .collect();
+    items.retain_mut(|a| {
+        if names.contains(&a.name) {
+            return false;
+        }
+        if !a.children.is_empty() {
+            drop_denied(&mut a.children, prefixes, denied);
+            return !a.children.is_empty();
+        }
+        true
+    });
 }

@@ -159,6 +159,56 @@ pub(crate) fn xml_value(
     .map_err(code)
 }
 
+fn read_xdto_node(
+    ex: &mut Execution,
+    n: Node,
+    xsi_type: &str,
+    what: &str,
+) -> Result<Value, QueryError> {
+    let failed =
+        |e: bsl_vm::Exception| unobserved(format!("{what}: {}", crate::proto::exc_text(&e)));
+    let raw = n.document().input_text();
+    let slice = raw.get(n.range()).unwrap_or("");
+    let inner = if slice.ends_with("/>") {
+        ""
+    } else if let (Some(a), Some(b)) = (slice.find('>'), slice.rfind('<')) {
+        slice.get(a + 1..b).unwrap_or("")
+    } else {
+        ""
+    };
+    let mut decls = String::from(
+        " xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+         xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+         xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\"",
+    );
+    for ns in n.namespaces() {
+        if let Some(p) = ns.name() {
+            let needle = format!(" xmlns:{p}=");
+            if !decls.contains(&needle) {
+                decls.push_str(&format!("{needle}\"{}\"", ns.uri()));
+            }
+        }
+    }
+    let text = format!("<w{decls}><v8:Value xsi:type=\"{xsi_type}\">{inner}</v8:Value></w>");
+    let r = ex.construct_by_name("ЧтениеXML", &mut []).map_err(failed)?;
+    ex.call_method(
+        &r,
+        "УстановитьСтроку",
+        &mut [Arg::Val(Value::from(text.as_str()))],
+        false,
+    )
+    .map_err(failed)?;
+    for _ in 0..2 {
+        ex.call_method(&r, "Прочитать", &mut [], true)
+            .map_err(failed)?;
+    }
+    let ser = ex.global_property("СериализаторXDTO").map_err(failed)?;
+    ex.call_method(&ser, "ПрочитатьXML", &mut [Arg::Val(r)], true)
+        .map_err(failed)
+}
+
 fn decode(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -234,6 +284,18 @@ fn decode(
             } else {
                 &t
             },
+        )?,
+        super::descr::VALUE_LIST => read_xdto_node(
+            ex,
+            n,
+            "v8:ValueListType",
+            "a value of the type v8:ValueListType in the changes of a call",
+        )?,
+        super::descr::STANDARD_PERIOD => read_xdto_node(
+            ex,
+            n,
+            "v8:StandardPeriod",
+            "a value of the type v8:StandardPeriod in the changes of a call",
         )?,
         clsid => {
             let name = ref_type_name(cfg, clsid).ok_or_else(|| {
@@ -1266,6 +1328,12 @@ fn param_value(ex: &mut Execution, n: Node) -> Result<Value, QueryError> {
     Ok(match n.attribute((NS_XSI, "type")).unwrap_or("") {
         "v8:Array" => array_param(ex, n, 1)?,
         "v8:Structure" => structure_param(ex, n, 1)?,
+        "v8:ValueListType" => read_xdto_node(
+            ex,
+            n,
+            "v8:ValueListType",
+            "a parameter of the type v8:ValueListType of a call",
+        )?,
         "xs:string" => Value::from(t.as_str()),
         "xs:boolean" => Value::Bool(t == "true"),
         "xs:decimal" => xml_value(ex, "Число", &t)?,
@@ -1462,6 +1530,25 @@ pub(super) fn write_typed(
                 write_typed(out, ex, cfg, "v8:Value", x, depth + 2)?;
                 out.push_str("</v8:Property>");
             }
+            out.push_str(&format!("</{tag}>"));
+        }
+        return Ok(());
+    }
+    if v.type_id() == crate::names::type_id("СписокЗначений") {
+        let mut inner = String::new();
+        super::query::write_xdto(&mut inner, ex, v)?;
+        let body = inner
+            .strip_prefix("<uo:v>")
+            .and_then(|s| s.strip_suffix("</uo:v>"))
+            .unwrap_or("");
+        open(
+            out,
+            tag,
+            &[("xsi:type", "v8:ValueListType")],
+            body.is_empty(),
+        );
+        if !body.is_empty() {
+            out.push_str(body);
             out.push_str(&format!("</{tag}>"));
         }
         return Ok(());
@@ -1914,6 +2001,17 @@ fn generating_mark(e: Node) -> bool {
     main_prop_of(e, "16").as_deref() == Some("true")
 }
 
+fn main_lock_mode_only(e: Node) -> bool {
+    let kids: Vec<_> = e.children().filter(|c| c.is_element()).collect();
+    let [main] = kids.as_slice() else {
+        return false;
+    };
+    main.tag_name().name() == "main"
+        && main.children().all(|c| !c.is_element())
+        && main.attributes().len() == 1
+        && main.attribute("lockMode").is_some()
+}
+
 fn main_prop_of(e: Node, id: &str) -> Option<String> {
     let main = e
         .children()
@@ -1965,7 +2063,11 @@ fn apply_elchs(
             return Err(unobserved("an item added or removed on the client"));
         }
         let id: i32 = e.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(-1);
-        if id == 0 && (generating_mark(e) || variant && main_prop_of(e, "13").is_some()) {
+        if id == 0
+            && (generating_mark(e)
+                || main_lock_mode_only(e)
+                || variant && main_prop_of(e, "13").is_some())
+        {
             continue;
         }
         let Some((_, name, _)) = flat.iter().find(|(i, _, _)| *i == id) else {
@@ -2854,6 +2956,7 @@ pub(crate) fn call(
         && method != super::compose::DELETE_USER_SETTINGS
         && method != super::compose::SAVE_SELECTED
         && method != super::report_form::LOAD_VARIANT
+        && method != super::report_form::SAVE_VARIANT
         && method != SAVE_SETTING
         && !save_list_settings
         && standard.is_none()
@@ -2866,7 +2969,13 @@ pub(crate) fn call(
     let mut flat = Vec::new();
     flat_items(&o.spec_items, &mut flat);
     let generating = match child(r, "elchs") {
-        Some(e) => apply_elchs(o, &flat, e, method == super::report_form::LOAD_VARIANT)?,
+        Some(e) => apply_elchs(
+            o,
+            &flat,
+            e,
+            method == super::report_form::LOAD_VARIANT
+                || method == super::report_form::SAVE_VARIANT,
+        )?,
         None => false,
     };
     let selected = apply_selected(o, &flat, r)?;
@@ -2955,15 +3064,13 @@ pub(crate) fn call(
                         let mut kept = String::new();
                         super::query::write_xdto(&mut kept, ex, &cur)?;
                         if given != kept {
-                            return Err(unobserved(format!(
-                                "the value list {name} changed on the client"
-                            )));
+                            let val = decode(ex, cfg, t, *v)?;
+                            o.form.form.set_attribute(&name, val);
                         }
                     }
                     FieldKind::Value(t) if t.ids == [super::descr::STANDARD_PERIOD] => {
-                        return Err(unobserved(
-                            "a value list or a standard period changed on the client",
-                        ));
+                        let val = decode(ex, cfg, t, *v)?;
+                        o.form.form.set_attribute(&name, val);
                     }
                     FieldKind::Value(_) if crate::opaque::document_id(&cur).is_some() => {
                         const FD: &str = "http://v8.1c.ru/8.2/data/formatted-document-internal";
@@ -3001,6 +3108,17 @@ pub(crate) fn call(
                         if !empty && !common_part {
                             return Err(unobserved(format!(
                                 "the spreadsheet document {name} changed on the client"
+                            )));
+                        }
+                    }
+                    FieldKind::Value(t) if super::descr::is_chart(t) => {
+                        let changes = v
+                            .children()
+                            .find(|c| c.is_element() && c.tag_name().name() == "ChartChanges");
+                        let empty = changes.is_some_and(|c| !c.children().any(|k| k.is_element()));
+                        if !empty {
+                            return Err(unobserved(format!(
+                                "the chart {name} changed on the client"
                             )));
                         }
                     }
@@ -3064,6 +3182,9 @@ pub(crate) fn call(
         Value::Undefined
     } else if method == super::report_form::LOAD_VARIANT {
         variant = Some(load_variant(app, ex, o, &args)?);
+        Value::Undefined
+    } else if method == super::report_form::SAVE_VARIANT {
+        variant = Some(save_variant(app, ex, o, &args)?);
         Value::Undefined
     } else if method == super::compose::SAVE_SELECTED {
         if !args.is_empty() {
@@ -3136,6 +3257,7 @@ pub(crate) fn call(
         || method == super::compose::DELETE_USER_SETTINGS
         || method == super::compose::SAVE_SELECTED
         || method == super::report_form::LOAD_VARIANT
+        || method == super::report_form::SAVE_VARIANT
         || method == SAVE_SETTING
         || save_list_settings
         || standard.is_some()
@@ -3243,7 +3365,7 @@ pub(crate) fn call(
         out.push_str("</uo:structure></pchs>");
     } else if before.fields == after.fields
         && !(method == READ && record_form(o))
-        && variant.is_none()
+        && method != super::report_form::LOAD_VARIANT
     {
         out.push_str("<pchs/>");
     } else {
@@ -3253,7 +3375,7 @@ pub(crate) fn call(
             ReportChanges::Composed
         } else if method == super::compose::STANDARD {
             ReportChanges::Standard
-        } else if variant.is_some() {
+        } else if method == super::report_form::LOAD_VARIANT {
             ReportChanges::Variant
         } else {
             ReportChanges::None
@@ -3450,9 +3572,50 @@ fn load_variant(
         &form_text,
         (attr_id, &main, &data),
         report,
+        &full,
         last,
         &key,
     )
+}
+
+fn save_variant(
+    app: &Application,
+    ex: &mut Execution,
+    o: &Opened,
+    args: &[Arg],
+) -> Result<super::report_form::LoadedVariant, QueryError> {
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| match a {
+            Arg::Val(v) => v.clone(),
+            Arg::Place(p) => p.temp_value().unwrap_or_default(),
+            _ => Value::Undefined,
+        })
+        .collect();
+    let text = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => Some(s.to_string_lossy()),
+        _ => None,
+    };
+    let (Some(full), Some(key), Some(Value::Undefined | Value::Null)) =
+        (text(vals.first()), text(vals.get(1)), vals.get(2))
+    else {
+        return Err(unobserved(
+            "saveVariantAndCurrentSelectedSettings with other parameters",
+        ));
+    };
+    let report = full
+        .strip_prefix("Отчет.")
+        .ok_or_else(|| unobserved(format!("saveVariantAndCurrentSelectedSettings of {full}")))?;
+    let cfg: &Configuration = &app.model().config;
+    let main = o.main.clone().ok_or_else(|| {
+        unobserved("saveVariantAndCurrentSelectedSettings of a form without a main attribute")
+    })?;
+    let data = o
+        .form
+        .form
+        .attribute(&main)
+        .ok_or_else(|| unobserved(format!("the attribute {main}")))?;
+    super::report_form::save_variant_elchs(ex, app, cfg, &data, report, &full, &key)
 }
 
 fn variant_layout(

@@ -28,66 +28,108 @@ fn prop_text(v: Option<&MdValue>) -> Option<&str> {
     }
 }
 
-fn kind_of(word: &str) -> Option<MdKind> {
-    Some(match word {
-        "Справочник" => MdKind::Catalog,
-        "Документ" => MdKind::Document,
-        "ЖурналДокументов" => MdKind::DocumentJournal,
-        "Перечисление" => MdKind::Enum,
-        "Отчет" => MdKind::Report,
-        "Обработка" => MdKind::DataProcessor,
-        "ПланВидовХарактеристик" => MdKind::ChartOfCharacteristicTypes,
-        "ПланСчетов" => MdKind::ChartOfAccounts,
-        "РегистрСведений" => MdKind::InformationRegister,
-        "РегистрНакопления" => MdKind::AccumulationRegister,
-        "РегистрБухгалтерии" => MdKind::AccountingRegister,
-        "БизнесПроцесс" => MdKind::BusinessProcess,
-        "Задача" => MdKind::Task,
-        "ПланОбмена" => MdKind::ExchangePlan,
-        "Константа" => MdKind::Constant,
-        _ => return None,
-    })
+fn eq_1c(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
-fn help_page(o: &MdObject) -> Option<&[u8]> {
-    o.parts
-        .help
-        .as_ref()?
-        .pages
+fn kind_of(word: &str) -> Option<MdKind> {
+    match word.to_lowercase().as_str() {
+        "справочник" => Some(MdKind::Catalog),
+        "документ" => Some(MdKind::Document),
+        "журналдокументов" => Some(MdKind::DocumentJournal),
+        "перечисление" => Some(MdKind::Enum),
+        "отчет" => Some(MdKind::Report),
+        "обработка" => Some(MdKind::DataProcessor),
+        "планвидовхарактеристик" => Some(MdKind::ChartOfCharacteristicTypes),
+        "плансчетов" => Some(MdKind::ChartOfAccounts),
+        "планвидоврасчета" => Some(MdKind::ChartOfCalculationTypes),
+        "регистрсведений" => Some(MdKind::InformationRegister),
+        "регистрнакопления" => Some(MdKind::AccumulationRegister),
+        "регистрбухгалтерии" => Some(MdKind::AccountingRegister),
+        "регистррасчета" => Some(MdKind::CalculationRegister),
+        "бизнеспроцесс" => Some(MdKind::BusinessProcess),
+        "задача" => Some(MdKind::Task),
+        "планобмена" => Some(MdKind::ExchangePlan),
+        "константа" => Some(MdKind::Constant),
+        "общаяформа" => Some(MdKind::CommonForm),
+        "критерийотбора" => Some(MdKind::FilterCriterion),
+        "хранилищенастроек" => Some(MdKind::SettingsStorage),
+        "внешнийисточникданных" => Some(MdKind::ExternalDataSource),
+        "подсистема" => Some(MdKind::Subsystem),
+        "общиймакет" => Some(MdKind::CommonTemplate),
+        "общаякоманда" => Some(MdKind::CommonCommand),
+        "сервисинтеграции" => Some(MdKind::IntegrationService),
+        "бот" => Some(MdKind::Bot),
+        _ => MdKind::all()
+            .iter()
+            .copied()
+            .find(|k| k.as_str().eq_ignore_ascii_case(word)),
+    }
+}
+
+fn help_ru(h: Option<&md_model::parts::Help>) -> Option<&[u8]> {
+    h?.pages
         .iter()
         .find(|(lang, _)| lang == "ru")
         .map(|(_, html)| html.as_slice())
+}
+
+fn help_page(o: &MdObject) -> Option<&[u8]> {
+    help_ru(o.parts.help.as_ref())
 }
 
 fn object_path(id: impl std::fmt::Display) -> String {
     format!("v8config/v8cfgHelp/mdobject/id{id}/{PAGE}")
 }
 
-pub(super) fn object_url(cfg: &Configuration, full: &str) -> Result<String, String> {
+pub(super) fn object_url(cfg: &Configuration, full: &str) -> String {
     let parts: Vec<&str> = full.split('.').collect();
-    let (word, name, form) = match parts.as_slice() {
-        [w, n] => (*w, *n, None),
-        [w, n, "Форма", f] | [w, n, f] => (*w, *n, Some(*f)),
-        _ => return Err(format!("the help of {full}")),
-    };
-    let kind = kind_of(word).ok_or_else(|| format!("the help of {full}"))?;
-    let o = cfg
-        .objects
-        .iter()
-        .find(|o| o.kind == kind && o.name == name)
-        .ok_or_else(|| format!("the help of {full}"))?;
-    match form {
-        Some(f) => {
-            let id = o.forms.iter().find(|s| s.name == f).map(|s| s.id);
-            match id {
-                Some(id) if o.parts.form_help.iter().any(|(g, _)| *g == id) => {
-                    Err(format!("the help of its own of the form {full}"))
-                }
-                _ => Ok(String::new()),
+    match parts.as_slice() {
+        [w, n] => {
+            let Some(kind) = kind_of(w) else {
+                return String::new();
+            };
+            let Some(o) = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == kind && eq_1c(&o.name, n))
+            else {
+                return String::new();
+            };
+            if help_page(o).is_some() {
+                object_path(o.id)
+            } else {
+                String::new()
             }
         }
-        None if help_page(o).is_some() => Ok(object_path(o.id)),
-        None => Ok(String::new()),
+        [w, n, kw, f] if eq_1c(kw, "Форма") || kw.eq_ignore_ascii_case("Form") => {
+            let Some(kind) = kind_of(w) else {
+                return String::new();
+            };
+            let Some(o) = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == kind && eq_1c(&o.name, n))
+            else {
+                return String::new();
+            };
+            let Some(form) = o.forms.iter().find(|s| eq_1c(&s.name, f)) else {
+                return String::new();
+            };
+            let has_help = o
+                .parts
+                .form_help
+                .iter()
+                .find(|(g, _)| *g == form.id)
+                .and_then(|(_, h)| help_ru(Some(h)))
+                .is_some();
+            if has_help {
+                object_path(form.id)
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
     }
 }
 
@@ -198,13 +240,17 @@ href=\"{up}v8help/service_book/service_style?sysver={sysver}\">\r\n</head>\r\n<b
     )
 }
 
-pub(super) fn missing_style(sysver: &str) -> String {
+pub(super) fn missing_topic(sysver: &str) -> String {
     page(
         "Справочная информация",
         "<body>Указанный раздел справочной информации отсутствует</body>",
         2,
         sysver,
     )
+}
+
+pub(super) fn missing_style(sysver: &str) -> String {
+    missing_topic(sysver)
 }
 
 const HIDDEN_BLOCKS: [&str; 2] = ["ENTERPRISE", "MOB_ENTERPRISE"];
@@ -250,9 +296,13 @@ fn serialize(text: &str) -> Result<String, String> {
             match v {
                 None => attrs.push(k),
                 Some(v) => {
-                    let v = match (k.as_str(), v.strip_prefix("v8help://")) {
-                        ("href", Some(t)) => format!("../../v8help/{t}"),
-                        _ => v.to_string(),
+                    let v = if matches!(k.as_str(), "href" | "src")
+                        && v.len() >= "v8help://".len()
+                        && v[.."v8help://".len()].eq_ignore_ascii_case("v8help://")
+                    {
+                        format!("../../v8help/{}", &v["v8help://".len()..])
+                    } else {
+                        v.to_string()
                     };
                     if v.contains('"') {
                         return Err(format!("the value of {k} with a quote"));
@@ -278,6 +328,9 @@ fn serialize(text: &str) -> Result<String, String> {
             out.push_str(a);
         }
         out.push('>');
+        if name == "img" {
+            out.push_str("</img>");
+        }
     }
     Ok(out)
 }
@@ -332,6 +385,27 @@ fn attributes(s: &str) -> Result<Vec<(&str, Option<&str>)>, String> {
     Ok(out)
 }
 
+fn find_h1(body: &str, up: &str) -> Option<(usize, usize, usize, usize)> {
+    let mut from = 0;
+    while let Some(rel) = up[from..].find("<H1") {
+        let open_start = from + rel;
+        let after_name = open_start + 3;
+        let next = up.as_bytes().get(after_name).copied();
+        if matches!(
+            next,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+        ) {
+            let (tag, _) = tag_of(&body[open_start..]).ok()?;
+            let inner_start = open_start + tag.len();
+            let inner_end = up[inner_start..].find("</H1>")? + inner_start;
+            let close_end = inner_end + "</H1>".len();
+            return Some((open_start, inner_start, inner_end, close_end));
+        }
+        from = after_name;
+    }
+    None
+}
+
 pub(super) fn platform_page(raw: &[u8], sysver: &str) -> Result<String, String> {
     let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))
         .map_err(|_| "a page not in UTF-8")?;
@@ -345,11 +419,11 @@ pub(super) fn platform_page(raw: &[u8], sysver: &str) -> Result<String, String> 
     }
     let body = &text[start..end];
     let up = &upper[start..end];
-    let h1 = up.find("<H1>").ok_or("a page without its heading")?;
-    let h1_end = up[h1..].find("</H1>").ok_or("a heading without its end")? + h1;
-    let title = serialize(&body[h1 + "<H1>".len()..h1_end])?;
-    let after = body[h1_end + "</H1>".len()..].trim_start();
-    let text = serialize(&format!("{}{after}", &body[..h1]))?;
+    let (h1_start, inner_start, inner_end, h1_close_end) =
+        find_h1(body, up).ok_or("a page without its heading")?;
+    let title = serialize(&body[inner_start..inner_end])?;
+    let after = body[h1_close_end..].trim_start();
+    let text = serialize(&format!("{}{after}", &body[..h1_start]))?;
     Ok(page(&title, &format!("<body>\r\n{text}</body>"), 2, sysver))
 }
 
@@ -363,26 +437,76 @@ pub(super) fn object_page(
     if kind != PAGE {
         return None;
     }
-    let o = match cfg
-        .objects
-        .iter()
-        .find(|o| o.id.to_string().eq_ignore_ascii_case(id))
-    {
-        Some(o) => o,
+    let found = cfg.objects.iter().find_map(|o| {
+        if o.id.to_string().eq_ignore_ascii_case(id) {
+            let title = prop_ru(o.prop("ListPresentation"))
+                .or_else(|| ru(&o.synonym))
+                .unwrap_or_else(|| o.name.clone());
+            return Some((o.name.clone(), title, help_page(o)));
+        }
+        o.forms
+            .iter()
+            .find(|f| f.id.to_string().eq_ignore_ascii_case(id))
+            .map(|f| {
+                let title = prop_ru(
+                    f.props
+                        .iter()
+                        .find(|p| p.name == "Synonym")
+                        .map(|p| &p.value),
+                )
+                .unwrap_or_else(|| f.name.clone());
+                let html = o
+                    .parts
+                    .form_help
+                    .iter()
+                    .find(|(g, _)| *g == f.id)
+                    .and_then(|(_, h)| help_ru(Some(h)));
+                (format!("{}.{}", o.name, f.name), title, html)
+            })
+    });
+    let (label, fallback_title, html) = match found {
+        Some(v) => v,
         None => return Some(Err(format!("the help page of {id}"))),
     };
-    let Some(html) = help_page(o) else {
-        return Some(Err(format!("the help page of {} without help", o.name)));
+    let Some(html) = html else {
+        return Some(Err(format!("the help page of {label} without help")));
     };
     let html = String::from_utf8_lossy(html);
-    let Some(body) = html
-        .find("<body")
-        .and_then(|a| html.rfind("</body>").map(|z| &html[a..z + "</body>".len()]))
-    else {
-        return Some(Err(format!("the help page of {} without its body", o.name)));
+    let upper = html.to_ascii_uppercase();
+    let Some(body_open) = upper.find("<BODY") else {
+        return Some(Err(format!("the help page of {label} without its body")));
     };
-    let title = prop_ru(o.prop("ListPresentation"))
-        .or_else(|| ru(&o.synonym))
-        .unwrap_or_else(|| o.name.clone());
-    Some(Ok(page(&esc(&title), body, 4, sysver)))
+    let Ok((open_tag, _)) = tag_of(&html[body_open..]) else {
+        return Some(Err(format!("the help page of {label} without its body")));
+    };
+    let Some(body_end) = upper.rfind("</BODY>") else {
+        return Some(Err(format!("the help page of {label} without its body")));
+    };
+    let inner_start = body_open + open_tag.len();
+    if body_end < inner_start {
+        return Some(Err(format!("the help page of {label} without its body")));
+    }
+    let inner = &html[inner_start..body_end];
+    let inner_up = &upper[inner_start..body_end];
+    if let Some((h1_start, h1_in, h1_out, h1_end)) = find_h1(inner, inner_up) {
+        let title = match serialize(&inner[h1_in..h1_out]) {
+            Ok(t) => t,
+            Err(e) => return Some(Err(format!("the help page of {label}: {e}"))),
+        };
+        let after = inner[h1_end..].trim_start();
+        let rest_html = match serialize(&format!("{}{after}", &inner[..h1_start])) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(format!("the help page of {label}: {e}"))),
+        };
+        let normalized = rest_html.replace("\r\n", "\n").replace('\n', "\r\n");
+        Some(Ok(page(
+            &title,
+            &format!("<body>\r\n{normalized}</body>"),
+            4,
+            sysver,
+        )))
+    } else {
+        let body = &html[body_open..body_end + "</body>".len()];
+        Some(Ok(page(&esc(&fallback_title), body, 4, sysver)))
+    }
 }

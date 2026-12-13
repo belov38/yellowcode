@@ -1740,18 +1740,255 @@ impl ResultTable {
     }
 }
 
-fn exec_list_table_limited(
+fn simple_order_col(order: &str) -> Option<&str> {
+    let (a, b) = order.split_once(',')?;
+    if b.trim() != "Т.Ссылка" {
+        return None;
+    }
+    let col = a.trim().strip_prefix("Т.")?;
+    if col.is_empty() || col.contains(|c: char| c.is_whitespace() || c == '.' || c == ',') {
+        return None;
+    }
+    Some(col)
+}
+
+fn ref_type_ru(t: &MainTable) -> Option<String> {
+    let prefix = match t.object.kind {
+        MdKind::Document => "ДокументСсылка",
+        MdKind::Catalog => "СправочникСсылка",
+        MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристикСсылка",
+        _ => return None,
+    };
+    Some(format!("{prefix}.{}", t.object.name))
+}
+
+struct SearchPushdown {
+    conds: Vec<String>,
+    params: Vec<(String, Value)>,
+    exact: bool,
+    empty: bool,
+}
+
+fn escape_like_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_' | '[') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_search_pushdown(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    t: &MainTable,
+    col_name: &str,
+    matcher: &SearchMatcher,
+) -> Result<Option<SearchPushdown>, QueryError> {
+    match matcher {
+        SearchMatcher::Empty => Ok(None),
+        SearchMatcher::DateDay(y, mo, d) => {
+            let (Some(start), Some(end)) = (
+                BslDate::from_parts(*y, *mo, *d, 0, 0, 0),
+                BslDate::from_parts(*y, *mo, *d, 23, 59, 59),
+            ) else {
+                return Ok(None);
+            };
+            Ok(Some(SearchPushdown {
+                conds: vec![
+                    format!("Т.{col_name} >= &ПоискДНач"),
+                    format!("Т.{col_name} <= &ПоискДКон"),
+                ],
+                params: vec![
+                    ("ПоискДНач".to_string(), Value::Date(start)),
+                    ("ПоискДКон".to_string(), Value::Date(end)),
+                ],
+                exact: true,
+                empty: false,
+            }))
+        }
+        SearchMatcher::Exact(val) => Ok(Some(SearchPushdown {
+            conds: vec![format!("Т.{col_name} = &ПоискЗнач")],
+            params: vec![("ПоискЗнач".to_string(), val.clone())],
+            exact: true,
+            empty: false,
+        })),
+        SearchMatcher::Str { raw, needle, comp } => {
+            let cell = s
+                .fields
+                .iter()
+                .find(|f| f.column.as_deref() == Some(col_name))
+                .map(|f| f.cell.clone())
+                .or_else(|| {
+                    child_type(t.object, col_name).and_then(|td| cell_of_type(cfg, td).ok())
+                });
+            match cell {
+                Some(Cell::Str) => {
+                    if needle.chars().any(|c| matches!(c, 'ß' | 'İ' | 'ı')) {
+                        return Ok(None);
+                    }
+                    let caseless = !raw.chars().any(|c| c.to_lowercase().ne(c.to_uppercase()));
+                    match comp {
+                        SearchComp::Exact if caseless => {
+                            if raw.chars().any(|c| matches!(c, '\t' | '\n' | '\r')) {
+                                return Ok(None);
+                            }
+                            Ok(Some(SearchPushdown {
+                                conds: vec![format!("Т.{col_name} = &ПоискЗнач")],
+                                params: vec![("ПоискЗнач".to_string(), Value::from(raw.as_str()))],
+                                exact: false,
+                                empty: false,
+                            }))
+                        }
+                        SearchComp::Exact => {
+                            let trimmed = raw.trim_end();
+                            if trimmed.is_empty() {
+                                return Ok(None);
+                            }
+                            let esc = escape_like_literal(trimmed);
+                            let pat = format!("{esc}%");
+                            Ok(Some(SearchPushdown {
+                                conds: vec![format!(
+                                    "Т.{col_name} ПОДОБНО &ПоискШаблон СПЕЦСИМВОЛ \"\\\""
+                                )],
+                                params: vec![(
+                                    "ПоискШаблон".to_string(),
+                                    Value::from(pat.as_str()),
+                                )],
+                                exact: false,
+                                empty: false,
+                            }))
+                        }
+                        SearchComp::StartsWith | SearchComp::Contains => {
+                            if needle.is_empty() || needle.ends_with(' ') {
+                                return Ok(None);
+                            }
+                            let esc = escape_like_literal(raw);
+                            let pat = if *comp == SearchComp::StartsWith {
+                                format!("{esc}%")
+                            } else {
+                                format!("%{esc}%")
+                            };
+                            Ok(Some(SearchPushdown {
+                                conds: vec![format!(
+                                    "Т.{col_name} ПОДОБНО &ПоискШаблон СПЕЦСИМВОЛ \"\\\""
+                                )],
+                                params: vec![(
+                                    "ПоискШаблон".to_string(),
+                                    Value::from(pat.as_str()),
+                                )],
+                                exact: false,
+                                empty: false,
+                            }))
+                        }
+                    }
+                }
+                Some(Cell::Ref { clsid }) => {
+                    let Some(target) = cfg.objects.iter().find(|o| {
+                        matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes)
+                            && generated(o, "Ref").as_deref() == Some(clsid.as_str())
+                    }) else {
+                        return Ok(None);
+                    };
+                    let (kind_kw, ref_prefix) = match target.kind {
+                        MdKind::Catalog => ("Справочник", "СправочникСсылка"),
+                        MdKind::ChartOfCharacteristicTypes => {
+                            ("ПланВидовХарактеристик", "ПланВидовХарактеристикСсылка")
+                        }
+                        _ => return Ok(None),
+                    };
+                    const MAX_REF_SCAN: usize = 1000;
+                    const MAX_REF_IN_LIST: usize = 256;
+                    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+                    let text = format!(
+                        "ВЫБРАТЬ ПЕРВЫЕ {} Т.Ссылка КАК Ссылка ИЗ {kind_kw}.{} КАК Т",
+                        MAX_REF_SCAN + 1,
+                        target.name,
+                    );
+                    let q = ex
+                        .construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])
+                        .map_err(code)?;
+                    let res = ex
+                        .call_method(&q, "Выполнить", &mut [], true)
+                        .map_err(code)?;
+                    let sel = ex
+                        .call_method(&res, "Выбрать", &mut [], true)
+                        .map_err(code)?;
+                    let len = match ex
+                        .call_method(&sel, "Количество", &mut [], true)
+                        .map_err(code)?
+                    {
+                        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+                        _ => 0,
+                    };
+                    if len > MAX_REF_SCAN {
+                        return Ok(None);
+                    }
+                    let mut ref_cache: HashMap<RefValue, String> = HashMap::new();
+                    let mut matched_refs: Vec<Value> = Vec::new();
+                    let zero = Value::from(0i64);
+                    while matches!(
+                        ex.call_method(&sel, "Следующий", &mut [], true)
+                            .map_err(code)?,
+                        Value::Bool(true)
+                    ) {
+                        let v = ex.index_get(&sel, &zero).map_err(code)?;
+                        if matches_search(ex, matcher, &v, &mut ref_cache) {
+                            matched_refs.push(v);
+                            if matched_refs.len() > MAX_REF_IN_LIST {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    if matches_search(ex, matcher, &Value::from(""), &mut ref_cache)
+                        && let Ok(empty_ref) = super::call::xml_value(
+                            ex,
+                            &format!("{ref_prefix}.{}", target.name),
+                            EMPTY_UUID,
+                        )
+                    {
+                        matched_refs.push(empty_ref);
+                        if matched_refs.len() > MAX_REF_IN_LIST {
+                            return Ok(None);
+                        }
+                    }
+                    if matched_refs.is_empty() {
+                        return Ok(Some(SearchPushdown {
+                            conds: Vec::new(),
+                            params: Vec::new(),
+                            exact: true,
+                            empty: true,
+                        }));
+                    }
+                    let arr = ex.construct_by_name("Массив", &mut []).map_err(code)?;
+                    for rv in matched_refs {
+                        ex.call_method(&arr, "Добавить", &mut [Arg::Val(rv)], false)
+                            .map_err(code)?;
+                    }
+                    Ok(Some(SearchPushdown {
+                        conds: vec![format!("Т.{col_name} В (&ПоискСсылки)")],
+                        params: vec![("ПоискСсылки".to_string(), arr)],
+                        exact: true,
+                        empty: false,
+                    }))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+}
+
+fn build_list_where(
     ex: &mut Execution,
     s: &Shape,
     t: &MainTable,
     open_filter: &[(String, String, String)],
-    top_limit: Option<(usize, Option<&str>)>,
-) -> Result<ResultTable, QueryError> {
-    let cols: Vec<String> = s
-        .select
-        .iter()
-        .map(|(e, a)| format!("{e} КАК {a}"))
-        .collect();
+    extra_conds: &[String],
+    extra_params: &[(String, Value)],
+) -> Result<(String, Vec<(String, Value)>), QueryError> {
     let mut conds: Vec<String> = Vec::new();
     let mut params: Vec<(String, Value)> = Vec::new();
     for (i, (field, ty, val)) in open_filter.iter().enumerate() {
@@ -1772,6 +2009,8 @@ fn exec_list_table_limited(
         conds.push(format!("Т.{col} = &{pname}"));
         params.push((pname, v));
     }
+    conds.extend(extra_conds.iter().cloned());
+    params.extend(extra_params.iter().cloned());
     if let Some((start, end)) = s.period {
         let col = s
             .part_attrs
@@ -1797,6 +2036,25 @@ fn exec_list_table_limited(
     } else {
         format!(" ГДЕ {}", conds.join(" И "))
     };
+    Ok((where_clause, params))
+}
+
+fn exec_list_table_with(
+    ex: &mut Execution,
+    s: &Shape,
+    t: &MainTable,
+    open_filter: &[(String, String, String)],
+    extra_conds: &[String],
+    extra_params: &[(String, Value)],
+    top_limit: Option<(usize, Option<&str>)>,
+) -> Result<ResultTable, QueryError> {
+    let cols: Vec<String> = s
+        .select
+        .iter()
+        .map(|(e, a)| format!("{e} КАК {a}"))
+        .collect();
+    let (where_clause, params) =
+        build_list_where(ex, s, t, open_filter, extra_conds, extra_params)?;
     let (top_clause, effective_order) = match top_limit {
         Some((limit, custom_order)) => (
             format!("ПЕРВЫЕ {limit} "),
@@ -1831,6 +2089,71 @@ fn exec_list_table_limited(
         .call_method(&q, "Выполнить", &mut [], true)
         .map_err(code)?;
     ResultTable::open(ex, s, &result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_anchor_key(
+    ex: &mut Execution,
+    s: &Shape,
+    t: &MainTable,
+    open_filter: &[(String, String, String)],
+    extra_conds: &[String],
+    extra_params: &[(String, Value)],
+    ord_col: &str,
+    ref_ty: &str,
+    key_uuid: &str,
+) -> Result<Option<(Value, Value)>, QueryError> {
+    let ref_val = super::call::xml_value(ex, ref_ty, key_uuid)?;
+    let mut conds = Vec::with_capacity(extra_conds.len() + 1);
+    conds.push("Т.Ссылка = &Ключ".to_string());
+    conds.extend(extra_conds.iter().cloned());
+    let mut params = Vec::with_capacity(extra_params.len() + 1);
+    params.push(("Ключ".to_string(), ref_val));
+    params.extend(extra_params.iter().cloned());
+    let (where_clause, all_params) = build_list_where(ex, s, t, open_filter, &conds, &params)?;
+    let text = format!(
+        "ВЫБРАТЬ ПЕРВЫЕ 1 Т.{ord_col} КАК К0, Т.Ссылка КАК К1 ИЗ {} КАК Т{where_clause}",
+        s.from
+    );
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let q = ex
+        .construct_by_name("Запрос", &mut [Arg::Val(Value::from(text.as_str()))])
+        .map_err(code)?;
+    for (pname, v) in all_params {
+        ex.call_method(
+            &q,
+            "УстановитьПараметр",
+            &mut [Arg::Val(Value::from(pname.as_str())), Arg::Val(v)],
+            false,
+        )
+        .map_err(code)?;
+    }
+    let result = ex
+        .call_method(&q, "Выполнить", &mut [], true)
+        .map_err(code)?;
+    let sel = ex
+        .call_method(&result, "Выбрать", &mut [], true)
+        .map_err(code)?;
+    if !matches!(
+        ex.call_method(&sel, "Следующий", &mut [], true)
+            .map_err(code)?,
+        Value::Bool(true)
+    ) {
+        return Ok(None);
+    }
+    let k0 = ex.index_get(&sel, &Value::from(0i64)).map_err(code)?;
+    let k1 = ex.index_get(&sel, &Value::from(1i64)).map_err(code)?;
+    Ok(Some((k0, k1)))
+}
+
+fn exec_list_table_limited(
+    ex: &mut Execution,
+    s: &Shape,
+    t: &MainTable,
+    open_filter: &[(String, String, String)],
+    top_limit: Option<(usize, Option<&str>)>,
+) -> Result<ResultTable, QueryError> {
+    exec_list_table_with(ex, s, t, open_filter, &[], &[], top_limit)
 }
 
 fn exec_list_table(
@@ -4000,7 +4323,11 @@ fn doc_type_search(
 
 enum SearchMatcher {
     Empty,
-    Str { needle: String, comp: SearchComp },
+    Str {
+        raw: String,
+        needle: String,
+        comp: SearchComp,
+    },
     DateDay(u32, u32, u32),
     Exact(Value),
 }
@@ -4011,6 +4338,7 @@ fn compile_search(ex: &mut Execution, search: &ListSearch) -> Result<SearchMatch
     };
     match ty {
         "xs:string" => Ok(SearchMatcher::Str {
+            raw: search.value.clone(),
             needle: search.value.to_lowercase(),
             comp: search.comp,
         }),
@@ -4087,7 +4415,7 @@ fn matches_search(
                     .is_ok_and(|b| matches!(b, Value::Bool(false)))
             }
         },
-        SearchMatcher::Str { needle, comp } => {
+        SearchMatcher::Str { needle, comp, .. } => {
             let text = match v {
                 Value::String(s) => s.to_string_lossy(),
                 Value::Undefined | Value::Null => String::new(),
@@ -5363,7 +5691,6 @@ pub(crate) fn dlist_answer(
             out.push_str("</response>");
             return Ok(out);
         }
-        let rt = exec_list_table(ex, &s, &t, &l.open_filter)?;
         let by_current = ask.check_c.is_none() && ask.check_sl.is_none() && ask.current.is_some();
         let scroll = ask.after.is_some()
             && ask.forward
@@ -5390,8 +5717,329 @@ pub(crate) fn dlist_answer(
             .or(ask.current.as_ref())
             .map(|(_, v)| v.clone())
             .or_else(|| ask.after.clone().filter(|_| scroll));
+
+        let search_push = match &search_spec {
+            Some((col_name, matcher)) => build_search_pushdown(ex, cfg, &s, &t, col_name, matcher)?,
+            None => None,
+        };
+
+        let emit_flat = |ex: &mut Execution,
+                         fwd_owned: Vec<Row>,
+                         back_owned: Vec<Row>,
+                         at_is_zero: bool,
+                         back_from_is_zero: bool,
+                         lil: bool,
+                         fill_back: bool,
+                         pos_found: bool|
+         -> Result<String, QueryError> {
+            let doc_current = by_current && s.from.starts_with("Документ.");
+            let doc_refresh = ask.refresh && !by_current && s.from.starts_with("Документ.");
+            let period_miss = ask.period.is_some() && pos_key.is_some() && !pos_found;
+            let search_miss = (ask.search.is_some() && !pos_found) || period_miss;
+            let empty_back_fif = !search_miss
+                && ask.backward
+                && at_is_zero
+                && (pos_found || doc_current || doc_refresh);
+            let lil = lil && !(doc_current && fwd_owned.len() > ask.page);
+            let p = Portion {
+                lil,
+                fif: ask.forward && at_is_zero && (!by_current || doc_current || ask.backward),
+                backward_fif: ((ask.backward || fill_back)
+                    && back_from_is_zero
+                    && !back_owned.is_empty())
+                    || empty_back_fif
+                    || (doc_refresh && !search_miss && at_is_zero),
+                forward: fwd_owned.iter().collect(),
+                backward: back_owned.iter().collect(),
+                backward_asked: !search_miss
+                    && (ask.backward || fill_back || (doc_refresh && at_is_zero)),
+                level: "-1",
+                parent: None,
+                chain: Vec::new(),
+            };
+            let mut out = String::from(super::xml::PROLOG);
+            open_response(
+                &mut out,
+                &s,
+                p.level,
+                !period_miss
+                    && (s.from.starts_with("Документ.")
+                        || s.from.starts_with("ЖурналДокументов.")
+                        || s.from.starts_with("РегистрСведений.")
+                        || s.from.starts_with("РегистрНакопления.")),
+            );
+            write_portion(
+                &mut out,
+                ex,
+                cfg,
+                &s,
+                &t,
+                &p,
+                ask.need_descr || fill_back || by_current || ask.show_tree || !ask.has_digest,
+            )?;
+            if !search_miss {
+                if doc_refresh {
+                    for (tag, ty, val) in &ask.checks {
+                        leaf(&mut out, tag, &[("xsi:type", ty)], val);
+                    }
+                } else {
+                    for (tag, v) in [("checkSL", &ask.check_sl), ("checkC", &ask.check_c)] {
+                        if let Some((ty, val)) = v.as_ref().filter(|_| !no_position) {
+                            leaf(&mut out, tag, &[("xsi:type", ty)], val);
+                        }
+                    }
+                }
+            }
+            leaf(
+                &mut out,
+                "normalizeKeys",
+                &[],
+                if s.normalize_keys { "true" } else { "false" },
+            );
+            out.push_str("</response>");
+            Ok(out)
+        };
+
+        if search_push.as_ref().is_some_and(|p| p.empty) {
+            return emit_flat(
+                ex,
+                Vec::new(),
+                Vec::new(),
+                true,
+                true,
+                ask.forward,
+                false,
+                false,
+            );
+        }
+
+        let base_conds: &[String] = search_push.as_ref().map_or(&[], |p| p.conds.as_slice());
+        let base_params: &[(String, Value)] =
+            search_push.as_ref().map_or(&[], |p| p.params.as_slice());
+        let search_is_exact =
+            search_spec.is_none() || search_push.as_ref().is_some_and(|p| p.exact);
+
+        if search_is_exact
+            && let Some(ord_col) = simple_order_col(&s.order)
+            && let Some(ref_ty) = ref_type_ru(&t)
+            && let Some(rev_order) = reverse_unique_order(&s.order)
+            && pos_key
+                .as_deref()
+                .is_none_or(|k| parse_uuid_ref_id(k).is_some())
+        {
+            match pos_key.as_deref() {
+                None => {
+                    let (fwd_owned, lil) = if ask.forward {
+                        let rt = exec_list_table_with(
+                            ex,
+                            &s,
+                            &t,
+                            &l.open_filter,
+                            base_conds,
+                            base_params,
+                            Some((size + 1, None)),
+                        )?;
+                        let lil = rt.len <= size;
+                        let rows = rt.read_indices(ex, app, cfg, &s, 0..rt.len.min(size))?;
+                        (rows, lil)
+                    } else {
+                        (Vec::new(), false)
+                    };
+                    return emit_flat(ex, fwd_owned, Vec::new(), true, true, lil, false, false);
+                }
+                Some(k) => {
+                    let anchor = lookup_anchor_key(
+                        ex,
+                        &s,
+                        &t,
+                        &l.open_filter,
+                        base_conds,
+                        base_params,
+                        ord_col,
+                        &ref_ty,
+                        k,
+                    )?;
+                    match anchor {
+                        Some((k0, k1))
+                            if matches!(
+                                k0,
+                                Value::Date(_)
+                                    | Value::String(_)
+                                    | Value::Number(_)
+                                    | Value::Bool(_)
+                            ) =>
+                        {
+                            let (fwd_owned, lil) = if ask.forward {
+                                let op1 = if scroll { ">" } else { ">=" };
+                                let mut c = base_conds.to_vec();
+                                c.push(format!(
+                                    "(Т.{ord_col} > &А0 ИЛИ (Т.{ord_col} = &А0 И Т.Ссылка {op1} &А1))"
+                                ));
+                                let mut p = base_params.to_vec();
+                                p.push(("А0".to_string(), k0.clone()));
+                                p.push(("А1".to_string(), k1.clone()));
+                                let rt = exec_list_table_with(
+                                    ex,
+                                    &s,
+                                    &t,
+                                    &l.open_filter,
+                                    &c,
+                                    &p,
+                                    Some((size + 1, None)),
+                                )?;
+                                let lil = rt.len <= size;
+                                let rows =
+                                    rt.read_indices(ex, app, cfg, &s, 0..rt.len.min(size))?;
+                                (rows, lil)
+                            } else {
+                                (Vec::new(), false)
+                            };
+                            let (at_is_zero, fill_back, back_from_is_zero, back_owned) = if scroll {
+                                (false, false, false, Vec::new())
+                            } else {
+                                let want_back = ask.backward
+                                    || (ask.forward && !ask.backward && ask.autopos && lil);
+                                let mut c = base_conds.to_vec();
+                                c.push(format!(
+                                    "(Т.{ord_col} < &А0 ИЛИ (Т.{ord_col} = &А0 И Т.Ссылка < &А1))"
+                                ));
+                                let mut p = base_params.to_vec();
+                                p.push(("А0".to_string(), k0));
+                                p.push(("А1".to_string(), k1));
+                                let lim = if want_back { size + 1 } else { 1 };
+                                let rt = exec_list_table_with(
+                                    ex,
+                                    &s,
+                                    &t,
+                                    &l.open_filter,
+                                    &c,
+                                    &p,
+                                    Some((lim, Some(rev_order.as_str()))),
+                                )?;
+                                let at_zero = rt.len == 0;
+                                let fb =
+                                    ask.forward && !ask.backward && ask.autopos && lil && !at_zero;
+                                if ask.backward || fb {
+                                    let bf_zero = rt.len <= size;
+                                    let take = rt.len.min(size);
+                                    let rows =
+                                        rt.read_indices(ex, app, cfg, &s, (0..take).rev())?;
+                                    (at_zero, fb, bf_zero, rows)
+                                } else {
+                                    (at_zero, false, false, Vec::new())
+                                }
+                            };
+                            return emit_flat(
+                                ex,
+                                fwd_owned,
+                                back_owned,
+                                at_is_zero,
+                                back_from_is_zero,
+                                lil,
+                                fill_back,
+                                true,
+                            );
+                        }
+                        None if ask.search.is_some() => {
+                            let (fwd_owned, lil) = if ask.forward {
+                                let rt = exec_list_table_with(
+                                    ex,
+                                    &s,
+                                    &t,
+                                    &l.open_filter,
+                                    base_conds,
+                                    base_params,
+                                    Some((size + 1, None)),
+                                )?;
+                                let lil = rt.len <= size;
+                                let rows =
+                                    rt.read_indices(ex, app, cfg, &s, 0..rt.len.min(size))?;
+                                (rows, lil)
+                            } else {
+                                (Vec::new(), false)
+                            };
+                            return emit_flat(
+                                ex,
+                                fwd_owned,
+                                Vec::new(),
+                                true,
+                                true,
+                                lil,
+                                false,
+                                false,
+                            );
+                        }
+                        None if ask.period.is_some() && ask.forward => {
+                            let rt_last = exec_list_table_with(
+                                ex,
+                                &s,
+                                &t,
+                                &l.open_filter,
+                                base_conds,
+                                base_params,
+                                Some((size + 1, Some(rev_order.as_str()))),
+                            )?;
+                            let at_zero = rt_last.len <= size;
+                            let take = rt_last.len.min(size);
+                            let fwd_owned = rt_last.read_indices(ex, app, cfg, &s, 0..take)?;
+                            let lil = true;
+                            let fill_back = !ask.backward && ask.autopos && !at_zero && !scroll;
+                            let (back_from_is_zero, back_owned) = if (ask.backward || fill_back)
+                                && !at_zero
+                                && let Some(edge) = fwd_owned.last()
+                                && let (Some(k0), Some(k1)) =
+                                    (col(&edge.cells, ord_col), col(&edge.cells, "Ссылка"))
+                            {
+                                let mut c = base_conds.to_vec();
+                                c.push(format!(
+                                    "(Т.{ord_col} < &А0 ИЛИ (Т.{ord_col} = &А0 И Т.Ссылка < &А1))"
+                                ));
+                                let mut p = base_params.to_vec();
+                                p.push(("А0".to_string(), k0.clone()));
+                                p.push(("А1".to_string(), k1.clone()));
+                                let rt_back = exec_list_table_with(
+                                    ex,
+                                    &s,
+                                    &t,
+                                    &l.open_filter,
+                                    &c,
+                                    &p,
+                                    Some((size + 1, Some(rev_order.as_str()))),
+                                )?;
+                                let bf_zero = rt_back.len <= size;
+                                let btake = rt_back.len.min(size);
+                                let rows =
+                                    rt_back.read_indices(ex, app, cfg, &s, (0..btake).rev())?;
+                                (bf_zero, rows)
+                            } else {
+                                (at_zero, Vec::new())
+                            };
+                            return emit_flat(
+                                ex,
+                                fwd_owned,
+                                back_owned,
+                                at_zero,
+                                back_from_is_zero,
+                                lil,
+                                fill_back,
+                                false,
+                            );
+                        }
+                        None if ask.period.is_none() => {
+                            return Err(unobserved(
+                                "dlist positioned on a row that is not in the list",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let rt = exec_list_table_with(ex, &s, &t, &l.open_filter, base_conds, base_params, None)?;
         let search_col = match &search_spec {
             None => Some(None),
+            Some(_) if search_is_exact => Some(None),
             Some((col_name, _)) => rt.col_index(col_name).map(Some),
         };
         if rt.key_col.is_some()
@@ -5442,72 +6090,16 @@ pub(crate) fn dlist_answer(
             } else {
                 Vec::new()
             };
-            let doc_current = by_current && s.from.starts_with("Документ.");
-            let doc_refresh = ask.refresh && !by_current && s.from.starts_with("Документ.");
-            let period_miss = ask.period.is_some() && pos_key.is_some() && !pos_found;
-            let search_miss = (ask.search.is_some() && !pos_found) || period_miss;
-            let empty_back_fif = !search_miss
-                && ask.backward
-                && at == 0
-                && (pos_found || doc_current || doc_refresh);
-            let lil = lil && !(doc_current && fwd_owned.len() > ask.page);
-            let p = Portion {
-                lil,
-                fif: ask.forward && at == 0 && (!by_current || doc_current || ask.backward),
-                backward_fif: ((ask.backward || fill_back)
-                    && back_from == 0
-                    && !back_owned.is_empty())
-                    || empty_back_fif
-                    || (doc_refresh && !search_miss && at == 0),
-                forward: fwd_owned.iter().collect(),
-                backward: back_owned.iter().collect(),
-                backward_asked: !search_miss
-                    && (ask.backward || fill_back || (doc_refresh && at == 0)),
-                level: "-1",
-                parent: None,
-                chain: Vec::new(),
-            };
-            let mut out = String::from(super::xml::PROLOG);
-            open_response(
-                &mut out,
-                &s,
-                p.level,
-                !period_miss
-                    && (s.from.starts_with("Документ.")
-                        || s.from.starts_with("ЖурналДокументов.")
-                        || s.from.starts_with("РегистрСведений.")
-                        || s.from.starts_with("РегистрНакопления.")),
-            );
-            write_portion(
-                &mut out,
+            return emit_flat(
                 ex,
-                cfg,
-                &s,
-                &t,
-                &p,
-                ask.need_descr || fill_back || by_current || ask.show_tree || !ask.has_digest,
-            )?;
-            if !search_miss {
-                if doc_refresh {
-                    for (tag, ty, val) in &ask.checks {
-                        leaf(&mut out, tag, &[("xsi:type", ty)], val);
-                    }
-                } else {
-                    for (tag, v) in [("checkSL", &ask.check_sl), ("checkC", &ask.check_c)] {
-                        if let Some((ty, val)) = v.as_ref().filter(|_| !no_position) {
-                            leaf(&mut out, tag, &[("xsi:type", ty)], val);
-                        }
-                    }
-                }
-            }
-            leaf(
-                &mut out,
-                "normalizeKeys",
-                &[],
-                if s.normalize_keys { "true" } else { "false" },
+                fwd_owned,
+                back_owned,
+                at == 0,
+                back_from == 0,
+                lil,
+                fill_back,
+                pos_found,
             );
-            out.push_str("</response>");
-            return Ok(out);
         }
     }
     let mut all = read_all(ex, app, cfg, &s, &t, &l.open_filter)?;

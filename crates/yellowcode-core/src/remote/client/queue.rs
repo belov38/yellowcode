@@ -101,6 +101,7 @@ pub(crate) struct Queue {
     seq: u64,
     runs: HashMap<String, u32>,
     done: u64,
+    notified_none: bool,
 }
 
 impl Queue {
@@ -114,6 +115,7 @@ impl Queue {
             seq: 0,
             runs: HashMap::new(),
             done: 0,
+            notified_none: false,
         }
     }
 
@@ -695,6 +697,9 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
         let (seq, wait) = match next(ex)? {
             Next::Run(seq, wait) => (seq, wait),
             Next::End { skipped } => {
+                if !skipped && poll_notification(ex) {
+                    continue;
+                }
                 left(ex, skipped);
                 return Ok(());
             }
@@ -735,6 +740,91 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
             }
         }
     }
+}
+
+fn poll_notification(ex: &mut Execution) -> bool {
+    let Some(d) = host_data(ex) else {
+        return false;
+    };
+    if d.notification_handlers.is_empty()
+        || d.queue.notified_none
+        || !d.bridge.borrow().session.client_notifications_registered()
+    {
+        return false;
+    }
+    let left = d.queue.opts.timeout.saturating_sub(d.queue.now());
+    let wait = d.queue.opts.horizon.min(left);
+    let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+    if ms == 0 {
+        return false;
+    }
+    let got = d.bridge.borrow_mut().session.poll_client_notification(ms);
+    let failed = |ex: &mut Execution, text: String| {
+        if let Some(d) = host_data(ex) {
+            d.queue.notified_none = true;
+        }
+        event(
+            ex,
+            ClientEvent::CallbackFailed {
+                procedure: "УведомленияКлиента".into(),
+                text,
+                module: None,
+                line: None,
+            },
+        );
+        false
+    };
+    let body = match got {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            d.queue.notified_none = true;
+            return false;
+        }
+        Err(e) => {
+            return failed(
+                ex,
+                format!("the wait for a client notification failed: {e}"),
+            );
+        }
+    };
+    let n = match onec_client::client_notify::read_client_notification(&body) {
+        Ok(n) => n,
+        Err(e) => return failed(ex, format!("a client notification not read: {e}")),
+    };
+    let server = d.types.server;
+    let kept: Vec<super::NotificationHandler> = d
+        .notification_handlers
+        .iter()
+        .filter(|h| h.key.as_deref() == Some(n.key.as_str()))
+        .cloned()
+        .collect();
+    let handlers: Vec<Value> = kept
+        .into_iter()
+        .map(|h| match h.module {
+            Some(m) => notify::in_this_execution(ex, &h.notify, m).unwrap_or(h.notify),
+            None => h.notify,
+        })
+        .collect();
+    if handlers.is_empty() {
+        return failed(
+            ex,
+            format!(
+                "a client notification of the key {} without a handler",
+                n.key
+            ),
+        );
+    }
+    let value = super::values::to_vm(ex, &n.value, server);
+    if let Some(q) = queue(ex) {
+        for h in handlers {
+            let extra = notify::extra(&h);
+            q.tasks.push_back(Task::Notify {
+                notify: h,
+                args: vec![value.clone(), extra],
+            });
+        }
+    }
+    true
 }
 
 fn next_due(due: Duration, interval: Duration, now: Duration) -> Duration {

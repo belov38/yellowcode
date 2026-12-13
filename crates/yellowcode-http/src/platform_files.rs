@@ -4,7 +4,11 @@ use std::sync::{Arc, Mutex};
 use yellowcode_core::service::thin::{Digest, Sha256};
 use yellowcode_server::thin::SystemFiles;
 
-type HelpArchive = zip::ZipArchive<std::io::Cursor<Arc<[u8]>>>;
+#[derive(Clone)]
+struct HelpBook {
+    zip: zip::ZipArchive<std::io::Cursor<Arc<[u8]>>>,
+    by_lower: Arc<HashMap<String, usize>>,
+}
 
 const HELP_PAGE_MAX: u64 = 4 * 1024 * 1024;
 
@@ -80,16 +84,17 @@ pub(crate) fn system_files(dir: &Path) -> Result<SystemFiles, String> {
         }
     }
     let root: PathBuf = dir.to_path_buf();
-    let books: Mutex<HashMap<String, HelpArchive>> = Mutex::new(HashMap::new());
+    let books: Mutex<HashMap<String, HelpBook>> = Mutex::new(HashMap::new());
     Ok(Arc::new(move |package: &str, file: &str| {
         if let Some(book) = package.strip_prefix("help:") {
+            let book = book.to_ascii_lowercase();
             let e = ["ru", "root"].iter().find_map(|lang| {
                 index.get(&(format!("bin/{book}_{lang}.hbk"), "FileStorage".to_owned()))
             })?;
-            let mut zip = {
+            let mut hb = {
                 let mut books = books.lock().unwrap_or_else(|p| p.into_inner());
                 match books.get(&e.path) {
-                    Some(z) => z.clone(),
+                    Some(b) => b.clone(),
                     None => {
                         let data = std::fs::read(root.join(&e.path)).ok()?;
                         let hex: String = Sha256::digest(&data)
@@ -101,12 +106,26 @@ pub(crate) fn system_files(dir: &Path) -> Result<SystemFiles, String> {
                         }
                         let bytes: Arc<[u8]> = data.into();
                         let z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
-                        books.insert(e.path.clone(), z.clone());
-                        z
+                        let mut by_lower = HashMap::with_capacity(z.len());
+                        for (i, name) in z.file_names().enumerate() {
+                            if let Ok(name) = name {
+                                by_lower.entry(name.to_ascii_lowercase()).or_insert(i);
+                            }
+                        }
+                        let b = HelpBook {
+                            zip: z,
+                            by_lower: Arc::new(by_lower),
+                        };
+                        books.insert(e.path.clone(), b.clone());
+                        b
                     }
                 }
             };
-            let member = zip.by_name(file).ok()?;
+            let idx = hb
+                .zip
+                .index_for_name(file)
+                .or_else(|| hb.by_lower.get(&file.to_ascii_lowercase()).copied())?;
+            let member = hb.zip.by_index(idx).ok()?;
             if member.size() > HELP_PAGE_MAX {
                 return None;
             }

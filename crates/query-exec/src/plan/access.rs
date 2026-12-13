@@ -1,13 +1,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::ops::Bound;
 
+use ibschema::columns::{ColRole, ColType, Part};
 use ibschema::logical::TypeCode;
 use ibschema::names::StdField;
 use ibschema::storage::{FieldId, FieldInfo, IndexId, IndexInfo, TableId, TableInfo};
-use query_ir::{ExecError, PExpr, QValue};
+use query_ir::{ExecError, PExpr, QValue, RelL};
 use query_syntax::ast::CmpOp;
 
-use super::{Force, Plan, Planner, fatal, wrap};
+use super::{Force, Plan, Planner, conjuncts, fatal, wrap};
 use crate::key::Key;
 use crate::ops::access::{fetch_by_id, project_fields};
 use crate::ops::{Cx, Op, eval};
@@ -19,6 +20,127 @@ struct Cons {
     list: Option<Vec<PExpr>>,
     lo: Option<(PExpr, bool)>,
     hi: Option<(PExpr, bool)>,
+}
+
+struct TupleBound {
+    f0: FieldId,
+    f1: FieldId,
+    k0: PExpr,
+    k1: PExpr,
+    inclusive: bool,
+    is_lo: bool,
+}
+
+fn field_order_exact(info: &TableInfo, f: FieldId) -> bool {
+    let Some(fi) = info.field(f) else {
+        return false;
+    };
+    if fi.nullable {
+        return false;
+    }
+    let Some(cols) = info.columns.get(fi.columns.clone()) else {
+        return false;
+    };
+    match cols {
+        [c] => {
+            let [t] = fi.types.as_slice() else {
+                return false;
+            };
+            matches!(
+                (t.code, c.ty, c.role),
+                (TypeCode::T, ColType::DT, ColRole::DateTime)
+                    | (TypeCode::R, ColType::B(16), ColRole::Ref)
+                    | (TypeCode::L, ColType::L, ColRole::Bool)
+                    | (TypeCode::N, ColType::N(_, _), ColRole::Number)
+            )
+        }
+        [a, b] => {
+            (a.part, a.ty, b.part, b.ty) == (Part::TRef, ColType::B(4), Part::RRef, ColType::B(16))
+                && !a.nullable
+                && !b.nullable
+                && !fi.types.is_empty()
+                && fi.types.iter().all(|t| t.code == TypeCode::R)
+        }
+        _ => false,
+    }
+}
+
+fn split_cmp<'a>(fields: &[FieldId], e: &'a PExpr) -> Option<(FieldId, CmpOp, &'a PExpr)> {
+    let PExpr::Compare(op, a, b) = e else {
+        return None;
+    };
+    let field = |x: &PExpr| match x {
+        PExpr::Col(c) => fields.get(usize::from(*c)).copied(),
+        _ => None,
+    };
+    match (field(a), field(b)) {
+        (Some(f), None) => Some((f, *op, &**b)),
+        (None, Some(f)) => Some((f, flip(*op), &**a)),
+        _ => None,
+    }
+}
+
+fn tuple_bounds(info: &TableInfo, fields: &[FieldId], conj: &[PExpr]) -> Vec<TupleBound> {
+    let mut out = Vec::new();
+    let parse_pair = |strict: &PExpr, tie: &PExpr| -> Option<TupleBound> {
+        let (f0, op0, k0) = split_cmp(fields, strict)?;
+        let is_lo = match op0 {
+            CmpOp::Gt => true,
+            CmpOp::Lt => false,
+            _ => return None,
+        };
+        let PExpr::And(items) = tie else {
+            return None;
+        };
+        let [item_a, item_b] = items.as_slice() else {
+            return None;
+        };
+        let c_a = split_cmp(fields, item_a)?;
+        let c_b = split_cmp(fields, item_b)?;
+        let (eq_part, cmp_part) = if c_a.0 == f0 && c_a.1 == CmpOp::Eq {
+            (c_a, c_b)
+        } else if c_b.0 == f0 && c_b.1 == CmpOp::Eq {
+            (c_b, c_a)
+        } else {
+            return None;
+        };
+        if eq_part.2 != k0 {
+            return None;
+        }
+        let (f1, op1, k1) = cmp_part;
+        let inclusive = match (is_lo, op1) {
+            (true, CmpOp::Gt) | (false, CmpOp::Lt) => false,
+            (true, CmpOp::Ge) | (false, CmpOp::Le) => true,
+            _ => return None,
+        };
+        let fi0 = info.field(f0)?;
+        let fi1 = info.field(f1)?;
+        if !range_const(k0, fi0)
+            || !range_const(k1, fi1)
+            || !field_order_exact(info, f0)
+            || !field_order_exact(info, f1)
+        {
+            return None;
+        }
+        Some(TupleBound {
+            f0,
+            f1,
+            k0: k0.clone(),
+            k1: k1.clone(),
+            inclusive,
+            is_lo,
+        })
+    };
+    for c in conj {
+        let PExpr::Or(branches) = c else { continue };
+        let [b0, b1] = branches.as_slice() else {
+            continue;
+        };
+        if let Some(tb) = parse_pair(b0, b1).or_else(|| parse_pair(b1, b0)) {
+            out.push(tb);
+        }
+    }
+    out
 }
 
 pub(super) fn is_null(v: &QValue) -> bool {
@@ -154,6 +276,99 @@ fn with_last(prefix: &[PExpr], last: &PExpr) -> Vec<PExpr> {
     v
 }
 
+fn with_two(prefix: &[PExpr], a: &PExpr, b: &PExpr) -> Vec<PExpr> {
+    let mut v = Vec::with_capacity(prefix.len() + 2);
+    v.extend(prefix.iter().cloned());
+    v.push(a.clone());
+    v.push(b.clone());
+    v
+}
+
+fn index_range_bounds(
+    ix: &IndexInfo,
+    skip: usize,
+    cons: &[(FieldId, Cons)],
+    tbounds: &[TupleBound],
+) -> (Bound<Vec<PExpr>>, Bound<Vec<PExpr>>, usize) {
+    let mut eqs: Vec<PExpr> = Vec::new();
+    let mut tail_cons: Option<&Cons> = None;
+    let mut tail_idx: Option<usize> = None;
+    for (offset, f) in ix.fields.iter().skip(skip).enumerate() {
+        if let Some((_, c)) = cons.iter().find(|(g, _)| g == f) {
+            if let Some(e) = &c.eq {
+                eqs.push(e.clone());
+                continue;
+            }
+            if c.lo.is_some() || c.hi.is_some() {
+                tail_cons = Some(c);
+            }
+        }
+        tail_idx = Some(skip + offset);
+        break;
+    }
+    let mut tuple_lo: Option<&TupleBound> = None;
+    let mut tuple_hi: Option<&TupleBound> = None;
+    if let Some(pos) = tail_idx
+        && let (Some(&f0), Some(&f1)) = (ix.fields.get(pos), ix.fields.get(pos + 1))
+    {
+        for tb in tbounds {
+            if tb.f0 == f0 && tb.f1 == f1 {
+                if tb.is_lo {
+                    tuple_lo.get_or_insert(tb);
+                } else {
+                    tuple_hi.get_or_insert(tb);
+                }
+            }
+        }
+    }
+    let build_edge =
+        |tb: Option<&TupleBound>, single: Option<&(PExpr, bool)>| -> Bound<Vec<PExpr>> {
+            if let Some(t) = tb {
+                let v = with_two(&eqs, &t.k0, &t.k1);
+                if t.inclusive {
+                    Bound::Included(v)
+                } else {
+                    Bound::Excluded(v)
+                }
+            } else if let Some((e, inc)) = single {
+                let v = with_last(&eqs, e);
+                if *inc {
+                    Bound::Included(v)
+                } else {
+                    Bound::Excluded(v)
+                }
+            } else if eqs.is_empty() {
+                Bound::Unbounded
+            } else {
+                Bound::Included(eqs.clone())
+            }
+        };
+    let lo = build_edge(tuple_lo, tail_cons.and_then(|c| c.lo.as_ref()));
+    let hi = build_edge(tuple_hi, tail_cons.and_then(|c| c.hi.as_ref()));
+    let tail_cover = if tuple_lo.is_some() || tuple_hi.is_some() {
+        2
+    } else if tail_cons.is_some() {
+        1
+    } else {
+        0
+    };
+    (lo, hi, eqs.len() + tail_cover)
+}
+
+fn determines_unique_row(info: &TableInfo, determined: &[FieldId]) -> bool {
+    let has_all = |fs: &[FieldId]| !fs.is_empty() && fs.iter().all(|f| determined.contains(f));
+    if let Some(key) = &info.key_index
+        && key.prefix == 0
+        && (key.unique || unique_id_key(info).is_some())
+        && has_all(&key.fields)
+    {
+        return true;
+    }
+    info.indexes
+        .iter()
+        .any(|ix| !ix.absent && ix.unique && ix.prefix == 0 && has_all(&ix.fields))
+}
+
 impl Planner<'_> {
     fn id_field(info: &TableInfo) -> Option<FieldId> {
         info.field_by_std(StdField::Id)
@@ -175,14 +390,249 @@ impl Planner<'_> {
             None
         } else {
             let cons = constraints(info, fields, &pending);
+            let tbounds = tuple_bounds(info, fields, &pending);
             self.by_id(info, &cons, table, &name, fields)
-                .or_else(|| self.by_index(info, &cons, table, &name, fields))
+                .or_else(|| self.by_index(info, &cons, &tbounds, table, &name, fields))
         };
         let plan = match chosen {
             Some(p) => p,
             None => self.plain(info, table, name, fields, rep),
         };
         Ok(wrap(plan, pending))
+    }
+
+    pub(super) fn ordered_access(
+        &self,
+        input: &RelL,
+        keys: &[(PExpr, bool)],
+        rep: bool,
+    ) -> Result<Option<Plan>, ExecError> {
+        if !self.use_index() || keys.is_empty() || rep {
+            return Ok(None);
+        }
+        let mut projects: Vec<&Vec<PExpr>> = Vec::new();
+        let mut cur = input;
+        while let RelL::Project {
+            input: inner,
+            exprs,
+        } = cur
+        {
+            projects.push(exprs);
+            cur = inner;
+        }
+        let mut scan_pending: Vec<PExpr> = Vec::new();
+        while let RelL::Filter { input: inner, pred } = cur {
+            conjuncts(pred, &mut scan_pending);
+            cur = inner;
+        }
+        let RelL::Scan { table, fields } = cur else {
+            return Ok(None);
+        };
+        let info = self
+            .map
+            .try_table(*table)
+            .ok_or_else(|| fatal("unknown table"))?;
+
+        let mut resolved: Vec<(FieldId, bool)> = Vec::with_capacity(keys.len());
+        for (k_expr, k_desc) in keys {
+            let mut expr = k_expr;
+            let mut negated = false;
+            while let PExpr::Not(inner) = expr {
+                negated = !negated;
+                expr = inner;
+            }
+            for proj in &projects {
+                let PExpr::Col(c) = expr else {
+                    return Ok(None);
+                };
+                let Some(next_expr) = proj.get(usize::from(*c)) else {
+                    return Ok(None);
+                };
+                expr = next_expr;
+                while let PExpr::Not(inner) = expr {
+                    negated = !negated;
+                    expr = inner;
+                }
+            }
+            let PExpr::Col(c) = expr else {
+                return Ok(None);
+            };
+            let Some(&fid) = fields.get(usize::from(*c)) else {
+                return Ok(None);
+            };
+            let effective_desc = if negated {
+                let Some(fi) = info.field(fid) else {
+                    return Ok(None);
+                };
+                if fi.std != Some(StdField::Folder)
+                    || fi.nullable
+                    || !matches!(fi.types.as_slice(), [t] if t.code == TypeCode::L)
+                {
+                    return Ok(None);
+                }
+                !*k_desc
+            } else {
+                *k_desc
+            };
+            resolved.push((fid, effective_desc));
+        }
+
+        let cons = constraints(info, fields, &scan_pending);
+        let tbounds = tuple_bounds(info, fields, &scan_pending);
+
+        let name = self.table_name(*table);
+        if self.by_id(info, &cons, *table, &name, fields).is_some() {
+            return Ok(None);
+        }
+
+        let eq_const_fields: Vec<FieldId> = cons
+            .iter()
+            .filter_map(|(f, c)| c.eq.is_some().then_some(*f))
+            .collect();
+
+        let mut order_fields: Vec<FieldId> = Vec::new();
+        let mut dir: Option<bool> = None;
+        for &(fid, d) in &resolved {
+            if eq_const_fields.contains(&fid) || order_fields.contains(&fid) {
+                continue;
+            }
+            match dir {
+                None => dir = Some(d),
+                Some(prev) if prev != d => return Ok(None),
+                Some(_) => {}
+            }
+            order_fields.push(fid);
+        }
+        let Some(desc) = dir else {
+            return Ok(None);
+        };
+
+        let mut determined: Vec<FieldId> = eq_const_fields.clone();
+        for &(fid, _) in &resolved {
+            if !determined.contains(&fid) {
+                determined.push(fid);
+            }
+        }
+        if !determines_unique_row(info, &determined) {
+            return Ok(None);
+        }
+
+        let pred_covered = self.best_predicate_cover(info, &cons, &tbounds);
+
+        let mut candidates: Vec<(IndexId, &IndexInfo)> = Vec::with_capacity(info.indexes.len() + 1);
+        for (k, ix) in info.indexes.iter().enumerate().filter(|(_, ix)| !ix.absent) {
+            if let Ok(k16) = u16::try_from(k) {
+                candidates.push((IndexId::Named(k16), ix));
+            }
+        }
+        if let Some(key) = &info.key_index {
+            candidates.push((IndexId::Id, key));
+        }
+
+        type BestOrder<'i> = (
+            usize,
+            IndexId,
+            &'i IndexInfo,
+            Bound<Vec<PExpr>>,
+            Bound<Vec<PExpr>>,
+        );
+        let mut best: Option<BestOrder<'_>> = None;
+        for (index, ix) in candidates {
+            let separators = ix.fields.get(..ix.prefix).unwrap_or(&[]);
+            if !separators.iter().all(|f| eq_const_fields.contains(f)) {
+                continue;
+            }
+            let mut ki = 0usize;
+            for &f in &ix.fields {
+                let Some(&want) = order_fields.get(ki) else {
+                    break;
+                };
+                if want == f {
+                    if !field_order_exact(info, f) {
+                        break;
+                    }
+                    ki += 1;
+                } else if eq_const_fields.contains(&f) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if ki != order_fields.len() {
+                continue;
+            }
+            let (lo, hi, covered) = index_range_bounds(ix, 0, &cons, &tbounds);
+            if covered < pred_covered {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| covered > b.0) {
+                best = Some((covered, index, ix, lo, hi));
+            }
+        }
+
+        let Some((_, index, ix, lo, hi)) = best else {
+            return Ok(None);
+        };
+        let scan_plan = Plan::IndexRange {
+            table: *table,
+            name,
+            index,
+            index_name: ix.name.clone(),
+            lo,
+            hi,
+            desc,
+            fields: fields.clone(),
+            skip: 0,
+        };
+        let mut plan = wrap(scan_plan, scan_pending);
+        for exprs in projects.into_iter().rev() {
+            plan = Plan::Project {
+                input: Box::new(plan),
+                exprs: exprs.clone(),
+            };
+        }
+        Ok(Some(plan))
+    }
+
+    fn best_predicate_cover(
+        &self,
+        info: &TableInfo,
+        cons: &[(FieldId, Cons)],
+        tbounds: &[TupleBound],
+    ) -> usize {
+        let mut best = 0usize;
+        let check = |ix: &IndexInfo| -> usize {
+            let separators = ix.fields.get(..ix.prefix).unwrap_or(&[]);
+            let given = separators
+                .iter()
+                .all(|f| cons.iter().any(|(g, c)| g == f && c.eq.is_some()));
+            let skip = if given { 0 } else { ix.prefix };
+            let mut eqs = 0usize;
+            let mut has_list = false;
+            for f in ix.fields.iter().skip(skip) {
+                let Some((_, c)) = cons.iter().find(|(g, _)| g == f) else {
+                    break;
+                };
+                if c.eq.is_some() {
+                    eqs += 1;
+                    continue;
+                }
+                if c.list.is_some() {
+                    has_list = true;
+                }
+                break;
+            }
+            let list_cov = eqs + usize::from(has_list);
+            let (_, _, range_cov) = index_range_bounds(ix, skip, cons, tbounds);
+            list_cov.max(range_cov)
+        };
+        for ix in info.indexes.iter().filter(|ix| !ix.absent) {
+            best = best.max(check(ix));
+        }
+        if let Some(key) = &info.key_index {
+            best = best.max(check(key));
+        }
+        best
     }
 
     fn by_id(
@@ -213,14 +663,20 @@ impl Planner<'_> {
         &self,
         info: &TableInfo,
         cons: &[(FieldId, Cons)],
+        tbounds: &[TupleBound],
         table: TableId,
         name: &str,
         fields: &[FieldId],
     ) -> Option<Plan> {
         enum Tail<'c> {
-            None,
-            List(&'c [PExpr]),
-            Range(&'c Cons),
+            List {
+                eqs: Vec<PExpr>,
+                items: &'c [PExpr],
+            },
+            Range {
+                lo: Bound<Vec<PExpr>>,
+                hi: Bound<Vec<PExpr>>,
+            },
         }
         let mut candidates: Vec<(IndexId, &IndexInfo)> = Vec::with_capacity(info.indexes.len() + 1);
         for (k, ix) in info.indexes.iter().enumerate().filter(|(_, ix)| !ix.absent) {
@@ -240,15 +696,7 @@ impl Planner<'_> {
             "the indexes of {} start with different separators",
             info.logical
         );
-        type Best<'c, 'i> = (
-            usize,
-            bool,
-            IndexId,
-            &'i IndexInfo,
-            usize,
-            Vec<PExpr>,
-            Tail<'c>,
-        );
+        type Best<'c, 'i> = (usize, bool, IndexId, &'i IndexInfo, usize, Tail<'c>);
         let mut best: Option<Best<'_, '_>> = None;
         for (index, ix) in candidates {
             let separators = ix.fields.get(..ix.prefix).unwrap_or(&[]);
@@ -257,7 +705,7 @@ impl Planner<'_> {
                 .all(|f| cons.iter().any(|(g, c)| g == f && c.eq.is_some()));
             let skip = if given { 0 } else { ix.prefix };
             let mut eqs: Vec<PExpr> = Vec::new();
-            let mut tail = Tail::None;
+            let mut list_items_opt: Option<&[PExpr]> = None;
             for f in ix.fields.iter().skip(skip) {
                 let Some((_, c)) = cons.iter().find(|(g, _)| g == f) else {
                     break;
@@ -267,24 +715,30 @@ impl Planner<'_> {
                     continue;
                 }
                 if let Some(items) = &c.list {
-                    tail = Tail::List(items);
-                } else if c.lo.is_some() || c.hi.is_some() {
-                    tail = Tail::Range(c);
+                    list_items_opt = Some(items);
                 }
                 break;
             }
-            let covered = eqs.len() + usize::from(!matches!(tail, Tail::None));
+            let (lo, hi, range_covered) = index_range_bounds(ix, skip, cons, tbounds);
+            let list_covered = eqs.len() + usize::from(list_items_opt.is_some());
+            let (covered, tail) = if let Some(items) = list_items_opt
+                && list_covered >= range_covered
+            {
+                (list_covered, Tail::List { eqs, items })
+            } else {
+                (range_covered, Tail::Range { lo, hi })
+            };
             let plain = skip == 0;
             if covered > 0 && best.as_ref().is_none_or(|b| (covered, plain) > (b.0, b.1)) {
-                best = Some((covered, plain, index, ix, skip, eqs, tail));
+                best = Some((covered, plain, index, ix, skip, tail));
             }
         }
-        let (_, _, index, ix, skip, eqs, tail) = best?;
+        let (_, _, index, ix, skip, tail) = best?;
         let index_name = ix.name.clone();
         let name = name.to_string();
         let fields = fields.to_vec();
         Some(match tail {
-            Tail::List(items) => Plan::IndexPoints {
+            Tail::List { eqs, items } => Plan::IndexPoints {
                 table,
                 name,
                 index,
@@ -294,34 +748,17 @@ impl Planner<'_> {
                 fields,
                 skip,
             },
-            Tail::None => Plan::IndexRange {
+            Tail::Range { lo, hi } => Plan::IndexRange {
                 table,
                 name,
                 index,
                 index_name,
-                lo: Bound::Included(eqs.clone()),
-                hi: Bound::Included(eqs),
+                lo,
+                hi,
+                desc: false,
                 fields,
                 skip,
             },
-            Tail::Range(c) => {
-                let edge = |b: &Option<(PExpr, bool)>| match b {
-                    Some((e, true)) => Bound::Included(with_last(&eqs, e)),
-                    Some((e, false)) => Bound::Excluded(with_last(&eqs, e)),
-                    None if eqs.is_empty() => Bound::Unbounded,
-                    None => Bound::Included(eqs.clone()),
-                };
-                Plan::IndexRange {
-                    table,
-                    name,
-                    index,
-                    index_name,
-                    lo: edge(&c.lo),
-                    hi: edge(&c.hi),
-                    fields,
-                    skip,
-                }
-            }
         })
     }
 
@@ -346,6 +783,7 @@ impl Planner<'_> {
                         index_name: ix.name.clone(),
                         lo: Bound::Unbounded,
                         hi: Bound::Unbounded,
+                        desc: false,
                         fields: fields.to_vec(),
                         skip: 0,
                     };
@@ -360,6 +798,7 @@ impl Planner<'_> {
                 index_name: "ID".to_string(),
                 lo: Bound::Unbounded,
                 hi: Bound::Unbounded,
+                desc: false,
                 fields: fields.to_vec(),
                 skip: 0,
             };

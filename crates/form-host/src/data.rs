@@ -1276,6 +1276,14 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
                     let section = ex.get_member(&origin, &name)?;
                     refill_section(ex, &section, f)?;
                 }
+                _ if fv.type_id() == crate::names::type_id("СписокЗначений") => {
+                    if ex.set_member(&origin, &name, fv.clone()).is_err()
+                        && let Ok(dst) = ex.get_member(&origin, &name)
+                        && dst.type_id() == crate::names::type_id("СписокЗначений")
+                    {
+                        refill_value_list(ex, &dst, &fv)?;
+                    }
+                }
                 _ => {
                     let _ = ex.set_member(&origin, &name, fv.clone());
                 }
@@ -1325,6 +1333,38 @@ pub fn from_form(ex: &mut Execution, v: &Value) -> Result<Option<Value>, Excepti
         return Ok(Some(t));
     }
     Ok(None)
+}
+
+fn refill_value_list(ex: &mut Execution, dst: &Value, src: &Value) -> Result<(), Exception> {
+    if let (Value::Object(a), Value::Object(b)) = (dst, src)
+        && Rc::ptr_eq(a, b)
+    {
+        return Ok(());
+    }
+    ex.call_method(dst, "Очистить", &mut [], false)?;
+    let count = match ex.call_method(src, "Количество", &mut [], true)? {
+        Value::Number(n) => n.trunc_to_i64_saturating(),
+        _ => 0,
+    };
+    for i in 0..count {
+        let item = ex.call_method(src, "Получить", &mut [Arg::Val(Value::from(i))], true)?;
+        let val = ex.get_member(&item, "Значение")?;
+        let pres = ex.get_member(&item, "Представление")?;
+        let check = ex.get_member(&item, "Пометка")?;
+        let pic = ex.get_member(&item, "Картинка")?;
+        ex.call_method(
+            dst,
+            "Добавить",
+            &mut [
+                Arg::Val(val),
+                Arg::Val(pres),
+                Arg::Val(check),
+                Arg::Val(pic),
+            ],
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 fn refill_section(ex: &mut Execution, section: &Value, c: &ObjRef) -> Result<(), Exception> {

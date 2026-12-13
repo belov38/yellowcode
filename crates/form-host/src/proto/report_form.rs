@@ -505,6 +505,122 @@ pub(crate) fn fix_filter(
 
 pub(crate) const LOAD_VARIANT: &str = "controller::loadVariant";
 
+pub(crate) const SAVE_VARIANT: &str = "controller::saveVariantAndCurrentSelectedSettings";
+
+fn variant_description_presentation(
+    ex: &mut Execution,
+    storage: &Value,
+    full: &str,
+    key: &str,
+) -> Result<Option<String>, QueryError> {
+    let desc = ex
+        .call_method(
+            storage,
+            "ПолучитьОписание",
+            &mut [Arg::Val(Value::from(full)), Arg::Val(Value::from(key))],
+            true,
+        )
+        .map_err(|e| {
+            refuse(format!(
+                "the variant description: {}",
+                crate::proto::exc_text(&e)
+            ))
+        })?;
+    if matches!(desc, Value::Undefined) {
+        return Ok(None);
+    }
+    let pres = ex.get_member(&desc, "Представление").map_err(|e| {
+        refuse(format!(
+            "the variant presentation: {}",
+            crate::proto::exc_text(&e)
+        ))
+    })?;
+    Ok(Some(match pres {
+        Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    }))
+}
+
+fn report_title(
+    o: &md_model::MdObject,
+    variants: &[(String, String)],
+    key: &str,
+    presentation: &str,
+) -> String {
+    let base = super::query::extended_object_presentation(o);
+    let show_variant = match variants {
+        [] => false,
+        [(only, _)] => bsl_prim::fold_name(only) != bsl_prim::fold_name(key),
+        _ => true,
+    };
+    if show_variant && !presentation.is_empty() {
+        format!("{base} ({presentation})")
+    } else {
+        base
+    }
+}
+
+pub(crate) fn save_variant_elchs(
+    ex: &mut Execution,
+    app: &appobj::Application,
+    cfg: &Configuration,
+    attr_data: &Value,
+    report: &str,
+    full: &str,
+    key: &str,
+) -> Result<LoadedVariant, QueryError> {
+    let o = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == MdKind::Report && o.name == report)
+        .ok_or_else(|| refuse(format!("no report {report}")))?;
+    let variants = super::report_cd::variants(app, report)?.unwrap_or_default();
+    let storage = ex
+        .global_property("ХранилищеВариантовОтчетов")
+        .map_err(|e| {
+            refuse(format!(
+                "the variants storage: {}",
+                crate::proto::exc_text(&e)
+            ))
+        })?;
+    let desc_pres = variant_description_presentation(ex, &storage, full, key)?;
+    let composer = ex
+        .get_member(attr_data, "КомпоновщикНастроек")
+        .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
+    let settings = ex
+        .get_member(&composer, "Настройки")
+        .map_err(|e| refuse(format!("the settings: {}", crate::proto::exc_text(&e))))?;
+    ex.call_method(
+        &storage,
+        "Сохранить",
+        &mut [
+            Arg::Val(Value::from(full)),
+            Arg::Val(Value::from(key)),
+            Arg::Val(settings),
+        ],
+        false,
+    )
+    .map_err(|e| {
+        refuse(format!(
+            "saving the variant: {}",
+            crate::proto::exc_text(&e)
+        ))
+    })?;
+    let mut out = String::new();
+    let title = match desc_pres {
+        Some(pres) => {
+            main_prop(&mut out, 18, &string(&pres));
+            report_title(o, &variants, key, &pres)
+        }
+        None => super::query::extended_object_presentation(o),
+    };
+    Ok(LoadedVariant {
+        elchs: out,
+        title,
+        items: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_variant_elchs(
     ex: &mut Execution,
@@ -514,6 +630,7 @@ pub(crate) fn load_variant_elchs(
     text: &str,
     attr: (i32, &str, &Value),
     report: &str,
+    full: &str,
     last: Option<i32>,
     key: &str,
 ) -> Result<LoadedVariant, QueryError> {
@@ -524,43 +641,75 @@ pub(crate) fn load_variant_elchs(
         .ok_or_else(|| refuse(format!("no report {report}")))?;
     let variants = super::report_cd::variants(app, report)?
         .ok_or_else(|| refuse("a report without variants"))?;
-    let at = variants
+    let folded_key = bsl_prim::fold_name(key);
+    let schema_at = variants
         .iter()
-        .position(|(n, _)| n == key)
-        .ok_or_else(|| refuse(format!("no variant {key}")))?;
-    let presentation = variants.get(at).map(|(_, p)| p.clone()).unwrap_or_default();
+        .position(|(n, _)| bsl_prim::fold_name(n) == folded_key);
     let old = user_setting_items(ex, app, cfg, items, text, attr, report, || {
         last.map(|l| l + 1)
             .ok_or_else(|| refuse("the items of the form are not given"))
     })?;
-    let fail = |ex: &mut Execution, e: bsl_vm::Exception| {
-        let _ = ex;
-        refuse(format!("the variant: {}", crate::proto::exc_text(&e)))
+    let (settings, presentation, is_first) = if let Some(at) = schema_at {
+        let presentation = variants.get(at).map(|(_, p)| p.clone()).unwrap_or_default();
+        let report_object = match crate::data::from_form(ex, attr.2) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err(refuse("the main attribute is no object")),
+            Err(e) => {
+                return Err(refuse(format!(
+                    "the variant: {}",
+                    crate::proto::exc_text(&e)
+                )));
+            }
+        };
+        let schema = ex
+            .get_member(&report_object, "СхемаКомпоновкиДанных")
+            .map_err(|e| refuse(format!("the schema: {}", crate::proto::exc_text(&e))))?;
+        let list = ex
+            .get_member(&schema, "ВариантыНастроек")
+            .map_err(|e| refuse(format!("the variants: {}", crate::proto::exc_text(&e))))?;
+        let variant = ex
+            .call_method(
+                &list,
+                "Получить",
+                &mut [bsl_vm::Arg::Val(Value::from(
+                    i64::try_from(at).unwrap_or(0),
+                ))],
+                true,
+            )
+            .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
+        let settings = ex
+            .get_member(&variant, "Настройки")
+            .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
+        (settings, presentation, at == 0)
+    } else {
+        let storage = ex
+            .global_property("ХранилищеВариантовОтчетов")
+            .map_err(|e| {
+                refuse(format!(
+                    "the variants storage: {}",
+                    crate::proto::exc_text(&e)
+                ))
+            })?;
+        let settings = ex
+            .call_method(
+                &storage,
+                "Загрузить",
+                &mut [Arg::Val(Value::from(full)), Arg::Val(Value::from(key))],
+                true,
+            )
+            .map_err(|e| {
+                refuse(format!(
+                    "loading the variant: {}",
+                    crate::proto::exc_text(&e)
+                ))
+            })?;
+        if matches!(settings, Value::Undefined) {
+            return Err(refuse(format!("no variant {key}")));
+        }
+        let presentation =
+            variant_description_presentation(ex, &storage, full, key)?.unwrap_or_default();
+        (settings, presentation, false)
     };
-    let report_object = match crate::data::from_form(ex, attr.2) {
-        Ok(Some(r)) => r,
-        Ok(None) => return Err(refuse("the main attribute is no object")),
-        Err(e) => return Err(fail(ex, e)),
-    };
-    let schema = ex
-        .get_member(&report_object, "СхемаКомпоновкиДанных")
-        .map_err(|e| refuse(format!("the schema: {}", crate::proto::exc_text(&e))))?;
-    let list = ex
-        .get_member(&schema, "ВариантыНастроек")
-        .map_err(|e| refuse(format!("the variants: {}", crate::proto::exc_text(&e))))?;
-    let variant = ex
-        .call_method(
-            &list,
-            "Получить",
-            &mut [bsl_vm::Arg::Val(Value::from(
-                i64::try_from(at).unwrap_or(0),
-            ))],
-            true,
-        )
-        .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
-    let settings = ex
-        .get_member(&variant, "Настройки")
-        .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
     let composer = ex
         .get_member(attr.2, "КомпоновщикНастроек")
         .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
@@ -572,7 +721,7 @@ pub(crate) fn load_variant_elchs(
     )
     .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
     let mut out = String::new();
-    if at != 0 {
+    if !is_first {
         main_prop(&mut out, 18, &string(&presentation));
     }
     let next = old.as_ref().map(|i| i.next);
@@ -630,10 +779,7 @@ pub(crate) fn load_variant_elchs(
             ));
         }
     }
-    let mut title = super::query::extended_object_presentation(o);
-    if presentation != "Основной" {
-        title = format!("{title} ({presentation})");
-    }
+    let title = report_title(o, &variants, key, &presentation);
     Ok(LoadedVariant {
         elchs: out,
         title,

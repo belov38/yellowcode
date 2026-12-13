@@ -1436,6 +1436,32 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         Ok(())
     }
 
+    pub fn client_notifications_registered(&self) -> bool {
+        self.notifications_registered
+    }
+
+    pub fn poll_client_notification(
+        &mut self,
+        timeout_ms: u64,
+    ) -> Result<Option<Vec<u8>>, SessionError> {
+        let seance = self
+            .info
+            .as_ref()
+            .and_then(|i| i.seance.clone())
+            .ok_or_else(|| SessionError::Protocol("cn?cmd=poll: no session".into()))?;
+        let h: Vec<(String, String)> = vec![
+            ("User-Agent".into(), "1CV8C".into()),
+            ("Accept".into(), "application/xml".into()),
+            ("1C-ApplicationName".into(), "1CV8C".into()),
+        ];
+        let path = format!("/e1csys/cn?cmd=poll&timeout={timeout_ms}&seance={seance}");
+        let resp = self.step("cn", "GET", &path, &h, &[], &[200, 204])?;
+        if resp.status == 204 {
+            return Ok(None);
+        }
+        Ok(Some(Self::decoded(&resp)?))
+    }
+
     fn about(&mut self) -> Result<Vec<u8>, SessionError> {
         let h = self.headers("application/xml", false, false);
         let resp = self.step("about", "GET", "/e1cib/about", &h, &[], &[200])?;

@@ -1446,6 +1446,10 @@ clientId=\"\" admin=\"true\"/>"
             Err(r) => return r,
         };
         let interface = interface_attributes(m.interface);
+        let (all_functions, save_user_data) = match self.configuration_rights(live.handle) {
+            Ok(r) => r,
+            Err(r) => return r,
+        };
         let panels = self.panels(live);
         let styles = styles::style_entries(&self.process.application().model().config, m.interface);
         let desktop = &m.desktop;
@@ -1470,7 +1474,7 @@ hasConfigExt=\"{has_ext}\" mainWindowMode=\"Normal\" infoBaseInstanceID=\"{}\" c
 commConfURL=\"\" commProvName=\"{}\" commProvURL=\"{vendor_url}\" subsystemsPanelVer=\"{zero}\" foVer=\"{fo_version}\" \
 mainWindowOptionsVer=\"{zero}\" notifyWindowOptionsVer=\"{zero}\" stateWindowOptionsVer=\"{zero}\" \
 desktopSpliterPosVer=\"{zero}\" desktopFormsWindowSettingsVerHash=\"{EMPTY_MD5}\" enableOutput=\"true\" \
-allowAllFunctionsMode=\"true\" allowSaveUserData=\"true\" clientSettings=\"{client_settings}\" debugServerHTTP=\"\" \
+allowAllFunctionsMode=\"{all_functions}\" allowSaveUserData=\"{save_user_data}\" clientSettings=\"{client_settings}\" debugServerHTTP=\"\" \
 allowFullTextSearch=\"true\" {interface} searchFormPresent=\"false\" allowMWMNormal=\"true\" \
 allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreenWorkplace=\"true\" allowMWMKiosk=\"true\">\
 <app:navStartPoint fragment=\"{id}\" subTheme=\"0:{id}\"/>{desktop}\
@@ -1677,6 +1681,24 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
             }
             Err(r) => r,
         }
+    }
+
+    fn configuration_rights(&self, handle: SessionHandle) -> Result<(bool, bool), ResponseData> {
+        let read = self.process.client_call(&self.context(), handle, |_, ex| {
+            let mut has = |right: &str| -> Result<bool, crate::process::ProcessError> {
+                let md = ex.global_property("Метаданные")?;
+                let mut args = [
+                    bsl_vm::Arg::Val(bsl_vm::Value::from(right)),
+                    bsl_vm::Arg::Val(md),
+                ];
+                Ok(matches!(
+                    ex.call_global("ПравоДоступа", &mut args)?,
+                    bsl_vm::Value::Bool(true)
+                ))
+            };
+            Ok((has("TechnicalSpecialistMode")?, has("SaveUserData")?))
+        });
+        read.map_err(|e| exception(e.status(), &e.to_string()))
     }
 
     fn session_options(&self, live: &Live<'_>) -> Result<Options, ResponseData> {
@@ -2704,26 +2726,64 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 
     fn platform_help(&self, topic: &str, sysver: &str, taxi: bool) -> ResponseData {
         let what = format!("GET /e1cib/helpservice/topics/v8help/{topic}");
-        let name_ok = |s: &str| {
+        let book_ok = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        let page_ok = |s: &str| {
             !s.is_empty()
                 && !s.starts_with('.')
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && !s.contains("..")
+                && s.chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
         };
         let Some((book, page)) = topic
             .split_once('/')
-            .filter(|(b, p)| name_ok(b) && name_ok(p))
+            .filter(|(b, p)| book_ok(b) && page_ok(p))
         else {
             return refused(&what);
         };
-        let files = self.system_files.get();
-        let read = |name: &str| files.and_then(|f| f(&format!("help:{book}"), name));
+        let Some(files) = self.system_files.get() else {
+            return refused(&what);
+        };
+        let ext = page.rsplit_once('.').map(|(_, e)| e);
+        let is_png = ext.is_some_and(|e| e.eq_ignore_ascii_case("png"));
+        let read = |name: &str| files(&format!("help:{book}"), name);
+        if is_png {
+            let Some(bytes) = read(page) else {
+                return refused(&what);
+            };
+            let mut r = answer(200, Some("image/png"), bytes);
+            r.headers
+                .push(("Content-Language".to_owned(), "ru".to_owned()));
+            r.headers.push((
+                "Cache-Control".to_owned(),
+                "private, max-age=31536000".to_owned(),
+            ));
+            return r;
+        }
+        let taxi_name = if ext.is_some_and(|e| e.eq_ignore_ascii_case("lf")) {
+            let stem = &page[..page.len() - 3];
+            format!("{stem}-taxi.lf")
+        } else {
+            format!("{page}-taxi")
+        };
         let Some(raw) = taxi
-            .then(|| read(&format!("{page}-taxi")))
+            .then(|| read(&taxi_name))
             .flatten()
             .or_else(|| read(page))
         else {
-            return refused(&what);
+            let mut r = answer(
+                200,
+                Some("text/html; charset=UTF-8"),
+                help::missing_topic(sysver).into_bytes(),
+            );
+            r.headers.push((
+                "Cache-Control".to_owned(),
+                "private, max-age=31536000".to_owned(),
+            ));
+            return r;
         };
         match help::platform_page(&raw, sysver) {
             Ok(page) => {
@@ -2741,14 +2801,12 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     fn help_object_url(&self, path: &str) -> ResponseData {
         let name = &path["/e1cib/helpservice/objecturl/".len()..];
         let config = &self.process.application().model().config;
-        match help::object_url(config, name) {
-            Ok(url) => answer(
-                200,
-                Some("text/plain; charset=utf-8"),
-                format!("\u{feff}{url}").into_bytes(),
-            ),
-            Err(why) => refused(&format!("справка: {why}")),
-        }
+        let url = help::object_url(config, name);
+        answer(
+            200,
+            Some("text/plain; charset=utf-8"),
+            format!("\u{feff}{url}").into_bytes(),
+        )
     }
 
     fn help_contents(&self) -> ResponseData {

@@ -78,6 +78,7 @@ pub enum Plan {
         index_name: String,
         lo: Bound<Vec<PExpr>>,
         hi: Bound<Vec<PExpr>>,
+        desc: bool,
         fields: Vec<FieldId>,
         skip: usize,
     },
@@ -423,19 +424,30 @@ impl Planner<'_> {
                 Plan::Distinct(Box::new(self.rel(x, true, Vec::new())?)),
                 pending,
             ),
-            R::Sort { input, keys } => wrap(
-                Plan::Sort {
-                    input: Box::new(self.rel(input, rep, Vec::new())?),
-                    keys: keys.clone(),
-                },
-                pending,
-            ),
+            R::Sort { input, keys } => {
+                let p = if let Some(ordered) = self.ordered_access(input, keys, rep)? {
+                    ordered
+                } else {
+                    Plan::Sort {
+                        input: Box::new(self.rel(input, rep, Vec::new())?),
+                        keys: keys.clone(),
+                    }
+                };
+                wrap(p, pending)
+            }
             R::Top { input, n } => {
                 let p = if let R::Sort { input: si, keys } = &**input {
-                    Plan::TopN {
-                        input: Box::new(self.rel(si, rep, Vec::new())?),
-                        keys: keys.clone(),
-                        n: *n,
+                    if let Some(ordered) = self.ordered_access(si, keys, rep)? {
+                        Plan::Limit {
+                            input: Box::new(ordered),
+                            n: *n,
+                        }
+                    } else {
+                        Plan::TopN {
+                            input: Box::new(self.rel(si, rep, Vec::new())?),
+                            keys: keys.clone(),
+                            n: *n,
+                        }
                     }
                 } else {
                     Plan::Limit {
@@ -695,6 +707,7 @@ pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
             index,
             lo,
             hi,
+            desc,
             fields,
             skip,
             ..
@@ -704,7 +717,7 @@ pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
                 *index,
                 lo.clone(),
                 hi.clone(),
-                false,
+                *desc,
                 fields.clone(),
             )
             .skipping(*skip),
@@ -979,11 +992,16 @@ impl Plan {
             Plan::IndexRange {
                 name,
                 index_name,
+                desc,
                 skip,
                 ..
             } => {
                 kids = vec![];
-                format!("index-range {index_name} on {name}{}", skip_text(*skip))
+                let dir = if *desc { " desc" } else { "" };
+                format!(
+                    "index-range {index_name} on {name}{dir}{}",
+                    skip_text(*skip)
+                )
             }
             Plan::IndexPoints {
                 name,

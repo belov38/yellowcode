@@ -136,15 +136,18 @@ impl HostObject for Output {
                         let (Some(p), Some(c)) = (&t.plan.pivot, &computed.pivot) else {
                             return Err(refuse(OUTPUT, "Вывести: таблица ресурсов"));
                         };
-                        let [(title, v)] = t.plan.data_params.as_slice() else {
-                            return Err(refuse(
-                                OUTPUT,
-                                "Вывести: таблица ресурсов не под одним параметром данных",
-                            ));
+                        let param = match t.plan.data_params.as_slice() {
+                            [] => None,
+                            [(title, v)] => Some(format!("{title}: {}", shown(ex, v)?)),
+                            _ => {
+                                return Err(refuse(
+                                    OUTPUT,
+                                    "Вывести: таблица ресурсов с несколькими параметрами данных",
+                                ));
+                            }
                         };
-                        let text = format!("{title}: {}", shown(ex, v)?);
                         let details = crate::details::of(&computed.details);
-                        crate::pivot::write(ex, &doc, p, c, &text, details)?;
+                        crate::pivot::write(ex, &doc, p, c, param.as_deref(), details)?;
                     }
                     _ if t.plan.hier.is_some() => {
                         let (Some(h), Some(c)) = (&t.plan.hier, &computed.hier) else {

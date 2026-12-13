@@ -10,6 +10,7 @@ xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\"";
 
 #[derive(Debug, Default)]
 pub(crate) struct ListAttr {
+    pub(crate) main: bool,
     pub(crate) manual_query: bool,
     pub(crate) main_table: Option<String>,
     pub(crate) query_text: Option<String>,
@@ -148,6 +149,9 @@ pub(crate) fn list_attr(text: &str, name: &str) -> ListAttr {
     else {
         return out;
     };
+    out.main = a
+        .children()
+        .any(|c| c.tag_name().name() == "MainAttribute" && c.text() == Some("true"));
     if let Some(u) = a.children().find(|c| c.tag_name().name() == "UseAlways") {
         out.use_always = u
             .children()
@@ -1796,7 +1800,17 @@ fn write_manual(
     out.push_str("</dl:AdditionalData>");
     out.push_str("<dl:EmptyParentValue xsi:nil=\"true\"/>");
     let version = if l.aliased {
-        aliased_version(l)
+        aliased_version(l) - if l.old_compat { 2 } else { 0 }
+    } else if !l.table.hierarchical {
+        (match (l.has_order, l.main) {
+            (true, _) => 28,
+            (false, true) => 34,
+            (false, false) => 32,
+        }) + 4 * l.fixed.len()
+            + if l.owner.is_some() { 4 } else { 0 }
+            + if l.extra_props { 2 } else { 0 }
+            + if l.filter.is_some() { 12 } else { 0 }
+            - if l.old_compat { 2 } else { 0 }
     } else {
         32 + 2 * l.fixed.len()
             + if l.implicit_service { 2 } else { 0 }
@@ -2341,7 +2355,9 @@ pub(crate) fn standard_settings_value(
         MdKind::Catalog
         | MdKind::Document
         | MdKind::InformationRegister
-        | MdKind::AccumulationRegister => false,
+        | MdKind::AccumulationRegister
+        | MdKind::ChartOfCharacteristicTypes
+        | MdKind::FilterCriterion => false,
         MdKind::DocumentJournal => true,
         other => {
             return Err(unobserved(format!(
@@ -2381,11 +2397,13 @@ xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\">{inner}</userSettings><
         v.push_str(&base64_lines(&additional_data(&t, &l.used, Some(l.table))));
         v.push_str("</AdditionalData><ChangesVersion>56</ChangesVersion>");
     } else {
-        v.push_str(if l.group_field.is_some() {
-            "<ChangesVersion>46</ChangesVersion>"
-        } else {
-            "<ChangesVersion>50</ChangesVersion>"
-        });
+        let version = match t.object.kind {
+            MdKind::FilterCriterion => 42,
+            MdKind::ChartOfCharacteristicTypes => 46,
+            _ if l.group_field.is_some() => 46,
+            _ => 50,
+        };
+        v.push_str(&format!("<ChangesVersion>{version}</ChangesVersion>"));
     }
     v.push_str("</DynamicList>");
     Ok(v)
@@ -2610,6 +2628,9 @@ pub(crate) struct ManualList<'a> {
     pub(crate) table: MainTable<'a>,
     pub(crate) owner: Option<String>,
     pub(crate) query_numbers: bool,
+    pub(crate) old_compat: bool,
+    pub(crate) has_order: bool,
+    pub(crate) main: bool,
     pub(crate) stored: Option<Vec<(String, u32)>>,
     pub(crate) alias: Option<String>,
     pub(crate) query: String,
@@ -2910,6 +2931,67 @@ pub(crate) fn same_named_attribute(query: &str, name: &str, column: &str) -> Opt
     let alias = catalog_table(&tokens, name)?;
     let field = field_of_column(selection(&tokens), alias.as_deref(), column)?;
     same_word(&field, column).then_some(field)
+}
+
+pub(crate) fn column_source(query: &str, column: &str) -> Option<(String, String)> {
+    let tokens = words(query);
+    let select = selection(&tokens);
+    let (alias, field) = select_items(select).into_iter().find_map(|item| {
+        let (a, rest) = match item {
+            [a, dot, rest @ ..] if dot == "." && is_ident(a) => (a.as_str(), rest),
+            _ => return None,
+        };
+        let (f, col) = match rest {
+            [f] if is_ident(f) => (f.as_str(), f.as_str()),
+            [f, kw, c] if is_ident(f) && same_word(kw, "КАК") && is_ident(c) => {
+                (f.as_str(), c.as_str())
+            }
+            [f, c] if is_ident(f) && is_ident(c) && !same_word(c, "КАК") => {
+                (f.as_str(), c.as_str())
+            }
+            _ => return None,
+        };
+        same_word(col, column).then(|| (a.to_string(), f.to_string()))
+    })?;
+    let from = tokens.iter().position(|t| same_word(t, "ИЗ"))?;
+    let tail = &tokens[from + 1..];
+    let mut i = 0usize;
+    while i + 2 < tail.len() {
+        if is_ident(&tail[i]) && tail[i + 1] == "." && is_ident(&tail[i + 2]) {
+            let table = format!("{}.{}", tail[i], tail[i + 2]);
+            let mut j = i + 3;
+            if tail.get(j).is_some_and(|t| t == ".") && tail.get(j + 1).is_some_and(|t| is_ident(t))
+            {
+                j += 2;
+            }
+            if tail.get(j).is_some_and(|t| t == "(") {
+                let mut depth = 0usize;
+                while j < tail.len() {
+                    match tail[j].as_str() {
+                        "(" => depth += 1,
+                        ")" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                j += 1;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+            if tail.get(j).is_some_and(|t| same_word(t, "КАК"))
+                && tail.get(j + 1).is_some_and(|t| same_word(t, &alias))
+            {
+                return Some((table, field));
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn field_of_column(tokens: &[String], alias: Option<&str>, column: &str) -> Option<String> {
@@ -3634,6 +3716,9 @@ pub(crate) fn manual_list<'a>(
         restricted_computed: None,
         owner,
         query_numbers: implicit_service && query_numbering(cfg),
+        old_compat: query_numbering(cfg),
+        has_order: !attr.order_items.is_empty(),
+        main: attr.main,
         stored: None,
     };
     if let Some(list) = list {

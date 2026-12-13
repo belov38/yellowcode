@@ -8,6 +8,7 @@ pub mod answer;
 pub mod auth;
 pub mod body;
 pub mod choice;
+pub mod client_notify;
 pub mod cred;
 pub mod dcs;
 pub mod dlist;

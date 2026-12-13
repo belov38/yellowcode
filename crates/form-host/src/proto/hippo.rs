@@ -2332,9 +2332,14 @@ enableCreateButton=\"false\" choiceHistory=\"false\" buttonsCount=\"1\""
                     "dropListBtn=\"true\" choiceBtnRepresentation=\"ShowInDropList\" quickChoice=\"true\" choice=\"Items\" \
 enableCreateButton=\"false\" choiceHistory=\"true\" buttonsCount=\"1\""
                 }
-                FieldType::ValueList => {
+                FieldType::ValueList if n.attribute("org") == Some("AddedFromContext") => {
                     "choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"auto\" \
 finalQuickChoice=\"false\" choice=\"Items\" buttonsCount=\"1\" mobileTextEdit=\"false\""
+                }
+                FieldType::ValueList => {
+                    "choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" clearBtn=\"true\" \
+quickChoice=\"auto\" finalQuickChoice=\"false\" choice=\"Items\" enableCreateButton=\"false\" \
+buttonsCount=\"2\" mobileTextEdit=\"false\""
                 }
                 FieldType::Characteristic => {
                     "choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"auto\" \
@@ -3806,8 +3811,21 @@ fn command_bar_group(
                     && n.attribute("kind") == Some("SpreadsheetDocumentField")
             })
         });
+    let mut bar_variants: Vec<&str> = Vec::new();
+    if place == Place::Bar {
+        bar_variants = form.bar_variants().to_vec();
+        if root.is_some_and(|r| {
+            r.descendants().any(|t| {
+                t.has_tag_name((NS_LF, "table"))
+                    && t.attribute("commandBarLocation") == Some("None")
+                    && search_nowhere(t)
+            })
+        }) {
+            bar_variants.insert(0, "nowhere");
+        }
+    }
     let variants: &[&str] = if place == Place::Bar {
-        form.bar_variants()
+        &bar_variants
     } else if sheet_source {
         &["moxel"]
     } else {
@@ -4896,9 +4914,12 @@ fn table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(), String> 
     if choice {
         attrs.push_str(" choiceMode=\"true\"");
     }
-    let columns = lf_all(t, "field")
+    let columns = t
+        .children()
         .filter(|c| {
-            c.attribute("userVisible") != Some("false")
+            (c.has_tag_name((NS_LF, "field"))
+                || (c.has_tag_name((NS_LF, "group")) && c.attribute("kind") == Some("ColumnGroup")))
+                && c.attribute("userVisible") != Some("false")
                 && !form
                     .hidden
                     .contains(c.attribute("name").unwrap_or_default())
@@ -5363,13 +5384,15 @@ fn value_column(o: &mut Out, c: Node, t: Node, table: &str) -> Result<(), String
     let name = c.attribute("name").unwrap_or_default();
     let prop = lf(c, "propName").and_then(|p| p.text()).unwrap_or_default();
     let presentation = prop.ends_with(".PRESENTATION");
-    let platform_values = o.platform
-        && lf(c, "tdp")
-            .and_then(|d| lf_v8_type(d))
-            .is_some_and(|t| t.starts_with("v8:"));
     let check = prop.ends_with(".CHECK");
-    if (!prop.ends_with(".VALUE") && !presentation && !check)
-        || (!presentation && !check && lf(c, "tdp").is_some() && !platform_values)
+    let picture = prop.ends_with(".PICTURE");
+    let value = prop.ends_with(".VALUE");
+    let tdp = lf(c, "tdp");
+    let single_type = tdp.and_then(lf_v8_type);
+    let platform_values = o.platform && single_type.is_some_and(|t| t.starts_with("v8:"));
+    let typed_string = value && single_type == Some("xs:string");
+    if (!value && !presentation && !check && !picture)
+        || (value && tdp.is_some() && !platform_values && !typed_string)
     {
         return Err(format!("the layout of the column {name} of a value list"));
     }
@@ -5384,6 +5407,8 @@ fn value_column(o: &mut Out, c: Node, t: Node, table: &str) -> Result<(), String
             "Представление"
         } else if check {
             "Пометка"
+        } else if picture {
+            "Картинка"
         } else {
             "Значение"
         });
@@ -5394,16 +5419,21 @@ fn value_column(o: &mut Out, c: Node, t: Node, table: &str) -> Result<(), String
             "the layout of the column {name} of a value list with its header"
         ));
     };
-    let ro = if t.attribute("readOnly") == Some("true") {
-        " groupReadOnly=\"true\""
-    } else {
-        ""
-    };
+    let mut ro = String::new();
+    if c.attribute("readOnly") == Some("true") {
+        ro.push_str(" readOnly=\"true\"");
+    }
+    if t.attribute("readOnly") == Some("true") {
+        ro.push_str(" groupReadOnly=\"true\"");
+    }
     let cm =
         context_menu_name(c).ok_or_else(|| format!("the context menu of the column {name}"))?;
     let label = c.attribute("kind") == Some("LabelField");
+    let pic_field = c.attribute("kind") == Some("PictureField") || picture;
     let look = if check {
         "mode=\"Check\""
+    } else if pic_field {
+        "mode=\"Picture\""
     } else if label {
         if c.attribute("columnEditMode").is_some() {
             "mode=\"Text\" editMode=\"Auto\""
@@ -5412,28 +5442,45 @@ fn value_column(o: &mut Out, c: Node, t: Node, table: &str) -> Result<(), String
         }
     } else if platform_values {
         "editMode=\"Auto\" choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"true\" choice=\"Items\""
-    } else if presentation {
+    } else if presentation || typed_string {
         "choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"true\" choice=\"Items\""
     } else {
         "choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"auto\" finalQuickChoice=\"false\" \
 finalInputByStringChoiceDataGetMode=\"false\" choice=\"Items\" searchOnInput=\"Check\""
     };
-    let footer = match c
-        .attribute("footerHAlign")
-        .filter(|_| o.platform || o.storage)
-    {
-        Some(h) => format!(" footerHAlign=\"{}\"", esc(h)),
-        None => String::new(),
+    let footer = match c.attribute("footerHAlign") {
+        Some(h) if o.platform || o.storage || typed_string || check => {
+            format!(" footerHAlign=\"{}\"", esc(h))
+        }
+        _ => String::new(),
     };
-    let (first, footer) = if check || label {
+    let (first, footer) = if check || label || pic_field {
         (String::new(), footer)
     } else {
         (footer, String::new())
     };
     let size = if check {
-        ""
+        String::new()
+    } else if pic_field {
+        " width=\"2\"".to_string()
+    } else if typed_string {
+        let len = tdp
+            .and_then(|d| {
+                d.descendants()
+                    .find(|n| n.tag_name().name() == "Length")
+                    .and_then(|n| n.text())
+                    .and_then(|s| s.parse::<u32>().ok())
+            })
+            .unwrap_or(0);
+        if len == 0 {
+            " stretch=\"Hor\" width=\"15\"".to_string()
+        } else if len <= 10 {
+            format!(" width=\"{len}\"")
+        } else {
+            format!(" stretch=\"Hor\" width=\"{}\"", len.min(15))
+        }
     } else {
-        " stretch=\"Hor\" width=\"15\""
+        " stretch=\"Hor\" width=\"15\"".to_string()
     };
     o.item(
         name,
@@ -5976,7 +6023,9 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
             c.attribute("kind").unwrap_or_default()
         ));
     }
-    let own_width = lf(c, "textData").and_then(|d| d.attribute("width"));
+    let own_width = lf(c, "textData")
+        .or_else(|| lf(c, "inputData"))
+        .and_then(|d| d.attribute("width"));
     let primitive_types: Vec<&str> = lf(c, "tdp")
         .into_iter()
         .flat_map(|t| t.children())
@@ -6070,7 +6119,19 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
             .to_string();
         format!(" {attrs}")
     } else if input {
-        " choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"true\"".to_string()
+        let wrap = if !o.storage
+            && lf(c, "inputData").is_some_and(|d| d.attribute("wrap") == Some("false"))
+        {
+            " wrap=\"false\""
+        } else {
+            ""
+        };
+        let auto = if data_attribute(form, o.desc, c).is_some_and(checks_filling) {
+            " autoChoice=\"true\" autoMark=\"true\""
+        } else {
+            ""
+        };
+        format!("{wrap} choiceBtnRepresentation=\"ShowInInputField\"{auto} quickChoice=\"true\"")
     } else if t == FieldType::Boolean {
         " mode=\"Check\"".to_string()
     } else if data_attribute(form, o.desc, c)
@@ -6101,7 +6162,10 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
     };
     let cm =
         context_menu_name(c).ok_or_else(|| format!("the context menu of the column {name}"))?;
-    let tooltip = data_tooltip(form, o.desc, c)
+    let tooltip = lf(c, "tooltip")
+        .and_then(|t| t.text())
+        .map(str::to_string)
+        .or_else(|| data_tooltip(form, o.desc, c))
         .map(|t| format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(&t)))
         .unwrap_or_default();
     let headless = c
@@ -6241,9 +6305,28 @@ fn data_object<'c>(
             let (k, n) = t.split_once('.')?;
             Some(format!("{}.{n}", k.strip_suffix("Object")?))
         });
+    let mut field = field.to_string();
     let main = match object_type {
         Some(m) => m,
-        None => idx.list_main_table(attr)?,
+        None => match idx.list_main_table(attr) {
+            Some(m) => m,
+            None => {
+                let la = super::dlist::list_attr(idx.doc.input_text(), attr);
+                if !la.manual_query {
+                    return None;
+                }
+                let column = match field.as_str() {
+                    "CODE" => "Код",
+                    "DESCRIPTION" => "Наименование",
+                    "REF" => "Ссылка",
+                    f => f,
+                }
+                .to_string();
+                let (table, f) = super::dlist::column_source(la.query_text.as_deref()?, &column)?;
+                field = f;
+                table
+            }
+        },
     };
     let (kind, name) = main.split_once('.')?;
     let cfg: &'c Configuration = form.cfg;
@@ -6268,7 +6351,7 @@ fn data_object<'c>(
                     )
             )
     })?;
-    Some((o, field.to_string()))
+    Some((o, field))
 }
 
 fn formatted_string(n: Node) -> bool {
@@ -6370,6 +6453,31 @@ fn constant_of<'c>(
 fn data_tooltip(form: &Form, desc: Option<&DescIndex<'_>>, c: Node) -> Option<String> {
     if let Some(a) = data_attribute(form, desc, c) {
         return ru(a.prop("ToolTip")).map(str::to_string);
+    }
+    if let Some((o, field)) = data_object(form, desc, c).filter(|(o, _)| o.kind == MdKind::Catalog)
+    {
+        let en = match field.as_str() {
+            f if crate::names::same(f, "Код") || f == "CODE" => Some("Code"),
+            f if crate::names::same(f, "Наименование") || f == "DESCRIPTION" => {
+                Some("Description")
+            }
+            _ => None,
+        };
+        if let Some(en) = en {
+            return match o.prop("StandardAttributes") {
+                Some(Value::StandardAttributes(l)) => l
+                    .iter()
+                    .find(|a| a.name == en)
+                    .and_then(|a| {
+                        ru(a.props
+                            .iter()
+                            .find(|p| p.name == "ToolTip")
+                            .map(|p| &p.value))
+                    })
+                    .map(str::to_string),
+                _ => None,
+            };
+        }
     }
     let (o, field) = data_object(form, desc, c)?;
     if o.kind != MdKind::DocumentJournal {

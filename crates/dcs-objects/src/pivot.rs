@@ -5,8 +5,8 @@ use crate::compose::{
 use crate::field::{Kind, path_of};
 use crate::table::{
     Axis, Key, KeyIndex, Look, add, columns_id, format_of, fraction_digits, group_path,
-    number_text, read_sel, result_column_indices, sorted, title_of, used_items, width_format,
-    width_of,
+    merge_sort_indices, number_text, read_sel, result_column_indices, sorted, title_of, used_items,
+    width_format, width_of,
 };
 use bsl_vm::{CallResult, Execution, Value};
 use sheet_doc::model::{Cell, ColumnSet, Format, Merge, Row, Sheet};
@@ -20,16 +20,25 @@ pub(crate) enum Agg {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct PivotRes {
+    pub index: usize,
+    pub title: String,
+    pub agg: Agg,
+    pub balance_group: String,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct Level {
     pub axis: Axis,
     pub not_empty: bool,
+    pub order_by_periods: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct PivotPlan {
     pub rows: Vec<Level>,
     pub col: Axis,
-    pub res: Vec<(usize, String, Agg)>,
+    pub res: Vec<PivotRes>,
     pub dims: Vec<String>,
     pub periods: Vec<String>,
 }
@@ -120,11 +129,23 @@ fn level(
         }
         not_empty = true;
     }
+    let mut order_by_periods = Vec::new();
+    let mut saw_self = false;
     for o in order_items_of(ex, g, "Порядок")? {
         match o {
             OrderItem::Auto => {}
-            OrderItem::Field(p, false)
-                if fold(&p) == fold(&path) || periods.iter().any(|x| fold(x) == fold(&p)) => {}
+            OrderItem::Field(p, false) if fold(&p) == fold(&path) => {
+                saw_self = true;
+            }
+            OrderItem::Field(p, false) => {
+                if let Some(pi) = periods.iter().position(|x| fold(x) == fold(&p)) {
+                    if !saw_self && !order_by_periods.contains(&pi) {
+                        order_by_periods.push(pi);
+                    }
+                } else {
+                    return Err(no(&format!("порядок группировки таблицы по полю {p}")));
+                }
+            }
             OrderItem::Field(p, _) => {
                 return Err(no(&format!("порядок группировки таблицы по полю {p}")));
             }
@@ -140,6 +161,7 @@ fn level(
                 desc: false,
             },
             not_empty,
+            order_by_periods,
         },
         totals,
     ))
@@ -248,12 +270,26 @@ pub(crate) fn plan(
         } else {
             Agg::Sum
         };
-        res.push((i, field_title(f), agg));
+        let balance_group = f
+            .role
+            .split(';')
+            .find_map(|r| {
+                r.strip_prefix("balance:")?
+                    .split_once(':')
+                    .map(|(_, g)| g.to_string())
+            })
+            .unwrap_or_default();
+        res.push(PivotRes {
+            index: i,
+            title: field_title(f),
+            agg,
+            balance_group,
+        });
     }
     if res.is_empty() {
         return Err(no("таблица без ресурсов"));
     }
-    if res.iter().any(|(_, _, a)| *a != Agg::Sum) && periods.is_empty() {
+    if res.iter().any(|r| r.agg != Agg::Sum) && periods.is_empty() {
         return Err(no("остатки без поля периода"));
     }
     Ok(PivotPlan {
@@ -282,10 +318,10 @@ pub(crate) struct Computed {
 pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallResult<Computed> {
     let result = crate::process::execute(ex, plan)?;
     let mut scales = Vec::new();
-    for (i, _, _) in &t.res {
+    for r in &t.res {
         let path = plan
             .resources
-            .get(*i)
+            .get(r.index)
             .map(|r| r.path.clone())
             .unwrap_or_default();
         scales.push(fraction_digits(ex, &result, &path)?);
@@ -311,10 +347,10 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallRes
     let res_cols: Vec<(String, Option<Value>)> = t
         .res
         .iter()
-        .map(|(i, _, _)| {
+        .map(|r| {
             let path = plan
                 .resources
-                .get(*i)
+                .get(r.index)
                 .map(|r| r.path.clone())
                 .unwrap_or_default();
             let idx = col_idx.get(&fold(&path)).cloned();
@@ -450,12 +486,191 @@ fn value(
     Ok(out)
 }
 
+fn non_zero(v: Option<&Value>) -> Option<Value> {
+    let v = v?;
+    match v {
+        Value::Null | Value::Undefined => None,
+        Value::Number(n) if n.is_zero() => None,
+        _ => Some(v.clone()),
+    }
+}
+
+struct BalanceGroups {
+    open_res: Vec<Option<usize>>,
+    close_res: Vec<Option<usize>>,
+    res_group: Vec<Option<usize>>,
+}
+
+impl BalanceGroups {
+    fn from_plan(t: &PivotPlan) -> Self {
+        let mut names: Vec<String> = Vec::new();
+        let mut open_res = Vec::new();
+        let mut close_res = Vec::new();
+        let mut res_group = Vec::with_capacity(t.res.len());
+        for (i, r) in t.res.iter().enumerate() {
+            if !matches!(r.agg, Agg::Opening | Agg::Closing) {
+                res_group.push(None);
+                continue;
+            }
+            let key = if r.balance_group.is_empty() {
+                String::new()
+            } else {
+                fold(&r.balance_group)
+            };
+            let gi = match names.iter().position(|n| *n == key) {
+                Some(gi) => gi,
+                None => {
+                    names.push(key);
+                    open_res.push(None);
+                    close_res.push(None);
+                    names.len() - 1
+                }
+            };
+            if r.agg == Agg::Opening
+                && let Some(slot) = open_res.get_mut(gi)
+            {
+                *slot = Some(i);
+            }
+            if r.agg == Agg::Closing
+                && let Some(slot) = close_res.get_mut(gi)
+            {
+                *slot = Some(i);
+            }
+            res_group.push(Some(gi));
+        }
+        Self {
+            open_res,
+            close_res,
+            res_group,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.open_res.len()
+    }
+}
+
+struct DimSlot {
+    col: usize,
+    dims: Vec<Value>,
+    running: Vec<Option<Value>>,
+}
+
+fn init_dim_slots(
+    ex: &mut Execution,
+    c: &Computed,
+    set: &[usize],
+    ncol_axis: usize,
+    bg: &BalanceGroups,
+) -> CallResult<Vec<DimSlot>> {
+    let mut slots: Vec<(usize, Vec<Value>, usize)> = Vec::new();
+    for &i in set {
+        let Some(rec) = c.recs.get(i) else { continue };
+        let Some(&col) = rec.keys.get(ncol_axis) else {
+            continue;
+        };
+        let found = slots.iter().position(|(sc, sd, _)| {
+            *sc == col
+                && sd.len() == rec.dims.len()
+                && sd
+                    .iter()
+                    .zip(&rec.dims)
+                    .all(|(x, y)| bsl_vm::ops::equal(x, y))
+        });
+        match found {
+            None => slots.push((col, rec.dims.clone(), i)),
+            Some(at) => {
+                if let Some((_, _, first)) = slots.get_mut(at)
+                    && let Some(q) = c.recs.get(*first)
+                    && earlier(ex, rec, q)?
+                {
+                    *first = i;
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(slots.len());
+    for (col, dims, first) in slots {
+        let mut running = vec![None; bg.count()];
+        if let Some(rec) = c.recs.get(first) {
+            for (gi, oi) in bg.open_res.iter().enumerate() {
+                if let Some(oi) = oi
+                    && let Some(slot) = running.get_mut(gi)
+                {
+                    *slot = non_zero(rec.vals.get(*oi));
+                }
+            }
+        }
+        out.push(DimSlot { col, dims, running });
+    }
+    Ok(out)
+}
+
+fn sort_inner_groups(
+    ex: &mut Execution,
+    c: &Computed,
+    inner: &Level,
+    groups: &mut Vec<(usize, Vec<usize>, usize)>,
+) -> CallResult<()> {
+    if groups.len() <= 1 {
+        return Ok(());
+    }
+    let perm = if !inner.order_by_periods.is_empty() {
+        merge_sort_indices(groups.len(), |a, b| {
+            let (Some(ga), Some(gb)) = (groups.get(a), groups.get(b)) else {
+                return Ok(false);
+            };
+            let ra = ga.1.first().and_then(|&i| c.recs.get(i));
+            let rb = gb.1.first().and_then(|&i| c.recs.get(i));
+            if let (Some(ra), Some(rb)) = (ra, rb) {
+                for &pi in &inner.order_by_periods {
+                    let (Some(xa), Some(xb)) = (ra.periods.get(pi), rb.periods.get(pi)) else {
+                        continue;
+                    };
+                    if !matches!((xa, xb), (Value::Date(_), Value::Date(_)))
+                        || bsl_vm::ops::equal(xa, xb)
+                    {
+                        continue;
+                    }
+                    return Ok(bsl_vm::ops::compare(ex, bsl_vm::CmpOp::Lt, xa, xb)?);
+                }
+            }
+            Ok(ga.2 < gb.2)
+        })?
+    } else {
+        let axis_order = c.order.get(1).map(Vec::as_slice).unwrap_or(&[]);
+        let mut pos = vec![usize::MAX; c.keys.get(1).map_or(0, Vec::len)];
+        for (rank, &k) in axis_order.iter().enumerate() {
+            if let Some(slot) = pos.get_mut(k) {
+                *slot = rank;
+            }
+        }
+        let mut idx: Vec<usize> = (0..groups.len()).collect();
+        idx.sort_by_key(|&i| {
+            groups
+                .get(i)
+                .and_then(|g| pos.get(g.0).copied())
+                .unwrap_or(usize::MAX)
+        });
+        idx
+    };
+    let mut old = Vec::new();
+    std::mem::swap(groups, &mut old);
+    let mut slots: Vec<Option<(usize, Vec<usize>, usize)>> = old.into_iter().map(Some).collect();
+    for i in perm {
+        if let Some(item) = slots.get_mut(i).and_then(Option::take) {
+            groups.push(item);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write(
     ex: &mut Execution,
     doc: &Value,
     t: &PivotPlan,
     c: &Computed,
-    param: &str,
+    param: Option<&str>,
     details: Option<&crate::details::DetailsData>,
 ) -> CallResult<()> {
     let id = || -> Option<u32> { details.map(crate::details::DetailsData::new_number) };
@@ -473,7 +688,12 @@ pub(crate) fn write(
     });
     let group = format_of(&Look {
         placement: Some("Wrap"),
-        indent: true,
+        indent: Some(0),
+        ..Look::default()
+    });
+    let inner_group = format_of(&Look {
+        placement: Some("Wrap"),
+        indent: Some(2),
         ..Look::default()
     });
     let empty: Vec<Rc<Format>> = c
@@ -494,6 +714,29 @@ pub(crate) fn write(
         .map(|s| {
             format_of(&Look {
                 small: true,
+                right: true,
+                placement: Some("Block"),
+                format: number(*s),
+                ..Look::default()
+            })
+        })
+        .collect();
+    let inner_empty: Vec<Rc<Format>> = c
+        .scales
+        .iter()
+        .map(|s| {
+            format_of(&Look {
+                placement: Some("Block"),
+                format: number(*s),
+                ..Look::default()
+            })
+        })
+        .collect();
+    let inner_filled: Vec<Rc<Format>> = c
+        .scales
+        .iter()
+        .map(|s| {
+            format_of(&Look {
                 right: true,
                 placement: Some("Block"),
                 format: number(*s),
@@ -523,8 +766,13 @@ pub(crate) fn write(
         default_format: Some(width_format(72)),
         ..Sheet::default()
     };
-    crate::output::params_block(ex, &mut sheet, param)?;
-    let table_id = columns_id(ex)?;
+    let (top, table_id) = match param {
+        Some(text) => {
+            crate::output::params_block(ex, &mut sheet, text)?;
+            (3u32, Some(columns_id(ex)?))
+        }
+        None => (0u32, None),
+    };
     let width = 1 + ncols * nres;
     let mut texts: Vec<Vec<(String, bool, bool)>> = vec![Vec::new(); width];
     let put = |row: &mut Row,
@@ -548,7 +796,7 @@ pub(crate) fn write(
         );
     };
     let new_row = || Row {
-        columns_id: Some(table_id.clone()),
+        columns_id: table_id.clone(),
         ..Row::default()
     };
     let _table = id();
@@ -557,7 +805,6 @@ pub(crate) fn write(
         let _group = id();
         header_ids.push(id());
     }
-    let top = 3u32;
     let mut h1 = new_row();
     let mut h2 = new_row();
     let outer_title = t
@@ -595,8 +842,16 @@ pub(crate) fn write(
                 height: 0,
             });
         }
-        for (r, (_, title, _)) in t.res.iter().enumerate() {
-            put(&mut h2, &mut texts, first + r, title, &header, None, true);
+        for (r, res) in t.res.iter().enumerate() {
+            put(
+                &mut h2,
+                &mut texts,
+                first + r,
+                &res.title,
+                &header,
+                None,
+                true,
+            );
         }
     }
     if inner_title.is_none() {
@@ -610,6 +865,10 @@ pub(crate) fn write(
     sheet.rows.insert(top, h1);
     sheet.rows.insert(top + 1, h2);
     let mut r = top + 2;
+    let mut vgs: Vec<String> = Vec::new();
+    if param.is_some() {
+        vgs.push("<vg><b>1</b><g>Begin</g></vg>".to_string());
+    }
     let mut came_all: Vec<usize> = Vec::new();
     let cells = |ex: &mut Execution,
                  row: &mut Row,
@@ -657,7 +916,7 @@ pub(crate) fn write(
                 .copied()
                 .filter(|&i| c.recs.get(i).and_then(|r| r.keys.get(ncol_axis)) == Some(k))
                 .collect();
-            for (n, (_, _, agg)) in t.res.iter().enumerate() {
+            for (n, res) in t.res.iter().enumerate() {
                 let col = 1 + j * nres + n;
                 let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
                 if in_col.is_empty() {
@@ -666,7 +925,7 @@ pub(crate) fn write(
                     }
                     continue;
                 }
-                let v = value(ex, c, *agg, n, &in_col)?;
+                let v = value(ex, c, res.agg, n, &in_col)?;
                 let scale = c.scales.get(n).copied().unwrap_or(0);
                 let text = match &v {
                     Some(v) => number_text(ex, v, number(scale).as_deref())?,
@@ -684,29 +943,26 @@ pub(crate) fn write(
         }
         Ok(came)
     };
-    let all: Vec<usize> = (0..c.recs.len()).collect();
+    let n_outer = c.keys.first().map_or(0, Vec::len);
+    let mut by_outer: Vec<Vec<usize>> = vec![Vec::new(); n_outer];
+    for (i, rec) in c.recs.iter().enumerate() {
+        if let Some(&ok) = rec.keys.first()
+            && let Some(bucket) = by_outer.get_mut(ok)
+        {
+            bucket.push(i);
+        }
+    }
+    let has_inner = t.rows.len() > 1;
+    let bg = BalanceGroups::from_plan(t);
+    let is_period_inner = t.rows.get(1).is_some_and(|inner| {
+        bg.count() > 0 && t.periods.iter().any(|p| fold(p) == fold(&inner.axis.path))
+    });
+    if has_inner {
+        let _outer_grouping = id();
+    }
     for &k in &outer_order {
-        let set: Vec<usize> = all
-            .iter()
-            .copied()
-            .filter(|&i| c.recs.get(i).and_then(|r| r.keys.first()) == Some(&k))
-            .collect();
-        if let Some(inner) = t.rows.get(1) {
-            let shown = set.iter().any(|&i| {
-                c.recs.get(i).and_then(|r| r.keys.get(1)).is_some_and(|ik| {
-                    c.keys.get(1).and_then(|l| l.get(*ik)).is_some_and(|key| {
-                        !inner.not_empty || !matches!(key.value, Value::Null | Value::Undefined)
-                    })
-                })
-            });
-            if shown {
-                return Err(no("вывод строк вложенной группировки таблицы"));
-            }
-        }
+        let set = by_outer.get(k).map(Vec::as_slice).unwrap_or(&[]);
         let _group = id();
-        if t.rows.len() > 1 {
-            let _inner = id();
-        }
         let name = c
             .keys
             .first()
@@ -715,22 +971,256 @@ pub(crate) fn write(
             .unwrap_or_default();
         let mut row = new_row();
         put(&mut row, &mut texts, 0, &name, &group, id(), false);
-        for k in cells(ex, &mut row, &mut texts, &set, None)? {
-            if !came_all.contains(&k) {
-                came_all.push(k);
+        let outer_came = cells(ex, &mut row, &mut texts, set, None)?;
+        for ck in &outer_came {
+            if !came_all.contains(ck) {
+                came_all.push(*ck);
             }
         }
         sheet.rows.insert(r, row);
         r += 1;
+        if let Some(inner) = t.rows.get(1) {
+            let _inner_grouping = id();
+            let mut inner_groups: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+            let mut inner_pos: Vec<Option<usize>> = vec![None; c.keys.get(1).map_or(0, Vec::len)];
+            for (pos_in_set, &i) in set.iter().enumerate() {
+                let Some(&ik) = c.recs.get(i).and_then(|rec| rec.keys.get(1)) else {
+                    continue;
+                };
+                let keep = c.keys.get(1).and_then(|l| l.get(ik)).is_some_and(|key| {
+                    !inner.not_empty || !matches!(key.value, Value::Null | Value::Undefined)
+                });
+                if !keep {
+                    continue;
+                }
+                match inner_pos.get(ik).copied().flatten() {
+                    Some(gi) => {
+                        if let Some(g) = inner_groups.get_mut(gi) {
+                            g.1.push(i);
+                        }
+                    }
+                    None => {
+                        let gi = inner_groups.len();
+                        if let Some(slot) = inner_pos.get_mut(ik) {
+                            *slot = Some(gi);
+                        }
+                        inner_groups.push((ik, vec![i], pos_in_set));
+                    }
+                }
+            }
+            if !inner_groups.is_empty() {
+                sort_inner_groups(ex, c, inner, &mut inner_groups)?;
+                let mut dim_slots = if is_period_inner {
+                    init_dim_slots(ex, c, set, ncol_axis, &bg)?
+                } else {
+                    Vec::new()
+                };
+                let vg_begin = r;
+                for (ik, inner_set, _) in inner_groups {
+                    let _inner_item = id();
+                    let iname = c
+                        .keys
+                        .get(1)
+                        .and_then(|l| l.get(ik))
+                        .map(|key| key.text.clone())
+                        .unwrap_or_default();
+                    let mut irow = new_row();
+                    put(&mut irow, &mut texts, 0, &iname, &inner_group, id(), false);
+                    let mut came: Vec<usize> = Vec::new();
+                    for &i in &inner_set {
+                        if let Some(ck) = c.recs.get(i).and_then(|rec| rec.keys.get(ncol_axis))
+                            && !came.contains(ck)
+                        {
+                            came.push(*ck);
+                        }
+                    }
+                    let mut carried: Vec<(usize, Vec<Option<Value>>)> = Vec::new();
+                    if is_period_inner {
+                        for &ck in &outer_came {
+                            if came.contains(&ck) {
+                                continue;
+                            }
+                            let mut sums: Vec<Option<Value>> = vec![None; bg.count()];
+                            for slot in &dim_slots {
+                                if slot.col != ck {
+                                    continue;
+                                }
+                                for (gi, rv) in slot.running.iter().enumerate() {
+                                    if let Some(v) = rv
+                                        && let Some(acc) = sums.get_mut(gi)
+                                    {
+                                        add(ex, acc, v)?;
+                                    }
+                                }
+                            }
+                            for acc in &mut sums {
+                                *acc = non_zero(acc.as_ref());
+                            }
+                            if sums.iter().any(Option::is_some) {
+                                came.push(ck);
+                                carried.push((ck, sums));
+                            }
+                        }
+                    }
+                    let mut ids: Vec<Vec<Option<u32>>> = vec![vec![None; nres]; ncols];
+                    for ck in &came {
+                        if let Some(j) = col_order.iter().position(|x| x == ck)
+                            && let Some(slot) = ids.get_mut(j)
+                        {
+                            for s in slot.iter_mut() {
+                                *s = id();
+                            }
+                        }
+                    }
+                    for (j, slot) in ids.iter_mut().enumerate() {
+                        let has = col_order.get(j).is_some_and(|ck| came.contains(ck));
+                        if !has {
+                            for s in slot.iter_mut() {
+                                *s = id();
+                            }
+                        }
+                    }
+                    for (j, &ck) in col_order.iter().enumerate() {
+                        let in_col: Vec<usize> = inner_set
+                            .iter()
+                            .copied()
+                            .filter(|&i| {
+                                c.recs.get(i).and_then(|rec| rec.keys.get(ncol_axis)) == Some(&ck)
+                            })
+                            .collect();
+                        if !in_col.is_empty() {
+                            let mut moved: Vec<(usize, usize)> = Vec::new();
+                            if is_period_inner {
+                                for &i in &in_col {
+                                    let Some(rec) = c.recs.get(i) else { continue };
+                                    let Some(si) = dim_slots.iter().position(|sl| {
+                                        sl.col == ck
+                                            && sl.dims.len() == rec.dims.len()
+                                            && sl
+                                                .dims
+                                                .iter()
+                                                .zip(&rec.dims)
+                                                .all(|(x, y)| bsl_vm::ops::equal(x, y))
+                                    }) else {
+                                        continue;
+                                    };
+                                    match moved.iter().position(|(s, _)| *s == si) {
+                                        None => moved.push((si, i)),
+                                        Some(at) => {
+                                            if let Some((_, last)) = moved.get_mut(at)
+                                                && let Some(q) = c.recs.get(*last)
+                                                && !earlier(ex, rec, q)?
+                                            {
+                                                *last = i;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for (n, res) in t.res.iter().enumerate() {
+                                let col = 1 + j * nres + n;
+                                let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
+                                let mut v = value(ex, c, res.agg, n, &in_col)?;
+                                if is_period_inner
+                                    && matches!(res.agg, Agg::Opening | Agg::Closing)
+                                    && let Some(gi) = bg.res_group.get(n).copied().flatten()
+                                {
+                                    for (si, slot) in dim_slots.iter().enumerate() {
+                                        if slot.col == ck
+                                            && !moved.iter().any(|(ms, _)| *ms == si)
+                                            && let Some(rv) =
+                                                slot.running.get(gi).and_then(Option::as_ref)
+                                        {
+                                            add(ex, &mut v, rv)?;
+                                        }
+                                    }
+                                }
+                                let scale = c.scales.get(n).copied().unwrap_or(0);
+                                let text = match &v {
+                                    Some(v) => number_text(ex, v, number(scale).as_deref())?,
+                                    None => String::new(),
+                                };
+                                if let Some(f) = inner_filled.get(n) {
+                                    put(&mut irow, &mut texts, col, &text, f, cid, false);
+                                }
+                            }
+                            for (si, last_rec) in moved {
+                                if let Some(rec) = c.recs.get(last_rec)
+                                    && let Some(slot) = dim_slots.get_mut(si)
+                                {
+                                    for (gi, ci) in bg.close_res.iter().enumerate() {
+                                        if let Some(ci) = ci
+                                            && let Some(rslot) = slot.running.get_mut(gi)
+                                        {
+                                            *rslot = non_zero(rec.vals.get(*ci));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some((_, sums)) = carried.iter().find(|(c_ck, _)| *c_ck == ck)
+                        {
+                            for (n, res) in t.res.iter().enumerate() {
+                                let col = 1 + j * nres + n;
+                                let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
+                                let val = if matches!(res.agg, Agg::Opening | Agg::Closing) {
+                                    bg.res_group
+                                        .get(n)
+                                        .copied()
+                                        .flatten()
+                                        .and_then(|gi| sums.get(gi).and_then(Option::as_ref))
+                                } else {
+                                    None
+                                };
+                                match val {
+                                    Some(v) => {
+                                        let scale = c.scales.get(n).copied().unwrap_or(0);
+                                        let text = number_text(ex, v, number(scale).as_deref())?;
+                                        if let Some(f) = inner_filled.get(n) {
+                                            put(&mut irow, &mut texts, col, &text, f, cid, false);
+                                        }
+                                    }
+                                    None => {
+                                        if let Some(f) = inner_empty.get(n) {
+                                            put(&mut irow, &mut texts, col, "", f, cid, false);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for n in 0..nres {
+                                let col = 1 + j * nres + n;
+                                let cid = ids.get(j).and_then(|s| s.get(n)).copied().flatten();
+                                if let Some(f) = inner_empty.get(n) {
+                                    put(&mut irow, &mut texts, col, "", f, cid, false);
+                                }
+                            }
+                        }
+                    }
+                    sheet.rows.insert(r, irow);
+                    r += 1;
+                }
+                let vg_end = r - 1;
+                if vg_begin == vg_end {
+                    vgs.push(format!("<vg><b>{vg_begin}</b><g>Begin</g></vg>"));
+                } else {
+                    vgs.push(format!(
+                        "<vg><b>{vg_begin}</b><e>{vg_end}</e><g>Begin</g></vg>"
+                    ));
+                }
+            }
+        }
     }
+    let all: Vec<usize> = (0..c.recs.len()).collect();
     let mut row = new_row();
     put(&mut row, &mut texts, 0, "Итого", &total_label, None, false);
-    let _total = id();
+    if !has_inner {
+        let _total = id();
+    }
     cells(ex, &mut row, &mut texts, &all, Some(&came_all))?;
     sheet.rows.insert(r, row);
     sheet.height = r + 1;
     let mut set = ColumnSet {
-        id: Some(table_id),
+        id: table_id,
         size: u32::try_from(width).unwrap_or(u32::MAX),
         ..ColumnSet::default()
     };
@@ -741,20 +1231,26 @@ pub(crate) fn write(
         );
     }
     sheet.columns.push(set);
-    sheet
-        .other
-        .push(("vgLevels".to_string(), "<vgLevels>1</vgLevels>".to_string()));
-    sheet.other.push((
-        "vg".to_string(),
-        "<vg><b>1</b><g>Begin</g></vg>".to_string(),
-    ));
+    if !vgs.is_empty() {
+        sheet
+            .other
+            .push(("vgLevels".to_string(), "<vgLevels>1</vgLevels>".to_string()));
+        for vg in vgs {
+            sheet.other.push(("vg".to_string(), vg));
+        }
+    }
+    let fixed_col_row = if top > 0 {
+        format!("<fixedColumnRow>{top}</fixedColumnRow>")
+    } else {
+        String::new()
+    };
     sheet.other.push((
         "viewSettings".to_string(),
         format!(
             "<viewSettings><currentColumn>0</currentColumn><currentRow>0</currentRow><scale>100</scale>\
 <showGrid>true</showGrid><showHeaders>true</showHeaders><showNames>false</showNames><showGroups>true</showGroups>\
 <showGroupsText>true</showGroupsText><showPageBreaks>false</showPageBreaks><blackAndWhite>false</blackAndWhite>\
-<fixedColumn>1</fixedColumn><fixedColumnRow>{top}</fixedColumnRow><fixedRow>{}</fixedRow>\
+<fixedColumn>1</fixedColumn>{fixed_col_row}<fixedRow>{}</fixedRow>\
 <fixationPointColumn>0</fixationPointColumn>\
 <fixationPointRow>0</fixationPointRow><topFixationPointColumn>0</topFixationPointColumn>\
 <topFixationPointRow>0</topFixationPointRow><screenBeginPointColumn>0</screenBeginPointColumn>\

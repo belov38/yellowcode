@@ -1476,13 +1476,15 @@ fn list_tables_part(
         if folders {
             attrs.push(("alAddG", "true".to_string()));
         }
+        let deletable = o.kind != md_model::MdKind::Catalog
+            || super::elements::interactive_delete(ex, &o.name) != Some(false);
         for (k, c) in [
             ("alDel", "Delete"),
             ("alMDel", "SetDeletionMark"),
             ("alUDel", "SetDeletionMark"),
             ("alFind", "Find"),
         ] {
-            if has(c) {
+            if has(c) && (k != "alDel" || deletable) {
                 attrs.push((k, "true".to_string()));
             }
         }

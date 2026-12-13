@@ -412,6 +412,7 @@ fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType,
             BOOLEAN => "xs:boolean".to_string(),
             DATE => "xs:dateTime".to_string(),
             super::descr::STANDARD_PERIOD => "v8:StandardPeriod".to_string(),
+            super::descr::VALUE_LIST => "v8:ValueListType".to_string(),
             super::descr::PICTURE => {
                 let n = depth + 2;
                 leaf(
@@ -2000,9 +2001,86 @@ fn value_list_types(text: &str) -> std::collections::HashMap<String, String> {
                 .filter(|c| c.tag_name().name() == "Type")
                 .filter_map(|c| c.text())
                 .collect();
+            let name = a.attribute("name")?.to_string();
             match types.as_slice() {
                 [one] if one.starts_with("v8:") => {
-                    Some((a.attribute("name")?.to_string(), (*one).to_string()))
+                    let mut inner = String::new();
+                    leaf(&mut inner, "v8:Type", &[], one);
+                    Some((name, inner))
+                }
+                ["xs:string"] => {
+                    let qual = settings
+                        .children()
+                        .find(|c| c.tag_name().name() == "StringQualifiers");
+                    let len = qual
+                        .and_then(|q| q.children().find(|c| c.tag_name().name() == "Length"))
+                        .and_then(|n| n.text())
+                        .unwrap_or("0");
+                    let allowed = qual
+                        .and_then(|q| {
+                            q.children()
+                                .find(|c| c.tag_name().name() == "AllowedLength")
+                        })
+                        .and_then(|n| n.text())
+                        .unwrap_or("Variable");
+                    let mut inner = String::new();
+                    leaf(&mut inner, "v8:Type", &[], "xs:string");
+                    inner.push_str("<v8:StringQualifiers>");
+                    leaf(&mut inner, "v8:Length", &[], len);
+                    leaf(&mut inner, "v8:AllowedLength", &[], allowed);
+                    inner.push_str("</v8:StringQualifiers>");
+                    Some((name, inner))
+                }
+                ["xs:decimal"] => {
+                    let qual = settings
+                        .children()
+                        .find(|c| c.tag_name().name() == "NumberQualifiers");
+                    let digits = qual
+                        .and_then(|q| q.children().find(|c| c.tag_name().name() == "Digits"))
+                        .and_then(|n| n.text())
+                        .unwrap_or("10");
+                    let frac = qual
+                        .and_then(|q| {
+                            q.children()
+                                .find(|c| c.tag_name().name() == "FractionDigits")
+                        })
+                        .and_then(|n| n.text())
+                        .unwrap_or("0");
+                    let sign = qual
+                        .and_then(|q| q.children().find(|c| c.tag_name().name() == "AllowedSign"))
+                        .and_then(|n| n.text())
+                        .unwrap_or("Any");
+                    let mut inner = String::new();
+                    leaf(&mut inner, "v8:Type", &[], "xs:decimal");
+                    inner.push_str("<v8:NumberQualifiers>");
+                    leaf(&mut inner, "v8:Digits", &[], digits);
+                    leaf(&mut inner, "v8:FractionDigits", &[], frac);
+                    leaf(&mut inner, "v8:AllowedSign", &[], sign);
+                    inner.push_str("</v8:NumberQualifiers>");
+                    Some((name, inner))
+                }
+                ["xs:boolean"] => {
+                    let mut inner = String::new();
+                    leaf(&mut inner, "v8:Type", &[], "xs:boolean");
+                    Some((name, inner))
+                }
+                ["xs:dateTime"] => {
+                    let qual = settings
+                        .children()
+                        .find(|c| c.tag_name().name() == "DateQualifiers");
+                    let fr = qual
+                        .and_then(|q| {
+                            q.children()
+                                .find(|c| c.tag_name().name() == "DateFractions")
+                        })
+                        .and_then(|n| n.text())
+                        .unwrap_or("DateTime");
+                    let mut inner = String::new();
+                    leaf(&mut inner, "v8:Type", &[], "xs:dateTime");
+                    inner.push_str("<v8:DateQualifiers>");
+                    leaf(&mut inner, "v8:DateFractions", &[], fr);
+                    inner.push_str("</v8:DateQualifiers>");
+                    Some((name, inner))
                 }
                 _ => None,
             }
@@ -2312,6 +2390,12 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
                 "EndDate" => Some((head, "2", "EndDate")),
                 _ => None,
             });
+        let vl_picture = path_ids(cx.descr, p).is_none()
+            && p.rsplit_once('.').is_some_and(|(head, tail)| {
+                matches!(tail, "Picture" | "Картинка")
+                    && path_type(cx.descr, head)
+                        .is_some_and(|t| t.ids.iter().any(|i| i == super::descr::VALUE_LIST))
+            });
         let vl_check = path_ids(cx.descr, p).is_none()
             && p.rsplit_once('.').is_some_and(|(head, tail)| {
                 matches!(tail, "Check" | "Пометка")
@@ -2325,12 +2409,15 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
                 return Some(ids);
             }
             let (head, _) = p.rsplit_once('.')?;
-            let mut ids = (vl_pres || vl_value || vl_check).then(|| path_ids(cx.descr, head))??;
+            let mut ids = (vl_pres || vl_value || vl_check || vl_picture)
+                .then(|| path_ids(cx.descr, head))??;
             ids.push(
                 if vl_pres {
                     "1"
                 } else if vl_check {
                     "2"
+                } else if vl_picture {
+                    "3"
                 } else {
                     "0"
                 }
@@ -2367,7 +2454,7 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             );
         } else if let Some(t) = value_type {
             out.push_str("<lf:tdp>");
-            leaf(out, "v8:Type", &[], t);
+            out.push_str(t);
             out.push_str("</lf:tdp>");
         } else if vl_pres {
             out.push_str(
@@ -2376,6 +2463,11 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             );
         } else if vl_check {
             out.push_str("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>");
+        } else if vl_picture {
+            let n = cx.depth.get() + 2;
+            out.push_str(&format!(
+                "<lf:tdp><v8:Type xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui\">d{n}p1:Picture</v8:Type></lf:tdp>"
+            ));
         } else if list_table {
             out.push_str("<lf:tdp><v8:Type xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\">dl:DynamicList</v8:Type></lf:tdp>");
             if cx
@@ -3844,7 +3936,40 @@ pub(crate) fn elements(cfg: &Configuration, form_id: &str) -> Result<String, Des
     elements_with(cfg, form_id, &Vec::new(), &Vec::new())
 }
 
-pub(crate) type ListRights = Vec<(String, bool)>;
+pub(crate) type ListRights = Vec<ListAccess>;
+
+pub(crate) fn interactive_delete(ex: &mut bsl_vm::Execution, name: &str) -> Option<bool> {
+    let right = (|| -> Result<bool, bsl_vm::Exception> {
+        let md = ex.global_property("Метаданные")?;
+        let catalogs = ex.get_member(&md, "Справочники")?;
+        let o = ex.get_member(&catalogs, name)?;
+        let v = ex.call_global(
+            "ПравоДоступа",
+            &mut [
+                bsl_vm::Arg::Val(bsl_vm::Value::from("ИнтерактивноеУдаление")),
+                bsl_vm::Arg::Val(o),
+            ],
+        )?;
+        Ok(matches!(v, bsl_vm::Value::Bool(true)))
+    })();
+    right.ok()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListAccess {
+    pub kind: MdKind,
+    pub name: String,
+    pub denied: Vec<&'static str>,
+}
+
+impl ListAccess {
+    pub fn delete_right(&self) -> bool {
+        !self
+            .denied
+            .iter()
+            .any(|c| *c == "Delete" || *c == "DeleteRecord")
+    }
+}
 
 pub(crate) fn list_rights(
     cfg: &Configuration,
@@ -3859,7 +3984,7 @@ pub(crate) fn list_rights(
         return Vec::new();
     };
     let text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
-    let mut out = Vec::new();
+    let mut out: ListRights = Vec::new();
     for a in desc
         .attributes
         .iter()
@@ -3868,35 +3993,72 @@ pub(crate) fn list_rights(
         let Some(main) = super::dlist::list_attr(&text, &a.name).main_table else {
             continue;
         };
-        let Some(name) = main
-            .strip_prefix("Catalog.")
-            .or_else(|| main.strip_prefix("Справочник."))
-        else {
+        let mut parts = main.split('.');
+        let (Some(word), Some(name)) = (parts.next(), parts.next()) else {
             continue;
         };
-        if out.iter().any(|(n, _)| n == name) {
+        let Some((kind, collection)) = list_kind(word) else {
+            continue;
+        };
+        if out.iter().any(|e| e.kind == kind && e.name == name) {
             continue;
         }
-        let right = (|| -> Result<bool, bsl_vm::Exception> {
-            let md = ex.global_property("Метаданные")?;
-            let catalogs = ex.get_member(&md, "Справочники")?;
-            let o = ex.get_member(&catalogs, name)?;
-            let v = ex.call_global(
-                "ПравоДоступа",
-                &mut [
-                    bsl_vm::Arg::Val(bsl_vm::Value::from("ИнтерактивноеУдаление")),
-                    bsl_vm::Arg::Val(o),
-                ],
-            )?;
-            Ok(matches!(v, bsl_vm::Value::Bool(true)))
-        })();
-        if let Ok(r) = right
-            && (v85 || !r)
-        {
-            out.push((name.to_string(), r));
+        let mut has = |right: &str, configuration: bool| -> bool {
+            (|| -> Result<bool, bsl_vm::Exception> {
+                let md = ex.global_property("Метаданные")?;
+                let target = if configuration {
+                    md
+                } else {
+                    let all = ex.get_member(&md, collection)?;
+                    ex.get_member(&all, name)?
+                };
+                let v = ex.call_global(
+                    "ПравоДоступа",
+                    &mut [
+                        bsl_vm::Arg::Val(bsl_vm::Value::from(right)),
+                        bsl_vm::Arg::Val(target),
+                    ],
+                )?;
+                Ok(matches!(v, bsl_vm::Value::Bool(true)))
+            })()
+            .unwrap_or(false)
+        };
+        let denied: Vec<&'static str> = super::autoitems::LIST_COMMAND_RIGHTS
+            .iter()
+            .filter(|c| !super::autoitems::command_allowed(c, kind, &mut has))
+            .map(|c| c.command)
+            .collect();
+        if v85 || !denied.is_empty() {
+            out.push(ListAccess {
+                kind,
+                name: name.to_string(),
+                denied,
+            });
         }
     }
     out
+}
+
+fn list_kind(word: &str) -> Option<(MdKind, &'static str)> {
+    Some(match word {
+        "Catalog" | "Справочник" => (MdKind::Catalog, "Справочники"),
+        "Document" | "Документ" => (MdKind::Document, "Документы"),
+        "ChartOfCharacteristicTypes" | "ПланВидовХарактеристик" => (
+            MdKind::ChartOfCharacteristicTypes,
+            "ПланыВидовХарактеристик",
+        ),
+        "InformationRegister" | "РегистрСведений" => {
+            (MdKind::InformationRegister, "РегистрыСведений")
+        }
+        "AccumulationRegister" | "РегистрНакопления" => {
+            (MdKind::AccumulationRegister, "РегистрыНакопления")
+        }
+        _ => return None,
+    })
+}
+
+fn access_of<'r>(rights: &'r ListRights, o: &md_model::MdObject) -> Option<&'r ListAccess> {
+    rights.iter().find(|e| e.kind == o.kind && e.name == o.name)
 }
 
 pub(crate) type ManualColumns = Vec<(String, Vec<(String, String, u32)>)>;
@@ -3967,6 +4129,11 @@ fn elements_with_uncached(
         && let Some(items) = auto.as_mut()
     {
         items.retain(|a| a.name != "ФормаИзменитьФорму");
+    }
+    if let Some(items) = auto.as_mut()
+        && let Some(e) = main_list_object(cfg, &desc).and_then(|o| access_of(rights, o))
+    {
+        super::autoitems::drop_denied(items, &["Форма".to_string()], &e.denied);
     }
     let group = form_group_items(cfg, &desc, text)?;
     let source = source_bar_items(cfg, &desc, text, shown_bar, rights)?;
@@ -4191,7 +4358,7 @@ fn field_titles_uncached(cfg: &Configuration, form_id: &str) -> Vec<(String, Str
                             super::dlist::same_named_attribute(q, &o.name, column)?,
                         ))
                     }) else {
-                        return Some(field.to_string());
+                        return Some(super::dlist::title_of(field));
                     };
                     if let Some(std_en) = standard {
                         return Some(
@@ -4585,14 +4752,10 @@ fn table_items(
                     choice: it.props.choice_mode == Some(true),
                     platform_read_only: platform && it.props.read_only == Some(true),
                     v85: super::session::window_interface(cfg) == "Версия8_5",
-                    delete_right: match &data {
-                        TableData::DynamicList { object, .. } => cfg
-                            .objects
-                            .get(*object)
-                            .and_then(|o| rights.iter().find(|(n, _)| *n == o.name))
-                            .map(|(_, r)| *r),
-                        _ => None,
-                    },
+                    delete_right: list_access(cfg, &data, rights).map(ListAccess::delete_right),
+                    denied: list_access(cfg, &data, rights)
+                        .map(|e| e.denied.clone())
+                        .unwrap_or_default(),
                     folders: folder_tables.contains(&it.name),
                     search_first: search_first.contains(&it.name),
                     platform,
@@ -4957,12 +5120,11 @@ fn source_bar_items(
             ) else {
                 return refuse("a form not of a data processor or a list");
             };
-            let denied =
-                list_catalog(desc).is_some_and(|c| rights.iter().any(|(n, r)| *n == c && !*r));
+            let mut items = items;
+            if let Some(e) = main_list_object(cfg, desc).and_then(|o| access_of(rights, o)) {
+                super::autoitems::drop_denied(&mut items, &["Форма".to_string()], &e.denied);
+            }
             items
-                .into_iter()
-                .filter(|a| !(denied && a.name == "ФормаУдалить"))
-                .collect()
         }
     };
     match super::autoitems::without_explicit(items, &explicit) {
@@ -4971,12 +5133,30 @@ fn source_bar_items(
     }
 }
 
-fn list_catalog(desc: &FormDesc) -> Option<&str> {
+fn main_list_object<'c>(cfg: &'c Configuration, desc: &FormDesc) -> Option<&'c md_model::MdObject> {
     let main = desc.attributes.iter().find(|a| a.main)?;
     if !main.ty.types.iter().any(|t| t == "cfg:DynamicList") {
         return None;
     }
-    main.main_table.as_deref()?.strip_prefix("Catalog.")
+    let mut parts = main.main_table.as_deref()?.split('.');
+    let (kind, _) = list_kind(parts.next()?)?;
+    let name = parts.next()?;
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)
+}
+
+fn list_access<'r>(
+    cfg: &Configuration,
+    data: &super::autoitems::TableData,
+    rights: &'r ListRights,
+) -> Option<&'r ListAccess> {
+    match data {
+        super::autoitems::TableData::DynamicList { object, .. } => {
+            cfg.objects.get(*object).and_then(|o| access_of(rights, o))
+        }
+        _ => None,
+    }
 }
 
 fn refuse_common(

@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Json {
     Null,
+    Undefined,
     Bool(bool),
     Number(String),
     String(String),
@@ -12,6 +13,7 @@ impl Json {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Json::Null => "null",
+            Json::Undefined => "undefined",
             Json::Bool(_) => "a boolean",
             Json::Number(_) => "a number",
             Json::String(_) => "a string",
@@ -30,6 +32,14 @@ pub(crate) struct JsonError {
 const MAX_DEPTH: usize = 64;
 
 pub(crate) fn parse(body: &[u8]) -> Result<Json, JsonError> {
+    parse_with(body, false)
+}
+
+pub(crate) fn parse_1c(body: &[u8]) -> Result<Json, JsonError> {
+    parse_with(body, true)
+}
+
+fn parse_with(body: &[u8], undefined: bool) -> Result<Json, JsonError> {
     let skip = if body.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {
@@ -43,6 +53,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Json, JsonError> {
         s: text.as_bytes(),
         at: 0,
         base: skip,
+        undefined,
     };
     p.ws();
     let v = p.value(0)?;
@@ -57,6 +68,7 @@ struct Parser<'a> {
     s: &'a [u8],
     at: usize,
     base: usize,
+    undefined: bool,
 }
 
 impl Parser<'_> {
@@ -95,6 +107,7 @@ impl Parser<'_> {
             Some(b't') => self.word(b"true").map(|()| Json::Bool(true)),
             Some(b'f') => self.word(b"false").map(|()| Json::Bool(false)),
             Some(b'n') => self.word(b"null").map(|()| Json::Null),
+            Some(b'u') if self.undefined => self.word(b"undefined").map(|()| Json::Undefined),
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(_) => Err(self.err("unexpected character")),
         }

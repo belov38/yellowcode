@@ -198,10 +198,13 @@ fn open_with(
         _ => None,
     };
     let generated = generated_items(cfg, &kinds, comparison.as_ref(), elements)?;
-    if p.fixed.children().any(|c| c.is_element()) {
-        return Err(unobserved(
-            "the settings form of a list with fixed settings",
-        ));
+    for k in p.fixed.children().filter(|c| c.is_element()) {
+        if !matches!(k.tag_name().name(), "filter" | "dataParameters") {
+            return Err(unobserved(format!(
+                "the settings form of a list with fixed settings ({})",
+                k.tag_name().name()
+            )));
+        }
     }
     let mut props = String::from("<props><uo:v>");
     write_settings(&mut props, "settings", p.settings, false)?;
@@ -214,7 +217,7 @@ xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind><dl:formUU
     props.push_str(data);
     props.push_str("</dl:data></sourceID></source>");
     write_settings(&mut props, "userSettings", p.user, true)?;
-    props.push_str(&format!("<fixedSettings{SETTINGS_DECLS}/>"));
+    write_settings(&mut props, "fixedSettings", p.fixed, false)?;
     props.push_str("</uo:v></props>");
     let fid = super::session::uuid_of(format!("list-settings:{seq}:{list_fid}").as_bytes());
     let answer = super::sysform_settings::opening_answer(&super::sysform_settings::Opening {
@@ -893,6 +896,12 @@ pub(crate) fn child_fields(
     for f in &fields {
         write_field(&mut out, f, usage);
     }
+    if t.object.kind == MdKind::FilterCriterion && usage == FieldUse::Filter {
+        out.push_str(
+            "<item><dataPathInt>DataParameters</dataPathInt><dataPathRus>ПараметрыДанных</dataPathRus>\
+<title>Параметры</title><isFolder>true</isFolder></item>",
+        );
+    }
     Ok(answer(&out))
 }
 
@@ -1340,6 +1349,9 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
     if t.object.kind == MdKind::DocumentJournal {
         return journal_fields(cfg, t);
     }
+    if t.object.kind == MdKind::FilterCriterion {
+        return criterion_fields(cfg, t.object);
+    }
     if matches!(
         t.object.kind,
         MdKind::InformationRegister | MdKind::AccumulationRegister
@@ -1354,13 +1366,16 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
         .find(|g| g.category == "Ref")
         .map(|_| match o.kind {
             MdKind::Catalog => format!("CatalogRef.{}", o.name),
+            MdKind::ChartOfCharacteristicTypes => {
+                format!("ChartOfCharacteristicTypesRef.{}", o.name)
+            }
             _ => format!("DocumentRef.{}", o.name),
         })
         .ok_or_else(|| unobserved("an available field Ref without a type"))?;
     let own_quick = bool_of(o.prop("QuickChoice"));
     let mut out = Vec::new();
     match o.kind {
-        MdKind::Catalog | MdKind::Document => {}
+        MdKind::Catalog | MdKind::Document | MdKind::ChartOfCharacteristicTypes => {}
         k => {
             return Err(unobserved(format!(
                 "the available fields of a list of {k:?}"
@@ -1423,7 +1438,7 @@ fn fields_of(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryErro
             "IsFolder" => (Kind::Bool, "Это группа", None),
             "Posted" => (Kind::Bool, "Проведен", None),
             "PredefinedDataName" => (Kind::Str(256), "Имя предопределенных данных", None),
-            "PointInTime" => continue,
+            "PointInTime" | "ValueType" => continue,
             other => return Err(unobserved(format!("the available field {other} of a list"))),
         };
         let quick = matches!(kind, Kind::Ref(_)) && own_quick;
@@ -1702,6 +1717,38 @@ fn type_link(o: &MdObject, a: &md_model::Child) -> Result<Option<String>, QueryE
             a.name
         ))),
     }
+}
+
+fn criterion_fields(cfg: &Configuration, o: &MdObject) -> Result<Vec<Field>, QueryError> {
+    let mut docs = super::dlist::criterion_documents(cfg, o);
+    docs.sort_by_cached_key(|d| {
+        d.generated_types
+            .iter()
+            .find(|g| g.category == "Ref")
+            .map(|g| g.type_id.to_string())
+            .unwrap_or_default()
+    });
+    if docs.is_empty() {
+        return Err(unobserved(
+            "the available fields of a filter criterion without documents",
+        ));
+    }
+    let refs: Vec<String> = docs
+        .iter()
+        .map(|d| format!("DocumentRef.{}", d.name))
+        .collect();
+    Ok(vec![Field {
+        int: "Ref".to_string(),
+        rus: Some("Ссылка"),
+        title: "Ссылка".to_string(),
+        kind: Kind::Refs(refs),
+        predefined_name: false,
+        quick: false,
+        folders: Some("FoldersAndItems".to_string()),
+        links: Vec::new(),
+        inputs: true,
+        type_link: None,
+    }])
 }
 
 fn journal_fields(cfg: &Configuration, t: &MainTable) -> Result<Vec<Field>, QueryError> {

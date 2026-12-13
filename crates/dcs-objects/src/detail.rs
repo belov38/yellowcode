@@ -252,7 +252,7 @@ pub(crate) fn write(
                 small: true,
                 right: n.is_some(),
                 placement: Some("Wrap"),
-                indent: i == 0,
+                indent: (i == 0).then_some(0),
                 format: n.filter(|s| *s > 0).map(|s| format!("ЧДЦ={s}")),
                 ..Look::default()
             })

@@ -82,6 +82,33 @@ pub(crate) fn instance_of(ex: &mut Execution, module: &Value) -> Option<ModuleIn
     None
 }
 
+pub(crate) fn common_module_of(ex: &mut Execution, notify: &Value) -> Option<u32> {
+    let module = of(notify)?.fields[1].clone();
+    let obj = module.as_object()?;
+    let made: Vec<(u32, ModuleInstanceRef)> = host_data(ex)?.instances.clone();
+    made.into_iter().map(|(m, _)| m).find(|m| {
+        matches!(ex.module_value(ModuleRef(*m)), Ok(Value::Object(v)) if v.equals(&**obj) == Some(true))
+    })
+}
+
+pub(crate) fn in_this_execution(ex: &mut Execution, notify: &Value, m: u32) -> Option<Value> {
+    let n = of(notify)?;
+    let now = match ex.module_value(ModuleRef(m)) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => return None,
+    };
+    let mut fields = n.fields.clone();
+    let same = match (&n.fields[1], &n.fields[4]) {
+        (Value::Object(a), Value::Object(b)) => a.equals(&**b) == Some(true),
+        _ => false,
+    };
+    fields[1] = now.clone();
+    if same {
+        fields[4] = now;
+    }
+    Some(Value::Object(Rc::new(Notify { fields })))
+}
+
 pub(crate) fn call(
     ex: &mut Execution,
     notify: &Value,

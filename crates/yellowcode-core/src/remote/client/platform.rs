@@ -538,6 +538,20 @@ impl HostObject for ClientNotifications {
                 false,
             )
         })?;
+        let key = match &key {
+            Value::String(s) => Some(String::from_utf16_lossy(s.units())),
+            _ => None,
+        };
+        let module = super::notify::common_module_of(ex, &handler);
+        if let Some(d) = host_data(ex) {
+            d.notification_handlers.retain(|h| h.key != key);
+            d.notification_handlers
+                .push(crate::remote::client::NotificationHandler {
+                    key,
+                    notify: handler,
+                    module,
+                });
+        }
         Ok(Value::Undefined)
     }
 }

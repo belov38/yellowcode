@@ -729,7 +729,7 @@ pub(crate) struct Look {
     pub right: bool,
     pub color: Option<String>,
     pub placement: Option<&'static str>,
-    pub indent: bool,
+    pub indent: Option<u32>,
     pub format: Option<String>,
     pub mark_negatives: bool,
     pub quick_change: bool,
@@ -755,8 +755,8 @@ pub(crate) fn format_of(l: &Look) -> Rc<Format> {
     if let Some(p) = l.placement {
         items.push(raw("textPlacement", p));
     }
-    if l.indent {
-        items.push(raw("indent", "0"));
+    if let Some(n) = l.indent {
+        items.push(raw("indent", &n.to_string()));
     }
     if let Some(f) = &l.format {
         items.push((
@@ -890,7 +890,7 @@ pub(crate) fn write(
     });
     let group = format_of(&Look {
         placement: Some("Wrap"),
-        indent: true,
+        indent: Some(0),
         ..Look::default()
     });
     let empty = format_of(&Look {
