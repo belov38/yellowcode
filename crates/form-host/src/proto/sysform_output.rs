@@ -219,6 +219,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "UniversalListOutput",
     form_xml: PLATFORM_FORM_XML,
     last_id: 90,
+    collections_first: true,
     row_actions: false,
 };
 
@@ -334,6 +335,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
         }),
     };
     let opened = Opened {
+        settings_key: None,
         opening_ce: Some(1),
         fid,
         form_id: OUTPUT_FORM_ID.into(),

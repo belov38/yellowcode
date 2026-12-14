@@ -322,6 +322,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "GetURLForm",
     form_xml: PLATFORM_FORM_XML,
     last_id: 113,
+    collections_first: true,
     row_actions: false,
 };
 
@@ -559,6 +560,7 @@ actionPurpose=\"Finish\"><lf:handlers><lf:handler handlerName=\"CopyUrlToClipboa
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
     let opened = Opened {
+        settings_key: None,
         opening_ce: None,
         fid,
         form_id: URL_FORM_ID.into(),

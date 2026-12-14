@@ -407,6 +407,15 @@ fn fields(fc: &mut FormCtx<'_>, prop: &str, src: &Src<'_>) -> Py<Option<Emit>> {
         return Ok(Some(Emit::Cannot));
     };
     if prop == "UseAlways"
+        && fc.strict_source()
+        && let Some(ai) = fc.info.attr_index(&r.name)
+        && let Some(a) = fc.info.attrs.get(ai)
+        && a.settings.contains_key("ReqMapFieldId0")
+        && !a.map_whole
+    {
+        return Ok(Some(Emit::Cannot));
+    }
+    if prop == "UseAlways"
         && let Some(ai) = fc.info.attr_index(&r.name)
         && fc
             .info
@@ -441,6 +450,10 @@ fn fields(fc: &mut FormCtx<'_>, prop: &str, src: &Src<'_>) -> Py<Option<Emit>> {
                         .map(|(_, n)| (*n).to_string())
                 });
             let Some(nm) = nm else {
+                if fc.strict_source() && a.map_whole {
+                    i = i.saturating_add(1);
+                    continue;
+                }
                 return Ok(Some(Emit::Cannot));
             };
             let miss = if in_dl {

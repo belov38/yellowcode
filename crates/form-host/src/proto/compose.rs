@@ -8,6 +8,8 @@ pub(crate) const STANDARD: &str = "controller::standardSettings";
 
 pub(crate) const DELETE_USER_SETTINGS: &str = "controller::deleteCurrentUserSettings";
 
+pub(crate) const UPDATE_USER_SETTINGS: &str = "controller::updateUserSettingsFormElements";
+
 pub(crate) const SAVE_SELECTED: &str = "controller::saveCurrentSelectedSettings";
 
 fn unobserved(what: impl Into<String>) -> QueryError {

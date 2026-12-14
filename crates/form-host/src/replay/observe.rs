@@ -1868,6 +1868,26 @@ fn in_hidden_group(cx: &Cx<'_>, it: &FormItem) -> bool {
         {
             return true;
         }
+        if p.kind.as_deref() == Some("Page") && !p.visible {
+            return true;
+        }
+        parent = p.parent;
+    }
+    false
+}
+
+fn under_bar_or_table(cx: &Cx<'_>, it: &FormItem) -> bool {
+    let mut parent = it.parent;
+    while let Some(id) = parent {
+        let Some(p) = cx.items.iter().find(|i| i.id == id) else {
+            return false;
+        };
+        if p.tag == "table"
+            || p.tag == "autoCommandBar"
+            || matches!(p.kind.as_deref(), Some("CommandBar" | "AutoCommandBar"))
+        {
+            return true;
+        }
         parent = p.parent;
     }
     false
@@ -2314,7 +2334,7 @@ fn created_group_has_element(cx: &Cx<'_>, it: &FormItem) -> bool {
     if !it.visible || user_hidden_created(it) {
         return false;
     }
-    let titled = it.show_title != Some(false) && it.title.is_some();
+    let titled = it.show_title != Some(false) && (it.title.is_some() || it.created);
     if titled || matches!(it.behavior.as_deref(), Some("Collapsible" | "PopUp")) {
         return true;
     }
@@ -2478,15 +2498,23 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             && it.kind.as_deref() == Some("CommandBar")
             && in_hidden_group(cx, it);
         let veiled = (in_hidden && t != "group") || bar_veiled || user_hidden_created(it);
+        let bar_group = matches!(it.kind.as_deref(), Some("Popup" | "ButtonGroup"))
+            && under_bar_or_table(cx, it);
+        let hidden_own_page = it.kind.as_deref() == Some("Page") && !it.visible;
         let hidden = ((!it.visible || folded)
             && !in_table
             && !plain_platform_group
+            && !bar_group
             && !matches!(
                 kind,
                 "Кнопка командной панели" | "Гиперссылка командной панели" | "Страница"
             ))
+            || hidden_own_page
             || veiled
             || hidden_page(cx, it);
+        let plain_group = it.kind.as_deref() == Some("UsualGroup")
+            && (it.separation.as_deref() == Some("None")
+                || d_item.is_some_and(|d| d.props.representation.as_deref() == Some("None")));
         let seen_string = it.tag == "searchStringRepresentationRef" && search_string_seen(cx, it);
         let bar_off = d_item.is_some_and(|d| matches!(d.kind, ItemKind::CommandBar))
             && !enabled(cx, it, d_item);
@@ -2539,7 +2567,9 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             "visible".into(),
             json!(!off && !folded && !veiled && !bar_off && it.visible && shown_page(cx, it)),
         );
-        let available = !off && !hidden && !in_hidden && enabled(cx, it, d_item);
+        let available = !off
+            && ((!hidden && !in_hidden) || (plain_group && !veiled))
+            && enabled(cx, it, d_item);
         o.insert(
             "enabled".into(),
             if seen_string || searching_status(cx, it) {

@@ -33,6 +33,11 @@ const FILTER_ITEM: &str = "49010936-bd5c-494c-b1e0-b2d01c5424f1";
 const SOURCE_RECORD_KEY_ID: &str = "0:bb84ad53-8e32-47c9-a4b1-b979acdc342b";
 pub(crate) const RECORD_SET_LINE: &str = "-4";
 const RECORD_MANAGER_KEY_ID: &str = "0:2dfd32bb-e9f9-4e53-b764-b686238c571d";
+pub(crate) const DCS_AVAILABLE_FIELDS: &str = "9d9f5b23-a154-4b09-8a43-d8f7cbcff42e";
+pub(crate) const DCS_FIELD: &str = "913e8016-6e90-47a0-b2a0-4513f4edad61";
+pub(crate) const DCS_GROUP_ITEM_FIELD: &str = "6bdb31c2-941c-447a-aafc-24048fc0660e";
+pub(crate) const DCS_COND_APPEARANCE_ITEM: &str = "27abef2f-b82f-4076-8402-0f977fffd0ab";
+pub(crate) const ARRAY: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 const SECTION_LINE: &str = "-2";
 
 #[derive(Default)]
@@ -369,6 +374,11 @@ fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType,
             "v8ui:Picture" => PICTURE.to_string(),
             "dcsset:SettingsComposer" => settings_composer_type_id()
                 .ok_or_else(|| DescrError::Unobserved("the type of a settings composer".into()))?,
+            "dcsset:AvailableFields" => DCS_AVAILABLE_FIELDS.to_string(),
+            "dcscor:Field" => DCS_FIELD.to_string(),
+            "dcsset:GroupItemField" => DCS_GROUP_ITEM_FIELD.to_string(),
+            "dcsset:ConditionalAppearanceItem" => DCS_COND_APPEARANCE_ITEM.to_string(),
+            "v8:Array" => ARRAY.to_string(),
             "cfg:AnyIBRef" => {
                 out.ids.extend(any_ref_ids(cfg));
                 if t.types.len() == 1 {
@@ -972,7 +982,7 @@ pub fn describe(cfg: &Configuration, form_id: &str, editable: bool) -> Result<St
     Ok(render(
         &descr_of(cfg, form_id)?,
         editable,
-        super::pform::is_platform(form_id),
+        super::pform::collections_first(form_id),
     ))
 }
 
@@ -1144,6 +1154,31 @@ fn described(cfg: &Configuration, f: brace::Guid, mut d: Descr) -> Result<Descr,
     for a in &desc.attributes {
         let path = format!("root.{}", a.name);
         let ty = match a.ty.types.as_slice() {
+            [t] if t == "cfg:ReportObject" => {
+                let composer = settings_composer_type_id().ok_or_else(|| {
+                    DescrError::Unobserved("the type КомпоновщикНастроекКомпоновкиДанных".into())
+                })?;
+                d.structures.push(Structure {
+                    name: path.clone(),
+                    fields: vec![
+                        std_field(
+                            REPORT_COMPOSER,
+                            "SettingsComposer",
+                            "КомпоновщикНастроек",
+                            false,
+                            FieldType::of(&[composer.as_str()]),
+                        ),
+                        std_field(
+                            REPORT_TYPE_ID,
+                            "ReportObjectTypeID",
+                            "ИдентификаторТипаОтчета",
+                            true,
+                            FieldType::of(&[UUID]),
+                        ),
+                    ],
+                });
+                FieldKind::Object(path)
+            }
             [t] if object_of(cfg, t).is_some() => {
                 let o = object_of(cfg, t).ok_or(DescrError::UnknownForm)?;
                 let movements = text.contains(&format!("<DataPath>{}.RegisterRecords", a.name));

@@ -383,6 +383,9 @@ pub(crate) fn dp_value(fc: &mut FormCtx<'_>, v: Option<&Node>, prop: &str) -> Em
     };
     match fc.info.data_path(v) {
         Some(s) => leaf(prop, s),
+        None if prop == "DataPath" && fc.strict_source() && fc.info.unmapped_list_field() => {
+            Emit::Absent
+        }
         None => Emit::Cannot,
     }
 }

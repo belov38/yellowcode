@@ -180,6 +180,18 @@ struct Slot {
     last_used: Instant,
     last_used_offset_ns: u64,
     state: Option<SessionState>,
+    _notices: NoticesOnClose,
+}
+
+struct NoticesOnClose {
+    app: Arc<Application>,
+    number: u32,
+}
+
+impl Drop for NoticesOnClose {
+    fn drop(&mut self) {
+        self.app.close_notifications(self.number);
+    }
 }
 struct Sessions {
     accepting: bool,
@@ -633,6 +645,10 @@ impl RuntimeProcess {
                 last_used: Instant::now(),
                 last_used_offset_ns: self.idle_clock_offset(),
                 state: Some(state),
+                _notices: NoticesOnClose {
+                    app: self.app.clone(),
+                    number,
+                },
             },
         );
         Ok(handle)

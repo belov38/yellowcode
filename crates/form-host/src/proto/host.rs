@@ -56,6 +56,8 @@ pub struct FormSession {
     customizations: Vec<super::customize::Customization>,
     customization_changes: u64,
     form_changes: std::collections::HashMap<String, u32>,
+    stored_read: std::collections::HashSet<String>,
+    settings_user: String,
 }
 
 fn xml(status: u16, body: String) -> Response {
@@ -334,6 +336,8 @@ impl FormSession {
             customizations: Vec::new(),
             customization_changes: 0,
             form_changes: std::collections::HashMap::new(),
+            stored_read: std::collections::HashSet::new(),
+            settings_user: String::new(),
         }
     }
 
@@ -374,6 +378,36 @@ impl FormSession {
         };
         super::dlist::customized_value(cfg, list, &o.spec_items, hidden, version)
             .map_err(|e| failed(e, what, "Отказ"))
+    }
+
+    pub fn set_settings_user(&mut self, name: &str) {
+        self.settings_user = name.to_string();
+    }
+
+    fn read_stored(&mut self, app: &Application, id: &str, name: &str) -> Result<(), Response> {
+        if !self.stored_read.insert(id.to_lowercase()) || self.customization(id).is_some() {
+            return Ok(());
+        }
+        let object = format!("{name}/НастройкиФормы");
+        let user = self.settings_user.clone();
+        let users: &[&str] = if user.is_empty() { &[""] } else { &[&user, ""] };
+        for u in users {
+            let record = appobj::system_settings_record(app, &object, "", u)
+                .map_err(|e| not_implemented(&format!("the settings of the form: {e}")))?;
+            let Some(record) = record else {
+                continue;
+            };
+            let Some(text) = record.text else {
+                return Err(not_implemented(
+                    "the settings of the form: a record without a value",
+                ));
+            };
+            let c = super::customize::stored(id, &record.version, &text)
+                .map_err(|e| not_implemented(&format!("the settings of the form: {e}")))?;
+            self.customizations.push(c);
+            return Ok(());
+        }
+        Ok(())
     }
 
     fn customization(&self, id: &str) -> Option<&super::customize::Customization> {
@@ -599,7 +633,12 @@ impl FormSession {
             (
                 "POST",
                 "/e1cib/dcs",
-                Some(cmd @ ("getInitialInfo" | "getChildFields" | "getFieldInfo")),
+                Some(
+                    cmd @ ("getInitialInfo"
+                    | "getChildFields"
+                    | "getFieldInfo"
+                    | "getAppearanceRestriction"),
+                ),
             ) => match self.composer_request(app, cmd, body) {
                 Ok(body) => xml(200, body),
                 Err(e) => failed(e, &format!("dcs?cmd={cmd}"), "Отказ"),
@@ -613,7 +652,14 @@ impl FormSession {
                 }
                 match self.open(app, exs, body, seq) {
                     Ok((body, opened)) => {
+                        let key = opened.settings_key.clone();
                         self.forms.push(opened);
+                        if let (Some(id), Some(key)) =
+                            (super::customize::answer_form_id(&body), key)
+                            && let Err(r) = self.read_stored(app, id, &key)
+                        {
+                            return r;
+                        }
                         let body = match super::customize::answer_form_id(&body)
                             .and_then(|id| self.customization(id))
                         {
@@ -669,11 +715,19 @@ impl FormSession {
                     Ok(f) => f,
                     Err(e) => return text(400, format!("{e:?}").into_bytes()),
                 };
-                if self
+                if let Some(sf) = self
                     .settings_forms
                     .iter()
-                    .any(|f| f.fid.eq_ignore_ascii_case(&fid))
+                    .find(|f| f.fid.eq_ignore_ascii_case(&fid))
                 {
+                    if cmd == "call" {
+                        return match super::dcs::call_settings_form(sf, body, &self.tokens) {
+                            Ok(body) => xml(200, body),
+                            Err(e) => {
+                                failed(e, "logForm?cmd=call", "Ошибка при выполнении метода формы")
+                            }
+                        };
+                    }
                     return not_implemented(&format!(
                         "logForm?cmd={cmd} of the settings form of a list"
                     ));
@@ -992,13 +1046,12 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "elements") {
                     return r;
                 }
+                let role_form = super::query::common_of_role(cfg, id);
+                let id = role_form.as_deref().unwrap_or(id);
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::elements_spreadsheet(cfg));
                 }
                 if let Some(body) = super::sysform_lock::elements(id) {
-                    return xml(200, body);
-                }
-                if let Some(body) = super::sysform_history::elements(id, &self.tokens, cfg) {
                     return xml(200, body);
                 }
                 let (manual, rights) = match exs.execution(app) {
@@ -1030,13 +1083,13 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "layouter") {
                     return r;
                 }
+                let asked = id;
+                let role_form = super::query::common_of_role(cfg, id);
+                let id = role_form.as_deref().unwrap_or(id);
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::layouter_spreadsheet());
                 }
                 if let Some(body) = super::sysform_lock::layouter(id) {
-                    return xml(200, body);
-                }
-                if let Some(body) = super::sysform_history::layouter(id, &self.tokens) {
                     return xml(200, body);
                 }
                 let fop: Vec<(String, String)> = path
@@ -1051,11 +1104,11 @@ impl FormSession {
                     })
                     .collect();
                 let custom = self
-                    .customization(id)
+                    .customization(asked)
                     .filter(|c| query(path, "usver") == Some(c.usver.as_str()))
                     .cloned();
                 let r = self.layout_answer(app, exs, id, &fop, custom.as_ref());
-                self.layout_options.insert(id.to_lowercase(), fop);
+                self.layout_options.insert(asked.to_lowercase(), fop);
                 r
             }
             ("GET", "/e1cib/logForm", Some("dataDescrWMethods")) => {
@@ -1065,13 +1118,12 @@ impl FormSession {
                 if let Some(r) = self.unopened(id, "dataDescrWMethods") {
                     return r;
                 }
+                let role_form = super::query::common_of_role(cfg, id);
+                let id = role_form.as_deref().unwrap_or(id);
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::describe_spreadsheet());
                 }
                 if let Some(body) = super::sysform_lock::describe(id) {
-                    return xml(200, body);
-                }
-                if let Some(body) = super::sysform_history::describe(id) {
                     return xml(200, body);
                 }
                 match describe(cfg, id, true) {
@@ -1221,7 +1273,11 @@ impl FormSession {
         body: &[u8],
     ) -> Result<String, QueryError> {
         let cfg: &Configuration = &app.model().config;
+        let v85 = super::session::window_interface(cfg) == "Версия8_5";
         if let Some(report) = super::report_fields::report_of(cfg, body) {
+            if cmd == "getAppearanceRestriction" {
+                return Ok(super::dcs::appearance_restriction(false, v85));
+            }
             if cmd != "getChildFields" && cmd != "getFieldInfo" {
                 return Err(QueryError::Unobserved(format!("dcs?cmd={cmd} of a report")));
             }
@@ -1235,6 +1291,10 @@ impl FormSession {
                 return super::report_fields::field_info(body, &schema);
             }
             return super::report_fields::child_fields(cfg, body, &schema);
+        }
+        if cmd == "getAppearanceRestriction" {
+            let is_dyn_list = super::dcs::ul_form(body).is_ok();
+            return Ok(super::dcs::appearance_restriction(is_dyn_list, v85));
         }
         if cmd == "getFieldInfo" {
             return Err(QueryError::Unobserved(

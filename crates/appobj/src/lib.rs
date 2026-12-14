@@ -17,6 +17,7 @@ mod auth_settings;
 mod bgjobs;
 mod client_env;
 mod client_types;
+mod notices;
 mod odata;
 mod password_policies;
 mod templates;
@@ -110,11 +111,14 @@ mod xml_strings;
 pub use app::*;
 pub use bgjobs::{FIRST_LOOK_MS, JobHost, JobStart, Planner, ThreadJobHost, local_now, run_job};
 pub use error::{AppError, Result};
+pub use notices::notification_json;
 pub use queryhost::CallQueryProvider;
 pub use read_scope::{DataArea, ReadOnlyScope};
 #[doc(hidden)]
 pub use regread::QueryingMethod;
 pub use rights::{Right, RightTarget};
 pub use session::*;
-pub use settings_storage::{ErrorProcessingRecord, error_processing_records};
+pub use settings_storage::{
+    ErrorProcessingRecord, SystemSettingsRecord, error_processing_records, system_settings_record,
+};
 pub use user_message::{TakenMessage, take_messages};

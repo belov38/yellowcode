@@ -272,17 +272,19 @@ fn comparison_item(
     }
 }
 
-struct Generated {
-    elemcs: String,
-    cd: String,
-    dd: String,
-    picmnf: String,
-    pre: String,
-    post: String,
+pub(crate) struct Generated {
+    pub(crate) elemcs: String,
+    pub(crate) created_a: usize,
+    pub(crate) cd: String,
+    pub(crate) focus: usize,
+    pub(crate) dd: String,
+    pub(crate) picmnf: String,
+    pub(crate) pre: String,
+    pub(crate) post: String,
 }
 
 impl Generated {
-    fn hippo(&self) -> String {
+    pub(crate) fn hippo(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(self.pre.as_bytes());
@@ -302,6 +304,7 @@ impl Generated {
 struct PageIds {
     a: usize,
     b: usize,
+    root: usize,
     prefix: String,
     data_ids: Vec<String>,
     data_name: String,
@@ -318,7 +321,7 @@ impl super::composer_items::Ids for PageIds {
         (base + usize::from(at.1)).to_string()
     }
     fn root(&self) -> String {
-        "1".into()
+        self.root.to_string()
     }
     fn prefix(&self) -> &str {
         &self.prefix
@@ -415,6 +418,7 @@ fn bar_again(elements: &str, from: usize) -> Result<(String, String), QueryError
 
 fn layout_patch(
     cfg: &Configuration,
+    form_id: &str,
     elements: &str,
     pages: &[(Vec<super::composer_items::Node>, Option<&str>)],
     ids: &[PageIds],
@@ -422,9 +426,22 @@ fn layout_patch(
     use super::composer_items as ci;
     const ROOT: &str = "КомпоновщикНастроекПользовательскиеНастройки";
     let mut inner = String::new();
-    let mut titles = super::elements::field_titles(cfg, SETTINGS_FORM_ID);
+    let mut main_end = None;
+    let mut titles = super::elements::field_titles(cfg, form_id);
     for ((p, _), i) in pages.iter().zip(ids) {
-        ci::write_elements(&mut inner, i, p);
+        let mut one = String::new();
+        ci::write_elements(&mut one, i, p);
+        if i.root == 1 {
+            inner.push_str(&one);
+            if main_end.is_none() {
+                main_end = inner.rfind("</lf:group>");
+            }
+        } else {
+            let end = main_end
+                .ok_or_else(|| unobserved("a main item of the user settings without its page"))?;
+            inner.insert_str(end, &one);
+            main_end = Some(end + one.len());
+        }
         titles.extend(ci::titles_of(i, p));
     }
     let start = elements
@@ -445,7 +462,7 @@ fn layout_patch(
         titles: &titles,
         hidden: &hidden,
         cfg,
-        id: SETTINGS_FORM_ID,
+        id: form_id,
         pictures: &pictures,
     };
     let layout = super::hippo::layouter(&full, &form)
@@ -513,6 +530,8 @@ fn post_attrs(ty: &str) -> &'static [&'static str] {
             "searchOnInput",
         ],
         "TextBox" => &[
+            "autoChoice",
+            "autoMark",
             "choice",
             "choiceHistory",
             "finalInputByStringChoiceDataGetMode",
@@ -624,34 +643,141 @@ fn generated_items(
         }
         last = Some(at);
     }
-    let first = kinds
+    let items: Vec<UserItem> = kinds
         .iter()
-        .position(|k| !matches!(*k, "ConditionalAppearance" | "FilterItemComparison"))
-        .ok_or_else(refuse)?;
-    let mut variants = Vec::new();
-    for (n, k) in kinds.iter().enumerate() {
-        variants.push(match (*k, n == first) {
-            ("FilterItemComparison", _) if n == 0 => "comparison",
-            ("Filter", true) => "filter",
-            ("Order", true) => "order.first",
-            ("Order", false) => "order",
-            ("ConditionalAppearance", _) => "appearance",
-            ("SettingStructure", false) => "structure",
-            _ => return Err(refuse()),
-        });
+        .enumerate()
+        .map(|(n, k)| match *k {
+            "FilterItemComparison" if n == 0 => Ok(UserItem {
+                part: Part::Comparison,
+                title: comparison.map(|c| c.title.clone()).unwrap_or_default(),
+                choice: comparison.map(|c| c.choice.clone()).unwrap_or_default(),
+            }),
+            "Filter" => Ok(UserItem::of(Part::Filter)),
+            "Order" => Ok(UserItem::of(Part::Order)),
+            "ConditionalAppearance" => Ok(UserItem::of(Part::Appearance)),
+            "SettingStructure" => Ok(UserItem::of(Part::Structure)),
+            _ => Err(refuse()),
+        })
+        .collect::<Result<_, _>>()?;
+    let at = Composer {
+        form_id: SETTINGS_FORM_ID,
+        data_ids: &["1"],
+        data_name: "КОМПОНОВЩИКНАСТРОЕК",
+    };
+    let mut g = generate(cfg, &at, &items, elements).map_err(|_| refuse())?;
+    g.cd.insert_str(0, "<m><ccn>settingsComposer</ccn></m>");
+    g.dd.insert_str(0, &format!("<m ce=\"{}\"/>", g.focus));
+    Ok(g)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    Comparison,
+    Parameter {
+        always: bool,
+        mark: bool,
+        beginning: bool,
+    },
+    GroupUse,
+    Selection,
+    Filter,
+    Order,
+    Appearance,
+    Structure,
+    None,
+}
+
+pub(crate) struct UserItem {
+    pub(crate) part: Part,
+    pub(crate) title: String,
+    pub(crate) choice: String,
+}
+
+impl UserItem {
+    pub(crate) fn of(part: Part) -> Self {
+        Self {
+            part,
+            title: String::new(),
+            choice: String::new(),
+        }
+    }
+}
+
+pub(crate) struct Composer<'a> {
+    pub(crate) form_id: &'a str,
+    pub(crate) data_ids: &'a [&'a str],
+    pub(crate) data_name: &'a str,
+}
+
+pub(crate) const REPORT_COMPOSER: [&str; 2] = ["1", "0:b9754f01-29e9-11d6-a3c7-0050bae0a776"];
+
+pub(crate) fn generate(
+    cfg: &Configuration,
+    at: &Composer<'_>,
+    items: &[UserItem],
+    elements: &str,
+) -> Result<Generated, QueryError> {
+    let refuse = || {
+        unobserved(format!(
+            "the settings form with the user settings {:?}",
+            items.iter().map(|i| i.part).collect::<Vec<_>>()
+        ))
+    };
+    let report = at.data_ids.len() > 1;
+    let main = |p: Part| {
+        matches!(
+            p,
+            Part::Comparison | Part::Parameter { .. } | Part::GroupUse
+        )
+    };
+    let shown: Vec<(usize, &UserItem)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.part != Part::None)
+        .collect();
+    let mains = shown.iter().filter(|(_, i)| main(i.part)).count();
+    if mains > 0 && !main(shown[0].1.part) {
+        return Err(refuse());
+    }
+    for (n, (_, i)) in shown.iter().enumerate() {
+        if !main(i.part)
+            && !(report && i.part == Part::Structure)
+            && shown[..n].iter().any(|(_, j)| j.part == i.part)
+        {
+            return Err(refuse());
+        }
+    }
+    let first = shown.iter().position(|(_, i)| {
+        !main(i.part) && i.part != Part::Appearance && !(report && i.part == Part::Structure)
+    });
+    if shown.is_empty() || (first.is_none() && mains == 0) {
+        return Err(refuse());
     }
     use super::composer_items as ci;
-    let pages: Vec<(Vec<ci::Node>, Option<&str>)> = variants
-        .iter()
-        .map(|v| match *v {
-            "comparison" => (ci::filter_item(), None),
-            "filter" => (ci::filter(true), Some("10007:FILTER")),
-            "order.first" => (ci::order(true), Some("10008:ORDER")),
-            "order" => (ci::order(false), Some("10008:ORDER")),
-            "appearance" => (ci::appearance(), Some("10010:CONDITIONALAPPEARANCE")),
-            _ => (ci::structure(), Some("10011:STRUCTURE")),
-        })
-        .collect();
+    let mut pages: Vec<(Vec<ci::Node>, Option<&str>)> = Vec::new();
+    for (k, (_, i)) in shown.iter().enumerate() {
+        let is_first = Some(k) == first;
+        let mut nodes = match i.part {
+            Part::Comparison => (ci::filter_item(), None),
+            Part::Parameter {
+                always,
+                mark,
+                beginning,
+            } => (ci::parameter(always, mark, beginning), None),
+            Part::GroupUse => (ci::group_use(), None),
+            Part::Selection if report => (ci::selection(is_first), Some("10009:SELECTION")),
+            Part::Filter if is_first || report => (ci::filter(is_first), Some("10007:FILTER")),
+            Part::Order => (ci::order_of(is_first, report), Some("10008:ORDER")),
+            Part::Appearance => (ci::appearance(), Some("10010:CONDITIONALAPPEARANCE")),
+            Part::Structure if report => (ci::report_structure(), Some("10011:STRUCTURE")),
+            Part::Structure if !is_first => (ci::structure(), Some("10011:STRUCTURE")),
+            _ => return Err(refuse()),
+        };
+        if main(i.part) && k > 0 {
+            nodes.0 = ci::off_page(nodes.0);
+        }
+        pages.push(nodes);
+    }
     let mut a_bases = Vec::new();
     let mut next = 29;
     for (p, _) in &pages {
@@ -666,27 +792,31 @@ fn generated_items(
     let f = next;
     let page_ids: Vec<PageIds> = pages
         .iter()
+        .zip(&shown)
         .enumerate()
-        .map(|(n, (_, part))| {
-            let mut data_ids = vec![
-                "1".to_string(),
-                "1".to_string(),
-                format!("{n}:e67e2953-cebe-4d97-bb93-12b17e6384f8"),
-            ];
-            let mut data_name = format!("КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{n}]");
+        .map(|(k, ((_, part), (n, item)))| {
+            let mut data_ids: Vec<String> = at.data_ids.iter().map(|i| (*i).to_string()).collect();
+            data_ids.push("1".into());
+            data_ids.push(format!("{n}:e67e2953-cebe-4d97-bb93-12b17e6384f8"));
+            let mut data_name = format!("{}.USERSETTINGS[{n}]", at.data_name);
             if let Some((id, name)) = part.and_then(|p| p.split_once(':')) {
                 data_ids.push(id.into());
                 data_name.push('.');
                 data_name.push_str(name);
             }
             PageIds {
-                a: a_bases[n],
-                b: b_bases[n],
+                a: a_bases[k],
+                b: b_bases[k],
+                root: if main(item.part) && k > 0 {
+                    a_bases[0]
+                } else {
+                    1
+                },
                 prefix: format!("КомпоновщикНастроекПользовательскиеНастройкиЭлемент{n}"),
                 data_ids,
                 data_name,
-                title: comparison.map(|c| c.title.clone()).unwrap_or_default(),
-                choice: comparison.map(|c| c.choice.clone()).unwrap_or_default(),
+                title: item.title.clone(),
+                choice: item.choice.clone(),
             }
         })
         .collect();
@@ -699,25 +829,38 @@ fn generated_items(
     let mut elemcs =
         String::from("<lf:elemcs type=\"3\" id=\"1\"><lf:group kind=\"Pages\"/></lf:elemcs>");
     created(ci::Phase::A, &mut elemcs);
-    let (removed, again) = bar_again(elements, f)?;
-    elemcs.push_str(&removed);
-    created(ci::Phase::B, &mut elemcs);
-    elemcs.push_str(&again);
-    for ((p, _), ids) in pages.iter().zip(&page_ids) {
-        ci::write_types(&mut elemcs, ids, p);
+    let created_a = elemcs.len();
+    if f > b_bases[0] {
+        let (removed, again) = bar_again(elements, f)?;
+        elemcs.push_str(&removed);
+        created(ci::Phase::B, &mut elemcs);
+        elemcs.push_str(&again);
     }
-    let mut cd = String::from("<m><ccn>settingsComposer</ccn></m>");
+    let on_main = |k: usize| main(shown[k].1.part);
+    for pass in [true, false] {
+        for (k, ((p, _), ids)) in pages.iter().zip(&page_ids).enumerate() {
+            if on_main(k) == pass {
+                ci::write_types(&mut elemcs, ids, p);
+            }
+        }
+    }
+    let mut cd = String::new();
     for ((p, _), ids) in pages.iter().zip(&page_ids) {
         ci::write_controls(&mut cd, ids, p);
     }
-    let (pre, post) = layout_patch(cfg, elements, &pages, &page_ids)?;
-    let (focus, page) = match variants[0] {
-        "comparison" => (a_bases[0] + 4, "Основные".to_string()),
-        _ => (a_bases[0] + 6, "Элемент0".to_string()),
+    let (pre, post) = layout_patch(cfg, at.form_id, elements, &pages, &page_ids)?;
+    let (focus, page) = if mains > 0 {
+        let field = pages[0]
+            .0
+            .iter()
+            .find(|n| matches!(n.kind, ci::Kind::Field(_)))
+            .map(|n| n.at.1)
+            .ok_or_else(refuse)?;
+        (a_bases[0] + usize::from(field), "Основные".to_string())
+    } else {
+        (a_bases[0] + 6, format!("Элемент{}", shown[0].0))
     };
-    let dd = format!(
-        "<m ce=\"{focus}\"/><g id=\"1\" cp=\"КомпоновщикНастроекПользовательскиеНастройки{page}\"/>"
-    );
+    let dd = format!("<g id=\"1\" cp=\"КомпоновщикНастроекПользовательскиеНастройки{page}\"/>");
     let mut urls: Vec<&str> = Vec::new();
     for part in [pre.as_str(), post.as_str()] {
         for (at, _) in part.match_indices("url=\"") {
@@ -740,7 +883,9 @@ fn generated_items(
     }
     Ok(Generated {
         elemcs,
+        created_a,
         cd,
+        focus,
         dd,
         picmnf,
         pre,
@@ -816,6 +961,241 @@ pub(crate) fn initial_info() -> String {
     answer("<haveParameterFields>false</haveParameterFields>")
 }
 
+const DYN_LIST_APPEARANCE_BASE: &[&str] = &[
+    "BorderColor",
+    "BorderStyle",
+    "Indent",
+    "AutoIndent",
+    "VerticalAlign",
+    "Placement",
+    "TextOrientation",
+    "MinWidth",
+    "MinHeight",
+    "MaxWidth",
+    "MaxHeight",
+    "HorizontalMerge",
+    "VerticalMerge",
+    "HorizontalLevel",
+    "VerticalLevel",
+    "Details",
+    "ColorInChart",
+    "ChartType",
+    "ShowGraphicalDataRepresentationInChartLegend",
+    "ShowGraphicalDataRepresentationInChart",
+    "ChartTrendlines",
+    "ReadOnly",
+    "HorizontalStretch",
+    "WidthWeightFactor",
+    "IndicatorInChart",
+    "MarkerInChart",
+    "LineInChart",
+    "ReferenceLineInChart",
+    "ReferenceBandInChart",
+    "TextPositionRelativeToPicture",
+    "PictureVerticalAlign",
+    "PictureHorizontalAlign",
+    "GraphicalRepresentationTypeInChart",
+    "StackTypeInChart",
+    "UsedValueAxisInChart",
+    "StackGroupInChart",
+    "LabelValueFormatInChart",
+    "DataTableFormatInChart",
+    "LeftMargin",
+    "RightMargin",
+    "TopMargin",
+    "BottomMargin",
+    "HighlightMode",
+    "SortDirection",
+];
+
+const DYN_LIST_APPEARANCE_TAXI_EXTRA: &[&str] = &[
+    "Picture",
+    "PictureOutput",
+    "PictureSize",
+    "MarkType",
+    "MarkColor",
+];
+
+const REPORT_APPEARANCE_RESTRICTIONS: &[&str] = &[
+    "Visible",
+    "Enabled",
+    "ReadOnly",
+    "Show",
+    "MarkType",
+    "MarkColor",
+];
+
+pub(crate) fn appearance_restriction(is_dyn_list: bool, v85: bool) -> String {
+    let mut items = String::new();
+    if is_dyn_list {
+        for name in DYN_LIST_APPEARANCE_BASE {
+            items.push_str("<item>");
+            items.push_str(name);
+            items.push_str("</item>");
+        }
+        if !v85 {
+            for name in DYN_LIST_APPEARANCE_TAXI_EXTRA {
+                items.push_str("<item>");
+                items.push_str(name);
+                items.push_str("</item>");
+            }
+        }
+    } else {
+        for name in REPORT_APPEARANCE_RESTRICTIONS {
+            items.push_str("<item>");
+            items.push_str(name);
+            items.push_str("</item>");
+        }
+    }
+    answer(&items)
+}
+
+pub(crate) fn call_settings_form(
+    sf: &SettingsForm,
+    body: &[u8],
+    tokens: &Tokens,
+) -> Result<String, QueryError> {
+    let d = parse(body)?;
+    let r = d.root_element();
+    let prm = kid(r, "prm").ok_or_else(|| QueryError::Request("call: no prm".into()))?;
+    let method = prm
+        .attribute("name")
+        .ok_or_else(|| QueryError::Request("call: no method name".into()))?;
+    if method != super::compose::UPDATE_USER_SETTINGS && method != super::compose::STANDARD {
+        return Err(unobserved(format!(
+            "logForm?cmd=call {method} of the settings form of a list"
+        )));
+    }
+    let id = kid(r, "id")
+        .and_then(|n| n.text())
+        .unwrap_or(SETTINGS_FORM_ID);
+    let fid = kid(r, "fid")
+        .and_then(|n| n.text())
+        .unwrap_or(sf.fid.as_str());
+    let fover = kid(r, "fover")
+        .and_then(|n| n.text())
+        .unwrap_or(tokens.fover.as_str());
+
+    let mut single_items: Vec<(usize, bool, bool)> = Vec::new();
+    if let Some(us) = r
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "userSettings")
+    {
+        for (idx, item) in us.children().filter(|c| c.is_element()).enumerate() {
+            let xsi_ty = item
+                .attribute((NS_XSI, "type"))
+                .unwrap_or("")
+                .rsplit(':')
+                .next()
+                .unwrap_or("");
+            if !matches!(
+                xsi_ty,
+                "Filter" | "Order" | "Selection" | "ConditionalAppearance" | "SettingStructure"
+            ) {
+                let is_filter_item = xsi_ty == "FilterItemComparison";
+                let cmp = kid_text(item, "comparisonType");
+                let has_value = !matches!(cmp, "Filled" | "NotFilled");
+                single_items.push((idx, is_filter_item, has_value));
+            }
+        }
+    }
+
+    let mut elchs = String::new();
+    if !single_items.is_empty() {
+        let mut next_id = 550u32;
+        let main_id = next_id;
+        next_id += 2;
+        elchs.push_str(&format!(
+            "<lf:elemcs type=\"0\" id=\"{main_id}\" pid=\"1\" aid=\"29\" \
+name=\"КомпоновщикНастроекПользовательскиеНастройкиОсновные\">\
+<lf:guid>2883b55c-ecd7-431a-9da5-46fb5127d8ee</lf:guid></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"{main_id}\"><lf:group org=\"AutoGenerated\" kind=\"Page\" verStretch=\"false\">\
+<lf:title>Основные</lf:title><lf:pageData grouping=\"Vertical\">\
+<lf:pic url=\"v8res://dcscore/_items.zip\"/></lf:pageData></lf:group></lf:elemcs>"
+        ));
+        for (idx, is_filter_item, has_value) in single_items {
+            let grp_id = next_id;
+            next_id += 2;
+            let use_id = next_id;
+            next_id += 4;
+            elchs.push_str(&format!(
+                "<lf:elemcs type=\"0\" id=\"{grp_id}\" pid=\"{main_id}\" aid=\"0\" \
+name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}\">\
+<lf:guid>2883b55c-ecd7-431a-9da5-46fb5127d8ee</lf:guid></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"{grp_id}\"><lf:group org=\"AutoGenerated\" kind=\"UsualGroup\">\
+<lf:usualData repres=\"None\" bhv=\"Usual\" showTitle=\"false\" grouping=\"AlwaysHorizontal\"/></lf:group></lf:elemcs>\
+<lf:elemcs type=\"0\" id=\"{use_id}\" pid=\"{grp_id}\" aid=\"0\" \
+name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}Использование\">\
+<lf:guid>fd61cb9e-92dc-4c31-950a-c5105c637e71</lf:guid></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"{use_id}\"><lf:field org=\"AutoGenerated\" kind=\"CheckBoxField\" titleLocation=\"Left\" clearEvents=\"true\">\
+<lf:prop><lf:id>1</lf:id><lf:id>1</lf:id><lf:id>{idx}:e67e2953-cebe-4d97-bb93-12b17e6384f8</lf:id><lf:id>10000</lf:id></lf:prop>\
+<lf:propName>КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{idx}].USE</lf:propName>\
+<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp><lf:checkData/></lf:field></lf:elemcs>"
+            ));
+            if is_filter_item {
+                let cmp_id = next_id;
+                next_id += 4;
+                elchs.push_str(&format!(
+                    "<lf:elemcs type=\"0\" id=\"{cmp_id}\" pid=\"{grp_id}\" aid=\"0\" \
+name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}ВидСравненияЭлементаОтбора\">\
+<lf:guid>fd61cb9e-92dc-4c31-950a-c5105c637e71</lf:guid></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"{cmp_id}\"><lf:field org=\"AutoGenerated\" kind=\"InputField\" titleLocation=\"None\" horStretch=\"false\" clearEvents=\"true\">\
+<lf:prop><lf:id>1</lf:id><lf:id>1</lf:id><lf:id>{idx}:e67e2953-cebe-4d97-bb93-12b17e6384f8</lf:id><lf:id>10003</lf:id></lf:prop>\
+<lf:propName>КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{idx}].COMPARISONTYPE</lf:propName>\
+<lf:tdp><v8:Type xmlns:dcsset=\"{NS_DCS_SETTINGS}\">dcsset:DataCompositionComparisonType</v8:Type></lf:tdp>\
+<lf:inputData openBtn=\"false\" allowInputEmptyMultipleValues=\"true\"/></lf:field></lf:elemcs>"
+                ));
+            }
+            if has_value {
+                let val_id = next_id;
+                next_id += 4;
+                elchs.push_str(&format!(
+                    "<lf:elemcs type=\"0\" id=\"{val_id}\" pid=\"{grp_id}\" aid=\"0\" \
+name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}Значение\">\
+<lf:guid>fd61cb9e-92dc-4c31-950a-c5105c637e71</lf:guid></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"{val_id}\"><lf:field org=\"AutoGenerated\" kind=\"InputField\" titleLocation=\"None\" autoMaxWidth=\"false\" clearEvents=\"true\">\
+<lf:prop><lf:id>1</lf:id><lf:id>1</lf:id><lf:id>{idx}:e67e2953-cebe-4d97-bb93-12b17e6384f8</lf:id><lf:id>10005</lf:id></lf:prop>\
+<lf:propName>КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{idx}].VALUE</lf:propName>\
+<lf:inputData openBtn=\"false\" allowInputEmptyMultipleValues=\"true\"/></lf:field></lf:elemcs>"
+                ));
+            }
+        }
+    }
+
+    let mut out = String::from(PROLOG);
+    out.push_str("<request xmlns=\"");
+    out.push_str(NS_WS);
+    out.push('"');
+    for (p, u) in PREFIXES {
+        out.push_str(&format!(" xmlns:{p}=\"{u}\""));
+    }
+    out.push_str("><id>");
+    escape(id, &mut out);
+    out.push_str("</id><fid>");
+    escape(fid, &mut out);
+    out.push_str("</fid><fover>");
+    escape(fover, &mut out);
+    out.push_str(
+        "</fover><prm xmlns:m=\"http://v8.1c.ru/8.2/managed-application/modules\" name=\"",
+    );
+    escape(method, &mut out);
+    out.push_str("\"><m:ret xsi:nil=\"true\"/></prm>");
+    if !elchs.is_empty() {
+        out.push_str("<elchs>");
+        out.push_str(&elchs);
+        out.push_str("</elchs>");
+    }
+    out.push_str("<pchs/>");
+    if let Some(dd) = kid(r, "dd") {
+        let raw_text = std::str::from_utf8(body)
+            .unwrap_or("")
+            .trim_start_matches('\u{feff}');
+        out.push_str(&raw_text[dd.range()]);
+    }
+    out.push_str("</request>");
+    Ok(out)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum FieldUse {
     Filter,
@@ -863,90 +1243,171 @@ pub(crate) fn child_fields(
 ) -> Result<String, QueryError> {
     let d = parse(body)?;
     let r = d.root_element();
-    let usage = match kid_text(r, "fieldUse") {
-        "2" => FieldUse::Filter,
-        "5" => FieldUse::Order,
-        "1" => FieldUse::Selection,
-        u => return Err(unobserved(format!("getChildFields of the use {u}"))),
-    };
-    if !kid_text(r, "parentFieldPath").is_empty() {
-        return Err(unobserved("getChildFields of the fields of a field"));
+    let field_use: u8 = kid_text(r, "fieldUse")
+        .parse()
+        .ok()
+        .filter(|u| *u <= 9)
+        .ok_or_else(|| {
+            unobserved(format!(
+                "getChildFields of the use {}",
+                kid_text(r, "fieldUse")
+            ))
+        })?;
+    let level_count: usize = kid_text(r, "levelCount")
+        .parse()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| {
+            unobserved(format!(
+                "getChildFields with levelCount {}",
+                kid_text(r, "levelCount")
+            ))
+        })?;
+    let order_type = kid_text(r, "orderType");
+    if !matches!(order_type, "0" | "1") {
+        return Err(unobserved(format!(
+            "getChildFields with orderType {order_type}"
+        )));
     }
-    for (tag, want) in [
-        ("levelCount", "1"),
-        ("orderType", "1"),
-        ("onlyWithUserAccess", "true"),
-        ("onlyWithFeatureAccess", "true"),
-    ] {
+    for tag in ["onlyWithUserAccess", "onlyWithFeatureAccess"] {
         let v = kid_text(r, tag);
-        if v != want {
+        if !matches!(v, "true" | "false") {
             return Err(unobserved(format!("getChildFields with {tag} {v}")));
         }
     }
-    let mut fields = fields_of(cfg, t)?;
-    fields.retain(|f| match usage {
-        FieldUse::Filter => true,
-        FieldUse::Order => {
-            !matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_)) && !f.predefined_name
-        }
-        FieldUse::Selection => !matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_)),
-    });
-    fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
+    let parent = kid_text(r, "parentFieldPath");
+    let sort = order_type == "1";
     let mut out = String::new();
-    for f in &fields {
-        write_field(&mut out, f, usage);
-    }
-    if t.object.kind == MdKind::FilterCriterion && usage == FieldUse::Filter {
-        out.push_str(
-            "<item><dataPathInt>DataParameters</dataPathInt><dataPathRus>ПараметрыДанных</dataPathRus>\
-<title>Параметры</title><isFolder>true</isFolder></item>",
-        );
-    }
+    collect_list_child_fields(cfg, t, field_use, parent, level_count, sort, &mut out)?;
     Ok(answer(&out))
 }
 
-pub(super) fn write_field(out: &mut String, f: &Field, usage: FieldUse) {
-    write_field_as(out, f, usage, false);
+pub(super) fn field_use_kind(field_use: u8) -> FieldUse {
+    match field_use {
+        1 => FieldUse::Selection,
+        2 | 3 | 4 | 9 => FieldUse::Filter,
+        _ => FieldUse::Order,
+    }
 }
 
-pub(crate) fn cached_filter_fields(
+pub(super) fn retain_by_field_use(fields: &mut Vec<Field>, field_use: u8) {
+    match field_use {
+        2 | 3 | 4 | 9 => {}
+        5 => {
+            fields.retain(|f| {
+                !matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_))
+                    && !f.predefined_name
+            });
+        }
+        1 => {
+            fields.retain(|f| !matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_)));
+        }
+        _ => {
+            fields.retain(|f| !matches!(f.kind, Kind::Table));
+        }
+    }
+}
+
+fn eq_ci(a: &str, b: &str) -> bool {
+    bsl_prim::fold_name(a) == bsl_prim::fold_name(b)
+}
+
+fn collect_list_child_fields(
     cfg: &Configuration,
     t: &MainTable,
-) -> Result<String, QueryError> {
-    let mut fields = fields_of(cfg, t)?;
-    fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
-    let mut out = String::from("<item><fields><use>4</use>");
-    for f in &fields {
-        if matches!(f.kind, Kind::Table) {
-            return Err(unobserved("a cached available field of a tabular section"));
+    field_use: u8,
+    parent: &str,
+    level_count: usize,
+    sort: bool,
+    out: &mut String,
+) -> Result<(), QueryError> {
+    let mut added: Vec<(String, bool)> = Vec::new();
+    let usage = field_use_kind(field_use);
+    if parent.is_empty() {
+        if field_use != 6 {
+            let mut fields = fields_of(cfg, t)?;
+            retain_by_field_use(&mut fields, field_use);
+            if sort {
+                fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
+            }
+            for f in &fields {
+                let is_leaf = field_is_leaf(&f.kind);
+                write_field(out, f, usage);
+                added.push((f.int.clone(), is_leaf));
+            }
         }
-        if matches!(f.kind, Kind::Uuid) {
-            return Err(unobserved(
-                "a cached available field of a unique identifier",
-            ));
+        let show_params_folder = !(field_use < 9 && ((0x122u16 >> field_use) & 1) != 0);
+        if t.object.kind == MdKind::FilterCriterion && show_params_folder {
+            out.push_str(
+                "<item><dataPathInt>DataParameters</dataPathInt><dataPathRus>ПараметрыДанных</dataPathRus>\
+<title>Параметры</title><isFolder>true</isFolder></item>",
+            );
+            added.push(("DataParameters".to_string(), false));
         }
-        if matches!(f.kind, Kind::Characteristic(_)) {
-            return Err(unobserved(
-                "a cached available field of the value of a characteristic",
-            ));
+    } else if eq_ci(parent, "SystemFields") || eq_ci(parent, "СистемныеПоля") {
+    } else if eq_ci(parent, "DataParameters") || eq_ci(parent, "ПараметрыДанных") {
+        if t.object.kind == MdKind::FilterCriterion
+            && let Some(MdValue::Type(ty)) = t.object.prop("Type")
+        {
+            write_criterion_param(out, ty);
         }
-        if matches!(f.kind, Kind::RefOrFixedStr(..)) {
-            return Err(unobserved(
-                "a cached available field of a reference or a fixed string",
-            ));
+    } else if let Some((base_path, folder_kind)) = parse_date_folder_suffix(parent) {
+        let root_fields = fields_of(cfg, t)?;
+        if let Some(resolved) = resolve_field_path(cfg, Some(t.object), &root_fields, base_path)?
+            && let Kind::Date(fr) = resolved.kind
+        {
+            write_date_leaves(
+                out,
+                &resolved.int,
+                &resolved.rus,
+                &resolved.title,
+                fr,
+                folder_kind,
+                field_use,
+            );
         }
-        write_field_as(&mut out, f, FieldUse::Filter, true);
+    } else {
+        let root_fields = fields_of(cfg, t)?;
+        if let Some(resolved) = resolve_field_path(cfg, Some(t.object), &root_fields, parent)? {
+            write_resolved_children(cfg, &resolved, field_use, sort, out, &mut added)?;
+        }
     }
-    out.push_str("</fields></item>");
-    Ok(out)
+    if level_count > 1 {
+        for (path, is_leaf) in added {
+            if !is_leaf {
+                collect_list_child_fields(cfg, t, field_use, &path, level_count - 1, sort, out)?;
+            }
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache: bool) {
-    let tag = if cache { "field" } else { "item" };
-    out.push_str(&format!("<{tag}><dataPathInt>"));
+fn write_criterion_param(out: &mut String, ty: &TypeDescription) {
+    let Ok(kind) = kind_of("ПараметрКритерияОтбора", ty) else {
+        return;
+    };
+    let f = Field {
+        int: "DataParameters.ПараметрКритерияОтбора".to_string(),
+        rus: Some("ПараметрыДанных.ПараметрКритерияОтбора"),
+        title: "Параметры.Параметр критерия отбора".to_string(),
+        kind,
+        predefined_name: false,
+        quick: false,
+        folders: None,
+        links: Vec::new(),
+        inputs: false,
+        type_link: None,
+    };
+    write_param_style_field(out, &f);
+}
+
+fn write_param_style_field(out: &mut String, f: &Field) {
+    out.push_str("<item><dataPathInt>");
     escape(&f.int, out);
     out.push_str("</dataPathInt>");
-    if let Some(r) = f.rus {
+    if let Some(r) = f.rus
+        && r != f.int
+    {
         out.push_str("<dataPathRus>");
         escape(r, out);
         out.push_str("</dataPathRus>");
@@ -954,6 +1415,458 @@ pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache
     out.push_str("<title>");
     escape(&f.title, out);
     out.push_str("</title>");
+    write_kind_value_type(out, &f.kind, false);
+    out.push_str("<isLeaf>true</isLeaf>");
+    let cmp = compare_kind_of(&f.kind, f.predefined_name);
+    if cmp != 0 {
+        out.push_str(&format!(
+            "<availableCompareKind>{cmp}</availableCompareKind>"
+        ));
+    }
+    out.push_str("</item>");
+}
+
+pub(super) struct ResolvedField<'c> {
+    pub(super) int: String,
+    pub(super) rus: String,
+    pub(super) title: String,
+    pub(super) kind: Kind,
+    pub(super) owner_object: Option<&'c MdObject>,
+    pub(super) ts_name: Option<String>,
+}
+
+pub(super) fn resolve_field_path<'c>(
+    cfg: &'c Configuration,
+    root_object: Option<&'c MdObject>,
+    root_fields: &[Field],
+    path: &str,
+) -> Result<Option<ResolvedField<'c>>, QueryError> {
+    let segments: Vec<&str> = path.split('.').collect();
+    let Some((first, rest)) = segments.split_first() else {
+        return Ok(None);
+    };
+    let Some(f) = root_fields
+        .iter()
+        .find(|f| eq_ci(&f.int, first) || f.rus.is_some_and(|r| eq_ci(r, first)))
+    else {
+        return Ok(None);
+    };
+    let mut cur_int = f.int.clone();
+    let mut cur_rus = f.rus.map(str::to_string).unwrap_or_else(|| f.int.clone());
+    let mut cur_title = f.title.clone();
+    let mut cur_kind = f.kind.clone();
+    let mut cur_owner = root_object;
+    let mut cur_ts = matches!(f.kind, Kind::Table).then(|| f.int.clone());
+
+    for seg in rest {
+        let next_fields = match &cur_kind {
+            Kind::Ref(ref_ty) => {
+                let Some(obj) = ref_object(cfg, ref_ty) else {
+                    return Ok(None);
+                };
+                cur_owner = Some(obj);
+                object_fields_for_ref(cfg, obj)?
+            }
+            Kind::Table => {
+                let (Some(obj), Some(ts_name)) = (cur_owner, cur_ts.as_deref()) else {
+                    return Ok(None);
+                };
+                tabular_section_fields(cfg, obj, ts_name)?
+            }
+            _ => return Ok(None),
+        };
+        let Some(nf) = next_fields
+            .iter()
+            .find(|f| eq_ci(&f.int, seg) || f.rus.is_some_and(|r| eq_ci(r, seg)))
+        else {
+            return Ok(None);
+        };
+        cur_int = format!("{cur_int}.{}", nf.int);
+        cur_rus = format!("{cur_rus}.{}", nf.rus.unwrap_or(&nf.int));
+        cur_title = format!("{cur_title}.{}", nf.title);
+        cur_ts = matches!(nf.kind, Kind::Table).then(|| nf.int.clone());
+        cur_kind = nf.kind.clone();
+    }
+    Ok(Some(ResolvedField {
+        int: cur_int,
+        rus: cur_rus,
+        title: cur_title,
+        kind: cur_kind,
+        owner_object: cur_owner,
+        ts_name: cur_ts,
+    }))
+}
+
+pub(super) fn write_resolved_children(
+    cfg: &Configuration,
+    resolved: &ResolvedField<'_>,
+    field_use: u8,
+    sort: bool,
+    out: &mut String,
+    added: &mut Vec<(String, bool)>,
+) -> Result<(), QueryError> {
+    let usage = field_use_kind(field_use);
+    match &resolved.kind {
+        Kind::Ref(ref_ty) => {
+            let Some(obj) = ref_object(cfg, ref_ty) else {
+                return Ok(());
+            };
+            if field_use != 6 {
+                let mut children = object_fields_for_ref(cfg, obj)?;
+                retain_by_field_use(&mut children, field_use);
+                if sort {
+                    children
+                        .sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
+                }
+                let prefix = (
+                    resolved.int.as_str(),
+                    resolved.rus.as_str(),
+                    resolved.title.as_str(),
+                );
+                for c in &children {
+                    let is_leaf = field_is_leaf(&c.kind);
+                    write_field_prefixed(out, Some(prefix), c, usage, false);
+                    added.push((format!("{}.{}", resolved.int, c.int), is_leaf));
+                }
+            }
+        }
+        Kind::Table => {
+            if field_use != 6
+                && let (Some(obj), Some(ts_name)) =
+                    (resolved.owner_object, resolved.ts_name.as_deref())
+            {
+                let mut children = tabular_section_fields(cfg, obj, ts_name)?;
+                retain_by_field_use(&mut children, field_use);
+                if sort {
+                    children
+                        .sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
+                }
+                let prefix = (
+                    resolved.int.as_str(),
+                    resolved.rus.as_str(),
+                    resolved.title.as_str(),
+                );
+                for c in &children {
+                    let is_leaf = field_is_leaf(&c.kind);
+                    write_field_prefixed(out, Some(prefix), c, usage, false);
+                    added.push((format!("{}.{}", resolved.int, c.int), is_leaf));
+                }
+            }
+        }
+        Kind::Date(_) if field_use < 6 || field_use == 9 => {
+            write_date_folders(out, &resolved.int, &resolved.rus, &resolved.title, added);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn object_fields_for_ref(
+    cfg: &Configuration,
+    obj: &MdObject,
+) -> Result<Vec<Field>, QueryError> {
+    let prefix = match obj.kind {
+        MdKind::Catalog => "Catalog",
+        MdKind::Document => "Document",
+        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+        _ => return Ok(Vec::new()),
+    };
+    let table_name = format!("{prefix}.{}", obj.name);
+    let mt = super::dlist::main_table(cfg, &table_name)?;
+    fields_of(cfg, &mt)
+}
+
+fn tabular_section_fields(
+    cfg: &Configuration,
+    obj: &MdObject,
+    ts_name: &str,
+) -> Result<Vec<Field>, QueryError> {
+    let Some(ts) = obj
+        .children
+        .iter()
+        .find(|c| c.tag == ChildTag::TabularSection && eq_ci(&c.name, ts_name))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = vec![Field {
+        int: "LineNumber".to_string(),
+        rus: Some("НомерСтроки"),
+        title: "Номер строки".to_string(),
+        kind: Kind::Num {
+            digits: 5,
+            fraction: 0,
+            nonnegative: true,
+        },
+        predefined_name: false,
+        quick: false,
+        folders: None,
+        links: Vec::new(),
+        inputs: true,
+        type_link: None,
+    }];
+    for c in &ts.children {
+        if c.tag != ChildTag::Attribute {
+            continue;
+        }
+        let Some(ty) = c.type_desc() else {
+            continue;
+        };
+        if matches!(ty.types.as_slice(), [one] if one.name.to_string() == "v8:ValueStorage") {
+            continue;
+        }
+        let Ok(kind) = attribute_kind(&c.name, ty) else {
+            continue;
+        };
+        let title = c
+            .synonym
+            .0
+            .iter()
+            .find(|(l, t)| l == "ru" && !t.is_empty())
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| c.name.clone());
+        let own = match c.prop("QuickChoice") {
+            Some(MdValue::Text(t)) => Some(t.trim()),
+            _ => None,
+        };
+        let (quick, folders) = match &kind {
+            Kind::Ref(r) | Kind::RefOrFixedStr(r, _) => {
+                let folders = match c.prop("ChoiceFoldersAndItems") {
+                    Some(MdValue::Text(t)) => t.trim().to_string(),
+                    _ => "Items".to_string(),
+                };
+                (quick_choice(cfg, r, own).unwrap_or(false), Some(folders))
+            }
+            _ => (false, None),
+        };
+        out.push(Field {
+            int: c.name.clone(),
+            rus: None,
+            title,
+            kind,
+            predefined_name: false,
+            quick,
+            folders,
+            links: Vec::new(),
+            inputs: true,
+            type_link: None,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DateFolderKind {
+    BeginDates,
+    EndDates,
+    DateParts,
+}
+
+pub(super) fn parse_date_folder_suffix(path: &str) -> Option<(&str, DateFolderKind)> {
+    let (prefix, suffix) = path.rsplit_once('.')?;
+    if prefix.is_empty() {
+        return None;
+    }
+    if eq_ci(suffix, "BeginDates") || eq_ci(suffix, "ДатыНачала") {
+        Some((prefix, DateFolderKind::BeginDates))
+    } else if eq_ci(suffix, "EndDates") || eq_ci(suffix, "ДатыКонца") {
+        Some((prefix, DateFolderKind::EndDates))
+    } else if eq_ci(suffix, "DateParts") || eq_ci(suffix, "ЧастиДат") {
+        Some((prefix, DateFolderKind::DateParts))
+    } else {
+        None
+    }
+}
+
+pub(super) fn write_date_folders(
+    out: &mut String,
+    int_path: &str,
+    rus_path: &str,
+    title: &str,
+    added: &mut Vec<(String, bool)>,
+) {
+    for (en, ru, ru_title) in [
+        ("BeginDates", "ДатыНачала", "Даты начала"),
+        ("EndDates", "ДатыКонца", "Даты конца"),
+        ("DateParts", "ЧастиДат", "Части дат"),
+    ] {
+        let full_int = format!("{int_path}.{en}");
+        let full_rus = format!("{rus_path}.{ru}");
+        out.push_str("<item><dataPathInt>");
+        escape(&full_int, out);
+        out.push_str("</dataPathInt>");
+        if full_rus != full_int {
+            out.push_str("<dataPathRus>");
+            escape(&full_rus, out);
+            out.push_str("</dataPathRus>");
+        }
+        out.push_str("<title>");
+        escape(title, out);
+        out.push('.');
+        escape(ru_title, out);
+        out.push_str("</title><isFolder>true</isFolder></item>");
+        added.push((full_int, false));
+    }
+}
+
+pub(super) fn write_date_leaves(
+    out: &mut String,
+    int_path: &str,
+    rus_path: &str,
+    title: &str,
+    fr: &'static str,
+    folder: DateFolderKind,
+    field_use: u8,
+) {
+    let has_date = fr != "Time";
+    let has_time = fr != "Date";
+    let with_cmp = matches!(field_use, 2 | 3 | 4 | 9);
+    let mut emit = |en: &str, ru: &str, ru_title: &str, kind: Kind| {
+        let full_int = format!("{int_path}.{en}");
+        let full_rus = format!("{rus_path}.{ru}");
+        out.push_str("<item><dataPathInt>");
+        escape(&full_int, out);
+        out.push_str("</dataPathInt>");
+        if full_rus != full_int {
+            out.push_str("<dataPathRus>");
+            escape(&full_rus, out);
+            out.push_str("</dataPathRus>");
+        }
+        out.push_str("<title>");
+        escape(title, out);
+        out.push('.');
+        escape(ru_title, out);
+        out.push_str("</title>");
+        write_kind_value_type(out, &kind, false);
+        out.push_str("<isLeaf>true</isLeaf>");
+        if with_cmp {
+            let cmp = compare_kind_of(&kind, false);
+            if cmp != 0 {
+                out.push_str(&format!(
+                    "<availableCompareKind>{cmp}</availableCompareKind>"
+                ));
+            }
+        }
+        out.push_str("</item>");
+    };
+    match folder {
+        DateFolderKind::BeginDates => {
+            if has_date {
+                for (en, ru, t) in [
+                    ("BegOfDay", "НачалоДня", "Начало дня"),
+                    ("BegOfWeek", "НачалоНедели", "Начало недели"),
+                    ("BegOfTenDays", "НачалоДекады", "Начало декады"),
+                    ("BegOfMonth", "НачалоМесяца", "Начало месяца"),
+                    ("BegOfQuarter", "НачалоКвартала", "Начало квартала"),
+                    ("BegOfHalfYear", "НачалоПолугодия", "Начало полугодия"),
+                    ("BegOfYear", "НачалоГода", "Начало года"),
+                ] {
+                    emit(en, ru, t, Kind::Date(fr));
+                }
+            }
+            if has_time {
+                for (en, ru, t) in [
+                    ("BegOfHour", "НачалоЧаса", "Начало часа"),
+                    ("BegOfMinute", "НачалоМинуты", "Начало минуты"),
+                ] {
+                    emit(en, ru, t, Kind::Date(fr));
+                }
+            }
+        }
+        DateFolderKind::EndDates => {
+            if has_date {
+                for (en, ru, t) in [
+                    ("EndOfDay", "КонецДня", "Конец дня"),
+                    ("EndOfWeek", "КонецНедели", "Конец недели"),
+                    ("EndOfTenDays", "КонецДекады", "Конец декады"),
+                    ("EndOfMonth", "КонецМесяца", "Конец месяца"),
+                    ("EndOfQuarter", "КонецКвартала", "Конец квартала"),
+                    ("EndOfHalfYear", "КонецПолугодия", "Конец полугодия"),
+                    ("EndOfYear", "КонецГода", "Конец года"),
+                ] {
+                    emit(en, ru, t, Kind::Date(fr));
+                }
+            }
+            if has_time {
+                for (en, ru, t) in [
+                    ("EndOfHour", "КонецЧаса", "Конец часа"),
+                    ("EndOfMinute", "КонецМинуты", "Конец минуты"),
+                ] {
+                    emit(en, ru, t, Kind::Date(fr));
+                }
+            }
+        }
+        DateFolderKind::DateParts => {
+            let num = |digits| Kind::Num {
+                digits,
+                fraction: 0,
+                nonnegative: true,
+            };
+            if has_date {
+                for (en, ru, t, k) in [
+                    ("Year", "Год", "Год", num(4)),
+                    ("HalfYear", "Полугодие", "Полугодие", num(1)),
+                    ("Quarter", "Квартал", "Квартал", num(1)),
+                    ("Month", "Месяц", "Месяц", num(2)),
+                    (
+                        "MonthName",
+                        "НазваниеМесяца",
+                        "Название месяца",
+                        Kind::Str(0),
+                    ),
+                    ("DayOfYear", "ДеньГода", "День года", num(3)),
+                    ("Day", "День", "День", num(2)),
+                    ("WeekOfYear", "НеделяГода", "Неделя года", num(2)),
+                    ("WeekDay", "ДеньНедели", "День недели", num(1)),
+                    (
+                        "WeekDayName",
+                        "НазваниеДняНедели",
+                        "Название дня недели",
+                        Kind::Str(0),
+                    ),
+                ] {
+                    emit(en, ru, t, k);
+                }
+            }
+            if has_time {
+                for (en, ru, t, k) in [
+                    ("Hour", "Час", "Час", num(2)),
+                    ("Minute", "Минута", "Минута", num(2)),
+                ] {
+                    emit(en, ru, t, k);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn field_is_leaf(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Str(_)
+            | Kind::Num { .. }
+            | Kind::Bool
+            | Kind::DocType(_)
+            | Kind::Uuid
+            | Kind::RecordType
+    )
+}
+
+pub(super) fn compare_kind_of(kind: &Kind, predefined_name: bool) -> u32 {
+    if predefined_name {
+        return 51331;
+    }
+    match kind {
+        Kind::DocType(_) | Kind::Uuid => 51331,
+        Kind::Refs(_) | Kind::Ref(_) => 64387,
+        Kind::Str(0) => 1_033_280,
+        Kind::Str(_) => 1_035_519,
+        Kind::Num { .. } | Kind::Date(_) | Kind::RecordType => 51391,
+        Kind::Bool => 49155,
+        Kind::Table | Kind::Characteristic(_) | Kind::RefOrFixedStr(..) => 1_048_575,
+    }
+}
+
+fn write_kind_value_type(out: &mut String, kind: &Kind, cache: bool) {
     let core = if cache {
         String::new()
     } else {
@@ -969,12 +1882,8 @@ pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache
         escape(r, out);
         out.push_str(&format!("</{v}Type>"));
     };
-    match &f.kind {
-        Kind::Table => {
-            out.push_str("<isFolder>true</isFolder><isTable>true</isTable><availableCompareKind>1048575</availableCompareKind>");
-            out.push_str(&format!("</{tag}>"));
-            return;
-        }
+    match kind {
+        Kind::Table => {}
         Kind::Str(len) => out.push_str(&format!(
             "<valueType><{v}Type{core}>xs:string</{v}Type><{v}StringQualifiers{core}><{v}Length>{len}</{v}Length>\
 <{v}AllowedLength>Variable</{v}AllowedLength></{v}StringQualifiers></valueType>"
@@ -1028,15 +1937,93 @@ pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache
             }
         }
     }
-    if matches!(
-        f.kind,
-        Kind::Str(_)
-            | Kind::Num { .. }
-            | Kind::Bool
-            | Kind::DocType(_)
-            | Kind::Uuid
-            | Kind::RecordType
-    ) {
+}
+
+pub(super) fn write_field(out: &mut String, f: &Field, usage: FieldUse) {
+    write_field_as(out, f, usage, false);
+}
+
+pub(crate) fn cached_filter_fields(
+    cfg: &Configuration,
+    t: &MainTable,
+) -> Result<String, QueryError> {
+    let mut fields = fields_of(cfg, t)?;
+    fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
+    let mut out = String::from("<item><fields><use>4</use>");
+    for f in &fields {
+        if matches!(f.kind, Kind::Table) {
+            return Err(unobserved("a cached available field of a tabular section"));
+        }
+        if matches!(f.kind, Kind::Uuid) {
+            return Err(unobserved(
+                "a cached available field of a unique identifier",
+            ));
+        }
+        if matches!(f.kind, Kind::Characteristic(_)) {
+            return Err(unobserved(
+                "a cached available field of the value of a characteristic",
+            ));
+        }
+        if matches!(f.kind, Kind::RefOrFixedStr(..)) {
+            return Err(unobserved(
+                "a cached available field of a reference or a fixed string",
+            ));
+        }
+        write_field_as(&mut out, f, FieldUse::Filter, true);
+    }
+    out.push_str("</fields></item>");
+    Ok(out)
+}
+
+pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache: bool) {
+    write_field_prefixed(out, None, f, usage, cache);
+}
+
+pub(super) fn write_field_prefixed(
+    out: &mut String,
+    prefix: Option<(&str, &str, &str)>,
+    f: &Field,
+    usage: FieldUse,
+    cache: bool,
+) {
+    let tag = if cache { "field" } else { "item" };
+    out.push_str(&format!("<{tag}><dataPathInt>"));
+    if let Some((p_int, p_rus, p_title)) = prefix {
+        let full_int = format!("{p_int}.{}", f.int);
+        let full_rus = format!("{p_rus}.{}", f.rus.unwrap_or(&f.int));
+        escape(&full_int, out);
+        out.push_str("</dataPathInt>");
+        if full_rus != full_int {
+            out.push_str("<dataPathRus>");
+            escape(&full_rus, out);
+            out.push_str("</dataPathRus>");
+        }
+        out.push_str("<title>");
+        escape(p_title, out);
+        out.push('.');
+        escape(&f.title, out);
+        out.push_str("</title>");
+    } else {
+        escape(&f.int, out);
+        out.push_str("</dataPathInt>");
+        if let Some(r) = f.rus
+            && r != f.int
+        {
+            out.push_str("<dataPathRus>");
+            escape(r, out);
+            out.push_str("</dataPathRus>");
+        }
+        out.push_str("<title>");
+        escape(&f.title, out);
+        out.push_str("</title>");
+    }
+    if matches!(f.kind, Kind::Table) {
+        out.push_str("<isFolder>true</isFolder><isTable>true</isTable><availableCompareKind>1048575</availableCompareKind>");
+        out.push_str(&format!("</{tag}>"));
+        return;
+    }
+    write_kind_value_type(out, &f.kind, cache);
+    if field_is_leaf(&f.kind) {
         out.push_str("<isLeaf>true</isLeaf>");
     }
     if usage == FieldUse::Selection && matches!(f.kind, Kind::Date(_)) {
@@ -1048,17 +2035,7 @@ pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache
         out.push_str(&format!("</{tag}>"));
         return;
     }
-    let compare = match &f.kind {
-        _ if f.predefined_name => 51331,
-        Kind::DocType(_) | Kind::Uuid => 51331,
-        Kind::Refs(_) => 64387,
-        Kind::Str(0) => 1_033_280,
-        Kind::Str(_) => 1_035_519,
-        Kind::Num { .. } | Kind::Date(_) | Kind::RecordType => 51391,
-        Kind::Bool => 49155,
-        Kind::Ref(_) => 64387,
-        Kind::Table | Kind::Characteristic(_) | Kind::RefOrFixedStr(..) => 1_048_575,
-    };
+    let compare = compare_kind_of(&f.kind, f.predefined_name);
     out.push_str(&format!(
         "<availableCompareKind>{compare}</availableCompareKind>"
     ));
@@ -1110,14 +2087,22 @@ pub(super) fn write_field_as(out: &mut String, f: &Field, usage: FieldUse, cache
         out.push_str("<choiceParameter><parameter>");
         escape(p, out);
         out.push_str("</parameter><field>");
-        escape(field, out);
+        if let Some((p_int, _, _)) = prefix {
+            escape(&format!("{p_int}.{field}"), out);
+        } else {
+            escape(field, out);
+        }
         out.push_str("</field><mode>");
         escape(mode, out);
         out.push_str("</mode></choiceParameter>");
     }
     if let Some(l) = &f.type_link {
         out.push_str("<typeLink xsi:type=\"xs:string\">");
-        escape(l, out);
+        if let Some((p_int, _, _)) = prefix {
+            escape(&format!("{p_int}.{l}"), out);
+        } else {
+            escape(l, out);
+        }
         out.push_str("</typeLink>");
     }
     out.push_str(&format!("<quickChoice>{}</quickChoice>", f.quick));

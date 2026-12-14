@@ -213,7 +213,7 @@ fn field_maps(root: &brace::Node) -> std::result::Result<Vec<FieldMap>, String> 
     Ok(out)
 }
 
-fn stored_map(
+pub(crate) fn stored_map(
     settings: &py::Dict<String, &brace::Node>,
     spelling: &str,
     attr: &str,

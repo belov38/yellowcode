@@ -26,19 +26,77 @@ struct Stored {
     changed: BslDate,
     size: usize,
 }
+const STRICT_USER_TABLES: &[&str] = &[
+    "V8USERS",
+    "V8USERSMATKEYS",
+    "PARAMS",
+    "CONFIG",
+    "V8USERPWDPLCS",
+    "V8CMSDPWDS",
+];
+
+fn verify_database(db: &Database) -> std::result::Result<onecd::VerifyReport, onecd::Error> {
+    let tx = db.read();
+    let unrelated: std::collections::HashSet<String> = tx
+        .table_names()
+        .into_iter()
+        .filter(|name| {
+            !STRICT_USER_TABLES
+                .iter()
+                .any(|strict| name.eq_ignore_ascii_case(strict))
+        })
+        .collect();
+    tx.verify_with(onecd::VerifyOptions::for_imported_tables(&unrelated))
+}
+
+fn separated_users(seed: &TableDescr) -> TableDescr {
+    let index = |name: &str, unique: bool, fields: &[(&str, u32)]| onecd::IndexDescr {
+        name: name.into(),
+        unique,
+        fields: fields
+            .iter()
+            .map(|(f, n)| onecd::IndexField {
+                name: (*f).into(),
+                prefix_len: *n,
+            })
+            .collect(),
+    };
+    TableDescr {
+        indexes: vec![
+            index("IDIDX", true, &[("ID", 16)]),
+            index("BYUSNAME", false, &[("USSPRH", 0), ("NAME", 64)]),
+            index("BYNAME", false, &[("NAME", 64)]),
+            index("BYUSDESCR", false, &[("USSPRH", 0), ("DESCR", 128)]),
+            index("BYUSOSNAME", false, &[("USSPRH", 0), ("OSNAME", 128)]),
+            index("BYOSNAME", false, &[("OSNAME", 128)]),
+            index("BYROLESID", false, &[("ROLESID", 0)]),
+            index("BYSHOW", false, &[("SHOW", 0)]),
+            index("BYEAUTH", false, &[("ADMROLE", 0), ("EAUTH", 0)]),
+            index("BYUSEMAIL_V8USERS", false, &[("USSPRH", 0), ("EMAIL", 128)]),
+            index("BYEMAIL_V8USERS", false, &[("EMAIL", 128)]),
+        ],
+        ..seed.clone()
+    }
+}
+
 struct Directory {
     rows: Vec<Stored>,
     service: Option<Stored>,
 }
 impl Directory {
-    fn read(tx: &onecd::ReadTxn) -> Result<Self> {
+    fn read(tx: &onecd::ReadTxn, separated: bool) -> Result<Self> {
         for name in ["V8USERS", "V8USERSMATKEYS"] {
             let table = tx.table(name).map_err(storage)?;
-            let expected = infobase::seed::seed()
+            let seed = infobase::seed::seed()
                 .tables
                 .iter()
                 .find(|t| t.name == name)
                 .ok_or(UserWriteError::UnsupportedLayout("user schema unavailable"))?;
+            let expected = if separated && name == "V8USERS" {
+                separated_users(seed)
+            } else {
+                seed.clone()
+            };
             let actual = table.descr();
             if actual.fields != expected.fields
                 || actual.indexes != expected.indexes
@@ -142,8 +200,8 @@ impl Directory {
         Ok(Self { rows, service })
     }
 }
-pub(super) fn admit_source(tx: &onecd::ReadTxn) -> Result<()> {
-    let directory = Directory::read(tx)?;
+pub(super) fn admit_source(tx: &onecd::ReadTxn, separated: bool) -> Result<()> {
+    let directory = Directory::read(tx, separated)?;
     legacy(tx, &directory).map(|_| ())
 }
 
@@ -230,10 +288,7 @@ fn legacy(tx: &onecd::ReadTxn, directory: &Directory) -> Result<Option<Mirror>> 
             return Err(legacy_refusal());
         }
         let card = fields.get(1).ok_or_else(legacy_refusal)?;
-        if card
-            .as_list()
-            .is_none_or(|fields| !matches!(fields.len(), 38 | 39))
-        {
+        if card.as_list().is_none() {
             return Err(legacy_refusal());
         }
         let modern = directory
@@ -305,9 +360,9 @@ impl Mirror {
         }
         Ok(())
     }
-    fn verify(&self, tx: &onecd::ReadTxn) -> Result<()> {
-        let actual =
-            legacy(tx, &Directory::read(tx)?)?.ok_or(UserWriteError::CommittedUnverified)?;
+    fn verify(&self, tx: &onecd::ReadTxn, separated: bool) -> Result<()> {
+        let actual = legacy(tx, &Directory::read(tx, separated)?)?
+            .ok_or(UserWriteError::CommittedUnverified)?;
         if actual.id != self.id
             || actual.slot != self.slot
             || actual.row != self.row
@@ -364,59 +419,235 @@ fn policy(tx: &onecd::ReadTxn, card: Option<&Card>) -> Result<()> {
     }
     Ok(())
 }
+fn format_bsl_date(d: BslDate) -> brace::Node {
+    let p = d.parts();
+    brace::Node::atom(format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}",
+        p.year, p.month, p.day, p.hour, p.minute, p.second
+    ))
+}
+
+struct FieldCursor<'a> {
+    fields: &'a [brace::Node],
+    pos: usize,
+}
+
+impl<'a> FieldCursor<'a> {
+    fn new(fields: &'a [brace::Node]) -> Self {
+        Self { fields, pos: 0 }
+    }
+    fn has_more(&self) -> bool {
+        self.pos < self.fields.len()
+    }
+    fn remaining(&self) -> usize {
+        self.fields.len().saturating_sub(self.pos)
+    }
+    fn req(&mut self) -> Result<brace::Node> {
+        let node = self
+            .fields
+            .get(self.pos)
+            .ok_or(UserWriteError::UnsupportedPolicy)?
+            .clone();
+        self.pos += 1;
+        Ok(node)
+    }
+    fn take(&mut self, default: brace::Node) -> Result<brace::Node> {
+        if self.has_more() {
+            self.req()
+        } else {
+            Ok(default)
+        }
+    }
+}
+
 fn clear(data: &UserData, utc: BslDate) -> Result<UserData> {
-    let f = data
+    let fields = data
         .tree
         .as_list()
         .ok_or(UserWriteError::UnsupportedPolicy)?;
-    if f.get(30).and_then(brace::Node::as_u32) != Some(1) {
-        return Err(UserWriteError::UnsupportedLayout(
-            "unqualified password-history transition",
-        ));
+    let mut cur = FieldCursor::new(fields);
+    let list0 = || brace::Node::list(vec![brace::Node::int(0)]);
+    let empty_date = || format_bsl_date(BslDate::EMPTY);
+
+    let f0 = cur.req()?;
+    let f1 = cur.req()?;
+    let mut f2 = cur.req()?;
+    let f3 = cur.req()?;
+    let f4 = cur.req()?;
+    let f5 = cur.req()?;
+
+    let f6 = cur.take(brace::Node::guid(Uuid16::NIL))?;
+    let (f7, f8, f9) = if cur.has_more() {
+        (cur.req()?, cur.req()?, cur.req()?)
+    } else {
+        (
+            brace::Node::int(1),
+            brace::Node::int(1),
+            brace::Node::empty(),
+        )
+    };
+    let f10 = cur.take(brace::Node::int(0))?;
+    let f11 = cur.take(brace::Node::int(0))?;
+    let (mut f12, mut f13) = if cur.has_more() {
+        (cur.req()?, cur.req()?)
+    } else {
+        (brace::Node::str(""), brace::Node::str(""))
+    };
+    let f14 = cur.take(brace::Node::int(2))?;
+    let f15 = cur.take(brace::Node::int(0))?;
+    let f16 = cur.take(empty_date())?;
+
+    if cur.has_more() {
+        let sep_count = cur
+            .req()?
+            .as_u32()
+            .ok_or(UserWriteError::UnsupportedPolicy)?;
+        if sep_count != 0 {
+            return Err(UserWriteError::DataAreaReadOnly);
+        }
     }
-    if f.len() != 38
-        || f.get(17).and_then(brace::Node::as_u32) != Some(0)
-        || f.get(27).and_then(brace::Node::as_u32) != Some(0)
-        || f.get(32).and_then(brace::Node::as_u32) != Some(0)
-    {
+    let f18 = cur.take(brace::Node::int(0))?;
+    let f19 = cur.take(list0())?;
+    let f20 = cur.take(brace::Node::int(1))?;
+    let (f21, f22) = if cur.has_more() {
+        (cur.req()?, cur.req()?)
+    } else {
+        (list0(), brace::Node::int(1))
+    };
+    let f23 = cur.take(brace::Node::int(1))?;
+    let (f24, f25) = if cur.has_more() {
+        (cur.req()?, cur.req()?)
+    } else {
+        (brace::Node::int(1), brace::Node::str(""))
+    };
+    let f26 = cur.take(brace::Node::int(0))?;
+
+    let mut matkeys = Vec::new();
+    let matkey_count = if cur.has_more() {
+        let count = cur
+            .req()?
+            .as_u32()
+            .ok_or(UserWriteError::UnsupportedPolicy)? as usize;
+        let items = count
+            .checked_mul(2)
+            .filter(|&n| n <= cur.remaining())
+            .ok_or(UserWriteError::UnsupportedPolicy)?;
+        matkeys.reserve(items);
+        for _ in 0..items {
+            matkeys.push(cur.req()?);
+        }
+        count
+    } else {
+        0
+    };
+
+    let (f28, mut f29, mut history) = if cur.has_more() {
+        let policy_name = cur.req()?;
+        let pwd_date = cur.req()?;
+        let count = cur
+            .req()?
+            .as_u32()
+            .ok_or(UserWriteError::UnsupportedPolicy)? as usize;
+        if count > cur.remaining() {
+            return Err(UserWriteError::UnsupportedPolicy);
+        }
+        let mut hist = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entry = cur.req()?;
+            if entry.as_str().is_none() {
+                return Err(UserWriteError::UnsupportedPolicy);
+            }
+            hist.push(entry);
+        }
+        (policy_name, pwd_date, hist)
+    } else {
+        (brace::Node::str(""), empty_date(), Vec::new())
+    };
+    if f28.as_str() != Some("") {
         return Err(UserWriteError::UnsupportedPolicy);
     }
-    let mut result = data.clone();
-    let hashes = v8users::password::hashes("");
-    for (i, v) in [
-        (2, brace::Node::str("")),
-        (12, brace::Node::str(&hashes.plain)),
-        (13, brace::Node::str(&hashes.upper)),
-    ] {
-        *result
-            .tree
-            .get_mut(&[i])
-            .ok_or(UserWriteError::UnsupportedPolicy)? = v;
+
+    let (mut f32, mut f33) = if cur.has_more() {
+        (cur.req()?, cur.req()?)
+    } else {
+        (brace::Node::int(0), brace::Node::str(""))
+    };
+    if f32.as_u32() != Some(0) {
+        return Err(UserWriteError::UnsupportedPolicy);
     }
-    let p = utc.parts();
-    *result
-        .tree
-        .get_mut(&[29])
-        .ok_or(UserWriteError::UnsupportedPolicy)? = brace::Node::atom(format!(
-        "{:04}{:02}{:02}{:02}{:02}{:02}",
-        p.year, p.month, p.day, p.hour, p.minute, p.second
-    ));
-    let fields = result
-        .tree
-        .as_list_mut()
-        .ok_or(UserWriteError::UnsupportedPolicy)?;
-    let count = fields
-        .get(30)
-        .and_then(brace::Node::as_u32)
-        .ok_or(UserWriteError::UnsupportedPolicy)?;
-    let end = 31 + count as usize;
-    *fields
-        .get_mut(30)
-        .ok_or(UserWriteError::UnsupportedPolicy)? = brace::Node::int(i64::from(count) + 1);
-    fields.insert(end, brace::Node::str(&hashes.upper));
-    *fields
-        .get_mut(end + 2)
-        .ok_or(UserWriteError::UnsupportedPolicy)? = brace::Node::str("");
+    let f34 = cur.take(brace::Node::int(0))?;
+    let mut f35 = cur.take(brace::Node::int(0))?;
+    let f36 = cur.take(brace::Node::int(0))?;
+    let f37 = cur.take(brace::Node::str(""))?;
+    if cur.has_more() {
+        return Err(UserWriteError::UnsupportedLayout(
+            "unexpected trailing user DATA fields",
+        ));
+    }
+
+    let hashes = v8users::password::hashes("");
+    let old_flag = f2.as_str().ok_or(UserWriteError::UnsupportedPolicy)?;
+    let old_plain = f12.as_str().ok_or(UserWriteError::UnsupportedPolicy)?;
+    let old_upper = f13.as_str().ok_or(UserWriteError::UnsupportedPolicy)?;
+    let pwd_changed =
+        !old_flag.is_empty() || old_plain != hashes.plain || old_upper != hashes.upper;
+    if pwd_changed {
+        let old_plain_owned = old_plain.to_owned();
+        f2 = brace::Node::str("");
+        f12 = brace::Node::str(&hashes.plain);
+        f13 = brace::Node::str(&hashes.upper);
+        f29 = format_bsl_date(utc);
+        while history.len() > 98 {
+            history.remove(0);
+        }
+        if history.is_empty() {
+            history.push(brace::Node::str(&old_plain_owned));
+        }
+        history.push(brace::Node::str(&hashes.plain));
+        f32 = brace::Node::int(0);
+        f33 = brace::Node::str("");
+        f35 = brace::Node::int(0);
+    }
+
+    let mut out = Vec::with_capacity(37 + matkeys.len() + history.len());
+    out.extend([
+        f0,
+        f1,
+        f2,
+        f3,
+        f4,
+        f5,
+        f6,
+        f7,
+        f8,
+        f9,
+        f10,
+        f11,
+        f12,
+        f13,
+        f14,
+        f15,
+        f16,
+        brace::Node::int(0),
+        f18,
+        f19,
+        f20,
+        f21,
+        f22,
+        f23,
+        f24,
+        f25,
+        f26,
+        brace::Node::int(matkey_count as i64),
+    ]);
+    out.extend(matkeys);
+    out.extend([f28, f29, brace::Node::int(history.len() as i64)]);
+    out.extend(history);
+    out.extend([f32, f33, f34, f35, f36, f37]);
+
+    let result = UserData {
+        tree: brace::Node::list(out),
+    };
     UserData::parse(&result.to_text()).map_err(layout)
 }
 fn project(user: &UserRow, descr: &TableDescr) -> Result<Vec<Value>> {
@@ -445,12 +676,13 @@ fn project(user: &UserRow, descr: &TableDescr) -> Result<Vec<Value>> {
         .collect()
 }
 fn rebuild(data: &UserData, changed: BslDate, facts: &Facts) -> Result<UserRow> {
+    let separators: Vec<&str> = facts.user_separators.iter().map(String::as_str).collect();
     UserRow::rebuild(
         &v8users::data::encode(&data.to_text(), &v8users::new_key()).map_err(layout)?,
         changed,
         &v8users::rebuild::RebuildContext {
             administration_roles: Some(&facts.admin),
-            user_separators: &[],
+            user_separators: &separators,
         },
         &v8users::new_key(),
     )
@@ -632,14 +864,15 @@ fn apply_transaction(
     }
     snapshot::consume(&request.revision, &path, &witness)?;
     let tx = db.read();
-    if !db.verify().map_err(storage)?.violations.is_empty() {
+    let pre_verify = verify_database(&db).map_err(storage)?;
+    if !pre_verify.violations.is_empty() {
         return Err(UserWriteError::UnsupportedLayout("integrity check failed"));
     }
     let facts = Facts::read(&tx)?;
-    let directory = Directory::read(&tx)?;
+    let directory = Directory::read(&tx, facts.separated)?;
     let mut mirror = legacy(&tx, &directory)?;
     let mut cards: Vec<_> = directory.rows.iter().map(|r| r.card.clone()).collect();
-    resolve_roles(&mut cards, &facts.cfg).map_err(|e| {
+    facts.resolve_roles(&mut cards).map_err(|e| {
         UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
     })?;
     let target = match &request.action {
@@ -667,7 +900,7 @@ fn apply_transaction(
     if target.is_some_and(|r| !r.card.data_separation.is_empty()) {
         return Err(UserWriteError::DataAreaReadOnly);
     }
-    if facts.separated {
+    if facts.separated && !clearing {
         return Err(UserWriteError::UnsupportedLayout(
             "global user semantics in a separated configuration require native qualification",
         ));
@@ -808,19 +1041,23 @@ fn apply_transaction(
         .transpose()
         .map_err(layout)?;
     if let Some(card) = user.as_mut() {
-        resolve_roles(std::slice::from_mut(card), &facts.cfg).map_err(|e| {
-            UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
-        })?;
-        let request = onecd::KeyRequest::when_bound(None);
-        let key = name_key(&card.name, request.as_ref())
-            .map_err(|_| UserWriteError::InvalidInput("name"))?;
-        for other in cards.iter().filter(|c| c.id != card.id) {
-            if name_key(&other.name, request.as_ref())
-                .map_err(|_| UserWriteError::UnsupportedLayout("stored name collation"))?
-                .bytes()
-                == key.bytes()
-            {
-                return Err(UserWriteError::InvalidInput("duplicate name"));
+        facts
+            .resolve_roles(std::slice::from_mut(card))
+            .map_err(|e| {
+                UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
+            })?;
+        if !clearing {
+            let request = onecd::KeyRequest::when_bound(None);
+            let key = name_key(&card.name, request.as_ref())
+                .map_err(|_| UserWriteError::InvalidInput("name"))?;
+            for other in cards.iter().filter(|c| c.id != card.id) {
+                if name_key(&other.name, request.as_ref())
+                    .map_err(|_| UserWriteError::UnsupportedLayout("stored name collation"))?
+                    .bytes()
+                    == key.bytes()
+                {
+                    return Err(UserWriteError::InvalidInput("duplicate name"));
+                }
             }
         }
     }
@@ -862,7 +1099,7 @@ fn apply_transaction(
     };
     serde_json::to_writer(OutputBudget::new(), &outcome)
         .map_err(|_| UserWriteError::InvalidInput(LimitKind::Json.write_text()))?;
-    let related = Related::new(sets.max(), outcome.deleted_id.as_deref())?;
+    let related = Related::new(sets.max(), outcome.deleted_id.as_deref(), facts.separated)?;
     let mut write = db.write().map_err(storage)?;
     if update_mirror {
         let mirror = mirror.as_ref().ok_or_else(legacy_refusal)?;
@@ -966,10 +1203,16 @@ fn apply_transaction(
         #[cfg(not(unix))]
         let reopened = Database::open_storage(Arc::new(raw), OpenOptions::read_only())
             .map_err(|_| UserWriteError::CommittedUnverified)?;
-        verify_committed(&reopened, &outcome, prepared.as_ref(), &related)?;
+        verify_committed(
+            &reopened,
+            &outcome,
+            prepared.as_ref(),
+            &related,
+            &pre_verify.index_constraints,
+        )?;
         if let Some(mirror) = &mirror {
             mirror
-                .verify(&reopened.read())
+                .verify(&reopened.read(), facts.separated)
                 .map_err(|_| UserWriteError::CommittedUnverified)?;
         }
         #[cfg(unix)]
@@ -996,9 +1239,10 @@ fn apply_transaction(
 struct Related {
     counter: u32,
     deleted: Option<[u8; 16]>,
+    separated: bool,
 }
 impl Related {
-    fn new(counter: u32, deleted: Option<&str>) -> Result<Self> {
+    fn new(counter: u32, deleted: Option<&str>, separated: bool) -> Result<Self> {
         let deleted = deleted
             .map(|id| {
                 Uuid16::parse(id)
@@ -1006,10 +1250,14 @@ impl Related {
                     .ok_or(UserWriteError::NotFound)
             })
             .transpose()?;
-        Ok(Self { counter, deleted })
+        Ok(Self {
+            counter,
+            deleted,
+            separated,
+        })
     }
     fn verify(&self, tx: &onecd::ReadTxn) -> Result<()> {
-        let directory = Directory::read(tx)?;
+        let directory = Directory::read(tx, self.separated)?;
         let service = directory
             .service
             .ok_or(UserWriteError::CommittedUnverified)?;
@@ -1055,13 +1303,10 @@ fn verify_committed(
     outcome: &UserWriteOutcome,
     prepared: Option<&UserRow>,
     related: &Related,
+    expected_constraints: &onecd::IndexConstraintSummary,
 ) -> Result<()> {
-    if !db
-        .verify()
-        .map_err(|_| UserWriteError::CommittedUnverified)?
-        .violations
-        .is_empty()
-    {
+    let report = verify_database(db).map_err(|_| UserWriteError::CommittedUnverified)?;
+    if !report.violations.is_empty() || &report.index_constraints != expected_constraints {
         return Err(UserWriteError::CommittedUnverified);
     }
     let actual = read_cards(&db.read()).map_err(|_| UserWriteError::CommittedUnverified)?;
@@ -1172,21 +1417,17 @@ fn apply_clear_all_transaction(
     }
     snapshot::consume(&request.revision, &path, &witness)?;
     let tx = db.read();
-    if !db.verify().map_err(storage)?.violations.is_empty() {
+    let pre_verify = verify_database(&db).map_err(storage)?;
+    if !pre_verify.violations.is_empty() {
         return Err(UserWriteError::UnsupportedLayout("integrity check failed"));
     }
     let facts = Facts::read(&tx)?;
-    let directory = Directory::read(&tx)?;
+    let directory = Directory::read(&tx, facts.separated)?;
     let mut mirror = legacy(&tx, &directory)?;
     let mut cards: Vec<_> = directory.rows.iter().map(|r| r.card.clone()).collect();
-    resolve_roles(&mut cards, &facts.cfg).map_err(|e| {
+    facts.resolve_roles(&mut cards).map_err(|e| {
         UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
     })?;
-    if facts.separated {
-        return Err(UserWriteError::UnsupportedLayout(
-            "global user semantics in a separated configuration require native qualification",
-        ));
-    }
     if !request.confirmed {
         return Err(UserWriteError::ConfirmationRequired);
     }
@@ -1201,7 +1442,7 @@ fn apply_clear_all_transaction(
         .map(|r| (r.data.roles(), r.card.role_set))
         .collect();
     let sets = v8users::roles::RoleSets::from_rows(&sets, counter);
-    if directory.service.is_none() || sets.max() > counter {
+    if !directory.rows.is_empty() && (directory.service.is_none() || sets.max() > counter) {
         return Err(UserWriteError::UnsupportedLayout(
             "служебный счётчик ролей не согласован с наборами ролей — требуется проверка в 1С",
         ));
@@ -1286,9 +1527,11 @@ fn apply_clear_all_transaction(
         let changed = row.changed.max(local_ts);
         let prepared = rebuild(&cleared_data, changed, &facts)?;
         let mut card = Card::from_blob(&prepared.data).map_err(layout)?;
-        resolve_roles(std::slice::from_mut(&mut card), &facts.cfg).map_err(|e| {
-            UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
-        })?;
+        facts
+            .resolve_roles(std::slice::from_mut(&mut card))
+            .map_err(|e| {
+                UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
+            })?;
         planned.push(PlannedClear {
             slot: row.slot,
             id: row.card.id.clone(),
@@ -1366,7 +1609,7 @@ fn apply_clear_all_transaction(
     };
     serde_json::to_writer(OutputBudget::new(), &outcome)
         .map_err(|_| UserWriteError::InvalidInput(LimitKind::Json.write_text()))?;
-    let related = Related::new(sets.max(), None)?;
+    let related = Related::new(sets.max(), None, facts.separated)?;
     let mut write = db.write().map_err(storage)?;
     if update_mirror {
         let mirror = mirror.as_ref().ok_or_else(legacy_refusal)?;
@@ -1416,10 +1659,16 @@ fn apply_clear_all_transaction(
         #[cfg(not(unix))]
         let reopened = Database::open_storage(Arc::new(raw), OpenOptions::read_only())
             .map_err(|_| UserWriteError::CommittedUnverified)?;
-        verify_committed_all(&reopened, &outcome, &prepared_rows, &related)?;
+        verify_committed_all(
+            &reopened,
+            &outcome,
+            &prepared_rows,
+            &related,
+            &pre_verify.index_constraints,
+        )?;
         if let Some(mirror) = &mirror {
             mirror
-                .verify(&reopened.read())
+                .verify(&reopened.read(), facts.separated)
                 .map_err(|_| UserWriteError::CommittedUnverified)?;
         }
         #[cfg(unix)]
@@ -1449,13 +1698,10 @@ fn verify_committed_all(
     outcome: &ClearAllPasswordsOutcome,
     prepared: &[&UserRow],
     related: &Related,
+    expected_constraints: &onecd::IndexConstraintSummary,
 ) -> Result<()> {
-    if !db
-        .verify()
-        .map_err(|_| UserWriteError::CommittedUnverified)?
-        .violations
-        .is_empty()
-    {
+    let report = verify_database(db).map_err(|_| UserWriteError::CommittedUnverified)?;
+    if !report.violations.is_empty() || &report.index_constraints != expected_constraints {
         return Err(UserWriteError::CommittedUnverified);
     }
     let actual = read_cards(&db.read()).map_err(|_| UserWriteError::CommittedUnverified)?;

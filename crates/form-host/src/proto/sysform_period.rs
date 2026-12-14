@@ -249,6 +249,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "PeriodList",
     form_xml: PLATFORM_FORM_XML,
     last_id: 228,
+    collections_first: true,
     row_actions: false,
 };
 
@@ -590,6 +591,7 @@ pub(crate) const DIALOG: super::pform::PlatformForm = super::pform::PlatformForm
     form_xml: DIALOG_PLATFORM_FORM_XML,
     last_id: 291,
     row_actions: true,
+    collections_first: true,
 };
 
 const DIALOG_MOD_CTX: &str = "urn:module:sysform:0732d07a-0179-43a5-969b-c5c918f63fbe@property='cc423ad5-7989-4cd4-9c57-40c6bc40a53b';ext='3'";
@@ -996,6 +998,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
     let opened = Opened {
+        settings_key: None,
         opening_ce: Some(7),
         fid,
         form_id: form_id.into(),

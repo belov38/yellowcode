@@ -198,6 +198,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "UniversalListFindExtForm",
     form_xml: PLATFORM_FORM_XML,
     last_id: 69,
+    collections_first: true,
     row_actions: false,
 };
 
@@ -471,6 +472,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
     let opened = Opened {
+        settings_key: None,
         opening_ce: Some(3),
         fid,
         form_id: FIND_FORM_ID.into(),

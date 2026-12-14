@@ -1481,8 +1481,6 @@ impl LiveForms {
             onec_client::ItemProp::Enabled,
             compare_open,
         );
-        set(run, "HierNormal", onec_client::ItemProp::Visible, hierarchy);
-        set(run, "HierNone", onec_client::ItemProp::Visible, !hierarchy);
         if let Some(options) = run.find_item("HierarchyOptions").map(|i| i.id) {
             run.current_mut().set_page(
                 options,

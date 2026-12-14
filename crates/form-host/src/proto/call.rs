@@ -2845,6 +2845,79 @@ fn saves_list_settings(o: &Opened, method: &str) -> bool {
         || list_of_method(o, method, "deleteCurrentUserSettings").is_some()
 }
 
+fn save_dl_setting_on_server(ex: &mut Execution, args: &[Arg]) -> Result<(), QueryError> {
+    if args.len() != 3 {
+        return Ok(());
+    }
+    let val = |idx: usize| -> Value {
+        match args.get(idx) {
+            Some(Arg::Val(v)) => v.clone(),
+            Some(Arg::Place(p)) => p.temp_value().unwrap_or_default(),
+            _ => Value::Undefined,
+        }
+    };
+    let object_key = match val(0) {
+        Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let settings_key = match val(1) {
+        Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let description = val(2);
+    if object_key.is_empty() {
+        return Ok(());
+    }
+    if let Ok(sys) = ex.call_global("ХранилищеСистемныхНастроек", &mut [])
+    {
+        let key_obj = format!("{object_key}/КлючТекущихПользовательскихНастроек");
+        let _ = ex.call_method(
+            &sys,
+            "Сохранить",
+            &mut [
+                Arg::Val(Value::from(key_obj.as_str())),
+                Arg::Val(Value::Undefined),
+                Arg::Val(Value::from(settings_key.as_str())),
+            ],
+            false,
+        );
+        if let Ok(user) = ex.call_global("ИмяПользователя", &mut []) {
+            let cur_obj = format!("{object_key}/ТекущиеПользовательскиеНастройки");
+            let _ = ex.call_method(
+                &sys,
+                "Удалить",
+                &mut [
+                    Arg::Val(Value::from(cur_obj.as_str())),
+                    Arg::Val(Value::Undefined),
+                    Arg::Val(user),
+                ],
+                false,
+            );
+        }
+    }
+    if !matches!(description, Value::Undefined) {
+        let failed = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+        let dl_storage = ex
+            .call_global(
+                "ПолучитьСтандартноеХранилищеПользовательскихНастроекДинамическихСписков",
+                &mut [],
+            )
+            .map_err(failed)?;
+        ex.call_method(
+            &dl_storage,
+            "УстановитьОписание",
+            &mut [
+                Arg::Val(Value::from(object_key.as_str())),
+                Arg::Val(Value::from(settings_key.as_str())),
+                Arg::Val(description),
+            ],
+            false,
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
 fn list_of_method<'a>(o: &'a Opened, method: &str, what: &str) -> Option<&'a super::rows::ListRef> {
     let item = method
         .strip_prefix("item::")?
@@ -2945,6 +3018,8 @@ pub(crate) fn call(
         return super::sysform_history::call(app, ex, &text, &method);
     }
     let save_list_settings = saves_list_settings(o, &method);
+    let save_dl_setting = list_of_method(o, &method, "saveSetting");
+    let update_dl_user_settings = list_of_method(o, &method, "updateUserSettingsFormElements");
     let standard = list_of_method(o, &method, "standardSettings");
     if method != WRITE
         && method != READ
@@ -2955,10 +3030,13 @@ pub(crate) fn call(
         && method != super::compose::STANDARD
         && method != super::compose::DELETE_USER_SETTINGS
         && method != super::compose::SAVE_SELECTED
+        && method != super::compose::UPDATE_USER_SETTINGS
         && method != super::report_form::LOAD_VARIANT
         && method != super::report_form::SAVE_VARIANT
         && method != SAVE_SETTING
         && !save_list_settings
+        && save_dl_setting.is_none()
+        && update_dl_user_settings.is_none()
         && standard.is_none()
         && !o.declares(&method, true)
     {
@@ -3210,8 +3288,17 @@ pub(crate) fn call(
     } else if method == SAVE_SETTING {
         save_setting(app, ex, o, &args)?;
         Value::Undefined
-    } else if save_list_settings || standard.is_some() {
+    } else if save_dl_setting.is_some() {
+        save_dl_setting_on_server(ex, &args)?;
         Value::Undefined
+    } else if save_list_settings
+        || standard.is_some()
+        || update_dl_user_settings.is_some()
+        || method == super::compose::UPDATE_USER_SETTINGS
+    {
+        Value::Undefined
+    } else if super::sysform_storage::is_storage_form_id(&o.form_id) {
+        super::sysform_storage::call_method(ex, o, &method, &args)?
     } else {
         o.form
             .call(ex, &method, &mut args)
@@ -3256,10 +3343,13 @@ pub(crate) fn call(
         || method == super::compose::STANDARD
         || method == super::compose::DELETE_USER_SETTINGS
         || method == super::compose::SAVE_SELECTED
+        || method == super::compose::UPDATE_USER_SETTINGS
         || method == super::report_form::LOAD_VARIANT
         || method == super::report_form::SAVE_VARIANT
         || method == SAVE_SETTING
         || save_list_settings
+        || save_dl_setting.is_some()
+        || update_dl_user_settings.is_some()
         || standard.is_some()
     {
         out.push_str("<m:ret xsi:nil=\"true\"/>");
@@ -3425,6 +3515,7 @@ pub(crate) fn call(
             t = without_jobs(&without_states(&t));
         }
         let settings_list = standard
+            .or(save_dl_setting)
             .or_else(|| list_of_method(o, &method, "saveCurrentSelectedSettings"))
             .or_else(|| list_of_method(o, &method, "deleteCurrentUserSettings"));
         if let Some(l) = settings_list {

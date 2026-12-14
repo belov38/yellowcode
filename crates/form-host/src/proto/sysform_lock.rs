@@ -369,6 +369,7 @@ name=\"OnCreate\" params=\"2\"/></srvMtd></methods></moduleIds>",
     out.push_str("</response>");
 
     let opened = Opened {
+        settings_key: None,
         opening_ce: None,
         fid,
         form_id: BLOCKING_FORM_ID.into(),
@@ -474,6 +475,7 @@ name=\"OnCreate\" params=\"2\"/></srvMtd></methods></moduleIds>",
     out.push_str("</response>");
 
     let opened = Opened {
+        settings_key: None,
         opening_ce: None,
         fid,
         form_id: CHANGED_FORM_ID.into(),

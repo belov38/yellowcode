@@ -28,9 +28,6 @@ pub(super) fn matches_pin(witness: &Witness, pin: &str) -> bool {
         == pin
 }
 static BINDINGS: OnceLock<Mutex<VecDeque<Binding>>> = OnceLock::new();
-pub(super) fn supported_actions() -> &'static [&'static str] {
-    actions_for(std::env::consts::OS, super::qualification::public_clear())
-}
 pub(super) fn actions_for(platform: &str, qualified: bool) -> &'static [&'static str] {
     if platform == "windows" {
         if qualified {
@@ -42,6 +39,21 @@ pub(super) fn actions_for(platform: &str, qualified: bool) -> &'static [&'static
         &["clear_password"]
     } else {
         &[]
+    }
+}
+pub(super) fn actions_for_layout(
+    platform: &str,
+    qualified: bool,
+    separated: bool,
+) -> &'static [&'static str] {
+    if separated {
+        if matches!(platform, "windows" | "linux" | "macos") && qualified {
+            &["clear_password"]
+        } else {
+            &[]
+        }
+    } else {
+        actions_for(platform, qualified)
     }
 }
 fn bindings() -> &'static Mutex<VecDeque<Binding>> {
@@ -206,11 +218,11 @@ pub(super) fn load(base: &Path) -> Result<UserWriteSnapshot, UserWriteError> {
     let before = witness(&path)?;
     let tx = db.read();
     let facts = Facts::read(&tx)?;
-    let source_refusal = super::mutation::admit_source(&tx).err();
+    let source_refusal = super::mutation::admit_source(&tx, facts.separated).err();
     let mut users = read_cards(&tx).map_err(|e| {
         UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("user DATA or collection limit"))
     })?;
-    resolve_roles(&mut users, &facts.cfg).map_err(|e| {
+    facts.resolve_roles(&mut users).map_err(|e| {
         UserWriteError::UnsupportedLayout(e.limit_text().unwrap_or("public output limit"))
     })?;
     #[cfg(unix)]
@@ -225,21 +237,21 @@ pub(super) fn load(base: &Path) -> Result<UserWriteSnapshot, UserWriteError> {
     }
     let revision = nonce();
     register(revision.clone(), path, before)?;
+    let actions = actions_for_layout(
+        std::env::consts::OS,
+        super::qualification::public_clear(),
+        facts.separated,
+    );
     Ok(UserWriteSnapshot {
         revision,
         users,
         roles: facts.roles,
-        writable: !supported_actions().is_empty() && !facts.separated && source_refusal.is_none(),
-        supported_actions: supported_actions(),
+        writable: !actions.is_empty() && source_refusal.is_none(),
+        supported_actions: actions,
         reason: if let Some(error) = source_refusal {
             Some(error.to_string())
-        } else if supported_actions().is_empty() {
+        } else if actions.is_empty() {
             Some(UserWriteError::UnsupportedPlatform.to_string())
-        } else if facts.separated {
-            Some(
-                "global user semantics in a separated configuration require native qualification"
-                    .into(),
-            )
         } else {
             None
         },

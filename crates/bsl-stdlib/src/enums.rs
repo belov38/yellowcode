@@ -6,8 +6,9 @@ use bsl_vm::{
 };
 use platform_catalog::{Context, EnumValueInfo, TypeIdx, TypeInfo, TypeKind, catalog};
 use std::any::Any;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const NOT_HERE: [&str; 6] = [
     "ErrorCategory",
@@ -62,8 +63,17 @@ fn member_fn(t: TypeIdx) -> Option<MemberValue> {
 }
 
 pub(crate) fn type_by_id(id: &str) -> Option<TypeIdx> {
-    let i = catalog().types().iter().position(|t| t.id == id)?;
-    u16::try_from(i).ok().map(TypeIdx)
+    static BY_ID: OnceLock<HashMap<&'static str, TypeIdx>> = OnceLock::new();
+    let map = BY_ID.get_or_init(|| {
+        let types = catalog().types();
+        let mut map = HashMap::with_capacity(types.len());
+        for (i, info) in types.iter().enumerate() {
+            let Ok(idx) = u16::try_from(i) else { break };
+            map.entry(info.id.as_str()).or_insert(TypeIdx(idx));
+        }
+        map
+    });
+    map.get(id).copied()
 }
 
 pub(crate) type MemberValue = fn(TypeIdx, usize) -> Option<Value>;

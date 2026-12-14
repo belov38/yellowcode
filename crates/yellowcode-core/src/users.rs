@@ -421,6 +421,14 @@ fn resolve_roles_within(
     limits: &Limits,
 ) -> Result<(), Error> {
     let roles = role_map(cfg);
+    resolve_roles_from_map(cards, &roles, limits)
+}
+
+fn resolve_roles_from_map(
+    cards: &mut [Card],
+    roles: &BTreeMap<String, &str>,
+    limits: &Limits,
+) -> Result<(), Error> {
     let refused = |what| Error::limit(what, limits, None);
     let mut names = OutputBudget::within(limits);
     for role in cards.iter().flat_map(|card| &card.roles) {

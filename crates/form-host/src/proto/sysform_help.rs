@@ -414,6 +414,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "Help",
     form_xml: PLATFORM_FORM_XML,
     last_id: 330,
+    collections_first: true,
     row_actions: false,
 };
 
@@ -1097,6 +1098,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
     let opened = Opened {
+        settings_key: None,
         opening_ce: Some(39),
         fid,
         form_id: HELP_FORM_ID.into(),

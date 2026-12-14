@@ -96,6 +96,108 @@ pub fn read(body: &str, usver: &str) -> Result<(Request, Option<Customization>),
     Ok((req, Some(c)))
 }
 
+const STORED_TYPE: &str = "26dd7966-73e2-493e-b3f2-ceedf6b9f0c9";
+
+pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, String> {
+    let root = brace::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("the stored settings: {e:?}"))?;
+    let top = root.as_list().ok_or("the stored settings: not a value")?;
+    match top {
+        [kind, ty, _] if kind.as_str() == Some("#") && ty.text() == Some(STORED_TYPE) => {}
+        _ => return Err("the stored settings: another type".into()),
+    }
+    let body = top[2].as_list().ok_or("the stored settings: no body")?;
+    let form = body.get(1).and_then(|f| f.at(1)).and_then(|u| u.text());
+    let own = form_id.rsplit(':').next();
+    if !matches!((form, own), (Some(f), Some(o)) if f.eq_ignore_ascii_case(o)) {
+        return Err("the stored settings of another form".into());
+    }
+    let n = body
+        .get(4)
+        .and_then(|n| n.as_u32())
+        .ok_or("the stored settings: no records of the items")? as usize;
+    let records = body
+        .get(5..)
+        .filter(|r| r.len() == n)
+        .ok_or("the stored settings: the count of the records of the items")?;
+    let mut c = Customization {
+        form_id: form_id.to_string(),
+        usver: usver.to_string(),
+        ..Default::default()
+    };
+    for r in records {
+        let (Some(name), Some(rec)) = (
+            r.at(0).and_then(|n| n.as_str()),
+            r.at(1).and_then(|n| n.as_list()),
+        ) else {
+            return Err("the stored settings: a record of an item".into());
+        };
+        match rec.first() {
+            Some(props) if props.is_list() => {
+                if props.at(0).and_then(|m| m.as_atom()) != Some("0") {
+                    return Err(format!(
+                        "the stored settings: the properties of {name} changed"
+                    ));
+                }
+                let order = rec
+                    .get(1)
+                    .and_then(|o| o.as_list())
+                    .ok_or_else(|| format!("the stored settings: the order of {name}"))?;
+                c.order.push((name.to_string(), stored_order(name, order)?));
+            }
+            Some(mask) => match (
+                mask.as_atom(),
+                rec.get(1).and_then(|a| a.as_atom()),
+                rec.get(2).and_then(|v| v.as_atom()),
+            ) {
+                (Some("1"), Some("0"), Some("0")) => c.hidden.push(name.to_string()),
+                (Some("1"), Some("0"), Some("1")) => {
+                    return Err(format!("the stored settings: {name} shown"));
+                }
+                (Some("1"), Some(_), _) => {
+                    return Err(format!("the stored settings: {name} added by the user"));
+                }
+                _ => return Err(format!("the stored settings: the changes of {name}")),
+            },
+            None => return Err(format!("the stored settings: a record of {name}")),
+        }
+    }
+    Ok(c)
+}
+
+fn stored_order(name: &str, order: &[brace::Node]) -> Result<Vec<String>, String> {
+    let bad = || format!("the stored settings: the order of {name}");
+    let [moves, standard] = order else {
+        return Err(bad());
+    };
+    let names = |l: &[brace::Node]| -> Option<Vec<String>> {
+        l.iter().map(|n| n.as_str().map(str::to_string)).collect()
+    };
+    let standard = standard.as_list().ok_or_else(bad)?;
+    let count = standard.first().and_then(|n| n.as_u32()).ok_or_else(bad)? as usize;
+    let mut items = names(&standard[1..])
+        .filter(|l| l.len() == count)
+        .ok_or_else(bad)?;
+    match moves.as_list().ok_or_else(bad)? {
+        [k, item, place] if k.as_atom() == Some("1") => {
+            let item = item.as_str().ok_or_else(bad)?;
+            let place = place.as_u32().ok_or_else(bad)? as usize;
+            let at = items
+                .iter()
+                .position(|i| i == item)
+                .ok_or_else(|| format!("the stored settings: {item} added by the user"))?;
+            let moved = items.remove(at);
+            if place > items.len() {
+                return Err(bad());
+            }
+            items.insert(place, moved);
+        }
+        [k, ..] if k.as_atom() == Some("0") => {}
+        _ => return Err(format!("the stored settings: several moves in {name}")),
+    }
+    Ok(items)
+}
+
 pub fn apply(elements: &str, c: &Customization) -> Result<String, String> {
     let marked = mark_hidden(elements.trim_start_matches('\u{feff}'), c)?;
     reorder(&marked, c)

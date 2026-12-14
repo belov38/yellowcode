@@ -153,6 +153,7 @@ pub(crate) struct Attr<'a> {
     pub cols: Dict<String, &'a Rec>,
     pub settings: Dict<String, &'a Node>,
     pub dl_fields: Dict<String, String>,
+    pub map_whole: bool,
     pub secondary: HashMap<String, String>,
     qf: Option<BTreeSet<String>>,
     calculated: Option<BTreeSet<String>>,
@@ -192,6 +193,13 @@ impl<'a> Attr<'a> {
             }
             i = i.saturating_add(1);
         }
+        let map_whole = match (
+            super::stored_map(&settings, "Fields", &rec.name),
+            super::stored_map(&settings, "Fileds", &rec.name),
+        ) {
+            (Ok(a), Ok(b)) => !a.is_empty() && a == b && a.iter().all(|(name, _)| !name.is_empty()),
+            _ => false,
+        };
         Ok(Attr {
             rec,
             id,
@@ -200,6 +208,7 @@ impl<'a> Attr<'a> {
             cols,
             settings,
             dl_fields,
+            map_whole,
             secondary,
             qf: None,
             calculated: None,
@@ -343,6 +352,7 @@ pub(crate) struct FormInfo<'a> {
     item_nodes: Option<HashMap<String, Option<PathNode>>>,
     item_depth: usize,
     missing: bool,
+    unmapped: bool,
     raised: bool,
 }
 
@@ -434,6 +444,7 @@ impl<'a> FormInfo<'a> {
             item_nodes: None,
             item_depth: 0,
             missing: false,
+            unmapped: false,
             raised: false,
         };
         fi.init_addcols(df.root.at(3)?).ok()?;
@@ -477,6 +488,10 @@ impl<'a> FormInfo<'a> {
 
     pub(crate) fn raised(&self) -> bool {
         self.raised
+    }
+
+    pub(crate) fn unmapped_list_field(&self) -> bool {
+        self.unmapped
     }
 
     #[allow(dead_code)]
@@ -654,12 +669,12 @@ impl<'a> FormInfo<'a> {
             if self.item_depth >= ITEM_CHAIN_MAX {
                 return Err(Raised);
             }
-            let keep = self.missing;
+            let keep = (self.missing, self.unmapped);
             self.item_depth += 1;
             let res = self.resolve_inner(v);
             self.item_depth -= 1;
             let res = res?;
-            self.missing = keep;
+            (self.missing, self.unmapped) = keep;
             if let Some((_, node)) = res {
                 r = node;
             }
@@ -742,6 +757,7 @@ impl<'a> FormInfo<'a> {
 
     fn resolve_py(&mut self, v: &Node) -> Py<Option<(String, Option<PathNode>)>> {
         self.missing = false;
+        self.unmapped = false;
         self.resolve_inner(v)
     }
 
@@ -938,6 +954,7 @@ impl<'a> FormInfo<'a> {
             return Ok(Some((format!("{text}.{}", c.name), n)));
         }
         let special = lookup(&DL_SPECIAL, &k);
+        let mut unmapped = false;
         if let Some(ai) = node.attr
             && matches!(node.kind, NodeKind::Attr | NodeKind::Dl)
             && let Some(attr) = self.attrs.get(ai)
@@ -967,6 +984,7 @@ impl<'a> FormInfo<'a> {
                 n.attr = Some(ai);
                 return Ok(Some((format!("{base}.{nm}"), n)));
             }
+            unmapped = attr.map_whole;
         }
         let key = node_type_key(Some(node));
         let kk = format!("{key}|{k}");
@@ -986,6 +1004,7 @@ impl<'a> FormInfo<'a> {
                 .with_tname(Some(format!("{key}/{nm}")));
             return Ok(Some((format!("{text}.{nm}"), n)));
         }
+        self.unmapped = unmapped;
         Ok(None)
     }
 

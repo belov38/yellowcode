@@ -25,6 +25,8 @@ mod defaults;
 mod error_processing;
 pub use error_processing::{ErrorProcessingRecord, error_processing_records};
 mod select;
+mod system;
+pub use system::{SystemSettingsRecord, system_settings_record};
 
 struct Global {
     ru: &'static str,

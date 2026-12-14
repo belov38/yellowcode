@@ -49,7 +49,7 @@ pub fn error_processing_records(app: &Application) -> Result<Vec<ErrorProcessing
     Ok(out)
 }
 
-fn stream_text(blob: &[u8]) -> Option<String> {
+pub(super) fn stream_text(blob: &[u8]) -> Option<String> {
     let c = v8cont::Container::open(blob).ok()?;
     if c.entries().len() != 1 {
         return None;

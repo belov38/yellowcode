@@ -341,6 +341,7 @@ pub struct Application {
     users: OnceLock<InfoBaseUsers>,
     pub(crate) bg_jobs: crate::bgjobs::record::Jobs,
     pub(crate) job_host: Mutex<Option<Weak<dyn crate::bgjobs::JobHost>>>,
+    pub(crate) notices: crate::notices::Notices,
 }
 
 pub(crate) struct QueryCtx {
@@ -432,6 +433,7 @@ impl Application {
             poisoned_constants: Arc::default(),
             users: OnceLock::new(),
             bg_jobs: Default::default(),
+            notices: Default::default(),
             job_host: Mutex::new(None),
         }))
     }
@@ -789,6 +791,7 @@ impl Application {
         crate::style::register(self, reg);
         crate::sched::register(self, reg);
         crate::bgjobs::register(self, reg);
+        crate::notices::register(self, reg);
         bsl_stdlib::collab::register(reg);
         crate::fts::register(reg);
         crate::history::register(self, reg);

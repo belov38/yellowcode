@@ -2222,6 +2222,35 @@ pub(crate) fn form_group(bar: Vec<AutoItem>, explicit: &[String]) -> Result<Vec<
         .collect())
 }
 
+pub(crate) fn with_save_values(items: &mut Vec<AutoItem>, list: bool) {
+    if !list {
+        return;
+    }
+    let Some(at) = items.iter().position(|a| a.name == "ФормаИзменитьФорму")
+    else {
+        return;
+    };
+    let b = |n: &str, t: &str, c: &str| AutoItem {
+        command: Some(format!("0:{c}")),
+        ..AutoItem::button(format!("Форма{n}"), t)
+    };
+    items.splice(
+        at..at,
+        [
+            b(
+                "СохранитьЗначения",
+                "Сохранить значения...",
+                "239f0103-8de9-4fdf-b485-eb5531da7e51",
+            ),
+            b(
+                "ВосстановитьЗначения",
+                "Восстановить значения...",
+                "71e0226e-ebb2-4e33-8745-0a94a01bbf15",
+            ),
+        ],
+    );
+}
+
 fn menus_and_tail(
     important: Vec<AutoItem>,
     based_on: AutoItem,
@@ -2532,6 +2561,7 @@ pub(crate) struct TableItems {
     pub search_control: Vec<AutoItem>,
     pub no_std_bar: bool,
     pub excluded: Vec<&'static str>,
+    pub refused: Option<String>,
 }
 
 impl TableItems {
@@ -2869,7 +2899,9 @@ fn list_table_items(
             false,
         ));
     }
-    if hierarchical {
+    let any_hierarchy =
+        o.kind == MdKind::Catalog && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
+    if any_hierarchy {
         menu.push(b("КонтекстноеМенюПеренестиЭлемент", "MoveItem", false));
         menu.push(b("КонтекстноеМенюУровеньВверх", "LevelUp", false));
         menu.push(b("КонтекстноеМенюУровеньВниз", "LevelDown", false));
@@ -2985,6 +3017,7 @@ fn list_table_items(
         no_std_bar: bar.is_none(),
         bar: bar.unwrap_or_default(),
         search_control: search,
+        refused: None,
     }
 }
 
@@ -3308,6 +3341,7 @@ fn list_table_items_85(
         no_std_bar: false,
         bar: bar.into_iter().flatten().collect(),
         search_control: search.into_iter().flatten().collect(),
+        refused: None,
     })
 }
 
@@ -3360,6 +3394,7 @@ pub(crate) struct TableShape {
     pub v85: bool,
     pub delete_right: Option<bool>,
     pub denied: Vec<&'static str>,
+    pub form_group: bool,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -3584,6 +3619,14 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
     if let TableData::DynamicList { object, main } = s.data
         && let Some(o) = cfg.objects.get(object)
     {
+        if s.v85 && s.form_group {
+            return TableItems {
+                refused: Some(format!(
+                    "a table with a group of the form commands in the interface 8.5 ({name})"
+                )),
+                ..TableItems::default()
+            };
+        }
         if s.v85
             && let Some(items) = list_table_items_85(cfg, o, name, id, s, main)
         {
@@ -3714,7 +3757,9 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
         menu.push(b("КонтекстноеМенюДобавить", "Добавить", "Add"));
         menu.push(b("КонтекстноеМенюСкопировать", "Скопировать", "Copy"));
     }
-    if !section && !(s.platform && !s.change_row_set) {
+    let no_change =
+        s.platform && !s.change_row_set && (s.platform_read_only || s.data == TableData::ValueList);
+    if !section && !no_change {
         menu.push(b("КонтекстноеМенюИзменить", "Изменить", "Change"));
     }
     if s.change_row_set {

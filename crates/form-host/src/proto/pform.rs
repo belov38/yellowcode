@@ -6,6 +6,7 @@ pub(crate) struct PlatformForm {
     pub(crate) name: &'static str,
     pub(crate) form_xml: &'static str,
     pub(crate) last_id: i32,
+    pub(crate) collections_first: bool,
     pub(crate) row_actions: bool,
 }
 
@@ -30,7 +31,14 @@ pub(crate) const FORMS: &[PlatformForm] = &[
     super::sysform_period::DIALOG,
     super::sysform_home::FORM,
     super::sysform_url::FORM,
+    super::sysform_history::FORM,
     super::sysform_settings::FORM,
+    super::sysform_dcs_dialogs::AVAILABLE_FIELDS,
+    super::sysform_dcs_dialogs::AVAILABLE_FIELDS_85,
+    super::sysform_dcs_dialogs::GROUP_FIELDS_ITEM,
+    super::sysform_dcs_dialogs::CHANGE_SETTINGS_STRUCTURE,
+    super::sysform_dcs_dialogs::COND_APPEARANCE_ITEM,
+    super::sysform_dcs_dialogs::COND_APPEARANCE_ITEM_85,
 ];
 
 pub(crate) fn by_key(key: &str) -> Option<&'static PlatformForm> {
@@ -47,6 +55,12 @@ pub(crate) fn by_uuid(id: brace::Guid) -> Option<&'static PlatformForm> {
     FORMS.iter().find(|f| f.uuid.eq_ignore_ascii_case(&id))
 }
 
+pub(crate) fn collections_first(form_id: &str) -> bool {
+    by_key(form_id)
+        .filter(|_| form_id.starts_with("urn:form:sys:"))
+        .is_some_and(|f| f.collections_first)
+}
+
 pub(crate) fn is_platform(form_id: &str) -> bool {
     form_id
         .strip_prefix("urn:form:sys:")
@@ -54,6 +68,17 @@ pub(crate) fn is_platform(form_id: &str) -> bool {
         || FORMS
             .iter()
             .any(|f| f.key == form_id && form_id.starts_with("urn:form:"))
+}
+
+pub(crate) fn is_platform_like(cfg: &md_model::Configuration, form_id: &str) -> bool {
+    is_platform(form_id)
+        || super::generated::of_urn(cfg, form_id).is_some_and(|g| {
+            matches!(
+                g.kind,
+                super::generated::GenKind::ReportSettings
+                    | super::generated::GenKind::ReportVariant
+            )
+        })
 }
 
 pub(crate) fn commands(f: &PlatformForm) -> Vec<(String, i32)> {

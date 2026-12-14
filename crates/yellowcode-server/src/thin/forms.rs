@@ -32,6 +32,7 @@ impl FormsWorker {
         tokens: Tokens,
         first: u64,
         pictures: std::sync::Arc<std::collections::BTreeMap<String, String>>,
+        user: String,
     ) -> Result<FormsWorker, ProcessError> {
         let (jobs, rx) = channel::<Job>();
         std::thread::Builder::new()
@@ -40,6 +41,7 @@ impl FormsWorker {
             .spawn(move || {
                 let mut forms = FormSession::numbered_from(tokens, first);
                 forms.set_common_pictures(pictures);
+                forms.set_settings_user(&user);
                 while let Ok(job) = rx.recv() {
                     job(&mut forms);
                 }

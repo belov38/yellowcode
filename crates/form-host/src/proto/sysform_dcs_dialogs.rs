@@ -1,0 +1,2472 @@
+use std::collections::BTreeMap;
+
+use appobj::Application;
+use bsl_vm::Execution;
+
+use crate::open::{FormSpec, OpenOutcome, OpenParams, open_on_server};
+
+use super::descr::Descr;
+use super::host::Tokens;
+use super::pform::PlatformForm;
+use super::query::{Opened, QueryError};
+use super::session::{NS_CFG, NS_V8, NS_WS, NS_XS, NS_XSI, uuid_of, window_interface};
+use super::xml::{NS_UO, PROLOG, escape, leaf};
+
+const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
+const MODULE_PROPERTY: &str = "cc423ad5-7989-4cd4-9c57-40c6bc40a53b";
+const COMMANDS_CLASS: &str = "409b9a53-7f7e-4178-86c1-33176c7c7a7a";
+const NS_LF: &str = "http://v8.1c.ru/8.2/managed-application/logform";
+const NS_LFL: &str = "http://v8.1c.ru/8.2/managed-application/logform/layouter";
+const NS_HLFL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
+const NS_DCS_SETTINGS: &str = "http://v8.1c.ru/8.1/data-composition-system/settings";
+
+const EMPTY_SETTINGS_NS: &str = "xmlns=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
+xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" \
+xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" \
+xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" \
+xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" \
+xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\"";
+
+pub(crate) const AVAILABLE_FIELDS_UUID: &str = "4fd8ef03-19d9-458b-be95-9ffde28baa67";
+pub(crate) const AVAILABLE_FIELDS_85_UUID: &str = "bd9ce1b7-873f-4016-a4a5-00437e61e349";
+pub(crate) const GROUP_FIELDS_ITEM_UUID: &str = "b6c3e5b3-ca64-448b-a099-4146c7be8240";
+pub(crate) const CHANGE_STRUCTURE_UUID: &str = "99fb435e-f642-4f32-b39e-ec29db65bdd5";
+pub(crate) const COND_APPEARANCE_UUID: &str = "cbb1cf5a-fedd-4f61-9f77-d57b1cdda44c";
+pub(crate) const COND_APPEARANCE_85_UUID: &str = "3666c0fa-1cc8-45e5-bf1c-3a3844c5742c";
+
+pub(crate) const AVAILABLE_FIELDS: PlatformForm = PlatformForm {
+    key: "sysForm:DCSAvailableFieldsForm",
+    uuid: AVAILABLE_FIELDS_UUID,
+    name: "DCSAvailableFieldsForm",
+    form_xml: AVAILABLE_FIELDS_XML,
+    last_id: 41,
+    collections_first: false,
+    row_actions: false,
+};
+
+pub(crate) const AVAILABLE_FIELDS_85: PlatformForm = PlatformForm {
+    key: "sysForm:DCSAvailableFields85Form",
+    uuid: AVAILABLE_FIELDS_85_UUID,
+    name: "DCSAvailableFields85Form",
+    form_xml: AVAILABLE_FIELDS_85_XML,
+    last_id: 44,
+    collections_first: false,
+    row_actions: true,
+};
+
+pub(crate) const GROUP_FIELDS_ITEM: PlatformForm = PlatformForm {
+    key: "sysForm:DCSSGroupFieldsItemForm",
+    uuid: GROUP_FIELDS_ITEM_UUID,
+    name: "DCSSGroupFieldsItemForm",
+    form_xml: GROUP_FIELDS_ITEM_XML,
+    last_id: 18,
+    collections_first: false,
+    row_actions: false,
+};
+
+pub(crate) const CHANGE_SETTINGS_STRUCTURE: PlatformForm = PlatformForm {
+    key: "sysForm:DCSChangeSettingsStructureSysForm",
+    uuid: CHANGE_STRUCTURE_UUID,
+    name: "DCSChangeSettingsStructureSysForm",
+    form_xml: CHANGE_STRUCTURE_XML,
+    last_id: 216,
+    collections_first: false,
+    row_actions: false,
+};
+
+pub(crate) const COND_APPEARANCE_ITEM: PlatformForm = PlatformForm {
+    key: "sysForm:kDCSSConditionalAppearanceItemSysFormName",
+    uuid: COND_APPEARANCE_UUID,
+    name: "kDCSSConditionalAppearanceItemSysFormName",
+    form_xml: COND_APPEARANCE_XML,
+    last_id: 446,
+    collections_first: false,
+    row_actions: false,
+};
+
+pub(crate) const COND_APPEARANCE_ITEM_85: PlatformForm = PlatformForm {
+    key: "sysForm:kDCSSConditionalAppearanceItem85SysFormName",
+    uuid: COND_APPEARANCE_85_UUID,
+    name: "kDCSSConditionalAppearanceItem85SysFormName",
+    form_xml: COND_APPEARANCE_85_XML,
+    last_id: 446,
+    collections_first: false,
+    row_actions: true,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogKind {
+    AvailableFields,
+    AvailableFields85,
+    GroupFieldsItem,
+    ChangeStructure,
+    CondAppearance,
+    CondAppearance85,
+}
+
+impl DialogKind {
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "sysForm:DCSAvailableFieldsForm" => Some(Self::AvailableFields),
+            "sysForm:DCSAvailableFields85Form" => Some(Self::AvailableFields85),
+            "sysForm:DCSSGroupFieldsItemForm" => Some(Self::GroupFieldsItem),
+            "sysForm:DCSChangeSettingsStructureSysForm" => Some(Self::ChangeStructure),
+            "sysForm:kDCSSConditionalAppearanceItemSysFormName" => Some(Self::CondAppearance),
+            "sysForm:kDCSSConditionalAppearanceItem85SysFormName" => Some(Self::CondAppearance85),
+            _ => None,
+        }
+    }
+
+    fn form(self) -> &'static PlatformForm {
+        match self {
+            Self::AvailableFields => &AVAILABLE_FIELDS,
+            Self::AvailableFields85 => &AVAILABLE_FIELDS_85,
+            Self::GroupFieldsItem => &GROUP_FIELDS_ITEM,
+            Self::ChangeStructure => &CHANGE_SETTINGS_STRUCTURE,
+            Self::CondAppearance => &COND_APPEARANCE_ITEM,
+            Self::CondAppearance85 => &COND_APPEARANCE_ITEM_85,
+        }
+    }
+
+    fn module_name(self) -> &'static str {
+        match self {
+            Self::AvailableFields => "mngbase/availablefields.lf",
+            Self::AvailableFields85 => "mngbase/availablefields85.lf",
+            Self::GroupFieldsItem => "mngbase/dcssgroupfieldsitem.lf",
+            Self::ChangeStructure => "mngbase/dcschangesettingsstructure.lf",
+            Self::CondAppearance => "mngbase/dcssconditionalappearanceitem.lf",
+            Self::CondAppearance85 => "mngbase/dcssconditionalappearanceitem85.lf",
+        }
+    }
+
+    fn client_module(self) -> &'static str {
+        match self {
+            Self::AvailableFields => AVAILABLE_FIELDS_MOD,
+            Self::AvailableFields85 => AVAILABLE_FIELDS_85_MOD,
+            Self::GroupFieldsItem => GROUP_FIELDS_ITEM_MOD,
+            Self::ChangeStructure => CHANGE_STRUCTURE_MOD,
+            Self::CondAppearance | Self::CondAppearance85 => COND_APPEARANCE_MOD,
+        }
+    }
+}
+
+pub(crate) fn is_dcs_dialog_key(key: &str) -> bool {
+    DialogKind::from_key(key).is_some()
+}
+
+pub(crate) fn module_src(id: &str) -> Option<Vec<u8>> {
+    let base = id.split(";version=").next().unwrap_or(id);
+    for kind in [
+        DialogKind::AvailableFields,
+        DialogKind::AvailableFields85,
+        DialogKind::GroupFieldsItem,
+        DialogKind::ChangeStructure,
+        DialogKind::CondAppearance,
+        DialogKind::CondAppearance85,
+    ] {
+        let uuid = kind.form().uuid;
+        let ctx = format!("urn:module:sysform:{uuid}@property='{MODULE_PROPERTY}';ext='3'");
+        if base.eq_ignore_ascii_case(&ctx) {
+            return Some(kind.client_module().as_bytes().to_vec());
+        }
+        let woc = format!("urn:module:sysform:{uuid}@property='{MODULE_PROPERTY}';ext='4'");
+        if base.eq_ignore_ascii_case(&woc) {
+            return Some(b"\r\n\r\n".to_vec());
+        }
+    }
+    None
+}
+
+fn parse_bool_params(body: &[u8]) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = std::str::from_utf8(body) else {
+        return out;
+    };
+    let Ok(doc) = roxmltree::Document::parse(text.trim_start_matches('\u{feff}')) else {
+        return out;
+    };
+    let Some(prms) = doc
+        .root_element()
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "prms")
+    else {
+        return out;
+    };
+    for p in prms.children().filter(|c| c.is_element()) {
+        let name = p
+            .children()
+            .find(|c| c.tag_name().name() == "name")
+            .and_then(|c| c.text())
+            .unwrap_or("")
+            .trim();
+        let val = p
+            .children()
+            .find(|c| c.tag_name().name() == "val")
+            .and_then(|c| c.text())
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() && matches!(val, "true" | "false") {
+            out.insert(name.to_string(), val == "true");
+        }
+    }
+    out
+}
+
+fn bool_param(params: &BTreeMap<String, bool>, name: &str) -> Option<bool> {
+    params
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+}
+
+fn write_prms_section(out: &mut String, params: &BTreeMap<String, bool>) {
+    if params.is_empty() {
+        out.push_str(
+            "<prms><descriptions remoteKey=\"\" trackChanges=\"false\" sinDe=\"0\" seqDe=\"0\" \
+sinUo=\"0\" seqUo=\"0\"><uo:structure name=\"parameters\"/></descriptions>\
+<type>parameters</type><data/></prms>",
+        );
+        return;
+    }
+    let mut sorted: Vec<(&String, &bool)> = params.iter().collect();
+    sorted.sort_by_key(|(k, _)| k.to_ascii_lowercase());
+    out.push_str(
+        "<prms><descriptions remoteKey=\"\" trackChanges=\"false\" sinDe=\"0\" seqDe=\"0\" \
+sinUo=\"0\" seqUo=\"0\"><uo:structure name=\"parameters\">",
+    );
+    for (idx, (name, _)) in sorted.iter().enumerate() {
+        out.push_str(&format!("<uo:field id=\"{}\" name=\"", idx + 1));
+        escape(name, out);
+        out.push_str("\"><uo:type>5d4125ad-f6e7-4313-be32-f71d0ab60915</uo:type></uo:field>");
+    }
+    out.push_str("</uo:structure></descriptions><type>parameters</type><data>");
+    for (_, val) in &sorted {
+        out.push_str(if **val {
+            "<uo:v>true</uo:v>"
+        } else {
+            "<uo:v>false</uo:v>"
+        });
+    }
+    out.push_str("</data></prms>");
+}
+
+fn hidden_hippo_patch(hidden_items: &[(&str, &str)]) -> Option<String> {
+    if hidden_items.is_empty() {
+        return None;
+    }
+    let mut pre = String::new();
+    for (name, hlfl_type) in hidden_items {
+        pre.push_str(&format!(
+            "<hlfl:item name=\"{name}\"><hlfl:elem xsi:type=\"hlfl:{hlfl_type}\"><hlfl:e visible=\"false\"/></hlfl:elem></hlfl:item>"
+        ));
+    }
+    Some(format!("<hippo><key/><pre>{pre}</pre></hippo>"))
+}
+
+pub(crate) fn open(
+    app: &Application,
+    ex: &mut Execution,
+    key: &str,
+    body: &[u8],
+    seq: u64,
+    tokens: &Tokens,
+) -> Result<(String, Opened), QueryError> {
+    let kind = DialogKind::from_key(key)
+        .ok_or_else(|| QueryError::Unobserved(format!("unknown DCS dialog {key}")))?;
+    let pform = kind.form();
+    let cfg = &app.model().config;
+    let form_id = pform.id();
+    let fid = uuid_of(format!("dcs-dialog:{}:{seq}", pform.name).as_bytes());
+    let remotekey = fid.to_ascii_uppercase();
+    let descr = super::descr::descr_of(cfg, &form_id)
+        .map_err(|e| QueryError::Unobserved(format!("descr of {}: {e:?}", pform.name)))?;
+    let params = parse_bool_params(body);
+    let v85 = window_interface(cfg) == "Версия8_5";
+    let mobile = bool_param(&params, "MobileVariant").unwrap_or(false);
+
+    let mut elchs = String::new();
+    let mut props = String::new();
+    let mut cd = String::new();
+    let mut dd_ce = "1";
+    let mut hidden_for_hippo: Vec<(&str, &str)> = Vec::new();
+    let mut commands_xml = String::new();
+
+    match kind {
+        DialogKind::AvailableFields => {
+            if mobile {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"0\"><lf:main commandBarLocation=\"Auto\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"4\"><lf:button visible=\"false\"/></lf:elemcs>",
+                );
+                hidden_for_hippo.push(("Select", "Command"));
+            }
+            props.push_str("<uo:v/><uo:v/>");
+            cd.push_str("<t id=\"1\"><ccn>dataCompositionAvailableFields</ccn></t>");
+            commands_xml.push_str(&cmd_tag(1, "Select", "Select"));
+        }
+        DialogKind::AvailableFields85 => {
+            let multi = bool_param(&params, "MultipleChoice").unwrap_or(false);
+            if mobile {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"0\"><lf:main commandBarLocation=\"Auto\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"4\"><lf:button visible=\"false\"/></lf:elemcs>",
+                );
+                hidden_for_hippo.push(("Select", "Command"));
+            }
+            if multi {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"1\"><lf:table multipleChoice=\"true\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"4\"><lf:button enabled=\"false\"/></lf:elemcs>",
+                );
+            }
+            props.push_str(&format!(
+                "<uo:v/><uo:v/><uo:v>{}</uo:v><uo:v/><uo:v>Выбрать</uo:v>",
+                if multi { "true" } else { "false" }
+            ));
+            cd.push_str("<t id=\"1\"><ccn>dataCompositionAvailableFields</ccn></t>");
+            commands_xml.push_str(&cmd_tag(1, "Select", "Select"));
+        }
+        DialogKind::GroupFieldsItem => {
+            if v85 {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"5\"><lf:button visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"4\"><lf:button><lf:title>Применить</lf:title></lf:button></lf:elemcs>",
+                );
+                hidden_for_hippo.push(("Cancel", "Command"));
+            }
+            if mobile {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"0\"><lf:main commandBarLocation=\"Auto\"/></lf:elemcs>",
+                );
+            }
+            props.push_str("<uo:v/>");
+            commands_xml.push_str(&cmd_tag(1, "OK", "OK"));
+        }
+        DialogKind::ChangeStructure => {
+            if v85 {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"14\"><lf:button visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"13\"><lf:button><lf:title>Применить</lf:title></lf:button></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"129\"><lf:group visible=\"true\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"8\"><lf:group visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"4\"><lf:table visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"1\"><lf:table readOnly=\"false\" titleLocation=\"None\" rowsSelection=\"SingleRow\" rowSelection=\"Row\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"69\"><lf:field visible=\"true\" clearEvents=\"true\"><lf:title> </lf:title><lf:event id=\"f6831490-0e66-46d2-b89f-7357b3090a19\"><lf:handlers><lf:handler handlerName=\"AllSettingsEditInReportFormOnChange\" callType=\"Before\"/></lf:handlers></lf:event></lf:field></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"47\"><lf:field visible=\"false\"/></lf:elemcs>",
+                );
+                hidden_for_hippo.extend([
+                    ("FormCancel", "Command"),
+                    ("Group2", "Group"),
+                    ("QuickSettings", "Table"),
+                    ("AllSettingsUse", "TableCheckBox"),
+                ]);
+                if mobile {
+                    elchs.push_str(
+                        "<lf:elemcs type=\"3\" id=\"0\"><lf:main commandBarLocation=\"Auto\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"58\"><lf:field visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"61\"><lf:group visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"1\"><lf:table header=\"false\"/></lf:elemcs>",
+                    );
+                }
+            } else if mobile {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"0\"><lf:main commandBarLocation=\"Auto\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"8\"><lf:group visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"4\"><lf:table visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"72\"><lf:decoration visible=\"true\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"69\"><lf:field visible=\"true\"><lf:title> </lf:title></lf:field></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"47\"><lf:field visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"58\"><lf:field visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"61\"><lf:group visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"1\"><lf:table titleLocation=\"None\" header=\"false\" choiceMode=\"true\" clearEvents=\"true\">\
+<lf:event id=\"0d644ff6-443b-4390-86fa-7f9105e42711\"><lf:handlers><lf:handler handlerName=\"AllSettingsDragCheck\" callType=\"Before\"/></lf:handlers></lf:event>\
+<lf:event id=\"1282f000-23b6-4887-87f4-9e8e79db3d32\"><lf:handlers><lf:handler handlerName=\"AllSettingsSelectionSwitch\" callType=\"Before\"/></lf:handlers></lf:event>\
+<lf:event id=\"6d4d6747-a823-4f61-ab31-a426572f2c6c\"><lf:handlers><lf:handler handlerName=\"AllSettingsDragStart\" callType=\"Before\"/></lf:handlers></lf:event>\
+<lf:event id=\"8ad48496-8d0b-4f6c-ae48-99d95227884b\"><lf:handlers><lf:handler handlerName=\"AllSettingsDrag\" callType=\"Before\"/></lf:handlers></lf:event>\
+</lf:table></lf:elemcs>",
+                );
+                hidden_for_hippo.extend([
+                    ("Group2", "Group"),
+                    ("QuickSettings", "Table"),
+                    ("AllSettingsUse", "TableCheckBox"),
+                ]);
+            } else {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"1\"><lf:table clearEvents=\"true\">\
+<lf:event id=\"0d644ff6-443b-4390-86fa-7f9105e42711\"><lf:handlers><lf:handler handlerName=\"AllSettingsDragCheck\" callType=\"Before\"/></lf:handlers></lf:event>\
+<lf:event id=\"1282f000-23b6-4887-87f4-9e8e79db3d32\"><lf:handlers><lf:handler handlerName=\"AllSettingsSelection\" callType=\"Before\"/></lf:handlers></lf:event>\
+<lf:event id=\"6d4d6747-a823-4f61-ab31-a426572f2c6c\"><lf:handlers><lf:handler handlerName=\"AllSettingsDragStart\" callType=\"Before\"/></lf:handlers></lf:event>\
+<lf:event id=\"8ad48496-8d0b-4f6c-ae48-99d95227884b\"><lf:handlers><lf:handler handlerName=\"AllSettingsDrag\" callType=\"Before\"/></lf:handlers></lf:event>\
+</lf:table></lf:elemcs>",
+                );
+            }
+            props.push_str(&format!(
+                "<uo:v><settings {EMPTY_SETTINGS_NS}/></uo:v><uo:v/>"
+            ));
+            cd.push_str(
+                "<t id=\"1\"><ccn>dataCompositionSelectedSettings</ccn></t>\
+<t id=\"4\"><ccn>dataCompositionSelectedSettings</ccn></t>",
+            );
+            commands_xml.push_str(&cmd_tag(1, "Add", "Add"));
+            commands_xml.push_str(&cmd_tag(2, "Remove", "Remove"));
+            commands_xml.push_str(&cmd_tag(3, "AddAll", "AddAll"));
+            commands_xml.push_str(&cmd_tag(4, "RemoveAll", "RemoveAll"));
+            commands_xml.push_str(&cmd_tag(5, "Default", "Default"));
+        }
+        DialogKind::CondAppearance | DialogKind::CondAppearance85 => {
+            dd_ce = "10";
+            let compat_8315 = bool_param(&params, "Compatibility8_3_15").unwrap_or(false);
+            let show_add = bool_param(&params, "ShowAdditionallyPage").unwrap_or(true);
+            let use_in_group = bool_param(&params, "UseInGroup").unwrap_or(false);
+            let use_in_hier = bool_param(&params, "UseInHierarchicalGroup").unwrap_or(false);
+            let use_in_overall = bool_param(&params, "UseInOverall").unwrap_or(false);
+            let use_in_header = bool_param(&params, "UseInHeader").unwrap_or(false);
+            let use_in_params = bool_param(&params, "UseInParameters").unwrap_or(false);
+            let use_in_fields_hdr = bool_param(&params, "UseInFieldsHeader").unwrap_or(false);
+            let use_in_filter = bool_param(&params, "UseInFilter").unwrap_or(false);
+            let (use_in_res_hdr, use_in_overall_hdr, use_in_overall_res_hdr) = if compat_8315 {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"124\"><lf:field visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"127\"><lf:field visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"130\"><lf:field visible=\"false\"/></lf:elemcs>",
+                );
+                hidden_for_hippo.extend([
+                    ("UseInResourceFieldsHeader", "CheckBox"),
+                    ("UseInOverallHeader", "CheckBox"),
+                    ("UseInOverallResourceFieldsHeader", "CheckBox"),
+                ]);
+                (true, true, true)
+            } else {
+                (
+                    bool_param(&params, "UseInResourceFieldsHeader").unwrap_or(false),
+                    bool_param(&params, "UseInOverallHeader").unwrap_or(false),
+                    bool_param(&params, "UseInOverallResourceFieldsHeader").unwrap_or(false),
+                )
+            };
+            if !show_add {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"46\"><lf:group visible=\"false\"/></lf:elemcs>",
+                );
+                hidden_for_hippo.push(("AdditionallyPage", "Page"));
+            }
+            if mobile {
+                elchs.push_str(
+                    "<lf:elemcs type=\"3\" id=\"0\"><lf:main commandBarLocation=\"Auto\"/></lf:elemcs>",
+                );
+                if kind == DialogKind::CondAppearance {
+                    elchs.push_str(
+                        "<lf:elemcs type=\"3\" id=\"17\"><lf:table visible=\"false\"/></lf:elemcs>\
+<lf:elemcs type=\"3\" id=\"24\"><lf:table visible=\"false\"/></lf:elemcs>",
+                    );
+                    hidden_for_hippo.extend([
+                        ("FilterAvailableFields", "Table"),
+                        ("AppearanceFieldsAvailableFields", "Table"),
+                    ]);
+                }
+            }
+            props.push_str(&format!(
+                "<uo:v><selection xmlns=\"{NS_DCS_SETTINGS}\"/><filter xmlns=\"{NS_DCS_SETTINGS}\"/>\
+<appearance xmlns=\"{NS_DCS_SETTINGS}\"/></uo:v>"
+            ));
+            for flag in [
+                use_in_group,
+                use_in_hier,
+                use_in_overall,
+                use_in_header,
+                use_in_params,
+                use_in_fields_hdr,
+                use_in_filter,
+                use_in_res_hdr,
+                use_in_overall_hdr,
+                use_in_overall_res_hdr,
+            ] {
+                props.push_str(if flag {
+                    "<uo:v>true</uo:v>"
+                } else {
+                    "<uo:v>false</uo:v>"
+                });
+            }
+            cd.push_str(
+                "<t id=\"8\"><ccn>dataCompositionAppearanceFields</ccn></t>\
+<t id=\"9\"><ccn>dataCompositionFilter</ccn></t>\
+<t id=\"10\"><ccn>dataCompositionParameterValues</ccn></t>",
+            );
+            if kind == DialogKind::CondAppearance {
+                cd.push_str(
+                    "<t id=\"17\"><ccn>dataCompositionAvailableFields</ccn></t>\
+<t id=\"24\"><ccn>dataCompositionAvailableFields</ccn></t>",
+                );
+            }
+            commands_xml.push_str(&cmd_tag(1, "OK", "OK"));
+            commands_xml.push_str(&cmd_tag(2, "Cancel", "Cancel"));
+            commands_xml.push_str(&cmd_tag(3, "CheckAll", "CheckAll"));
+            commands_xml.push_str(&cmd_tag(4, "UncheckAll", "UncheckAll"));
+        }
+    }
+
+    let iface_key = if v85 { "Версия8_5" } else { "Такси" };
+    let mut out = String::from(PROLOG);
+    out.push_str(&format!(
+        "<response xmlns=\"{NS_WS}\" xmlns:cfg=\"{NS_CFG}\" xmlns:hlfl=\"{NS_HLFL}\" \
+xmlns:lf=\"{NS_LF}\" xmlns:lfl=\"{NS_LFL}\" xmlns:uo=\"{NS_UO}\" xmlns:v8=\"{NS_V8}\" \
+xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
+    ));
+    leaf(&mut out, "id", &[], &form_id);
+    leaf(&mut out, "fid", &[], &fid);
+    leaf(&mut out, "fover", &[], &tokens.fover);
+    leaf(&mut out, "assemblyVersion", &[], &tokens.confver);
+    leaf(&mut out, "name", &[], pform.name);
+    leaf(&mut out, "name", &[], pform.name);
+    out.push_str("<objname/><objname/>");
+    let uuid = pform.uuid;
+    out.push_str(&format!(
+        "<moduleIds><moduleName>{}</moduleName>\
+<contextModuleId>urn:module:sysform:{uuid}@property='{MODULE_PROPERTY}';ext='3'</contextModuleId>\
+<woContextModuleId>urn:module:sysform:{uuid}@property='{MODULE_PROPERTY}';ext='4'</woContextModuleId>\
+<securityInfo>{SECURITY_INFO}</securityInfo>\
+<methods><srvMtd><proc xmlns=\"http://v8.1c.ru/8.2/managed-application/modules\" name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods>\
+</moduleIds>",
+        kind.module_name()
+    ));
+    if !elchs.is_empty() {
+        out.push_str("<elchs>");
+        out.push_str(&elchs);
+        out.push_str("</elchs>");
+    }
+    if let Some(root) = descr.structures.iter().find(|s| s.name == "root") {
+        for f in &root.fields {
+            out.push_str(&format!("<property id=\"{}\"/>", f.id));
+        }
+    }
+    out.push_str(&commands_xml);
+    leaf(&mut out, "remotekey", &[], &remotekey);
+    out.push_str("<props>");
+    out.push_str(&props);
+    out.push_str("</props>");
+    write_prms_section(&mut out, &params);
+    if !cd.is_empty() {
+        out.push_str("<cd>");
+        out.push_str(&cd);
+        out.push_str("</cd>");
+    }
+    out.push_str(&format!("<dd><m ce=\"{dd_ce}\"/></dd>"));
+    out.push_str("<cacheformid>00000000-0000-0000-0000-000000000000</cacheformid>");
+    leaf(
+        &mut out,
+        "wokey",
+        &[],
+        &format!("{}/{iface_key}/НастройкиОкнаТонкогоКлиента", pform.name),
+    );
+    out.push_str("<ucDsc/>");
+    if let Some(hippo) = hidden_hippo_patch(&hidden_for_hippo) {
+        out.push_str(&hippo);
+    }
+    leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
+    out.push_str("</response>");
+
+    let opening_ce = dd_ce.parse::<i32>().ok();
+    let opened = make_opened(app, ex, &form_id, &fid, descr, pform, opening_ce)?;
+    Ok((out, opened))
+}
+
+fn cmd_tag(id: u32, name: &str, handler: &str) -> String {
+    format!(
+        "<command id=\"{id}:{COMMANDS_CLASS}\" name=\"{name}\" currentRowUse=\"DontUse\">\
+<lf:handlers><lf:handler handlerName=\"{handler}\" callType=\"Before\"/></lf:handlers></command>"
+    )
+}
+
+fn make_opened(
+    app: &Application,
+    ex: &mut Execution,
+    form_id: &str,
+    fid: &str,
+    descr: Descr,
+    pform: &PlatformForm,
+    opening_ce: Option<i32>,
+) -> Result<Opened, QueryError> {
+    let spec = FormSpec::from_text(app, pform.name, pform.form_xml)
+        .map_err(|e| QueryError::Unobserved(format!("dcs dialog spec {}: {e}", pform.name)))?;
+    let params = OpenParams {
+        uuid: Some(fid.to_string()),
+        ..OpenParams::default()
+    };
+    let form = match open_on_server(ex, &spec, &params) {
+        Ok(OpenOutcome::Opened(form)) => form,
+        Ok(OpenOutcome::Cancelled) => return Err(QueryError::Cancelled),
+        Err(e) => return Err(QueryError::Code(super::exc_text(&e))),
+    };
+    Ok(Opened {
+        form_id: form_id.to_string(),
+        fid: fid.to_string(),
+        form,
+        descr,
+        spec_items: spec.desc.items,
+        created_base: None,
+        events: Vec::new(),
+        main: None,
+        constants: false,
+        owner: None,
+        lists: Vec::new(),
+        counters: Default::default(),
+        writes: Default::default(),
+        source: Vec::new(),
+        dd: Default::default(),
+        opening_ce,
+        methods: (vec!["OnCreateAtServer".to_string()], Vec::new()),
+        properties: Vec::new(),
+        settings_key: None,
+    })
+}
+
+pub(crate) fn dcs_dialog_path_info(
+    form_id: &str,
+    path: &str,
+) -> Option<(&'static [&'static str], Option<&'static str>)> {
+    let ns_set = "xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\"";
+    let _ = ns_set;
+    if form_id.ends_with(AVAILABLE_FIELDS_UUID) || form_id.ends_with(AVAILABLE_FIELDS_85_UUID) {
+        return match path {
+            "Source.FieldPicture" => Some((
+                &["1", "10000"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Source.Title" => Some((
+                &["1", "10001"],
+                Some(
+                    "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
+                ),
+            )),
+            _ => None,
+        };
+    }
+    if form_id.ends_with(GROUP_FIELDS_ITEM_UUID) {
+        return match path {
+            "Data.Field" => Some((
+                &["1", "0"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\">dcscor:Field</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.GroupType" => Some((
+                &["1", "1"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\">dcscor:DataCompositionGroupType</v8:Type></lf:tdp>",
+                ),
+            )),
+            _ => None,
+        };
+    }
+    if form_id.ends_with(CHANGE_STRUCTURE_UUID) {
+        return match path {
+            "Settings.UserSettings" => Some((
+                &["1", "1"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">dcsset:UserSettings</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Settings.UserSettings.Use" => Some((
+                &["1", "1", "10000"],
+                Some("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>"),
+            )),
+            "Settings.UserSettings.SettingPicture" => Some((
+                &["1", "1", "10001"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Settings.UserSettings.Setting" => Some((
+                &["1", "1", "10002"],
+                Some(
+                    "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
+                ),
+            )),
+            "Settings.UserSettings.ComparisonType" => Some((
+                &["1", "1", "10003"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">dcsset:DataCompositionComparisonType</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Settings.UserSettings.ValuePicture" => Some((
+                &["1", "1", "10004"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Settings.UserSettings.Value" => Some((&["1", "1", "10005"], None)),
+            "Settings.UserSettings.EditInReportForm" => Some((
+                &["1", "1", "10006"],
+                Some("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>"),
+            )),
+            _ => None,
+        };
+    }
+    if form_id.ends_with(COND_APPEARANCE_UUID) || form_id.ends_with(COND_APPEARANCE_85_UUID) {
+        return match path {
+            "Data.Fields" => Some((
+                &["1", "0"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">dcsset:AppearanceFields</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Fields.Use" => Some((
+                &["1", "0", "10000"],
+                Some("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>"),
+            )),
+            "Data.Fields.FieldPicture" => Some((
+                &["1", "0", "10001"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Fields.Field" => Some((
+                &["1", "0", "10002"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\">dcscor:Field</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Fields.AppearanceFieldsAvailableFields" => Some((
+                &["1", "0", "0"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">dcsset:AvailableFields</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Fields.AppearanceFieldsAvailableFields.FieldPicture" => Some((
+                &["1", "0", "0", "10000"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Fields.AppearanceFieldsAvailableFields.Title" => Some((
+                &["1", "0", "0", "10001"],
+                Some(
+                    "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
+                ),
+            )),
+            "Data.Filter" => Some((
+                &["1", "1"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">dcsset:Filter</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Filter.Use" => Some((
+                &["1", "1", "10000"],
+                Some("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>"),
+            )),
+            "Data.Filter.LeftValuePicture" => Some((
+                &["1", "1", "10001"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Filter.LeftValue" => Some((
+                &["1", "1", "10002"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\">dcscor:Field</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Filter.ComparisonType" => Some((
+                &["1", "1", "10003"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">dcsset:DataCompositionComparisonType</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Filter.RightValuePicture" => Some((
+                &["1", "1", "10004"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Filter.RightValue" => Some((&["1", "1", "10005"], None)),
+            "Data.Filter.FilterAvailableFields" => Some((
+                &["1", "1", "0"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\">dcsset:AvailableFields</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Filter.FilterAvailableFields.FieldPicture" => Some((
+                &["1", "1", "0", "10000"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Filter.FilterAvailableFields.Title" => Some((
+                &["1", "1", "0", "10001"],
+                Some(
+                    "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
+                ),
+            )),
+            "Data.Appearance" => Some((
+                &["1", "2"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\">dcscor:Appearance</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Appearance.Use" => Some((
+                &["1", "2", "10000"],
+                Some("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>"),
+            )),
+            "Data.Appearance.Parameter" => Some((
+                &["1", "2", "10001"],
+                Some(
+                    "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
+                ),
+            )),
+            "Data.Appearance.ValuePicture" => Some((
+                &["1", "2", "10002"],
+                Some(
+                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
+                ),
+            )),
+            "Data.Appearance.Value" => Some((&["1", "2", "10003"], None)),
+            _ => None,
+        };
+    }
+    None
+}
+
+pub(crate) fn dcs_dialog_titles(form_id: &str) -> Vec<(String, String)> {
+    let pairs: &[(&str, &str)] = if form_id.ends_with(AVAILABLE_FIELDS_UUID)
+        || form_id.ends_with(AVAILABLE_FIELDS_85_UUID)
+    {
+        &[
+            ("SourceКартинкаПоля", "Картинка поля"),
+            ("SourceЗаголовок", "Заголовок"),
+        ]
+    } else if form_id.ends_with(CHANGE_STRUCTURE_UUID) {
+        &[
+            (
+                "AllSettingsEditInReportForm",
+                "Редактировать в форме отчета",
+            ),
+            ("AllSettingsUse", "Использование"),
+            ("AllSettingsSettingPicture", "Картинка настройки"),
+            ("AllSettingsSetting", "Настройка"),
+            ("AllSettingsComparisonType", "Вид сравнения"),
+            ("AllSettingsValuePicture", "Картинка значения"),
+            ("AllSettingsValue", "Значение"),
+            ("QuickSettingsUse", "Использование"),
+            ("QuickSettingsSettingPicture", "Картинка настройки"),
+            ("QuickSettingsSetting", "Настройка"),
+            ("QuickSettingsComparisonType", "Вид сравнения"),
+            ("QuickSettingsValuePicture", "Картинка значения"),
+            ("QuickSettingsValue", "Значение"),
+        ]
+    } else if form_id.ends_with(COND_APPEARANCE_UUID) || form_id.ends_with(COND_APPEARANCE_85_UUID)
+    {
+        &[
+            ("AppearanceИспользование", "Использование"),
+            ("AppearanceПараметр", "Параметр"),
+            ("AppearanceКартинкаЗначения", "Картинка значения"),
+            ("AppearanceЗначение", "Значение"),
+            ("FilterAvailableFieldsКартинкаПоля", "Картинка поля"),
+            ("FilterAvailableFieldsЗаголовок", "Заголовок"),
+            ("FilterИспользование", "Использование"),
+            ("FilterКартинкаЛевогоЗначения", "Картинка левого значения"),
+            ("FilterЛевоеЗначение", "Левое значение"),
+            ("FilterВидСравнения", "Вид сравнения"),
+            ("FilterКартинкаПравогоЗначения", "Картинка правого значения"),
+            ("FilterПравоеЗначение", "Правое значение"),
+            (
+                "AppearanceFieldsAvailableFieldsКартинкаПоля",
+                "Картинка поля",
+            ),
+            ("AppearanceFieldsAvailableFieldsЗаголовок", "Заголовок"),
+            ("FieldsИспользование", "Использование"),
+            ("FieldsКартинкаПоля", "Картинка поля"),
+            ("FieldsПоле", "Поле"),
+        ]
+    } else {
+        &[]
+    };
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect()
+}
+
+pub(crate) fn dcs_dialog_table_add_props(form_id: &str, table_name: &str) -> Option<&'static str> {
+    if form_id.ends_with(AVAILABLE_FIELDS_UUID) || form_id.ends_with(AVAILABLE_FIELDS_85_UUID) {
+        if table_name == "Source" {
+            return Some(
+                "<lf:addProps><lf:prop><lf:id>0</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
+            );
+        }
+    } else if form_id.ends_with(CHANGE_STRUCTURE_UUID) {
+        return match table_name {
+            "AllSettings" => Some(
+                "<lf:addProps><lf:prop><lf:id>3</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionSettingsViewMode\">All</lf:val></lf:prop></lf:addProps>",
+            ),
+            "QuickSettings" => Some(
+                "<lf:addProps><lf:prop><lf:id>3</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionSettingsViewMode\">QuickAccess</lf:val></lf:prop></lf:addProps>",
+            ),
+            _ => None,
+        };
+    } else if form_id.ends_with(COND_APPEARANCE_UUID) || form_id.ends_with(COND_APPEARANCE_85_UUID)
+    {
+        return match table_name {
+            "Appearance" => Some(
+                "<lf:addProps><lf:prop><lf:id>1</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:AvailableParameterUseRestrictions\"/></lf:prop></lf:addProps>",
+            ),
+            "FilterAvailableFields" | "AppearanceFieldsAvailableFields" => Some(
+                "<lf:addProps><lf:prop><lf:id>0</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:AvailableFieldUseRestrictions\"/></lf:prop></lf:addProps>",
+            ),
+            "Filter" => Some(
+                "<lf:addProps><lf:prop><lf:id>3</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionSettingsViewMode\">All</lf:val></lf:prop><lf:prop><lf:id>4</lf:id><lf:val xsi:type=\"xs:boolean\">false</lf:val></lf:prop></lf:addProps>",
+            ),
+            "Fields" => Some(
+                "<lf:addProps><lf:prop><lf:id>19</lf:id><lf:val xsi:type=\"xs:string\"/></lf:prop></lf:addProps>",
+            ),
+            _ => None,
+        };
+    }
+    None
+}
+
+const AVAILABLE_FIELDS_MOD: &str = "\
+&AtClient
+Procedure Select(Command)
+\tIf CheckValue() Then
+\t\tClose(1);
+\tEndIf;
+EndProcedure
+
+&AtClient
+Procedure OnOpen(Cancel)
+\tIf Target <> Undefined And String(Target) <> \"\" Then
+\t\tFound = Source.FindField(Target);
+\t\tIf Found <> Undefined Then
+\t\t\tItems.Source.CurrentRow = Source.GetIDByObject(Found);
+\t\tEndIf;
+\tEndIf;
+EndProcedure
+
+&AtClient
+Function CheckValue()
+\tRow = Items.Source.CurrentRow;
+\tIf Row = Undefined Then
+\t\tReturn False;
+\tEndIf;
+\tObj = Source.GetObjectByID(Row);
+\tIf Obj = Undefined Or Obj.Folder Then
+\t\tReturn False;
+\tEndIf;
+\tTarget = New DataCompositionField(Obj.Field);
+\tReturn True;
+EndFunction
+
+&AtClient
+Procedure SourceValueChoice(Item, SelectedRow, Field, StandardProcessing)
+\tIf CheckValue() Then
+\t\tClose(1);
+\tEndIf;
+EndProcedure
+";
+
+const AVAILABLE_FIELDS_85_MOD: &str = "\
+&AtClient
+Procedure Select(Command)
+\tIf MultipleChoice Then
+\t\tTargetsArray = New Array;
+\t\tFor Each Row In Items.Source.SelectedRows Do
+\t\t\tObj = Source.GetObjectByID(Row);
+\t\t\tIf Obj <> Undefined And Not Obj.Folder Then
+\t\t\t\tTargetsArray.Add(New DataCompositionField(Obj.Field));
+\t\t\tEndIf;
+\t\tEndDo;
+\t\tIf TargetsArray.Count() > 0 Then
+\t\t\tClose(1);
+\t\tEndIf;
+\tElse
+\t\tIf CheckValue() Then
+\t\t\tClose(1);
+\t\tEndIf;
+\tEndIf;
+EndProcedure
+
+&AtClient
+Procedure OnOpen(Cancel)
+\tIf Not MultipleChoice And Target <> Undefined And String(Target) <> \"\" Then
+\t\tFound = Source.FindField(Target);
+\t\tIf Found <> Undefined Then
+\t\t\tItems.Source.CurrentRow = Source.GetIDByObject(Found);
+\t\tEndIf;
+\tEndIf;
+EndProcedure
+
+&AtClient
+Function CheckValue()
+\tRow = Items.Source.CurrentRow;
+\tIf Row = Undefined Then
+\t\tReturn False;
+\tEndIf;
+\tObj = Source.GetObjectByID(Row);
+\tIf Obj = Undefined Or Obj.Folder Then
+\t\tReturn False;
+\tEndIf;
+\tTarget = New DataCompositionField(Obj.Field);
+\tReturn True;
+EndFunction
+
+&AtClient
+Procedure SourceValueChoice(Item, SelectedRow, Field, StandardProcessing)
+\tIf Not MultipleChoice And CheckValue() Then
+\t\tClose(1);
+\tEndIf;
+EndProcedure
+
+&AtClient
+Procedure SourceOnChangeSelectedRowsSetEvent(Item)
+\tIf MultipleChoice Then
+\t\tCount = Items.Source.SelectedRows.Count();
+\t\tItems.Select.Enabled = (Count > 0);
+\t\tIf Count > 0 Then
+\t\t\tItems.Select.Title = OkButtonTitle + \" (\" + String(Count) + \")\";
+\t\tElse
+\t\t\tItems.Select.Title = OkButtonTitle;
+\t\tEndIf;
+\tEndIf;
+EndProcedure
+";
+
+const GROUP_FIELDS_ITEM_MOD: &str = "\
+&AtClient
+Procedure OK(Command)
+\tClose(1);
+EndProcedure
+";
+
+const CHANGE_STRUCTURE_MOD: &str = "\
+&AtClient
+Function FindSettingObject(SettingID)
+\tObj = Settings.UserSettings.GetObjectByID(SettingID);
+\tIf Obj = Undefined Then
+\t\tObj = Settings.UserSettings.AdditionalSettings.GetObjectByID(SettingID);
+\tEndIf;
+\tReturn Obj;
+EndFunction
+
+&AtClient
+Procedure SetViewModeForRows(Rows, Mode)
+\tFor Each SettingID In Rows Do
+\t\tObj = FindSettingObject(SettingID);
+\t\tIf Obj <> Undefined Then
+\t\t\tObj.ViewMode = Mode;
+\t\tEndIf;
+\tEndDo;
+EndProcedure
+
+&AtClient
+Procedure SwitchSetting(SettingID)
+\tObj = FindSettingObject(SettingID);
+\tIf Obj = Undefined Then
+\t\tReturn;
+\tEndIf;
+\tMode = Obj.ViewMode;
+\tIf Mode = DataCompositionSettingsItemViewMode.Auto Then
+\t\tMainItems = Settings.UserSettings.GetMainSettingsByUserSettingID(SettingID);
+\t\tIf MainItems.Count() > 0 Then
+\t\t\tMode = MainItems[0].ViewMode;
+\t\tEndIf;
+\tEndIf;
+\tIf Mode = DataCompositionSettingsItemViewMode.QuickAccess Then
+\t\tObj.ViewMode = DataCompositionSettingsItemViewMode.Normal;
+\tElse
+\t\tObj.ViewMode = DataCompositionSettingsItemViewMode.QuickAccess;
+\tEndIf;
+EndProcedure
+
+&AtClient
+Procedure Add(Command)
+\tSetViewModeForRows(Items.AllSettings.SelectedRows, DataCompositionSettingsItemViewMode.QuickAccess);
+EndProcedure
+
+&AtClient
+Procedure Remove(Command)
+\tSetViewModeForRows(Items.QuickSettings.SelectedRows, DataCompositionSettingsItemViewMode.Normal);
+EndProcedure
+
+&AtClient
+Procedure AddAll(Command)
+\tFor Each Item In Settings.UserSettings.Items Do
+\t\tItem.ViewMode = DataCompositionSettingsItemViewMode.QuickAccess;
+\tEndDo;
+\tFor Each Item In Settings.UserSettings.AdditionalSettings.Items Do
+\t\tItem.ViewMode = DataCompositionSettingsItemViewMode.QuickAccess;
+\tEndDo;
+EndProcedure
+
+&AtClient
+Procedure RemoveAll(Command)
+\tFor Each Item In Settings.UserSettings.Items Do
+\t\tItem.ViewMode = DataCompositionSettingsItemViewMode.Normal;
+\tEndDo;
+\tFor Each Item In Settings.UserSettings.AdditionalSettings.Items Do
+\t\tItem.ViewMode = DataCompositionSettingsItemViewMode.Normal;
+\tEndDo;
+EndProcedure
+
+&AtClient
+Procedure Default(Command)
+\tFor Each Item In Settings.UserSettings.Items Do
+\t\tItem.ViewMode = DataCompositionSettingsItemViewMode.Auto;
+\tEndDo;
+\tFor Each Item In Settings.UserSettings.AdditionalSettings.Items Do
+\t\tItem.ViewMode = DataCompositionSettingsItemViewMode.Auto;
+\tEndDo;
+EndProcedure
+
+&AtClient
+Procedure AllSettingsSelection(Item, SelectedRow, Field, StandardProcessing)
+\tSetViewModeForRows(Items.AllSettings.SelectedRows, DataCompositionSettingsItemViewMode.QuickAccess);
+EndProcedure
+
+&AtClient
+Procedure AllSettingsSelectionSwitch(Item, SelectedRow, Field, StandardProcessing)
+\tSwitchSetting(SelectedRow);
+EndProcedure
+
+&AtClient
+Procedure QuickSettingsSelection(Item, SelectedRow, Field, StandardProcessing)
+\tSetViewModeForRows(Items.QuickSettings.SelectedRows, DataCompositionSettingsItemViewMode.Normal);
+EndProcedure
+
+&AtClient
+Procedure AllSettingsEditInReportFormOnChange(Item)
+\tSwitchSetting(Items.AllSettings.CurrentRow);
+EndProcedure
+
+&AtClient
+Procedure AllSettingsDragStart(Item, DragParameters, Perform)
+EndProcedure
+
+&AtClient
+Procedure AllSettingsDragCheck(Item, DragParameters, StandardProcessing, Row, Field)
+EndProcedure
+
+&AtClient
+Procedure AllSettingsDrag(Item, DragParameters, StandardProcessing, Row, Field)
+\tSetViewModeForRows(Items.QuickSettings.SelectedRows, DataCompositionSettingsItemViewMode.Normal);
+EndProcedure
+
+&AtClient
+Procedure QuickSettingsDragStart(Item, DragParameters, Perform)
+EndProcedure
+
+&AtClient
+Procedure QuickSettingsDragCheck(Item, DragParameters, StandardProcessing, Row, Field)
+EndProcedure
+
+&AtClient
+Procedure QuickSettingsDrag(Item, DragParameters, StandardProcessing, Row, Field)
+\tSetViewModeForRows(Items.AllSettings.SelectedRows, DataCompositionSettingsItemViewMode.QuickAccess);
+EndProcedure
+";
+
+const COND_APPEARANCE_MOD: &str = "\
+&AtClient
+Procedure OK(Command)
+\tData.UseInGroup = ?(UseInGroup, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tData.UseInHierarchicalGroup = ?(UseInHierarchicalGroup, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tData.UseInOverall = ?(UseInOverall, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tData.UseInFieldsHeader = ?(UseInFieldsHeader, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tData.UseInHeader = ?(UseInHeader, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tData.UseInParameters = ?(UseInParameters, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tData.UseInFilter = ?(UseInFilter, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tTry
+\t\tData.UseInResourceFieldsHeader = ?(UseInResourceFieldsHeader, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\t\tData.UseInOverallHeader = ?(UseInOverallHeader, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\t\tData.UseInOverallResourceFieldsHeader = ?(UseInOverallResourceFieldsHeader, DataCompositionConditionalAppearanceUse.Use, DataCompositionConditionalAppearanceUse.DontUse);
+\tExcept
+\tEndTry;
+\tClose(1);
+EndProcedure
+
+&AtClient
+Procedure Cancel(Command)
+\tClose(0);
+EndProcedure
+
+&AtClient
+Procedure CheckAll(Command)
+\tUseInGroup = True;
+\tUseInHierarchicalGroup = True;
+\tUseInOverall = True;
+\tUseInFieldsHeader = True;
+\tUseInHeader = True;
+\tUseInParameters = True;
+\tUseInFilter = True;
+\tUseInResourceFieldsHeader = True;
+\tUseInOverallHeader = True;
+\tUseInOverallResourceFieldsHeader = True;
+EndProcedure
+
+&AtClient
+Procedure UncheckAll(Command)
+\tUseInGroup = False;
+\tUseInHierarchicalGroup = False;
+\tUseInOverall = False;
+\tUseInFieldsHeader = False;
+\tUseInHeader = False;
+\tUseInParameters = False;
+\tUseInFilter = False;
+\tUseInResourceFieldsHeader = False;
+\tUseInOverallHeader = False;
+\tUseInOverallResourceFieldsHeader = False;
+EndProcedure
+";
+
+const AVAILABLE_FIELDS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбор поля</v8:content></v8:item></Title>
+<WindowOpeningMode>DontBlock</WindowOpeningMode>
+<AutoTitle>false</AutoTitle>
+<Group>Vertical</Group>
+<VerticalScroll>useIfNecessary</VerticalScroll>
+<CommandBarLocation>Bottom</CommandBarLocation>
+<ShowCommandBar>true</ShowCommandBar>
+<AutoCommandBar name="Форма_КоманднаяПанель" id="-1">
+<HorizontalAlign>Right</HorizontalAlign>
+<Autofill>false</Autofill>
+<ChildItems>
+<Button name="Select" id="4"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.Command.Select</CommandName><ExtendedTooltip name="SelectExtendedTooltip" id="12"/></Button>
+<Button name="Cancel" id="8"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><ExtendedTooltip name="CancelExtendedTooltip" id="13"/></Button>
+<Button name="Справка" id="9"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="СправкаExtendedTooltip" id="14"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<Events>
+<Event name="OnOpen">OnOpen</Event>
+<Event name="OnCreateAtServer">OnCreateAtServer</Event>
+</Events>
+<ChildItems>
+<Table name="Source" id="1">
+<Representation>Tree</Representation>
+<CommandBarLocation>None</CommandBarLocation>
+<SkipOnInput>false</SkipOnInput>
+<Width>60</Width>
+<HeightInTableRows>15</HeightInTableRows>
+<ChoiceMode>true</ChoiceMode>
+<SelectionMode>SingleRow</SelectionMode>
+<RowSelectionMode>Cell</RowSelectionMode>
+<HorizontalLinesBWA>false</HorizontalLinesBWA>
+<VerticalLinesBWA>false</VerticalLinesBWA>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Source</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Source_КонтекстноеМеню" id="6"/>
+<AutoCommandBar name="Source_КоманднаяПанель" id="7"/>
+<ExtendedTooltip name="SourceExtendedTooltip" id="10"/>
+<SearchStringAddition name="SourceSearchString" id="15">
+<AdditionSource><Item>Source</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="SourceSearchStringContextMenu" id="16"/>
+<ExtendedTooltip name="SourceSearchStringExtendedTooltip" id="17"/>
+</SearchStringAddition>
+<ViewStatusAddition name="SourceViewStatus" id="18">
+<AdditionSource><Item>Source</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="SourceViewStatusContextMenu" id="19"/>
+<ExtendedTooltip name="SourceViewStatusExtendedTooltip" id="20"/>
+</ViewStatusAddition>
+<SearchControlAddition name="SourceSearchControl" id="21">
+<AdditionSource><Item>Source</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="SourceSearchControlContextMenu" id="22"/>
+<ExtendedTooltip name="SourceSearchControlExtendedTooltip" id="23"/>
+</SearchControlAddition>
+<Events><Event name="Selection">SourceValueChoice</Event></Events>
+<ChildItems>
+<ColumnGroup name="SourceГруппаКолонокДоступноеПоле" id="32">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="SourceГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="33"/>
+<ChildItems>
+<PictureField name="SourceКартинкаПоля" id="34">
+<DataPath>Source.FieldPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="SourceКартинкаПоляКонтекстноеМеню" id="35"/>
+<ExtendedTooltip name="SourceКартинкаПоляРасширеннаяПодсказка" id="36"/>
+</PictureField>
+<InputField name="SourceЗаголовок" id="38">
+<DataPath>Source.Title</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="SourceЗаголовокКонтекстноеМеню" id="39"/>
+<ExtendedTooltip name="SourceЗаголовокРасширеннаяПодсказка" id="40"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+<CommandBar name="Commands" id="3"><ExtendedTooltip name="CommandsExtendedTooltip" id="11"/></CommandBar>
+</ChildItems>
+<Attributes>
+<Attribute name="Source" id="1"><Type><v8:Type>dcsset:AvailableFields</v8:Type></Type></Attribute>
+<Attribute name="Target" id="2"><Type><v8:Type>dcscor:Field</v8:Type></Type></Attribute>
+</Attributes>
+<Commands>
+<Command name="Select" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><Action>Select</Action></Command>
+</Commands>
+</Form>"#;
+
+const AVAILABLE_FIELDS_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбор поля</v8:content></v8:item></Title>
+<WindowOpeningMode>DontBlock</WindowOpeningMode>
+<AutoTitle>false</AutoTitle>
+<Group>Vertical</Group>
+<VerticalScroll>useIfNecessary</VerticalScroll>
+<CommandBarLocation>Bottom</CommandBarLocation>
+<ShowCommandBar>true</ShowCommandBar>
+<AutoCommandBar name="Форма_КоманднаяПанель" id="-1">
+<HorizontalAlign>Right</HorizontalAlign>
+<Autofill>false</Autofill>
+<ChildItems>
+<Button name="Cancel" id="8"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><ExtendedTooltip name="CancelExtendedTooltip" id="13"/></Button>
+<Button name="Справка" id="9"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="СправкаExtendedTooltip" id="14"/></Button>
+<Button name="Select" id="4"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.Command.Select</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><ExtendedTooltip name="SelectExtendedTooltip" id="12"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<Events>
+<Event name="OnOpen">OnOpen</Event>
+<Event name="OnCreateAtServer">OnCreateAtServer</Event>
+</Events>
+<ChildItems>
+<Table name="Source" id="1">
+<Representation>Tree</Representation>
+<CommandBarLocation>None</CommandBarLocation>
+<SkipOnInput>false</SkipOnInput>
+<Width>60</Width>
+<HeightInTableRows>15</HeightInTableRows>
+<ChoiceMode>true</ChoiceMode>
+<SelectionMode>SingleRow</SelectionMode>
+<RowSelectionMode>Cell</RowSelectionMode>
+<HorizontalLinesBWA>false</HorizontalLinesBWA>
+<VerticalLinesBWA>false</VerticalLinesBWA>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Source</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Source_КонтекстноеМеню" id="6"/>
+<AutoCommandBar name="Source_КоманднаяПанель" id="7"/>
+<ExtendedTooltip name="SourceExtendedTooltip" id="10"/>
+<SearchStringAddition name="SourceSearchString" id="15">
+<AdditionSource><Item>Source</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="SourceSearchStringContextMenu" id="16"/>
+<ExtendedTooltip name="SourceSearchStringExtendedTooltip" id="17"/>
+</SearchStringAddition>
+<ViewStatusAddition name="SourceViewStatus" id="18">
+<AdditionSource><Item>Source</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="SourceViewStatusContextMenu" id="19"/>
+<ExtendedTooltip name="SourceViewStatusExtendedTooltip" id="20"/>
+</ViewStatusAddition>
+<SearchControlAddition name="SourceSearchControl" id="21">
+<AdditionSource><Item>Source</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="SourceSearchControlContextMenu" id="22"/>
+<ExtendedTooltip name="SourceSearchControlExtendedTooltip" id="23"/>
+</SearchControlAddition>
+<Events><Event name="Selection">SourceValueChoice</Event></Events>
+<ChildItems>
+<ColumnGroup name="SourceГруппаКолонокДоступноеПоле" id="32">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="SourceГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="33"/>
+<ChildItems>
+<PictureField name="SourceКартинкаПоля" id="34">
+<DataPath>Source.FieldPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="SourceКартинкаПоляКонтекстноеМеню" id="35"/>
+<ExtendedTooltip name="SourceКартинкаПоляРасширеннаяПодсказка" id="36"/>
+</PictureField>
+<InputField name="SourceЗаголовок" id="38">
+<DataPath>Source.Title</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="SourceЗаголовокКонтекстноеМеню" id="39"/>
+<ExtendedTooltip name="SourceЗаголовокРасширеннаяПодсказка" id="40"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+<Attributes>
+<Attribute name="Source" id="1"><Type><v8:Type>dcsset:AvailableFields</v8:Type></Type></Attribute>
+<Attribute name="Target" id="2"><Type><v8:Type>dcscor:Field</v8:Type></Type></Attribute>
+<Attribute name="MultipleChoice" id="3"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="TargetsArray" id="4"><Type><v8:Type>v8:Array</v8:Type></Type></Attribute>
+<Attribute name="OkButtonTitle" id="5"><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Attribute>
+</Attributes>
+<Commands>
+<Command name="Select" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><Action>Select</Action></Command>
+</Commands>
+</Form>"#;
+
+const GROUP_FIELDS_ITEM_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Группировка</v8:content></v8:item></Title>
+<WindowOpeningMode>DontBlock</WindowOpeningMode>
+<AutoTitle>false</AutoTitle>
+<Group>Vertical</Group>
+<VerticalScroll>useIfNecessary</VerticalScroll>
+<CommandBarLocation>Bottom</CommandBarLocation>
+<ShowCommandBar>true</ShowCommandBar>
+<AutoCommandBar name="Форма_КоманднаяПанель" id="-1">
+<HorizontalAlign>Right</HorizontalAlign>
+<Autofill>false</Autofill>
+<ChildItems>
+<Button name="OK" id="4"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.Command.OK</CommandName><ExtendedTooltip name="OKExtendedTooltip" id="12"/></Button>
+<Button name="Cancel" id="5"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><ExtendedTooltip name="CancelExtendedTooltip" id="13"/></Button>
+<Button name="Справка" id="8"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="СправкаExtendedTooltip" id="14"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<Events>
+<Event name="OnCreateAtServer">OnCreateAtServer</Event>
+</Events>
+<ChildItems>
+<UsualGroup name="Group1" id="17">
+<Group>Vertical</Group>
+<Representation>None</Representation>
+<ShowTitle>false</ShowTitle>
+<ExtendedTooltip name="Group1ExtendedTooltip" id="18"/>
+<ChildItems>
+<InputField name="Field" id="1">
+<DataPath>Data.Field</DataPath>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Поле</v8:content></v8:item></Title>
+<ChoiceButton>true</ChoiceButton>
+<Wrap>false</Wrap>
+<ContextMenu name="Field_КонтекстноеМеню" id="6"/>
+<ExtendedTooltip name="FieldExtendedTooltip" id="9"/>
+</InputField>
+<InputField name="GroupType" id="2">
+<DataPath>Data.GroupType</DataPath>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Тип</v8:content></v8:item></Title>
+<Wrap>false</Wrap>
+<ContextMenu name="GroupType_КонтекстноеМеню" id="7"/>
+<ExtendedTooltip name="GroupTypeExtendedTooltip" id="10"/>
+</InputField>
+</ChildItems>
+</UsualGroup>
+</ChildItems>
+<Attributes>
+<Attribute name="Data" id="1"><Type><v8:Type>dcsset:GroupItemField</v8:Type></Type></Attribute>
+</Attributes>
+<Commands>
+<Command name="OK" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>OK</v8:content></v8:item></Title><Action>OK</Action></Command>
+</Commands>
+</Form>"#;
+
+const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Состав настроек</v8:content></v8:item></Title>
+<WindowOpeningMode>DontBlock</WindowOpeningMode>
+<Group>Vertical</Group>
+<VerticalScroll>useIfNecessary</VerticalScroll>
+<CommandBarLocation>Bottom</CommandBarLocation>
+<ShowCommandBar>true</ShowCommandBar>
+<AutoCommandBar name="FormCommandBar" id="-1">
+<HorizontalAlign>Right</HorizontalAlign>
+<Autofill>false</Autofill>
+<ChildItems>
+<Button name="FormOK" id="13"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.StandardCommand.OK</CommandName><ExtendedTooltip name="FormOKExtendedTooltip" id="16"/></Button>
+<Button name="FormCancel" id="14"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><ExtendedTooltip name="FormCancelExtendedTooltip" id="17"/></Button>
+<Button name="FormDefault" id="15"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.Command.Default</CommandName><LocationInCommandBar>InAdditionalSubmenu</LocationInCommandBar><ExtendedTooltip name="FormDefaultExtendedTooltip" id="18"/></Button>
+<Button name="FormHelp" id="27"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="FormHelpExtendedTooltip" id="28"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<Events>
+<Event name="OnCreateAtServer">OnCreateAtServer</Event>
+</Events>
+<ChildItems>
+<LabelDecoration name="Decoration1" id="72">
+<Visible>false</Visible>
+<Title formatted="false"><v8:item><v8:lang>ru</v8:lang><v8:content>Отметьте настройки, которые нужно отображать в форме отчета.</v8:content></v8:item></Title>
+<ContextMenu name="Decoration1ContextMenu" id="73"/>
+<ExtendedTooltip name="Decoration1ExtendedTooltip" id="74"/>
+</LabelDecoration>
+<UsualGroup name="Decoration85" id="129">
+<Visible>false</Visible>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Decoration85</v8:content></v8:item></Title>
+<Group>Horizontal</Group>
+<Representation>None</Representation>
+<ShowTitle>false</ShowTitle>
+<ExtendedTooltip name="Decoration85ExtendedTooltip" id="130"/>
+<ChildItems>
+<PictureDecoration name="Decoration85Ico" id="131">
+<Picture>
+<xr:Ref>StdPicture.Information</xr:Ref>
+<xr:LoadTransparent>false</xr:LoadTransparent>
+</Picture>
+<ContextMenu name="Decoration85IcoContextMenu" id="132"/>
+<ExtendedTooltip name="Decoration85IcoExtendedTooltip" id="133"/>
+</PictureDecoration>
+<LabelDecoration name="Decoration85Text" id="94">
+<Title formatted="false"><v8:item><v8:lang>ru</v8:lang><v8:content>Включенные настройки будут отображаться в форме отчета.</v8:content></v8:item></Title>
+<ContextMenu name="Decoration85TextContextMenu" id="95"/>
+<ExtendedTooltip name="Decoration85TextExtendedTooltip" id="96"/>
+</LabelDecoration>
+</ChildItems>
+</UsualGroup>
+<UsualGroup name="Group1" id="7">
+<Group>Horizontal</Group>
+<Representation>None</Representation>
+<ShowTitle>false</ShowTitle>
+<ExtendedTooltip name="Group1ExtendedTooltip" id="19"/>
+<ChildItems>
+<Table name="AllSettings" id="1">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Все настройки</v8:content></v8:item></Title>
+<TitleLocation>Top</TitleLocation>
+<CommandBarLocation>None</CommandBarLocation>
+<ReadOnly>true</ReadOnly>
+<ChangeRowSet>false</ChangeRowSet>
+<ChangeRowOrder>false</ChangeRowOrder>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Settings.UserSettings</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="AllSettingsContextMenu" id="2"/>
+<AutoCommandBar name="AllSettingsCommandBar" id="3"/>
+<ExtendedTooltip name="AllSettingsExtendedTooltip" id="20"/>
+<SearchStringAddition name="AllSettingsSearchString" id="29">
+<AdditionSource><Item>AllSettings</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="AllSettingsSearchStringContextMenu" id="30"/>
+<ExtendedTooltip name="AllSettingsSearchStringExtendedTooltip" id="31"/>
+</SearchStringAddition>
+<ViewStatusAddition name="AllSettingsViewStatus" id="32">
+<AdditionSource><Item>AllSettings</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="AllSettingsViewStatusContextMenu" id="33"/>
+<ExtendedTooltip name="AllSettingsViewStatusExtendedTooltip" id="34"/>
+</ViewStatusAddition>
+<SearchControlAddition name="AllSettingsSearchControl" id="35">
+<AdditionSource><Item>AllSettings</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="AllSettingsSearchControlContextMenu" id="36"/>
+<ExtendedTooltip name="AllSettingsSearchControlExtendedTooltip" id="37"/>
+</SearchControlAddition>
+<Events>
+<Event name="DragCheck">AllSettingsDragCheck</Event>
+<Event name="DragStart">AllSettingsDragStart</Event>
+<Event name="Drag">AllSettingsDrag</Event>
+</Events>
+<ChildItems>
+<CheckBoxField name="AllSettingsEditInReportForm" id="69">
+<Visible>false</Visible>
+<DataPath>Settings.UserSettings.EditInReportForm</DataPath>
+<ContextMenu name="AllSettingsEditInReportFormContextMenu" id="70"/>
+<ExtendedTooltip name="AllSettingsEditInReportFormExtendedTooltip" id="71"/>
+</CheckBoxField>
+<CheckBoxField name="AllSettingsUse" id="47">
+<DataPath>Settings.UserSettings.Use</DataPath>
+<ContextMenu name="AllSettingsUseContextMenu" id="48"/>
+<ExtendedTooltip name="AllSettingsUseExtendedTooltip" id="49"/>
+</CheckBoxField>
+<ColumnGroup name="AllSettingsColumnGroupSettings" id="50">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройка</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="AllSettingsColumnGroupSettingsExtendedTooltip" id="51"/>
+<ChildItems>
+<PictureField name="AllSettingsSettingPicture" id="52">
+<DataPath>Settings.UserSettings.SettingPicture</DataPath>
+<ContextMenu name="AllSettingsSettingPictureContextMenu" id="53"/>
+<ExtendedTooltip name="AllSettingsSettingPictureExtendedTooltip" id="54"/>
+</PictureField>
+<InputField name="AllSettingsSetting" id="55">
+<DataPath>Settings.UserSettings.Setting</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AllSettingsSettingContextMenu" id="56"/>
+<ExtendedTooltip name="AllSettingsSettingExtendedTooltip" id="57"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+<InputField name="AllSettingsComparisonType" id="58">
+<DataPath>Settings.UserSettings.ComparisonType</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AllSettingsComparisonTypeContextMenu" id="59"/>
+<ExtendedTooltip name="AllSettingsComparisonTypeExtendedTooltip" id="60"/>
+</InputField>
+<ColumnGroup name="AllSettingsColumnGroupValues" id="61">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Значения</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="AllSettingsColumnGroupValuesExtendedTooltip" id="62"/>
+<ChildItems>
+<PictureField name="AllSettingsValuePicture" id="63">
+<DataPath>Settings.UserSettings.ValuePicture</DataPath>
+<ContextMenu name="AllSettingsValuePictureContextMenu" id="64"/>
+<ExtendedTooltip name="AllSettingsValuePictureExtendedTooltip" id="65"/>
+</PictureField>
+<InputField name="AllSettingsValue" id="66">
+<DataPath>Settings.UserSettings.Value</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AllSettingsValueContextMenu" id="67"/>
+<ExtendedTooltip name="AllSettingsValueExtendedTooltip" id="68"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+<UsualGroup name="Group2" id="8">
+<Group>Vertical</Group>
+<Representation>None</Representation>
+<ShowTitle>false</ShowTitle>
+<ExtendedTooltip name="Group2ExtendedTooltip" id="21"/>
+<ChildItems>
+<Button name="Add" id="9"><Type>UsualButton</Type><CommandName>Form.Command.Add</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить &gt;</v8:content></v8:item></Title><ExtendedTooltip name="AddExtendedTooltip" id="22"/></Button>
+<Button name="AddAll" id="11"><Type>UsualButton</Type><CommandName>Form.Command.AddAll</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить все &gt;&gt;</v8:content></v8:item></Title><ExtendedTooltip name="AddAllExtendedTooltip" id="24"/></Button>
+<Button name="Remove" id="10"><Type>UsualButton</Type><CommandName>Form.Command.Remove</CommandName><ExtendedTooltip name="RemoveExtendedTooltip" id="23"/></Button>
+<Button name="RemoveAll" id="12"><Type>UsualButton</Type><CommandName>Form.Command.RemoveAll</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>&lt;&lt; Удалить все</v8:content></v8:item></Title><ExtendedTooltip name="RemoveAllExtendedTooltip" id="25"/></Button>
+</ChildItems>
+</UsualGroup>
+<Table name="QuickSettings" id="4">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройки, редактируемые в основной форме</v8:content></v8:item></Title>
+<TitleLocation>Top</TitleLocation>
+<CommandBarLocation>None</CommandBarLocation>
+<ReadOnly>true</ReadOnly>
+<ChangeRowSet>false</ChangeRowSet>
+<ChangeRowOrder>false</ChangeRowOrder>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Settings.UserSettings</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="QuickSettingsContextMenu" id="5"/>
+<AutoCommandBar name="QuickSettingsCommandBar" id="6"/>
+<ExtendedTooltip name="QuickSettingsExtendedTooltip" id="26"/>
+<SearchStringAddition name="QuickSettingsSearchString" id="38">
+<AdditionSource><Item>QuickSettings</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="QuickSettingsSearchStringContextMenu" id="39"/>
+<ExtendedTooltip name="QuickSettingsSearchStringExtendedTooltip" id="40"/>
+</SearchStringAddition>
+<ViewStatusAddition name="QuickSettingsViewStatus" id="41">
+<AdditionSource><Item>QuickSettings</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="QuickSettingsViewStatusContextMenu" id="42"/>
+<ExtendedTooltip name="QuickSettingsViewStatusExtendedTooltip" id="43"/>
+</ViewStatusAddition>
+<SearchControlAddition name="QuickSettingsSearchControl" id="44">
+<AdditionSource><Item>QuickSettings</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="QuickSettingsSearchControlContextMenu" id="45"/>
+<ExtendedTooltip name="QuickSettingsSearchControlExtendedTooltip" id="46"/>
+</SearchControlAddition>
+<Events>
+<Event name="Selection">QuickSettingsSelection</Event>
+<Event name="DragCheck">QuickSettingsDragCheck</Event>
+<Event name="DragStart">QuickSettingsDragStart</Event>
+<Event name="Drag">QuickSettingsDrag</Event>
+</Events>
+<ChildItems>
+<CheckBoxField name="QuickSettingsUse" id="140">
+<DataPath>Settings.UserSettings.Use</DataPath>
+<ContextMenu name="QuickSettingsUseContextMenu" id="141"/>
+<ExtendedTooltip name="QuickSettingsUseExtendedTooltip" id="142"/>
+</CheckBoxField>
+<ColumnGroup name="QuickSettingsColumnGroupSettings" id="143">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройка</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="QuickSettingsColumnGroupSettingsExtendedTooltip" id="144"/>
+<ChildItems>
+<PictureField name="QuickSettingsSettingPicture" id="145">
+<DataPath>Settings.UserSettings.SettingPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="QuickSettingsSettingPictureContextMenu" id="146"/>
+<ExtendedTooltip name="QuickSettingsSettingPictureExtendedTooltip" id="147"/>
+</PictureField>
+<InputField name="QuickSettingsSetting" id="148">
+<DataPath>Settings.UserSettings.Setting</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="QuickSettingsSettingContextMenu" id="149"/>
+<ExtendedTooltip name="QuickSettingsSettingExtendedTooltip" id="150"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+<InputField name="QuickSettingsComparisonType" id="151">
+<DataPath>Settings.UserSettings.ComparisonType</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="QuickSettingsComparisonTypeContextMenu" id="152"/>
+<ExtendedTooltip name="QuickSettingsComparisonTypeExtendedTooltip" id="153"/>
+</InputField>
+<ColumnGroup name="QuickSettingsColumnGroupValues" id="154">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Значения</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="QuickSettingsColumnGroupValuesExtendedTooltip" id="155"/>
+<ChildItems>
+<PictureField name="QuickSettingsValuePicture" id="156">
+<DataPath>Settings.UserSettings.ValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="QuickSettingsValuePictureContextMenu" id="157"/>
+<ExtendedTooltip name="QuickSettingsValuePictureExtendedTooltip" id="158"/>
+</PictureField>
+<InputField name="QuickSettingsValue" id="159">
+<DataPath>Settings.UserSettings.Value</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="QuickSettingsValueContextMenu" id="160"/>
+<ExtendedTooltip name="QuickSettingsValueExtendedTooltip" id="161"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+</UsualGroup>
+</ChildItems>
+<Attributes>
+<Attribute name="Settings" id="1"><Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type></Attribute>
+<Attribute name="Attribute1" id="2"><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Attribute>
+</Attributes>
+<Commands>
+<Command name="Add" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить</v8:content></v8:item></Title><Action>Add</Action></Command>
+<Command name="Remove" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>&lt; Удалить</v8:content></v8:item></Title><Action>Remove</Action></Command>
+<Command name="AddAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить все</v8:content></v8:item></Title><Action>AddAll</Action></Command>
+<Command name="RemoveAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Удалить все</v8:content></v8:item></Title><Action>RemoveAll</Action></Command>
+<Command name="Default" id="5"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Установить стандартные настройки</v8:content></v8:item></Title><Action>Default</Action></Command>
+</Commands>
+</Form>"#;
+
+const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Редактирование элемента условного оформления</v8:content></v8:item></Title>
+<WindowOpeningMode>DontBlock</WindowOpeningMode>
+<AutoTitle>false</AutoTitle>
+<Group>Vertical</Group>
+<VerticalScroll>useIfNecessary</VerticalScroll>
+<Customizable>false</Customizable>
+<CommandBarLocation>Bottom</CommandBarLocation>
+<ShowCommandBar>true</ShowCommandBar>
+<AutoCommandBar name="Форма_КоманднаяПанель" id="-1">
+<HorizontalAlign>Right</HorizontalAlign>
+<Autofill>false</Autofill>
+<ChildItems>
+<Button name="OK" id="4"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.Command.OK</CommandName><ExtendedTooltip name="OKExtendedTooltip" id="43"/></Button>
+<Button name="FormCancel" id="122"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><ExtendedTooltip name="FormCancelExtendedTooltip" id="123"/></Button>
+<Button name="Справка" id="32"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="СправкаExtendedTooltip" id="45"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<Events>
+<Event name="OnCreateAtServer">OnCreateAtServer</Event>
+</Events>
+<ChildItems>
+<Pages name="MainPages" id="2">
+<ExtendedTooltip name="MainPagesExtendedTooltip" id="33"/>
+<ChildItems>
+<Page name="AppearancePage" id="7">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Оформление</v8:content></v8:item></Title>
+<ExtendedTooltip name="AppearancePageExtendedTooltip" id="34"/>
+<ChildItems>
+<Table name="Appearance" id="10">
+<Representation>List</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>50</Width>
+<HeightInTableRows>4</HeightInTableRows>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Appearance</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Appearance_КонтекстноеМеню" id="16"/>
+<AutoCommandBar name="Appearance_КоманднаяПанель" id="27"/>
+<ExtendedTooltip name="AppearanceExtendedTooltip" id="35"/>
+<SearchStringAddition name="AppearanceSearchString" id="77">
+<AdditionSource><Item>Appearance</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="AppearanceSearchStringContextMenu" id="78"/>
+<ExtendedTooltip name="AppearanceSearchStringExtendedTooltip" id="79"/>
+</SearchStringAddition>
+<ViewStatusAddition name="AppearanceViewStatus" id="80">
+<AdditionSource><Item>Appearance</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="AppearanceViewStatusContextMenu" id="81"/>
+<ExtendedTooltip name="AppearanceViewStatusExtendedTooltip" id="82"/>
+</ViewStatusAddition>
+<SearchControlAddition name="AppearanceSearchControl" id="83">
+<AdditionSource><Item>Appearance</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="AppearanceSearchControlContextMenu" id="84"/>
+<ExtendedTooltip name="AppearanceSearchControlExtendedTooltip" id="85"/>
+</SearchControlAddition>
+<ChildItems>
+<CheckBoxField name="AppearanceИспользование" id="140">
+<DataPath>Data.Appearance.Use</DataPath>
+<ContextMenu name="AppearanceИспользованиеКонтекстноеМеню" id="141"/>
+<ExtendedTooltip name="AppearanceИспользованиеРасширеннаяПодсказка" id="142"/>
+</CheckBoxField>
+<InputField name="AppearanceПараметр" id="143">
+<DataPath>Data.Appearance.Parameter</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AppearanceПараметрКонтекстноеМеню" id="144"/>
+<ExtendedTooltip name="AppearanceПараметрРасширеннаяПодсказка" id="145"/>
+</InputField>
+<ColumnGroup name="AppearanceГруппаКолонокЗначениеПараметра" id="146">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Значение</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="AppearanceГруппаКолонокЗначениеПараметраРасширеннаяПодсказка" id="147"/>
+<ChildItems>
+<PictureField name="AppearanceКартинкаЗначения" id="148">
+<DataPath>Data.Appearance.ValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="AppearanceКартинкаЗначенияКонтекстноеМеню" id="149"/>
+<ExtendedTooltip name="AppearanceКартинкаЗначенияРасширеннаяПодсказка" id="150"/>
+</PictureField>
+<InputField name="AppearanceЗначение" id="151">
+<DataPath>Data.Appearance.Value</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AppearanceЗначениеКонтекстноеМеню" id="152"/>
+<ExtendedTooltip name="AppearanceЗначениеРасширеннаяПодсказка" id="153"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+</Page>
+<Page name="FilterPage" id="6">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Условие</v8:content></v8:item></Title>
+<Group>Horizontal</Group>
+<ExtendedTooltip name="FilterPageExtendedTooltip" id="36"/>
+<ChildItems>
+<Table name="FilterAvailableFields" id="17">
+<Representation>Tree</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>30</Width>
+<HeightInTableRows>15</HeightInTableRows>
+<ChoiceMode>true</ChoiceMode>
+<RowSelectionMode>Cell</RowSelectionMode>
+<HorizontalLinesBWA>false</HorizontalLinesBWA>
+<VerticalLinesBWA>false</VerticalLinesBWA>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Filter.FilterAvailableFields</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="FilterAvailableFields_КонтекстноеМеню" id="18"/>
+<AutoCommandBar name="FilterAvailableFields_КоманднаяПанель" id="28"/>
+<ExtendedTooltip name="FilterAvailableFieldsExtendedTooltip" id="37"/>
+<SearchStringAddition name="FilterAvailableFieldsSearchString" id="86">
+<AdditionSource><Item>FilterAvailableFields</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="FilterAvailableFieldsSearchStringContextMenu" id="87"/>
+<ExtendedTooltip name="FilterAvailableFieldsSearchStringExtendedTooltip" id="88"/>
+</SearchStringAddition>
+<ViewStatusAddition name="FilterAvailableFieldsViewStatus" id="89">
+<AdditionSource><Item>FilterAvailableFields</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="FilterAvailableFieldsViewStatusContextMenu" id="90"/>
+<ExtendedTooltip name="FilterAvailableFieldsViewStatusExtendedTooltip" id="91"/>
+</ViewStatusAddition>
+<SearchControlAddition name="FilterAvailableFieldsSearchControl" id="92">
+<AdditionSource><Item>FilterAvailableFields</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="FilterAvailableFieldsSearchControlContextMenu" id="93"/>
+<ExtendedTooltip name="FilterAvailableFieldsSearchControlExtendedTooltip" id="94"/>
+</SearchControlAddition>
+<ChildItems>
+<ColumnGroup name="FilterAvailableFieldsГруппаКолонокДоступноеПоле" id="160">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="FilterAvailableFieldsГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="161"/>
+<ChildItems>
+<PictureField name="FilterAvailableFieldsКартинкаПоля" id="162">
+<DataPath>Data.Filter.FilterAvailableFields.FieldPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="FilterAvailableFieldsКартинкаПоляКонтекстноеМеню" id="163"/>
+<ExtendedTooltip name="FilterAvailableFieldsКартинкаПоляРасширеннаяПодсказка" id="164"/>
+</PictureField>
+<InputField name="FilterAvailableFieldsЗаголовок" id="165">
+<DataPath>Data.Filter.FilterAvailableFields.Title</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FilterAvailableFieldsЗаголовокКонтекстноеМеню" id="166"/>
+<ExtendedTooltip name="FilterAvailableFieldsЗаголовокРасширеннаяПодсказка" id="167"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+<Table name="Filter" id="9">
+<Representation>Tree</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>60</Width>
+<HeightInTableRows>4</HeightInTableRows>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<InitialTreeView>ExpandAllLevels</InitialTreeView>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Filter</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Filter_КонтекстноеМеню" id="15"/>
+<AutoCommandBar name="Filter_КоманднаяПанель" id="29"/>
+<ExtendedTooltip name="FilterExtendedTooltip" id="38"/>
+<SearchStringAddition name="FilterSearchString" id="95">
+<AdditionSource><Item>Filter</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="FilterSearchStringContextMenu" id="96"/>
+<ExtendedTooltip name="FilterSearchStringExtendedTooltip" id="97"/>
+</SearchStringAddition>
+<ViewStatusAddition name="FilterViewStatus" id="98">
+<AdditionSource><Item>Filter</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="FilterViewStatusContextMenu" id="99"/>
+<ExtendedTooltip name="FilterViewStatusExtendedTooltip" id="100"/>
+</ViewStatusAddition>
+<SearchControlAddition name="FilterSearchControl" id="101">
+<AdditionSource><Item>Filter</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="FilterSearchControlContextMenu" id="102"/>
+<ExtendedTooltip name="FilterSearchControlExtendedTooltip" id="103"/>
+</SearchControlAddition>
+<ChildItems>
+<CheckBoxField name="FilterИспользование" id="170">
+<DataPath>Data.Filter.Use</DataPath>
+<ContextMenu name="FilterИспользованиеКонтекстноеМеню" id="171"/>
+<ExtendedTooltip name="FilterИспользованиеРасширеннаяПодсказка" id="172"/>
+</CheckBoxField>
+<ColumnGroup name="FilterГруппаКолонокЛевоеЗначение" id="173">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Левое значение</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="FilterГруппаКолонокЛевоеЗначениеРасширеннаяПодсказка" id="174"/>
+<ChildItems>
+<PictureField name="FilterКартинкаЛевогоЗначения" id="175">
+<DataPath>Data.Filter.LeftValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="FilterКартинкаЛевогоЗначенияКонтекстноеМеню" id="176"/>
+<ExtendedTooltip name="FilterКартинкаЛевогоЗначенияРасширеннаяПодсказка" id="177"/>
+</PictureField>
+<InputField name="FilterЛевоеЗначение" id="178">
+<DataPath>Data.Filter.LeftValue</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FilterЛевоеЗначениеКонтекстноеМеню" id="179"/>
+<ExtendedTooltip name="FilterЛевоеЗначениеРасширеннаяПодсказка" id="180"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+<InputField name="FilterВидСравнения" id="181">
+<DataPath>Data.Filter.ComparisonType</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FilterВидСравненияКонтекстноеМеню" id="182"/>
+<ExtendedTooltip name="FilterВидСравненияРасширеннаяПодсказка" id="183"/>
+</InputField>
+<ColumnGroup name="FilterГруппаКолонокПравоеЗначение" id="184">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Правое значение</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="FilterГруппаКолонокПравоеЗначениеРасширеннаяПодсказка" id="185"/>
+<ChildItems>
+<PictureField name="FilterКартинкаПравогоЗначения" id="186">
+<DataPath>Data.Filter.RightValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="FilterКартинкаПравогоЗначенияКонтекстноеМеню" id="187"/>
+<ExtendedTooltip name="FilterКартинкаПравогоЗначенияРасширеннаяПодсказка" id="188"/>
+</PictureField>
+<InputField name="FilterПравоеЗначение" id="189">
+<DataPath>Data.Filter.RightValue</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FilterПравоеЗначениеКонтекстноеМеню" id="190"/>
+<ExtendedTooltip name="FilterПравоеЗначениеРасширеннаяПодсказка" id="191"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+</Page>
+<Page name="FieldsPage" id="1">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Оформляемые поля</v8:content></v8:item></Title>
+<Group>Horizontal</Group>
+<ExtendedTooltip name="FieldsPageExtendedTooltip" id="39"/>
+<ChildItems>
+<Table name="AppearanceFieldsAvailableFields" id="24">
+<Representation>Tree</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>30</Width>
+<HeightInTableRows>15</HeightInTableRows>
+<ChoiceMode>true</ChoiceMode>
+<RowSelectionMode>Cell</RowSelectionMode>
+<HorizontalLinesBWA>false</HorizontalLinesBWA>
+<VerticalLinesBWA>false</VerticalLinesBWA>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Fields.AppearanceFieldsAvailableFields</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="AppearanceFieldsAvailableFields_КонтекстноеМеню" id="25"/>
+<AutoCommandBar name="AppearanceFieldsAvailableFields_КоманднаяПанель" id="30"/>
+<ExtendedTooltip name="AppearanceFieldsAvailableFieldsExtendedTooltip" id="40"/>
+<SearchStringAddition name="AppearanceFieldsAvailableFieldsSearchString" id="104">
+<AdditionSource><Item>AppearanceFieldsAvailableFields</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="AppearanceFieldsAvailableFieldsSearchStringContextMenu" id="105"/>
+<ExtendedTooltip name="AppearanceFieldsAvailableFieldsSearchStringExtendedTooltip" id="106"/>
+</SearchStringAddition>
+<ViewStatusAddition name="AppearanceFieldsAvailableFieldsViewStatus" id="107">
+<AdditionSource><Item>AppearanceFieldsAvailableFields</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="AppearanceFieldsAvailableFieldsViewStatusContextMenu" id="108"/>
+<ExtendedTooltip name="AppearanceFieldsAvailableFieldsViewStatusExtendedTooltip" id="109"/>
+</ViewStatusAddition>
+<SearchControlAddition name="AppearanceFieldsAvailableFieldsSearchControl" id="110">
+<AdditionSource><Item>AppearanceFieldsAvailableFields</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="AppearanceFieldsAvailableFieldsSearchControlContextMenu" id="111"/>
+<ExtendedTooltip name="AppearanceFieldsAvailableFieldsSearchControlExtendedTooltip" id="112"/>
+</SearchControlAddition>
+<ChildItems>
+<ColumnGroup name="AppearanceFieldsAvailableFieldsГруппаКолонокДоступноеПоле" id="200">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="AppearanceFieldsAvailableFieldsГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="201"/>
+<ChildItems>
+<PictureField name="AppearanceFieldsAvailableFieldsКартинкаПоля" id="202">
+<DataPath>Data.Fields.AppearanceFieldsAvailableFields.FieldPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="AppearanceFieldsAvailableFieldsКартинкаПоляКонтекстноеМеню" id="203"/>
+<ExtendedTooltip name="AppearanceFieldsAvailableFieldsКартинкаПоляРасширеннаяПодсказка" id="204"/>
+</PictureField>
+<InputField name="AppearanceFieldsAvailableFieldsЗаголовок" id="205">
+<DataPath>Data.Fields.AppearanceFieldsAvailableFields.Title</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AppearanceFieldsAvailableFieldsЗаголовокКонтекстноеМеню" id="206"/>
+<ExtendedTooltip name="AppearanceFieldsAvailableFieldsЗаголовокРасширеннаяПодсказка" id="207"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+<Table name="Fields" id="8">
+<Representation>List</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>60</Width>
+<HeightInTableRows>10</HeightInTableRows>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Fields</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Fields_КонтекстноеМеню" id="14"/>
+<AutoCommandBar name="Fields_КоманднаяПанель" id="31"/>
+<ExtendedTooltip name="FieldsExtendedTooltip" id="41"/>
+<SearchStringAddition name="FieldsSearchString" id="113">
+<AdditionSource><Item>Fields</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="FieldsSearchStringContextMenu" id="114"/>
+<ExtendedTooltip name="FieldsSearchStringExtendedTooltip" id="115"/>
+</SearchStringAddition>
+<ViewStatusAddition name="FieldsViewStatus" id="116">
+<AdditionSource><Item>Fields</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="FieldsViewStatusContextMenu" id="117"/>
+<ExtendedTooltip name="FieldsViewStatusExtendedTooltip" id="118"/>
+</ViewStatusAddition>
+<SearchControlAddition name="FieldsSearchControl" id="119">
+<AdditionSource><Item>Fields</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="FieldsSearchControlContextMenu" id="120"/>
+<ExtendedTooltip name="FieldsSearchControlExtendedTooltip" id="121"/>
+</SearchControlAddition>
+<ChildItems>
+<CheckBoxField name="FieldsИспользование" id="210">
+<DataPath>Data.Fields.Use</DataPath>
+<ContextMenu name="FieldsИспользованиеКонтекстноеМеню" id="211"/>
+<ExtendedTooltip name="FieldsИспользованиеРасширеннаяПодсказка" id="212"/>
+</CheckBoxField>
+<ColumnGroup name="FieldsГруппаКолонокПоле" id="213">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Поле</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="FieldsГруппаКолонокПолеРасширеннаяПодсказка" id="214"/>
+<ChildItems>
+<PictureField name="FieldsКартинкаПоля" id="215">
+<DataPath>Data.Fields.FieldPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="FieldsКартинкаПоляКонтекстноеМеню" id="216"/>
+<ExtendedTooltip name="FieldsКартинкаПоляРасширеннаяПодсказка" id="217"/>
+</PictureField>
+<InputField name="FieldsПоле" id="218">
+<DataPath>Data.Fields.Field</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FieldsПолеКонтекстноеМеню" id="219"/>
+<ExtendedTooltip name="FieldsПолеРасширеннаяПодсказка" id="220"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+</Page>
+<Page name="AdditionallyPage" id="46">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Дополнительно</v8:content></v8:item></Title>
+<ExtendedTooltip name="AdditionallyPageExtendedTooltip" id="47"/>
+<ChildItems>
+<UsualGroup name="Group1" id="60">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Использовать:</v8:content></v8:item></Title>
+<Group>Vertical</Group>
+<ExtendedTooltip name="Group1ExtendedTooltip" id="61"/>
+<ChildItems>
+<CheckBoxField name="UseInGroup" id="48"><DataPath>UseInGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В группировке</v8:content></v8:item></Title><ContextMenu name="UseInGroupContextMenu" id="49"/><ExtendedTooltip name="UseInGroupExtendedTooltip" id="50"/></CheckBoxField>
+<CheckBoxField name="UseInHierarchicalGroup" id="54"><DataPath>UseInHierarchicalGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В иерархической группировке</v8:content></v8:item></Title><ContextMenu name="UseInHierarchicalGroupContextMenu" id="55"/><ExtendedTooltip name="UseInHierarchicalGroupExtendedTooltip" id="56"/></CheckBoxField>
+<CheckBoxField name="UseInOverall" id="57"><DataPath>UseInOverall</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В общем итоге</v8:content></v8:item></Title><ContextMenu name="UseInOverallContextMenu" id="58"/><ExtendedTooltip name="UseInOverallExtendedTooltip" id="59"/></CheckBoxField>
+<CheckBoxField name="UseInFieldsHeader" id="65"><DataPath>UseInFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей</v8:content></v8:item></Title><ContextMenu name="UseInFieldsHeaderContextMenu" id="66"/><ExtendedTooltip name="UseInFieldsHeaderExtendedTooltip" id="67"/></CheckBoxField>
+<CheckBoxField name="UseInResourceFieldsHeader" id="124"><DataPath>UseInResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов</v8:content></v8:item></Title><ContextMenu name="UseInResourceFieldsHeaderContextMenu" id="125"/><ExtendedTooltip name="UseInResourceFieldsHeaderExtendedTooltip" id="126"/></CheckBoxField>
+<CheckBoxField name="UseInOverallHeader" id="127"><DataPath>UseInOverallHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallHeaderContextMenu" id="128"/><ExtendedTooltip name="UseInOverallHeaderExtendedTooltip" id="129"/></CheckBoxField>
+<CheckBoxField name="UseInOverallResourceFieldsHeader" id="130"><DataPath>UseInOverallResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallResourceFieldsHeaderContextMenu" id="131"/><ExtendedTooltip name="UseInOverallResourceFieldsHeaderExtendedTooltip" id="132"/></CheckBoxField>
+<CheckBoxField name="UseInHeader" id="51"><DataPath>UseInHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке</v8:content></v8:item></Title><ContextMenu name="UseInHeaderContextMenu" id="52"/><ExtendedTooltip name="UseInHeaderExtendedTooltip" id="53"/></CheckBoxField>
+<CheckBoxField name="UseInParameters" id="62"><DataPath>UseInParameters</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В параметрах</v8:content></v8:item></Title><ContextMenu name="UseInParametersContextMenu" id="63"/><ExtendedTooltip name="UseInParametersExtendedTooltip" id="64"/></CheckBoxField>
+<CheckBoxField name="UseInFilter" id="68"><DataPath>UseInFilter</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В отборе</v8:content></v8:item></Title><ContextMenu name="UseInFilterContextMenu" id="69"/><ExtendedTooltip name="UseInFilterExtendedTooltip" id="70"/></CheckBoxField>
+</ChildItems>
+</UsualGroup>
+<CommandBar name="Group2" id="71">
+<ExtendedTooltip name="Group2ExtendedTooltip" id="72"/>
+<ChildItems>
+<Button name="CheckAll" id="73"><Type>CommandBarButton</Type><CommandName>Form.Command.CheckAll</CommandName><ExtendedTooltip name="CheckAllExtendedTooltip" id="74"/></Button>
+<Button name="UncheckAll" id="75"><Type>CommandBarButton</Type><CommandName>Form.Command.UncheckAll</CommandName><ExtendedTooltip name="UncheckAllExtendedTooltip" id="76"/></Button>
+</ChildItems>
+</CommandBar>
+</ChildItems>
+</Page>
+</ChildItems>
+</Pages>
+</ChildItems>
+<Attributes>
+<Attribute name="Data" id="1"><Type><v8:Type>dcsset:ConditionalAppearanceItem</v8:Type></Type></Attribute>
+<Attribute name="UseInGroup" id="2"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInHierarchicalGroup" id="3"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInOverall" id="4"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInHeader" id="5"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInParameters" id="6"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInFieldsHeader" id="7"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInFilter" id="8"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInResourceFieldsHeader" id="9"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInOverallHeader" id="10"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInOverallResourceFieldsHeader" id="11"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+</Attributes>
+<Commands>
+<Command name="OK" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>OK</v8:content></v8:item></Title><Action>OK</Action></Command>
+<Command name="Cancel" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><Action>Cancel</Action></Command>
+<Command name="CheckAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Включить все</v8:content></v8:item></Title><Action>CheckAll</Action></Command>
+<Command name="UncheckAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выключить все</v8:content></v8:item></Title><Action>UncheckAll</Action></Command>
+</Commands>
+</Form>"#;
+
+const COND_APPEARANCE_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Редактирование элемента условного оформления</v8:content></v8:item></Title>
+<WindowOpeningMode>DontBlock</WindowOpeningMode>
+<AutoTitle>false</AutoTitle>
+<Group>Vertical</Group>
+<VerticalScroll>useIfNecessary</VerticalScroll>
+<Customizable>false</Customizable>
+<CommandBarLocation>Bottom</CommandBarLocation>
+<ShowCommandBar>true</ShowCommandBar>
+<AutoCommandBar name="Форма_КоманднаяПанель" id="-1">
+<HorizontalAlign>Right</HorizontalAlign>
+<Autofill>false</Autofill>
+<ChildItems>
+<Button name="OK" id="4"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.Command.OK</CommandName><ExtendedTooltip name="OKExtendedTooltip" id="43"/></Button>
+<Button name="FormCancel" id="122"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><ExtendedTooltip name="FormCancelExtendedTooltip" id="123"/></Button>
+<Button name="Справка" id="32"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="СправкаExtendedTooltip" id="45"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<Events>
+<Event name="OnCreateAtServer">OnCreateAtServer</Event>
+</Events>
+<ChildItems>
+<Pages name="MainPages" id="2">
+<ExtendedTooltip name="MainPagesExtendedTooltip" id="33"/>
+<ChildItems>
+<Page name="AppearancePage" id="7">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Оформление</v8:content></v8:item></Title>
+<ExtendedTooltip name="AppearancePageExtendedTooltip" id="34"/>
+<ChildItems>
+<Table name="Appearance" id="10">
+<Representation>List</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>50</Width>
+<HeightInTableRows>4</HeightInTableRows>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Appearance</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Appearance_КонтекстноеМеню" id="16"/>
+<AutoCommandBar name="Appearance_КоманднаяПанель" id="27"/>
+<ExtendedTooltip name="AppearanceExtendedTooltip" id="35"/>
+<SearchStringAddition name="AppearanceSearchString" id="77">
+<AdditionSource><Item>Appearance</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="AppearanceSearchStringContextMenu" id="78"/>
+<ExtendedTooltip name="AppearanceSearchStringExtendedTooltip" id="79"/>
+</SearchStringAddition>
+<ViewStatusAddition name="AppearanceViewStatus" id="80">
+<AdditionSource><Item>Appearance</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="AppearanceViewStatusContextMenu" id="81"/>
+<ExtendedTooltip name="AppearanceViewStatusExtendedTooltip" id="82"/>
+</ViewStatusAddition>
+<SearchControlAddition name="AppearanceSearchControl" id="83">
+<AdditionSource><Item>Appearance</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="AppearanceSearchControlContextMenu" id="84"/>
+<ExtendedTooltip name="AppearanceSearchControlExtendedTooltip" id="85"/>
+</SearchControlAddition>
+<ChildItems>
+<CheckBoxField name="AppearanceИспользование" id="140">
+<DataPath>Data.Appearance.Use</DataPath>
+<ContextMenu name="AppearanceИспользованиеКонтекстноеМеню" id="141"/>
+<ExtendedTooltip name="AppearanceИспользованиеРасширеннаяПодсказка" id="142"/>
+</CheckBoxField>
+<InputField name="AppearanceПараметр" id="143">
+<DataPath>Data.Appearance.Parameter</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AppearanceПараметрКонтекстноеМеню" id="144"/>
+<ExtendedTooltip name="AppearanceПараметрРасширеннаяПодсказка" id="145"/>
+</InputField>
+<ColumnGroup name="AppearanceГруппаКолонокЗначениеПараметра" id="146">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Значение</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="AppearanceГруппаКолонокЗначениеПараметраРасширеннаяПодсказка" id="147"/>
+<ChildItems>
+<PictureField name="AppearanceКартинкаЗначения" id="148">
+<DataPath>Data.Appearance.ValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="AppearanceКартинкаЗначенияКонтекстноеМеню" id="149"/>
+<ExtendedTooltip name="AppearanceКартинкаЗначенияРасширеннаяПодсказка" id="150"/>
+</PictureField>
+<InputField name="AppearanceЗначение" id="151">
+<DataPath>Data.Appearance.Value</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="AppearanceЗначениеКонтекстноеМеню" id="152"/>
+<ExtendedTooltip name="AppearanceЗначениеРасширеннаяПодсказка" id="153"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+</Page>
+<Page name="FilterPage" id="6">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Условие</v8:content></v8:item></Title>
+<ExtendedTooltip name="FilterPageExtendedTooltip" id="36"/>
+<ChildItems>
+<Table name="Filter" id="9">
+<Representation>Tree</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>60</Width>
+<HeightInTableRows>4</HeightInTableRows>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<InitialTreeView>ExpandAllLevels</InitialTreeView>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Filter</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Filter_КонтекстноеМеню" id="15"/>
+<AutoCommandBar name="Filter_КоманднаяПанель" id="29"/>
+<ExtendedTooltip name="FilterExtendedTooltip" id="38"/>
+<SearchStringAddition name="FilterSearchString" id="95">
+<AdditionSource><Item>Filter</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="FilterSearchStringContextMenu" id="96"/>
+<ExtendedTooltip name="FilterSearchStringExtendedTooltip" id="97"/>
+</SearchStringAddition>
+<ViewStatusAddition name="FilterViewStatus" id="98">
+<AdditionSource><Item>Filter</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="FilterViewStatusContextMenu" id="99"/>
+<ExtendedTooltip name="FilterViewStatusExtendedTooltip" id="100"/>
+</ViewStatusAddition>
+<SearchControlAddition name="FilterSearchControl" id="101">
+<AdditionSource><Item>Filter</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="FilterSearchControlContextMenu" id="102"/>
+<ExtendedTooltip name="FilterSearchControlExtendedTooltip" id="103"/>
+</SearchControlAddition>
+<ChildItems>
+<CheckBoxField name="FilterИспользование" id="170">
+<DataPath>Data.Filter.Use</DataPath>
+<ContextMenu name="FilterИспользованиеКонтекстноеМеню" id="171"/>
+<ExtendedTooltip name="FilterИспользованиеРасширеннаяПодсказка" id="172"/>
+</CheckBoxField>
+<ColumnGroup name="FilterГруппаКолонокЛевоеЗначение" id="173">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Левое значение</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="FilterГруппаКолонокЛевоеЗначениеРасширеннаяПодсказка" id="174"/>
+<ChildItems>
+<PictureField name="FilterКартинкаЛевогоЗначения" id="175">
+<DataPath>Data.Filter.LeftValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="FilterКартинкаЛевогоЗначенияКонтекстноеМеню" id="176"/>
+<ExtendedTooltip name="FilterКартинкаЛевогоЗначенияРасширеннаяПодсказка" id="177"/>
+</PictureField>
+<InputField name="FilterЛевоеЗначение" id="178">
+<DataPath>Data.Filter.LeftValue</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FilterЛевоеЗначениеКонтекстноеМеню" id="179"/>
+<ExtendedTooltip name="FilterЛевоеЗначениеРасширеннаяПодсказка" id="180"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+<InputField name="FilterВидСравнения" id="181">
+<DataPath>Data.Filter.ComparisonType</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FilterВидСравненияКонтекстноеМеню" id="182"/>
+<ExtendedTooltip name="FilterВидСравненияРасширеннаяПодсказка" id="183"/>
+</InputField>
+<ColumnGroup name="FilterГруппаКолонокПравоеЗначение" id="184">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Правое значение</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="FilterГруппаКолонокПравоеЗначениеРасширеннаяПодсказка" id="185"/>
+<ChildItems>
+<PictureField name="FilterКартинкаПравогоЗначения" id="186">
+<DataPath>Data.Filter.RightValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="FilterКартинкаПравогоЗначенияКонтекстноеМеню" id="187"/>
+<ExtendedTooltip name="FilterКартинкаПравогоЗначенияРасширеннаяПодсказка" id="188"/>
+</PictureField>
+<InputField name="FilterПравоеЗначение" id="189">
+<DataPath>Data.Filter.RightValue</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FilterПравоеЗначениеКонтекстноеМеню" id="190"/>
+<ExtendedTooltip name="FilterПравоеЗначениеРасширеннаяПодсказка" id="191"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+</Page>
+<Page name="FieldsPage" id="1">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Поля</v8:content></v8:item></Title>
+<ExtendedTooltip name="FieldsPageExtendedTooltip" id="39"/>
+<ChildItems>
+<Table name="Fields" id="8">
+<Representation>List</Representation>
+<SkipOnInput>false</SkipOnInput>
+<Width>60</Width>
+<HeightInTableRows>10</HeightInTableRows>
+<RowSelectionMode>Cell</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<EnableStartDrag>true</EnableStartDrag>
+<EnableDrag>true</EnableDrag>
+<FileDragMode>AsFile</FileDragMode>
+<DataPath>Data.Fields</DataPath>
+<SearchStringLocation>None</SearchStringLocation>
+<ViewStatusLocation>None</ViewStatusLocation>
+<SearchControlLocation>None</SearchControlLocation>
+<ContextMenu name="Fields_КонтекстноеМеню" id="14"/>
+<AutoCommandBar name="Fields_КоманднаяПанель" id="31"/>
+<ExtendedTooltip name="FieldsExtendedTooltip" id="41"/>
+<SearchStringAddition name="FieldsSearchString" id="113">
+<AdditionSource><Item>Fields</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+<ContextMenu name="FieldsSearchStringContextMenu" id="114"/>
+<ExtendedTooltip name="FieldsSearchStringExtendedTooltip" id="115"/>
+</SearchStringAddition>
+<ViewStatusAddition name="FieldsViewStatus" id="116">
+<AdditionSource><Item>Fields</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+<ContextMenu name="FieldsViewStatusContextMenu" id="117"/>
+<ExtendedTooltip name="FieldsViewStatusExtendedTooltip" id="118"/>
+</ViewStatusAddition>
+<SearchControlAddition name="FieldsSearchControl" id="119">
+<AdditionSource><Item>Fields</Item><Type>SearchControl</Type></AdditionSource>
+<ContextMenu name="FieldsSearchControlContextMenu" id="120"/>
+<ExtendedTooltip name="FieldsSearchControlExtendedTooltip" id="121"/>
+</SearchControlAddition>
+<ChildItems>
+<CheckBoxField name="FieldsИспользование" id="210">
+<DataPath>Data.Fields.Use</DataPath>
+<ContextMenu name="FieldsИспользованиеКонтекстноеМеню" id="211"/>
+<ExtendedTooltip name="FieldsИспользованиеРасширеннаяПодсказка" id="212"/>
+</CheckBoxField>
+<ColumnGroup name="FieldsГруппаКолонокПоле" id="213">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Поле</v8:content></v8:item></Title>
+<Group>InCell</Group>
+<ExtendedTooltip name="FieldsГруппаКолонокПолеРасширеннаяПодсказка" id="214"/>
+<ChildItems>
+<PictureField name="FieldsКартинкаПоля" id="215">
+<DataPath>Data.Fields.FieldPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
+<ContextMenu name="FieldsКартинкаПоляКонтекстноеМеню" id="216"/>
+<ExtendedTooltip name="FieldsКартинкаПоляРасширеннаяПодсказка" id="217"/>
+</PictureField>
+<InputField name="FieldsПоле" id="218">
+<DataPath>Data.Fields.Field</DataPath>
+<Wrap>false</Wrap>
+<ContextMenu name="FieldsПолеКонтекстноеМеню" id="219"/>
+<ExtendedTooltip name="FieldsПолеРасширеннаяПодсказка" id="220"/>
+</InputField>
+</ChildItems>
+</ColumnGroup>
+</ChildItems>
+</Table>
+</ChildItems>
+</Page>
+<Page name="AdditionallyPage" id="46">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Область использования</v8:content></v8:item></Title>
+<ExtendedTooltip name="AdditionallyPageExtendedTooltip" id="47"/>
+<ChildItems>
+<UsualGroup name="Group1" id="60">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Использовать:</v8:content></v8:item></Title>
+<Group>Vertical</Group>
+<ExtendedTooltip name="Group1ExtendedTooltip" id="61"/>
+<ChildItems>
+<CheckBoxField name="UseInGroup" id="48"><DataPath>UseInGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В группировке</v8:content></v8:item></Title><ContextMenu name="UseInGroupContextMenu" id="49"/><ExtendedTooltip name="UseInGroupExtendedTooltip" id="50"/></CheckBoxField>
+<CheckBoxField name="UseInHierarchicalGroup" id="54"><DataPath>UseInHierarchicalGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В иерархической группировке</v8:content></v8:item></Title><ContextMenu name="UseInHierarchicalGroupContextMenu" id="55"/><ExtendedTooltip name="UseInHierarchicalGroupExtendedTooltip" id="56"/></CheckBoxField>
+<CheckBoxField name="UseInOverall" id="57"><DataPath>UseInOverall</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В общем итоге</v8:content></v8:item></Title><ContextMenu name="UseInOverallContextMenu" id="58"/><ExtendedTooltip name="UseInOverallExtendedTooltip" id="59"/></CheckBoxField>
+<CheckBoxField name="UseInFieldsHeader" id="65"><DataPath>UseInFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей</v8:content></v8:item></Title><ContextMenu name="UseInFieldsHeaderContextMenu" id="66"/><ExtendedTooltip name="UseInFieldsHeaderExtendedTooltip" id="67"/></CheckBoxField>
+<CheckBoxField name="UseInResourceFieldsHeader" id="124"><DataPath>UseInResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов</v8:content></v8:item></Title><ContextMenu name="UseInResourceFieldsHeaderContextMenu" id="125"/><ExtendedTooltip name="UseInResourceFieldsHeaderExtendedTooltip" id="126"/></CheckBoxField>
+<CheckBoxField name="UseInOverallHeader" id="127"><DataPath>UseInOverallHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallHeaderContextMenu" id="128"/><ExtendedTooltip name="UseInOverallHeaderExtendedTooltip" id="129"/></CheckBoxField>
+<CheckBoxField name="UseInOverallResourceFieldsHeader" id="130"><DataPath>UseInOverallResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallResourceFieldsHeaderContextMenu" id="131"/><ExtendedTooltip name="UseInOverallResourceFieldsHeaderExtendedTooltip" id="132"/></CheckBoxField>
+<CheckBoxField name="UseInHeader" id="51"><DataPath>UseInHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке</v8:content></v8:item></Title><ContextMenu name="UseInHeaderContextMenu" id="52"/><ExtendedTooltip name="UseInHeaderExtendedTooltip" id="53"/></CheckBoxField>
+<CheckBoxField name="UseInParameters" id="62"><DataPath>UseInParameters</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В параметрах</v8:content></v8:item></Title><ContextMenu name="UseInParametersContextMenu" id="63"/><ExtendedTooltip name="UseInParametersExtendedTooltip" id="64"/></CheckBoxField>
+<CheckBoxField name="UseInFilter" id="68"><DataPath>UseInFilter</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В отборе</v8:content></v8:item></Title><ContextMenu name="UseInFilterContextMenu" id="69"/><ExtendedTooltip name="UseInFilterExtendedTooltip" id="70"/></CheckBoxField>
+</ChildItems>
+</UsualGroup>
+<CommandBar name="Group2" id="71">
+<ExtendedTooltip name="Group2ExtendedTooltip" id="72"/>
+<ChildItems>
+<Button name="CheckAll" id="73"><Type>CommandBarButton</Type><CommandName>Form.Command.CheckAll</CommandName><ExtendedTooltip name="CheckAllExtendedTooltip" id="74"/></Button>
+<Button name="UncheckAll" id="75"><Type>CommandBarButton</Type><CommandName>Form.Command.UncheckAll</CommandName><ExtendedTooltip name="UncheckAllExtendedTooltip" id="76"/></Button>
+</ChildItems>
+</CommandBar>
+</ChildItems>
+</Page>
+</ChildItems>
+</Pages>
+</ChildItems>
+<Attributes>
+<Attribute name="Data" id="1"><Type><v8:Type>dcsset:ConditionalAppearanceItem</v8:Type></Type></Attribute>
+<Attribute name="UseInGroup" id="2"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInHierarchicalGroup" id="3"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInOverall" id="4"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInHeader" id="5"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInParameters" id="6"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInFieldsHeader" id="7"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInFilter" id="8"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInResourceFieldsHeader" id="9"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInOverallHeader" id="10"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+<Attribute name="UseInOverallResourceFieldsHeader" id="11"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute>
+</Attributes>
+<Commands>
+<Command name="OK" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>OK</v8:content></v8:item></Title><Action>OK</Action></Command>
+<Command name="Cancel" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><Action>Cancel</Action></Command>
+<Command name="CheckAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Включить все</v8:content></v8:item></Title><Action>CheckAll</Action></Command>
+<Command name="UncheckAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выключить все</v8:content></v8:item></Title><Action>UncheckAll</Action></Command>
+</Commands>
+</Form>"#;

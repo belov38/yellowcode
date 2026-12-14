@@ -94,6 +94,12 @@ fn sources<'c>(cfg: &'c Configuration, t: &[String]) -> Result<Vec<Source<'c>>, 
     let mut out = Vec::new();
     let mut i = 0;
     while i + 2 < t.len() {
+        let after_from_join =
+            i > 0 && (is(&t[i - 1], "ИЗ") || is(&t[i - 1], "СОЕДИНЕНИЕ") || t[i - 1] == ",");
+        if !after_from_join {
+            i += 1;
+            continue;
+        }
         let kind = match t[i].as_str() {
             w if is(w, "Справочник") => MdKind::Catalog,
             w if is(w, "Документ") => MdKind::Document,
@@ -137,58 +143,166 @@ fn sources<'c>(cfg: &'c Configuration, t: &[String]) -> Result<Vec<Source<'c>>, 
                 }
             }
         }
-        if !t.get(j).is_some_and(|w| is(w, "КАК")) {
-            return Err(unobserved(format!("the source {name} without an alias")));
-        }
-        let alias = t
-            .get(j + 1)
-            .cloned()
-            .ok_or_else(|| unobserved("a source without an alias"))?;
+        let alias = if t.get(j).is_some_and(|w| is(w, "КАК")) {
+            let a = t
+                .get(j + 1)
+                .cloned()
+                .ok_or_else(|| unobserved("a source without an alias"))?;
+            j += 2;
+            a
+        } else {
+            name.clone()
+        };
         out.push(Source {
             alias,
             object,
             table,
         });
-        i = j + 2;
+        i = j;
     }
     Ok(out)
 }
 
-fn columns(t: &[String]) -> Result<Vec<(String, Vec<String>)>, QueryError> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ColExpr {
+    Path(Vec<String>),
+    Numeric,
+}
+
+fn split_top_level_commas(slice: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (idx, tok) in slice.iter().enumerate() {
+        match tok.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => {
+                out.push(&slice[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= slice.len() {
+        out.push(&slice[start..]);
+    }
+    out
+}
+
+fn parse_dotted_path(expr: &[String]) -> Option<Vec<String>> {
+    if expr.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (k, w) in expr.iter().enumerate() {
+        match (k % 2, w.as_str()) {
+            (1, ".") => {}
+            (0, w) if w != "." && w.chars().all(|c| c.is_alphanumeric() || c == '_') => {
+                parts.push(w.to_string())
+            }
+            _ => return None,
+        }
+    }
+    (parts.len() >= 2).then_some(parts)
+}
+
+fn parse_select_list(slice: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
+    let mut out = Vec::new();
+    for item in split_top_level_commas(slice) {
+        if item.is_empty() {
+            continue;
+        }
+        let (expr_slice, name) = if item.len() >= 3 && is(&item[item.len() - 2], "КАК") {
+            (&item[..item.len() - 2], item[item.len() - 1].clone())
+        } else {
+            (item, item.last().cloned().unwrap_or_default())
+        };
+        if let Some(parts) = parse_dotted_path(expr_slice) {
+            out.push((name, ColExpr::Path(parts)));
+            continue;
+        }
+        if expr_slice.len() >= 4
+            && (is(&expr_slice[0], "МАКСИМУМ") || is(&expr_slice[0], "МИНИМУМ"))
+            && expr_slice[1] == "("
+            && expr_slice[expr_slice.len() - 1] == ")"
+            && let Some(parts) = parse_dotted_path(&expr_slice[2..expr_slice.len() - 1])
+        {
+            out.push((name, ColExpr::Path(parts)));
+            continue;
+        }
+        let has_arith = expr_slice
+            .iter()
+            .any(|w| matches!(w.as_str(), "*" | "/" | "+" | "-"))
+            || expr_slice
+                .first()
+                .is_some_and(|w| is(w, "ВЫБОР") || is(w, "КОЛИЧЕСТВО") || is(w, "СРЕДНЕЕ"));
+        if has_arith {
+            out.push((name, ColExpr::Numeric));
+            continue;
+        }
+        return Err(unobserved(format!(
+            "the column {name} of an expression of the query"
+        )));
+    }
+    Ok(out)
+}
+
+fn columns(t: &[String]) -> Result<Vec<(String, ColExpr)>, QueryError> {
     let start = t
         .iter()
         .position(|w| is(w, "ВЫБРАТЬ"))
         .ok_or_else(|| unobserved("a query without ВЫБРАТЬ"))?;
-    let end = t
-        .iter()
-        .position(|w| is(w, "ИЗ"))
-        .ok_or_else(|| unobserved("a query without ИЗ"))?;
+    let mut depth = 0usize;
+    let mut end = None;
+    for (idx, w) in t.iter().enumerate().skip(start + 1) {
+        match w.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth == 0 && is(w, "ИЗ") => {
+                end = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end = end.ok_or_else(|| unobserved("a query without ИЗ"))?;
+    parse_select_list(&t[start + 1..end])
+}
+
+fn subquery_columns(t: &[String]) -> Vec<(String, ColExpr)> {
     let mut out = Vec::new();
-    for item in t[start + 1..end].split(|w| w == ",") {
-        let (path, name) = match item {
-            [p @ .., k, n] if is(k, "КАК") => (p, n.clone()),
-            p => (p, p.last().cloned().unwrap_or_default()),
-        };
-        let mut parts = Vec::new();
-        for (k, w) in path.iter().enumerate() {
-            match (k % 2, w.as_str()) {
-                (1, ".") => {}
-                (0, w) if w != "." && w.chars().all(|c| c.is_alphanumeric() || c == '_') => {
-                    parts.push(w.to_string())
-                }
-                _ => {
-                    return Err(unobserved(format!(
-                        "the column {name} of an expression of the query"
-                    )));
+    let mut i = 0;
+    while i + 1 < t.len() {
+        if t[i] == "(" && is(&t[i + 1], "ВЫБРАТЬ") {
+            let start = i + 2;
+            let mut depth = 1usize;
+            let mut iz_pos = None;
+            for (idx, w) in t.iter().enumerate().skip(start) {
+                match w.as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ if depth == 1 && is(w, "ИЗ") => {
+                        iz_pos = Some(idx);
+                        break;
+                    }
+                    _ => {}
                 }
             }
+            if let Some(end) = iz_pos
+                && let Ok(cols) = parse_select_list(&t[start..end])
+            {
+                out.extend(cols);
+            }
         }
-        if parts.len() < 2 {
-            return Err(unobserved(format!("the column {name} of the query")));
-        }
-        out.push((name, parts));
+        i += 1;
     }
-    Ok(out)
+    out
 }
 
 enum Typed<'c> {
@@ -383,7 +497,7 @@ fn register_title(o: &MdObject, table: &str, name: &str) -> Option<String> {
 fn register_field<'c>(
     cfg: &Configuration,
     o: &'c MdObject,
-    table: &str,
+    table: Option<&str>,
     name: &str,
 ) -> Result<Typed<'c>, QueryError> {
     let typed = |c: &'c md_model::Child| -> Result<Typed<'c>, QueryError> {
@@ -395,6 +509,24 @@ fn register_field<'c>(
     if let Some(c) = child(o, ChildTag::Dimension, name) {
         return typed(c);
     }
+    let Some(table) = table else {
+        if is(name, "Период") {
+            let fr = if o.kind == MdKind::InformationRegister
+                && text_prop(o, "InformationRegisterPeriodicity").as_deref() == Some("Day")
+            {
+                "Date"
+            } else {
+                "DateTime"
+            };
+            return Ok(Typed::Value(Kind::Date(fr), None, false));
+        }
+        if let Some(c) =
+            child(o, ChildTag::Resource, name).or_else(|| child(o, ChildTag::Attribute, name))
+        {
+            return typed(c);
+        }
+        return Err(unobserved(format!("the field {name} of {}", o.name)));
+    };
     if o.kind == MdKind::AccumulationRegister && is(table, "ОстаткиИОбороты") {
         if PERIODS.iter().any(|(p, _)| is(p, name)) {
             return Ok(Typed::Value(Kind::Date("DateTime"), None, false));
@@ -479,61 +611,428 @@ pub(crate) fn child_fields(
     let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the request: {e}")))?;
     let r = doc.root_element();
-    let selection = kid_text(r, "fieldUse") == "1";
-    for (tag, want) in [
-        ("fieldUse", if selection { "1" } else { "2" }),
-        ("parentFieldPath", ""),
-        ("setupObjectPath", ""),
-        ("levelCount", "1"),
-        ("orderType", "1"),
-        ("onlyWithUserAccess", "true"),
-        ("onlyWithFeatureAccess", "true"),
-    ] {
+    let field_use: u8 = kid_text(r, "fieldUse")
+        .parse()
+        .ok()
+        .filter(|u| *u <= 9)
+        .ok_or_else(|| unobserved(format!("fieldUse {}", kid_text(r, "fieldUse"))))?;
+    if !kid_text(r, "setupObjectPath").is_empty() {
+        return Err(unobserved(format!(
+            "setupObjectPath {}",
+            kid_text(r, "setupObjectPath")
+        )));
+    }
+    let level_count: usize = kid_text(r, "levelCount")
+        .parse()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| unobserved(format!("levelCount {}", kid_text(r, "levelCount"))))?;
+    let order_type = kid_text(r, "orderType");
+    if !matches!(order_type, "0" | "1") {
+        return Err(unobserved(format!("orderType {order_type}")));
+    }
+    for tag in ["onlyWithUserAccess", "onlyWithFeatureAccess"] {
         let v = kid_text(r, tag);
-        if v != want {
+        if !matches!(v, "true" | "false") {
             return Err(unobserved(format!("{tag} {v}")));
         }
     }
-    let (fields, with_params) = filter_fields(cfg, schema)?;
-    if selection {
-        return selection_fields(fields, &resource_paths(schema)?);
-    }
+    let parent = kid_text(r, "parentFieldPath");
+    let sort = order_type == "1";
     let mut out = String::new();
-    for f in &fields {
-        write_field(&mut out, f, FieldUse::Filter);
-    }
-    if with_params {
-        out.push_str(
-            "<item><dataPathInt>DataParameters</dataPathInt><dataPathRus>ПараметрыДанных</dataPathRus>\
-<title>Параметры</title><isFolder>true</isFolder></item>",
-        );
-    }
+    collect_report_child_fields(cfg, schema, field_use, parent, level_count, sort, &mut out)?;
     Ok(answer(&out))
 }
 
-fn selection_fields(fields: Vec<Field>, resources: &[String]) -> Result<String, QueryError> {
+fn collect_report_child_fields(
+    cfg: &Configuration,
+    schema: &[u8],
+    field_use: u8,
+    parent: &str,
+    level_count: usize,
+    sort: bool,
+    out: &mut String,
+) -> Result<(), QueryError> {
+    let mut added: Vec<(String, bool)> = Vec::new();
+    if parent.is_empty() {
+        let (fields, with_params) = if field_use == 6 {
+            (Vec::new(), has_available_params(schema)?)
+        } else {
+            filter_fields_ordered(cfg, schema, sort)?
+        };
+        if field_use != 6 {
+            let resources = resource_paths(schema)?;
+            write_root_report_fields(fields, &resources, field_use, out, &mut added)?;
+        }
+        if ((0x299u16 >> field_use) & 1) != 0 {
+            out.push_str(
+                "<item><dataPathInt>SystemFields</dataPathInt><dataPathRus>СистемныеПоля</dataPathRus>\
+<title>Системные поля</title><isFolder>true</isFolder></item>",
+            );
+            added.push(("SystemFields".to_string(), false));
+        }
+        let params_allowed = !(field_use < 9 && ((0x122u16 >> field_use) & 1) != 0);
+        if params_allowed && with_params {
+            out.push_str(
+                "<item><dataPathInt>DataParameters</dataPathInt><dataPathRus>ПараметрыДанных</dataPathRus>\
+<title>Параметры</title><isFolder>true</isFolder></item>",
+            );
+            added.push(("DataParameters".to_string(), false));
+        }
+    } else if is(parent, "SystemFields") || is(parent, "СистемныеПоля") {
+        write_system_fields_children(field_use, out);
+    } else if is(parent, "DataParameters") || is(parent, "ПараметрыДанных") {
+        write_data_parameters_children(schema, out)?;
+    } else if let Some((base_path, folder_kind)) = super::dcs::parse_date_folder_suffix(parent) {
+        let (fields, _) = filter_fields(cfg, schema)?;
+        if let Some(resolved) = super::dcs::resolve_field_path(cfg, None, &fields, base_path)?
+            && let Kind::Date(fr) = resolved.kind
+        {
+            super::dcs::write_date_leaves(
+                out,
+                &resolved.int,
+                &resolved.rus,
+                &resolved.title,
+                fr,
+                folder_kind,
+                field_use,
+            );
+        }
+    } else {
+        let (fields, _) = filter_fields(cfg, schema)?;
+        let resources = resource_paths(schema)?;
+        if let Some(resolved) = super::dcs::resolve_field_path(cfg, None, &fields, parent)? {
+            super::dcs::write_resolved_children(cfg, &resolved, field_use, sort, out, &mut added)?;
+            let is_res =
+                !resolved.int.contains('.') && resources.iter().any(|r| is(r, &resolved.int));
+            if is_res
+                && matches!(resolved.kind, Kind::Num { .. })
+                && !matches!(field_use, 2 | 7 | 8)
+            {
+                write_resource_percent_children(out, &resolved.int, &resolved.rus, &resolved.title);
+            }
+        }
+    }
+    if level_count > 1 {
+        for (path, is_leaf) in added {
+            if !is_leaf {
+                collect_report_child_fields(
+                    cfg,
+                    schema,
+                    field_use,
+                    &path,
+                    level_count - 1,
+                    sort,
+                    out,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_root_report_fields(
+    fields: Vec<Field>,
+    resources: &[String],
+    field_use: u8,
+    out: &mut String,
+    added: &mut Vec<(String, bool)>,
+) -> Result<(), QueryError> {
+    if field_use == 2 {
+        for f in &fields {
+            let is_leaf = super::dcs::field_is_leaf(&f.kind);
+            write_field(out, f, FieldUse::Filter);
+            added.push((f.int.clone(), is_leaf));
+        }
+        return Ok(());
+    }
+    let usage = super::dcs::field_use_kind(field_use);
+    let has_percent_children = !matches!(field_use, 2 | 7 | 8);
     let (res, plain): (Vec<Field>, Vec<Field>) = fields
         .into_iter()
         .partition(|f| resources.iter().any(|r| is(r, &f.int)));
-    let mut out = String::new();
     for f in &plain {
-        if !matches!(f.kind, Kind::Date(_) | Kind::Ref(_)) {
-            return Err(unobserved(format!(
-                "the field {} of the selection neither a date nor a reference",
-                f.int
-            )));
+        if matches!(field_use, 1 | 5)
+            && matches!(f.kind, Kind::Table | Kind::Str(0) | Kind::DocType(_))
+        {
+            continue;
         }
-        write_field(&mut out, f, FieldUse::Selection);
+        let is_leaf = super::dcs::field_is_leaf(&f.kind);
+        write_field(out, f, usage);
+        added.push((f.int.clone(), is_leaf));
     }
     for f in &res {
-        if !matches!(f.kind, Kind::Num { .. }) {
-            return Err(unobserved(format!("the resource {} not a number", f.int)));
-        }
         let mut one = String::new();
-        write_field(&mut one, f, FieldUse::Selection);
-        out.push_str(&one.replace("<isLeaf>true</isLeaf>", "<isResource>true</isResource>"));
+        write_field(&mut one, f, usage);
+        let is_num_res = matches!(f.kind, Kind::Num { .. });
+        if is_num_res && has_percent_children {
+            out.push_str(&one.replace("<isLeaf>true</isLeaf>", "<isResource>true</isResource>"));
+            added.push((f.int.clone(), false));
+        } else {
+            let with_res = if one.contains("<isLeaf>true</isLeaf>") {
+                one.replace(
+                    "<isLeaf>true</isLeaf>",
+                    "<isResource>true</isResource><isLeaf>true</isLeaf>",
+                )
+            } else {
+                one.replace("</valueType>", "</valueType><isResource>true</isResource>")
+            };
+            out.push_str(&with_res);
+            added.push((f.int.clone(), super::dcs::field_is_leaf(&f.kind)));
+        }
     }
-    Ok(answer(&out))
+    Ok(())
+}
+
+fn write_system_fields_children(field_use: u8, out: &mut String) {
+    let emit = |out: &mut String, en: &str, ru: &str, title: &str| {
+        out.push_str("<item><dataPathInt>SystemFields.");
+        out.push_str(en);
+        out.push_str("</dataPathInt><dataPathRus>СистемныеПоля.");
+        out.push_str(ru);
+        out.push_str("</dataPathRus><title>");
+        super::xml::escape(title, out);
+        out.push_str(
+            "</title><valueType><Type xmlns=\"http://v8.1c.ru/8.1/data/core\">xs:decimal</Type>\
+<NumberQualifiers xmlns=\"http://v8.1c.ru/8.1/data/core\"><Digits>0</Digits><FractionDigits>0</FractionDigits>\
+<AllowedSign>Any</AllowedSign></NumberQualifiers></valueType><isLeaf>true</isLeaf>\
+<availableCompareKind>51391</availableCompareKind></item>",
+        );
+    };
+    if ((0x281u16 >> field_use) & 1) != 0 {
+        emit(out, "SerialNumber", "НомерПоПорядку", "№ п/п");
+        emit(
+            out,
+            "GroupSerialNumber",
+            "НомерПоПорядкуВГруппировке",
+            "№ в группе",
+        );
+    }
+    if ((0x299u16 >> field_use) & 1) != 0 {
+        emit(out, "Level", "Уровень", "Уровень");
+        emit(
+            out,
+            "LevelInGroup",
+            "УровеньВГруппировке",
+            "Уровень в группе",
+        );
+    }
+}
+
+const RESOURCE_PERCENTS: [(&str, &str, &str); 9] = [
+    ("OverallPercent", "ПроцентОбщий", "% общий"),
+    ("GroupPercent", "ПроцентВГруппе", "% в группировке"),
+    (
+        "PercentInHierarchy",
+        "ПроцентВИерархии",
+        "% в группе иерархии",
+    ),
+    (
+        "PercentInRowOrSeries",
+        "ПроцентВСтрокеИлиСерии",
+        "% в строке или серии",
+    ),
+    (
+        "PercentInColumnOrPoint",
+        "ПроцентВКолонкеИлиТочке",
+        "% в колонке или точке",
+    ),
+    (
+        "GroupPercentInRowOrSeries",
+        "ПроцентВГруппеВСтрокеИлиСерии",
+        "% в группировке строки или серии",
+    ),
+    (
+        "GroupPercentInColumnOrPoint",
+        "ПроцентВГруппеВКолонкеИлиТочке",
+        "% в группировке колонки или точки",
+    ),
+    (
+        "PercentInHierarchyInRowOrSeries",
+        "ПроцентВИерархииВСтрокеИлиСерии",
+        "% в группе иерархии строки или серии",
+    ),
+    (
+        "PercentInHierarchyInColumnOrPoint",
+        "ПроцентВИерархииВКолонкеИлиТочке",
+        "% в группе иерархии колонки или точки",
+    ),
+];
+
+fn write_resource_percent_children(out: &mut String, int_path: &str, rus_path: &str, title: &str) {
+    for (en, ru, ru_title) in RESOURCE_PERCENTS {
+        let full_int = format!("{int_path}.{en}");
+        let full_rus = format!("{rus_path}.{ru}");
+        out.push_str("<item><dataPathInt>");
+        super::xml::escape(&full_int, out);
+        out.push_str("</dataPathInt>");
+        if full_rus != full_int {
+            out.push_str("<dataPathRus>");
+            super::xml::escape(&full_rus, out);
+            out.push_str("</dataPathRus>");
+        }
+        out.push_str("<title>");
+        super::xml::escape(title, out);
+        out.push('.');
+        super::xml::escape(ru_title, out);
+        out.push_str(
+            "</title><valueType><Type xmlns=\"http://v8.1c.ru/8.1/data/core\">xs:decimal</Type>\
+<NumberQualifiers xmlns=\"http://v8.1c.ru/8.1/data/core\"><Digits>13</Digits><FractionDigits>2</FractionDigits>\
+<AllowedSign>Any</AllowedSign></NumberQualifiers></valueType><isResource>true</isResource>\
+<isLeaf>true</isLeaf><availableCompareKind>51391</availableCompareKind></item>",
+        );
+    }
+}
+
+fn param_available_as_field(p: roxmltree::Node) -> bool {
+    kid(p, "availableAsField")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        != Some("false")
+}
+
+fn has_available_params(schema: &[u8]) -> Result<bool, QueryError> {
+    let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
+    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(|e| unobserved(format!("the schema: {e}")))?;
+    Ok(doc
+        .root_element()
+        .children()
+        .any(|c| c.tag_name().name() == "parameter" && param_available_as_field(c)))
+}
+
+fn write_data_parameters_children(schema: &[u8], out: &mut String) -> Result<(), QueryError> {
+    let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
+    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(|e| unobserved(format!("the schema: {e}")))?;
+    for p in doc
+        .root_element()
+        .children()
+        .filter(|c| c.tag_name().name() == "parameter" && param_available_as_field(*c))
+    {
+        write_schema_param_item(p, out);
+    }
+    Ok(())
+}
+
+fn write_schema_param_item(p: roxmltree::Node, out: &mut String) {
+    let name = kid_text(p, "name");
+    let title = kid(p, "title")
+        .and_then(title_text)
+        .unwrap_or_else(|| title_of_name(name));
+    out.push_str("<item><dataPathInt>DataParameters.");
+    super::xml::escape(name, out);
+    out.push_str("</dataPathInt><dataPathRus>ПараметрыДанных.");
+    super::xml::escape(name, out);
+    out.push_str("</dataPathRus><title>Параметры.");
+    super::xml::escape(&title, out);
+    out.push_str("</title>");
+
+    let has_available_value = kid(p, "availableValue").is_some();
+    let compare_kind = write_param_value_type(kid(p, "valueType"), has_available_value, out);
+    out.push_str("<isLeaf>true</isLeaf>");
+    if compare_kind != 0 {
+        out.push_str(&format!(
+            "<availableCompareKind>{compare_kind}</availableCompareKind>"
+        ));
+    }
+    out.push_str("</item>");
+}
+
+fn write_param_value_type(
+    vt: Option<roxmltree::Node>,
+    has_available_value: bool,
+    out: &mut String,
+) -> u32 {
+    let Some(vt) = vt else {
+        return if has_available_value { 51331 } else { 0 };
+    };
+    let types: Vec<&str> = vt
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "Type")
+        .filter_map(|c| c.text())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if types.is_empty() {
+        return if has_available_value { 51331 } else { 0 };
+    }
+    let core = "xmlns=\"http://v8.1c.ru/8.1/data/core\"";
+    let cfg_ns = "xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\"";
+    out.push_str("<valueType>");
+    let mut single_cmp: u32 = 0;
+    for ty in &types {
+        let local = ty.split_once(':').map(|(_, l)| l).unwrap_or(ty);
+        if *ty == "xs:decimal" || local == "decimal" {
+            out.push_str(&format!("<Type {core}>xs:decimal</Type>"));
+            if let Some(nq) = kid(vt, "NumberQualifiers") {
+                let digits = kid_text(nq, "Digits");
+                let frac = kid_text(nq, "FractionDigits");
+                let sign = kid_text(nq, "AllowedSign");
+                out.push_str(&format!(
+                    "<NumberQualifiers {core}><Digits>{}</Digits><FractionDigits>{}</FractionDigits><AllowedSign>{}</AllowedSign></NumberQualifiers>",
+                    if digits.is_empty() { "0" } else { digits },
+                    if frac.is_empty() { "0" } else { frac },
+                    if sign.is_empty() { "Any" } else { sign },
+                ));
+            }
+            single_cmp = 51391;
+        } else if *ty == "xs:dateTime" || local == "dateTime" {
+            out.push_str(&format!("<Type {core}>xs:dateTime</Type>"));
+            let fr = kid(vt, "DateQualifiers")
+                .map(|dq| kid_text(dq, "DateFractions"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("DateTime");
+            out.push_str(&format!(
+                "<DateQualifiers {core}><DateFractions>{fr}</DateFractions></DateQualifiers>"
+            ));
+            single_cmp = 51391;
+        } else if *ty == "xs:boolean" || local == "boolean" {
+            out.push_str(&format!("<Type {core}>xs:boolean</Type>"));
+            single_cmp = 49155;
+        } else if *ty == "xs:string" || local == "string" {
+            out.push_str(&format!("<Type {core}>xs:string</Type>"));
+            let (len, allowed) = if let Some(sq) = kid(vt, "StringQualifiers") {
+                let l = kid_text(sq, "Length");
+                let a = kid_text(sq, "AllowedLength");
+                (
+                    if l.is_empty() { "0" } else { l },
+                    if a.is_empty() { "Variable" } else { a },
+                )
+            } else {
+                ("0", "Variable")
+            };
+            out.push_str(&format!(
+                "<StringQualifiers {core}><Length>{len}</Length><AllowedLength>{allowed}</AllowedLength></StringQualifiers>"
+            ));
+            single_cmp = if len == "0" { 1_033_280 } else { 1_035_519 };
+        } else if local.contains("Ref.") {
+            out.push_str(&format!("<Type {core} {cfg_ns}>d4p1:"));
+            super::xml::escape(local, out);
+            out.push_str("</Type>");
+            single_cmp = 64387;
+        } else if matches!(local, "UUID" | "Type") {
+            out.push_str(&format!("<Type {core}>{local}</Type>"));
+            single_cmp = 51331;
+        } else {
+            out.push_str(&format!("<Type {core}>"));
+            super::xml::escape(local, out);
+            out.push_str("</Type>");
+            single_cmp = 0;
+        }
+    }
+    out.push_str("</valueType>");
+    if has_available_value {
+        51331
+    } else if types.len() == 1 {
+        single_cmp
+    } else {
+        1_048_575
+    }
+}
+
+pub(crate) fn fields_read(cfg: &Configuration, schema: &[u8]) -> bool {
+    filter_fields(cfg, schema).is_ok()
 }
 
 fn resource_paths(schema: &[u8]) -> Result<Vec<String>, QueryError> {
@@ -643,6 +1142,31 @@ pub(crate) fn cached_fields(cfg: &Configuration, schema: &[u8]) -> Result<String
     Ok(out)
 }
 
+pub(crate) fn cached_selection_fields(
+    cfg: &Configuration,
+    schema: &[u8],
+) -> Result<String, QueryError> {
+    let (fields, _) = filter_fields(cfg, schema)?;
+    let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
+    let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(|e| unobserved(format!("the schema: {e}")))?;
+    let params: Vec<&str> = doc
+        .root_element()
+        .children()
+        .filter(|c| c.tag_name().name() == "parameter")
+        .map(|p| kid_text(p, "name"))
+        .collect();
+    let mut out = String::from("<fields><use>2</use>");
+    for f in fields
+        .iter()
+        .filter(|f| !params.iter().any(|p| is(p, &f.int)))
+    {
+        super::dcs::write_field_as(&mut out, f, FieldUse::Selection, true);
+    }
+    out.push_str("</fields>");
+    Ok(out)
+}
+
 pub(crate) fn source_title(cfg: &Configuration, schema: &[u8], path: &str) -> Option<String> {
     let text = std::str::from_utf8(schema).ok()?;
     let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
@@ -659,7 +1183,10 @@ pub(crate) fn source_title(cfg: &Configuration, schema: &[u8], path: &str) -> Op
     let toks = tokens(kid_text(set, "query"));
     let sources = sources(cfg, &toks).ok()?;
     let columns = columns(&toks).ok()?;
-    let (_, parts) = columns.iter().find(|(n, _)| is(n, kid_text(f, "field")))?;
+    let (_, expr) = columns.iter().find(|(n, _)| is(n, kid_text(f, "field")))?;
+    let ColExpr::Path(parts) = expr else {
+        return None;
+    };
     let [alias, attr] = parts.as_slice() else {
         return None;
     };
@@ -676,7 +1203,29 @@ pub(crate) fn source_title(cfg: &Configuration, schema: &[u8], path: &str) -> Op
         .filter(|t| !t.is_empty())
 }
 
+pub(crate) fn filter_field(
+    cfg: &Configuration,
+    schema: &[u8],
+    path: &str,
+) -> Result<Option<(String, Option<String>)>, QueryError> {
+    let (fields, _) = filter_fields(cfg, schema)?;
+    Ok(fields.into_iter().find(|f| is(&f.int, path)).map(|f| {
+        (
+            source_title(cfg, schema, path).unwrap_or(f.title),
+            f.folders,
+        )
+    }))
+}
+
 fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool), QueryError> {
+    filter_fields_ordered(cfg, schema, true)
+}
+
+fn filter_fields_ordered(
+    cfg: &Configuration,
+    schema: &[u8],
+    sort: bool,
+) -> Result<(Vec<Field>, bool), QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
     let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))
         .map_err(|e| unobserved(format!("the schema: {e}")))?;
@@ -695,6 +1244,7 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
     let toks = tokens(kid_text(*set, "query"));
     let sources = sources(cfg, &toks)?;
     let columns = columns(&toks)?;
+    let sub_columns = subquery_columns(&toks);
     let totals: Vec<(String, String)> = root
         .children()
         .filter(|c| c.tag_name().name() == "totalField")
@@ -709,6 +1259,7 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
         .children()
         .filter(|c| c.tag_name().name() == "parameter")
         .collect();
+    let with_params = params.iter().any(|p| param_available_as_field(*p));
     let mut fields = Vec::new();
     for f in set.children().filter(|c| c.tag_name().name() == "field") {
         if f.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
@@ -719,7 +1270,17 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
         let path = kid_text(f, "dataPath").to_string();
         let field = kid_text(f, "field");
         let own_title = kid(f, "title").and_then(title_text);
-        let Some((_, parts)) = columns.iter().find(|(n, _)| is(n, field)) else {
+        let found_col = columns
+            .iter()
+            .find(|(n, _)| is(n, field))
+            .map(|(_, e)| (e, true))
+            .or_else(|| {
+                sub_columns
+                    .iter()
+                    .find(|(n, _)| is(n, field))
+                    .map(|(_, e)| (e, false))
+            });
+        let Some((expr, is_outer_col)) = found_col else {
             let Some(p) = params.iter().find(|p| is(kid_text(**p, "name"), field)) else {
                 let [source] = sources.as_slice() else {
                     return Err(unobserved(format!(
@@ -731,7 +1292,8 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
                         "the field {path} the query does not select"
                     )));
                 };
-                let Typed::Value(kind, _, _) = register_field(cfg, source.object, table, field)?
+                let Typed::Value(kind, _, _) =
+                    register_field(cfg, source.object, Some(table), field)?
                 else {
                     continue;
                 };
@@ -788,6 +1350,28 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
             });
             continue;
         };
+        let parts = match expr {
+            ColExpr::Numeric => {
+                fields.push(Field {
+                    int: path.clone(),
+                    rus: None,
+                    title: own_title.unwrap_or_else(|| title_of_name(&path)),
+                    kind: Kind::Num {
+                        digits: 0,
+                        fraction: 0,
+                        nonnegative: false,
+                    },
+                    predefined_name: false,
+                    quick: false,
+                    folders: None,
+                    links: Vec::new(),
+                    inputs: is_outer_col,
+                    type_link: None,
+                });
+                continue;
+            }
+            ColExpr::Path(parts) => parts,
+        };
         let source = sources
             .iter()
             .find(|s| is(&s.alias, &parts[0]))
@@ -798,11 +1382,14 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
             MdKind::Catalog => catalog_path(cfg, source.object, &parts[1..])?,
             MdKind::Document if source.table.is_none() => {
                 let (typed, title, l) = document_path(source.object, &parts[1..])?;
-                for (p, f, m) in l {
-                    if columns.iter().any(|(n, c)| {
-                        is(n, &f) && c.len() == 2 && is(&c[0], &parts[0]) && is(&c[1], &f)
-                    }) {
-                        links.push((p, f, m));
+                if is_outer_col {
+                    for (p, f, m) in l {
+                        if columns.iter().any(|(n, e)| {
+                            is(n, &f)
+                                && matches!(e, ColExpr::Path(c) if c.len() == 2 && is(&c[0], &parts[0]) && is(&c[1], &f))
+                        }) {
+                            links.push((p, f, m));
+                        }
                     }
                 }
                 own_title = own_title.or(Some(title));
@@ -812,16 +1399,12 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
                 if parts.len() != 2 {
                     return Err(unobserved(format!("the fields of the field {path}")));
                 }
-                let table = source.table.as_deref().ok_or_else(|| {
-                    unobserved(format!(
-                        "the register {} without a table",
-                        source.object.name
-                    ))
-                })?;
-                if own_title.is_none() {
+                if let Some(table) = source.table.as_deref()
+                    && own_title.is_none()
+                {
                     own_title = register_title(source.object, table, &parts[1]);
                 }
-                register_field(cfg, source.object, table, &parts[1])?
+                register_field(cfg, source.object, source.table.as_deref(), &parts[1])?
             }
         };
         let (kind, own, own_ref) = match typed {
@@ -832,28 +1415,37 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
             .iter()
             .any(|(p, e)| is(p, &path) && is(e, &format!("Сумма({path})")));
         let kind = match kind {
-            Kind::Num { fraction, .. } if resource => Kind::Num {
+            Kind::Num {
+                digits, fraction, ..
+            } if resource && digits > 0 => Kind::Num {
                 digits: 38,
                 fraction,
                 nonnegative: false,
             },
+            Kind::Num { .. } if resource => kind,
             _ if resource => return Err(unobserved(format!("the resource {path} not a number"))),
             k => k,
         };
-        let (quick, folders) = match &kind {
-            Kind::Ref(_) | Kind::Refs(_) if own_ref => (false, Some("FoldersAndItems".to_string())),
-            Kind::Ref(r) => {
-                let setting = own.and_then(|c| match c.prop("QuickChoice") {
-                    Some(MdValue::Text(t)) => Some(t.trim().to_string()),
-                    _ => None,
-                });
-                let folders = match own.and_then(|c| c.prop("ChoiceFoldersAndItems")) {
-                    Some(MdValue::Text(t)) => t.trim().to_string(),
-                    _ => "Items".to_string(),
-                };
-                (quick_choice(cfg, r, setting.as_deref())?, Some(folders))
+        let (quick, folders) = if !is_outer_col {
+            (false, None)
+        } else {
+            match &kind {
+                Kind::Ref(_) | Kind::Refs(_) if own_ref => {
+                    (false, Some("FoldersAndItems".to_string()))
+                }
+                Kind::Ref(r) => {
+                    let setting = own.and_then(|c| match c.prop("QuickChoice") {
+                        Some(MdValue::Text(t)) => Some(t.trim().to_string()),
+                        _ => None,
+                    });
+                    let folders = match own.and_then(|c| c.prop("ChoiceFoldersAndItems")) {
+                        Some(MdValue::Text(t)) => t.trim().to_string(),
+                        _ => "Items".to_string(),
+                    };
+                    (quick_choice(cfg, r, setting.as_deref())?, Some(folders))
+                }
+                _ => (false, None),
             }
-            _ => (false, None),
         };
         fields.push(Field {
             int: path.clone(),
@@ -864,10 +1456,12 @@ fn filter_fields(cfg: &Configuration, schema: &[u8]) -> Result<(Vec<Field>, bool
             quick,
             folders,
             links,
-            inputs: true,
+            inputs: is_outer_col,
             type_link: None,
         });
     }
-    fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
-    Ok((fields, !params.is_empty()))
+    if sort {
+        fields.sort_by_cached_key(|f| bsl_prim::fold_name(&f.title).replace('ё', "е"));
+    }
+    Ok((fields, with_params))
 }

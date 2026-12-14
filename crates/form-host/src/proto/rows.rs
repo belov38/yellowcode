@@ -737,6 +737,7 @@ fn shape(
             order = format!("Т.{}, Т.Ссылка", t.order);
         }
         MdKind::Catalog => {
+            let items_hierarchy = text_prop(o, "HierarchyType") == Some("HierarchyOfItems");
             if with_parent {
                 fields.push(service(
                     "Parent",
@@ -748,13 +749,15 @@ fn shape(
                     },
                 ));
             }
-            fields.push(service(
-                "IsFolder",
-                "ЭтоГруппа",
-                simple(CODE_BOOL),
-                Some("ЭтоГруппа"),
-                Cell::Bool,
-            ));
+            if !items_hierarchy {
+                fields.push(service(
+                    "IsFolder",
+                    "ЭтоГруппа",
+                    simple(CODE_BOOL),
+                    Some("ЭтоГруппа"),
+                    Cell::Bool,
+                ));
+            }
             if let Some(f) = is_used("Description") {
                 fields.push(shown(
                     "Description",
@@ -778,10 +781,10 @@ fn shape(
             }
             rest(&mut fields, &["Description", "Code"])?;
             main_field = t.order.to_string();
-            let mut a = vec![
-                ("key", "Ссылка".to_string()),
-                ("folder", "ЭтоГруппа".to_string()),
-            ];
+            let mut a = vec![("key", "Ссылка".to_string())];
+            if !items_hierarchy {
+                a.push(("folder", "ЭтоГруппа".to_string()));
+            }
             if with_parent {
                 a.push(("parent", "Родитель".to_string()));
             }
@@ -793,9 +796,13 @@ fn shape(
             key_column = Some("Ссылка".to_string());
             catalog = true;
             from_end = false;
-            pictures = pictures_catalog();
+            pictures = if items_hierarchy {
+                pictures_catalog_items()
+            } else {
+                pictures_catalog()
+            };
             normalize = false;
-            order = if with_parent {
+            order = if with_parent && !items_hierarchy {
                 format!("Т.ЭтоГруппа УБЫВ, Т.{}, Т.Ссылка", t.order)
             } else {
                 format!("Т.{}, Т.Ссылка", t.order)
@@ -2464,8 +2471,27 @@ fn picture_kind(row: &[(String, Value)]) -> Result<PictureKind, QueryError> {
 }
 
 fn portion_pictures(s: &Shape, p: &Portion) -> Result<Vec<PictureKind>, QueryError> {
-    if !(s.catalog && s.hierarchical && s.picture) {
+    if !(s.catalog && s.picture) {
         return Ok(Vec::new());
+    }
+    if !s.hierarchical {
+        let mut kinds: Vec<PictureKind> = Vec::new();
+        for r in p.forward.iter().chain(p.backward.iter()) {
+            let marked =
+                col(&r.cells, "ПометкаУдаления").is_some_and(|v| matches!(v, Value::Bool(true)));
+            let k = if marked {
+                PictureKind::MarkedItem
+            } else {
+                PictureKind::Item
+            };
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
+        if !kinds.contains(&PictureKind::MarkedItem) {
+            return Ok(Vec::new());
+        }
+        return Ok(kinds);
     }
     let mut kinds: Vec<PictureKind> = Vec::new();
     for r in p
@@ -2502,12 +2528,23 @@ fn row_cells(
                     col(row, "ПометкаУдаления").is_some_and(|v| matches!(v, Value::Bool(true)));
                 let is_doc = s.key_column.is_some()
                     && (s.from.starts_with("Документ.") || s.from.starts_with("ЖурналДокументов."));
-                if marked && !is_doc && !(s.catalog && s.hierarchical) {
+                if marked && !is_doc && !s.catalog {
                     return Err(unobserved("the picture of a row marked for deletion"));
                 }
                 let n = match s.key_column.as_deref() {
                     _ if s.catalog && s.hierarchical => {
                         let kind = picture_kind(row)?;
+                        pictures
+                            .iter()
+                            .position(|k| *k == kind)
+                            .map_or(0, |i| i as i128)
+                    }
+                    _ if s.catalog && !pictures.is_empty() => {
+                        let kind = if marked {
+                            PictureKind::MarkedItem
+                        } else {
+                            PictureKind::Item
+                        };
                         pictures
                             .iter()
                             .position(|k| *k == kind)
@@ -3050,7 +3087,20 @@ fn write_tail(
     let none =
         (s.manual || s.catalog) && !s.hierarchical && p.forward.is_empty() && p.backward.is_empty();
     if s.picture && !none {
-        if s.catalog && s.hierarchical {
+        if s.catalog && !s.hierarchical && !pictures.is_empty() {
+            out.push_str("<picmnf>");
+            for kind in pictures {
+                let m = match kind {
+                    PictureKind::MarkedItem => picture_catalog_item_marked(),
+                    _ => pictures_catalog_items(),
+                };
+                let m = m
+                    .trim_start_matches("<picmnf>")
+                    .trim_end_matches("</picmnf>");
+                out.push_str(m);
+            }
+            out.push_str("</picmnf>");
+        } else if s.catalog && s.hierarchical {
             if !pictures.is_empty() {
                 let manifests: Vec<&str> = s
                     .pictures
@@ -4475,7 +4525,7 @@ fn default_user_settings(
         .iter()
         .map(|k| ORDER.iter().position(|o| o == k))
         .collect();
-    if !positions.is_some_and(|p| !p.is_empty() && p.windows(2).all(|w| w[0] < w[1])) {
+    if !positions.is_some_and(|p| p.windows(2).all(|w| w[0] < w[1])) {
         return Err(unobserved(format!(
             "dlist with the user settings {kinds:?} of the list"
         )));
@@ -6705,7 +6755,11 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             picture: l.picture,
             pictures: pictures_catalog_items(),
             normalize_keys: false,
-            main_field: l.order.clone(),
+            main_field: if l.main_field_selected {
+                l.order.clone()
+            } else {
+                String::new()
+            },
             manual: true,
             own_columns: l.own.clone(),
             appearance: Vec::new(),
@@ -6749,7 +6803,23 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
                 Cell::Bool,
             ),
         ];
-        if l.owner.is_some() {
+        if let (Some(col), true) = (&l.owner, l.owner_column) {
+            if !l.shown.iter().any(|c| c == col) {
+                return Err(unobserved(format!(
+                    "the rows of a list whose column of the owner {col} no item shows"
+                )));
+            }
+            let td = col_type(col)?;
+            fields.push(RowField {
+                id: id_of(col),
+                en: col.clone(),
+                ru: col.clone(),
+                pattern: pattern_of_type(cfg, td)?,
+                service: false,
+                column: Some(col.clone()),
+                cell: cell_of_type(cfg, td)?,
+            });
+        } else if l.owner.is_some() {
             let owners = owner_clsids(cfg, l.table.object)?;
             fields.push(service(
                 "Owner",
@@ -6763,10 +6833,15 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             ));
         }
         let td = col_type(&l.description)?;
+        let (desc_en, desc_ru) = if l.implicit_named {
+            (l.description.clone(), l.description.clone())
+        } else {
+            ("Description".to_string(), "Наименование".to_string())
+        };
         fields.push(RowField {
             id: id_of(&l.description),
-            en: "Description".to_string(),
-            ru: "Наименование".to_string(),
+            en: desc_en,
+            ru: desc_ru,
             pattern: pattern_of_type(cfg, td)?,
             service: false,
             column: Some(l.description.clone()),
@@ -6775,7 +6850,11 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         let mut rest: Vec<(&str, u32)> = l
             .shown
             .iter()
-            .filter(|c| **c != l.description && !(ref_shown && *c == "Ссылка"))
+            .filter(|c| {
+                **c != l.description
+                    && !(ref_shown && *c == "Ссылка")
+                    && !(l.owner_column && l.owner.as_ref() == Some(*c))
+            })
             .map(|c| (c.as_str(), id_of(c)))
             .collect();
         for (k, c) in l.always.iter().enumerate() {
@@ -6816,8 +6895,8 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             .filter_map(|f| f.column.clone().map(|c| (c.clone(), c)))
             .collect();
         let mut part_attrs = vec![("key", "Ссылка".to_string())];
-        if l.owner.is_some() {
-            part_attrs.push(("owner", "Владелец".to_string()));
+        if let Some(col) = &l.owner {
+            part_attrs.push(("owner", col.clone()));
         }
         if l.picture {
             part_attrs.push(("image", "StandardRowPicture".to_string()));
@@ -6841,7 +6920,11 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             picture: l.picture,
             pictures: pictures_catalog_items(),
             normalize_keys: false,
-            main_field: l.order.clone(),
+            main_field: if l.main_field_selected {
+                l.order.clone()
+            } else {
+                String::new()
+            },
             manual: true,
             own_columns: l.own.clone(),
             appearance: Vec::new(),
@@ -6860,6 +6943,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             .iter()
             .find(|(x, _, _)| x == c)
             .map(|(_, en, ru)| (*en, *ru))
+            .or_else(|| l.std_selected.iter().find(|(_, ru)| *ru == c).copied())
     };
     if l.ref_selected {
         let shown = l.shown.iter().any(|x| x == "Ссылка");
@@ -6898,13 +6982,20 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         mark.id = always_id(k);
     }
     fields.push(mark);
-    fields.push(service(
+    let mut parent = service(
         std_name("Parent", "Родитель"),
         "Родитель",
         ref_pattern(&key)?,
         Some("Родитель"),
         ref_cell(),
-    ));
+    );
+    if !l.aliased
+        && let Some(k) = l.always.iter().position(|f| f == "Parent")
+    {
+        parent.service = false;
+        parent.id = always_id(k);
+    }
+    fields.push(parent);
     let mut folder = service(
         std_name("IsFolder", "ЭтоГруппа"),
         "ЭтоГруппа",
@@ -6916,31 +7007,46 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         folder.service = false;
         folder.id = always_id(k);
     }
-    fields.push(folder);
+    if !l.items_hierarchy {
+        fields.push(folder);
+    }
     let mut rest: Vec<&str> = l
         .shown
         .iter()
         .map(String::as_str)
         .filter(|c| *c != "Ссылка" && *c != l.description)
+        .filter(|c| l.aliased || !l.hidden.iter().any(|h| h == c))
         .collect();
     rest.sort_by_key(|n| bsl_prim::fold_name(n).replace('ё', "е"));
-    let mut order: Vec<&str> = Vec::new();
+    let description_always = (!l.aliased && !l.shown.contains(&l.description))
+        .then(|| l.always.iter().position(|f| f == "Description"))
+        .flatten();
+    let mut ids_of: Vec<(&str, u32)> = Vec::new();
     if l.shown.contains(&l.description) {
-        order.push(&l.description);
+        ids_of.push((&l.description, id_of(&l.description)));
+    } else if let Some(k) = description_always {
+        ids_of.push((&l.description, always_id(k)));
     }
-    order.extend(rest);
+    ids_of.extend(rest.into_iter().map(|c| (c, id_of(c))));
     let mut always: Vec<(&str, u32)> = Vec::new();
-    if l.aliased {
-        for (k, c) in l.always.iter().enumerate() {
+    for (k, c) in l.always.iter().enumerate() {
+        let column = l.aliased
+            || (!matches!(
+                c.as_str(),
+                "Ref"
+                    | "DeletionMark"
+                    | "IsFolder"
+                    | "Parent"
+                    | "Predefined"
+                    | "Description"
+                    | "Code"
+            ) && !l.shown.contains(c));
+        if column {
             always.push((c.as_str(), always_id(k)));
         }
-        always.sort_by_key(|(n, _)| bsl_prim::fold_name(n).replace('ё', "е"));
     }
-    let ids_of: Vec<(&str, u32)> = order
-        .into_iter()
-        .map(|c| (c, id_of(c)))
-        .chain(always)
-        .collect();
+    always.sort_by_key(|(n, _)| bsl_prim::fold_name(n).replace('ё', "е"));
+    ids_of.extend(always);
     for (c, id) in ids_of {
         let td = col_type(c)?;
         let (en, ru) = std_of(c).unwrap_or((c, c));
@@ -6972,11 +7078,11 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             select.push((c.clone(), c.clone()));
         }
     }
-    let mut part_attrs = vec![
-        ("key", "Ссылка".to_string()),
-        ("folder", "ЭтоГруппа".to_string()),
-        ("parent", "Родитель".to_string()),
-    ];
+    let mut part_attrs = vec![("key", "Ссылка".to_string())];
+    if !l.items_hierarchy {
+        part_attrs.push(("folder", "ЭтоГруппа".to_string()));
+    }
+    part_attrs.push(("parent", "Родитель".to_string()));
     if l.picture {
         part_attrs.push(("image", "StandardRowPicture".to_string()));
     }
@@ -6999,7 +7105,11 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         picture: l.picture,
         pictures: pictures_catalog(),
         normalize_keys: false,
-        main_field: l.order.clone(),
+        main_field: if l.main_field_selected {
+            l.order.clone()
+        } else {
+            String::new()
+        },
         manual: true,
         own_columns: l.own.clone(),
         appearance: Vec::new(),

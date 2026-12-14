@@ -21,6 +21,67 @@ pub(crate) const PURPOSE_KEY: &str = "КлючНазначенияИспольз
 
 pub(crate) const WINDOW_KEY: &str = "КлючСохраненияПоложенияОкна";
 const WRITE_MEMBER: MemberId = MemberId(u32::MAX);
+const REPORT_EXTENSION_BASE: u32 = u32::MAX - 64;
+const REPORT_EXTENSION: &[(&str, &str)] = &[
+    ("АвтоОтображениеСостояния", "AutoShowState"),
+    (
+        "КлючТекущихПользовательскихНастроек",
+        "CurrentUserSettingsKey",
+    ),
+    (
+        "ПредставлениеТекущихПользовательскихНастроек",
+        "CurrentUserSettingsPresentation",
+    ),
+    ("КлючТекущегоВарианта", "CurrentVariantKey"),
+    (
+        "ПредставлениеТекущегоВарианта",
+        "CurrentVariantPresentation",
+    ),
+    ("ТипФормыОтчета", "ReportFormType"),
+    ("РежимОтображенияРезультата", "ResultViewMode"),
+    (
+        "ПользовательскиеНастройкиМодифицированы",
+        "UserSettingsModified",
+    ),
+    ("ВариантМодифицирован", "VariantModified"),
+    (
+        "ПрименениеРежимаОтображенияПриУстановкеРезультата",
+        "ViewModeApplicationOnSetResult",
+    ),
+    ("СкомпоноватьРезультат", "ComposeResult"),
+    (
+        "СоздатьЭлементыФормыПользовательскихНастроек",
+        "CreateUserSettingsFormItems",
+    ),
+    (
+        "ПолучитьНавигационнуюСсылкуТекущихНастроекОтчета",
+        "GetCurrentReportSettingsURL",
+    ),
+    (
+        "ПолучитьНавигационнуюСсылкуТекущегоВариантаОтчета",
+        "GetCurrentReportVariantURL",
+    ),
+    (
+        "ПолучитьТекущийРежимОтображенияРезультата",
+        "GetCurrentResultViewMode",
+    ),
+    ("ПолучитьНавигационнуюСсылкуОтчета", "GetReportURL"),
+    ("ПолучитьРежимОтображенияРезультата", "GetResultViewMode"),
+    ("ПолучитьПодсказку", "GetToolTip"),
+    (
+        "УстановитьТекущиеПользовательскиеНастройки",
+        "SetCurrentUserSettings",
+    ),
+    ("УстановитьТекущийВариант", "SetCurrentVariant"),
+    ("УстановитьРежимОтображенияРезультата", "SetResultViewMode"),
+];
+
+fn report_extension(m: MemberId) -> Option<&'static str> {
+    let i = m.0.checked_sub(REPORT_EXTENSION_BASE)? as usize;
+    (m != WRITE_MEMBER)
+        .then(|| REPORT_EXTENSION.get(i).map(|(ru, _)| *ru))
+        .flatten()
+}
 const MODIFIED: &str = "Модифицированность";
 const CURRENT_ITEM: &str = "ТекущийЭлемент";
 
@@ -37,6 +98,7 @@ pub struct ServerFormObject {
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
     main_changed: std::cell::Cell<bool>,
+    report_form: std::cell::Cell<bool>,
     write_spec: RefCell<Option<WriteSpec>>,
     running: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
     by_code: RefCell<Vec<String>>,
@@ -82,6 +144,10 @@ impl ServerFormObject {
 
     pub(crate) fn set_fo_params(&self, v: Value) {
         self.put_prop("ПараметрыФункциональныхОпцийФормы", v);
+    }
+
+    pub(crate) fn set_report_form(&self) {
+        self.report_form.set(true);
     }
 
     pub(crate) fn set_date_parts(&self, dates: Vec<(String, form_model::DateParts)>) {
@@ -164,6 +230,7 @@ impl ServerFormObject {
             composite_columns: RefCell::new(Vec::new()),
             changed: RefCell::new(AttributeChanges::default()),
             main_changed: std::cell::Cell::new(false),
+            report_form: std::cell::Cell::new(false),
             write_spec: RefCell::new(None),
             running: RefCell::new(None),
             by_code: RefCell::new(Vec::new()),
@@ -504,12 +571,41 @@ impl HostObject for ServerFormObject {
             .iter()
             .position(|(n, _)| same(n, name))
             .and_then(own);
-        own_attr.or_else(|| {
-            (self.write_spec.borrow().is_some() && (same(name, "Записать") || same(name, "Write")))
+        own_attr
+            .or_else(|| {
+                (self.write_spec.borrow().is_some()
+                    && (same(name, "Записать") || same(name, "Write")))
                 .then_some(WRITE_MEMBER)
-        })
+            })
+            .or_else(|| {
+                if !self.report_form.get() {
+                    return None;
+                }
+                REPORT_EXTENSION
+                    .iter()
+                    .position(|(ru, en)| same(name, ru) || same(name, en))
+                    .map(|i| MemberId(REPORT_EXTENSION_BASE + i as u32))
+            })
     }
     fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        if let Some(name) = report_extension(m) {
+            let method = REPORT_EXTENSION
+                .iter()
+                .position(|(ru, _)| *ru == name)
+                .is_some_and(|i| i >= 10);
+            return Some(if method {
+                MemberKind::Method {
+                    is_function: true,
+                    min_args: 0,
+                    max_args: None,
+                }
+            } else {
+                MemberKind::Property {
+                    readable: true,
+                    writable: true,
+                }
+            });
+        }
         if m == WRITE_MEMBER {
             return Some(MemberKind::Method {
                 is_function: true,
@@ -523,6 +619,9 @@ impl HostObject for ServerFormObject {
         })
     }
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        if let Some(name) = report_extension(m) {
+            return Err(HostError::not_implemented(FORM, name).into());
+        }
         if let Some(i) = own_index(m) {
             return self
                 .attrs
@@ -557,6 +656,9 @@ impl HostObject for ServerFormObject {
         }
     }
     fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        if let Some(name) = report_extension(m) {
+            return Err(HostError::not_implemented(FORM, name).into());
+        }
         if let Some(i) = own_index(m) {
             let mut a = self.attrs.borrow_mut();
             let v = match (a.get(i), v) {
@@ -603,6 +705,9 @@ impl HostObject for ServerFormObject {
         Ok(())
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        if let Some(name) = report_extension(m) {
+            return Err(HostError::not_implemented(FORM, name).into());
+        }
         if m == WRITE_MEMBER {
             return self.write_on_server(ex, args);
         }

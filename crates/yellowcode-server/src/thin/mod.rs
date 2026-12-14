@@ -493,21 +493,28 @@ impl ThinServer {
         else {
             return refused("ожидание оповещений (e1csys/cn?cmd=poll) без сеанса");
         };
-        if self.lock().get(&id).is_none() {
+        let Some(handle) = self.lock().get(&id).map(|s| s.handle) else {
             return refused("ожидание оповещений (e1csys/cn?cmd=poll) неизвестного сеанса");
-        }
+        };
+        let Some(number) = self.process.session_number(handle) else {
+            return refused("ожидание оповещений (e1csys/cn?cmd=poll) неизвестного сеанса");
+        };
         let timeout = query(req, "timeout")
             .and_then(|t| t.parse::<u64>().ok())
             .unwrap_or(60_000)
             .min(60_000);
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(timeout);
-        while std::time::Instant::now() < until && self.lock().contains_key(&id) {
-            std::thread::sleep(
-                std::time::Duration::from_millis(500)
-                    .min(until.saturating_duration_since(std::time::Instant::now())),
-            );
+        match self
+            .process
+            .application()
+            .wait_notification(number, std::time::Duration::from_millis(timeout))
+        {
+            Some(body) => {
+                let mut bytes = "\u{feff}".as_bytes().to_vec();
+                bytes.extend_from_slice(body.as_bytes());
+                answer(200, Some("application/json; charset=utf-8"), bytes)
+            }
+            None => empty(204),
         }
-        empty(204)
     }
 
     fn handle_session(&self, req: &RequestData) -> ResponseData {
@@ -1227,6 +1234,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 return exception(e.status(), &e.to_string());
             }
         };
+        self.process.application().open_notifications(number);
         let m = &self.model;
         let (user_id, roles, cred_ans6, ticks) = match user {
             Some(r) => (
@@ -2278,7 +2286,8 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
                     .as_ref()
                     .map(|w| w.picture_variants.clone())
                     .unwrap_or_default();
-                match forms::FormsWorker::start(tokens, first, pictures) {
+                let user = seance.shown.name.clone();
+                match forms::FormsWorker::start(tokens, first, pictures, user) {
                     Ok(w) => seance.forms = Some(w),
                     Err(e) => return exception(e.status(), &e.to_string()),
                 }

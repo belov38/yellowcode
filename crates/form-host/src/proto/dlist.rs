@@ -746,7 +746,10 @@ pub(crate) fn main_table<'a>(
                 standard.push(("Owner", "Владелец"));
             }
             if hierarchical {
-                standard.push(("IsFolder", "ЭтоГруппа"));
+                if !matches!(o.prop("HierarchyType"), Some(MdValue::Text(t)) if t == "HierarchyOfItems")
+                {
+                    standard.push(("IsFolder", "ЭтоГруппа"));
+                }
                 standard.push(("Parent", "Родитель"));
             }
             standard.push(("Predefined", "Предопределенный"));
@@ -1165,6 +1168,61 @@ pub(crate) fn table_id(items: &[form_model::Item], attr: &str) -> Option<i32> {
     None
 }
 
+fn current_data_field(items: &[form_model::Item], attr: &str) -> bool {
+    use form_model::ItemKind as K;
+    fn table_name<'i>(items: &'i [form_model::Item], attr: &str) -> Option<&'i str> {
+        items.iter().find_map(|it| {
+            if it.kind == K::Table && it.props.data_path.as_deref() == Some(attr) {
+                Some(it.name.as_str())
+            } else {
+                table_name(&it.children, attr)
+            }
+        })
+    }
+    fn any(items: &[form_model::Item], prefix: &str) -> bool {
+        items.iter().any(|it| {
+            (!matches!(it.kind, K::Button | K::ButtonGroup)
+                && it
+                    .props
+                    .data_path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(prefix)))
+                || any(&it.children, prefix)
+        })
+    }
+    table_name(items, attr).is_some_and(|t| any(items, &format!("Items.{t}.CurrentData.")))
+}
+
+pub(crate) fn table_representation<'i>(
+    items: &'i [form_model::Item],
+    attr: &str,
+) -> Option<&'i str> {
+    for it in items {
+        if it.kind == form_model::ItemKind::Table && it.props.data_path.as_deref() == Some(attr) {
+            return it.props.representation.as_deref();
+        }
+        if let Some(r) = table_representation(&it.children, attr) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+fn table_text(form_text: &str, attr: &str, tag: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(form_text).ok()?;
+    let text = |n: roxmltree::Node, t: &str| {
+        n.children()
+            .find(|c| c.tag_name().name() == t)
+            .and_then(|c| c.text())
+            .map(str::trim)
+            .map(str::to_string)
+    };
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Table")
+        .find(|n| text(*n, "DataPath").as_deref() == Some(attr))
+        .and_then(|n| text(n, tag))
+}
+
 pub(crate) fn customized_value(
     cfg: &Configuration,
     l: &super::rows::ListRef,
@@ -1534,15 +1592,16 @@ pub(crate) fn write(
     out.push_str(&base64_lines(&additional_data(&t, &rows, table)));
     out.push_str("</dl:AdditionalData>");
     out.push_str("<dl:EmptyParentValue xsi:nil=\"true\"/>");
-    out.push_str(if criterion {
-        "<dl:ChangesVersion>30</dl:ChangesVersion>"
+    let version = if criterion {
+        30
     } else if generated && t.order.is_empty() {
-        "<dl:ChangesVersion>28</dl:ChangesVersion>"
+        28
     } else if generated || has_user_settings(&attr) {
-        "<dl:ChangesVersion>34</dl:ChangesVersion>"
+        34
     } else {
-        "<dl:ChangesVersion>32</dl:ChangesVersion>"
-    });
+        32
+    } - if query_numbering(cfg) { 2 } else { 0 };
+    out.push_str(&format!("<dl:ChangesVersion>{version}</dl:ChangesVersion>"));
     out.push_str("</uo:v>");
     Ok(())
 }
@@ -2126,6 +2185,9 @@ fn stored_number(stored: Option<&[(String, u32)]>, name: &str, id: u32) -> u32 {
 }
 
 fn implicit_name(l: &ManualList, c: &str) -> (String, Option<&'static str>) {
+    if l.implicit_named {
+        return (c.to_string(), None);
+    }
     if l.description_std && c == l.description {
         ("Description".to_string(), Some("Наименование"))
     } else if l.code.as_deref() == Some(c) && c == "Код" {
@@ -2170,7 +2232,7 @@ fn implicit_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, count
         .collect();
     rest.push(("DeletionMark".to_string(), Some("ПометкаУдаления")));
     rest.push(("Ref".to_string(), Some("Ссылка")));
-    if l.owner.is_some() && !rest.iter().any(|(n, _)| n == "Owner") {
+    if l.owner.is_some() && !l.owner_column && !rest.iter().any(|(n, _)| n == "Owner") {
         rest.push(("Owner".to_string(), Some("Владелец")));
     }
     rest.sort_by_key(|(n, _)| collation_key(n));
@@ -2192,11 +2254,12 @@ fn hierarchical_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, c
     let own = |c: &str| !(l.folder_selected && c == "ЭтоГруппа");
     let std_of = |c: &str| l.std_shown.iter().find(|(x, _, _)| x == c);
     let ref_std = std_of("Ссылка").is_some();
+    let seen = |c: &str| l.shown.iter().any(|x| x == c) && !l.hidden.iter().any(|x| x == c);
     let mut shown: Vec<(&str, Option<&str>)> = l
         .shown
         .iter()
         .map(String::as_str)
-        .filter(|c| own(c) && !(ref_std && *c == "Ссылка"))
+        .filter(|c| own(c) && seen(c) && !(ref_std && *c == "Ссылка"))
         .map(|c| match std_of(c) {
             Some((_, en, ru)) => (*en, Some(*ru)),
             None => (c, None),
@@ -2208,28 +2271,43 @@ fn hierarchical_names(l: &ManualList, names: &mut Vec<brace::binary::BinNode>, c
         names.push(s(c));
         names.push(ru.map_or_else(|| i(0), s));
     }
-    let mut standard: Vec<(&str, &str)> = MANUAL_SERVICE
+    let mut rest: Vec<(&str, Option<&str>)> = MANUAL_SERVICE
         .iter()
         .copied()
-        .filter(|(en, _)| !(*en == "Ref" && l.ref_selected && !ref_std))
+        .filter(|(en, _)| {
+            !(*en == "Ref" && l.ref_selected && !ref_std && !l.service_selected.contains(&"Ссылка"))
+        })
+        .filter(|(en, _)| !(*en == "IsFolder" && l.items_hierarchy))
+        .map(|(en, ru)| (en, Some(ru)))
         .collect();
-    standard.sort_by_key(|(en, _)| *en);
-    for (en, ru) in standard {
-        *count += 1;
-        names.push(s(en));
-        names.push(s(ru));
+    for (en, ru) in [
+        ("Predefined", "Предопределенный"),
+        ("DataVersion", "ВерсияДанных"),
+    ] {
+        let shown_std = l.std_shown.iter().any(|(c, _, _)| c == ru) && seen(ru);
+        if !shown_std && l.service_selected.contains(&ru) {
+            rest.push((en, Some(ru)));
+        }
     }
-    let mut other: Vec<&str> = l
-        .names
-        .iter()
-        .map(String::as_str)
-        .filter(|c| own(c) && !l.shown.iter().any(|x| x == c))
-        .collect();
-    other.sort_by_key(|n| collation_key(n));
-    for c in other {
+    let service_column = |c: &str| l.service_selected.contains(&c) || (ref_std && c == "Ссылка");
+    rest.extend(
+        l.names
+            .iter()
+            .map(String::as_str)
+            .filter(|c| own(c) && !seen(c) && !service_column(c))
+            .map(|c| match std_of(c) {
+                Some((_, en, ru)) => (*en, Some(*ru)),
+                None => match l.std_selected.iter().find(|(_, ru)| *ru == c) {
+                    Some((en, ru)) => (*en, Some(*ru)),
+                    None => (c, None),
+                },
+            }),
+    );
+    rest.sort_by_key(|(n, _)| collation_key(n));
+    for (c, ru) in rest {
         *count += 1;
         names.push(s(c));
-        names.push(i(0));
+        names.push(ru.map_or_else(|| i(0), s));
     }
 }
 
@@ -2632,6 +2710,8 @@ pub(crate) struct ManualList<'a> {
     pub(crate) has_order: bool,
     pub(crate) main: bool,
     pub(crate) stored: Option<Vec<(String, u32)>>,
+    pub(crate) implicit_named: bool,
+    pub(crate) owner_column: bool,
     pub(crate) alias: Option<String>,
     pub(crate) query: String,
     pub(crate) names: Vec<String>,
@@ -2639,9 +2719,13 @@ pub(crate) struct ManualList<'a> {
     pub(crate) shown: Vec<String>,
     pub(crate) always: Vec<String>,
     pub(crate) folder_selected: bool,
+    pub(crate) service_selected: Vec<&'static str>,
+    pub(crate) std_selected: Vec<(&'static str, &'static str)>,
+    pub(crate) items_hierarchy: bool,
     pub(crate) ref_selected: bool,
     pub(crate) picture: bool,
     pub(crate) order: String,
+    pub(crate) main_field_selected: bool,
     pub(crate) description: String,
     pub(crate) own: Vec<String>,
     pub(crate) description_std: bool,
@@ -3264,8 +3348,8 @@ pub(crate) fn rows_query(l: &ManualList) -> String {
         let selected = match en {
             _ if l.aliased => true,
             "Ref" => l.ref_selected,
-            "IsFolder" => l.folder_selected,
-            _ => false,
+            "IsFolder" => l.folder_selected || l.items_hierarchy,
+            _ => l.service_selected.contains(&ru),
         };
         if !selected {
             add.push(format!("{} КАК {ru}", qual(ru)));
@@ -3276,9 +3360,13 @@ pub(crate) fn rows_query(l: &ManualList) -> String {
     } else {
         format!(" {},", add.join(", "))
     };
+    let folders = if l.items_hierarchy {
+        String::new()
+    } else {
+        format!("{} УБЫВ, ", qual("ЭтоГруппа"))
+    };
     format!(
-        "ВЫБРАТЬ{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {} УБЫВ, {}, {}",
-        qual("ЭтоГруппа"),
+        "ВЫБРАТЬ{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {folders}{}, {}",
         qual("Наименование"),
         qual("Ссылка"),
     )
@@ -3415,9 +3503,24 @@ pub(crate) fn manual_list<'a>(
         )));
     };
     let select = selection(&tokens);
-    let description = column_of(select, alias.as_deref(), "Наименование").ok_or_else(|| {
-        unobserved("a dynamic list whose query does not select the description of its catalog")
-    })?;
+    let computed_description = !plain
+        && select_items(select).into_iter().any(|item| {
+            item_field_and_alias(item, alias.as_deref()).is_none()
+                && item.len() > 2
+                && same_word(&item[item.len() - 2], "КАК")
+                && same_word(&item[item.len() - 1], "Наименование")
+        });
+    let description = match column_of(select, alias.as_deref(), "Наименование") {
+        Some(c) => c,
+        None if computed_description => "Наименование".to_string(),
+        None => {
+            return Err(unobserved(
+                "a dynamic list whose query does not select the description of its catalog",
+            ));
+        }
+    };
+    let main_field_selected =
+        !(computed_description && column_of(select, alias.as_deref(), "Наименование").is_none());
     let ref_col = column_of(select, alias.as_deref(), "Ссылка");
     let folder_col = column_of(select, alias.as_deref(), "ЭтоГруппа");
     let code_col = column_of(select, alias.as_deref(), "Код");
@@ -3450,20 +3553,26 @@ pub(crate) fn manual_list<'a>(
                 && column_of(select, alias.as_deref(), ru).as_deref() == Some(*ru)
         });
     let aliased = aliased || hier_aliased;
-    let owner = if owned {
+    let implicit_named =
+        implicit_service && explicit_aliases(select, alias.as_deref()) == Some(true);
+    let owner_col = column_of(select, alias.as_deref(), "Владелец");
+    let (owner, owner_column) = if owned {
         if !plain
             || aliased
             || !implicit_service
-            || column_of(select, alias.as_deref(), "Владелец").is_some_and(|c| c != "Владелец")
+            || (!implicit_named && owner_col.as_deref().is_some_and(|c| c != "Владелец"))
         {
             return Err(unobserved(format!(
                 "a dynamic list with a query of its own whose main table is the subordinate catalog {main} (only a \
                  flat one whose query selects none of its service fields is given)"
             )));
         }
-        Some("Владелец".to_string())
+        match owner_col {
+            Some(c) if implicit_named => (Some(c), true),
+            _ => (Some("Владелец".to_string()), false),
+        }
     } else {
-        None
+        (None, false)
     };
     if plain
         && !implicit_service
@@ -3478,10 +3587,14 @@ pub(crate) fn manual_list<'a>(
              Предопределенный under their names",
         ));
     }
+    let own_name = |ru: &str| {
+        column_of(select, alias.as_deref(), ru).is_none_or(|c| c == ru)
+            && explicit_alias_of(select, alias.as_deref(), ru) != Some(true)
+    };
     if !plain
         && !aliased
-        && (column_of(select, alias.as_deref(), "ПометкаУдаления").is_some()
-            || column_of(select, alias.as_deref(), "Родитель").is_some()
+        && (!own_name("ПометкаУдаления")
+            || !own_name("Родитель")
             || ref_col.as_deref().is_some_and(|c| c != "Ссылка")
             || folder_col.as_deref().is_some_and(|c| c != "ЭтоГруппа"))
     {
@@ -3502,20 +3615,47 @@ pub(crate) fn manual_list<'a>(
             .any(|v| same_word(&w[1], v))
             && w[2] == "("
     });
+    let own_field = |ru: &str| {
+        column_of(select, alias.as_deref(), ru).as_deref() == Some(ru)
+            && explicit_alias_of(select, alias.as_deref(), ru) != Some(true)
+    };
     let always: Vec<String> = attr
         .use_always
         .iter()
         .map(|f| match f.as_str() {
             "IsFolder" if !plain => Ok("IsFolder".to_string()),
             "DeletionMark" if !plain => Ok("DeletionMark".to_string()),
+            "Ref" if !plain => Ok("Ref".to_string()),
+            "Predefined" if !plain && !aliased && own_field("Предопределенный") => {
+                Ok("Predefined".to_string())
+            }
+            "Parent" if !plain && !aliased && own_field("Родитель") => {
+                Ok("Parent".to_string())
+            }
+            "Description" if !plain && !aliased && own_field("Наименование") => {
+                Ok("Description".to_string())
+            }
+            "Code" if !plain && !aliased && own_field("Код") => Ok("Code".to_string()),
             other if plain || aliased => Ok(other.to_string()),
+            other
+                if !MANUAL_SERVICE.iter().any(|(en, _)| *en == other)
+                    && !["Predefined", "DataVersion", "Code", "Description", "Owner"]
+                        .contains(&other) =>
+            {
+                Ok(other.to_string())
+            }
             other => Err(unobserved(format!(
                 "the field {other} of a dynamic list used always"
             ))),
         })
         .collect::<Result<_, _>>()?;
     let folder_selected = folder_col.is_some();
-    if folder_selected && !aliased && !always.iter().any(|f| f == "IsFolder") {
+    let folder_pair = folder_col.as_deref() == Some("ЭтоГруппа")
+        && ["Ссылка", "ПометкаУдаления", "Родитель"].iter().all(|ru| {
+            column_of(select, alias.as_deref(), ru).as_deref() == Some(*ru)
+                && explicit_alias_of(select, alias.as_deref(), ru) != Some(true)
+        });
+    if folder_selected && !aliased && !folder_pair && !always.iter().any(|f| f == "IsFolder") {
         return Err(unobserved(
             "a dynamic list whose query selects ЭтоГруппа that is not used always",
         ));
@@ -3663,6 +3803,32 @@ pub(crate) fn manual_list<'a>(
         Some(list) => code_filter(ex, list, select, alias.as_deref(), &tokens)?,
         None => None,
     };
+    if let Some(list) = list.filter(|_| !plain && !aliased) {
+        let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+        let order = ex.get_member(list, "Порядок").map_err(code)?;
+        let items = ex.get_member(&order, "Элементы").map_err(code)?;
+        if !matches!(
+            ex.call_method(&items, "Количество", &mut [], true).map_err(code)?,
+            bsl_vm::Value::Number(n) if n.to_string() == "0"
+        ) {
+            return Err(unobserved(
+                "a hierarchical dynamic list with a query of its own whose order the code set",
+            ));
+        }
+    }
+    if let Some(list) = list.filter(|_| !plain && !aliased) {
+        let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+        let ca = ex.get_member(list, "УсловноеОформление").map_err(code)?;
+        let items = ex.get_member(&ca, "Элементы").map_err(code)?;
+        if !matches!(
+            ex.call_method(&items, "Количество", &mut [], true).map_err(code)?,
+            bsl_vm::Value::Number(n) if n.to_string() == "0"
+        ) {
+            return Err(unobserved(
+                "a dynamic list with a query of its own whose conditional appearance the code set",
+            ));
+        }
+    }
     if filter.is_some() && !fixed.is_empty() {
         return Err(unobserved(
             "a dynamic list with both a filter and values of parameters set by the code",
@@ -3680,6 +3846,53 @@ pub(crate) fn manual_list<'a>(
             bsl_vm::Value::from(f.value.as_str()),
         ));
     }
+    let std_selected: Vec<(&'static str, &'static str)> = if plain || aliased {
+        Vec::new()
+    } else {
+        [("Description", "Наименование"), ("Code", "Код")]
+            .into_iter()
+            .filter(|(_, ru)| {
+                column_of(select, alias.as_deref(), ru).as_deref() == Some(*ru)
+                    && explicit_alias_of(select, alias.as_deref(), ru) != Some(true)
+            })
+            .collect()
+    };
+    let service_selected: Vec<&'static str> = if plain || aliased {
+        Vec::new()
+    } else {
+        [
+            "Ссылка",
+            "ПометкаУдаления",
+            "Родитель",
+            "Предопределенный",
+            "ВерсияДанных",
+        ]
+        .into_iter()
+        .filter(|ru| {
+            column_of(select, alias.as_deref(), ru).as_deref() == Some(*ru)
+                && explicit_alias_of(select, alias.as_deref(), ru) != Some(true)
+        })
+        .collect()
+    };
+    let items_hierarchy = matches!(
+        table.object.prop("HierarchyType"),
+        Some(MdValue::Text(t)) if t == "HierarchyOfItems"
+    );
+    if !plain && !aliased && current_data_field(items, name) {
+        return Err(unobserved(
+            "a hierarchical dynamic list with a query of its own whose table a field of the form binds by its \
+             current data (whether the table is connected is not known)",
+        ));
+    }
+    if !plain
+        && !aliased
+        && table_representation(items, name) == Some("Tree")
+        && table_text(form_text, name, "InitialTreeView").is_none_or(|v| v == "NoExpand")
+    {
+        return Err(unobserved(
+            "a hierarchical dynamic list with a query of its own shown as a tree not expanded",
+        ));
+    }
     let mut l = ManualList {
         table,
         alias,
@@ -3689,9 +3902,13 @@ pub(crate) fn manual_list<'a>(
         shown: Vec::new(),
         always,
         folder_selected,
+        service_selected,
+        std_selected,
+        items_hierarchy,
         ref_selected: ref_col.is_some(),
         picture: super::rows::has_row_picture(form_text, name),
         order: description.clone(),
+        main_field_selected,
         description,
         description_std: false,
         code: code_col,
@@ -3720,6 +3937,8 @@ pub(crate) fn manual_list<'a>(
         has_order: !attr.order_items.is_empty(),
         main: attr.main,
         stored: None,
+        implicit_named,
+        owner_column,
     };
     if let Some(list) = list {
         let design = attr
@@ -3870,7 +4089,14 @@ pub(crate) fn manual_list<'a>(
     } else if l.aliased {
         0
     } else {
-        MANUAL_SERVICE.len() - usize::from(l.ref_selected) - usize::from(l.folder_selected)
+        MANUAL_SERVICE
+            .iter()
+            .filter(|(en, ru)| match *en {
+                "Ref" => !l.ref_selected,
+                "IsFolder" => !(l.folder_selected || l.items_hierarchy),
+                _ => !l.service_selected.contains(ru),
+            })
+            .count()
     };
     for i in added..n {
         let c = ex
@@ -3952,7 +4178,9 @@ pub(crate) fn manual_list<'a>(
                 }
                 continue;
             }
-            if (l.description == "Наименование" && same_word(field, &l.description))
+            if (l.description == "Наименование"
+                && same_word(field, &l.description)
+                && !l.implicit_named)
                 || PLAIN_SERVICE.iter().any(|(_, ru)| same_word(field, ru))
             {
                 return Err(unobserved(format!(
@@ -3965,6 +4193,7 @@ pub(crate) fn manual_list<'a>(
                 ("Description", "Наименование"),
                 ("Code", "Код"),
                 ("Ref", "Ссылка"),
+                ("Predefined", "Предопределенный"),
             ]
             .into_iter()
             .find(|(en, _)| field == *en)
@@ -3972,6 +4201,10 @@ pub(crate) fn manual_list<'a>(
             let column = match en {
                 "Description" => Some(l.description.clone()),
                 "Code" => l.code.clone(),
+                "Predefined" => l
+                    .service_selected
+                    .contains(&"Предопределенный")
+                    .then(|| "Предопределенный".to_string()),
                 _ => l.ref_selected.then(|| "Ссылка".to_string()),
             };
             if column.as_deref() != Some(ru) {
@@ -4098,6 +4331,7 @@ pub(crate) fn manual_list<'a>(
         }
     } else if plain {
         if !l.description_std
+            && !l.implicit_named
             && !(l.description != "Наименование" && l.shown.contains(&l.description))
         {
             return Err(unobserved(

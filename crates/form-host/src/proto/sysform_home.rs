@@ -110,6 +110,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "G5HomePlaceholder",
     form_xml: PLATFORM_FORM_XML,
     last_id: 26,
+    collections_first: true,
     row_actions: false,
 };
 
@@ -291,6 +292,7 @@ callType=\"Before\"/></lf:handlers></command>"
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
     let opened = Opened {
+        settings_key: None,
         opening_ce: None,
         fid,
         form_id: HOME_FORM_ID.into(),

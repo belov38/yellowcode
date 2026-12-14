@@ -354,6 +354,23 @@ impl FormSpec {
         Self::build(app, name, format!("{name}.Форма"), text, None, None, false)
     }
 
+    pub(crate) fn for_owner(
+        app: &Application,
+        name: &str,
+        common: &md_model::MdObject,
+        text: &str,
+    ) -> Result<FormSpec, OpenError> {
+        Self::build(
+            app,
+            name,
+            format!("ОбщаяФорма.{}.Форма", common.name),
+            text,
+            None,
+            common.form.as_ref(),
+            true,
+        )
+    }
+
     fn build(
         app: &Application,
         name: &str,
@@ -464,6 +481,42 @@ fn applied(t: &str) -> Option<(ObjKind, &str, &str)> {
         }
     }
     None
+}
+
+fn report_parameters(
+    ex: &mut Execution,
+    name: &str,
+) -> Result<Vec<(&'static str, Value)>, Exception> {
+    let md = ex.global_property("Метаданные")?;
+    let reports = ex.get_member(&md, "Отчеты")?;
+    let meta = ex.get_member(&reports, name)?;
+    let main_schema = ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?;
+    let schema = if matches!(main_schema, Value::Undefined) {
+        ex.construct_by_name("СхемаКомпоновкиДанных", &mut [])?
+    } else {
+        let m = manager(ex, ObjKind::Report, name)?;
+        let object = ex.call_method(&m, "Создать", &mut [], true)?;
+        ex.get_member(&object, "СхемаКомпоновкиДанных")?
+    };
+    let source = ex.construct_by_name(
+        "ИсточникДоступныхНастроекКомпоновкиДанных",
+        &mut [Arg::Val(schema)],
+    )?;
+    let filter = ex.construct_by_name("Структура", &mut [])?;
+    Ok(vec![
+        ("КлючНазначенияИспользования", Value::from("")),
+        ("КлючВарианта", Value::Undefined),
+        ("Вариант", Value::Undefined),
+        ("ПользовательскиеНастройки", Value::Undefined),
+        ("КлючПользовательскихНастроек", Value::Undefined),
+        ("ФиксированныеНастройки", Value::Undefined),
+        ("СформироватьПриОткрытии", Value::Undefined),
+        ("Отбор", filter),
+        ("Расшифровка", Value::Undefined),
+        ("ТолькоПросмотр", Value::Undefined),
+        ("ЗакрыватьПриВыборе", Value::Undefined),
+        ("ИсточникДоступныхНастроек", source),
+    ])
 }
 
 fn manager(ex: &mut Execution, kind: ObjKind, name: &str) -> Result<Value, Exception> {
@@ -955,7 +1008,9 @@ pub fn open_on_server(
     let mut key = params.key.clone();
     match main.map(|a| a.ty.kind()) {
         Some(form_model::TypeKind::Other(t)) => {
-            if let Some((kind, "Object", name)) = applied(&t) {
+            if let Some((ObjKind::Report, "Object", name)) = applied(&t) {
+                standard.extend(report_parameters(ex, name)?);
+            } else if let Some((kind, "Object", name)) = applied(&t) {
                 let mut empty = Value::Undefined;
                 if kind.is_reference() {
                     let m = manager(ex, kind, name)?;
@@ -1123,6 +1178,13 @@ pub fn open_on_server(
             spec.object_options.clone(),
             spec.record_checks.clone(),
         );
+    }
+    if main.is_some_and(|m| {
+        m.ty.types
+            .iter()
+            .any(|t| t.starts_with("cfg:ReportObject."))
+    }) {
+        form.set_report_form();
     }
     form.set_date_parts(
         spec.desc

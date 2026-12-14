@@ -91,7 +91,11 @@ fn single_type<'a>(ty: roxmltree::Node<'a, 'a>) -> Option<&'a str> {
     first.text()
 }
 
-pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError> {
+pub(crate) fn ccd_with(
+    app: &Application,
+    report: &str,
+    selection: bool,
+) -> Result<String, QueryError> {
     let cfg = &app.model().config;
     let o = cfg
         .objects
@@ -126,13 +130,20 @@ pub(crate) fn ccd(app: &Application, report: &str) -> Result<String, QueryError>
     let mut out = params(&xml)?;
     const TAIL: &str = "</item></item></ccd>";
     const EMPTY_TAIL: &str = "<item/></item></ccd>";
+    let cached = |xml: &[u8]| {
+        if selection {
+            super::report_fields::cached_selection_fields(cfg, xml)
+        } else {
+            super::report_fields::cached_fields(cfg, xml)
+        }
+    };
     if out.ends_with(EMPTY_TAIL)
-        && let Ok(fields) = super::report_fields::cached_fields(cfg, &xml)
+        && let Ok(fields) = cached(&xml)
     {
         out.truncate(out.len() - EMPTY_TAIL.len());
         out.push_str(&format!("<item>{fields}</item></item></ccd>"));
     } else if out.ends_with(TAIL)
-        && let Ok(fields) = super::report_fields::cached_fields(cfg, &xml)
+        && let Ok(fields) = cached(&xml)
     {
         out.insert_str(out.len() - TAIL.len(), &fields);
     }
@@ -203,6 +214,40 @@ pub(crate) fn variants(
         out.push((name, presentation));
     }
     Ok(Some(out))
+}
+
+pub(crate) struct ParameterInfo {
+    pub(crate) title: String,
+    pub(crate) always: bool,
+    pub(crate) mark: bool,
+}
+
+pub(crate) fn parameter_info(xml: &[u8], name: &str) -> Result<Option<ParameterInfo>, QueryError> {
+    let text = std::str::from_utf8(xml).map_err(|_| refuse("the schema is not UTF-8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let doc = roxmltree::Document::parse(text).map_err(|e| refuse(format!("the schema: {e}")))?;
+    let Some(p) = doc.root_element().children().find(|c| {
+        c.is_element()
+            && c.tag_name().name() == "parameter"
+            && c.children()
+                .find(|n| n.tag_name().name() == "name")
+                .and_then(|n| n.text())
+                == Some(name)
+    }) else {
+        return Ok(None);
+    };
+    let child = |n: &str| {
+        p.children()
+            .find(|c| c.is_element() && c.tag_name().name() == n)
+    };
+    let Some(title) = child("title").and_then(title_text) else {
+        return Ok(None);
+    };
+    Ok(Some(ParameterInfo {
+        title,
+        always: child("use").and_then(|u| u.text()) == Some("Always"),
+        mark: child("denyIncompleteValues").and_then(|u| u.text()) == Some("true"),
+    }))
 }
 
 const EMPTY: &str =

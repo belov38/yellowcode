@@ -36,6 +36,7 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
     name: "DynamicListSettingsForm",
     form_xml: FORM_XML,
     last_id: 2,
+    collections_first: true,
     row_actions: false,
 };
 

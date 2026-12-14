@@ -40,6 +40,26 @@ fn command_elem(uuid: &str, place: Place, variants: &[&str]) -> Option<&'static 
         .or_else(|| commands::element(uuid, place.word()))
 }
 
+const FORM_PICTURES: &str = include_str!("hippo/form_pictures.txt");
+
+fn form_picture(url: &str) -> Option<&'static str> {
+    let q = url.split_once('?')?.1.replace("&amp;", "&");
+    let get = |k: &str| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+            .map(str::to_string)
+    };
+    let form = get("form")?;
+    let uuid = form.strip_prefix("urn:form:sys:")?;
+    let field = get("field")?;
+    let item = field.split_once(':')?.0;
+    let key = format!("{uuid}:{item}:{}", get("prop")?);
+    FORM_PICTURES
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix(key.as_str())?.strip_prefix('\t'))
+}
+
 pub(crate) fn platform_text(key: &str) -> Option<&'static str> {
     commands::text(key).ok()
 }
@@ -83,19 +103,24 @@ enum FieldType {
     ValueList,
     CompositeRef,
     Characteristic,
+    AnyRef,
     RefOrString,
     Any,
     Picture,
+    PeriodBound,
     ComposerField,
 }
 
 fn list_column_type(c: Node) -> Result<FieldType, String> {
-    let t = field_type(c).map(|t| match t {
-        FieldType::CompositeRef | FieldType::Characteristic | FieldType::RefOrString => {
-            FieldType::Ref
-        }
-        t => t,
-    });
+    let t = field_type(c)
+        .map(|t| match t {
+            FieldType::CompositeRef | FieldType::Characteristic | FieldType::RefOrString => {
+                Ok(FieldType::Ref)
+            }
+            FieldType::AnyRef => Err("a column of references of any kind".to_string()),
+            t => Ok(t),
+        })
+        .and_then(|t| t);
     t.or_else(|e| {
         let types: Vec<&str> = lf(c, "tdp")
             .into_iter()
@@ -138,11 +163,24 @@ fn field_type(item: Node) -> Result<FieldType, String> {
             .find(|n| n.tag_name().name() == name)
             .and_then(|n| n.text())
     };
-    let types: Vec<&str> = tdp
+    let owned: Vec<String> = tdp
         .children()
         .filter(|n| n.tag_name().name() == "Type")
-        .filter_map(|n| n.text())
+        .filter_map(|n| {
+            let t = n.text()?;
+            Some(match t.split_once(':') {
+                Some((p, local))
+                    if p != "v8ui"
+                        && n.lookup_namespace_uri(Some(p))
+                            == Some("http://v8.1c.ru/8.1/data/ui") =>
+                {
+                    format!("v8ui:{local}")
+                }
+                _ => t.to_string(),
+            })
+        })
         .collect();
+    let types: Vec<&str> = owned.iter().map(String::as_str).collect();
     match types.as_slice() {
         ["xs:string"] => Ok(FieldType::String(
             child("Length").and_then(|t| t.parse().ok()).unwrap_or(0),
@@ -165,6 +203,11 @@ fn field_type(item: Node) -> Result<FieldType, String> {
         [t] if t.ends_with(":AccumulationRecordType") => Ok(FieldType::Enum),
         ["v8:ValueListType"] => Ok(FieldType::ValueList),
         ["v8ui:Picture"] => Ok(FieldType::Picture),
+        [
+            "dcscor:Field",
+            "xs:dateTime",
+            "dcscor:DataCompositionPeriodAdditionType",
+        ] => Ok(FieldType::PeriodBound),
         ["dcscor:Field"] => Ok(FieldType::ComposerField),
         [t] if (t.starts_with("dcscor:") || t.starts_with("dcsset:"))
             && t.contains(":DataComposition") =>
@@ -187,6 +230,12 @@ fn field_type(item: Node) -> Result<FieldType, String> {
         {
             Ok(FieldType::Characteristic)
         }
+        [] if tdp
+            .children()
+            .any(|n| n.tag_name().name() == "TypeSet" && n.text() == Some("cfg:AnyRef")) =>
+        {
+            Ok(FieldType::AnyRef)
+        }
         [_, _, ..]
             if types.contains(&"xs:string")
                 && types.iter().all(|t| {
@@ -206,6 +255,26 @@ fn number_choice(fraction: u32, input: Option<Node>) -> bool {
     fraction > 0 && input.and_then(|d| d.attribute("choiceBtn")) != Some("false")
 }
 
+fn reference_types(cfg: &Configuration) -> usize {
+    cfg.objects
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.kind,
+                MdKind::Catalog
+                    | MdKind::Document
+                    | MdKind::Enum
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ChartOfAccounts
+                    | MdKind::ChartOfCalculationTypes
+                    | MdKind::ExchangePlan
+                    | MdKind::BusinessProcess
+                    | MdKind::Task
+            )
+        })
+        .count()
+}
+
 fn stretches(t: &FieldType) -> bool {
     match t {
         FieldType::String(l) => *l == 0 || *l > 10,
@@ -214,6 +283,7 @@ fn stretches(t: &FieldType) -> bool {
         | FieldType::ValueList
         | FieldType::CompositeRef
         | FieldType::Characteristic
+        | FieldType::AnyRef
         | FieldType::RefOrString
         | FieldType::Any
         | FieldType::ComposerField => true,
@@ -294,6 +364,7 @@ impl<'d> DescIndex<'d> {
 struct Out<'d> {
     xml: String,
     pictures: Vec<String>,
+    command_pictures: Vec<(String, String)>,
     desc: Option<&'d DescIndex<'d>>,
     common: std::collections::BTreeMap<String, String>,
     tri: Vec<(String, String)>,
@@ -330,6 +401,32 @@ impl Out<'_> {
         self.note_pictures(elem);
     }
 
+    fn note_command_picture(&mut self, command: &str, elem: &str) {
+        let Some(at) = elem.find("<hlfl:pic ") else {
+            return;
+        };
+        let tag = &elem[at..at + elem[at..].find('>').unwrap_or(0)];
+        let Some(r) = attr_of(tag, "ref") else {
+            return;
+        };
+        let opaque = if tag.contains(" t=\"false\"") {
+            "-t"
+        } else {
+            ""
+        };
+        let key = format!("std{opaque}:{}", r.split_once(':').map_or(r, |(_, n)| n));
+        let id = command.split_once(':').map_or(command, |(i, _)| i);
+        let name = self
+            .desc
+            .and_then(|d| d.cmd_by_id.get(id).copied())
+            .and_then(|c| c.attribute("name"))
+            .unwrap_or(id)
+            .to_string();
+        if !self.command_pictures.iter().any(|(_, k)| *k == key) {
+            self.command_pictures.push((name, key));
+        }
+    }
+
     fn note_pictures(&mut self, elem: &str) {
         let mut rest = elem;
         while let Some(at) = rest
@@ -342,7 +439,13 @@ impl Out<'_> {
         {
             rest = &rest[at..];
             let tag = &rest[..rest.find('>').unwrap_or(rest.len())];
-            let offset = if tag.contains(" tx=\"") { "tx:" } else { "" };
+            let offset = if tag.contains(" tx=\"") {
+                "tx:"
+            } else if tag.contains(" t=\"false\"") && tag.contains("url=\"e1cib/formpict?") {
+                "t:"
+            } else {
+                ""
+            };
             let key = attr_of(tag, "url")
                 .map(|u| format!("{offset}{u}"))
                 .or_else(|| {
@@ -373,6 +476,26 @@ pub(crate) struct Form<'a> {
 }
 
 impl Form<'_> {
+    fn report_sysform(&self) -> bool {
+        super::generated::of_urn(self.cfg, self.id).is_some_and(|g| {
+            matches!(
+                g.kind,
+                super::generated::GenKind::ReportSettings
+                    | super::generated::GenKind::ReportVariant
+            )
+        })
+    }
+
+    fn report_variant(&self) -> bool {
+        super::generated::of_urn(self.cfg, self.id)
+            .is_some_and(|g| g.kind == super::generated::GenKind::ReportVariant)
+    }
+
+    fn report_settings(&self) -> bool {
+        super::generated::of_urn(self.cfg, self.id)
+            .is_some_and(|g| g.kind == super::generated::GenKind::ReportSettings)
+    }
+
     fn bar_variants(&self) -> &'static [&'static str] {
         let owner = super::generated::of_urn(self.cfg, self.id)
             .map(|g| g.object)
@@ -384,6 +507,9 @@ impl Form<'_> {
             });
         if owner.is_some_and(|o| o.kind == MdKind::SettingsStorage) {
             return &["help"];
+        }
+        if owner.is_none() && super::pform::is_platform(self.id) {
+            return &[];
         }
         match owner.map(|o| o.prop("IncludeHelpInContents")) {
             None | Some(Some(Value::Bool(true))) => &["help"],
@@ -491,11 +617,18 @@ fn form_command(
     let title = child("Title")
         .and_then(ru_of)
         .ok_or_else(|| refuse("no title"))?;
-    let tooltip = match child("ToolTip").and_then(ru_of) {
-        Some(t) => Some(t),
-        None if platform => None,
-        None => return Err(refuse("no tooltip")),
-    };
+    let own = desc.by_name.get(name).and_then(|items| {
+        items.iter().find_map(|i| {
+            i.children()
+                .find(|c| c.tag_name().name() == "ExtendedTooltip")?
+                .children()
+                .find(|c| c.tag_name().name() == "Title")
+                .and_then(ru_of)
+        })
+    });
+    let tooltip = own
+        .or_else(|| child("ToolTip").and_then(ru_of))
+        .filter(|t| !t.is_empty());
     let shortcut = match child("Shortcut").and_then(|n| n.text()) {
         None => String::new(),
         Some(k) => {
@@ -560,6 +693,7 @@ fn form_command(
             }
         }
         ("Auto", None) | ("TextPicture", Some(_)) | ("Auto", Some(_)) => "",
+        ("Text", None) if platform => "",
         (r, _) => return Err(refuse(&format!("the representation {r}"))),
     };
     let mut colours = colors(b);
@@ -567,7 +701,7 @@ fn form_command(
         colours.truncate(at);
     }
     let tooltip = match tooltip {
-        Some(t) if b.attribute("tooltipRepres") != Some("None") => {
+        Some(t) if matches!(b.attribute("tooltipRepres"), None | Some("Balloon")) => {
             format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(&t))
         }
         _ => String::new(),
@@ -1012,10 +1146,11 @@ fn layout_with_desc(elements: &str, form: &Form, desc: Option<&str>) -> Result<S
     let mut o = Out {
         xml: String::new(),
         pictures: Vec::new(),
+        command_pictures: Vec::new(),
         desc: desc_index.as_ref(),
         common: form.pictures.clone(),
         tri: Vec::new(),
-        platform: super::pform::is_platform(form.id),
+        platform: super::pform::is_platform_like(form.cfg, form.id),
         storage: storage_form(form.cfg, form.id),
     };
     let no_conversations = no_conversations(o.desc, list_form)?;
@@ -1088,12 +1223,14 @@ vAlign=\"Auto\"/>",
     );
     navigator(&mut o, root, form)?;
     if barless {
+        let taxi = super::session::window_interface(form.cfg) != "Версия8_5";
         if !o.storage
             && root.children().any(|n| {
                 n.has_tag_name((NS_LF, "table"))
                     && !(is_collection_table(n)
                         && n.attribute("commandBarLocation") == Some("None")
                         && n.attribute("searchStringLocation") == Some("None"))
+                    && !(taxi && is_dynamic_list_table(n) && form_group_bar(n).is_some())
             })
         {
             return Err("the layout of a form without its command bar with a table".to_string());
@@ -1159,7 +1296,17 @@ vAlign=\"Auto\"/>",
         || root
             .children()
             .any(|n| n.attribute("kind") == Some("SpreadsheetDocumentField"));
-    let scroll = if has_stretch || o.platform || root.attribute("scrollMode").is_some() {
+    let platform_still = o.platform
+        && !root.descendants().any(|n| {
+            n.has_tag_name((NS_LF, "table"))
+                && lf(n, "tdp").is_some_and(|t| {
+                    t.children()
+                        .any(|c| c.text().is_some_and(|x| x.ends_with(":FormDataCollection")))
+                })
+                && n.attribute("rowsCount").is_none()
+                && n.attribute("height").is_none()
+        });
+    let scroll = if has_stretch || platform_still || root.attribute("scrollMode").is_some() {
         "<hlfl:elem xsi:type=\"hlfl:Panel\">"
     } else {
         "<hlfl:elem xsi:type=\"hlfl:Panel\" verScroll=\"use\">"
@@ -1196,8 +1343,13 @@ vAlign=\"Auto\"/>",
             .children()
             .filter(|n| n.is_element() && !n.has_tag_name((NS_LF, "autoMenuData")))
             .partition(|b| is_right(*b));
+        let variants = if form.report_sysform() {
+            form.bar_variants()
+        } else {
+            &[]
+        };
         for b in left.into_iter().chain(right) {
-            button(&mut o, b, name, Place::Bar, form, false, &[])?;
+            button(&mut o, b, name, Place::Bar, form, false, variants)?;
         }
     }
     finish(o)
@@ -1213,9 +1365,48 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     );
     if !o.pictures.is_empty() {
         out.push_str("<picmnf>");
-        let head = if o.pictures.len() <= 8 { 0 } else { 9 };
-        let (first, rest) = o.pictures.split_at(head);
-        for url in rest.iter().rev().chain(first.iter()) {
+        let platform_std = |u: &String| {
+            u.strip_prefix("std-t:")
+                .is_some_and(|n| !o.common.contains_key(n))
+        };
+        let others: Vec<String> = o
+            .pictures
+            .iter()
+            .filter(|u| !platform_std(u))
+            .cloned()
+            .collect();
+        let mut tail: Vec<(usize, String)> = o
+            .pictures
+            .iter()
+            .filter(|u| platform_std(u))
+            .map(|u| {
+                let name = u.strip_prefix("std-t:").unwrap_or(u);
+                let at = o.xml.find(&format!(":{name}\"/>")).unwrap_or(usize::MAX);
+                (at, u.clone())
+            })
+            .collect();
+        tail.sort();
+        let head = if others.len() <= 8 { 0 } else { 9 };
+        let (first, rest) = others.split_at(head);
+        let mut first = first.to_vec();
+        if o.platform && !o.command_pictures.is_empty() {
+            let mut commands = o.command_pictures.clone();
+            commands.sort_by(|a, b| a.0.cmp(&b.0));
+            let of_command = |k: &String| commands.iter().any(|(_, c)| c == k);
+            let moved: Vec<String> = commands
+                .iter()
+                .map(|(_, k)| k.clone())
+                .filter(|k| first.contains(k))
+                .collect();
+            first.retain(|k| !of_command(k));
+            first.extend(moved);
+        }
+        for url in rest
+            .iter()
+            .rev()
+            .chain(first.iter())
+            .chain(tail.iter().map(|(_, u)| u))
+        {
             let named = url
                 .strip_prefix("std:")
                 .map(|n| (n, ""))
@@ -1227,6 +1418,18 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     "<manifest><pic xmlns:d4p1=\"http://v8.1c.ru/8.1/data/ui\"{opaque} ref=\"d4p1:{}\"/><extended>false</extended>\
 {variants}</manifest>",
                     esc(name)
+                ));
+                continue;
+            }
+            let own = url
+                .strip_prefix("t:")
+                .map_or((url.as_str(), ""), |u| (u, " t=\"false\""));
+            if own.0.starts_with("e1cib/formpict?") {
+                let variants = form_picture(own.0)
+                    .ok_or_else(|| format!("the manifest of the picture {url}"))?;
+                out.push_str(&format!(
+                    "<manifest><pic{} url=\"{}\"/><extended>false</extended>{variants}</manifest>",
+                    own.1, own.0
                 ));
                 continue;
             }
@@ -1302,14 +1505,32 @@ fn button(
                 .ok_or_else(|| format!("the layout of the button {name}"))?;
             let in_bar = matches!(place, Place::Bar | Place::TableBar) && !in_submenu;
             let in_group = b.parent().and_then(|p| p.attribute("kind")) == Some("ButtonGroup");
-            let elem = match command_elem(uuid, place, variants) {
+            let with_variant: Vec<&str>;
+            let variants = if form.report_variant() {
+                with_variant = std::iter::once("variant")
+                    .chain(variants.iter().copied())
+                    .collect();
+                &with_variant[..]
+            } else {
+                variants
+            };
+            let found = command_elem(uuid, place, variants).or_else(|| {
+                form.report_settings()
+                    .then(|| command_elem(uuid, place, &["variant"]))
+                    .flatten()
+            });
+            let elem = match found {
                 Some(elem) if in_group => {
                     elem.replace("{item}", &esc(name))
                         .replacen(" right=\"true\"", "", 1)
                 }
                 Some(elem) => elem.replace("{item}", &esc(name)),
                 None if uuid == FORM_COMMAND => {
-                    form_command(o.desc, b, command, name, in_bar, o.platform)?
+                    let elem = form_command(o.desc, b, command, name, in_bar, o.platform)?;
+                    if o.platform {
+                        o.note_command_picture(command, &elem);
+                    }
+                    elem
                 }
                 None if uuid == FORM_CREATE_BY_PARAM || uuid == TABLE_CREATE_BY_PARAM => {
                     create_by_param(form, b, name)?
@@ -1472,10 +1693,11 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
     let mut o = Out {
         xml: String::new(),
         pictures: Vec::new(),
+        command_pictures: Vec::new(),
         desc: None,
         common: std::collections::BTreeMap::new(),
         tri: Vec::new(),
-        platform: super::pform::is_platform(form.id),
+        platform: super::pform::is_platform_like(form.cfg, form.id),
         storage: storage_form(form.cfg, form.id),
     };
     field(&mut o, n, parent, &form).ok()?;
@@ -2319,7 +2541,7 @@ choice=\"Items\" enableCreateButton=\"false\" choiceHistory=\"false\" buttonsCou
                     "choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" autoChoice=\"true\" format=\"DLF=DT\" \
 autoMark=\"true\" quickChoice=\"true\" enableCreateButton=\"false\" choiceHistory=\"false\" buttonsCount=\"1\""
                 }
-                FieldType::DateTime => {
+                FieldType::DateTime | FieldType::PeriodBound => {
                     "choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" format=\"DLF=DT\" quickChoice=\"true\" \
 choice=\"Items\" enableCreateButton=\"false\" choiceHistory=\"false\" buttonsCount=\"1\""
                 }
@@ -2367,13 +2589,27 @@ choiceHistory=\"true\" buttonsCount=\"1\" mobileTextEdit=\"false\"",
 finalQuickChoice=\"false\" finalInputByStringChoiceDataGetMode=\"false\" choice=\"Items\" buttonsCount=\"1\" \
 mobileTextEdit=\"false\""
                 }
+                FieldType::AnyRef if reference_types(form.cfg) > 20 => {
+                    "choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"auto\" \
+finalQuickChoice=\"false\" finalInputByStringChoiceDataGetMode=\"false\" choice=\"Items\" searchOnInput=\"Check\" \
+buttonsCount=\"1\" mobileTextEdit=\"false\""
+                }
+                FieldType::AnyRef => {
+                    return Err(format!(
+                        "the layout of the input field {name} of a reference of any kind of at most 20 types"
+                    ));
+                }
                 FieldType::Boolean => "",
                 FieldType::Any => {
                     "choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"auto\" \
 finalQuickChoice=\"false\" finalInputByStringChoiceDataGetMode=\"false\" choice=\"Items\" searchOnInput=\"Check\" \
 enableCreateButton=\"false\" mobileTextEdit=\"false\""
                 }
-                FieldType::Picture | FieldType::ComposerField => {
+                FieldType::ComposerField => {
+                    "choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" clearBtn=\"true\" \
+quickChoice=\"true\" choice=\"Items\" enableCreateButton=\"false\" buttonsCount=\"2\" mobileTextEdit=\"false\""
+                }
+                FieldType::Picture => {
                     return Err(format!(
                         "the layout of the input field {name} of the type {t:?}"
                     ));
@@ -2424,11 +2660,18 @@ enableCreateButton=\"false\" mobileTextEdit=\"false\""
                     )
                 })
                 .unwrap_or_default();
-            if o.platform
+            let own_width = lf(n, "inputData").and_then(|d| d.attribute("width"));
+            if let Some(buttons) = own_width.and_then(packed_width).map(|(_, b)| b)
+                && !attrs.contains(" buttonsCount=")
+            {
+                attrs = attrs.replacen(
+                    " mobileTextEdit=",
+                    &format!(" buttonsCount=\"{buttons}\" mobileTextEdit="),
+                    1,
+                );
+            } else if o.platform
                 && !attrs.contains(" useStdFontForWidthCalculate=")
-                && lf(n, "inputData")
-                    .and_then(|d| d.attribute("width"))
-                    .is_some()
+                && own_width.is_some()
             {
                 attrs = attrs.replacen(
                     " useStdFontForMaxWidthCalculate=",
@@ -2541,14 +2784,10 @@ enableCreateButton=\"false\" mobileTextEdit=\"false\""
         .or((multi_line && matches!(t, FieldType::String(_))).then_some("3"));
     let ver_fixed = text_data.and_then(|d| d.attribute("verStretch")) == Some("false")
         || (o.platform && rows_count == Some("1"));
+    let kept = composer_type(n) && input.and_then(|d| d.attribute("horStretch")) == Some("false");
     let group_fe = if rows_count.is_some() && !ver_fixed {
         "<hlfl:fe stretch=\"Any\"/>"
-    } else if (stretch
-        && !(composer_type(n) && input.and_then(|d| d.attribute("horStretch")) == Some("false")))
-        || wraps
-        || progress
-        || rows_count.is_some()
-    {
+    } else if (stretch && !kept) || (wraps && !kept) || progress || rows_count.is_some() {
         "<hlfl:fe stretch=\"Hor\"/>"
     } else {
         ""
@@ -2659,6 +2898,7 @@ enableCreateButton=\"false\" mobileTextEdit=\"false\""
                 | FieldType::ValueList
                 | FieldType::CompositeRef
                 | FieldType::Characteristic
+                | FieldType::AnyRef
                 | FieldType::RefOrString
                 | FieldType::Any
                 | FieldType::ComposerField => 15,
@@ -2676,13 +2916,13 @@ enableCreateButton=\"false\" mobileTextEdit=\"false\""
                         - u32::from(*f > 0 && (number_nonnegative(n) || !number_choice(*f, input)))
                 }
                 FieldType::Date => 9,
-                FieldType::DateTime => 15,
+                FieldType::DateTime | FieldType::PeriodBound => 15,
                 FieldType::Boolean => 10,
             };
             let width = input
                 .or(text_data)
                 .and_then(|d| d.attribute("width"))
-                .and_then(|w| w.parse().ok())
+                .and_then(|w| packed_width(w).map(|(w, _)| w).or_else(|| w.parse().ok()))
                 .unwrap_or(width);
             let min = match &t {
                 FieldType::Number(..) => width.min(6),
@@ -3003,8 +3243,9 @@ fn input_data(n: Node, t: &FieldType, attrs: &str) -> Result<String, String> {
             | ("choiceType", "false")
             | ("inputFormat", _)
             | ("editTextUpdateMode", _) => {}
-            ("choice", _)
-                if matches!(t, FieldType::Any)
+            ("choice", v)
+                if v != "Items"
+                    && matches!(t, FieldType::Any)
                     && d.attribute("allowInputEmptyMultipleValues") == Some("true") =>
             {
                 if let Some(old) = attr_of(&format!(" {out}"), "choice").map(str::to_string) {
@@ -3023,11 +3264,17 @@ fn input_data(n: Node, t: &FieldType, attrs: &str) -> Result<String, String> {
             }
             ("autoChoice" | "autoMark", "true") => {
                 if !out.contains(" autoChoice=\"true\"") {
-                    out = out.replacen(
-                        " openBtn=\"true\"",
-                        " openBtn=\"true\" autoChoice=\"true\" autoMark=\"true\"",
-                        1,
-                    );
+                    let at = if out.contains(" openBtn=\"true\"") {
+                        " openBtn=\"true\""
+                    } else {
+                        " finalInputByStringChoiceDataGetMode="
+                    };
+                    let with = if at.starts_with(" openBtn") {
+                        format!("{at} autoChoice=\"true\" autoMark=\"true\"")
+                    } else {
+                        format!(" autoChoice=\"true\" autoMark=\"true\"{at}")
+                    };
+                    out = out.replacen(at, &with, 1);
                 }
             }
             ("createBtn", "false") => {
@@ -3091,7 +3338,7 @@ fn input_data(n: Node, t: &FieldType, attrs: &str) -> Result<String, String> {
             1,
         );
     }
-    if d.attribute("clearBtn") == Some("true") {
+    if d.attribute("clearBtn") == Some("true") && !out.contains(" clearBtn=\"true\"") {
         let at = out
             .find("choiceBtnRepresentation=\"")
             .and_then(|a| out[a + 25..].find('"').map(|e| a + 25 + e + 1))
@@ -3694,8 +3941,18 @@ fn pages(o: &mut Out, g: Node, parent: &str, form: &Form) -> Result<(), String> 
                 data_len.map(|l| format!(" dataLen=\"{l}\"")).unwrap_or_default(),
                 lf(p, "pageData")
                     .and_then(|d| lf(d, "pic"))
-                    .and_then(|i| i.attribute("url"))
-                    .map(|u| format!("<hlfl:pic url=\"{}\"/>", esc(u)))
+                    .and_then(|i| {
+                        i.attribute("url")
+                            .map(|u| format!("<hlfl:pic url=\"{}\"/>", esc(u)))
+                            .or_else(|| {
+                                let r = i.attribute("ref")?;
+                                let local = r.split_once(':').map_or(r, |(_, n)| n);
+                                Some(format!(
+                                    "<hlfl:pic xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui\" t=\"false\" ref=\"d5p1:{}\"/>",
+                                    esc(local)
+                                ))
+                            })
+                    })
                     .unwrap_or_default(),
                 if data_len.is_some() { "<hlfl:item>ShowData</hlfl:item>" } else { "" }
             ),
@@ -3734,6 +3991,17 @@ fn command_bar_group(
     parent: &str,
     form: &Form,
 ) -> Result<(), String> {
+    command_bar_with(o, g, scope, parent, form, false)
+}
+
+fn command_bar_with(
+    o: &mut Out,
+    g: Node,
+    scope: Node,
+    parent: &str,
+    form: &Form,
+    main: bool,
+) -> Result<(), String> {
     let name = g.attribute("name").unwrap_or_default();
     let empty = !g.children().any(|c| {
         c.has_tag_name((NS_LF, "button"))
@@ -3770,6 +4038,7 @@ fn command_bar_group(
                 })
         });
     let (attrs, place) = match (&source, &item_source) {
+        _ if main => (" secCB=\"false\"".to_string(), Place::Bar),
         (Some(id), _) if id == "0" => (" secCB=\"false\"".to_string(), Place::Bar),
         (Some(id), _) => {
             let item = root
@@ -3814,6 +4083,9 @@ fn command_bar_group(
     let mut bar_variants: Vec<&str> = Vec::new();
     if place == Place::Bar {
         bar_variants = form.bar_variants().to_vec();
+        if main {
+            bar_variants.insert(0, "listbar");
+        }
         if root.is_some_and(|r| {
             r.descendants().any(|t| {
                 t.has_tag_name((NS_LF, "table"))
@@ -3833,6 +4105,7 @@ fn command_bar_group(
     };
     for b in g.children().filter(|c| c.is_element()) {
         match b.tag_name().name() {
+            "group" if main && cmd_groups_of(b) == Some(GLOBAL_COMMAND_GROUPS) => {}
             "button" | "group" => button(o, b, name, place, form, false, variants)?,
             "addition" => {
                 let a_name = b.attribute("name").unwrap_or_default();
@@ -4103,15 +4376,18 @@ fn label_decoration(o: &mut Out, n: Node, parent: &str) -> Result<(), String> {
         .and_then(|t| t.text())
         == Some("true");
     let mut h_align = "Left";
+    let mut hyper = false;
     if let Some(d) = lf(n, "textData") {
         for a in d.attributes() {
             match a.name() {
                 "clearEvents" => {}
                 "hAlign" if o.platform => h_align = a.value(),
+                "hyper" if o.platform && a.value() == "true" => hyper = true,
                 other => return Err(format!("the layout of the label {name} with {other}")),
             }
         }
     }
+    let height = n.attribute("height").filter(|_| o.platform);
     let wraps = title.contains(' ');
     let n_esc = esc(name);
     let rich = format!("{name}#richGroup");
@@ -4139,7 +4415,7 @@ fn label_decoration(o: &mut Out, n: Node, parent: &str) -> Result<(), String> {
     } else {
         " skip=\"true\""
     };
-    let cats = if wraps {
+    let cats = if wraps && height.is_none() {
         "<hlfl:item>WidthDependedHeight</hlfl:item><hlfl:item>HorStretchPriority</hlfl:item><hlfl:item>Primary</hlfl:item>\
 <hlfl:item>ContentStretchableMode</hlfl:item><hlfl:item>AmpersandIsData</hlfl:item>"
     } else {
@@ -4150,15 +4426,19 @@ fn label_decoration(o: &mut Out, n: Node, parent: &str) -> Result<(), String> {
         name,
         Some(&rich),
         &format!(
-            "<hlfl:elem xsi:type=\"hlfl:Label\" hAlign=\"{h_align}\" vAlign=\"Auto\"{}>{font}{tooltip}<hlfl:e formItem=\"{n_esc}\"\
-{skip}>{}<hlfl:cats>{cats}</hlfl:cats></hlfl:e><hlfl:fe minWidth=\"1\" maxWidth=\"40\"{}/>\
+            "<hlfl:elem xsi:type=\"hlfl:Label\" hAlign=\"{h_align}\" vAlign=\"Auto\"{}{}>{font}{tooltip}<hlfl:e formItem=\"{n_esc}\"\
+{skip}>{}<hlfl:cats>{cats}</hlfl:cats></hlfl:e><hlfl:fe minWidth=\"1\" maxWidth=\"40\"{}{}/>\
 <hlfl:ewcm><hlfl:cm>{}</hlfl:cm></hlfl:ewcm></hlfl:elem>",
             if formatted { " formatted=\"true\"" } else { "" },
+            if hyper { " hyper=\"true\"" } else { "" },
             if title_node.is_none() && o.platform {
                 String::new()
             } else {
                 format!("<hlfl:title>{}</hlfl:title>", esc(title))
             },
+            height
+                .map(|h| format!(" height=\"{}\"", esc(h)))
+                .unwrap_or_default(),
             if wraps { " stretch=\"Hor\"" } else { "" },
             esc(cm)
         ),
@@ -4823,11 +5103,21 @@ fn table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(), String> 
             "the layout of the table {name} (not of a dynamic list)"
         ));
     }
-    if t.attribute("commandBarLocation") != Some("None") {
-        return Err(format!(
-            "the layout of the table {name} with a command bar of its own"
-        ));
-    }
+    let own_bar = match t.attribute("commandBarLocation") {
+        Some("None") => None,
+        _ => {
+            let bar = form_group_bar(t)
+                .filter(|_| super::session::window_interface(form.cfg) != "Версия8_5");
+            match bar {
+                Some(b) => Some(b),
+                None => {
+                    return Err(format!(
+                        "the layout of the table {name} with a command bar of its own"
+                    ));
+                }
+            }
+        }
+    };
     let n_esc = esc(name);
     let rich = format!("{name}#richGroup");
     let group = format!("{name}#group");
@@ -4840,6 +5130,9 @@ fn table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(), String> 
 <hlfl:fg grouping=\"Vertical\" verticalSpacing=\"None\" align=\"None\"/></hlfl:elem>"
         ),
     );
+    if let Some(bar) = own_bar {
+        command_bar_with(o, bar, t, &group, form, true)?;
+    }
     let status = t.attribute("viewStatusLocation") != Some("None");
     for p in lf_all(t, "predefined") {
         for c in p
@@ -5005,6 +5298,33 @@ fn table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(), String> 
     Ok(())
 }
 
+const FORM_COMMAND_GROUPS: &str = "0:02023637-7868-4a5f-8576-835a76e0c9ba";
+const GLOBAL_COMMAND_GROUPS: &str = "0:2ef6d6fa-847a-485e-8684-d37a3ab5efb8";
+
+fn cmd_groups_of<'a, 'i>(g: Node<'a, 'i>) -> Option<&'a str> {
+    lf(g, "buttonsData")
+        .and_then(|d| lf(d, "cmdGroups"))
+        .and_then(|c| c.text())
+}
+
+fn form_group_bar<'a, 'i>(t: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    lf_all(t, "predefined")
+        .flat_map(|p| p.children())
+        .find(|c| c.has_tag_name((NS_LF, "autoCommandBar")))
+        .filter(|b| {
+            b.children().any(|c| {
+                c.has_tag_name((NS_LF, "group")) && cmd_groups_of(c) == Some(FORM_COMMAND_GROUPS)
+            })
+        })
+}
+
+fn is_dynamic_list_table(n: Node) -> bool {
+    lf(n, "tdp").is_some_and(|t| {
+        t.children()
+            .any(|c| c.text().is_some_and(|x| x.ends_with(":DynamicList")))
+    })
+}
+
 fn is_collection_table(n: Node) -> bool {
     lf(n, "tdp").is_some_and(|t| {
         t.children().any(|c| {
@@ -5013,6 +5333,7 @@ fn is_collection_table(n: Node) -> bool {
                     || x.ends_with(":FormDataStructureAndCollection")
                     || x == "v8:ValueListType"
                     || x.starts_with("dcsset:")
+                    || x == "dcscor:Appearance"
             })
         })
     })
@@ -5029,8 +5350,10 @@ fn composer_type(n: Node) -> bool {
 
 fn is_composer_table(n: Node) -> bool {
     lf(n, "tdp").is_some_and(|t| {
-        t.children()
-            .any(|c| c.text().is_some_and(|x| x.starts_with("dcsset:")))
+        t.children().any(|c| {
+            c.text()
+                .is_some_and(|x| x.starts_with("dcsset:") || x == "dcscor:Appearance")
+        })
     })
 }
 
@@ -5097,8 +5420,13 @@ fn collection_table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(
             .map(str::to_string)
             .or_else(|| desc_prop(desc, name, tag))
     };
-    let width = prop("width", "Width").unwrap_or_else(|| {
-        if is_composer_table(t) {
+    let own_width = prop("width", "Width");
+    let layout_width = desc_attr(desc, name, "layoutWidth").filter(|_| o.platform);
+    let status_width = own_width.is_some() || (layout_width.is_none() && !is_composer_table(t));
+    let width = own_width.or(layout_width).unwrap_or_else(|| {
+        if is_composer_table(t) && form.report_variant() {
+            "76".to_string()
+        } else if is_composer_table(t) {
             let sum: u32 = t
                 .descendants()
                 .filter(|c| c.has_tag_name((NS_LF, "field")))
@@ -5195,10 +5523,10 @@ fn collection_table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(
                 "<hlfl:elem xsi:type=\"hlfl:RichElement\"><hlfl:e formItem=\"{}\"/><hlfl:fe{} stretch=\"Hor\"/>\
 </hlfl:elem>",
                 esc(v),
-                if is_composer_table(t) && prop("width", "Width").is_none() {
-                    String::new()
-                } else {
+                if status_width {
                     format!(" width=\"{}\"", esc(width))
+                } else {
+                    String::new()
                 }
             ),
         );
@@ -5213,8 +5541,13 @@ fn collection_table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(
         );
     }
     let mut attrs = String::from(" inplEdit=\"true\"");
-    if let Some(v) = t.attribute("initTreeView").filter(|_| is_composer_table(t)) {
-        attrs.push_str(&format!(" initTreeView=\"{}\"", esc(v)));
+    let tree = t
+        .attribute("initTreeView")
+        .filter(|_| is_composer_table(t))
+        .map(|v| format!(" initTreeView=\"{}\"", esc(v)));
+    let tree_late = form.report_variant();
+    if !tree_late && let Some(v) = &tree {
+        attrs.push_str(v);
     }
     for (attr, v) in [
         ("changeRowSet", t.attribute("changeRowSet")),
@@ -5234,6 +5567,14 @@ fn collection_table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(
     attrs.push_str(" fixedLeft=\"4294967295\" fixedRight=\"4294967295\"");
     if t.attribute("useAltRowColorBWA") == Some("false") {
         attrs.push_str(" altRowColorBWD=\"false\"");
+    }
+    if tree_late {
+        if t.attribute("useAltRowColorBWA") == Some("true") {
+            attrs.push_str(" altRowColor=\"true\" altRowColorBWD=\"true\"");
+        }
+        if let Some(v) = &tree {
+            attrs.push_str(v);
+        }
     }
     if prop("autoInsert", "AutoInsertNewRow").as_deref() == Some("true") {
         attrs.push_str(" autoInsert=\"true\"");
@@ -5262,8 +5603,12 @@ fn collection_table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(
     if prop("drag", "EnableDrag").as_deref() == Some("true") {
         attrs.push_str(" drag=\"true\"");
     }
-    if let Some(v) = t.attribute("currentRowUse") {
-        attrs.push_str(&format!(" currentRowUse=\"{}\"", esc(v)));
+    let tree_table = t.attribute("repres") == Some("Tree");
+    let row_use = t
+        .attribute("currentRowUse")
+        .map(|v| format!(" currentRowUse=\"{}\"", esc(v)));
+    if !tree_table && let Some(v) = &row_use {
+        attrs.push_str(v);
     }
     if let Some(v) = t.attribute("initListView") {
         attrs.push_str(&format!(" initListView=\"{}\"", esc(v)));
@@ -5277,8 +5622,11 @@ fn collection_table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(
     if t.attribute("repres").is_none() && is_record_set_table(t) {
         attrs.push_str(" repres=\"HierarchicalList\"");
     }
-    if t.attribute("repres") == Some("Tree") {
+    if tree_table {
         attrs.push_str(" repres=\"Tree\"");
+        if let Some(v) = &row_use {
+            attrs.push_str(v);
+        }
     }
     if is_composer_table(t) && t.attribute("choiceMode") == Some("true") {
         attrs.push_str(" choiceMode=\"true\"");
@@ -5293,7 +5641,12 @@ fn collection_table(o: &mut Out, t: Node, parent: &str, form: &Form) -> Result<(
         ""
     };
     let table_ro = t.attribute("readOnly") == Some("true")
-        || (is_composer_table(t) && t.attribute("choiceMode") == Some("true"));
+        || (is_composer_table(t)
+            && t.attribute("choiceMode") == Some("true")
+            && !lf(t, "tdp").is_some_and(|d| {
+                d.children()
+                    .any(|c| c.text().is_some_and(|x| x.ends_with(":Settings")))
+            }));
     let read_only = if table_ro && is_composer_table(t) {
         " readOnly=\"true\""
     } else if table_ro {
@@ -5634,7 +5987,11 @@ fn edit_column(
     }
     let own = !record_set && (attr.is_some() || collection_attr(form, o.desc, c).is_some());
     let read_only = kind == "LabelField" || c.attribute("readOnly") == Some("true");
-    let e_read_only = read_only || through;
+    let parameter_name = composer
+        && lf(c, "propName")
+            .and_then(|p| p.text())
+            .is_some_and(|p| p.ends_with(".PARAMETER"));
+    let e_read_only = read_only || through || parameter_name;
     let required = !read_only && !table_ro && attr.is_some_and(checks_filling);
     let mut out = String::new();
     let picture = kind == "PictureField" || matches!(t, Some(FieldType::Picture));
@@ -5659,6 +6016,9 @@ fn edit_column(
     }
     if (!table_ro || o.platform) && c.attribute("columnEditMode").is_some() {
         match c.attribute("columnEditMode").filter(|_| composer) {
+            Some(_) if c.attribute("autoEditMode") == Some("true") => {
+                out.push_str(" editMode=\"Auto\"");
+            }
             Some(m) => out.push_str(&format!(" editMode=\"{}\"", esc(m))),
             None => out.push_str(" editMode=\"Auto\""),
         }
@@ -5751,6 +6111,11 @@ searchOnInput=\"Check\" stretch=\"Hor\" width=\"15\" buttonsCount=\"1\" height=\
                 "{stretch} width=\"{w}\" height=\"1\"{importance}{footer}"
             ));
         }
+        (Some(FieldType::PeriodBound), "InputField") => out.push_str(&format!(
+            " format=\"DLF=DT\" inputFormat=\"DLF=DT\" choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" \
+quickChoice=\"auto\" finalQuickChoice=\"false\" finalInputByStringChoiceDataGetMode=\"false\" choice=\"Items\" \
+stretch=\"Hor\"{composer_width} buttonsCount=\"1\" height=\"1\"{importance}"
+        )),
         (Some(FieldType::DateTime), "InputField") if composer => out.push_str(&format!(
             " format=\"DLF=DT\" inputFormat=\"DLF=DT\" choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" \
 quickChoice=\"true\" choice=\"Items\"{stretch}{composer_width} buttonsCount=\"1\" height=\"1\"{importance}"
@@ -5824,6 +6189,12 @@ quickChoice=\"true\" choice=\"Items\" width=\"15\" height=\"1\"{importance}"
                 if chosen { " buttonsCount=\"2\"" } else { "" }
             ));
         }
+        (Some(FieldType::String(0)), "InputField") if composer && own_width.is_some() => {
+            out.push_str(&format!(
+                " choiceBtnRepresentation=\"ShowInInputField\" quickChoice=\"true\" choice=\"Items\"{stretch}{composer_width} \
+height=\"1\"{importance}"
+            ));
+        }
         (Some(FieldType::String(l)), "InputField") => {
             out.push_str(" choiceBtnRepresentation=\"ShowInInputField\"");
             out.push_str(auto);
@@ -5843,7 +6214,7 @@ quickChoice=\"true\" choice=\"Items\" width=\"15\" height=\"1\"{importance}"
         }
         (None, "PictureField") | (Some(FieldType::Picture), "InputField") => out.push_str(&importance),
         (Some(FieldType::ComposerField), "InputField") => out.push_str(&format!(
-            " choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" clearBtn=\"true\" quickChoice=\"true\" choice=\"Items\" \
+            " choiceBtn=\"true\" choiceBtnRepresentation=\"ShowInInputField\" clearBtn=\"true\" quickChoice=\"true\" choice=\"Items\"\
 {stretch}{composer_width} buttonsCount=\"2\" height=\"1\"{importance}"
         )),
         (Some(FieldType::Boolean), "CheckBoxField") => {
@@ -5882,7 +6253,9 @@ quickChoice=\"true\" choice=\"Items\" width=\"15\" height=\"1\"{importance}"
         ""
     };
     let ro = if composer && (table_ro || picture) {
-        if table_ro {
+        if table_ro && form.report_variant() {
+            " readOnly=\"true\" groupReadOnly=\"true\""
+        } else if table_ro {
             " groupReadOnly=\"true\" readOnly=\"true\""
         } else {
             " readOnly=\"true\""
@@ -5920,13 +6293,37 @@ quickChoice=\"true\" choice=\"Items\" width=\"15\" height=\"1\"{importance}"
         ),
         None => String::new(),
     };
+    let std_pic = |n: Option<Node>| {
+        let r = n?.attribute("ref")?;
+        Some(r.split_once(':').map_or(r, |(_, l)| l).to_string())
+    };
+    let header_pic = std_pic(lf(c, "headerPic"));
+    let tooltip = match (&header_pic, lf(c, "tooltip").and_then(|t| t.text())) {
+        (Some(_), Some(t)) if tooltip.is_empty() => {
+            format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(t))
+        }
+        _ => tooltip,
+    };
+    let pictures = match header_pic {
+        Some(h) => {
+            let value = std_pic(lf(c, "imageData").and_then(|d| lf(d, "picValues")))
+                .unwrap_or_else(|| h.clone());
+            format!(
+                "<hlfl:headerPic xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui\" t=\"false\" ref=\"d5p1:{}\"/>\
+<hlfl:picVal xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui\" t=\"false\" ref=\"d5p1:{}\"/>",
+                esc(&h),
+                esc(&value)
+            )
+        }
+        None => String::new(),
+    };
     let cm =
         context_menu_name(c).ok_or_else(|| format!("the context menu of the column {name}"))?;
     o.item(
         name,
         Some(table),
         &format!(
-            "<hlfl:elem xsi:type=\"hlfl:TableColumn\"{out} autoWidthInTable=\"None\"{hyper}>{tooltip}{inv_title}<hlfl:e \
+            "<hlfl:elem xsi:type=\"hlfl:TableColumn\"{out} autoWidthInTable=\"None\"{hyper}>{tooltip}{inv_title}{pictures}<hlfl:e \
 formItem=\"{}\"{ro}{def}>{e_title}<hlfl:cats><hlfl:item>ShowData</hlfl:item><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e>\
 <hlfl:ewcm><hlfl:cm>{}</hlfl:cm></hlfl:ewcm></hlfl:elem>",
             esc(name),
@@ -5960,6 +6357,14 @@ fn rows_picture(t: Node) -> String {
     let Some(p) = lf(t, "rowsPic") else {
         return String::new();
     };
+    if let Some(url) = p.attribute("url") {
+        let opaque = if p.attribute("t") == Some("false") {
+            " t=\"false\""
+        } else {
+            ""
+        };
+        return format!("<hlfl:rowsPic{opaque} url=\"{}\"/>", esc(url));
+    }
     let r = p.attribute("ref").unwrap_or_default();
     let r = r.split_once(':').map_or(r, |(_, n)| n);
     let at = |k: &str| {
@@ -6085,13 +6490,14 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
         FieldType::Date => {
             " format=\"DLF=D\" width=\"9\" height=\"1\" displayImportance=\"Auto\"".to_string()
         }
-        FieldType::DateTime => {
+        FieldType::DateTime | FieldType::PeriodBound => {
             " format=\"DLF=DT\" width=\"15\" height=\"1\" displayImportance=\"Auto\"".to_string()
         }
         FieldType::Boolean => " height=\"1\" displayImportance=\"Auto\"".to_string(),
         FieldType::ValueList
         | FieldType::CompositeRef
         | FieldType::Characteristic
+        | FieldType::AnyRef
         | FieldType::RefOrString
         | FieldType::Any
         | FieldType::Picture
@@ -6657,4 +7063,9 @@ fn column_title(
         .iter()
         .find(|(l, t)| l == "ru" && !t.is_empty())
         .map_or_else(|| a.name.clone(), |(_, t)| t.clone()))
+}
+
+fn packed_width(w: &str) -> Option<(u32, u32)> {
+    let w: u32 = w.parse().ok()?;
+    (w >= 1_000_000).then_some((w % 100_000, (w / 100_000) % 10))
 }

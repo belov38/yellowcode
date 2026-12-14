@@ -15,13 +15,135 @@ pub(crate) const HISTORY_FORM_ID: &str = "urn:form:sys:cc60aa57-a0cc-471c-a23d-8
 const MOD_CTX: &str = "urn:module:sysform:cc60aa57-a0cc-471c-a23d-80a0e52c2cc5@property='cc423ad5-7989-4cd4-9c57-40c6bc40a53b';ext='3'";
 const MOD_WOC: &str = "urn:module:sysform:cc60aa57-a0cc-471c-a23d-80a0e52c2cc5@property='cc423ad5-7989-4cd4-9c57-40c6bc40a53b';ext='4'";
 const SECURITY_INFO: &str = "77u/eyIiLDAsMSwNCnswLCwiIiwiIn0NCn0=";
-const CONFVER: &str = "{CONFVER}";
-const FORM_COMMAND_GROUPS: &str = "{FORM_COMMAND_GROUPS}";
-const FIRST_GROUP_ID: u32 = 201;
 
-const ELEMENTS: &str = include_str!("sysform_history/elements.xml");
-const LAYOUTER: &str = include_str!("sysform_history/layouter.xml");
-const DESCR: &str = include_str!("sysform_history/descr.xml");
+const PLATFORM_FORM_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>История изменений</v8:content></v8:item></Title>
+<AutoTitle>false</AutoTitle>
+<WindowOpeningMode>DontBlock</WindowOpeningMode>
+<Group>Vertical</Group>
+<AutoCommandBar name="ФормаКоманднаяПанель" id="-1">
+<ChildItems>
+<Button name="ФормаОбновить" id="34"><Type>CommandBarButton</Type><CommandName>Form.Command.Обновить</CommandName><ExtendedTooltip name="ФормаОбновитьРасширеннаяПодсказка" id="35"/></Button>
+<ButtonGroup name="ФормаГруппаОтбор" id="62">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Форма группа отбор</v8:content></v8:item></Title>
+<ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Форма группа отбор</v8:content></v8:item></ToolTip>
+<Representation>Compact</Representation>
+<ExtendedTooltip name="ФормаГруппаОтборРасширеннаяПодсказка" id="63"/>
+<ChildItems>
+<Button name="ФормаУстановитьОтбор" id="36"><Type>CommandBarButton</Type><Representation>PictureAndText</Representation><CommandName>Form.Command.УстановитьОтбор</CommandName><ExtendedTooltip name="ФормаУстановитьОтборРасширеннаяПодсказка" id="37"/></Button>
+<Button name="ФормаОтключитьОтбор" id="48"><Type>CommandBarButton</Type><Representation>Picture</Representation><CommandName>Form.Command.ОтключитьОтбор</CommandName><ExtendedTooltip name="ФормаОтключитьОтборРасширеннаяПодсказка" id="49"/></Button>
+</ChildItems>
+</ButtonGroup>
+<Button name="ФормаОткрытьВерсию" id="38"><Type>CommandBarButton</Type><CommandName>Form.Command.ОткрытьВерсию</CommandName><ExtendedTooltip name="ФормаОткрытьВерсиюРасширеннаяПодсказка" id="39"/></Button>
+<Button name="ФормаСравнитьСПредыдущей" id="40"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьСПредыдущей</CommandName><ExtendedTooltip name="ФормаСравнитьСПредыдущейРасширеннаяПодсказка" id="41"/></Button>
+<Button name="ФормаСравнитьСТекущей" id="42"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьСТекущей</CommandName><ExtendedTooltip name="ФормаСравнитьСТекущейРасширеннаяПодсказка" id="43"/></Button>
+<Button name="ФормаСравнитьВерсии" id="44"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьВерсии</CommandName><ExtendedTooltip name="ФормаСравнитьВерсииРасширеннаяПодсказка" id="45"/></Button>
+<Button name="ФормаПерейтиНаВерсию" id="46"><Type>CommandBarButton</Type><CommandName>Form.Command.ПерейтиНаВерсию</CommandName><ExtendedTooltip name="ФормаПерейтиНаВерсиюРасширеннаяПодсказка" id="47"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<Events>
+<Event name="OnCreateAtServer">ПриСозданииНаСервере</Event>
+</Events>
+<ChildItems>
+<UsualGroup name="ГруппаВерсий" id="1">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Группа версий</v8:content></v8:item></Title>
+<Group>HorizontalIfPossible</Group>
+<Behavior>Usual</Behavior>
+<Representation>WeakSeparation</Representation>
+<ShowTitle>false</ShowTitle>
+<ScrollOnCompress>true</ScrollOnCompress>
+<ExtendedTooltip name="ГруппаВерсийРасширеннаяПодсказка" id="2"/>
+<ChildItems>
+<Table name="Версии" id="3" layoutWidth="64">
+<Representation>List</Representation>
+<CommandBarLocation>None</CommandBarLocation>
+<ChangeRowSet>false</ChangeRowSet>
+<ChangeRowOrder>false</ChangeRowOrder>
+<RowSelectionMode>Row</RowSelectionMode>
+<UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<AutoAddIncomplete>false</AutoAddIncomplete>
+<AutoMarkIncomplete>false</AutoMarkIncomplete>
+<RowActionsShowType>ShowOnHover</RowActionsShowType>
+<DataPath>Версии</DataPath>
+<RowPictureDataPath>Версии.ВидИзмененияДанных</RowPictureDataPath>
+<RowsPicture><xr:Abs>RowsPicture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></RowsPicture>
+<ContextMenu name="ВерсииКонтекстноеМеню" id="4">
+<ChildItems>
+<Button name="ВерсииКонтекстноеМенюОткрытьВерсию" id="52"><Type>CommandBarButton</Type><CommandName>Form.Command.ОткрытьВерсию</CommandName><ExtendedTooltip name="ВерсииКонтекстноеМенюОткрытьВерсиюРасширеннаяПодсказка" id="53"/></Button>
+<Button name="ВерсииКонтекстноеМенюСравнитьСПредыдущей" id="54"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьСПредыдущей</CommandName><ExtendedTooltip name="ВерсииКонтекстноеМенюСравнитьСПредыдущейРасширеннаяПодсказка" id="55"/></Button>
+<Button name="ВерсииКонтекстноеМенюСравнитьСТекущей" id="56"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьСТекущей</CommandName><ExtendedTooltip name="ВерсииКонтекстноеМенюСравнитьСТекущейРасширеннаяПодсказка" id="57"/></Button>
+<Button name="ВерсииКонтекстноеМенюСравнитьВерсии" id="58"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьВерсии</CommandName><ExtendedTooltip name="ВерсииКонтекстноеМенюСравнитьВерсииРасширеннаяПодсказка" id="59"/></Button>
+<Button name="ВерсииКонтекстноеМенюПерейтиНаВерсию" id="60"><Type>CommandBarButton</Type><CommandName>Form.Command.ПерейтиНаВерсию</CommandName><ExtendedTooltip name="ВерсииКонтекстноеМенюПерейтиНаВерсиюРасширеннаяПодсказка" id="61"/></Button>
+</ChildItems>
+</ContextMenu>
+<AutoCommandBar name="ВерсииКоманднаяПанель" id="5">
+<Autofill>false</Autofill>
+<ChildItems>
+<Button name="Обновить" id="78"><Type>CommandBarButton</Type><Representation>PictureAndText</Representation><CommandName>Form.Command.Обновить</CommandName><ExtendedTooltip name="ОбновитьExtendedTooltip" id="79"/></Button>
+<Button name="УстановитьОтбор" id="82"><Type>CommandBarButton</Type><Representation>PictureAndText</Representation><CommandName>Form.Command.УстановитьОтбор</CommandName><ExtendedTooltip name="УстановитьОтборExtendedTooltip" id="83"/></Button>
+<Button name="ОтключитьОтбор" id="80"><Type>CommandBarButton</Type><CommandName>Form.Command.ОтключитьОтбор</CommandName><ExtendedTooltip name="ОтключитьОтборExtendedTooltip" id="81"/></Button>
+<Button name="ВерсииСравнитьВерсии" id="105"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьВерсииV85</CommandName><ExtendedTooltip name="ВерсииСравнитьВерсииExtendedTooltip" id="106"/></Button>
+<Button name="ВерсииОткрытьВерсию" id="107"><Type>CommandBarButton</Type><CommandName>Form.Command.ОткрытьВерсиюV85</CommandName><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="ВерсииОткрытьВерсиюExtendedTooltip" id="108"/></Button>
+<Button name="ВерсииПерейтиНаВерсию" id="113"><Type>CommandBarButton</Type><CommandName>Form.Command.ПерейтиНаВерсиюV85</CommandName><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="ВерсииПерейтиНаВерсиюExtendedTooltip" id="114"/></Button>
+<Button name="ВерсииСравнитьСТекущей" id="111"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьСТекущейV85</CommandName><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="ВерсииСравнитьСТекущейExtendedTooltip" id="112"/></Button>
+<Button name="ВерсииСравнитьСПредыдущей" id="109"><Type>CommandBarButton</Type><CommandName>Form.Command.СравнитьСПредыдущейV85</CommandName><Picture><xr:Abs>Picture.png</xr:Abs><xr:LoadTransparent>false</xr:LoadTransparent></Picture><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="ВерсииСравнитьСПредыдущейExtendedTooltip" id="110"/></Button>
+</ChildItems>
+</AutoCommandBar>
+<ExtendedTooltip name="ВерсииРасширеннаяПодсказка" id="6"/>
+<SearchStringAddition name="ВерсииСтрокаПоиска" id="7"><AdditionSource><Item>Версии</Item><Type>SearchStringRepresentation</Type></AdditionSource><ContextMenu name="ВерсииСтрокаПоискаКонтекстноеМеню" id="8"/><ExtendedTooltip name="ВерсииСтрокаПоискаРасширеннаяПодсказка" id="9"/></SearchStringAddition>
+<ViewStatusAddition name="ВерсииСостояниеПросмотра" id="10"><AdditionSource><Item>Версии</Item><Type>ViewStatusRepresentation</Type></AdditionSource><ContextMenu name="ВерсииСостояниеПросмотраКонтекстноеМеню" id="11"/><ExtendedTooltip name="ВерсииСостояниеПросмотраРасширеннаяПодсказка" id="12"/></ViewStatusAddition>
+<SearchControlAddition name="ВерсииУправлениеПоиском" id="13"><AdditionSource><Item>Версии</Item><Type>SearchControl</Type></AdditionSource><ContextMenu name="ВерсииУправлениеПоискомКонтекстноеМеню" id="14"/><ExtendedTooltip name="ВерсииУправлениеПоискомРасширеннаяПодсказка" id="15"/></SearchControlAddition>
+<Events><Event name="Selection">ВерсииВыбор</Event></Events>
+<ChildItems>
+<InputField name="ВерсииНомерВерсии" id="16"><DataPath>Версии.НомерВерсии</DataPath><ReadOnly>true</ReadOnly><EditMode>EnterOnInput</EditMode><AutoEditMode>true</AutoEditMode><ExtendedEditMultipleValues>false</ExtendedEditMultipleValues><ContextMenu name="ВерсииНомерВерсииКонтекстноеМеню" id="17"/><ExtendedTooltip name="ВерсииНомерВерсииРасширеннаяПодсказка" id="18"/></InputField>
+<InputField name="ВерсииДата" id="19"><DataPath>Версии.Дата</DataPath><ReadOnly>true</ReadOnly><EditMode>EnterOnInput</EditMode><AutoEditMode>true</AutoEditMode><ExtendedEditMultipleValues>false</ExtendedEditMultipleValues><ContextMenu name="ВерсииДатаКонтекстноеМеню" id="20"/><ExtendedTooltip name="ВерсииДатаРасширеннаяПодсказка" id="21"/></InputField>
+<InputField name="ВерсииИмяПользователя" id="22"><DataPath>Версии.ИмяПользователя</DataPath><ReadOnly>true</ReadOnly><EditMode>EnterOnInput</EditMode><AutoEditMode>true</AutoEditMode><ExtendedEditMultipleValues>false</ExtendedEditMultipleValues><ContextMenu name="ВерсииИмяПользователяКонтекстноеМеню" id="23"/><ExtendedTooltip name="ВерсииИмяПользователяРасширеннаяПодсказка" id="24"/></InputField>
+<InputField name="ВерсииУзел" id="31"><DataPath>Версии.Узел</DataPath><ReadOnly>true</ReadOnly><EditMode>EnterOnInput</EditMode><AutoEditMode>true</AutoEditMode><ExtendedEditMultipleValues>false</ExtendedEditMultipleValues><ContextMenu name="ВерсииУзелКонтекстноеМеню" id="32"/><ExtendedTooltip name="ВерсииУзелРасширеннаяПодсказка" id="33"/></InputField>
+<InputField name="ВерсииКомментарий" id="25"><DataPath>Версии.Комментарий</DataPath><EditMode>EnterOnInput</EditMode><AutoEditMode>true</AutoEditMode><ExtendedEditMultipleValues>false</ExtendedEditMultipleValues><ContextMenu name="ВерсииКомментарийКонтекстноеМеню" id="26"/><ExtendedTooltip name="ВерсииКомментарийРасширеннаяПодсказка" id="27"/><Events><Event name="OnChange">ВерсииКомментарийПриИзменении</Event></Events></InputField>
+</ChildItems>
+</Table>
+</ChildItems>
+</UsualGroup>
+</ChildItems>
+<Attributes>
+<Attribute name="Отбор" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отбор</v8:content></v8:item></Title><Type/></Attribute>
+<Attribute name="Версии" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Версии</v8:content></v8:item></Title><Type><v8:Type>v8:ValueTable</v8:Type></Type><Columns>
+<Column name="НомерВерсии" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>№</v8:content></v8:item></Title><Type><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>10</v8:Digits><v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers></Type></Column>
+<Column name="Дата" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Дата</v8:content></v8:item></Title><Type><v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime</v8:DateFractions></v8:DateQualifiers></Type></Column>
+<Column name="ИмяПользователя" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Автор изменений</v8:content></v8:item></Title><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Column>
+<Column name="Комментарий" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Комментарий</v8:content></v8:item></Title><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Column>
+<Column name="ВидИзмененияДанных" id="5"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Вид изменения данных</v8:content></v8:item></Title><Type><v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>10</v8:Digits><v8:FractionDigits>0</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers></Type></Column>
+<Column name="Узел" id="6"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Источник изменений</v8:content></v8:item></Title><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Column>
+<Column name="КартинкаИзмененияДанных" id="7"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Картинка изменения данных</v8:content></v8:item></Title><Type><v8:Type>v8ui:Picture</v8:Type></Type></Column>
+</Columns></Attribute>
+</Attributes>
+<Commands>
+<Command name="ОтключитьОтбор" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отключить отбор</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Отключить отбор</v8:content></v8:item></ToolTip><Picture><xr:Ref>StdPicture.ClearFilter</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></Picture><Action>ОтключитьОтбор</Action><CurrentRowUse>DontUse</CurrentRowUse></Command>
+<Command name="Обновить" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Обновить</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Обновить</v8:content></v8:item></ToolTip><Picture><xr:Ref>StdPicture.Refresh</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></Picture><Action>Обновить</Action><CurrentRowUse>DontUse</CurrentRowUse></Command>
+<Command name="УстановитьОтбор" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отбор</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Установить отбор</v8:content></v8:item></ToolTip><Picture><xr:Ref>StdPicture.FilterCriterion</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent></Picture><Action>УстановитьОтбор</Action><CurrentRowUse>DontUse</CurrentRowUse></Command>
+<Command name="ПерейтиНаВерсию" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Перейти на версию</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Перейти на версию</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>ПерейтиНаВерсию</Action></Command>
+<Command name="ОткрытьВерсию" id="5"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Открыть версию</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Открыть версию</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>ОткрытьВерсию</Action></Command>
+<Command name="СравнитьВерсии" id="6"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить версии</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить версии</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>СравнитьВерсии</Action></Command>
+<Command name="СравнитьСТекущей" id="7"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с текущей</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с текущей</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>СравнитьСТекущей</Action></Command>
+<Command name="СравнитьСПредыдущей" id="8"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с предыдущей</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с предыдущей</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>СравнитьСПредыдущей</Action></Command>
+<Command name="ОткрытьВерсиюV85" id="9"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Открыть версию</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Открыть версию</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>ОткрытьВерсию</Action></Command>
+<Command name="ПерейтиНаВерсиюV85" id="10"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Перейти на версию</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Перейти на версию</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>ПерейтиНаВерсию</Action></Command>
+<Command name="СравнитьВерсииV85" id="11"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить версии</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить версии</v8:content></v8:item></ToolTip><Action>СравнитьВерсии</Action></Command>
+<Command name="СравнитьСПредыдущейV85" id="12"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с предыдущей</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с предыдущей</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>СравнитьСПредыдущей</Action></Command>
+<Command name="СравнитьСТекущейV85" id="13"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с текущей</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Сравнить с текущей</v8:content></v8:item></ToolTip><Representation>Text</Representation><Action>СравнитьСТекущей</Action></Command>
+</Commands>
+</Form>"#;
+
+pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
+    key: "sysForm:DataHistoryChangeHistoryRuForm",
+    uuid: "cc60aa57-a0cc-471c-a23d-80a0e52c2cc5",
+    name: "DataHistoryChangeHistoryRuForm",
+    form_xml: PLATFORM_FORM_XML,
+    last_id: 162,
+    collections_first: false,
+    row_actions: false,
+};
 pub(crate) const ROWS_PICTURE: &[u8] = include_bytes!("sysform_history/rows_pict.png");
 
 const FORM_XML: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" version="2.21">
@@ -735,6 +857,7 @@ name=\"ЗаписатьКомментарий\" params=\"3\"/></srvWOCMtd></meth
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
     let opened = Opened {
+        settings_key: None,
         opening_ce: None,
         fid,
         form_id: HISTORY_FORM_ID.into(),
@@ -805,67 +928,6 @@ fn history_descr() -> Descr {
         collections: Vec::new(),
         trees: Vec::new(),
     }
-}
-
-fn with_confver(text: &str, tokens: &Tokens) -> String {
-    text.replace(CONFVER, &tokens.confver)
-}
-
-fn command_groups(cfg: &md_model::Configuration) -> String {
-    let mut out = String::new();
-    let mut id = FIRST_GROUP_ID;
-    for g in cfg.objects.iter().filter(|o| {
-        o.kind == md_model::MdKind::CommandGroup
-            && matches!(o.prop("Category"), Some(md_model::Value::Text(c)) if c == "FormCommandBar")
-    }) {
-        let name = format!("Форма{}", g.name);
-        let title = g
-            .synonym
-            .0
-            .iter()
-            .find(|(l, _)| l == "ru")
-            .or_else(|| g.synonym.0.first())
-            .map(|(_, t)| t.as_str())
-            .filter(|t| !t.is_empty())
-            .unwrap_or(&g.name);
-        out.push_str(&format!(
-            "<lf:group id=\"{id}\" name=\"{0}\" org=\"AutoGenerated\" kind=\"Popup\"><lf:title>",
-            escape_attr(&name)
-        ));
-        escape(title, &mut out);
-        out.push_str(&format!(
-            "</lf:title><lf:predefined><lf:extTooltipRef id=\"{}\" name=\"{}РасширеннаяПодсказка\"/></lf:predefined>\
-<lf:subMenuData><lf:cmdGroups>0:{}</lf:cmdGroups></lf:subMenuData></lf:group>",
-            id + 1,
-            escape_attr(&name),
-            g.id
-        ));
-        id += 2;
-    }
-    out
-}
-
-fn escape_attr(s: &str) -> String {
-    let mut out = String::new();
-    escape(s, &mut out);
-    out.replace('"', "&quot;")
-}
-
-pub(crate) fn elements(
-    form_id: &str,
-    tokens: &Tokens,
-    cfg: &md_model::Configuration,
-) -> Option<String> {
-    is_history_id(form_id)
-        .then(|| with_confver(ELEMENTS, tokens).replace(FORM_COMMAND_GROUPS, &command_groups(cfg)))
-}
-
-pub(crate) fn layouter(form_id: &str, tokens: &Tokens) -> Option<String> {
-    is_history_id(form_id).then(|| with_confver(LAYOUTER, tokens))
-}
-
-pub(crate) fn describe(form_id: &str) -> Option<String> {
-    is_history_id(form_id).then(|| DESCR.to_string())
 }
 
 pub(crate) fn rows_picture(path: &str) -> Option<&'static [u8]> {

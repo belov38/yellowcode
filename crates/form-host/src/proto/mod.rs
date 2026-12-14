@@ -35,6 +35,7 @@ mod report_form;
 mod rows;
 pub mod session;
 pub(crate) mod sysform;
+pub(crate) mod sysform_dcs_dialogs;
 pub(crate) mod sysform_find;
 pub(crate) mod sysform_help;
 pub(crate) mod sysform_history;

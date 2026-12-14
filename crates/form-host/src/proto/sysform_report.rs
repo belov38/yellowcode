@@ -43,10 +43,12 @@ pub(crate) fn settings_form_xml(report: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Form {NAMESPACES} version=\"2.21\">{}\
 <CustomSettingsFolder>КомпоновщикНастроекПользовательскиеНастройки</CustomSettingsFolder>\
-<VerticalScroll>useIfNecessary</VerticalScroll>\
-<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"><HorizontalAlign>Right</HorizontalAlign></AutoCommandBar>\
+<VerticalScroll>useIfNecessary</VerticalScroll><CommandBarLocation>Bottom</CommandBarLocation>\
+<ConversationsRepresentation>DontShow</ConversationsRepresentation>\
+<AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"><HorizontalAlign>Right</HorizontalAlign>\
+<AppearanceMode>UsualGroup</AppearanceMode></AutoCommandBar>\
 <ChildItems><UsualGroup name=\"КомпоновщикНастроекПользовательскиеНастройки\" id=\"1\">{}<Group>Vertical</Group>\
-<Representation>None</Representation><ShowTitle>false</ShowTitle>\
+<Behavior>Auto</Behavior><Representation>None</Representation><ShowTitle>false</ShowTitle>\
 <ExtendedTooltip name=\"КомпоновщикНастроекПользовательскиеНастройкиРасширеннаяПодсказка\" id=\"2\"/></UsualGroup>\
 </ChildItems><Attributes>{}</Attributes></Form>",
         report_props("Settings"),
@@ -438,7 +440,10 @@ pub(crate) fn variant_form_xml(report: &str) -> String {
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Form {NAMESPACES} version=\"2.21\">{}\
+<CommandBarLocation>Bottom</CommandBarLocation><ConversationsRepresentation>DontShow</ConversationsRepresentation>\
+<CollapseItemsByImportanceVariant>DontUse</CollapseItemsByImportanceVariant>\
 <AutoCommandBar name=\"ФормаКоманднаяПанель\" id=\"-1\"><HorizontalAlign>Right</HorizontalAlign></AutoCommandBar>\
+<Events><Event name=\"OnCreateAtServer\">ПриСозданииНаСервере</Event></Events>\
 <ChildItems>{settings}</ChildItems><Attributes>{attributes}</Attributes></Form>",
         report_props("Variant"),
     )
@@ -544,6 +549,155 @@ pub(crate) fn opening(body: &[u8]) -> Result<Opening, super::query::QueryError> 
     Ok(out)
 }
 
+pub(crate) fn user_items(
+    cfg: &md_model::Configuration,
+    o: &Opening,
+    schema: &[u8],
+) -> Result<Vec<super::dcs::UserItem>, super::query::QueryError> {
+    use super::dcs::{Part, UserItem};
+    let refuse = |w: String| super::query::QueryError::Unobserved(w);
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let (Some(user), Some(variant)) = (&o.user, &o.variant) else {
+        return Err(refuse(
+            "the settings form of a report without its settings or its user settings".into(),
+        ));
+    };
+    fn parse(t: &str) -> Result<roxmltree::Document<'_>, super::query::QueryError> {
+        roxmltree::Document::parse(t)
+            .map_err(|e| super::query::QueryError::Request(format!("query: {e}")))
+    }
+    fn text<'a>(n: roxmltree::Node<'a, '_>, name: &str) -> &'a str {
+        kid(n, name).and_then(|c| c.text()).unwrap_or("")
+    }
+    let user = parse(user)?;
+    let variant = parse(variant)?;
+    let local = |n: roxmltree::Node| {
+        n.attribute((XSI, "type"))
+            .unwrap_or("")
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let own = |id: &str| {
+        variant
+            .descendants()
+            .find(|n| {
+                n.is_element() && n.tag_name().name() == "userSettingID" && n.text() == Some(id)
+            })
+            .and_then(|n| n.parent())
+    };
+    let mut items = Vec::new();
+    for item in user.root_element().children().filter(|c| c.is_element()) {
+        let kind = local(item);
+        let id = text(item, "userSettingID");
+        let mine = own(id);
+        let presentation = mine
+            .and_then(|m| kid(m, "userSettingPresentation"))
+            .map(|p| {
+                p.descendants()
+                    .find(|c| c.tag_name().name() == "content")
+                    .and_then(|c| c.text())
+                    .or_else(|| p.text())
+                    .unwrap_or("")
+                    .to_string()
+            });
+        if presentation.is_some()
+            && !matches!(
+                kind.as_str(),
+                "FilterItemComparison"
+                    | "SettingsParameterValue"
+                    | "StructureItemGroup"
+                    | "SettingStructure"
+            )
+        {
+            return Err(refuse(format!(
+                "the settings form of a report with a presentation of the user setting {kind}"
+            )));
+        }
+        items.push(match kind.as_str() {
+            "SettingsParameterValue" => {
+                let name = text(item, "parameter");
+                let p = super::report_cd::parameter_info(schema, name)?.ok_or_else(|| {
+                    refuse(format!(
+                        "the user setting of the parameter {name} not in the schema"
+                    ))
+                })?;
+                let beginning = kid(item, "value")
+                    .and_then(|v| v.attribute((XSI, "type")))
+                    .is_some_and(|t| t.rsplit(':').next() == Some("StandardBeginningDate"));
+                UserItem {
+                    part: Part::Parameter {
+                        always: p.always,
+                        mark: p.mark,
+                        beginning,
+                    },
+                    title: presentation.clone().unwrap_or(p.title),
+                    choice: String::new(),
+                }
+            }
+            "FilterItemComparison" => {
+                let left = mine.map(|m| text(m, "left")).unwrap_or("");
+                let (title, choice) = super::report_fields::filter_field(cfg, schema, left)?
+                    .ok_or_else(|| {
+                        refuse(format!(
+                            "the user setting of the filter of the field {left}"
+                        ))
+                    })?;
+                UserItem {
+                    part: Part::Comparison,
+                    title: presentation.unwrap_or(title),
+                    choice: choice.unwrap_or_default(),
+                }
+            }
+            "Selection" => UserItem::of(Part::Selection),
+            "SettingStructure" => {
+                let of_table = |tag: &str| {
+                    variant.descendants().any(|n| {
+                        n.is_element() && n.tag_name().name() == tag && n.text() == Some(id)
+                    })
+                };
+                let key = if of_table("rowsUserSettingID") {
+                    "dcscore:IDS_PRESENTATION_ROWS"
+                } else if of_table("columnsUserSettingID") {
+                    "dcscore:IDS_PRESENTATION_COLUMNS"
+                } else {
+                    return Err(refuse(
+                        "the settings form of a report with a structure other than of a table"
+                            .into(),
+                    ));
+                };
+                UserItem {
+                    part: Part::Structure,
+                    title: presentation.unwrap_or_else(|| {
+                        super::hippo::platform_text(key).unwrap_or(key).to_string()
+                    }),
+                    choice: String::new(),
+                }
+            }
+            "Filter" => UserItem::of(Part::Filter),
+            "Order" => UserItem::of(Part::Order),
+            "ConditionalAppearance" => UserItem::of(Part::Appearance),
+            "StructureItemGroup" if item.children().filter(|c| c.is_element()).count() == 1 => {
+                match presentation {
+                    Some(title) => UserItem {
+                        part: Part::GroupUse,
+                        title,
+                        choice: String::new(),
+                    },
+                    None => UserItem::of(Part::None),
+                }
+            }
+            _ => {
+                return Err(refuse(format!(
+                    "the settings form of a report with the user setting {kind}"
+                )));
+            }
+        });
+    }
+    Ok(items)
+}
+
 pub(crate) fn apply(
     ex: &mut bsl_vm::Execution,
     report: &bsl_vm::Value,
@@ -612,6 +766,14 @@ const VARIANT_CLIENT_MODULE: &str = "\u{feff}&НаКлиенте\r\n\
 &НаКлиенте\r\n\
 Процедура ПерейтиКОтчету(Элемент)\r\n\
 \tНеРеализовано(\"переход к настройкам отчета\");\r\n\
+КонецПроцедуры\r\n\
+\r\n\
+&НаКлиенте\r\n\
+Процедура КомпоновщикНастроекНастройкиПриАктивизацииСтроки(Элемент)\r\n\
+КонецПроцедуры\r\n\
+\r\n\
+&НаКлиенте\r\n\
+Процедура КомпоновщикНастроекНастройкиПриАктивизацииПоля(Элемент)\r\n\
 КонецПроцедуры\r\n";
 
 const MODULE_WOC: &str = "\u{feff}\r\n";
