@@ -183,6 +183,7 @@ fn item_xml(n: Node, depth: usize, default: &str, scope: &[(String, String)], ou
     let typed: Vec<&str> = n
         .attribute((NS_XSI, "type"))
         .into_iter()
+        .chain(n.attribute("ref"))
         .chain(qname_text(n))
         .collect();
     for t in typed {
@@ -221,7 +222,9 @@ fn item_xml(n: Node, depth: usize, default: &str, scope: &[(String, String)], ou
                 None => continue,
             },
         };
-        let value = if a.namespace() == Some(NS_XSI) && a.name() == "type" {
+        let value = if (a.namespace() == Some(NS_XSI) && a.name() == "type")
+            || (a.namespace().is_none() && a.name() == "ref")
+        {
             rebound(n, a.value(), &scope)
         } else {
             a.value().to_string()

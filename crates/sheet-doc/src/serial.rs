@@ -258,10 +258,64 @@ impl ValueCodec for Refused {
     fn internal_read(
         &self,
         ex: &mut Execution,
-        _: &[brace::Node],
-        _: &mut InternalReader,
+        items: &[brace::Node],
+        r: &mut InternalReader,
     ) -> Result<Value, Exception> {
-        Err(refuse(ex, "внутренняя сериализация"))
+        use crate::moxel_read::{Fail, read};
+        let parsed = match read(items) {
+            Ok(p) => p,
+            Err(Fail::Format) => return Err(r.format_error(ex)),
+            Err(Fail::NewVersion) => {
+                return Err(ex.error(HostError::text(
+                    "Новые версии табличного документа не поддерживаются",
+                    "New versions of the spreadsheet document are not supported",
+                )));
+            }
+            Err(Fail::Refused(what)) => {
+                return Err(refuse(ex, &format!("внутренняя сериализация: {what}")));
+            }
+        };
+        if !parsed.refused.is_empty() {
+            return Err(refuse(
+                ex,
+                &format!("внутренняя сериализация: {}", parsed.refused.join(", ")),
+            ));
+        }
+        let mut sheet = parsed.sheet;
+        let (mut cells, mut bytes) = (0u64, 0u64);
+        for row in sheet.rows.values() {
+            for cell in row.cells.values() {
+                cells += 1;
+                bytes += cell
+                    .text
+                    .iter()
+                    .chain(&cell.formatted)
+                    .map(|(l, t)| (l.len() + t.len()) as u64)
+                    .sum::<u64>();
+            }
+        }
+        ex.charge(1 + cells)?;
+        ex.reserve(bytes.saturating_add(cells.saturating_mul(256)))?;
+        for v in parsed.values {
+            let value = v.value.map(|n| r.read_value(ex, n)).transpose()?;
+            let details = v.details.map(|n| r.read_value(ex, n)).transpose()?;
+            let Some(cell) = sheet
+                .rows
+                .get_mut(&v.row)
+                .and_then(|row| row.cells.get_mut(&v.col))
+            else {
+                continue;
+            };
+            if value.is_some() {
+                cell.value = value;
+            }
+            if let Some(d) = details {
+                cell.details = d;
+            }
+        }
+        crate::obj::new_doc(sheet)
+            .map(|d| Value::Object(d))
+            .ok_or_else(|| refuse(ex, "внутренняя сериализация"))
     }
 }
 

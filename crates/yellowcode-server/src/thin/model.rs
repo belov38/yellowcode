@@ -169,12 +169,15 @@ pub struct Model {
     pub types_hash: String,
     pub types_xml: Result<String, Refusal>,
     pub any_ref_xml: Result<String, Refusal>,
+    pub ref_set_types: Vec<(String, String)>,
     pub characteristic_types: Vec<(String, Result<String, Refusal>)>,
     pub defs_xml: String,
     pub clients: Vec<ClientModule>,
     pub servers: Vec<ServerModule>,
     pub ref_types: HashMap<String, String>,
+    pub type_misc: HashMap<String, TypeMiscMeta>,
     pub window: Result<Window, Refusal>,
+    pub lang: String,
     pub desktop: String,
     pub desktop_plain: String,
     pub splash: Result<Option<(Vec<u8>, String)>, Refusal>,
@@ -276,6 +279,21 @@ fn modality(c: &Configuration) -> Result<u8, Refusal> {
 
 impl Model {
     pub fn build(c: &Configuration, storage: &StorageMap) -> Result<Model, Refusal> {
+        Model::build_with(
+            c,
+            storage,
+            &sections::Access {
+                roles: None,
+                has: &|_, _| true,
+            },
+        )
+    }
+
+    pub(crate) fn build_with(
+        c: &Configuration,
+        storage: &StorageMap,
+        access: &sections::Access<'_>,
+    ) -> Result<Model, Refusal> {
         if config_text(c, "ScriptVariant").is_some_and(|v| v != "Russian") {
             return Err(Refusal("a script variant other than Russian".into()));
         }
@@ -292,13 +310,15 @@ impl Model {
         let compat = compat(c)?;
         let types_xml = unserved(c).and_then(|()| types_xml(c, storage, &lang, compat));
         let any_ref_xml = unserved(c).and_then(|()| any_ref_xml(c));
+        let ref_set_types = ref_set_types(c);
         let characteristic_types = characteristic_types(c);
         let types_hash = hex(Sha256::digest(answer_bytes(&types_xml))
             .get(..16)
             .unwrap_or_default());
         let (defs_xml, clients, servers) = modules(c, &config_id)?;
         let module_ids = server_module_ids(c, &config_id);
-        let window = unserved(c).and_then(|()| window(c, &config_id, &lang, interface, compat));
+        let window =
+            unserved(c).and_then(|()| window(c, &config_id, &lang, interface, compat, access));
         let splash = splash(c, &lang);
         let hiding_options = sections::hiding_options(c);
         let panels = panels(c, &window);
@@ -317,6 +337,7 @@ impl Model {
                 }
             }
         }
+        let type_misc = type_misc_index(c);
         let mut h = Sha256::new();
         let (cmi, pictures_xml) = match &window {
             Ok(w) => (Ok(w.cmi_xml.clone()), w.pictures_xml.clone()),
@@ -408,12 +429,15 @@ impl Model {
             types_hash,
             types_xml,
             any_ref_xml,
+            ref_set_types,
             characteristic_types,
             defs_xml,
             clients,
             servers,
             ref_types,
+            type_misc,
             window,
+            lang: lang.clone(),
             splash,
             panels,
             hiding_options,
@@ -516,15 +540,16 @@ fn unserved(c: &Configuration) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn window(
+pub(crate) fn window(
     c: &Configuration,
     config_id: &str,
     lang: &str,
     interface: Interface,
     compat: u32,
+    access: &sections::Access<'_>,
 ) -> Result<Window, Refusal> {
     let settings = sections::configuration_settings(c.parts.command_interface.as_ref())?;
-    let main = sections::main_section(c, lang, c.parts.main_section.as_ref())?;
+    let main = sections::main_section(c, lang, c.parts.main_section.as_ref(), access)?;
     let (main_picture, main_picture_zip, main_unserved) = match main_section_picture(c) {
         Ok(Some((p, zip))) => (Some(p), zip, None),
         Ok(None) => (None, false, None),
@@ -542,7 +567,7 @@ fn window(
             "the command interface or the picture of the main section in the interface {interface:?}"
         )));
     }
-    let sections = sections::sections(c, lang, &settings.subsystems_order)?;
+    let sections = sections::sections(c, lang, &settings, access)?;
     let pictures = pictures::pictures(c);
     for s in &sections {
         if let Some(p) = &s.picture
@@ -880,6 +905,200 @@ clsid=\"{ANY_REF}\" name=\"cfg:AnyRef\">"
     }
     r.push_str("</response>");
     Ok(r)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickChoiceMode {
+    SoftFromForm,
+    SoftInList,
+    HardFromForm,
+    HardInList,
+}
+
+impl QuickChoiceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QuickChoiceMode::SoftFromForm => "SoftFromForm",
+            QuickChoiceMode::SoftInList => "SoftInList",
+            QuickChoiceMode::HardFromForm => "HardFromForm",
+            QuickChoiceMode::HardInList => "HardInList",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeMiscMeta {
+    pub obj_id: brace::Guid,
+    pub kind: MdKind,
+    pub qcm: Option<QuickChoiceMode>,
+    pub create_on_input_use: bool,
+    pub ibscm_background: bool,
+    pub choi_auto: bool,
+}
+
+pub const CORE85_MISC_TYPES: [&str; 22] = [
+    "b0be78f2-0ee6-4d31-a3bb-77dd32ba5bec",
+    "9b6abf8b-0173-48e5-b0a0-83b21fcf63c5",
+    "aae38c48-a877-411c-a6d3-fbaa1f83c4bd",
+    "5d4125ad-f6e7-4313-be32-f71d0ab60915",
+    "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3",
+    "ee8d3e7c-f930-4a76-8aad-4ff9083a6ea6",
+    "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1",
+    "0387f3a2-7df5-4804-948b-4580a51e4a15",
+    "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88",
+    "d47d59f8-73f0-481c-8b5e-f6384c0a4804",
+    "e199ca70-93cf-46ce-a54b-6edc88c3a296",
+    "af40a278-63bc-478e-91a8-19e0d16b10b5",
+    "4500381b-db30-4a10-9db4-990038032acf",
+    "220455ea-6c85-4513-996f-bbe79ed07774",
+    "3ee983d7-ace7-40f9-bb7e-2e916fcddd56",
+    "fc01b5df-97fe-449b-83d4-218a090e681e",
+    "f5c65050-3bbb-11d5-b988-0050bae0a95d",
+    "acf6192e-81ca-46ef-93a6-5a6968b78663",
+    "e603c0f2-92fb-4d47-8f38-a44a381cf235",
+    "9cd510c7-abfc-11d4-9434-004095e12fc7",
+    "9cd510c8-abfc-11d4-9434-004095e12fc7",
+    "87126200-3e98-44e0-b931-ccb1d7edc497",
+];
+
+fn map_choice_mode(o: &MdObject, default_quick_choice: bool) -> QuickChoiceMode {
+    let quick = match o.prop("QuickChoice") {
+        Some(Value::Bool(b)) => *b,
+        _ => default_quick_choice,
+    };
+    match text(o.prop("ChoiceMode")) {
+        Some("FromForm") => QuickChoiceMode::HardFromForm,
+        Some("QuickChoice") => QuickChoiceMode::HardInList,
+        _ => {
+            if quick {
+                QuickChoiceMode::SoftInList
+            } else {
+                QuickChoiceMode::SoftFromForm
+            }
+        }
+    }
+}
+
+fn type_misc_index(c: &Configuration) -> HashMap<String, TypeMiscMeta> {
+    let mut out = HashMap::new();
+    for o in &c.objects {
+        let has_create_on_input = matches!(
+            o.kind,
+            MdKind::Catalog
+                | MdKind::Document
+                | MdKind::ExchangePlan
+                | MdKind::ChartOfCharacteristicTypes
+                | MdKind::ChartOfAccounts
+                | MdKind::ChartOfCalculationTypes
+                | MdKind::BusinessProcess
+                | MdKind::Task
+        );
+        let create_on_input_use =
+            has_create_on_input && text(o.prop("CreateOnInput")) == Some("Use");
+        let has_choi = has_create_on_input || o.kind == MdKind::Enum;
+        let choi_auto = has_choi && text(o.prop("ChoiceHistoryOnInput")) != Some("DontUse");
+        let bg = has_create_on_input
+            && text(o.prop("ChoiceDataGetModeOnInputByString")) == Some("Background");
+        for gt in &o.generated_types {
+            let is_ref = gt.category == "Ref";
+            let qcm = if is_ref {
+                match o.kind {
+                    MdKind::Catalog
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ExchangePlan
+                    | MdKind::ChartOfAccounts
+                    | MdKind::ChartOfCalculationTypes => Some(map_choice_mode(o, false)),
+                    MdKind::Enum => Some(map_choice_mode(o, true)),
+                    MdKind::Document => Some(QuickChoiceMode::HardFromForm),
+                    MdKind::BusinessProcess | MdKind::Task => Some(QuickChoiceMode::SoftFromForm),
+                    _ => None,
+                }
+            } else if gt.category == "RoutePointRef" && o.kind == MdKind::BusinessProcess {
+                Some(QuickChoiceMode::HardInList)
+            } else {
+                None
+            };
+            out.insert(
+                gt.type_id.to_string().to_lowercase(),
+                TypeMiscMeta {
+                    obj_id: o.id,
+                    kind: o.kind,
+                    qcm,
+                    create_on_input_use,
+                    ibscm_background: is_ref && bg,
+                    choi_auto,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn ref_set_types(c: &Configuration) -> Vec<(String, String)> {
+    const SETS: [(MdKind, &str, &str); 8] = [
+        (
+            MdKind::Enum,
+            "474c3bf6-08b5-4ddc-a2ad-989cedf11583",
+            "EnumRef",
+        ),
+        (
+            MdKind::Catalog,
+            "e61ef7b8-f3e1-4f4b-8ac7-676e90524997",
+            "CatalogRef",
+        ),
+        (
+            MdKind::ExchangePlan,
+            "0a52f9de-73ea-4507-81e8-66217bead73a",
+            "ExchangePlanRef",
+        ),
+        (
+            MdKind::Document,
+            "38bfd075-3e63-4aaa-a93e-94521380d579",
+            "DocumentRef",
+        ),
+        (
+            MdKind::ChartOfCharacteristicTypes,
+            "99892482-ed55-4fb5-a7f7-20888820a758",
+            "ChartOfCharacteristicTypesRef",
+        ),
+        (
+            MdKind::ChartOfAccounts,
+            "ac606d60-0209-4159-8e4c-794bc091ce38",
+            "ChartOfAccountsRef",
+        ),
+        (
+            MdKind::BusinessProcess,
+            "214fa4d8-6ba4-4748-a5e1-6332b5887780",
+            "BusinessProcessRef",
+        ),
+        (
+            MdKind::Task,
+            "6291e9b3-8df5-44e1-b6b2-d9fe008016c0",
+            "TaskRef",
+        ),
+    ];
+    let mut out = Vec::with_capacity(SETS.len());
+    for (kind, clsid, name) in SETS {
+        let mut ids: Vec<String> = c
+            .of_kind(kind)
+            .filter_map(|o| type_of(o, "Ref").ok())
+            .map(|t| t.type_id.to_string().to_lowercase())
+            .collect();
+        ids.sort();
+        let mut r = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:app=\"http://v8.1c.ru/8.2/managed-application/core\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+clsid=\"{clsid}\" name=\"cfg:{name}\">"
+        );
+        for id in ids {
+            r.push_str(&format!("<app:type>{id}</app:type>"));
+        }
+        r.push_str("</response>");
+        out.push((clsid.to_string(), r));
+    }
+    out
 }
 
 fn characteristic_types(c: &Configuration) -> Vec<(String, Result<String, Refusal>)> {

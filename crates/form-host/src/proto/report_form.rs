@@ -153,6 +153,16 @@ impl UserSettingItems {
         x.push_str(&self.xml);
         x
     }
+
+    pub(crate) fn to_state(&self) -> crate::form::QuickItemsState {
+        crate::form::QuickItemsState {
+            created: self.created.clone(),
+            folder: self.folder,
+            in_columns: self.in_columns,
+            next: self.next,
+            as_created: self.as_created(),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -204,14 +214,9 @@ fn user_setting_items(
     let columns: Vec<&[dcs_objects::QuickSetting]> = match quick.len() {
         0 => Vec::new(),
         1 => vec![&quick[..]],
-        n @ (2 | 3) => {
+        n => {
             let (a, b) = quick.split_at(n.div_ceil(2));
             vec![a, b]
-        }
-        n => {
-            return Err(refuse(format!(
-                "{n} user settings in the quick access (one to three observed)"
-            )));
         }
     };
     let in_columns = columns.len() > 1;
@@ -251,7 +256,9 @@ pub(crate) fn opening_elchs(
     report: &str,
     last: Option<i32>,
     purpose: Option<&str>,
-) -> Result<String, QueryError> {
+    current: Option<(String, String)>,
+    user: Option<&OpeningUserSettings>,
+) -> Result<(String, Option<crate::form::QuickItemsState>), QueryError> {
     let o = cfg
         .objects
         .iter()
@@ -290,18 +297,21 @@ pub(crate) fn opening_elchs(
             main_prop(&mut out, 17, &list(&[]));
         }
         Some(v) => {
-            if let Some((name, presentation)) = v.first() {
+            if let Some((name, presentation)) = current.or_else(|| v.first().cloned()) {
                 if name != "Основной" {
-                    main_prop(&mut out, 13, &string(name));
+                    main_prop(&mut out, 13, &string(&name));
                 }
                 if presentation != "Основной" {
-                    main_prop(&mut out, 18, &string(presentation));
+                    main_prop(&mut out, 18, &string(&presentation));
                 }
             }
         }
     }
     let title = super::query::extended_object_presentation(o);
     main_prop(&mut out, 30, &string(&title));
+    if let Some(u) = user.filter(|u| !u.from_parameter) {
+        main_prop(&mut out, 15, &string(&u.key));
+    }
     let default = [("Основной".to_string(), "Основной".to_string())];
     if let Some(v) = variants
         .as_ref()
@@ -309,7 +319,16 @@ pub(crate) fn opening_elchs(
     {
         main_prop(&mut out, 17, &list(v));
     }
+    match user {
+        Some(u) if u.from_parameter => {
+            main_prop(&mut out, 15, &string(&u.key));
+            main_prop(&mut out, 19, &string(&u.presentation));
+        }
+        Some(u) if !u.presentation.is_empty() => main_prop(&mut out, 19, &string(&u.presentation)),
+        _ => {}
+    }
     let mut again = Vec::new();
+    let mut quick_state = None;
     let settings_form =
         super::elements::form_prop(text, "ReportFormType").as_deref() == Some("Settings");
     if !settings_form
@@ -328,6 +347,7 @@ pub(crate) fn opening_elchs(
         )?
     {
         out.push_str(&items.as_created());
+        quick_state = Some(items.to_state());
         again = items.again;
     }
     main_prop(
@@ -340,7 +360,7 @@ pub(crate) fn opening_elchs(
             "<lf:elemcs type=\"3\" id=\"{id}\"><lf:field>{a}</lf:field></lf:elemcs>"
         ));
     }
-    Ok(out)
+    Ok((out, quick_state))
 }
 
 fn write_setting(cx: &mut Ctx<'_>, parent: i32, s: &dcs_objects::QuickSetting) {
@@ -507,6 +527,499 @@ pub(crate) const LOAD_VARIANT: &str = "controller::loadVariant";
 
 pub(crate) const SAVE_VARIANT: &str = "controller::saveVariantAndCurrentSelectedSettings";
 
+pub(crate) const COMPACT_VIEW_MODE: &str = "controller::compactViewMode";
+
+pub(crate) const CHECK_STANDARD_VARIANT: &str = "controller::checkStandardVariant";
+
+pub(crate) fn check_standard_variant(
+    app: &appobj::Application,
+    o: &super::query::Opened,
+    args: &[Arg],
+) -> Result<bool, QueryError> {
+    if !args.is_empty() {
+        return Err(refuse(format!(
+            "checkStandardVariant with {} parameters",
+            args.len()
+        )));
+    }
+    let presentation = o
+        .form
+        .form
+        .report_state()
+        .as_ref()
+        .map(|r| r.variant_presentation.clone())
+        .ok_or_else(|| refuse("checkStandardVariant of a form not of a report"))?;
+    let cfg = &app.model().config;
+    let uuid = o.form_id.rsplit(':').next().unwrap_or_default();
+    let report = cfg
+        .objects
+        .iter()
+        .find(|ob| ob.kind == MdKind::Report && ob.forms.iter().any(|f| f.id.to_string() == uuid))
+        .or_else(|| super::generated::of_urn(cfg, &o.form_id).map(|g| g.object))
+        .ok_or_else(|| refuse("checkStandardVariant of a form of no report"))?;
+    let Some(variants) = super::report_cd::variants(app, &report.name)? else {
+        return Ok(false);
+    };
+    let key = bsl_prim::fold_name(&presentation);
+    Ok(variants.iter().any(|(_, p)| bsl_prim::fold_name(p) == key))
+}
+
+pub(crate) const CLEAR_CHARTS: &str = "controller::clearChartsSavedAppearance";
+
+pub(crate) struct OpeningUserSettings {
+    pub key: String,
+    pub presentation: String,
+    pub from_parameter: bool,
+}
+
+pub(crate) const SAVE_USER_SETTINGS: &str = "controller::saveSetting";
+
+fn key_text(ex: &mut Execution, v: &Value) -> String {
+    match v {
+        Value::Undefined => String::new(),
+        Value::String(s) => s.to_string_lossy(),
+        other => match appobj::values::refs::as_ref(other) {
+            Some(r) => r.id.to_uuid().to_string(),
+            None => ex
+                .present(other)
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
+        },
+    }
+}
+
+pub(crate) fn user_settings_storage(
+    ex: &mut Execution,
+    report: &str,
+) -> Result<Value, bsl_vm::Exception> {
+    let md = ex.global_property("Метаданные")?;
+    let reports = ex.get_member(&md, "Отчеты")?;
+    let meta = ex.get_member(&reports, report)?;
+    let own = ex.get_member(&meta, "ХранилищеНастроек")?;
+    if matches!(own, Value::Undefined) {
+        return ex.global_property("ХранилищеПользовательскихНастроекОтчетов");
+    }
+    let name = match ex.get_member(&own, "Имя")? {
+        Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let all = ex.global_property("ХранилищаНастроек")?;
+    ex.get_member(&all, &name)
+}
+
+pub(crate) fn save_user_settings(
+    app: &appobj::Application,
+    ex: &mut Execution,
+    o: &super::query::Opened,
+    args: &[Arg],
+) -> Result<bool, QueryError> {
+    let vals: Vec<Value> = args
+        .iter()
+        .map(|a| match a {
+            Arg::Val(v) => v.clone(),
+            Arg::Place(p) => p.temp_value().unwrap_or_default(),
+            _ => Value::Undefined,
+        })
+        .collect();
+    let [object, variant, settings_key, user] = vals.as_slice() else {
+        return Err(refuse(format!(
+            "saveSetting with {} parameters",
+            vals.len()
+        )));
+    };
+    let object = key_text(ex, object);
+    let variant = key_text(ex, variant);
+    let Some(main) = o.main.as_deref() else {
+        return Ok(false);
+    };
+    let Some(data) = o.form.form.attribute(main) else {
+        return Ok(false);
+    };
+    let Ok(composer) = ex.get_member(&data, "КомпоновщикНастроек") else {
+        return Ok(false);
+    };
+    let was = {
+        let mut r = o.form.form.report_state();
+        match r.as_mut() {
+            Some(r) => std::mem::replace(&mut r.user_settings_modified, false),
+            None => false,
+        }
+    };
+    let failed = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let user_settings = ex
+        .get_member(&composer, "ПользовательскиеНастройки")
+        .map_err(failed)?;
+    if let Some(Value::String(name)) = o.form.form.property("ИмяФормы") {
+        let spec = crate::open::FormSpec::of(app, &name.to_string_lossy())
+            .map_err(|e| QueryError::Request(format!("saveSetting: {e}")))?;
+        if let Some(h) = spec.handler("OnSaveUserSettingsAtServer") {
+            o.form
+                .call(ex, h, &mut [Arg::Val(user_settings.clone())])
+                .map_err(|e| QueryError::Raised(super::exc_text(&e)))?;
+        }
+    }
+    let purpose = o.form.form.purpose();
+    let suffix = if purpose.is_empty() {
+        String::new()
+    } else {
+        format!("/{purpose}")
+    };
+    let may_save = appobj::can_save_user_data(app, ex);
+    let system = ex
+        .global_property("ХранилищеСистемныхНастроек")
+        .map_err(failed)?;
+    if may_save {
+        let key = format!("{object}/{variant}{suffix}/КлючТекущихПользовательскихНастроек");
+        ex.call_method(
+            &system,
+            "Сохранить",
+            &mut [
+                Arg::Val(Value::from(key.as_str())),
+                Arg::Val(Value::Undefined),
+                Arg::Val(settings_key.clone()),
+            ],
+            false,
+        )
+        .map_err(failed)?;
+    }
+    let storage = user_settings_storage(ex, report_of(&object)).map_err(failed)?;
+    let composite = format!("{object}/{variant}");
+    ex.call_method(
+        &storage,
+        "Сохранить",
+        &mut [
+            Arg::Val(Value::from(composite.as_str())),
+            Arg::Val(settings_key.clone()),
+            Arg::Val(user_settings),
+            Arg::Val(Value::Undefined),
+            Arg::Val(user.clone()),
+        ],
+        false,
+    )
+    .map_err(|e| QueryError::Raised(super::exc_text(&e)))?;
+    if may_save {
+        let key = format!("{object}/{variant}{suffix}/ТекущиеПользовательскиеНастройки");
+        let session_user = ex.call_global("ИмяПользователя", &mut []).map_err(failed)?;
+        ex.call_method(
+            &system,
+            "Удалить",
+            &mut [
+                Arg::Val(Value::from(key.as_str())),
+                Arg::Val(Value::Undefined),
+                Arg::Val(session_user),
+            ],
+            false,
+        )
+        .map_err(failed)?;
+    }
+    Ok(was)
+}
+
+fn report_of(object: &str) -> &str {
+    object
+        .strip_prefix("Отчет.")
+        .or_else(|| object.strip_prefix("Report."))
+        .map_or(object, |r| r.split('.').next().unwrap_or(r))
+}
+
+fn is_ru_config(cfg: &Configuration) -> bool {
+    let Some(lang) = cfg.props.iter().find_map(|p| {
+        if p.name == "DefaultLanguage"
+            && let md_model::Value::Ref(r) = &p.value
+        {
+            Some(r.name.as_str())
+        } else {
+            None
+        }
+    }) else {
+        return true;
+    };
+    let Some(obj) = cfg.objects.iter().find(|o| {
+        o.kind == MdKind::Language && (o.name == lang || lang.ends_with(&format!(".{}", o.name)))
+    }) else {
+        return true;
+    };
+    obj.prop("LanguageCode")
+        .and_then(|v| match v {
+            md_model::Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .is_none_or(|c| c.eq_ignore_ascii_case("ru") || c.starts_with("ru_"))
+}
+
+fn compat_num(cfg: &Configuration) -> u32 {
+    let m = cfg
+        .props
+        .iter()
+        .find_map(|p| {
+            if p.name == "CompatibilityMode"
+                && let md_model::Value::Text(s) = &p.value
+            {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("Version8_5_1");
+    let digits: Vec<u32> = m
+        .trim_start_matches("Version")
+        .split('_')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    match digits.as_slice() {
+        [a, b, c] => a * 10000 + b * 100 + c,
+        _ => 80501,
+    }
+}
+
+fn view_mode_storage_key(cfg: &Configuration, report: &str) -> String {
+    let ru = is_ru_config(cfg);
+    let prefix = if ru {
+        format!("Отчет.{report}")
+    } else {
+        format!("Report.{report}")
+    };
+    let term = if compat_num(cfg) >= 80318 {
+        if ru {
+            "РежимОтображенияРезультатаТонкогоКлиентаИВебКлиента"
+        } else {
+            "ResultViewModeThinAndWebClient"
+        }
+    } else if ru {
+        "РежимОтображенияРезультата"
+    } else {
+        "ResultViewMode"
+    };
+    format!("{prefix}/{term}")
+}
+
+fn reduction_width_storage_key(cfg: &Configuration, form_storage_key: &str) -> String {
+    let term = if is_ru_config(cfg) {
+        "ШиринаСжатияРезультатаТонкогоКлиента"
+    } else {
+        "ResultReductionWidthThinClient"
+    };
+    format!("{form_storage_key}/{term}")
+}
+
+fn view_mode_xml_name(v: &Value) -> Option<&'static str> {
+    let ev = bsl_stdlib::enums::as_enum_value(v)?;
+    if platform_catalog::catalog().type_info(ev.type_idx()).name_en != "ReportResultViewMode" {
+        return None;
+    }
+    match ev.name_en() {
+        "Auto" => Some("Auto"),
+        "Default" => Some("Default"),
+        "Compact" => Some("Compact"),
+        _ => None,
+    }
+}
+
+pub(crate) fn opening_rrvm(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    form_text: &str,
+    report: &str,
+    has_result: bool,
+    params: &[(String, Value)],
+) -> String {
+    if !has_result {
+        return "Default".to_string();
+    }
+    if let Some((_, v)) = params.iter().find(|(n, _)| {
+        crate::names::same(n, "ResultViewMode")
+            || crate::names::same(n, "РежимОтображенияРезультата")
+    }) && let Some(name) = view_mode_xml_name(v)
+    {
+        return name.to_string();
+    }
+    let key = view_mode_storage_key(cfg, report);
+    if let Ok(storage) = ex.global_property("ХранилищеСистемныхНастроек")
+        && let Ok(loaded) = ex.call_method(
+            &storage,
+            "Загрузить",
+            &mut [
+                Arg::Val(Value::from(key.as_str())),
+                Arg::Val(Value::Undefined),
+            ],
+            true,
+        )
+    {
+        if let Some(name) = view_mode_xml_name(&loaded) {
+            return name.to_string();
+        }
+        if !matches!(loaded, Value::Undefined) {
+            return "Auto".to_string();
+        }
+    }
+    form_prop(form_text, "ReportResultViewMode").unwrap_or_else(|| "Auto".to_string())
+}
+
+pub(crate) fn compact_view_mode(
+    app: &appobj::Application,
+    ex: &mut Execution,
+    o: &super::query::Opened,
+    args: &[Arg],
+    dd: Option<roxmltree::Node<'_, '_>>,
+) -> Result<&'static str, QueryError> {
+    if !args.is_empty() {
+        return Err(refuse(format!(
+            "compactViewMode with {} parameters",
+            args.len()
+        )));
+    }
+    let cfg: &Configuration = &app.model().config;
+    let (id, _, _) =
+        super::elements::locate(cfg, &o.form_id).map_err(|_| refuse("the form is not found"))?;
+    let form_text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    let result_path = form_prop(&form_text, "ReportResult").filter(|s| !s.is_empty());
+    if result_path.is_none() {
+        return Err(QueryError::Raised(
+            "Неверный объект для вывода результата отчета.".to_string(),
+        ));
+    }
+    let m_node = dd.and_then(|d| {
+        d.children()
+            .find(|c| c.is_element() && c.tag_name().name() == "m")
+    });
+    let cur_rrvm = m_node.and_then(|m| m.attribute("rrvm")).unwrap_or("Auto");
+    let width = m_node
+        .and_then(|m| m.attribute("rrw"))
+        .and_then(|w| w.parse::<i64>().ok())
+        .unwrap_or(-1);
+    let cur_effective = if cur_rrvm == "Compact" { 2u8 } else { 1u8 };
+    let new_mode = if cur_effective == 1 { 2u8 } else { 1u8 };
+    let new_name = if new_mode == 2 { "Compact" } else { "Default" };
+
+    let report_name = o
+        .owner
+        .and_then(|oid| {
+            cfg.objects
+                .iter()
+                .find(|obj| obj.kind == MdKind::Report && obj.id == oid)
+                .map(|obj| obj.name.as_str())
+        })
+        .or_else(|| {
+            o.settings_key.as_deref().and_then(|k| {
+                k.strip_prefix("Отчет.")
+                    .or_else(|| k.strip_prefix("Report."))
+                    .and_then(|r| r.split('.').next())
+            })
+        });
+
+    if let Some(report) = report_name {
+        let default_mode = match form_prop(&form_text, "ReportResultViewMode").as_deref() {
+            Some("Default") => 1u8,
+            Some("Compact") => 2u8,
+            _ => 0u8,
+        };
+        let storage = ex
+            .global_property("ХранилищеСистемныхНастроек")
+            .map_err(|e| refuse(format!("the settings storage: {}", super::exc_text(&e))))?;
+        let mode_key = view_mode_storage_key(cfg, report);
+        if new_mode == default_mode {
+            let user = ex
+                .call_global("ИмяПользователя", &mut [])
+                .unwrap_or(Value::Undefined);
+            ex.call_method(
+                &storage,
+                "Удалить",
+                &mut [
+                    Arg::Val(Value::from(mode_key.as_str())),
+                    Arg::Val(Value::Undefined),
+                    Arg::Val(user),
+                ],
+                false,
+            )
+            .map_err(|e| refuse(format!("deleting view mode: {}", super::exc_text(&e))))?;
+        } else {
+            let enum_val = bsl_stdlib::api::system_enum_value("ReportResultViewMode", new_name)
+                .ok_or_else(|| refuse(format!("ReportResultViewMode.{new_name}")))?;
+            ex.call_method(
+                &storage,
+                "Сохранить",
+                &mut [
+                    Arg::Val(Value::from(mode_key.as_str())),
+                    Arg::Val(Value::Undefined),
+                    Arg::Val(enum_val),
+                ],
+                false,
+            )
+            .map_err(|e| refuse(format!("saving view mode: {}", super::exc_text(&e))))?;
+        }
+        if new_mode == 2
+            && width != -1
+            && let Some(form_key) = o.settings_key.as_deref()
+        {
+            let width_key = reduction_width_storage_key(cfg, form_key);
+            ex.call_method(
+                &storage,
+                "Сохранить",
+                &mut [
+                    Arg::Val(Value::from(width_key.as_str())),
+                    Arg::Val(Value::Undefined),
+                    Arg::Val(Value::from(width)),
+                ],
+                false,
+            )
+            .map_err(|e| refuse(format!("saving reduction width: {}", super::exc_text(&e))))?;
+        }
+    }
+    Ok(new_name)
+}
+
+pub(crate) fn clear_charts_saved_appearance(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    o: &super::query::Opened,
+    args: &[Arg],
+) -> Result<(), QueryError> {
+    if !args.is_empty() {
+        return Err(refuse(format!(
+            "clearChartsSavedAppearance with {} parameters",
+            args.len()
+        )));
+    }
+    let Some(main) = o.main.as_deref() else {
+        return Ok(());
+    };
+    let Some(data) = o.form.form.attribute(main) else {
+        return Ok(());
+    };
+    let Ok(composer) = ex.get_member(&data, "КомпоновщикНастроек") else {
+        return Ok(());
+    };
+    let Ok(settings) = ex.get_member(&composer, "Настройки") else {
+        return Ok(());
+    };
+    let keys = dcs_objects::chart_color_keys(&settings, is_ru_config(cfg));
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let storage = ex
+        .global_property("ХранилищеСистемныхНастроек")
+        .map_err(|e| refuse(format!("the settings storage: {}", super::exc_text(&e))))?;
+    for key in keys {
+        let loaded = ex
+            .call_method(
+                &storage,
+                "Загрузить",
+                &mut [
+                    Arg::Val(Value::from(key.as_str())),
+                    Arg::Val(Value::Undefined),
+                ],
+                true,
+            )
+            .map_err(|e| refuse(format!("loading chart appearance: {}", super::exc_text(&e))))?;
+        if !matches!(loaded, Value::Undefined) {
+            return Err(refuse(
+                "clearChartsSavedAppearance with stored chart appearance object",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn variant_description_presentation(
     ex: &mut Execution,
     storage: &Value,
@@ -618,7 +1131,74 @@ pub(crate) fn save_variant_elchs(
         elchs: out,
         title,
         items: None,
+        new_quick: None,
     })
+}
+
+fn delete_created_elchs(out: &mut String, folder: i32, created: &[(i32, i32)]) {
+    let depth_of = |id: i32| -> usize {
+        let mut d = 0;
+        let mut cur = id;
+        while let Some((_, p)) = created.iter().find(|(i, _)| *i == cur) {
+            if *p == folder {
+                break;
+            }
+            d += 1;
+            cur = *p;
+        }
+        d
+    };
+    let top_of = |id: i32| -> i32 {
+        let mut cur = id;
+        while let Some((_, p)) = created.iter().find(|(i, _)| *i == cur) {
+            if *p == folder {
+                return cur;
+            }
+            cur = *p;
+        }
+        cur
+    };
+    for (top, _) in created.iter().filter(|(_, p)| *p == folder) {
+        let mut sub: Vec<(usize, i32)> = created
+            .iter()
+            .filter(|(i, _)| top_of(*i) == *top)
+            .map(|(i, _)| (depth_of(*i), *i))
+            .collect();
+        sub.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, id) in sub {
+            out.push_str(&format!("<lf:elemcs type=\"1\" id=\"{id}\"/>"));
+        }
+    }
+}
+
+fn replace_quick_items_elchs(
+    out: &mut String,
+    old: Option<&crate::form::QuickItemsState>,
+    new: Option<&UserSettingItems>,
+) {
+    if let Some(old) = old {
+        delete_created_elchs(out, old.folder, &old.created);
+    }
+    if let Some(new) = new {
+        let old_cols = old.is_some_and(|o| o.in_columns);
+        if old_cols != new.in_columns {
+            let grouping = if new.in_columns {
+                "AlwaysHorizontal"
+            } else {
+                "Vertical"
+            };
+            out.push_str(&format!(
+                "<lf:elemcs type=\"3\" id=\"{}\"><lf:group><lf:usualData grouping=\"{grouping}\"/></lf:group></lf:elemcs>",
+                new.folder
+            ));
+        }
+        out.push_str(&new.xml);
+        for (id, a) in &new.again {
+            out.push_str(&format!(
+                "<lf:elemcs type=\"3\" id=\"{id}\"><lf:field>{a}</lf:field></lf:elemcs>"
+            ));
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -632,6 +1212,7 @@ pub(crate) fn load_variant_elchs(
     report: &str,
     full: &str,
     last: Option<i32>,
+    prev_quick: Option<&crate::form::QuickItemsState>,
     key: &str,
 ) -> Result<LoadedVariant, QueryError> {
     let o = cfg
@@ -641,17 +1222,182 @@ pub(crate) fn load_variant_elchs(
         .ok_or_else(|| refuse(format!("no report {report}")))?;
     let variants = super::report_cd::variants(app, report)?
         .ok_or_else(|| refuse("a report without variants"))?;
+    let old = match prev_quick {
+        Some(st) => Some(st.clone()),
+        None => user_setting_items(ex, app, cfg, items, text, attr, report, || {
+            last.map(|l| l + 1)
+                .ok_or_else(|| refuse("the items of the form are not given"))
+        })?
+        .map(|u| u.to_state()),
+    };
+    let (settings, presentation, is_first) = variant_settings(ex, &variants, attr.2, full, key)?;
+    let composer = ex
+        .get_member(attr.2, "КомпоновщикНастроек")
+        .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
+    ex.call_method(
+        &composer,
+        "ЗагрузитьНастройки",
+        &mut [bsl_vm::Arg::Val(settings)],
+        false,
+    )
+    .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
+    let mut out = String::new();
+    if !is_first {
+        main_prop(&mut out, 18, &string(&presentation));
+    }
+    let next = old.as_ref().map(|i| i.next).or_else(|| last.map(|l| l + 1));
+    let new = user_setting_items(ex, app, cfg, items, text, attr, report, || {
+        next.ok_or_else(|| refuse("the items of the form are not given"))
+    })?;
+    replace_quick_items_elchs(&mut out, old.as_ref(), new.as_ref());
+    let title = report_title(o, &variants, key, &presentation);
+    let new_quick = new.as_ref().map(UserSettingItems::to_state);
+    Ok(LoadedVariant {
+        elchs: out,
+        title,
+        items: old
+            .as_ref()
+            .zip(new_quick.as_ref())
+            .map(|(o, n)| (o.as_created.clone(), n.as_created.clone())),
+        new_quick,
+    })
+}
+
+pub(crate) fn update_user_settings_elchs(
+    app: &appobj::Application,
+    ex: &mut Execution,
+    o: &super::query::Opened,
+    args: &[Arg],
+) -> Result<Option<UpdatedUserSettings>, QueryError> {
+    if !args.is_empty() {
+        return Err(refuse(format!(
+            "updateUserSettingsFormElements with {} parameters",
+            args.len()
+        )));
+    }
+    if o.form.form.report_state().is_none() {
+        return Ok(None);
+    }
+    let cfg: &Configuration = &app.model().config;
+    let Ok((id, _, _)) = super::elements::locate(cfg, &o.form_id) else {
+        return Ok(None);
+    };
+    let form_text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    if matches!(
+        form_prop(&form_text, "ReportFormType").as_deref(),
+        Some("Settings" | "Variant")
+    ) {
+        return Ok(None);
+    }
+    if let Some((_, handler)) = o
+        .events
+        .iter()
+        .find(|(ev, _)| ev == "OnUpdateUserSettingSetAtServer")
+    {
+        let std_place = bsl_vm::Place::temp(Value::Bool(true));
+        o.form
+            .call(ex, handler, &mut [Arg::Place(std_place.clone())])
+            .map_err(|e| QueryError::Code(super::exc_text(&e)))?;
+        if matches!(std_place.temp_value(), Some(Value::Bool(false))) {
+            return Ok(None);
+        }
+    }
+    if form_prop(&form_text, "CustomSettingsFolder")
+        .filter(|f| !f.is_empty())
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let Some(main) = o.main.clone() else {
+        return Ok(None);
+    };
+    let Some(data) = o.form.form.attribute(&main) else {
+        return Ok(None);
+    };
+    let Some(attr_id) = o
+        .descr
+        .structure("root")
+        .and_then(|r| {
+            r.fields
+                .iter()
+                .find(|f| f.name.as_deref() == Some(main.as_str()))
+                .map(|f| f.id.clone())
+        })
+        .and_then(|s| s.parse::<i32>().ok())
+    else {
+        return Ok(None);
+    };
+    let Some(report) = o
+        .owner
+        .and_then(|oid| {
+            cfg.objects
+                .iter()
+                .find(|obj| obj.kind == MdKind::Report && obj.id == oid)
+                .map(|obj| obj.name.as_str())
+        })
+        .or_else(|| {
+            o.settings_key.as_deref().and_then(|k| {
+                k.strip_prefix("Отчет.")
+                    .or_else(|| k.strip_prefix("Report."))
+                    .and_then(|r| r.split('.').next())
+            })
+        })
+    else {
+        return Ok(None);
+    };
+    let old = o
+        .form
+        .form
+        .report_state()
+        .as_ref()
+        .and_then(|r| r.quick_items.clone());
+    let next = old.as_ref().map(|i| i.next).or_else(|| {
+        o.created_base
+            .or_else(|| super::elements::last_id(cfg, ex, &o.form_id))
+            .map(|l| l + 1)
+    });
+    let new = user_setting_items(
+        ex,
+        app,
+        cfg,
+        &o.spec_items,
+        &form_text,
+        (attr_id, &main, &data),
+        report,
+        || next.ok_or_else(|| refuse("the items of the form are not given")),
+    )?;
+    let mut elchs = String::new();
+    replace_quick_items_elchs(&mut elchs, old.as_ref(), new.as_ref());
+    let new_state = new.as_ref().map(UserSettingItems::to_state);
+    let items = old
+        .as_ref()
+        .zip(new_state.as_ref())
+        .map(|(o, n)| (o.as_created.clone(), n.as_created.clone()));
+    if let Some(r) = o.form.form.report_state().as_mut() {
+        r.quick_items = new_state;
+    }
+    Ok(Some(UpdatedUserSettings { elchs, items }))
+}
+
+pub(crate) struct UpdatedUserSettings {
+    pub elchs: String,
+    pub items: Option<(String, String)>,
+}
+
+pub(crate) fn variant_settings(
+    ex: &mut Execution,
+    variants: &[(String, String)],
+    attr: &Value,
+    full: &str,
+    key: &str,
+) -> Result<(Value, String, bool), QueryError> {
     let folded_key = bsl_prim::fold_name(key);
     let schema_at = variants
         .iter()
         .position(|(n, _)| bsl_prim::fold_name(n) == folded_key);
-    let old = user_setting_items(ex, app, cfg, items, text, attr, report, || {
-        last.map(|l| l + 1)
-            .ok_or_else(|| refuse("the items of the form are not given"))
-    })?;
-    let (settings, presentation, is_first) = if let Some(at) = schema_at {
+    Ok(if let Some(at) = schema_at {
         let presentation = variants.get(at).map(|(_, p)| p.clone()).unwrap_or_default();
-        let report_object = match crate::data::from_form(ex, attr.2) {
+        let report_object = match crate::data::from_form(ex, attr) {
             Ok(Some(r)) => r,
             Ok(None) => return Err(refuse("the main attribute is no object")),
             Err(e) => {
@@ -709,84 +1455,6 @@ pub(crate) fn load_variant_elchs(
         let presentation =
             variant_description_presentation(ex, &storage, full, key)?.unwrap_or_default();
         (settings, presentation, false)
-    };
-    let composer = ex
-        .get_member(attr.2, "КомпоновщикНастроек")
-        .map_err(|e| refuse(format!("the composer: {}", crate::proto::exc_text(&e))))?;
-    ex.call_method(
-        &composer,
-        "ЗагрузитьНастройки",
-        &mut [bsl_vm::Arg::Val(settings)],
-        false,
-    )
-    .map_err(|e| refuse(format!("the variant: {}", crate::proto::exc_text(&e))))?;
-    let mut out = String::new();
-    if !is_first {
-        main_prop(&mut out, 18, &string(&presentation));
-    }
-    let next = old.as_ref().map(|i| i.next);
-    let new = user_setting_items(ex, app, cfg, items, text, attr, report, || {
-        next.ok_or_else(|| refuse("the items of the form are not given"))
-    })?;
-    if let (Some(old), Some(new)) = (&old, &new)
-        && old.in_columns != new.in_columns
-    {
-        return Err(refuse(
-            "the user settings of the variant in columns, the old ones not (or the reverse)",
-        ));
-    }
-    if let Some(old) = &old {
-        let depth_of = |id: i32| -> usize {
-            let mut d = 0;
-            let mut cur = id;
-            while let Some((_, p)) = old.created.iter().find(|(i, _)| *i == cur) {
-                if *p == old.folder {
-                    break;
-                }
-                d += 1;
-                cur = *p;
-            }
-            d
-        };
-        let top_of = |id: i32| -> i32 {
-            let mut cur = id;
-            while let Some((_, p)) = old.created.iter().find(|(i, _)| *i == cur) {
-                if *p == old.folder {
-                    return cur;
-                }
-                cur = *p;
-            }
-            cur
-        };
-        for (top, _) in old.created.iter().filter(|(_, p)| *p == old.folder) {
-            let mut sub: Vec<(usize, i32)> = old
-                .created
-                .iter()
-                .filter(|(i, _)| top_of(*i) == *top)
-                .map(|(i, _)| (depth_of(*i), *i))
-                .collect();
-            sub.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, id) in sub {
-                out.push_str(&format!("<lf:elemcs type=\"1\" id=\"{id}\"/>"));
-            }
-        }
-    }
-    if let Some(new) = &new {
-        out.push_str(&new.xml);
-        for (id, a) in &new.again {
-            out.push_str(&format!(
-                "<lf:elemcs type=\"3\" id=\"{id}\"><lf:field>{a}</lf:field></lf:elemcs>"
-            ));
-        }
-    }
-    let title = report_title(o, &variants, key, &presentation);
-    Ok(LoadedVariant {
-        elchs: out,
-        title,
-        items: old
-            .as_ref()
-            .zip(new.as_ref())
-            .map(|(o, n)| (o.as_created(), n.as_created())),
     })
 }
 
@@ -794,4 +1462,5 @@ pub(crate) struct LoadedVariant {
     pub elchs: String,
     pub title: String,
     pub items: Option<(String, String)>,
+    pub new_quick: Option<crate::form::QuickItemsState>,
 }

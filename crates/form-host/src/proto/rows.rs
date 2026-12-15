@@ -56,6 +56,10 @@ picmnf!(
 );
 picmnf!(pictures_catalog_items, ["v8res://basic/_item.zip"]);
 picmnf!(
+    picture_catalog_item_predefined,
+    ["v8res://basic/_itemDot.zip"]
+);
+picmnf!(
     picture_catalog_item_marked,
     ["v8res://basic/_itemClose.zip"]
 );
@@ -65,6 +69,7 @@ pub(crate) enum PictureKind {
     Folder,
     MarkedItem,
     Item,
+    PredefinedItem,
 }
 picmnf!(pictures_grouped, ["tx:v8res://basic/_folderItems.zip"]);
 picmnf!(pictures_document, ["v8res://basic/_documentCheck.zip"]);
@@ -225,6 +230,7 @@ struct Shape {
     doc_pictures: std::cell::RefCell<Vec<DocPicture>>,
     doc_picture_base: i128,
     accum_pictures: std::cell::RefCell<Vec<bool>>,
+    predefined_picture: bool,
     group_parent: Option<String>,
     unpostable: bool,
     on_get: Option<Rc<OnGet>>,
@@ -675,6 +681,15 @@ fn shape(
             ));
         }
     }
+    if o.kind == MdKind::Catalog
+        && num_prop(o, "CodeLength") == 0
+        && num_prop(o, "DescriptionLength") == 0
+    {
+        return Err(unobserved(format!(
+            "the order of the rows of the list of the catalog {} without a code and a description",
+            o.name
+        )));
+    }
     match o.kind {
         MdKind::Catalog | MdKind::ChartOfCharacteristicTypes if !t.hierarchical => {
             if let Some(f) = is_used("Description") {
@@ -738,6 +753,11 @@ fn shape(
         }
         MdKind::Catalog => {
             let items_hierarchy = text_prop(o, "HierarchyType") == Some("HierarchyOfItems");
+            if !owners.is_empty() {
+                return Err(unobserved(
+                    "the rows of a list of a hierarchical catalog with owners",
+                ));
+            }
             if with_parent {
                 fields.push(service(
                     "Parent",
@@ -1372,6 +1392,7 @@ fn shape(
         doc_pictures: Default::default(),
         doc_picture_base: 0,
         accum_pictures: Default::default(),
+        predefined_picture: false,
         group_parent: None,
         unpostable: o.kind == MdKind::Document
             && matches!(o.prop("Posting"), Some(MdValue::Text(p)) if p == "Deny"),
@@ -2459,14 +2480,22 @@ fn plain_cell(
     })))
 }
 
-fn picture_kind(row: &[(String, Value)]) -> Result<PictureKind, QueryError> {
+fn picture_kind(s: &Shape, row: &[(String, Value)]) -> Result<PictureKind, QueryError> {
     let folder = col(row, "ЭтоГруппа").is_some_and(|v| matches!(v, Value::Bool(true)));
     let marked = col(row, "ПометкаУдаления").is_some_and(|v| matches!(v, Value::Bool(true)));
-    Ok(match (folder, marked) {
-        (true, false) => PictureKind::Folder,
-        (false, true) => PictureKind::MarkedItem,
-        (false, false) => PictureKind::Item,
-        (true, true) => return Err(unobserved("the picture of a folder marked for deletion")),
+    let predefined = s.predefined_picture
+        && col(row, "Предопределенный").is_some_and(|v| matches!(v, Value::Bool(true)));
+    Ok(match (folder, marked, predefined) {
+        (true, false, false) => PictureKind::Folder,
+        (false, true, false) => PictureKind::MarkedItem,
+        (false, false, false) => PictureKind::Item,
+        (false, false, true) => PictureKind::PredefinedItem,
+        (true, true, _) => return Err(unobserved("the picture of a folder marked for deletion")),
+        _ => {
+            return Err(unobserved(
+                "the picture of a predefined folder or a predefined item marked for deletion",
+            ));
+        }
     })
 }
 
@@ -2500,7 +2529,7 @@ fn portion_pictures(s: &Shape, p: &Portion) -> Result<Vec<PictureKind>, QueryErr
         .chain(p.chain.iter().map(|(_, r, _)| r))
         .chain(p.backward.iter())
     {
-        let k = picture_kind(&r.cells)?;
+        let k = picture_kind(s, &r.cells)?;
         if !kinds.contains(&k) {
             kinds.push(k);
         }
@@ -2533,7 +2562,7 @@ fn row_cells(
                 }
                 let n = match s.key_column.as_deref() {
                     _ if s.catalog && s.hierarchical => {
-                        let kind = picture_kind(row)?;
+                        let kind = picture_kind(s, row)?;
                         pictures
                             .iter()
                             .position(|k| *k == kind)
@@ -2779,6 +2808,7 @@ pub(crate) struct ListRef {
     pub(crate) dlp: String,
     pub(crate) quick: std::cell::RefCell<Option<super::dlist::QuickItems>>,
     pub(crate) restricted: bool,
+    pub(crate) user_order: std::cell::RefCell<Vec<(String, bool)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -3114,6 +3144,9 @@ fn write_tail(
                         PictureKind::Item => manifests.get(1).copied(),
                         PictureKind::MarkedItem => {
                             picture_catalog_item_marked().strip_suffix("</manifest></picmnf>")
+                        }
+                        PictureKind::PredefinedItem => {
+                            picture_catalog_item_predefined().strip_suffix("</manifest></picmnf>")
                         }
                     };
                     if let Some(m) = m {
@@ -4048,6 +4081,7 @@ pub(crate) struct ListAsk {
     pub(crate) show_tree: bool,
     pub(crate) refresh: bool,
     pub(crate) search: Option<ListSearch>,
+    pub(crate) ftext: Option<String>,
     pub(crate) checks: Vec<(String, String, String)>,
 }
 
@@ -4267,6 +4301,11 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
         show_tree: b("showTree"),
         refresh: b("refresh"),
         search,
+        ftext: r
+            .children()
+            .find(|c| c.tag_name().name() == "ftext")
+            .map(|c| c.text().unwrap_or("").to_string())
+            .filter(|t| !t.split(ftext_separator).all(str::is_empty)),
         checks: r
             .children()
             .filter(|c| {
@@ -4281,7 +4320,12 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
                     c.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
                         .unwrap_or("")
                         .to_string(),
-                    c.text().unwrap_or("").trim().to_string(),
+                    match (c.first_element_child(), c.last_element_child()) {
+                        (Some(a), Some(b)) => {
+                            c.document().input_text()[a.range().start..b.range().end].to_string()
+                        }
+                        _ => c.text().unwrap_or("").trim().to_string(),
+                    },
                 )
             })
             .collect(),
@@ -4547,6 +4591,118 @@ fn default_user_settings(
         }
     }
     Ok(())
+}
+
+fn apply_user_settings(
+    l: &ListRef,
+    t: &super::dlist::MainTable,
+    parts: &[UserPart],
+    appearance: usize,
+) -> Result<(), QueryError> {
+    let mut order = Vec::new();
+    let rest: Vec<UserPart> = parts
+        .iter()
+        .map(|p| {
+            if p.kind == "Order" {
+                order = p.order.clone();
+                UserPart {
+                    kind: p.kind.clone(),
+                    items: 0,
+                    order: Vec::new(),
+                    used: p.used,
+                }
+            } else {
+                p.clone()
+            }
+        })
+        .collect();
+    default_user_settings(&rest, t.order, appearance)?;
+    if order.is_empty() || order == [(t.order.to_string(), "Asc".to_string())] {
+        l.user_order.borrow_mut().clear();
+        return Ok(());
+    }
+    let mut chosen = Vec::with_capacity(order.len());
+    for (field, kind) in order {
+        let desc = match kind.as_str() {
+            "Asc" => false,
+            "Desc" => true,
+            other => return Err(unobserved(format!("the order type {other} of a list"))),
+        };
+        if field.is_empty() || field.contains('.') || t.missing(&field) {
+            return Err(unobserved(format!(
+                "the order of a list by the field {field}"
+            )));
+        }
+        chosen.push((field, desc));
+    }
+    *l.user_order.borrow_mut() = chosen;
+    Ok(())
+}
+
+fn field_type(
+    cfg: &Configuration,
+    t: &super::dlist::MainTable,
+    field: &str,
+) -> Option<md_model::TypeDescription> {
+    if t.object.kind == MdKind::DocumentJournal {
+        return super::dlist::journal_column_type(cfg, t.object, field);
+    }
+    t.object
+        .children
+        .iter()
+        .find(|c| {
+            c.name == field
+                && matches!(
+                    c.tag,
+                    ChildTag::Attribute | ChildTag::Dimension | ChildTag::Resource
+                )
+        })
+        .and_then(|c| c.type_desc())
+        .cloned()
+}
+
+fn user_order_clause(
+    cfg: &Configuration,
+    t: &super::dlist::MainTable,
+    items: &[(String, bool)],
+) -> String {
+    let dir = |desc: bool| if desc { " УБЫВ" } else { "" };
+    let mut parts = Vec::new();
+    for (field, desc) in items {
+        let d = dir(*desc);
+        let refs: Vec<String> = field_type(cfg, t, field)
+            .map(|td| td.types.iter().map(|x| x.name.to_string()).collect())
+            .unwrap_or_default();
+        let single = |prefix: &str| -> Option<String> {
+            match refs.as_slice() {
+                [one] => one.rsplit_once(prefix).map(|(_, n)| n.to_string()),
+                _ => None,
+            }
+        };
+        if let Some(name) = single("CatalogRef.") {
+            let as_code = cfg
+                .objects
+                .iter()
+                .find(|o| o.kind == MdKind::Catalog && o.name == name)
+                .is_some_and(|o| {
+                    matches!(o.prop("DefaultPresentation"), Some(MdValue::Text(p)) if p == "AsCode")
+                });
+            let by = if as_code {
+                "Код"
+            } else {
+                "Наименование"
+            };
+            parts.push(format!("Т.{field}.{by}{d}"));
+        } else if single("DocumentRef.").is_some() {
+            parts.push(format!("Т.{field}.Дата{d}"));
+            parts.push(format!("Т.{field}{d}"));
+        } else {
+            parts.push(format!("Т.{field}{d}"));
+        }
+    }
+    let last = items.last().is_some_and(|(_, desc)| *desc);
+    parts.push(format!("Т.Ссылка{}", dir(last)));
+    parts.join(", ")
 }
 
 pub(crate) fn unchanged_user_settings(
@@ -5457,6 +5613,78 @@ fn dlist_group_expand(
     Ok(out)
 }
 
+fn from_end_ask(ask: &ListAsk) -> bool {
+    !ask.forward
+        && !ask.backward
+        && ask.after.is_none()
+        && ask.current.is_none()
+        && ask.check_c.is_none()
+        && ask.check_sl.is_none()
+        && ask.search.is_none()
+        && !ask.refresh
+        && !ask.settings_changed
+}
+
+fn scroll_up(ask: &ListAsk) -> bool {
+    ask.after.is_some()
+        && !ask.forward
+        && !ask.backward
+        && ask.check_c.is_none()
+        && ask.check_sl.is_none()
+        && ask.search.is_none()
+}
+
+fn portion_limit(page: usize) -> usize {
+    if (6..=999).contains(&page) {
+        page.div_ceil(5) * 5
+    } else {
+        page
+    }
+}
+
+fn rows_before_answer(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    t: &MainTable,
+    rows: &[Row],
+    found: bool,
+    ask: &ListAsk,
+) -> Result<String, QueryError> {
+    let p = Portion {
+        forward: rows.iter().collect(),
+        backward: Vec::new(),
+        backward_asked: false,
+        fif: rows.len() < ask.page,
+        lil: !found,
+        backward_fif: false,
+        level: "-1",
+        parent: None,
+        chain: Vec::new(),
+    };
+    let mut out = String::from(super::xml::PROLOG);
+    let mut root = String::new();
+    open_response(&mut root, s, p.level, false);
+    out.push_str(&root.replace(" notFound=\"true\"", ""));
+    write_portion(
+        &mut out,
+        ex,
+        cfg,
+        s,
+        t,
+        &p,
+        ask.need_descr || !ask.has_digest,
+    )?;
+    leaf(
+        &mut out,
+        "normalizeKeys",
+        &[],
+        if s.normalize_keys { "true" } else { "false" },
+    );
+    out.push_str("</response>");
+    Ok(out)
+}
+
 fn dlist_rows_before(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -5646,6 +5874,159 @@ pub(crate) fn dlist_answer(
     form: &crate::open::ServerForm,
     items: &[form_model::Item],
 ) -> Result<String, QueryError> {
+    let Some(text) = &ask.ftext else {
+        return dlist_answer_of(app, ex, l, ask, form, items);
+    };
+    if l.manual.is_some() || l.group_field.is_some() {
+        return Err(unobserved(
+            "the search string of a list with a query of its own or grouped",
+        ));
+    }
+    let out = dlist_answer_of(app, ex, l, ask, form, items)?;
+    let cfg: &Configuration = &app.model().config;
+    let t = super::dlist::main_table(cfg, &l.main)?;
+    let mut tail = String::new();
+    let mut fields = ftext_fields(cfg, &t, &l.used);
+    if text.split(ftext_separator).any(|w| ftext_day(w).is_some())
+        && let Some(f) = l.used.iter().find(|f| f.en == Some("Date"))
+    {
+        fields.insert(0, (f.ru.clone(), Some("Date")));
+    }
+    for (ru, en) in fields {
+        leaf(&mut tail, "fTextUsedFields", &[], &ru);
+        if let Some(en) = en {
+            leaf(&mut tail, "fTextUsedFields", &[], en);
+        }
+    }
+    open(&mut tail, "findTokens", &[], false);
+    leaf(&mut tail, "sourceString", &[], text);
+    if let Some((y, m, d)) = ftext_day(text.trim()) {
+        let v = format!("{y:04}-{m:02}-{d:02}T00:00:00");
+        leaf(&mut tail, "parsedValue", &[("xsi:type", "xs:dateTime")], &v);
+    }
+    end(&mut tail, "findTokens");
+    let at = out
+        .rfind("<normalizeKeys>")
+        .ok_or_else(|| unobserved("the search string on an answer without normalizeKeys"))?;
+    Ok(format!("{}{tail}{}", &out[..at], &out[at..]))
+}
+
+fn ftext_separator(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\u{a0}')
+}
+
+fn ftext_fields(
+    cfg: &Configuration,
+    t: &super::dlist::MainTable,
+    used: &[ListField],
+) -> Vec<(String, Option<&'static str>)> {
+    let mut out = Vec::new();
+    let mut own = Vec::new();
+    for f in used {
+        match f.en {
+            Some(en @ ("Number" | "Code" | "Description")) => out.push((f.ru.clone(), Some(en))),
+            Some(_) => {}
+            None => {
+                let searched = field_type(cfg, t, &f.ru).is_some_and(|td| {
+                    td.types.iter().all(|x| {
+                        let n = x.name.to_string();
+                        n.contains("Ref.") || n.ends_with("string")
+                    }) && !td.types.is_empty()
+                });
+                if searched {
+                    let at = t.object.children.iter().position(|c| c.name == f.ru);
+                    own.push((at.unwrap_or(usize::MAX), f.ru.clone()));
+                }
+            }
+        }
+    }
+    own.sort_by_key(|(at, _)| *at);
+    out.extend(own.into_iter().map(|(_, ru)| (ru, None)));
+    out
+}
+
+fn ftext_filter(
+    ex: &mut Execution,
+    all: Vec<Row>,
+    fields: &[(String, Option<&'static str>)],
+    text: &str,
+) -> Result<Vec<Row>, QueryError> {
+    let words: Vec<String> = text
+        .split(ftext_separator)
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if words.len() > 32 || text.chars().count() > 1000 {
+        return Err(unobserved(
+            "a search string of more than 32 words or 1000 characters",
+        ));
+    }
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let days: Vec<Option<(u32, u32, u32)>> = words.iter().map(|w| ftext_day(w)).collect();
+    let mut kept = Vec::new();
+    for r in all {
+        let row_days: Vec<(u32, u32, u32)> = r
+            .cells
+            .iter()
+            .filter(|(n, _)| n == "Дата")
+            .filter_map(|(_, v)| match v {
+                Value::Date(d) if d.ticks() != 0 => {
+                    let p = d.parts();
+                    Some((p.year, p.month, p.day))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut texts = Vec::with_capacity(fields.len());
+        for (name, _) in fields {
+            let Some(v) = col(&r.cells, name) else {
+                continue;
+            };
+            let t = match v {
+                Value::String(s) => s.to_string_lossy(),
+                Value::Undefined | Value::Null => continue,
+                other => ex.present(other).map_err(code)?.to_string_lossy(),
+            };
+            texts.push(t.to_lowercase());
+        }
+        if words.iter().zip(&days).all(|(w, day)| {
+            texts.iter().any(|t| t.contains(w.as_str()))
+                || day.is_some_and(|d| row_days.contains(&d))
+        }) {
+            kept.push(r);
+        }
+    }
+    Ok(kept)
+}
+
+fn ftext_day(word: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<&str> = word.split('.').collect();
+    let [d, m, y] = parts.as_slice() else {
+        return None;
+    };
+    let num = |s: &str| {
+        (!s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+    };
+    let (d, m, y) = (num(d)?, num(m)?, num(y)?);
+    let year = match parts[2].len() {
+        4 => y,
+        2 => 2000 + y,
+        _ => return None,
+    };
+    BslDate::from_parts(year, m, d, 0, 0, 0)?;
+    Some((year, m, d))
+}
+
+fn dlist_answer_of(
+    app: &Application,
+    ex: &mut Execution,
+    l: &ListRef,
+    ask: &ListAsk,
+    form: &crate::open::ServerForm,
+    items: &[form_model::Item],
+) -> Result<String, QueryError> {
     if let Some(m) = &l.manual {
         return dlist_manual(app, ex, m, ask, form, items);
     }
@@ -5655,10 +6036,22 @@ pub(crate) fn dlist_answer(
     let cfg: &Configuration = &app.model().config;
     let t = super::dlist::main_table(cfg, &l.main)?;
     if ask.settings_changed {
-        default_user_settings(&ask.user_settings, t.order, l.appearance.len())?;
+        apply_user_settings(l, &t, &ask.user_settings, l.appearance.len())?;
     }
-    let flat = t.hierarchical && (ask.source == Some(0) || ask.search.is_some());
+    let flat =
+        t.hierarchical && (ask.source == Some(0) || ask.search.is_some() || ask.ftext.is_some());
     let mut s = shape(cfg, &t, &l.used, &l.hidden, l.picture, &l.appearance, flat)?;
+    {
+        let user = l.user_order.borrow();
+        if !user.is_empty() {
+            if s.with_parent {
+                return Err(unobserved(
+                    "the order the user chose of a hierarchical list",
+                ));
+            }
+            s.order = user_order_clause(cfg, &t, &user);
+        }
+    }
     let type_search = match &ask.search {
         Some(search) if search.ty.as_deref() == Some("v8:Type") => {
             Some(doc_type_search(cfg, &s, search)?)
@@ -5690,7 +6083,8 @@ pub(crate) fn dlist_answer(
         && ask.current.is_none()
         && ask.check_c.is_none()
         && ask.check_sl.is_none();
-    let fast_flat = !s.with_parent
+    let fast_flat = ask.ftext.is_none()
+        && !s.with_parent
         && type_search.is_none()
         && t.object.kind != MdKind::FilterCriterion
         && (settings_end_refresh || s.key_column.is_some());
@@ -5748,9 +6142,61 @@ pub(crate) fn dlist_answer(
             && ask.check_c.is_none()
             && ask.check_sl.is_none()
             && ask.search.is_none();
-        if ask.after.is_some() && !scroll {
+        let up = scroll_up(ask);
+        if from_end_ask(ask) {
+            let limit = portion_limit(ask.page);
+            let rt = exec_list_table_with(ex, &s, &t, &l.open_filter, &[], &[], None)?;
+            let from = rt.len.saturating_sub(limit);
+            let rows = rt.read_indices(ex, app, cfg, &s, (from..rt.len).rev())?;
+            return rows_before_answer(ex, cfg, &s, &t, &rows, false, ask);
+        }
+        if ask.after.is_some() && !scroll && !up {
             return Err(unobserved(
                 "dlist with <current> without autoParent other than forward alone",
+            ));
+        }
+        if up {
+            let key = ask.after.as_deref().unwrap_or_default();
+            let limit = portion_limit(ask.page);
+            if let Some(ord_col) = simple_order_col(&s.order)
+                && let Some(ref_ty) = ref_type_ru(&t)
+                && let Some(rev_order) = reverse_unique_order(&s.order)
+                && parse_uuid_ref_id(key).is_some()
+                && let Some((k0, k1)) =
+                    lookup_anchor_key(ex, &s, &t, &l.open_filter, &[], &[], ord_col, &ref_ty, key)?
+                && matches!(
+                    k0,
+                    Value::Date(_) | Value::String(_) | Value::Number(_) | Value::Bool(_)
+                )
+            {
+                let c = [format!(
+                    "(Т.{ord_col} < &А0 ИЛИ (Т.{ord_col} = &А0 И Т.Ссылка < &А1))"
+                )];
+                let p = [("А0".to_string(), k0), ("А1".to_string(), k1)];
+                let rt = exec_list_table_with(
+                    ex,
+                    &s,
+                    &t,
+                    &l.open_filter,
+                    &c,
+                    &p,
+                    Some((limit, Some(rev_order.as_str()))),
+                )?;
+                let rows = rt.read_indices(ex, app, cfg, &s, 0..rt.len.min(limit))?;
+                return rows_before_answer(ex, cfg, &s, &t, &rows, true, ask);
+            }
+            let rt = exec_list_table_with(ex, &s, &t, &l.open_filter, &[], &[], None)?;
+            if rt.key_col.is_some() {
+                let (at, found) = match rt.find_key_in(ex, app, key, None)? {
+                    Some(at) => (at, true),
+                    None => (rt.len, false),
+                };
+                let from = at.saturating_sub(limit);
+                let rows = rt.read_indices(ex, app, cfg, &s, (from..at).rev())?;
+                return rows_before_answer(ex, cfg, &s, &t, &rows, found, ask);
+            }
+            return Err(unobserved(
+                "dlist backward from a row of a list read without its key",
             ));
         }
         let empty = |c: &Option<(String, String)>| c.as_ref().is_some_and(|(_, v)| v == EMPTY_UUID);
@@ -6153,6 +6599,10 @@ pub(crate) fn dlist_answer(
         }
     }
     let mut all = read_all(ex, app, cfg, &s, &t, &l.open_filter)?;
+    if let Some(text) = &ask.ftext {
+        let fields = ftext_fields(cfg, &t, &l.used);
+        all = ftext_filter(ex, all, &fields, text)?;
+    }
     if settings_end_refresh {
         let size = ask
             .page
@@ -6220,17 +6670,37 @@ pub(crate) fn dlist_answer(
     if scroll_back {
         return dlist_rows_before(ex, cfg, &s, &t, &all, ask);
     }
+    if ask.after.is_some() && s.key_column.is_none() && (scroll || scroll_up(ask)) {
+        return dlist_register_scrolled(ex, cfg, &s, &t, &all, ask);
+    }
+    if from_end_ask(ask) && !s.with_parent {
+        let from = all.len().saturating_sub(portion_limit(ask.page));
+        let rows: Vec<Row> = all[from..].iter().rev().cloned().collect();
+        return rows_before_answer(ex, cfg, &s, &t, &rows, false, ask);
+    }
+    if scroll_up(ask) && !s.with_parent {
+        let key = ask.after.as_deref().unwrap_or_default();
+        let (at, found) = match all.iter().position(|r| r.key.as_deref() == Some(key)) {
+            Some(at) => (at, true),
+            None => (all.len(), false),
+        };
+        let from = at.saturating_sub(portion_limit(ask.page));
+        let rows: Vec<Row> = all[from..at].iter().rev().cloned().collect();
+        return rows_before_answer(ex, cfg, &s, &t, &rows, found, ask);
+    }
     if ask.after.is_some() && !scroll {
         return Err(unobserved(
             "dlist with <current> without autoParent other than forward alone",
         ));
     }
     let empty = |c: &Option<(String, String)>| c.as_ref().is_some_and(|(_, v)| v == EMPTY_UUID);
-    let no_position = (ask.check_c.is_some() || ask.check_sl.is_some())
+    let ft = ask.ftext.is_some();
+    let no_position = ((ask.check_c.is_some() || ask.check_sl.is_some())
         && (ask.check_c.is_none() || empty(&ask.check_c))
         && (ask.check_sl.is_none() || empty(&ask.check_sl))
         && ask.current.is_none()
-        && ask.search.is_none();
+        && ask.search.is_none())
+        || (ft && ask.check_c.is_none() && ask.current.is_none() && ask.check_sl.is_some());
     let pos_key = ask
         .check_c
         .as_ref()
@@ -6268,7 +6738,7 @@ pub(crate) fn dlist_answer(
         Some(k) => match level.iter().position(|r| r.key.as_deref() == Some(k)) {
             Some(idx) if scroll => (idx + 1, true),
             Some(idx) => (idx, true),
-            None if ask.search.is_some() => (0, false),
+            None if ask.search.is_some() || ft => (0, false),
             None if ask.period.is_some() => (level.len().saturating_sub(size), false),
             None => {
                 return Err(unobserved(
@@ -6278,7 +6748,7 @@ pub(crate) fn dlist_answer(
         },
         None => (0, false),
     };
-    let from_last = ask.period.is_some() && pos_key.is_some() && !pos_found;
+    let from_last = ask.period.is_some() && pos_key.is_some() && !pos_found && !ft;
     let forward: Vec<&Row> = if from_last && ask.forward {
         level.iter().rev().take(size).copied().collect()
     } else if ask.forward && at < level.len() {
@@ -6289,15 +6759,18 @@ pub(crate) fn dlist_answer(
     let back_from = at.saturating_sub(size);
     let lil = ask.forward && at + forward.len() >= level.len();
     let fill_back = ask.forward && !ask.backward && ask.autopos && lil && at > 0 && !scroll;
-    let backward: Vec<&Row> = if ask.backward || fill_back {
+    let backward: Vec<&Row> = if (ask.backward || fill_back) && !(ft && by_current) {
         level[back_from..at].to_vec()
     } else {
         Vec::new()
     };
     let doc_current = by_current && s.from.starts_with("Документ.");
-    let doc_refresh = ask.refresh && !by_current && s.from.starts_with("Документ.");
-    let period_miss = ask.period.is_some() && pos_key.is_some() && !pos_found;
-    let search_miss = (ask.search.is_some() && !pos_found) || period_miss;
+    let doc_refresh =
+        ask.refresh && !by_current && (s.from.starts_with("Документ.") || (ft && pos_found));
+    let period_miss = ask.period.is_some() && pos_key.is_some() && !pos_found && !ft;
+    let search_miss = (ask.search.is_some() && !pos_found)
+        || (ft && !pos_found && pos_key.is_some())
+        || period_miss;
     let empty_back_fif =
         !search_miss && ask.backward && at == 0 && (pos_found || doc_current || doc_refresh);
     let in_group = pos_found
@@ -6344,7 +6817,8 @@ pub(crate) fn dlist_answer(
             || (doc_refresh && !search_miss && at == 0),
         forward,
         backward,
-        backward_asked: !search_miss && (ask.backward || fill_back || (doc_refresh && at == 0)),
+        backward_asked: !search_miss
+            && ((ask.backward && !(ft && by_current)) || fill_back || (doc_refresh && at == 0)),
         level: resp_level,
         parent: parent.clone(),
         chain,
@@ -6372,6 +6846,9 @@ pub(crate) fn dlist_answer(
     if !search_miss {
         if doc_refresh {
             for (tag, ty, val) in &ask.checks {
+                if ft && !level.iter().any(|r| r.key.as_deref() == Some(val.as_str())) {
+                    continue;
+                }
                 leaf(&mut out, tag, &[("xsi:type", ty)], val);
             }
         } else {
@@ -6382,6 +6859,117 @@ pub(crate) fn dlist_answer(
             }
         }
     }
+    leaf(
+        &mut out,
+        "normalizeKeys",
+        &[],
+        if s.normalize_keys { "true" } else { "false" },
+    );
+    out.push_str("</response>");
+    Ok(out)
+}
+
+fn register_record_position(
+    ex: &mut Execution,
+    all: &[Row],
+    key_xml: &str,
+) -> Result<Option<usize>, QueryError> {
+    let doc_text = format!(
+        "<k xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{key_xml}</k>"
+    );
+    let doc = roxmltree::Document::parse(&doc_text)
+        .map_err(|e| QueryError::Request(format!("dlist: the record key: {e}")))?;
+    let fields: Vec<(String, String)> = doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element())
+        .map(|c| {
+            let name = match c.tag_name().name() {
+                "Period" => "Период",
+                "Recorder" => "Регистратор",
+                "LineNumber" => "НомерСтроки",
+                other => other,
+            };
+            (name.to_string(), c.text().unwrap_or("").trim().to_string())
+        })
+        .collect();
+    if fields.is_empty() {
+        return Err(unobserved(
+            "dlist positioned on a record key without fields",
+        ));
+    }
+    'rows: for (i, r) in all.iter().enumerate() {
+        for (name, text) in &fields {
+            let Some(v) = col(&r.cells, name) else {
+                return Err(unobserved(format!(
+                    "dlist positioned on a record key field {name} the list does not read"
+                )));
+            };
+            if xml_text(ex, v)? != *text {
+                continue 'rows;
+            }
+        }
+        return Ok(Some(i));
+    }
+    Ok(None)
+}
+
+fn dlist_register_scrolled(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    t: &MainTable,
+    all: &[Row],
+    ask: &ListAsk,
+) -> Result<String, QueryError> {
+    if !matches!(
+        t.object.kind,
+        MdKind::InformationRegister | MdKind::AccumulationRegister
+    ) {
+        return Err(unobserved(
+            "dlist scrolled from a row of a list without its key",
+        ));
+    }
+    let key = ask.after.as_deref().unwrap_or_default();
+    let at = register_record_position(ex, all, key)?;
+    if !ask.forward {
+        let (at, found) = match at {
+            Some(at) => (at, true),
+            None => (all.len(), false),
+        };
+        let from = at.saturating_sub(portion_limit(ask.page));
+        let rows: Vec<Row> = all[from..at].iter().rev().cloned().collect();
+        return rows_before_answer(ex, cfg, s, t, &rows, found, ask);
+    }
+    let from = at.map_or(0, |i| i + 1);
+    let forward: Vec<&Row> = all
+        .iter()
+        .skip(from)
+        .take(portion_limit(ask.page))
+        .collect();
+    let p = Portion {
+        lil: forward.len() < ask.page,
+        fif: at.is_none(),
+        backward_fif: false,
+        forward,
+        backward: Vec::new(),
+        backward_asked: false,
+        level: "-1",
+        parent: None,
+        chain: Vec::new(),
+    };
+    let mut out = String::from(super::xml::PROLOG);
+    open_response(&mut out, s, p.level, true);
+    write_portion(
+        &mut out,
+        ex,
+        cfg,
+        s,
+        t,
+        &p,
+        ask.need_descr || !ask.has_digest,
+    )?;
     leaf(
         &mut out,
         "normalizeKeys",
@@ -6408,6 +6996,46 @@ fn dlist_register_positioned(
         || ask.after.is_some()
     {
         return Err(unobserved("dlist positioned on a record of a register"));
+    }
+    if ask.ftext.is_some() {
+        let forward: Vec<&Row> = all.iter().take(portion_limit(ask.page)).collect();
+        let p = Portion {
+            lil: forward.len() < ask.page,
+            fif: true,
+            backward_fif: true,
+            forward,
+            backward: Vec::new(),
+            backward_asked: true,
+            level: "-1",
+            parent: None,
+            chain: Vec::new(),
+        };
+        let mut out = String::from(super::xml::PROLOG);
+        open_response(&mut out, s, p.level, true);
+        write_portion(
+            &mut out,
+            ex,
+            cfg,
+            s,
+            t,
+            &p,
+            ask.need_descr || !ask.has_digest,
+        )?;
+        for (tag, ty, val) in &ask.checks {
+            if register_record_position(ex, all, val)?.is_some() {
+                open(&mut out, tag, &[("xsi:type", ty)], false);
+                out.push_str(val);
+                out.push_str(&format!("</{tag}>"));
+            }
+        }
+        leaf(
+            &mut out,
+            "normalizeKeys",
+            &[],
+            if s.normalize_keys { "true" } else { "false" },
+        );
+        out.push_str("</response>");
+        return Ok(out);
     }
     let period = ask.period.is_some();
     let from = if period {
@@ -6767,6 +7395,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             doc_pictures: Default::default(),
             doc_picture_base: 0,
             accum_pictures: Default::default(),
+            predefined_picture: false,
             group_parent: None,
             unpostable: false,
             on_get: None,
@@ -6932,6 +7561,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             doc_pictures: Default::default(),
             doc_picture_base: 0,
             accum_pictures: Default::default(),
+            predefined_picture: false,
             group_parent: None,
             unpostable: false,
             on_get: None,
@@ -7060,6 +7690,19 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             cell: cell_of_type(cfg, td)?,
         });
     }
+    if !l.aliased
+        && let Some(k) = l.always.iter().position(|f| f == "Predefined")
+    {
+        fields.push(RowField {
+            id: always_id(k),
+            en: "Predefined".to_string(),
+            ru: "Предопределенный".to_string(),
+            pattern: simple(CODE_BOOL),
+            service: false,
+            column: Some("Предопределенный".to_string()),
+            cell: Cell::Bool,
+        });
+    }
     if l.picture {
         fields.push(service(
             "StandardRowPicture",
@@ -7117,6 +7760,7 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         doc_pictures: Default::default(),
         doc_picture_base: 0,
         accum_pictures: Default::default(),
+        predefined_picture: !l.aliased && l.service_selected.contains(&"Предопределенный"),
         group_parent: None,
         unpostable: false,
         on_get: None,
@@ -7302,6 +7946,7 @@ fn write_dsfd_manual_grouped(
         doc_pictures: Default::default(),
         doc_picture_base: 0,
         accum_pictures: Default::default(),
+        predefined_picture: false,
         group_parent: None,
         unpostable: false,
         on_get: None,

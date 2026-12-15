@@ -55,6 +55,11 @@ fn is_enum(v: &Value, type_name: &str, value: &str) -> bool {
         .is_some_and(|w| w.type_idx() == got.type_idx() && w.index() == got.index())
 }
 
+fn empty_search_string() -> HostError {
+    let text = |lang| crate::errors::render(crate::errors::keys::EMPTY_SEARCH_STRING, &[], lang);
+    HostError::text(&text(Lang::Ru), &text(Lang::En))
+}
+
 fn beyond_limits() -> HostError {
     let text =
         |lang| crate::errors::render(crate::errors::keys::SEARCH_LIST_BEYOND_LIMITS, &[], lang);
@@ -261,30 +266,14 @@ struct List {
     found: RefCell<Option<Found>>,
 }
 
-fn plain_words(s: &str) -> bool {
-    const OPERATORS: [&str; 8] = ["И", "ИЛИ", "НЕ", "РЯДОМ", "AND", "OR", "NOT", "NEAR"];
-    let mut any = false;
-    for w in s.split(' ').filter(|w| !w.is_empty()) {
-        let stem = w.strip_suffix('*').unwrap_or(w);
-        if stem.is_empty() || !stem.chars().all(char::is_alphanumeric) || OPERATORS.contains(&stem)
-        {
-            return false;
-        }
-        any = true;
-    }
-    any
-}
-
 impl List {
     fn first_part(&self) -> CallResult<Value> {
         let p = self.props.borrow();
         let Value::String(s) = &p.search else {
             return Err(refusal(LIST, "ПерваяЧасть: строка поиска не строкой").into());
         };
-        if !plain_words(&s.to_string_lossy()) {
-            return Err(
-                refusal(LIST, "ПерваяЧасть: строка поиска с операторами или пустая").into(),
-            );
+        if s.is_empty() {
+            return Err(empty_search_string().into());
         }
         if !matches!(p.portion, Value::Number(ref n) if n.is_integer() && !n.is_negative()) {
             return Err(refusal(

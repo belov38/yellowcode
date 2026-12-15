@@ -10,6 +10,9 @@ pub struct Customization {
     pub usver: String,
     pub hidden: Vec<String>,
     pub order: Vec<(String, Vec<String>)>,
+    pub shown: Vec<String>,
+    pub skipped: Vec<String>,
+    pub source: Option<String>,
 }
 
 pub fn version(form_id: &str, n: u64) -> String {
@@ -107,9 +110,15 @@ pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, S
         _ => return Err("the stored settings: another type".into()),
     }
     let body = top[2].as_list().ok_or("the stored settings: no body")?;
-    let form = body.get(1).and_then(|f| f.at(1)).and_then(|u| u.text());
-    let own = form_id.rsplit(':').next();
-    if !matches!((form, own), (Some(f), Some(o)) if f.eq_ignore_ascii_case(o)) {
+    let id = body.get(1);
+    let kind = id.and_then(|f| f.at(0)).and_then(|k| k.as_atom());
+    let uuid = id.and_then(|f| f.at(1)).and_then(|u| u.text());
+    let mut own = form_id.rsplit(':');
+    let (own_uuid, own_kind) = (own.next(), own.next());
+    let same = matches!((uuid, own_uuid), (Some(f), Some(o)) if f.eq_ignore_ascii_case(o))
+        && kind.is_some()
+        && kind == own_kind;
+    if !same {
         return Err("the stored settings of another form".into());
     }
     let n = body
@@ -132,37 +141,56 @@ pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, S
         ) else {
             return Err("the stored settings: a record of an item".into());
         };
-        match rec.first() {
-            Some(props) if props.is_list() => {
-                if props.at(0).and_then(|m| m.as_atom()) != Some("0") {
-                    return Err(format!(
-                        "the stored settings: the properties of {name} changed"
-                    ));
-                }
-                let order = rec
-                    .get(1)
-                    .and_then(|o| o.as_list())
-                    .ok_or_else(|| format!("the stored settings: the order of {name}"))?;
-                c.order.push((name.to_string(), stored_order(name, order)?));
-            }
-            Some(mask) => match (
-                mask.as_atom(),
-                rec.get(1).and_then(|a| a.as_atom()),
-                rec.get(2).and_then(|v| v.as_atom()),
-            ) {
-                (Some("1"), Some("0"), Some("0")) => c.hidden.push(name.to_string()),
-                (Some("1"), Some("0"), Some("1")) => {
-                    return Err(format!("the stored settings: {name} shown"));
-                }
-                (Some("1"), Some(_), _) => {
-                    return Err(format!("the stored settings: {name} added by the user"));
-                }
-                _ => return Err(format!("the stored settings: the changes of {name}")),
-            },
-            None => return Err(format!("the stored settings: a record of {name}")),
+        if let Err(why) = stored_record(&mut c, name, rec) {
+            c.skipped.push(why);
         }
     }
+    if !c.skipped.is_empty() {
+        c.source = Some(text.to_string());
+    }
     Ok(c)
+}
+
+pub(crate) fn applied(name: &str, rec: &[brace::Node]) -> bool {
+    stored_record(&mut Customization::default(), name, rec).is_ok()
+}
+
+fn stored_record(c: &mut Customization, name: &str, rec: &[brace::Node]) -> Result<(), String> {
+    match rec.first() {
+        Some(props) if props.is_list() => {
+            if props.at(0).and_then(|m| m.as_atom()) != Some("0") {
+                return Err(format!("the properties of {name} changed"));
+            }
+            let order = rec
+                .get(1)
+                .and_then(|o| o.as_list())
+                .ok_or_else(|| format!("the order of {name}"))?;
+            let order = stored_order(name, order)?;
+            c.order.push((name.to_string(), order));
+            Ok(())
+        }
+        Some(mask) => {
+            let mask = mask
+                .as_atom()
+                .and_then(|m| m.parse::<u64>().ok())
+                .ok_or_else(|| format!("the changes of {name}"))?;
+            if rec.get(1).and_then(|a| a.as_atom()) != Some("0") {
+                return Err(format!("{name} added by the user"));
+            }
+            if mask & 1 != 0 {
+                match rec.get(2).and_then(|v| v.as_atom()) {
+                    Some("0") => c.hidden.push(name.to_string()),
+                    Some("1") => c.shown.push(name.to_string()),
+                    _ => return Err(format!("the visibility of {name}")),
+                }
+            }
+            if mask & !1 != 0 {
+                return Err(format!("the changes {mask} of {name}"));
+            }
+            Ok(())
+        }
+        None => Err(format!("a record of {name}")),
+    }
 }
 
 fn stored_order(name: &str, order: &[brace::Node]) -> Result<Vec<String>, String> {
@@ -219,7 +247,22 @@ fn mark_hidden(text: &str, c: &Customization) -> Result<String, String> {
         let Some(name) = n.attribute("name") else {
             continue;
         };
-        if !c.hidden.iter().any(|h| h == name) || n.tag_name().namespace() != Some(NS_LF) {
+        if c.shown.iter().any(|h| h == name)
+            && n.tag_name().namespace() == Some(NS_LF)
+            && n.attribute("userVisible") == Some("false")
+        {
+            let start = n.range().start;
+            let head = &text[start..start + text[start..].find('>').ok_or("an unclosed tag")?];
+            if let Some(at) = head.find(" userVisible=\"false\"") {
+                let at = start + at;
+                edits.push((at..at + " userVisible=\"false\"".len(), String::new()));
+            }
+            continue;
+        }
+        if !c.hidden.iter().any(|h| h == name)
+            || n.tag_name().namespace() != Some(NS_LF)
+            || n.attribute("userVisible") == Some("false")
+        {
             continue;
         }
         let start = n.range().start;
@@ -310,13 +353,26 @@ pub fn delta(
     new: &Customization,
     layout: &str,
 ) -> Result<(String, String), String> {
-    let was_hidden = |n: &str| prev.is_some_and(|p| p.hidden.iter().any(|h| h == n));
+    let doc = Document::parse(elements.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("the items of the form: {e}"))?;
+    let was_hidden = |name: &str| {
+        prev.is_some_and(|p| p.hidden.iter().any(|h| h == name))
+            || doc.descendants().any(|n| {
+                n.is_element()
+                    && n.attribute("name") == Some(name)
+                    && n.attribute("userVisible") == Some("false")
+            })
+    };
     let mut out = String::new();
     let mut post = String::new();
+    let in_form = |name: &str| {
+        doc.descendants()
+            .any(|n| n.is_element() && n.attribute("name") == Some(name))
+    };
     for n in prev
         .into_iter()
         .flat_map(|p| p.hidden.iter())
-        .filter(|h| !new.hidden.contains(h))
+        .filter(|h| !new.hidden.contains(h) && in_form(h))
     {
         let (pre, p) = created(layout, n)?;
         out.push_str(&pre);
@@ -327,8 +383,6 @@ pub fn delta(
         escape(h, &mut out);
         out.push_str("\" remove=\"true\"/>");
     }
-    let doc = Document::parse(elements.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("the items of the form: {e}"))?;
     for (parent, order) in &new.order {
         let Some(p) = doc
             .descendants()

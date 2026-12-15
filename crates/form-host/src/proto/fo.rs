@@ -113,6 +113,15 @@ pub(crate) fn hidden(
     if options.is_empty() {
         return out;
     }
+    if let Some(g) = super::generated::of_urn(cfg, form_id) {
+        if g.kind == super::generated::GenKind::List {
+            let names = of_object(cfg, g.object.kind, &g.object.name);
+            if all_off(ex, &names, params) {
+                out.insert("Список".to_string());
+            }
+        }
+        return out;
+    }
     let Some((id, owner)) = form_owner(cfg, form_id) else {
         return out;
     };

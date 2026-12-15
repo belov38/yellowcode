@@ -71,6 +71,14 @@ pub enum Slot {
     Field(usize),
     Table(usize),
     Other,
+    Records(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormRecords {
+    pub field: FormField,
+    pub sets: Vec<usize>,
+    pub(crate) structure: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,6 +87,7 @@ pub struct FormData {
     pub fields: Vec<FormField>,
     pub tables: Vec<FormTable>,
     pub layout: Vec<Slot>,
+    pub records: Vec<FormRecords>,
     pub(crate) structure: String,
 }
 
@@ -174,7 +183,22 @@ fn form_data(r: &Reader, main_id: Option<&str>) -> Result<FormData, AnswerError>
             }
             Some(s) => {
                 let Some(item) = collections.get(&s) else {
-                    data.layout.push(Slot::Other);
+                    match record_sets(r, &s, &structures, &collections)? {
+                        Some(sets) => {
+                            let mut idx = Vec::new();
+                            for t in sets {
+                                idx.push(data.tables.len());
+                                data.tables.push(t);
+                            }
+                            data.layout.push(Slot::Records(data.records.len()));
+                            data.records.push(FormRecords {
+                                field: field(r, *f)?,
+                                sets: idx,
+                                structure: s.clone(),
+                            });
+                        }
+                        None => data.layout.push(Slot::Other),
+                    }
                     continue;
                 };
                 let items = structures
@@ -196,6 +220,44 @@ fn form_data(r: &Reader, main_id: Option<&str>) -> Result<FormData, AnswerError>
         }
     }
     Ok(data)
+}
+
+fn record_sets(
+    r: &Reader,
+    name: &str,
+    structures: &HashMap<String, Structure>,
+    collections: &HashMap<String, String>,
+) -> Result<Option<Vec<FormTable>>, AnswerError> {
+    let Some(s) = structures.get(name) else {
+        return Ok(None);
+    };
+    if s.fields.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for f in &s.fields {
+        let Some(set) = object_of(*f) else {
+            return Ok(None);
+        };
+        let (Some(item), true) = (collections.get(&set), structures.contains_key(&set)) else {
+            return Ok(None);
+        };
+        let items = structures
+            .get(item)
+            .ok_or_else(|| r.missing(&format!("structure {item}")))?;
+        let columns = items
+            .fields
+            .iter()
+            .filter(|c| object_of(**c).is_none())
+            .map(|c| field(r, *c))
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push(FormTable {
+            field: field(r, *f)?,
+            columns,
+            item: item.clone(),
+        });
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn apply_opened_changes(data: &mut FormData, answer: &[u8]) -> Result<(), AnswerError> {

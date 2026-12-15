@@ -561,6 +561,7 @@ actionPurpose=\"Finish\"><lf:handlers><lf:handler handlerName=\"CopyUrlToClipboa
     out.push_str("</response>");
     let opened = Opened {
         settings_key: None,
+        rights: Default::default(),
         opening_ce: None,
         fid,
         form_id: URL_FORM_ID.into(),

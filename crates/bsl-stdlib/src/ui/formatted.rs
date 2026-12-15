@@ -524,8 +524,8 @@ fn highlight(text: &str, needles: &[String]) -> Result<Option<String>, &'static 
                 && digit
                 && w.chars().all(|x| x.is_ascii_digit())
                 && !zeros(w).is_empty()
-                && (lower.starts_with('0') && zeros(&lower).starts_with(&zeros(w))
-                    || w.starts_with('0') && zeros(&lower) == zeros(w))
+                && lower.starts_with('0')
+                && zeros(&lower).starts_with(&zeros(w))
             {
                 return Err("digits found past leading zeros");
             }

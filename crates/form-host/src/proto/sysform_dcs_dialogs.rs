@@ -80,7 +80,7 @@ pub(crate) const COND_APPEARANCE_ITEM: PlatformForm = PlatformForm {
     uuid: COND_APPEARANCE_UUID,
     name: "kDCSSConditionalAppearanceItemSysFormName",
     form_xml: COND_APPEARANCE_XML,
-    last_id: 446,
+    last_id: 182,
     collections_first: false,
     row_actions: false,
 };
@@ -90,9 +90,9 @@ pub(crate) const COND_APPEARANCE_ITEM_85: PlatformForm = PlatformForm {
     uuid: COND_APPEARANCE_85_UUID,
     name: "kDCSSConditionalAppearanceItem85SysFormName",
     form_xml: COND_APPEARANCE_85_XML,
-    last_id: 446,
+    last_id: 202,
     collections_first: false,
-    row_actions: true,
+    row_actions: false,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -599,6 +599,7 @@ fn make_opened(
     };
     Ok(Opened {
         form_id: form_id.to_string(),
+        rights: Default::default(),
         fid: fid.to_string(),
         form,
         descr,
@@ -862,22 +863,30 @@ pub(crate) fn dcs_dialog_titles(form_id: &str) -> Vec<(String, String)> {
             ("AppearanceПараметр", "Параметр"),
             ("AppearanceКартинкаЗначения", "Картинка значения"),
             ("AppearanceЗначение", "Значение"),
+            ("AppearanceДата", "Дата"),
+            ("AppearanceДатаНачала", "Дата начала"),
+            ("AppearanceДатаОкончания", "Дата окончания"),
             ("FilterAvailableFieldsКартинкаПоля", "Картинка поля"),
-            ("FilterAvailableFieldsЗаголовок", "Заголовок"),
+            ("FilterAvailableFieldsЗаголовок", "Доступные поля"),
             ("FilterИспользование", "Использование"),
             ("FilterКартинкаЛевогоЗначения", "Картинка левого значения"),
-            ("FilterЛевоеЗначение", "Левое значение"),
+            ("FilterЛевоеЗначение", "Поле"),
             ("FilterВидСравнения", "Вид сравнения"),
             ("FilterКартинкаПравогоЗначения", "Картинка правого значения"),
-            ("FilterПравоеЗначение", "Правое значение"),
+            ("FilterПравоеЗначение", "Значение"),
+            ("FilterДата", "Дата"),
+            ("FilterТипГруппы", "Тип группы"),
+            ("FilterПрименение", "Применение"),
+            ("FilterРежимОтображения", "Режим отображения"),
+            ("FilterПредставление", "Представление"),
             (
                 "AppearanceFieldsAvailableFieldsКартинкаПоля",
                 "Картинка поля",
             ),
-            ("AppearanceFieldsAvailableFieldsЗаголовок", "Заголовок"),
+            ("AppearanceFieldsAvailableFieldsЗаголовок", "Доступные поля"),
             ("FieldsИспользование", "Использование"),
             ("FieldsКартинкаПоля", "Картинка поля"),
-            ("FieldsПоле", "Поле"),
+            ("FieldsПоле", "Оформляемые поля"),
         ]
     } else {
         &[]
@@ -924,6 +933,1034 @@ pub(crate) fn dcs_dialog_table_add_props(form_id: &str, table_name: &str) -> Opt
         };
     }
     None
+}
+
+struct AutofillTable {
+    name: &'static str,
+    id: i32,
+    ids: &'static [&'static str],
+    path: &'static str,
+    kind: TableKind,
+    change_row_set: bool,
+    change_row_order: bool,
+    excluded: &'static [&'static str],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableKind {
+    Appearance,
+    AvailableFields,
+    Filter,
+    AppearanceFields,
+}
+
+const EXCLUDED_LIST_VIEWS: &[&str] = &[
+    "01833a5a-6553-4c49-b445-095018107bb5",
+    "05468165-f954-45a5-84f2-6641c51f9f23",
+];
+const EXCLUDED_WITH_PROPERTIES: &[&str] = &[
+    "01833a5a-6553-4c49-b445-095018107bb5",
+    "05468165-f954-45a5-84f2-6641c51f9f23",
+    "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc",
+    CMD_USER_SETTING_PROPERTIES,
+];
+
+const T_APPEARANCE: AutofillTable = AutofillTable {
+    name: "Appearance",
+    id: 10,
+    ids: &["1", "2"],
+    path: "DATA.APPEARANCE",
+    kind: TableKind::Appearance,
+    change_row_set: false,
+    change_row_order: false,
+    excluded: EXCLUDED_WITH_PROPERTIES,
+};
+const T_FILTER_AVAILABLE: AutofillTable = AutofillTable {
+    name: "FilterAvailableFields",
+    id: 17,
+    ids: &["1", "1", "0"],
+    path: "DATA.FILTER.FILTERAVAILABLEFIELDS",
+    kind: TableKind::AvailableFields,
+    change_row_set: true,
+    change_row_order: true,
+    excluded: EXCLUDED_LIST_VIEWS,
+};
+const T_FILTER: AutofillTable = AutofillTable {
+    name: "Filter",
+    id: 9,
+    ids: &["1", "1"],
+    path: "DATA.FILTER",
+    kind: TableKind::Filter,
+    change_row_set: true,
+    change_row_order: true,
+    excluded: EXCLUDED_WITH_PROPERTIES,
+};
+const T_FIELDS_AVAILABLE: AutofillTable = AutofillTable {
+    name: "AppearanceFieldsAvailableFields",
+    id: 24,
+    ids: &["1", "0", "0"],
+    path: "DATA.FIELDS.APPEARANCEFIELDSAVAILABLEFIELDS",
+    kind: TableKind::AvailableFields,
+    change_row_set: true,
+    change_row_order: true,
+    excluded: EXCLUDED_LIST_VIEWS,
+};
+const T_FIELDS: AutofillTable = AutofillTable {
+    name: "Fields",
+    id: 8,
+    ids: &["1", "0"],
+    path: "DATA.FIELDS",
+    kind: TableKind::AppearanceFields,
+    change_row_set: true,
+    change_row_order: true,
+    excluded: &[],
+};
+
+fn autofill_of(form: brace::Guid) -> &'static [AutofillTable] {
+    let id = form.to_string();
+    if id.eq_ignore_ascii_case(COND_APPEARANCE_UUID) {
+        &[
+            T_APPEARANCE,
+            T_FILTER_AVAILABLE,
+            T_FILTER,
+            T_FIELDS_AVAILABLE,
+            T_FIELDS,
+        ]
+    } else if id.eq_ignore_ascii_case(COND_APPEARANCE_85_UUID) {
+        &[T_APPEARANCE, T_FILTER, T_FIELDS]
+    } else {
+        &[]
+    }
+}
+
+pub(crate) fn is_autofill_form(form: brace::Guid) -> bool {
+    !autofill_of(form).is_empty()
+}
+
+const CMD_ADD: &str = "b0016a68-ec64-4e6d-b905-c71fd62efc4c";
+const CMD_COPY: &str = "0ae4bea5-23be-42a7-b69e-97b11b29c453";
+const CMD_CHANGE: &str = "b41f5bbc-ba5d-4888-8cd1-db246a371418";
+const CMD_DELETE: &str = "8d772f97-c0ef-47c0-9cb0-efea28c61341";
+const CMD_MOVE_UP: &str = "37740564-9e86-44a0-bea9-3f485a5a3f91";
+const CMD_MOVE_DOWN: &str = "fa51b106-eae6-44c7-8054-76cbb3100603";
+const CMD_CHECK_ALL: &str = "18248aa8-e621-4e19-a611-54fb8923644c";
+const CMD_UNCHECK_ALL: &str = "5048cc44-702b-44e3-8445-9af75c02724d";
+const CMD_TURN_USE_ON: &str = "eeec121e-c48c-42fa-8590-4c02d875ddb6";
+const CMD_TURN_USE_OFF: &str = "d45eb10a-73c2-4cb4-9502-1892842aa22a";
+const CMD_FIELD_AS_VALUE: &str = "d7e55d2e-bfea-4d80-b4ad-a1bb31ec2147";
+const CMD_USER_SETTING_PROPERTIES: &str = "1f1e900a-8488-4159-81be-9704eb96906d";
+const CMD_CHOOSE: &str = "d77e5787-b130-4355-8f8f-01ecec82f843";
+const CMD_CHOOSE_ALL: &str = "15664824-eedc-4a92-9f6b-c89a2dead157";
+const CMD_ADD_FILTER: &str = "fca750bc-4fb6-40e2-ae0f-e818939a32e7";
+const CMD_ADD_FILTER_GROUP: &str = "a5fdef31-bbf0-4a9d-98aa-fd5fd8f1344a";
+const CMD_ADD_MULTIPLE: &str = "6db04d66-8367-4b9d-a368-16742c09f654";
+const CMD_GROUP_FILTER: &str = "4a817da0-5797-4e16-906f-02fb869e1873";
+const CMD_UNGROUP: &str = "82b88a24-2856-484a-afd9-55a15bdf9785";
+const CMD_SET_PRESENTATION: &str = "7d4db5ed-0981-4020-b3b8-886b7165ba05";
+const CMD_DETAILS: &str = "e6900951-1a42-4397-bf00-cabb2cd7ad6d";
+
+const IN_SUBMENU: Option<&str> = Some("InAdditionalSubmenu");
+const IN_BAR: Option<&str> = Some("InCommandBar");
+const IN_BAR_AND_SUBMENU: Option<&str> = Some("InCommandBarAndInAdditionalSubmenu");
+const TEXT: Option<&str> = Some("Text");
+const PICTURE: Option<&str> = Some("Picture");
+
+enum Cmd {
+    B(
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    ),
+    Dropped(&'static str, &'static str),
+    G(&'static str, Option<&'static str>, bool, Vec<Cmd>),
+}
+
+fn b(name: &'static str, cmd: &'static str) -> Cmd {
+    Cmd::B(name, cmd, None, None)
+}
+
+fn bl(name: &'static str, cmd: &'static str, location: Option<&'static str>) -> Cmd {
+    Cmd::B(name, cmd, location, None)
+}
+
+fn b85(
+    name: &'static str,
+    cmd: &'static str,
+    location: Option<&'static str>,
+    repres: Option<&'static str>,
+) -> Cmd {
+    Cmd::B(name, cmd, location, repres)
+}
+
+fn g(name: &'static str, title: &'static str, items: Vec<Cmd>) -> Cmd {
+    Cmd::G(name, Some(title), false, items)
+}
+
+fn other(items: Vec<Cmd>) -> Cmd {
+    let mut items = items;
+    items.push(Cmd::Dropped(
+        "СвойстваЭлементаПользовательскойНастройки",
+        CMD_USER_SETTING_PROPERTIES,
+    ));
+    g("Прочее", "Прочее", items)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Bar,
+    Menu,
+    Search,
+}
+
+fn taxi_commands(t: &AutofillTable, part: Part) -> Vec<Cmd> {
+    let crs = t.change_row_set;
+    let cro = t.change_row_order;
+    let mut v = Vec::new();
+    match (t.kind, part) {
+        (TableKind::Appearance, Part::Menu | Part::Search) => {
+            v.push(other(vec![b(
+                "ИспользоватьВКачествеЗначенияПоле",
+                CMD_FIELD_AS_VALUE,
+            )]));
+        }
+        (TableKind::Appearance, Part::Bar) => {
+            v.push(bl("Изменить", CMD_CHANGE, IN_SUBMENU));
+            v.push(other(vec![b(
+                "ИспользоватьВКачествеЗначенияПоле",
+                CMD_FIELD_AS_VALUE,
+            )]));
+            v.push(bl("УстановитьФлажки", CMD_CHECK_ALL, IN_SUBMENU));
+            v.push(bl("СнятьФлажки", CMD_UNCHECK_ALL, IN_SUBMENU));
+        }
+        (TableKind::AvailableFields, Part::Menu | Part::Search) => {
+            v.push(b("Выбрать", CMD_CHOOSE));
+        }
+        (TableKind::AvailableFields, Part::Bar) => {
+            v.push(b("Выбрать", CMD_CHOOSE));
+            v.push(b("ВыбратьВсе", CMD_CHOOSE_ALL));
+        }
+        (TableKind::Filter, Part::Menu | Part::Search) => {
+            if crs {
+                v.push(b("ДобавитьЭлементОтбора", CMD_ADD_FILTER));
+                v.push(g(
+                    "Группировка",
+                    "Группировка",
+                    vec![
+                        b("СгруппироватьЭлементыОтбора", CMD_GROUP_FILTER),
+                        b("Разгруппировать", CMD_UNGROUP),
+                    ],
+                ));
+                v.push(b("Удалить", CMD_DELETE));
+            }
+            v.push(other(vec![
+                b("ИспользоватьВКачествеЗначенияПоле", CMD_FIELD_AS_VALUE),
+                b("УстановитьПредставление", CMD_SET_PRESENTATION),
+            ]));
+        }
+        (TableKind::Filter, Part::Bar) => {
+            if crs {
+                v.push(g(
+                    "Добавить",
+                    "Добавить",
+                    vec![
+                        b("ДобавитьЭлементОтбора", CMD_ADD_FILTER),
+                        b("ДобавитьГруппуЭлементовОтбора", CMD_ADD_FILTER_GROUP),
+                    ],
+                ));
+                v.push(g(
+                    "Группировка",
+                    "Группировка",
+                    vec![
+                        b("СгруппироватьЭлементыОтбора", CMD_GROUP_FILTER),
+                        b("Разгруппировать", CMD_UNGROUP),
+                    ],
+                ));
+                v.push(bl("Скопировать", CMD_COPY, IN_SUBMENU));
+            }
+            v.push(bl("Изменить", CMD_CHANGE, IN_SUBMENU));
+            if crs {
+                v.push(bl("Удалить", CMD_DELETE, IN_BAR_AND_SUBMENU));
+            }
+            if cro {
+                v.push(move_group());
+            }
+            v.push(other(vec![
+                b("ИспользоватьВКачествеЗначенияПоле", CMD_FIELD_AS_VALUE),
+                b("Подробно", CMD_DETAILS),
+                b("УстановитьПредставление", CMD_SET_PRESENTATION),
+            ]));
+            v.push(bl("УстановитьФлажки", CMD_CHECK_ALL, IN_SUBMENU));
+            v.push(bl("СнятьФлажки", CMD_UNCHECK_ALL, IN_SUBMENU));
+        }
+        (TableKind::AppearanceFields, Part::Menu | Part::Search) => {
+            if crs {
+                v.push(b("Добавить", CMD_ADD));
+                v.push(b("Удалить", CMD_DELETE));
+            }
+        }
+        (TableKind::AppearanceFields, Part::Bar) => {
+            if crs {
+                v.push(b("Добавить", CMD_ADD));
+                v.push(bl("Скопировать", CMD_COPY, IN_SUBMENU));
+            }
+            v.push(bl("Изменить", CMD_CHANGE, IN_SUBMENU));
+            if crs {
+                v.push(bl("Удалить", CMD_DELETE, IN_BAR_AND_SUBMENU));
+            }
+            if cro {
+                v.push(move_group());
+            }
+            v.push(bl("УстановитьФлажки", CMD_CHECK_ALL, IN_SUBMENU));
+            v.push(bl("СнятьФлажки", CMD_UNCHECK_ALL, IN_SUBMENU));
+        }
+    }
+    v
+}
+
+fn move_group() -> Cmd {
+    Cmd::G(
+        "Переместить",
+        Some("Переместить"),
+        true,
+        vec![
+            b("ПереместитьВверх", CMD_MOVE_UP),
+            b("ПереместитьВниз", CMD_MOVE_DOWN),
+        ],
+    )
+}
+
+fn row_group(title: Option<&'static str>, items: Vec<Cmd>) -> Cmd {
+    Cmd::G("ГруппаКомандСтрока", title, false, items)
+}
+
+const EDITING: Option<&str> = Some("Редактирование");
+
+fn row_commands_85(t: &AutofillTable, selected: bool) -> Vec<Cmd> {
+    let dropped = || {
+        Cmd::Dropped(
+            "СвойстваЭлементаПользовательскойНастройки",
+            CMD_USER_SETTING_PROPERTIES,
+        )
+    };
+    match (t.kind, selected) {
+        (TableKind::Appearance, true) => vec![b85("Удалить", CMD_DELETE, IN_BAR, TEXT)],
+        (TableKind::Appearance, false) => vec![
+            b85("Удалить", CMD_DELETE, IN_SUBMENU, TEXT),
+            b85(
+                "ИспользоватьВКачествеЗначенияПоле",
+                CMD_FIELD_AS_VALUE,
+                IN_SUBMENU,
+                TEXT,
+            ),
+            dropped(),
+        ],
+        (TableKind::Filter, true) => vec![
+            b85(
+                "СгруппироватьЭлементыОтбора",
+                CMD_GROUP_FILTER,
+                IN_BAR,
+                TEXT,
+            ),
+            b85("Удалить", CMD_DELETE, IN_BAR, TEXT),
+            b85("Скопировать", CMD_COPY, IN_SUBMENU, TEXT),
+        ],
+        (TableKind::Filter, false) => vec![
+            b85("ПереместитьВверх", CMD_MOVE_UP, IN_BAR, PICTURE),
+            b85("ПереместитьВниз", CMD_MOVE_DOWN, IN_BAR, PICTURE),
+            b85("Скопировать", CMD_COPY, IN_SUBMENU, TEXT),
+            b85("Удалить", CMD_DELETE, IN_SUBMENU, TEXT),
+            b85(
+                "УстановитьПредставление",
+                CMD_SET_PRESENTATION,
+                IN_SUBMENU,
+                TEXT,
+            ),
+            b85("Разгруппировать", CMD_UNGROUP, IN_SUBMENU, TEXT),
+            dropped(),
+            b85(
+                "ИспользоватьВКачествеЗначенияПоле",
+                CMD_FIELD_AS_VALUE,
+                IN_SUBMENU,
+                TEXT,
+            ),
+        ],
+        (TableKind::AppearanceFields, true) => vec![b85("Удалить", CMD_DELETE, IN_BAR, TEXT)],
+        (TableKind::AppearanceFields, false) => vec![
+            b85("ПереместитьВверх", CMD_MOVE_UP, IN_BAR, PICTURE),
+            b85("ПереместитьВниз", CMD_MOVE_DOWN, IN_BAR, PICTURE),
+            b85("Скопировать", CMD_COPY, IN_SUBMENU, TEXT),
+            b85("Удалить", CMD_DELETE, IN_SUBMENU, TEXT),
+        ],
+        (TableKind::AvailableFields, _) => vec![b85("Выбрать", CMD_CHOOSE, IN_BAR, TEXT)],
+    }
+}
+
+fn commands_85(t: &AutofillTable, part: Part) -> Vec<Cmd> {
+    if t.kind == TableKind::AvailableFields {
+        return taxi_commands(t, part);
+    }
+    match part {
+        Part::Search => Vec::new(),
+        Part::Menu => {
+            let items = match t.kind {
+                TableKind::Appearance => {
+                    let mut v = Vec::new();
+                    if t.change_row_set {
+                        v.push(b85("Удалить", CMD_DELETE, IN_SUBMENU, TEXT));
+                    }
+                    v.push(b85(
+                        "ИспользоватьВКачествеЗначенияПоле",
+                        CMD_FIELD_AS_VALUE,
+                        IN_SUBMENU,
+                        TEXT,
+                    ));
+                    v.push(Cmd::Dropped(
+                        "СвойстваЭлементаПользовательскойНастройки",
+                        CMD_USER_SETTING_PROPERTIES,
+                    ));
+                    v
+                }
+                TableKind::Filter => vec![
+                    b85("ПереместитьВверх", CMD_MOVE_UP, IN_BAR, PICTURE),
+                    b85("ПереместитьВниз", CMD_MOVE_DOWN, IN_BAR, PICTURE),
+                    b85("Скопировать", CMD_COPY, IN_SUBMENU, TEXT),
+                    b85("Удалить", CMD_DELETE, IN_SUBMENU, TEXT),
+                    b85(
+                        "УстановитьПредставление",
+                        CMD_SET_PRESENTATION,
+                        IN_SUBMENU,
+                        TEXT,
+                    ),
+                    b85("Разгруппировать", CMD_UNGROUP, IN_SUBMENU, TEXT),
+                    Cmd::Dropped(
+                        "СвойстваЭлементаПользовательскойНастройки",
+                        CMD_USER_SETTING_PROPERTIES,
+                    ),
+                    b85(
+                        "ИспользоватьВКачествеЗначенияПоле",
+                        CMD_FIELD_AS_VALUE,
+                        IN_SUBMENU,
+                        TEXT,
+                    ),
+                ],
+                _ => vec![
+                    b85("ПереместитьВверх", CMD_MOVE_UP, IN_BAR, PICTURE),
+                    b85("ПереместитьВниз", CMD_MOVE_DOWN, IN_BAR, PICTURE),
+                    b85("Скопировать", CMD_COPY, IN_SUBMENU, TEXT),
+                    b85("Удалить", CMD_DELETE, IN_SUBMENU, TEXT),
+                ],
+            };
+            vec![row_group(None, items)]
+        }
+        Part::Bar => {
+            let table = match t.kind {
+                TableKind::Appearance => vec![
+                    b85("ВключитьИспользование", CMD_TURN_USE_ON, IN_BAR, TEXT),
+                    b85("ВыключитьИспользование", CMD_TURN_USE_OFF, IN_BAR, TEXT),
+                ],
+                TableKind::Filter => vec![
+                    g(
+                        "Добавить",
+                        "Добавить",
+                        vec![
+                            b85("ДобавитьЭлементОтбора", CMD_ADD_FILTER, IN_BAR, TEXT),
+                            b85(
+                                "ДобавитьГруппуЭлементовОтбора",
+                                CMD_ADD_FILTER_GROUP,
+                                IN_BAR,
+                                TEXT,
+                            ),
+                            b85("ДобавитьНесколько", CMD_ADD_MULTIPLE, IN_BAR, TEXT),
+                        ],
+                    ),
+                    b85("ВключитьИспользование", CMD_TURN_USE_ON, IN_SUBMENU, TEXT),
+                    b85("ВыключитьИспользование", CMD_TURN_USE_OFF, IN_SUBMENU, TEXT),
+                    b85("Подробно", CMD_DETAILS, IN_SUBMENU, TEXT),
+                ],
+                _ => vec![
+                    b85("Добавить", CMD_ADD, IN_BAR, TEXT),
+                    b85("ВключитьИспользование", CMD_TURN_USE_ON, IN_SUBMENU, TEXT),
+                    b85("ВыключитьИспользование", CMD_TURN_USE_OFF, IN_SUBMENU, TEXT),
+                ],
+            };
+            vec![
+                Cmd::G("ГруппаКомандТаблица", None, false, table),
+                row_group(EDITING, row_commands_85(t, true)),
+                row_group(EDITING, row_commands_85(t, false)),
+            ]
+        }
+    }
+}
+
+fn unique(taken: &mut std::collections::BTreeSet<String>, name: String) -> String {
+    let mut out = name.clone();
+    let mut n = 0;
+    while taken.contains(&out) {
+        n += 1;
+        out = format!("{name}{n}");
+    }
+    taken.insert(out.clone());
+    out
+}
+
+fn auto_items(
+    t: &AutofillTable,
+    prefix: &str,
+    cmds: Vec<Cmd>,
+    taken: &mut std::collections::BTreeSet<String>,
+) -> Vec<super::autoitems::AutoItem> {
+    use super::autoitems::AutoItem;
+    cmds.into_iter()
+        .map(|c| match c {
+            Cmd::B(name, cmd, location, repres) => {
+                let mut a = AutoItem::button(unique(taken, format!("{prefix}{name}")), "");
+                a.command = Some(format!("{}:{cmd}", t.id));
+                a.location = location;
+                a.repres = repres;
+                a
+            }
+            Cmd::Dropped(name, cmd) => {
+                let mut a = AutoItem::button(unique(taken, format!("{prefix}{name}")), "");
+                a.command = Some(format!("{}:{cmd}", t.id));
+                a.hidden = true;
+                a
+            }
+            Cmd::G(name, title, compact, items) => {
+                let name = unique(taken, format!("{prefix}{name}"));
+                let children = auto_items(t, prefix, items, taken);
+                let mut a = AutoItem::group(name, "ButtonGroup", title.unwrap_or(""), children);
+                a.untitled = title.is_none();
+                a.compact = compact;
+                a
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn autofill_tables(
+    form: brace::Guid,
+    v85: bool,
+) -> Vec<(String, super::autoitems::TableItems)> {
+    let mut taken = std::collections::BTreeSet::new();
+    autofill_of(form)
+        .iter()
+        .map(|t| {
+            let of = |part| {
+                if v85 {
+                    commands_85(t, part)
+                } else {
+                    taxi_commands(t, part)
+                }
+            };
+            let menu_prefix = format!("{}КонтекстноеМеню", t.name);
+            let context_menu = auto_items(t, &menu_prefix, of(Part::Menu), &mut taken);
+            let bar = auto_items(t, t.name, of(Part::Bar), &mut taken);
+            let search_control = auto_items(t, t.name, of(Part::Search), &mut taken);
+            let mut excluded = t.excluded.to_vec();
+            excluded.sort_unstable();
+            (
+                t.name.to_string(),
+                super::autoitems::TableItems {
+                    context_menu,
+                    bar,
+                    search_control,
+                    excluded,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum ColType {
+    Boolean,
+    Text,
+    Picture,
+    DateTime,
+    Any,
+    Set(&'static str),
+    Core(&'static str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    Default,
+    Directly,
+    OnInput,
+}
+
+struct Col {
+    name: &'static str,
+    parent: Option<usize>,
+    kind: ColKind,
+}
+
+enum ColKind {
+    Group(&'static str, Option<&'static str>),
+    Field(FieldCol),
+}
+
+#[derive(Clone, Copy)]
+struct FieldCol {
+    kind: &'static str,
+    data: (&'static str, &'static str),
+    ty: ColType,
+    edit: Edit,
+    use_check: Option<bool>,
+    no_header: bool,
+    width: Option<(u32, Option<bool>, Option<u32>)>,
+    folders_and_items: bool,
+    empty_multiple: bool,
+}
+
+const fn field(kind: &'static str, data: (&'static str, &'static str), ty: ColType) -> FieldCol {
+    FieldCol {
+        kind,
+        data,
+        ty,
+        edit: Edit::Default,
+        use_check: None,
+        no_header: false,
+        width: None,
+        folders_and_items: false,
+        empty_multiple: false,
+    }
+}
+
+const fn on_input(f: FieldCol) -> FieldCol {
+    FieldCol {
+        edit: Edit::OnInput,
+        ..f
+    }
+}
+
+const fn sized(f: FieldCol, w: u32, stretch: bool) -> FieldCol {
+    FieldCol {
+        width: Some((w, Some(stretch), None)),
+        ..f
+    }
+}
+
+const fn picture_col(data: (&'static str, &'static str)) -> FieldCol {
+    FieldCol {
+        no_header: true,
+        ..field("PictureField", data, ColType::Picture)
+    }
+}
+
+const fn use_col(titled_85: bool) -> FieldCol {
+    FieldCol {
+        edit: Edit::Directly,
+        use_check: Some(titled_85),
+        ..field("CheckBoxField", ("10000", "USE"), ColType::Boolean)
+    }
+}
+
+fn col(name: &'static str, parent: Option<usize>, f: FieldCol) -> Col {
+    Col {
+        name,
+        parent,
+        kind: ColKind::Field(f),
+    }
+}
+
+fn group_col(
+    name: &'static str,
+    parent: Option<usize>,
+    title: &'static str,
+    grouping: Option<&'static str>,
+) -> Col {
+    Col {
+        name,
+        parent,
+        kind: ColKind::Group(title, grouping),
+    }
+}
+
+fn columns_of(kind: TableKind) -> Vec<Col> {
+    const DATE: ColType = ColType::DateTime;
+    match kind {
+        TableKind::Appearance => vec![
+            col("Использование", None, use_col(false)),
+            group_col(
+                "ГруппаКолонокПараметрИЗначениеПериода",
+                None,
+                "Параметр и период",
+                None,
+            ),
+            group_col(
+                "ГруппаКолонокПараметр",
+                Some(1),
+                "Параметр",
+                Some("Horizontal"),
+            ),
+            group_col(
+                "ГруппаКолонокЗначениеПериода",
+                Some(1),
+                "Период",
+                Some("Horizontal"),
+            ),
+            col(
+                "Параметр",
+                Some(2),
+                FieldCol {
+                    width: Some((30, Some(false), Some(25))),
+                    ..field("InputField", ("10001", "PARAMETER"), ColType::Text)
+                },
+            ),
+            group_col(
+                "ГруппаКолонокЗначениеПараметра",
+                Some(2),
+                "Значение",
+                Some("InCell"),
+            ),
+            col(
+                "КартинкаЗначения",
+                Some(5),
+                picture_col(("10002", "VALUEPICTURE")),
+            ),
+            col(
+                "Значение",
+                Some(5),
+                FieldCol {
+                    folders_and_items: true,
+                    ..on_input(sized(
+                        field("InputField", ("10003", "VALUE"), ColType::Any),
+                        15,
+                        true,
+                    ))
+                },
+            ),
+            col(
+                "Дата",
+                Some(2),
+                on_input(field("InputField", ("10004", "DATE"), DATE)),
+            ),
+            col(
+                "ДатаНачала",
+                Some(3),
+                on_input(field("InputField", ("10005", "STARTDATE"), DATE)),
+            ),
+            col(
+                "ДатаОкончания",
+                Some(3),
+                on_input(field("InputField", ("10006", "ENDDATE"), DATE)),
+            ),
+        ],
+        TableKind::AvailableFields => vec![
+            group_col(
+                "ГруппаКолонокДоступноеПоле",
+                None,
+                "Доступное поле",
+                Some("InCell"),
+            ),
+            col(
+                "КартинкаПоля",
+                Some(0),
+                FieldCol {
+                    no_header: true,
+                    ..sized(
+                        field("InputField", ("10000", "FIELDPICTURE"), ColType::Picture),
+                        58,
+                        true,
+                    )
+                },
+            ),
+            col(
+                "Заголовок",
+                Some(0),
+                field("InputField", ("10001", "TITLE"), ColType::Text),
+            ),
+        ],
+        TableKind::Filter => vec![
+            col("Использование", None, use_col(true)),
+            group_col("ГруппаКолонокОтбор", None, "Отбор", None),
+            group_col("ГруппаКолонокПрименение", None, "Применение", None),
+            col(
+                "Представление",
+                None,
+                on_input(field(
+                    "InputField",
+                    ("10010", "PRESENTATION"),
+                    ColType::Text,
+                )),
+            ),
+            group_col(
+                "ГруппаКолонокОсновныеЭлементыОтбора",
+                Some(1),
+                "Основные элементы отбора",
+                Some("Horizontal"),
+            ),
+            col(
+                "ТипГруппы",
+                Some(1),
+                on_input(field(
+                    "InputField",
+                    ("10007", "GROUPTYPE"),
+                    ColType::Set("DataCompositionFilterItemsGroupType"),
+                )),
+            ),
+            group_col(
+                "ГруппаКолонокЛевоеЗначение",
+                Some(4),
+                "Левое значение",
+                Some("InCell"),
+            ),
+            col(
+                "КартинкаЛевогоЗначения",
+                Some(6),
+                picture_col(("10001", "LEFTVALUEPICTURE")),
+            ),
+            col(
+                "ЛевоеЗначение",
+                Some(6),
+                on_input(sized(
+                    field("InputField", ("10002", "LEFTVALUE"), ColType::Core("Field")),
+                    10,
+                    true,
+                )),
+            ),
+            col(
+                "ВидСравнения",
+                Some(4),
+                on_input(sized(
+                    field(
+                        "InputField",
+                        ("10003", "COMPARISONTYPE"),
+                        ColType::Set("DataCompositionComparisonType"),
+                    ),
+                    5,
+                    true,
+                )),
+            ),
+            group_col(
+                "ГруппаКолонокПравоеЗначение",
+                Some(4),
+                "Правое значение",
+                Some("InCell"),
+            ),
+            col(
+                "КартинкаПравогоЗначения",
+                Some(10),
+                picture_col(("10004", "RIGHTVALUEPICTURE")),
+            ),
+            col(
+                "ПравоеЗначение",
+                Some(10),
+                FieldCol {
+                    folders_and_items: true,
+                    empty_multiple: true,
+                    ..on_input(sized(
+                        field("InputField", ("10005", "RIGHTVALUE"), ColType::Any),
+                        10,
+                        true,
+                    ))
+                },
+            ),
+            col(
+                "Дата",
+                Some(4),
+                on_input(sized(
+                    field("InputField", ("10006", "DATE"), DATE),
+                    10,
+                    true,
+                )),
+            ),
+            col(
+                "Применение",
+                Some(2),
+                on_input(sized(
+                    field(
+                        "InputField",
+                        ("10008", "APPLICATION"),
+                        ColType::Set("DataCompositionFilterApplicationType"),
+                    ),
+                    5,
+                    true,
+                )),
+            ),
+            col(
+                "РежимОтображения",
+                Some(2),
+                on_input(sized(
+                    field(
+                        "InputField",
+                        ("10009", "VIEWMODE"),
+                        ColType::Set("DataCompositionSettingsItemViewMode"),
+                    ),
+                    5,
+                    true,
+                )),
+            ),
+        ],
+        TableKind::AppearanceFields => vec![
+            col("Использование", None, use_col(true)),
+            group_col("ГруппаКолонокПоле", None, "Поле", Some("InCell")),
+            col(
+                "КартинкаПоля",
+                Some(1),
+                picture_col(("10001", "FIELDPICTURE")),
+            ),
+            col(
+                "Поле",
+                Some(1),
+                on_input(field(
+                    "InputField",
+                    ("10002", "FIELD"),
+                    ColType::Core("Field"),
+                )),
+            ),
+        ],
+    }
+}
+
+fn write_col_type(out: &mut String, ty: ColType, depth: usize) {
+    let n = depth + 2;
+    match ty {
+        ColType::Any => {}
+        ColType::Boolean => out.push_str("<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp>"),
+        ColType::Text => out.push_str(
+            "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length>\
+<v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
+        ),
+        ColType::Picture => out.push_str(&format!(
+            "<lf:tdp><v8:Type xmlns:d{n}p1=\"http://v8.1c.ru/8.1/data/ui\">d{n}p1:Picture</v8:Type></lf:tdp>"
+        )),
+        ColType::DateTime => out.push_str(
+            "<lf:tdp><v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime\
+</v8:DateFractions></v8:DateQualifiers></lf:tdp>",
+        ),
+        ColType::Set(t) => out.push_str(&format!(
+            "<lf:tdp><v8:Type xmlns:dcsset=\"{NS_DCS_SETTINGS}\">dcsset:{t}</v8:Type></lf:tdp>"
+        )),
+        ColType::Core(t) => out.push_str(&format!(
+            "<lf:tdp><v8:Type xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\">dcscor:{t}</v8:Type></lf:tdp>"
+        )),
+    }
+}
+
+fn write_col(
+    out: &mut String,
+    t: &AutofillTable,
+    cols: &[Col],
+    ids: &[i32],
+    i: usize,
+    depth: usize,
+    v85: bool,
+) {
+    let c = &cols[i];
+    let id = ids[i];
+    let mut name = String::from(t.name);
+    name.push_str(c.name);
+    match &c.kind {
+        ColKind::Group(title, grouping) => {
+            out.push_str(&format!("<lf:group id=\"{id}\" name=\""));
+            escape(&name, out);
+            out.push_str("\" org=\"AutoGenerated\" kind=\"ColumnGroup\"><lf:title>");
+            escape(title, out);
+            out.push_str("</lf:title>");
+            ext_tooltip(out, id + 1, &name);
+            if let Some(gr) = grouping {
+                out.push_str(&format!("<lf:columnsData grouping=\"{gr}\"/>"));
+            }
+            for j in (0..cols.len()).filter(|j| cols[*j].parent == Some(i)) {
+                write_col(out, t, cols, ids, j, depth + 1, v85);
+            }
+            out.push_str("</lf:group>");
+        }
+        ColKind::Field(f) => {
+            out.push_str(&format!("<lf:field id=\"{id}\" name=\""));
+            escape(&name, out);
+            out.push_str(&format!("\" org=\"AutoGenerated\" kind=\"{}\"", f.kind));
+            let titled = v85 && f.use_check == Some(true);
+            if f.use_check.is_some() && !titled {
+                out.push_str(" titleLocation=\"None\"");
+            }
+            if f.no_header {
+                out.push_str(" showInHeader=\"false\" showInFooter=\"false\"");
+            }
+            match f.edit {
+                Edit::Default => {}
+                Edit::Directly => out.push_str(" columnEditMode=\"Directly\""),
+                Edit::OnInput if v85 => out.push_str(" columnEditMode=\"Auto\""),
+                Edit::OnInput => out.push_str(" columnEditMode=\"EnterOnInput\""),
+            }
+            out.push_str(" clearEvents=\"true\"><lf:prop>");
+            for p in t.ids.iter().copied().chain(std::iter::once(f.data.0)) {
+                out.push_str(&format!("<lf:id>{p}</lf:id>"));
+            }
+            out.push_str(&format!(
+                "</lf:prop><lf:propName>{}.{}</lf:propName>",
+                t.path, f.data.1
+            ));
+            write_col_type(out, f.ty, depth);
+            if titled {
+                out.push_str("<lf:title>Вкл</lf:title>");
+            }
+            out.push_str(&format!(
+                "<lf:predefined><lf:contextMenuRef id=\"{}\" name=\"",
+                id + 1
+            ));
+            escape(&name, out);
+            out.push_str("КонтекстноеМеню\"/></lf:predefined>");
+            ext_tooltip(out, id + 2, &name);
+            let mut input = String::new();
+            if let Some((w, stretch, w85)) = f.width {
+                let w = if v85 { w85.unwrap_or(w) } else { w };
+                input.push_str(&format!(" width=\"{w}\""));
+                if let Some(s) = stretch.filter(|_| !(v85 && w85.is_some())) {
+                    input.push_str(&format!(" horStretch=\"{s}\""));
+                }
+            }
+            if f.folders_and_items {
+                input.push_str(" choice=\"FoldersAndItems\"");
+            }
+            if f.empty_multiple {
+                input.push_str(" allowInputEmptyMultipleValues=\"true\"");
+            }
+            if !input.is_empty() {
+                out.push_str(&format!("<lf:inputData{input} clearEvents=\"true\"/>"));
+            }
+            out.push_str("</lf:field>");
+        }
+    }
+}
+
+fn ext_tooltip(out: &mut String, id: i32, name: &str) {
+    out.push_str(&format!(
+        "<lf:predefined><lf:extTooltipRef id=\"{id}\" name=\""
+    ));
+    escape(name, out);
+    out.push_str("РасширеннаяПодсказка\"/></lf:predefined>");
+}
+
+pub(crate) fn write_autofill_columns(
+    out: &mut String,
+    form: brace::Guid,
+    table: &str,
+    next_id: &std::cell::Cell<i32>,
+    depth: usize,
+    v85: bool,
+) {
+    let Some(t) = autofill_of(form).iter().find(|t| t.name == table) else {
+        return;
+    };
+    let cols = columns_of(t.kind);
+    let mut ids = Vec::with_capacity(cols.len());
+    let mut next = next_id.get();
+    for c in &cols {
+        ids.push(next);
+        next += match c.kind {
+            ColKind::Group(..) => 2,
+            ColKind::Field(_) => 4,
+        };
+    }
+    next_id.set(next);
+    for i in (0..cols.len()).filter(|i| cols[*i].parent.is_none()) {
+        write_col(out, t, &cols, &ids, i, depth + 1, v85);
+    }
 }
 
 const AVAILABLE_FIELDS_MOD: &str = "\
@@ -1795,39 +2832,6 @@ const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="AppearanceSearchControlContextMenu" id="84"/>
 <ExtendedTooltip name="AppearanceSearchControlExtendedTooltip" id="85"/>
 </SearchControlAddition>
-<ChildItems>
-<CheckBoxField name="AppearanceИспользование" id="140">
-<DataPath>Data.Appearance.Use</DataPath>
-<ContextMenu name="AppearanceИспользованиеКонтекстноеМеню" id="141"/>
-<ExtendedTooltip name="AppearanceИспользованиеРасширеннаяПодсказка" id="142"/>
-</CheckBoxField>
-<InputField name="AppearanceПараметр" id="143">
-<DataPath>Data.Appearance.Parameter</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="AppearanceПараметрКонтекстноеМеню" id="144"/>
-<ExtendedTooltip name="AppearanceПараметрРасширеннаяПодсказка" id="145"/>
-</InputField>
-<ColumnGroup name="AppearanceГруппаКолонокЗначениеПараметра" id="146">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Значение</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="AppearanceГруппаКолонокЗначениеПараметраРасширеннаяПодсказка" id="147"/>
-<ChildItems>
-<PictureField name="AppearanceКартинкаЗначения" id="148">
-<DataPath>Data.Appearance.ValuePicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="AppearanceКартинкаЗначенияКонтекстноеМеню" id="149"/>
-<ExtendedTooltip name="AppearanceКартинкаЗначенияРасширеннаяПодсказка" id="150"/>
-</PictureField>
-<InputField name="AppearanceЗначение" id="151">
-<DataPath>Data.Appearance.Value</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="AppearanceЗначениеКонтекстноеМеню" id="152"/>
-<ExtendedTooltip name="AppearanceЗначениеРасширеннаяПодсказка" id="153"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 </ChildItems>
 </Page>
@@ -1871,28 +2875,6 @@ const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="FilterAvailableFieldsSearchControlContextMenu" id="93"/>
 <ExtendedTooltip name="FilterAvailableFieldsSearchControlExtendedTooltip" id="94"/>
 </SearchControlAddition>
-<ChildItems>
-<ColumnGroup name="FilterAvailableFieldsГруппаКолонокДоступноеПоле" id="160">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="FilterAvailableFieldsГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="161"/>
-<ChildItems>
-<PictureField name="FilterAvailableFieldsКартинкаПоля" id="162">
-<DataPath>Data.Filter.FilterAvailableFields.FieldPicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="FilterAvailableFieldsКартинкаПоляКонтекстноеМеню" id="163"/>
-<ExtendedTooltip name="FilterAvailableFieldsКартинкаПоляРасширеннаяПодсказка" id="164"/>
-</PictureField>
-<InputField name="FilterAvailableFieldsЗаголовок" id="165">
-<DataPath>Data.Filter.FilterAvailableFields.Title</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FilterAvailableFieldsЗаголовокКонтекстноеМеню" id="166"/>
-<ExtendedTooltip name="FilterAvailableFieldsЗаголовокРасширеннаяПодсказка" id="167"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 <Table name="Filter" id="9">
 <Representation>Tree</Representation>
@@ -1927,59 +2909,6 @@ const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="FilterSearchControlContextMenu" id="102"/>
 <ExtendedTooltip name="FilterSearchControlExtendedTooltip" id="103"/>
 </SearchControlAddition>
-<ChildItems>
-<CheckBoxField name="FilterИспользование" id="170">
-<DataPath>Data.Filter.Use</DataPath>
-<ContextMenu name="FilterИспользованиеКонтекстноеМеню" id="171"/>
-<ExtendedTooltip name="FilterИспользованиеРасширеннаяПодсказка" id="172"/>
-</CheckBoxField>
-<ColumnGroup name="FilterГруппаКолонокЛевоеЗначение" id="173">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Левое значение</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="FilterГруппаКолонокЛевоеЗначениеРасширеннаяПодсказка" id="174"/>
-<ChildItems>
-<PictureField name="FilterКартинкаЛевогоЗначения" id="175">
-<DataPath>Data.Filter.LeftValuePicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="FilterКартинкаЛевогоЗначенияКонтекстноеМеню" id="176"/>
-<ExtendedTooltip name="FilterКартинкаЛевогоЗначенияРасширеннаяПодсказка" id="177"/>
-</PictureField>
-<InputField name="FilterЛевоеЗначение" id="178">
-<DataPath>Data.Filter.LeftValue</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FilterЛевоеЗначениеКонтекстноеМеню" id="179"/>
-<ExtendedTooltip name="FilterЛевоеЗначениеРасширеннаяПодсказка" id="180"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-<InputField name="FilterВидСравнения" id="181">
-<DataPath>Data.Filter.ComparisonType</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FilterВидСравненияКонтекстноеМеню" id="182"/>
-<ExtendedTooltip name="FilterВидСравненияРасширеннаяПодсказка" id="183"/>
-</InputField>
-<ColumnGroup name="FilterГруппаКолонокПравоеЗначение" id="184">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Правое значение</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="FilterГруппаКолонокПравоеЗначениеРасширеннаяПодсказка" id="185"/>
-<ChildItems>
-<PictureField name="FilterКартинкаПравогоЗначения" id="186">
-<DataPath>Data.Filter.RightValuePicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="FilterКартинкаПравогоЗначенияКонтекстноеМеню" id="187"/>
-<ExtendedTooltip name="FilterКартинкаПравогоЗначенияРасширеннаяПодсказка" id="188"/>
-</PictureField>
-<InputField name="FilterПравоеЗначение" id="189">
-<DataPath>Data.Filter.RightValue</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FilterПравоеЗначениеКонтекстноеМеню" id="190"/>
-<ExtendedTooltip name="FilterПравоеЗначениеРасширеннаяПодсказка" id="191"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 </ChildItems>
 </Page>
@@ -2023,28 +2952,6 @@ const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="AppearanceFieldsAvailableFieldsSearchControlContextMenu" id="111"/>
 <ExtendedTooltip name="AppearanceFieldsAvailableFieldsSearchControlExtendedTooltip" id="112"/>
 </SearchControlAddition>
-<ChildItems>
-<ColumnGroup name="AppearanceFieldsAvailableFieldsГруппаКолонокДоступноеПоле" id="200">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="AppearanceFieldsAvailableFieldsГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="201"/>
-<ChildItems>
-<PictureField name="AppearanceFieldsAvailableFieldsКартинкаПоля" id="202">
-<DataPath>Data.Fields.AppearanceFieldsAvailableFields.FieldPicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="AppearanceFieldsAvailableFieldsКартинкаПоляКонтекстноеМеню" id="203"/>
-<ExtendedTooltip name="AppearanceFieldsAvailableFieldsКартинкаПоляРасширеннаяПодсказка" id="204"/>
-</PictureField>
-<InputField name="AppearanceFieldsAvailableFieldsЗаголовок" id="205">
-<DataPath>Data.Fields.AppearanceFieldsAvailableFields.Title</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="AppearanceFieldsAvailableFieldsЗаголовокКонтекстноеМеню" id="206"/>
-<ExtendedTooltip name="AppearanceFieldsAvailableFieldsЗаголовокРасширеннаяПодсказка" id="207"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 <Table name="Fields" id="8">
 <Representation>List</Representation>
@@ -2078,33 +2985,6 @@ const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="FieldsSearchControlContextMenu" id="120"/>
 <ExtendedTooltip name="FieldsSearchControlExtendedTooltip" id="121"/>
 </SearchControlAddition>
-<ChildItems>
-<CheckBoxField name="FieldsИспользование" id="210">
-<DataPath>Data.Fields.Use</DataPath>
-<ContextMenu name="FieldsИспользованиеКонтекстноеМеню" id="211"/>
-<ExtendedTooltip name="FieldsИспользованиеРасширеннаяПодсказка" id="212"/>
-</CheckBoxField>
-<ColumnGroup name="FieldsГруппаКолонокПоле" id="213">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Поле</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="FieldsГруппаКолонокПолеРасширеннаяПодсказка" id="214"/>
-<ChildItems>
-<PictureField name="FieldsКартинкаПоля" id="215">
-<DataPath>Data.Fields.FieldPicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="FieldsКартинкаПоляКонтекстноеМеню" id="216"/>
-<ExtendedTooltip name="FieldsКартинкаПоляРасширеннаяПодсказка" id="217"/>
-</PictureField>
-<InputField name="FieldsПоле" id="218">
-<DataPath>Data.Fields.Field</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FieldsПолеКонтекстноеМеню" id="219"/>
-<ExtendedTooltip name="FieldsПолеРасширеннаяПодсказка" id="220"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 </ChildItems>
 </Page>
@@ -2222,39 +3102,6 @@ const COND_APPEARANCE_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="AppearanceSearchControlContextMenu" id="84"/>
 <ExtendedTooltip name="AppearanceSearchControlExtendedTooltip" id="85"/>
 </SearchControlAddition>
-<ChildItems>
-<CheckBoxField name="AppearanceИспользование" id="140">
-<DataPath>Data.Appearance.Use</DataPath>
-<ContextMenu name="AppearanceИспользованиеКонтекстноеМеню" id="141"/>
-<ExtendedTooltip name="AppearanceИспользованиеРасширеннаяПодсказка" id="142"/>
-</CheckBoxField>
-<InputField name="AppearanceПараметр" id="143">
-<DataPath>Data.Appearance.Parameter</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="AppearanceПараметрКонтекстноеМеню" id="144"/>
-<ExtendedTooltip name="AppearanceПараметрРасширеннаяПодсказка" id="145"/>
-</InputField>
-<ColumnGroup name="AppearanceГруппаКолонокЗначениеПараметра" id="146">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Значение</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="AppearanceГруппаКолонокЗначениеПараметраРасширеннаяПодсказка" id="147"/>
-<ChildItems>
-<PictureField name="AppearanceКартинкаЗначения" id="148">
-<DataPath>Data.Appearance.ValuePicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="AppearanceКартинкаЗначенияКонтекстноеМеню" id="149"/>
-<ExtendedTooltip name="AppearanceКартинкаЗначенияРасширеннаяПодсказка" id="150"/>
-</PictureField>
-<InputField name="AppearanceЗначение" id="151">
-<DataPath>Data.Appearance.Value</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="AppearanceЗначениеКонтекстноеМеню" id="152"/>
-<ExtendedTooltip name="AppearanceЗначениеРасширеннаяПодсказка" id="153"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 </ChildItems>
 </Page>
@@ -2295,59 +3142,6 @@ const COND_APPEARANCE_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="FilterSearchControlContextMenu" id="102"/>
 <ExtendedTooltip name="FilterSearchControlExtendedTooltip" id="103"/>
 </SearchControlAddition>
-<ChildItems>
-<CheckBoxField name="FilterИспользование" id="170">
-<DataPath>Data.Filter.Use</DataPath>
-<ContextMenu name="FilterИспользованиеКонтекстноеМеню" id="171"/>
-<ExtendedTooltip name="FilterИспользованиеРасширеннаяПодсказка" id="172"/>
-</CheckBoxField>
-<ColumnGroup name="FilterГруппаКолонокЛевоеЗначение" id="173">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Левое значение</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="FilterГруппаКолонокЛевоеЗначениеРасширеннаяПодсказка" id="174"/>
-<ChildItems>
-<PictureField name="FilterКартинкаЛевогоЗначения" id="175">
-<DataPath>Data.Filter.LeftValuePicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="FilterКартинкаЛевогоЗначенияКонтекстноеМеню" id="176"/>
-<ExtendedTooltip name="FilterКартинкаЛевогоЗначенияРасширеннаяПодсказка" id="177"/>
-</PictureField>
-<InputField name="FilterЛевоеЗначение" id="178">
-<DataPath>Data.Filter.LeftValue</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FilterЛевоеЗначениеКонтекстноеМеню" id="179"/>
-<ExtendedTooltip name="FilterЛевоеЗначениеРасширеннаяПодсказка" id="180"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-<InputField name="FilterВидСравнения" id="181">
-<DataPath>Data.Filter.ComparisonType</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FilterВидСравненияКонтекстноеМеню" id="182"/>
-<ExtendedTooltip name="FilterВидСравненияРасширеннаяПодсказка" id="183"/>
-</InputField>
-<ColumnGroup name="FilterГруппаКолонокПравоеЗначение" id="184">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Правое значение</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="FilterГруппаКолонокПравоеЗначениеРасширеннаяПодсказка" id="185"/>
-<ChildItems>
-<PictureField name="FilterКартинкаПравогоЗначения" id="186">
-<DataPath>Data.Filter.RightValuePicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="FilterКартинкаПравогоЗначенияКонтекстноеМеню" id="187"/>
-<ExtendedTooltip name="FilterКартинкаПравогоЗначенияРасширеннаяПодсказка" id="188"/>
-</PictureField>
-<InputField name="FilterПравоеЗначение" id="189">
-<DataPath>Data.Filter.RightValue</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FilterПравоеЗначениеКонтекстноеМеню" id="190"/>
-<ExtendedTooltip name="FilterПравоеЗначениеРасширеннаяПодсказка" id="191"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 </ChildItems>
 </Page>
@@ -2387,33 +3181,6 @@ const COND_APPEARANCE_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="FieldsSearchControlContextMenu" id="120"/>
 <ExtendedTooltip name="FieldsSearchControlExtendedTooltip" id="121"/>
 </SearchControlAddition>
-<ChildItems>
-<CheckBoxField name="FieldsИспользование" id="210">
-<DataPath>Data.Fields.Use</DataPath>
-<ContextMenu name="FieldsИспользованиеКонтекстноеМеню" id="211"/>
-<ExtendedTooltip name="FieldsИспользованиеРасширеннаяПодсказка" id="212"/>
-</CheckBoxField>
-<ColumnGroup name="FieldsГруппаКолонокПоле" id="213">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Поле</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="FieldsГруппаКолонокПолеРасширеннаяПодсказка" id="214"/>
-<ChildItems>
-<PictureField name="FieldsКартинкаПоля" id="215">
-<DataPath>Data.Fields.FieldPicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="FieldsКартинкаПоляКонтекстноеМеню" id="216"/>
-<ExtendedTooltip name="FieldsКартинкаПоляРасширеннаяПодсказка" id="217"/>
-</PictureField>
-<InputField name="FieldsПоле" id="218">
-<DataPath>Data.Fields.Field</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="FieldsПолеКонтекстноеМеню" id="219"/>
-<ExtendedTooltip name="FieldsПолеРасширеннаяПодсказка" id="220"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 </ChildItems>
 </Page>

@@ -45,6 +45,10 @@ impl TypeId {
         let id = u32::try_from(n).ok().and_then(|n| n.checked_add(APP_BASE));
         TypeId(id.expect("applied type count exceeds the TypeId range"))
     }
+
+    pub(crate) fn app_index(self) -> Option<usize> {
+        self.0.checked_sub(APP_BASE).map(|n| n as usize)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -75,7 +79,11 @@ enum Slot<'a> {
 }
 
 impl TypeRegistry {
-    pub(crate) fn new(catalog: &'static Catalog, app: Vec<AppTypeInfo>) -> TypeRegistry {
+    pub(crate) fn new(
+        catalog: &'static Catalog,
+        app: Vec<AppTypeInfo>,
+        aliases: Vec<(String, TypeId)>,
+    ) -> TypeRegistry {
         for (i, id) in PRIMITIVE_IDS.iter().enumerate() {
             let ok = catalog
                 .types()
@@ -88,6 +96,9 @@ impl TypeRegistry {
             let t = TypeId::app(n);
             app_names.entry(fold_name(&info.name_ru)).or_insert(t);
             app_names.entry(fold_name(&info.name_en)).or_insert(t);
+        }
+        for (name, t) in aliases {
+            app_names.entry(name).or_insert(t);
         }
         TypeRegistry {
             catalog,

@@ -3,7 +3,7 @@ use bsl_vm::Execution;
 use md_model::Configuration;
 use onec_client::transport::Response;
 
-use super::descr::{DescrError, describe, unknown_form_body};
+use super::descr::{DescrError, unknown_form_body};
 use super::query::{Opened, QueryError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,19 +392,18 @@ impl FormSession {
         let user = self.settings_user.clone();
         let users: &[&str] = if user.is_empty() { &[""] } else { &[&user, ""] };
         for u in users {
-            let record = appobj::system_settings_record(app, &object, "", u)
-                .map_err(|e| not_implemented(&format!("the settings of the form: {e}")))?;
+            let Ok(record) = appobj::system_settings_record(app, &object, "", u) else {
+                return Ok(());
+            };
             let Some(record) = record else {
                 continue;
             };
-            let Some(text) = record.text else {
-                return Err(not_implemented(
-                    "the settings of the form: a record without a value",
-                ));
-            };
-            let c = super::customize::stored(id, &record.version, &text)
-                .map_err(|e| not_implemented(&format!("the settings of the form: {e}")))?;
-            self.customizations.push(c);
+            if let Some(c) = record
+                .text
+                .and_then(|text| super::customize::stored(id, &record.version, &text).ok())
+            {
+                self.customizations.push(c);
+            }
             return Ok(());
         }
         Ok(())
@@ -594,14 +593,23 @@ impl FormSession {
         let cfg: &Configuration = &app.model().config;
         let route = path.split('?').next().unwrap_or("");
         if let Some(rest) = route.strip_prefix(FORM_OF_TYPE).filter(|_| method == "GET") {
-            let (ty, kind) = rest.split_once('/').unwrap_or((rest, ""));
+            let rest = percent_decode(rest);
+            if rest.starts_with(super::pform::SYS_FORM_PREFIX) {
+                return match super::query::sys_form_id(&rest) {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, "logForm/id", "Отказ при открытии формы"),
+                };
+            }
+            let (ty, kind) = rest.split_once('/').unwrap_or((&rest, ""));
             return match super::query::form_of_type(cfg, ty, kind) {
                 Ok(body) => xml(200, body),
                 Err(e) => failed(e, "logForm/id", "Отказ при открытии формы"),
             };
         }
         match (method, route, query(path, "cmd")) {
-            ("GET", "/e1cib/formpict", _) => match super::sysform_history::rows_picture(path) {
+            ("GET", "/e1cib/formpict", _) => match super::sysform_history::rows_picture(path)
+                .or_else(|| super::sysform_scale::picture(path))
+            {
                 Some(png) => Response {
                     status: 200,
                     headers: vec![
@@ -854,11 +862,89 @@ impl FormSession {
                         Ok(p) => p,
                         Err(e) => return not_implemented(&format!("{what}: {e}")),
                     };
-                let standard = custom.hidden.is_empty()
-                    && super::customize::apply(&std_elements, &custom)
-                        .ok()
+                let is_config_form = super::customize_store::is_persisted_form(cfg, &req.id);
+                let settings_key = self
+                    .forms
+                    .iter()
+                    .find(|o| o.fid.eq_ignore_ascii_case(&req.fid))
+                    .and_then(|o| o.settings_key.clone());
+                let mut kept_source = None;
+                let (standard, usver) = if is_config_form {
+                    let prev_source = prev.as_ref().and_then(|p| p.source.clone());
+                    let encoded = match super::customize_store::encode_config_form_settings(
+                        cfg,
+                        &req.id,
+                        &custom,
+                        prev_source.as_deref(),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return not_implemented(&format!("{what}: {e}")),
+                    };
+                    let object = settings_key
                         .as_deref()
-                        == Some(std_elements.trim_start_matches('\u{feff}'));
+                        .map(|k| format!("{k}/НастройкиФормы"));
+                    let writable = app.options().read_only_scope.is_none()
+                        && app
+                            .store()
+                            .storage()
+                            .table_by_name("SystemSettings")
+                            .is_some();
+                    kept_source = prev_source.and(encoded.clone());
+                    match encoded {
+                        Some(payload) => {
+                            let ver = if let Some(obj) = object.filter(|_| writable) {
+                                let ex = match exs.execution(app) {
+                                    Ok(ex) => ex,
+                                    Err(e) => return text(500, e.into_bytes()),
+                                };
+                                match appobj::save_system_settings_text(
+                                    app,
+                                    ex,
+                                    &obj,
+                                    "",
+                                    &self.settings_user,
+                                    &payload,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => return not_implemented(&format!("{what}: {e}")),
+                                }
+                            } else {
+                                usver
+                            };
+                            (false, ver)
+                        }
+                        None => {
+                            if let Some(obj) = object.filter(|_| writable) {
+                                let ex = match exs.execution(app) {
+                                    Ok(ex) => ex,
+                                    Err(e) => return text(500, e.into_bytes()),
+                                };
+                                if let Err(e) = appobj::delete_system_settings_record(
+                                    app,
+                                    ex,
+                                    &obj,
+                                    "",
+                                    &self.settings_user,
+                                ) {
+                                    return not_implemented(&format!("{what}: {e}"));
+                                }
+                            }
+                            (true, usver)
+                        }
+                    }
+                } else {
+                    let std_same = custom.hidden.is_empty()
+                        && super::customize::apply(&std_elements, &custom)
+                            .ok()
+                            .as_deref()
+                            == Some(std_elements.trim_start_matches('\u{feff}'));
+                    (std_same, usver)
+                };
+                let custom = super::customize::Customization {
+                    usver: usver.clone(),
+                    source: kept_source,
+                    ..custom
+                };
                 let props = match self.changed_lists(cfg, &req, &custom.hidden, what) {
                     Ok(p) => p,
                     Err(r) => return r,
@@ -901,8 +987,35 @@ impl FormSession {
                     Ok(p) => p,
                     Err(r) => return r,
                 };
+                let settings_key = self
+                    .forms
+                    .iter()
+                    .find(|o| o.fid.eq_ignore_ascii_case(&req.fid))
+                    .and_then(|o| o.settings_key.clone());
                 match super::customize::clear_answer(&req, &props, &layout) {
                     Ok(b) => {
+                        if let Some(sk) = settings_key
+                            && app.options().read_only_scope.is_none()
+                            && app
+                                .store()
+                                .storage()
+                                .table_by_name("SystemSettings")
+                                .is_some()
+                        {
+                            let ex = match exs.execution(app) {
+                                Ok(ex) => ex,
+                                Err(e) => return text(500, e.into_bytes()),
+                            };
+                            if let Err(e) = appobj::delete_system_settings_record(
+                                app,
+                                ex,
+                                &format!("{sk}/НастройкиФормы"),
+                                "",
+                                &self.settings_user,
+                            ) {
+                                return not_implemented(&format!("{what}: {e}"));
+                            }
+                        }
                         self.customizations
                             .retain(|c| !c.form_id.eq_ignore_ascii_case(&req.id));
                         xml(200, b)
@@ -1051,9 +1164,6 @@ impl FormSession {
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::elements_spreadsheet(cfg));
                 }
-                if let Some(body) = super::sysform_lock::elements(id) {
-                    return xml(200, body);
-                }
                 let (manual, rights) = match exs.execution(app) {
                     Ok(ex) => {
                         if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
@@ -1063,7 +1173,7 @@ impl FormSession {
                         }
                         (
                             super::elements::manual_columns(cfg, ex, id),
-                            super::elements::list_rights(cfg, ex, id),
+                            super::rights::compute(app, ex, id),
                         )
                     }
                     Err(e) => return text(500, e.into_bytes()),
@@ -1088,9 +1198,6 @@ impl FormSession {
                 let id = role_form.as_deref().unwrap_or(id);
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::layouter_spreadsheet());
-                }
-                if let Some(body) = super::sysform_lock::layouter(id) {
-                    return xml(200, body);
                 }
                 let fop: Vec<(String, String)> = path
                     .split_once('?')
@@ -1123,10 +1230,11 @@ impl FormSession {
                 if super::sysform::is_spreadsheet_id(id) {
                     return xml(200, super::sysform::describe_spreadsheet());
                 }
-                if let Some(body) = super::sysform_lock::describe(id) {
-                    return xml(200, body);
-                }
-                match describe(cfg, id, true) {
+                let rights = match exs.execution(app) {
+                    Ok(ex) => super::rights::compute(app, ex, id),
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                match super::descr::describe_with_rights(cfg, id, true, &rights) {
                     Ok(body) => xml(200, body),
                     Err(DescrError::UnknownForm) => xml(400, unknown_form_body(BASE)),
                     Err(DescrError::Unobserved(what)) => {
@@ -1164,7 +1272,7 @@ impl FormSession {
         custom: Option<&super::customize::Customization>,
     ) -> Result<(String, String), Response> {
         let cfg: &Configuration = &app.model().config;
-        let (manual, rights) = match exs.execution(app) {
+        let (manual, mut rights) = match exs.execution(app) {
             Ok(ex) => {
                 if let Some((c, o)) = super::fo::common_on(cfg, ex, id) {
                     return Err(not_implemented(&format!(
@@ -1173,11 +1281,14 @@ impl FormSession {
                 }
                 (
                     super::elements::manual_columns(cfg, ex, id),
-                    super::elements::list_rights(cfg, ex, id),
+                    super::rights::compute(app, ex, id),
                 )
             }
             Err(e) => return Err(text(500, e.into_bytes())),
         };
+        if let Some(c) = custom {
+            rights.user_shown_items.extend(c.shown.iter().cloned());
+        }
         let elements = match super::elements::elements_with(cfg, id, &manual, &rights) {
             Ok(body) => match custom {
                 Some(c) => match super::customize::apply(&body, c) {
@@ -1201,10 +1312,11 @@ impl FormSession {
         };
         let params = super::fo::params_of_query(cfg, ex, fop);
         let mut hidden = super::fo::hidden(cfg, ex, id, &params);
-        hidden.extend(super::elements::user_hidden(cfg, id));
+        hidden.extend(super::elements::user_hidden_with(cfg, id, &rights));
         hidden.extend(super::elements::bar_hidden(cfg, id));
         if let Some(c) = custom {
             hidden.extend(c.hidden.iter().cloned());
+            hidden.retain(|n| !c.shown.contains(n));
         }
         let titles = super::elements::field_titles(cfg, id);
         let form = super::hippo::Form {
@@ -1214,7 +1326,7 @@ impl FormSession {
             id,
             pictures: &self.common_pictures,
         };
-        match super::hippo::layouter(&elements, &form) {
+        match super::hippo::layouter_with_rights(&elements, &form, &rights) {
             Ok(body) => Ok((elements, body)),
             Err(what) if self.native => Err(not_implemented(&format!("layouter: {what}"))),
             Err(_) => {

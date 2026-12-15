@@ -39,6 +39,8 @@ fn form_prop(text: &str, name: &str) -> Option<String> {
 
 pub(crate) const CHECK: &str = "controller::checkBackgroundExecution";
 
+pub(crate) const CANCEL_BACKGROUND: &str = "controller::cancelBackgroundExecution";
+
 pub(crate) fn compose(
     ex: &mut Execution,
     cfg: &md_model::Configuration,

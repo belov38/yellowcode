@@ -11,18 +11,20 @@ use super::client::{
 use super::client::{CloseNotify, CloseResult, NotifyCall, NotifyExtra};
 pub use super::client::{FieldChange, FormOwner, ListChosen, RowAction};
 use super::client::{
-    after_write_live, before_write_live, create_value_live, list_settings_live, show_in_list_live,
-    write_choice_live,
+    after_write_live, before_write_live, create_value_live, list_settings_live, open_help_live,
+    refresh_help_live, show_in_list_live, write_choice_live,
 };
 
 const SHOW_IN_LIST: &str = "0:3a17e914-ec6a-4280-b4df-78914f40522b";
 const SEARCH_BY_CURRENT_VALUE: &str = "0:b520ca45-d8db-4982-b128-bb42a6afd911";
 const CANCEL_SEARCH: &str = "0:96e0bc70-f8ff-4732-8119-060923203629";
 const LIST_LEVEL_UP: &str = "0:e44f9b41-bf53-4837-b4d4-f0ff9cdf0feb";
+const LIST_LEVEL_DOWN: &str = "0:aa042316-63ba-4f10-8d39-3935474562d0";
 const LIST_VIEW_TREE: &str = "0:0b83270d-7f95-4cdd-93c3-342d7991fed5";
 const LIST_VIEW_LIST: &str = "0:a2b927a1-35af-43e3-af73-4af22ac2c0fa";
 const LIST_VIEW_HIERARCHICAL: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
 const LIST_SETTINGS: &str = "0:1c00edb8-a826-4855-9bde-94dbc5f620e5";
+const HELP: &str = "0:39bb0fe9-771d-4dd5-8a6e-2d16984523af";
 const REPORT_STANDARD_SETTINGS: &str = "0:c8f1bd8c-b4d1-46d5-97b3-929b5606b6c3";
 const LOAD_SETTINGS: &str = "0:952c2984-9955-415a-8235-5c710aabe732";
 const SAVE_SETTINGS: &str = "0:d5c3842d-7252-4370-9174-756a6cc553e5";
@@ -34,6 +36,7 @@ pub struct PlatformTarget {
     pub params: Vec<(String, onec_client::Value)>,
     pub raw: Vec<String>,
     pub modal: bool,
+    pub source_table: Option<i64>,
 }
 
 const PLATFORM_FORMS: [(&str, &str); 3] = [
@@ -65,6 +68,9 @@ const TABLE_VIEW_LIST: &str = "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc";
 const TABLE_VIEW_HIERARCHICAL: &str = "01833a5a-6553-4c49-b445-095018107bb5";
 const TABLE_ADD: &str = "b0016a68-ec64-4e6d-b905-c71fd62efc4c";
 const TABLE_CLEAR_MARKS: &str = "daf40cdf-c477-48c5-9627-57d5450e1f3d";
+const TABLE_FIND: &str = "c0519548-2a9a-44de-a25e-faf01e089d4d";
+const TABLE_OUTPUT_LIST: &str = "49602716-fea6-497f-8047-726404038857";
+const DLIST_OUTPUT_LIST: &str = "825c1c15-ef8f-47ab-b002-e6b84b3e5b10";
 
 pub struct Opened {
     pub index: usize,
@@ -386,7 +392,46 @@ impl LiveForms {
         r
     }
 
+    fn end_row_edit(&mut self, k: usize, name: &str) -> Result<(), String> {
+        if let Some((table, typed)) = self.forms.get(k).and_then(Option::as_ref).and_then(|l| {
+            let run = &l.run;
+            let current = run.current().item?;
+            let it = run.item(current).filter(|i| i.tag == "table")?;
+            run.view()
+                .editing
+                .iter()
+                .find(|(t, c, _)| *t == it.name && !c.is_empty())
+                .map(|(t, _, typed)| (t.clone(), typed.is_some()))
+        }) {
+            if typed {
+                return Err(format!(
+                    "{name}: the end of the edit of a row of {table} with a text its column did not take is not implemented in the replica"
+                ));
+            }
+            self.row(k, &table, RowAction::EndEdit)?;
+        }
+        Ok(())
+    }
+
+    pub fn before_standard_command(&mut self, k: usize, command: &str) -> Result<(), String> {
+        self.end_row_edit(k, command)?;
+        if !LOCKING_STANDARD_COMMANDS.contains(&command) {
+            return Ok(());
+        }
+        self.with_live(k, |mut s, mut l| {
+            let r = if l.run.main_reference().is_none_or(|r| r.is_empty())
+                || super::client::form_locked(&l.run)
+            {
+                Ok(())
+            } else {
+                s.form_lock(&mut l.run).map_err(|e| e.to_string())
+            };
+            (s, l, r)
+        })
+    }
+
     pub fn command(&mut self, k: usize, name: &str) -> Result<(), String> {
+        self.end_row_edit(k, name)?;
         let opts = ClientOptions {
             answers: self.opts.answers.clone(),
             in_form: Vec::new(),
@@ -1150,7 +1195,32 @@ impl LiveForms {
                 params: Vec::new(),
                 raw: Vec::new(),
                 modal: true,
+                source_table: None,
             }));
+        }
+        if let Some((id_str, uuid)) = command.split_once(':')
+            && let Ok(tid) = id_str.parse::<i64>()
+            && self
+                .forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .and_then(|l| l.run.item(tid))
+                .is_some_and(|i| i.tag == "table")
+        {
+            let target = match uuid {
+                TABLE_FIND => Some("sysForm:UniversalListFindExtForm"),
+                TABLE_OUTPUT_LIST | DLIST_OUTPUT_LIST => Some("sysForm:UniversalListOutput"),
+                _ => None,
+            };
+            if let Some(target) = target {
+                return Ok(Some(PlatformTarget {
+                    target: target.to_string(),
+                    params: Vec::new(),
+                    raw: Vec::new(),
+                    modal: true,
+                    source_table: Some(tid),
+                }));
+            }
         }
         let refused = |what: &str| format!("{what} of {item} (not observed)");
         match command.as_str() {
@@ -1191,6 +1261,7 @@ impl LiveForms {
                     params: Vec::new(),
                     raw,
                     modal: true,
+                    source_table: None,
                 }))
             }
             GET_URL => {
@@ -1236,6 +1307,7 @@ impl LiveForms {
                     params: Vec::new(),
                     raw,
                     modal: true,
+                    source_table: None,
                 }))
             }
             DATA_HISTORY | OBJECT_DATA_HISTORY => {
@@ -1243,6 +1315,34 @@ impl LiveForms {
             }
             _ => Ok(None),
         }
+    }
+
+    pub fn table_platform_target(
+        &self,
+        k: usize,
+        table: &str,
+        cmd: &str,
+    ) -> Option<PlatformTarget> {
+        let target = match cmd {
+            "Find" => "sysForm:UniversalListFindExtForm",
+            "OutputList" => "sysForm:UniversalListOutput",
+            _ => return None,
+        };
+        let tid = self
+            .forms
+            .get(k)?
+            .as_ref()?
+            .run
+            .find_item(table)
+            .filter(|i| i.tag == "table")
+            .map(|i| i.id)?;
+        Some(PlatformTarget {
+            target: target.to_string(),
+            params: Vec::new(),
+            raw: Vec::new(),
+            modal: true,
+            source_table: Some(tid),
+        })
     }
 
     pub fn history_target(
@@ -1273,6 +1373,7 @@ impl LiveForms {
             params: vec![("Данные".to_string(), onec_client::Value::Ref(reference))],
             raw: Vec::new(),
             modal: false,
+            source_table: None,
         }))
     }
 
@@ -1298,17 +1399,43 @@ impl LiveForms {
         }
     }
 
-    pub fn fill_output_form(&mut self, k: usize, output: usize) -> Result<(), String> {
-        let with_children = self.main_list_table(k).is_some_and(|table| {
+    pub fn fill_output_form(
+        &mut self,
+        k: usize,
+        output: usize,
+        source_table: Option<i64>,
+    ) -> Result<(), String> {
+        let tid = source_table.or_else(|| {
+            let table = self.main_list_table(k)?;
             self.forms
                 .get(k)
-                .and_then(Option::as_ref)
-                .map(|l| &l.run)
-                .and_then(|run| run.find_item(&table).map(|i| (run, i.id)))
-                .is_some_and(|(run, tid)| {
-                    run.list_dlp_attr(tid, "pfni").is_some() || run.list_is_grouped(tid)
-                })
+                .and_then(Option::as_ref)?
+                .run
+                .find_item(&table)
+                .map(|i| i.id)
         });
+        let (show_only_selected, show_with_children) = tid
+            .and_then(|tid| {
+                let run = &self.forms.get(k).and_then(Option::as_ref)?.run;
+                let tbl = run.item(tid)?;
+                let is_dlist = run.has_dynamic_list(tid);
+                let is_tree = !is_dlist && table_is_tree(run, tbl);
+                Some(output_form_options(
+                    is_dlist,
+                    is_tree,
+                    tbl.single_row,
+                    if is_dlist && run.list_is_tree(tid) {
+                        Some("Tree")
+                    } else {
+                        tbl.representation.as_deref()
+                    },
+                    run.list_is_searching(tid),
+                    run.list_is_grouped(tid),
+                    run.list_dlp_attr(tid, "pfni").is_some(),
+                ))
+            })
+            .unwrap_or((true, false));
+        let options_visible = show_only_selected || show_with_children;
         let run = &mut self
             .forms
             .get_mut(output)
@@ -1322,7 +1449,7 @@ impl LiveForms {
         let _ = run.set_item_local(
             "OptionsControlGroup",
             onec_client::ItemProp::Visible,
-            onec_client::PropValue::Bool(true),
+            onec_client::PropValue::Bool(options_visible),
         );
         let _ = run.set_item_local(
             "OptionsControlGroup",
@@ -1330,7 +1457,8 @@ impl LiveForms {
             onec_client::PropValue::Bool(false),
         );
         for (item, on) in [
-            ("OnlySelectedElement", true),
+            ("OnlySelectedElement", show_only_selected),
+            ("WithChildrenElement", show_with_children),
             ("AvailableColumnsElementCommandsV85", false),
         ] {
             for p in [
@@ -1340,21 +1468,25 @@ impl LiveForms {
                 let _ = run.set_item_local(item, p, onec_client::PropValue::Bool(on));
             }
         }
-        for p in [
-            onec_client::ItemProp::Visible,
-            onec_client::ItemProp::Enabled,
-        ] {
-            let _ = run.set_item_local(
-                "WithChildrenElement",
-                p,
-                onec_client::PropValue::Bool(with_children),
-            );
-        }
         Ok(())
     }
 
-    pub fn fill_find_form(&mut self, k: usize, found: usize) -> Result<(), String> {
-        let Some(table) = self.main_list_table(k) else {
+    pub fn fill_find_form(
+        &mut self,
+        k: usize,
+        found: usize,
+        source_table: Option<i64>,
+    ) -> Result<(), String> {
+        let tid = source_table.or_else(|| {
+            let table = self.main_list_table(k)?;
+            self.forms
+                .get(k)
+                .and_then(Option::as_ref)?
+                .run
+                .find_item(&table)
+                .map(|i| i.id)
+        });
+        let Some(tid) = tid else {
             return Ok(());
         };
         let fill = {
@@ -1364,111 +1496,32 @@ impl LiveForms {
                 .and_then(Option::as_ref)
                 .ok_or("the form is closed")?
                 .run;
-            let tid = run.find_item(&table).map(|i| i.id).ok_or("no table")?;
-            let fields: Vec<&onec_client::FormItem> = run
-                .items()
-                .iter()
-                .filter(|i| i.parent == Some(tid) && i.tag == "field" && i.data_path.is_some())
-                .collect();
-            let current = run.current().table(tid).cloned();
-            let column = current
-                .as_ref()
-                .and_then(|c| c.column.clone())
-                .or_else(|| fields.iter().find(|f| f.visible).map(|f| f.name.clone()))
-                .ok_or("the list has no column")?;
-            let index = fields.iter().position(|f| f.name == column).unwrap_or(0);
-            let path = run
-                .find_item(&column)
-                .and_then(|i| i.data_path.clone())
-                .unwrap_or_default();
-            let field = path.rsplit('.').next().unwrap_or(&path).to_string();
-            let cells = current.as_ref().and_then(|c| match (&c.row, &c.record) {
-                (Some(onec_client::Value::Undefined), _) => None,
-                (Some(r), _) => run.row_cells(tid, r),
-                (None, Some(k)) => run.record_cells(tid, k),
-                _ => None,
-            });
-            let cell = cells.as_ref().and_then(|cs| {
-                cs.iter()
-                    .find(|c| {
-                        bsl_prim::fold_name(&c.en) == bsl_prim::fold_name(&field)
-                            || bsl_prim::fold_name(&c.ru) == bsl_prim::fold_name(&field)
-                    })
-                    .cloned()
-            });
-            let ty = run.list_field_type(tid, &field);
-            let typed = cell.as_ref().is_some_and(|c| {
-                matches!(c.type_info, Some(onec_client::dlist::CellTypeInfo::Type(_)))
-            });
-            let empty_of = |ty: &Option<onec_client::dlist::FieldType>| match ty {
-                Some(onec_client::dlist::FieldType::Date) => {
-                    onec_client::Date::new(1, 1, 1, 0, 0, 0)
-                        .map_or(onec_client::Value::Undefined, onec_client::Value::Date)
-                }
-                Some(onec_client::dlist::FieldType::Number) => {
-                    onec_client::Value::Number(onec_client::Decimal::from_i64(0))
-                }
-                Some(onec_client::dlist::FieldType::Bool) => onec_client::Value::Bool(false),
-                _ => onec_client::Value::String(String::new()),
-            };
-            let pattern = match cell.as_ref().and_then(|c| c.value.clone()) {
-                _ if typed => onec_client::Value::String(
-                    cell.as_ref()
-                        .and_then(|c| c.text.clone())
-                        .unwrap_or_default(),
-                ),
-                Some(onec_client::Value::Date(d)) => {
-                    let iso = d.to_string();
-                    let n =
-                        |r: std::ops::Range<usize>| iso.get(r).and_then(|t| t.parse::<u32>().ok());
-                    match (n(0..4), n(5..7), n(8..10)) {
-                        (Some(y), Some(m), Some(day)) => onec_client::Date::new(y, m, day, 0, 0, 0)
-                            .map_or(onec_client::Value::Date(d), onec_client::Value::Date),
-                        _ => onec_client::Value::Date(d),
-                    }
-                }
-                Some(v) => v,
-                None => empty_of(&ty),
-            };
-            let string = matches!(pattern, onec_client::Value::String(_)) && !typed;
-            let compare_open = string
-                || matches!(pattern, onec_client::Value::Ref(_))
-                || matches!(ty, Some(onec_client::dlist::FieldType::Other(_)) if !typed);
-            let hierarchy = run.list_dlp_attr(tid, "pfni").is_some();
-            let at_root = run.list_parent(tid).is_none();
-            (
-                pattern,
-                if string { 1 } else { 2 },
-                index,
-                compare_open,
-                hierarchy,
-                at_root,
-            )
+            if run.has_dynamic_list(tid) {
+                fill_find_dlist(run, self.session.as_ref(), tid)?
+            } else {
+                fill_find_table(run, tid)?
+            }
         };
-        let (pattern, compare, index, compare_open, hierarchy, at_root) = fill;
         let run = &mut self
             .forms
             .get_mut(found)
             .and_then(Option::as_mut)
             .ok_or("the form «Найти» is closed")?
             .run;
-        run.set_attr_local("Pattern", pattern)?;
+        run.set_attr_local("Pattern", fill.pattern)?;
         run.set_attr_local(
             "CompareType",
-            onec_client::Value::Number(onec_client::Decimal::from_i64(compare)),
+            onec_client::Value::Number(onec_client::Decimal::from_i64(fill.compare)),
         )?;
         run.set_attr_local(
             "FieldIndex",
             onec_client::Value::Number(onec_client::Decimal::from_i64(
-                i64::try_from(index).unwrap_or(0),
+                i64::try_from(fill.index).unwrap_or(0),
             )),
         )?;
-        run.set_attr_local("HaveHierarchy", onec_client::Value::Bool(hierarchy))?;
-        if hierarchy && at_root {
-            run.set_attr_local(
-                "CurrentGroup",
-                onec_client::Value::String("Корневая группа".into()),
-            )?;
+        run.set_attr_local("HaveHierarchy", onec_client::Value::Bool(fill.hierarchy))?;
+        if let Some(group_text) = fill.current_group {
+            run.set_attr_local("CurrentGroup", onec_client::Value::String(group_text))?;
         }
         let set =
             |run: &mut onec_client::FormRun, item: &str, p: onec_client::ItemProp, v: bool| {
@@ -1479,12 +1532,20 @@ impl LiveForms {
             run,
             "CompareType",
             onec_client::ItemProp::Enabled,
-            compare_open,
+            fill.compare_open,
         );
+        if fill.hide_current_group {
+            set(run, "CurrentGroup", onec_client::ItemProp::Visible, false);
+        }
         if let Some(options) = run.find_item("HierarchyOptions").map(|i| i.id) {
             run.current_mut().set_page(
                 options,
-                if hierarchy { "HierNormal" } else { "HierNone" }.to_string(),
+                if fill.hierarchy {
+                    "HierNormal"
+                } else {
+                    "HierNone"
+                }
+                .to_string(),
             );
         }
         Ok(())
@@ -1689,6 +1750,9 @@ impl LiveForms {
         if id == LIST_SETTINGS {
             return self.list_settings(k);
         }
+        if id == HELP {
+            return self.open_help(k);
+        }
         if id == REPORT_STANDARD_SETTINGS {
             return self.report_standard_settings(k);
         }
@@ -1699,6 +1763,37 @@ impl LiveForms {
             })?;
             self.remember_searches(k);
             return Ok(());
+        }
+        if id == LIST_LEVEL_DOWN {
+            let Some(table) = self.main_list_table(k) else {
+                return Ok(());
+            };
+            if let Some(root) = self.tree_root_ref(k, &table) {
+                return self.with_live(k, |mut s, mut l| {
+                    let r = match l.run.find_item(&table).map(|i| i.id) {
+                        Some(tid) => s
+                            .form_list_expand_root(&mut l.run, tid, &root)
+                            .map_err(|e| e.to_string()),
+                        None => Err(format!("{table}: no table")),
+                    };
+                    (s, l, r)
+                });
+            }
+            let hierarchical = self
+                .forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .map(|l| &l.run)
+                .and_then(|run| run.find_item(&table).map(|i| (run, i.id)))
+                .is_some_and(|(run, tid)| {
+                    run.list_dlp_attr(tid, "pfni").is_some() || run.list_is_grouped(tid)
+                });
+            if !hierarchical {
+                return Ok(());
+            }
+            return Err(format!(
+                "«Уровень вниз» of {table} not on the root of a tree is not implemented (not observed with 1cv8c)"
+            ));
         }
         if id == LIST_LEVEL_UP {
             return self.with_live(k, |mut s, mut l| {
@@ -1757,6 +1852,16 @@ impl LiveForms {
                         return Err(format!(
                             "the parameter {path} of the command of {item}: the table has no current row of a \
                              reference (not implemented, not observed)"
+                        ));
+                    }
+                }
+            } else if path.starts_with("ОБЪЕКТ.") {
+                match run.value_of(&path) {
+                    Some(onec_client::Value::Ref(r)) if !r.is_empty() => r,
+                    _ => {
+                        return Err(format!(
+                            "the parameter {path} of the command of {item}: a value that is no filled reference \
+                             (not implemented, not observed)"
                         ));
                     }
                 }
@@ -1871,6 +1976,68 @@ impl LiveForms {
         });
         self.forms.push(Some(live));
         self.owners.push(FormOwner::Form(k));
+        Ok(())
+    }
+
+    pub fn open_help(&mut self, k: usize) -> Result<(), String> {
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        let existing = self.forms.iter().position(|f| {
+            f.as_ref().is_some_and(|l| {
+                l.run
+                    .opened_form()
+                    .names
+                    .last()
+                    .is_some_and(|n| n == "Help")
+            })
+        });
+        if let Some(h) = existing {
+            let source_opened = self
+                .forms
+                .get(k)
+                .and_then(Option::as_ref)
+                .ok_or("the form is closed")?
+                .run
+                .opened_form()
+                .clone();
+            let mut state = std::mem::take(&mut self.state);
+            let r = self.with_live(h, |s, l| {
+                refresh_help_live(s, &source_opened, l, &opts, &mut state)
+            });
+            self.state = state;
+            return r;
+        }
+        let mut state = std::mem::take(&mut self.state);
+        let mut opened = None;
+        let r = self.with_live(k, |s, l| {
+            let (s, l, r) = open_help_live(s, l, &opts, &mut state);
+            match r {
+                Ok(x) => {
+                    opened = Some(x);
+                    (s, l, Ok(()))
+                }
+                Err(e) => (s, l, Err(e)),
+            }
+        });
+        self.state = state;
+        r?;
+        let live = opened.ok_or("the help form was not opened")?;
+        self.adopted.push(Opened {
+            index: self.forms.len(),
+            shown: live.shown,
+            failed: live.failed.clone(),
+        });
+        self.forms.push(Some(live));
+        self.owners.push(FormOwner::Scenario);
         Ok(())
     }
 
@@ -2951,3 +3118,394 @@ fn list_search(
     }
     Ok(())
 }
+
+struct FindFill {
+    pattern: onec_client::Value,
+    compare: i64,
+    index: usize,
+    compare_open: bool,
+    hierarchy: bool,
+    current_group: Option<String>,
+    hide_current_group: bool,
+}
+
+fn output_form_options(
+    is_dlist: bool,
+    is_tree: bool,
+    single_row: bool,
+    repres: Option<&str>,
+    searching: bool,
+    grouped: bool,
+    has_pfni: bool,
+) -> (bool, bool) {
+    let show_only_selected = !single_row;
+    let show_with_children = if is_dlist {
+        !searching && (grouped || (has_pfni && repres != Some("List")))
+    } else if is_tree {
+        repres != Some("List")
+    } else {
+        false
+    };
+    (show_only_selected, show_with_children)
+}
+
+fn table_is_tree(run: &onec_client::FormRun, tbl: &onec_client::FormItem) -> bool {
+    if let Some(path) = tbl.data_path.as_deref()
+        && let Some(c) = run.collection_named(path)
+    {
+        return run.coll_is_tree(c);
+    }
+    tbl.tdp_types.iter().any(|t| {
+        matches!(
+            t.rsplit(':').next().unwrap_or(t),
+            "FormDataTree" | "ValueTree"
+        )
+    })
+}
+
+fn table_is_value_list(run: &onec_client::FormRun, tbl: &onec_client::FormItem) -> bool {
+    if let Some(path) = tbl.data_path.as_deref()
+        && matches!(run.value_of(path), Some(onec_client::Value::ValueList(_)))
+    {
+        return true;
+    }
+    tbl.tdp_types.iter().any(|t| {
+        matches!(
+            t.rsplit(':').next().unwrap_or(t),
+            "ValueListType" | "ValueList"
+        )
+    })
+}
+
+fn date_beg_of_day(d: onec_client::Date) -> onec_client::Date {
+    let iso = d.to_string();
+    let n = |r: std::ops::Range<usize>| iso.get(r).and_then(|t| t.parse::<u32>().ok());
+    match (n(0..4), n(5..7), n(8..10)) {
+        (Some(y), Some(m), Some(day)) => onec_client::Date::new(y, m, day, 0, 0, 0).unwrap_or(d),
+        _ => d,
+    }
+}
+
+fn is_undef_or_null_type(ty: &str) -> bool {
+    matches!(
+        ty.rsplit(':').next().unwrap_or(ty),
+        "Undefined" | "Null" | "nil"
+    )
+}
+
+fn is_ref_type_name(ty: &str) -> bool {
+    ty.starts_with("cfg:") && ty.contains("Ref.") && !ty.starts_with("cfg:EnumRef.")
+}
+
+fn table_visible_fields(run: &onec_client::FormRun, tid: i64) -> Vec<&onec_client::FormItem> {
+    let items = run.items();
+    let under_table = |mut parent: Option<i64>| -> bool {
+        while let Some(pid) = parent {
+            if pid == tid {
+                return true;
+            }
+            let Some(p) = items.iter().find(|i| i.id == pid) else {
+                return false;
+            };
+            if p.tag != "group" || !p.visible {
+                return false;
+            }
+            parent = p.parent;
+        }
+        false
+    };
+    items
+        .iter()
+        .filter(|i| i.tag == "field" && i.visible && i.data_path.is_some() && under_table(i.parent))
+        .collect()
+}
+
+fn fill_find_dlist(
+    run: &onec_client::FormRun,
+    session: Option<&Session>,
+    tid: i64,
+) -> Result<FindFill, String> {
+    let fields: Vec<&onec_client::FormItem> = run
+        .items()
+        .iter()
+        .filter(|i| i.parent == Some(tid) && i.tag == "field" && i.data_path.is_some())
+        .collect();
+    let current = run.current().table(tid).cloned();
+    let column = current
+        .as_ref()
+        .and_then(|c| c.column.clone())
+        .or_else(|| fields.iter().find(|f| f.visible).map(|f| f.name.clone()))
+        .ok_or("the list has no column")?;
+    let index = fields.iter().position(|f| f.name == column).unwrap_or(0);
+    let col_item = run.find_item(&column);
+    let path = col_item
+        .and_then(|i| i.data_path.clone())
+        .unwrap_or_default();
+    let field = path.rsplit('.').next().unwrap_or(&path).to_string();
+    let is_group_row = current.as_ref().is_some_and(|c| {
+        c.row
+            .as_ref()
+            .is_some_and(|r| run.list_row_is_group(tid, r))
+    });
+    let cells = if is_group_row {
+        None
+    } else {
+        current.as_ref().and_then(|c| match (&c.row, &c.record) {
+            (Some(onec_client::Value::Undefined), _) => None,
+            (Some(r), _) => run.row_cells(tid, r),
+            (None, Some(k)) => run.record_cells(tid, k),
+            _ => None,
+        })
+    };
+    let cell = cells.as_ref().and_then(|cs| {
+        cs.iter()
+            .find(|c| {
+                bsl_prim::fold_name(&c.en) == bsl_prim::fold_name(&field)
+                    || bsl_prim::fold_name(&c.ru) == bsl_prim::fold_name(&field)
+            })
+            .cloned()
+    });
+    let col_tdp = col_item.map_or(&[][..], |i| i.tdp_types.as_slice());
+    let tdp_single = match col_tdp {
+        [one] => Some(one.as_str()),
+        _ => None,
+    };
+    let ty = run
+        .list_field_type(tid, &field)
+        .or_else(|| match tdp_single? {
+            "xs:dateTime" | "xs:date" => Some(onec_client::dlist::FieldType::Date),
+            "xs:decimal" => Some(onec_client::dlist::FieldType::Number),
+            "xs:boolean" => Some(onec_client::dlist::FieldType::Bool),
+            "xs:string" => Some(onec_client::dlist::FieldType::String),
+            other => Some(onec_client::dlist::FieldType::Other(other.to_string())),
+        });
+    let cell_type_name = cell.as_ref().and_then(|c| match &c.type_info {
+        Some(onec_client::dlist::CellTypeInfo::Type(t)) => Some(t),
+        _ => None,
+    });
+    let typed = tdp_single == Some("v8:Type") || cell_type_name.is_some();
+    let empty_of = |ty: &Option<onec_client::dlist::FieldType>| match ty {
+        Some(onec_client::dlist::FieldType::Date) => onec_client::Date::new(1, 1, 1, 0, 0, 0)
+            .map_or(onec_client::Value::Undefined, onec_client::Value::Date),
+        Some(onec_client::dlist::FieldType::Number) => {
+            onec_client::Value::Number(onec_client::Decimal::from_i64(0))
+        }
+        Some(onec_client::dlist::FieldType::Bool) => onec_client::Value::Bool(false),
+        _ => onec_client::Value::String(String::new()),
+    };
+    let pattern = if let Some(type_name) = cell_type_name {
+        let pres = session
+            .and_then(|s| s.cached_type_clsid(type_name.local()))
+            .and_then(|clsid| run.list_dlp_doc_presentation(tid, &clsid))
+            .or_else(|| cell.as_ref().and_then(|c| c.text.clone()))
+            .unwrap_or_default();
+        onec_client::Value::String(pres)
+    } else {
+        match cell.as_ref().and_then(|c| c.value.clone()) {
+            Some(onec_client::Value::Date(d)) => onec_client::Value::Date(date_beg_of_day(d)),
+            Some(v) => v,
+            None => empty_of(&ty),
+        }
+    };
+    let is_string_pattern = !typed
+        && match cell.as_ref().and_then(|c| c.value.as_ref()) {
+            Some(v) => matches!(v, onec_client::Value::String(_)),
+            None => matches!(ty, Some(onec_client::dlist::FieldType::String)),
+        };
+    let is_ref_pattern = !typed
+        && match cell.as_ref().and_then(|c| c.value.as_ref()) {
+            Some(v) => matches!(v, onec_client::Value::Ref(_)),
+            None => {
+                matches!(ty, Some(onec_client::dlist::FieldType::Ref(_)))
+                    || tdp_single.is_some_and(is_ref_type_name)
+            }
+        };
+    let compare_open = !typed
+        && (is_string_pattern
+            || is_ref_pattern
+            || (cell.is_some() && matches!(ty, Some(onec_client::dlist::FieldType::Other(_)))));
+    let hierarchy = run.list_dlp_attr(tid, "pfni").is_some()
+        && !run.list_has_grouping(tid)
+        && (run.list_is_tree(tid)
+            || run.item(tid).and_then(|t| t.representation.as_deref()) != Some("List"));
+    let at_root = run.list_parent(tid).is_none();
+    Ok(FindFill {
+        pattern,
+        compare: if is_string_pattern { 1 } else { 2 },
+        index,
+        compare_open,
+        hierarchy,
+        current_group: (hierarchy && at_root).then(|| "Корневая группа".into()),
+        hide_current_group: false,
+    })
+}
+
+fn table_find_pattern_and_compare(
+    cell: Option<onec_client::Value>,
+    tdp: &[String],
+) -> (onec_client::Value, i64, bool) {
+    let single = match tdp {
+        [one] => Some(one.as_str()),
+        _ => None,
+    };
+    let pattern = match cell {
+        Some(onec_client::Value::Date(d)) => onec_client::Value::Date(date_beg_of_day(d)),
+        Some(v) if !matches!(v, onec_client::Value::Undefined) => v,
+        _ => match single {
+            Some("xs:decimal") => onec_client::Value::Number(onec_client::Decimal::from_i64(0)),
+            Some("xs:boolean") => onec_client::Value::Bool(false),
+            Some("xs:dateTime" | "xs:date") => onec_client::Date::new(1, 1, 1, 0, 0, 0)
+                .map_or(onec_client::Value::Undefined, onec_client::Value::Date),
+            Some("xs:string") => onec_client::Value::String(String::new()),
+            Some(_) => onec_client::Value::String(String::new()),
+            None => onec_client::Value::Undefined,
+        },
+    };
+    let is_string = match &pattern {
+        onec_client::Value::String(_) => single.is_none() || single == Some("xs:string"),
+        _ => false,
+    };
+    let is_ref = match &pattern {
+        onec_client::Value::Ref(_) => true,
+        onec_client::Value::String(_) => single.is_some_and(is_ref_type_name),
+        _ => false,
+    };
+    let compare = if is_string { 1 } else { 2 };
+    let compare_open = is_string || is_ref;
+    (pattern, compare, compare_open)
+}
+
+fn field_matches_name(f: &onec_client::FormField, name: &str) -> bool {
+    let want = bsl_prim::fold_name(name);
+    f.name
+        .as_deref()
+        .is_some_and(|n| bsl_prim::fold_name(n) == want)
+        || f.name_ru
+            .as_deref()
+            .is_some_and(|n| bsl_prim::fold_name(n) == want)
+}
+
+fn fill_find_table(run: &onec_client::FormRun, tid: i64) -> Result<FindFill, String> {
+    let tbl = run.item(tid).ok_or("no table")?;
+    let is_tree = table_is_tree(run, tbl);
+    let is_value_list = !is_tree && table_is_value_list(run, tbl);
+    let coll = tbl
+        .data_path
+        .as_deref()
+        .and_then(|p| run.collection_named(p));
+    let coll_cols = coll.map(|c| run.coll_columns(c)).unwrap_or_default();
+
+    let visible = table_visible_fields(run, tid);
+    let mut available: Vec<(&onec_client::FormItem, String, Vec<String>)> = Vec::new();
+    for col in visible {
+        let path = col.data_path.as_deref().unwrap_or("");
+        let field = path.rsplit('.').next().unwrap_or(path).to_string();
+        let mut tdp = col.tdp_types.clone();
+        if tdp.is_empty()
+            && let Some(cf) = coll_cols.iter().find(|f| field_matches_name(f, &field))
+        {
+            tdp = cf.ty.ids.clone();
+        }
+        if !is_tree && !is_value_list {
+            tdp.retain(|t| !is_undef_or_null_type(t));
+            if tdp.is_empty() {
+                continue;
+            }
+        } else if is_tree {
+            if tdp.is_empty() {
+                continue;
+            }
+        } else {
+            let is_val_col =
+                bsl_prim::fold_name(&field) == "value" || bsl_prim::fold_name(&field) == "значение";
+            if tdp.is_empty() && !is_val_col {
+                continue;
+            }
+        }
+        available.push((col, field, tdp));
+    }
+
+    let current = run.current().table(tid).cloned();
+    let matched_idx = current
+        .as_ref()
+        .and_then(|c| c.column.as_deref())
+        .and_then(|col_name| {
+            available.iter().rposition(|(c, _, _)| {
+                bsl_prim::fold_name(&c.name) == bsl_prim::fold_name(col_name)
+            })
+        });
+    let index = matched_idx.unwrap_or(0);
+    let cell = if let Some(idx) = matched_idx
+        && let Some((_, field, _)) = available.get(idx)
+        && let Some(row_val) = current.as_ref().and_then(|c| c.row.as_ref())
+        && let onec_client::Value::Number(row_num) = row_val
+        && let Ok(row_id) = row_num.to_string().parse::<i64>()
+    {
+        if let Some(c) = coll {
+            coll_cols
+                .iter()
+                .position(|f| field_matches_name(f, field))
+                .and_then(|ci| run.coll_cell(c, row_id, ci).ok())
+                .and_then(|cell| match cell {
+                    onec_client::Cell::Value(v) => Some(v),
+                    onec_client::Cell::Raw(_) => None,
+                })
+        } else if is_value_list {
+            tbl.data_path
+                .as_deref()
+                .and_then(|p| run.value_of(p))
+                .and_then(|v| match v {
+                    onec_client::Value::ValueList(vl) => {
+                        let item = usize::try_from(row_id)
+                            .ok()
+                            .and_then(|i| vl.items().get(i))?;
+                        match bsl_prim::fold_name(field).as_str() {
+                            "value" | "значение" => Some(item.value.clone()),
+                            "presentation" | "представление" => {
+                                Some(onec_client::Value::String(item.presentation.clone()))
+                            }
+                            "check" | "пометка" => {
+                                Some(onec_client::Value::Bool(item.check))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let tdp = available
+        .get(index)
+        .map_or(&[][..], |(_, _, tdp)| tdp.as_slice());
+    let (pattern, compare, compare_open) = table_find_pattern_and_compare(cell, tdp);
+    let hierarchy = is_tree && tbl.representation.as_deref() != Some("List");
+    Ok(FindFill {
+        pattern,
+        compare,
+        index,
+        compare_open,
+        hierarchy,
+        current_group: hierarchy.then(|| " ".into()),
+        hide_current_group: hierarchy,
+    })
+}
+
+const LOCKING_STANDARD_COMMANDS: &[&str] = &[
+    "Write",
+    "WriteAndClose",
+    "Post",
+    "PostAndClose",
+    "UndoPosting",
+    "SetDeletionMark",
+    "Delete",
+    "Copy",
+    "Create",
+    "CreateByParameter",
+    "CreateFolder",
+    "MoveItem",
+];

@@ -109,6 +109,7 @@ struct Command {
     key: (String, String, String),
     object: String,
     object_name: String,
+    kind: MdKind,
     unseen: Option<String>,
     xml: String,
     menu: String,
@@ -148,8 +149,9 @@ impl Section {
             .as_ref()
             .map(|p| {
                 format!(
-                    "<pic xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui\" \
-t=\"false\" ref=\"d2p1:{}\"/>",
+                    "<pic xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui\"{} \
+ref=\"d2p1:{}\"/>",
+                    if self.picture_transparent { "" } else { " t=\"false\"" },
                     esc(p)
                 )
             })
@@ -715,6 +717,7 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
         key: (fold(&p.text), p.text, p.id),
         object: o.id.to_string(),
         object_name: format!("{}.{}", o.kind.as_str(), o.name),
+        kind: o.kind,
         unseen: p.unseen,
         xml,
     }
@@ -1137,7 +1140,8 @@ fn node(
     lang: &str,
     nested: bool,
     lifted: &mut Vec<Command>,
-) -> Result<Node, Refusal> {
+    access: &Access<'_>,
+) -> Result<Option<Node>, Refusal> {
     if flag(s, "UseOneCommand") {
         return Err(Refusal(format!(
             "UseOneCommand of the subsystem {}",
@@ -1172,6 +1176,12 @@ fn node(
             }
         }
     }
+    let denied: Vec<(String, String)> = commands
+        .iter()
+        .filter(|c| !access.allows(&c.reference.0, &c.reference.1, Some(c.kind)))
+        .map(|c| c.reference.clone())
+        .collect();
+    commands.retain(|c| !denied.contains(&c.reference));
     let settings = match s.parts.command_interface.as_ref() {
         None => Settings::default(),
         Some(ci) => settings(ci).ok_or_else(|| {
@@ -1180,7 +1190,7 @@ fn node(
             ))
         })?,
     };
-    let by_roles = apply(&settings, &mut commands, path)?;
+    let by_roles = apply(&settings, &mut commands, path, access, &denied)?;
     let mut search = commands.clone();
     order(&settings, &mut search);
     let mut children_lifted = Vec::new();
@@ -1209,15 +1219,30 @@ fn node(
     }
     let mut children = Vec::new();
     for child in nested_ones {
+        let id = child.id.to_string();
+        if !(access.has)(&id, "View") {
+            continue;
+        }
+        if let Some((_, v)) = settings
+            .subsystems_visibility
+            .iter()
+            .find(|(u, _)| u.eq_ignore_ascii_case(&id))
+            && !access.visible(v)
+        {
+            continue;
+        }
         let child_path = format!("{path}.Подсистема.{}", child.name);
-        children.push(node(
+        if let Some(n) = node(
             ix,
             child,
             &child_path,
             lang,
             true,
             &mut children_lifted,
-        )?);
+            access,
+        )? {
+            children.push(n);
+        }
     }
     if nested {
         let mut own = Vec::new();
@@ -1250,6 +1275,9 @@ fn node(
         }
     }
     order(&settings, &mut commands);
+    if !commands.iter().any(|c| c.visible) && children.is_empty() {
+        return Ok(None);
+    }
     if !commands
         .iter()
         .any(|c| c.visible && matches!(c.group, Group::Important | Group::Navigator))
@@ -1270,7 +1298,7 @@ fn node(
             }
         }
     }
-    Ok(Node {
+    Ok(Some(Node {
         id: s.id.to_string(),
         path: path.to_owned(),
         shown: local(&s.synonym, lang).unwrap_or_else(|| s.name.clone()),
@@ -1278,14 +1306,17 @@ fn node(
         search,
         by_roles: by_roles || children.iter().any(|c| c.by_roles),
         children,
-    })
+    }))
 }
 
-fn apply(settings: &Settings, commands: &mut [Command], path: &str) -> Result<bool, Refusal> {
+fn apply(
+    settings: &Settings,
+    commands: &mut [Command],
+    path: &str,
+    access: &Access<'_>,
+    denied: &[(String, String)],
+) -> Result<bool, Refusal> {
     let what = format!("the command interface of the subsystem {path}");
-    if !settings.subsystems_visibility.is_empty() {
-        return Err(Refusal(format!("SubsystemsVisibility of {what}")));
-    }
     let mut by_roles = false;
     for (r, v) in &settings.visibility {
         by_roles |= v.roles > 0;
@@ -1293,7 +1324,8 @@ fn apply(settings: &Settings, commands: &mut [Command], path: &str) -> Result<bo
             .iter_mut()
             .find(|c| c.reference == (r.index.clone(), r.id.clone()))
         {
-            Some(c) => c.visible = v.common,
+            Some(c) => c.visible = access.visible(v),
+            None if denied.contains(&(r.index.clone(), r.id.clone())) => {}
             None if v.common => {
                 return Err(Refusal(format!(
                     "the visible command {}:{} out of the subsystem in {what}",
@@ -1356,8 +1388,10 @@ fn explanation(o: &MdObject, lang: &str) -> Option<String> {
 pub(crate) fn sections(
     c: &Configuration,
     lang: &str,
-    order: &[String],
+    settings: &Settings,
+    access: &Access<'_>,
 ) -> Result<Vec<Section>, Refusal> {
+    let order = &settings.subsystems_order;
     let mut out = Vec::new();
     let mut top: Vec<&MdObject> = c
         .objects
@@ -1389,14 +1423,31 @@ pub(crate) fn sections(
     }
     let ix = Index::new(c);
     for s in top {
-        let root = node(
+        let id = s.id.to_string();
+        if !(access.has)(&id, "View") {
+            continue;
+        }
+        if let Some((_, v)) = settings
+            .subsystems_visibility
+            .iter()
+            .find(|(u, _)| u.eq_ignore_ascii_case(&id))
+            && !access.visible(v)
+        {
+            continue;
+        }
+        let root = match node(
             &ix,
             s,
             &format!("Подсистема.{}", s.name),
             lang,
             false,
             &mut Vec::new(),
-        );
+            access,
+        ) {
+            Ok(Some(n)) => Ok(n),
+            Ok(None) => continue,
+            Err(r) => Err(r),
+        };
         let shown = local(&s.synonym, lang).unwrap_or_else(|| s.name.clone());
         out.push(Section {
             id: s.id.to_string(),
@@ -1631,6 +1682,35 @@ struct CmdRef {
 struct Visibility {
     common: bool,
     roles: usize,
+    values: Vec<(String, bool)>,
+}
+
+pub(crate) struct Access<'a> {
+    pub roles: Option<&'a [String]>,
+    pub has: &'a dyn Fn(&str, &'static str) -> bool,
+}
+
+impl Access<'_> {
+    fn visible(&self, v: &Visibility) -> bool {
+        match self.roles {
+            None => v.common,
+            Some(roles) => roles.iter().any(|r| {
+                v.values
+                    .iter()
+                    .find(|(x, _)| x.eq_ignore_ascii_case(r))
+                    .map_or(v.common, |(_, b)| *b)
+            }),
+        }
+    }
+
+    fn allows(&self, index: &str, uuid: &str, kind: Option<MdKind>) -> bool {
+        let right = match (index, kind) {
+            ("1", Some(MdKind::InformationRegister)) => "Edit",
+            ("1" | "2", _) => "InteractiveInsert",
+            _ => "View",
+        };
+        (self.has)(uuid, right)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1680,8 +1760,22 @@ fn visibility(t: &Tree) -> Option<Visibility> {
         "0" => false,
         _ => return None,
     };
-    let roles = inner.at(2)?.text()?.parse().ok()?;
-    Some(Visibility { common, roles })
+    let roles: usize = inner.at(2)?.text()?.parse().ok()?;
+    let mut values = Vec::with_capacity(roles);
+    for k in 0..roles {
+        let role = inner.at(3 + 2 * k)?.text()?.to_ascii_lowercase();
+        let value = match inner.at(4 + 2 * k)?.at(1)?.text()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        values.push((role, value));
+    }
+    Some(Visibility {
+        common,
+        roles,
+        values,
+    })
 }
 
 pub(crate) fn settings(ci: &md_model::parts::CommandInterface) -> Option<Settings> {
@@ -1755,7 +1849,7 @@ pub(crate) fn configuration_settings(
     let other: Vec<&str> = s
         .parts()
         .into_iter()
-        .filter(|p| *p != "SubsystemsOrder")
+        .filter(|p| *p != "SubsystemsOrder" && *p != "SubsystemsVisibility")
         .collect();
     if !other.is_empty() {
         return Err(Refusal(format!(
@@ -2157,6 +2251,7 @@ pub(crate) fn main_section(
     c: &Configuration,
     lang: &str,
     ci: Option<&md_model::parts::CommandInterface>,
+    access: &Access<'_>,
 ) -> Result<MainSection, Refusal> {
     let Some(ci) = ci else {
         return Ok(MainSection::default());
@@ -2171,13 +2266,12 @@ pub(crate) fn main_section(
     let mut groups: Vec<PanelGroup> = Vec::new();
     let mut hidden: Vec<&CmdRef> = Vec::new();
     for (r, v) in &s.visibility {
-        if v.roles > 0 {
-            return Err(Refusal(format!(
-                "the visibility of the command {}:{} by roles in {what}",
-                r.index, r.id
-            )));
-        }
-        if !v.common {
+        let kind = c
+            .objects
+            .iter()
+            .find(|o| o.id.to_string().eq_ignore_ascii_case(&r.id))
+            .map(|o| o.kind);
+        if !access.visible(v) || !access.allows(&r.index, &r.id, kind) {
             hidden.push(r);
             continue;
         }

@@ -195,6 +195,13 @@ pub fn command_module_ids(cfg: &Configuration) -> Vec<(String, String)> {
         .collect()
 }
 
+pub fn command_module_text(cfg: &Configuration, full: &str) -> Option<String> {
+    let name = full.strip_suffix(".МодульКоманды")?;
+    commands(cfg)
+        .find(|f| f.name(Lang::Ru).to_lowercase() == name.to_lowercase())
+        .and_then(|f| f.module_text())
+}
+
 pub fn command_module(cfg: &Configuration, id: &str) -> Option<(String, String)> {
     let f = by_id(cfg, id)?;
     let text = f.module_text()?;

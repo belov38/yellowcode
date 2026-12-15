@@ -1035,6 +1035,13 @@ pub(crate) fn fields_read(cfg: &Configuration, schema: &[u8]) -> bool {
     filter_fields(cfg, schema).is_ok()
 }
 
+pub(crate) fn available_fields(
+    cfg: &Configuration,
+    schema: &[u8],
+) -> Result<Vec<Field>, QueryError> {
+    filter_fields(cfg, schema).map(|(fields, _)| fields)
+}
+
 fn resource_paths(schema: &[u8]) -> Result<Vec<String>, QueryError> {
     let text = std::str::from_utf8(schema).map_err(|_| unobserved("the schema is not UTF-8"))?;
     let doc = roxmltree::Document::parse(text.strip_prefix('\u{feff}').unwrap_or(text))

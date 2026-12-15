@@ -243,6 +243,7 @@ mngbase:IDS_WRITE	Записать
 mngbase:IDS_WRITEANDCLOSE	Записать и закрыть
 mngbase:IDS_WRITEANDCLOSELONG	Записать объект и закрыть форму
 mngbase:IDS_WRITEOBJECT	Записать объект
+mngcore:IDS_BLOCK_OBJECT_CANT_START_EDITING	Не удалось начать редактирование
 mngcore:IDS_CMD_GLOBALSEARCHCURRENTSEL	Искать везде
 mngcore:IDS_CMD_GLOBALSEARCHCURRENTSEL_DESCR	Искать везде
 mngcore:IDS_SETUP_LIST_CAPTION	Настройка списка

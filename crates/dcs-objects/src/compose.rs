@@ -756,6 +756,30 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
             value,
         });
     }
+    if charts.is_empty()
+        && table.is_none()
+        && detail.is_none()
+        && pivot.is_none()
+        && grid.is_none()
+        && hier.is_none()
+    {
+        params.sort_by(|a, b| a.0.cmp(&b.0));
+        return Ok(Plan {
+            query: String::new(),
+            params,
+            resources,
+            charts,
+            data_params,
+            vc: false,
+            records: None,
+            table,
+            detail,
+            pivot,
+            grid,
+            hier,
+            filters,
+        });
+    }
     let mut groups: Vec<String> = charts.iter().map(|c| c.group.clone()).collect();
     groups.extend(
         charts

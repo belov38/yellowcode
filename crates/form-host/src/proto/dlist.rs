@@ -774,7 +774,7 @@ pub(crate) fn main_table<'a>(
                 fields.push(std(place("Description"), "Description", "Наименование"));
             }
             fields.push(std(REF_FIELD, "Ref", "Ссылка"));
-            if owned && !hierarchical {
+            if owned {
                 fields.push(std(place("Owner"), "Owner", "Владелец"));
             }
             if kind == MdKind::ChartOfCharacteristicTypes {
@@ -966,18 +966,39 @@ pub(crate) fn used_fields(
     own: bool,
     stored: Option<&[(String, u32)]>,
 ) -> Result<Vec<ListField>, QueryError> {
-    fields_of(t, items, attr, use_always, false, own, stored)
+    used_fields_with_rights(
+        t,
+        items,
+        attr,
+        use_always,
+        own,
+        stored,
+        &super::rights::FormRights::default(),
+    )
 }
 
-pub(crate) fn row_fields(
+pub(crate) fn used_fields_with_rights(
     t: &MainTable,
     items: &[form_model::Item],
     attr: &str,
     use_always: &[String],
     own: bool,
     stored: Option<&[(String, u32)]>,
+    rights: &super::rights::FormRights,
 ) -> Result<Vec<ListField>, QueryError> {
-    fields_of(t, items, attr, use_always, true, own, stored)
+    fields_of(t, items, attr, use_always, false, own, stored, rights)
+}
+
+pub(crate) fn row_fields_with_rights(
+    t: &MainTable,
+    items: &[form_model::Item],
+    attr: &str,
+    use_always: &[String],
+    own: bool,
+    stored: Option<&[(String, u32)]>,
+    rights: &super::rights::FormRights,
+) -> Result<Vec<ListField>, QueryError> {
+    fields_of(t, items, attr, use_always, true, own, stored, rights)
 }
 
 pub(crate) fn field_numbers(all: &[&str], order: &[&str]) -> Vec<u32> {
@@ -1021,6 +1042,7 @@ fn own_data<'t>(t: &'t MainTable<'t>) -> Vec<&'t str> {
     all
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fields_of(
     t: &MainTable,
     items: &[form_model::Item],
@@ -1029,22 +1051,34 @@ fn fields_of(
     shown_only: bool,
     own: bool,
     stored: Option<&[(String, u32)]>,
+    rights: &super::rights::FormRights,
 ) -> Result<Vec<ListField>, QueryError> {
-    fn walk(items: &[form_model::Item], shown_only: bool, out: &mut Vec<String>) {
+    fn walk(
+        items: &[form_model::Item],
+        shown_only: bool,
+        rights: &super::rights::FormRights,
+        out: &mut Vec<String>,
+    ) {
         for it in items {
-            if shown_only && it.props.user_visible_common == Some(false) {
+            if rights.unviewable_items.contains(&it.name) {
+                continue;
+            }
+            let hidden_by_user_vis = (it.props.user_visible_common == Some(false)
+                && !rights.user_shown_items.contains(&it.name))
+                || rights.user_hidden_items.contains(&it.name);
+            if shown_only && hidden_by_user_vis {
                 continue;
             }
             if let Some(p) = &it.props.data_path {
                 out.push(p.clone());
             }
-            walk(&it.children, shown_only, out);
+            walk(&it.children, shown_only, rights, out);
         }
     }
     let mut paths = Vec::new();
-    walk(items, false, &mut paths);
+    walk(items, false, rights, &mut paths);
     let mut shown = Vec::new();
-    walk(items, true, &mut shown);
+    walk(items, true, rights, &mut shown);
     let in_items: Vec<String> = paths
         .iter()
         .filter_map(|p| p.strip_prefix(attr).and_then(|r| r.strip_prefix('.')))
@@ -1489,6 +1523,7 @@ pub(crate) fn write(
     list: Option<&bsl_vm::Value>,
     open_filter: &[(String, String, String)],
     generated: bool,
+    rights: &super::rights::FormRights,
 ) -> Result<(), QueryError> {
     let attr = list_attr(form_text, name);
     let stored = super::descr::stored_field_map(cfg, form_id, name)?;
@@ -1505,13 +1540,14 @@ pub(crate) fn write(
         .as_deref()
         .ok_or_else(|| unobserved("a dynamic list without a main table"))?;
     let t = main_table(cfg, main)?;
-    let used = used_fields(
+    let used = used_fields_with_rights(
         &t,
         &desc.items,
         name,
         &attr.use_always,
         !generated,
         stored.as_deref(),
+        rights,
     )?;
     let table = table_id(&desc.items, name);
     let mut a: Vec<(&str, String)> = vec![
@@ -1588,7 +1624,15 @@ pub(crate) fn write(
     };
     out.push_str(&composer(&attr, t.order, fid, name, &cache, &fixed)?);
     out.push_str("<dl:AdditionalData>");
-    let rows = row_fields(&t, &desc.items, name, &[], !generated, stored.as_deref())?;
+    let rows = row_fields_with_rights(
+        &t,
+        &desc.items,
+        name,
+        &[],
+        !generated,
+        stored.as_deref(),
+        rights,
+    )?;
     out.push_str(&base64_lines(&additional_data(&t, &rows, table)));
     out.push_str("</dl:AdditionalData>");
     out.push_str("<dl:EmptyParentValue xsi:nil=\"true\"/>");
@@ -1703,11 +1747,17 @@ fn write_manual(
         );
     }
     for (p, ty) in &l.params {
-        let tn = ty.types[0].name.to_string();
         cache.push_str("<parameter><dataPathInt>");
         escape(p, &mut cache);
         cache.push_str("</dataPathInt><dataPathRus/><title>");
         escape(&title_of(p), &mut cache);
+        let Some(first) = ty.types.first() else {
+            cache.push_str(
+                "</title><valueType/><defaultValue xsi:nil=\"true\"/><visible>false</visible></parameter>",
+            );
+            continue;
+        };
+        let tn = first.name.to_string();
         if tn == "xs:string" {
             let q = ty.string.unwrap_or(md_model::StringQualifiers {
                 length: 0,
@@ -1750,6 +1800,11 @@ fn write_manual(
         cache = "<item/>".to_string();
     }
     let mut fixed = format!("<dcsset:fixedSettings{UI_NS}>");
+    if !l.fixed_unused.is_empty() {
+        fixed.push_str("<dcsset:filter>");
+        write_unused_filter_items(&mut fixed, &l.fixed_unused);
+        fixed.push_str("</dcsset:filter>");
+    }
     if let Some(f) = &l.filter {
         fixed.push_str(
             "<dcsset:filter><dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"1\">\
@@ -1807,7 +1862,80 @@ fn write_manual(
             .collect(),
         ..ListAttr::default()
     };
-    let mut settings = composer(&numbered, &l.order, fid, name, &cache, &fixed)?;
+    let auto_order = if l.code_order.is_some() {
+        ""
+    } else {
+        l.order.as_str()
+    };
+    let mut settings = composer(&numbered, auto_order, fid, name, &cache, &fixed)?;
+    if let Some(o) = &l.code_order {
+        if numbered
+            .list_settings
+            .iter()
+            .any(|s| s.name == "order" && s.has_items)
+        {
+            return Err(unobserved(
+                "the order the code set to a dynamic list whose description has an order",
+            ));
+        }
+        let end = settings
+            .find("</dcsset:settings>")
+            .unwrap_or(settings.len());
+        let at = settings[..end].find("<dcsset:order>").ok_or_else(|| {
+            unobserved(
+                "the order the code set to a dynamic list whose description has no order part",
+            )
+        })?;
+        let mut items = String::new();
+        for (k, (field, desc)) in o.items.iter().enumerate() {
+            items.push_str(&format!(
+                "<dcsset:item xsi:type=\"dcsset:OrderItemField\" iID=\"{}\">",
+                k + 1
+            ));
+            leaf(&mut items, "dcsset:field", &[], field);
+            leaf(
+                &mut items,
+                "dcsset:orderType",
+                &[],
+                if *desc { "Desc" } else { "Asc" },
+            );
+            leaf(&mut items, "dcsset:viewMode", &[], "Inaccessible");
+            items.push_str("</dcsset:item>");
+        }
+        settings.insert_str(at + "<dcsset:order>".len(), &items);
+        if !o.user_setting_id.is_empty() {
+            let close = "</dcsset:order>";
+            let end = settings
+                .find("</dcsset:settings>")
+                .unwrap_or(settings.len());
+            let order_end = settings[..end].find(close).ok_or_else(|| {
+                unobserved("the order part of the settings of a dynamic list is not closed")
+            })?;
+            let tag = "<dcsset:userSettingID>";
+            let Some(u) = settings[..order_end].rfind(tag) else {
+                return Err(unobserved(
+                    "the order the code named of a dynamic list whose order has no user setting id",
+                ));
+            };
+            let old_end = order_end;
+            let mut id = String::new();
+            escape(&o.user_setting_id, &mut id);
+            settings.replace_range(
+                u + tag.len()..old_end - "</dcsset:userSettingID>".len(),
+                &id,
+            );
+            let user_open = "<dcsset:item xsi:type=\"dcsset:Order\">";
+            if let Some(a) = settings.find(user_open) {
+                let from = a + user_open.len();
+                if let Some(b) = settings[from..].find(tag) {
+                    let v = from + b + tag.len();
+                    if let Some(c) = settings[v..].find("</dcsset:userSettingID>") {
+                        settings.replace_range(v..v + c, &id);
+                    }
+                }
+            }
+        }
+    }
     if !l.extra.is_empty() {
         let mut p = String::from("<dcsset:additionalProperties>");
         for (n, ty, v) in &l.extra {
@@ -1825,6 +1953,29 @@ fn write_manual(
             .find("<dcsset:itemsViewMode>")
             .unwrap_or(end);
         settings.insert_str(at, &p);
+    }
+    if !l.settings_unused.is_empty() {
+        if l.settings_filter.is_some() {
+            return Err(unobserved(
+                "used and unused filter items the code put into the settings of a dynamic list",
+            ));
+        }
+        let mut items = String::new();
+        write_unused_filter_items(&mut items, &l.settings_unused);
+        let at = settings
+            .find("<dcsset:filter>")
+            .filter(|a| settings.find("</dcsset:settings>").is_some_and(|e| *a < e))
+            .ok_or_else(|| {
+                unobserved("a filter item of the code in settings without a filter part")
+            })?;
+        settings.insert_str(at + "<dcsset:filter>".len(), &items);
+        let mut user = String::new();
+        write_unused_user_items(&mut user, &l.settings_unused);
+        let open = format!("<dcsset:userSettings{UI_NS}>");
+        let at = settings.find(&open).ok_or_else(|| {
+            unobserved("a filter item of the code in a list without user settings")
+        })?;
+        settings.insert_str(at + open.len(), &user);
     }
     if let Some(f) = &l.settings_filter {
         let mut item = String::from(
@@ -2746,6 +2897,9 @@ pub(crate) struct ManualList<'a> {
     pub(crate) extra: Vec<(String, String, String)>,
     pub(crate) on_get: Option<(String, String)>,
     pub(crate) settings_filter: Option<SettingsFilter>,
+    pub(crate) settings_unused: Vec<UnusedFilterItem>,
+    pub(crate) fixed_unused: Vec<UnusedFilterItem>,
+    pub(crate) code_order: Option<CodeOrder>,
     pub(crate) order_column: Option<String>,
     pub(crate) restricted_computed: Option<bool>,
 }
@@ -2818,6 +2972,255 @@ pub(crate) struct SettingsFilter {
     pub(crate) column: String,
     pub(crate) comparison: String,
     pub(crate) user_setting_id: String,
+}
+
+pub(crate) struct CodeOrder {
+    pub(crate) items: Vec<(String, bool)>,
+    pub(crate) user_setting_id: String,
+}
+
+fn code_order_of(
+    ex: &mut bsl_vm::Execution,
+    list: &bsl_vm::Value,
+    select: &[String],
+    alias: Option<&str>,
+    table: &MainTable,
+) -> Result<Option<CodeOrder>, QueryError> {
+    use bsl_vm::{Arg, Value};
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let order = ex.get_member(list, "Порядок").map_err(code)?;
+    let items = ex.get_member(&order, "Элементы").map_err(code)?;
+    let n = match ex
+        .call_method(&items, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if !matches!(table.object.prop("HierarchyType"), Some(MdValue::Text(t)) if t == "HierarchyOfItems")
+    {
+        return Err(unobserved(
+            "the order the code set to a dynamic list with a query of its own of a hierarchy of folders",
+        ));
+    }
+    let enum_name = |v: &Value| {
+        v.as_object()
+            .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
+            .map(bsl_stdlib::enums::EnumValue::name_en)
+            .unwrap_or("")
+            .to_string()
+    };
+    let catalog = platform_catalog::catalog();
+    let item_type = catalog
+        .find_type("DataCompositionOrderItem")
+        .or_else(|| catalog.find_type(&bsl_prim::fold_name("DataCompositionOrderItem")));
+    let mut out = Vec::new();
+    for i in 0..n {
+        let it = ex
+            .call_method(
+                &items,
+                "Получить",
+                &mut [Arg::Val(Value::from(i as i64))],
+                true,
+            )
+            .map_err(code)?;
+        if !item_type.is_some_and(|t| it.type_id() == bsl_vm::TypeId::of_catalog(t)) {
+            return Err(unobserved(
+                "an item of the order the code set to a dynamic list that is not a field",
+            ));
+        }
+        let mut get = |m: &str| ex.get_member(&it, m).map_err(code);
+        let used = matches!(get("Использование")?, Value::Bool(true));
+        let mode = enum_name(&get("РежимОтображения")?);
+        let user_id = match get("ИдентификаторПользовательскойНастройки")
+        {
+            Ok(Value::String(t)) => t.to_string_lossy(),
+            _ => String::new(),
+        };
+        if !used || mode != "Inaccessible" || !user_id.is_empty() {
+            return Err(unobserved(format!(
+                "an item of the order the code set to a dynamic list: used {used}, view mode {mode}, user setting \
+                 {user_id}"
+            )));
+        }
+        let field = dcs_objects::field_path(&get("Поле")?).ok_or_else(|| {
+            unobserved("an item of the order the code set to a dynamic list without a field")
+        })?;
+        let own = column_of(select, alias, &field).as_deref() == Some(field.as_str())
+            && explicit_alias_of(select, alias, &field) != Some(true);
+        if !own {
+            return Err(unobserved(format!(
+                "the order the code set to a dynamic list by {field}, not a field of its main table selected under its \
+                 name"
+            )));
+        }
+        let desc = match enum_name(&get("ТипУпорядочивания")?).as_str() {
+            "Asc" => false,
+            "Desc" => true,
+            other => {
+                return Err(unobserved(format!(
+                    "the order type {other} of the order the code set to a dynamic list"
+                )));
+            }
+        };
+        out.push((field, desc));
+    }
+    let user_setting_id = match ex
+        .get_member(&order, "ИдентификаторПользовательскойНастройки")
+        .or_else(|_| ex.get_member(&order, "UserSettingID"))
+        .map_err(code)?
+    {
+        Value::String(t) => t.to_string_lossy(),
+        _ => String::new(),
+    };
+    Ok(Some(CodeOrder {
+        items: out,
+        user_setting_id,
+    }))
+}
+
+pub(crate) struct UnusedFilterItem {
+    pub(crate) left: Option<String>,
+    pub(crate) comparison: String,
+    pub(crate) right: Option<(&'static str, String)>,
+    pub(crate) view_mode: String,
+    pub(crate) user_setting_id: String,
+}
+
+fn unused_filter_items(
+    ex: &mut bsl_vm::Execution,
+    filter: &bsl_vm::Value,
+) -> Result<Option<Vec<UnusedFilterItem>>, QueryError> {
+    use bsl_vm::{Arg, Value};
+    let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+    let items = ex.get_member(filter, "Элементы").map_err(code)?;
+    let n = match ex
+        .call_method(&items, "Количество", &mut [], true)
+        .map_err(code)?
+    {
+        Value::Number(n) => n.to_string().parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    let enum_name = |v: &Value| {
+        v.as_object()
+            .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
+            .map(bsl_stdlib::enums::EnumValue::name_en)
+            .unwrap_or("")
+            .to_string()
+    };
+    let catalog = platform_catalog::catalog();
+    let comparison_type = catalog
+        .find_type("DataCompositionFilterItem")
+        .or_else(|| catalog.find_type(&bsl_prim::fold_name("DataCompositionFilterItem")));
+    let mut out = Vec::new();
+    for i in 0..n {
+        let it = ex
+            .call_method(
+                &items,
+                "Получить",
+                &mut [Arg::Val(Value::from(i as i64))],
+                true,
+            )
+            .map_err(code)?;
+        if !comparison_type.is_some_and(|t| it.type_id() == bsl_vm::TypeId::of_catalog(t)) {
+            return Ok(None);
+        }
+        let mut get = |m: &str| ex.get_member(&it, m).map_err(code);
+        if !matches!(get("Использование")?, Value::Bool(false)) {
+            return Ok(None);
+        }
+        let view_mode = enum_name(&get("РежимОтображения")?);
+        if !matches!(view_mode.as_str(), "Normal" | "Inaccessible") {
+            return Err(unobserved(format!(
+                "an unused filter item of a dynamic list in the view mode {view_mode}"
+            )));
+        }
+        let presentation = get("Представление")?;
+        let application = enum_name(&get("Применение")?);
+        if !matches!(&presentation, Value::String(t) if t.to_string_lossy().is_empty())
+            || application != "Items"
+        {
+            return Err(unobserved(
+                "an unused filter item of a dynamic list with a presentation or an application",
+            ));
+        }
+        let left = match get("ЛевоеЗначение")? {
+            Value::Undefined => None,
+            v => Some(dcs_objects::field_path(&v).ok_or_else(|| {
+                unobserved(
+                    "the left value of an unused filter item of a dynamic list that is not a field",
+                )
+            })?),
+        };
+        let right = match get("ПравоеЗначение")? {
+            Value::Undefined => None,
+            Value::Bool(b) => Some(("xs:boolean", if b { "true" } else { "false" }.to_string())),
+            Value::String(t) => Some(("xs:string", t.to_string_lossy())),
+            _ => {
+                return Err(unobserved(
+                    "the right value of an unused filter item of a dynamic list of another type",
+                ));
+            }
+        };
+        let comparison = enum_name(&get("ВидСравнения")?);
+        let user_setting_id = match get("ИдентификаторПользовательскойНастройки")?
+        {
+            Value::String(t) => t.to_string_lossy(),
+            _ => String::new(),
+        };
+        out.push(UnusedFilterItem {
+            left,
+            comparison,
+            right,
+            view_mode,
+            user_setting_id,
+        });
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+fn write_unused_filter_items(out: &mut String, items: &[UnusedFilterItem]) {
+    for (k, f) in items.iter().enumerate() {
+        out.push_str(&format!(
+            "<dcsset:item xsi:type=\"dcsset:FilterItemComparison\" iID=\"{}\"><dcsset:use>false</dcsset:use>",
+            k + 1
+        ));
+        if let Some(l) = &f.left {
+            out.push_str("<dcsset:left xsi:type=\"dcscor:Field\">");
+            escape(l, out);
+            out.push_str("</dcsset:left>");
+        }
+        leaf(out, "dcsset:comparisonType", &[], &f.comparison);
+        if let Some((t, v)) = &f.right {
+            out.push_str(&format!("<dcsset:right xsi:type=\"{t}\">"));
+            escape(v, out);
+            out.push_str("</dcsset:right>");
+        }
+        leaf(out, "dcsset:viewMode", &[], &f.view_mode);
+        if !f.user_setting_id.is_empty() {
+            leaf(out, "dcsset:userSettingID", &[], &f.user_setting_id);
+        }
+        out.push_str("</dcsset:item>");
+    }
+}
+
+fn write_unused_user_items(out: &mut String, items: &[UnusedFilterItem]) {
+    for f in items.iter().filter(|f| !f.user_setting_id.is_empty()) {
+        out.push_str(
+            "<dcsset:item xsi:type=\"dcsset:FilterItemComparison\"><dcsset:use>false</dcsset:use>",
+        );
+        leaf(out, "dcsset:comparisonType", &[], &f.comparison);
+        if let Some((t, v)) = &f.right {
+            out.push_str(&format!("<dcsset:right xsi:type=\"{t}\">"));
+            escape(v, out);
+            out.push_str("</dcsset:right>");
+        }
+        leaf(out, "dcsset:userSettingID", &[], &f.user_setting_id);
+        out.push_str("</dcsset:item>");
+    }
 }
 
 pub(crate) struct ListFilter {
@@ -3360,6 +3763,23 @@ pub(crate) fn rows_query(l: &ManualList) -> String {
     } else {
         format!(" {},", add.join(", "))
     };
+    if let Some(o) = &l.code_order {
+        let keys: Vec<String> = o
+            .items
+            .iter()
+            .map(|(f, desc)| format!("{}{}", qual(f), if *desc { " УБЫВ" } else { "" }))
+            .collect();
+        let head = if add.is_empty() {
+            String::new()
+        } else {
+            format!(" {},", add.join(", "))
+        };
+        return format!(
+            "ВЫБРАТЬ{head}{rest}{filter}\nУПОРЯДОЧИТЬ ПО {}, {}",
+            keys.join(", "),
+            qual("Ссылка")
+        );
+    }
     let folders = if l.items_hierarchy {
         String::new()
     } else {
@@ -3696,9 +4116,11 @@ pub(crate) fn manual_list<'a>(
         let boolean = ty.types.len() == 1 && ty.types[0].name.to_string() == "xs:boolean";
         let string = ty.types.len() == 1 && ty.types[0].name.to_string() == "xs:string";
         let date = ty.types.len() == 1 && ty.types[0].name.to_string() == "xs:dateTime";
+        let untyped = ty.types.is_empty();
         if !(boolean
             || string
             || date
+            || untyped
             || ty.types.len() == 1 && ty.types[0].name.to_string().starts_with("cfg:CatalogRef."))
         {
             return Err(unobserved(format!(
@@ -3799,23 +4221,25 @@ pub(crate) fn manual_list<'a>(
     } else {
         None
     };
+    let fixed_unused = match list {
+        Some(list) => {
+            let f = ex
+                .get_member(list, "Отбор")
+                .map_err(|e| QueryError::Code(super::exc_text(&e)))?;
+            unused_filter_items(ex, &f)?.unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
     let filter = match list {
-        Some(list) => code_filter(ex, list, select, alias.as_deref(), &tokens)?,
+        Some(list) if fixed_unused.is_empty() => {
+            code_filter(ex, list, select, alias.as_deref(), &tokens)?
+        }
+        _ => None,
+    };
+    let code_order = match list.filter(|_| !plain && !aliased) {
+        Some(list) => code_order_of(ex, list, select, alias.as_deref(), &table)?,
         None => None,
     };
-    if let Some(list) = list.filter(|_| !plain && !aliased) {
-        let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
-        let order = ex.get_member(list, "Порядок").map_err(code)?;
-        let items = ex.get_member(&order, "Элементы").map_err(code)?;
-        if !matches!(
-            ex.call_method(&items, "Количество", &mut [], true).map_err(code)?,
-            bsl_vm::Value::Number(n) if n.to_string() == "0"
-        ) {
-            return Err(unobserved(
-                "a hierarchical dynamic list with a query of its own whose order the code set",
-            ));
-        }
-    }
     if let Some(list) = list.filter(|_| !plain && !aliased) {
         let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
         let ca = ex.get_member(list, "УсловноеОформление").map_err(code)?;
@@ -3929,6 +4353,9 @@ pub(crate) fn manual_list<'a>(
         extra: Vec::new(),
         on_get: None,
         settings_filter: None,
+        settings_unused: Vec::new(),
+        fixed_unused,
+        code_order,
         order_column: None,
         restricted_computed: None,
         owner,
@@ -3968,7 +4395,18 @@ pub(crate) fn manual_list<'a>(
             Ok(out)
         })()
         .unwrap_or_default();
-        if items.len() > design {
+        let unused = if design == 0 && !items.is_empty() {
+            let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
+            let c = ex.get_member(list, "КомпоновщикНастроек").map_err(code)?;
+            let st = ex.get_member(&c, "Настройки").map_err(code)?;
+            let f = ex.get_member(&st, "Отбор").map_err(code)?;
+            unused_filter_items(ex, &f)?
+        } else {
+            None
+        };
+        if let Some(u) = unused {
+            l.settings_unused = u;
+        } else if items.len() > design {
             if design > 0 || items.len() != 1 {
                 return Err(unobserved(
                     "filter items the code put into the settings of a dynamic list with a query of its own beside \

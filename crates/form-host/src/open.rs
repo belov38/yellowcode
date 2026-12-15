@@ -39,6 +39,7 @@ pub struct FormSpec {
     config_form: bool,
     command_actions: Vec<(String, String)>,
     pub(crate) described_appearance: bool,
+    saved_data: Vec<String>,
     pub(crate) item_extras: std::collections::HashMap<String, crate::described::Extras>,
     pub module_name: String,
     pub desc: FormDesc,
@@ -54,6 +55,7 @@ pub struct FormSpec {
     record_checks: Vec<(String, String)>,
     record_fills: Vec<(String, String)>,
     data_settings: Option<Vec<String>>,
+    report_props: Vec<(&'static str, String)>,
 }
 
 fn additional_columns(text: &str) -> Vec<(String, String, Vec<String>)> {
@@ -437,6 +439,7 @@ impl FormSpec {
             config_form,
             command_actions: command_actions(text),
             described_appearance: crate::proto::appearance::described(text),
+            saved_data: crate::proto::query::saved_data(text),
             item_extras: crate::described::of_text(text),
             module_name,
             desc,
@@ -452,6 +455,12 @@ impl FormSpec {
             record_checks,
             record_fills,
             data_settings: crate::data_settings::fields_of(text),
+            report_props: REPORT_PROPS
+                .iter()
+                .filter_map(|(tag, _, _)| {
+                    crate::proto::elements::form_prop(text, tag).map(|v| (*tag, v))
+                })
+                .collect(),
         })
     }
 
@@ -517,6 +526,599 @@ fn report_parameters(
         ("ЗакрыватьПриВыборе", Value::Undefined),
         ("ИсточникДоступныхНастроек", source),
     ])
+}
+
+const REPORT_PROPS: [(&str, &str, &str); 4] = [
+    ("ReportFormType", "ТипФормыОтчета", "Main"),
+    (
+        "ReportResultViewMode",
+        "РежимОтображенияРезультатаОтчета",
+        "Auto",
+    ),
+    ("AutoShowState", "РежимАвтоОтображенияСостояния", "Auto"),
+    (
+        "ViewModeApplicationOnSetReportResult",
+        "ПрименениеРежимаОтображенияПриУстановкеРезультатаОтчета",
+        "Auto",
+    ),
+];
+
+fn system_enum_value(ex: &mut Execution, ty: &str, name: &str) -> Result<Value, Exception> {
+    let types = ex.runtime().types();
+    let Some(t) = types.by_name(ty).and_then(|t| types.catalog_type(t)) else {
+        return Err(ex.error(bsl_vm::HostError::not_implemented(
+            ty,
+            "системное перечисление",
+        )));
+    };
+    let manager = ex.system_enum(t)?;
+    if matches!(manager, Value::Undefined) {
+        return Err(ex.error(bsl_vm::HostError::not_implemented(
+            ty,
+            "системное перечисление",
+        )));
+    }
+    ex.get_member(&manager, name)
+}
+
+fn report_extension(
+    ex: &mut Execution,
+    spec: &FormSpec,
+    report: &str,
+    purpose: &str,
+) -> Result<crate::form::ReportExtension, Exception> {
+    let object = format!("Отчет.{report}");
+    let suffix = if purpose.is_empty() {
+        String::new()
+    } else {
+        format!("/{purpose}")
+    };
+    let storage = ex.global_property("ХранилищеСистемныхНастроек")?;
+    let load = |ex: &mut Execution, key: String| {
+        ex.call_method(
+            &storage,
+            "Загрузить",
+            &mut [
+                Arg::Val(Value::from(key.as_str())),
+                Arg::Val(Value::from("")),
+            ],
+            true,
+        )
+    };
+    let saved = load(ex, format!("{object}{suffix}/КлючТекущегоВарианта"))?;
+    let saved_user = match &saved {
+        Value::Undefined => Value::Undefined,
+        Value::String(k) => load(
+            ex,
+            format!(
+                "{object}/{}{suffix}/КлючТекущихПользовательскихНастроек",
+                k.to_string_lossy()
+            ),
+        )?,
+        _ => {
+            return Err(ex.error(bsl_vm::HostError::not_implemented(
+                crate::form::FORM,
+                "КлючТекущегоВарианта: сохранённый ключ не строкой",
+            )));
+        }
+    };
+    let md = ex.global_property("Метаданные")?;
+    let reports = ex.get_member(&md, "Отчеты")?;
+    let meta = ex.get_member(&reports, report)?;
+    let main_schema = ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?;
+    let first = if matches!(main_schema, Value::Undefined) {
+        None
+    } else {
+        let m = manager(ex, ObjKind::Report, report)?;
+        let o = ex.call_method(&m, "Создать", &mut [], true)?;
+        let schema = ex.get_member(&o, "СхемаКомпоновкиДанных")?;
+        let list = ex.get_member(&schema, "ВариантыНастроек")?;
+        let count = ex.call_method(&list, "Количество", &mut [], true)?;
+        if bsl_vm::ops::equal(&count, &Value::from(0)) {
+            None
+        } else {
+            let v = ex.call_method(&list, "Получить", &mut [Arg::Val(Value::from(0))], true)?;
+            let name = ex.get_member(&v, "Имя")?;
+            let presentation = match ex.get_member(&v, "Представление")? {
+                Value::String(s) => s.to_string_lossy(),
+                _ => String::new(),
+            };
+            Some((name, presentation))
+        }
+    };
+    let (variant_key, variant_presentation) = match (&saved, first) {
+        (Value::Undefined, Some((n, p))) => (n, p),
+        (Value::Undefined, None) => (Value::Undefined, String::new()),
+        (s, Some((n, p))) if bsl_vm::ops::equal(s, &n) => (s.clone(), p),
+        (s, _) => (s.clone(), String::new()),
+    };
+    let mut values = Vec::with_capacity(REPORT_PROPS.len());
+    for (tag, ty, default) in REPORT_PROPS {
+        let name = spec
+            .report_props
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map_or(default, |(_, v)| v.as_str());
+        values.push(system_enum_value(ex, ty, name)?);
+    }
+    let mut values = values.into_iter();
+    let mut next = || values.next().unwrap_or(Value::Undefined);
+    Ok(crate::form::ReportExtension {
+        variant_key,
+        variant_presentation,
+        user_settings_key: saved_user,
+        user_settings_presentation: String::new(),
+        variant_modified: false,
+        user_settings_modified: false,
+        form_type: next(),
+        view_mode: next(),
+        auto_show: next(),
+        view_application: next(),
+        quick_items: None,
+    })
+}
+
+fn report_variants(ex: &mut Execution, report: &str) -> Result<Vec<(String, String)>, Exception> {
+    let md = ex.global_property("Метаданные")?;
+    let reports = ex.get_member(&md, "Отчеты")?;
+    let meta = ex.get_member(&reports, report)?;
+    if matches!(
+        ex.get_member(&meta, "ОсновнаяСхемаКомпоновкиДанных")?,
+        Value::Undefined
+    ) {
+        return Ok(Vec::new());
+    }
+    let m = manager(ex, ObjKind::Report, report)?;
+    let o = ex.call_method(&m, "Создать", &mut [], true)?;
+    let schema = ex.get_member(&o, "СхемаКомпоновкиДанных")?;
+    let list = ex.get_member(&schema, "ВариантыНастроек")?;
+    let count = match ex.call_method(&list, "Количество", &mut [], true)? {
+        Value::Number(n) => n.to_i64().unwrap_or(0),
+        _ => 0,
+    };
+    let mut out = Vec::new();
+    for k in 0..count {
+        let v = ex.call_method(&list, "Получить", &mut [Arg::Val(Value::from(k))], true)?;
+        let text = |v: Value| match v {
+            Value::String(s) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        let name = text(ex.get_member(&v, "Имя")?);
+        let presentation = text(ex.get_member(&v, "Представление")?);
+        out.push((name, presentation));
+    }
+    Ok(out)
+}
+
+const REPORT_EVENTS: [&str; 5] = [
+    "BeforeLoadVariantAtServer",
+    "OnLoadVariantAtServer",
+    "BeforeLoadUserSettingsAtServer",
+    "OnLoadUserSettingsAtServer",
+    "OnUpdateUserSettingSetAtServer",
+];
+
+fn report_after_create(
+    ex: &mut Execution,
+    spec: &FormSpec,
+    form: &Rc<ServerFormObject>,
+    inst: Option<&ModuleInstanceRef>,
+    params: &OpenParams,
+    main: &str,
+    report: &str,
+) -> Result<(), Exception> {
+    let refuse = |ex: &mut Execution, what: &str| {
+        ex.error(bsl_vm::HostError::not_implemented(
+            crate::form::FORM,
+            &format!("открытие формы отчета: {what}"),
+        ))
+    };
+    let param = |name: &str| {
+        params
+            .params
+            .iter()
+            .find(|(n, _)| crate::names::same(n, name))
+            .map(|(_, v)| v.clone())
+    };
+    let find_pair = |en: &str, ru: &str| -> Option<(usize, Value)> {
+        if let Some(v) = param(en) {
+            Some((0, v))
+        } else {
+            param(ru).map(|v| (1, v))
+        }
+    };
+    let find_by_lang = |en: &str, ru: &str, lang: usize| -> Option<Value> {
+        if lang == 0 { param(en) } else { param(ru) }
+    };
+    let val_str = |ex: &mut Execution, v: &Value| -> String {
+        match v {
+            Value::Undefined => String::new(),
+            Value::String(s) => s.to_string_lossy(),
+            other => ex
+                .present(other)
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default(),
+        }
+    };
+    for name in ["Расшифровка", "ФиксированныеНастройки"] {
+        if param(name).is_some_and(|v| !matches!(v, Value::Undefined)) {
+            return Err(refuse(ex, &format!("параметр {name} (не наблюдалось)")));
+        }
+    }
+    let handles = REPORT_EVENTS.iter().any(|e| spec.handler(e).is_some());
+    if handles && let Some(f) = param("Отбор") {
+        let n = ex.call_method(&f, "Количество", &mut [], true)?;
+        if !bsl_vm::ops::equal(&n, &Value::from(0)) {
+            return Err(refuse(ex, "параметр Отбор с событиями варианта"));
+        }
+    }
+    if handles && param("СформироватьПриОткрытии").is_some_and(|v| matches!(v, Value::Bool(true)))
+    {
+        return Err(refuse(
+            ex,
+            "СформироватьПриОткрытии с событиями варианта (не наблюдалось)",
+        ));
+    }
+    let fire =
+        |ex: &mut Execution, event: &str, args: Vec<Value>| -> Result<Vec<Value>, Exception> {
+            match (spec.handler(event), inst) {
+                (Some(h), Some(inst)) => call_handler(ex, inst, h, args),
+                _ => Ok(Vec::new()),
+            }
+        };
+    let variants = report_variants(ex, report)?;
+    let (left, user_key) = {
+        let r = form.report_state();
+        let Some(r) = r.as_ref() else {
+            return Ok(());
+        };
+        (r.variant_key.clone(), r.user_settings_key.clone())
+    };
+    let attr = form.attribute(main).unwrap_or(Value::Undefined);
+    let full = format!("Отчет.{report}");
+    let composer = ex.get_member(&attr, "КомпоновщикНастроек").ok();
+
+    let mut loaded = false;
+    let mut loaded_settings: Option<Value> = None;
+    if let (Some(comp), Some((_, v))) = (&composer, find_pair("Variant", "Вариант")) {
+        if dcs_objects::is_settings(&v) {
+            fire(ex, "BeforeLoadVariantAtServer", vec![v.clone()])?;
+            ex.call_method(
+                comp,
+                "ЗагрузитьНастройки",
+                &mut [Arg::Val(v.clone())],
+                false,
+            )?;
+            loaded = true;
+            loaded_settings = Some(v);
+        } else if !matches!(v, Value::Undefined) {
+            let addr = val_str(ex, &v);
+            if !addr.is_empty() {
+                if addr.to_ascii_lowercase().starts_with("e1cib/tempstorage/") {
+                    let stored = ex.call_global(
+                        "ПолучитьИзВременногоХранилища",
+                        &mut [Arg::Val(Value::from(addr.as_str()))],
+                    )?;
+                    if dcs_objects::is_settings(&stored) {
+                        fire(ex, "BeforeLoadVariantAtServer", vec![stored.clone()])?;
+                        ex.call_method(
+                            comp,
+                            "ЗагрузитьНастройки",
+                            &mut [Arg::Val(stored.clone())],
+                            false,
+                        )?;
+                        loaded = true;
+                        loaded_settings = Some(stored);
+                    }
+                } else {
+                    return Err(ex.error(bsl_vm::HostError::text(
+                        &format!("Неверный адрес временного хранилища: {addr}"),
+                        &format!("Invalid temporary storage address: {addr}"),
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut given: Option<String> = None;
+    if let Some((lang, vk)) = find_pair("VariantKey", "КлючВарианта") {
+        let pres = find_by_lang("VariantPresentation", "ПредставлениеВарианта", lang)
+            .unwrap_or(Value::Undefined);
+        if matches!(vk, Value::Undefined) {
+            if loaded && let Some(r) = form.report_state().as_mut() {
+                r.variant_key = Value::Undefined;
+            }
+            if !matches!(pres, Value::Undefined) {
+                let p = val_str(ex, &pres);
+                if let Some(r) = form.report_state().as_mut() {
+                    r.variant_presentation = p;
+                }
+            }
+        } else {
+            let vk_str = match &vk {
+                Value::String(s) => s.to_string_lossy(),
+                _ if !loaded => {
+                    return Err(refuse(ex, "КлючВарианта не строкой (не наблюдалось)"));
+                }
+                other => val_str(ex, other),
+            };
+            given = Some(vk_str.clone());
+            let resolved_pres = if matches!(pres, Value::Undefined) {
+                let storage = ex.global_property("ХранилищеВариантовОтчетов")?;
+                let desc = ex
+                    .call_method(
+                        &storage,
+                        "ПолучитьОписание",
+                        &mut [
+                            Arg::Val(Value::from(full.as_str())),
+                            Arg::Val(Value::from(vk_str.as_str())),
+                        ],
+                        true,
+                    )
+                    .unwrap_or(Value::Undefined);
+                if matches!(desc, Value::Undefined) {
+                    String::new()
+                } else {
+                    let p = ex
+                        .get_member(&desc, "Представление")
+                        .unwrap_or(Value::Undefined);
+                    val_str(ex, &p)
+                }
+            } else {
+                val_str(ex, &pres)
+            };
+            if let Some(r) = form.report_state().as_mut() {
+                r.variant_key = vk;
+                r.variant_presentation = resolved_pres;
+            }
+        }
+    }
+
+    let reset = !loaded && given.is_none() && matches!(left, Value::Undefined);
+    if loaded {
+        fire(
+            ex,
+            "OnLoadVariantAtServer",
+            vec![loaded_settings.unwrap_or(Value::Undefined)],
+        )?;
+    } else {
+        if variants.is_empty() {
+            if REPORT_EVENTS.iter().any(|e| spec.handler(e).is_some()) {
+                return Err(refuse(
+                    ex,
+                    "события варианта у отчета без вариантов (не наблюдалось)",
+                ));
+            }
+            return Ok(());
+        }
+        let key = match (given, &left) {
+            (Some(k), _) => k,
+            (None, Value::String(s)) => s.to_string_lossy(),
+            (None, _) => variants.first().map(|(n, _)| n.clone()).unwrap_or_default(),
+        };
+        let (settings, presentation, _) =
+            crate::proto::report_form::variant_settings(ex, &variants, &attr, &full, &key)
+                .map_err(|e| refuse(ex, &format!("{e:?}")))?;
+        if let Some(r) = form.report_state().as_mut() {
+            r.variant_key = Value::from(key.as_str());
+        }
+        let purpose = form.purpose();
+        let object = if purpose.is_empty() {
+            format!("{full}/КлючТекущегоВарианта")
+        } else {
+            format!("{full}/{purpose}/КлючТекущегоВарианта")
+        };
+        let storage = ex.global_property("ХранилищеСистемныхНастроек")?;
+        ex.call_method(
+            &storage,
+            "Сохранить",
+            &mut [
+                Arg::Val(Value::from(object.as_str())),
+                Arg::Val(Value::from("")),
+                Arg::Val(Value::from(key.as_str())),
+            ],
+            false,
+        )?;
+        fire(ex, "BeforeLoadVariantAtServer", vec![settings.clone()])?;
+        let comp = match &composer {
+            Some(c) => c.clone(),
+            None => ex.get_member(&attr, "КомпоновщикНастроек")?,
+        };
+        ex.call_method(
+            &comp,
+            "ЗагрузитьНастройки",
+            &mut [Arg::Val(settings.clone())],
+            false,
+        )?;
+        if let Some(r) = form.report_state().as_mut() {
+            r.variant_presentation = presentation;
+            r.variant_modified = false;
+        }
+        fire(ex, "OnLoadVariantAtServer", vec![settings])?;
+    }
+
+    let mut us_loaded = false;
+    let mut loaded_us: Option<Value> = None;
+    if let (Some(comp), Some((_, u))) = (
+        &composer,
+        find_pair("UserSettings", "ПользовательскиеНастройки"),
+    ) && dcs_objects::is_user_settings(&u)
+    {
+        fire(
+            ex,
+            "BeforeLoadUserSettingsAtServer",
+            vec![u.clone(), Value::Bool(false)],
+        )?;
+        ex.call_method(
+            comp,
+            "ЗагрузитьПользовательскиеНастройки",
+            &mut [Arg::Val(u.clone())],
+            false,
+        )?;
+        us_loaded = true;
+        loaded_us = Some(u);
+    }
+
+    if let Some((lang, usk)) = find_pair("UserSettingsKey", "КлючПользовательскихНастроек")
+        && !matches!(usk, Value::Undefined)
+    {
+        if let Some(r) = form.report_state().as_mut() {
+            r.user_settings_key = usk.clone();
+        }
+        if let Some(usp) = find_by_lang(
+            "UserSettingsPresentation",
+            "ПредставлениеПользовательскихНастроек",
+            lang,
+        ) {
+            let p = val_str(ex, &usp);
+            if let Some(r) = form.report_state().as_mut() {
+                r.user_settings_presentation = p;
+            }
+        } else if let Some(vk) = find_by_lang("VariantKey", "КлючВарианта", lang)
+            && !matches!(vk, Value::Undefined)
+        {
+            let vkey = form
+                .report_state()
+                .as_ref()
+                .map(|r| val_str(ex, &r.variant_key))
+                .unwrap_or_default();
+            let obj_key = format!("{full}/{vkey}");
+            let usk_str = val_str(ex, &usk);
+            if let Ok(storage) = ex.global_property("ХранилищеНастроекОтчетов")
+                && let Ok(desc) = ex.call_method(
+                    &storage,
+                    "ПолучитьОписание",
+                    &mut [
+                        Arg::Val(Value::from(obj_key.as_str())),
+                        Arg::Val(Value::from(usk_str.as_str())),
+                    ],
+                    true,
+                )
+                && !matches!(desc, Value::Undefined)
+                && let Ok(p) = ex.get_member(&desc, "Представление")
+            {
+                let pres = val_str(ex, &p);
+                if let Some(r) = form.report_state().as_mut() {
+                    r.user_settings_presentation = pres;
+                }
+            }
+        }
+    }
+
+    if us_loaded {
+        fire(
+            ex,
+            "OnLoadUserSettingsAtServer",
+            vec![loaded_us.unwrap_or(Value::Undefined), Value::Bool(false)],
+        )?;
+        fire(
+            ex,
+            "OnUpdateUserSettingSetAtServer",
+            vec![Value::Bool(true)],
+        )?;
+    } else {
+        let cur_user_key = form
+            .report_state()
+            .as_ref()
+            .map(|r| r.user_settings_key.clone())
+            .unwrap_or(user_key);
+        let comp = match &composer {
+            Some(c) => c.clone(),
+            None => ex.get_member(&attr, "КомпоновщикНастроек")?,
+        };
+        if !matches!(cur_user_key, Value::Undefined) {
+            let vkey = form
+                .report_state()
+                .as_ref()
+                .map(|r| r.variant_key.clone())
+                .unwrap_or(Value::Undefined);
+            let object = format!("{full}/{}", val_str(ex, &vkey));
+            let storage = crate::proto::report_form::user_settings_storage(ex, report)?;
+            let saved = ex.call_method(
+                &storage,
+                "Загрузить",
+                &mut [
+                    Arg::Val(Value::from(object.as_str())),
+                    Arg::Val(cur_user_key.clone()),
+                ],
+                true,
+            )?;
+            let mut presentation = String::new();
+            let (user, standard) = if dcs_objects::is_user_settings(&saved) {
+                let desc = ex.call_method(
+                    &storage,
+                    "ПолучитьОписание",
+                    &mut [
+                        Arg::Val(Value::from(object.as_str())),
+                        Arg::Val(cur_user_key.clone()),
+                    ],
+                    true,
+                )?;
+                if !matches!(desc, Value::Undefined) {
+                    let p = ex.get_member(&desc, "Представление")?;
+                    presentation = val_str(ex, &p);
+                }
+                (saved, false)
+            } else if matches!(saved, Value::Undefined) {
+                (ex.get_member(&comp, "ПользовательскиеНастройки")?, true)
+            } else {
+                return Err(refuse(
+                    ex,
+                    "сохраненные пользовательские настройки не того типа (не наблюдалось)",
+                ));
+            };
+            fire(
+                ex,
+                "BeforeLoadUserSettingsAtServer",
+                vec![user.clone(), Value::Bool(standard)],
+            )?;
+            if !standard {
+                ex.call_method(
+                    &comp,
+                    "ЗагрузитьПользовательскиеНастройки",
+                    &mut [Arg::Val(user.clone())],
+                    false,
+                )?;
+            }
+            if let Some(r) = form.report_state().as_mut() {
+                r.user_settings_presentation = presentation;
+                r.user_settings_modified = false;
+            }
+            fire(
+                ex,
+                "OnLoadUserSettingsAtServer",
+                vec![user, Value::Bool(standard)],
+            )?;
+            fire(
+                ex,
+                "OnUpdateUserSettingSetAtServer",
+                vec![Value::Bool(true)],
+            )?;
+            return Ok(());
+        }
+        for _ in 0..if reset { 2 } else { 1 } {
+            let user = ex.get_member(&comp, "ПользовательскиеНастройки")?;
+            fire(
+                ex,
+                "BeforeLoadUserSettingsAtServer",
+                vec![user.clone(), Value::Bool(true)],
+            )?;
+            if let Some(r) = form.report_state().as_mut() {
+                r.user_settings_modified = false;
+            }
+            fire(
+                ex,
+                "OnLoadUserSettingsAtServer",
+                vec![user, Value::Bool(true)],
+            )?;
+            fire(
+                ex,
+                "OnUpdateUserSettingSetAtServer",
+                vec![Value::Bool(true)],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn manager(ex: &mut Execution, kind: ObjKind, name: &str) -> Result<Value, Exception> {
@@ -1171,6 +1773,7 @@ pub fn open_on_server(
         let o: Rc<dyn bsl_vm::HostObject> = form.clone();
         all_items.set_form(Rc::downgrade(&o));
     }
+    form.set_described_attributes(described_attributes(spec));
     if let Some(m) = main {
         form.set_write_spec(
             &m.name,
@@ -1179,12 +1782,14 @@ pub fn open_on_server(
             spec.record_checks.clone(),
         );
     }
-    if main.is_some_and(|m| {
+    if let Some(report) = main.and_then(|m| {
         m.ty.types
             .iter()
-            .any(|t| t.starts_with("cfg:ReportObject."))
+            .find_map(|t| t.strip_prefix("cfg:ReportObject."))
     }) {
-        form.set_report_form();
+        let purpose = form.purpose();
+        let ext = report_extension(ex, spec, report, &purpose)?;
+        form.set_report_form(ext);
     }
     form.set_date_parts(
         spec.desc
@@ -1241,6 +1846,14 @@ pub fn open_on_server(
             .collect(),
     );
     let Some(module) = &spec.module else {
+        if let Some(m) = main
+            && let Some(report) =
+                m.ty.types
+                    .iter()
+                    .find_map(|t| t.strip_prefix("cfg:ReportObject."))
+        {
+            report_after_create(ex, spec, &form, None, params, &m.name, report)?;
+        }
         let existing = params
             .key
             .as_ref()
@@ -1252,11 +1865,22 @@ pub fn open_on_server(
         }));
     };
     let inst = ex.instantiate(module, ModuleContext::Form(form.clone()))?;
+    let mut standard = true;
     if let Some(h) = spec.handler("OnCreateAtServer") {
         let out = call_handler(ex, &inst, h, vec![Value::Bool(false), Value::Bool(true)])?;
         if matches!(out.first(), Some(Value::Bool(true))) {
             return Ok(OpenOutcome::Cancelled);
         }
+        standard = !matches!(out.get(1), Some(Value::Bool(false)));
+    }
+    if standard
+        && let Some(m) = main
+        && let Some(report) =
+            m.ty.types
+                .iter()
+                .find_map(|t| t.strip_prefix("cfg:ReportObject."))
+    {
+        report_after_create(ex, spec, &form, Some(&inst), params, &m.name, report)?;
     }
     let existing = params
         .key
@@ -1703,4 +2327,38 @@ pub(crate) fn write_form(
         call_handler(ex, inst, h, vec![object.clone(), params])?;
     }
     Ok(WriteOutcome::Written(object))
+}
+
+fn described_attributes(spec: &FormSpec) -> Vec<crate::form::DescribedAttribute> {
+    use crate::form::AttributeChildren;
+    const PRIMITIVE: [&str; 4] = ["xs:string", "xs:decimal", "xs:boolean", "xs:dateTime"];
+    let primitive = |t: &form_model::TypeDesc| {
+        !t.types.is_empty() && t.types.iter().all(|x| PRIMITIVE.contains(&x.as_str()))
+    };
+    let title =
+        |t: &Option<form_model::LStr>| t.as_ref().and_then(|l| l.any()).unwrap_or("").to_string();
+    spec.desc
+        .attributes
+        .iter()
+        .map(|a| crate::form::DescribedAttribute {
+            name: a.name.clone(),
+            title: title(&a.title),
+            saved: spec
+                .saved_data
+                .iter()
+                .any(|n| crate::names::same(n, &a.name)),
+            children: if a.ty.types.len() == 1 && a.ty.types[0] == "v8:ValueTable" {
+                AttributeChildren::Columns(
+                    a.columns
+                        .iter()
+                        .map(|c| (c.name.clone(), title(&c.title), primitive(&c.ty)))
+                        .collect(),
+                )
+            } else if primitive(&a.ty) {
+                AttributeChildren::Leaf
+            } else {
+                AttributeChildren::Unseen(a.ty.types.join(", "))
+            },
+        })
+        .collect()
 }

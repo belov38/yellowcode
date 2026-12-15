@@ -119,6 +119,10 @@ pub use regread::QueryingMethod;
 pub use rights::{Right, RightTarget};
 pub use session::*;
 pub use settings_storage::{
-    ErrorProcessingRecord, SystemSettingsRecord, error_processing_records, system_settings_record,
+    ErrorProcessingRecord, SearchHistoryItem, SystemSettingsRecord, UserSettingLoad,
+    UserSettingSaveItem, UserSettingValue, UserSettingsError, can_save_user_data,
+    delete_system_settings_record, error_processing_records, save_system_settings_text,
+    system_settings_record, user_settings_delete, user_settings_load, user_settings_load_default,
+    user_settings_save, user_settings_save_array, user_settings_version,
 };
 pub use user_message::{TakenMessage, take_messages};

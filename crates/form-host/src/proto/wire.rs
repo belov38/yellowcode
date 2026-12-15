@@ -31,8 +31,28 @@ impl InprocWire {
         env: Arc<dyn bsl_vm::SessionEnv>,
         exec: bsl_vm::ExecOptions,
     ) -> InprocWire {
+        Self::start_with_user(
+            app,
+            env,
+            exec,
+            SessionUser {
+                uuid: brace::Guid::default(),
+                name: String::new(),
+                full_name: String::new(),
+                roles: Vec::new(),
+                no_users: true,
+            },
+        )
+    }
+
+    pub fn start_with_user(
+        app: Arc<Application>,
+        env: Arc<dyn bsl_vm::SessionEnv>,
+        exec: bsl_vm::ExecOptions,
+        user: SessionUser,
+    ) -> InprocWire {
         let (tx, rx) = channel::<Request>();
-        let server = std::thread::spawn(move || serve(&app, env, exec, &rx));
+        let server = std::thread::spawn(move || serve(&app, env, exec, user, &rx));
         InprocWire {
             tx: Some(tx),
             server: Some(server),
@@ -132,6 +152,7 @@ struct Lazy {
     rt: bsl_vm::Runtime,
     env: Arc<dyn bsl_vm::SessionEnv>,
     exec: bsl_vm::ExecOptions,
+    user: SessionUser,
     ex: Option<bsl_vm::Execution>,
 }
 
@@ -146,13 +167,7 @@ impl Lazy {
         if self.ex.is_none() {
             let mut ex = self.rt.execution(self.env.clone(), self.exec.clone());
             let start = SessionStart {
-                user: SessionUser {
-                    uuid: brace::Guid::default(),
-                    name: String::new(),
-                    full_name: String::new(),
-                    roles: Vec::new(),
-                    no_users: true,
-                },
+                user: self.user.clone(),
                 number: self.seances.max(1) + 4,
                 app: AppKind::ThinClient,
                 computer: "replica".into(),
@@ -408,6 +423,7 @@ fn serve(
     app: &Arc<Application>,
     env: Arc<dyn bsl_vm::SessionEnv>,
     exec: bsl_vm::ExecOptions,
+    user: SessionUser,
     rx: &Receiver<Request>,
 ) {
     let catalog = platform_catalog::catalog();
@@ -429,6 +445,7 @@ fn serve(
             rt,
             env,
             exec,
+            user,
             ex: None,
         },
         forms: FormSession::new(Tokens::of(&app.model().config)),

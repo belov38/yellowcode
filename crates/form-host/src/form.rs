@@ -76,6 +76,29 @@ const REPORT_EXTENSION: &[(&str, &str)] = &[
     ("УстановитьРежимОтображенияРезультата", "SetResultViewMode"),
 ];
 
+#[derive(Clone, Debug)]
+pub(crate) struct QuickItemsState {
+    pub created: Vec<(i32, i32)>,
+    pub folder: i32,
+    pub in_columns: bool,
+    pub next: i32,
+    pub as_created: String,
+}
+
+pub(crate) struct ReportExtension {
+    pub variant_key: Value,
+    pub variant_presentation: String,
+    pub user_settings_key: Value,
+    pub user_settings_presentation: String,
+    pub variant_modified: bool,
+    pub user_settings_modified: bool,
+    pub form_type: Value,
+    pub view_mode: Value,
+    pub auto_show: Value,
+    pub view_application: Value,
+    pub quick_items: Option<QuickItemsState>,
+}
+
 fn report_extension(m: MemberId) -> Option<&'static str> {
     let i = m.0.checked_sub(REPORT_EXTENSION_BASE)? as usize;
     (m != WRITE_MEMBER)
@@ -98,12 +121,28 @@ pub struct ServerFormObject {
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
     main_changed: std::cell::Cell<bool>,
-    report_form: std::cell::Cell<bool>,
+    report: RefCell<Option<ReportExtension>>,
     write_spec: RefCell<Option<WriteSpec>>,
     running: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
     by_code: RefCell<Vec<String>>,
     current: RefCell<Value>,
     current_set: std::cell::Cell<bool>,
+    described_attrs: RefCell<Vec<DescribedAttribute>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DescribedAttribute {
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) saved: bool,
+    pub(crate) children: AttributeChildren,
+}
+
+#[derive(Clone)]
+pub(crate) enum AttributeChildren {
+    Leaf,
+    Columns(Vec<(String, String, bool)>),
+    Unseen(String),
 }
 
 #[derive(Clone)]
@@ -119,6 +158,7 @@ pub struct AddedAttribute {
     pub name: String,
     pub types: Value,
     pub stored: bool,
+    pub title: String,
 }
 
 #[derive(Default)]
@@ -146,8 +186,96 @@ impl ServerFormObject {
         self.put_prop("ПараметрыФункциональныхОпцийФормы", v);
     }
 
-    pub(crate) fn set_report_form(&self) {
-        self.report_form.set(true);
+    pub(crate) fn set_report_form(&self, ext: ReportExtension) {
+        *self.report.borrow_mut() = Some(ext);
+    }
+
+    fn report_get(&self, name: &str) -> CallResult<Value> {
+        let r = self.report.borrow();
+        let Some(r) = r.as_ref() else {
+            return Err(HostError::not_implemented(FORM, name).into());
+        };
+        Ok(match name {
+            "КлючТекущегоВарианта" => r.variant_key.clone(),
+            "ПредставлениеТекущегоВарианта" => {
+                Value::from(r.variant_presentation.as_str())
+            }
+            "КлючТекущихПользовательскихНастроек" => {
+                r.user_settings_key.clone()
+            }
+            "ПредставлениеТекущихПользовательскихНастроек" => {
+                Value::from(r.user_settings_presentation.as_str())
+            }
+            "ВариантМодифицирован" => Value::Bool(r.variant_modified),
+            "ПользовательскиеНастройкиМодифицированы" => {
+                Value::Bool(r.user_settings_modified)
+            }
+            "ТипФормыОтчета" => r.form_type.clone(),
+            "РежимОтображенияРезультата" => r.view_mode.clone(),
+            "АвтоОтображениеСостояния" => r.auto_show.clone(),
+            "ПрименениеРежимаОтображенияПриУстановкеРезультата" => {
+                r.view_application.clone()
+            }
+            _ => return Err(HostError::not_implemented(FORM, name).into()),
+        })
+    }
+
+    fn report_set(&self, name: &str, v: Value) -> CallResult<()> {
+        let mut r = self.report.borrow_mut();
+        let Some(r) = r.as_mut() else {
+            return Err(HostError::not_implemented(FORM, name).into());
+        };
+        let text = |v: &Value| match v {
+            Value::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        };
+        let refuse = |what: &str| -> CallResult<()> {
+            Err(HostError::not_implemented(FORM, &format!("{name}: {what}")).into())
+        };
+        match (name, &v) {
+            ("КлючТекущегоВарианта", Value::String(_) | Value::Undefined) => {
+                r.variant_key = v
+            }
+            ("КлючТекущихПользовательскихНастроек", Value::String(_) | Value::Undefined) => {
+                r.user_settings_key = v
+            }
+            ("ПредставлениеТекущегоВарианта", _) if text(&v).is_some() => {
+                r.variant_presentation = text(&v).unwrap_or_default()
+            }
+            ("ПредставлениеТекущихПользовательскихНастроек", _) if text(&v).is_some() => {
+                r.user_settings_presentation = text(&v).unwrap_or_default()
+            }
+            ("ВариантМодифицирован", Value::Bool(b)) => r.variant_modified = *b,
+            ("ПользовательскиеНастройкиМодифицированы", Value::Bool(b)) => {
+                r.user_settings_modified = *b
+            }
+            ("ТипФормыОтчета", _) if v.type_id() == r.form_type.type_id() => {
+                r.form_type = v
+            }
+            ("РежимОтображенияРезультата", _) if v.type_id() == r.view_mode.type_id() => {
+                r.view_mode = v
+            }
+            ("АвтоОтображениеСостояния", _) if v.type_id() == r.auto_show.type_id() => {
+                r.auto_show = v
+            }
+            ("ПрименениеРежимаОтображенияПриУстановкеРезультата", _) =>
+            {
+                return refuse("запись (не наблюдалась)");
+            }
+            _ => return refuse("значение этого типа (не наблюдалось)"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn purpose(&self) -> String {
+        match self.prop(PURPOSE_KEY) {
+            Some(Value::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn report_state(&self) -> std::cell::RefMut<'_, Option<ReportExtension>> {
+        self.report.borrow_mut()
     }
 
     pub(crate) fn set_date_parts(&self, dates: Vec<(String, form_model::DateParts)>) {
@@ -230,17 +358,109 @@ impl ServerFormObject {
             composite_columns: RefCell::new(Vec::new()),
             changed: RefCell::new(AttributeChanges::default()),
             main_changed: std::cell::Cell::new(false),
-            report_form: std::cell::Cell::new(false),
+            report: RefCell::new(None),
             write_spec: RefCell::new(None),
             running: RefCell::new(None),
             by_code: RefCell::new(Vec::new()),
             current: RefCell::new(Value::Undefined),
             current_set: std::cell::Cell::new(false),
+            described_attrs: RefCell::new(Vec::new()),
             items,
             params,
             props: RefCell::new(props),
             described_appearance,
         })
+    }
+
+    pub(crate) fn set_described_attributes(&self, attrs: Vec<DescribedAttribute>) {
+        *self.described_attrs.borrow_mut() = attrs;
+    }
+
+    fn get_attributes(&self, ex: &mut Execution, path: &str) -> CallResult<Value> {
+        let invalid = || -> bsl_vm::CallError { bad_first_param().into() };
+        let unseen = |what: &str| -> bsl_vm::CallError {
+            HostError::not_implemented(FORM, &format!("ПолучитьРеквизиты: {what}")).into()
+        };
+        let mut out: Vec<(String, String, String, bool)> = Vec::new();
+        if path.is_empty() {
+            let described = self.described_attrs.borrow();
+            let changed = self.changed.borrow();
+            for name in self.attribute_names() {
+                if let Some(d) = described.iter().find(|d| same(&d.name, &name)) {
+                    out.push((name, String::new(), d.title.clone(), d.saved));
+                } else if let Some(a) = changed.added.iter().find(|a| same(&a.name, &name)) {
+                    out.push((name, String::new(), a.title.clone(), a.stored));
+                } else {
+                    return Err(unseen(&format!("реквизит {name} без описания")));
+                }
+            }
+        } else {
+            let mut parts = path.split('.');
+            let head = parts.next().unwrap_or_default();
+            let column = parts.next();
+            if parts.next().is_some() {
+                return Err(unseen(&format!("путь {path}")));
+            }
+            if self.attribute(head).is_none() {
+                return Err(invalid());
+            }
+            let described = self.described_attrs.borrow();
+            let Some(d) = described.iter().find(|d| same(&d.name, head)) else {
+                let changed = self.changed.borrow();
+                let primitive = changed
+                    .added
+                    .iter()
+                    .find(|a| same(&a.name, head))
+                    .and_then(|a| bsl_stdlib::type_description_of(&a.types))
+                    .is_some_and(|td| {
+                        !td.types().is_empty()
+                            && td.types().iter().all(|t| {
+                                matches!(
+                                    *t,
+                                    bsl_vm::TypeId::STRING
+                                        | bsl_vm::TypeId::NUMBER
+                                        | bsl_vm::TypeId::BOOL
+                                        | bsl_vm::TypeId::DATE
+                                )
+                            })
+                    });
+                if primitive && column.is_none() {
+                    return Ok(ex.construct_by_name("Массив", &mut [])?);
+                }
+                return Err(unseen(&format!("реквизит {path}, добавленный кодом")));
+            };
+            match (&d.children, column) {
+                (AttributeChildren::Leaf, None) => {}
+                (AttributeChildren::Columns(cols), None) => {
+                    for (name, title, _) in cols {
+                        out.push((name.clone(), path.to_string(), title.clone(), false));
+                    }
+                }
+                (AttributeChildren::Columns(cols), Some(c)) => {
+                    match cols.iter().find(|(n, _, _)| same(n, c)) {
+                        Some((_, _, true)) => {}
+                        Some(_) => return Err(unseen(&format!("колонка {path}"))),
+                        None => return Err(invalid()),
+                    }
+                }
+                (AttributeChildren::Unseen(kind), _) => {
+                    return Err(unseen(&format!("{kind} {head}")));
+                }
+                (AttributeChildren::Leaf, Some(_)) => return Err(unseen(&format!("путь {path}"))),
+            }
+        }
+        let list = ex.construct_by_name("Массив", &mut [])?;
+        for (name, path, title, saved) in out {
+            let a = Value::Object(Rc::new(AttributeInfo {
+                name,
+                path,
+                title,
+                saved,
+                set: RefCell::new(Vec::new()),
+            }) as bsl_vm::ObjRef);
+            ex.call_method(&list, "Добавить", &mut [Arg::Val(a)], false)?;
+        }
+        Ok(list)
     }
 
     pub(crate) fn filled_by_code(&self, name: &str) -> bool {
@@ -346,6 +566,38 @@ impl ServerFormObject {
         added: &Value,
         removed: &Value,
     ) -> CallResult<()> {
+        let removed = array_values(ex, removed)?;
+        for v in &removed {
+            let Value::String(s) = v else {
+                return Err(HostError::text(
+                    "Неверный тип параметра (2)",
+                    "Invalid parameter type (2)",
+                )
+                .into());
+            };
+            let name = s.to_string_lossy();
+            if self
+                .changed
+                .borrow()
+                .added
+                .iter()
+                .any(|a| same(&a.name, &name))
+            {
+                continue;
+            }
+            if self.attribute(&name).is_some() {
+                return Err(HostError::text(
+                    "Допустимо удаление только программно добавленного реквизита",
+                    "Only an attribute added by the code may be removed",
+                )
+                .into());
+            }
+            return Err(HostError::text(
+                &format!("Недопустимый путь к реквизиту. Путь: \"{name}\""),
+                &format!("Invalid attribute path. Path: \"{name}\""),
+            )
+            .into());
+        }
         for v in array_values(ex, added)? {
             let Some(a) = crate::attribute::RecordObject::form_attribute(&v) else {
                 return Err(HostError::text(
@@ -376,9 +628,10 @@ impl ServerFormObject {
                 name,
                 types,
                 stored: a.stored(),
+                title: a.title(),
             });
         }
-        for v in array_values(ex, removed)? {
+        for v in removed {
             let name = match v {
                 Value::String(s) => s.to_string_lossy(),
                 _ => {
@@ -451,6 +704,10 @@ impl ServerFormObject {
         };
         drop(props);
         drop(old);
+    }
+
+    pub(crate) fn set_title_from_client(&self, title: &str) {
+        self.put_prop("Заголовок", Value::from(title));
     }
 
     pub(crate) fn title_now(&self) -> String {
@@ -578,7 +835,7 @@ impl HostObject for ServerFormObject {
                 .then_some(WRITE_MEMBER)
             })
             .or_else(|| {
-                if !self.report_form.get() {
+                if self.report.borrow().is_none() {
                     return None;
                 }
                 REPORT_EXTENSION
@@ -620,7 +877,7 @@ impl HostObject for ServerFormObject {
     }
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         if let Some(name) = report_extension(m) {
-            return Err(HostError::not_implemented(FORM, name).into());
+            return self.report_get(name);
         }
         if let Some(i) = own_index(m) {
             return self
@@ -657,7 +914,7 @@ impl HostObject for ServerFormObject {
     }
     fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
         if let Some(name) = report_extension(m) {
-            return Err(HostError::not_implemented(FORM, name).into());
+            return self.report_set(name, v);
         }
         if let Some(i) = own_index(m) {
             let mut a = self.attrs.borrow_mut();
@@ -713,17 +970,14 @@ impl HostObject for ServerFormObject {
         }
         match member_ru(self.t, m).unwrap_or("") {
             "ПолучитьРеквизиты" => {
-                if !matches!(args::value(ex, args, 0)?, Value::Undefined) {
-                    return Err(
-                        HostError::not_implemented(FORM, "ПолучитьРеквизиты: по пути").into(),
-                    );
-                }
-                let list = ex.construct_by_name("Массив", &mut [])?;
-                for name in self.attribute_names() {
-                    let a = Value::Object(Rc::new(AttributeInfo { name }) as bsl_vm::ObjRef);
-                    ex.call_method(&list, "Добавить", &mut [Arg::Val(a)], false)?;
-                }
-                Ok(list)
+                let path = match args::value(ex, args, 0)? {
+                    Value::Undefined => String::new(),
+                    Value::String(s) => s.to_string_lossy(),
+                    _ => {
+                        return Err(bad_first_param().into());
+                    }
+                };
+                self.get_attributes(ex, &path)
             }
             "ИзменитьРеквизиты" => {
                 let added = args::value(ex, args, 0)?;
@@ -815,9 +1069,26 @@ impl HostObject for ServerFormObject {
     }
 }
 
+fn bad_first_param() -> HostError {
+    use bsl_stdlib::bind::msg::VALUE_MISMATCH;
+    let mut e = HostError::key(VALUE_MISMATCH);
+    e.msg = bsl_vm::error::MsgRef::Key(bsl_vm::error::MsgKey {
+        key: VALUE_MISMATCH,
+        args: vec!["1".to_string()],
+        suffix: String::new(),
+    });
+    e
+}
+
 struct AttributeInfo {
     name: String,
+    path: String,
+    title: String,
+    saved: bool,
+    set: RefCell<Vec<(&'static str, Value)>>,
 }
+
+const ATTRIBUTE_INFO_PROPS: [&str; 4] = ["Имя", "Путь", "Заголовок", "СохраняемыеДанные"];
 
 impl HostObject for AttributeInfo {
     fn type_id(&self) -> TypeId {
@@ -828,13 +1099,36 @@ impl HostObject for AttributeInfo {
     }
     fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
         let t = type_idx("РеквизитФормы");
-        match member_ru(t, m) {
-            Some("Имя") => Ok(Value::from(self.name.as_str())),
+        let name = member_ru(t, m).unwrap_or("");
+        if let Some((_, v)) = self.set.borrow().iter().find(|(n, _)| *n == name) {
+            return Ok(v.clone());
+        }
+        match name {
+            "Имя" => Ok(Value::from(self.name.as_str())),
+            "Путь" => Ok(Value::from(self.path.as_str())),
+            "Заголовок" => Ok(Value::from(self.title.as_str())),
+            "СохраняемыеДанные" => Ok(Value::Bool(self.saved)),
             _ => Err(refuse(t, m).into()),
         }
     }
-    fn set(&self, _ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
-        Err(refuse(type_idx("РеквизитФормы"), m).into())
+    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let t = type_idx("РеквизитФормы");
+        let Some(name) =
+            member_ru(t, m).and_then(|n| ATTRIBUTE_INFO_PROPS.iter().find(|p| **p == n))
+        else {
+            return Err(refuse(t, m).into());
+        };
+        let mut set = self.set.borrow_mut();
+        let old = match set.iter_mut().find(|(n, _)| n == name) {
+            Some(slot) => Some(std::mem::replace(&mut slot.1, v)),
+            None => {
+                set.push((name, v));
+                None
+            }
+        };
+        drop(set);
+        drop(old);
+        Ok(())
     }
     fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
         Err(refuse(type_idx("РеквизитФормы"), m).into())

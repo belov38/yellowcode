@@ -536,6 +536,7 @@ struct Opened {
     read_only: bool,
     properties: Vec<(String, bool)>,
     stored: Vec<String>,
+    active_fields: Vec<(String, String)>,
 }
 
 fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
@@ -568,6 +569,21 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         .filter(|p| p.attribute("storedData").and_then(boolean) == Some(true))
         .filter_map(|p| attr(p, "id"))
         .collect();
+    let active_fields = ws_children(root, "cd")
+        .flat_map(|cd| {
+            cd.children()
+                .filter(|t| t.is_element() && t.tag_name().name() == "t")
+        })
+        .filter_map(|t| {
+            let field = t
+                .children()
+                .find(|n| n.is_element() && n.tag_name().name() == "activeFieldId")?
+                .text()?
+                .trim()
+                .to_string();
+            Some((attr(t, "id")?, field))
+        })
+        .collect();
     Ok(Opened {
         fid,
         title,
@@ -576,6 +592,7 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
         read_only,
         properties,
         stored,
+        active_fields,
     })
 }
 
@@ -695,6 +712,23 @@ fn main_value(n: Node, data: &FormData, types: &[MdType]) -> AttrValue {
                     t.columns.clone(),
                     rows.into_iter().map(|(_, r)| r).collect(),
                 ));
+            }
+            Slot::Records(r) => {
+                let rec = &data.records[r];
+                let given = record_set_collections(*v, rec, "logForm/query").unwrap_or_default();
+                for ti in &rec.sets {
+                    let t = &data.tables[*ti];
+                    let rows = given
+                        .iter()
+                        .find(|(g, _)| g == ti)
+                        .map(|(_, c)| rows_of(*c, &t.columns, types).1)
+                        .unwrap_or_default();
+                    tables.push((
+                        t.field.clone(),
+                        t.columns.clone(),
+                        rows.into_iter().map(|(_, r)| r).collect(),
+                    ));
+                }
             }
             Slot::Other => {}
         }
@@ -1149,6 +1183,7 @@ fn pchs_of(
     }
     let mut ops = 0usize;
     let mut seen: Vec<Place> = Vec::new();
+    let mut sets: Vec<(usize, String)> = Vec::new();
     for t in &change.tables {
         let (place, table, path) = table_of(&t.name, st, data)?;
         if seen.contains(&place) {
@@ -1189,6 +1224,10 @@ fn pchs_of(
             new: c.new.map(FormValue::Cell),
         }));
         match place {
+            (at, Some(ti)) if record_set_of(data, ti).is_some() => {
+                main_at = Some(at);
+                sets.push((ti, x));
+            }
             (at, Some(ti)) => {
                 main_at = Some(at);
                 let slot = data
@@ -1217,6 +1256,10 @@ fn pchs_of(
         ops += n;
         applied.extend(j.applied().iter().cloned());
         match place {
+            (at, Some(ti)) if record_set_of(data, ti).is_some() => {
+                main_at = Some(at);
+                sets.push((ti, x));
+            }
             (at, Some(ti)) => {
                 main_at = Some(at);
                 let slot = data
@@ -1225,6 +1268,32 @@ fn pchs_of(
                 main.push((slot, x));
             }
             (at, None) => own.push((at, x)),
+        }
+    }
+    if let Some(d) = data {
+        for (r, rec) in d.records.iter().enumerate() {
+            let mut given: Vec<(usize, String)> = Vec::new();
+            for (p, ti) in rec.sets.iter().enumerate() {
+                if let Some((_, x)) = sets.iter().find(|(t, _)| t == ti) {
+                    given.push((p, record_set_value(x).map_err(refused)?));
+                }
+            }
+            if given.is_empty() {
+                continue;
+            }
+            let slot = d
+                .layout
+                .iter()
+                .position(|s| *s == Slot::Records(r))
+                .ok_or_else(|| refused("no slot of the record sets"))?;
+            let fields = if given.len() == rec.sets.len() {
+                String::new()
+            } else {
+                let places: Vec<String> = given.iter().map(|(p, _)| p.to_string()).collect();
+                format!(" fields=\"{}\"", places.join(" "))
+            };
+            let body: String = given.into_iter().map(|(_, x)| x).collect();
+            main.push((slot, format!("<uo:v{fields}>{body}</uo:v>")));
         }
     }
     let mut values: Vec<(usize, String)> = own;
@@ -1667,6 +1736,48 @@ fn positions(n: Node, count: usize, answer: &'static str) -> Result<Vec<usize>, 
     Ok(places)
 }
 
+fn record_set_of(data: Option<&FormData>, ti: usize) -> Option<usize> {
+    data?.records.iter().position(|r| r.sets.contains(&ti))
+}
+
+fn record_set_value(x: &str) -> Result<String, String> {
+    let inner = x
+        .strip_prefix("<uo:v")
+        .and_then(|r| r.strip_suffix("</uo:v>"))
+        .ok_or_else(|| format!("the changes of a record set are not a collection: {x}"))?;
+    Ok(format!(
+        "<uo:v><uo:structure fields=\"\"/><uo:collection{inner}</uo:collection></uo:v>"
+    ))
+}
+
+pub(super) fn record_set_collections<'a, 'i>(
+    v: Node<'a, 'i>,
+    rec: &crate::formdescr::FormRecords,
+    answer: &'static str,
+) -> Result<Vec<(usize, Node<'a, 'i>)>, FormError> {
+    let sets: Vec<Node> = uo_children(v)
+        .filter(|x| x.tag_name().name() == "v")
+        .collect();
+    let places = positions(v, sets.len(), answer)?;
+    let mut out = Vec::new();
+    for (p, s) in places.into_iter().zip(sets) {
+        let ti = *rec.sets.get(p).ok_or_else(|| {
+            shape(
+                answer,
+                format!(
+                    "the record set {p} of {} of {}",
+                    rec.sets.len(),
+                    rec.field.display_name()
+                ),
+            )
+        })?;
+        if let Some(c) = uo_children(s).find(|c| c.tag_name().name() == "collection") {
+            out.push((ti, c));
+        }
+    }
+    Ok(out)
+}
+
 fn main_changes(
     v: Node,
     name: &str,
@@ -1706,6 +1817,25 @@ fn main_changes(
                     columns: t.columns.clone(),
                     rows,
                 });
+            }
+            Some(Slot::Records(r)) => {
+                for (ti, c) in record_set_collections(x, &data.records[*r], CALL)? {
+                    if !table_changed(c) {
+                        continue;
+                    }
+                    let t = &data.tables[ti];
+                    let (count, rows) = rows_of(c, &t.columns, types);
+                    out.push(Changed::Rows {
+                        path: format!(
+                            "{name}.{}.{}",
+                            data.records[*r].field.display_name(),
+                            t.field.display_name()
+                        ),
+                        count: count.unwrap_or(rows.len()),
+                        columns: t.columns.clone(),
+                        rows,
+                    });
+                }
             }
             Some(Slot::Other) => {}
             None => {
@@ -2101,6 +2231,7 @@ impl FormRun {
                 read_only: false,
                 properties: Vec::new(),
                 stored: Vec::new(),
+                active_fields: Vec::new(),
             },
             d,
             st,
@@ -2654,7 +2785,17 @@ impl<R: RandomSource> Session<R> {
         key: &str,
         params: &[(String, Value)],
     ) -> Result<Opening, SessionError> {
-        let req = report::query_request_values(key, params)?;
+        self.form_open_with_raw(from, key, params, &[])
+    }
+
+    pub fn form_open_with_raw(
+        &mut self,
+        from: &FormRun,
+        key: &str,
+        params: &[(String, Value)],
+        raw: &[(String, String)],
+    ) -> Result<Opening, SessionError> {
+        let req = report::query_request_values_raw(key, params, raw)?;
         self.form_open_request(from, &req)
     }
 
@@ -3517,7 +3658,12 @@ impl<R: RandomSource> Session<R> {
                     .as_ref()
                     .map(items::Items::elchs)
                     .unwrap_or_default();
-                let dd = run.st.dd.as_ref().map(items::Dd::text);
+                let locked = run.view.calls.iter().any(|c| {
+                    c.method == "form::forceLockProperties"
+                        && matches!(c.outcome, CallOutcome::Done { .. })
+                });
+                let modified = run.view.modified;
+                let dd = run.st.dd.as_ref().map(|d| d.text_of(modified, locked));
                 let changes = format!("{elchs}{pchs}");
                 let body = match raw {
                     Some(raw) => report::call_request_dd_xml(

@@ -5,3 +5,6 @@ cc60aa57-a0cc-471c-a23d-80a0e52c2cc5:107:pict	<item name="OpenVersion.svg" scale
 cc60aa57-a0cc-471c-a23d-80a0e52c2cc5:113:pict	<item name="SwithToVersion.svg" scale="LowDPI" mask="true" width="24" height="24" glyphWidth="24" glyphHeight="24"/>
 cc60aa57-a0cc-471c-a23d-80a0e52c2cc5:111:pict	<item name="CompareWithCur.svg" scale="LowDPI" mask="true" width="24" height="24" glyphWidth="24" glyphHeight="24"/>
 cc60aa57-a0cc-471c-a23d-80a0e52c2cc5:109:pict	<item name="CompareWithPrev.svg" scale="LowDPI" mask="true" width="24" height="24" glyphWidth="24" glyphHeight="24"/>
+308aef5a-290c-4e0c-b521-c8abb670b490:17:pict	<item scale="LowDPI" width="2" height="1" glyphWidth="1" glyphHeight="1"/>
+308aef5a-290c-4e0c-b521-c8abb670b490:34:pict	<item scale="LowDPI" width="2" height="1" glyphWidth="1" glyphHeight="1"/>
+308aef5a-290c-4e0c-b521-c8abb670b490:37:pict	<item scale="LowDPI" width="2" height="1" glyphWidth="1" glyphHeight="1"/>

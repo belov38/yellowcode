@@ -135,6 +135,7 @@ pub struct OpenedForm {
     pub fover: Option<String>,
     pub fop: Vec<(String, String)>,
     pub names: Vec<String>,
+    pub obj_names: Vec<String>,
     pub class: Option<String>,
     prms: Option<String>,
     dd: Option<String>,
@@ -150,6 +151,7 @@ impl OpenedForm {
             fover: None,
             fop: Vec::new(),
             names: Vec::new(),
+            obj_names: Vec::new(),
             class: None,
             prms: None,
             dd: None,
@@ -305,14 +307,28 @@ pub fn query_request_raw(key: &str, prms: &str) -> Vec<u8> {
 }
 
 pub fn query_request_values(key: &str, params: &[(String, Value)]) -> Result<Vec<u8>, ReportError> {
+    query_request_values_raw(key, params, &[])
+}
+
+pub fn query_request_values_raw(
+    key: &str,
+    params: &[(String, Value)],
+    raw: &[(String, String)],
+) -> Result<Vec<u8>, ReportError> {
     let mut prms = String::new();
-    if !params.is_empty() {
+    if !params.is_empty() || !raw.is_empty() {
         prms.push_str("<prms>");
         for (name, value) in params {
             prms.push_str(&format!(
                 "<prm><name>{}</name>{}</prm>",
                 xml::escape_text(name),
                 xml::value_element("val", value)?
+            ));
+        }
+        for (name, val) in raw {
+            prms.push_str(&format!(
+                "<prm><name>{}</name>{val}</prm>",
+                xml::escape_text(name)
             ));
         }
         prms.push_str("</prms>");
@@ -574,6 +590,11 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
             .into_iter()
             .filter_map(text_of)
             .collect();
+        let obj_names = r
+            .children(NS_WS, "objname")
+            .into_iter()
+            .filter_map(text_of)
+            .collect();
         let class = r.one(NS_WS, "cd")?.and_then(|cd| {
             cd.children()
                 .filter(|m| m.is_element() && m.tag_name().name() == "m")
@@ -591,6 +612,7 @@ pub fn read_opened(body: &[u8]) -> Result<OpenedForm, ReportError> {
             fover,
             fop,
             names,
+            obj_names,
             class,
             prms: raw("prms")?,
             dd: raw("dd")?,

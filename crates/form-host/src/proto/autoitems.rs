@@ -1439,6 +1439,7 @@ pub(super) fn refs(o: &MdObject, prop: &str) -> Vec<String> {
 fn full_name_en(o: &MdObject) -> String {
     let word = match o.kind {
         MdKind::Catalog => "Catalog",
+        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
         MdKind::Document => "Document",
         MdKind::DocumentJournal => "DocumentJournal",
         _ => "",
@@ -1473,9 +1474,14 @@ fn history(cfg: &Configuration, o: &MdObject) -> bool {
     text_is(o, "DataHistory", "Use")
 }
 
-fn important(cfg: &Configuration, o: &MdObject) -> Vec<AutoItem> {
+fn important(
+    cfg: &Configuration,
+    o: &MdObject,
+    rights: &super::rights::FormRights,
+) -> Vec<AutoItem> {
     let word = match o.kind {
         MdKind::Catalog => "CatalogRef",
+        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
         MdKind::Document => "DocumentRef",
         _ => return Vec::new(),
     };
@@ -1484,6 +1490,7 @@ fn important(cfg: &Configuration, o: &MdObject) -> Vec<AutoItem> {
     for x in &cfg.objects {
         for c in &x.children {
             if c.tag != md_model::ChildTag::Command
+                || rights.is_cmd_denied(c.id)
                 || !matches!(c.prop("Group"), Some(Value::Text(g)) if g == "FormCommandBarImportant")
             {
                 continue;
@@ -1507,14 +1514,33 @@ fn kind_word(o: &MdObject) -> &'static str {
     match o.kind {
         MdKind::Catalog => "Справочник",
         MdKind::Document => "Документ",
+        MdKind::ChartOfCharacteristicTypes => "ПланВидовХарактеристик",
+        MdKind::ExchangePlan => "ПланОбмена",
+        MdKind::ChartOfAccounts => "ПланСчетов",
+        MdKind::BusinessProcess => "БизнесПроцесс",
+        MdKind::Task => "Задача",
+        MdKind::ChartOfCalculationTypes => "ПланВидовРасчета",
         MdKind::Report => "Отчет",
         MdKind::DataProcessor => "Обработка",
         _ => "",
     }
 }
 
-fn based_on(cfg: &Configuration, o: &MdObject, prefix: &str) -> AutoItem {
+fn based_on_cmd_index(kind: MdKind) -> &'static str {
+    match kind {
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes | MdKind::ChartOfAccounts => "3",
+        _ => "2",
+    }
+}
+
+fn based_on(
+    cfg: &Configuration,
+    o: &MdObject,
+    prefix: &str,
+    denied: &std::collections::HashSet<brace::Guid>,
+) -> AutoItem {
     let children = based_on_objects(cfg, o)
+        .filter(|x| !denied.contains(&x.id))
         .map(|x| {
             let title = format!(
                 "{}: создать на основании",
@@ -1542,7 +1568,20 @@ fn based_on_objects<'c>(
     let me = full_name_en(o);
     cfg.objects
         .iter()
-        .filter(|x| matches!(x.kind, MdKind::Document | MdKind::Catalog))
+        .filter(|x| {
+            matches!(
+                x.kind,
+                MdKind::Document
+                    | MdKind::Catalog
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ExchangePlan
+                    | MdKind::ChartOfAccounts
+                    | MdKind::BusinessProcess
+                    | MdKind::Task
+                    | MdKind::ChartOfCalculationTypes
+            )
+        })
+        .filter(|x| !matches!(x.prop("UseStandardCommands"), Some(Value::Bool(false))))
         .filter(move |x| refs(x, "BasedOn").iter().any(|r| r == &me))
 }
 
@@ -1571,6 +1610,7 @@ fn group_menus(
     cfg: &Configuration,
     owner: Option<&MdObject>,
     added: &[AddedCommand],
+    rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
     let p = "Форма";
     cfg.objects
@@ -1583,7 +1623,11 @@ fn group_menus(
                 Some(o) => o
                     .children
                     .iter()
-                    .filter(|c| matches!(c.prop("Group"), Some(Value::Text(t)) if *t == key))
+                    .filter(|c| {
+                        c.tag == md_model::ChildTag::Command
+                            && !rights.is_cmd_denied(c.id)
+                            && matches!(c.prop("Group"), Some(Value::Text(t)) if *t == key)
+                    })
                     .map(|c| {
                         AutoItem::button(
                             format!("{p}{}{}{}", kind_word(o), o.name, c.name),
@@ -1600,6 +1644,9 @@ fn group_menus(
                 let Some(name) = a.command.strip_prefix("Form.Command.") else {
                     continue;
                 };
+                if rights.is_form_cmd_denied(name) {
+                    continue;
+                }
                 let at = a.index.min(children.len());
                 let mut b = AutoItem::button(format!("{p}{name}"), &a.title);
                 if let Some(id) = &a.form_id {
@@ -1628,12 +1675,13 @@ pub(crate) fn object_form_bar(
     added: &[AddedCommand],
     main: Option<&str>,
     folder: bool,
+    rights: &super::rights::FormRights,
 ) -> Option<Vec<AutoItem>> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
     let mut out = Vec::new();
     match o.kind {
-        MdKind::Catalog => {
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => {
             out.push(AutoItem {
                 default_button: true,
                 ..b("ЗаписатьИЗакрыть", "Записать и закрыть")
@@ -1739,15 +1787,15 @@ pub(crate) fn object_form_bar(
     }
     if history(cfg, o) {
         out.push(b("ИсторияИзменений", "История изменений"));
-    } else if o.kind == MdKind::Catalog {
+    } else if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes) {
         out.push(AutoItem::hidden(format!("{p}ИсторияИзменений")));
     }
-    let mut important = important(cfg, o);
-    important.extend(common_important(cfg, added));
+    let mut important = important(cfg, o, rights);
+    important.extend(common_important(cfg, added, rights));
     out.extend(menus_and_tail(
         important,
-        based_on(cfg, o, "Форма"),
-        group_menus(cfg, Some(o), added),
+        based_on(cfg, o, "Форма", &rights.based_on_denied),
+        group_menus(cfg, Some(o), added, rights),
         own,
     ));
     commands(&mut out, Main::Object);
@@ -1781,6 +1829,7 @@ fn object_commands(
 ) {
     let word = match o.kind {
         MdKind::Catalog => "CatalogRef",
+        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
         MdKind::Document => "DocumentRef",
         _ => return,
     };
@@ -1812,7 +1861,7 @@ fn object_commands(
     for x in based_on_objects(cfg, o) {
         ids.push((
             format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name),
-            format!("2:{}", x.id),
+            format!("{}:{}", based_on_cmd_index(x.kind), x.id),
         ));
     }
     fn walk(items: &mut [AutoItem], ids: &[(String, String)], param: &dyn Fn(&mut AutoItem)) {
@@ -1838,7 +1887,11 @@ pub(crate) const IMPORTANT_GROUP: &str = "FormCommandBarImportant";
 
 pub(crate) const COMMON_COMMAND: &str = "CommonCommand.";
 
-fn common_important(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
+fn common_important(
+    cfg: &Configuration,
+    added: &[AddedCommand],
+    rights: &super::rights::FormRights,
+) -> Vec<AutoItem> {
     let mut own: Vec<&AddedCommand> = added
         .iter()
         .filter(|a| a.group == IMPORTANT_GROUP && a.command.starts_with(COMMON_COMMAND))
@@ -1846,17 +1899,20 @@ fn common_important(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem
     own.sort_by_key(|a| a.index);
     own.iter()
         .filter_map(|a| a.command.strip_prefix(COMMON_COMMAND))
-        .map(|name| {
-            let id = cfg
+        .filter_map(|name| {
+            let obj = cfg
                 .objects
                 .iter()
-                .find(|o| o.kind == MdKind::CommonCommand && o.name == name)
-                .map(|o| o.id.to_string());
-            AutoItem {
+                .find(|o| o.kind == MdKind::CommonCommand && o.name == name);
+            if obj.is_some_and(|o| rights.is_cmd_denied(o.id)) {
+                return None;
+            }
+            let id = obj.map(|o| o.id.to_string());
+            Some(AutoItem {
                 command: id.map(|id| format!("0:{id}")),
                 auto_cmds: true,
                 ..AutoItem::button(format!("ФормаОбщаяКоманда{name}"), "")
-            }
+            })
         })
         .collect()
 }
@@ -1865,6 +1921,7 @@ pub(crate) fn free_list_form_bar(
     cfg: &Configuration,
     own: bool,
     added: &[AddedCommand],
+    rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
@@ -1875,7 +1932,7 @@ pub(crate) fn free_list_form_bar(
     out.extend(menus_and_tail(
         Vec::new(),
         empty_based_on(),
-        group_menus(cfg, None, added),
+        group_menus(cfg, None, added, rights),
         own,
     ));
     commands(&mut out, Main::List);
@@ -1925,6 +1982,7 @@ fn empty_based_on() -> AutoItem {
     .based_on_menu()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn list_form_bar(
     cfg: &Configuration,
     o: &MdObject,
@@ -1933,6 +1991,7 @@ pub(crate) fn list_form_bar(
     added: &[AddedCommand],
     table: Option<(&str, i32)>,
     choose_folders: bool,
+    rights: &super::rights::FormRights,
 ) -> Option<Vec<AutoItem>> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
@@ -2066,9 +2125,9 @@ pub(crate) fn list_form_bar(
     out.push(b("ВывестиСписок", "Вывести список..."));
     let owner = matches!(o.kind, MdKind::Catalog | MdKind::Document).then_some(o);
     out.extend(menus_and_tail(
-        important(cfg, o),
-        based_on(cfg, o, "Форма"),
-        group_menus(cfg, owner, added),
+        important(cfg, o, rights),
+        based_on(cfg, o, "Форма", &rights.based_on_denied),
+        group_menus(cfg, owner, added, rights),
         own,
     ));
     commands(&mut out, Main::List);
@@ -2085,6 +2144,7 @@ pub(crate) fn list_form_bar(
     Some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn list_form_bar_85(
     cfg: &Configuration,
     o: Option<&MdObject>,
@@ -2093,6 +2153,7 @@ pub(crate) fn list_form_bar_85(
     added: &[AddedCommand],
     choose_folders: bool,
     explicit: &[String],
+    rights: &super::rights::FormRights,
 ) -> Result<Vec<AutoItem>, String> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
@@ -2175,7 +2236,7 @@ pub(crate) fn list_form_bar_85(
         menus_and_tail(
             Vec::new(),
             empty_based_on(),
-            group_menus(cfg, None, added),
+            group_menus(cfg, None, added, rights),
             own,
         )
         .into_iter()
@@ -2285,11 +2346,12 @@ pub(crate) fn processor_form_bar(
     cfg: &Configuration,
     own: bool,
     added: &[AddedCommand],
+    rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
     let mut out = menus_and_tail(
         Vec::new(),
         empty_based_on(),
-        group_menus(cfg, None, added),
+        group_menus(cfg, None, added, rights),
         own,
     );
     commands(&mut out, Main::Processor);
@@ -2419,6 +2481,7 @@ pub(crate) fn report_form_bar(
     cfg: &Configuration,
     result: Option<i32>,
     added: &[AddedCommand],
+    rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
     let p = "Форма";
     let result_field = result;
@@ -2446,7 +2509,7 @@ pub(crate) fn report_form_bar(
     let mut tail = menus_and_tail(
         Vec::new(),
         empty_based_on(),
-        group_menus(cfg, None, added),
+        group_menus(cfg, None, added, rights),
         false,
     );
     commands(&mut tail, Main::Processor);
@@ -2489,18 +2552,27 @@ const SETTINGS_COMMANDS: &[ReportCommand] = &[
     ),
 ];
 
-pub(crate) fn settings_form_bar(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
-    editing_bar(cfg, SETTINGS_COMMANDS, added)
+pub(crate) fn settings_form_bar(
+    cfg: &Configuration,
+    added: &[AddedCommand],
+    rights: &super::rights::FormRights,
+) -> Vec<AutoItem> {
+    editing_bar(cfg, SETTINGS_COMMANDS, added, rights)
 }
 
-pub(crate) fn variant_form_bar(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
-    editing_bar(cfg, &SETTINGS_COMMANDS[..2], added)
+pub(crate) fn variant_form_bar(
+    cfg: &Configuration,
+    added: &[AddedCommand],
+    rights: &super::rights::FormRights,
+) -> Vec<AutoItem> {
+    editing_bar(cfg, &SETTINGS_COMMANDS[..2], added, rights)
 }
 
 fn editing_bar(
     cfg: &Configuration,
     list: &[ReportCommand],
     added: &[AddedCommand],
+    rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
     let p = "Форма";
     let mut out: Vec<AutoItem> = Vec::new();
@@ -2523,7 +2595,7 @@ fn editing_bar(
     let mut tail = menus_and_tail(
         Vec::new(),
         empty_based_on(),
-        group_menus(cfg, None, added),
+        group_menus(cfg, None, added, rights),
         false,
     );
     commands(&mut tail, Main::Processor);
@@ -2533,7 +2605,11 @@ fn editing_bar(
     out
 }
 
-pub(crate) fn constants_form_bar(cfg: &Configuration, added: &[AddedCommand]) -> Vec<AutoItem> {
+pub(crate) fn constants_form_bar(
+    cfg: &Configuration,
+    added: &[AddedCommand],
+    rights: &super::rights::FormRights,
+) -> Vec<AutoItem> {
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
     let mut out = vec![
@@ -2547,7 +2623,7 @@ pub(crate) fn constants_form_bar(cfg: &Configuration, added: &[AddedCommand]) ->
     out.extend(menus_and_tail(
         Vec::new(),
         empty_based_on(),
-        group_menus(cfg, None, added),
+        group_menus(cfg, None, added, rights),
         false,
     ));
     commands(&mut out, Main::Object);
@@ -2838,6 +2914,7 @@ fn list_table_items(
     search_first: bool,
     folders: bool,
     keep: bool,
+    based_on_denied: &std::collections::HashSet<brace::Guid>,
 ) -> TableItems {
     let b = |suffix: &str, command: &str, search: bool| -> Option<AutoItem> {
         if excluded.iter().any(|e| e == command) {
@@ -2969,7 +3046,7 @@ fn list_table_items(
     menu.push(Some(copying));
     if main {
         let prefix = format!("{name}КонтекстноеМеню");
-        let mut based = based_on(cfg, o, &prefix);
+        let mut based = based_on(cfg, o, &prefix, based_on_denied);
         object_commands(std::slice::from_mut(&mut based), cfg, o, &prefix, &|a| {
             a.current_data = Some((name.to_string(), id));
         });
@@ -3076,85 +3153,84 @@ fn list_table_items_85(
         g.untitled = title.is_empty();
         g
     };
-    let tail = |prefix: &str| -> Vec<AutoItem> {
-        let me = format!("CatalogRef.{}", o.name);
-        let mut important = Vec::new();
-        let mut grouped: Vec<(String, AutoItem)> = Vec::new();
-        for x in cfg.objects.iter().filter(|x| {
-            matches!(
-                x.kind,
-                MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
-            )
-        }) {
-            for c in x
-                .children
-                .iter()
-                .filter(|c| c.tag == md_model::ChildTag::Command)
-            {
-                let takes = match c.prop("CommandParameterType") {
-                    Some(Value::Type(t)) => t.types.iter().any(|r| r.name.local == me),
-                    _ => false,
-                };
-                if !takes {
-                    continue;
-                }
-                let b = AutoItem {
-                    command: Some(format!("0:{}", c.id)),
-                    auto_cmds: true,
-                    current_data: Some((name.to_string(), id)),
-                    ..AutoItem::button(
-                        format!("{prefix}{}{}{}", kind_word(x), x.name, c.name),
-                        &ru_or(&c.synonym, &c.name),
-                    )
-                };
-                match c.prop("Group") {
-                    Some(Value::Text(g)) if g == IMPORTANT_GROUP => important.push(b),
-                    Some(Value::Text(g)) if g.starts_with("CommandGroup.") => {
-                        grouped.push((g.clone(), b));
+    let tail =
+        |prefix: &str| -> Vec<AutoItem> {
+            let me = format!("CatalogRef.{}", o.name);
+            let mut important = Vec::new();
+            let mut grouped: Vec<(String, AutoItem)> = Vec::new();
+            for x in cfg.objects.iter().filter(|x| {
+                matches!(
+                    x.kind,
+                    MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
+                )
+            }) {
+                for c in x.children.iter().filter(|c| {
+                    c.tag == md_model::ChildTag::Command && !s.cmd_denied.contains(&c.id)
+                }) {
+                    let takes = match c.prop("CommandParameterType") {
+                        Some(Value::Type(t)) => t.types.iter().any(|r| r.name.local == me),
+                        _ => false,
+                    };
+                    if !takes {
+                        continue;
                     }
-                    _ => {}
+                    let b = AutoItem {
+                        command: Some(format!("0:{}", c.id)),
+                        auto_cmds: true,
+                        current_data: Some((name.to_string(), id)),
+                        ..AutoItem::button(
+                            format!("{prefix}{}{}{}", kind_word(x), x.name, c.name),
+                            &ru_or(&c.synonym, &c.name),
+                        )
+                    };
+                    match c.prop("Group") {
+                        Some(Value::Text(g)) if g == IMPORTANT_GROUP => important.push(b),
+                        Some(Value::Text(g)) if g.starts_with("CommandGroup.") => {
+                            grouped.push((g.clone(), b));
+                        }
+                        _ => {}
+                    }
                 }
             }
-        }
-        let mut out = important;
-        let mut based = based_on(cfg, o, prefix);
-        for c in based.children.iter_mut() {
-            if let Some(x) = based_on_objects(cfg, o)
-                .find(|x| c.name == format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name))
-            {
-                c.command = Some(format!("2:{}", x.id));
-                c.auto_cmds = true;
-                c.current_data = Some((name.to_string(), id));
+            let mut out = important;
+            let mut based = based_on(cfg, o, prefix, &s.based_on_denied);
+            for c in based.children.iter_mut() {
+                if let Some(x) = based_on_objects(cfg, o).find(|x| {
+                    c.name == format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name)
+                }) {
+                    c.command = Some(format!("{}:{}", based_on_cmd_index(x.kind), x.id));
+                    c.auto_cmds = true;
+                    c.current_data = Some((name.to_string(), id));
+                }
             }
-        }
-        out.push(based);
-        for g in cfg.objects.iter().filter(|g| {
-            g.kind == MdKind::CommandGroup
-                && matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormCommandBar")
-        }) {
-            let key = format!("CommandGroup.{}", g.name);
-            let mut children: Vec<AutoItem> = grouped
-                .iter()
-                .filter(|(k, _)| *k == key)
-                .map(|(_, b)| b.clone())
-                .collect();
-            children.sort_by(|a, b| a.title.cmp(&b.title));
-            let mut menu = AutoItem::group(
-                format!("{prefix}{}", g.name),
-                "Popup",
-                &synonym(g),
-                children,
-            );
-            menu.cmd_groups = Some(format!("0:{}", g.id).into());
-            menu.picture_ref = group_picture(g);
-            menu.own_tooltip = match g.prop("ToolTip") {
-                Some(Value::LStr(l)) => Some(ru_or(l, "")).filter(|t| !t.is_empty()),
-                _ => None,
-            };
-            out.push(menu);
-        }
-        out
-    };
+            out.push(based);
+            for g in cfg.objects.iter().filter(|g| {
+                g.kind == MdKind::CommandGroup
+                    && matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormCommandBar")
+            }) {
+                let key = format!("CommandGroup.{}", g.name);
+                let mut children: Vec<AutoItem> = grouped
+                    .iter()
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, b)| b.clone())
+                    .collect();
+                children.sort_by(|a, b| a.title.cmp(&b.title));
+                let mut menu = AutoItem::group(
+                    format!("{prefix}{}", g.name),
+                    "Popup",
+                    &synonym(g),
+                    children,
+                );
+                menu.cmd_groups = Some(format!("0:{}", g.id).into());
+                menu.picture_ref = group_picture(g);
+                menu.own_tooltip = match g.prop("ToolTip") {
+                    Some(Value::LStr(l)) => Some(ru_or(l, "")).filter(|t| !t.is_empty()),
+                    _ => None,
+                };
+                out.push(menu);
+            }
+            out
+        };
     let m = |suffix: &str| format!("КонтекстноеМеню{suffix}");
     let mut menu: Vec<Option<AutoItem>> = vec![
         cmd(&m("Скопировать"), "Copy", None),
@@ -3395,6 +3471,8 @@ pub(crate) struct TableShape {
     pub delete_right: Option<bool>,
     pub denied: Vec<&'static str>,
     pub form_group: bool,
+    pub based_on_denied: std::collections::HashSet<brace::Guid>,
+    pub cmd_denied: std::collections::HashSet<brace::Guid>,
 }
 
 const TABLE_COMMANDS: &[(&str, &str)] = &[
@@ -3644,6 +3722,7 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
             s.search_first,
             s.folders,
             s.platform,
+            &s.based_on_denied,
         );
         if !s.menu {
             items.context_menu.clear();

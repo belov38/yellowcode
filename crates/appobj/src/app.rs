@@ -814,17 +814,97 @@ impl Application {
         } else {
             user.roles.as_slice()
         };
+        self.roles_have_right(roles, target, right)
+    }
+
+    fn roles_have_right(&self, roles: &[Uuid16], target: RightTarget<'_>, right: Right) -> bool {
+        use crate::rights::MatrixTarget;
         match target {
-            RightTarget::Configuration => self.rights.any_role(roles, None, right),
-            RightTarget::Object(id) => self.rights.any_role(roles, Some(&id), right),
+            RightTarget::Configuration => {
+                self.rights
+                    .any_role_target(roles, MatrixTarget::Configuration, right)
+            }
+            RightTarget::Object(id) => {
+                self.rights
+                    .any_role_target(roles, MatrixTarget::Object(id), right)
+            }
+            RightTarget::StandardAttribute { owner, name } => self.rights.any_role_target(
+                roles,
+                MatrixTarget::StandardAttribute { owner, name },
+                right,
+            ),
             RightTarget::HttpMethod {
                 service,
                 template,
                 method,
             } => self
                 .http_method_id(service, template, method)
-                .is_some_and(|id| self.rights.any_role(roles, Some(&id), right)),
+                .is_some_and(|id| {
+                    self.rights
+                        .any_role_target(roles, MatrixTarget::Object(id), right)
+                }),
         }
+    }
+
+    pub fn form_roles(&self, ex: &mut Execution) -> Vec<Uuid16> {
+        let Some(ctx) = crate::session::call_ctx(ex) else {
+            return self.rights.default_roles().to_vec();
+        };
+        let user = ctx.sess.user();
+        if user.no_users {
+            self.rights.default_roles().to_vec()
+        } else {
+            user.roles.clone()
+        }
+    }
+
+    pub fn cmi_roles_for_user(&self, user: &SessionUser) -> Option<Vec<Uuid16>> {
+        if user.no_users {
+            let main = self.rights.default_roles();
+            (!main.is_empty()).then(|| main.to_vec())
+        } else {
+            Some(user.roles.clone())
+        }
+    }
+
+    pub fn cmi_roles(&self, ex: &mut Execution) -> Option<Vec<Uuid16>> {
+        let ctx = crate::session::call_ctx(ex)?;
+        self.cmi_roles_for_user(ctx.sess.user())
+    }
+
+    pub fn cmi_has_right(
+        &self,
+        roles: Option<&[Uuid16]>,
+        target: RightTarget<'_>,
+        right: Right,
+    ) -> bool {
+        match roles {
+            None => true,
+            Some(rs) => self.roles_have_right(rs, target, right),
+        }
+    }
+
+    pub fn session_md_right(
+        &self,
+        ex: &mut Execution,
+        target: RightTarget<'_>,
+        right: Right,
+    ) -> bool {
+        if ex.effective_flags().privileged {
+            return true;
+        }
+        let Some(ctx) = crate::session::call_ctx(ex) else {
+            return true;
+        };
+        self.has_right(ctx.sess.user(), target, right)
+    }
+
+    pub fn session_has_role_restrictions(&self, ex: &mut Execution) -> bool {
+        let Some(ctx) = crate::session::call_ctx(ex) else {
+            return false;
+        };
+        let user = ctx.sess.user();
+        !user.no_users || !self.rights.default_roles().is_empty()
     }
 
     fn http_method_id(&self, service: Uuid16, template: &str, method: &str) -> Option<Uuid16> {

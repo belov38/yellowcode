@@ -64,9 +64,8 @@ pub(crate) fn upgrade_338_drops(
     change_row_set: bool,
     choice_mode: bool,
 ) -> bool {
-    dynamic
-        && ((!change_row_set && FIXED_ROWS_338.contains(&name))
-            || (!choice_mode && name == "Choose"))
+    (dynamic && !change_row_set && FIXED_ROWS_338.contains(&name))
+        || (!choice_mode && name == "Choose")
 }
 
 pub(crate) fn table_command(id: &str) -> Option<&'static str> {

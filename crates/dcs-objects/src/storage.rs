@@ -4,6 +4,8 @@ use bsl_vm::{Arg, CallError, CallResult, Exception, Execution, ObjRef, Value};
 
 pub(crate) struct SettingsStorage;
 
+pub(crate) struct UserSettingsStorage;
+
 const DECL: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
 
 fn exc(ex: &mut Execution, e: CallError) -> Exception {
@@ -89,4 +91,80 @@ impl ValueCodec for SettingsStorage {
 
 fn read(ex: &mut Execution, bytes: &[u8]) -> CallResult<Value> {
     crate::xml::settings_from_xml(ex, bytes)
+}
+
+fn stored_data(
+    ex: &mut Execution,
+    items: &[Node],
+    r: &mut InternalReader,
+) -> Result<Vec<u8>, Exception> {
+    let atom = match items {
+        [Node::List(body)] => match body.as_slice() {
+            [Node::Atom(a)] => a,
+            _ => return Err(r.format_error(ex)),
+        },
+        _ => return Err(r.format_error(ex)),
+    };
+    if atom.starts_with("#base64:") {
+        ex.reserve((atom.len() as u64).saturating_mul(2))?;
+        match Node::atom(atom).base64() {
+            Some(b) => Ok(b),
+            None => Err(r.format_error(ex)),
+        }
+    } else {
+        match atom.parse::<usize>().ok().and_then(|n| r.stream(n)) {
+            Some(b) => Ok(b.to_vec()),
+            None => Err(r.format_error(ex)),
+        }
+    }
+}
+
+fn data_node(
+    ex: &mut Execution,
+    bytes: Vec<u8>,
+    w: &mut InternalWriter,
+) -> Result<Node, Exception> {
+    let len = bytes.len() as u64;
+    if w.is_storage() {
+        ex.reserve(len)?;
+        Ok(Node::int(w.attach(bytes).map_or(0, |n| n as i64)))
+    } else {
+        let text = len.div_ceil(3).saturating_mul(4);
+        ex.reserve(text.saturating_mul(2))?;
+        w.account(ex, text)?;
+        Ok(brace::base64_atom(&bytes, brace::Newline::Lf, false))
+    }
+}
+
+fn user_settings_body(xml: &str) -> String {
+    let end = xml.find('>').unwrap_or(xml.len());
+    let (head, rest) = xml.split_at(end);
+    format!(
+        "{}{rest}",
+        head.replacen(" xsi:type=\"UserSettings\"", "", 1)
+    )
+}
+
+impl ValueCodec for UserSettingsStorage {
+    fn internal_write(
+        &self,
+        ex: &mut Execution,
+        v: &ObjRef,
+        w: &mut InternalWriter,
+    ) -> Result<Option<Vec<Node>>, Exception> {
+        let xml = settings_xml(ex, &Value::Object(v.clone()))?;
+        let bytes = stored_bytes(&user_settings_body(&xml));
+        let data = data_node(ex, bytes, w)?;
+        Ok(Some(vec![Node::List(vec![data])]))
+    }
+
+    fn internal_read(
+        &self,
+        ex: &mut Execution,
+        items: &[Node],
+        r: &mut InternalReader,
+    ) -> Result<Value, Exception> {
+        let bytes = stored_data(ex, items, r)?;
+        crate::xml::user_settings_from_xml(ex, &bytes).map_err(|e| exc(ex, e))
+    }
 }

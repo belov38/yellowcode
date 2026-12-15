@@ -495,6 +495,32 @@ fn read_object(
                     rows: table_rows(*v, t, types)?,
                 });
             }
+            Slot::Records(r) => {
+                let rec = &data.records[r];
+                let sets: Vec<Node> = uo_children(*v)
+                    .filter(|x| x.tag_name().name() == "v")
+                    .collect();
+                if sets.len() != rec.sets.len() {
+                    return Err(ObjectError::Shape(format!(
+                        "{} record sets for {} of the description",
+                        sets.len(),
+                        rec.sets.len()
+                    )));
+                }
+                for (s, ti) in sets.iter().zip(&rec.sets) {
+                    let t = &data.tables[*ti];
+                    let c = uo_children(*s)
+                        .find(|c| c.tag_name().name() == "collection")
+                        .ok_or_else(|| {
+                            ObjectError::Shape("a record set without its collection".into())
+                        })?;
+                    tables.push(ObjectTable {
+                        field: t.field.clone(),
+                        columns: t.columns.clone(),
+                        rows: table_rows(c, t, types)?,
+                    });
+                }
+            }
             Slot::Other => {}
         }
     }

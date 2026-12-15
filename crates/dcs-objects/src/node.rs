@@ -174,7 +174,7 @@ fn node_of(v: &Value) -> Option<&Node> {
     v.as_object()?.as_any().downcast_ref::<Node>()
 }
 
-fn rc_of(v: &Value) -> Option<Rc<Node>> {
+pub(crate) fn rc_of(v: &Value) -> Option<Rc<Node>> {
     node_of(v)?.me.upgrade()
 }
 
@@ -190,7 +190,7 @@ impl Node {
     fn put(&self, en: &'static str, v: Value) {
         let mut props = self.props.borrow_mut();
         if en == "Value" {
-            props.retain(|(n, _)| *n != VALUE_UNKNOWN && *n != VALUE_NIL);
+            props.retain(|(n, _)| *n != VALUE_UNKNOWN && *n != crate::xml::VALUE_RAW);
         }
         match props.iter_mut().find(|(n, _)| *n == en) {
             Some(slot) => slot.1 = v,
@@ -683,6 +683,15 @@ impl HostObject for Node {
                 self.put(LOADED, Value::Bool(true));
                 Ok(Value::Undefined)
             }
+            "LoadFixedSettings" => {
+                let v = arg_value(ex, args.first())?;
+                let src = rc_of(&v)
+                    .filter(|n| n.spec.id == "DataCompositionSettings")
+                    .ok_or_else(|| type_mismatch(1))?;
+                let copy = src.deep_copy(Some(&me));
+                self.put("FixedSettings", Value::Object(copy));
+                Ok(Value::Undefined)
+            }
             "GetSettings" => {
                 let Some(cur) = self.get_prop("Settings").and_then(|v| rc_of(&v)) else {
                     return Ok(Value::Undefined);
@@ -732,10 +741,97 @@ impl HostObject for Node {
                 if self.get_prop("UserSettings").is_some_and(|u| same(&u, &v)) {
                     return Ok(Value::Undefined);
                 }
-                Err(refuse(
-                    "ЗагрузитьПользовательскиеНастройки: не свои пользовательские настройки",
-                )
-                .into())
+                let Some(src) = rc_of(&v).filter(|n| n.spec.id == "DataCompositionUserSettings")
+                else {
+                    return Err(refuse(
+                        "ЗагрузитьПользовательскиеНастройки: не пользовательские настройки",
+                    )
+                    .into());
+                };
+                let dest = match self.get_prop("UserSettings").and_then(|u| rc_of(&u)) {
+                    Some(u) => u,
+                    None => {
+                        let settings = self
+                            .child("Settings")
+                            .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                        let me = self
+                            .me
+                            .upgrade()
+                            .ok_or_else(|| refuse("ПользовательскиеНастройки"))?;
+                        let built = user_settings(&settings, &me)?;
+                        self.put("UserSettings", Value::Object(built.clone()));
+                        built
+                    }
+                };
+                let dest_items = dest
+                    .child("Items")
+                    .map(|c| c.items_rc())
+                    .unwrap_or_default();
+                let src_items = src.child("Items").map(|c| c.items_rc()).unwrap_or_default();
+                for u in &src_items {
+                    let Some(uid) = user_id(u) else {
+                        continue;
+                    };
+                    let Some(t) = dest_items
+                        .iter()
+                        .find(|t| user_id(t).as_deref() == Some(uid.as_str()))
+                    else {
+                        continue;
+                    };
+                    if t.spec_prop("Use").is_some()
+                        && let Some(used) = u.get_prop("Use")
+                    {
+                        t.put("Use", used);
+                    }
+                    match t.spec.id {
+                        "DataCompositionSettingsParameterValue" => {
+                            if let Some(val) = u.get_prop("Value") {
+                                t.put("Value", val);
+                            }
+                            for mark in [crate::xml::VALUE_RAW, VALUE_UNKNOWN] {
+                                if let Some(m) = u.get_prop(mark) {
+                                    t.put(mark, m);
+                                }
+                            }
+                        }
+                        "DataCompositionFilterItem" => {
+                            if let Some(ct) = u.get_prop("ComparisonType") {
+                                t.put("ComparisonType", ct);
+                            }
+                            if let Some(rv) = u.get_prop("RightValue") {
+                                t.put("RightValue", rv);
+                            }
+                            for mark in [crate::xml::VALUE_RAW, VALUE_UNKNOWN] {
+                                if let Some(m) = u.get_prop(mark) {
+                                    t.put(mark, m);
+                                }
+                            }
+                        }
+                        "DataCompositionFilter"
+                        | "DataCompositionOrder"
+                        | "DataCompositionSelectedFields"
+                        | "DataCompositionConditionalAppearance" => {
+                            if let (Some(sc), Some(dc)) = (u.child("Items"), t.child("Items")) {
+                                let copies: Vec<Value> = sc
+                                    .items_rc()
+                                    .iter()
+                                    .map(|it| Value::Object(it.deep_copy(Some(&dc))))
+                                    .collect();
+                                *dc.items.borrow_mut() = copies;
+                            }
+                        }
+                        "DataCompositionSettingStructureItemCollection" => {
+                            let copies: Vec<Value> = u
+                                .items_rc()
+                                .iter()
+                                .map(|it| Value::Object(it.deep_copy(Some(t))))
+                                .collect();
+                            *t.items.borrow_mut() = copies;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Value::Undefined)
             }
             _ => Err(HostError::not_implemented(type_name(self.ty), en).into()),
         }
@@ -914,7 +1010,6 @@ pub(crate) const VALUE_UNKNOWN: &str = "\u{0}value unknown";
 pub(crate) const INITIAL_VALUE: &str = "\u{0}initial value";
 pub(crate) const NESTED_VALUES: &str = "\u{0}nested parameter values";
 pub(crate) const NESTED_RAW: &str = "\u{0}nested parameter raw values";
-pub(crate) const VALUE_NIL: &str = "\u{0}value nil";
 const WRONG_SOURCE: (&str, &str) = (
     "Неправильные параметры источника доступных настроек",
     "Wrong parameters of available settings source",
@@ -1300,9 +1395,35 @@ pub fn apply_user_settings_xml(ex: &mut Execution, composer: &Value, xml: &str) 
     Ok(())
 }
 
+pub fn is_settings(v: &Value) -> bool {
+    rc_of(v).is_some_and(|n| n.spec.id == "DataCompositionSettings")
+}
+
+pub fn is_user_settings(v: &Value) -> bool {
+    rc_of(v).is_some_and(|n| n.spec.id == "DataCompositionUserSettings")
+}
+
+pub fn clear_user_settings(composer: &Value) {
+    if let Some(n) = rc_of(composer).filter(|n| n.spec.id == "DataCompositionSettingsComposer") {
+        n.put("UserSettings", Value::Undefined);
+    }
+}
+
+pub fn clear_fixed_settings(composer: &Value) {
+    if let Some(n) = rc_of(composer).filter(|n| n.spec.id == "DataCompositionSettingsComposer")
+        && let Some(empty) = build("DataCompositionSettings", Some(&n))
+    {
+        n.put("FixedSettings", Value::Object(empty));
+    }
+}
+
 impl Node {
     pub(crate) fn is_user(&self) -> bool {
         self.user.get()
+    }
+
+    pub(crate) fn set_user(&self, v: bool) {
+        self.user.set(v);
     }
 }
 
@@ -1344,6 +1465,11 @@ fn apply_user_settings(copy: &Node, user: &Node) -> CallResult<()> {
             if let Some(v) = u.get_prop(en) {
                 t.put(en, v);
             }
+        }
+        if t.spec.id == "DataCompositionFilterItem"
+            && let Some(ct) = u.get_prop("ComparisonType")
+        {
+            t.put("ComparisonType", ct);
         }
     }
     Ok(())

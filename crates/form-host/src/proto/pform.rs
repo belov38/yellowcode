@@ -19,6 +19,8 @@ impl PlatformForm {
     }
 }
 
+pub(crate) const SYS_FORM_PREFIX: &str = "sysForm:";
+
 pub(crate) const FORMS: &[PlatformForm] = &[
     super::sysform_find::FORM,
     super::sysform_help::FORM,
@@ -31,7 +33,12 @@ pub(crate) const FORMS: &[PlatformForm] = &[
     super::sysform_period::DIALOG,
     super::sysform_home::FORM,
     super::sysform_url::FORM,
+    super::sysform_scale::FORM,
     super::sysform_history::FORM,
+    super::sysform_history_filter::FILTER_FORM,
+    super::sysform_history_filter::USERS_FORM,
+    super::sysform_lock::BLOCKING_FORM,
+    super::sysform_lock::CHANGED_FORM,
     super::sysform_settings::FORM,
     super::sysform_dcs_dialogs::AVAILABLE_FIELDS,
     super::sysform_dcs_dialogs::AVAILABLE_FIELDS_85,

@@ -123,7 +123,10 @@ pub(crate) fn plan(
         let stack: Vec<(Value, String)> = if is(&s, "DataCompositionSelectedField") {
             vec![(get(ex, &s, "Поле")?, text(ex, &s, "Заголовок")?)]
         } else if is(&s, "DataCompositionSelectedFieldGroup") {
-            if mark(&s, crate::xml::PLACEMENT).as_deref() != Some("Vertically") {
+            let placement = get(ex, &s, "Расположение")?;
+            if bsl_stdlib::enums::as_enum_value(&placement).map(|e| e.name_en())
+                != Some("Vertically")
+            {
                 return Err(no("группа выбранных полей не по вертикали"));
             }
             let mut out = Vec::new();

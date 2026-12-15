@@ -34,11 +34,15 @@ mod xml;
 pub use charts::{ChartScales, chart_scales};
 pub use field::{field_path, new_field, new_parameter};
 pub use node::{
-    apply_user_settings_xml, new_conditional_appearance, new_filter, new_list_composer,
-    new_settings, settings_with_appearance,
+    apply_user_settings_xml, clear_fixed_settings, clear_user_settings, is_settings,
+    is_user_settings, new_conditional_appearance, new_filter, new_list_composer, new_settings,
+    settings_with_appearance,
 };
 pub use quick::{QuickKind, QuickSetting, quick_settings};
-pub use xml::{schema_from_xml, settings_from_xml};
+pub use xml::{
+    UserFieldExpr, chart_color_keys, schema_from_xml, settings_from_xml,
+    settings_user_field_expressions, user_settings_from_xml,
+};
 
 pub fn details_number(v: &bsl_vm::Value) -> Option<u32> {
     details::number(v)
@@ -71,6 +75,7 @@ pub fn register(reg: &mut Registry) {
     }
     if let Some(t) = c.find_type("DataCompositionUserSettings") {
         let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::UserSettingsCodec));
+        bsl_stdlib::register_codec(t, Arc::new(storage::UserSettingsStorage));
     }
     for (id, ctor) in [
         (

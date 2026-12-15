@@ -67,12 +67,14 @@ fn command_method(
                 .map_or(VmValue::Undefined, |v| to_vm(ex, v, ty)))
         }
         Err(SessionError::Sent { error, .. }) => Err(stop(ex, &format!("{name}: {error}"), true)),
-        Err(SessionError::Step { message, .. }) => {
+        Err(SessionError::Step {
+            message, causes, ..
+        }) => {
             bridge
                 .borrow_mut()
                 .events
                 .push(event(None, Some(message.clone())));
-            Err(ex.error(HostError::text(&message, &message)))
+            Err(ex.error(with_causes(HostError::text(&message, &message), &causes)))
         }
         Err(e) => Err(stop(
             ex,

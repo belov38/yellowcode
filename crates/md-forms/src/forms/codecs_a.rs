@@ -699,6 +699,9 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
         return md_command(fc, full, &k);
     }
     if k == "0" {
+        if g == CUSTOMIZE_FORM && fc.strict_source() && not_customizable(fc.info.form.head()) {
+            return Ok(Some(format!("0:{g}")));
+        }
         let key = format!("{}|{g}", fc.form_cat);
         let external = super::write::fc_external_owner(fc.info.owner);
         let known = std_cmd(fc.tables(), &key)?
@@ -725,7 +728,20 @@ pub(crate) fn command_ref(fc: &mut FormCtx<'_>, v: &Node) -> Py<Option<String>> 
     if fc.strict_source() && it.class == Some("Table") && table_lacks_338(it, &cat, &g, nm)? {
         return Ok(Some(format!("{k}:{g}")));
     }
+    if fc.strict_source() && table_refuses_338(it, nm) {
+        return Ok(None);
+    }
     Ok(nm.map(|nm| format!("Form.Item.{}.StandardCommand.{nm}", name_fmt(it))))
+}
+
+fn table_refuses_338(it: &Item, nm: Option<&str>) -> bool {
+    let url_default = |v: &Node| matches!(v.as_list(), Some([b, one]) if b.text() == Some("B") && one.text() == Some("1"));
+    it.class == Some("Table")
+        && match nm {
+            Some("CreateByParameter") => true,
+            Some("GetURL") => it.bag.iter().any(|(key, v)| key == "20" && !url_default(v)),
+            _ => false,
+        }
 }
 
 fn table_lacks_338(it: &Item, cat: &str, g: &str, nm: Option<&str>) -> Py<bool> {
@@ -993,6 +1009,29 @@ pub(crate) fn c_cmdset(
     checked(fc, r)
 }
 
+const CUSTOMIZE_FORM: &str = "198ea630-fda2-4cda-8a23-f999f4c67ee6";
+
+fn not_customizable(head: &[Node]) -> bool {
+    head.get(13).and_then(Node::as_i64) == Some(0)
+}
+
+fn without(v: &Node, id: &str) -> Option<Node> {
+    let items = v.as_list()?;
+    let count = usize::try_from(items.first()?.as_i64()?).ok()?;
+    if count.checked_add(1) != Some(items.len()) {
+        return None;
+    }
+    let kept: Vec<Node> = items
+        .iter()
+        .skip(1)
+        .filter(|x| x.text() != Some(id))
+        .cloned()
+        .collect();
+    let mut out = vec![Node::Atom(kept.len().to_string())];
+    out.extend(kept);
+    Some(Node::List(out))
+}
+
 const TABLE_SELECTION_MODE: usize = 24;
 const TABLE_CHANGE_ROW_SET: usize = 17;
 const TABLE_CHOICE_MODE: usize = 22;
@@ -1016,6 +1055,10 @@ fn cmdset(fc: &mut FormCtx<'_>, ctx: &str, prop: &str, src: &Src<'_>) -> Py<Emit
                 |id| policy.omits(id).map_err(|_| Raised),
                 |id, name| policy.unavailable(id, name).map_err(|_| Raised),
             );
+        }
+        if fc.strict_source() && not_customizable(fc.info.form.head()) {
+            let kept = without(v, CUSTOMIZE_FORM).ok_or(Raised)?;
+            return cmdset_el(tables, prop, &kept, &fc.form_cat, None);
         }
         return cmdset_el(tables, prop, v, &fc.form_cat, None);
     }

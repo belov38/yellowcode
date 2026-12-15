@@ -457,6 +457,19 @@ fn full_value(
                     let ok = apply_rows(&mut rows, *x, &d.tables[*ti].columns, types).is_ok();
                     tables.push(((place, Some(*ti)), ok.then_some(rows)));
                 }
+                if let Slot::Records(r) = slot {
+                    let given = super::record_set_collections(*x, &d.records[*r], "logForm/query")
+                        .unwrap_or_default();
+                    for ti in &d.records[*r].sets {
+                        let rows = given.iter().find(|(g, _)| g == ti).and_then(|(_, c)| {
+                            let mut rows = Rows::default();
+                            apply_rows(&mut rows, *c, &d.tables[*ti].columns, types)
+                                .is_ok()
+                                .then_some(rows)
+                        });
+                        tables.push(((place, Some(*ti)), rows));
+                    }
+                }
             }
             v
         }
@@ -767,6 +780,35 @@ impl FormState {
                                     && let Some(table) = tables.get_mut(*ti)
                                 {
                                     table.2 = rows;
+                                }
+                            }
+                            Some(Slot::Records(r)) => {
+                                let rec = &d.records[*r];
+                                for (ti, c) in super::record_set_collections(x, rec, WHAT)? {
+                                    let place_t = (place, Some(ti));
+                                    if skip_own
+                                        && self
+                                            .journal
+                                            .iter()
+                                            .any(|(k, _)| *k == CollKey::Table(place_t))
+                                    {
+                                        continue;
+                                    }
+                                    let t = &d.tables[ti];
+                                    let path = format!(
+                                        "{name}.{}.{}",
+                                        rec.field.display_name(),
+                                        t.field.display_name()
+                                    );
+                                    let rows = self.apply_table(
+                                        place_t, c, &t.columns, types, warnings, &path,
+                                    );
+                                    if let (Some(rows), AttrValue::Object { tables, .. }) =
+                                        (rows, &mut self.attrs[place].value)
+                                        && let Some(table) = tables.get_mut(ti)
+                                    {
+                                        table.2 = rows;
+                                    }
                                 }
                             }
                             Some(Slot::Other) => {}

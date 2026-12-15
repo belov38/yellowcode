@@ -220,12 +220,51 @@ fn flag_value(p: &Place) -> bool {
     matches!(p.temp_value(), Some(VmValue::Bool(true)))
 }
 
-fn params_of(ex: &mut Execution, v: &VmValue) -> Result<Vec<(String, Value)>, Exception> {
+type Params = (Vec<(String, Value)>, Vec<(String, String)>);
+
+fn params_of(ex: &mut Execution, v: &VmValue) -> Result<Params, Exception> {
     if matches!(v, VmValue::Undefined) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut raw = Vec::new();
+    let mut rest = Vec::new();
+    if let Some(fields) = bsl_stdlib::structure_fields(v) {
+        for (k, x) in fields {
+            match super::values::record_key_of(&x) {
+                Some(key) => match onec_client::dlist::record_key_val_xml(key) {
+                    Some(xml) => raw.push((k.to_string(), xml)),
+                    None => {
+                        return Err(stop(
+                            ex,
+                            &format!(
+                                "ОткрытьФорму: the parameter {k}: a key of a record with parts this client does not write"
+                            ),
+                            false,
+                        ));
+                    }
+                },
+                None => rest.push((k, x)),
+            }
+        }
+    }
+    if !raw.is_empty() {
+        let mut out = Vec::new();
+        for (k, x) in rest {
+            match super::values::from_vm(ex, &x) {
+                Ok(val) => out.push((k.to_string(), val)),
+                Err(e) => {
+                    return Err(stop(
+                        ex,
+                        &format!("ОткрытьФорму: the parameters: {e}"),
+                        false,
+                    ));
+                }
+            }
+        }
+        return Ok((out, raw));
     }
     match super::values::from_vm(ex, v) {
-        Ok(Value::Structure(s)) => Ok(s.props().to_vec()),
+        Ok(Value::Structure(s)) => Ok((s.props().to_vec(), Vec::new())),
         Ok(_) => Err(ex.error(HostError::text(
             "Неверный тип параметра (2)",
             "Invalid parameter type (2)",
@@ -347,13 +386,13 @@ fn open_form(ex: &mut Execution, args: &mut [Arg], how: Open) -> CallResult<VmVa
         journal(ex, "activated", k, None);
         return Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()));
     }
-    let params = params_of(ex, &params)?;
+    let (params, raw) = params_of(ex, &params)?;
     super::flush_messages(ex);
     let b = bridge(ex)?;
     let opened = {
         let mut bb = b.borrow_mut();
         let bb = &mut *bb;
-        bb.session.form_open_with(&bb.run, &name, &params)
+        bb.session.form_open_with_raw(&bb.run, &name, &params, &raw)
     };
     let run = match opened {
         Ok(Opening::Opened(run)) => *run,

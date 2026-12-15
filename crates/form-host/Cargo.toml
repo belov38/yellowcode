@@ -30,6 +30,7 @@ platform-catalog = { path = "../platform-catalog" }
 serde = { version = "1", features = ["derive"] }
 bsl-syntax = { path = "../bsl-syntax" }
 yellowcode-core = { path = "../yellowcode-core" }
+memory-budget = { path = "../memory-budget" }
 
 [lints.clippy]
 dbg_macro = "warn"

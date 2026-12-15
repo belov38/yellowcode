@@ -66,7 +66,9 @@ pub(crate) fn module_src(id: &str) -> Option<Vec<u8>> {
             .or_else(|| super::sysform_period::module_src(id))
             .or_else(|| super::sysform_lock::module_src(id))
             .or_else(|| super::sysform_url::module_src(id))
+            .or_else(|| super::sysform_scale::module_src(id))
             .or_else(|| super::sysform_history::module_src(id))
+            .or_else(|| super::sysform_history_filter::module_src(id))
             .or_else(|| super::sysform_help::module_src(id))
             .or_else(|| super::sysform_home::module_src(id))
             .or_else(|| super::sysform_report::module_src(id))
@@ -171,6 +173,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
     let descr = spreadsheet_descr();
     let opened = Opened {
         settings_key: None,
+        rights: Default::default(),
         opening_ce: None,
         fid,
         form_id: SPREADSHEET_FORM_ID.into(),

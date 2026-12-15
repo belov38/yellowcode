@@ -291,6 +291,12 @@ fn decode(
             "v8:ValueListType",
             "a value of the type v8:ValueListType in the changes of a call",
         )?,
+        super::descr::TYPE_DESCRIPTION => read_xdto_node(
+            ex,
+            n,
+            "v8:TypeDescription",
+            "a value of the type v8:TypeDescription in the changes of a call",
+        )?,
         super::descr::STANDARD_PERIOD => read_xdto_node(
             ex,
             n,
@@ -328,6 +334,7 @@ fn value_children<'a, 'i>(n: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_structure(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -335,6 +342,7 @@ fn apply_structure(
     path: &str,
     s: &Value,
     n: Node,
+    rights: &super::rights::FormRights,
 ) -> Result<(), QueryError> {
     let st = d
         .structure(path)
@@ -368,7 +376,7 @@ fn apply_structure(
             }
             FieldKind::Object(sub) => {
                 let c = field_of(ex, s, name)?;
-                apply_structure(ex, cfg, d, sub, &c, *v)?;
+                apply_structure(ex, cfg, d, sub, &c, *v, rights)?;
             }
             FieldKind::Value(ty) => {
                 if matches!(
@@ -378,54 +386,131 @@ fn apply_structure(
                     continue;
                 }
                 if super::descr::settings_composer_type_id().is_some_and(|c| ty.ids == [c]) {
-                    let Some(sc) = v
-                        .descendants()
-                        .find(|c| c.tag_name().name() == "SettingsComposer")
-                    else {
-                        continue;
-                    };
-                    for k in sc.children().filter(|k| k.is_element()) {
-                        match k.tag_name().name() {
-                            "source" => {}
-                            "userSettings" => {
-                                let text = k.document().input_text();
-                                let xml = text.get(k.range()).unwrap_or("");
-                                let head = &xml[..xml.find('>').unwrap_or(xml.len())];
-                                let mut decls = String::new();
-                                for ns in k.namespaces() {
-                                    let decl = match ns.name() {
-                                        Some(p) => format!(" xmlns:{p}="),
-                                        None => " xmlns=".to_string(),
-                                    };
-                                    if !head.contains(&decl) {
-                                        decls.push_str(&format!("{decl}\"{}\"", ns.uri()));
-                                    }
-                                }
-                                let head_end = xml.find(['>', ' ', '/']).unwrap_or(0);
-                                let xml = format!(
-                                    "<userSettings{decls}{}",
-                                    xml.get(head_end..).unwrap_or("")
-                                );
-                                let composer = ex.get_member(s, name).map_err(code)?;
-                                if let Err(e) =
-                                    dcs_objects::apply_user_settings_xml(ex, &composer, &xml)
-                                {
-                                    return Err(code(ex.call_error(e)));
-                                }
-                            }
-                            other => {
-                                return Err(unobserved(format!(
-                                    "the {other} of a composer changed on the client"
-                                )));
-                            }
-                        }
-                    }
+                    let composer = ex.get_member(s, name).map_err(code)?;
+                    apply_composer(ex, &composer, *v)?;
+                    continue;
+                }
+                if rights
+                    .field_imode_of(path, f.name.as_deref(), f.name_ru.as_deref())
+                    .is_some()
+                {
                     continue;
                 }
                 let val = decode(ex, cfg, ty, *v)?;
                 ex.set_member(s, name, val).map_err(code)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn element_xml(k: Node, tag: &str) -> String {
+    let text = k.document().input_text();
+    let xml = text.get(k.range()).unwrap_or("");
+    let head = &xml[..xml.find('>').unwrap_or(xml.len())];
+    let mut decls = String::new();
+    for ns in k.namespaces() {
+        let decl = match ns.name() {
+            Some(p) => format!(" xmlns:{p}="),
+            None => " xmlns=".to_string(),
+        };
+        if !head.contains(&decl) {
+            decls.push_str(&format!("{decl}\"{}\"", ns.uri()));
+        }
+    }
+    let head_end = xml.find(['>', ' ', '/']).unwrap_or(0);
+    let rest = xml.get(head_end..).unwrap_or("");
+    let close = format!("</{}>", xml.get(1..head_end).unwrap_or(""));
+    match rest.strip_suffix(close.as_str()) {
+        Some(body) => format!("<{tag}{decls}{body}</{tag}>"),
+        None => format!("<{tag}{decls}{rest}"),
+    }
+}
+
+fn apply_composer(ex: &mut Execution, composer: &Value, v: Node) -> Result<(), QueryError> {
+    let Some(sc) = v
+        .descendants()
+        .find(|c| c.tag_name().name() == "SettingsComposer")
+    else {
+        return Ok(());
+    };
+    let mut settings_xml: Option<String> = None;
+    let mut user_xml: Option<String> = None;
+    let mut fixed_xml: Option<String> = None;
+    let mut empty_user = false;
+    let mut empty_fixed = false;
+    for k in sc.children().filter(|k| k.is_element()) {
+        match k.tag_name().name() {
+            "source" => {}
+            "settings" => settings_xml = Some(element_xml(k, "settings")),
+            "userSettings" => user_xml = Some(element_xml(k, "userSettings")),
+            "fixedSettings" => fixed_xml = Some(element_xml(k, "fixedSettings")),
+            "emptyUserSettings" => empty_user |= text_of(k).trim() == "true",
+            "emptyFixedSettings" => empty_fixed |= text_of(k).trim() == "true",
+            other => {
+                return Err(unobserved(format!(
+                    "the {other} of a composer changed on the client"
+                )));
+            }
+        }
+    }
+    if let Some(sxml) = settings_xml {
+        let prev_us = if user_xml.is_none() && !empty_user {
+            ex.get_member(composer, "ПользовательскиеНастройки").ok()
+        } else {
+            None
+        };
+        let settings = dcs_objects::settings_from_xml(ex, sxml.as_bytes())
+            .map_err(|e| code(ex.call_error(e)))?;
+        ex.call_method(
+            composer,
+            "ЗагрузитьНастройки",
+            &mut [Arg::Val(settings)],
+            false,
+        )
+        .map_err(code)?;
+        if let Some(uxml) = user_xml {
+            let us = dcs_objects::user_settings_from_xml(ex, uxml.as_bytes())
+                .map_err(|e| code(ex.call_error(e)))?;
+            ex.call_method(
+                composer,
+                "ЗагрузитьПользовательскиеНастройки",
+                &mut [Arg::Val(us)],
+                false,
+            )
+            .map_err(code)?;
+        } else if empty_user {
+            dcs_objects::clear_user_settings(composer);
+        } else if let Some(prev) = prev_us
+            && !matches!(prev, Value::Undefined)
+        {
+            ex.call_method(
+                composer,
+                "ЗагрузитьПользовательскиеНастройки",
+                &mut [Arg::Val(prev)],
+                false,
+            )
+            .map_err(code)?;
+        }
+    } else if let Some(uxml) = user_xml {
+        if let Err(e) = dcs_objects::apply_user_settings_xml(ex, composer, &uxml) {
+            return Err(code(ex.call_error(e)));
+        }
+    } else if empty_user {
+        dcs_objects::clear_user_settings(composer);
+    }
+    if let Some(fxml) = fixed_xml {
+        let fixed = dcs_objects::settings_from_xml(ex, fxml.as_bytes())
+            .map_err(|e| code(ex.call_error(e)))?;
+        ex.call_method(
+            composer,
+            "ЗагрузитьФиксированныеНастройки",
+            &mut [Arg::Val(fixed)],
+            false,
+        )
+        .map_err(code)?;
+    } else if empty_fixed {
+        dcs_objects::clear_fixed_settings(composer);
     }
     Ok(())
 }
@@ -706,6 +791,7 @@ fn snapshot(ex: &mut Execution, o: &Opened) -> Result<Snapshot, QueryError> {
             &mut counters,
             set,
             SheetPlace::CallSnapshot(&o.fid),
+            &o.rights,
         )?;
         fields.push(t);
     }
@@ -765,6 +851,12 @@ fn write_data(
     let mut shown = Vec::new();
     let record = write && record_form(o);
     for (k, f) in root.fields.iter().enumerate() {
+        if o.rights
+            .field_imode_of("root", f.name.as_deref(), f.name_ru.as_deref())
+            == Some(super::rights::FieldIMode::None)
+        {
+            continue;
+        }
         let object = matches!(f.ty, FieldKind::Object(_));
         let main = matches!(report, ReportChanges::Composed | ReportChanges::Variant)
             && f.name.is_some()
@@ -821,6 +913,7 @@ fn write_data(
             counters,
             (set_filter(o, &name), write),
             sheet_place,
+            &o.rights,
         )?;
     }
     out.push_str("</uo:structure>");
@@ -846,6 +939,7 @@ fn write_field(
     counters: &mut (u64, u64),
     set: (SetFilter, bool),
     sheet: SheetPlace<'_>,
+    rights: &super::rights::FormRights,
 ) -> Result<(), QueryError> {
     match ty {
         FieldKind::Object(path) if d.collection(path).is_some() && d.structure(path).is_some() => {
@@ -874,7 +968,7 @@ fn write_field(
                     "the record set {path} whose records a write added or removed"
                 )));
             }
-            counters.0 += 1;
+            counters.0 = 1;
             counters.1 += 2;
             super::query::write_record_set(out, ex, d, path, v, filter, SetAnswer::Write)
         }
@@ -891,13 +985,19 @@ fn write_field(
                         .find(|(p, _)| p == path)
                         .map(|(_, r)| r.clone());
                     if old.as_deref() != Some(&[(-1, t.clone())][..]) {
-                        let empty = old
+                        let was_empty = old
                             .as_deref()
                             .is_some_and(|o| matches!(o, [(-1, x)] if x == "<uo:v/>"));
-                        if !empty || t == "<uo:v/>" {
+                        let now_empty = t == "<uo:v/>";
+                        if !(was_empty ^ now_empty) {
                             return Err(unobserved("a value tree changed by a call"));
                         }
-                        return super::query::write_tree_rebuild(out, ex, d, path, v);
+                        let seq = super::query::write_tree_rebuild(out, ex, d, path, v)?;
+                        if seq > 0 {
+                            counters.0 = 1;
+                            counters.1 += seq;
+                        }
+                        return Ok(());
                     }
                 }
                 out.push_str(&t);
@@ -944,6 +1044,11 @@ fn write_field(
             let mut inner = String::new();
             let mut given: Vec<String> = Vec::new();
             for (k, f) in st.fields.iter().enumerate() {
+                if rights.field_imode_of(path, f.name.as_deref(), f.name_ru.as_deref())
+                    == Some(super::rights::FieldIMode::None)
+                {
+                    continue;
+                }
                 if set.1
                     && let FieldKind::Object(p) = &f.ty
                     && d.collection(p).is_some()
@@ -961,7 +1066,9 @@ fn write_field(
                 }
                 given.push(k.to_string());
                 let mut one = String::new();
-                write_object_field(&mut one, ex, d, f, v, before, record, counters, set, sheet)?;
+                write_object_field(
+                    &mut one, ex, d, f, v, before, record, counters, set, sheet, rights,
+                )?;
                 inner.push_str(&one);
             }
             if given.len() == st.fields.len() {
@@ -981,9 +1088,23 @@ ChangeState=\"0\"><SettingsComposer/><ChangesVersion>34</ChangesVersion></Dynami
             Ok(())
         }
         FieldKind::Value(t)
-            if t.ids == [super::descr::VALUE_LIST] || t.ids == [super::descr::STANDARD_PERIOD] =>
+            if t.ids == [super::descr::VALUE_LIST]
+                || t.ids == [super::descr::STANDARD_PERIOD]
+                || t.ids == [super::descr::TYPE_DESCRIPTION] =>
         {
             super::query::write_xdto(out, ex, v)
+        }
+        FieldKind::Value(t)
+            if super::descr::settings_composer_type_id().is_some_and(|c| t.ids == [c])
+                && crate::opaque::type_name(v).is_some() =>
+        {
+            if !matches!(sheet, SheetPlace::CallSnapshot(_)) {
+                return Err(unobserved(
+                    "the composer of a platform dialog in the changes of a call",
+                ));
+            }
+            out.push_str("<uo:v/>");
+            Ok(())
         }
         FieldKind::Value(t)
             if super::descr::settings_composer_type_id().is_some_and(|c| t.ids == [c])
@@ -1052,6 +1173,7 @@ fn write_object_field(
     counters: &mut (u64, u64),
     set: (SetFilter, bool),
     place: SheetPlace<'_>,
+    rights: &super::rights::FormRights,
 ) -> Result<(), QueryError> {
     let Some(name) = f.name_ru.as_deref().or(f.name.as_deref()) else {
         out.push_str("<uo:v>00000000-0000-0000-0000-000000000000</uo:v>");
@@ -1086,6 +1208,7 @@ fn write_object_field(
             SheetPlace::Variant => SheetPlace::Variant,
             _ => SheetPlace::Other,
         },
+        rights,
     )
 }
 
@@ -1215,8 +1338,10 @@ fn write_whole(
                 n - 1
             )),
         }
-        counters.0 += 1;
-        counters.1 += (old.len() + now.len()) as u64;
+        if !ops.is_empty() {
+            counters.0 = 1;
+            counters.1 += (old.len() + now.len()) as u64;
+        }
         (start..start + now.len() as i64).collect()
     };
     let next = ids.iter().copied().max().map_or(c.last_id() + 1, |m| m + 1);
@@ -1997,10 +2122,6 @@ fn number_text(v: &Value) -> String {
     }
 }
 
-fn generating_mark(e: Node) -> bool {
-    main_prop_of(e, "16").as_deref() == Some("true")
-}
-
 fn main_lock_mode_only(e: Node) -> bool {
     let kids: Vec<_> = e.children().filter(|c| c.is_element()).collect();
     let [main] = kids.as_slice() else {
@@ -2012,7 +2133,32 @@ fn main_lock_mode_only(e: Node) -> bool {
         && main.attribute("lockMode").is_some()
 }
 
-fn main_prop_of(e: Node, id: &str) -> Option<String> {
+fn main_title_only(e: Node) -> Option<String> {
+    let kids: Vec<_> = e.children().filter(|c| c.is_element()).collect();
+    let [main] = kids.as_slice() else {
+        return None;
+    };
+    if main.tag_name().name() != "main" || main.attributes().len() != 0 {
+        return None;
+    }
+    let parts: Vec<_> = main.children().filter(|c| c.is_element()).collect();
+    let [title] = parts.as_slice() else {
+        return None;
+    };
+    (title.tag_name().name() == "title").then(|| {
+        child(*title, "str")
+            .map(text_of)
+            .unwrap_or_else(|| text_of(*title))
+    })
+}
+
+const STANDARD_MARK: &str = "<lf:elemcs type=\"3\" id=\"0\"><lf:main><lf:addProps><lf:prop><lf:id>16</lf:id>\
+<lf:val xsi:type=\"xs:boolean\">true</lf:val></lf:prop></lf:addProps></lf:main></lf:elemcs>";
+
+const GENERATED: &str = "<lf:elemcs type=\"3\" id=\"0\"><lf:main><lf:addProps><lf:prop><lf:id>16</lf:id>\
+<lf:val xsi:type=\"xs:boolean\">false</lf:val></lf:prop></lf:addProps></lf:main></lf:elemcs>";
+
+fn main_add_props(e: Node) -> Option<Vec<(String, String)>> {
     let main = e
         .children()
         .find(|c| c.is_element() && c.tag_name().name() == "main")?;
@@ -2023,18 +2169,54 @@ fn main_prop_of(e: Node, id: &str) -> Option<String> {
     if props.tag_name().name() != "addProps" {
         return None;
     }
-    let ps: Vec<_> = props.children().filter(|c| c.is_element()).collect();
-    let [p] = ps.as_slice() else {
-        return None;
-    };
-    (child(*p, "id").map(text_of).as_deref() == Some(id)).then(|| child(*p, "val").map(text_of))?
+    let mut out = Vec::new();
+    for p in props.children().filter(|c| c.is_element()) {
+        let id = child(p, "id").map(text_of)?;
+        let val = child(p, "val").map(text_of).unwrap_or_default();
+        out.push((id, val));
+    }
+    Some(out)
 }
 
-const STANDARD_MARK: &str = "<lf:elemcs type=\"3\" id=\"0\"><lf:main><lf:addProps><lf:prop><lf:id>16</lf:id>\
-<lf:val xsi:type=\"xs:boolean\">true</lf:val></lf:prop></lf:addProps></lf:main></lf:elemcs>";
-
-const GENERATED: &str = "<lf:elemcs type=\"3\" id=\"0\"><lf:main><lf:addProps><lf:prop><lf:id>16</lf:id>\
-<lf:val xsi:type=\"xs:boolean\">false</lf:val></lf:prop></lf:addProps></lf:main></lf:elemcs>";
+fn apply_main_report_props(o: &Opened, e: Node, variant: bool) -> Option<bool> {
+    let props = main_add_props(e)?;
+    if props.is_empty() {
+        return None;
+    }
+    let all_known = props
+        .iter()
+        .all(|(id, _)| matches!(id.as_str(), "14" | "15" | "16") || (variant && id == "13"));
+    if !all_known {
+        return None;
+    }
+    let mut generating = false;
+    let mut state = o.form.form.report_state();
+    for (id, val) in props {
+        match id.as_str() {
+            "14" => {
+                if let Some(r) = state.as_mut() {
+                    r.variant_modified = val == "true";
+                }
+            }
+            "16" => {
+                if val == "true" {
+                    generating = true;
+                }
+                if let Some(r) = state.as_mut() {
+                    r.user_settings_modified = val == "true";
+                }
+            }
+            "15" => {
+                if let Some(r) = state.as_mut() {
+                    r.user_settings_key = Value::from(val.as_str());
+                }
+            }
+            "13" => {}
+            _ => {}
+        }
+    }
+    Some(generating)
+}
 
 fn apply_elchs(
     o: &Opened,
@@ -2047,7 +2229,10 @@ fn apply_elchs(
         .children()
         .filter(|c| c.is_element() && c.tag_name().name() == "elemcs")
     {
-        if e.attribute("type") == Some("3") && e.attribute("id") == Some("0") && generating_mark(e)
+        if e.attribute("type") == Some("3")
+            && e.attribute("id") == Some("0")
+            && let Some(g) = apply_main_report_props(o, e, variant)
+            && g
         {
             generating = true;
         }
@@ -2063,11 +2248,14 @@ fn apply_elchs(
             return Err(unobserved("an item added or removed on the client"));
         }
         let id: i32 = e.attribute("id").and_then(|v| v.parse().ok()).unwrap_or(-1);
-        if id == 0
-            && (generating_mark(e)
-                || main_lock_mode_only(e)
-                || variant && main_prop_of(e, "13").is_some())
-        {
+        if id == 0 && (apply_main_report_props(o, e, variant).is_some() || main_lock_mode_only(e)) {
+            continue;
+        }
+        if id == 0 {
+            let title = main_title_only(e).ok_or_else(|| {
+                unobserved("a change of the form itself on the client other than its title")
+            })?;
+            o.form.form.set_title_from_client(&title);
             continue;
         }
         let Some((_, name, _)) = flat.iter().find(|(i, _, _)| *i == id) else {
@@ -2094,6 +2282,9 @@ fn apply_elchs(
                     it.put("Заголовок", Value::from(t.as_str()));
                 }
                 "inputData" | "textData" | "addProps" => {}
+                "plannerData"
+                    if c.children().all(|n| !n.is_element())
+                        && c.attributes().all(|a| a.name().ends_with("Hyperlink")) => {}
                 other => {
                     return Err(unobserved(format!(
                         "the change {other} of an item on the client"
@@ -2659,7 +2850,7 @@ xsi:type=\"d5p1:DocumentPostingMode\">{}</v8:Value></v8:Property></m:param>",
         out.push_str(&t);
     }
     if let Some(dd) = child(r, "dd") {
-        let mut t = verbatim(dd).to_string();
+        let mut t = dd_echo(dd);
         if ret {
             t = t.replacen(" mdf=\"true\"", "", 1);
         }
@@ -3015,7 +3206,10 @@ pub(crate) fn call(
         .ok_or_else(|| QueryError::Request("call: no method name".into()))?
         .to_string();
     if super::sysform_history::is_history_id(&o.form_id) {
-        return super::sysform_history::call(app, ex, &text, &method);
+        return super::sysform_history::call(app, ex, o, &text, &method);
+    }
+    if super::sysform_history_filter::is_filter_id(&o.form_id) {
+        return super::sysform_history_filter::call_filter(app, ex, o, &text, &method);
     }
     let save_list_settings = saves_list_settings(o, &method);
     let save_dl_setting = list_of_method(o, &method, "saveSetting");
@@ -3027,12 +3221,17 @@ pub(crate) fn call(
         && method != FILL_CHECK
         && method != super::compose::COMPOSE
         && method != super::compose::CHECK
+        && method != super::compose::CANCEL_BACKGROUND
         && method != super::compose::STANDARD
         && method != super::compose::DELETE_USER_SETTINGS
         && method != super::compose::SAVE_SELECTED
         && method != super::compose::UPDATE_USER_SETTINGS
         && method != super::report_form::LOAD_VARIANT
         && method != super::report_form::SAVE_VARIANT
+        && method != super::report_form::COMPACT_VIEW_MODE
+        && method != super::report_form::CLEAR_CHARTS
+        && method != super::report_form::SAVE_USER_SETTINGS
+        && method != super::report_form::CHECK_STANDARD_VARIANT
         && method != SAVE_SETTING
         && !save_list_settings
         && save_dl_setting.is_none()
@@ -3111,7 +3310,7 @@ pub(crate) fn call(
                         apply_collection(ex, cfg, d, path, &cur, *v)?
                     }
                     FieldKind::Object(path) => {
-                        apply_structure(ex, cfg, d, path, &cur, *v)?;
+                        apply_structure(ex, cfg, d, path, &cur, *v, &o.rights)?;
                         if o.main.as_deref() == Some(name.as_str()) {
                             o.form.form.main_changed(false);
                         }
@@ -3200,7 +3399,18 @@ pub(crate) fn call(
                             )));
                         }
                     }
+                    FieldKind::Value(t)
+                        if super::descr::settings_composer_type_id()
+                            .is_some_and(|c| t.ids == [c]) =>
+                    {
+                        if crate::opaque::type_name(&cur).is_none() {
+                            apply_composer(ex, &cur, *v)?;
+                        }
+                    }
                     FieldKind::Value(t) => {
+                        if o.rights.field_imode_of("root", Some(&name), None).is_some() {
+                            continue;
+                        }
                         let val = decode(ex, cfg, t, *v)?;
                         o.form.form.set_attribute(&name, val);
                     }
@@ -3228,6 +3438,9 @@ pub(crate) fn call(
     let actions_before = actions_count(o);
     let members_before = member_state(o);
     let mut variant: Option<super::report_form::LoadedVariant> = None;
+    let mut user_settings_saved = false;
+    let mut updated_us: Option<super::report_form::UpdatedUserSettings> = None;
+    let mut new_rrvm: Option<&'static str> = None;
     let title_before = o.form.form.title_now();
     let created_before = super::created::created_count(&o.form);
     let (added_before, removed_before) = attribute_counts(o);
@@ -3255,6 +3468,11 @@ pub(crate) fn call(
     } else if method == super::compose::CHECK {
         super::compose::check(ex, cfg, o, args.len())?;
         Value::Undefined
+    } else if method == super::compose::CANCEL_BACKGROUND {
+        if !args.is_empty() {
+            return Err(unobserved("cancelBackgroundExecution with parameters"));
+        }
+        Value::Undefined
     } else if method == super::compose::STANDARD {
         super::compose::standard(ex, cfg, o, args.len())?;
         Value::Undefined
@@ -3263,6 +3481,23 @@ pub(crate) fn call(
         Value::Undefined
     } else if method == super::report_form::SAVE_VARIANT {
         variant = Some(save_variant(app, ex, o, &args)?);
+        Value::Undefined
+    } else if method == super::report_form::COMPACT_VIEW_MODE {
+        new_rrvm = Some(super::report_form::compact_view_mode(
+            app,
+            ex,
+            o,
+            &args,
+            child(r, "dd"),
+        )?);
+        Value::Undefined
+    } else if method == super::report_form::CHECK_STANDARD_VARIANT {
+        Value::Bool(super::report_form::check_standard_variant(app, o, &args)?)
+    } else if method == super::report_form::CLEAR_CHARTS {
+        super::report_form::clear_charts_saved_appearance(ex, cfg, o, &args)?;
+        Value::Undefined
+    } else if method == super::report_form::SAVE_USER_SETTINGS {
+        user_settings_saved = super::report_form::save_user_settings(app, ex, o, &args)?;
         Value::Undefined
     } else if method == super::compose::SAVE_SELECTED {
         if !args.is_empty() {
@@ -3291,11 +3526,10 @@ pub(crate) fn call(
     } else if save_dl_setting.is_some() {
         save_dl_setting_on_server(ex, &args)?;
         Value::Undefined
-    } else if save_list_settings
-        || standard.is_some()
-        || update_dl_user_settings.is_some()
-        || method == super::compose::UPDATE_USER_SETTINGS
-    {
+    } else if method == super::compose::UPDATE_USER_SETTINGS {
+        updated_us = super::report_form::update_user_settings_elchs(app, ex, o, &args)?;
+        Value::Undefined
+    } else if save_list_settings || standard.is_some() || update_dl_user_settings.is_some() {
         Value::Undefined
     } else if super::sysform_storage::is_storage_form_id(&o.form_id) {
         super::sysform_storage::call_method(ex, o, &method, &args)?
@@ -3344,8 +3578,12 @@ pub(crate) fn call(
         || method == super::compose::DELETE_USER_SETTINGS
         || method == super::compose::SAVE_SELECTED
         || method == super::compose::UPDATE_USER_SETTINGS
+        || method == super::compose::CANCEL_BACKGROUND
         || method == super::report_form::LOAD_VARIANT
         || method == super::report_form::SAVE_VARIANT
+        || method == super::report_form::COMPACT_VIEW_MODE
+        || method == super::report_form::CLEAR_CHARTS
+        || method == super::report_form::SAVE_USER_SETTINGS
         || method == SAVE_SETTING
         || save_list_settings
         || save_dl_setting.is_some()
@@ -3414,11 +3652,13 @@ pub(crate) fn call(
         &items_before,
         &items_after,
         &format!(
-            "{}{quick}{lists}{created}{}{}",
+            "{}{}{quick}{lists}{created}{}{}",
             variant.as_ref().map_or("", |v| v.elchs.as_str()),
+            updated_us.as_ref().map_or("", |u| u.elchs.as_str()),
             title_change(o, &title_before),
-            if generating
-                && (method == super::compose::COMPOSE || method == super::compose::SAVE_SELECTED)
+            if (generating
+                && (method == super::compose::COMPOSE || method == super::compose::SAVE_SELECTED))
+                || user_settings_saved
             {
                 GENERATED
             } else if method == super::compose::STANDARD {
@@ -3495,7 +3735,7 @@ pub(crate) fn call(
     out.push_str(&tri);
     let current = assigned_current_id(o, &flat)?;
     if let Some(dd) = child(r, "dd") {
-        let mut t = verbatim(dd).to_string();
+        let mut t = dd_echo(dd);
         if let Some(id) = current {
             t = with_current_item(&t, id);
         }
@@ -3508,11 +3748,14 @@ pub(crate) fn call(
         if current.is_none() {
             t = without_left_current(&t, &o.spec_items, &changed);
         }
-        if method == super::compose::COMPOSE {
+        if method == super::compose::COMPOSE || method == super::report_form::COMPACT_VIEW_MODE {
             t = without_states(&t);
         }
         if method == super::compose::CHECK {
             t = without_jobs(&without_states(&t));
+        }
+        if method == super::compose::CANCEL_BACKGROUND {
+            t = without_jobs(&t);
         }
         let settings_list = standard
             .or(save_dl_setting)
@@ -3523,6 +3766,9 @@ pub(crate) fn call(
         }
         if let Some(super::report_form::LoadedVariant { title, .. }) = &variant {
             t = with_title(&t, title);
+        }
+        if let Some(mode) = new_rrvm {
+            t = with_rrvm(&t, mode);
         }
         out.push_str(&t);
         *o.dd.borrow_mut() = canonical_text(&t, |p| dd.lookup_namespace_uri(Some(p)));
@@ -3555,13 +3801,22 @@ pub(crate) fn call(
             .map_or(0, |r| super::query::first_added_id(&r.fields));
         super::query::write_added_properties(&mut out, first, &added_all);
     }
-    if described || !created.is_empty() || !by_options.is_empty() || variant.is_some() {
+    if described
+        || !created.is_empty()
+        || !by_options.is_empty()
+        || variant.is_some()
+        || updated_us.as_ref().is_some_and(|u| !u.elchs.is_empty())
+    {
         out.push_str("<ucDsc/>");
     }
     if !by_options.is_empty() {
         out.push_str("<foc>true</foc>");
     }
-    let by_options = match variant.as_ref().and_then(|v| v.items.as_ref()) {
+    let quick_layout_items = variant
+        .as_ref()
+        .and_then(|v| v.items.as_ref())
+        .or_else(|| updated_us.as_ref().and_then(|u| u.items.as_ref()));
+    let by_options = match quick_layout_items {
         Some(items) => {
             if !by_options.is_empty() {
                 return Err(unobserved(
@@ -3655,7 +3910,13 @@ fn load_variant(
     let last = o
         .created_base
         .or_else(|| super::elements::last_id(cfg, ex, &o.form_id));
-    super::report_form::load_variant_elchs(
+    let prev_quick = o
+        .form
+        .form
+        .report_state()
+        .as_ref()
+        .and_then(|r| r.quick_items.clone());
+    let loaded = super::report_form::load_variant_elchs(
         ex,
         app,
         cfg,
@@ -3665,8 +3926,13 @@ fn load_variant(
         report,
         &full,
         last,
+        prev_quick.as_ref(),
         &key,
-    )
+    )?;
+    if let Some(r) = o.form.form.report_state().as_mut() {
+        r.quick_items = loaded.new_quick.clone();
+    }
+    Ok(loaded)
 }
 
 fn save_variant(
@@ -3735,8 +4001,41 @@ fn with_title(dd: &str, title: &str) -> String {
     out
 }
 
+fn with_rrvm(dd: &str, mode: &str) -> String {
+    let Some(at) = dd
+        .find("<m ")
+        .or_else(|| dd.find("<m>"))
+        .or_else(|| dd.find("<m/>"))
+    else {
+        return dd.to_string();
+    };
+    let Some(end) = dd[at..].find('>').map(|e| at + e) else {
+        return dd.to_string();
+    };
+    let tag = &dd[at..end];
+    let updated = if let Some(r0) = tag.find("rrvm=\"") {
+        let rest = &tag[r0 + 6..];
+        let Some(r1) = rest.find('"') else {
+            return dd.to_string();
+        };
+        format!("{}rrvm=\"{mode}\"{}", &tag[..r0], &rest[r1 + 1..])
+    } else if let Some(prefix) = tag.strip_suffix('/') {
+        format!("{prefix} rrvm=\"{mode}\"/")
+    } else {
+        format!("{tag} rrvm=\"{mode}\"")
+    };
+    format!("{}{updated}{}", &dd[..at], &dd[end..])
+}
+
 fn verbatim<'a>(n: Node<'a, '_>) -> &'a str {
     &n.document().input_text()[n.range()]
+}
+
+fn dd_echo(dd: Node<'_, '_>) -> String {
+    verbatim(dd).replace(
+        "<v8:Type>{http://v8.1c.ru/8.1/data/enterprise/current-config}",
+        "<v8:Type>cfg:",
+    )
 }
 
 fn canonical(n: Node<'_, '_>) -> String {
@@ -3879,15 +4178,18 @@ fn write_all_data(
     o: &Opened,
     added: &[crate::AddedAttribute],
 ) -> Result<(), QueryError> {
-    out.push_str("<props>");
-    write_root_values(
-        out,
+    let mut inner = String::new();
+    let (mut shown, skipped) = write_root_values_inner(
+        &mut inner,
         ex,
         o,
         "a dynamic list in the data of a call that added attributes",
         SheetPlace::Other,
+        None,
     )?;
-    for a in added {
+    let root_len = o.descr.structure("root").map_or(0, |s| s.fields.len());
+    for (i, a) in added.iter().enumerate() {
+        shown.push((root_len + i).to_string());
         let field = added_field(cfg, ex, a)?;
         let v = o
             .form
@@ -3895,23 +4197,19 @@ fn write_all_data(
             .attribute(&a.name)
             .ok_or_else(|| unobserved(format!("the attribute {}", a.name)))?;
         if field.ids == [super::descr::VALUE_LIST] {
-            super::query::write_xdto(out, ex, &v)?;
+            super::query::write_xdto(&mut inner, ex, &v)?;
         } else {
-            write_field_value(out, ex, &field, &v)?;
+            write_field_value(&mut inner, ex, &field, &v)?;
         }
     }
+    if skipped {
+        out.push_str(&format!("<props fields=\"{}\">", shown.join(" ")));
+    } else {
+        out.push_str("<props>");
+    }
+    out.push_str(&inner);
     out.push_str("</props>");
     Ok(())
-}
-
-fn write_root_values(
-    out: &mut String,
-    ex: &mut Execution,
-    o: &Opened,
-    list: &str,
-    sheet: SheetPlace<'_>,
-) -> Result<(), QueryError> {
-    write_root_values_with(out, ex, o, list, sheet, None)
 }
 
 fn write_root_values_with(
@@ -3922,11 +4220,33 @@ fn write_root_values_with(
     sheet: SheetPlace<'_>,
     with: Option<(&str, &str)>,
 ) -> Result<(), QueryError> {
+    let _ = write_root_values_inner(out, ex, o, list, sheet, with)?;
+    Ok(())
+}
+
+fn write_root_values_inner(
+    out: &mut String,
+    ex: &mut Execution,
+    o: &Opened,
+    list: &str,
+    sheet: SheetPlace<'_>,
+    with: Option<(&str, &str)>,
+) -> Result<(Vec<String>, bool), QueryError> {
     let d = &o.descr;
     let root = d
         .structure("root")
         .ok_or_else(|| unobserved("the root of the description"))?;
-    for f in &root.fields {
+    let mut shown = Vec::with_capacity(root.fields.len());
+    let mut skipped = false;
+    for (idx, f) in root.fields.iter().enumerate() {
+        if o.rights
+            .field_imode_of("root", f.name.as_deref(), f.name_ru.as_deref())
+            == Some(super::rights::FieldIMode::None)
+        {
+            skipped = true;
+            continue;
+        }
+        shown.push(idx.to_string());
         let name = f.name.clone().unwrap_or_default();
         let v = o
             .form
@@ -3947,13 +4267,21 @@ fn write_root_values_with(
             }
             FieldKind::Value(t)
                 if t.ids == [super::descr::VALUE_LIST]
-                    || t.ids == [super::descr::STANDARD_PERIOD] =>
+                    || t.ids == [super::descr::STANDARD_PERIOD]
+                    || t.ids == [super::descr::TYPE_DESCRIPTION] =>
             {
                 super::query::write_xdto(out, ex, &v)?
             }
-            FieldKind::Object(path) => {
-                super::query::write_structure(out, ex, d, path, &v, None, set_filter(o, &name))?
-            }
+            FieldKind::Object(path) => super::query::write_structure(
+                out,
+                ex,
+                d,
+                path,
+                &v,
+                None,
+                set_filter(o, &name),
+                &o.rights,
+            )?,
             FieldKind::Value(t) => {
                 if !write_sheet_at(out, ex, &v, sheet)? {
                     write_field_value(out, ex, t, &v)?;
@@ -3961,7 +4289,7 @@ fn write_root_values_with(
             }
         }
     }
-    Ok(())
+    Ok((shown, skipped))
 }
 
 fn current_of_request(o: &Opened, flat: &[(i32, String, ItemKind)], r: Node) -> Value {
@@ -4552,9 +4880,18 @@ fn record_written_list(
     else {
         return Ok(None);
     };
-    let period_format = match o.prop("InformationRegisterPeriodicity") {
-        Some(md_model::Value::Text(p)) if p == "Day" => "ДЛФ=D",
-        Some(md_model::Value::Text(p)) if p == "Second" => "ДЛФ=DT",
+    enum Period {
+        Short,
+        Full,
+        None,
+    }
+    let period_kind = match o.prop("InformationRegisterPeriodicity") {
+        Some(md_model::Value::Text(p)) => match p.as_str() {
+            "Year" | "Quarter" | "Month" | "Day" => Period::Short,
+            "Second" | "RecorderPosition" => Period::Full,
+            "Nonperiodical" => Period::None,
+            _ => return Ok(None),
+        },
         _ => return Ok(None),
     };
     let text = |ex: &mut Execution, v: Value| -> Result<String, QueryError> {
@@ -4563,18 +4900,27 @@ fn record_written_list(
             _ => Ok(String::new()),
         }
     };
-    let period = ex.get_member(record, "Период").map_err(code)?;
-    let period = match ex
-        .call_global(
-            "Формат",
-            &mut [Arg::Val(period), Arg::Val(Value::from(period_format))],
-        )
-        .map_err(code)?
-    {
-        Value::String(s) => s.to_string_lossy(),
-        _ => String::new(),
-    };
-    let mut shown = vec![period];
+    let mut shown = Vec::new();
+    match period_kind {
+        Period::Short => {
+            let period = ex.get_member(record, "Период").map_err(code)?;
+            match ex
+                .call_global(
+                    "Формат",
+                    &mut [Arg::Val(period), Arg::Val(Value::from("ДЛФ=D"))],
+                )
+                .map_err(code)?
+            {
+                Value::String(s) => shown.push(s.to_string_lossy()),
+                _ => shown.push(String::new()),
+            }
+        }
+        Period::Full => {
+            let period = ex.get_member(record, "Период").map_err(code)?;
+            shown.push(text(ex, period)?);
+        }
+        Period::None => {}
+    }
     let mut refs: Vec<(String, String, String)> = Vec::new();
     for d in o
         .children
@@ -4583,6 +4929,7 @@ fn record_written_list(
     {
         let v = ex.get_member(record, &d.name).map_err(code)?;
         let p = text(ex, v.clone())?;
+        let trimmed = p.trim().to_string();
         if appobj::values::refs::as_ref(&v).is_some()
             && let Some(t) = config_xml_type(ex, &v)?
         {
@@ -4590,15 +4937,19 @@ fn record_written_list(
                 .call_global("XMLСтрока", &mut [Arg::Val(v)])
                 .map_err(code)?;
             let id = text(ex, id)?;
-            refs.push((t, id, p.clone()));
+            refs.push((t, id, p));
         }
-        shown.push(p);
+        shown.push(trimmed);
     }
-    let presentation = format!(
-        "{}: {}",
-        super::query::record_presentation_of(o),
-        shown.join(", ")
-    );
+    let presentation = if shown.is_empty() {
+        super::query::record_presentation_of(o)
+    } else {
+        format!(
+            "{}: {}",
+            super::query::record_presentation_of(o),
+            shown.join(", ")
+        )
+    };
     let mut out = String::from("<m:param xsi:type=\"v8:ValueListType\"><v8:valueType/>");
     leaf(
         &mut out,
@@ -5353,7 +5704,7 @@ pub(crate) fn synch(
     o.descr
         .structure("root")
         .ok_or_else(|| unobserved("the root of the description"))?;
-    let described = super::descr::describe(cfg, &o.form_id, true)
+    let described = super::descr::describe_with_rights(cfg, &o.form_id, true, &o.rights)
         .map_err(|_| unobserved("synchException: the description of the form"))?;
     let inner = match (described.find("<descr"), described.rfind("</descr>")) {
         (Some(a), Some(b)) => {
@@ -5383,18 +5734,29 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
         false,
     );
     out.push_str(&inner);
-    out.push_str(
-        "</descriptions><type>root</type><props xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\">",
-    );
-    write_root_values(
-        &mut out,
+    let mut props_inner = String::new();
+    let (shown, skipped) = write_root_values_inner(
+        &mut props_inner,
         ex,
         o,
         "synchException of a form with a dynamic list",
         SheetPlace::Synch(&o.fid),
+        None,
     )?;
+    if skipped {
+        out.push_str(&format!(
+            "</descriptions><type>root</type><props xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" fields=\"{}\">",
+            shown.join(" ")
+        ));
+    } else {
+        out.push_str(
+            "</descriptions><type>root</type><props xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\">",
+        );
+    }
+    out.push_str(&props_inner);
     out.push_str("</props>");
-    if let Ok(els) = super::elements::elements(cfg, &o.form_id)
+    let manual = super::elements::manual_columns(cfg, ex, &o.form_id);
+    if let Ok(els) = super::elements::elements_with(cfg, &o.form_id, &manual, &o.rights)
         && let (Some(a), Some(b)) = (els.find("<response"), els.rfind("</response>"))
     {
         let start = els[a..].find('>').map_or(a, |k| a + k + 1);

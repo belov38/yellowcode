@@ -189,6 +189,47 @@ fn what_of(v: &Value) -> String {
         .map_or_else(|| "Неопределено".to_string(), |t| t.to_string())
 }
 
+pub(super) struct RecordKeyValue {
+    pub(super) ty: TypeId,
+    pub(super) key: onec_client::dlist::RecordKey,
+}
+
+impl HostObject for RecordKeyValue {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, Exception> {
+        Err(not_here(ex, "КлючЗаписи", name))
+    }
+    fn get(&self, ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(CallError::Exc(not_here(ex, "КлючЗаписи", "?")))
+    }
+    fn set(&self, ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(CallError::Exc(not_here(ex, "КлючЗаписи", "?")))
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        Err(CallError::Exc(not_here(ex, "КлючЗаписи", "?")))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let other = other.as_any().downcast_ref::<RecordKeyValue>()?;
+        Some(self.key == other.key)
+    }
+}
+
+pub(super) fn record_key_of(v: &VmValue) -> Option<&onec_client::dlist::RecordKey> {
+    match v {
+        VmValue::Object(o) => o.as_any().downcast_ref::<RecordKeyValue>().map(|r| &r.key),
+        _ => None,
+    }
+}
+
 pub(super) fn server_value(ty: TypeId, value: Option<Value>, what: &str) -> VmValue {
     VmValue::Object(Rc::new(ServerValue {
         ty,

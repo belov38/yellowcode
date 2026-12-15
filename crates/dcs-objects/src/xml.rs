@@ -340,8 +340,55 @@ pub(crate) const LINKS: &str = "\u{0}data set links";
 pub(crate) const ROLE: &str = "\u{0}field role";
 
 pub(crate) const USER_FIELDS: &str = "\u{0}user fields";
-pub(crate) const PLACEMENT: &str = "\u{0}selected field group placement";
 pub(crate) const VALUE_RAW: &str = "\u{0}value raw";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserFieldExpr {
+    pub data_path: String,
+    pub title: String,
+    pub detail_expression: String,
+    pub total_expression: String,
+}
+
+pub fn settings_user_field_expressions(settings: &Value) -> Vec<UserFieldExpr> {
+    let Some(node) = settings.as_object().and_then(crate::node::rc_of_obj) else {
+        return Vec::new();
+    };
+    let Some(Value::String(raw)) = node.prop_value(USER_FIELDS) else {
+        return Vec::new();
+    };
+    let raw = raw.to_string_lossy();
+    let Ok(doc) = roxmltree::Document::parse(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "item")
+    {
+        let ty = X(item).xsi().map(|(_, l)| l).unwrap_or_default();
+        if ty != "UserFieldExpression" {
+            continue;
+        }
+        let child = |n: &str| {
+            item.children()
+                .find(|c| c.is_element() && c.tag_name().name() == n)
+        };
+        let text = |n: &str| child(n).and_then(|c| c.text()).unwrap_or("").to_string();
+        let title = child("title")
+            .or_else(|| child("lwsTitle"))
+            .map(local_string_xml)
+            .unwrap_or_default();
+        out.push(UserFieldExpr {
+            data_path: text("dataPath"),
+            title,
+            detail_expression: text("detailExpression"),
+            total_expression: text("totalExpression"),
+        });
+    }
+    out
+}
 
 const TEMPLATE_ELEMS: &[&str] = &[
     "template",
@@ -384,6 +431,174 @@ pub fn settings_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
     Ok(node.into_value())
 }
 
+fn user_item_spec_id(xsi: &str) -> Option<&'static str> {
+    Some(match xsi {
+        "Filter" => "DataCompositionFilter",
+        "Order" => "DataCompositionOrder",
+        "ConditionalAppearance" => "DataCompositionConditionalAppearance",
+        "Selection" => "DataCompositionSelectedFields",
+        "SettingStructure" => "DataCompositionSettingStructureItemCollection",
+        "FilterItemComparison" => "DataCompositionFilterItem",
+        "FilterItemGroup" => "DataCompositionFilterItemGroup",
+        "SettingsParameterValue" => "DataCompositionSettingsParameterValue",
+        "StructureItemGroup" => "DataCompositionGroup",
+        "StructureItemTable" => "DataCompositionTable",
+        "StructureItemChart" => "DataCompositionChart",
+        "TableGroup" => "DataCompositionTableGroup",
+        "ConditionalAppearanceItem" => "DataCompositionConditionalAppearanceItem",
+        "SelectedItemField" => "DataCompositionSelectedField",
+        "SelectedItemFolder" => "DataCompositionSelectedFieldGroup",
+        "SelectedItemAuto" => "DataCompositionAutoSelectedField",
+        "OrderItemField" => "DataCompositionOrderItem",
+        "OrderItemAuto" => "DataCompositionAutoOrderItem",
+        _ => return None,
+    })
+}
+
+pub(crate) fn read_user_settings_into<S: Src>(
+    ex: &mut Execution,
+    el: S,
+    node: &Rc<Node>,
+) -> CallResult<()> {
+    let Some(items) = node.child("Items") else {
+        return Ok(());
+    };
+    for c in el.kids() {
+        if c.name() != "item" {
+            continue;
+        }
+        let xsi = c.xsi().map(|(_, l)| l).unwrap_or_default();
+        let Some(spec_id) = user_item_spec_id(&xsi) else {
+            continue;
+        };
+        let Some(child) = items.push_new(spec_id) else {
+            continue;
+        };
+        if spec_id == "DataCompositionSettingsParameterValue" {
+            child.assign("Use", Value::Bool(true));
+        }
+        read_into(ex, c, &child)?;
+        child.set_user(true);
+    }
+    Ok(())
+}
+
+pub fn user_settings_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
+    let doc = parse(xml)?;
+    let node = Node::new_rc("DataCompositionUserSettings").ok_or_else(|| fail("тип"))?;
+    read_user_settings_into(ex, X(doc.root_element()), &node)?;
+    Ok(node.into_value())
+}
+
+pub fn chart_color_keys(settings: &Value, ru: bool) -> Vec<String> {
+    let Some(root) = crate::node::rc_of(settings).filter(|n| n.key() == "DataCompositionSettings")
+    else {
+        return Vec::new();
+    };
+    let base = if ru {
+        "Общее/ЦветаДиаграммы"
+    } else {
+        "Common/ChartColors"
+    };
+    let mut out = Vec::new();
+    if let Some(structure) = root.child("Structure") {
+        collect_chart_keys(&structure, base, &mut out);
+    }
+    out
+}
+
+fn collect_chart_keys(coll: &Rc<Node>, base: &str, out: &mut Vec<String>) {
+    for item in coll.items_rc() {
+        if item.key() == "DataCompositionChart" {
+            let key = chart_color_key(&item, base);
+            if !key.is_empty() && !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        if item.key() == "DataCompositionGroup"
+            && let Some(sub) = item.child("Structure")
+        {
+            collect_chart_keys(&sub, base, out);
+        }
+    }
+}
+
+fn chart_color_key(chart: &Rc<Node>, base: &str) -> String {
+    let mut save_mode = 0u8;
+    let mut key_str = String::new();
+    if let Some(out_params) = chart.child("OutputParameters")
+        && let Some(chart_type) = out_params
+            .param("ChartType")
+            .or_else(|| out_params.param("ТипДиаграммы"))
+        && let Some(nested) = chart_type.nested_values()
+    {
+        for p in nested.items_rc() {
+            let used = matches!(p.prop_value("Use"), Some(Value::Bool(true)));
+            if !used {
+                continue;
+            }
+            let pname = p
+                .prop_value("Parameter")
+                .and_then(|v| crate::field::path_of(&v, crate::field::Kind::Parameter))
+                .unwrap_or_default();
+            if pname.eq_ignore_ascii_case("ChartType.SaveColors")
+                || pname.eq_ignore_ascii_case("SaveColors")
+                || pname.eq_ignore_ascii_case("ТипДиаграммы.СпособСохраненияЦветов")
+                || pname.eq_ignore_ascii_case("СпособСохраненияЦветов")
+            {
+                let mode_name = p
+                    .prop_value("Value")
+                    .and_then(|val| {
+                        if let Some(ev) = bsl_stdlib::enums::as_enum_value(&val) {
+                            Some(ev.name_en().to_string())
+                        } else if let Value::String(s) = val {
+                            Some(s.to_string_lossy())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        p.prop_value(VALUE_RAW).and_then(|v| match v {
+                            Value::String(s) => roxmltree::Document::parse(&s.to_string_lossy())
+                                .ok()
+                                .and_then(|d| {
+                                    d.root_element().text().map(|t| t.trim().to_string())
+                                }),
+                            _ => None,
+                        })
+                    });
+                if let Some(name) = mode_name {
+                    save_mode = match name.as_str() {
+                        "Auto" => 0,
+                        "ForUser" => 1,
+                        "ForCurrentResult" => 2,
+                        "ByKeyForUser" => 3,
+                        "DontUse" => 4,
+                        _ => 0,
+                    };
+                }
+            }
+            if (pname.eq_ignore_ascii_case("ChartType.SaveColorsKey")
+                || pname.eq_ignore_ascii_case("SaveColorsKey")
+                || pname.eq_ignore_ascii_case("ТипДиаграммы.КлючСохраненияЦветов")
+                || pname.eq_ignore_ascii_case("КлючСохраненияЦветов"))
+                && let Some(Value::String(s)) = p.prop_value("Value")
+            {
+                key_str = s.to_string_lossy();
+            }
+        }
+    }
+    if save_mode == 0 {
+        save_mode = if key_str.is_empty() { 1 } else { 3 };
+    }
+    match save_mode {
+        1 => base.to_string(),
+        3 if !key_str.is_empty() => format!("{base}/{key_str}"),
+        3 => format!("{base}/"),
+        _ => String::new(),
+    }
+}
+
 pub(crate) struct UserItem {
     pub id: String,
     pub kind: String,
@@ -411,10 +626,26 @@ pub(crate) fn user_items(ex: &mut Execution, xml: &str) -> CallResult<Vec<UserIt
             .unwrap_or("")
             .to_string();
         let used = kid("use").and_then(|c| c.text()) != Some("false");
-        let given = match kid("value") {
-            Some(v) if X(v).nil() && kind == "SettingsParameterValue" => Some(Value::Undefined),
-            Some(v) => Some(value(ex, X(v))?),
-            None => None,
+        let vals: Vec<_> = it
+            .children()
+            .filter(|c| c.is_element() && c.tag_name().name() == "value")
+            .collect();
+        let given = match vals.as_slice() {
+            [] => None,
+            [v] if X(*v).nil() && kind == "SettingsParameterValue" => Some(Value::Undefined),
+            [v] => Some(value(ex, X(*v))?),
+            many => {
+                let mut list = Vec::new();
+                for v in many {
+                    let x = if X(*v).nil() {
+                        Value::Undefined
+                    } else {
+                        value(ex, X(*v))?
+                    };
+                    list.push((x, String::new(), false));
+                }
+                Some(bsl_stdlib::new_value_list(list))
+            }
         };
         let comparison = kid("comparisonType")
             .and_then(|c| c.text())
@@ -505,6 +736,22 @@ fn local_string<S: Src>(el: S) -> String {
         }
     }
     el.text()
+}
+
+pub(crate) fn local_string_xml(el: roxmltree::Node) -> String {
+    local_string(X(el))
+}
+
+pub(crate) fn value_of_xml(ex: &mut Execution, el: roxmltree::Node) -> CallResult<Value> {
+    value(ex, X(el))
+}
+
+pub(crate) fn read_xml_into(
+    ex: &mut Execution,
+    el: roxmltree::Node,
+    node: &Rc<Node>,
+) -> CallResult<()> {
+    read_into(ex, X(el), node)
 }
 
 fn value<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
@@ -753,10 +1000,38 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
         }
         node.assign("RightValue", list);
     }
+    let is_param_val = matches!(
+        key,
+        "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
+    );
+    let param_vals: Vec<S> = if is_param_val {
+        el.kids()
+            .into_iter()
+            .filter(|c| c.name() == "value")
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let several_values = param_vals.len() > 1;
+    if several_values {
+        let ty = platform_catalog::catalog()
+            .find_type("ValueList")
+            .ok_or_else(|| fail("СписокЗначений"))?;
+        let list = ex.construct(ty, &mut [])?;
+        for v_el in &param_vals {
+            let v = if v_el.nil() {
+                Value::Undefined
+            } else {
+                value(ex, *v_el)?
+            };
+            ex.call_method(&list, "Добавить", &mut [Arg::Val(v)], false)?;
+        }
+        node.assign("Value", list);
+    }
     for c in el.kids() {
         let name = c.name();
         let name = name.as_str();
-        if name == "right" && several {
+        if (name == "right" && several) || (name == "value" && several_values) {
             continue;
         }
         let xsi = c.xsi().map(|(_, l)| l).unwrap_or_default();
@@ -902,21 +1177,15 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             }
             continue;
         }
-        if key == "DataCompositionSelectedFieldGroup" && name == "placement" {
-            node.assign(PLACEMENT, Value::from(c.text().as_str()));
-            continue;
-        }
-        if name == "value"
-            && matches!(
-                key,
-                "DataCompositionSettingsParameterValue" | "DataCompositionParameterValue"
-            )
+        let raw_val = if name == "value"
+            && is_param_val
             && c.xsi()
                 .is_some_and(|(ns, l)| ns == V8UI && matches!(l.as_str(), "Font" | "Color"))
-            && let Some(xml) = c.raw()
         {
-            node.assign(VALUE_RAW, Value::from(xml.as_str()));
-        }
+            c.raw()
+        } else {
+            None
+        };
         if key == "DataCompositionSchema" && name == "dataSetLink" {
             node.assign(LINKS, Value::Bool(true));
             continue;
@@ -1000,18 +1269,21 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
                     ) =>
             {
                 node.assign(prop.en, Value::Undefined);
-                if prop.en == "Value" && node.key() != "DataCompositionSchemaParameter" {
-                    node.assign(crate::node::VALUE_NIL, Value::Bool(true));
-                }
             }
             Init::Undef | Init::Num(_) => {
                 let v = value(ex, c)?;
                 if matches!(v, Value::Undefined)
                     && node.prop_value(crate::node::VALUE_UNKNOWN).is_some()
                 {
+                    if let Some(xml) = raw_val {
+                        node.assign(VALUE_RAW, Value::from(xml.as_str()));
+                    }
                     continue;
                 }
                 node.assign(prop.en, v);
+                if let Some(xml) = raw_val {
+                    node.assign(VALUE_RAW, Value::from(xml.as_str()));
+                }
             }
             Init::Structure => {}
         }

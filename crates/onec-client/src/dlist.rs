@@ -1509,6 +1509,7 @@ pub enum Position {
     At(Ref),
     GroupedAt(Ref),
     Parent(Ref),
+    Expand(Ref, Option<u32>),
     InGroup(Ref, u32),
     Root(Ref),
     Group(GroupKey),
@@ -1610,6 +1611,26 @@ fn record_xml(tag: &str, k: &RecordKey) -> String {
     )
 }
 
+pub fn record_key_val_xml(k: &RecordKey) -> Option<String> {
+    let ty = k.type_name.as_deref()?;
+    let mut parts = String::new();
+    for p in &k.parts {
+        let name = p.name.as_deref()?;
+        let tag = format!("cfg:{name}");
+        match &p.value {
+            Value::Ref(r) => parts.push_str(&ref_xml(&tag, r)),
+            v @ (Value::Number(_) | Value::Date(_) | Value::String(_)) => {
+                parts.push_str(&format!("<{tag}>{}</{tag}>", escape_text(&v.lexical()?)))
+            }
+            _ => return None,
+        }
+    }
+    Some(format!(
+        "<val xsi:type=\"cfg:{}\">{parts}</val>",
+        escape_attr(ty)
+    ))
+}
+
 fn ref_xml(tag: &str, r: &Ref) -> String {
     format!(
         "<{tag} xsi:type=\"cfg:{}\">{}</{tag}>",
@@ -1682,6 +1703,12 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             a.push_str(" showTree=\"true\" autoParent=\"true\" level=\"-1\" autoLevel=\"true\"")
         }
         Position::Group(_) | Position::GroupAt(..) => a.push_str(" showTree=\"true\" level=\"0\""),
+        Position::Expand(_, Some(level)) => {
+            a.push_str(&format!(" showTree=\"true\" level=\"{level}\""))
+        }
+        Position::Expand(_, None) => {
+            a.push_str(" showTree=\"true\" level=\"-1\" autoLevel=\"true\"")
+        }
         Position::After(After::Group(_)) => a.push_str(" showTree=\"true\" level=\"-1\""),
         Position::After(After::Record(_)) | Position::Shown | Position::FirstRow => {
             a.push_str(" level=\"-1\"")
@@ -1724,7 +1751,9 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         f.data_path
     );
     match &q.position {
-        Position::Parent(r) | Position::InGroup(r, _) => b.push_str(&ref_xml("parent", r)),
+        Position::Parent(r) | Position::InGroup(r, _) | Position::Expand(r, _) => {
+            b.push_str(&ref_xml("parent", r))
+        }
         Position::Group(g) | Position::GroupAt(g, _) => b.push_str(&group_xml("parent", g)),
         Position::After(After::Record(k)) => b.push_str(&record_xml("current", k)),
         Position::After(After::Group(g)) => b.push_str(&group_xml("current", g)),
@@ -1797,6 +1826,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         | Position::Shown
         | Position::Parent(_)
         | Position::InGroup(..)
+        | Position::Expand(..)
         | Position::Group(_)
         | Position::After(_)
         | Position::Next(..) => {}
@@ -2585,7 +2615,69 @@ impl<R: RandomSource> Session<R> {
             ListViewMode::HierarchicalList => run.replace_list_portion(table, &portion),
         }
         run.set_list_tree_mode(table, mode == ListViewMode::Tree);
+        run.set_table_representation(
+            table,
+            match mode {
+                ListViewMode::List => "List",
+                ListViewMode::HierarchicalList => "HierarchicalList",
+                ListViewMode::Tree => "Tree",
+            },
+        );
         run.set_list_searching(table, false);
+        Ok(())
+    }
+
+    pub fn form_list_expand_root(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+        parent: &Ref,
+    ) -> Result<(), SessionError> {
+        let kept = run.list_form(table);
+        let shown = kept.is_none();
+        let form = kept.or_else(|| run.shown_list_form(table)).ok_or_else(|| {
+            SessionError::Protocol(format!(
+                "the table {table} shows no dynamic list the form opened with"
+            ))
+        })?;
+        let types = run.list_type_index();
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 22,
+            position: Position::Expand(parent.clone(), None),
+            settings: None,
+            period: None,
+            refresh: false,
+            choice_mode: run.table_choice_mode(table),
+        };
+        if shown {
+            let req = crate::body::zstd_compress(&dlist_query(&q));
+            let h = self.headers("application/xml", true, true);
+            let resp = self.step("dlist", "POST", "/e1cib/dlist?cmd=query", &h, &req, &[200])?;
+            let portion = parse_dlist_described(&Self::decoded(&resp)?, &types)?;
+            let list = list_of_portion(table, &portion).ok_or_else(|| {
+                SessionError::Protocol(format!(
+                    "the rows of the root of the list of the table {table} have no description"
+                ))
+            })?;
+            run.add_list(list);
+        } else {
+            let portion = self.dlist(&q, &types)?;
+            run.set_list_root_portion(table, &portion);
+        }
+        let first = run
+            .list_rows(table)
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|r| match r.key {
+                Some(Value::Ref(k)) => Some(k),
+                _ => None,
+            });
+        if let Some(first) = first {
+            run.current_mut().table_mut(table).row = Some(Value::Ref(first));
+        }
         Ok(())
     }
 

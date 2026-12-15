@@ -210,6 +210,48 @@ pub fn forbidden(method: &str, path: &str) -> ResponseData {
     )
 }
 
+pub fn version_mismatch(origin: &str, client: &str, server: &str, app: &str) -> ResponseData {
+    let text = format!(
+        "Несоответствие версий клиента и сервера 1С:Предприятия\n{client} - {server}, клиентское приложение: {app}"
+    );
+    let zero = "00000000-0000-0000-0000-000000000000";
+    let version_data = brace_base64(&format!(
+        "{{9f06d311-1431-4a54-bd6f-fa93c4d4c471,\"\",\r\n{{{zero}}},\"{server}\"}}"
+    ));
+    let outer_data = brace_base64(&format!(
+        "{{\r\n{{a01f465c-ed70-442e-ada5-847668d7a41c,\"{}\",\r\n{{{zero}}},\"\",\"00000000000000000000000000\",{zero}}},17}}",
+        text.replace('\n', "\r\n").replace('"', "\"\"")
+    ));
+    let body = format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><?xml-stylesheet type=\"text/xsl\" \
+href=\"{origin}//e1csys/vrscore/exception.xslt?sysver={server}\"?><exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"Exception\" \
+clsid=\"580392e6-ba49-4280-ac67-fcd6f2180121\" reason=\"409\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">HTTP: Conflict\n{}</descr>\
+<inner xmlns=\"http://v8.1c.ru/8.1/data/core\" xsi:type=\"Exception\" clsid=\"a01f465c-ed70-442e-ada5-847668d7a41c\"><descr>{}</descr>\
+<inner xsi:type=\"Exception\" clsid=\"9f06d311-1431-4a54-bd6f-fa93c4d4c471\"><descr/><data>{version_data}</data>\
+<category>00000000000000010000000000</category><uiHelperUUID>0ebf8425-4151-48e7-85bf-be16b69ffce8</uiHelperUUID><creationStack/></inner>\
+<data>{outer_data}</data><category>00000000000000000000000000</category><creationStack/></inner>\
+<category xmlns=\"http://v8.1c.ru/8.1/data/core\">00000000000000000000000000</category><creationStack xmlns=\"http://v8.1c.ru/8.1/data/core\"/></exception>",
+        esc(&super::texts::request_failed("POST", "/e1cib/login")),
+        esc(&text),
+    );
+    let mut r = answer(409, Some(XML), body.into_bytes());
+    r.headers.retain(|(k, _)| k != "Content-Language");
+    r
+}
+
+fn brace_base64(text: &str) -> String {
+    let mut bytes = "\u{feff}".as_bytes().to_vec();
+    bytes.extend_from_slice(text.as_bytes());
+    let b = base64(&bytes);
+    let chunks: Vec<&str> = b
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect();
+    chunks.join("\r\n")
+}
+
 pub fn refused(what: &str) -> ResponseData {
     exception(501, &format!("Не реализовано в реплике: {what}"))
 }

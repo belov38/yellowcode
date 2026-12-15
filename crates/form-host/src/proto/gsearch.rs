@@ -329,6 +329,23 @@ pub(crate) fn register(reg: &mut Registry) {
     }
 }
 
+fn replica_refusal(e: &Exception) -> bool {
+    let Exception::Catchable(i) = e else {
+        return true;
+    };
+    let mut cur = Some(i.clone());
+    while let Some(x) = cur {
+        if x.description
+            .to_string_lossy()
+            .contains("Не реализовано в реплике")
+        {
+            return true;
+        }
+        cur = x.cause.clone();
+    }
+    false
+}
+
 fn code(e: Exception) -> QueryError {
     QueryError::Code(crate::proto::exc_text(&e))
 }
@@ -500,22 +517,44 @@ xmlns:v8=\"{NS_V8}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
                 "gsQuery: item {req_id} without type or module/method"
             )));
         };
+        if item.attribute("async") != Some("true") {
+            return Err(QueryError::Unobserved(format!(
+                "gsQuery: synchronous server handler {module}.{method}"
+            )));
+        }
         let mref = app
             .modules()
             .module_ref(&format!("ОбщийМодуль.{module}.Модуль"))
             .or_else(|| app.modules().module_ref(&format!("ОбщийМодуль.{module}")))
-            .or_else(|| app.modules().module_ref(module))
-            .ok_or_else(|| {
-                QueryError::Unobserved(format!("gsQuery: no compiled module {module}"))
-            })?;
+            .or_else(|| app.modules().module_ref(module));
+        let m = match mref {
+            Some(mref) => Some(ex.module_value(mref).map_err(code)?),
+            None => None,
+        };
+        let Some(m) = m.filter(|m| match m {
+            Value::Object(o) => o.find_member(method).is_some(),
+            _ => false,
+        }) else {
+            for _ in 0..ends {
+                write_sentinel(&mut out, None, req_id);
+            }
+            continue;
+        };
         let result = SearchResult::new();
-        let m = ex.module_value(mref).map_err(code)?;
         let mut args = vec![
             Arg::Val(Value::from(pattern.as_str())),
             Arg::Val(Value::Object(result.clone() as ObjRef)),
             Arg::Val(Value::Undefined),
         ];
-        ex.call_method(&m, method, &mut args, false).map_err(code)?;
+        if let Err(e) = ex.call_method(&m, method, &mut args, false) {
+            if replica_refusal(&e) {
+                return Err(code(e));
+            }
+            for _ in 0..ends {
+                write_sentinel(&mut out, None, req_id);
+            }
+            continue;
+        }
 
         let entries: Vec<Rc<SearchResultItem>> = result.items.borrow().clone();
         for entry in entries {

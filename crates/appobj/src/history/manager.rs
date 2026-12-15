@@ -206,19 +206,27 @@ struct Text {
 }
 
 impl Text {
-    fn of(v: &Value) -> Option<Text> {
+    fn of_opt(v: &Value) -> Result<Option<Text>, ()> {
         let one = |v: &Value| match v {
             Value::String(s) => Some(s.to_string_lossy()),
             _ => None,
         };
         let values = match bsl_stdlib::array_items(v) {
-            Some(items) => items.iter().map(one).collect::<Option<Vec<_>>>()?,
-            None => vec![one(v)?],
+            Some(items) => items
+                .iter()
+                .map(one)
+                .collect::<Option<Vec<_>>>()
+                .ok_or(())?,
+            None => vec![one(v).ok_or(())?],
         };
-        (!values.is_empty()).then_some(Text {
-            values,
-            occurrence: false,
-        })
+        if values.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Text {
+                values,
+                occurrence: true,
+            }))
+        }
     }
 
     fn keeps(&self, field: &str) -> Option<bool> {
@@ -255,6 +263,7 @@ struct Filter {
     user_name: Option<Text>,
     user_full_name: Option<Text>,
     comment: Option<Text>,
+    node_must_be_empty: Option<bool>,
     from: Option<i64>,
     to: Option<i64>,
 }
@@ -380,65 +389,70 @@ impl Manager {
         let mut f = Filter::default();
         for (key, value) in fields {
             let bad = || refusal(&format!("{member}: Отбор.{key}: значение"));
-            match key.as_str() {
-                "Метаданные" => f.md = Some(self.object_of(&value, member)?),
-                "Данные" => f.data = Some(self.data_of(ex, &value, member)?),
-                "НомерВерсии" => match value {
+            let low = key.to_lowercase();
+            match low.as_str() {
+                "метаданные" | "metadata" => f.md = Some(self.object_of(&value, member)?),
+                "данные" | "data" => f.data = Some(self.data_of(ex, &value, member)?),
+                "номерверсии" | "versionnumber" => match value {
                     Value::Number(n) => f.number = Some(n.to_i64().ok_or_else(bad)?),
                     _ => return Err(bad().into()),
                 },
-                "ВидИзмененияДанных" => {
+                "видизмененияданных" | "datachangetype" => {
                     let items =
                         bsl_stdlib::array_items(&value).unwrap_or_else(|| vec![value.clone()]);
                     let changes = items
                         .iter()
                         .map(change_of)
                         .collect::<Option<Vec<_>>>()
-                        .filter(|c| !c.is_empty())
                         .ok_or_else(bad)?;
                     f.changes = Some(changes);
                 }
-                "ИмяПользователя" => {
-                    let mut t = Text::of(&value).ok_or_else(bad)?;
-                    t.occurrence = true;
-                    f.user_name = Some(t)
+                "имяпользователя" | "username" => {
+                    f.user_name = Text::of_opt(&value).map_err(|_| bad())?;
                 }
-                "Пользователь" => {
+                "пользователь" | "user" => {
                     let items =
                         bsl_stdlib::array_items(&value).unwrap_or_else(|| vec![value.clone()]);
-                    let users = items
-                        .iter()
-                        .map(|i| match i {
-                            Value::String(_) => None,
-                            _ => bsl_stdlib::values::uuid_bytes(i),
-                        })
-                        .collect::<Option<Vec<_>>>()
-                        .filter(|u| !u.is_empty())
-                        .ok_or_else(bad)?;
-                    f.users = Some(users);
+                    if !items.is_empty() {
+                        let users = items
+                            .iter()
+                            .map(|i| match i {
+                                Value::String(_) => None,
+                                _ => bsl_stdlib::values::uuid_bytes(i),
+                            })
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(bad)?;
+                        f.users = Some(users);
+                    }
                 }
-                "ПолноеИмяПользователя" => {
-                    f.user_full_name = Some(Text::of(&value).ok_or_else(bad)?)
+                "полноеимяпользователя" | "userfullname" => {
+                    f.user_full_name = Text::of_opt(&value).map_err(|_| bad())?;
                 }
-                "Комментарий" => match value {
-                    Value::String(_) => f.comment = Some(Text::of(&value).ok_or_else(bad)?),
+                "комментарий" | "comment" => match value {
+                    Value::String(_) => f.comment = Text::of_opt(&value).map_err(|_| bad())?,
                     _ => return Err(bad().into()),
                 },
-                "ДатаНачала" | "ДатаОкончания" => {
+                "датаначала" | "startdate" | "датаокончания" | "enddate" => {
                     let Value::Date(d) = value else {
                         return Err(bad().into());
                     };
                     let s = d.whole_seconds();
-                    if key == "ДатаОкончания" && s == 0 {
-                        return Err(refusal(&format!("{member}: Отбор.{key}: пустая дата")).into());
-                    }
-                    if key == "ДатаНачала" {
+                    if low == "датаначала" || low == "startdate" {
                         f.from = Some(s);
                     } else {
                         f.to = Some(s);
                     }
                 }
-                "Транзакция" => match &value {
+                "узел" | "node" => {
+                    if let Some(r) = as_ref(&value) {
+                        f.node_must_be_empty = Some(r.is_empty());
+                    } else if matches!(value, Value::Undefined) {
+                        f.node_must_be_empty = Some(true);
+                    } else {
+                        return Err(bad().into());
+                    }
+                }
+                "транзакция" | "transaction" => match &value {
                     Value::String(s) if s.to_string_lossy().is_empty() => {}
                     _ => return Err(refusal(&format!("{member}: Отбор.{key}")).into()),
                 },
@@ -464,7 +478,9 @@ impl Manager {
             && f.changes.as_ref().is_none_or(|c| c.contains(&v.change))
             && f.users
                 .as_ref()
-                .is_none_or(|u| u.contains(v.user.as_bytes()));
+                .is_none_or(|u| u.contains(v.user.as_bytes()))
+            && f.node_must_be_empty
+                .is_none_or(|empty| v.node_empty == empty);
         for (text, field) in [
             (&f.user_name, &v.user_name),
             (&f.user_full_name, &v.user_full_name),

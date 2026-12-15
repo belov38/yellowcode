@@ -470,7 +470,49 @@ fn write(
                 "Вывести: детальные записи не после одной диаграммы",
             ));
         }
+        ([], [(title, v)]) if plan.query.is_empty() => {
+            let text = format!("{title}: {}", shown(ex, v)?);
+            heading_layout(ex, doc, &text)?;
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+fn heading_layout(ex: &mut Execution, doc: &Value, text: &str) -> CallResult<()> {
+    use sheet_doc::model::Sheet;
+    let mut sheet = Sheet {
+        composed: true,
+        default_format: Some(crate::table::width_format(72)),
+        height: 3,
+        ..Sheet::default()
+    };
+    params_block(ex, &mut sheet, text)?;
+    sheet
+        .other
+        .push(("vgLevels".to_string(), "<vgLevels>1</vgLevels>".to_string()));
+    sheet.other.push((
+        "vg".to_string(),
+        "<vg><b>1</b><g>Begin</g></vg>".to_string(),
+    ));
+    sheet.other.push((
+        "viewSettings".to_string(),
+        "<viewSettings><currentColumn>0</currentColumn><currentRow>0</currentRow><scale>100</scale>\
+<showGrid>true</showGrid><showHeaders>true</showHeaders><showNames>false</showNames><showGroups>true</showGroups>\
+<showGroupsText>true</showGroupsText><showPageBreaks>false</showPageBreaks><blackAndWhite>false</blackAndWhite>\
+<fixationPointColumn>0</fixationPointColumn><fixationPointRow>0</fixationPointRow><topFixationPointColumn>0</topFixationPointColumn>\
+<topFixationPointRow>0</topFixationPointRow><screenBeginPointColumn>0</screenBeginPointColumn>\
+<screenBeginPointRow>0</screenBeginPointRow><showNamedRowsAndColumns>false</showNamedRowsAndColumns>\
+<showNamedRowsAndColumnsText>false</showNamedRowsAndColumnsText><currentLanguage/>\
+<showComments>false</showComments></viewSettings>"
+            .to_string(),
+    ));
+    sheet.other.push((
+        "savedPicturesDensity".to_string(),
+        "<savedPicturesDensity>High</savedPicturesDensity>".to_string(),
+    ));
+    if !sheet_doc::set_sheet(doc, sheet) {
+        return Err(refuse(OUTPUT, "Вывести: не табличный документ"));
     }
     Ok(())
 }

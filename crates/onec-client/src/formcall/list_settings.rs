@@ -18,15 +18,6 @@ const SETTINGS_PREFIXES: &[(&str, &str)] = &[
     ("dl", NS_DL),
 ];
 
-const USER_SETTINGS: &[&str] = &[
-    "Filter",
-    "Order",
-    "ConditionalAppearance",
-    "SettingStructure",
-];
-
-const FIELD_USES: &[u32] = &[2, 5, 1];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListSource {
     pub behaviour: String,
@@ -131,7 +122,7 @@ pub fn composer_of(raw: &str) -> Result<ListComposer, String> {
     };
     let part =
         |tag: &str| element(composer, tag).map_or_else(String::new, |(_, t)| without_item_ids(t));
-    let c = ListComposer {
+    Ok(ListComposer {
         source: ListSource {
             behaviour: attribute(source_attrs, "behaviour")
                 .unwrap_or("2")
@@ -143,14 +134,22 @@ pub fn composer_of(raw: &str) -> Result<ListComposer, String> {
         settings: part("dcsset:settings"),
         user_settings: part("dcsset:userSettings"),
         fixed_settings: part("dcsset:fixedSettings"),
-    };
-    let kinds = user_setting_kinds(&c.user_settings);
-    if kinds != USER_SETTINGS {
-        return Err(format!(
-            "the settings form of a list with the user settings {kinds:?} (not observed)"
-        ));
+    })
+}
+
+impl ListComposer {
+    pub fn field_uses(&self) -> Vec<u32> {
+        user_setting_kinds(&self.user_settings)
+            .into_iter()
+            .filter_map(|k| match k {
+                "Filter" => Some(2),
+                "Order" => Some(5),
+                "Selection" => Some(0),
+                "SettingStructure" if self.source.behaviour == "2" => Some(1),
+                _ => None,
+            })
+            .collect()
     }
-    Ok(c)
 }
 
 fn settings_val(ty: &str, inner: &str) -> String {
@@ -231,13 +230,17 @@ impl<R: RandomSource> Session<R> {
         &mut self,
         from: &FormRun,
         raw: &str,
-    ) -> Result<(Opening, ListSource), SessionError> {
+    ) -> Result<(Opening, ListComposer), SessionError> {
         let c = composer_of(raw).map_err(super::FormError::Refused)?;
         let opening = self.form_open_request(from, &settings_form_request(&c))?;
-        Ok((opening, c.source))
+        Ok((opening, c))
     }
 
-    pub fn list_settings_fields(&mut self, s: &ListSource) -> Result<(), SessionError> {
+    pub fn list_settings_fields(
+        &mut self,
+        s: &ListSource,
+        field_uses: &[u32],
+    ) -> Result<(), SessionError> {
         let h = self.headers("application/xml", true, true);
         let req = body::zstd_compress(&initial_info_request(s));
         self.step(
@@ -248,7 +251,7 @@ impl<R: RandomSource> Session<R> {
             &req,
             &[200],
         )?;
-        for u in FIELD_USES {
+        for u in field_uses {
             let h = self.headers("application/xml", true, true);
             let req = body::zstd_compress(&child_fields_request(s, *u));
             self.step(

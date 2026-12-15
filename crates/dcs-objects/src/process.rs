@@ -243,6 +243,9 @@ pub(crate) fn execute(ex: &mut Execution, plan: &Plan) -> CallResult<Value> {
 type Charts = (Vec<Vec<Point>>, Vec<Option<(Value, String)>>, Vec<u32>);
 
 fn compute(ex: &mut Execution, plan: &Plan) -> CallResult<Charts> {
+    if plan.charts.is_empty() && plan.grid.is_none() && plan.query.trim().is_empty() {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
     let result = execute(ex, plan)?;
     let mut scales = Vec::with_capacity(plan.resources.len());
     for r in &plan.resources {

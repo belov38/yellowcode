@@ -41,6 +41,7 @@ pub struct Registry {
     fallback_impls: HashMap<TypeIdx, TypeImpl>,
     pub(crate) system_enums: HashMap<TypeIdx, GlobalProp>,
     pub(crate) app_types: Vec<AppTypeInfo>,
+    pub(crate) app_aliases: Vec<(String, TypeId)>,
     pub(crate) presenter: Option<Presenter>,
     addin_ctor: Option<AddInCtor>,
     data: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
@@ -69,6 +70,7 @@ impl Registry {
             fallback_impls: HashMap::new(),
             system_enums: HashMap::new(),
             app_types: Vec::new(),
+            app_aliases: Vec::new(),
             presenter: None,
             addin_ctor: None,
             data: HashMap::new(),
@@ -190,6 +192,22 @@ impl Registry {
         );
         self.app_types.push(info);
         TypeId::app(self.app_types.len() - 1)
+    }
+
+    pub fn register_type_alias(&mut self, name: &str, t: TypeId) {
+        debug_assert!(
+            t.app_index().is_some_and(|i| i < self.app_types.len()),
+            "the alias {name} names a type that is not an applied one"
+        );
+        let folded = fold_name(name);
+        debug_assert!(
+            !self.app_aliases.iter().any(|(n, _)| *n == folded)
+                && !self.app_types.iter().any(|a| {
+                    fold_name(&a.name_ru) == folded || fold_name(&a.name_en) == folded
+                }),
+            "the type name {name} is registered twice"
+        );
+        self.app_aliases.push((folded, t));
     }
 
     pub fn set_addin_ctor(&mut self, f: AddInCtor) {

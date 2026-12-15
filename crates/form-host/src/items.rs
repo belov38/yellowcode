@@ -31,6 +31,7 @@ pub struct ItemObject {
     picture_ref: Option<String>,
     parent: RefCell<std::rc::Weak<ItemObject>>,
     root: RefCell<std::rc::Weak<ItemsObject>>,
+    autofill_menu: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -188,6 +189,7 @@ pub(crate) fn dynamic_list(
         picture_ref: None,
         parent: RefCell::new(std::rc::Weak::new()),
         root: RefCell::new(std::rc::Weak::new()),
+        autofill_menu: std::cell::Cell::new(false),
     })
 }
 
@@ -442,7 +444,8 @@ fn initial(item: &Item, extra: &crate::described::Extras) -> Vec<(String, Value)
         out.push(("ПутьКДанным".to_string(), Value::from(d.as_str())));
     }
     if let Some(c) = &p.command_name {
-        out.push(("ИмяКоманды".to_string(), Value::from(c.as_str())));
+        let name = c.strip_prefix("Form.Command.").unwrap_or("");
+        out.push(("ИмяКоманды".to_string(), Value::from(name)));
     }
     if item.kind == ItemKind::Table {
         let location = match p.command_bar_location {
@@ -537,6 +540,39 @@ fn make(
     {
         props.push(("КоманднаяПанель".to_string(), bar));
     }
+    if matches!(
+        type_of(&item.kind),
+        "ПолеФормы" | "ТаблицаФормы" | "ДекорацияФормы" | "ДополнениеФормы"
+    ) && item.kind != ItemKind::ExtendedTooltip
+        && let Some(menu) = part(ItemKind::ContextMenu)
+    {
+        props.push(("КонтекстноеМеню".to_string(), menu));
+        let filled = item
+            .children
+            .iter()
+            .chain(item.parts.iter())
+            .zip(direct.iter())
+            .find(|(c, _)| c.kind == ItemKind::ContextMenu);
+        if let Some((c, o)) = filled
+            && c.props.autofill != Some(false)
+            && !(matches!(
+                item.kind,
+                ItemKind::InputField
+                    | ItemKind::LabelField
+                    | ItemKind::CheckBoxField
+                    | ItemKind::RadioButtonField
+                    | ItemKind::PictureField
+                    | ItemKind::SpreadSheetDocumentField
+                    | ItemKind::LabelDecoration
+                    | ItemKind::PictureDecoration
+                    | ItemKind::SearchStringAddition
+                    | ItemKind::SearchControlAddition
+                    | ItemKind::ViewStatusAddition
+            ) || matches!(&item.kind, ItemKind::Stub(t) if t == "HTMLDocumentField"))
+        {
+            o.autofill_menu.set(true);
+        }
+    }
     if let Some(tip) = part(ItemKind::ExtendedTooltip) {
         props.push(("РасширеннаяПодсказка".to_string(), tip));
     }
@@ -548,7 +584,7 @@ fn make(
         props: RefCell::new(props),
         children: Rc::new(ItemsObject {
             t: type_idx("ЭлементыФормы"),
-            items: RefCell::new(direct),
+            items: RefCell::new(direct[..item.children.len()].to_vec()),
             reordered: std::cell::Cell::new(false),
             me: std::rc::Weak::new(),
             form: RefCell::new(None),
@@ -565,8 +601,9 @@ fn make(
         picture_ref: extra.picture.clone(),
         parent: RefCell::new(std::rc::Weak::new()),
         root: RefCell::new(std::rc::Weak::new()),
+        autofill_menu: std::cell::Cell::new(false),
     });
-    for c in it.children.items.borrow().iter() {
+    for c in &direct {
         *c.parent.borrow_mut() = Rc::downgrade(&it);
     }
     all.insert(start, it.clone());
@@ -749,6 +786,7 @@ impl ItemsObject {
             picture_ref: None,
             parent: RefCell::new(std::rc::Weak::new()),
             root: RefCell::new(std::rc::Weak::new()),
+            autofill_menu: std::cell::Cell::new(false),
         });
         *it.root.borrow_mut() = self.me.clone();
         if let Some(g) = group.as_deref().and_then(|g| self.by_name(g)) {
@@ -1159,6 +1197,16 @@ impl HostObject for ItemObject {
         let (t, k, name) = self.member(m);
         let name = name.unwrap_or("");
         if name == "ПодчиненныеЭлементы" {
+            if self.autofill_menu.get() {
+                return Err(HostError::not_implemented(
+                    "ГруппаФормы",
+                    &format!(
+                        "ПодчиненныеЭлементы контекстного меню {} с автозаполнением",
+                        self.name
+                    ),
+                )
+                .into());
+            }
             return Ok(Value::Object(self.children.clone()));
         }
         if name == "Родитель" {

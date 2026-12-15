@@ -34,7 +34,11 @@ impl Runtime {
             "the registry was built for another catalog"
         );
         crate::lang::register_language(&mut registry);
-        let types = TypeRegistry::new(catalog, std::mem::take(&mut registry.app_types));
+        let types = TypeRegistry::new(
+            catalog,
+            std::mem::take(&mut registry.app_types),
+            std::mem::take(&mut registry.app_aliases),
+        );
         let module_type = catalog.find_type("ОбщийМодуль");
         debug_assert!(module_type.is_some(), "the catalog has no type ОбщийМодуль");
         let module_type = module_type.map_or(TypeId::UNDEFINED, TypeId::of_catalog);

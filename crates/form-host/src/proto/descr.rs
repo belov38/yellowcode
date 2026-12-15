@@ -21,7 +21,7 @@ pub(crate) const DYNAMIC_LIST: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
 pub(crate) const VALUE_LIST: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 pub(crate) const STANDARD_PERIOD: &str = "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88";
 pub(crate) const PICTURE: &str = "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1";
-const UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+pub(crate) const UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
 const CATALOG_M12: &str = UUID;
 const VALUE_STORAGE: &str = "e199ca70-93cf-46ce-a54b-6edc88c3a296";
 const DATA_VERSION_ID: &str = "0:d76ce62e-8a83-411b-a657-26aefb7346c8";
@@ -38,6 +38,7 @@ pub(crate) const DCS_FIELD: &str = "913e8016-6e90-47a0-b2a0-4513f4edad61";
 pub(crate) const DCS_GROUP_ITEM_FIELD: &str = "6bdb31c2-941c-447a-aafc-24048fc0660e";
 pub(crate) const DCS_COND_APPEARANCE_ITEM: &str = "27abef2f-b82f-4076-8402-0f977fffd0ab";
 pub(crate) const ARRAY: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
+pub(crate) const TYPE_DESCRIPTION: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
 const SECTION_LINE: &str = "-2";
 
 #[derive(Default)]
@@ -51,7 +52,7 @@ pub(crate) struct FieldType {
 }
 
 impl FieldType {
-    fn of(ids: &[&str]) -> FieldType {
+    pub(crate) fn of(ids: &[&str]) -> FieldType {
         FieldType {
             ids: ids.iter().map(|s| s.to_string()).collect(),
             ..FieldType::default()
@@ -287,6 +288,15 @@ fn any_ref_ids(cfg: &Configuration) -> Vec<String> {
         .collect()
 }
 
+fn exchange_plan_ref_ids(cfg: &Configuration) -> Vec<String> {
+    cfg.index
+        .types
+        .iter()
+        .filter(|(_, n)| n.starts_with("ExchangePlanRef."))
+        .map(|(id, _)| id.to_string())
+        .collect()
+}
+
 pub(crate) fn added_type(
     cfg: &Configuration,
     ex: &bsl_vm::Execution,
@@ -371,6 +381,7 @@ fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType,
             "v8:ValueStorage" => VALUE_STORAGE.to_string(),
             "v8:ValueListType" => VALUE_LIST.to_string(),
             "v8:StandardPeriod" => STANDARD_PERIOD.to_string(),
+            "v8:TypeDescription" => TYPE_DESCRIPTION.to_string(),
             "v8ui:Picture" => PICTURE.to_string(),
             "dcsset:SettingsComposer" => settings_composer_type_id()
                 .ok_or_else(|| DescrError::Unobserved("the type of a settings composer".into()))?,
@@ -383,6 +394,18 @@ fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType,
                 out.ids.extend(any_ref_ids(cfg));
                 if t.types.len() == 1 {
                     out.type_set = Some("cfg:AnyRef".to_string());
+                }
+                continue;
+            }
+            "cfg:AnyRef" => {
+                out.ids.extend(any_ref_ids(cfg));
+                out.type_set = Some("cfg:AnyRef".to_string());
+                continue;
+            }
+            "cfg:ExchangePlanRef" => {
+                out.ids.extend(exchange_plan_ref_ids(cfg));
+                if t.types.len() == 1 {
+                    out.type_set = Some("cfg:ExchangePlanRef".to_string());
                 }
                 continue;
             }
@@ -496,6 +519,7 @@ fn object_structure(
     let own_ref = || {
         let word = match o.kind {
             MdKind::Catalog => "CatalogRef",
+            MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
             _ => "DocumentRef",
         };
         type_id(cfg, &format!("{word}.{}", o.name))
@@ -583,6 +607,64 @@ fn object_structure(
                 name_ru: None,
                 read_only: true,
                 ty: FieldKind::Value(FieldType::of(&[CATALOG_M12])),
+            });
+        }
+        MdKind::ChartOfCharacteristicTypes => {
+            fields.push(std_field("-2", "Ref", "Ссылка", true, own_ref()?));
+            let code = num_prop(o, "CodeLength").unwrap_or(0);
+            if code > 0 {
+                let ty = match text_prop(o, "CodeType") {
+                    Some("Number") => FieldType::number(code, 0, true),
+                    _ => FieldType::string(code),
+                };
+                fields.push(std_field("-8", "Code", "Код", false, ty));
+            }
+            let descr = num_prop(o, "DescriptionLength").unwrap_or(0);
+            if descr > 0 {
+                fields.push(std_field(
+                    "-9",
+                    "Description",
+                    "Наименование",
+                    false,
+                    FieldType::string(descr),
+                ));
+            }
+            fields.push(std_field(
+                "-11",
+                "ValueType",
+                "ТипЗначения",
+                false,
+                FieldType::of(&[TYPE_DESCRIPTION]),
+            ));
+            fields.push(std_field(
+                "-4",
+                "DeletionMark",
+                "ПометкаУдаления",
+                false,
+                FieldType::of(&[BOOLEAN]),
+            ));
+            fields.push(std_field(
+                "-5",
+                "Predefined",
+                "Предопределенный",
+                true,
+                FieldType::of(&[BOOLEAN]),
+            ));
+            fields.push(std_field(
+                "-14",
+                "PredefinedDataName",
+                "ИмяПредопределенныхДанных",
+                false,
+                FieldType::string(256),
+            ));
+            fields.extend(own_fields(cfg, o, path, 9, d)?);
+            fields.push(data_version());
+            fields.push(Field {
+                id: "-13".into(),
+                name: None,
+                name_ru: None,
+                read_only: true,
+                ty: FieldKind::Value(FieldType::of(&[UUID])),
             });
         }
         MdKind::Document => {
@@ -906,6 +988,7 @@ fn object_of<'a>(cfg: &'a Configuration, qname: &str) -> Option<&'a MdObject> {
     let (head, name) = rest.split_once('.')?;
     let kind = match head {
         "CatalogObject" => MdKind::Catalog,
+        "ChartOfCharacteristicTypesObject" => MdKind::ChartOfCharacteristicTypes,
         "DocumentObject" => MdKind::Document,
         "DataProcessorObject" => MdKind::DataProcessor,
         "ReportObject" => MdKind::Report,
@@ -979,10 +1062,25 @@ fn record_structure(
 }
 
 pub fn describe(cfg: &Configuration, form_id: &str, editable: bool) -> Result<String, DescrError> {
+    describe_with_rights(
+        cfg,
+        form_id,
+        editable,
+        &super::rights::FormRights::default(),
+    )
+}
+
+pub(crate) fn describe_with_rights(
+    cfg: &Configuration,
+    form_id: &str,
+    editable: bool,
+    rights: &super::rights::FormRights,
+) -> Result<String, DescrError> {
     Ok(render(
         &descr_of(cfg, form_id)?,
         editable,
         super::pform::collections_first(form_id),
+        rights,
     ))
 }
 
@@ -999,7 +1097,7 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
     let mut d = Descr::default();
     let mut root = Vec::new();
     if let Some(g) = super::generated::of_urn(cfg, form_id) {
-        match super::generated::form_xml(&g) {
+        match super::generated::form_xml(cfg, &g) {
             Ok(_) => return described(cfg, g.pseudo, d),
             Err(why) if kind != "0" => return Err(DescrError::Unobserved(why)),
             Err(_) => {}
@@ -1340,7 +1438,7 @@ pub(crate) fn generated_form_text(cfg: &Configuration, name: &str) -> Option<Str
         .iter()
         .find(|o| o.kind == kind && o.name == object)?;
     let g = super::generated::of_role(o, role)?;
-    super::generated::form_xml(&g).ok()
+    super::generated::form_xml(cfg, &g).ok()
 }
 
 struct CachedEntry<V> {
@@ -1477,7 +1575,7 @@ pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<s
         return Some(text);
     }
     if let Some(g) = super::generated::of_pseudo(cfg, id) {
-        return super::generated::form_xml(&g).ok().map(Arc::from);
+        return super::generated::form_xml(cfg, &g).ok().map(Arc::from);
     }
     if let Some(text) = mdconf_form_xml_cached(cfg, id) {
         return Some(text);
@@ -1529,7 +1627,12 @@ fn collection(out: &mut String, c: &Collection) {
     leaf(out, "uo:collection", &a, "");
 }
 
-fn render(d: &Descr, editable: bool, collections_first: bool) -> String {
+fn render(
+    d: &Descr,
+    editable: bool,
+    collections_first: bool,
+    rights: &super::rights::FormRights,
+) -> String {
     let mut out = String::new();
     response_open(&mut out);
     out.push_str(&format!("<descr xmlns:uo=\"{NS_UO}\">"));
@@ -1550,34 +1653,43 @@ fn render(d: &Descr, editable: bool, collections_first: bool) -> String {
                 false,
             );
         }
-        open(&mut out, "uo:structure", &[("name", &s.name)], false);
-        for f in &s.fields {
-            let mut attrs: Vec<(&str, &str)> = vec![("id", &f.id)];
-            if let Some(n) = &f.name {
-                attrs.push(("name", n));
+        if s.fields.is_empty() {
+            open(&mut out, "uo:structure", &[("name", &s.name)], true);
+        } else {
+            open(&mut out, "uo:structure", &[("name", &s.name)], false);
+            for f in &s.fields {
+                let mut attrs: Vec<(&str, &str)> = vec![("id", &f.id)];
+                if let Some(n) = &f.name {
+                    attrs.push(("name", n));
+                }
+                if let Some(n) = &f.name_ru {
+                    attrs.push(("nameRu", n));
+                }
+                if f.read_only {
+                    attrs.push(("mode", "r"));
+                }
+                match rights.field_imode_of(&s.name, f.name.as_deref(), f.name_ru.as_deref()) {
+                    Some(super::rights::FieldIMode::None) => attrs.push(("imode", "none")),
+                    Some(super::rights::FieldIMode::ReadOnly) => attrs.push(("imode", "r")),
+                    None if f.read_only || (!editable && s.name != "root") => {
+                        attrs.push(("imode", "r"));
+                    }
+                    None => {}
+                }
+                open(&mut out, "uo:field", &attrs, false);
+                match &f.ty {
+                    FieldKind::Object(name) => leaf(
+                        &mut out,
+                        "uo:type",
+                        &[("object", "true"), ("name", name)],
+                        "",
+                    ),
+                    FieldKind::Value(t) => type_element(&mut out, t),
+                }
+                end(&mut out, "uo:field");
             }
-            if let Some(n) = &f.name_ru {
-                attrs.push(("nameRu", n));
-            }
-            if f.read_only {
-                attrs.push(("mode", "r"));
-            }
-            if f.read_only || (!editable && s.name != "root") {
-                attrs.push(("imode", "r"));
-            }
-            open(&mut out, "uo:field", &attrs, false);
-            match &f.ty {
-                FieldKind::Object(name) => leaf(
-                    &mut out,
-                    "uo:type",
-                    &[("object", "true"), ("name", name)],
-                    "",
-                ),
-                FieldKind::Value(t) => type_element(&mut out, t),
-            }
-            end(&mut out, "uo:field");
+            end(&mut out, "uo:structure");
         }
-        end(&mut out, "uo:structure");
         if let Some(c) = pair {
             collection(&mut out, c);
             end(&mut out, "uo:structureAndCollection");

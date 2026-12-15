@@ -319,6 +319,29 @@ fn cell_xml(c: &Cell, raw: &str, col: &FormField, types: &[MdType]) -> String {
     }
 }
 
+fn platform_empty(col: &FormField) -> Option<(&'static str, &'static str)> {
+    match col.ty.ids.as_slice() {
+        [t] if t.eq_ignore_ascii_case(ACCUMULATION_RECORD_TYPE) => {
+            Some(("Receipt", "<uo:v>Receipt</uo:v>"))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn platform_presentation(col: &FormField, text: &str) -> Option<String> {
+    match (col.ty.ids.as_slice(), text) {
+        ([t], "Receipt") if t.eq_ignore_ascii_case(ACCUMULATION_RECORD_TYPE) => {
+            Some("Приход".into())
+        }
+        ([t], "Expense") if t.eq_ignore_ascii_case(ACCUMULATION_RECORD_TYPE) => {
+            Some("Расход".into())
+        }
+        _ => None,
+    }
+}
+
+const ACCUMULATION_RECORD_TYPE: &str = "5a49abd5-936d-4f46-8499-9cb204efe378";
+
 fn not_received(path: &str, id: i64) -> String {
     format!("the row {id} of {path} is not received from the server")
 }
@@ -635,7 +658,7 @@ impl FormRun {
         Ok(())
     }
 
-    fn collection_named(&self, name: &str) -> Option<Coll> {
+    pub fn collection_named(&self, name: &str) -> Option<Coll> {
         let attrs = self.attributes();
         let main = attrs.iter().position(|a| a.main);
         let own = attrs
@@ -654,14 +677,34 @@ impl FormRun {
         self.table_collection(main, tail)
     }
 
+    pub fn coll_is_record_set(&self, c: Coll) -> bool {
+        match (c.0, self.d.data.as_ref()) {
+            (CollKey::Table((_, Some(ti))), Some(d)) => {
+                d.records.iter().any(|r| r.sets.contains(&ti))
+            }
+            _ => false,
+        }
+    }
+
     pub fn table_collection(&self, attr: usize, name: &str) -> Option<Coll> {
-        let ti = self
-            .d
-            .data
-            .as_ref()?
+        let data = self.d.data.as_ref()?;
+        if let Some((head, set)) = name.split_once('.') {
+            let ti = data
+                .records
+                .iter()
+                .filter(|r| crate::write::named(&r.field, head))
+                .flat_map(|r| r.sets.iter())
+                .copied()
+                .find(|ti| crate::write::named(&data.tables[*ti].field, set))?;
+            return self.collection(attr, Some(ti));
+        }
+        let ti = data
             .tables
             .iter()
-            .position(|t| crate::write::named(&t.field, name))?;
+            .enumerate()
+            .filter(|(i, _)| !data.records.iter().any(|r| r.sets.contains(i)))
+            .find(|(_, t)| crate::write::named(&t.field, name))
+            .map(|(i, _)| i)?;
         self.collection(attr, Some(ti))
     }
 
@@ -895,6 +938,47 @@ impl FormRun {
         Ok(())
     }
 
+    pub fn coll_add_by_user(&mut self, c: Coll, table: i64) -> Result<i64, String> {
+        let id = self.coll_insert(c, None, None)?;
+        let Some(field) = self
+            .opened
+            .active_fields
+            .iter()
+            .find(|(t, _)| t.parse::<i64>().ok() == Some(table))
+            .map(|(_, f)| f.clone())
+        else {
+            return Ok(id);
+        };
+        let CollKey::Table(place) = c.0 else {
+            return Err(format!(
+                "{}: a field of activity of a tree",
+                self.coll_path(c)
+            ));
+        };
+        let columns = self.coll_columns(c);
+        let path = self.coll_path(c);
+        let k = columns
+            .iter()
+            .position(|col| col.id == field)
+            .ok_or_else(|| format!("{path}: the field of activity {field} is not a column"))?;
+        let rows = self.st.rows_mut(place).ok_or_else(|| not_known(&path))?;
+        let (cell, raw) = match rows.rows.first() {
+            Some(first) if rows.rows.len() > 1 => (first.cells[k].clone(), first.raw[k].clone()),
+            _ => (
+                Cell::Value(Value::Bool(true)),
+                "<uo:v>true</uo:v>".to_string(),
+            ),
+        };
+        let row = rows
+            .rows
+            .iter_mut()
+            .find(|r| r.id == id.to_string())
+            .ok_or_else(|| format!("no row {id}"))?;
+        row.cells[k] = cell;
+        row.raw[k] = raw;
+        Ok(id)
+    }
+
     pub fn coll_insert(
         &mut self,
         c: Coll,
@@ -919,11 +1003,18 @@ impl FormRun {
                 }
                 rows.last_id += 1;
                 let id = rows.last_id;
-                let raw = cells
+                let mut cells = cells;
+                let mut raw: Vec<String> = cells
                     .iter()
                     .zip(&columns)
                     .map(|(c, col)| cell_xml(c, "<uo:v/>", col, &self.types))
                     .collect();
+                for (k, col) in columns.iter().enumerate() {
+                    if let Some((text, x)) = platform_empty(col) {
+                        cells[k] = Cell::Raw(text.to_string());
+                        raw[k] = x.to_string();
+                    }
+                }
                 rows.rows.insert(
                     at,
                     Row {

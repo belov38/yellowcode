@@ -999,6 +999,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
     out.push_str("</response>");
     let opened = Opened {
         settings_key: None,
+        rights: Default::default(),
         opening_ce: Some(7),
         fid,
         form_id: form_id.into(),

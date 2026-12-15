@@ -1649,6 +1649,47 @@ impl<'a> Side<'a> {
         Ok(())
     }
 
+    fn open_platform_target(
+        &mut self,
+        k: usize,
+        t: yellowcode_core::remote::live::PlatformTarget,
+    ) -> Result<(), String> {
+        if !t.raw.is_empty()
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_next_form_params(t.raw);
+        }
+        let find = t.target == "sysForm:UniversalListFindExtForm";
+        let output = t.target == "sysForm:UniversalListOutput";
+        let source_table = t.source_table;
+        let mut w = self.open_target(onec_client::FormTarget::Form(t.target), &t.params)?;
+        if t.modal {
+            w.modal = true;
+        }
+        if find
+            && let Some(new) = w.live
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.fill_find_form(k, new, source_table)?;
+        }
+        if output
+            && let Some(new) = w.live
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.fill_output_form(k, new, source_table)?;
+        }
+        if let Some(new) = w.live
+            && let Some(forms) = self.forms.as_mut()
+        {
+            forms.set_owner(new, FormOwner::Form(k));
+        }
+        self.opened.insert(0, w);
+        if let Some(e) = self.pending_error.take() {
+            self.opened.insert(0, e);
+        }
+        Ok(())
+    }
+
     fn copy_record_form(
         &mut self,
         k: usize,
@@ -2226,37 +2267,7 @@ impl<'a> Side<'a> {
         if command.is_none()
             && let Some(t) = forms.platform_form_target(k, item)?
         {
-            if !t.raw.is_empty() {
-                forms.set_next_form_params(t.raw);
-            }
-            let find = t.target == "sysForm:UniversalListFindExtForm";
-            let output = t.target == "sysForm:UniversalListOutput";
-            let mut w = self.open_target(onec_client::FormTarget::Form(t.target), &t.params)?;
-            if t.modal {
-                w.modal = true;
-            }
-            if find
-                && let Some(new) = w.live
-                && let Some(forms) = self.forms.as_mut()
-            {
-                forms.fill_find_form(k, new)?;
-            }
-            if output
-                && let Some(new) = w.live
-                && let Some(forms) = self.forms.as_mut()
-            {
-                forms.fill_output_form(k, new)?;
-            }
-            if let Some(new) = w.live
-                && let Some(forms) = self.forms.as_mut()
-            {
-                forms.set_owner(new, FormOwner::Form(k));
-            }
-            self.opened.insert(0, w);
-            if let Some(e) = self.pending_error.take() {
-                self.opened.insert(0, e);
-            }
-            return Ok(());
+            return self.open_platform_target(k, t);
         }
         if command.is_none()
             && let Some((id, params)) = forms.create_by_type_target(k, item)?
@@ -2409,6 +2420,12 @@ impl<'a> Side<'a> {
             .and_then(|r| r.split_once(".StandardCommand."))
         {
             return match c {
+                "Find" | "OutputList" => {
+                    let Some(t) = forms.table_platform_target(k, field, c) else {
+                        return Err(format!("the table {field} of {item} is not on the form"));
+                    };
+                    self.open_platform_target(k, t)
+                }
                 "MoveUp" => forms.row(k, field, RowAction::MoveUp),
                 "MoveDown" => forms.row(k, field, RowAction::MoveDown),
                 "LevelUp" | "Tree" | "List" | "HierarchicalList" => {
@@ -2416,6 +2433,9 @@ impl<'a> Side<'a> {
                 }
                 _ => forms.planner_command(k, field, c),
             };
+        }
+        if let Some(c) = command.strip_prefix("Form.StandardCommand.") {
+            forms.before_standard_command(k, c)?;
         }
         match command.strip_prefix("Form.StandardCommand.") {
             Some("ChangeHistory") => {
@@ -2591,6 +2611,10 @@ impl<'a> Side<'a> {
                         "the command {command} on {name} is not implemented in the replica"
                     ))
                 }
+            }
+            Some("Help") => {
+                forms.open_help(k)?;
+                self.adopt_windows()
             }
             _ => Err(format!(
                 "the command {command} is not implemented in the replica"

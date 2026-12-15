@@ -177,12 +177,29 @@ const CLIENT_MODULE_CTX: &str = "\u{feff}&НаКлиенте\r\n\
 \r\n\
 &НаКлиенте\r\n\
 Процедура ОтключитьОтбор(Команда)\r\n\
-\tНеРеализовано(\"Отключить отбор\");\r\n\
+\tОтбор = Новый Структура(\"Данные\", Параметры.Данные);\r\n\
+\tВерсии.Очистить();\r\n\
+\tВыбратьВерсии();\r\n\
+\tОбновитьДоступностьОтключенияОтбора();\r\n\
 КонецПроцедуры\r\n\
 \r\n\
 &НаКлиенте\r\n\
 Процедура УстановитьОтбор(Команда)\r\n\
-\tНеРеализовано(\"Установить отбор\");\r\n\
+\tДиалогФильтра = Новый ДиалогОтбораВерсийИсторииДанных(Параметры.Данные);\r\n\
+\tДиалогФильтра.Отбор = Отбор;\r\n\
+\tОповещение = Новый ОписаниеОповещения(\"УстановитьОтборОповещение\", ЭтаФорма);\r\n\
+\tДиалогФильтра.Показать(Оповещение);\r\n\
+КонецПроцедуры\r\n\
+\r\n\
+&НаКлиенте\r\n\
+Процедура УстановитьОтборОповещение(РезультатОтбора, ДополнительныеПараметры) Экспорт\r\n\
+\tЕсли РезультатОтбора <> Неопределено Тогда\r\n\
+\t\tВерсии.Очистить();\r\n\
+\t\tОтбор = РезультатОтбора;\r\n\
+\t\tОтбор.Вставить(\"Данные\", Параметры.Данные);\r\n\
+\t\tВыбратьВерсии();\r\n\
+\t\tОбновитьДоступностьОтключенияОтбора();\r\n\
+\tКонецЕсли;\r\n\
 КонецПроцедуры\r\n\
 \r\n\
 &НаКлиенте\r\n\
@@ -280,10 +297,10 @@ pub(crate) struct Version {
 }
 
 fn kind_picture(kind: u8) -> &'static str {
-    if kind == 0 {
-        "CreateListItem"
-    } else {
-        "Change"
+    match kind {
+        0 => "CreateListItem",
+        1 => "Change",
+        _ => "Delete",
     }
 }
 
@@ -314,27 +331,19 @@ fn data_xml(body: &[u8]) -> Result<(String, String), QueryError> {
 
 const COLUMNS: &str = "НомерВерсии,Дата,ИмяПользователя,Комментарий,ВидИзмененияДанных,Узел";
 
-fn versions(ex: &mut Execution, data: &Value) -> Result<Vec<Version>, QueryError> {
+fn versions_with_filter(ex: &mut Execution, filter: &Value) -> Result<Vec<Version>, QueryError> {
     let failed = |e: bsl_vm::Exception| {
         QueryError::Unobserved(format!(
             "the versions of the history: {}",
             crate::proto::exc_text(&e)
         ))
     };
-    let filter = ex.construct_by_name("Структура", &mut []).map_err(failed)?;
-    ex.call_method(
-        &filter,
-        "Вставить",
-        &mut [Arg::Val(Value::from("Данные")), Arg::Val(data.clone())],
-        false,
-    )
-    .map_err(failed)?;
     let manager = ex.global_property("ИсторияДанных").map_err(failed)?;
     let table = ex
         .call_method(
             &manager,
             "ВыбратьВерсии",
-            &mut [Arg::Val(filter), Arg::Val(Value::from(COLUMNS))],
+            &mut [Arg::Val(filter.clone()), Arg::Val(Value::from(COLUMNS))],
             true,
         )
         .map_err(failed)?;
@@ -371,6 +380,7 @@ fn versions(ex: &mut Execution, data: &Value) -> Result<Vec<Version>, QueryError
         let kind = match kind_text.as_str() {
             "Добавление" => 0,
             "Изменение" => 1,
+            "Удаление" => 2,
             other => {
                 return Err(QueryError::Unobserved(format!(
                     "the history of a version of the kind {other}"
@@ -401,6 +411,24 @@ fn versions(ex: &mut Execution, data: &Value) -> Result<Vec<Version>, QueryError
     }
     out.sort_by_key(|v| std::cmp::Reverse(v.number));
     Ok(out)
+}
+
+fn versions(ex: &mut Execution, data: &Value) -> Result<Vec<Version>, QueryError> {
+    let failed = |e: bsl_vm::Exception| {
+        QueryError::Unobserved(format!(
+            "the versions of the history: {}",
+            crate::proto::exc_text(&e)
+        ))
+    };
+    let filter = ex.construct_by_name("Структура", &mut []).map_err(failed)?;
+    ex.call_method(
+        &filter,
+        "Вставить",
+        &mut [Arg::Val(Value::from("Данные")), Arg::Val(data.clone())],
+        false,
+    )
+    .map_err(failed)?;
+    versions_with_filter(ex, &filter)
 }
 
 fn presentation(
@@ -541,9 +569,51 @@ fn child<'a, 'i>(n: roxmltree::Node<'a, 'i>, name: &str) -> Option<roxmltree::No
         .find(|c| c.is_element() && c.tag_name().name() == name)
 }
 
+fn row_buttons_changes(enabled: bool) -> (String, String) {
+    let v = if enabled { "true" } else { "false" };
+    let mut elchs = String::from("<elchs>");
+    for id in [38, 44, 40, 42, 46] {
+        elchs.push_str(&format!(
+            "<lf:elemcs type=\"3\" id=\"{id}\"><lf:button enabled=\"{v}\"/></lf:elemcs>"
+        ));
+    }
+    elchs.push_str("</elchs>");
+    let mut hippo = String::from("<hippo><key/><pre>");
+    for name in [
+        "ФормаОткрытьВерсию",
+        "ФормаСравнитьСПредыдущей",
+        "ФормаСравнитьСТекущей",
+        "ФормаСравнитьВерсии",
+        "ФормаПерейтиНаВерсию",
+    ] {
+        hippo.push_str(&format!(
+            "<hlfl:item name=\"{name}\"><hlfl:elem xsi:type=\"hlfl:Command\"><hlfl:e enabled=\"{v}\"/></hlfl:elem></hlfl:item>"
+        ));
+    }
+    hippo.push_str("</pre></hippo>");
+    (elchs, hippo)
+}
+
+fn disable_filter_changes(enabled: bool) -> (String, String) {
+    let v = if enabled { "true" } else { "false" };
+    let elchs = format!(
+        "<elchs><lf:elemcs type=\"3\" id=\"48\"><lf:button enabled=\"{v}\"/></lf:elemcs></elchs>"
+    );
+    let hippo = format!(
+        "<hippo><key/><pre><hlfl:item name=\"ФормаОтключитьОтбор\"><hlfl:elem xsi:type=\"hlfl:Command\">\
+<hlfl:e enabled=\"{v}\"/></hlfl:elem></hlfl:item></pre></hippo>"
+    );
+    (elchs, hippo)
+}
+
+const FLAG_HAS_FILTER: u64 = 1;
+const FLAG_DISABLE_BTN: u64 = 2;
+const FLAG_ROWS_ENABLED: u64 = 4;
+
 pub(crate) fn call(
     app: &Application,
     ex: &mut Execution,
+    opened: &Opened,
     text: &str,
     method: &str,
 ) -> Result<String, QueryError> {
@@ -577,6 +647,8 @@ pub(crate) fn call(
             .to_string()
     };
     let mut pchs = "<pchs/>".to_string();
+    let mut elchs = String::new();
+    let mut hippo = String::new();
     let ret = match method {
         "ПолучитьНомерТекущейВерсии" => {
             let current = versions(ex, &value)?
@@ -640,10 +712,57 @@ pub(crate) fn call(
                     "ВыбратьВерсии without the rows cleared by the client".into(),
                 ));
             }
-            let list = versions(ex, &value)?;
-            let mut p = String::new();
-            write_versions_added(&mut p, &raw(*filter), &list, (sin, seq, last));
-            pchs = p;
+            let extra_keys = filter
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "Property")
+                .filter(|p| {
+                    let n = p.attribute("name").unwrap_or("");
+                    !n.eq_ignore_ascii_case("Данные") && !n.eq_ignore_ascii_case("Data")
+                })
+                .count();
+            let filter_val = super::query::typed_value(cfg, ex, *filter)?;
+            let list = versions_with_filter(ex, &filter_val)?;
+            let mut flags = opened.writes.get();
+            if extra_keys > 0 {
+                flags |= FLAG_HAS_FILTER;
+            } else {
+                flags &= !FLAG_HAS_FILTER;
+            }
+            let now_rows = !list.is_empty();
+            let prev_rows = (flags & FLAG_ROWS_ENABLED) != 0;
+            if prev_rows != now_rows {
+                if now_rows {
+                    flags |= FLAG_ROWS_ENABLED;
+                } else {
+                    flags &= !FLAG_ROWS_ENABLED;
+                }
+                let (e, h) = row_buttons_changes(now_rows);
+                elchs = e;
+                hippo = h;
+            }
+            opened.writes.set(flags);
+            if !list.is_empty() {
+                let mut p = String::new();
+                write_versions_added(&mut p, &raw(*filter), &list, (sin, seq, last));
+                pchs = p;
+            }
+            String::new()
+        }
+        "ОбновитьДоступностьОтключенияОтбора" => {
+            let mut flags = opened.writes.get();
+            let want = (flags & FLAG_HAS_FILTER) != 0;
+            let have = (flags & FLAG_DISABLE_BTN) != 0;
+            if want != have {
+                if want {
+                    flags |= FLAG_DISABLE_BTN;
+                } else {
+                    flags &= !FLAG_DISABLE_BTN;
+                }
+                opened.writes.set(flags);
+                let (e, h) = disable_filter_changes(want);
+                elchs = e;
+                hippo = h;
+            }
             String::new()
         }
         other => {
@@ -672,10 +791,12 @@ pub(crate) fn call(
         }
         out.push_str("</prm>");
     }
+    out.push_str(&elchs);
     out.push_str(&pchs);
     if let Some(dd) = child(root, "dd") {
         out.push_str(&raw(dd));
     }
+    out.push_str(&hippo);
     out.push_str("</request>");
     Ok(out)
 }
@@ -856,8 +977,10 @@ name=\"ЗаписатьКомментарий\" params=\"3\"/></srvWOCMtd></meth
     out.push_str("</hlfl:e></hlfl:elem></hlfl:item></post></hippo>");
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
     out.push_str("</response>");
+    let has_rows = !versions.is_empty();
     let opened = Opened {
         settings_key: None,
+        rights: Default::default(),
         opening_ce: None,
         fid,
         form_id: HISTORY_FORM_ID.into(),
@@ -865,7 +988,7 @@ name=\"ЗаписатьКомментарий\" params=\"3\"/></srvWOCMtd></meth
         descr: history_descr(),
         lists: Vec::new(),
         counters: super::call::Counters::default(),
-        writes: std::cell::Cell::new(0),
+        writes: std::cell::Cell::new(if has_rows { FLAG_ROWS_ENABLED } else { 0 }),
         spec_items: spec.desc.items,
         created_base: None,
         events: Vec::new(),

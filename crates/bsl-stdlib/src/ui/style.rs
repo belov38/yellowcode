@@ -88,6 +88,14 @@ pub(super) fn item_uuid(ex: &Execution, k: u32) -> Option<String> {
     Some(items(ex)?.item(k)?.uuid.clone())
 }
 
+pub(super) fn item_name(ex: &Execution, k: u32) -> Option<String> {
+    Some(items(ex)?.item(k)?.name.clone())
+}
+
+pub(super) fn item_by_name(ex: &Execution, kind: StyleItemKind, name: &str) -> Option<u32> {
+    items(ex)?.find(kind, name)
+}
+
 pub(super) fn item_by_uuid(ex: &Execution, uuid: &str) -> Option<u32> {
     items(ex)?.find_uuid(uuid)
 }

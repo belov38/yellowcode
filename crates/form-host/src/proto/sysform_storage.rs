@@ -601,6 +601,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
     };
     let opened = Opened {
         settings_key: None,
+        rights: Default::default(),
         opening_ce: Some(3),
         fid,
         form_id,

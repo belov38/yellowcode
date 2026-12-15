@@ -446,7 +446,12 @@ impl HostObject for ObjMgr {
             "Создать" if matches!(self.kind(), ObjKind::DataProcessor | ObjKind::Report) => {
                 crate::objects::create_processor(ex, &self.app, self.obj)
             }
-            "СоздатьЭлемент" if self.kind() == ObjKind::Catalog => {
+            "СоздатьЭлемент"
+                if matches!(
+                    self.kind(),
+                    ObjKind::Catalog | ObjKind::ChartOfCharacteristicTypes
+                ) =>
+            {
                 crate::write::admit_insert(ex, &self.app, self.obj, "СоздатьЭлемент")?;
                 crate::objects::create_item(ex, &self.app, self.obj)
             }

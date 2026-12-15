@@ -172,7 +172,7 @@ fn kind_of(it: &FormItem) -> Option<(&'static str, &'static str)> {
     })
 }
 
-fn listed(it: &FormItem, items: &[FormItem]) -> bool {
+fn listed(it: &FormItem, items: &[FormItem], platform: bool) -> bool {
     if it.tag == "extTooltipRef" {
         return false;
     }
@@ -188,7 +188,7 @@ fn listed(it: &FormItem, items: &[FormItem]) -> bool {
     }
     let parent = it.parent.and_then(|p| items.iter().find(|x| x.id == p));
     if matches!(it.tag.as_str(), "contextMenu" | "autoCommandBar")
-        && parent.is_some_and(|p| p.tag == "table" && p.created)
+        && parent.is_some_and(|p| p.tag == "table" && (p.created || platform))
         && !items.iter().any(|c| c.parent == Some(it.id))
     {
         return false;
@@ -302,18 +302,33 @@ fn free_search_control_table<'a>(p: &FormItem, items: &'a [FormItem]) -> Option<
     items.iter().find(|x| x.id == table && x.tag == "table")
 }
 
-fn dynamic_list(cx: &Cx<'_>, table: Option<&Item>) -> bool {
-    let (Some(d), Some(path)) = (cx.desc, table.and_then(|t| t.props.data_path.as_deref())) else {
+fn dynamic_list(cx: &Cx<'_>, table_item: Option<&FormItem>, table: Option<&Item>) -> bool {
+    if let (Some(d), Some(path)) = (cx.desc, table.and_then(|t| t.props.data_path.as_deref())) {
+        return d
+            .attributes
+            .iter()
+            .any(|a| a.name == path && a.ty.types.iter().any(|t| t == "cfg:DynamicList"));
+    }
+    let Some(path) = table_item.and_then(|t| t.data_path.as_deref()) else {
         return false;
     };
-    d.attributes
-        .iter()
-        .any(|a| a.name == path && a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
+    cx.view.attributes.iter().any(|a| {
+        [
+            a.attribute.field.name.as_deref(),
+            a.attribute.field.name_ru.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| crate::names::same(n, path))
+            && matches!(&a.value, AttrValue::Other(raw) if raw.contains("dl:SettingsComposer"))
+    })
 }
 
 fn search_control_title(cx: &Cx<'_>, it: &FormItem) -> String {
     match table_of(cx, it) {
-        Some((_, table)) if dynamic_list(cx, table) => "Управление поиском".to_string(),
+        Some((table_item, table)) if dynamic_list(cx, Some(table_item), table) => {
+            "Управление поиском".to_string()
+        }
         _ => String::new(),
     }
 }
@@ -478,7 +493,7 @@ fn list_command_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
         return None;
     }
     let (table_item, table) = table_of(cx, it)?;
-    if !dynamic_list(cx, table) {
+    if !dynamic_list(cx, Some(table_item), table) {
         return None;
     }
     let uuid = it.command.as_deref()?.split_once(':')?.1;
@@ -1496,19 +1511,25 @@ fn type_description_text(p: &Presenter<'_>, view: &FormView, path: &str) -> Opti
 }
 
 fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
-    const MARK: &str = ".SETTINGSCOMPOSER.USERSETTINGS[";
+    const COMPOSER_MARK: &str = ".SETTINGSCOMPOSER.USERSETTINGS[";
+    const DIRECT_MARK: &str = ".USERSETTINGS[";
     let upper = path.to_uppercase();
-    let at = upper.find(MARK)?;
+    let (at, mark_len) = upper
+        .find(COMPOSER_MARK)
+        .map(|at| (at, COMPOSER_MARK.len()))
+        .or_else(|| upper.find(DIRECT_MARK).map(|at| (at, DIRECT_MARK.len())))?;
     let head = &path[..at];
-    let rest = &upper[at + MARK.len()..];
+    let rest = &upper[at + mark_len..];
     let (index, prop) = rest.split_once("].")?;
     let index: usize = index.parse().ok()?;
     let a = view.attributes.iter().find(|a| {
-        a.attribute
-            .field
-            .name
-            .as_deref()
-            .is_some_and(|n| crate::names::same(n, head))
+        [
+            a.attribute.field.name.as_deref(),
+            a.attribute.field.name_ru.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| crate::names::same(n, head))
     })?;
     let raw = match &a.value {
         AttrValue::Other(s) => s.as_str(),
@@ -1526,6 +1547,9 @@ fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
         "<w xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
          xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
          xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
+         xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" \
+         xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" \
+         xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\" \
          xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" \
          xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" \
          xmlns:dl=\"http://v8.1c.ru/8.2/managed-application/dynamic-list\">{raw}</w>"
@@ -1908,7 +1932,7 @@ pub(crate) fn hidden_for_input(app: &Application, view: &FormView) -> Vec<i64> {
 }
 
 fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
-    if !table.visible {
+    if !table.visible || in_hidden_group(cx, table) {
         let text = crate::proto::platform_text(
             "testbase:IDS_TESTBASE_ERROR_DESCR_IMCOMPATIBLE_CONTROL_TYPE",
         )
@@ -2072,7 +2096,10 @@ fn cell_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option
                 .map(|v| v.join(", ")),
         };
     }
-    match cell.value.as_ref()? {
+    let Some(value) = cell.value.as_ref() else {
+        return cell.text.clone();
+    };
+    match value {
         Value::Number(d) => {
             let n = bsl_prim::Number::parse(&d.to_string())?;
             if n.is_zero() {
@@ -2147,9 +2174,14 @@ fn editor_text(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
         .iter()
         .find(|t| t.table == table.name)?;
     let column = match cx.view.editing.iter().find(|(t, _, _)| *t == table.name) {
+        Some((_, column, _))
+            if it.kind.as_deref() == Some("CheckBoxField") && *column != it.name =>
+        {
+            it.name.clone()
+        }
         Some((_, _, Some(typed))) => return Some(typed.clone()),
         Some((_, column, None)) => column.clone(),
-        None if tv.row.is_some() && !dynamic_list(cx, table_item) => {
+        None if tv.row.is_some() && !dynamic_list(cx, Some(table), table_item) => {
             let current = match tv.column.clone() {
                 Some(c) => c,
                 None => {
@@ -2169,9 +2201,14 @@ fn editor_text(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
             };
             let col = cx.items.iter().find(|i| i.name == current)?;
             if col.kind.as_deref() != Some("CheckBoxField") {
-                return None;
+                if it.kind.as_deref() == Some("CheckBoxField") {
+                    it.name.clone()
+                } else {
+                    return None;
+                }
+            } else {
+                current
             }
-            current
         }
         None => return None,
     };
@@ -2191,7 +2228,7 @@ fn list_check_text(cx: &Cx<'_>, it: &FormItem, d_item: Option<&Item>) -> Option<
         return None;
     }
     let (table, table_item) = table_of(cx, it)?;
-    if !dynamic_list(cx, table_item) {
+    if !dynamic_list(cx, Some(table), table_item) {
         return None;
     }
     let tv = cx
@@ -2269,10 +2306,10 @@ fn enabled(cx: &Cx<'_>, it: &FormItem, d: Option<&Item>) -> bool {
                 && (group_has_element(cx, d) || d.props.representation.as_deref() == Some("None"))
         }
         Some(d) if matches!(d.kind, ItemKind::CommandBar) => it.enabled && shows_button(cx, it),
-        None if generated_group(cx, it) => it.enabled && created_group_has_element(cx, it),
-        None if platform_usual_group(cx, it) => {
+        None if managed_usual_group(cx, it) => {
             it.enabled
-                && (it.separation.as_deref() == Some("None") || created_group_has_element(cx, it))
+                && (it.separation.as_deref().is_none_or(|s| s == "None")
+                    || created_group_has_element(cx, it))
         }
         _ => it.enabled,
     }
@@ -2294,15 +2331,25 @@ fn platform_form(cx: &Cx<'_>) -> bool {
         && !matches!(name.as_str(), "MessageBox" | "ErrorWindow")
 }
 
-fn generated_group(cx: &Cx<'_>, it: &FormItem) -> bool {
-    cx.desc.is_none()
-        && !it.created
-        && it.kind.as_deref() == Some("UsualGroup")
-        && russian_name(cx.view)
-            .split('.')
-            .next()
-            .and_then(ObjKind::from_word)
-            .is_some()
+fn managed_usual_group(cx: &Cx<'_>, it: &FormItem) -> bool {
+    it.kind.as_deref() == Some("UsualGroup")
+        && !matches!(russian_name(cx.view).as_str(), "MessageBox" | "ErrorWindow")
+}
+
+fn has_visible_content_child(cx: &Cx<'_>, it: &FormItem) -> bool {
+    cx.items
+        .iter()
+        .filter(|c| c.parent == Some(it.id) && !c.predefined)
+        .any(|c| {
+            if !c.visible || user_hidden_created(c) {
+                return false;
+            }
+            if c.kind.as_deref() == Some("UsualGroup") {
+                has_visible_content_child(cx, c)
+            } else {
+                true
+            }
+        })
 }
 
 fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
@@ -2331,11 +2378,14 @@ fn user_hidden_created(it: &FormItem) -> bool {
 }
 
 fn created_group_has_element(cx: &Cx<'_>, it: &FormItem) -> bool {
-    if !it.visible || user_hidden_created(it) {
+    if !it.visible || user_hidden_created(it) || !has_visible_content_child(cx, it) {
         return false;
     }
     let titled = it.show_title != Some(false) && (it.title.is_some() || it.created);
-    if titled || matches!(it.behavior.as_deref(), Some("Collapsible" | "PopUp")) {
+    if titled
+        || matches!(it.behavior.as_deref(), Some("Collapsible" | "PopUp"))
+        || it.separation.as_deref() == Some("StrongSeparation")
+    {
         return true;
     }
     match it.grouping.as_deref() {
@@ -2446,7 +2496,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         children.sort_by_key(|i| !table_part(i));
     }
     for it in children {
-        if !listed(it, cx.items) && search_history_title(cx, it).is_none() {
+        if !listed(it, cx.items, platform_form(cx)) && search_history_title(cx, it).is_none() {
             continue;
         }
         let Some((t, kind)) = kind_of(it) else {
@@ -2478,7 +2528,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         let off_layout = off_layout(cx, it);
         let under_search = it.tag == "button"
             && in_search_control(it, cx.items)
-            && !dynamic_list(cx, table_of(cx, it).and_then(|(_, t)| t));
+            && !table_of(cx, it).is_some_and(|(ti, t)| dynamic_list(cx, Some(ti), t));
         let no_window = matches!(
             it.tag.as_str(),
             "searchStringRepresentationRef" | "viewStatusRepresentationRef"
@@ -2490,14 +2540,16 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             platform_usual_group(cx, it) && it.separation.as_deref() == Some("None");
         let in_hidden = !in_table
             && !plain_platform_group
-            && (matches!(t, "field" | "decoration")
-                || it.kind.as_deref() == Some("UsualGroup")
+            && (matches!(t, "field" | "decoration" | "table")
+                || matches!(it.kind.as_deref(), Some("UsualGroup" | "Page"))
                 || (t == "button" && matches!(kind, "Обычная кнопка" | "Гиперссылка")))
             && in_hidden_group(cx, it);
         let bar_veiled = platform_form(cx)
             && it.kind.as_deref() == Some("CommandBar")
             && in_hidden_group(cx, it);
-        let veiled = (in_hidden && t != "group") || bar_veiled || user_hidden_created(it);
+        let page_veiled = it.kind.as_deref() == Some("Page") && in_hidden_group(cx, it);
+        let veiled =
+            (in_hidden && t != "group") || bar_veiled || page_veiled || user_hidden_created(it);
         let bar_group = matches!(it.kind.as_deref(), Some("Popup" | "ButtonGroup"))
             && under_bar_or_table(cx, it);
         let hidden_own_page = it.kind.as_deref() == Some("Page") && !it.visible;
@@ -2539,7 +2591,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             None if let Some(t) = list_command_title(cx, it) => t,
             None if it.tag == "group"
                 && in_context_menu(it, cx.items)
-                && dynamic_list(cx, table_of(cx, it).and_then(|(_, t)| t)) =>
+                && table_of(cx, it).is_some_and(|(ti, t)| dynamic_list(cx, Some(ti), t)) =>
             {
                 it.name.clone()
             }
@@ -2599,8 +2651,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 let no_element = d_item.is_some_and(|d| {
                     matches!(d.kind, ItemKind::UsualGroup) && !group_has_element(cx, d)
                 }) || (d_item.is_none()
-                    && (it.created || generated_group(cx, it))
-                    && it.kind.as_deref() == Some("UsualGroup")
+                    && managed_usual_group(cx, it)
                     && !created_group_has_element(cx, it));
                 let columns_read_only = it.kind.as_deref() == Some("ColumnGroup")
                     && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
@@ -2631,20 +2682,23 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                     && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
                 let in_hidden_table =
                     in_table && table_of(cx, it).is_some_and(|(table, _)| !table.visible);
-                o.insert(
-                    "readonly".into(),
-                    json!(
-                        (off_layout && !off_column)
-                            || hidden
-                            || it.read_only
-                            || column_read_only
-                            || in_hidden_table
-                    ),
-                );
+                let in_group_hidden_table = in_table
+                    && !in_hidden_table
+                    && table_of(cx, it).is_some_and(|(table, _)| in_hidden_group(cx, table));
+                let field_read_only = if in_group_hidden_table {
+                    table_of(cx, it).is_some_and(|(table, _)| table.read_only)
+                } else {
+                    (off_layout && !off_column)
+                        || hidden
+                        || it.read_only
+                        || column_read_only
+                        || in_hidden_table
+                };
+                o.insert("readonly".into(), json!(field_read_only));
                 let formatted = !cx.client && it.kind.as_deref() == Some("FormattedDocumentField");
                 o.insert(
                     "text".into(),
-                    if in_hidden_table {
+                    if in_hidden_table || in_group_hidden_table {
                         json!("")
                     } else if let Some(t) = in_table.then(|| editor_text(cx, it)).flatten() {
                         json!(t)
@@ -2792,6 +2846,16 @@ pub(super) fn error_of(app: &Application, text: &str, cause: Option<&str>) -> J 
 }
 
 fn other_module_line(app: &Application, module: &str, line: u32) -> J {
+    if module.ends_with(".МодульКоманды") {
+        return crate::proto::cmi::command_module_text(&app.model().config, module)
+            .and_then(|t| {
+                t.trim_start_matches('\u{feff}')
+                    .lines()
+                    .nth(line.saturating_sub(1) as usize)
+                    .map(str::to_string)
+            })
+            .map_or(J::Null, |l| json!(l));
+    }
     let mut parts = module.splitn(3, '.');
     let (Some(w), Some(n), Some(m)) = (parts.next(), parts.next(), parts.next()) else {
         return J::Null;

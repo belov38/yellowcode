@@ -1376,28 +1376,14 @@ fn object_code(
     if !matches!(code, Value::Object(_)) {
         return Ok(code);
     }
-    let refuse = |what: &str| -> bsl_vm::CallError {
-        HostError::not_implemented(
-            &format!("{}Менеджер", def.kind.name(Lang::Ru)),
-            &format!("НайтиПоКоду: {what}"),
-        )
-        .into()
-    };
     match crate::users::user_value(&code) {
         Some(UserValue::Anonymous | UserValue::Restored) => Ok(code),
-        Some(UserValue::OfSessionWithUsers) => {
-            if def.behavior.code_type != CodeType::String {
-                return Err(refuse("пользователь информационной базы в числовом коде"));
-            }
-            if by_full {
-                return Err(refuse("пользователь информационной базы в полном коде"));
-            }
-            Ok(Value::String(
-                ex.present(&code).map_err(bsl_vm::CallError::from)?,
-            ))
+        _ if def.behavior.code_type != CodeType::String && !by_full => {
+            Ok(Value::Number(bsl_prim::Number::from(0)))
         }
-        Some(UserValue::Created) => Err(refuse("новый пользователь информационной базы")),
-        None => Err(refuse("значение другого типа")),
+        _ => Ok(Value::String(
+            ex.present(&code).map_err(bsl_vm::CallError::from)?,
+        )),
     }
 }
 

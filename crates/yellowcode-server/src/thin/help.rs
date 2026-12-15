@@ -1,4 +1,7 @@
+use super::SystemFiles;
+use super::model::Interface;
 use md_model::{Configuration, LocalString, MdKind, MdObject, Value as MdValue};
+use std::collections::{HashMap, HashSet};
 
 pub(super) const PAGE: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
 
@@ -7,6 +10,68 @@ const PLATFORM_NODE: (&str, &str, &str) = (
     "1С:Предприятие",
     "v8help/1cv8/Overview1CEnterpriseSystem",
 );
+
+const MAX_INDEX_KEYWORDS: usize = 800;
+
+const PLATFORM_BOOKS: [&str; 28] = [
+    "1cv8", "mngbase", "frame", "frntend", "helpui", "moxelui", "txtedui", "extui", "bpui",
+    "schemui", "calcui", "chartui", "mapui", "mngui", "mngcln", "dcsui", "accntui", "basicui",
+    "edbui", "htmlui", "perform", "pictedt", "DevTool", "dsgnfrm", "dsgncmd", "ecsui", "integui",
+    "fmtdui",
+];
+
+const INTERFACE_SUFFIXES: [&str; 3] = ["-version85", "-taxi", "-mobcl"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HelpUiMode {
+    Modern { suffix: &'static str },
+    Legacy82,
+}
+
+pub(super) fn ui_mode(interface: Interface) -> HelpUiMode {
+    match interface {
+        Interface::Taxi | Interface::TaxiEnableVersion82 => HelpUiMode::Modern { suffix: "-taxi" },
+        Interface::Version85EnableTaxi => HelpUiMode::Modern {
+            suffix: "-version85",
+        },
+        Interface::Version82 => HelpUiMode::Legacy82,
+    }
+}
+
+pub(super) fn with_interface_suffix(page: &str, suffix: &str) -> String {
+    if page.len() >= 3 && page[page.len() - 3..].eq_ignore_ascii_case(".lf") {
+        let stem = &page[..page.len() - 3];
+        let ext = &page[page.len() - 3..];
+        format!("{stem}{suffix}{ext}")
+    } else {
+        format!("{page}{suffix}")
+    }
+}
+
+fn has_interface_suffix(page: &str) -> bool {
+    let base = if page.len() >= 3 && page[page.len() - 3..].eq_ignore_ascii_case(".lf") {
+        &page[..page.len() - 3]
+    } else {
+        page
+    };
+    let low = base.to_ascii_lowercase();
+    INTERFACE_SUFFIXES.iter().any(|s| low.ends_with(s))
+}
+
+fn strip_interface_suffix(page: &str) -> String {
+    let (base, ext) = if page.len() >= 3 && page[page.len() - 3..].eq_ignore_ascii_case(".lf") {
+        (&page[..page.len() - 3], &page[page.len() - 3..])
+    } else {
+        (page, "")
+    };
+    let low = base.to_ascii_lowercase();
+    for suf in INTERFACE_SUFFIXES {
+        if low.ends_with(suf) {
+            return format!("{}{ext}", &base[..base.len() - suf.len()]);
+        }
+    }
+    page.to_owned()
+}
 
 fn ru(s: &LocalString) -> Option<String> {
     s.0.iter()
@@ -133,7 +198,747 @@ pub(super) fn object_url(cfg: &Configuration, full: &str) -> String {
     }
 }
 
-pub(super) fn contents(cfg: &Configuration) -> Result<String, String> {
+#[derive(Clone, Debug)]
+struct HelpNode {
+    id: String,
+    title: String,
+    link: Option<NodeLink>,
+    children: Vec<HelpNode>,
+}
+
+#[derive(Clone, Debug)]
+enum NodeLink {
+    Platform { book: String, page: String },
+    Config(String),
+}
+
+#[derive(Clone, Debug)]
+struct IndexTopic {
+    book: String,
+    page: String,
+    title: String,
+}
+
+type BookCategories = HashMap<String, Vec<String>>;
+
+struct KeywordAcc {
+    display: String,
+    topics: Vec<IndexTopic>,
+    seen: HashSet<(String, String, String)>,
+}
+
+pub(super) struct PlatformHelp {
+    roots: Vec<HelpNode>,
+    url_to_path: HashMap<(String, String), String>,
+    index: Vec<(String, Vec<IndexTopic>)>,
+}
+
+impl PlatformHelp {
+    pub(super) fn load(files: &SystemFiles) -> Self {
+        let mut roots: Vec<HelpNode> = Vec::new();
+        let mut url_to_path: HashMap<(String, String), String> = HashMap::new();
+        let mut book_meta: Vec<(&str, String, BookCategories)> =
+            Vec::with_capacity(PLATFORM_BOOKS.len());
+
+        for &book in &PLATFORM_BOOKS {
+            let bname = files(&format!("help-meta:{book}"), "book.txt")
+                .and_then(|b| parse_book_name(&b))
+                .unwrap_or_else(|| book.to_owned());
+            let cats = files(&format!("help:{book}"), "__categories__")
+                .map(|b| parse_categories(&b))
+                .unwrap_or_default();
+
+            if let Some(toc_bytes) = files(&format!("help-meta:{book}"), "toc.json")
+                && let Some(entries) = parse_toc(&toc_bytes)
+            {
+                let by_id: HashMap<i64, usize> =
+                    entries.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+                for (idx, entry) in entries.iter().enumerate() {
+                    if entry.parent == 0 {
+                        let mut visited = HashSet::new();
+                        attach_toc_node(
+                            book,
+                            &bname,
+                            &cats,
+                            files,
+                            &entries,
+                            &by_id,
+                            idx,
+                            "",
+                            &mut roots,
+                            &mut url_to_path,
+                            &mut visited,
+                        );
+                    }
+                }
+            }
+            book_meta.push((book, bname, cats));
+        }
+
+        prune_empty_nodes(&mut roots);
+
+        let mut kw_map: HashMap<String, KeywordAcc> = HashMap::new();
+
+        for (book, bname, cats) in &book_meta {
+            let Some(idx_bytes) = files(&format!("help-meta:{book}"), "index.json") else {
+                continue;
+            };
+            let Some(items) = parse_index(&idx_bytes) else {
+                continue;
+            };
+            let bname_lower = bname.to_ascii_lowercase();
+            for item in items {
+                if item.word.is_empty() {
+                    continue;
+                }
+                let kw_key = item.word.to_lowercase();
+                for raw_page in item.pages {
+                    let page = raw_page.trim_start_matches('/');
+                    if page.is_empty() {
+                        continue;
+                    }
+                    let page_lower = page.to_lowercase();
+                    if !visible_in_mng(cats, &page_lower) {
+                        continue;
+                    }
+                    let Some(raw_html) = files(&format!("help:{book}"), page) else {
+                        continue;
+                    };
+                    if is_empty_html(&raw_html) {
+                        continue;
+                    }
+                    let title = url_to_path
+                        .get(&(bname_lower.clone(), page_lower.clone()))
+                        .map(|p| p.trim_start_matches('/').to_owned())
+                        .or_else(|| extract_html_title(&raw_html))
+                        .unwrap_or_else(|| page.to_owned());
+                    let acc = kw_map.entry(kw_key.clone()).or_insert_with(|| KeywordAcc {
+                        display: item.word.clone(),
+                        topics: Vec::new(),
+                        seen: HashSet::new(),
+                    });
+                    let dedup_key = (title.clone(), bname_lower.clone(), page_lower);
+                    if acc.seen.insert(dedup_key) {
+                        acc.topics.push(IndexTopic {
+                            book: bname.clone(),
+                            page: page.to_owned(),
+                            title,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut index: Vec<(String, Vec<IndexTopic>)> = kw_map
+            .into_values()
+            .filter(|acc| !acc.topics.is_empty())
+            .map(|acc| (acc.display, acc.topics))
+            .collect();
+        index.sort_by_key(|a| a.0.to_lowercase());
+
+        Self {
+            roots,
+            url_to_path,
+            index,
+        }
+    }
+
+    fn find_url_path(&self, book_lower: &str, page_lower: &str) -> Option<&str> {
+        self.url_to_path
+            .get(&(book_lower.to_owned(), page_lower.to_owned()))
+            .map(String::as_str)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_toc_node(
+    book_key: &str,
+    book_name: &str,
+    cats: &BookCategories,
+    files: &SystemFiles,
+    entries: &[TocEntry],
+    by_id: &HashMap<i64, usize>,
+    idx: usize,
+    parent_path: &str,
+    siblings: &mut Vec<HelpNode>,
+    url_to_path: &mut HashMap<(String, String), String>,
+    visited: &mut HashSet<i64>,
+) {
+    let Some(entry) = entries.get(idx) else {
+        return;
+    };
+    if !visited.insert(entry.id) {
+        return;
+    }
+    let page = entry.path.trim_start_matches('/');
+    let mut non_empty_page = false;
+    if !page.is_empty() {
+        let page_lower = page.to_lowercase();
+        if !visible_in_mng(cats, &page_lower) {
+            return;
+        }
+        let Some(raw) = files(&format!("help:{book_key}"), page) else {
+            return;
+        };
+        non_empty_page = !is_empty_html(&raw);
+    }
+    let title_lower = entry.title.to_lowercase();
+    let pos = if let Some(p) = siblings
+        .iter()
+        .position(|n| n.title.to_lowercase() == title_lower)
+    {
+        p
+    } else {
+        let node_id = format!("{parent_path}/{}", entry.title);
+        siblings.push(HelpNode {
+            id: node_id,
+            title: entry.title.clone(),
+            link: None,
+            children: Vec::new(),
+        });
+        siblings.len() - 1
+    };
+    let Some(node) = siblings.get_mut(pos) else {
+        return;
+    };
+    let node_id = node.id.clone();
+    if !page.is_empty() && non_empty_page {
+        if node.link.is_none() {
+            node.link = Some(NodeLink::Platform {
+                book: book_name.to_owned(),
+                page: page.to_owned(),
+            });
+        }
+        let b_low = book_name.to_ascii_lowercase();
+        url_to_path
+            .entry((b_low.clone(), page.to_lowercase()))
+            .or_insert_with(|| node_id.clone());
+        let stripped = strip_interface_suffix(page).to_lowercase();
+        url_to_path
+            .entry((b_low, stripped))
+            .or_insert_with(|| node_id.clone());
+    }
+    for &cid in &entry.children {
+        if let Some(&cidx) = by_id.get(&cid) {
+            attach_toc_node(
+                book_key,
+                book_name,
+                cats,
+                files,
+                entries,
+                by_id,
+                cidx,
+                &node_id,
+                &mut node.children,
+                url_to_path,
+                visited,
+            );
+        }
+    }
+}
+
+fn prune_empty_nodes(nodes: &mut Vec<HelpNode>) {
+    for node in nodes.iter_mut() {
+        prune_empty_nodes(&mut node.children);
+    }
+    nodes.retain(|n| n.link.is_some() || !n.children.is_empty());
+}
+
+fn visible_in_mng(cats: &BookCategories, page_lower: &str) -> bool {
+    match cats.get(page_lower) {
+        Some(list) if !list.is_empty() => list
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("MNG_ENTERPRISE")),
+        _ => true,
+    }
+}
+
+fn is_empty_html(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw));
+    if text.trim().is_empty() {
+        return true;
+    }
+    let upper = text.to_ascii_uppercase();
+    if let Some(open) = upper.find("<BODY")
+        && let Ok((tag, _)) = tag_of(&text[open..])
+    {
+        let inner_start = open + tag.len();
+        if let Some(end) = upper[inner_start..].rfind("</BODY>") {
+            return text[inner_start..inner_start + end].trim().is_empty();
+        }
+    }
+    false
+}
+
+fn extract_html_title(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw));
+    let upper = text.to_ascii_uppercase();
+    if let Some((_, inner_start, inner_end, _)) = find_h1(&text, &upper) {
+        let stripped = strip_html_tags(&text[inner_start..inner_end]);
+        let decoded = decode_basic_entities(&stripped).replace("\r\n", "\n");
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+    if let Some(open) = upper.find("<TITLE")
+        && let Ok((tag, _)) = tag_of(&text[open..])
+    {
+        let start = open + tag.len();
+        if let Some(rel_end) = upper[start..].find("</TITLE>") {
+            let decoded =
+                decode_basic_entities(&text[start..start + rel_end]).replace("\r\n", "\n");
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn decode_basic_entities(s: &str) -> String {
+    s.replace("&nbsp;", "\u{a0}")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn parse_book_name(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()?;
+    let mut chars = text.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c == '"' {
+            chars.next();
+            let mut name = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        name.push('"');
+                    } else {
+                        return (!name.is_empty()).then_some(name);
+                    }
+                } else {
+                    name.push(ch);
+                }
+            }
+            return None;
+        }
+        chars.next();
+    }
+    None
+}
+
+fn parse_categories(raw: &[u8]) -> BookCategories {
+    let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw));
+    let mut out = HashMap::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    let skip_ws_comma = |i: &mut usize| {
+        while bytes
+            .get(*i)
+            .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'{'))
+        {
+            *i += 1;
+        }
+    };
+    let read_str = |i: &mut usize| -> Option<String> {
+        while bytes.get(*i).is_some_and(|&b| b != b'"' && b != b'}') {
+            *i += 1;
+        }
+        if bytes.get(*i) != Some(&b'"') {
+            return None;
+        }
+        *i += 1;
+        let start = *i;
+        let mut s = String::new();
+        let mut seg = start;
+        while let Some(&b) = bytes.get(*i) {
+            if b == b'"' {
+                s.push_str(text.get(seg..*i)?);
+                *i += 1;
+                if bytes.get(*i) == Some(&b'"') {
+                    s.push('"');
+                    *i += 1;
+                    seg = *i;
+                } else {
+                    return Some(s);
+                }
+            } else {
+                *i += 1;
+            }
+        }
+        None
+    };
+    let read_usize = |i: &mut usize| -> Option<usize> {
+        while bytes
+            .get(*i)
+            .is_some_and(|&b| !b.is_ascii_digit() && b != b'}')
+        {
+            *i += 1;
+        }
+        let start = *i;
+        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        if *i == start {
+            return None;
+        }
+        text.get(start..*i)?.parse().ok()
+    };
+
+    skip_ws_comma(&mut i);
+    let _ = read_usize(&mut i);
+
+    while i < bytes.len() {
+        let Some(page) = read_str(&mut i) else {
+            break;
+        };
+        let Some(cat_count) = read_usize(&mut i) else {
+            break;
+        };
+        while bytes.get(i).is_some_and(|&b| b != b'{') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        i += 1;
+        let mut cats = Vec::with_capacity(cat_count);
+        let mut seen = 0;
+        while i < bytes.len() {
+            while bytes
+                .get(i)
+                .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b','))
+            {
+                i += 1;
+            }
+            if bytes.get(i).is_none_or(|&b| b == b'}') {
+                if i < bytes.len() {
+                    i += 1;
+                }
+                break;
+            }
+            if let Some(val) = read_str(&mut i) {
+                if seen < cat_count {
+                    cats.push(val);
+                }
+                seen += 1;
+            } else {
+                i += 1;
+            }
+        }
+        out.insert(page.to_lowercase(), cats);
+    }
+    out
+}
+
+struct TocEntry {
+    id: i64,
+    parent: i64,
+    children: Vec<i64>,
+    title: String,
+    path: String,
+}
+
+struct IndexEntry {
+    word: String,
+    pages: Vec<String>,
+}
+
+fn parse_toc(raw: &[u8]) -> Option<Vec<TocEntry>> {
+    let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()?;
+    let JsonVal::Arr(arr) = parse_json(text)? else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let JsonVal::Obj(map) = item else { continue };
+        let Some(JsonVal::Int(id)) = map.get("id") else {
+            continue;
+        };
+        let parent = match map.get("parent") {
+            Some(JsonVal::Int(p)) => *p,
+            _ => 0,
+        };
+        let children = match map.get("children") {
+            Some(JsonVal::Arr(xs)) => xs
+                .iter()
+                .filter_map(|v| match v {
+                    JsonVal::Int(n) => Some(*n),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let title = match map.get("titles") {
+            Some(JsonVal::Obj(tmap)) => first_title(tmap).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let path = match map.get("path") {
+            Some(JsonVal::Str(s)) => s.clone(),
+            _ => String::new(),
+        };
+        out.push(TocEntry {
+            id: *id,
+            parent,
+            children,
+            title,
+            path,
+        });
+    }
+    Some(out)
+}
+
+fn parse_index(raw: &[u8]) -> Option<Vec<IndexEntry>> {
+    let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()?;
+    let JsonVal::Obj(root) = parse_json(text)? else {
+        return None;
+    };
+    let Some(JsonVal::Arr(items)) = root.get("items") else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let JsonVal::Obj(map) = item else { continue };
+        let word = match map.get("words") {
+            Some(JsonVal::Obj(wmap)) => first_title(wmap).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let pages = match map.get("pages") {
+            Some(JsonVal::Arr(ps)) => ps
+                .iter()
+                .filter_map(|v| match v {
+                    JsonVal::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        out.push(IndexEntry { word, pages });
+    }
+    Some(out)
+}
+
+fn first_title(map: &HashMap<String, JsonVal>) -> Option<String> {
+    if let Some(JsonVal::Str(s)) = map.get("#")
+        && !s.is_empty()
+    {
+        return Some(s.clone());
+    }
+    map.values().find_map(|v| match v {
+        JsonVal::Str(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    })
+}
+
+enum JsonVal {
+    Other,
+    Int(i64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(HashMap<String, JsonVal>),
+}
+
+fn parse_json(s: &str) -> Option<JsonVal> {
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl<'a> Parser<'a> {
+        fn ws(&mut self) {
+            while self
+                .b
+                .get(self.i)
+                .is_some_and(|&c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+            {
+                self.i += 1;
+            }
+        }
+        fn val(&mut self, depth: usize) -> Option<JsonVal> {
+            if depth > 64 {
+                return None;
+            }
+            self.ws();
+            let &c = self.b.get(self.i)?;
+            match c {
+                b'{' => self.obj(depth + 1),
+                b'[' => self.arr(depth + 1),
+                b'"' => self.str().map(JsonVal::Str),
+                b't' if self.b.get(self.i..).is_some_and(|s| s.starts_with(b"true")) => {
+                    self.i += 4;
+                    Some(JsonVal::Other)
+                }
+                b'f' if self
+                    .b
+                    .get(self.i..)
+                    .is_some_and(|s| s.starts_with(b"false")) =>
+                {
+                    self.i += 5;
+                    Some(JsonVal::Other)
+                }
+                b'n' if self.b.get(self.i..).is_some_and(|s| s.starts_with(b"null")) => {
+                    self.i += 4;
+                    Some(JsonVal::Other)
+                }
+                b'-' | b'0'..=b'9' => self.num(),
+                _ => None,
+            }
+        }
+        fn obj(&mut self, depth: usize) -> Option<JsonVal> {
+            self.i += 1;
+            let mut m = HashMap::new();
+            self.ws();
+            if self.b.get(self.i) == Some(&b'}') {
+                self.i += 1;
+                return Some(JsonVal::Obj(m));
+            }
+            loop {
+                self.ws();
+                let k = self.str()?;
+                self.ws();
+                if self.b.get(self.i) != Some(&b':') {
+                    return None;
+                }
+                self.i += 1;
+                let v = self.val(depth)?;
+                m.insert(k, v);
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(&b',') => self.i += 1,
+                    Some(&b'}') => {
+                        self.i += 1;
+                        return Some(JsonVal::Obj(m));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        fn arr(&mut self, depth: usize) -> Option<JsonVal> {
+            self.i += 1;
+            let mut v = Vec::new();
+            self.ws();
+            if self.b.get(self.i) == Some(&b']') {
+                self.i += 1;
+                return Some(JsonVal::Arr(v));
+            }
+            loop {
+                v.push(self.val(depth)?);
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(&b',') => self.i += 1,
+                    Some(&b']') => {
+                        self.i += 1;
+                        return Some(JsonVal::Arr(v));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        fn hex4(&mut self) -> Option<u16> {
+            let slice = self.b.get(self.i..self.i + 4)?;
+            let s = std::str::from_utf8(slice).ok()?;
+            self.i += 4;
+            u16::from_str_radix(s, 16).ok()
+        }
+        fn str(&mut self) -> Option<String> {
+            if self.b.get(self.i) != Some(&b'"') {
+                return None;
+            }
+            self.i += 1;
+            let mut out = String::new();
+            let mut seg = self.i;
+            while let Some(&b) = self.b.get(self.i) {
+                match b {
+                    b'"' => {
+                        out.push_str(std::str::from_utf8(self.b.get(seg..self.i)?).ok()?);
+                        self.i += 1;
+                        return Some(out);
+                    }
+                    b'\\' => {
+                        out.push_str(std::str::from_utf8(self.b.get(seg..self.i)?).ok()?);
+                        self.i += 1;
+                        let esc = *self.b.get(self.i)?;
+                        self.i += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let u1 = self.hex4()?;
+                                if (0xD800..=0xDBFF).contains(&u1) {
+                                    if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
+                                        return None;
+                                    }
+                                    self.i += 2;
+                                    let u2 = self.hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&u2) {
+                                        return None;
+                                    }
+                                    let cp = 0x10000
+                                        + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                                    out.push(char::from_u32(cp)?);
+                                } else {
+                                    out.push(char::from_u32(u1 as u32)?);
+                                }
+                            }
+                            _ => return None,
+                        }
+                        seg = self.i;
+                    }
+                    _ => self.i += 1,
+                }
+            }
+            None
+        }
+        fn num(&mut self) -> Option<JsonVal> {
+            let start = self.i;
+            if self.b.get(self.i) == Some(&b'-') {
+                self.i += 1;
+            }
+            while self
+                .b
+                .get(self.i)
+                .is_some_and(|&c| matches!(c, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                self.i += 1;
+            }
+            let s = std::str::from_utf8(self.b.get(start..self.i)?).ok()?;
+            let n = s.parse::<i64>().unwrap_or(0);
+            Some(JsonVal::Int(n))
+        }
+    }
+    let mut p = Parser {
+        b: s.as_bytes(),
+        i: 0,
+    };
+    p.val(0)
+}
+
+fn build_config_nodes(
+    cfg: &Configuration,
+    hidden: &HashSet<String>,
+) -> Result<Vec<HelpNode>, String> {
     let name = prop_text(
         cfg.props
             .iter()
@@ -149,48 +954,320 @@ pub(super) fn contents(cfg: &Configuration) -> Result<String, String> {
             .map(|p| &p.value),
     )
     .unwrap_or_else(|| name.clone());
-    let config_page = cfg
-        .parts
-        .help
-        .as_ref()
-        .is_some_and(|h| h.pages.iter().any(|(l, _)| l == "ru"));
-    let mut nodes: Vec<(String, String, String, bool)> = vec![
-        (
-            PLATFORM_NODE.0.into(),
-            PLATFORM_NODE.1.into(),
-            PLATFORM_NODE.2.into(),
-            true,
+    let cfg_included = !matches!(
+        prop_text(
+            cfg.props
+                .iter()
+                .find(|p| p.name == "IncludeHelpInContents")
+                .map(|p| &p.value)
         ),
-        (
-            format!("/{name}"),
-            synonym,
-            if config_page {
-                object_path(cfg.id)
-            } else {
-                String::new()
-            },
-            false,
-        ),
-    ];
+        Some("false")
+    );
+    let config_page = cfg_included
+        && cfg
+            .parts
+            .help
+            .as_ref()
+            .is_some_and(|h| h.pages.iter().any(|(l, _)| l == "ru"));
+    let mut nodes = vec![HelpNode {
+        id: format!("/{name}"),
+        title: synonym,
+        link: config_page.then(|| NodeLink::Config(object_path(cfg.id))),
+        children: Vec::new(),
+    }];
     for s in cfg.objects.iter().filter(|o| o.kind == MdKind::Subsystem) {
-        let included = !matches!(prop_text(s.prop("IncludeHelpInContents")), Some("false"));
-        if !included {
+        if let Some(node) = build_subsystem_node(cfg, s, "", hidden) {
+            nodes.push(node);
+        }
+    }
+    Ok(nodes)
+}
+
+fn build_subsystem_node(
+    cfg: &Configuration,
+    sub: &MdObject,
+    parent_path: &str,
+    hidden: &HashSet<String>,
+) -> Option<HelpNode> {
+    let included = !matches!(prop_text(sub.prop("IncludeHelpInContents")), Some("false"));
+    if !included {
+        return None;
+    }
+    let own_link = help_page(sub).map(|_| NodeLink::Config(object_path(sub.id)));
+    let node_id = format!("{parent_path}/{}", sub.name);
+    let title = ru(&sub.synonym).unwrap_or_else(|| sub.name.clone());
+    let mut children = Vec::new();
+    if let Some(MdValue::RefList(refs)) = sub.prop("Content") {
+        for r in refs {
+            let obj =
+                r.id.and_then(|id| cfg.objects.iter().find(|o| o.id == id))
+                    .or_else(|| {
+                        let (w, n) = r.name.split_once('.')?;
+                        let kind = kind_of(w)?;
+                        cfg.objects
+                            .iter()
+                            .find(|o| o.kind == kind && eq_1c(&o.name, n))
+                    });
+            let Some(o) = obj else { continue };
+            let full_en = format!("{}.{}", o.kind.as_str(), o.name);
+            if hidden.contains(&full_en) {
+                continue;
+            }
+            let obj_included = !matches!(prop_text(o.prop("IncludeHelpInContents")), Some("false"));
+            let obj_link = (obj_included && help_page(o).is_some())
+                .then(|| NodeLink::Config(object_path(o.id)));
+            let obj_id = format!("{node_id}/{}", o.name);
+            let obj_title = prop_ru(o.prop("ListPresentation"))
+                .or_else(|| ru(&o.synonym))
+                .unwrap_or_else(|| o.name.clone());
+            let mut form_children = Vec::new();
+            for f in &o.forms {
+                let form_included = !matches!(
+                    prop_text(
+                        f.props
+                            .iter()
+                            .find(|p| p.name == "IncludeHelpInContents")
+                            .map(|p| &p.value)
+                    ),
+                    Some("false")
+                );
+                if !form_included {
+                    continue;
+                }
+                let has_help = o
+                    .parts
+                    .form_help
+                    .iter()
+                    .find(|(g, _)| *g == f.id)
+                    .and_then(|(_, h)| help_ru(Some(h)))
+                    .is_some();
+                if has_help {
+                    let form_title = prop_ru(
+                        f.props
+                            .iter()
+                            .find(|p| p.name == "Synonym")
+                            .map(|p| &p.value),
+                    )
+                    .unwrap_or_else(|| f.name.clone());
+                    form_children.push(HelpNode {
+                        id: format!("{obj_id}/{}", f.name),
+                        title: form_title,
+                        link: Some(NodeLink::Config(object_path(f.id))),
+                        children: Vec::new(),
+                    });
+                }
+            }
+            if obj_link.is_some() || !form_children.is_empty() {
+                children.push(HelpNode {
+                    id: obj_id,
+                    title: obj_title,
+                    link: obj_link,
+                    children: form_children,
+                });
+            }
+        }
+    }
+    for nested in &sub.subsystems {
+        if let Some(n) = build_subsystem_node(cfg, nested, &node_id, hidden) {
+            children.push(n);
+        }
+    }
+    if own_link.is_some() || !children.is_empty() {
+        Some(HelpNode {
+            id: node_id,
+            title,
+            link: own_link,
+            children,
+        })
+    } else {
+        None
+    }
+}
+
+fn render_node_link(link: Option<&NodeLink>, ui: HelpUiMode) -> Option<String> {
+    match link {
+        None => Some(String::new()),
+        Some(NodeLink::Config(u)) => Some(u.clone()),
+        Some(NodeLink::Platform { book, page }) => match ui {
+            HelpUiMode::Modern { .. } => {
+                Some(format!("v8help/{book}/{}", strip_interface_suffix(page)))
+            }
+            HelpUiMode::Legacy82 => {
+                if has_interface_suffix(page) {
+                    None
+                } else {
+                    Some(format!("v8help/{book}/{page}"))
+                }
+            }
+        },
+    }
+}
+
+fn render_children(nodes: &[HelpNode], ui: HelpUiMode) -> Vec<(String, String, String, bool)> {
+    let mut rows = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let Some(link) = render_node_link(n.link.as_ref(), ui) else {
+            continue;
+        };
+        let has_child = !n.children.is_empty();
+        if link.is_empty() && !has_child && !n.id.starts_with('/') {
             continue;
         }
-        if help_page(s).is_some() {
-            return Err(format!("the help of the subsystem {}", s.name));
-        }
-        let has_content = matches!(s.prop("Content"), Some(MdValue::RefList(l)) if !l.is_empty())
-            || !s.subsystems.is_empty();
-        if !has_content {
-            return Err(format!(
-                "the subsystem {} without objects in the help",
-                s.name
-            ));
-        }
-        let title = ru(&s.synonym).unwrap_or_else(|| s.name.clone());
-        nodes.push((format!("/{}", s.name), title, String::new(), true));
+        rows.push((n.id.clone(), n.title.clone(), link, has_child));
     }
+    rows
+}
+
+fn find_node_by_path<'a>(roots: &'a [HelpNode], segs: &[&str]) -> Option<&'a HelpNode> {
+    let mut level = roots;
+    let mut prefix = String::new();
+    let mut found = None;
+    for seg in segs {
+        prefix.push('/');
+        prefix.push_str(seg);
+        let next = level.iter().find(|n| n.id == prefix)?;
+        found = Some(next);
+        level = &next.children;
+    }
+    found
+}
+
+fn find_config_link_path(nodes: &[HelpNode], topic: &str) -> Option<String> {
+    for n in nodes {
+        if let Some(NodeLink::Config(u)) = &n.link
+            && u.eq_ignore_ascii_case(topic)
+        {
+            return Some(n.id.clone());
+        }
+        if let Some(p) = find_config_link_path(&n.children, topic) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub(super) fn contents_at(
+    cfg: &Configuration,
+    platform: Option<&PlatformHelp>,
+    node_path: &str,
+    ui: HelpUiMode,
+    hidden: &HashSet<String>,
+) -> Result<String, String> {
+    let segs: Vec<&str> = node_path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.first() == Some(&"1С:Предприятие") && platform.is_none() {
+        return Err("platform help data not configured".into());
+    }
+    let cfg_nodes = build_config_nodes(cfg, hidden)?;
+    let mut combined: Vec<HelpNode> = Vec::with_capacity(cfg_nodes.len() + 1);
+    if let Some(ph) = platform.filter(|p| !p.roots.is_empty()) {
+        combined.extend(ph.roots.iter().cloned());
+    } else {
+        combined.push(HelpNode {
+            id: PLATFORM_NODE.0.into(),
+            title: PLATFORM_NODE.1.into(),
+            link: Some(NodeLink::Platform {
+                book: "1cv8".into(),
+                page: "Overview1CEnterpriseSystem".into(),
+            }),
+            children: vec![HelpNode {
+                id: "/1С:Предприятие/_".into(),
+                title: String::new(),
+                link: None,
+                children: Vec::new(),
+            }],
+        });
+    }
+    combined.extend(cfg_nodes);
+
+    let rows = if segs.is_empty() {
+        render_children(&combined, ui)
+    } else if let Some(target) = find_node_by_path(&combined, &segs) {
+        render_children(&target.children, ui)
+    } else {
+        render_children(&combined, ui)
+    };
+    Ok(ucollection_xml(&rows))
+}
+
+pub(super) fn topic_path(
+    cfg: &Configuration,
+    platform: Option<&PlatformHelp>,
+    files: Option<&SystemFiles>,
+    topic: &str,
+    ui: HelpUiMode,
+    hidden: &HashSet<String>,
+) -> Result<String, String> {
+    let topic = topic.trim_start_matches('/');
+    if topic.len() > "v8help/".len() && topic[.."v8help/".len()].eq_ignore_ascii_case("v8help/") {
+        let (Some(ph), Some(f)) = (platform, files) else {
+            return Err("platform help data not configured".into());
+        };
+        let rest = &topic["v8help/".len()..];
+        let Some((book, page)) = rest.split_once('/') else {
+            return Ok(String::new());
+        };
+        let book_lower = book.to_ascii_lowercase();
+        if let HelpUiMode::Modern { suffix } = ui
+            && !has_interface_suffix(page)
+        {
+            let cand = with_interface_suffix(page, suffix);
+            if f(&format!("help:{book}"), &cand).is_some()
+                && let Some(p) = ph.find_url_path(&book_lower, &cand.to_lowercase())
+            {
+                return Ok(p.to_owned());
+            }
+        }
+        return Ok(ph
+            .find_url_path(&book_lower, &page.to_lowercase())
+            .unwrap_or_default()
+            .to_owned());
+    }
+    if topic.len() > "v8config/".len()
+        && topic[.."v8config/".len()].eq_ignore_ascii_case("v8config/")
+    {
+        let cfg_nodes = build_config_nodes(cfg, hidden)?;
+        return Ok(find_config_link_path(&cfg_nodes, topic).unwrap_or_default());
+    }
+    Ok(String::new())
+}
+
+pub(super) fn index_xml(platform: &PlatformHelp, ui: HelpUiMode) -> String {
+    let mut rows: Vec<(String, String, String, bool)> =
+        Vec::with_capacity(platform.index.len().min(MAX_INDEX_KEYWORDS));
+    for (kw, topics) in &platform.index {
+        if rows.len() >= MAX_INDEX_KEYWORDS {
+            break;
+        }
+        let mut links = String::new();
+        for t in topics {
+            let page = match ui {
+                HelpUiMode::Modern { .. } => strip_interface_suffix(&t.page),
+                HelpUiMode::Legacy82 => {
+                    if has_interface_suffix(&t.page) {
+                        continue;
+                    }
+                    t.page.clone()
+                }
+            };
+            if !links.is_empty() {
+                links.push(';');
+            }
+            links.push_str("v8help/");
+            links.push_str(&t.book);
+            links.push('/');
+            links.push_str(&page);
+            links.push_str("::");
+            links.push_str(&t.title);
+        }
+        if links.is_empty() {
+            continue;
+        }
+        rows.push((kw.clone(), kw.clone(), links, false));
+    }
+    ucollection_xml(&rows)
+}
+
+fn ucollection_xml(nodes: &[(String, String, String, bool)]) -> String {
     let mut out = String::from(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><ucollection xmlns=\"http://v8.1c.ru/8.2/uobjects\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
@@ -203,6 +1280,10 @@ name=\"nodeTitle\"><type length=\"0\">9b6abf8b-0173-48e5-b0a0-83b21fcf63c5</type
 </type></field></structure><collection name=\"helpNodeListDescr\" maxCount=\"-1\" itemType=\"helpNodeDescr\"/></descriptions>\
 <type>helpNodeListDescr</type>",
     );
+    if nodes.is_empty() {
+        out.push_str("<data count=\"0\" lastId=\"-1\" fullChanged=\"false\" firstAddedLine=\"0\"/></ucollection>");
+        return out;
+    }
     out.push_str(&format!(
         "<data count=\"{}\" lastId=\"{}\" fullChanged=\"false\" firstAddedLine=\"0\">",
         nodes.len(),
@@ -220,7 +1301,7 @@ name=\"nodeTitle\"><type length=\"0\">9b6abf8b-0173-48e5-b0a0-83b21fcf63c5</type
         out.push_str(&format!("<v>{child}</v></item>"));
     }
     out.push_str("</data></ucollection>");
-    Ok(out)
+    out
 }
 
 fn esc(s: &str) -> String {

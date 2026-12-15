@@ -11,6 +11,7 @@
 
 pub mod form_xml;
 pub mod model;
+mod moxel_read;
 mod obj;
 mod serial;
 pub mod xml;

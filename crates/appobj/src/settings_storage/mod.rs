@@ -24,9 +24,18 @@ mod container;
 mod defaults;
 mod error_processing;
 pub use error_processing::{ErrorProcessingRecord, error_processing_records};
+mod http;
+pub use http::{
+    SearchHistoryItem, UserSettingLoad, UserSettingSaveItem, UserSettingValue, UserSettingsError,
+    can_save_user_data, user_settings_delete, user_settings_load, user_settings_load_default,
+    user_settings_save, user_settings_save_array, user_settings_version,
+};
 mod select;
 mod system;
-pub use system::{SystemSettingsRecord, system_settings_record};
+pub use system::{
+    SystemSettingsRecord, delete_system_settings_record, save_system_settings_text,
+    system_settings_record,
+};
 
 struct Global {
     ru: &'static str,
@@ -412,6 +421,7 @@ fn decode(ex: &mut Execution, blob: &[u8]) -> CallResult<Value> {
 struct Record {
     keys: Keys,
     object: String,
+    version: Option<Uuid16>,
     presentation: String,
     data: Option<Vec<u8>>,
     changed: Option<FieldValue>,
@@ -419,6 +429,15 @@ struct Record {
 
 impl Record {
     fn of(row: &[FieldValue], cols: &Columns) -> Result<Self, HostError> {
+        let version = match row.get(cols.version) {
+            Some(FieldValue::Uuid(u)) => Some(*u),
+            Some(FieldValue::Binary(b)) if b.len() == 16 => b
+                .as_slice()
+                .try_into()
+                .ok()
+                .map(|bytes| RefId(bytes).to_uuid()),
+            _ => None,
+        };
         let presentation = match row.get(cols.presentation) {
             Some(FieldValue::String(s)) => s.clone(),
             _ => String::new(),
@@ -430,6 +449,7 @@ impl Record {
         Ok(Self {
             keys: Keys::of(row, cols)?,
             object: key_of(row, cols.object)?,
+            version,
             presentation,
             data,
             changed: cols.changed(row),
@@ -489,15 +509,7 @@ enum Access {
 
 impl Storage {
     fn table(&self, member: &str) -> CallResult<(TableId, TableInfo)> {
-        let storage = self.app.store().storage();
-        let id = storage
-            .table_by_name(self.table)
-            .ok_or_else(|| internal("the base has no table of the settings storage"))?;
-        let table = storage.table(id);
-        if !table.separators.is_empty() && self.app.options().area().is_none() {
-            return Err(refusal(&format!("{member}: Разделение данных")).into());
-        }
-        Ok((id, table.clone()))
+        table_in(&self.app, self.table, member)
     }
 
     fn admit_read(&self, ex: &mut Execution) -> CallResult<()> {
@@ -569,30 +581,7 @@ impl Storage {
         first: bool,
         keep: impl Fn(&Keys) -> bool,
     ) -> CallResult<Vec<Record>> {
-        let (id, table) = self.table(member)?;
-        let cols = Columns::of(&table)?;
-        let call_txn = CallTxn::of_call(ex);
-        let mut view = read_view(ex, call_txn.as_deref(), &self.app)?;
-        let ceiling = ex.options().memory_limit.unwrap_or(u64::MAX);
-        let remaining = ceiling.saturating_sub(ex.retained_workspace_bytes());
-        let memory = view
-            .read_memory(remaining)
-            .map_err(|e| store_call_error(ex, e))?;
-        let txn = view.txn();
-        let mut found = Vec::new();
-        for item in txn.scan(id).map_err(|e| store_call_error(ex, e))? {
-            ex.charge(1)?;
-            let (_, row) = item.map_err(|e| store_call_error(ex, e))?;
-            budget::admit(ex, &memory, budget::stored_row(&row))?;
-            let keys = Keys::of(&row, &cols)?;
-            if keep(&keys) {
-                found.push(Record::of(&row, &cols)?);
-                if first {
-                    break;
-                }
-            }
-        }
-        Ok(found)
+        records_in(&self.app, self.table, ex, member, first, keep)
     }
 
     fn find(
@@ -701,9 +690,10 @@ impl Storage {
             user: &user,
             presentation: &presentation,
             data: Some(container),
-            now,
+            changed: universal_now(ex)?,
         };
-        self.put(ex, MEMBER, &fresh)
+        self.put(ex, MEMBER, &fresh)?;
+        Ok(Value::Undefined)
     }
 
     fn set_description(&self, ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
@@ -729,7 +719,6 @@ impl Storage {
         };
         let named = user_arg(ex, args, 3, MEMBER)?;
         let user = self.own_user(ex, MEMBER, named, Access::Write)?;
-        let now = now(ex)?;
         let folded = fold_name(&object);
         let data = self
             .find(ex, MEMBER, &folded, &settings, &user)?
@@ -740,104 +729,14 @@ impl Storage {
             user: &user,
             presentation: &presentation,
             data,
-            now,
+            changed: universal_now(ex)?,
         };
         self.put(ex, MEMBER, &fresh)?;
         Ok(Value::from(settings.as_str()))
     }
 
     fn put(&self, ex: &mut Execution, member: &str, fresh: &Fresh<'_>) -> CallResult<Value> {
-        let changed = query_ir::convert::date_from_q(fresh.now)
-            .ok_or_else(|| internal("the date of the write of the settings"))?;
-        let (id, table) = self.table(member)?;
-        let cols = Columns::of(&table)?;
-        let old = cols.hashed.is_none();
-        let object = fold_name(fresh.object);
-        let mut in_place = false;
-        if old {
-            if member != "Сохранить" {
-                cols.hashed(member)?;
-            }
-            in_place = self
-                .find(ex, member, &object, fresh.settings, fresh.user)?
-                .is_some();
-        }
-        let mut row = crate::predefined::blank_row(&self.app, &table, &[]);
-        let version = crate::history::random_v4();
-        let number = |n: u32| FieldValue::Number(Numeric::from_i64(i64::from(n)));
-        let data = match &fresh.data {
-            Some(c) => vec![
-                FieldValue::Storage(c.clone()),
-                FieldValue::Binary(c.clone()),
-            ],
-            None => vec![FieldValue::Null],
-        };
-        let fields = [
-            (cols.user, vec![FieldValue::String(fresh.user.to_string())]),
-            (
-                cols.object,
-                vec![FieldValue::String(fresh.object.to_string())],
-            ),
-            (
-                cols.settings,
-                vec![FieldValue::String(fresh.settings.to_string())],
-            ),
-            (
-                cols.version,
-                vec![
-                    FieldValue::Uuid(version),
-                    FieldValue::Binary(RefId::from_uuid(version).0.to_vec()),
-                ],
-            ),
-            (
-                cols.presentation,
-                if !fresh.presentation.is_empty() {
-                    vec![FieldValue::String(fresh.presentation.to_string())]
-                } else if old {
-                    vec![FieldValue::String(String::new())]
-                } else {
-                    vec![FieldValue::Null, FieldValue::String(String::new())]
-                },
-            ),
-            (cols.data, data),
-        ];
-        let record = fields
-            .into_iter()
-            .map(|(at, cands)| Ok((at, fitting(&table, at, cands)?)))
-            .collect::<Result<Vec<_>, HostError>>()?;
-        let keys =
-            |k: &Keys| k.user == fresh.user && k.object == object && k.settings == fresh.settings;
-        if in_place {
-            self.change(ex, id, &cols, keys, Put::InPlace(&record))?;
-            return Ok(Value::Undefined);
-        }
-        for (at, value) in record {
-            if let Some(slot) = row.get_mut(at) {
-                *slot = value;
-            }
-        }
-        if let Some(hashed) = cols.hashed {
-            let fields = [
-                (hashed.changed, vec![FieldValue::Date(changed)]),
-                (hashed.user_hash, vec![number(key_hash(fresh.user))]),
-                (hashed.settings_hash, vec![number(key_hash(fresh.settings))]),
-            ];
-            for (at, cands) in fields {
-                let value = fitting(&table, at, cands)?;
-                if let Some(slot) = row.get_mut(at) {
-                    *slot = value;
-                }
-            }
-        } else {
-            for s in &table.separators {
-                if let Some(use_field) = s.use_field
-                    && let Some(slot) = row.get_mut(usize::from(use_field.0))
-                {
-                    *slot = FieldValue::Bool(true);
-                }
-            }
-        }
-        self.change(ex, id, &cols, keys, Put::Insert(Some(row)))?;
+        put_in(&self.app, self.table, ex, member, fresh)?;
         Ok(Value::Undefined)
     }
 
@@ -989,61 +888,7 @@ impl Storage {
         doomed: impl Fn(&[FieldValue]) -> Result<bool, HostError>,
         put: Put<'_>,
     ) -> CallResult<()> {
-        let app = &*self.app;
-        let txn =
-            CallTxn::of_call(ex).ok_or_else(|| internal("a write of settings outside a call"))?;
-        txn.check().map_err(|e| e.host())?;
-        txn.begin_unlogged();
-        let written = txn.with_write(app, |w| -> StoreResult<Result<(), HostError>> {
-            let mut handles = Vec::new();
-            for item in w.scan(id)? {
-                let (h, stored) = item?;
-                match doomed(&stored) {
-                    Ok(true) => handles.push((h, matches!(put, Put::InPlace(_)).then_some(stored))),
-                    Ok(false) => {}
-                    Err(e) => return Ok(Err(e)),
-                }
-            }
-            match put {
-                Put::Insert(row) => {
-                    for (h, _) in handles {
-                        w.delete(id, h)?;
-                    }
-                    if let Some(row) = &row {
-                        w.insert(id, row)?;
-                    }
-                }
-                Put::InPlace(fields) => {
-                    let mut found = handles.into_iter();
-                    let (Some((h, Some(stored))), None) = (found.next(), found.next()) else {
-                        return Ok(Err(refusal(
-                            "Сохранить: несколько записей одного ключа в таблице настроек старого формата",
-                        )));
-                    };
-                    let mut row = stored;
-                    for (at, value) in fields {
-                        if let Some(slot) = row.get_mut(*at) {
-                            *slot = value.clone();
-                        }
-                    }
-                    w.update(id, h, &row)?;
-                }
-            }
-            Ok(Ok(()))
-        });
-        txn.end_unlogged();
-        let result = match written {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e.into()),
-            Err(e) => Err(e.call_error(ex)),
-        };
-        match result {
-            Ok(()) => crate::fo_version::commit(ex, app, &txn).map(|_| ()),
-            Err(e) => {
-                let _ = txn.rollback(app);
-                Err(e)
-            }
-        }
+        change_rows(&self.app, ex, id, doomed, put)
     }
 
     fn unmodeled(&self, m: MemberId) -> CallError {
@@ -1054,18 +899,238 @@ impl Storage {
     }
 }
 
-enum Put<'a> {
+pub(super) enum Put<'a> {
     Insert(Option<Vec<FieldValue>>),
     InPlace(&'a [(usize, FieldValue)]),
 }
 
-struct Fresh<'a> {
-    object: &'a str,
-    settings: &'a str,
-    user: &'a str,
-    presentation: &'a str,
-    data: Option<Vec<u8>>,
-    now: BslDate,
+pub(super) struct Fresh<'a> {
+    pub(super) object: &'a str,
+    pub(super) settings: &'a str,
+    pub(super) user: &'a str,
+    pub(super) presentation: &'a str,
+    pub(super) data: Option<Vec<u8>>,
+    pub(super) changed: BslDate,
+}
+
+pub(super) fn table_in(
+    app: &Application,
+    table_name: &str,
+    member: &str,
+) -> CallResult<(TableId, TableInfo)> {
+    let storage = app.store().storage();
+    let id = storage
+        .table_by_name(table_name)
+        .ok_or_else(|| internal("the base has no table of the settings storage"))?;
+    let table = storage.table(id);
+    if !table.separators.is_empty() && app.options().area().is_none() {
+        return Err(refusal(&format!("{member}: Разделение данных")).into());
+    }
+    Ok((id, table.clone()))
+}
+
+fn records_in(
+    app: &Application,
+    table_name: &str,
+    ex: &mut Execution,
+    member: &str,
+    first: bool,
+    keep: impl Fn(&Keys) -> bool,
+) -> CallResult<Vec<Record>> {
+    let (id, table) = table_in(app, table_name, member)?;
+    let cols = Columns::of(&table)?;
+    let call_txn = CallTxn::of_call(ex);
+    let mut view = read_view(ex, call_txn.as_deref(), app)?;
+    let ceiling = ex.options().memory_limit.unwrap_or(u64::MAX);
+    let remaining = ceiling.saturating_sub(ex.retained_workspace_bytes());
+    let memory = view
+        .read_memory(remaining)
+        .map_err(|e| store_call_error(ex, e))?;
+    let txn = view.txn();
+    let mut found = Vec::new();
+    for item in txn.scan(id).map_err(|e| store_call_error(ex, e))? {
+        ex.charge(1)?;
+        let (_, row) = item.map_err(|e| store_call_error(ex, e))?;
+        budget::admit(ex, &memory, budget::stored_row(&row))?;
+        let keys = Keys::of(&row, &cols)?;
+        if keep(&keys) {
+            found.push(Record::of(&row, &cols)?);
+            if first {
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn change_rows(
+    app: &Application,
+    ex: &mut Execution,
+    id: TableId,
+    doomed: impl Fn(&[FieldValue]) -> Result<bool, HostError>,
+    put: Put<'_>,
+) -> CallResult<()> {
+    let txn = CallTxn::of_call(ex).ok_or_else(|| internal("a write of settings outside a call"))?;
+    txn.check().map_err(|e| e.host())?;
+    txn.begin_unlogged();
+    let written = txn.with_write(app, |w| -> StoreResult<Result<(), HostError>> {
+        let mut handles = Vec::new();
+        for item in w.scan(id)? {
+            let (h, stored) = item?;
+            match doomed(&stored) {
+                Ok(true) => handles.push((h, matches!(put, Put::InPlace(_)).then_some(stored))),
+                Ok(false) => {}
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        match put {
+            Put::Insert(row) => {
+                for (h, _) in handles {
+                    w.delete(id, h)?;
+                }
+                if let Some(row) = &row {
+                    w.insert(id, row)?;
+                }
+            }
+            Put::InPlace(fields) => {
+                let mut found = handles.into_iter();
+                let (Some((h, Some(stored))), None) = (found.next(), found.next()) else {
+                    return Ok(Err(refusal(
+                        "Сохранить: несколько записей одного ключа в таблице настроек старого формата",
+                    )));
+                };
+                let mut row = stored;
+                for (at, value) in fields {
+                    if let Some(slot) = row.get_mut(*at) {
+                        *slot = value.clone();
+                    }
+                }
+                w.update(id, h, &row)?;
+            }
+        }
+        Ok(Ok(()))
+    });
+    txn.end_unlogged();
+    let result = match written {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(e) => Err(e.call_error(ex)),
+    };
+    match result {
+        Ok(()) => crate::fo_version::commit(ex, app, &txn).map(|_| ()),
+        Err(e) => {
+            let _ = txn.rollback(app);
+            Err(e)
+        }
+    }
+}
+
+pub(super) fn put_in(
+    app: &Application,
+    table_name: &str,
+    ex: &mut Execution,
+    member: &str,
+    fresh: &Fresh<'_>,
+) -> CallResult<Uuid16> {
+    let changed = query_ir::convert::date_from_q(fresh.changed)
+        .ok_or_else(|| internal("the date of the write of the settings"))?;
+    let (id, table) = table_in(app, table_name, member)?;
+    let cols = Columns::of(&table)?;
+    let old = cols.hashed.is_none();
+    let object = fold_name(fresh.object);
+    let mut in_place = false;
+    if old {
+        if member != "Сохранить" {
+            cols.hashed(member)?;
+        }
+        in_place = !records_in(app, table_name, ex, member, true, |k| {
+            k.user == fresh.user && k.object == object && k.settings == fresh.settings
+        })?
+        .is_empty();
+    }
+    let mut row = crate::predefined::blank_row(app, &table, &[]);
+    let version = crate::history::random_v4();
+    let number = |n: u32| FieldValue::Number(Numeric::from_i64(i64::from(n)));
+    let data = match &fresh.data {
+        Some(c) => vec![
+            FieldValue::Storage(c.clone()),
+            FieldValue::Binary(c.clone()),
+        ],
+        None => vec![FieldValue::Null],
+    };
+    let fields = [
+        (cols.user, vec![FieldValue::String(fresh.user.to_string())]),
+        (
+            cols.object,
+            vec![FieldValue::String(fresh.object.to_string())],
+        ),
+        (
+            cols.settings,
+            vec![FieldValue::String(fresh.settings.to_string())],
+        ),
+        (
+            cols.version,
+            vec![
+                FieldValue::Uuid(version),
+                FieldValue::Binary(RefId::from_uuid(version).0.to_vec()),
+            ],
+        ),
+        (
+            cols.presentation,
+            vec![FieldValue::String(fresh.presentation.to_string())],
+        ),
+        (cols.data, data),
+    ];
+    let record = fields
+        .into_iter()
+        .map(|(at, cands)| Ok((at, fitting(&table, at, cands)?)))
+        .collect::<Result<Vec<_>, HostError>>()?;
+    let keys =
+        |k: &Keys| k.user == fresh.user && k.object == object && k.settings == fresh.settings;
+    if in_place {
+        change_rows(
+            app,
+            ex,
+            id,
+            |r| Keys::of(r, &cols).map(|k| keys(&k)),
+            Put::InPlace(&record),
+        )?;
+        return Ok(version);
+    }
+    for (at, value) in record {
+        if let Some(slot) = row.get_mut(at) {
+            *slot = value;
+        }
+    }
+    if let Some(hashed) = cols.hashed {
+        let fields = [
+            (hashed.changed, vec![FieldValue::Date(changed)]),
+            (hashed.user_hash, vec![number(key_hash(fresh.user))]),
+            (hashed.settings_hash, vec![number(key_hash(fresh.settings))]),
+        ];
+        for (at, cands) in fields {
+            let value = fitting(&table, at, cands)?;
+            if let Some(slot) = row.get_mut(at) {
+                *slot = value;
+            }
+        }
+    } else {
+        for s in &table.separators {
+            if let Some(use_field) = s.use_field
+                && let Some(slot) = row.get_mut(usize::from(use_field.0))
+            {
+                *slot = FieldValue::Bool(true);
+            }
+        }
+    }
+    change_rows(
+        app,
+        ex,
+        id,
+        |r| Keys::of(r, &cols).map(|k| keys(&k)),
+        Put::Insert(Some(row)),
+    )?;
+    Ok(version)
 }
 
 fn date_value(v: Option<&FieldValue>) -> Value {
@@ -1093,7 +1158,14 @@ fn value_mismatch(n: usize) -> HostError {
     e
 }
 
-fn now(ex: &mut Execution) -> CallResult<BslDate> {
+pub(super) fn universal_now(ex: &mut Execution) -> CallResult<BslDate> {
+    match ex.call_global("ТекущаяУниверсальнаяДата", &mut [])? {
+        Value::Date(d) => Ok(d),
+        _ => Err(internal("ТекущаяУниверсальнаяДата").into()),
+    }
+}
+
+pub(super) fn now(ex: &mut Execution) -> CallResult<BslDate> {
     match ex.call_global("ТекущаяДата", &mut [])? {
         Value::Date(d) => Ok(d),
         _ => Err(internal("ТекущаяДата").into()),

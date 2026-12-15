@@ -588,7 +588,11 @@ impl XdtoCodec for ColorCodec {
         let Some(kind) = Self::of(v) else {
             return Err(s.mismatch(ex));
         };
-        let Some(text) = text_of(kind, false).map(|p| p.lexical()) else {
+        let item = match kind {
+            ColorKind::Item(k) => style::item_name(ex, k).map(|n| QName::new(NS_STYLE, &n).clark()),
+            _ => None,
+        };
+        let Some(text) = item.or_else(|| text_of(kind, false).map(|p| p.lexical())) else {
             return Err(s.fail(HostError::not_implemented("Цвет", "Сериализация")));
         };
         s.account(ex, text.len() as u64)?;
@@ -616,10 +620,24 @@ impl XdtoCodec for ColorCodec {
         } else if let Some((ns, local)) = t.strip_prefix('{').and_then(|r| r.split_once('}')) {
             match ns {
                 NS_WEB => static_name(types().web_colors, local).map(ColorKind::Web),
-                NS_STYLE => static_name(types().style_colors, local).map(|n| ColorKind::Style {
-                    name: Some(n),
-                    id: style_color_id(n),
-                }),
+                NS_STYLE => {
+                    let builtin = static_name(types().style_colors, local);
+                    let item = style::item_by_name(ex, style::StyleItemKind::Color, local);
+                    let exact = item
+                        .and_then(|k| style::item_name(ex, k))
+                        .is_some_and(|n| n == local);
+                    if item.is_some() && (builtin.is_some() || !exact) {
+                        return Err(
+                            s.fail(HostError::not_implemented("Цвет", "ЧтениеЭлементаСтиля"))
+                        );
+                    }
+                    builtin
+                        .map(|n| ColorKind::Style {
+                            name: Some(n),
+                            id: style_color_id(n),
+                        })
+                        .or_else(|| item.map(ColorKind::Item))
+                }
                 _ => None,
             }
         } else {

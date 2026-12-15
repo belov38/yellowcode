@@ -1,14 +1,17 @@
 use crate::runtime::{InputError, RawRequest, decode_request, read_raw_request};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use yellowcode_core::service::thin as codec;
 use yellowcode_server::front::{Front, Raw, cookie_tag};
 use yellowcode_server::service::ResponseData;
 use yellowcode_server::service::wire::{Unimplemented, WireResponse};
-use yellowcode_server::thin::{Encoding, ThinConfig, ThinServer, negotiate, open_process};
+use yellowcode_server::thin::{
+    Encoding, ThinConfig, ThinServer, negotiate, open_process, seance_of,
+};
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
@@ -118,12 +121,80 @@ impl Log for StderrLog {
     }
 }
 
+pub const REASON_CHARS: usize = 200;
+
+pub const SILENT_AFTER_LOGIN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Logins {
+    silent: Mutex<HashMap<String, Instant>>,
+}
+
+impl Logins {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.silent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn heard(&self, seance: &str) {
+        self.lock().remove(seance);
+    }
+
+    fn logged_in(&self, seance: String) {
+        self.lock().insert(seance, Instant::now());
+    }
+
+    fn silent(&self, after: Duration) -> Vec<String> {
+        let mut map = self.lock();
+        let gone: Vec<String> = map
+            .iter()
+            .filter(|(_, at)| at.elapsed() >= after)
+            .map(|(s, _)| s.clone())
+            .collect();
+        for s in &gone {
+            map.remove(s);
+        }
+        gone
+    }
+}
+
 pub fn serve(
     server: Arc<Front>,
     listener: TcpListener,
     config: &Config,
     stop: &Arc<AtomicBool>,
     log: Arc<dyn Log>,
+) -> io::Result<()> {
+    let logins = Arc::new(Logins::default());
+    let watching = Arc::new(AtomicBool::new(true));
+    {
+        let (logins, watching, log) =
+            (Arc::clone(&logins), Arc::clone(&watching), Arc::clone(&log));
+        let _ = std::thread::Builder::new()
+            .name("yellowcode-thin-logins".to_owned())
+            .spawn(move || {
+                while watching.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    for seance in logins.silent(SILENT_AFTER_LOGIN) {
+                        log.line(&format!(
+                            "thin-silent: сеанс {seance}: после login нет запросов {} с",
+                            SILENT_AFTER_LOGIN.as_secs()
+                        ));
+                    }
+                }
+            });
+    }
+    let served = accept(server, listener, config, stop, log, &logins);
+    watching.store(false, Ordering::SeqCst);
+    served
+}
+
+fn accept(
+    server: Arc<Front>,
+    listener: TcpListener,
+    config: &Config,
+    stop: &Arc<AtomicBool>,
+    log: Arc<dyn Log>,
+    logins: &Arc<Logins>,
 ) -> io::Result<()> {
     let open = Arc::new(AtomicUsize::new(0));
     let origin = format!("http://{}", listener.local_addr()?);
@@ -147,18 +218,19 @@ pub fn serve(
             crate::close_gracefully(&stream);
             continue;
         }
-        let (server, counter, log, origin, idle) = (
+        let (server, counter, log, origin, idle, logins) = (
             Arc::clone(&server),
             Arc::clone(&open),
             Arc::clone(&log),
             origin.clone(),
             config.idle,
+            Arc::clone(logins),
         );
         let spawned = std::thread::Builder::new()
             .name(format!("yellowcode-thin-c{number}"))
             .stack_size(memory_budget::OWNER_WORKER_STACK_BYTES)
             .spawn(move || {
-                connection(&server, &stream, &origin, idle, number, &*log);
+                connection(&server, &stream, &origin, idle, number, &*log, &logins);
                 crate::close_gracefully(&stream);
                 counter.fetch_sub(1, Ordering::SeqCst);
             });
@@ -183,6 +255,7 @@ fn connection(
     idle: Duration,
     number: u64,
     log: &dyn Log,
+    logins: &Logins,
 ) {
     if stream.set_read_timeout(Some(idle)).is_err() || stream.set_write_timeout(Some(idle)).is_err()
     {
@@ -203,7 +276,7 @@ fn connection(
             }
         };
         let keep = if Front::is_thin(&raw.target) {
-            thin_request(server, stream, raw, origin, number, log)
+            thin_request(server, stream, raw, origin, number, log, logins)
         } else {
             service_request(server, stream, &raw, number, log)
         };
@@ -220,6 +293,7 @@ fn thin_request(
     origin: &str,
     number: u64,
     log: &dyn Log,
+    logins: &Logins,
 ) -> bool {
     let mut request = match decode_request(raw, origin) {
         Ok(r) => r,
@@ -235,6 +309,9 @@ fn thin_request(
         .map(|(_, v)| format!("?cmd={v}"))
         .unwrap_or_default();
     let sent = request.body.len();
+    if let Some(seance) = header(&request.headers, "vrs-session").and_then(seance_of) {
+        logins.heard(&seance);
+    }
     let response = match decode(&request.headers, &request.body) {
         Ok(body) => {
             request.body = body;
@@ -245,14 +322,147 @@ fn thin_request(
     };
     let encoding = negotiate(header(&request.headers, "Accept-Encoding"));
     let written = write(stream, &response, Some(encoding));
+    let sync = header(&request.headers, "Pragma")
+        .and_then(|p| p.split(',').find_map(|x| x.trim().strip_prefix("sync=")))
+        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        .map(|n| format!(" sync={n}"))
+        .unwrap_or_default();
     log.line(&format!(
-        "thin c{number}: {} {}{cmd} {sent} -> {} {}",
+        "thin c{number}: {} {}{cmd} {sent} -> {} {}{sync}",
         request.method,
         request.path,
         response.status,
         response.body.len()
     ));
+    if let Some(line) = journal_line(number, &request.method, &request.path, &cmd, &response) {
+        log.line(&line);
+    }
+    if request.method == "POST"
+        && request.path == "/e1cib/login"
+        && response.status == 200
+        && let Some(seance) = header(&response.headers, "vrs-session").and_then(seance_of)
+    {
+        logins.logged_in(seance);
+    }
     written.is_ok()
+}
+
+fn journal_line(
+    number: u64,
+    method: &str,
+    path: &str,
+    cmd: &str,
+    response: &ResponseData,
+) -> Option<String> {
+    let at = format!("c{number}: {method} {path}{cmd} -> {}", response.status);
+    if response.status >= 400 {
+        let (reason, text) = failure_reason(response);
+        let reason = reason.map(|r| format!(" reason={r}")).unwrap_or_default();
+        return Some(format!("thin-fail {at}{reason} {text}"));
+    }
+    let mut marks = Vec::new();
+    if header(&response.headers, "vrs-messages") == Some("1") {
+        marks.push("messages");
+    }
+    if cmd == "?cmd=synchException" {
+        marks.push("synchException");
+    }
+    if contains(&response.body, b"<exception ") || contains(&response.body, b"Exception\"") {
+        marks.push("exception");
+    }
+    (!marks.is_empty()).then(|| format!("thin-mark {at} {}", marks.join(",")))
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn failure_reason(response: &ResponseData) -> (Option<String>, String) {
+    let body = String::from_utf8_lossy(&response.body);
+    let body = body.trim_start_matches('\u{feff}');
+    if body.is_empty() {
+        return (None, "без тела".to_owned());
+    }
+    if body.contains("<exception") {
+        let reason = attribute(body, "reason");
+        let mut texts = Vec::new();
+        let mut rest = body;
+        while let Some(at) = rest.find("<descr") {
+            let after = &rest[at..];
+            let (Some(open), Some(close)) = (after.find('>'), after.find("</descr>")) else {
+                break;
+            };
+            if open < close {
+                texts.push(unescape(&after[open + 1..close]));
+            }
+            rest = &after[close + "</descr>".len()..];
+        }
+        if !texts.is_empty() {
+            return (reason, short(&texts.join(" / ")));
+        }
+        return (reason, format!("тело {} байт", response.body.len()));
+    }
+    let plain = header(&response.headers, "Content-Type")
+        .is_some_and(|t| t.starts_with("text/plain"))
+        || !body.trim_start().starts_with('<');
+    if plain {
+        return (None, short(body));
+    }
+    (None, format!("тело {} байт", response.body.len()))
+}
+
+fn attribute(body: &str, name: &str) -> Option<String> {
+    let key = format!(" {name}=\"");
+    let at = body.find(&key)? + key.len();
+    let len = body[at..].find('"')?;
+    Some(body[at..at + len].to_owned())
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#xA;", "\n")
+        .replace("&#xD;", "")
+        .replace("&amp;", "&")
+}
+
+fn short(text: &str) -> String {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    for c in text.trim().chars() {
+        match quote {
+            Some(end) => {
+                if c == end {
+                    quote = None;
+                    out.push_str("…»");
+                }
+            }
+            None => match c {
+                '«' => {
+                    quote = Some('»');
+                    out.push('«');
+                }
+                '"' => {
+                    quote = Some('"');
+                    out.push('«');
+                }
+                '\r' => {}
+                '\n' => out.push_str(" | "),
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            },
+        }
+    }
+    if quote.is_some() {
+        out.push_str("…»");
+    }
+    let out = out.trim();
+    match out.char_indices().nth(REASON_CHARS) {
+        Some((cut, _)) => format!("{}…", &out[..cut]),
+        None => out.to_owned(),
+    }
 }
 
 fn service_request(

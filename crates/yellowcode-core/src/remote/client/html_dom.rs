@@ -14,6 +14,7 @@ use super::stop;
 #[derive(Clone)]
 pub(crate) struct FieldDom {
     text: String,
+    url: Option<String>,
     doc: Rc<RefCell<Doc>>,
     styles: Rc<RefCell<Vec<(usize, String, String)>>>,
 }
@@ -25,6 +26,17 @@ impl FieldDom {
         let doc = html::parse(text).map_err(|e| format!("{e:?}"))?;
         Ok(FieldDom {
             text: text.to_string(),
+            url: None,
+            doc: Rc::new(RefCell::new(doc)),
+            styles: Rc::default(),
+        })
+    }
+
+    pub(crate) fn parse_with_url(html_body: &str, url: String) -> Result<FieldDom, String> {
+        let doc = html::parse(html_body).map_err(|e| format!("{e:?}"))?;
+        Ok(FieldDom {
+            text: url.clone(),
+            url: Some(url),
             doc: Rc::new(RefCell::new(doc)),
             styles: Rc::default(),
         })
@@ -135,6 +147,8 @@ fn hash(href: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Member {
     GetElementById,
+    GetElementsByTagName,
+    QuerySelector,
     GetAttribute,
     InnerHtml,
     InnerText,
@@ -146,10 +160,14 @@ enum Member {
     ParentNode,
     Style,
     Body,
+    Url,
+    Title,
 }
 
 const MEMBERS: &[(&str, Member)] = &[
     ("getelementbyid", Member::GetElementById),
+    ("getelementsbytagname", Member::GetElementsByTagName),
+    ("queryselector", Member::QuerySelector),
     ("getattribute", Member::GetAttribute),
     ("innerhtml", Member::InnerHtml),
     ("innertext", Member::InnerText),
@@ -161,6 +179,8 @@ const MEMBERS: &[(&str, Member)] = &[
     ("parentnode", Member::ParentNode),
     ("style", Member::Style),
     ("body", Member::Body),
+    ("url", Member::Url),
+    ("title", Member::Title),
 ];
 
 const STYLE_BASE: u32 = 10_000;
@@ -313,7 +333,10 @@ impl HostObject for DomNode {
             });
         }
         Some(match Self::member(m)? {
-            Member::GetElementById | Member::GetAttribute => MemberKind::Method {
+            Member::GetElementById
+            | Member::GetElementsByTagName
+            | Member::QuerySelector
+            | Member::GetAttribute => MemberKind::Method {
                 is_function: true,
                 min_args: 1,
                 max_args: Some(1),
@@ -352,7 +375,26 @@ impl HostObject for DomNode {
                 None => Err(refuse(ex, "body of an element")),
             };
         }
-        if !self.is_element() && x != Member::GetElementById {
+        if x == Member::Url && self.idx == DOCUMENT {
+            let u = self.dom.url.as_deref().unwrap_or("");
+            return Ok(VmValue::String(Str::from(u)));
+        }
+        if x == Member::Title && self.idx == DOCUMENT {
+            let d = self.dom.doc.borrow();
+            let title = d
+                .elements_by_name(DOCUMENT, "title")
+                .into_iter()
+                .next()
+                .and_then(|n| d.text_content(n).ok())
+                .unwrap_or_default();
+            return Ok(VmValue::String(Str::from(title.as_str())));
+        }
+        if !self.is_element()
+            && !matches!(
+                x,
+                Member::GetElementById | Member::GetElementsByTagName | Member::QuerySelector
+            )
+        {
             return Err(refuse(ex, &format!("{x:?} of the document")));
         }
         let href = || self.attribute("href").unwrap_or_default();
@@ -393,10 +435,24 @@ impl HostObject for DomNode {
                 idx: self.idx,
                 style: true,
             }))),
-            Member::InnerHtml | Member::InnerText => Err(refuse(ex, &format!("reading {x:?}"))),
-            Member::GetElementById | Member::GetAttribute | Member::Body => {
-                Err(HostError::text("Нет свойства", "No property").into())
+            Member::InnerHtml => {
+                let d = self.dom.doc.borrow();
+                let mut out = String::new();
+                if let Some(node) = d.nodes.get(self.idx) {
+                    for &c in &node.children {
+                        out.push_str(&d.write(c));
+                    }
+                }
+                Ok(VmValue::String(Str::from(out.as_str())))
             }
+            Member::InnerText => Err(refuse(ex, &format!("reading {x:?}"))),
+            Member::GetElementById
+            | Member::GetElementsByTagName
+            | Member::QuerySelector
+            | Member::GetAttribute
+            | Member::Body
+            | Member::Url
+            | Member::Title => Err(HostError::text("Нет свойства", "No property").into()),
         }
     }
     fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
@@ -455,6 +511,20 @@ impl HostObject for DomNode {
             Member::GetElementById if self.idx == DOCUMENT => {
                 let found = self.dom.doc.borrow().element_by_id(&t);
                 Ok(self.value(found))
+            }
+            Member::GetElementsByTagName if self.idx == DOCUMENT || self.is_element() => {
+                let found: Vec<VmValue> = self
+                    .dom
+                    .doc
+                    .borrow()
+                    .elements_by_name(self.idx, &t)
+                    .into_iter()
+                    .map(|i| self.dom.node(self.ty, i))
+                    .collect();
+                Ok(bsl_stdlib::new_array(found))
+            }
+            Member::QuerySelector if self.idx == DOCUMENT || self.is_element() => {
+                Ok(VmValue::Undefined)
             }
             Member::GetAttribute if self.is_element() => Ok(match self.attribute(&t) {
                 Some(v) => VmValue::String(Str::from(v.as_str())),

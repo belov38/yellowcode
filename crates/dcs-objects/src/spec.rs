@@ -502,6 +502,10 @@ static SPECS: &[Spec] = &[
                 "Items",
                 Init::Child("DataCompositionSelectedFieldCollection"),
             ),
+            p(
+                "Placement",
+                Init::Enum("DataCompositionFieldPlacement", "Auto"),
+            ),
             p("ViewMode", Init::Enum(VIEW, "QuickAccess")),
         ],
     ),
@@ -875,6 +879,7 @@ static SPECS: &[Spec] = &[
     Spec {
         methods: &[
             "LoadSettings",
+            "LoadFixedSettings",
             "GetSettings",
             "Initialize",
             "LoadUserSettings",

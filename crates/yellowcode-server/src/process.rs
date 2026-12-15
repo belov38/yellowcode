@@ -1205,6 +1205,10 @@ impl RuntimeProcess {
         self.lock().slots.get(&handle).map(|s| s.number)
     }
 
+    pub fn session_user(&self, handle: SessionHandle) -> Option<SessionUser> {
+        self.lock().slots.get(&handle).map(|s| s.user.clone())
+    }
+
     pub fn idle_timeout(&self) -> Duration {
         self.config.idle_timeout
     }

@@ -10,8 +10,10 @@ mod sections;
 mod styles;
 mod texts;
 mod url_refs;
+mod user_settings;
 mod values;
 mod wire;
+pub use wire::seance_of;
 
 pub use model::{Interface, Model, Refusal, Window};
 pub use pictures::{PLATFORM_PICTURES, std_url as standard_picture_url};
@@ -150,6 +152,7 @@ pub type SystemFiles = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
 pub struct ThinServer {
     process: Arc<RuntimeProcess>,
     model: Model,
+    windows: Mutex<HashMap<Vec<String>, SharedWindow>>,
     config: ThinConfig,
     instance_id: String,
     nobody: String,
@@ -158,11 +161,9 @@ pub struct ThinServer {
     reaper: Option<Reaper>,
     sequence: AtomicU64,
     system_files: OnceLock<SystemFiles>,
+    platform_help: OnceLock<help::PlatformHelp>,
     history: Mutex<HashMap<String, Vec<HistoryItem>>>,
-    user_settings: Mutex<HashMap<SettingsKey, (String, Vec<u8>)>>,
 }
-
-type SettingsKey = (String, String, String, String);
 
 #[derive(Clone, Debug)]
 struct HistoryItem {
@@ -243,16 +244,6 @@ fn query<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.as_str())
-}
-
-fn settings_key(req: &RequestData, live: &Live<'_>) -> SettingsKey {
-    let part = |name| query(req, name).unwrap_or_default().to_owned();
-    (
-        live.user_id.to_owned(),
-        part("objectKey"),
-        part("settingsKey"),
-        part("storageKind"),
-    )
 }
 
 fn query_encode(s: &str) -> String {
@@ -346,7 +337,17 @@ impl ThinServer {
             return Err(Refusal(format!("the locale of the base {}", config.locale)));
         }
         let app = process.application();
-        let model = Model::build(&app.model().config, app.store().storage())?;
+        let anonymous = appobj::SessionUser {
+            uuid: Default::default(),
+            name: String::new(),
+            full_name: String::new(),
+            roles: Vec::new(),
+            no_users: true,
+        };
+        let roles = app.cmi_roles_for_user(&anonymous);
+        let model = with_access(app, roles.as_deref(), |access| {
+            Model::build_with(&app.model().config, app.store().storage(), access)
+        })?;
         let digest = <w::Sha256 as w::Digest>::digest(
             format!("yellowcode thin user {}", model.config_id).as_bytes(),
         );
@@ -365,6 +366,7 @@ impl ThinServer {
         Ok(ThinServer {
             process,
             model,
+            windows: Mutex::new(HashMap::new()),
             config,
             instance_id,
             nobody: wire::guid(&nobody),
@@ -373,15 +375,9 @@ impl ThinServer {
             reaper,
             sequence: AtomicU64::new(1),
             system_files: OnceLock::new(),
+            platform_help: OnceLock::new(),
             history: Mutex::new(HashMap::new()),
-            user_settings: Mutex::new(HashMap::new()),
         })
-    }
-
-    fn settings(&self) -> std::sync::MutexGuard<'_, HashMap<SettingsKey, (String, Vec<u8>)>> {
-        self.user_settings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn reap_idle(&self) -> usize {
@@ -482,6 +478,9 @@ impl ThinServer {
             r.headers.retain(|(k, _)| k != "Content-Language");
             return r;
         }
+        if req.path.as_str() == "/e1cib/userSettings" && named_seance(req).is_none() {
+            return wire::forbidden(&req.method, &req.path);
+        }
         self.handle_session(req)
     }
 
@@ -549,6 +548,11 @@ impl ThinServer {
         let Some((handle, version, user_id, shown)) = live else {
             return wire::session_gone(&req.method, &req.path, &id);
         };
+        if let Err(ProcessError::Gone) = self.process.touch_client_session(&self.context(), handle)
+        {
+            self.lock().remove(&id);
+            return wire::session_gone(&req.method, &req.path, &id);
+        }
         let r = self.dispatch(
             req,
             Some(&Live {
@@ -608,6 +612,25 @@ impl ThinServer {
             ("GET", p)
                 if p.strip_prefix("/e1cib/types/").is_some_and(|id| {
                     self.model
+                        .ref_set_types
+                        .iter()
+                        .any(|(c, _)| c.eq_ignore_ascii_case(id))
+                }) =>
+            {
+                let id = p.trim_start_matches("/e1cib/types/");
+                match self
+                    .model
+                    .ref_set_types
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(id))
+                {
+                    Some((_, t)) => cached(xml(t.clone()), "public"),
+                    None => refused(&format!("{method} {p}")),
+                }
+            }
+            ("GET", p)
+                if p.strip_prefix("/e1cib/types/").is_some_and(|id| {
+                    self.model
                         .characteristic_types
                         .iter()
                         .any(|(c, _)| c.eq_ignore_ascii_case(id))
@@ -636,7 +659,9 @@ impl ThinServer {
                 Some(l) => self.global_search(req, l),
                 None => refused("глобальный поиск вне сеанса (misc?cmd=gsQuery)"),
             },
-            ("POST", "/e1cib/misc") if cmd == Some("getPresentations") => self.presentations(req),
+            ("POST", "/e1cib/misc") if cmd == Some("getPresentations") => {
+                self.presentations(req, live)
+            }
             ("POST", "/e1cib/misc") if cmd == Some("outputUL") => match live {
                 Some(l) => self.forms(req, l),
                 None => refused("вывод списка вне сеанса (misc?cmd=outputUL)"),
@@ -659,41 +684,14 @@ impl ThinServer {
                 Some(l) => self.data_file(req, l.handle),
                 None => refused(&format!("данные по ссылке вне сеанса ({p})")),
             },
-            ("GET", p) if p.starts_with("/e1cib/helpservice/objecturl/") => self.help_object_url(p),
-            ("GET", "/e1cib/helpservice/contents") => self.help_contents(),
-            ("GET", "/e1cib/helpservice/topics/v8help/service_book/service_style") => {
-                let sysver = query(req, "sysver").unwrap_or("8.5.1.1529");
-                let mut r = answer(
-                    200,
-                    Some("text/css; charset=UTF-8"),
-                    help::missing_style(sysver).into_bytes(),
-                );
-                r.headers.push((
-                    "Cache-Control".to_owned(),
-                    "private, max-age=31536000".to_owned(),
-                ));
-                r
+            ("GET", p) if p.starts_with("/e1cib/helpservice/") => {
+                self.dispatch_helpservice(req, p, live)
             }
-            ("GET", p) if p.starts_with("/e1cib/helpservice/topics/") => {
-                let sysver = query(req, "sysver").unwrap_or("8.5.1.1529");
-                let topic = &p["/e1cib/helpservice/topics/".len()..];
-                if let Some(t) = topic.strip_prefix("v8help/") {
-                    return self.platform_help(t, sysver, query(req, "taxi").is_some());
-                }
-                let config = &self.process.application().model().config;
-                match help::object_page(config, topic, sysver) {
-                    Some(Ok(page)) => {
-                        let mut r =
-                            answer(200, Some("text/html; charset=UTF-8"), page.into_bytes());
-                        r.headers.push((
-                            "Cache-Control".to_owned(),
-                            "private, max-age=31536000".to_owned(),
-                        ));
-                        r
-                    }
-                    Some(Err(why)) => refused(&format!("справка: {why}")),
-                    None => self.help_topic(p),
-                }
+            (m, p)
+                if p == "/e1cib/misc/typeClientMiscInfo"
+                    || p.starts_with("/e1cib/misc/typeClientMiscInfo/") =>
+            {
+                self.type_client_misc_info(m, p, live)
             }
             ("GET", "/e1cib/misc/values") => self.predefined_value(req),
             ("POST", "/e1cib/misc") if cmd == Some("refs") => match live {
@@ -744,12 +742,7 @@ impl ThinServer {
                 Some(l) => self.call(req, l),
                 None => refused("серверный вызов вне сеанса"),
             },
-            ("GET", "/e1cib/userSettings") if cmd == Some("delete") => {
-                if let Some(l) = live {
-                    self.settings().remove(&settings_key(req, l));
-                }
-                empty(200)
-            }
+            (_, "/e1cib/userSettings") => self.handle_user_settings(req, live),
             ("POST", "/e1cib/table") if cmd == Some("loadTableMarksAppearances") => {
                 xml(String::from(
                     "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
@@ -758,39 +751,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 <shapesAppearance xsi:nil=\"true\"/><iconsAppearance xsi:nil=\"true\"/></request>",
                 ))
             }
-            ("GET", "/e1cib/userSettings") => {
-                let saved = live.and_then(|l| self.settings().get(&settings_key(req, l)).cloned());
-                let (mut r, version) = match saved {
-                    Some((version, body)) => (xml(body), version),
-                    None => (
-                        empty(204),
-                        "00000000-0000-0000-0000-000000000000".to_owned(),
-                    ),
-                };
-                r.headers
-                    .push(("ETag".to_owned(), format!("\"{version}\"")));
-                r.headers.push((
-                    "Cache-Control".to_owned(),
-                    "private, must-revalidate, max-age=0".to_owned(),
-                ));
-                r
-            }
-            ("POST", "/e1cib/userSettings") if cmd == Some("saveArray") => empty(200),
-            ("POST", "/e1cib/userSettings") if cmd == Some("save") => match live {
-                Some(l) => match random_guid() {
-                    Ok(version) => {
-                        self.settings()
-                            .insert(settings_key(req, l), (version, req.body.clone()));
-                        empty(200)
-                    }
-                    Err(_) => {
-                        refused("версия пользовательских настроек без источника случайных чисел")
-                    }
-                },
-                None => refused(
-                    "сохранение пользовательских настроек вне сеанса (userSettings?cmd=save)",
-                ),
-            },
             ("POST", "/e1cib/misc")
                 if cmd == Some("syncLFEFChoiceHistory") && query(req, "saveOnly").is_some() =>
             {
@@ -833,7 +793,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             ("GET", p)
                 if p.starts_with("/e1cib/cmi/") || p.starts_with("/e1cib/pictureCollection/") =>
             {
-                match &self.model.window {
+                match &*self.window_of(live) {
                     Ok(w) => self.window_request(req, live, p, w),
                     Err(r) => refused(&format!("главное окно ({p}): {r}")),
                 }
@@ -977,6 +937,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 
     fn login(&self, req: &RequestData) -> ResponseData {
+        if let Some(r) = client_build_refusal(req) {
+            return r;
+        }
         self.reap_idle();
         if req.body.is_empty() && query(req, "sid").is_none() {
             return self.plain_login(req);
@@ -1402,6 +1365,48 @@ clientId=\"\" admin=\"true\"/>"
         )
     }
 
+    fn window_of(&self, live: Option<&Live<'_>>) -> WinRef<'_> {
+        let Some(user) = live
+            .filter(|_| self.process.has_users())
+            .and_then(|l| self.process.session_user(l.handle))
+            .filter(|u| !u.no_users)
+        else {
+            return WinRef::Base(&self.model.window);
+        };
+        let app = self.process.application();
+        let roles = app.cmi_roles_for_user(&user);
+        let mut key: Vec<String> = roles
+            .iter()
+            .flatten()
+            .map(|g| g.to_string().to_ascii_lowercase())
+            .collect();
+        key.sort();
+        key.dedup();
+        if let Some(w) = self
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return WinRef::Own(Arc::clone(w));
+        }
+        let built = Arc::new(with_access(app, roles.as_deref(), |access| {
+            model::window(
+                &app.model().config,
+                &self.model.config_id,
+                &self.model.lang,
+                self.model.interface,
+                self.model.compat,
+                access,
+            )
+        }));
+        self.windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Arc::clone(&built));
+        WinRef::Own(built)
+    }
+
     fn panels(&self, live: &Live<'_>) -> String {
         let served = |w: &Window| {
             w.sections.iter().all(|s| {
@@ -1409,7 +1414,8 @@ clientId=\"\" admin=\"true\"/>"
                     .is_ok_and(|hidden| matches!(s.func_menu_xml(&hidden), Ok(Some(_))))
             })
         };
-        match (&self.model.panels, &self.model.window) {
+        let window = self.window_of(Some(live));
+        match (&self.model.panels, &*window) {
             (Ok(Some(p)), Ok(w)) if served(w) => p.clone(),
             _ if self.model.interface == Interface::Version85EnableTaxi => format!(
                 "<app:panels><app:left><app:panel><app:uuid>{P_SECTIONS}</app:uuid></app:panel></app:left>\
@@ -1546,7 +1552,7 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
                 ));
                 r
             }
-            Some(f) => match (self.model.section(f), query(req, "categories")) {
+            Some(f) => match (section_in(w, f), query(req, "categories")) {
                 (Some(s), Some("5")) => {
                     let hidden = match self.section_hidden(s, live, "cmi/commands") {
                         Ok(h) => h,
@@ -1580,12 +1586,6 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
         live: Option<&Live<'_>>,
         what: &str,
     ) -> Result<std::collections::HashSet<String>, ResponseData> {
-        if s.by_roles() && self.process.has_users() {
-            return Err(refused(&format!(
-                "команды раздела {} с видимостью по ролям в базе с пользователями ({what})",
-                s.name
-            )));
-        }
         if let Err(r) = &self.model.hiding_options {
             return Err(refused(&format!(
                 "команды раздела {} ({what}): {r}",
@@ -1649,7 +1649,7 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
                     "меню функций начальной страницы (cmi/funcMenu): {r}"
                 ))
             }),
-            Some(f) => match self.model.section(f) {
+            Some(f) => match section_in(w, f) {
                 Some(s) => self
                     .section_hidden(s, live, "cmi/funcMenu")
                     .and_then(|hidden| match s.func_menu_xml(&hidden) {
@@ -1689,6 +1689,84 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
             }
             Err(r) => r,
         }
+    }
+
+    fn has_object_right(
+        &self,
+        live: Option<&Live<'_>>,
+        obj_id: brace::Guid,
+        kind: md_model::MdKind,
+        right_name: &str,
+    ) -> bool {
+        let Some(right) = md_model::parts::Right::from_name(right_name) else {
+            return true;
+        };
+        if !right.is_applicable(kind) {
+            return true;
+        }
+        let Some(user) = live.and_then(|l| self.process.session_user(l.handle)) else {
+            return true;
+        };
+        self.process.application().has_right(
+            &user,
+            appobj::RightTarget::Object(obj_id),
+            appobj::Right(right),
+        )
+    }
+
+    fn type_client_misc_info(
+        &self,
+        method: &str,
+        path: &str,
+        live: Option<&Live<'_>>,
+    ) -> ResponseData {
+        if method != "GET" {
+            return exception(405, &texts::request_failed(method, path));
+        }
+        let seg = path
+            .strip_prefix("/e1cib/misc/typeClientMiscInfo")
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.split('/').find(|s| !s.is_empty()));
+        let Some(seg) = seg else {
+            return exception(404, &texts::request_failed(method, path));
+        };
+        if !wire::is_guid(seg) {
+            return exception(405, &texts::request_failed(method, path));
+        }
+        let clsid = seg.to_ascii_lowercase();
+        let (qcm, qcmr, soif, soifr, coi, ibscm, choi) = if let Some(meta) =
+            self.model.type_misc.get(&clsid)
+        {
+            let (qcm, qcmr) = match meta.qcm {
+                Some(q) => (q.as_str(), true),
+                None => ("SoftInList", false),
+            };
+            let can_input = self.has_object_right(live, meta.obj_id, meta.kind, "InputByString");
+            let coi = meta.create_on_input_use
+                && self.has_object_right(live, meta.obj_id, meta.kind, "InteractiveInsert");
+            let ibscm = if meta.ibscm_background {
+                "Background"
+            } else {
+                "Directly"
+            };
+            let choi = if meta.choi_auto { "Auto" } else { "DontUse" };
+            (qcm, qcmr, !can_input, true, coi, ibscm, choi)
+        } else {
+            let is_core = model::CORE85_MISC_TYPES.contains(&clsid.as_str());
+            let (qcm, qcmr) = if is_core {
+                ("HardInList", true)
+            } else {
+                ("SoftInList", false)
+            };
+            (qcm, qcmr, false, false, false, "Directly", "DontUse")
+        };
+        let body = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+qcm=\"{qcm}\" qcmr=\"{qcmr}\" soif=\"{soif}\" soifr=\"{soifr}\" coi=\"{coi}\" coir=\"true\" \
+ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
+        );
+        cached(xml(body), "private")
     }
 
     fn configuration_rights(&self, handle: SessionHandle) -> Result<(bool, bool), ResponseData> {
@@ -1971,12 +2049,6 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             );
         }
         match self.model.section(id) {
-            Some(s) if !id.is_empty() && s.picture.is_some() && s.picture_transparent => {
-                refused(&format!(
-                    "команда раздела {} с прозрачной картинкой (cmi/command)",
-                    s.name
-                ))
-            }
             Some(s) if !id.is_empty() && s.picture_std => refused(&format!(
                 "команда раздела {} с картинкой платформы (cmi/command)",
                 s.name
@@ -2050,7 +2122,8 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
     }
 
     fn global_search(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
-        let w = match &self.model.window {
+        let window = self.window_of(Some(live));
+        let w = match &*window {
             Ok(w) => w,
             Err(r) => return refused(&format!("глобальный поиск (misc?cmd=gsQuery): {r}")),
         };
@@ -2216,35 +2289,146 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             .collect()
     }
 
-    fn presentations(&self, req: &RequestData) -> ResponseData {
+    fn presentations(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        enum Pres {
+            Shown(String),
+            Unknown,
+            Invalid,
+            Data(String, String),
+        }
         let body = String::from_utf8_lossy(&req.body);
         let config = &self.process.application().model().config;
+        let mut items: Vec<Pres> = Vec::new();
+        for item in body.split("<item").skip(1) {
+            let link = if item.starts_with("/>") {
+                String::new()
+            } else {
+                unescape_xml(item.split_once('>').map_or("", |(_, rest)| {
+                    rest.split("</item>").next().unwrap_or_default()
+                }))
+            };
+            let refuse = |why: &str| {
+                refused(&format!(
+                    "представление ссылки {link} ({why}, misc?cmd=getPresentations)"
+                ))
+            };
+            let pres = if link.is_empty() {
+                Pres::Unknown
+            } else if let Some(rest) = link.strip_prefix("e1cib/") {
+                let (kind, path) = rest.split_once('/').unwrap_or((rest, ""));
+                let (path, query) = path.split_once('?').unwrap_or((path, ""));
+                let params: Vec<&str> = query
+                    .split('&')
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.split('=').next().unwrap_or_default())
+                    .collect();
+                if params
+                    .iter()
+                    .any(|p| matches!(*p, "vrn" | "extdata" | "stngs"))
+                {
+                    return refuse("параметры варианта, настроек или внешних данных");
+                }
+                match kind {
+                    "list" | "app" if !path.contains('.') => Pres::Invalid,
+                    "list" | "app" => {
+                        match metadata_link_presentation(config, path, kind == "list") {
+                            Some(p) => Pres::Shown(p),
+                            None => Pres::Unknown,
+                        }
+                    }
+                    "data" => {
+                        let hex = query.strip_prefix("ref=").filter(|_| params.len() == 1);
+                        let known = path.split_once('.').is_some_and(|(word, name)| {
+                            appobj::model::ObjKind::from_word(word).is_some_and(|k| {
+                                config.of_kind(k.md_kind()).any(|o| o.name == name)
+                            })
+                        });
+                        match (known, hex) {
+                            (false, _) => Pres::Invalid,
+                            (true, None) => return refuse("ссылка данных не на объект"),
+                            (true, Some(hex)) => {
+                                match (decode_nav_ref_uuid(hex), ref_type_of_nav_path(path)) {
+                                    (Some(uuid), Some(t)) => Pres::Data(t, uuid),
+                                    (None, _) => Pres::Invalid,
+                                    (Some(_), None) => {
+                                        return refuse("ссылка данных вида без ссылок");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "command" | "navigationpoint" | "help" => return refuse("вид ссылки"),
+                    _ if path.is_empty() => Pres::Invalid,
+                    _ => Pres::Shown(link.clone()),
+                }
+            } else {
+                Pres::Shown(link.clone())
+            };
+            items.push(pres);
+        }
+        let mut shown: Vec<Option<String>> = vec![None; items.len()];
+        let data: Vec<(usize, String, String)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+                Pres::Data(t, u) => Some((i, t.clone(), u.clone())),
+                _ => None,
+            })
+            .collect();
+        if !data.is_empty() {
+            let Some(l) = live else {
+                return refused(
+                    "представление ссылки данных вне сеанса (misc?cmd=getPresentations)",
+                );
+            };
+            let _ = self
+                .process
+                .client_call(&self.context(), l.handle, |_, ex| {
+                    for (i, t, uuid) in &data {
+                        if let Some(ty) = ex.runtime().types().by_name(t)
+                            && let Ok(r) = bsl_stdlib::from_xml_string(ex, ty, uuid)
+                            && let Ok(p) = ex.present(&r)
+                            && let Some(slot) = shown.get_mut(*i)
+                        {
+                            *slot = Some(p.to_string_lossy());
+                        }
+                    }
+                    Ok(())
+                });
+            if let Some((_, t, u)) = data
+                .iter()
+                .find(|(i, _, _)| shown.get(*i).is_none_or(Option::is_none))
+            {
+                return refused(&format!(
+                    "представление ссылки {t} {u} (misc?cmd=getPresentations)"
+                ));
+            }
+        }
         let mut out = format!(
             "{HEAD}<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
         );
-        for item in body.split("<item>").skip(1) {
-            let link = item.split("</item>").next().unwrap_or_default();
-            let object = link.strip_prefix("e1cib/list/Справочник.").and_then(|n| {
-                config
-                    .of_kind(md_model::MdKind::Catalog)
-                    .find(|o| o.name == n)
-            });
-            let Some(o) = object else {
-                return refused(&format!(
-                    "представление ссылки {link} (misc?cmd=getPresentations)"
-                ));
+        for (i, p) in items.iter().enumerate() {
+            let (text, short, valid) = match p {
+                Pres::Shown(t) => (t.clone(), t.clone(), true),
+                Pres::Unknown => (String::new(), String::new(), false),
+                Pres::Invalid => (String::new(), "NONE".to_owned(), false),
+                Pres::Data(..) => {
+                    let t = shown.get(i).cloned().flatten().unwrap_or_default();
+                    (t.clone(), t, true)
+                }
             };
-            let shown = match o.prop("ListPresentation") {
-                Some(md_model::Value::LStr(t)) => model::local(t, "ru"),
-                _ => None,
-            }
-            .or_else(|| model::local(&o.synonym, "ru"))
-            .unwrap_or_else(|| o.name.clone());
-            let shown = esc(&shown);
+            let el = |name: &str, v: &str| {
+                if v.is_empty() {
+                    format!("<{name}/>")
+                } else {
+                    format!("<{name}>{}</{name}>", esc(v))
+                }
+            };
             out.push_str(&format!(
-                "<item><presentation>{shown}</presentation><picture tx=\"0\" ty=\"0\"/>\
-<shortPresentation>{shown}</shortPresentation><valid>true</valid></item>"
+                "<item>{}<picture tx=\"0\" ty=\"0\"/>{}<valid>{valid}</valid></item>",
+                el("presentation", &text),
+                el("shortPresentation", &short)
             ));
         }
         out.push_str("</request>");
@@ -2807,8 +2991,87 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         }
     }
 
-    fn help_object_url(&self, path: &str) -> ResponseData {
-        let name = &path["/e1cib/helpservice/objecturl/".len()..];
+    fn dispatch_helpservice(
+        &self,
+        req: &RequestData,
+        path: &str,
+        live: Option<&Live<'_>>,
+    ) -> ResponseData {
+        let rest = &path["/e1cib/helpservice/".len()..];
+        let (action, tail) = match rest.split_once('/') {
+            Some((a, t)) => (a, Some(t)),
+            None => (rest, None),
+        };
+        if action == "topics" {
+            let Some(topic) = tail else {
+                return refused(&format!("GET {path}"));
+            };
+            let sysver = query(req, "sysver").unwrap_or("8.5.1.1529");
+            if topic == "v8help/service_book/service_style" {
+                let mut r = answer(
+                    200,
+                    Some("text/css; charset=UTF-8"),
+                    help::missing_style(sysver).into_bytes(),
+                );
+                r.headers.push((
+                    "Cache-Control".to_owned(),
+                    "private, max-age=31536000".to_owned(),
+                ));
+                return r;
+            }
+            if let Some(t) = topic.strip_prefix("v8help/") {
+                return self.platform_help(t, sysver, query(req, "taxi").is_some());
+            }
+            let config = &self.process.application().model().config;
+            return match help::object_page(config, topic, sysver) {
+                Some(Ok(page)) => {
+                    let mut r = answer(200, Some("text/html; charset=UTF-8"), page.into_bytes());
+                    r.headers.push((
+                        "Cache-Control".to_owned(),
+                        "private, max-age=31536000".to_owned(),
+                    ));
+                    r
+                }
+                Some(Err(why)) => refused(&format!("справка: {why}")),
+                None => self.help_topic(path),
+            };
+        }
+        if action.eq_ignore_ascii_case("objecturl") {
+            return match tail {
+                Some(name) => self.help_object_url(name),
+                None => refused(&format!("GET {path}")),
+            };
+        }
+        if action.eq_ignore_ascii_case("contents") {
+            return self.help_contents(tail.unwrap_or(""), live);
+        }
+        if action.eq_ignore_ascii_case("path") {
+            return match tail {
+                Some(topic) => self.help_path(topic, live),
+                None => refused(&format!("GET {path}")),
+            };
+        }
+        if action.eq_ignore_ascii_case("index") {
+            return self.help_index();
+        }
+        refused(&format!("GET {path}"))
+    }
+
+    fn platform_help_data(&self) -> Option<&help::PlatformHelp> {
+        let files = self.system_files.get()?;
+        Some(
+            self.platform_help
+                .get_or_init(|| help::PlatformHelp::load(files)),
+        )
+    }
+
+    fn help_hidden_objects(&self, live: Option<&Live<'_>>) -> std::collections::HashSet<String> {
+        live.and_then(|l| self.session_options(l).ok())
+            .map(|o| o.hidden)
+            .unwrap_or_default()
+    }
+
+    fn help_object_url(&self, name: &str) -> ResponseData {
         let config = &self.process.application().model().config;
         let url = help::object_url(config, name);
         answer(
@@ -2818,12 +3081,47 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         )
     }
 
-    fn help_contents(&self) -> ResponseData {
+    fn help_contents(&self, node_path: &str, live: Option<&Live<'_>>) -> ResponseData {
         let config = &self.process.application().model().config;
-        match help::contents(config) {
+        let ui = help::ui_mode(self.model.interface);
+        let hidden = self.help_hidden_objects(live);
+        match help::contents_at(config, self.platform_help_data(), node_path, ui, &hidden) {
             Ok(x) => answer(200, Some("application/xml; charset=utf-8"), x.into_bytes()),
             Err(why) => refused(&format!("справка: {why}")),
         }
+    }
+
+    fn help_path(&self, topic: &str, live: Option<&Live<'_>>) -> ResponseData {
+        let config = &self.process.application().model().config;
+        let ui = help::ui_mode(self.model.interface);
+        let hidden = self.help_hidden_objects(live);
+        match help::topic_path(
+            config,
+            self.platform_help_data(),
+            self.system_files.get(),
+            topic,
+            ui,
+            &hidden,
+        ) {
+            Ok(p) => answer(
+                200,
+                Some("text/plain; charset=utf-8"),
+                format!("\u{feff}{p}").into_bytes(),
+            ),
+            Err(why) => refused(&format!("справка path/{topic}: {why}")),
+        }
+    }
+
+    fn help_index(&self) -> ResponseData {
+        let Some(ph) = self.platform_help_data() else {
+            return refused("GET /e1cib/helpservice/index");
+        };
+        let ui = help::ui_mode(self.model.interface);
+        answer(
+            200,
+            Some("application/xml; charset=utf-8"),
+            help::index_xml(ph, ui).into_bytes(),
+        )
     }
 
     fn help_topic(&self, path: &str) -> ResponseData {
@@ -3446,6 +3744,79 @@ clientInterfaceScale=\"Compact\" defWindowOpeningVariant=\"OpenDataInDialogs\" l
     }
 }
 
+fn client_build_refusal(req: &RequestData) -> Option<ResponseData> {
+    let server = platform_catalog::startup::DEFAULT_BUILD;
+    let client = query(req, "version").unwrap_or_default();
+    let app = header(req, "1C-ApplicationName")
+        .or_else(|| header(req, "User-Agent"))
+        .unwrap_or_default();
+    if app.contains("MobileClient") {
+        return Some(refused(&format!(
+            "вход мобильного клиента {client} (диапазон сборок, re-desk answers/82)"
+        )));
+    }
+    if client == server {
+        return None;
+    }
+    let shown = match app {
+        "1CV8C" => "Тонкий клиент",
+        other => {
+            return Some(refused(&format!(
+                "вход клиентского приложения {other} сборки {client} при сборке сервера {server}"
+            )));
+        }
+    };
+    let origin = req.base_url.trim_end_matches('/');
+    Some(wire::version_mismatch(origin, client, server, shown))
+}
+
+fn with_access<T>(
+    app: &appobj::Application,
+    roles: Option<&[brace::Guid]>,
+    run: impl FnOnce(&sections::Access<'_>) -> T,
+) -> T {
+    let names: Option<Vec<String>> = roles.map(|r| {
+        r.iter()
+            .map(|g| g.to_string().to_ascii_lowercase())
+            .collect()
+    });
+    let has = |uuid: &str, right: &'static str| -> bool {
+        let (Some(id), Some(r)) = (
+            brace::Guid::parse(uuid),
+            md_model::parts::Right::from_name(right),
+        ) else {
+            return roles.is_none();
+        };
+        app.cmi_has_right(roles, appobj::RightTarget::Object(id), appobj::Right(r))
+    };
+    let access = sections::Access {
+        roles: names.as_deref(),
+        has: &has,
+    };
+    run(&access)
+}
+
+fn section_in<'w>(w: &'w Window, id: &str) -> Option<&'w sections::Section> {
+    w.sections.iter().find(|s| s.id.eq_ignore_ascii_case(id))
+}
+
+type SharedWindow = Arc<Result<Window, Refusal>>;
+
+enum WinRef<'a> {
+    Base(&'a Result<Window, Refusal>),
+    Own(SharedWindow),
+}
+
+impl std::ops::Deref for WinRef<'_> {
+    type Target = Result<Window, Refusal>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            WinRef::Base(w) => w,
+            WinRef::Own(w) => w,
+        }
+    }
+}
+
 struct Live<'a> {
     id: &'a str,
     handle: SessionHandle,
@@ -3465,7 +3836,11 @@ fn element(name: &str, text: &str) -> String {
 const MAX_SESSIONS: usize = 64;
 const PENDING_LIFE: Duration = Duration::from_secs(300);
 const MAX_PENDING: usize = 64;
-pub const IDLE: std::time::Duration = std::time::Duration::from_secs(1_200);
+pub const HIBERNATE: std::time::Duration = std::time::Duration::from_secs(1_200);
+pub const TERMINATE: std::time::Duration = std::time::Duration::from_secs(TERMINATE_SECS);
+const TERMINATE_SECS: u64 = 86_400;
+pub const IDLE: std::time::Duration =
+    std::time::Duration::from_secs(HIBERNATE.as_secs() + TERMINATE_SECS);
 const REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 fn reap_sessions(

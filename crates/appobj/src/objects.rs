@@ -231,6 +231,22 @@ fn new_instance(
             *slot = Some(Value::from(blank.as_str()));
         }
     }
+    let def = app.model().obj(obj);
+    if def.kind == ObjKind::ChartOfCharacteristicTypes
+        && let Some(i) = def
+            .fields
+            .iter()
+            .position(|f| f.std == Some(StdAttr::ValueType))
+        && let Some(v) = chart_default_value_type(ex, app, obj, folder)?
+    {
+        let mut st = inst.state.borrow_mut();
+        if st.attributes.len() < def.fields.len() {
+            st.attributes.resize(def.fields.len(), None);
+        }
+        if let Some(slot) = st.attributes.get_mut(i) {
+            *slot = Some(v);
+        }
+    }
     if !folder
         && let Some(txn) = crate::txn::CallTxn::of_call(ex)
         && let Some(id) = txn.id()
@@ -238,6 +254,69 @@ fn new_instance(
         inst.state.borrow_mut().created_in = Some((Rc::downgrade(&txn), id));
     }
     Ok(inst)
+}
+
+fn chart_md(app: &Application, obj: ObjId) -> Option<&md_model::MdObject> {
+    let model = app.model();
+    let def = model.obj(obj);
+    model
+        .config
+        .objects
+        .iter()
+        .find(|o| o.kind == md_model::MdKind::ChartOfCharacteristicTypes && o.name == def.name)
+}
+
+fn chart_type_set(app: &Application, obj: ObjId) -> Option<crate::model::TypeSet> {
+    let model = app.model();
+    let Some(md_model::Value::Type(td)) = chart_md(app, obj)?.prop("Type") else {
+        return None;
+    };
+    let by_type_id = |id| {
+        model.objects.iter().find_map(|o| {
+            o.generated
+                .iter()
+                .any(|g| g.category == "Ref" && g.type_id == id)
+                .then_some(o.id)
+        })
+    };
+    Some(crate::model::TypeSet::of(&model.config, td, &by_type_id))
+}
+
+fn chart_ext_values(app: &Application, obj: ObjId) -> Option<ObjId> {
+    let model = app.model();
+    let md_model::Value::Ref(r) = chart_md(app, obj)?.prop("CharacteristicExtValues")? else {
+        return None;
+    };
+    if let Some(id) = r.id {
+        return model.by_uuid(id);
+    }
+    let mut parts = r.name.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(word), Some(name), None) => {
+            ObjKind::from_word(word).and_then(|k| model.find(k, name))
+        }
+        _ => None,
+    }
+}
+
+fn chart_default_value_type(
+    ex: &mut Execution,
+    app: &Application,
+    obj: ObjId,
+    folder: bool,
+) -> CallResult<Option<Value>> {
+    let set = if folder {
+        crate::model::TypeSet::default()
+    } else if let Some(cat) = chart_ext_values(app, obj) {
+        crate::model::TypeSet::of_atom(TypeAtom::Ref(cat))
+    } else {
+        match chart_type_set(app, obj) {
+            Some(set) => set,
+            None => return Ok(None),
+        }
+    };
+    let td = crate::values::typedesc::description_of(app, ex, &set)?;
+    Ok(Some(bsl_stdlib::typedesc::new_type_description(td)))
 }
 
 fn instance(
@@ -1130,28 +1209,9 @@ impl ObjectInstance {
     }
 
     fn chart_value_types(&self, ex: &mut Execution) -> CallResult<bsl_stdlib::TypeDescription> {
-        let model = self.app.model();
-        let def = model.obj(self.obj);
-        let Some(md_model::Value::Type(td)) = model
-            .config
-            .objects
-            .iter()
-            .find(|o| o.kind == md_model::MdKind::ChartOfCharacteristicTypes && o.name == def.name)
-            .and_then(|o| o.prop("Type"))
-        else {
-            return Err(self
-                .not_implemented("ТипЗначения: типы значений плана видов характеристик")
-                .into());
-        };
-        let by_type_id = |id| {
-            model.objects.iter().find_map(|o| {
-                o.generated
-                    .iter()
-                    .any(|g| g.category == "Ref" && g.type_id == id)
-                    .then_some(o.id)
-            })
-        };
-        let set = crate::model::TypeSet::of(&model.config, td, &by_type_id);
+        let set = chart_type_set(&self.app, self.obj).ok_or_else(|| {
+            self.not_implemented("ТипЗначения: типы значений плана видов характеристик")
+        })?;
         crate::values::typedesc::description_of(&self.app, ex, &set)
     }
 

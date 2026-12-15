@@ -207,6 +207,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Operation cannot be performed due to version mismatch or lack of database record (entry may have been modified or deleted)!",
     },
     L5Msg {
+        key: "backend:IDS_EMPTY_SEARCH_STRING",
+        ru: "Поисковое выражение не задано или задано неверно",
+        en: "The search expression is not specified or invalid",
+    },
+    L5Msg {
         key: "backend:IDS_ERROR_EMPTY_FIELD",
         ru: "Значение поля \"&\" не может быть пустым!",
         en: "\"&\" field value cannot be empty!",
@@ -1058,6 +1063,7 @@ pub mod keys {
     pub const DOC_POST_MARKED: &str = "basic:IDS_DOCOBJERROR_POSTMARKED";
     pub const ELEMENT_NOT_SELECTED: &str = "basic:IDS_ELEMENT_NOT_SELECTED";
     pub const EMPTY_PERIOD: &str = "backend:IDS_ERROR_EMPTY_PERIOD";
+    pub const EMPTY_SEARCH_STRING: &str = "backend:IDS_EMPTY_SEARCH_STRING";
     pub const ENUMERATED_PROPERTY_TYPE: &str = "backend:IDS_TYPE_PRESENTATION_OBJECTPROPERTY";
     pub const EVENTLOG_COLUMN_NAME: &str = "backend:IDS_CONTEXT_EVENTLOG_COLUMNNAME_ERROR";
     pub const FIELD_EMPTY: &str = "backend:IDS_ERROR_EMPTY_FIELD";

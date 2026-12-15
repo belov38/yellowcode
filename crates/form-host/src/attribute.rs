@@ -82,6 +82,10 @@ impl RecordObject {
         self.text("Путь")
     }
 
+    pub(crate) fn title(&self) -> String {
+        self.text("Заголовок")
+    }
+
     pub(crate) fn stored(&self) -> bool {
         matches!(self.prop("СохраняемыеДанные"), Value::Bool(true))
     }

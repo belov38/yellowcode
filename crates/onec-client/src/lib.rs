@@ -41,6 +41,7 @@ mod tls;
 pub mod transport;
 mod trdata;
 pub mod url_refs;
+pub mod user_settings;
 pub mod value;
 pub mod wire;
 pub mod write;

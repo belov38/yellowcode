@@ -77,6 +77,9 @@ pub struct FormItem {
     pub auto_insert: bool,
     pub skip_on_input: bool,
     pub skip_on_input_off: bool,
+    pub tdp_types: Vec<String>,
+    pub single_row: bool,
+    pub representation: Option<String>,
 }
 
 impl FormItem {
@@ -117,6 +120,9 @@ impl FormItem {
             auto_insert: false,
             skip_on_input: false,
             skip_on_input_off: false,
+            tdp_types: Vec::new(),
+            single_row: false,
+            representation: None,
         }
     }
 
@@ -433,7 +439,13 @@ impl Dd {
                     for x in c.children().filter(|x| x.is_element()) {
                         let name = local(&x);
                         let read = match name {
-                            "cr" => xml::typed_value(x, None).ok().map(|v| t.row = Some(v)),
+                            "cr" => match record_key_of(x) {
+                                Some(k) => {
+                                    t.record = Some(k);
+                                    Some(())
+                                }
+                                None => xml::typed_value(x, None).ok().map(|v| t.row = Some(v)),
+                            },
                             "cf" => {
                                 t.column = x.text().map(str::to_string);
                                 Some(())
@@ -530,15 +542,25 @@ impl Dd {
         x
     }
 
-    pub(super) fn text(&self) -> String {
+    pub(super) fn text_of(&self, modified: bool, locked: bool) -> String {
         let cur = &self.current;
         let mut out = String::from("<dd>");
+        let flags = format!(
+            "{}{}",
+            if modified { " mdf=\"true\"" } else { "" },
+            if locked { " dl=\"true\"" } else { "" }
+        );
         let m = |attrs: &[(String, String)], inner: &str| {
             let ce = cur.item.map_or(String::new(), |c| format!(" ce=\"{c}\""));
+            let attrs: Vec<(String, String)> = attrs
+                .iter()
+                .filter(|(n, _)| n != "mdf" && n != "dl")
+                .cloned()
+                .collect();
             if inner.is_empty() {
-                format!("<m{ce}{}/>", attrs_text(attrs))
+                format!("<m{flags}{ce}{}/>", attrs_text(&attrs))
             } else {
-                format!("<m{ce}{}>{inner}</m>", attrs_text(attrs))
+                format!("<m{flags}{ce}{}>{inner}</m>", attrs_text(&attrs))
             }
         };
         let has_m = self.parts.iter().any(|p| matches!(p, Part::M { .. }));
@@ -564,7 +586,7 @@ impl Dd {
             .filter(|(id, _)| !self.parts.contains(&Part::Text(*id)))
             .collect();
         if !has_m {
-            if cur.item.is_some() {
+            if cur.item.is_some() || !flags.is_empty() {
                 out.push_str(&m(&[], ""));
             }
             out.extend(new_texts.iter().map(|x| text(x)));
@@ -654,6 +676,8 @@ pub(super) struct Given {
     behavior: Option<String>,
     separation: Option<String>,
     repres: Option<String>,
+    single_row: Option<bool>,
+    tdp_types: Option<Vec<String>>,
 }
 
 fn flag(n: Node, name: &str) -> Option<bool> {
@@ -755,6 +779,14 @@ fn given(n: Node) -> Given {
             .or_else(|| lf_child(n, "pagesData"))
             .and_then(|d| d.attribute("repres").map(str::to_string)),
         repres: n.attribute("repres").map(str::to_string),
+        single_row: n.attribute("rowsSelection").map(|v| v == "SingleRow"),
+        tdp_types: lf_child(n, "tdp").map(|tdp| {
+            tdp.children()
+                .filter(|c| c.is_element() && matches!(local(c), "Type" | "TypeSet"))
+                .filter_map(|c| c.text().map(|t| t.trim().to_string()))
+                .filter(|t| !t.is_empty())
+                .collect()
+        }),
     }
 }
 
@@ -1251,6 +1283,15 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     }
     if let Some(v) = g.show_title {
         item.show_title = Some(v);
+    }
+    if let Some(t) = &g.tdp_types {
+        item.tdp_types = t.clone();
+    }
+    if let Some(v) = g.single_row {
+        item.single_row = v;
+    }
+    if let Some(r) = &g.repres {
+        item.representation = Some(r.clone());
     }
 }
 
@@ -2060,6 +2101,45 @@ impl FormRun {
         list.descr.fields.get(i).map(|f| f.ty.clone())
     }
 
+    pub fn list_dlp_doc_presentation(&self, table: i64, clsid: &str) -> Option<String> {
+        let d = self.st.dd.as_ref()?;
+        d.parts.iter().find_map(|p| match p {
+            Part::T { id, rest, .. } if *id == table => rest.iter().find_map(|(n, raw)| {
+                if n != "dlp" {
+                    return None;
+                }
+                let doc = roxmltree::Document::parse(raw).ok()?;
+                doc.root_element()
+                    .children()
+                    .filter(|c| c.is_element() && c.tag_name().name() == "di")
+                    .find(|di| {
+                        di.attribute("di")
+                            .is_some_and(|v| v.eq_ignore_ascii_case(clsid))
+                    })
+                    .and_then(|di| {
+                        di.children()
+                            .find(|c| c.is_element() && c.tag_name().name() == "dri")
+                    })
+                    .and_then(|dri| dri.attribute("present"))
+                    .map(str::to_string)
+            }),
+            _ => None,
+        })
+    }
+
+    pub fn list_row_is_group(&self, table: i64, row: &Value) -> bool {
+        self.list_rows(table).is_some_and(|rows| {
+            rows.iter()
+                .find(|r| r.key.as_ref() == Some(row))
+                .is_some_and(|r| r.group.is_some())
+        })
+    }
+
+    pub fn list_has_grouping(&self, table: i64) -> bool {
+        self.list_rows(table)
+            .is_some_and(|rows| rows.iter().any(|r| r.group.is_some()))
+    }
+
     pub fn list_read_only(&self, table: i64) -> bool {
         self.st.dd.as_ref().is_some_and(|d| {
             d.parts.iter().any(|p| match p {
@@ -2219,7 +2299,10 @@ impl FormRun {
                         _ => None,
                     },
                     absent: false,
-                    text: None,
+                    text: match self.coll_cell(c, id, k) {
+                        Ok(crate::Cell::Raw(t)) => super::coll::platform_presentation(f, &t),
+                        _ => None,
+                    },
                     fraction: f.ty.fraction.or(f.ty.digits.map(|_| 0)),
                     date_only: false,
                     type_info: None,
@@ -2538,10 +2621,43 @@ impl FormRun {
         })
     }
 
+    pub fn has_dynamic_list(&self, table: i64) -> bool {
+        self.lists.iter().any(|l| l.table == table) || self.shown_list_form(table).is_some()
+    }
+
+    pub fn list_is_searching(&self, table: i64) -> bool {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)
+            .is_some_and(|l| l.searching)
+    }
+
+    pub(crate) fn set_table_representation(&mut self, table: i64, repres: &str) {
+        if let Some(item) = self
+            .items
+            .as_mut()
+            .and_then(|items| items.list.iter_mut().find(|i| i.id == table))
+        {
+            item.representation = Some(repres.to_string());
+        }
+    }
+
     pub(crate) fn set_list_searching(&mut self, table: i64, on: bool) {
         if let Some(list) = self.lists.iter_mut().find(|l| l.table == table) {
             list.searching = on;
         }
+    }
+
+    pub fn list_is_tree(&self, table: i64) -> bool {
+        self.lists
+            .iter()
+            .find(|l| l.table == table)
+            .is_some_and(|l| l.tree_mode)
+            || self
+                .items()
+                .iter()
+                .find(|i| i.id == table)
+                .is_some_and(|i| self.tree_tables.contains(&i.name))
     }
 
     pub(crate) fn set_list_tree_mode(&mut self, table: i64, on: bool) {
@@ -3171,4 +3287,41 @@ fn replace_list_portion_in(
             crate::refs::Presentation::Valid(t) => Some((*u, t.clone())),
             _ => None,
         }));
+}
+
+fn record_key_of(x: Node) -> Option<crate::dlist::RecordKey> {
+    let ty = x
+        .attributes()
+        .find(|a| {
+            a.name() == "type" && a.namespace() == Some("http://www.w3.org/2001/XMLSchema-instance")
+        })?
+        .value();
+    let name = ty
+        .strip_prefix("cfg:")
+        .filter(|n| n.contains("RecordKey."))?;
+    let mut parts = Vec::new();
+    for c in x.children().filter(|c| c.is_element()) {
+        let part = c.tag_name().name();
+        let value = if xml::has_xsi_type(c) {
+            xml::typed_value(c, None).ok()?
+        } else {
+            match part {
+                "LineNumber" => {
+                    Value::from_lexical(crate::value::Kind::Number, c.text().unwrap_or("0")).ok()?
+                }
+                "Period" => {
+                    Value::from_lexical(crate::value::Kind::Date, c.text().unwrap_or("")).ok()?
+                }
+                _ => return None,
+            }
+        };
+        parts.push(crate::dlist::KeyPart {
+            name: Some(part.to_string()),
+            value,
+        });
+    }
+    Some(crate::dlist::RecordKey {
+        type_name: Some(name.to_string()),
+        parts,
+    })
 }

@@ -1228,6 +1228,28 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         )?)
     }
 
+    pub fn cached_type_clsid(&self, local: &str) -> Option<String> {
+        let (prefix, name) = local.split_once('.')?;
+        let kind = match prefix {
+            "DocumentRef" => crate::metadata::MdKind::Document,
+            "CatalogRef" => crate::metadata::MdKind::Catalog,
+            "EnumRef" => crate::metadata::MdKind::Enum,
+            "ChartOfCharacteristicTypesRef" => crate::metadata::MdKind::ChartOfCharacteristicTypes,
+            "ChartOfAccountsRef" => crate::metadata::MdKind::ChartOfAccounts,
+            "ChartOfCalculationTypesRef" => crate::metadata::MdKind::ChartOfCalculationTypes,
+            "BusinessProcessRef" => crate::metadata::MdKind::BusinessProcess,
+            "TaskRef" => crate::metadata::MdKind::Task,
+            "ExchangePlanRef" => crate::metadata::MdKind::ExchangePlan,
+            _ => return None,
+        };
+        let body = self.types.as_deref()?;
+        let types = read("types", body, NS_APP, &[], &mut Vec::new(), read_types).ok()?;
+        types
+            .into_iter()
+            .find(|t| t.kind == kind && t.name == name)
+            .map(|t| t.type_id)
+    }
+
     fn enum_texts(&mut self, t: &EnumType) -> Result<Vec<String>, SessionError> {
         if let Some(texts) = self.enum_texts.get(&t.clsid)
             && texts.len() == t.names.len()
@@ -2173,6 +2195,139 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         })?;
         let messages = self.user_messages().unwrap_or_default();
         Ok((values, messages))
+    }
+
+    pub fn help_object_url(&mut self, name: &str) -> Result<Option<String>, SessionError> {
+        let conf = self
+            .info
+            .as_ref()
+            .ok_or_else(|| SessionError::Protocol("not logged in".into()))?
+            .config
+            .clone()
+            .ok_or_else(|| SessionError::Protocol("login response had no config".into()))?;
+        let sysver = self.version.clone();
+        let h = self.headers("text/plain", false, false);
+        let resp = self.step(
+            "helpservice/objecturl",
+            "GET",
+            &format!(
+                "/e1cib/helpservice/objecturl/{}?confver={conf}&sysver={sysver}&taxi",
+                percent_encode(name)
+            ),
+            &h,
+            &[],
+            &[200, 204, 404],
+        )?;
+        if resp.status != 200 {
+            return Ok(None);
+        }
+        let bytes = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+    }
+
+    pub fn help_contents(&mut self) -> Result<Vec<(String, String, String, bool)>, SessionError> {
+        let conf = self
+            .info
+            .as_ref()
+            .ok_or_else(|| SessionError::Protocol("not logged in".into()))?
+            .config
+            .clone()
+            .ok_or_else(|| SessionError::Protocol("login response had no config".into()))?;
+        let sysver = self.version.clone();
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step(
+            "helpservice/contents",
+            "GET",
+            &format!("/e1cib/helpservice/contents?confver={conf}&sysver={sysver}&taxi"),
+            &h,
+            &[],
+            &[200, 204, 404],
+        )?;
+        if resp.status != 200 {
+            return Ok(Vec::new());
+        }
+        let bytes = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let xml = text.trim_start_matches('\u{feff}');
+        let Ok(doc) = roxmltree::Document::parse(xml) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for item in doc
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "item")
+        {
+            let vals: Vec<String> = item
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "v")
+                .map(|c| c.text().unwrap_or_default().to_string())
+                .collect();
+            if vals.len() >= 4 {
+                out.push((
+                    vals[0].clone(),
+                    vals[1].clone(),
+                    vals[2].clone(),
+                    vals[3] == "true",
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn help_topic(&mut self, path: &str) -> Result<Option<String>, SessionError> {
+        let conf = self
+            .info
+            .as_ref()
+            .ok_or_else(|| SessionError::Protocol("not logged in".into()))?
+            .config
+            .clone()
+            .ok_or_else(|| SessionError::Protocol("login response had no config".into()))?;
+        let sysver = self.version.clone();
+        let h = self.headers("*/*", false, false);
+        let encoded: Vec<String> = path.split('/').map(percent_encode).collect();
+        let resp = self.step(
+            "helpservice/topics",
+            "GET",
+            &format!(
+                "/e1cib/helpservice/topics/{}?confver={conf}&sysver={sysver}&taxi",
+                encoded.join("/")
+            ),
+            &h,
+            &[],
+            &[200, 204, 404],
+        )?;
+        if resp.status != 200 {
+            return Ok(None);
+        }
+        let bytes = Self::decoded(&resp)?;
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(Some(text.trim_start_matches('\u{feff}').to_string()))
+    }
+
+    pub fn help_load_settings(&mut self) -> Result<Option<Vec<u8>>, SessionError> {
+        let h = self.headers("application/xml", false, false);
+        let key: Vec<String> = "Общее/НастройкиСправки"
+            .split('/')
+            .map(percent_encode)
+            .collect();
+        let resp = self.step(
+            "userSettings/load",
+            "GET",
+            &format!(
+                "/e1cib/userSettings?objectKey={}&cmd=load&storageKind=0&settingsKey",
+                key.join("/")
+            ),
+            &h,
+            &[],
+            &[200, 204, 404],
+        )?;
+        if resp.status != 200 {
+            return Ok(None);
+        }
+        let bytes = Self::decoded(&resp)?;
+        Ok((!bytes.is_empty()).then_some(bytes))
     }
 
     pub fn module_source(&mut self, id: &ModuleId) -> Result<ModuleSource, SessionError> {

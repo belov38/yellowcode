@@ -1,12 +1,16 @@
 use crate::model::Uuid16;
 use bsl_vm::HostError;
-use md_model::MdKind;
 use md_model::parts::{Right as MdRight, RightTarget as MdTarget, Rights};
-use std::collections::HashMap;
+use md_model::{ChildTag, MdKind};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RightTarget<'a> {
     Object(Uuid16),
+    StandardAttribute {
+        owner: Uuid16,
+        name: &'a str,
+    },
     HttpMethod {
         service: Uuid16,
         template: &'a str,
@@ -47,8 +51,18 @@ impl Bits {
 #[derive(Clone, Debug)]
 struct RoleRights {
     default: bool,
+    attributes_default: bool,
+    independent_children: bool,
     configuration: Option<Bits>,
     objects: HashMap<Uuid16, Bits>,
+    std_attrs: HashMap<(Uuid16, String), Bits>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MatrixTarget<'a> {
+    Configuration,
+    Object(Uuid16),
+    StandardAttribute { owner: Uuid16, name: &'a str },
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +71,51 @@ pub(crate) struct RightsMatrix {
     role_ix: HashMap<Uuid16, usize>,
     roles: Vec<RoleRights>,
     default_roles: Vec<Uuid16>,
+    parent_of: HashMap<Uuid16, Uuid16>,
+    fields: HashSet<Uuid16>,
+}
+
+fn is_field_tag(tag: ChildTag) -> bool {
+    matches!(
+        tag,
+        ChildTag::Attribute
+            | ChildTag::TabularSection
+            | ChildTag::Dimension
+            | ChildTag::Resource
+            | ChildTag::AddressingAttribute
+            | ChildTag::AccountingFlag
+            | ChildTag::ExtDimensionAccountingFlag
+            | ChildTag::Field
+    )
+}
+
+fn collect_children(
+    parent: Uuid16,
+    children: &[md_model::Child],
+    parent_of: &mut HashMap<Uuid16, Uuid16>,
+    fields: &mut HashSet<Uuid16>,
+) {
+    for c in children {
+        let field = is_field_tag(c.tag);
+        if field {
+            fields.insert(c.id);
+        }
+        if field || c.tag == ChildTag::Command {
+            parent_of.insert(c.id, parent);
+        }
+        collect_children(c.id, &c.children, parent_of, fields);
+    }
+}
+
+fn collect_subsystems(
+    parent: Uuid16,
+    subs: &[md_model::MdObject],
+    parent_of: &mut HashMap<Uuid16, Uuid16>,
+) {
+    for s in subs {
+        parent_of.insert(s.id, parent);
+        collect_subsystems(s.id, &s.subsystems, parent_of);
+    }
 }
 
 impl RightsMatrix {
@@ -68,13 +127,22 @@ impl RightsMatrix {
             index,
             ..RightsMatrix::default()
         };
+        for o in &config.objects {
+            collect_children(o.id, &o.children, &mut m.parent_of, &mut m.fields);
+            if o.kind == MdKind::Subsystem {
+                collect_subsystems(o.id, &o.subsystems, &mut m.parent_of);
+            }
+        }
         for role in config.of_kind(MdKind::Role) {
             let rr = match role.rights() {
                 Some(r) => role_rights(r, &m.index, words),
                 None => RoleRights {
                     default: false,
+                    attributes_default: false,
+                    independent_children: false,
                     configuration: None,
                     objects: HashMap::new(),
+                    std_attrs: HashMap::new(),
                 },
             };
             m.role_ix.insert(role.id, m.roles.len());
@@ -92,7 +160,60 @@ impl RightsMatrix {
         &self.default_roles
     }
 
+    fn role_has(&self, rr: &RoleRights, target: MatrixTarget<'_>, right_idx: usize) -> bool {
+        match target {
+            MatrixTarget::Configuration => rr
+                .configuration
+                .as_ref()
+                .map_or(rr.default, |b| b.get(right_idx)),
+            MatrixTarget::Object(id) => {
+                let def = if self.fields.contains(&id) {
+                    rr.attributes_default
+                } else {
+                    rr.default
+                };
+                let own = rr.objects.get(&id).map_or(def, |b| b.get(right_idx));
+                if !own {
+                    return false;
+                }
+                if !rr.independent_children
+                    && let Some(&parent) = self.parent_of.get(&id)
+                {
+                    return self.role_has(rr, MatrixTarget::Object(parent), right_idx);
+                }
+                true
+            }
+            MatrixTarget::StandardAttribute { owner, name } => {
+                let key = (owner, bsl_prim::fold_name(name));
+                let own = rr
+                    .std_attrs
+                    .get(&key)
+                    .map_or(rr.attributes_default, |b| b.get(right_idx));
+                if !own {
+                    return false;
+                }
+                if !rr.independent_children {
+                    return self.role_has(rr, MatrixTarget::Object(owner), right_idx);
+                }
+                true
+            }
+        }
+    }
+
     pub(crate) fn any_role(&self, roles: &[Uuid16], target: Option<&Uuid16>, right: Right) -> bool {
+        let t = match target {
+            Some(&id) => MatrixTarget::Object(id),
+            None => MatrixTarget::Configuration,
+        };
+        self.any_role_target(roles, t, right)
+    }
+
+    pub(crate) fn any_role_target(
+        &self,
+        roles: &[Uuid16],
+        target: MatrixTarget<'_>,
+        right: Right,
+    ) -> bool {
         let Some(&i) = self.index.get(&right.0) else {
             return false;
         };
@@ -100,11 +221,7 @@ impl RightsMatrix {
             let Some(rr) = self.role_ix.get(r).and_then(|&k| self.roles.get(k)) else {
                 return false;
             };
-            let bits = match target {
-                Some(t) => rr.objects.get(t),
-                None => rr.configuration.as_ref(),
-            };
-            bits.map_or(rr.default, |b| b.get(i))
+            self.role_has(rr, target, i)
         })
     }
 
@@ -230,15 +347,45 @@ fn default_roles(config: &md_model::Configuration) -> Vec<Uuid16> {
 fn role_rights(r: &Rights, index: &HashMap<MdRight, usize>, words: usize) -> RoleRights {
     let mut rr = RoleRights {
         default: r.set_for_new_objects,
+        attributes_default: r.set_for_attributes_by_default,
+        independent_children: r.independent_rights_of_child_objects,
         configuration: None,
         objects: HashMap::new(),
+        std_attrs: HashMap::new(),
     };
     let mut seen: HashMap<Option<Uuid16>, Vec<bool>> = HashMap::new();
+    let mut seen_std: HashMap<(Uuid16, String), Vec<bool>> = HashMap::new();
     for o in &r.objects {
+        if let MdTarget::StandardAttribute { owner, .. } = &o.target {
+            let Some((_, attr_name)) = o.full_name.rsplit_once(".StandardAttribute.") else {
+                continue;
+            };
+            let key = (*owner, bsl_prim::fold_name(attr_name));
+            let slot = rr
+                .std_attrs
+                .entry(key.clone())
+                .or_insert_with(|| Bits::filled(words, r.default_for(&o.target)));
+            let seen = seen_std
+                .entry(key)
+                .or_insert_with(|| vec![false; index.len()]);
+            for rv in &o.rights {
+                let Some(&i) = index.get(&rv.right) else {
+                    continue;
+                };
+                if seen.get(i).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let Some(s) = seen.get_mut(i) {
+                    *s = true;
+                }
+                slot.set(i, rv.value);
+            }
+            continue;
+        }
         let key = match &o.target {
             MdTarget::Configuration => None,
             MdTarget::Object(id) | MdTarget::Child { id, .. } => Some(*id),
-            MdTarget::StandardAttribute { .. } => continue,
+            MdTarget::StandardAttribute { .. } => unreachable!(),
         };
         let slot = match key {
             Some(id) => rr

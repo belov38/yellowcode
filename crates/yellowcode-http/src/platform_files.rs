@@ -12,6 +12,8 @@ struct HelpBook {
 
 const HELP_PAGE_MAX: u64 = 4 * 1024 * 1024;
 
+const HELP_META_MAX: u64 = 16 * 1024 * 1024;
+
 const BUILD: &str = "8.5.1.1529";
 
 struct Entry {
@@ -86,6 +88,27 @@ pub(crate) fn system_files(dir: &Path) -> Result<SystemFiles, String> {
     let root: PathBuf = dir.to_path_buf();
     let books: Mutex<HashMap<String, HelpBook>> = Mutex::new(HashMap::new());
     Ok(Arc::new(move |package: &str, file: &str| {
+        if let Some(book) = package.strip_prefix("help-meta:") {
+            let element = match file {
+                "toc.json" => "PackBlock",
+                "index.json" => "IndexPackBlock",
+                "book.txt" => "Book",
+                _ => return None,
+            };
+            let book = book.to_ascii_lowercase();
+            let e = ["ru", "root"].iter().find_map(|lang| {
+                index.get(&(format!("bin/{book}_{lang}.hbk"), element.to_owned()))
+            })?;
+            if e.size > HELP_META_MAX {
+                return None;
+            }
+            let data = std::fs::read(root.join(&e.path)).ok()?;
+            let hex: String = Sha256::digest(&data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            return (data.len() as u64 == e.size && hex == e.sha256).then_some(data);
+        }
         if let Some(book) = package.strip_prefix("help:") {
             let book = book.to_ascii_lowercase();
             let e = ["ru", "root"].iter().find_map(|lang| {

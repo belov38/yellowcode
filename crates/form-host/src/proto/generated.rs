@@ -108,7 +108,7 @@ fn pseudo_id(object: brace::Guid, kind: GenKind) -> brace::Guid {
 
 fn served(o: &MdObject, kind: GenKind) -> bool {
     match kind {
-        GenKind::Object => o.kind == MdKind::Catalog,
+        GenKind::Object => matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes),
         GenKind::Record => o.kind == MdKind::InformationRegister,
         GenKind::List => matches!(
             o.kind,
@@ -186,7 +186,68 @@ pub(crate) fn of_role<'c>(object: &'c MdObject, word: &str) -> Option<Generated<
     })
 }
 
-pub(crate) fn refusal(object: &MdObject, kind: GenKind) -> Option<String> {
+pub(crate) fn refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -> Option<String> {
+    if object.kind == MdKind::Catalog && kind == GenKind::List {
+        return catalog_list_refusal(cfg, object);
+    }
+    object_refusal(object, kind)
+}
+
+fn catalog_list_refusal(cfg: &Configuration, object: &MdObject) -> Option<String> {
+    let full = format!("{}.{}", MdKind::Catalog.as_str(), object.name);
+    for ca in cfg
+        .objects
+        .iter()
+        .filter(|o| o.kind == MdKind::CommonAttribute && common_applies(o, &full))
+    {
+        let separator =
+            matches!(ca.prop("DataSeparation"), Some(Value::Text(t)) if t == "Separate");
+        let independent = !matches!(
+            ca.prop("SeparatedDataUse"),
+            Some(Value::Text(t)) if t == "IndependentlyAndSimultaneously"
+        );
+        if separator && independent {
+            continue;
+        }
+        return Some(format!(
+            "the generated form of the catalog {} with the common attribute {}",
+            object.name, ca.name
+        ));
+    }
+    if fields(object, GenKind::List).is_empty() {
+        return Some(format!(
+            "the generated form of the catalog {} without a column",
+            object.name
+        ));
+    }
+    None
+}
+
+fn common_applies(ca: &MdObject, full: &str) -> bool {
+    let auto = !matches!(ca.prop("AutoUse"), Some(Value::Text(t)) if t != "Use");
+    let Some(Value::Xml(content)) = ca.prop("Content") else {
+        return auto;
+    };
+    for item in content.children.iter().filter(|c| c.name == "xr:Item") {
+        let part = |name: &str| {
+            item.children
+                .iter()
+                .find(|c| c.name == name)
+                .and_then(|c| c.text.as_deref())
+        };
+        if part("xr:Metadata") != Some(full) {
+            continue;
+        }
+        return match part("xr:Use") {
+            Some("Use") => true,
+            Some("DontUse") => false,
+            _ => auto,
+        };
+    }
+    auto
+}
+
+fn object_refusal(object: &MdObject, kind: GenKind) -> Option<String> {
     if matches!(
         kind,
         GenKind::Report | GenKind::ReportSettings | GenKind::ReportVariant
@@ -263,6 +324,19 @@ pub(crate) fn refusal(object: &MdObject, kind: GenKind) -> Option<String> {
         "the generated form of the catalog {} {why}",
         object.name
     ))
+}
+
+fn presentation_field(o: &MdObject) -> Option<&'static str> {
+    let len = |name: &str, default: u32| match o.prop(name) {
+        Some(Value::Text(t)) => t.trim().parse().unwrap_or(default),
+        _ => default,
+    };
+    let as_code = matches!(o.prop("DefaultPresentation"), Some(Value::Text(t)) if t == "AsCode");
+    if as_code {
+        (len("CodeLength", 9) > 0).then_some("Код")
+    } else {
+        (len("DescriptionLength", 25) > 0).then_some("Наименование")
+    }
 }
 
 fn has_owners(o: &MdObject) -> bool {
@@ -386,6 +460,22 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
             ];
         }
         GenKind::Report | GenKind::ReportSettings | GenKind::ReportVariant => return Vec::new(),
+        GenKind::Object if o.kind == MdKind::ChartOfCharacteristicTypes => {
+            let mut v = Vec::new();
+            if code_len(o) > 0 {
+                v.push(std("Код", "Code"));
+            }
+            if descr_len(o) > 0 {
+                v.push(std("Наименование", "Description"));
+            }
+            v.push(if hierarchical(o) {
+                std("Родитель", "Parent")
+            } else {
+                std("", "Parent")
+            });
+            v.push(std("ТипЗначения", "ValueType"));
+            v
+        }
         GenKind::Object | GenKind::Record => {
             let mut v = vec![std("Код", "Code"), std("Наименование", "Description")];
             if has_owners(o) {
@@ -399,6 +489,9 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
     };
     for a in o.attributes() {
         if kind == GenKind::List && (is_uuid(a) || is_value_storage(a)) {
+            continue;
+        }
+        if kind == GenKind::List && o.kind == MdKind::Catalog && has_uuid_or_storage(a) {
             continue;
         }
         if kind == GenKind::Object && is_value_storage(a) {
@@ -416,6 +509,15 @@ fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
 fn is_uuid(c: &md_model::Child) -> bool {
     c.type_desc().is_some_and(|t| {
         t.types.len() == 1 && t.types.iter().all(|x| x.name.to_string() == "v8:UUID")
+    })
+}
+
+fn has_uuid_or_storage(c: &md_model::Child) -> bool {
+    c.type_desc().is_some_and(|t| {
+        t.types.iter().any(|x| {
+            let n = x.name.to_string();
+            n == "v8:UUID" || n == "v8:ValueStorage"
+        })
     })
 }
 
@@ -475,8 +577,8 @@ fn parts(name: &str, id: i32) -> String {
     )
 }
 
-pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
-    if let Some(r) = refusal(g.object, g.kind) {
+pub(crate) fn form_xml(cfg: &Configuration, g: &Generated) -> Result<String, String> {
+    if let Some(r) = refusal(cfg, g.object, g.kind) {
         return Err(r);
     }
     let o = g.object;
@@ -488,11 +590,17 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
         GenKind::Object | GenKind::Folder | GenKind::Record => {
             let (main_attr, main_type) = if g.kind == GenKind::Record {
                 ("Запись", "cfg:InformationRegisterRecordManager")
+            } else if o.kind == MdKind::ChartOfCharacteristicTypes {
+                ("Объект", "cfg:ChartOfCharacteristicTypesObject")
             } else {
                 ("Объект", "cfg:CatalogObject")
             };
             let mut id = 1;
             for f in fields(o, g.kind) {
+                if f.name.is_empty() {
+                    id += 4;
+                    continue;
+                }
                 let tag = if f.boolean {
                     "CheckBoxField"
                 } else {
@@ -532,6 +640,7 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
             ));
             let mut columns = String::new();
             let mut id = 24;
+            let presentation = presentation_field(o);
             let all_default = g.kind == GenKind::Choice
                 || (o.kind == MdKind::InformationRegister && !periodic_info_register(o));
             for (k, f) in fields(o, g.kind).iter().enumerate() {
@@ -542,8 +651,10 @@ pub(crate) fn form_xml(g: &Generated) -> Result<String, String> {
                 };
                 let chart_list =
                     g.kind == GenKind::List && o.kind == MdKind::ChartOfCharacteristicTypes;
+                let catalog_list = g.kind == GenKind::List && o.kind == MdKind::Catalog;
                 let def = if (chart_list && f.path == "ValueType")
-                    || (!chart_list && k == 0)
+                    || (catalog_list && presentation.is_none_or(|p| p == f.name))
+                    || (!chart_list && !catalog_list && k == 0)
                     || all_default
                 {
                     "<DefaultItem>true</DefaultItem>"

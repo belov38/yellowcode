@@ -786,12 +786,22 @@ impl HostObject for ItemObject {
                 }))
             }
             Member::CurrentRow => {
-                let row = b
-                    .borrow()
-                    .frm(self.form)
-                    .current()
-                    .table(self.id)
-                    .and_then(|c| c.row.clone());
+                let (row, record) = {
+                    let guard = b.borrow();
+                    let c = guard.frm(self.form).current().table(self.id).cloned();
+                    (
+                        c.as_ref().and_then(|c| c.row.clone()),
+                        c.and_then(|c| c.record),
+                    )
+                };
+                if row.is_none()
+                    && let Some(key) = record
+                {
+                    return Ok(VmValue::Object(Rc::new(super::values::RecordKeyValue {
+                        ty: t.server,
+                        key,
+                    })));
+                }
                 Ok(row.map_or(VmValue::Undefined, |r| {
                     shown_row(ex, &self.bridge, self.form, &r, t)
                 }))
@@ -1315,6 +1325,16 @@ impl ChoiceList {
         );
         r.map(|_| ()).map_err(|e| HostError::text(&e, &e).into())
     }
+}
+
+pub(super) fn clear_choice_list(o: &dyn HostObject) -> CallResult<()> {
+    if let Some(cl) = o.as_any().downcast_ref::<ChoiceList>() {
+        let l = cl.list()?;
+        if !l.items().is_empty() {
+            cl.put(ValueList::default())?;
+        }
+    }
+    Ok(())
 }
 
 impl HostObject for ChoiceList {
@@ -2045,7 +2065,20 @@ pub(super) fn field_dom(
                 "Документ of an item that is not an HTML document field",
             ));
         };
-        let text = match item.data_path.as_deref().and_then(|p| run.value_of(p)) {
+        let val = item.data_path.as_deref().and_then(|p| {
+            let pending = if form == 0 {
+                let want = fold_name(p);
+                b.pending
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| fold_name(k) == want)
+                    .map(|(_, v)| v.clone())
+            } else {
+                None
+            };
+            pending.or_else(|| run.value_of(p))
+        });
+        let text = match val {
             Some(Value::String(s)) => s,
             Some(Value::Undefined) | None => String::new(),
             Some(_) => {
@@ -2067,9 +2100,30 @@ pub(super) fn field_dom(
     {
         return Ok(dom.clone());
     }
-    let dom = match super::html_dom::FieldDom::parse(&text) {
-        Ok(dom) => dom,
-        Err(e) => return Err(refuse(ex, &format!("Документ: {e}"))),
+    let dom = if let Some(rel) = text.strip_prefix(super::help::HELP_TOPIC_PREFIX) {
+        let cached = d.help_topics.get(rel).cloned();
+        let html_body = match cached {
+            Some(h) => h,
+            None => {
+                let fetched = bridge
+                    .borrow_mut()
+                    .session
+                    .help_topic(rel)
+                    .map_err(|e| refuse(ex, &format!("Документ: {e}")))?
+                    .unwrap_or_default();
+                if let Some(d) = super::host_data(ex) {
+                    d.help_topics.insert(rel.to_string(), fetched.clone());
+                }
+                fetched
+            }
+        };
+        super::html_dom::FieldDom::parse_with_url(&html_body, text)
+            .map_err(|e| refuse(ex, &format!("Документ: {e}")))?
+    } else {
+        match super::html_dom::FieldDom::parse(&text) {
+            Ok(dom) => dom,
+            Err(e) => return Err(refuse(ex, &format!("Документ: {e}"))),
+        }
     };
     if let Some(d) = super::host_data(ex) {
         d.field_doms.retain(|(k, _)| *k != key);

@@ -366,6 +366,7 @@ d7e55d2e-bfea-4d80-b4ad-a1bb31ec2147	menu/variant	Text	submenu	unimportant	mngba
 895cef27-7ab6-4605-b05a-8f672eb3e1d2	menu/variant	Text	both	-	mngbase:IDS_DCSCMD_PRESENTATION_NEW_USERFIELDCASE	mngbase:IDS_DCSCMD_PRESENTATION_NEW_USERFIELDCASE_DESCR	Ins	-	-
 0e0b5073-d049-4255-aa02-03eefea68bc0	menu/variant	Text	both	-	mngbase:IDS_DCSCMD_PRESENTATION_NEW_USERFIELDEXPRESSION	mngbase:IDS_DCSCMD_PRESENTATION_NEW_USERFIELDEXPRESSION_DESCR	-	-	-
 d77e5787-b130-4355-8f8f-01ecec82f843	tablebar/variant	Text	both	-	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELD	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELD_DESCR	-	-	-
+15664824-eedc-4a92-9f6b-c89a2dead157	tablebar	Text	submenu	unimportant	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELDALL	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELDALL_DESCR	-	-	-
 15664824-eedc-4a92-9f6b-c89a2dead157	tablebar/variant	Text	submenu	unimportant	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELDALL	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELDALL_DESCR	-	-	-
 d77e5787-b130-4355-8f8f-01ecec82f843	menu/variant	Text	both	-	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELD	mngbase:IDS_DCSCMD_PRESENTATION_USE_AVAILABLEFIELD_DESCR	-	-	-
 2b51fffd-a2a6-40b6-9f1a-fbee79cd4df7	tablebar/variant	Text	both	-	mngbase:IDS_DCSCMD_PRESENTATION_NEW_GROUPFIELDITEM	mngbase:IDS_DCSCMD_PRESENTATION_NEW_GROUPFIELDITEM_DESCR	Ins	v8res://core/_plus.zip	-
@@ -403,3 +404,9 @@ ec576e13-1e76-4c33-98aa-a33204514227	bar/listbar	Text	submenu	unimportant	mngbas
 239f0103-8de9-4fdf-b485-eb5531da7e51	bar/listbar	Text	submenu	unimportant	mngbase:IDS_SAVESETTINGS	mngbase:IDS_SAVESETTINGS	-	v8res://basic/_documentTriangleArrowDown.zip	-
 71e0226e-ebb2-4e33-8745-0a94a01bbf15	bar/listbar	Text	submenu	unimportant	mngbase:IDS_LOADSETTINGS	mngbase:IDS_LOADSETTINGS	-	v8res://basic/_documentTriangleArrowUp.zip	-
 39bb0fe9-771d-4dd5-8a6e-2d16984523af	bar/listbar	Picture	both	right	mngbase:IDS_HELP	mngbase:IDS_OPENHELP	F1	v8res://core/_circleInfo.zip	-
+# the bar of a group of the form whose source is a table of a dynamic list (PEREV-SRV `perev.b.08`, ibsrv 8.5.1.1529:
+# `КоманднаяПанель` of `ПравилаДляОбменаДанными.ФормаСписка`, `source="Список"`)
+403bc6e6-b98e-4181-9f43-9c75cbbf82cf	tablebar	Text	submenu	unimportant	mngbase:IDS_GRIDCMD_REFRESH	mngbase:IDS_GRIDCMD_REFRESHDESCR	F5	v8res://core/_arrowRound.zip	-
+14559f7c-853c-42a4-9ea1-01546107747b	tablebar	Text	submenu	unimportant	mngbase:IDS_UNIVERSALLISTCMD_SETUP_DATA	mngbase:IDS_UNIVERSALLISTCMD_SETUP_DATA_DESCR	-	v8res://core/_listFunnel.zip	-
+825c1c15-ef8f-47ab-b002-e6b84b3e5b10	tablebar	Text	submenu	unimportant	mngbase:IDS_GRIDCMD_PRINTLIST	mngbase:IDS_GRIDCMD_PRINTLISTDESCR	-	v8res://core/_listPrint.zip	-
+88078230-1f6b-415f-99e4-ad2ff73810cf	tablebar	-	submenu	unimportant	mngbase:IDS_FIELDCMD_FORMATTEDDOCCOPY	mngbase:IDS_FIELDCMD_MOXELCOPYDESCR	Ctrl+C	v8res://core/_paperDouble.zip	-
