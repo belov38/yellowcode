@@ -7,7 +7,8 @@ use bsl_vm::{
     TypeId, Value as VmValue,
 };
 use onec_client::{
-    Coll, FormItem, FormRun, ItemEvent, ItemProp, PropValue, Session, SessionError, Value,
+    Coll, FormItem, FormRun, ItemEvent, ItemProp, PropValue, Session, SessionError, TablePeriod,
+    Value,
     tabular::{ListItem, ValueList},
 };
 
@@ -39,6 +40,12 @@ pub(super) fn form_member(name: &str) -> Option<MemberId> {
 pub(crate) struct ItemTypes {
     pub(super) all: TypeId,
     pub(super) item: TypeId,
+    pub(super) group: TypeId,
+    pub(super) field: TypeId,
+    pub(super) button: TypeId,
+    pub(super) table: TypeId,
+    pub(super) decoration: TypeId,
+    pub(super) state: TypeId,
     pub(super) list: TypeId,
     pub(super) rows: TypeId,
 }
@@ -46,6 +53,7 @@ pub(crate) struct ItemTypes {
 #[derive(Debug, Default)]
 pub(crate) struct ItemsHost {
     local: Vec<(usize, i64, String, Local)>,
+    periods: Vec<(usize, i64, VmValue)>,
 }
 
 #[derive(Debug, Clone)]
@@ -380,6 +388,9 @@ impl HostObject for ItemsObject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Member {
     Name,
+    Kind,
+    ExtendedTooltip,
+    StatePresentation,
     Prop(ItemProp),
     CurrentPage,
     CurrentRow,
@@ -390,6 +401,7 @@ enum Member {
     Parent,
     Children,
     Local,
+    Representation,
     RowData,
     Collection,
     Popup,
@@ -405,6 +417,17 @@ enum Member {
 
 const MEMBERS: &[(&str, &str, Member)] = &[
     ("Имя", "name", Member::Name),
+    ("Вид", "type", Member::Kind),
+    (
+        "РасширеннаяПодсказка",
+        "extendedtooltip",
+        Member::ExtendedTooltip,
+    ),
+    (
+        "ОтображениеСостояния",
+        "statepresentation",
+        Member::StatePresentation,
+    ),
     ("Документ", "document", Member::Document),
     ("Видимость", "visible", Member::Prop(ItemProp::Visible)),
     ("Доступность", "enabled", Member::Prop(ItemProp::Enabled)),
@@ -421,6 +444,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
         Member::Prop(ItemProp::ChoiceList),
     ),
     ("ОтборСтрок", "rowfilter", Member::Prop(ItemProp::RowFilter)),
+    ("Период", "period", Member::Prop(ItemProp::Period)),
     ("ТекущаяСтраница", "currentpage", Member::CurrentPage),
     ("ТекущаяСтрока", "currentrow", Member::CurrentRow),
     ("ТекущийРодитель", "currentparent", Member::CurrentParent),
@@ -457,7 +481,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("ЦветТекста", "textcolor", Member::Local),
     ("ЦветФона", "backcolor", Member::Local),
     ("Шрифт", "font", Member::Local),
-    ("Отображение", "representation", Member::Local),
+    ("Отображение", "representation", Member::Representation),
     ("Формат", "format", Member::Local),
     ("ФорматРедактирования", "editformat", Member::Local),
     ("Редактирование", "edit", Member::Local),
@@ -533,6 +557,10 @@ pub(super) struct ItemObject {
 }
 
 impl ItemObject {
+    pub(super) fn form_index(&self) -> usize {
+        self.form
+    }
+
     fn item(&self) -> CallResult<FormItem> {
         let b = shared(&self.bridge)?;
         let item = b.borrow().frm(self.form).item(self.id).cloned();
@@ -603,9 +631,223 @@ fn shown_row(ex: &Execution, bridge: &WeakShared, form: usize, v: &Value, types:
     row_value(ex, v, types)
 }
 
+fn parse_iso_date(text: &str) -> bsl_prim::BslDate {
+    let n = |r: std::ops::Range<usize>| text.get(r)?.parse::<u32>().ok();
+    if text.len() != 19 {
+        return bsl_prim::BslDate::EMPTY;
+    }
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) =
+        (n(0..4), n(5..7), n(8..10), n(11..13), n(14..16), n(17..19))
+    else {
+        return bsl_prim::BslDate::EMPTY;
+    };
+    bsl_prim::BslDate::from_parts(y, mo, d, h, mi, s).unwrap_or(bsl_prim::BslDate::EMPTY)
+}
+
+fn table_period_from_bsl(
+    variant: &str,
+    start: bsl_prim::BslDate,
+    end: bsl_prim::BslDate,
+) -> TablePeriod {
+    const EMPTY: &str = "0001-01-01T00:00:00";
+    if variant != "Custom" {
+        return TablePeriod {
+            variant: variant.to_string(),
+            start: EMPTY.to_string(),
+            end: EMPTY.to_string(),
+        };
+    }
+    let fmt = |d: bsl_prim::BslDate, end_of_day: bool| {
+        if d == bsl_prim::BslDate::EMPTY {
+            EMPTY.to_string()
+        } else {
+            let p = d.parts();
+            if end_of_day {
+                format!("{:04}-{:02}-{:02}T23:59:59", p.year, p.month, p.day)
+            } else {
+                format!("{:04}-{:02}-{:02}T00:00:00", p.year, p.month, p.day)
+            }
+        }
+    };
+    TablePeriod {
+        variant: "Custom".to_string(),
+        start: fmt(start, false),
+        end: fmt(end, true),
+    }
+}
+
+fn std_period_type_id() -> TypeId {
+    platform_catalog::catalog()
+        .find_type("СтандартныйПериод")
+        .map_or(TypeId::UNDEFINED, TypeId::of_catalog)
+}
+
+fn unwrap_period(v: &VmValue) -> VmValue {
+    if let VmValue::Object(o) = v
+        && let Some(tp) = o.as_any().downcast_ref::<TablePeriodObject>()
+    {
+        return tp.inner.clone();
+    }
+    v.clone()
+}
+
+fn construct_std_period(ex: &mut Execution, p: &TablePeriod) -> CallResult<Option<VmValue>> {
+    if p.variant == "Custom" {
+        let start = parse_iso_date(&p.start);
+        let end = parse_iso_date(&p.end);
+        let v = ex.construct_by_name(
+            "СтандартныйПериод",
+            &mut [Arg::Val(VmValue::Date(start)), Arg::Val(VmValue::Date(end))],
+        )?;
+        return Ok(Some(v));
+    }
+    let Some(vt) = platform_catalog::catalog().find_type("ВариантСтандартногоПериода")
+    else {
+        return Ok(None);
+    };
+    let Some(ev) = bsl_stdlib::enums::enum_value(vt, &p.variant)
+        .or_else(|| bsl_stdlib::enums::client_enum_value(vt, &p.variant))
+    else {
+        return Ok(None);
+    };
+    let v = ex.construct_by_name("СтандартныйПериод", &mut [Arg::Val(ev)])?;
+    Ok(Some(v))
+}
+
+fn read_period_value(ex: &mut Execution, v: &VmValue) -> CallResult<Option<TablePeriod>> {
+    let VmValue::Object(obj) = v else {
+        return Ok(None);
+    };
+    let expected = std_period_type_id();
+    if expected == TypeId::UNDEFINED || HostObject::type_id(obj.as_ref()) != expected {
+        return Ok(None);
+    }
+    let var_val = ex.get_member(v, "Вариант")?;
+    let Some(en) = bsl_stdlib::enums::as_enum_value(&var_val) else {
+        return Ok(None);
+    };
+    let variant = en.name_en().to_string();
+    let (start, end) = if variant == "Custom" {
+        let s = match ex.get_member(v, "ДатаНачала")? {
+            VmValue::Date(d) => d,
+            _ => bsl_prim::BslDate::EMPTY,
+        };
+        let e = match ex.get_member(v, "ДатаОкончания")? {
+            VmValue::Date(d) => d,
+            _ => bsl_prim::BslDate::EMPTY,
+        };
+        (s, e)
+    } else {
+        (bsl_prim::BslDate::EMPTY, bsl_prim::BslDate::EMPTY)
+    };
+    Ok(Some(table_period_from_bsl(&variant, start, end)))
+}
+
+pub(super) fn sync_table_periods(ex: &mut Execution, bridge: &Shared) {
+    let entries: Vec<(usize, i64, VmValue)> = bridge.borrow().items.periods.clone();
+    for (form, id, inner) in entries {
+        let Ok(Some(tp)) = read_period_value(ex, &inner) else {
+            continue;
+        };
+        let changed = {
+            let bb = bridge.borrow();
+            bb.run_at(form)
+                .and_then(|r| r.item(id))
+                .is_some_and(|it| it.period.as_ref().unwrap_or(&TablePeriod::none()) != &tp)
+        };
+        if changed {
+            let mut bb = bridge.borrow_mut();
+            if bb.run_at(form).is_some() {
+                let _ =
+                    bb.frm_mut(form)
+                        .set_item(id, ItemProp::Period, PropValue::Period(Some(tp)));
+            }
+        }
+    }
+}
+
+struct TablePeriodObject {
+    bridge: WeakShared,
+    form: usize,
+    id: i64,
+    inner: VmValue,
+}
+
+impl TablePeriodObject {
+    fn inner_obj(&self) -> CallResult<&dyn HostObject> {
+        match &self.inner {
+            VmValue::Object(o) => Ok(o.as_ref()),
+            _ => Err(HostError::text("Неверный период", "Invalid period").into()),
+        }
+    }
+}
+
+impl HostObject for TablePeriodObject {
+    fn type_id(&self) -> TypeId {
+        match &self.inner {
+            VmValue::Object(o) => HostObject::type_id(o.as_ref()),
+            _ => std_period_type_id(),
+        }
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        self.inner_obj()?.get(ex, m)
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        self.inner_obj()?.set(ex, m, v)?;
+        if let Some(tp) = read_period_value(ex, &self.inner)?
+            && let Some(b) = self.bridge.upgrade()
+        {
+            let mut bb = b.borrow_mut();
+            if bb.run_at(self.form).is_some() {
+                let _ = bb.frm_mut(self.form).set_item(
+                    self.id,
+                    ItemProp::Period,
+                    PropValue::Period(Some(tp)),
+                );
+            }
+        }
+        Ok(())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        self.inner_obj()?.call(ex, m, args)
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let rhs = match other.as_any().downcast_ref::<TablePeriodObject>() {
+            Some(o) => match &o.inner {
+                VmValue::Object(r) => r.as_ref(),
+                _ => return None,
+            },
+            None => other,
+        };
+        match &self.inner {
+            VmValue::Object(l) => l.equals(rhs),
+            _ => None,
+        }
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        self.inner_obj()?.presentation(ex)
+    }
+}
+
 impl HostObject for ItemObject {
     fn type_id(&self) -> TypeId {
-        self.types.items.item
+        let tag = self.bridge.upgrade().and_then(|b| {
+            b.try_borrow()
+                .ok()
+                .and_then(|b| b.frm(self.form).item(self.id).map(|i| i.tag.clone()))
+        });
+        let t = &self.types.items;
+        match tag.as_deref() {
+            Some("group" | "autoCommandBar" | "contextMenuRef") => t.group,
+            Some("field") => t.field,
+            Some("button") => t.button,
+            Some("table") => t.table,
+            Some("decoration") => t.decoration,
+            _ => t.item,
+        }
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -617,6 +859,19 @@ impl HostObject for ItemObject {
     ) -> Result<Option<MemberId>, Exception> {
         match member_of(name) {
             Some((i, m)) => {
+                if m == Member::Prop(ItemProp::Period) {
+                    let has_period = self.bridge.upgrade().is_some_and(|b| {
+                        let bb = b.borrow();
+                        let run = bb.frm(self.form);
+                        run.item(self.id).is_some_and(|it| {
+                            it.tag == "table"
+                                && (run.has_dynamic_list(self.id) || it.period.is_some())
+                        })
+                    });
+                    if !has_period {
+                        return Ok(None);
+                    }
+                }
                 let i = u32::try_from(i).unwrap_or(u32::MAX);
                 Ok(Some(MemberId(if is_method(m) {
                     METHOD_BASE + i
@@ -675,6 +930,9 @@ impl HostObject for ItemObject {
                 max_args: None,
             },
             Member::Name
+            | Member::Kind
+            | Member::ExtendedTooltip
+            | Member::StatePresentation
             | Member::Document
             | Member::Parent
             | Member::Children
@@ -718,6 +976,31 @@ impl HostObject for ItemObject {
                 Ok(v)
             }
             Member::Name => Ok(VmValue::String(Str::from(item.name.as_str()))),
+            Member::Kind => {
+                let enum_name = match item.tag.as_str() {
+                    "group" | "autoCommandBar" | "contextMenuRef" => Some("ВидГруппыФормы"),
+                    "field" => Some("ВидПоляФормы"),
+                    "button" => Some("ВидКнопкиФормы"),
+                    "decoration" => Some("ВидДекорацииФормы"),
+                    _ => None,
+                };
+                let value = enum_name
+                    .and_then(|n| platform_catalog::catalog().find_type(n))
+                    .zip(item.kind.as_deref())
+                    .and_then(|(t, k)| {
+                        bsl_stdlib::enums::enum_value(t, k)
+                            .or_else(|| bsl_stdlib::enums::client_enum_value(t, k))
+                    });
+                value.ok_or_else(|| {
+                    self.refuse(
+                        ex,
+                        &format!(
+                            "Вид: the kind {:?} of this item is not known here",
+                            item.kind
+                        ),
+                    )
+                })
+            }
             Member::CurrentArea => {
                 let found = {
                     let run = b.borrow();
@@ -747,6 +1030,47 @@ impl HostObject for ItemObject {
                 types: t,
                 id: self.id,
             }))),
+            Member::Prop(ItemProp::Period) => {
+                sync_table_periods(ex, &b);
+                let cur = self.item()?.period.unwrap_or_else(TablePeriod::none);
+                let existing = b
+                    .borrow()
+                    .items
+                    .periods
+                    .iter()
+                    .find(|(f, id, _)| *f == self.form && *id == self.id)
+                    .map(|(_, _, v)| v.clone());
+                let inner = if let Some(ev) = existing
+                    && read_period_value(ex, &ev)?.as_ref() == Some(&cur)
+                {
+                    ev
+                } else {
+                    let Some(val) = construct_std_period(ex, &cur)? else {
+                        return Err(self.refuse(
+                            ex,
+                            &format!("Период with unknown variant {:?}", cur.variant),
+                        ));
+                    };
+                    let mut bb = b.borrow_mut();
+                    if let Some((_, _, old)) = bb
+                        .items
+                        .periods
+                        .iter_mut()
+                        .find(|(f, id, _)| *f == self.form && *id == self.id)
+                    {
+                        *old = val.clone();
+                    } else {
+                        bb.items.periods.push((self.form, self.id, val.clone()));
+                    }
+                    val
+                };
+                Ok(VmValue::Object(Rc::new(TablePeriodObject {
+                    bridge: self.bridge.clone(),
+                    form: self.form,
+                    id: self.id,
+                    inner,
+                })))
+            }
             Member::Prop(p) => Ok(match item.prop(p) {
                 PropValue::Bool(v) => VmValue::Bool(v),
                 PropValue::Text(s) => VmValue::String(Str::from(s.unwrap_or_default().as_str())),
@@ -760,7 +1084,9 @@ impl HostObject for ItemObject {
                     bsl_stdlib::api::new_fixed_structure(ex, &plain)?
                 }
                 PropValue::Value(Some(v)) => row_value(ex, &v, t),
-                PropValue::Value(None) | PropValue::List(_) => VmValue::Undefined,
+                PropValue::Value(None) | PropValue::List(_) | PropValue::Period(_) => {
+                    VmValue::Undefined
+                }
             }),
             Member::CurrentPage => {
                 if item.kind.as_deref() != Some("Pages") {
@@ -855,6 +1181,28 @@ impl HostObject for ItemObject {
                     item_value(&self.bridge, self.form, t, id)
                 }))
             }
+            Member::ExtendedTooltip => {
+                let tip = b
+                    .borrow()
+                    .frm(self.form)
+                    .items()
+                    .iter()
+                    .find(|c| {
+                        c.parent == Some(self.id)
+                            && matches!(c.tag.as_str(), "extTooltip" | "extTooltipRef")
+                    })
+                    .map(|c| c.id);
+                match tip {
+                    Some(id) => Ok(item_value(&self.bridge, self.form, t, id)),
+                    None => Err(self.refuse(ex, "РасширеннаяПодсказка: the item has none here")),
+                }
+            }
+            Member::StatePresentation => Ok(VmValue::Object(Rc::new(StatePresentation {
+                bridge: self.bridge.clone(),
+                form: self.form,
+                id: self.id,
+                ty: t.items.state,
+            }))),
             Member::Parent => Ok(match item.parent {
                 Some(p) if b.borrow().frm(self.form).item(p).is_some() => {
                     item_value(&self.bridge, self.form, t, p)
@@ -867,7 +1215,12 @@ impl HostObject for ItemObject {
                 types: t,
                 parent: self.id,
             }))),
-            Member::Local => {
+            Member::Representation if item.tag == "table" => {
+                let name = item.representation.as_deref().unwrap_or("HierarchicalList");
+                bsl_stdlib::api::system_enum_value("TableRepresentation", name)
+                    .ok_or_else(|| self.refuse(ex, &format!("Отображение: unknown value {name}")))
+            }
+            Member::Representation | Member::Local => {
                 let name = member_name(i);
                 let v = b
                     .borrow()
@@ -963,6 +1316,34 @@ impl HostObject for ItemObject {
                     }
                 };
                 set(&b, ItemProp::RowFilter, PropValue::Value(value))
+            }
+            Member::Prop(ItemProp::Period) => {
+                sync_table_periods(ex, &b);
+                let Some(new_tp) = read_period_value(ex, &v)? else {
+                    return Err(self.refuse(
+                        ex,
+                        "Период set to a value that is not a СтандартныйПериод (not observed)",
+                    ));
+                };
+                let old_tp = self.item()?.period.unwrap_or_else(TablePeriod::none);
+                if new_tp == old_tp {
+                    return Ok(());
+                }
+                let inner = unwrap_period(&v);
+                {
+                    let mut bb = b.borrow_mut();
+                    if let Some((_, _, old)) = bb
+                        .items
+                        .periods
+                        .iter_mut()
+                        .find(|(f, id, _)| *f == self.form && *id == self.id)
+                    {
+                        *old = inner;
+                    } else {
+                        bb.items.periods.push((self.form, self.id, inner));
+                    }
+                }
+                set(&b, ItemProp::Period, PropValue::Period(Some(new_tp)))
             }
             Member::Prop(ItemProp::ChoiceList) => {
                 let Some(items) = bsl_stdlib::value_list_items(&v) else {
@@ -1063,7 +1444,32 @@ impl HostObject for ItemObject {
                     .column = name;
                 Ok(())
             }
-            Member::Local => {
+            Member::Representation if item.tag == "table" => {
+                let Some(("TableRepresentation", name)) = bsl_stdlib::api::system_enum_names(&v)
+                else {
+                    return Err(HostError::text(
+                        "Неверный тип значения (Отображение): ожидается ОтображениеТаблицы",
+                        "Wrong type (Отображение): TableRepresentation is expected",
+                    )
+                    .into());
+                };
+                if !matches!(name, "List" | "HierarchicalList" | "Tree") {
+                    return Err(self.refuse(
+                        ex,
+                        &format!("Отображение: unsupported TableRepresentation.{name}"),
+                    ));
+                }
+                let current = item.representation.as_deref().unwrap_or("HierarchicalList");
+                if current == name {
+                    return Ok(());
+                }
+                set(
+                    &b,
+                    ItemProp::Representation,
+                    PropValue::Text(Some(name.to_owned())),
+                )
+            }
+            Member::Representation | Member::Local => {
                 let unread = matches!(&v, VmValue::Object(o)
                     if o.as_any().downcast_ref::<super::values::ServerValue>().is_some_and(|s| s.value.is_none()));
                 let (local, value) = if unread {
@@ -1244,19 +1650,50 @@ impl HostObject for ItemObject {
                 )]))
             }
             Member::Refresh => {
-                b.borrow_mut()
-                    .frm_mut(self.form)
-                    .view_mut()
-                    .items
-                    .push(ItemEvent::Changed {
-                        item: item.name.clone(),
-                        property: "Обновить()".to_string(),
-                        before: PropValue::Value(None),
-                        after: PropValue::Value(None),
-                        by_server: false,
-                        sent: false,
-                    });
-                Ok(VmValue::Undefined)
+                sync_table_periods(ex, &b);
+                super::listvalue::sync_list_filters(ex, &b);
+                let refreshed = {
+                    let mut bb = b.borrow_mut();
+                    let shown_or_opening = bb.frm(self.form).view().opening
+                        || bb.frm(self.form).view().layout.is_some();
+                    if shown_or_opening && bb.frm(self.form).has_dynamic_list(self.id) {
+                        match bb.form_parts(self.form) {
+                            Some((session, run, _)) => {
+                                Some(session.form_list_refresh_table(run, self.id))
+                            }
+                            None => {
+                                return Err(CallError::Exc(stop(
+                                    ex,
+                                    "the form of the item is closed",
+                                    false,
+                                )));
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                match refreshed {
+                    Some(Ok(true)) => Ok(VmValue::Undefined),
+                    Some(Err(e)) => Err(CallError::Exc(stop(
+                        ex,
+                        &format!("Элементы.{}.Обновить(): {e}", item.name),
+                        false,
+                    ))),
+                    _ => {
+                        b.borrow_mut().frm_mut(self.form).view_mut().items.push(
+                            ItemEvent::Changed {
+                                item: item.name.clone(),
+                                property: "Обновить()".to_string(),
+                                before: PropValue::Value(None),
+                                after: PropValue::Value(None),
+                                by_server: false,
+                                sent: false,
+                            },
+                        );
+                        Ok(VmValue::Undefined)
+                    }
+                }
             }
             _ => Err(self.refuse(ex, &format!("{}()", member_name(i)))),
         }
@@ -1612,6 +2049,90 @@ impl HostObject for Selected {
     }
     fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
         Ok(Some(Str::from("Массив")))
+    }
+}
+
+struct StatePresentation {
+    bridge: WeakShared,
+    form: usize,
+    id: i64,
+    ty: TypeId,
+}
+
+impl StatePresentation {
+    fn props() -> Vec<(String, String)> {
+        let c = platform_catalog::catalog();
+        c.find_type("ОтображениеСостояния")
+            .map(|t| {
+                c.type_info(t)
+                    .properties
+                    .iter()
+                    .map(|p| (p.name_ru.to_string(), p.name_en.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn key(m: MemberId) -> Option<String> {
+        Self::props()
+            .get(m.0 as usize)
+            .map(|(ru, _)| format!("ОтображениеСостояния.{ru}"))
+    }
+}
+
+impl HostObject for StatePresentation {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        let n = fold_name(name);
+        Self::props()
+            .iter()
+            .position(|(ru, en)| fold_name(ru) == n || fold_name(en) == n)
+            .and_then(|i| u32::try_from(i).ok())
+            .map(MemberId)
+    }
+    fn member_kind(&self, _m: MemberId) -> Option<MemberKind> {
+        Some(MemberKind::Property {
+            readable: true,
+            writable: true,
+        })
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        let b = shared(&self.bridge)?;
+        let key = Self::key(m).unwrap_or_default();
+        let v = b
+            .borrow()
+            .items
+            .local
+            .iter()
+            .rev()
+            .find(|(f, id, n, _)| *f == self.form && *id == self.id && *n == key)
+            .map(|(_, _, _, v)| v.clone());
+        match v {
+            Some(Local::Client(v)) => Ok(v),
+            _ => Err(refuse(
+                ex,
+                &format!(
+                    "{key} (the value the server gave is not read; set by the code it stays on the client)"
+                ),
+            )),
+        }
+    }
+    fn set(&self, _ex: &mut Execution, m: MemberId, v: VmValue) -> CallResult<()> {
+        let b = shared(&self.bridge)?;
+        let key = Self::key(m).unwrap_or_default();
+        b.borrow_mut()
+            .items
+            .local
+            .push((self.form, self.id, key, Local::Client(v)));
+        Ok(())
+    }
+    fn call(&self, ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<VmValue> {
+        Err(refuse(ex, "ОтображениеСостояния (a method)"))
     }
 }
 

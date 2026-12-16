@@ -102,7 +102,7 @@ impl Console {
             ),
         }
         .map_err(|f| match f.later {
-            Some(w) => ErrorOut::new(Phase::Later, later_text(w)),
+            Some(w) => ErrorOut::new(Phase::Later, later_text(w)).with_reason(f.reason),
             None => self
                 .failure(started, f, cancel)
                 .error

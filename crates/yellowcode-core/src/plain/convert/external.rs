@@ -33,7 +33,10 @@ fn check(cancel: &AtomicBool) -> mdconf::Result<()> {
 fn publication<T>(result: mdconf::Result<T>, output: &std::path::Path) -> Result<T> {
     result.map_err(|error| match error {
         mdconf::Error::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
-            format!("output already exists: {}", super::display_path(output)).into()
+            super::refuse(
+                "user.output_exists",
+                format!("output already exists: {}", super::display_path(output)),
+            )
         }
         other => Box::new(other) as crate::Error,
     })
@@ -41,10 +44,16 @@ fn publication<T>(result: mdconf::Result<T>, output: &std::path::Path) -> Result
 
 pub(super) fn validate(request: &Request) -> Result<()> {
     if request.users_layout.is_some() {
-        return Err("--users-layout applies only to 1CD to DT".into());
+        return Err(super::refuse(
+            "user.args",
+            "--users-layout applies only to 1CD to DT",
+        ));
     }
     if request.without_users {
-        return Err("--without-users applies only to DT to 1CD".into());
+        return Err(super::refuse(
+            "user.args",
+            "--without-users applies only to DT to 1CD",
+        ));
     }
     Ok(())
 }
@@ -107,18 +116,25 @@ pub fn run(request: &Request, options: &Options<'_>) -> Result<()> {
                 ExternalKind::Report
             };
             if doc.kind != expected {
-                return Err(format!(
-                    "XML root {} does not match requested output {}",
-                    doc.kind.xml_name(),
-                    expected.xml_name(),
-                )
-                .into());
+                return Err(super::refuse(
+                    "convert.external.root",
+                    format!(
+                        "XML root {} does not match requested output {}",
+                        doc.kind.xml_name(),
+                        expected.xml_name(),
+                    ),
+                ));
             }
             let prepared = prepare(&doc, options)?;
             check(&options.cancelled)?;
             publication(prepared.write(&request.output), &request.output)?;
         }
-        _ => return Err("unsupported external conversion direction".into()),
+        _ => {
+            return Err(super::refuse(
+                "convert.direction.other",
+                "unsupported external conversion direction",
+            ));
+        }
     }
     Ok(())
 }

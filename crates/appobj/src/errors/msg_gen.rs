@@ -152,6 +152,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "Access violation!",
     },
     L5Msg {
+        key: "backend:IDS_DBERROR_DATA_FILL_ERROR",
+        ru: "При проверке заполненности данных произошли ошибки",
+        en: "Errors occurred upon checking data population",
+    },
+    L5Msg {
         key: "backend:IDS_DBERROR_LOCKING",
         ru: "Конфликт блокировок при выполнении транзакции:",
         en: "Lock conflict during the transaction:",
@@ -210,6 +215,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_EMPTY_SEARCH_STRING",
         ru: "Поисковое выражение не задано или задано неверно",
         en: "The search expression is not specified or invalid",
+    },
+    L5Msg {
+        key: "backend:IDS_ERROR_DBLOCKED1",
+        ru: "База данных заблокирована",
+        en: "Database locked",
     },
     L5Msg {
         key: "backend:IDS_ERROR_EMPTY_FIELD",
@@ -295,6 +305,11 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         key: "backend:IDS_FIELD_VALUE_DISABLED_BY_SELECT_CONDITIONS",
         ru: "Значение поля не соответствует установленному отбору",
         en: "Field value does not match the filter selected",
+    },
+    L5Msg {
+        key: "backend:IDS_IBERROR_DBSHARING",
+        ru: "Ошибка разделенного доступа к базе данных",
+        en: "Database shared access error",
     },
     L5Msg {
         key: "backend:IDS_LOCKMAN_FIELD_NOT_FOUND",
@@ -1027,6 +1042,26 @@ pub(crate) static MESSAGES: &[L5Msg] = &[
         en: "The default settings are not supported by this storage",
     },
     L5Msg {
+        key: "rserver:IDS_ERROR_CONFLOCKED4",
+        ru: "начат: %s в %s",
+        en: "started: %s at %s",
+    },
+    L5Msg {
+        key: "rserver:IDS_ERROR_CONFLOCKED6",
+        ru: "приложение: ",
+        en: "application: ",
+    },
+    L5Msg {
+        key: "rserver:IDS_ERROR_CONFLOCKED8",
+        ru: "и еще %d сеансов",
+        en: "and %d more sessions",
+    },
+    L5Msg {
+        key: "rserver:IDS_ERROR_IBLOCKED4",
+        ru: "компьютер: ",
+        en: "computer: ",
+    },
+    L5Msg {
         key: "xml2:IDS_XMLERR_DATACONVERSION",
         ru: "Ошибка преобразования данных XML",
         en: "Error transforming XML data",
@@ -1052,9 +1087,16 @@ pub mod keys {
     pub const DATALOCK_OUTSIDE_TRANSACTION: &str =
         "backend:IDS_DATALOCK_CAN_USE_ONLY_IN_TRANSACTION";
     pub const DATALOCK_SOURCE_FIELD_NOT_FOUND: &str = "backend:IDS_LOCKMAN_WRONG_DSFIELD_NAME";
+    pub const DATA_FILL_ERROR: &str = "backend:IDS_DBERROR_DATA_FILL_ERROR";
     pub const DB_ACCESS: &str = "backend:IDS_DBERROR_ACCESS";
+    pub const DB_LOCKED: &str = "backend:IDS_ERROR_DBLOCKED1";
+    pub const DB_LOCKED_APPLICATION: &str = "rserver:IDS_ERROR_CONFLOCKED6";
+    pub const DB_LOCKED_COMPUTER: &str = "rserver:IDS_ERROR_IBLOCKED4";
+    pub const DB_LOCKED_MORE: &str = "rserver:IDS_ERROR_CONFLOCKED8";
+    pub const DB_LOCKED_STARTED: &str = "rserver:IDS_ERROR_CONFLOCKED4";
     pub const DB_LOCKING: &str = "backend:IDS_DBERROR_LOCKING";
     pub const DB_OBJECT_NOT_FOUND: &str = "backend:IDS_DBOBJECT_NOTFOUND";
+    pub const DB_SHARING_ERROR: &str = "backend:IDS_IBERROR_DBSHARING";
     pub const DOCOBJ_CANT_POST_OPERATIONAL: &str = "basic:IDS_DOCOBJERROR_CANTPOSTOPERATIONAL";
     pub const DOCUMENT_NOT_SELECTED: &str = "basic:IDS_DOCUMENT_NOT_SELECTED";
     pub const DOC_DATE_EMPTY: &str = "basic:IDS_DOCOBJERROR_DATEISEMPTY";

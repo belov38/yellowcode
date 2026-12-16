@@ -40,7 +40,7 @@ pub(crate) const AVAILABLE_FIELDS: PlatformForm = PlatformForm {
     uuid: AVAILABLE_FIELDS_UUID,
     name: "DCSAvailableFieldsForm",
     form_xml: AVAILABLE_FIELDS_XML,
-    last_id: 41,
+    last_id: 31,
     collections_first: false,
     row_actions: false,
 };
@@ -50,7 +50,7 @@ pub(crate) const AVAILABLE_FIELDS_85: PlatformForm = PlatformForm {
     uuid: AVAILABLE_FIELDS_85_UUID,
     name: "DCSAvailableFields85Form",
     form_xml: AVAILABLE_FIELDS_85_XML,
-    last_id: 44,
+    last_id: 31,
     collections_first: false,
     row_actions: true,
 };
@@ -70,7 +70,7 @@ pub(crate) const CHANGE_SETTINGS_STRUCTURE: PlatformForm = PlatformForm {
     uuid: CHANGE_STRUCTURE_UUID,
     name: "DCSChangeSettingsStructureSysForm",
     form_xml: CHANGE_STRUCTURE_XML,
-    last_id: 216,
+    last_id: 160,
     collections_first: false,
     row_actions: false,
 };
@@ -251,12 +251,26 @@ sinUo=\"0\" seqUo=\"0\"><uo:structure name=\"parameters\">",
     out.push_str("</data></prms>");
 }
 
-fn hidden_hippo_patch(hidden_items: &[(&str, &str)]) -> Option<String> {
+fn hidden_hippo_patch(
+    cfg: &md_model::Configuration,
+    form_id: &str,
+    hidden_items: &[(&str, &str)],
+) -> Option<String> {
     if hidden_items.is_empty() {
         return None;
     }
     let mut pre = String::new();
     for (name, hlfl_type) in hidden_items {
+        if *hlfl_type == "Page"
+            && let Some((_, layout)) =
+                super::query::opening_layout(cfg, form_id, &std::collections::BTreeMap::new())
+        {
+            let page = super::hippo::opening_pre(&layout, &[(name.to_string(), "visible")]);
+            if !page.is_empty() {
+                pre.push_str(&page);
+                continue;
+            }
+        }
         pre.push_str(&format!(
             "<hlfl:item name=\"{name}\"><hlfl:elem xsi:type=\"hlfl:{hlfl_type}\"><hlfl:e visible=\"false\"/></hlfl:elem></hlfl:item>"
         ));
@@ -559,7 +573,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
         &format!("{}/{iface_key}/НастройкиОкнаТонкогоКлиента", pform.name),
     );
     out.push_str("<ucDsc/>");
-    if let Some(hippo) = hidden_hippo_patch(&hidden_for_hippo) {
+    if let Some(hippo) = hidden_hippo_patch(cfg, &form_id, &hidden_for_hippo) {
         out.push_str(&hippo);
     }
     leaf(&mut out, "securityInfo", &[], SECURITY_INFO);
@@ -612,6 +626,7 @@ fn make_opened(
         lists: Vec::new(),
         counters: Default::default(),
         writes: Default::default(),
+        added_lines: Default::default(),
         source: Vec::new(),
         dd: Default::default(),
         opening_ce,
@@ -627,23 +642,6 @@ pub(crate) fn dcs_dialog_path_info(
 ) -> Option<(&'static [&'static str], Option<&'static str>)> {
     let ns_set = "xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\"";
     let _ = ns_set;
-    if form_id.ends_with(AVAILABLE_FIELDS_UUID) || form_id.ends_with(AVAILABLE_FIELDS_85_UUID) {
-        return match path {
-            "Source.FieldPicture" => Some((
-                &["1", "10000"],
-                Some(
-                    "<lf:tdp><v8:Type xmlns:d7p1=\"http://v8.1c.ru/8.1/data/ui\">d7p1:Picture</v8:Type></lf:tdp>",
-                ),
-            )),
-            "Source.Title" => Some((
-                &["1", "10001"],
-                Some(
-                    "<lf:tdp><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></lf:tdp>",
-                ),
-            )),
-            _ => None,
-        };
-    }
     if form_id.ends_with(GROUP_FIELDS_ITEM_UUID) {
         return match path {
             "Data.Field" => Some((
@@ -835,13 +833,13 @@ pub(crate) fn dcs_dialog_titles(form_id: &str) -> Vec<(String, String)> {
     {
         &[
             ("SourceКартинкаПоля", "Картинка поля"),
-            ("SourceЗаголовок", "Заголовок"),
+            ("SourceЗаголовок", "Доступные поля"),
         ]
     } else if form_id.ends_with(CHANGE_STRUCTURE_UUID) {
         &[
             (
                 "AllSettingsEditInReportForm",
-                "Редактировать в форме отчета",
+                "Редактирование в форме отчета",
             ),
             ("AllSettingsUse", "Использование"),
             ("AllSettingsSettingPicture", "Картинка настройки"),
@@ -849,6 +847,12 @@ pub(crate) fn dcs_dialog_titles(form_id: &str) -> Vec<(String, String)> {
             ("AllSettingsComparisonType", "Вид сравнения"),
             ("AllSettingsValuePicture", "Картинка значения"),
             ("AllSettingsValue", "Значение"),
+            ("QuickSettingsИспользование", "Использование"),
+            ("QuickSettingsКартинкаНастройки", "Картинка настройки"),
+            ("QuickSettingsНастройка", "Настройка"),
+            ("QuickSettingsВидСравнения", "Вид сравнения"),
+            ("QuickSettingsКартинкаЗначения", "Картинка значения"),
+            ("QuickSettingsЗначение", "Значение"),
             ("QuickSettingsUse", "Использование"),
             ("QuickSettingsSettingPicture", "Картинка настройки"),
             ("QuickSettingsSetting", "Настройка"),
@@ -907,10 +911,10 @@ pub(crate) fn dcs_dialog_table_add_props(form_id: &str, table_name: &str) -> Opt
     } else if form_id.ends_with(CHANGE_STRUCTURE_UUID) {
         return match table_name {
             "AllSettings" => Some(
-                "<lf:addProps><lf:prop><lf:id>3</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionSettingsViewMode\">All</lf:val></lf:prop></lf:addProps>",
+                "<lf:addProps><lf:prop><lf:id>3</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionSettingsViewMode\">All</lf:val></lf:prop><lf:prop><lf:id>21</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionComplexSettingsViewMode\">Show</lf:val></lf:prop></lf:addProps>",
             ),
             "QuickSettings" => Some(
-                "<lf:addProps><lf:prop><lf:id>3</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionSettingsViewMode\">QuickAccess</lf:val></lf:prop></lf:addProps>",
+                "<lf:addProps><lf:prop><lf:id>3</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionSettingsViewMode\">QuickAccess</lf:val></lf:prop><lf:prop><lf:id>21</lf:id><lf:val xmlns:dcsset=\"http://v8.1c.ru/8.1/data-composition-system/settings\" xsi:type=\"dcsset:DataCompositionComplexSettingsViewMode\">Show</lf:val></lf:prop></lf:addProps>",
             ),
             _ => None,
         };
@@ -944,6 +948,8 @@ struct AutofillTable {
     change_row_set: bool,
     change_row_order: bool,
     excluded: &'static [&'static str],
+    auto_fill: bool,
+    commands: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -952,6 +958,7 @@ enum TableKind {
     AvailableFields,
     Filter,
     AppearanceFields,
+    SelectedSettings,
 }
 
 const EXCLUDED_LIST_VIEWS: &[&str] = &[
@@ -974,6 +981,8 @@ const T_APPEARANCE: AutofillTable = AutofillTable {
     change_row_set: false,
     change_row_order: false,
     excluded: EXCLUDED_WITH_PROPERTIES,
+    auto_fill: true,
+    commands: true,
 };
 const T_FILTER_AVAILABLE: AutofillTable = AutofillTable {
     name: "FilterAvailableFields",
@@ -984,6 +993,8 @@ const T_FILTER_AVAILABLE: AutofillTable = AutofillTable {
     change_row_set: true,
     change_row_order: true,
     excluded: EXCLUDED_LIST_VIEWS,
+    auto_fill: true,
+    commands: true,
 };
 const T_FILTER: AutofillTable = AutofillTable {
     name: "Filter",
@@ -994,6 +1005,8 @@ const T_FILTER: AutofillTable = AutofillTable {
     change_row_set: true,
     change_row_order: true,
     excluded: EXCLUDED_WITH_PROPERTIES,
+    auto_fill: true,
+    commands: true,
 };
 const T_FIELDS_AVAILABLE: AutofillTable = AutofillTable {
     name: "AppearanceFieldsAvailableFields",
@@ -1004,6 +1017,8 @@ const T_FIELDS_AVAILABLE: AutofillTable = AutofillTable {
     change_row_set: true,
     change_row_order: true,
     excluded: EXCLUDED_LIST_VIEWS,
+    auto_fill: true,
+    commands: true,
 };
 const T_FIELDS: AutofillTable = AutofillTable {
     name: "Fields",
@@ -1014,6 +1029,50 @@ const T_FIELDS: AutofillTable = AutofillTable {
     change_row_set: true,
     change_row_order: true,
     excluded: &[],
+    auto_fill: true,
+    commands: true,
+};
+const EXCLUDED_VIEWS: &[&str] = &[
+    "01833a5a-6553-4c49-b445-095018107bb5",
+    "05468165-f954-45a5-84f2-6641c51f9f23",
+    "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc",
+];
+const T_ALL_SETTINGS: AutofillTable = AutofillTable {
+    name: "AllSettings",
+    id: 1,
+    ids: &["1", "1"],
+    path: "SETTINGS.USERSETTINGS",
+    kind: TableKind::SelectedSettings,
+    change_row_set: false,
+    change_row_order: false,
+    excluded: EXCLUDED_VIEWS,
+    auto_fill: false,
+    commands: true,
+};
+const T_QUICK_SETTINGS: AutofillTable = AutofillTable {
+    name: "QuickSettings",
+    id: 4,
+    ids: &["1", "1"],
+    path: "SETTINGS.USERSETTINGS",
+    kind: TableKind::SelectedSettings,
+    change_row_set: false,
+    change_row_order: false,
+    excluded: EXCLUDED_VIEWS,
+    auto_fill: true,
+    commands: true,
+};
+
+const T_SOURCE: AutofillTable = AutofillTable {
+    name: "Source",
+    id: 1,
+    ids: &["1"],
+    path: "SOURCE",
+    kind: TableKind::AvailableFields,
+    change_row_set: true,
+    change_row_order: true,
+    excluded: EXCLUDED_LIST_VIEWS,
+    auto_fill: true,
+    commands: false,
 };
 
 fn autofill_of(form: brace::Guid) -> &'static [AutofillTable] {
@@ -1028,6 +1087,12 @@ fn autofill_of(form: brace::Guid) -> &'static [AutofillTable] {
         ]
     } else if id.eq_ignore_ascii_case(COND_APPEARANCE_85_UUID) {
         &[T_APPEARANCE, T_FILTER, T_FIELDS]
+    } else if id.eq_ignore_ascii_case(CHANGE_STRUCTURE_UUID) {
+        &[T_ALL_SETTINGS, T_QUICK_SETTINGS]
+    } else if id.eq_ignore_ascii_case(AVAILABLE_FIELDS_UUID)
+        || id.eq_ignore_ascii_case(AVAILABLE_FIELDS_85_UUID)
+    {
+        &[T_SOURCE]
     } else {
         &[]
     }
@@ -1035,6 +1100,12 @@ fn autofill_of(form: brace::Guid) -> &'static [AutofillTable] {
 
 pub(crate) fn is_autofill_form(form: brace::Guid) -> bool {
     !autofill_of(form).is_empty()
+}
+
+pub(crate) fn is_autofill_table(form: brace::Guid, table: &str) -> bool {
+    autofill_of(form)
+        .iter()
+        .any(|t| t.name == table && t.auto_fill)
 }
 
 const CMD_ADD: &str = "b0016a68-ec64-4e6d-b905-c71fd62efc4c";
@@ -1193,6 +1264,15 @@ fn taxi_commands(t: &AutofillTable, part: Part) -> Vec<Cmd> {
             v.push(bl("УстановитьФлажки", CMD_CHECK_ALL, IN_SUBMENU));
             v.push(bl("СнятьФлажки", CMD_UNCHECK_ALL, IN_SUBMENU));
         }
+        (TableKind::SelectedSettings, Part::Menu | Part::Search) => {
+            v.push(b("ИспользоватьВКачествеЗначенияПоле", CMD_FIELD_AS_VALUE));
+        }
+        (TableKind::SelectedSettings, Part::Bar) => {
+            v.push(bl("Изменить", CMD_CHANGE, IN_SUBMENU));
+            v.push(b("ИспользоватьВКачествеЗначенияПоле", CMD_FIELD_AS_VALUE));
+            v.push(bl("УстановитьФлажки", CMD_CHECK_ALL, IN_SUBMENU));
+            v.push(bl("СнятьФлажки", CMD_UNCHECK_ALL, IN_SUBMENU));
+        }
         (TableKind::AppearanceFields, Part::Menu | Part::Search) => {
             if crs {
                 v.push(b("Добавить", CMD_ADD));
@@ -1293,6 +1373,7 @@ fn row_commands_85(t: &AutofillTable, selected: bool) -> Vec<Cmd> {
             b85("Удалить", CMD_DELETE, IN_SUBMENU, TEXT),
         ],
         (TableKind::AvailableFields, _) => vec![b85("Выбрать", CMD_CHOOSE, IN_BAR, TEXT)],
+        (TableKind::SelectedSettings, _) => Vec::new(),
     }
 }
 
@@ -1446,8 +1527,13 @@ pub(crate) fn autofill_tables(
     autofill_of(form)
         .iter()
         .map(|t| {
+            if v85 && t.kind == TableKind::SelectedSettings {
+                return (t.name.to_string(), super::autoitems::TableItems::default());
+            }
             let of = |part| {
-                if v85 {
+                if !t.commands {
+                    Vec::new()
+                } else if v85 {
                     commands_85(t, part)
                 } else {
                     taxi_commands(t, part)
@@ -1513,6 +1599,8 @@ struct FieldCol {
     width: Option<(u32, Option<bool>, Option<u32>)>,
     folders_and_items: bool,
     empty_multiple: bool,
+    def_item: bool,
+    user_hidden: bool,
 }
 
 const fn field(kind: &'static str, data: (&'static str, &'static str), ty: ColType) -> FieldCol {
@@ -1526,6 +1614,15 @@ const fn field(kind: &'static str, data: (&'static str, &'static str), ty: ColTy
         width: None,
         folders_and_items: false,
         empty_multiple: false,
+        def_item: false,
+        user_hidden: false,
+    }
+}
+
+const fn directly(f: FieldCol) -> FieldCol {
+    FieldCol {
+        edit: Edit::Directly,
+        ..f
     }
 }
 
@@ -1579,9 +1676,123 @@ fn group_col(
     }
 }
 
-fn columns_of(kind: TableKind) -> Vec<Col> {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ColNames {
+    english: bool,
+    before_8_2_15: bool,
+}
+
+impl ColNames {
+    pub(crate) fn of(cfg: &md_model::Configuration) -> Self {
+        let text = |name: &str| {
+            cfg.props
+                .iter()
+                .find(|p| p.name == name)
+                .and_then(|p| match &p.value {
+                    md_model::Value::Text(t) => Some(t.as_str()),
+                    _ => None,
+                })
+        };
+        let digits: Vec<u32> = text("CompatibilityMode")
+            .unwrap_or_default()
+            .trim_start_matches("Version")
+            .split('_')
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        Self {
+            english: text("ScriptVariant") == Some("English"),
+            before_8_2_15: !digits.is_empty() && digits.as_slice() < [8, 2, 15].as_slice(),
+        }
+    }
+
+    fn pick(self, ru: &'static str, en: &'static str) -> &'static str {
+        if self.english { en } else { ru }
+    }
+}
+
+fn columns_of(kind: TableKind, names: ColNames) -> Vec<Col> {
     const DATE: ColType = ColType::DateTime;
+    let n = |ru, en| names.pick(ru, en);
     match kind {
+        TableKind::SelectedSettings => {
+            let old = names.before_8_2_15;
+            vec![
+                col(n("Использование", "Use"), None, use_col(true)),
+                group_col(
+                    if old {
+                        n("ГруппаКолонок", "ColumnGroup")
+                    } else {
+                        n("ГруппаКолонокНастройки", "ColumnGroupSettings")
+                    },
+                    None,
+                    if old { "" } else { "Настройки" },
+                    Some("InCell"),
+                ),
+                col(
+                    n("КартинкаНастройки", "SettingPicture"),
+                    Some(1),
+                    picture_col(("10001", "SETTINGPICTURE")),
+                ),
+                col(
+                    n("Настройка", "Setting"),
+                    Some(1),
+                    sized(
+                        field("InputField", ("10002", "SETTING"), ColType::Text),
+                        15,
+                        true,
+                    ),
+                ),
+                col(
+                    n("ВидСравнения", "ComparisonType"),
+                    None,
+                    directly(field(
+                        "InputField",
+                        ("10003", "COMPARISONTYPE"),
+                        ColType::Set("DataCompositionComparisonType"),
+                    )),
+                ),
+                group_col(
+                    if old {
+                        n("ГруппаКолонок1", "ColumnGroup1")
+                    } else {
+                        n("ГруппаКолонокЗначения", "ColumnGroupValues")
+                    },
+                    None,
+                    if old { "" } else { "Значения" },
+                    Some("InCell"),
+                ),
+                col(
+                    n("КартинкаЗначения", "ValuePicture"),
+                    Some(5),
+                    picture_col(("10004", "VALUEPICTURE")),
+                ),
+                col(
+                    n("Значение", "Value"),
+                    Some(5),
+                    FieldCol {
+                        def_item: true,
+                        folders_and_items: true,
+                        ..directly(sized(
+                            field("InputField", ("10005", "VALUE"), ColType::Any),
+                            15,
+                            true,
+                        ))
+                    },
+                ),
+                col(
+                    n("РедактированиеВФормеОтчета", "EditInReportForm"),
+                    None,
+                    FieldCol {
+                        user_hidden: true,
+                        ..directly(field(
+                            "CheckBoxField",
+                            ("10006", "EDITINREPORTFORM"),
+                            ColType::Boolean,
+                        ))
+                    },
+                ),
+            ]
+        }
         TableKind::Appearance => vec![
             col("Использование", None, use_col(false)),
             group_col(
@@ -1858,9 +2069,12 @@ fn write_col(
         ColKind::Group(title, grouping) => {
             out.push_str(&format!("<lf:group id=\"{id}\" name=\""));
             escape(&name, out);
-            out.push_str("\" org=\"AutoGenerated\" kind=\"ColumnGroup\"><lf:title>");
-            escape(title, out);
-            out.push_str("</lf:title>");
+            out.push_str("\" org=\"AutoGenerated\" kind=\"ColumnGroup\">");
+            if !title.is_empty() {
+                out.push_str("<lf:title>");
+                escape(title, out);
+                out.push_str("</lf:title>");
+            }
             ext_tooltip(out, id + 1, &name);
             if let Some(gr) = grouping {
                 out.push_str(&format!("<lf:columnsData grouping=\"{gr}\"/>"));
@@ -1880,6 +2094,12 @@ fn write_col(
             }
             if f.no_header {
                 out.push_str(" showInHeader=\"false\" showInFooter=\"false\"");
+            }
+            if f.def_item {
+                out.push_str(" defItem=\"true\"");
+            }
+            if f.user_hidden {
+                out.push_str(" userVisible=\"false\"");
             }
             match f.edit {
                 Edit::Default => {}
@@ -1943,11 +2163,15 @@ pub(crate) fn write_autofill_columns(
     next_id: &std::cell::Cell<i32>,
     depth: usize,
     v85: bool,
+    names: ColNames,
 ) {
-    let Some(t) = autofill_of(form).iter().find(|t| t.name == table) else {
+    let Some(t) = autofill_of(form)
+        .iter()
+        .find(|t| t.name == table && t.auto_fill)
+    else {
         return;
     };
-    let cols = columns_of(t.kind);
+    let cols = columns_of(t.kind, names);
     let mut ids = Vec::with_capacity(cols.len());
     let mut next = next_id.get();
     for c in &cols {
@@ -2296,7 +2520,7 @@ const AVAILABLE_FIELDS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <SearchStringLocation>None</SearchStringLocation>
 <ViewStatusLocation>None</ViewStatusLocation>
 <SearchControlLocation>None</SearchControlLocation>
-<ContextMenu name="Source_КонтекстноеМеню" id="6"/>
+<ContextMenu name="Source_КонтекстноеМеню" id="6"><Autofill>false</Autofill></ContextMenu>
 <AutoCommandBar name="Source_КоманднаяПанель" id="7"/>
 <ExtendedTooltip name="SourceExtendedTooltip" id="10"/>
 <SearchStringAddition name="SourceSearchString" id="15">
@@ -2315,37 +2539,15 @@ const AVAILABLE_FIELDS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ExtendedTooltip name="SourceSearchControlExtendedTooltip" id="23"/>
 </SearchControlAddition>
 <Events><Event name="Selection">SourceValueChoice</Event></Events>
-<ChildItems>
-<ColumnGroup name="SourceГруппаКолонокДоступноеПоле" id="32">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="SourceГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="33"/>
-<ChildItems>
-<PictureField name="SourceКартинкаПоля" id="34">
-<DataPath>Source.FieldPicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="SourceКартинкаПоляКонтекстноеМеню" id="35"/>
-<ExtendedTooltip name="SourceКартинкаПоляРасширеннаяПодсказка" id="36"/>
-</PictureField>
-<InputField name="SourceЗаголовок" id="38">
-<DataPath>Source.Title</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="SourceЗаголовокКонтекстноеМеню" id="39"/>
-<ExtendedTooltip name="SourceЗаголовокРасширеннаяПодсказка" id="40"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
-<CommandBar name="Commands" id="3"><ExtendedTooltip name="CommandsExtendedTooltip" id="11"/></CommandBar>
+<CommandBar name="Commands" id="3"><HorizontalLocation>Right</HorizontalLocation><ExtendedTooltip name="CommandsExtendedTooltip" id="11"/></CommandBar>
 </ChildItems>
 <Attributes>
 <Attribute name="Source" id="1"><Type><v8:Type>dcsset:AvailableFields</v8:Type></Type></Attribute>
 <Attribute name="Target" id="2"><Type><v8:Type>dcscor:Field</v8:Type></Type></Attribute>
 </Attributes>
 <Commands>
-<Command name="Select" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><Action>Select</Action></Command>
+<Command name="Select" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></ToolTip><Action>Select</Action></Command>
 </Commands>
 </Form>"#;
 
@@ -2362,7 +2564,7 @@ const AVAILABLE_FIELDS_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <HorizontalAlign>Right</HorizontalAlign>
 <Autofill>false</Autofill>
 <ChildItems>
-<Button name="Cancel" id="8"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><ExtendedTooltip name="CancelExtendedTooltip" id="13"/></Button>
+<Button name="Cancel" id="8"><Type>CommandBarButton</Type><Visible>false</Visible><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><ExtendedTooltip name="CancelExtendedTooltip" id="13"/></Button>
 <Button name="Справка" id="9"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="СправкаExtendedTooltip" id="14"/></Button>
 <Button name="Select" id="4"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.Command.Select</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><ExtendedTooltip name="SelectExtendedTooltip" id="12"/></Button>
 </ChildItems>
@@ -2389,7 +2591,7 @@ const AVAILABLE_FIELDS_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <SearchStringLocation>None</SearchStringLocation>
 <ViewStatusLocation>None</ViewStatusLocation>
 <SearchControlLocation>None</SearchControlLocation>
-<ContextMenu name="Source_КонтекстноеМеню" id="6"/>
+<ContextMenu name="Source_КонтекстноеМеню" id="6"><Autofill>false</Autofill></ContextMenu>
 <AutoCommandBar name="Source_КоманднаяПанель" id="7"/>
 <ExtendedTooltip name="SourceExtendedTooltip" id="10"/>
 <SearchStringAddition name="SourceSearchString" id="15">
@@ -2407,29 +2609,7 @@ const AVAILABLE_FIELDS_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ContextMenu name="SourceSearchControlContextMenu" id="22"/>
 <ExtendedTooltip name="SourceSearchControlExtendedTooltip" id="23"/>
 </SearchControlAddition>
-<Events><Event name="Selection">SourceValueChoice</Event></Events>
-<ChildItems>
-<ColumnGroup name="SourceГруппаКолонокДоступноеПоле" id="32">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Доступное поле</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="SourceГруппаКолонокДоступноеПолеРасширеннаяПодсказка" id="33"/>
-<ChildItems>
-<PictureField name="SourceКартинкаПоля" id="34">
-<DataPath>Source.FieldPicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="SourceКартинкаПоляКонтекстноеМеню" id="35"/>
-<ExtendedTooltip name="SourceКартинкаПоляРасширеннаяПодсказка" id="36"/>
-</PictureField>
-<InputField name="SourceЗаголовок" id="38">
-<DataPath>Source.Title</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="SourceЗаголовокКонтекстноеМеню" id="39"/>
-<ExtendedTooltip name="SourceЗаголовокРасширеннаяПодсказка" id="40"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
+<Events><Event name="Selection">SourceValueChoice</Event><Event name="OnSelectedRowsSetChange">SourceOnChangeSelectedRowsSetEvent</Event></Events>
 </Table>
 </ChildItems>
 <Attributes>
@@ -2440,7 +2620,7 @@ const AVAILABLE_FIELDS_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Attribute name="OkButtonTitle" id="5"><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Attribute>
 </Attributes>
 <Commands>
-<Command name="Select" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><Action>Select</Action></Command>
+<Command name="Select" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></Title><ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Выбрать</v8:content></v8:item></ToolTip><Action>Select</Action></Command>
 </Commands>
 </Form>"#;
 
@@ -2499,21 +2679,40 @@ const GROUP_FIELDS_ITEM_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </Form>"#;
 
 const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
-<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:dcssch="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.21">
 <Title><v8:item><v8:lang>ru</v8:lang><v8:content>Состав настроек</v8:content></v8:item></Title>
 <WindowOpeningMode>DontBlock</WindowOpeningMode>
 <Group>Vertical</Group>
-<VerticalScroll>useIfNecessary</VerticalScroll>
 <CommandBarLocation>Bottom</CommandBarLocation>
+<VerticalScroll>useIfNecessary</VerticalScroll>
+<CommandSet>
+<ExcludedCommand>Close</ExcludedCommand>
+<ExcludedCommand>CustomizeForm</ExcludedCommand>
+</CommandSet>
 <ShowCommandBar>true</ShowCommandBar>
 <AutoCommandBar name="FormCommandBar" id="-1">
 <HorizontalAlign>Right</HorizontalAlign>
-<Autofill>false</Autofill>
 <ChildItems>
-<Button name="FormOK" id="13"><Type>CommandBarButton</Type><DefaultButton>true</DefaultButton><SkipOnInput>false</SkipOnInput><ButtonImportance>Main</ButtonImportance><CommandName>Form.StandardCommand.OK</CommandName><ExtendedTooltip name="FormOKExtendedTooltip" id="16"/></Button>
-<Button name="FormCancel" id="14"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Cancel</CommandName><ExtendedTooltip name="FormCancelExtendedTooltip" id="17"/></Button>
-<Button name="FormDefault" id="15"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.Command.Default</CommandName><LocationInCommandBar>InAdditionalSubmenu</LocationInCommandBar><ExtendedTooltip name="FormDefaultExtendedTooltip" id="18"/></Button>
-<Button name="FormHelp" id="27"><Type>CommandBarButton</Type><SkipOnInput>false</SkipOnInput><CommandName>Form.StandardCommand.Help</CommandName><LocationInCommandBar>InCommandBar</LocationInCommandBar><ExtendedTooltip name="FormHelpExtendedTooltip" id="28"/></Button>
+<Button name="FormOK" id="13"><Type>CommandBarButton</Type>
+<DefaultButton>true</DefaultButton>
+<CommandName>Form.StandardCommand.OK</CommandName>
+<ButtonImportance>Main</ButtonImportance>
+<ExtendedTooltip name="FormOKExtendedTooltip" id="16"/>
+</Button>
+<Button name="FormCancel" id="14"><Type>CommandBarButton</Type>
+<CommandName>Form.StandardCommand.Cancel</CommandName>
+<ExtendedTooltip name="FormCancelExtendedTooltip" id="17"/>
+</Button>
+<Button name="FormDefault" id="15"><Type>CommandBarButton</Type>
+<CommandName>Form.Command.Default</CommandName>
+<LocationInCommandBar>InAdditionalSubmenu</LocationInCommandBar>
+<ExtendedTooltip name="FormDefaultExtendedTooltip" id="18"/>
+</Button>
+<Button name="FormHelp" id="27"><Type>CommandBarButton</Type>
+<CommandName>Form.StandardCommand.Help</CommandName>
+<LocationInCommandBar>InCommandBarAndInAdditionalSubmenu</LocationInCommandBar>
+<ExtendedTooltip name="FormHelpExtendedTooltip" id="28"/>
+</Button>
 </ChildItems>
 </AutoCommandBar>
 <Events>
@@ -2529,21 +2728,25 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <UsualGroup name="Decoration85" id="129">
 <Visible>false</Visible>
 <Title><v8:item><v8:lang>ru</v8:lang><v8:content>Decoration85</v8:content></v8:item></Title>
-<Group>Horizontal</Group>
-<Representation>None</Representation>
+<ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Decoration85</v8:content></v8:item></ToolTip>
+<Behavior>Auto</Behavior>
+<HorizontalSpacing>Half</HorizontalSpacing>
 <ShowTitle>false</ShowTitle>
+<ScrollOnCompress>true</ScrollOnCompress>
 <ExtendedTooltip name="Decoration85ExtendedTooltip" id="130"/>
 <ChildItems>
 <PictureDecoration name="Decoration85Ico" id="131">
-<Picture>
-<xr:Ref>StdPicture.Information</xr:Ref>
-<xr:LoadTransparent>false</xr:LoadTransparent>
+<Title formatted="false"><v8:item><v8:lang>ru</v8:lang><v8:content>Decoration85 ico</v8:content></v8:item></Title>
+<Picture><xr:Ref>StdPicture.Information</xr:Ref><xr:LoadTransparent>true</xr:LoadTransparent>
 </Picture>
+<BackgroundShowMode>ShowAndDontIncreaseSize</BackgroundShowMode>
 <ContextMenu name="Decoration85IcoContextMenu" id="132"/>
 <ExtendedTooltip name="Decoration85IcoExtendedTooltip" id="133"/>
 </PictureDecoration>
-<LabelDecoration name="Decoration85Text" id="94">
-<Title formatted="false"><v8:item><v8:lang>ru</v8:lang><v8:content>Включенные настройки будут отображаться в форме отчета.</v8:content></v8:item></Title>
+<LabelDecoration name="Decoration85Text" id="94" DisplayImportance="Usual">
+<AutoMaxWidth>false</AutoMaxWidth>
+<TextColor>style:FormTextColor</TextColor>
+<Title formatted="false"><v8:item><v8:lang>ru</v8:lang><v8:content>Включенные настройки будут отображаться в основной форме</v8:content></v8:item></Title>
 <ContextMenu name="Decoration85TextContextMenu" id="95"/>
 <ExtendedTooltip name="Decoration85TextExtendedTooltip" id="96"/>
 </LabelDecoration>
@@ -2551,12 +2754,13 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </UsualGroup>
 <UsualGroup name="Group1" id="7">
 <Group>Horizontal</Group>
+<Behavior>Usual</Behavior>
 <Representation>None</Representation>
 <ShowTitle>false</ShowTitle>
+<ScrollOnCompress>true</ScrollOnCompress>
 <ExtendedTooltip name="Group1ExtendedTooltip" id="19"/>
 <ChildItems>
 <Table name="AllSettings" id="1">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Все настройки</v8:content></v8:item></Title>
 <TitleLocation>Top</TitleLocation>
 <CommandBarLocation>None</CommandBarLocation>
 <ReadOnly>true</ReadOnly>
@@ -2564,13 +2768,22 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ChangeRowOrder>false</ChangeRowOrder>
 <RowSelectionMode>Cell</RowSelectionMode>
 <UseAlternationRowColorBWA>false</UseAlternationRowColorBWA>
+<RowActionsShowType>DontShow</RowActionsShowType>
 <EnableStartDrag>true</EnableStartDrag>
 <EnableDrag>true</EnableDrag>
 <FileDragMode>AsFile</FileDragMode>
 <DataPath>Settings.UserSettings</DataPath>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Все настройки</v8:content></v8:item></Title>
+<CommandSet>
+<ExcludedCommand>HierarchicalList</ExcludedCommand>
+<ExcludedCommand>List</ExcludedCommand>
+<ExcludedCommand>Tree</ExcludedCommand>
+</CommandSet>
 <SearchStringLocation>None</SearchStringLocation>
 <ViewStatusLocation>None</ViewStatusLocation>
 <SearchControlLocation>None</SearchControlLocation>
+<ViewMode>All</ViewMode>
+<ComplexSettingsViewMode>Show</ComplexSettingsViewMode>
 <ContextMenu name="AllSettingsContextMenu" id="2"/>
 <AutoCommandBar name="AllSettingsCommandBar" id="3"/>
 <ExtendedTooltip name="AllSettingsExtendedTooltip" id="20"/>
@@ -2596,29 +2809,35 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </Events>
 <ChildItems>
 <CheckBoxField name="AllSettingsEditInReportForm" id="69">
-<Visible>false</Visible>
 <DataPath>Settings.UserSettings.EditInReportForm</DataPath>
+<Visible>false</Visible>
+<EditMode>Directly</EditMode>
 <ContextMenu name="AllSettingsEditInReportFormContextMenu" id="70"/>
 <ExtendedTooltip name="AllSettingsEditInReportFormExtendedTooltip" id="71"/>
 </CheckBoxField>
 <CheckBoxField name="AllSettingsUse" id="47">
 <DataPath>Settings.UserSettings.Use</DataPath>
+<TitleLocation>None</TitleLocation>
+<EditMode>Directly</EditMode>
 <ContextMenu name="AllSettingsUseContextMenu" id="48"/>
 <ExtendedTooltip name="AllSettingsUseExtendedTooltip" id="49"/>
 </CheckBoxField>
 <ColumnGroup name="AllSettingsColumnGroupSettings" id="50">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройка</v8:content></v8:item></Title>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройки 222</v8:content></v8:item></Title>
 <Group>InCell</Group>
 <ExtendedTooltip name="AllSettingsColumnGroupSettingsExtendedTooltip" id="51"/>
 <ChildItems>
 <PictureField name="AllSettingsSettingPicture" id="52">
 <DataPath>Settings.UserSettings.SettingPicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
 <ContextMenu name="AllSettingsSettingPictureContextMenu" id="53"/>
 <ExtendedTooltip name="AllSettingsSettingPictureExtendedTooltip" id="54"/>
 </PictureField>
 <InputField name="AllSettingsSetting" id="55">
 <DataPath>Settings.UserSettings.Setting</DataPath>
-<Wrap>false</Wrap>
+<Width>15</Width>
+<HorizontalStretch>true</HorizontalStretch>
 <ContextMenu name="AllSettingsSettingContextMenu" id="56"/>
 <ExtendedTooltip name="AllSettingsSettingExtendedTooltip" id="57"/>
 </InputField>
@@ -2626,7 +2845,7 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </ColumnGroup>
 <InputField name="AllSettingsComparisonType" id="58">
 <DataPath>Settings.UserSettings.ComparisonType</DataPath>
-<Wrap>false</Wrap>
+<EditMode>Directly</EditMode>
 <ContextMenu name="AllSettingsComparisonTypeContextMenu" id="59"/>
 <ExtendedTooltip name="AllSettingsComparisonTypeExtendedTooltip" id="60"/>
 </InputField>
@@ -2637,12 +2856,18 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ChildItems>
 <PictureField name="AllSettingsValuePicture" id="63">
 <DataPath>Settings.UserSettings.ValuePicture</DataPath>
+<ShowInHeader>false</ShowInHeader>
+<ShowInFooter>false</ShowInFooter>
 <ContextMenu name="AllSettingsValuePictureContextMenu" id="64"/>
 <ExtendedTooltip name="AllSettingsValuePictureExtendedTooltip" id="65"/>
 </PictureField>
 <InputField name="AllSettingsValue" id="66">
 <DataPath>Settings.UserSettings.Value</DataPath>
-<Wrap>false</Wrap>
+<DefaultItem>true</DefaultItem>
+<EditMode>Directly</EditMode>
+<Width>15</Width>
+<HorizontalStretch>true</HorizontalStretch>
+<ChoiceFoldersAndItems>FoldersAndItems</ChoiceFoldersAndItems>
 <ContextMenu name="AllSettingsValueContextMenu" id="67"/>
 <ExtendedTooltip name="AllSettingsValueExtendedTooltip" id="68"/>
 </InputField>
@@ -2652,20 +2877,36 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </Table>
 <UsualGroup name="Group2" id="8">
 <Group>Vertical</Group>
+<Behavior>Usual</Behavior>
 <Representation>None</Representation>
-<ShowTitle>false</ShowTitle>
+<ScrollOnCompress>true</ScrollOnCompress>
 <ExtendedTooltip name="Group2ExtendedTooltip" id="21"/>
 <ChildItems>
-<Button name="Add" id="9"><Type>UsualButton</Type><CommandName>Form.Command.Add</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить &gt;</v8:content></v8:item></Title><ExtendedTooltip name="AddExtendedTooltip" id="22"/></Button>
-<Button name="AddAll" id="11"><Type>UsualButton</Type><CommandName>Form.Command.AddAll</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить все &gt;&gt;</v8:content></v8:item></Title><ExtendedTooltip name="AddAllExtendedTooltip" id="24"/></Button>
-<Button name="Remove" id="10"><Type>UsualButton</Type><CommandName>Form.Command.Remove</CommandName><ExtendedTooltip name="RemoveExtendedTooltip" id="23"/></Button>
-<Button name="RemoveAll" id="12"><Type>UsualButton</Type><CommandName>Form.Command.RemoveAll</CommandName><Title><v8:item><v8:lang>ru</v8:lang><v8:content>&lt;&lt; Удалить все</v8:content></v8:item></Title><ExtendedTooltip name="RemoveAllExtendedTooltip" id="25"/></Button>
+<Button name="Add" id="9"><Type>UsualButton</Type>
+<CommandName>Form.Command.Add</CommandName>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить &gt;</v8:content></v8:item></Title>
+<ExtendedTooltip name="AddExtendedTooltip" id="22"/>
+</Button>
+<Button name="AddAll" id="11"><Type>UsualButton</Type>
+<CommandName>Form.Command.AddAll</CommandName>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить все &gt;&gt;</v8:content></v8:item></Title>
+<ExtendedTooltip name="AddAllExtendedTooltip" id="23"/>
+</Button>
+<Button name="Remove" id="10"><Type>UsualButton</Type>
+<CommandName>Form.Command.Remove</CommandName>
+<ExtendedTooltip name="RemoveExtendedTooltip" id="24"/>
+</Button>
+<Button name="RemoveAll" id="12"><Type>UsualButton</Type>
+<CommandName>Form.Command.RemoveAll</CommandName>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>&lt;&lt; Удалить все</v8:content></v8:item></Title>
+<ExtendedTooltip name="RemoveAllExtendedTooltip" id="25"/>
+</Button>
 </ChildItems>
 </UsualGroup>
 <Table name="QuickSettings" id="4">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройки, редактируемые в основной форме</v8:content></v8:item></Title>
 <TitleLocation>Top</TitleLocation>
 <CommandBarLocation>None</CommandBarLocation>
+<Autofill>true</Autofill>
 <ReadOnly>true</ReadOnly>
 <ChangeRowSet>false</ChangeRowSet>
 <ChangeRowOrder>false</ChangeRowOrder>
@@ -2675,9 +2916,17 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <EnableDrag>true</EnableDrag>
 <FileDragMode>AsFile</FileDragMode>
 <DataPath>Settings.UserSettings</DataPath>
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройки, редактируемые в основной форме</v8:content></v8:item></Title>
+<CommandSet>
+<ExcludedCommand>HierarchicalList</ExcludedCommand>
+<ExcludedCommand>List</ExcludedCommand>
+<ExcludedCommand>Tree</ExcludedCommand>
+</CommandSet>
 <SearchStringLocation>None</SearchStringLocation>
 <ViewStatusLocation>None</ViewStatusLocation>
 <SearchControlLocation>None</SearchControlLocation>
+<ViewMode>QuickAccess</ViewMode>
+<ComplexSettingsViewMode>Show</ComplexSettingsViewMode>
 <ContextMenu name="QuickSettingsContextMenu" id="5"/>
 <AutoCommandBar name="QuickSettingsCommandBar" id="6"/>
 <ExtendedTooltip name="QuickSettingsExtendedTooltip" id="26"/>
@@ -2697,78 +2946,48 @@ const CHANGE_STRUCTURE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <ExtendedTooltip name="QuickSettingsSearchControlExtendedTooltip" id="46"/>
 </SearchControlAddition>
 <Events>
-<Event name="Selection">QuickSettingsSelection</Event>
 <Event name="DragCheck">QuickSettingsDragCheck</Event>
+<Event name="Selection">QuickSettingsSelection</Event>
 <Event name="DragStart">QuickSettingsDragStart</Event>
 <Event name="Drag">QuickSettingsDrag</Event>
 </Events>
-<ChildItems>
-<CheckBoxField name="QuickSettingsUse" id="140">
-<DataPath>Settings.UserSettings.Use</DataPath>
-<ContextMenu name="QuickSettingsUseContextMenu" id="141"/>
-<ExtendedTooltip name="QuickSettingsUseExtendedTooltip" id="142"/>
-</CheckBoxField>
-<ColumnGroup name="QuickSettingsColumnGroupSettings" id="143">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Настройка</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="QuickSettingsColumnGroupSettingsExtendedTooltip" id="144"/>
-<ChildItems>
-<PictureField name="QuickSettingsSettingPicture" id="145">
-<DataPath>Settings.UserSettings.SettingPicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="QuickSettingsSettingPictureContextMenu" id="146"/>
-<ExtendedTooltip name="QuickSettingsSettingPictureExtendedTooltip" id="147"/>
-</PictureField>
-<InputField name="QuickSettingsSetting" id="148">
-<DataPath>Settings.UserSettings.Setting</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="QuickSettingsSettingContextMenu" id="149"/>
-<ExtendedTooltip name="QuickSettingsSettingExtendedTooltip" id="150"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-<InputField name="QuickSettingsComparisonType" id="151">
-<DataPath>Settings.UserSettings.ComparisonType</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="QuickSettingsComparisonTypeContextMenu" id="152"/>
-<ExtendedTooltip name="QuickSettingsComparisonTypeExtendedTooltip" id="153"/>
-</InputField>
-<ColumnGroup name="QuickSettingsColumnGroupValues" id="154">
-<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Значения</v8:content></v8:item></Title>
-<Group>InCell</Group>
-<ExtendedTooltip name="QuickSettingsColumnGroupValuesExtendedTooltip" id="155"/>
-<ChildItems>
-<PictureField name="QuickSettingsValuePicture" id="156">
-<DataPath>Settings.UserSettings.ValuePicture</DataPath>
-<ShowInHeader>false</ShowInHeader>
-<ShowInFooter>false</ShowInFooter>
-<ContextMenu name="QuickSettingsValuePictureContextMenu" id="157"/>
-<ExtendedTooltip name="QuickSettingsValuePictureExtendedTooltip" id="158"/>
-</PictureField>
-<InputField name="QuickSettingsValue" id="159">
-<DataPath>Settings.UserSettings.Value</DataPath>
-<Wrap>false</Wrap>
-<ContextMenu name="QuickSettingsValueContextMenu" id="160"/>
-<ExtendedTooltip name="QuickSettingsValueExtendedTooltip" id="161"/>
-</InputField>
-</ChildItems>
-</ColumnGroup>
-</ChildItems>
 </Table>
 </ChildItems>
 </UsualGroup>
 </ChildItems>
 <Attributes>
-<Attribute name="Settings" id="1"><Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type></Attribute>
-<Attribute name="Attribute1" id="2"><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type></Attribute>
+<Attribute name="Settings" id="1">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Settings</v8:content></v8:item></Title><Type><v8:Type>dcsset:SettingsComposer</v8:Type></Type>
+</Attribute>
+<Attribute name="Attribute1" id="2"><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>0</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>
+</Attribute>
 </Attributes>
 <Commands>
-<Command name="Add" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить</v8:content></v8:item></Title><Action>Add</Action></Command>
-<Command name="Remove" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>&lt; Удалить</v8:content></v8:item></Title><Action>Remove</Action></Command>
-<Command name="AddAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Добавить все</v8:content></v8:item></Title><Action>AddAll</Action></Command>
-<Command name="RemoveAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Удалить все</v8:content></v8:item></Title><Action>RemoveAll</Action></Command>
-<Command name="Default" id="5"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Установить стандартные настройки</v8:content></v8:item></Title><Action>Default</Action></Command>
+<Command name="Add" id="1">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Add</v8:content></v8:item></Title>
+<ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Add</v8:content></v8:item></ToolTip>
+<Action>Add</Action>
+</Command>
+<Command name="Remove" id="2">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>&lt; Удалить</v8:content></v8:item></Title>
+<ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Remove</v8:content></v8:item></ToolTip>
+<Action>Remove</Action>
+</Command>
+<Command name="AddAll" id="3">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Add all</v8:content></v8:item></Title>
+<ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Add all</v8:content></v8:item></ToolTip>
+<Action>AddAll</Action>
+</Command>
+<Command name="RemoveAll" id="4">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Remove all</v8:content></v8:item></Title>
+<ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Remove all</v8:content></v8:item></ToolTip>
+<Action>RemoveAll</Action>
+</Command>
+<Command name="Default" id="5">
+<Title><v8:item><v8:lang>ru</v8:lang><v8:content>Установить стандартные настройки</v8:content></v8:item></Title>
+<ToolTip><v8:item><v8:lang>ru</v8:lang><v8:content>Default</v8:content></v8:item></ToolTip>
+<Action>Default</Action>
+</Command>
 </Commands>
 </Form>"#;
 
@@ -2995,18 +3214,20 @@ const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <UsualGroup name="Group1" id="60">
 <Title><v8:item><v8:lang>ru</v8:lang><v8:content>Использовать:</v8:content></v8:item></Title>
 <Group>Vertical</Group>
+<Representation>None</Representation>
+<ScrollOnCompress>true</ScrollOnCompress>
 <ExtendedTooltip name="Group1ExtendedTooltip" id="61"/>
 <ChildItems>
-<CheckBoxField name="UseInGroup" id="48"><DataPath>UseInGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В группировке</v8:content></v8:item></Title><ContextMenu name="UseInGroupContextMenu" id="49"/><ExtendedTooltip name="UseInGroupExtendedTooltip" id="50"/></CheckBoxField>
-<CheckBoxField name="UseInHierarchicalGroup" id="54"><DataPath>UseInHierarchicalGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В иерархической группировке</v8:content></v8:item></Title><ContextMenu name="UseInHierarchicalGroupContextMenu" id="55"/><ExtendedTooltip name="UseInHierarchicalGroupExtendedTooltip" id="56"/></CheckBoxField>
-<CheckBoxField name="UseInOverall" id="57"><DataPath>UseInOverall</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В общем итоге</v8:content></v8:item></Title><ContextMenu name="UseInOverallContextMenu" id="58"/><ExtendedTooltip name="UseInOverallExtendedTooltip" id="59"/></CheckBoxField>
-<CheckBoxField name="UseInFieldsHeader" id="65"><DataPath>UseInFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей</v8:content></v8:item></Title><ContextMenu name="UseInFieldsHeaderContextMenu" id="66"/><ExtendedTooltip name="UseInFieldsHeaderExtendedTooltip" id="67"/></CheckBoxField>
-<CheckBoxField name="UseInResourceFieldsHeader" id="124"><DataPath>UseInResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов</v8:content></v8:item></Title><ContextMenu name="UseInResourceFieldsHeaderContextMenu" id="125"/><ExtendedTooltip name="UseInResourceFieldsHeaderExtendedTooltip" id="126"/></CheckBoxField>
-<CheckBoxField name="UseInOverallHeader" id="127"><DataPath>UseInOverallHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallHeaderContextMenu" id="128"/><ExtendedTooltip name="UseInOverallHeaderExtendedTooltip" id="129"/></CheckBoxField>
-<CheckBoxField name="UseInOverallResourceFieldsHeader" id="130"><DataPath>UseInOverallResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallResourceFieldsHeaderContextMenu" id="131"/><ExtendedTooltip name="UseInOverallResourceFieldsHeaderExtendedTooltip" id="132"/></CheckBoxField>
-<CheckBoxField name="UseInHeader" id="51"><DataPath>UseInHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке</v8:content></v8:item></Title><ContextMenu name="UseInHeaderContextMenu" id="52"/><ExtendedTooltip name="UseInHeaderExtendedTooltip" id="53"/></CheckBoxField>
-<CheckBoxField name="UseInParameters" id="62"><DataPath>UseInParameters</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В параметрах</v8:content></v8:item></Title><ContextMenu name="UseInParametersContextMenu" id="63"/><ExtendedTooltip name="UseInParametersExtendedTooltip" id="64"/></CheckBoxField>
-<CheckBoxField name="UseInFilter" id="68"><DataPath>UseInFilter</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В отборе</v8:content></v8:item></Title><ContextMenu name="UseInFilterContextMenu" id="69"/><ExtendedTooltip name="UseInFilterExtendedTooltip" id="70"/></CheckBoxField>
+<CheckBoxField name="UseInGroup" id="48"><TitleLocation>Right</TitleLocation><DataPath>UseInGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В группировке</v8:content></v8:item></Title><ContextMenu name="UseInGroupContextMenu" id="49"/><ExtendedTooltip name="UseInGroupExtendedTooltip" id="50"/></CheckBoxField>
+<CheckBoxField name="UseInHierarchicalGroup" id="54"><TitleLocation>Right</TitleLocation><DataPath>UseInHierarchicalGroup</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В иерархической группировке</v8:content></v8:item></Title><ContextMenu name="UseInHierarchicalGroupContextMenu" id="55"/><ExtendedTooltip name="UseInHierarchicalGroupExtendedTooltip" id="56"/></CheckBoxField>
+<CheckBoxField name="UseInOverall" id="57"><TitleLocation>Right</TitleLocation><DataPath>UseInOverall</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В общем итоге</v8:content></v8:item></Title><ContextMenu name="UseInOverallContextMenu" id="58"/><ExtendedTooltip name="UseInOverallExtendedTooltip" id="59"/></CheckBoxField>
+<CheckBoxField name="UseInFieldsHeader" id="65"><TitleLocation>Right</TitleLocation><DataPath>UseInFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей</v8:content></v8:item></Title><ContextMenu name="UseInFieldsHeaderContextMenu" id="66"/><ExtendedTooltip name="UseInFieldsHeaderExtendedTooltip" id="67"/></CheckBoxField>
+<CheckBoxField name="UseInResourceFieldsHeader" id="124"><TitleLocation>Right</TitleLocation><DataPath>UseInResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов</v8:content></v8:item></Title><ContextMenu name="UseInResourceFieldsHeaderContextMenu" id="125"/><ExtendedTooltip name="UseInResourceFieldsHeaderExtendedTooltip" id="126"/></CheckBoxField>
+<CheckBoxField name="UseInOverallHeader" id="127"><TitleLocation>Right</TitleLocation><DataPath>UseInOverallHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallHeaderContextMenu" id="128"/><ExtendedTooltip name="UseInOverallHeaderExtendedTooltip" id="129"/></CheckBoxField>
+<CheckBoxField name="UseInOverallResourceFieldsHeader" id="130"><TitleLocation>Right</TitleLocation><DataPath>UseInOverallResourceFieldsHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке полей ресурсов общего итога</v8:content></v8:item></Title><ContextMenu name="UseInOverallResourceFieldsHeaderContextMenu" id="131"/><ExtendedTooltip name="UseInOverallResourceFieldsHeaderExtendedTooltip" id="132"/></CheckBoxField>
+<CheckBoxField name="UseInHeader" id="51"><TitleLocation>Right</TitleLocation><DataPath>UseInHeader</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В заголовке</v8:content></v8:item></Title><ContextMenu name="UseInHeaderContextMenu" id="52"/><ExtendedTooltip name="UseInHeaderExtendedTooltip" id="53"/></CheckBoxField>
+<CheckBoxField name="UseInParameters" id="62"><TitleLocation>Right</TitleLocation><DataPath>UseInParameters</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В параметрах</v8:content></v8:item></Title><ContextMenu name="UseInParametersContextMenu" id="63"/><ExtendedTooltip name="UseInParametersExtendedTooltip" id="64"/></CheckBoxField>
+<CheckBoxField name="UseInFilter" id="68"><TitleLocation>Right</TitleLocation><DataPath>UseInFilter</DataPath><Title><v8:item><v8:lang>ru</v8:lang><v8:content>В отборе</v8:content></v8:item></Title><ContextMenu name="UseInFilterContextMenu" id="69"/><ExtendedTooltip name="UseInFilterExtendedTooltip" id="70"/></CheckBoxField>
 </ChildItems>
 </UsualGroup>
 <CommandBar name="Group2" id="71">
@@ -3037,8 +3258,8 @@ const COND_APPEARANCE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Commands>
 <Command name="OK" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>OK</v8:content></v8:item></Title><Action>OK</Action></Command>
 <Command name="Cancel" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><Action>Cancel</Action></Command>
-<Command name="CheckAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Включить все</v8:content></v8:item></Title><Action>CheckAll</Action></Command>
-<Command name="UncheckAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выключить все</v8:content></v8:item></Title><Action>UncheckAll</Action></Command>
+<Command name="CheckAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Check all</v8:content></v8:item></Title><Action>CheckAll</Action></Command>
+<Command name="UncheckAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Uncheck all</v8:content></v8:item></Title><Action>UncheckAll</Action></Command>
 </Commands>
 </Form>"#;
 
@@ -3233,7 +3454,7 @@ const COND_APPEARANCE_85_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Commands>
 <Command name="OK" id="1"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>OK</v8:content></v8:item></Title><Action>OK</Action></Command>
 <Command name="Cancel" id="2"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Отмена</v8:content></v8:item></Title><Action>Cancel</Action></Command>
-<Command name="CheckAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Включить все</v8:content></v8:item></Title><Action>CheckAll</Action></Command>
-<Command name="UncheckAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Выключить все</v8:content></v8:item></Title><Action>UncheckAll</Action></Command>
+<Command name="CheckAll" id="3"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Check all</v8:content></v8:item></Title><Action>CheckAll</Action></Command>
+<Command name="UncheckAll" id="4"><Title><v8:item><v8:lang>ru</v8:lang><v8:content>Uncheck all</v8:content></v8:item></Title><Action>UncheckAll</Action></Command>
 </Commands>
 </Form>"#;

@@ -893,13 +893,16 @@ static SPECS: &[Spec] = &[
             ],
         )
     },
-    obj(
-        "DataCompositionUserSettings",
-        &[p(
-            "Items",
-            Init::Child("DataCompositionUserSettingsItemCollection"),
-        )],
-    ),
+    Spec {
+        methods: &["GetIDByObject", "GetObjectByID"],
+        ..obj(
+            "DataCompositionUserSettings",
+            &[p(
+                "Items",
+                Init::Child("DataCompositionUserSettingsItemCollection"),
+            )],
+        )
+    },
     coll("DataCompositionUserSettingsItemCollection", &[], None),
     obj("DataCompositionAvailableSettingsSource", &[]),
     obj(

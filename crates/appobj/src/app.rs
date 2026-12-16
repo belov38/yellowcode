@@ -936,6 +936,7 @@ impl Application {
             user: start.user.clone(),
             started_at: start.started_at,
             job: None,
+            computer: start.computer.clone(),
         };
         let mut state = SessionState::new(start, self.model.session_params.len());
         let presence = crate::exclusive::SessionPresence::new(&self.exclusive, record);

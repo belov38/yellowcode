@@ -574,6 +574,43 @@ impl HostObject for Node {
             return Err(HostError::not_implemented(type_name(self.ty), en).into());
         }
         match en {
+            "GetIDByObject" => {
+                let v = arg_value(ex, args.first())?;
+                Ok(node_of(&v)
+                    .filter(|n| n.spec.props.iter().any(|p| p.en == "UserSettingID"))
+                    .and_then(|n| n.get_prop("UserSettingID"))
+                    .map(|id| match id {
+                        Value::String(s) => crate::id::new_id(&s.to_string_lossy()),
+                        _ => crate::id::new_id(""),
+                    })
+                    .unwrap_or(Value::Undefined))
+            }
+            "GetObjectByID" => {
+                let v = arg_value(ex, args.first())?;
+                let Some(text) = crate::id::text_of(&v) else {
+                    return Err(HostError::not_implemented(
+                        type_name(self.ty),
+                        "ПолучитьОбъектПоИдентификатору: не идентификатор",
+                    )
+                    .into());
+                };
+                let found = self
+                    .child("Items")
+                    .map(|c| c.items_rc())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|it| {
+                        matches!(it.get_prop("UserSettingID"), Some(Value::String(s)) if s.to_string_lossy() == text)
+                    });
+                match found {
+                    Some(it) => Ok(it.into_value()),
+                    None => Err(HostError::not_implemented(
+                        type_name(self.ty),
+                        "ПолучитьОбъектПоИдентификатору: нет элемента пользовательских настроек",
+                    )
+                    .into()),
+                }
+            }
             "SetParameterValue" => {
                 let name = Self::param_name(ex, args.first())?;
                 let value = arg_value(ex, args.get(1))?;
@@ -871,7 +908,7 @@ impl HostObject for Node {
             .borrow()
             .get(i)
             .cloned()
-            .ok_or_else(|| range().into())
+            .ok_or_else(|| HostError::key(msg::INDEX_OFFBOUND).into())
     }
     fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
         let Value::String(name) = key.clone() else {

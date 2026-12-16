@@ -282,6 +282,14 @@ impl Schema {
     fn len(&self) -> usize {
         self.entries.borrow().len()
     }
+    fn free_id(&self, from: u32) -> u32 {
+        let entries = self.entries.borrow();
+        let mut id = from;
+        while entries.iter().any(|r| r.id == id) {
+            id = id.saturating_add(1);
+        }
+        id
+    }
     fn bump(&self) {
         self.revision.set(self.revision.get().wrapping_add(1));
     }
@@ -669,7 +677,7 @@ impl Columns {
         } else {
             args
         };
-        let id = self.schema.next_id.get();
+        let id = self.schema.free_id(self.schema.next_id.get());
         let base = self
             .schema
             .owned_bytes(ex)?

@@ -281,6 +281,15 @@ impl CallQueryHost<'_> {
         {
             return Some(bsl_vm::TypeId::of_catalog(*idx));
         }
+        if *t == QType::other(query_ir::Other::PointInTime) {
+            let i = platform_catalog::catalog()
+                .types()
+                .iter()
+                .position(|ty| ty.id == "PointInTime")?;
+            return Some(bsl_vm::TypeId::of_catalog(platform_catalog::TypeIdx(
+                u16::try_from(i).ok()?,
+            )));
+        }
         if let [query_ir::Other::RoutePoint(atom)] = t.others.as_slice()
             && *t == QType::other(query_ir::Other::RoutePoint(*atom))
         {
@@ -466,11 +475,14 @@ impl QueryHost for CallQueryHost<'_> {
             evictor: None,
         }
     }
-    fn to_value(&self, _: &mut Execution, v: &QValue) -> Result<Value, bsl_vm::HostError> {
+    fn to_value(&self, ex: &mut Execution, v: &QValue) -> Result<Value, bsl_vm::HostError> {
         if let QValue::Type(t) = v
             && let Some(ty) = self.reference_type(t)
         {
             return Ok(Value::Type(ty));
+        }
+        if let QValue::PointInTime(m) = v {
+            return super::moment_value(&self.provider.app, ex, m);
         }
         to_value(&self.provider.app, v, None)
     }

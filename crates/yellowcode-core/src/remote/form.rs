@@ -902,6 +902,8 @@ fn prop_text(p: &PropValue, pres: Option<&Shown>) -> String {
         ),
         PropValue::Value(Some(v)) => show(v, true, pres),
         PropValue::Value(None) => "Неопределено".to_string(),
+        PropValue::Period(Some(p)) => p.to_string(),
+        PropValue::Period(None) => "Неопределено".to_string(),
     }
 }
 
@@ -990,6 +992,7 @@ fn prop_json(p: &PropValue) -> Json {
                 .collect::<Vec<_>>()
         ),
         PropValue::Value(v) => v.as_ref().map_or(Json::Null, values::to_json),
+        PropValue::Period(p) => p.as_ref().map_or(Json::Null, |p| json!(p.to_string())),
     }
 }
 

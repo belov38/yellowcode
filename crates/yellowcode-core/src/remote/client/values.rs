@@ -345,6 +345,17 @@ pub(super) fn raw_to_vm(ex: &Execution, v: &RawValue, server: TypeId) -> VmValue
                 bsl_stdlib::new_array(items)
             }
         }
+        RawValue::Map { fixed, pairs } => {
+            let pairs = pairs
+                .iter()
+                .map(|(k, x)| (raw_to_vm(ex, k, server), raw_to_vm(ex, x, server)))
+                .collect();
+            if *fixed {
+                bsl_stdlib::new_fixed_map(ex, pairs)
+            } else {
+                bsl_stdlib::new_map_of(ex, pairs)
+            }
+        }
         RawValue::SpreadsheetDocument(v) => sheet_doc::from_form_xml(v)
             .map(super::sheet_show::shown_document)
             .unwrap_or_else(|e| {
@@ -354,6 +365,7 @@ pub(super) fn raw_to_vm(ex: &Execution, v: &RawValue, server: TypeId) -> VmValue
                     &format!("ТабличныйДокумент (not read: {})", e.0),
                 )
             }),
+        RawValue::DcsId(id) => super::composer::dcs_id(id, server),
         RawValue::Other(t) => {
             let what = if t.is_empty() {
                 "значение"
@@ -400,6 +412,9 @@ fn from_vm_at(ex: &mut Execution, v: &VmValue, depth: usize) -> Result<Value, St
         VmValue::Object(o) => {
             if let Some(l) = super::value_list::list_of(o.as_ref()) {
                 return Ok(l);
+            }
+            if let Some(items) = bsl_stdlib::value_list_items(v) {
+                return client_list(ex, v, items, depth);
             }
             if let Some(s) = o.as_any().downcast_ref::<ServerValue>() {
                 return s.value.clone().ok_or_else(|| {
@@ -575,4 +590,59 @@ pub(super) fn arg_value(ex: &mut Execution, a: &Arg) -> Result<VmValue, bsl_vm::
         Arg::Place(p) => p.clone().get(ex),
         Arg::Omitted => Ok(VmValue::Undefined),
     }
+}
+
+fn client_list(
+    ex: &mut Execution,
+    v: &VmValue,
+    items: Vec<(VmValue, String, bool)>,
+    depth: usize,
+) -> Result<Value, String> {
+    let refused = || {
+        "a value list with a value type or pictures is not sent to the server by this client (not implemented)"
+            .to_string()
+    };
+    fn e<E: std::fmt::Debug>(x: E) -> String {
+        format!("{x:?}")
+    }
+    let ty = ex.get_member(v, "ТипЗначения").map_err(e)?;
+    let types = ex.call_method(&ty, "Типы", &mut [], true).map_err(e)?;
+    if bsl_stdlib::array_items(&types).is_some_and(|t| !t.is_empty()) {
+        return Err(refused());
+    }
+    let mut list = onec_client::ValueList::default();
+    let mut last: i64 = -1;
+    for (i, (x, presentation, check)) in items.into_iter().enumerate() {
+        let item = ex
+            .call_method(
+                v,
+                "Получить",
+                &mut [Arg::Val(VmValue::from(i as i64))],
+                true,
+            )
+            .map_err(e)?;
+        if !matches!(
+            ex.get_member(&item, "Картинка").map_err(e)?,
+            VmValue::Undefined
+        ) {
+            return Err(refused());
+        }
+        let id = match ex
+            .call_method(&item, "ПолучитьИдентификатор", &mut [], true)
+            .map_err(e)?
+        {
+            VmValue::Number(n) => n
+                .to_xml_string()
+                .parse::<u64>()
+                .map_err(|x| x.to_string())?,
+            _ => return Err(refused()),
+        };
+        last = last.max(i64::try_from(id).map_err(|x| x.to_string())?);
+        let mut li = onec_client::ListItem::new(from_vm_at(ex, &x, depth + 1)?);
+        li.presentation = presentation;
+        li.check = check;
+        list.push_with_id(li, id).map_err(|x| x.to_string())?;
+    }
+    list.set_last_id(last).map_err(|x| x.to_string())?;
+    Ok(Value::ValueList(list))
 }

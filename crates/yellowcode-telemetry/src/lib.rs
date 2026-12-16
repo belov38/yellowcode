@@ -44,7 +44,10 @@ const CHANNELS: &[&str] = &[
     "archive",
     "unknown",
 ];
-const OUTCOMES: &[&str] = &["ok", "error", "usage", "refused", "interrupted"];
+const OUTCOMES: &[&str] = &["ok", "error", "usage", "refused", "interrupted", "crash"];
+const UNCLASSIFIED: &str = "unclassified.bad_code";
+const MAX_CODE: usize = 64;
+const MAX_PLACE: usize = 120;
 const LANGS: &[&str] = &["ru", "en", "other"];
 
 const CI_VARS: &[&str] = &[
@@ -104,6 +107,7 @@ pub enum Outcome {
     Usage,
     Refused,
     Interrupted,
+    Crash,
 }
 
 impl Outcome {
@@ -114,8 +118,69 @@ impl Outcome {
             Outcome::Usage => "usage",
             Outcome::Refused => "refused",
             Outcome::Interrupted => "interrupted",
+            Outcome::Crash => "crash",
         }
     }
+
+    fn has_reason(self) -> bool {
+        matches!(self, Outcome::Error | Outcome::Refused | Outcome::Crash)
+    }
+}
+
+pub fn reason_ok(code: &str) -> bool {
+    dotted_ok(code) || place_ok(code)
+}
+
+fn dotted_ok(code: &str) -> bool {
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let mut parts = code.split('.');
+    let head = parts.next().unwrap_or_default();
+    let rest: Vec<&str> = parts.collect();
+    code.len() <= MAX_CODE
+        && head.starts_with(|c: char| c.is_ascii_lowercase())
+        && word(head)
+        && (1..=3).contains(&rest.len())
+        && rest.iter().all(|s| word(s))
+}
+
+fn place_ok(code: &str) -> bool {
+    let Some(rest) = code
+        .strip_prefix("crash.")
+        .or_else(|| code.strip_prefix("panic."))
+    else {
+        return false;
+    };
+    if code.len() > MAX_PLACE {
+        return false;
+    }
+    if rest == "external" {
+        return true;
+    }
+    let Some((path, line)) = rest
+        .strip_prefix("crates/")
+        .and_then(|r| r.rsplit_once(".rs:"))
+    else {
+        return false;
+    };
+    !path.is_empty()
+        && path.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'/' | b'-')
+        })
+        && (1..=6).contains(&line.len())
+        && line.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn clean_reason(outcome: Outcome, reason: Option<&str>) -> Option<&str> {
+    let reason = reason.filter(|_| outcome.has_reason())?;
+    Some(if reason_ok(reason) {
+        reason
+    } else {
+        UNCLASSIFIED
+    })
 }
 
 pub type Known = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
@@ -258,10 +323,12 @@ pub fn count(
     known: Known,
     command: Vec<String>,
     outcome: Outcome,
+    reason: Option<&str>,
     timeout: Duration,
 ) -> Option<String> {
     let deadline = Instant::now() + timeout;
     let version = version.to_owned();
+    let reason = reason.map(str::to_owned);
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("telemetry".into())
@@ -271,7 +338,12 @@ pub fn count(
                 return;
             };
             let _ = tx.send(Some(telemetry.notice()));
-            telemetry.record(product, command.iter().map(String::as_str), outcome);
+            telemetry.record(
+                product,
+                command.iter().map(String::as_str),
+                outcome,
+                reason.as_deref(),
+            );
             telemetry.send_due(deadline);
             let _ = tx.send(None);
         });
@@ -353,6 +425,7 @@ impl Telemetry {
         product: Product,
         command: impl IntoIterator<Item = &'a str>,
         outcome: Outcome,
+        reason: Option<&str>,
     ) {
         let Some(command) = command_path(command) else {
             return;
@@ -363,7 +436,8 @@ impl Telemetry {
             return;
         }
         let day = utc_day(SystemTime::now());
-        let line = serde_json::json!({
+        let reason = clean_reason(outcome, reason);
+        let mut line = serde_json::json!({
             "day": day,
             "product": product.as_str(),
             "version": self.version,
@@ -372,8 +446,16 @@ impl Telemetry {
             "command": command,
             "outcome": outcome.as_str(),
             "n": 1,
-        })
-        .to_string();
+        });
+        if let (Some(reason), Some(fields)) = (reason, line.as_object_mut()) {
+            fields.insert("reason".to_owned(), reason.into());
+        }
+        let line = line.to_string();
+        let suffix = if reason.is_some() || outcome == Outcome::Crash {
+            ".r.json"
+        } else {
+            ".json"
+        };
         let pending = self.dir.join("pending");
         locked(&self.dir, || {
             if self.is_off() || queued(&pending) >= MAX_PENDING {
@@ -381,7 +463,7 @@ impl Telemetry {
             }
             let _ = fs::create_dir_all(&pending).and_then(|()| {
                 write_new(
-                    &pending.join(format!("{day}-{}.json", hex(&random::<8>()))),
+                    &pending.join(format!("{day}-{}{suffix}", hex(&random::<8>()))),
                     line.as_bytes(),
                 )
             });
@@ -415,7 +497,7 @@ impl Telemetry {
                     }
                     let today = utc_day(SystemTime::now());
                     if today != counted {
-                        self.record(product, command.iter().copied(), Outcome::Ok);
+                        self.record(product, command.iter().copied(), Outcome::Ok, None);
                         counted = today;
                     }
                     self.send_due(Instant::now() + SEND_TIMEOUT);
@@ -517,6 +599,7 @@ fn ensure_id(dir: &Path) -> io::Result<(String, bool)> {
 
 fn queue_name(name: &str) -> Option<&str> {
     let stem = name.strip_suffix(".json")?;
+    let stem = stem.strip_suffix(".r").unwrap_or(stem);
     let (day, tag) = (stem.get(..10)?, stem.get(10..)?);
     let tag = tag.strip_prefix('-')?;
     let valid = tag.len() == 16
@@ -565,6 +648,7 @@ struct Entry {
     lang: &'static str,
     command: String,
     outcome: &'static str,
+    reason: Option<String>,
     n: u64,
 }
 
@@ -586,6 +670,17 @@ fn entry(bytes: &[u8], file_day: &str, oldest: i64, newest: i64) -> Option<Entry
     if !valid {
         return None;
     }
+    let outcome = pick("outcome", OUTCOMES)?;
+    let reason = match v.get("reason") {
+        None => None,
+        Some(r) => {
+            let r = r.as_str().filter(|r| reason_ok(r))?;
+            if !matches!(outcome, "error" | "refused" | "crash") {
+                return None;
+            }
+            Some(r.to_owned())
+        }
+    };
     Some(Entry {
         day: day.to_owned(),
         product: pick("product", &["cli", "desktop", "server"])?,
@@ -593,7 +688,8 @@ fn entry(bytes: &[u8], file_day: &str, oldest: i64, newest: i64) -> Option<Entry
         channel: pick("channel", CHANNELS)?,
         lang: pick("lang", LANGS)?,
         command: command_path(text("command")?.split(' '))?,
-        outcome: pick("outcome", OUTCOMES)?,
+        outcome,
+        reason,
         n,
     })
 }
@@ -642,6 +738,7 @@ fn collect(
                 e.lang,
                 e.command.as_str(),
                 e.outcome,
+                e.reason.as_deref(),
             ) == (
                 entry.day.as_str(),
                 entry.product,
@@ -650,6 +747,7 @@ fn collect(
                 entry.lang,
                 entry.command.as_str(),
                 entry.outcome,
+                entry.reason.as_deref(),
             )
         };
         let full = counters.len() >= MAX_COUNTERS;
@@ -667,7 +765,7 @@ fn collect(
         .into_iter()
         .map(|(e, paths)| {
             files.extend(paths);
-            serde_json::json!({
+            let mut counter = serde_json::json!({
                 "day": e.day,
                 "product": e.product,
                 "version": e.version,
@@ -676,7 +774,11 @@ fn collect(
                 "command": e.command,
                 "outcome": e.outcome,
                 "n": e.n,
-            })
+            });
+            if let (Some(reason), Some(fields)) = (e.reason, counter.as_object_mut()) {
+                fields.insert("reason".to_owned(), reason.into());
+            }
+            counter
         })
         .collect();
     (counters, files)

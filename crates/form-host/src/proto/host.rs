@@ -52,6 +52,7 @@ pub struct FormSession {
     common_pictures: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     searches: std::collections::HashMap<String, String>,
     settings_forms: Vec<super::dcs::SettingsForm>,
+    settings_pool: std::collections::HashMap<(brace::Guid, String), u32>,
     layout_options: std::collections::HashMap<String, Vec<(String, String)>>,
     customizations: Vec<super::customize::Customization>,
     customization_changes: u64,
@@ -114,6 +115,12 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" clsid=\"580392e6-ba49-42
     super::xml::escape(text, &mut body);
     body.push_str("</descr></exception>");
     xml(400, body)
+}
+
+fn added_refused(what: &str) -> Response {
+    code_failed(&format!(
+        "Добавление полей в «Настройке формы» не поддерживается сервером Yellowcode: {what}"
+    ))
 }
 
 fn form_unavailable() -> Response {
@@ -248,6 +255,75 @@ fn catalog_standard_synonym(cfg: &Configuration, table: &str, field: &str) -> Op
     }
 }
 
+fn stored_settings(
+    app: &Application,
+    customizations: &mut Vec<super::customize::Customization>,
+    read: &mut std::collections::HashSet<String>,
+    user: &str,
+    id: &str,
+    name: &str,
+) -> Option<super::customize::Customization> {
+    let kept = |c: &[super::customize::Customization]| {
+        c.iter()
+            .find(|c| c.form_id.eq_ignore_ascii_case(id))
+            .cloned()
+    };
+    if !read.insert(id.to_lowercase()) {
+        return kept(customizations);
+    }
+    if let Some(c) = kept(customizations) {
+        return Some(c);
+    }
+    let object = format!("{name}/НастройкиФормы");
+    let users: &[&str] = if user.is_empty() { &[""] } else { &[user, ""] };
+    for u in users {
+        let Ok(record) = appobj::system_settings_record(app, &object, "", u) else {
+            return None;
+        };
+        let Some(record) = record else {
+            continue;
+        };
+        let c = record
+            .text
+            .and_then(|text| super::customize::stored(id, &record.version, &text).ok())?;
+        customizations.push(c.clone());
+        return Some(c);
+    }
+    None
+}
+
+fn with_window_versions(body: &str, mut version_of: impl FnMut(&str) -> Option<String>) -> String {
+    const OPEN: &str = "<wokey>";
+    let mut out = String::with_capacity(body.len() + 64);
+    let mut rest = body;
+    while let Some(at) = rest.find(OPEN) {
+        let (head, tail) = rest.split_at(at);
+        out.push_str(head);
+        let key_end = tail[OPEN.len()..].find("</wokey>");
+        let already = out.ends_with("</wover>");
+        if let (Some(e), false) = (key_end, already) {
+            let key = unescape_text(&tail[OPEN.len()..OPEN.len() + e]);
+            if let Some(v) = version_of(&key) {
+                out.push_str("<wover>");
+                out.push_str(&v);
+                out.push_str("</wover>");
+            }
+        }
+        out.push_str(OPEN);
+        rest = &tail[OPEN.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn unescape_text(t: &str) -> String {
+    t.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 fn not_implemented(what: &str) -> Response {
     text(
         501,
@@ -332,6 +408,7 @@ impl FormSession {
             common_pictures: Default::default(),
             searches: std::collections::HashMap::new(),
             settings_forms: Vec::new(),
+            settings_pool: std::collections::HashMap::new(),
             layout_options: std::collections::HashMap::new(),
             customizations: Vec::new(),
             customization_changes: 0,
@@ -385,27 +462,14 @@ impl FormSession {
     }
 
     fn read_stored(&mut self, app: &Application, id: &str, name: &str) -> Result<(), Response> {
-        if !self.stored_read.insert(id.to_lowercase()) || self.customization(id).is_some() {
-            return Ok(());
-        }
-        let object = format!("{name}/НастройкиФормы");
-        let user = self.settings_user.clone();
-        let users: &[&str] = if user.is_empty() { &[""] } else { &[&user, ""] };
-        for u in users {
-            let Ok(record) = appobj::system_settings_record(app, &object, "", u) else {
-                return Ok(());
-            };
-            let Some(record) = record else {
-                continue;
-            };
-            if let Some(c) = record
-                .text
-                .and_then(|text| super::customize::stored(id, &record.version, &text).ok())
-            {
-                self.customizations.push(c);
-            }
-            return Ok(());
-        }
+        stored_settings(
+            app,
+            &mut self.customizations,
+            &mut self.stored_read,
+            &self.settings_user,
+            id,
+            name,
+        );
         Ok(())
     }
 
@@ -466,6 +530,7 @@ impl FormSession {
             || (method == "POST"
                 && route == "/e1cib/misc"
                 && query(path, "cmd") == Some("outputUL"))
+            || (method == "POST" && route == "/e1cib/uobjects")
     }
 
     fn unopened(&self, id: &str, cmd: &str) -> Option<Response> {
@@ -498,12 +563,44 @@ impl FormSession {
         exs: &mut dyn ExecSource,
         body: &[u8],
         seq: u64,
+        settings: bool,
     ) -> Result<(String, Opened), Result<QueryError, Response>> {
         let ex = match exs.execution(app) {
             Ok(ex) => ex,
             Err(e) => return Err(Err(text(500, e.into_bytes()))),
         };
-        let r = super::query::query(app, ex, body, seq, &self.tokens, &self.element_settings);
+        let (customizations, read, user) = (
+            &mut self.customizations,
+            &mut self.stored_read,
+            &self.settings_user,
+        );
+        let mut stored = |id: &str, key: &str| {
+            if settings {
+                stored_settings(app, customizations, read, user, id, key)
+            } else {
+                None
+            }
+        };
+        let pool = &mut self.settings_pool;
+        let mut pooled =
+            |form: brace::Guid, list: &str| match pool.get_mut(&(form, list.to_string())) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    true
+                }
+                _ => false,
+            };
+        let r = super::query::query(
+            app,
+            ex,
+            body,
+            seq,
+            &self.tokens,
+            &self.element_settings,
+            &mut stored,
+            &self.common_pictures,
+            &mut pooled,
+        );
         self.keep_messages(app, exs);
         r.map_err(Ok)
     }
@@ -511,6 +608,18 @@ impl FormSession {
     fn keep_messages(&mut self, app: &Application, exs: &mut dyn ExecSource) {
         if let Ok(ex) = exs.execution(app) {
             self.keep(ex);
+        }
+    }
+
+    pub fn attach_messages(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        answer: &mut Response,
+    ) {
+        self.keep_messages(app, exs);
+        if matches!(answer.status, 200 | 400) && !self.messages.is_empty() {
+            answer.headers.push(("vrs-messages".into(), "1".into()));
         }
     }
 
@@ -590,6 +699,32 @@ impl FormSession {
         path: &str,
         body: &[u8],
     ) -> Response {
+        let mut r = self.answer_raw(app, exs, method, path, body);
+        if r.status == 200
+            && path.starts_with("/e1cib/logForm?")
+            && let Ok(text) = std::str::from_utf8(&r.body)
+            && text.contains("<wokey>")
+        {
+            let user = self.settings_user.clone();
+            let versions = with_window_versions(text, |key| {
+                appobj::system_settings_record(app, key, "", &user)
+                    .ok()
+                    .flatten()
+                    .map(|rec| rec.version)
+            });
+            r.body = versions.into_bytes();
+        }
+        r
+    }
+
+    fn answer_raw(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Response {
         let cfg: &Configuration = &app.model().config;
         let route = path.split('?').next().unwrap_or("");
         if let Some(rest) = route.strip_prefix(FORM_OF_TYPE).filter(|_| method == "GET") {
@@ -609,6 +744,7 @@ impl FormSession {
         match (method, route, query(path, "cmd")) {
             ("GET", "/e1cib/formpict", _) => match super::sysform_history::rows_picture(path)
                 .or_else(|| super::sysform_scale::picture(path))
+                .or_else(|| super::sysform_favorites::picture(path))
             {
                 Some(png) => Response {
                     status: 200,
@@ -651,6 +787,36 @@ impl FormSession {
                 Ok(body) => xml(200, body),
                 Err(e) => failed(e, &format!("dcs?cmd={cmd}"), "Отказ"),
             },
+            ("POST", "/e1cib/dcs", Some("startDetailsProcessingExecute")) => {
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => {
+                        return not_implemented(&format!(
+                            "dcs?cmd=startDetailsProcessingExecute: {e}"
+                        ));
+                    }
+                };
+                let forms = &self.forms;
+                let fallback = |fop: &str| {
+                    forms
+                        .iter()
+                        .find(|f| f.fid.eq_ignore_ascii_case(fop))
+                        .and_then(|o| super::compose::details_address(cfg, o))
+                        .or_else(|| {
+                            let mut with = forms
+                                .iter()
+                                .filter_map(|o| super::compose::details_address(cfg, o));
+                            match (with.next(), with.next()) {
+                                (Some(a), None) => Some(a),
+                                _ => None,
+                            }
+                        })
+                };
+                match super::details::start(ex, body, &fallback) {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, "dcs?cmd=startDetailsProcessingExecute", "Отказ"),
+                }
+            }
             ("POST", "/e1cib/logForm", Some("query")) => {
                 let seq = self.next_seq(0);
                 if self.native
@@ -658,7 +824,7 @@ impl FormSession {
                 {
                     return failed(e, "logForm?cmd=query", "Отказ при открытии формы");
                 }
-                match self.open(app, exs, body, seq) {
+                match self.open(app, exs, body, seq, true) {
                     Ok((body, opened)) => {
                         let key = opened.settings_key.clone();
                         self.forms.push(opened);
@@ -696,7 +862,7 @@ impl FormSession {
                         return failed(e, what, "Отказ при открытии формы");
                     }
                     let seq = self.next_seq(opened.len());
-                    match self.open(app, exs, b, seq) {
+                    match self.open(app, exs, b, seq, false) {
                         Ok((a, o)) => {
                             answers.push(a);
                             opened.push(o);
@@ -723,13 +889,26 @@ impl FormSession {
                     Ok(f) => f,
                     Err(e) => return text(400, format!("{e:?}").into_bytes()),
                 };
-                if let Some(sf) = self
+                if let Some(k) = self
                     .settings_forms
                     .iter()
-                    .find(|f| f.fid.eq_ignore_ascii_case(&fid))
+                    .position(|f| f.fid.eq_ignore_ascii_case(&fid))
                 {
                     if cmd == "call" {
-                        return match super::dcs::call_settings_form(sf, body, &self.tokens) {
+                        let list_fid = self.settings_forms[k].list_fid.clone();
+                        let t = self
+                            .settings_list(&list_fid)
+                            .ok()
+                            .and_then(|l| super::dlist::main_table(cfg, &l.main).ok());
+                        let tokens = self.tokens.clone();
+                        let sf = &mut self.settings_forms[k];
+                        return match super::dcs::call_list_settings(
+                            cfg,
+                            t.as_ref(),
+                            sf,
+                            body,
+                            &tokens,
+                        ) {
                             Ok(body) => xml(200, body),
                             Err(e) => {
                                 failed(e, "logForm?cmd=call", "Ошибка при выполнении метода формы")
@@ -776,6 +955,32 @@ impl FormSession {
                     answer.headers.push(("vrs-messages".into(), "1".into()));
                 }
                 answer
+            }
+            ("POST", "/e1cib/uobjects", Some("sort")) => {
+                let Some(key) = super::call::synch_key(body) else {
+                    return text(400, b"uobjects?cmd=sort: no key".to_vec());
+                };
+                let Some(k) = self
+                    .forms
+                    .iter()
+                    .position(|f| f.fid.eq_ignore_ascii_case(&key))
+                else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return text(500, e.into_bytes()),
+                };
+                let Some(o) = self.forms.get_mut(k) else {
+                    return xml(400, unknown_form_body(BASE));
+                };
+                let mut counters = o.counters;
+                let r = super::call::sort(app, ex, o, &mut counters, body);
+                o.counters = counters;
+                match r {
+                    Ok(body) => xml(200, body),
+                    Err(e) => failed(e, "uobjects?cmd=sort", "Отказ"),
+                }
             }
             ("POST", "/e1cib/logForm", Some("synchException")) => {
                 let Some(key) = super::call::synch_key(body) else {
@@ -832,12 +1037,21 @@ impl FormSession {
                     Ok((_, None)) => return not_implemented(&format!("{what} without the items")),
                     Err(e) => return not_implemented(&format!("{what}: {e}")),
                 };
+                let added = match super::customize::user_fields(&String::from_utf8_lossy(body)) {
+                    Ok(a) => a,
+                    Err(e) => return added_refused(&e),
+                };
                 let usver = super::customize::version(&req.id, self.customization_changes);
                 let custom = super::customize::Customization {
                     usver: usver.clone(),
+                    added,
                     ..custom
                 };
                 let prev = self.customization(&req.id).cloned();
+                let new_cols = match self.apply_added(app, exs, &req, &custom, prev.as_ref()) {
+                    Ok(c) => c,
+                    Err(r) => return r,
+                };
                 let fop = self
                     .layout_options
                     .get(&req.id.to_lowercase())
@@ -929,11 +1143,12 @@ impl FormSession {
                                     return not_implemented(&format!("{what}: {e}"));
                                 }
                             }
-                            (true, usver)
+                            (custom.added.is_empty(), usver)
                         }
                     }
                 } else {
                     let std_same = custom.hidden.is_empty()
+                        && custom.added.is_empty()
                         && super::customize::apply(&std_elements, &custom)
                             .ok()
                             .as_deref()
@@ -946,6 +1161,10 @@ impl FormSession {
                     ..custom
                 };
                 let props = match self.changed_lists(cfg, &req, &custom.hidden, what) {
+                    Ok(p) => p,
+                    Err(r) => return r,
+                };
+                let parts = match self.added_parts(app, exs, &req, body, &new_cols) {
                     Ok(p) => p,
                     Err(r) => return r,
                 };
@@ -965,6 +1184,7 @@ impl FormSession {
                         &key,
                         &pre,
                         &post,
+                        &parts,
                     ),
                 )
             }
@@ -1021,6 +1241,30 @@ impl FormSession {
                         xml(200, b)
                     }
                     Err(e) => not_implemented(&format!("{what}: {e}")),
+                }
+            }
+            ("POST", "/e1cib/logForm", Some("queryTRProperties")) => {
+                let refused = |what: &str| {
+                    code_failed(&format!(
+                        "Добавление полей в «Настройке формы» не поддерживается сервером Yellowcode: {what}"
+                    ))
+                };
+                let (id, fid) = match super::trprops::request_form(body) {
+                    Ok(f) => f,
+                    Err(e) => return refused(&format!("{e:?}")),
+                };
+                let Some(at) = self.forms.iter().rposition(|o| {
+                    o.fid.eq_ignore_ascii_case(&fid) || o.form_id.eq_ignore_ascii_case(&id)
+                }) else {
+                    return refused("форма не открыта");
+                };
+                let ex = match exs.execution(app) {
+                    Ok(ex) => ex,
+                    Err(e) => return refused(&e.to_string()),
+                };
+                match super::trprops::answer(ex, cfg, &self.forms[at], body) {
+                    Ok(b) => xml(200, b),
+                    Err(e) => refused(&format!("{e:?}")),
                 }
             }
             ("POST", "/e1cib/logForm", Some("queryElementsPresentation")) => {
@@ -1098,6 +1342,18 @@ impl FormSession {
                         }
                     }
                 }
+                for f in self
+                    .forms
+                    .iter()
+                    .filter(|f| fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)))
+                {
+                    for l in &f.lists {
+                        *self
+                            .settings_pool
+                            .entry((l.form, l.attr.clone()))
+                            .or_default() += 1;
+                    }
+                }
                 self.forms
                     .retain(|f| !fids.iter().any(|x| f.fid.eq_ignore_ascii_case(x)));
                 self.settings_forms
@@ -1143,6 +1399,7 @@ impl FormSession {
                 else {
                     return not_implemented("dlist?cmd=query: a list of no opened form");
                 };
+                super::list_quick::note_sent(&o.form.form, l.table, body);
                 let ex = match exs.execution(app) {
                     Ok(ex) => ex,
                     Err(e) => return text(500, e.into_bytes()),
@@ -1291,7 +1548,10 @@ impl FormSession {
         }
         let elements = match super::elements::elements_with(cfg, id, &manual, &rights) {
             Ok(body) => match custom {
-                Some(c) => match super::customize::apply(&body, c) {
+                Some(c) => match self
+                    .with_added_elements(id, c, &body)
+                    .and_then(|b| super::customize::apply(&b, c))
+                {
                     Ok(b) => b,
                     Err(what) => {
                         return Err(not_implemented(&format!(
@@ -1327,7 +1587,10 @@ impl FormSession {
             pictures: &self.common_pictures,
         };
         match super::hippo::layouter_with_rights(&elements, &form, &rights) {
-            Ok(body) => Ok((elements, body)),
+            Ok(body) => {
+                let body = self.with_added_columns(id, custom, &elements, &hidden, body);
+                Ok((elements, body))
+            }
             Err(what) if self.native => Err(not_implemented(&format!("layouter: {what}"))),
             Err(_) => {
                 let mut shown = super::elements::auto_titles(cfg, id);
@@ -1336,6 +1599,267 @@ impl FormSession {
                 Ok((elements, layout))
             }
         }
+    }
+
+    fn apply_added(
+        &mut self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        req: &super::customize::Request,
+        custom: &super::customize::Customization,
+        prev: Option<&super::customize::Customization>,
+    ) -> Result<Vec<(super::dlist::CharColumn, Option<i64>)>, Response> {
+        let had = prev.map_or(&[][..], |p| p.added.as_slice());
+        if custom.added.is_empty() && had.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(gone) = had
+            .iter()
+            .find(|h| !custom.added.iter().any(|a| a.name == h.name))
+        {
+            return Err(added_refused(&format!(
+                "удаление добавленного поля {}",
+                gone.name
+            )));
+        }
+        let Some(at) = self
+            .forms
+            .iter()
+            .rposition(|o| o.fid.eq_ignore_ascii_case(&req.fid))
+        else {
+            return Err(added_refused("форма не открыта"));
+        };
+        let cfg: &Configuration = &app.model().config;
+        let ex = match exs.execution(app) {
+            Ok(ex) => ex,
+            Err(e) => return Err(text(500, e.into_bytes())),
+        };
+        let cols = super::query::opened_added_columns(ex, cfg, custom, &self.forms[at])
+            .map_err(|e| added_refused(&format!("{e:?}")))?;
+        for a in &custom.added {
+            let Some(c) = cols.iter().find(|c| c.item == a.name) else {
+                return Err(added_refused(&format!("поле {} ({})", a.name, a.path)));
+            };
+            let own: Option<Vec<u32>> = c
+                .attr_id
+                .parse::<u32>()
+                .ok()
+                .map(|attr| vec![attr, c.ref_id, c.id]);
+            if !a.prop.is_empty() && own.as_deref() != Some(a.prop.as_slice()) {
+                return Err(added_refused(&format!(
+                    "номера пути поля {}: {:?}, сервер {:?}",
+                    a.name, a.prop, own
+                )));
+            }
+        }
+        for l in &mut self.forms[at].lists {
+            if custom
+                .added
+                .iter()
+                .any(|a| crate::names::same(&a.attr, &l.attr))
+            {
+                l.chars = cols.iter().filter(|c| c.attr == l.attr).cloned().collect();
+            }
+        }
+        Ok(cols
+            .into_iter()
+            .filter(|c| !had.iter().any(|h| h.name == c.item))
+            .map(|c| {
+                let id = custom
+                    .added
+                    .iter()
+                    .find(|a| a.name == c.item)
+                    .and_then(|a| a.id);
+                (c, id)
+            })
+            .collect())
+    }
+
+    fn added_parts(
+        &self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        req: &super::customize::Request,
+        body: &[u8],
+        new: &[(super::dlist::CharColumn, Option<i64>)],
+    ) -> Result<super::customize::AddedParts, Response> {
+        let Some(o) = self
+            .forms
+            .iter()
+            .rev()
+            .find(|o| o.fid.eq_ignore_ascii_case(&req.fid))
+        else {
+            return Ok(Default::default());
+        };
+        let all: Vec<super::dlist::CharColumn> = o
+            .lists
+            .iter()
+            .flat_map(|l| l.chars.iter().cloned())
+            .collect();
+        let mut parts = super::customize::AddedParts {
+            tri: super::characteristic::with_tri("", &all),
+            ..Default::default()
+        };
+        if new.is_empty() {
+            return Ok(parts);
+        }
+        let mut ids = Vec::with_capacity(new.len());
+        for (c, id) in new {
+            match id {
+                Some(id) => ids.push(*id),
+                None => return Err(added_refused(&format!("поле {} без номера", c.item))),
+            }
+        }
+        let cols: Vec<&super::dlist::CharColumn> = new.iter().map(|(c, _)| c).collect();
+        parts.uc =
+            super::characteristic::unprefixed(&super::characteristic::uc_items_with(&cols, &ids));
+        let ex = match exs.execution(app) {
+            Ok(ex) => ex,
+            Err(e) => return Err(text(500, e.into_bytes())),
+        };
+        let request = String::from_utf8_lossy(body);
+        let mut tables: Vec<i32> = cols.iter().map(|c| c.table).collect();
+        tables.dedup();
+        for table in tables {
+            let Some(l) = o.lists.iter().find(|l| l.table == table) else {
+                continue;
+            };
+            let current = super::call::current_row(&request, table);
+            match super::rows::standard_settings_dsfd(
+                app,
+                ex,
+                l,
+                &req.fid,
+                current.as_ref().map(|(t, k)| (t.as_str(), k.as_str())),
+                &o.form,
+                &o.spec_items,
+            ) {
+                Ok(d) => parts.dsfd.push_str(&d),
+                Err(e) => return Err(added_refused(&format!("{e:?}"))),
+            }
+        }
+        Ok(parts)
+    }
+
+    fn with_added_elements(
+        &self,
+        id: &str,
+        custom: &super::customize::Customization,
+        body: &str,
+    ) -> Result<String, String> {
+        if custom.added.is_empty() {
+            return Ok(body.to_string());
+        }
+        let Some(o) = self
+            .forms
+            .iter()
+            .rev()
+            .find(|o| o.form_id.eq_ignore_ascii_case(id))
+        else {
+            return Ok(body.to_string());
+        };
+        let cols: Vec<&super::dlist::CharColumn> = o
+            .lists
+            .iter()
+            .flat_map(|l| l.chars.iter())
+            .filter(|c| c.via.is_some() && custom.added.iter().any(|a| a.name == c.item))
+            .collect();
+        if cols.is_empty() {
+            return Ok(body.to_string());
+        }
+        let text = body.trim_start_matches('\u{feff}');
+        let lead = body.len() - text.len();
+        let doc =
+            roxmltree::Document::parse(text).map_err(|e| format!("the items of the form: {e}"))?;
+        let mut next = doc
+            .descendants()
+            .filter_map(|n| n.attribute("id").and_then(|i| i.parse::<i64>().ok()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut inserts: Vec<(usize, String)> = Vec::new();
+        for c in cols {
+            let table = doc
+                .descendants()
+                .find(|n| {
+                    n.tag_name().name() == "table"
+                        && n.attribute("name") == Some(c.table_name.as_str())
+                })
+                .ok_or_else(|| format!("the table {} of the field {}", c.table_name, c.item))?;
+            let at = table
+                .children()
+                .rfind(|k| matches!(k.tag_name().name(), "field" | "group"))
+                .map_or_else(
+                    || {
+                        let start = table.range().start;
+                        text[start..].find('>').map_or(start, |e| start + e + 1)
+                    },
+                    |k| k.range().end,
+                );
+            inserts.push((at, super::characteristic::element(c, next)));
+            next += 3;
+        }
+        let mut out = text.to_string();
+        inserts.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        for (at, x) in inserts {
+            out.insert_str(at, &x);
+        }
+        Ok(format!("{}{out}", &body[..lead]))
+    }
+
+    fn with_added_columns(
+        &self,
+        id: &str,
+        custom: Option<&super::customize::Customization>,
+        elements: &str,
+        hidden: &std::collections::BTreeSet<String>,
+        layout: String,
+    ) -> String {
+        let Some(c) = custom.filter(|c| !c.added.is_empty()) else {
+            return layout;
+        };
+        let Some(o) = self
+            .forms
+            .iter()
+            .rev()
+            .find(|o| o.form_id.eq_ignore_ascii_case(id))
+        else {
+            return layout;
+        };
+        let cols: Vec<super::dlist::CharColumn> = o
+            .lists
+            .iter()
+            .flat_map(|l| l.chars.iter())
+            .filter(|ch| c.added.iter().any(|a| a.name == ch.item))
+            .cloned()
+            .collect();
+        if cols.is_empty() {
+            return layout;
+        }
+        let widths: Vec<(String, String)> =
+            match roxmltree::Document::parse(elements.trim_start_matches('\u{feff}')) {
+                Ok(doc) => {
+                    let mut tables: Vec<&str> =
+                        cols.iter().map(|c| c.table_name.as_str()).collect();
+                    tables.sort_unstable();
+                    tables.dedup();
+                    tables
+                        .into_iter()
+                        .filter_map(|name| {
+                            let t = doc.descendants().find(|n| {
+                                n.tag_name().name() == "table" && n.attribute("name") == Some(name)
+                            })?;
+                            let extra = cols
+                                .iter()
+                                .filter(|c| c.table_name == name && c.via.is_none())
+                                .count();
+                            Some((name.to_string(), super::hippo::list_width(t, hidden, extra)))
+                        })
+                        .collect()
+                }
+                Err(_) => Vec::new(),
+            };
+        super::characteristic::with_columns(&layout, &cols, &c.order, &widths).unwrap_or(layout)
     }
 
     fn settings_list(&self, list_fid: &str) -> Result<&super::rows::ListRef, QueryError> {

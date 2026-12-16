@@ -1059,6 +1059,8 @@ fn described_choice(
     })
 }
 
+pub(crate) const ACTION_CHANGE: &str = "#Действие:";
+
 impl ItemObject {
     fn note(&self, name: &str, v: &Value) {
         if self.created.is_none() {
@@ -1377,7 +1379,7 @@ impl HostObject for ItemObject {
             && self.prop("ПоложениеВКоманднойПанели").is_some_and(|p| {
                 matches!(
                     bsl_stdlib::api::system_enum_names(&p),
-                    Some(("ButtonLocationInCommandBar", "InAdditionalSubmenu"))
+                    Some(("ButtonLocationInCommandBar", "InAdditionalSubmenu" | "Auto"))
                 )
             })
             && let Some(place) = bsl_stdlib::api::system_enum_value(
@@ -1411,6 +1413,12 @@ impl HostObject for ItemObject {
             Some("УстановитьДействие") => {
                 let event = args::text(ex, args, 0)?;
                 let action = args::text(ex, args, 1)?;
+                if self.created.is_some() {
+                    self.log.borrow_mut().push((
+                        format!("{ACTION_CHANGE}{event}"),
+                        Value::from(action.as_str()),
+                    ));
+                }
                 let mut actions = self.actions.borrow_mut();
                 match actions.iter_mut().find(|(e, _)| same(e, &event)) {
                     Some(a) => a.1 = action,

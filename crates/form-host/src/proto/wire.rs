@@ -290,7 +290,9 @@ fn answer(app: &Application, st: &mut State, req: &Request) -> Response {
             }
         }
         _ if super::misc::serves(&req.method, &req.path) => {
-            super::misc::answer(app, &mut st.lazy, &req.method, &req.path, &req.body)
+            let mut r = super::misc::answer(app, &mut st.lazy, &req.method, &req.path, &req.body);
+            st.forms.attach_messages(app, &mut st.lazy, &mut r);
+            r
         }
         ("PUT", "/e1cib/files", Some("SaveFilesToArchive")) => {
             let Ok(ex) = st.lazy.start(app) else {

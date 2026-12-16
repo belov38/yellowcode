@@ -1179,7 +1179,10 @@ fn steps(
         st.new_ref = None;
         st.issued = None;
         let id = txn.id().unwrap_or(0);
-        let was_new = is_new || st.written.as_ref().is_some_and(|w| w.was_new && w.id == id);
+        let was_new = is_new
+            || st.written.as_ref().is_some_and(|w| {
+                w.was_new && w.id == id && w.txn.upgrade().is_some_and(|t| Rc::ptr_eq(&t, txn))
+            });
         st.written = Some(WriteStamp {
             txn: Rc::downgrade(txn),
             id,

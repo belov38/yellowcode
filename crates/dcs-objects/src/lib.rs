@@ -17,6 +17,7 @@ mod details;
 mod field;
 mod grid;
 mod hier;
+mod id;
 mod node;
 mod output;
 mod pivot;
@@ -32,6 +33,7 @@ mod xdto;
 mod xml;
 
 pub use charts::{ChartScales, chart_scales};
+pub use details::{CellDetails, FieldKind, FieldValue, cell_details};
 pub use field::{field_path, new_field, new_parameter};
 pub use node::{
     apply_user_settings_xml, clear_fixed_settings, clear_user_settings, is_settings,
@@ -46,6 +48,10 @@ pub use xml::{
 
 pub fn details_number(v: &bsl_vm::Value) -> Option<u32> {
     details::number(v)
+}
+
+pub fn id_text(v: &bsl_vm::Value) -> Option<String> {
+    id::text_of(v).map(str::to_string)
 }
 
 use bsl_vm::{Registry, TypeImpl};
@@ -73,6 +79,7 @@ pub fn register(reg: &mut Registry) {
         let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::SettingsCodec));
         bsl_stdlib::register_codec(t, Arc::new(storage::SettingsStorage));
     }
+    id::register();
     if let Some(t) = c.find_type("DataCompositionUserSettings") {
         let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::UserSettingsCodec));
         bsl_stdlib::register_codec(t, Arc::new(storage::UserSettingsStorage));

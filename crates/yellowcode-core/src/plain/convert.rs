@@ -1,3 +1,4 @@
+use crate::reason::{self, Reason};
 use crate::{
     Result,
     viewer::source::{self, SourceKind},
@@ -75,6 +76,11 @@ pub struct Request {
     pub without_users: bool,
 }
 
+fn refuse(code: &'static str, message: impl Into<crate::Error>) -> crate::Error {
+    reason::note(Reason::new(code));
+    message.into()
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -94,6 +100,9 @@ fn file(output: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Resu
     temp.persist_noclobber(output).map_err(|error| {
         let tempfile::PersistError { error, file } = error;
         drop(file);
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            reason::note(Reason::new("user.output_exists"));
+        }
         error
     })?;
     Ok(())
@@ -114,9 +123,14 @@ impl RawData<'_> {
             let chunk = self
                 .source
                 .stored_range_owned(name, offset, RAW_CHUNK)?
-                .ok_or_else(|| format!("CONFIG entry disappeared: {name}"))?;
+                .ok_or_else(|| {
+                    refuse("convert.write", format!("CONFIG entry disappeared: {name}"))
+                })?;
             if chunk.is_empty() {
-                return Err(format!("CONFIG entry shorter than its size: {name}").into());
+                return Err(refuse(
+                    "convert.write",
+                    format!("CONFIG entry shorter than its size: {name}"),
+                ));
             }
             out.write_all(&chunk)?;
             offset += u64::try_from(chunk.len())?;
@@ -127,6 +141,7 @@ impl RawData<'_> {
 impl v8cont::DataSource for RawData<'_> {
     fn write_data(&mut self, index: usize, out: &mut dyn Write) -> v8cont::Result<()> {
         let (Some(name), Some(&len)) = (self.names.get(index), self.lens.get(index)) else {
+            reason::note(Reason::new("convert.write"));
             return Err(v8cont::Error::LayoutMismatch("CONFIG entry index".into()));
         };
         if self.ranged {
@@ -139,6 +154,7 @@ impl v8cont::DataSource for RawData<'_> {
             .stored_owned(name)
             .map_err(|e| v8cont::Error::Io(std::io::Error::other(e)))?
             .ok_or_else(|| {
+                reason::note(Reason::new("convert.write"));
                 v8cont::Error::LayoutMismatch(format!("CONFIG entry disappeared: {name}"))
             })?;
         out.write_all(&bytes)?;
@@ -158,7 +174,12 @@ fn raw_cf(
         let mut specs = Vec::new();
         let mut lens = Vec::new();
         for meta in list.iter() {
-            let missing = || format!("CONFIG missing entry: {}", meta.name);
+            let missing = || {
+                refuse(
+                    "convert.write",
+                    format!("CONFIG missing entry: {}", meta.name),
+                )
+            };
             let len = if ranged {
                 entries.stored_len(&meta.name)?.ok_or_else(missing)?
             } else {
@@ -174,7 +195,10 @@ fn raw_cf(
             lens.push(len);
         }
         if specs.is_empty() {
-            return Err("CONFIG has no configuration entries".into());
+            return Err(refuse(
+                "convert.write",
+                "CONFIG has no configuration entries",
+            ));
         }
         let mut data = RawData {
             source: entries,
@@ -215,6 +239,13 @@ fn external_limits(budget: &memory_budget::MemoryBudget) {
     budget.set_limits(memory_budget::Limits::new(budget.snapshot().admission));
 }
 
+fn note_missing_source(source: &Path) {
+    if matches!(std::fs::symlink_metadata(source), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        reason::note(Reason::new("user.file_not_found"));
+    }
+}
+
 fn is_edt_project(path: &std::path::Path) -> bool {
     path.join("DT-INF").join("PROJECT.PMF").is_file()
 }
@@ -226,17 +257,21 @@ fn run_write_edt(
     observe: &mut dyn FnMut(&Step<'_>),
 ) -> Result<i32> {
     if args.users_layout.is_some() || args.without_users || args.memory_limit.is_some() {
-        return Err(
-            "--users-layout, --without-users and --memory-limit do not apply to writing an EDT project".into(),
-        );
+        return Err(refuse(
+            "user.args",
+            "--users-layout, --without-users and --memory-limit do not apply to writing an EDT project",
+        ));
     }
+    note_missing_source(&args.source);
     if !args.source.join("Configuration.xml").is_file() && !edt::is_external_dump(&args.source) {
-        return Err("an EDT project is written from a designer XML dump (a directory with Configuration.xml, or \
-                    external data processors: <name>.xml and <name>/)"
-            .into());
+        return Err(refuse(
+            "convert.direction.other",
+            "an EDT project is written from a designer XML dump (a directory with Configuration.xml, or \
+             external data processors: <name>.xml and <name>/)",
+        ));
     }
     match std::fs::symlink_metadata(&args.output) {
-        Ok(_) => return Err(format!("output already exists: {}", args.output.display()).into()),
+        Ok(_) => return Err(output_exists(&args.output)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
@@ -245,13 +280,24 @@ fn run_write_edt(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
-        .ok_or("the output needs a directory name: it names the EDT project")?;
+        .ok_or_else(|| {
+            refuse(
+                "user.args",
+                "the output needs a directory name: it names the EDT project",
+            )
+        })?;
     observe(&Step::Begin("write_edt"));
     if base_project.is_some() && !edt::is_extension_dump(&args.source) {
-        return Err("--base-project applies only to a dump of an extension".into());
+        return Err(refuse(
+            "user.args",
+            "--base-project applies only to a dump of an extension",
+        ));
     }
     if edt::is_extension_dump(&args.source) && base_project.is_none() {
-        return Err("an extension is written as an EDT project with --base-project <name of the project of its base configuration>".into());
+        return Err(refuse(
+            "user.args",
+            "an extension is written as an EDT project with --base-project <name of the project of its base configuration>",
+        ));
     }
     let options = edt::Options {
         base_project,
@@ -259,7 +305,10 @@ fn run_write_edt(
     };
     let t = edt::write_project(&args.source, &name, &options)?;
     if let Some((path, what)) = t.refused.first() {
-        return Err(format!("{path}: not written: {what}").into());
+        return Err(refuse(
+            "convert.edt.not_written",
+            format!("{path}: not written: {what}"),
+        ));
     }
     let parent = match args.output.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -284,25 +333,40 @@ fn run_write_edt(
     Ok(0)
 }
 
+fn edt_direction(code: &'static str) -> crate::Error {
+    refuse(code, "unsupported conversion direction for an EDT project")
+}
+
+fn output_exists(output: &Path) -> crate::Error {
+    refuse(
+        "user.output_exists",
+        format!("output already exists: {}", output.display()),
+    )
+}
+
 fn run_edt(args: &Request, out: &mut dyn Write, observe: &mut dyn FnMut(&Step<'_>)) -> Result<i32> {
     match args.to {
         Format::Xml => {}
         Format::Cf => {
-            return Err(
-                "EDT to CF needs building a configuration from XML, which is not implemented yet"
-                    .into(),
-            );
+            return Err(refuse(
+                "convert.direction.edt_cf",
+                "EDT to CF needs building a configuration from XML, which is not implemented yet",
+            ));
         }
-        _ => return Err("unsupported conversion direction for an EDT project".into()),
+        Format::Dt => return Err(edt_direction("convert.direction.edt_dt")),
+        Format::Infobase => return Err(edt_direction("convert.direction.edt_1cd")),
+        Format::Epf => return Err(edt_direction("convert.direction.edt_epf")),
+        Format::Erf => return Err(edt_direction("convert.direction.edt_erf")),
+        Format::Edt => return Err(edt_direction("convert.direction.edt_edt")),
     }
     if args.users_layout.is_some() || args.without_users || args.memory_limit.is_some() {
-        return Err(
-            "--users-layout, --without-users and --memory-limit do not apply to an EDT project"
-                .into(),
-        );
+        return Err(refuse(
+            "user.args",
+            "--users-layout, --without-users and --memory-limit do not apply to an EDT project",
+        ));
     }
     match std::fs::symlink_metadata(&args.output) {
-        Ok(_) => return Err(format!("output already exists: {}", args.output.display()).into()),
+        Ok(_) => return Err(output_exists(&args.output)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
@@ -337,6 +401,7 @@ fn run_external(
     observe: &mut dyn FnMut(&Step<'_>),
 ) -> Result<i32> {
     external::validate(args)?;
+    note_missing_source(&args.source);
     let (context, _reserve) =
         crate::service::memory::Settings::memory_only(args.memory_limit.clone()).resolve()?;
     let (budget_bytes, mode, _) = context.restore_budget();
@@ -414,9 +479,10 @@ pub fn run_write_edt_observed(
     observe: &mut dyn FnMut(&Step<'_>),
 ) -> Result<i32> {
     if !matches!(args.to, Format::Edt) || is_edt_project(&args.source) {
-        return Err(
-            "--base-project applies only to writing an EDT project from a designer XML dump".into(),
-        );
+        return Err(refuse(
+            "user.args",
+            "--base-project applies only to writing an EDT project from a designer XML dump",
+        ));
     }
     observe(&Step::Source("xml_dir"));
     run_write_edt(&args, Some(base_project), out, observe)
@@ -465,32 +531,68 @@ pub fn run_observed(
         return run_external(&args, out, observe);
     }
     let source = source::resolve(&args.source);
-    let kind = source::detect(&source)?;
+    let kind = source::detect(&source).map_err(source::Reasoned::note)?;
     observe(&Step::Source(source_tag(kind)));
     match (kind, args.to) {
-        (SourceKind::XmlDir, _) => {
-            return Err("XML conversion is deferred until the complete feature is ready".into());
+        (SourceKind::XmlDir, to) => {
+            let code = match to {
+                Format::Cf => "convert.direction.xml_cf",
+                Format::Dt => "convert.direction.xml_dt",
+                Format::Infobase => "convert.direction.xml_1cd",
+                _ => "convert.direction.other",
+            };
+            return Err(refuse(
+                code,
+                "XML conversion is deferred until the complete feature is ready",
+            ));
         }
         (SourceKind::Dt, Format::Infobase) => {}
-        (_, Format::Infobase) => {
-            return Err("CF to 1CD needs D6 (configuration acceptance)".into());
+        (from, Format::Infobase) => {
+            let code = match from {
+                SourceKind::Cf => "convert.direction.cf_1cd",
+                _ => "convert.direction.1cd_1cd",
+            };
+            return Err(refuse(
+                code,
+                "CF to 1CD needs D6 (configuration acceptance)",
+            ));
         }
         (SourceKind::Dt | SourceKind::Infobase, Format::Cf)
         | (SourceKind::Infobase, Format::Dt) => {}
-        _ => return Err("unsupported conversion direction".into()),
+        (from, to) => {
+            let code = match (from, to) {
+                (SourceKind::Cf, Format::Cf) => "convert.direction.cf_cf",
+                (SourceKind::Cf, Format::Dt) => "convert.direction.cf_dt",
+                (SourceKind::Dt, Format::Dt) => "convert.direction.dt_dt",
+                _ => "convert.direction.other",
+            };
+            return Err(refuse(code, "unsupported conversion direction"));
+        }
     }
     if matches!(args.to, Format::Dt) && args.users_layout.is_none() {
-        return Err("1CD to DT requires --users-layout users8|users-spr11".into());
+        return Err(refuse(
+            "user.args",
+            "1CD to DT requires --users-layout users8|users-spr11",
+        ));
     }
     if !matches!(args.to, Format::Dt) && args.users_layout.is_some() {
-        return Err("--users-layout applies only to 1CD to DT".into());
+        return Err(refuse(
+            "user.args",
+            "--users-layout applies only to 1CD to DT",
+        ));
     }
     let restore = kind == SourceKind::Dt && matches!(args.to, Format::Infobase);
     if !restore && args.without_users {
-        return Err("--without-users applies only to DT to 1CD".into());
+        return Err(refuse(
+            "user.args",
+            "--without-users applies only to DT to 1CD",
+        ));
     }
     if kind != SourceKind::Dt && args.memory_limit.is_some() {
-        return Err("--memory-limit applies only to DT conversion".into());
+        return Err(refuse(
+            "user.args",
+            "--memory-limit applies only to DT conversion",
+        ));
     }
     let memory = if kind == SourceKind::Dt {
         Some(crate::service::memory::Settings::memory_only(args.memory_limit.clone()).resolve()?)
@@ -502,7 +604,7 @@ pub fn run_observed(
         observe(&Step::Memory { mode, budget });
     }
     match std::fs::symlink_metadata(&args.output) {
-        Ok(_) => return Err(format!("output already exists: {}", args.output.display()).into()),
+        Ok(_) => return Err(output_exists(&args.output)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
@@ -520,12 +622,15 @@ pub fn run_observed(
                 .map(|(context, _)| source::OpenMemory::from_context(context));
             observe(&Step::Begin("write_cf"));
             file(&args.output, |out| {
-                raw_cf(&source, kind, opening.as_ref(), out)
+                raw_cf(&source, kind, opening.as_ref(), out).map_err(source::Reasoned::note)
             })?;
             observe(&Step::End("write_cf"));
         }
         Format::Dt => {
-            let layout = match args.users_layout.ok_or("missing --users-layout")? {
+            let layout = match args
+                .users_layout
+                .ok_or_else(|| refuse("user.args", "missing --users-layout"))?
+            {
                 Layout::Users8 => UsersLayout::Users8,
                 Layout::UsersSpr11 => UsersLayout::UsersSpr11,
             };
@@ -541,7 +646,10 @@ pub fn run_observed(
             observe(&Step::End("write_dt"));
         }
         Format::Xml | Format::Epf | Format::Erf | Format::Edt => {
-            return Err("unsupported conversion direction".into());
+            return Err(refuse(
+                "convert.direction.other",
+                "unsupported conversion direction",
+            ));
         }
         Format::Infobase => {
             let (context, _reserve) = memory.ok_or("memory settings")?;

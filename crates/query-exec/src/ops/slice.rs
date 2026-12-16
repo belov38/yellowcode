@@ -193,6 +193,17 @@ impl Slice {
             self.close(cx);
             return Err(error);
         }
+        if use_totals
+            && let Some(n) = self.step.top_unordered
+            && groups.values().map(|g| g.rows.len() as u64).sum::<u64>() > n
+        {
+            drop(groups);
+            self.close(cx);
+            return Err(ExecError::Later {
+                what: "Q5c-SliceTopUnordered: ПЕРВЫЕ без порядка над срезом без даты по итогам среза: порядок строк 1С зависит от размещения записей",
+                stage: "Q5d",
+            });
+        }
         self.out = Some(groups.into_values());
         Ok(())
     }

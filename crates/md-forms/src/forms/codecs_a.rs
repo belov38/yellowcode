@@ -798,16 +798,22 @@ pub(crate) fn md_command(fc: &FormCtx<'_>, full: &str, k: &str) -> Py<Option<Str
         return Ok(Some(full.to_string()));
     }
     if p0 == "InformationRegister" && parts.len() == 2 && is_digits(k) && py_int(k)? >= 3 {
-        let pref = format!("{full}.Dimension.");
-        let dims: Vec<&str> = md_order(fc, full)
-            .into_iter()
-            .filter_map(|n| n.strip_prefix(pref.as_str()))
-            .collect();
         let i = py_int(k)?.saturating_sub(3);
-        return Ok(usize::try_from(i)
-            .ok()
-            .and_then(|i| dims.get(i))
-            .map(|d| format!("{full}.StandardCommand.OpenByValue.{d}")));
+        let dim = if let Some(masters) = fc.cfg.master_dimensions(full) {
+            usize::try_from(i)
+                .ok()
+                .and_then(|idx| masters.get(idx).copied())
+        } else {
+            let pref = format!("{full}.Dimension.");
+            let dims: Vec<&str> = md_order(fc, full)
+                .into_iter()
+                .filter_map(|n| n.strip_prefix(pref.as_str()))
+                .collect();
+            usize::try_from(i)
+                .ok()
+                .and_then(|idx| dims.get(idx).copied())
+        };
+        return Ok(dim.map(|d| format!("{full}.StandardCommand.OpenByValue.{d}")));
     }
     let Some(nm) = std_cmd(fc.tables(), &format!("md:{p0}|{k}"))? else {
         return Ok(None);

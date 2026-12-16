@@ -146,8 +146,13 @@ impl HostObject for Output {
                                 ));
                             }
                         };
+                        let mut lines: Vec<(&str, String)> =
+                            param.into_iter().map(|t| ("Параметры:", t)).collect();
+                        for f in crate::table::filter_lines(ex, &t.plan.filters)? {
+                            lines.push(("Отбор:", f));
+                        }
                         let details = crate::details::of(&computed.details);
-                        crate::pivot::write(ex, &doc, p, c, param.as_deref(), details)?;
+                        crate::pivot::write(ex, &doc, p, c, &lines, details)?;
                     }
                     _ if t.plan.hier.is_some() => {
                         let (Some(h), Some(c)) = (&t.plan.hier, &computed.hier) else {
@@ -454,7 +459,11 @@ fn write(
                     "Вывести: детальные записи под параметром данных",
                 ));
             }
-            chart_layout(ex, doc, Some(&text), None)?;
+            let mut lines = vec![("Параметры:", text)];
+            for f in crate::table::filter_lines(ex, &plan.filters)? {
+                lines.push(("Отбор:", f));
+            }
+            chart_layout(ex, doc, &lines, None)?;
         }
         ([_], []) => {
             let grid = match (&plan.grid, &computed.grid) {
@@ -462,7 +471,13 @@ fn write(
                 (None, None) => None,
                 _ => return Err(refuse(OUTPUT, "Вывести: детальные записи")),
             };
-            chart_layout(ex, doc, None, grid)?;
+            if !plan.filters.is_empty() {
+                return Err(refuse(
+                    OUTPUT,
+                    "Вывести: отбор над диаграммой без параметра данных",
+                ));
+            }
+            chart_layout(ex, doc, &[], grid)?;
         }
         _ if plan.grid.is_some() => {
             return Err(refuse(
@@ -535,6 +550,15 @@ pub(crate) fn params_block_font(
     text: &str,
     font: Option<&crate::appearance::Font>,
 ) -> CallResult<()> {
+    info_block_font(ex, sheet, &[("Параметры:", text.to_string())], font)
+}
+
+pub(crate) fn info_block_font(
+    ex: &mut Execution,
+    sheet: &mut sheet_doc::model::Sheet,
+    lines: &[(&str, String)],
+    font: Option<&crate::appearance::Font>,
+) -> CallResult<()> {
     use sheet_doc::model::{Cell, ColumnSet, Format, FormatItem, Row};
     let raw = |n: &str, v: &str| (n.to_string(), FormatItem::Raw(format!("<{n}>{v}</{n}>")));
     let fmt = |items| Rc::new(Format { items });
@@ -564,20 +588,22 @@ pub(crate) fn params_block_font(
     };
     first.cells.insert(0, cell(&top, ""));
     sheet.rows.insert(0, first);
-    let mut line = Row {
-        columns_id: Some(block_id.clone()),
-        ..Row::default()
-    };
-    line.cells.insert(0, cell(&label, "Параметры:"));
-    line.cells.insert(1, cell(&label, text));
-    sheet.rows.insert(1, line);
+    for (i, (head, text)) in lines.iter().enumerate() {
+        let mut line = Row {
+            columns_id: Some(block_id.clone()),
+            ..Row::default()
+        };
+        line.cells.insert(0, cell(&label, head));
+        line.cells.insert(1, cell(&label, text));
+        sheet.rows.insert(1 + i as u32, line);
+    }
     let mut gap = Row {
         columns_id: Some(gap_id.clone()),
         fmt: Some(tall),
         ..Row::default()
     };
     gap.cells.insert(0, cell(&top, ""));
-    sheet.rows.insert(2, gap);
+    sheet.rows.insert(1 + lines.len() as u32, gap);
     sheet.columns.push(ColumnSet {
         size: 1,
         ..ColumnSet::default()
@@ -587,12 +613,13 @@ pub(crate) fn params_block_font(
         size: 2,
         ..ColumnSet::default()
     };
+    let widest = |f: &dyn Fn(&(&str, String)) -> u32| lines.iter().map(f).max().unwrap_or(0);
     block
         .items
-        .insert(0, crate::table::width_format(width("Параметры:")));
+        .insert(0, crate::table::width_format(widest(&|l| width(l.0))));
     block
         .items
-        .insert(1, crate::table::width_format(width(text)));
+        .insert(1, crate::table::width_format(widest(&|l| width(&l.1))));
     sheet.columns.push(block);
     sheet.columns.push(ColumnSet {
         id: Some(gap_id),
@@ -605,7 +632,7 @@ pub(crate) fn params_block_font(
 fn chart_layout(
     ex: &mut Execution,
     doc: &Value,
-    text: Option<&str>,
+    lines: &[(&str, String)],
     grid: Option<(
         &crate::grid::GridPlan,
         &crate::grid::Computed,
@@ -631,15 +658,23 @@ fn chart_layout(
     let mut sheet = Sheet {
         composed: true,
         default_format: Some(crate::table::width_format(72)),
-        height: if text.is_some() { 34 } else { 31 },
+        height: if lines.is_empty() {
+            31
+        } else {
+            33 + lines.len() as u32
+        },
         ..Sheet::default()
     };
-    let top: u32 = match text {
-        Some(text) => {
-            params_block(ex, &mut sheet, text)?;
-            3
+    let top: u32 = match lines {
+        [_, ..] => {
+            let font = crate::appearance::Font {
+                height: 10,
+                ..crate::appearance::Font::default()
+            };
+            info_block_font(ex, &mut sheet, lines, Some(&font))?;
+            2 + lines.len() as u32
         }
-        None => {
+        [] => {
             sheet.columns.push(ColumnSet {
                 size: if grid.is_some() { 0 } else { 1 },
                 ..ColumnSet::default()
@@ -688,13 +723,17 @@ fn chart_layout(
         end_col_offset: 0,
         fmt: drawing,
     });
-    if text.is_some() {
+    if !lines.is_empty() {
         sheet
             .other
             .push(("vgLevels".to_string(), "<vgLevels>1</vgLevels>".to_string()));
+        let end = match lines.len() {
+            1 => String::new(),
+            n => format!("<e>{n}</e>"),
+        };
         sheet.other.push((
             "vg".to_string(),
-            "<vg><b>1</b><g>Begin</g></vg>".to_string(),
+            format!("<vg><b>1</b>{end}<g>Begin</g></vg>"),
         ));
     }
     sheet.other.push((

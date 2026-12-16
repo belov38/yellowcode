@@ -50,6 +50,7 @@ pub struct LoginInfo {
     pub seance: Option<String>,
     pub seance_no: Option<String>,
     pub roles_id: Option<String>,
+    pub compatibility_mode: Option<u32>,
 }
 
 fn strip_bom(body: &[u8]) -> &[u8] {
@@ -79,6 +80,7 @@ pub fn parse_login(body: &[u8]) -> Result<LoginInfo, XmlError> {
         seance: g("seance"),
         seance_no: g("seanceNo"),
         roles_id: g("rolesID"),
+        compatibility_mode: g("compatibilityMode").and_then(|t| t.trim().parse().ok()),
     };
     if info.config.is_none() {
         return Err(XmlError::MissingLoginField("config"));
@@ -311,11 +313,17 @@ pub enum RawValue {
         fixed: bool,
         items: Vec<RawValue>,
     },
+    Map {
+        fixed: bool,
+        pairs: Vec<(RawValue, RawValue)>,
+    },
+    DcsId(String),
     Other(String),
     SpreadsheetDocument(String),
 }
 
 const NS_SPREADSHEET: &str = "http://v8.1c.ru/8.2/data/spreadsheet";
+const NS_DCS_CORE: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
 
 fn spreadsheet(n: Node) -> bool {
     n.attribute((NS_XSI, "type"))
@@ -407,6 +415,12 @@ fn raw_at(n: Node, depth: usize) -> RawValue {
     }
     let written = n.attribute((NS_XSI, "type")).unwrap_or("");
     let ty = resolve_qname(n, written);
+    if let Some(t) = &ty
+        && t.ns() == NS_DCS_CORE
+        && t.local() == "ID"
+    {
+        return RawValue::DcsId(n.text().unwrap_or("").trim().to_string());
+    }
     let local = match &ty {
         Some(t) if t.ns() == NS_CORE && depth < RAW_DEPTH => t.local(),
         _ => return RawValue::Other(written.to_string()),
@@ -440,6 +454,30 @@ fn raw_at(n: Node, depth: usize) -> RawValue {
                 items.push(raw_at(c, depth + 1));
             }
             RawValue::Array { fixed, items }
+        }
+        "Map" | "FixedMap" => {
+            let mut pairs = Vec::new();
+            for c in children() {
+                if !core(&c, "pair") {
+                    return RawValue::Other(written.to_string());
+                }
+                let mut key = None;
+                let mut val = None;
+                for p in c.children().filter(|p| p.is_element()) {
+                    if core(&p, "Key") && key.is_none() {
+                        key = Some(p);
+                    } else if core(&p, "Value") && val.is_none() {
+                        val = Some(p);
+                    } else {
+                        return RawValue::Other(written.to_string());
+                    }
+                }
+                let (Some(k), Some(v)) = (key, val) else {
+                    return RawValue::Other(written.to_string());
+                };
+                pairs.push((raw_at(k, depth + 1), raw_at(v, depth + 1)));
+            }
+            RawValue::Map { fixed, pairs }
         }
         _ => RawValue::Other(written.to_string()),
     }
@@ -803,6 +841,138 @@ pub fn exception_causes(body: &[u8]) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionInfo {
+    pub brief: String,
+    pub friendly: Option<String>,
+    pub can_create_report: bool,
+}
+
+impl Default for ExceptionInfo {
+    fn default() -> Self {
+        Self {
+            brief: String::new(),
+            friendly: None,
+            can_create_report: true,
+        }
+    }
+}
+
+const CLSID_BSL_RUNTIME: &str = "8d366056-4d5a-4d88-a207-0ae535b7d28e";
+const UI_HELPER_BSL_RUNTIME: &str = "0e0832cd-62d9-46f9-8635-3173f9cf7bba";
+
+fn can_create_report_for_category(category: usize, is_unrecoverable: bool) -> bool {
+    match category {
+        0..=2 | 7 | 8 | 10 | 14 | 19 | 20 => false,
+        9 | 11..=13 | 15..=18 | 22 | 23 | 25 => is_unrecoverable,
+        _ => true,
+    }
+}
+
+fn category_bit(bits: &str, bit: usize) -> bool {
+    let bytes = bits.trim().as_bytes();
+    bit < bytes.len() && bytes[bytes.len() - 1 - bit] == b'1'
+}
+
+pub fn parse_exception_info(body: &[u8]) -> ExceptionInfo {
+    let text = String::from_utf8_lossy(strip_bom(body));
+    let Ok(doc) = Document::parse(&text) else {
+        return ExceptionInfo::default();
+    };
+    let core = |n: &roxmltree::Node, local: &str| {
+        n.is_element() && n.tag_name().name() == local && n.tag_name().namespace() == Some(NS_CORE)
+    };
+    let Some(root) = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "exception")
+    else {
+        return ExceptionInfo::default();
+    };
+
+    let mut chain = Vec::new();
+    let mut cur = Some(root);
+    while let Some(node) = cur {
+        chain.push(node);
+        cur = node.children().find(|c| core(c, "inner"));
+    }
+
+    let bsl_message = |node: &roxmltree::Node| -> Option<String> {
+        node.children()
+            .find(|c| c.is_element() && c.tag_name().name() == "message")
+            .and_then(|c| c.text())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let node_descr = |node: &roxmltree::Node| -> Option<String> {
+        node.children()
+            .find(|c| core(c, "descr"))
+            .and_then(|c| c.text())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let mut last_descr = String::new();
+    for node in &chain {
+        if let Some(d) = node_descr(node) {
+            last_descr = d;
+        }
+    }
+    let brief = match chain.last() {
+        Some(innermost)
+            if innermost
+                .attribute("clsid")
+                .is_some_and(|c| c.eq_ignore_ascii_case(CLSID_BSL_RUNTIME)) =>
+        {
+            bsl_message(innermost).unwrap_or(last_descr)
+        }
+        _ => last_descr,
+    };
+
+    let mut can_create_report = true;
+    let mut friendly = None;
+    for node in &chain {
+        let helper = node
+            .children()
+            .find(|c| core(c, "uiHelperUUID"))
+            .and_then(|c| c.text())
+            .map(str::trim)
+            .unwrap_or("");
+        if helper.is_empty() {
+            continue;
+        }
+        if helper.eq_ignore_ascii_case(UI_HELPER_BSL_RUNTIME)
+            && node
+                .attribute("clsid")
+                .is_some_and(|c| c.eq_ignore_ascii_case(CLSID_BSL_RUNTIME))
+            && node.attribute("reason") == Some("36")
+            && let Some(msg) = bsl_message(node)
+        {
+            let cats = node
+                .children()
+                .find(|c| core(c, "category"))
+                .and_then(|c| c.text())
+                .unwrap_or("");
+            if category_bit(cats, 21) {
+                can_create_report = true;
+                friendly = None;
+            } else if let Some(cat) = (0..26).find(|&i| i != 5 && i != 7 && category_bit(cats, i)) {
+                can_create_report = can_create_report_for_category(cat, false);
+                friendly = Some(msg);
+            } else {
+                can_create_report = false;
+                friendly = Some(msg);
+            }
+            break;
+        }
+    }
+
+    ExceptionInfo {
+        brief,
+        friendly,
+        can_create_report,
+    }
+}
+
 pub fn build_call_request(name: &str, params: &[Value]) -> Result<Vec<u8>, XmlError> {
     if !params.iter().all(fits_depth) {
         return Err(XmlError::TooDeep);
@@ -903,6 +1073,16 @@ pub(crate) fn params_xml(params: &[Value]) -> Result<String, XmlError> {
         push_param(&mut r, p);
     }
     Ok(r)
+}
+
+pub(crate) fn value_list_of(n: Node) -> Result<crate::tabular::ValueList, XmlError> {
+    tabular::list_of(n, 0)
+}
+
+pub(crate) fn value_list_content(l: &crate::tabular::ValueList) -> String {
+    let mut r = String::new();
+    tabular::push_list(&mut r, l);
+    r
 }
 
 pub(crate) fn value_element(elem: &str, v: &Value) -> Result<String, XmlError> {

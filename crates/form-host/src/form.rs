@@ -121,6 +121,7 @@ pub struct ServerFormObject {
     composite_columns: RefCell<Vec<(String, data::TypedColumns)>>,
     changed: RefCell<AttributeChanges>,
     main_changed: std::cell::Cell<bool>,
+    created: std::cell::Cell<bool>,
     report: RefCell<Option<ReportExtension>>,
     write_spec: RefCell<Option<WriteSpec>>,
     running: RefCell<Option<bsl_vm::ModuleInstanceRef>>,
@@ -128,6 +129,7 @@ pub struct ServerFormObject {
     current: RefCell<Value>,
     current_set: std::cell::Cell<bool>,
     described_attrs: RefCell<Vec<DescribedAttribute>>,
+    list_user: RefCell<Vec<crate::proto::list_quick::ListUser>>,
 }
 
 #[derive(Clone)]
@@ -161,10 +163,20 @@ pub struct AddedAttribute {
     pub title: String,
 }
 
+#[derive(Clone)]
+pub struct AddedColumn {
+    pub path: String,
+    pub name: String,
+    pub types: Value,
+}
+
 #[derive(Default)]
 pub struct AttributeChanges {
     pub added: Vec<AddedAttribute>,
     pub removed: Vec<String>,
+    pub columns: Vec<AddedColumn>,
+    pub uo_base: u64,
+    pub uo_first: Option<u64>,
 }
 
 pub(crate) struct FormParts<'a> {
@@ -274,6 +286,12 @@ impl ServerFormObject {
         }
     }
 
+    pub(crate) fn list_user(
+        &self,
+    ) -> std::cell::RefMut<'_, Vec<crate::proto::list_quick::ListUser>> {
+        self.list_user.borrow_mut()
+    }
+
     pub(crate) fn report_state(&self) -> std::cell::RefMut<'_, Option<ReportExtension>> {
         self.report.borrow_mut()
     }
@@ -356,8 +374,12 @@ impl ServerFormObject {
             only_dates: RefCell::new(Vec::new()),
             string_columns: RefCell::new(Vec::new()),
             composite_columns: RefCell::new(Vec::new()),
-            changed: RefCell::new(AttributeChanges::default()),
+            changed: RefCell::new(AttributeChanges {
+                uo_base: crate::data::uo_ops(),
+                ..AttributeChanges::default()
+            }),
             main_changed: std::cell::Cell::new(false),
+            created: std::cell::Cell::new(false),
             report: RefCell::new(None),
             write_spec: RefCell::new(None),
             running: RefCell::new(None),
@@ -365,6 +387,7 @@ impl ServerFormObject {
             current: RefCell::new(Value::Undefined),
             current_set: std::cell::Cell::new(false),
             described_attrs: RefCell::new(Vec::new()),
+            list_user: RefCell::new(Vec::new()),
             items,
             params,
             props: RefCell::new(props),
@@ -467,6 +490,10 @@ impl ServerFormObject {
         self.by_code.borrow().iter().any(|n| same(n, name))
     }
 
+    pub(crate) fn set_created(&self) {
+        self.created.set(true);
+    }
+
     pub(crate) fn main_changed(&self, written: bool) {
         self.main_changed.set(!written);
     }
@@ -566,6 +593,12 @@ impl ServerFormObject {
         added: &Value,
         removed: &Value,
     ) -> CallResult<()> {
+        {
+            let mut c = self.changed.borrow_mut();
+            if c.uo_first.is_none() {
+                c.uo_first = Some(crate::data::uo_ops().wrapping_sub(c.uo_base));
+            }
+        }
         let removed = array_values(ex, removed)?;
         for v in &removed {
             let Value::String(s) = v else {
@@ -598,20 +631,23 @@ impl ServerFormObject {
             )
             .into());
         }
-        for v in array_values(ex, added)? {
-            let Some(a) = crate::attribute::RecordObject::form_attribute(&v) else {
+        let values = array_values(ex, added)?;
+        let mut items = Vec::new();
+        for v in &values {
+            let Some(a) = crate::attribute::RecordObject::form_attribute(v) else {
                 return Err(HostError::text(
                     "Неверный тип параметра (1)",
                     "Invalid parameter type (1)",
                 )
                 .into());
             };
+            items.push(a);
+        }
+        items.sort_by_key(|a| !a.path().is_empty());
+        for a in items {
             if !a.path().is_empty() {
-                return Err(HostError::not_implemented(
-                    "ИзменитьРеквизиты",
-                    &format!("{}.{}", a.path(), a.name()),
-                )
-                .into());
+                self.add_column(ex, a)?;
+                continue;
             }
             let name = a.name();
             if self.attribute(&name).is_some() {
@@ -658,6 +694,57 @@ impl ServerFormObject {
                 None => changed.removed.push(name),
             }
         }
+        Ok(())
+    }
+
+    fn add_column(&self, ex: &mut Execution, a: &crate::attribute::RecordObject) -> CallResult<()> {
+        let path = a.path();
+        let name = a.name();
+        if path.contains('.')
+            || self
+                .changed
+                .borrow()
+                .added
+                .iter()
+                .any(|x| same(&x.name, &path))
+        {
+            return Err(
+                HostError::not_implemented("ИзменитьРеквизиты", &format!("{path}.{name}")).into(),
+            );
+        }
+        let attr = self.attribute(&path);
+        let coll = attr
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|o| o.as_any().downcast_ref::<crate::data::FormColl>());
+        let Some(coll) = coll else {
+            return Err(HostError::text(
+                &format!("Недопустимый путь к реквизиту. Путь: \"{path}\""),
+                &format!("Invalid attribute path. Path: \"{path}\""),
+            )
+            .into());
+        };
+        if coll.is_tree() {
+            return Err(HostError::not_implemented(
+                "ИзменитьРеквизиты",
+                &format!("{path}.{name} (a tree)"),
+            )
+            .into());
+        }
+        if coll.has_column(&name) {
+            return Err(HostError::text(
+                &format!("Неуникальное имя реквизита. Имя: \"{name}\""),
+                &format!("The attribute name is not unique. Name: \"{name}\""),
+            )
+            .into());
+        }
+        let types = a.types();
+        let value = default_of(ex, &types)?;
+        coll.add_column(&name, value);
+        self.changed
+            .borrow_mut()
+            .columns
+            .push(AddedColumn { path, name, types });
         Ok(())
     }
 
@@ -906,6 +993,7 @@ impl HostObject for ServerFormObject {
                 self.put_prop(APPEARANCE, v.clone());
                 Ok(v)
             }
+            MODIFIED if !self.created.get() && !self.main_changed.get() => Ok(Value::Bool(false)),
             MODIFIED => {
                 Err(HostError::not_implemented(FORM, "Модифицированность (на сервере)").into())
             }

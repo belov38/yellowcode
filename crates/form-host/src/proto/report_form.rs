@@ -258,6 +258,7 @@ pub(crate) fn opening_elchs(
     purpose: Option<&str>,
     current: Option<(String, String)>,
     user: Option<&OpeningUserSettings>,
+    form_id: &str,
 ) -> Result<(String, Option<crate::form::QuickItemsState>), QueryError> {
     let o = cfg
         .objects
@@ -267,6 +268,10 @@ pub(crate) fn opening_elchs(
     let mut out = String::new();
     main_prop(&mut out, 22, &string(&o.id.to_string()));
     main_prop(&mut out, 8, &string(&format!("urn:form:md:14:{}", cfg.id)));
+    let full_name = format!("Отчет.{report}");
+    if super::elements::description_report_name(cfg, desc, form_id) != full_name {
+        main_prop(&mut out, 12, &string(&full_name));
+    }
     if let Some(k) = purpose {
         out.push_str("<lf:elemcs type=\"3\" id=\"0\"><lf:main purposeUseKey=\"");
         escape(k, &mut out);
@@ -747,7 +752,7 @@ fn is_ru_config(cfg: &Configuration) -> bool {
         .is_none_or(|c| c.eq_ignore_ascii_case("ru") || c.starts_with("ru_"))
 }
 
-fn compat_num(cfg: &Configuration) -> u32 {
+pub(crate) fn compat_num(cfg: &Configuration) -> u32 {
     let m = cfg
         .props
         .iter()

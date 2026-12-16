@@ -156,6 +156,7 @@ fn kind_of(it: &FormItem) -> Option<(&'static str, &'static str)> {
                 _ => return None,
             },
         ),
+        "extTooltip" => ("decoration", "Надпись"),
         "addition" => (
             "addition",
             match kind {
@@ -172,6 +173,32 @@ fn kind_of(it: &FormItem) -> Option<(&'static str, &'static str)> {
     })
 }
 
+fn tooltip_repres_shown(repres: Option<&str>) -> bool {
+    matches!(
+        repres,
+        Some("Button" | "ShowAuto" | "ShowTop" | "ShowLeft" | "ShowBottom" | "ShowRight")
+    )
+}
+
+fn normalize_tm_title(s: String) -> String {
+    if !s.contains(['\n', '\r']) && !s.starts_with('\u{a0}') && !s.ends_with('\u{a0}') {
+        return s;
+    }
+    s.replace("\r\n", " ")
+        .replace(['\n', '\r'], " ")
+        .trim_matches('\u{a0}')
+        .to_string()
+}
+
+fn ext_tooltip_text(it: &FormItem) -> String {
+    let raw = match &it.title {
+        Some(t) if it.title_formatted => formatted_text(t),
+        Some(t) => t.clone(),
+        None => String::new(),
+    };
+    normalize_tm_title(raw)
+}
+
 fn listed(it: &FormItem, items: &[FormItem], platform: bool) -> bool {
     if it.tag == "extTooltipRef" {
         return false;
@@ -183,11 +210,59 @@ fn listed(it: &FormItem, items: &[FormItem], platform: bool) -> bool {
     {
         return false;
     }
+    if it.tag == "extTooltip" {
+        if it.title.as_deref().is_none_or(str::is_empty) {
+            return false;
+        }
+        let Some(p) = it.parent.and_then(|pid| items.iter().find(|x| x.id == pid)) else {
+            return false;
+        };
+        let parent_allows = match p.tag.as_str() {
+            "table"
+            | "extTooltip"
+            | "autoCommandBar"
+            | "contextMenu"
+            | "contextMenuRef"
+            | "searchStringRepresentationRef"
+            | "viewStatusRepresentationRef" => false,
+            "group" => !matches!(
+                p.kind.as_deref(),
+                Some(
+                    "AutoCommandBar"
+                        | "Navigator"
+                        | "SelectedItemsActionsPanel"
+                        | "RowActionsPanel"
+                )
+            ),
+            "addition" => p.kind.as_deref() == Some("SearchControl"),
+            _ => true,
+        };
+        if !parent_allows {
+            return false;
+        }
+        let parent_has_other_children = p.tag == "searchControlRef"
+            || (p.tag == "addition" && p.kind.as_deref() == Some("SearchControl"))
+            || items
+                .iter()
+                .any(|c| c.parent == Some(p.id) && !c.predefined)
+            || items.iter().any(|c| {
+                c.parent == Some(p.id)
+                    && matches!(c.tag.as_str(), "contextMenu" | "contextMenuRef")
+                    && items.iter().any(|x| x.parent == Some(c.id))
+            });
+        return tooltip_repres_shown(p.tooltip_repres.as_deref()) || parent_has_other_children;
+    }
     if !it.predefined {
         return true;
     }
     let parent = it.parent.and_then(|p| items.iter().find(|x| x.id == p));
-    if matches!(it.tag.as_str(), "contextMenu" | "autoCommandBar")
+    if matches!(it.tag.as_str(), "contextMenu" | "contextMenuRef")
+        && parent.is_some_and(|p| p.tag == "table")
+        && !items.iter().any(|c| c.parent == Some(it.id))
+    {
+        return false;
+    }
+    if it.tag == "autoCommandBar"
         && parent.is_some_and(|p| p.tag == "table" && (p.created || platform))
         && !items.iter().any(|c| c.parent == Some(it.id))
     {
@@ -239,6 +314,24 @@ fn platform_common_command(cx: &Cx<'_>, it: &FormItem, d_item: Option<&Item>) ->
         .any(|o| o.kind == MdKind::CommonCommand && o.id.to_string().to_ascii_lowercase() == id)
 }
 
+fn has_live_content(cx: &Cx<'_>, it: &FormItem) -> bool {
+    if !it.visible || user_hidden_created(it) || off_layout(cx, it) {
+        return false;
+    }
+    if matches!(it.kind.as_deref(), Some("UsualGroup" | "Pages" | "Page")) {
+        let mut kids = cx
+            .items
+            .iter()
+            .filter(|c| c.parent == Some(it.id) && !c.predefined)
+            .peekable();
+        if kids.peek().is_none() {
+            return it.kind.as_deref() != Some("UsualGroup");
+        }
+        return kids.any(|c| has_live_content(cx, c));
+    }
+    true
+}
+
 fn emptied_group(cx: &Cx<'_>, it: &FormItem) -> bool {
     if !matches!(it.kind.as_deref(), Some("UsualGroup" | "Pages"))
         || cx.desc.and_then(|d| d.find(&it.name)).is_none()
@@ -250,7 +343,7 @@ fn emptied_group(cx: &Cx<'_>, it: &FormItem) -> bool {
         .iter()
         .filter(|c| c.parent == Some(it.id) && !c.predefined)
         .peekable();
-    children.peek().is_some() && children.all(|c| !c.visible)
+    children.peek().is_some() && !children.any(|c| has_live_content(cx, c))
 }
 
 fn empty_titled_group(cx: &Cx<'_>, it: &FormItem) -> bool {
@@ -258,11 +351,23 @@ fn empty_titled_group(cx: &Cx<'_>, it: &FormItem) -> bool {
         && cx
             .desc
             .and_then(|d| d.find(&it.name))
-            .is_some_and(|d| d.props.show_title != Some(false) && d.props.title.is_some())
-        && !cx
+            .is_some_and(|d| d.props.show_title != Some(false))
+        && contentless(cx, it, 0)
+}
+
+fn contentless(cx: &Cx<'_>, it: &FormItem, depth: usize) -> bool {
+    depth < 16
+        && cx
             .items
             .iter()
-            .any(|c| c.parent == Some(it.id) && !c.predefined)
+            .filter(|c| c.parent == Some(it.id) && !c.predefined)
+            .all(|c| {
+                c.kind.as_deref() == Some("UsualGroup")
+                    && cx.desc.and_then(|d| d.find(&c.name)).is_some_and(|d| {
+                        d.props.show_title == Some(false) || d.props.title.is_none()
+                    })
+                    && contentless(cx, c, depth + 1)
+            })
 }
 
 fn user_hidden(item: Option<&Item>) -> bool {
@@ -324,21 +429,118 @@ fn dynamic_list(cx: &Cx<'_>, table_item: Option<&FormItem>, table: Option<&Item>
     })
 }
 
+fn value_tree(cx: &Cx<'_>, table_item: Option<&FormItem>, table: Option<&Item>) -> bool {
+    if let (Some(d), Some(path)) = (cx.desc, table.and_then(|t| t.props.data_path.as_deref())) {
+        return d.attributes.iter().any(|a| {
+            a.name == path
+                && a.ty
+                    .types
+                    .iter()
+                    .any(|t| t == "v8:ValueTree" || t.ends_with(":ValueTree"))
+        });
+    }
+    let Some(path) = table_item.and_then(|t| t.data_path.as_deref()) else {
+        return false;
+    };
+    cx.view.attributes.iter().any(|a| {
+        [
+            a.attribute.field.name.as_deref(),
+            a.attribute.field.name_ru.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|n| crate::names::same(n, path))
+            && matches!(&a.value, AttrValue::Other(raw) if raw.contains("ValueTree") || raw.contains("FormDataTree"))
+    })
+}
+
+fn view_mode_target_active(cx: &Cx<'_>, target: Option<i64>) -> bool {
+    let table_shown = |tbl: &FormItem| {
+        tbl.visible
+            && !in_hidden_group(cx, tbl)
+            && !in_collapsed(cx, tbl)
+            && shown_page(cx, tbl)
+            && cx.view.layout.as_ref().is_none_or(|l| l.shows(&tbl.name))
+    };
+    match target {
+        None => {
+            let main_name = cx
+                .view
+                .attributes
+                .iter()
+                .find(|a| a.main)
+                .and_then(|a| a.attribute.field.name.as_deref());
+            let tbl = cx.items.iter().find(|i| {
+                if i.tag != "table" {
+                    return false;
+                }
+                let path = i.data_path.as_deref().or_else(|| {
+                    cx.desc
+                        .and_then(|d| d.find(&i.name))
+                        .and_then(|d| d.props.data_path.as_deref())
+                });
+                main_name.is_some_and(|m| path.is_some_and(|p| crate::names::same(p, m)))
+            });
+            let Some(tbl) = tbl else {
+                return false;
+            };
+            let d_tbl = cx.desc.and_then(|d| d.find(&tbl.name));
+            dynamic_list(cx, Some(tbl), d_tbl) && table_shown(tbl)
+        }
+        Some(tid) => {
+            let Some(tbl) = cx.items.iter().find(|i| i.id == tid && i.tag == "table") else {
+                return false;
+            };
+            let d_tbl = cx.desc.and_then(|d| d.find(&tbl.name));
+            (dynamic_list(cx, Some(tbl), d_tbl) || value_tree(cx, Some(tbl), d_tbl))
+                && table_shown(tbl)
+        }
+    }
+}
+
 fn search_control_title(cx: &Cx<'_>, it: &FormItem) -> String {
+    if cx
+        .view
+        .layout
+        .as_ref()
+        .is_some_and(|l| l.has_typed_elems() && !l.has_form_item(&it.name))
+    {
+        return String::new();
+    }
     match table_of(cx, it) {
-        Some((table_item, table)) if dynamic_list(cx, Some(table_item), table) => {
+        Some((table_item, table))
+            if !off_layout(cx, table_item) && dynamic_list(cx, Some(table_item), table) =>
+        {
             "Управление поиском".to_string()
         }
         _ => String::new(),
     }
 }
 
-fn search_string_seen(cx: &Cx<'_>, it: &FormItem) -> bool {
-    let table = table_of(cx, it).and_then(|(_, t)| t);
+fn search_string_in_layout(cx: &Cx<'_>, it: &FormItem) -> bool {
+    if cx.client || platform_form(cx) {
+        return false;
+    }
+    let table_pair = table_of(cx, it);
+    if table_pair.is_some_and(|(ti, _)| off_layout(cx, ti)) {
+        return false;
+    }
+    if let Some(l) = cx.view.layout.as_ref().filter(|l| l.has_typed_elems()) {
+        return l.has_form_item(&it.name);
+    }
+    let table = table_pair.and_then(|(_, t)| t);
     let movements = table
         .and_then(|t| t.props.data_path.as_deref())
         .is_some_and(|p| p.split('.').nth(1) == Some("RegisterRecords"));
-    !cx.client && !movements && !platform_form(cx)
+    !movements
+}
+
+fn search_string_seen(cx: &Cx<'_>, it: &FormItem) -> bool {
+    search_string_in_layout(cx, it)
+        && it.visible
+        && !in_hidden_group(cx, it)
+        && !in_collapsed(cx, it)
+        && table_of(cx, it).is_none_or(|(t, _)| t.visible)
 }
 
 const LIST_COMMAND_TITLES: &[(&str, &str)] = &[
@@ -457,7 +659,27 @@ fn table_above(cx: &Cx<'_>, it: &FormItem) -> Option<i64> {
 
 fn searching_status(cx: &Cx<'_>, it: &FormItem) -> bool {
     it.tag == "viewStatusRepresentationRef"
-        && table_above(cx, it).is_some_and(|t| cx.view.searching.contains(&t))
+        && it.visible
+        && !in_hidden_group(cx, it)
+        && !in_collapsed(cx, it)
+        && cx
+            .view
+            .layout
+            .as_ref()
+            .is_none_or(|l| !l.has_typed_elems() || l.has_form_item(&it.name))
+        && table_of(cx, it).is_some_and(|(t, _)| {
+            t.visible
+                && !off_layout(cx, t)
+                && (cx.view.searching.contains(&t.id)
+                    || t.period.as_ref().is_some_and(|p| !p.is_none()))
+        })
+}
+
+fn view_status_dropped(cx: &Cx<'_>, it: &FormItem) -> bool {
+    it.tag == "viewStatusRepresentationRef"
+        && table_above(cx, it)
+            .and_then(|t| cx.items.iter().find(|i| i.id == t))
+            .is_some_and(|t| off_layout(cx, t))
 }
 
 fn search_history_title(cx: &Cx<'_>, it: &FormItem) -> Option<String> {
@@ -564,18 +786,22 @@ fn in_context_menu(it: &FormItem, items: &[FormItem]) -> bool {
     false
 }
 
-fn in_search_control(it: &FormItem, items: &[FormItem]) -> bool {
+fn search_control_of<'a>(it: &FormItem, items: &'a [FormItem]) -> Option<&'a FormItem> {
     let mut cur = it.parent;
     while let Some(p) = cur.and_then(|id| items.iter().find(|x| x.id == id)) {
         if p.tag == "searchControlRef" || free_search_control_table(p, items).is_some() {
-            return true;
+            return Some(p);
         }
         if p.tag != "group" || !(p.predefined || p.created) {
-            return false;
+            return None;
         }
         cur = p.parent;
     }
-    false
+    None
+}
+
+fn in_search_control(it: &FormItem, items: &[FormItem]) -> bool {
+    search_control_of(it, items).is_some()
 }
 
 fn path_synonym(
@@ -807,18 +1033,35 @@ fn record_field_synonym(
     Some(local_ru(&c.synonym).unwrap_or_else(|| c.name.clone()))
 }
 
-fn default_title(
+fn main_table_object<'c>(
+    cfg: &'c Configuration,
+    desc: &FormDesc,
+    path: &str,
+) -> Option<&'c md_model::MdObject> {
+    let first = path.split('.').next()?;
+    let mt = desc
+        .attributes
+        .iter()
+        .find(|a| a.name == first)
+        .and_then(|a| a.main_table.as_deref())?;
+    let mut parts = mt.split('.');
+    let kind_word = parts.next()?;
+    let name = parts.next()?;
+    let kind = ObjKind::from_word(kind_word)?.md_kind();
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)
+}
+
+fn default_title_opt(
     cfg: &Configuration,
     desc: &FormDesc,
     owner: Option<&md_model::MdObject>,
     item: Option<&Item>,
-    name: &str,
-) -> String {
-    let Some(item) = item else {
-        return name.to_string();
-    };
+) -> Option<String> {
+    let item = item?;
     if let Some(t) = item.props.title.as_ref().and_then(|t| t.any()) {
-        return t.to_string();
+        return Some(t.to_string());
     }
     match &item.kind {
         ItemKind::InputField
@@ -828,23 +1071,21 @@ fn default_title(
         | ItemKind::RadioButtonField
         | ItemKind::SpreadSheetDocumentField
         | ItemKind::Stub(_) => {
-            let Some(path) = item.props.data_path.as_deref() else {
-                return name.to_string();
-            };
+            let path = item.props.data_path.as_deref()?;
             if !path.contains('.') {
-                if let Some(a) = desc.attributes.iter().find(|a| a.name == path)
-                    && let Some(t) = a.title.as_ref().and_then(|t| t.any())
-                {
-                    return t.to_string();
-                }
-                return name.to_string();
+                return desc
+                    .attributes
+                    .iter()
+                    .find(|a| a.name == path)
+                    .and_then(|a| a.title.as_ref())
+                    .and_then(|t| t.any())
+                    .map(str::to_string);
             }
             standard_field_title(desc, path)
                 .or_else(|| column_title(desc, path))
                 .or_else(|| constant_synonym(cfg, desc, path))
                 .or_else(|| record_field_synonym(cfg, owner, path))
-                .or_else(|| path_synonym(cfg, owner, path))
-                .unwrap_or_else(|| name.to_string())
+                .or_else(|| path_synonym(cfg, main_table_object(cfg, desc, path).or(owner), path))
         }
         ItemKind::Button => {
             let cmd = item.props.command_name.as_deref().unwrap_or("");
@@ -852,13 +1093,12 @@ fn default_title(
                 && let Some(c) = desc.commands.iter().find(|x| x.name == c)
                 && let Some(t) = c.title.as_ref().and_then(|t| t.any())
             {
-                return t.to_string();
+                return Some(t.to_string());
             }
             command_title(cfg, cmd)
                 .or_else(|| sheet_command_title(desc, cmd))
                 .or_else(|| item_command_title(cmd))
                 .or_else(|| form_command_title(cmd))
-                .unwrap_or_else(|| name.to_string())
         }
         ItemKind::Table => item
             .props
@@ -868,8 +1108,8 @@ fn default_title(
             .filter(|p| !p.contains('.'))
             .and_then(|p| desc.attributes.iter().find(|a| a.name == p))
             .and_then(|a| a.title.as_ref().and_then(|t| t.any()))
-            .map_or_else(|| name.to_string(), str::to_string),
-        _ => name.to_string(),
+            .map(str::to_string),
+        _ => None,
     }
 }
 
@@ -1055,12 +1295,76 @@ fn value_text(p: &Presenter<'_>, v: &Value) -> Option<String> {
         Value::Number(d) => number_text(&d.to_string()),
         Value::String(s) => s.clone(),
         Value::Date(d) => date_text(&d.to_string()),
-        Value::ValueList(l) if l.items().is_empty() => String::new(),
-        Value::ValueList(l) if matches!(l.items(), [one] if matches!(one.value, Value::Ref(_))) => {
-            return value_text(p, &l.items()[0].value);
+        Value::ValueList(l) => {
+            let items: Vec<(&Value, &str)> = l
+                .items()
+                .iter()
+                .map(|i| (&i.value, i.presentation.as_str()))
+                .collect();
+            return list_items_text(p, !l.value_type.types.is_empty(), &items);
         }
         _ => return None,
     })
+}
+
+fn list_items_text(p: &Presenter<'_>, typed: bool, items: &[(&Value, &str)]) -> Option<String> {
+    const SHOWN: usize = 10;
+    const CUT: usize = 25;
+    let mut texts = Vec::new();
+    for (value, presentation) in items.iter().take(SHOWN) {
+        if !presentation.is_empty() {
+            texts.push((*presentation).to_string());
+            continue;
+        }
+        let text = match value {
+            Value::Number(d) if typed => match d.to_string().trim_start_matches('-') {
+                n if n.trim_matches(|c| c == '0' || c == '.').is_empty() => String::new(),
+                _ => return None,
+            },
+            Value::Date(d) if typed => {
+                if d.to_string().starts_with("0001-01-01T00:00:00") {
+                    String::new()
+                } else {
+                    return None;
+                }
+            }
+            Value::Ref(r) if r.is_empty() => String::new(),
+            _ => value_text(p, value)?,
+        };
+        if text.is_empty() && !matches!(value, Value::String(_)) {
+            texts.push("<Пустое значение>".to_string());
+        } else {
+            texts.push(text);
+        }
+    }
+    let long: Vec<usize> = (0..texts.len())
+        .filter(|&i| texts[i].chars().count() > CUT)
+        .collect();
+    let mut shown = texts.clone();
+    let mut n = CUT;
+    loop {
+        for &i in &long {
+            let cut: String = texts[i].chars().take(n).collect();
+            shown[i] = if n < texts[i].chars().count() {
+                format!("{cut}...")
+            } else {
+                cut
+            };
+        }
+        let clash = long.iter().any(|&i| {
+            long.iter()
+                .any(|&j| i != j && shown[i] == shown[j] && texts[i] != texts[j])
+        });
+        if !clash {
+            break;
+        }
+        n += 1;
+    }
+    let mut out = shown.join("; ");
+    if items.len() > SHOWN {
+        out.push_str(";...");
+    }
+    Some(out)
 }
 
 fn raw_value(v: &AttrValue) -> Option<&str> {
@@ -1238,6 +1542,240 @@ fn fdom_text(raw: &str) -> Option<String> {
     Some(lines.join("\n"))
 }
 
+fn empty_ref_deref(view: &FormView, path: &str) -> bool {
+    let mut steps = path.split('.');
+    let Some(first) = steps.next() else {
+        return false;
+    };
+    let Some(second) = steps.next() else {
+        return false;
+    };
+    let Some(a) = view.attributes.iter().find(|a| {
+        a.attribute
+            .field
+            .name
+            .as_deref()
+            .is_some_and(|n| crate::names::same(n, first))
+    }) else {
+        return false;
+    };
+    match &a.value {
+        AttrValue::Cell(onec_client::Cell::Value(Value::Ref(r))) => r.is_empty(),
+        AttrValue::Object { fields, .. } if steps.next().is_some() => fields
+            .iter()
+            .find(|(ff, _)| {
+                [ff.name.as_deref(), ff.name_ru.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| crate::names::same(n, second))
+            })
+            .is_some_and(
+                |(_, c)| matches!(c, onec_client::Cell::Value(Value::Ref(r)) if r.is_empty()),
+            ),
+        _ => false,
+    }
+}
+
+fn parse_current_data_path(path: &str) -> Option<(&str, &str)> {
+    let (p0, tail) = path.split_once('.')?;
+    if !crate::names::same(p0, "Items") && !crate::names::same(p0, "Элементы") {
+        return None;
+    }
+    let (table, tail) = tail.split_once('.')?;
+    let (p2, rest) = tail.split_once('.')?;
+    if table.is_empty()
+        || rest.is_empty()
+        || (!crate::names::same(p2, "CurrentData") && !crate::names::same(p2, "ТекущиеДанные"))
+    {
+        return None;
+    }
+    Some((table, rest))
+}
+
+fn current_data_cell_text(
+    p: &Presenter<'_>,
+    cell: &onec_client::formcall::RowCell,
+) -> Option<String> {
+    if cell.absent {
+        return Some(String::new());
+    }
+    if let Some(info) = &cell.type_info {
+        return match info {
+            onec_client::dlist::CellTypeInfo::Type(ty) => p.type_presentation(ty.local()),
+            onec_client::dlist::CellTypeInfo::TypeDescr(items) => items
+                .iter()
+                .map(|i| p.type_descr_item_text(i))
+                .collect::<Option<Vec<_>>>()
+                .map(|v| v.join(", ")),
+        };
+    }
+    let Some(value) = cell.value.as_ref() else {
+        return Some(cell.text.clone().unwrap_or_default());
+    };
+    match value {
+        Value::Ref(_) if cell.text.is_some() => cell.text.clone(),
+        v => value_text(p, v),
+    }
+}
+
+fn current_data_valuelist_text(
+    cx: &Cx<'_>,
+    table: &FormItem,
+    rest: &str,
+) -> Option<Option<String>> {
+    let path = table.data_path.as_deref()?;
+    let (head, sub) = match path.split_once('.') {
+        Some((h, r)) => (h, Some(r)),
+        None => (path, None),
+    };
+    let named = |f: &onec_client::FormField, n: &str| {
+        [f.name.as_deref(), f.name_ru.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|x| crate::names::same(x, n))
+    };
+    let attr = cx
+        .view
+        .attributes
+        .iter()
+        .find(|a| named(&a.attribute.field, head))?;
+    let cell = match (&attr.value, sub) {
+        (AttrValue::Cell(c), None) => c,
+        (AttrValue::Object { fields, .. }, Some(f)) => &fields.iter().find(|(x, _)| named(x, f))?.1,
+        _ => return None,
+    };
+    let onec_client::Cell::Value(Value::ValueList(list)) = cell else {
+        return None;
+    };
+    let Some(tv) = cx.view.current.as_ref().and_then(|c| {
+        c.tables
+            .iter()
+            .find(|t| crate::names::same(&t.table, &table.name))
+    }) else {
+        return Some(Some(String::new()));
+    };
+    let Some(Value::Number(d)) = tv.row.as_ref() else {
+        return Some(Some(String::new()));
+    };
+    let Some(id) = d.to_string().parse::<u64>().ok() else {
+        return Some(Some(String::new()));
+    };
+    let Some(item) = list.items().iter().find(|i| i.id() == id) else {
+        return Some(Some(String::new()));
+    };
+    if let Some((first, _)) = rest.split_once('.') {
+        if crate::names::same(first, "Value") || crate::names::same(first, "Значение") {
+            return match &item.value {
+                Value::Ref(r) if r.is_empty() => Some(Some(String::new())),
+                Value::Undefined | Value::Null => Some(Some(String::new())),
+                Value::Ref(_) => Some(None),
+                _ => Some(Some(String::new())),
+            };
+        }
+        return Some(Some(String::new()));
+    }
+    let out = if crate::names::same(rest, "Value") || crate::names::same(rest, "Значение") {
+        value_text(&cx.presenter, &item.value)
+    } else if crate::names::same(rest, "Presentation") || crate::names::same(rest, "Представление")
+    {
+        Some(item.presentation.clone())
+    } else if crate::names::same(rest, "Check") || crate::names::same(rest, "Пометка") {
+        Some(if item.check { "Да" } else { "Нет" }.to_string())
+    } else {
+        Some(String::new())
+    };
+    Some(out)
+}
+
+fn current_data_field_text(
+    cx: &Cx<'_>,
+    client: &FormItem,
+    d_item: Option<&Item>,
+    in_table: bool,
+) -> Option<String> {
+    if in_table {
+        return None;
+    }
+    let path = field_path(d_item, client, cx.desc.is_none())?;
+    let (table_name, rest) = parse_current_data_path(path)?;
+
+    if !cx.client && client.kind.as_deref() == Some("LabelField") {
+        let has_label_ctrl = client.visible
+            && !in_hidden_group(cx, client)
+            && !in_collapsed(cx, client)
+            && shown_page(cx, client)
+            && cx
+                .view
+                .layout
+                .as_ref()
+                .is_none_or(|l| l.shows(&client.name));
+        if has_label_ctrl {
+            return Some(String::new());
+        }
+    }
+
+    let Some(tbl) = cx
+        .items
+        .iter()
+        .find(|i| i.tag == "table" && crate::names::same(&i.name, table_name))
+    else {
+        return Some(String::new());
+    };
+    let table_live = tbl.visible
+        && !in_hidden_group(cx, tbl)
+        && !in_collapsed(cx, tbl)
+        && shown_page(cx, tbl)
+        && cx.view.layout.as_ref().is_none_or(|l| l.shows(&tbl.name));
+    if !table_live {
+        return Some(String::new());
+    }
+
+    if let Some(vl) = current_data_valuelist_text(cx, tbl, rest) {
+        return vl;
+    }
+
+    let Some(tv) = cx.view.current.as_ref().and_then(|c| {
+        c.tables
+            .iter()
+            .find(|t| crate::names::same(&t.table, &tbl.name))
+    }) else {
+        return Some(String::new());
+    };
+    if tv.row == Some(Value::Undefined) || tv.cells.is_empty() {
+        return Some(String::new());
+    }
+
+    if let Some(cell) = tv
+        .cells
+        .iter()
+        .find(|c| crate::names::same(&c.ru, rest) || crate::names::same(&c.en, rest))
+    {
+        return current_data_cell_text(&cx.presenter, cell);
+    }
+
+    if let Some((first, _)) = rest.split_once('.') {
+        let d_tbl = cx.desc.and_then(|d| d.find(&tbl.name));
+        if dynamic_list(cx, Some(tbl), d_tbl) {
+            return Some(String::new());
+        }
+        let Some(base_cell) = tv
+            .cells
+            .iter()
+            .find(|c| crate::names::same(&c.ru, first) || crate::names::same(&c.en, first))
+        else {
+            return Some(String::new());
+        };
+        return match base_cell.value.as_ref() {
+            None | Some(Value::Undefined | Value::Null) => Some(String::new()),
+            Some(Value::Ref(r)) if r.is_empty() => Some(String::new()),
+            Some(Value::Ref(_)) => None,
+            _ => Some(String::new()),
+        };
+    }
+
+    Some(String::new())
+}
+
 fn field_text(
     p: &Presenter<'_>,
     view: &FormView,
@@ -1245,6 +1783,7 @@ fn field_text(
     client: &FormItem,
     in_table: bool,
     generated: bool,
+    today: (i64, u32, u32),
 ) -> J {
     if in_table {
         return J::Null;
@@ -1259,6 +1798,7 @@ fn field_text(
         None if let Some(t) = total_text(view, path) => json!(t),
         None if let Some(t) = formatted_value_text(view, path) => json!(t),
         None if sheet_attribute(view, path) => json!("ТабличныйДокумент"),
+        None if client.kind.as_deref() == Some("ChartField") => json!("Диаграмма"),
         None if let Some(t) = type_description_text(p, view, path) => json!(t),
         None if let Some(t) = onec_client::user_setting_value(view, path)
             .filter(|v| matches!(v, Value::Ref(r) if !r.is_empty()))
@@ -1267,7 +1807,8 @@ fn field_text(
             json!(t)
         }
         None if let Some(t) = user_setting_text(view, path) => json!(t),
-        None if let Some(t) = period_text(view, path) => json!(t),
+        None if let Some(t) = period_text(view, path, today) => json!(t),
+        None if empty_ref_deref(view, path) => json!(""),
         None => match platform_value_text(view, path) {
             Some(t) => json!(t),
             None => json!(format!("<not known: {path}>")),
@@ -1286,11 +1827,40 @@ fn list_text(p: &Presenter<'_>, view: &FormView, path: &str) -> Option<String> {
     if let Some(t) = list_string_presentation(&a.value) {
         return Some(t);
     }
-    match list_refs(raw_value(&a.value)?)?.as_slice() {
-        [] => Some(String::new()),
-        [one] => value_text(p, &Value::Ref(one.clone())),
-        _ => None,
-    }
+    let (typed, items) = raw_list_items(raw_value(&a.value)?)?;
+    let items: Vec<(&Value, &str)> = items.iter().map(|(v, t)| (v, t.as_str())).collect();
+    list_items_text(p, typed, &items)
+}
+
+fn raw_list_items(raw: &str) -> Option<(bool, Vec<(Value, String)>)> {
+    const CORE: &str = "http://v8.1c.ru/8.1/data/core";
+    const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let text = format!(
+        "<r xmlns:v8=\"{CORE}\" xmlns:xsi=\"{XSI}\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+         xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" \
+         xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">{raw}</r>"
+    );
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    let v = doc.root_element().first_element_child()?;
+    let value_type = v.children().find(|n| n.has_tag_name((CORE, "valueType")))?;
+    let typed = value_type.children().any(|n| n.is_element());
+    let items = v
+        .children()
+        .filter(|n| n.has_tag_name((CORE, "item")))
+        .map(|item| {
+            let value = item.children().find(|n| n.has_tag_name((CORE, "value")))?;
+            let ty = value.attribute((XSI, "type"))?;
+            let r = onec_client::object::parse_ref(&format!("{ty}({})", value.text()?)).ok()?;
+            let presentation = item
+                .children()
+                .find(|n| n.has_tag_name((CORE, "presentation")))
+                .and_then(|n| n.text())
+                .unwrap_or("")
+                .to_string();
+            Some((Value::Ref(r), presentation))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((typed, items))
 }
 
 fn total_text(view: &FormView, path: &str) -> Option<String> {
@@ -1604,46 +2174,389 @@ fn user_setting_text(view: &FormView, path: &str) -> Option<String> {
                 {
                     return Some(String::new());
                 }
-                return None;
+                return match (r.attribute((XSI, "type")), r.text()) {
+                    (Some("xs:boolean"), Some("true")) => Some("Да".into()),
+                    (Some("xs:boolean"), Some("false")) => Some("Нет".into()),
+                    _ => None,
+                };
             }
             let Some(v) = child("value") else {
                 return Some(String::new());
             };
-            if v.attribute((XSI, "nil")) == Some("true") {
+            if v.attribute((XSI, "nil")) == Some("true")
+                || v.text() == Some("00000000-0000-0000-0000-000000000000")
+            {
                 return Some(String::new());
             }
-            if v.attribute((XSI, "type"))
-                .is_some_and(|t| t.ends_with("StandardPeriod"))
-            {
+            let ty = v.attribute((XSI, "type")).unwrap_or("");
+            if ty.ends_with("ValueListType") && !v.children().any(|c| local(&c, "item")) {
+                return Some(String::new());
+            }
+            if ty.ends_with("StandardPeriod") {
                 let variant = v
                     .children()
                     .find(|c| local(c, "variant"))
                     .and_then(|c| c.text())?;
-                return Some(
-                    match variant {
-                        "ThisYear" => "Этот год",
-                        "ThisMonth" => "Этот месяц",
-                        "ThisWeek" => "Эта неделя",
-                        "ThisQuarter" => "Этот квартал",
-                        "Today" => "Сегодня",
-                        "Yesterday" => "Вчера",
-                        "Tomorrow" => "Завтра",
-                        "LastYear" => "Прошлый год",
-                        "LastMonth" => "Прошлый месяц",
-                        "LastWeek" => "Прошлая неделя",
-                        "LastQuarter" => "Прошлый квартал",
-                        _ => return None,
-                    }
-                    .into(),
-                );
+                let start = v
+                    .children()
+                    .find(|c| local(c, "startDate"))
+                    .and_then(|c| c.text());
+                let end = v
+                    .children()
+                    .find(|c| local(c, "endDate"))
+                    .and_then(|c| c.text());
+                return standard_period_text(variant, start, end);
             }
-            None
+            if ty.ends_with("StandardBeginningDate") {
+                let variant = v
+                    .children()
+                    .find(|c| local(c, "variant"))
+                    .and_then(|c| c.text())?;
+                if variant == "Custom" {
+                    let raw = v
+                        .children()
+                        .find(|c| local(c, "date"))
+                        .and_then(|c| c.text())
+                        .unwrap_or("0001-01-01T00:00:00");
+                    return Some(date_text(raw));
+                }
+                return beginning_date_variant_ru(variant).map(str::to_string);
+            }
+            match ty {
+                "xs:dateTime" => Some(date_text(v.text().unwrap_or("0001-01-01T00:00:00"))),
+                "xs:boolean" => match v.text() {
+                    Some("true") => Some("Да".into()),
+                    Some("false") => Some("Нет".into()),
+                    _ => None,
+                },
+                "xs:string" => Some(v.text().unwrap_or("").to_string()),
+                "xs:decimal" => v.text().map(number_text),
+                _ => None,
+            }
         }
         _ => None,
     }
 }
 
-fn period_text(view: &FormView, path: &str) -> Option<String> {
+fn period_variant_ru(variant: &str) -> Option<&'static str> {
+    Some(match variant {
+        "Custom" => "Произвольный период",
+        "Today" => "Сегодня",
+        "ThisWeek" => "Эта неделя",
+        "ThisTenDays" => "Эта декада",
+        "ThisMonth" => "Этот месяц",
+        "ThisQuarter" => "Этот квартал",
+        "ThisHalfYear" => "Это полугодие",
+        "ThisYear" => "Этот год",
+        "FromBeginningOfThisWeek" => "С начала этой недели",
+        "FromBeginningOfThisTenDays" => "С начала этой декады",
+        "FromBeginningOfThisMonth" => "С начала этого месяца",
+        "FromBeginningOfThisQuarter" => "С начала этого квартала",
+        "FromBeginningOfThisHalfYear" => "С начала этого полугодия",
+        "FromBeginningOfThisYear" => "С начала этого года",
+        "Yesterday" => "Вчера",
+        "LastWeek" => "Прошлая неделя",
+        "LastTenDays" => "Прошлая декада",
+        "LastMonth" => "Прошлый месяц",
+        "LastQuarter" => "Прошлый квартал",
+        "LastHalfYear" => "Прошлое полугодие",
+        "LastYear" => "Прошлый год",
+        "LastWeekTillSameWeekDay" => "Прошлая неделя, до такого же дня недели",
+        "LastTenDaysTillSameDayNumber" => "Прошлая декада, до такого же номера дня",
+        "LastMonthTillSameDate" => "Прошлый месяц, до такой же даты",
+        "LastQuarterTillSameDate" => "Прошлый квартал, до такой же даты",
+        "LastHalfYearTillSameDate" => "Прошлое полугодие, до такой же даты",
+        "LastYearTillSameDate" => "Прошлый год, до такой же даты",
+        "Tomorrow" => "Завтра",
+        "NextWeek" => "Следующая неделя",
+        "NextTenDays" => "Следующая декада",
+        "NextMonth" => "Следующий месяц",
+        "NextQuarter" => "Следующий квартал",
+        "NextHalfYear" => "Следующее полугодие",
+        "NextYear" => "Следующий год",
+        "NextWeekTillSameWeekDay" => "Следующая неделя, до такого же дня недели",
+        "NextTenDaysTillSameDayNumber" => "Следующая декада, до такого же номера дня",
+        "NextMonthTillSameDate" => "Следующий месяц, до такой же даты",
+        "NextQuarterTillSameDate" => "Следующий квартал, до такой же даты",
+        "NextHalfYearTillSameDate" => "Следующее полугодие, до такой же даты",
+        "NextYearTillSameDate" => "Следующий год, до такой же даты",
+        "TillEndOfThisWeek" => "До конца этой недели",
+        "TillEndOfThisTenDays" => "До конца этой декады",
+        "TillEndOfThisMonth" => "До конца этого месяца",
+        "TillEndOfThisQuarter" => "До конца этого квартала",
+        "TillEndOfThisHalfYear" => "До конца этого полугодия",
+        "TillEndOfThisYear" => "До конца этого года",
+        "Last7Days" => "Последние 7 дней",
+        "Next7Days" => "Следующие 7 дней",
+        "Month" => "Месяц",
+        _ => return None,
+    })
+}
+
+fn beginning_date_variant_ru(variant: &str) -> Option<&'static str> {
+    Some(match variant {
+        "Custom" => "Произвольная дата",
+        "BeginningOfThisDay" => "Начало этого дня",
+        "BeginningOfThisWeek" => "Начало этой недели",
+        "BeginningOfThisTenDays" => "Начало этой декады",
+        "BeginningOfThisMonth" => "Начало этого месяца",
+        "BeginningOfThisQuarter" => "Начало этого квартала",
+        "BeginningOfThisHalfYear" => "Начало этого полугодия",
+        "BeginningOfThisYear" => "Начало этого года",
+        "BeginningOfLastDay" => "Начало вчерашнего дня",
+        "BeginningOfLastWeek" => "Начало прошлой недели",
+        "BeginningOfLastTenDays" => "Начало прошлой декады",
+        "BeginningOfLastMonth" => "Начало прошлого месяца",
+        "BeginningOfLastQuarter" => "Начало прошлого квартала",
+        "BeginningOfLastHalfYear" => "Начало прошлого полугодия",
+        "BeginningOfLastYear" => "Начало прошлого года",
+        "BeginningOfNextDay" => "Начало завтрашнего дня",
+        "BeginningOfNextWeek" => "Начало следующей недели",
+        "BeginningOfNextTenDays" => "Начало следующей декады",
+        "BeginningOfNextMonth" => "Начало следующего месяца",
+        "BeginningOfNextQuarter" => "Начало следующего квартала",
+        "BeginningOfNextHalfYear" => "Начало следующего полугодия",
+        "BeginningOfNextYear" => "Начало следующего года",
+        _ => return None,
+    })
+}
+
+fn is_empty_xsd_date(d: Option<&str>) -> bool {
+    d.is_none_or(|s| s.is_empty() || s == "0001-01-01T00:00:00")
+}
+
+fn standard_period_text(variant: &str, start: Option<&str>, end: Option<&str>) -> Option<String> {
+    if variant != "Custom" {
+        return period_variant_ru(variant).map(str::to_string);
+    }
+    let s = if is_empty_xsd_date(start) {
+        String::new()
+    } else {
+        date_only_text(start.unwrap_or_default())
+    };
+    let e = if is_empty_xsd_date(end) {
+        String::new()
+    } else {
+        date_only_text(end.unwrap_or_default())
+    };
+    if s.is_empty() && e.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("{s} - {e}"))
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = i64::from((m + 9) % 12);
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)) as u32
+}
+
+fn add_months_day(z: i64, delta: i64) -> i64 {
+    let (y, m, d) = civil_from_days(z);
+    let idx = y * 12 + i64::from(m) - 1 + delta;
+    let ny = idx.div_euclid(12);
+    let nm = (idx.rem_euclid(12) + 1) as u32;
+    days_from_civil(ny, nm, d.min(days_in_month(ny, nm)))
+}
+
+#[derive(Clone, Copy)]
+enum PeriodUnit {
+    Week,
+    TenDays,
+    Month,
+    Quarter,
+    HalfYear,
+    Year,
+}
+
+impl PeriodUnit {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "Week" => Self::Week,
+            "TenDays" => Self::TenDays,
+            "Month" => Self::Month,
+            "Quarter" => Self::Quarter,
+            "HalfYear" => Self::HalfYear,
+            "Year" => Self::Year,
+            _ => return None,
+        })
+    }
+    fn months(self) -> Option<i64> {
+        match self {
+            Self::Month => Some(1),
+            Self::Quarter => Some(3),
+            Self::HalfYear => Some(6),
+            Self::Year => Some(12),
+            Self::Week | Self::TenDays => None,
+        }
+    }
+    fn beg(self, z: i64) -> i64 {
+        let (y, m, d) = civil_from_days(z);
+        match self {
+            Self::Week => z - (z + 3).rem_euclid(7),
+            Self::TenDays => days_from_civil(
+                y,
+                m,
+                if d <= 10 {
+                    1
+                } else if d <= 20 {
+                    11
+                } else {
+                    21
+                },
+            ),
+            Self::Month => days_from_civil(y, m, 1),
+            Self::Quarter => days_from_civil(y, ((m - 1) / 3) * 3 + 1, 1),
+            Self::HalfYear => days_from_civil(y, ((m - 1) / 6) * 6 + 1, 1),
+            Self::Year => days_from_civil(y, 1, 1),
+        }
+    }
+    fn end(self, z: i64) -> i64 {
+        let (y, m, d) = civil_from_days(z);
+        match self {
+            Self::Week => self.beg(z) + 6,
+            Self::TenDays => days_from_civil(
+                y,
+                m,
+                if d <= 10 {
+                    10
+                } else if d <= 20 {
+                    20
+                } else {
+                    days_in_month(y, m)
+                },
+            ),
+            Self::Month => days_from_civil(y, m, days_in_month(y, m)),
+            Self::Quarter => {
+                let em = ((m - 1) / 3) * 3 + 3;
+                days_from_civil(y, em, days_in_month(y, em))
+            }
+            Self::HalfYear => {
+                let em = if m <= 6 { 6 } else { 12 };
+                days_from_civil(y, em, days_in_month(y, em))
+            }
+            Self::Year => days_from_civil(y, 12, 31),
+        }
+    }
+}
+
+fn relative_period_days(variant: &str, ref_day: i64) -> Option<(i64, i64)> {
+    match variant {
+        "Today" => return Some((ref_day, ref_day)),
+        "Yesterday" => return Some((ref_day - 1, ref_day - 1)),
+        "Tomorrow" => return Some((ref_day + 1, ref_day + 1)),
+        "Last7Days" => return Some((ref_day - 6, ref_day)),
+        "Next7Days" => return Some((ref_day, ref_day + 6)),
+        "Month" => return Some((add_months_day(ref_day + 1, -1), ref_day)),
+        _ => {}
+    }
+    if let Some(u) = variant.strip_prefix("This").and_then(PeriodUnit::parse) {
+        return Some((u.beg(ref_day), u.end(ref_day)));
+    }
+    if let Some(u) = variant
+        .strip_prefix("FromBeginningOfThis")
+        .and_then(PeriodUnit::parse)
+    {
+        return Some((u.beg(ref_day), ref_day));
+    }
+    if let Some(u) = variant
+        .strip_prefix("TillEndOfThis")
+        .and_then(PeriodUnit::parse)
+    {
+        return Some((ref_day, u.end(ref_day)));
+    }
+    for (prefix, sign) in [("Last", -1i64), ("Next", 1i64)] {
+        let Some(rest) = variant.strip_prefix(prefix) else {
+            continue;
+        };
+        let (unit, till) = match ["TillSameWeekDay", "TillSameDayNumber", "TillSameDate"]
+            .iter()
+            .find_map(|s| rest.strip_suffix(s))
+        {
+            Some(u) => (PeriodUnit::parse(u)?, true),
+            None => (PeriodUnit::parse(rest)?, false),
+        };
+        let shifted = match unit {
+            PeriodUnit::Week => ref_day + sign * 7,
+            PeriodUnit::TenDays => {
+                if sign < 0 {
+                    unit.beg(ref_day) - 1
+                } else {
+                    unit.end(ref_day) + 1
+                }
+            }
+            _ => add_months_day(ref_day, sign * unit.months()?),
+        };
+        let start = unit.beg(shifted);
+        if !till {
+            return Some((start, unit.end(shifted)));
+        }
+        let end = match unit.months() {
+            Some(_) => shifted,
+            None => (start + (ref_day - unit.beg(ref_day))).min(unit.end(start)),
+        };
+        return Some((start, end));
+    }
+    None
+}
+
+fn format_bound_day(z: i64, is_end: bool) -> String {
+    let (y, m, d) = civil_from_days(z);
+    if is_end {
+        format!("{d:02}.{m:02}.{y:04} 23:59:59")
+    } else {
+        format!("{d:02}.{m:02}.{y:04} 0:00:00")
+    }
+}
+
+fn period_bound_text(
+    variant: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+    is_end: bool,
+    today: (i64, u32, u32),
+) -> Option<String> {
+    if variant == "Custom" {
+        let raw = if is_end { end } else { start };
+        if is_empty_xsd_date(raw) {
+            return Some("01.01.0001 0:00:00".to_string());
+        }
+        let d = date_only_text(raw?);
+        return Some(if is_end {
+            format!("{d} 23:59:59")
+        } else {
+            format!("{d} 0:00:00")
+        });
+    }
+    let ref_day = days_from_civil(today.0, today.1, today.2);
+    let (s, e) = relative_period_days(variant, ref_day)?;
+    Some(format_bound_day(if is_end { e } else { s }, is_end))
+}
+
+fn period_text(view: &FormView, path: &str, today: (i64, u32, u32)) -> Option<String> {
     let (name, part) = match path.split_once('.') {
         Some((n, p)) => (n, Some(p)),
         None => (path, None),
@@ -1653,20 +2566,79 @@ fn period_text(view: &FormView, path: &str) -> Option<String> {
             .field
             .name
             .as_deref()
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            .is_some_and(|n| crate::names::same(n, name))
     })?;
-    let AttrValue::Period(p) = &a.value else {
-        return None;
+    let p = match (&a.value, part) {
+        (AttrValue::Period(p), _) => p.clone(),
+        (AttrValue::Object { fields, .. }, Some(f)) => {
+            let raw = fields.iter().find_map(|(ff, c)| {
+                let named = [ff.name.as_deref(), ff.name_ru.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| crate::names::same(n, f));
+                match c {
+                    onec_client::Cell::Raw(r) if named => Some(r.clone()),
+                    _ => None,
+                }
+            })?;
+            return raw_period(&raw).and_then(|p| {
+                standard_period_text(&p.variant, p.start.as_deref(), p.end.as_deref())
+            });
+        }
+        _ => return None,
     };
-    let empty = |d: &Option<String>| d.as_deref().is_none_or(|d| d == "0001-01-01T00:00:00");
-    if p.variant != "Custom" || !empty(&p.start) || !empty(&p.end) {
-        return None;
-    }
-    match part.map(str::to_ascii_uppercase).as_deref() {
-        None => Some(String::new()),
-        Some("STARTDATE" | "ENDDATE") => Some("01.01.0001 0:00:00".to_string()),
+    match part {
+        None => standard_period_text(&p.variant, p.start.as_deref(), p.end.as_deref()),
+        Some(part)
+            if crate::names::same(part, "StartDate") || crate::names::same(part, "ДатаНачала") =>
+        {
+            period_bound_text(
+                &p.variant,
+                p.start.as_deref(),
+                p.end.as_deref(),
+                false,
+                today,
+            )
+        }
+        Some(part)
+            if crate::names::same(part, "EndDate") || crate::names::same(part, "ДатаОкончания") =>
+        {
+            period_bound_text(
+                &p.variant,
+                p.start.as_deref(),
+                p.end.as_deref(),
+                true,
+                today,
+            )
+        }
+        Some(part)
+            if crate::names::same(part, "Variant") || crate::names::same(part, "Вариант") =>
+        {
+            period_variant_ru(&p.variant).map(str::to_string)
+        }
         Some(_) => None,
     }
+}
+
+fn raw_period(raw: &str) -> Option<onec_client::Period> {
+    let text = format!(
+        "<w xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{raw}</w>"
+    );
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    let v = doc.root_element().first_element_child()?;
+    let part = |name: &str| {
+        v.children()
+            .find(|c| c.is_element() && c.tag_name().name() == name)
+            .map(|c| c.text().unwrap_or_default().to_string())
+    };
+    let variant = part("variant")?;
+    let custom = variant == "Custom";
+    Some(onec_client::Period {
+        start: part("startDate").filter(|_| custom),
+        end: part("endDate").filter(|_| custom),
+        variant,
+    })
 }
 
 fn platform_value_text(view: &FormView, path: &str) -> Option<String> {
@@ -1712,6 +2684,7 @@ struct Cx<'a> {
     groups: std::collections::HashMap<String, (Option<String>, bool)>,
     collapsed: std::collections::HashSet<String>,
     hidden: Vec<HiddenCells>,
+    today: (i64, u32, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1859,9 +2832,15 @@ fn collapsed_groups(text: &str) -> std::collections::HashSet<String> {
     doc.descendants()
         .filter(|n| n.has_tag_name("UsualGroup"))
         .filter(|g| {
-            g.children().any(|c| {
+            let collapsible = g.children().any(|c| {
+                c.is_element()
+                    && c.tag_name().name() == "Behavior"
+                    && c.text() == Some("Collapsible")
+            });
+            let collapsed = g.children().any(|c| {
                 c.is_element() && c.tag_name().name() == "Collapsed" && c.text() == Some("true")
-            })
+            });
+            collapsible && collapsed
         })
         .filter_map(|g| g.attribute("name").map(str::to_string))
         .collect()
@@ -1918,7 +2897,7 @@ fn under_bar_or_table(cx: &Cx<'_>, it: &FormItem) -> bool {
 }
 
 pub(crate) fn hidden_for_input(app: &Application, view: &FormView) -> Vec<i64> {
-    let observed = form(app, view, None, false);
+    let observed = form(app, view, None, false, (1, 1, 1));
     let Some(items) = observed["items"].as_array() else {
         return Vec::new();
     };
@@ -1932,7 +2911,7 @@ pub(crate) fn hidden_for_input(app: &Application, view: &FormView) -> Vec<i64> {
 }
 
 fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
-    if !table.visible || in_hidden_group(cx, table) {
+    if !table.visible || in_hidden_group(cx, table) || off_layout(cx, table) {
         let text = crate::proto::platform_text(
             "testbase:IDS_TESTBASE_ERROR_DESCR_IMCOMPATIBLE_CONTROL_TYPE",
         )
@@ -2000,7 +2979,17 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
             }
             return J::Null;
         };
-        let Some(text) = cell_text(&cx.presenter, cell) else {
+        let format = it.format.as_deref().or_else(|| {
+            cx.view
+                .layout
+                .as_ref()
+                .and_then(|l| l.column_formats.get(&it.name))
+                .map(String::as_str)
+        });
+        let Some(text) = format
+            .and_then(|f| formatted_cell_text(cell, f))
+            .or_else(|| cell_text(&cx.presenter, cell))
+        else {
             return J::Null;
         };
         let text = if cell_hidden(cx, &it.name, path, &tv.cells) {
@@ -2082,6 +3071,31 @@ fn list_row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> Option<J> {
     Some(J::Object(row))
 }
 
+fn formatted_cell_text(cell: &onec_client::formcall::RowCell, format: &str) -> Option<String> {
+    if cell.absent || cell.type_info.is_some() {
+        return None;
+    }
+    let fmt: Vec<u16> = format.encode_utf16().collect();
+    let locale = bsl_intl::locale::locale("ru_RU")?;
+    let env = bsl_intl::format::FormatEnv { session: locale };
+    let number;
+    let value = match cell.value.as_ref()? {
+        Value::Date(d) => bsl_intl::format::FmtValue::Date(bsl_date(d)?),
+        Value::Number(d) => {
+            number = bsl_prim::Number::parse(&d.to_string())?;
+            bsl_intl::format::FmtValue::Num(&number)
+        }
+        Value::Bool(b) => bsl_intl::format::FmtValue::Bool(*b),
+        _ => return None,
+    };
+    Some(bsl_intl::format::format(value, &fmt, &env))
+}
+
+fn bsl_date(d: &onec_client::value::Date) -> Option<bsl_prim::BslDate> {
+    let (y, mo, day, h, mi, sec) = d.parts();
+    bsl_prim::BslDate::from_parts(y, mo, day, h, mi, sec)
+}
+
 fn cell_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option<String> {
     if cell.absent {
         return Some(String::new());
@@ -2110,13 +3124,8 @@ fn cell_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option
                 None => number_text(&d.to_string()),
             })
         }
-        Value::Date(d) if cell.date_only => {
-            if d.is_empty() {
-                Some(String::new())
-            } else {
-                Some(date_only_text(&d.to_string()))
-            }
-        }
+        Value::Date(d) if d.is_empty() => Some(String::new()),
+        Value::Date(d) if cell.date_only => Some(date_only_text(&d.to_string())),
         Value::Ref(_) if cell.text.is_some() => cell.text.clone(),
         v => value_text(p, v),
     }
@@ -2144,6 +3153,20 @@ fn hidden_page(cx: &Cx<'_>, it: &FormItem) -> bool {
             .parent
             .and_then(|p| cx.items.iter().find(|i| i.id == p))
             .is_some_and(|g| emptied_group(cx, g))
+}
+
+fn hidden_column(cx: &Cx<'_>, it: &FormItem) -> bool {
+    let mut cur = Some(it);
+    while let Some(i) = cur {
+        if i.tag == "table" {
+            return false;
+        }
+        if !i.visible {
+            return true;
+        }
+        cur = i.parent.and_then(|p| cx.items.iter().find(|x| x.id == p));
+    }
+    false
 }
 
 fn user_hidden_column(cx: &Cx<'_>, it: &FormItem) -> bool {
@@ -2268,42 +3291,129 @@ fn shown(cx: &Cx<'_>, d: &Item) -> bool {
 
 fn off_layout(cx: &Cx<'_>, it: &FormItem) -> bool {
     !it.created
-        && cx.view.layout.as_ref().is_some_and(|l| {
-            matches!(it.tag.as_str(), "field" | "searchControlRef") && !l.shows(&it.name)
-        })
+        && cx
+            .view
+            .layout
+            .as_ref()
+            .is_some_and(|l| match it.tag.as_str() {
+                "field" | "table" => !l.shows(&it.name),
+                "searchControlRef" => l.has_typed_elems() && !l.has_form_item(&it.name),
+                "button" if matches!(it.kind.as_deref(), Some("UsualButton" | "Hyperlink")) => {
+                    !l.has_form_item(&it.name)
+                }
+                _ => false,
+            })
 }
 
-fn titled_rows(cx: &Cx<'_>, d: &Item) -> u32 {
-    if !shown(cx, d) {
+fn view_mode_table_off_layout(cx: &Cx<'_>, it: &FormItem) -> bool {
+    const FORM_HIER: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
+    const FORM_LIST: &str = "0:a2b927a1-35af-43e3-af73-4af22ac2c0fa";
+    const FORM_TREE: &str = "0:0b83270d-7f95-4cdd-93c3-342d7991fed5";
+    const TBL_HIER: &str = "01833a5a-6553-4c49-b445-095018107bb5";
+    const TBL_LIST: &str = "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc";
+    const TBL_TREE: &str = "05468165-f954-45a5-84f2-6641c51f9f23";
+
+    if !it.created && cx.view.layout.as_ref().is_some_and(|l| !l.shows(&it.name)) {
+        return true;
+    }
+    let Some(cmd) = it.command.as_deref() else {
+        return false;
+    };
+    let (prefix, suffix) = cmd.split_once(':').unwrap_or(("", ""));
+    if matches!(cmd, FORM_HIER | FORM_LIST | FORM_TREE) {
+        let main_table = cx
+            .items
+            .iter()
+            .find(|t| t.tag == "table" && t.default_item)
+            .or_else(|| cx.items.iter().find(|t| t.tag == "table"));
+        return main_table.is_some_and(|t| off_layout(cx, t));
+    }
+    if matches!(suffix, TBL_HIER | TBL_LIST | TBL_TREE)
+        && let Ok(tid) = prefix.parse::<i64>()
+    {
+        return cx
+            .items
+            .iter()
+            .find(|t| t.id == tid && t.tag == "table")
+            .is_some_and(|t| off_layout(cx, t));
+    }
+    false
+}
+
+fn rows(cx: &Cx<'_>, it: &FormItem, depth: u32) -> u32 {
+    let d = if it.created {
+        None
+    } else {
+        cx.desc.and_then(|x| x.find(&it.name))
+    };
+    let seen = match d {
+        Some(d) => shown(cx, d),
+        None => it.visible && !user_hidden_created(it) && shown_page(cx, it),
+    };
+    if !seen || depth > 32 {
         return 0;
     }
-    match &d.kind {
-        ItemKind::Table => 99,
-        ItemKind::UsualGroup => {
-            let rows = d.children.iter().map(|c| titled_rows(cx, c));
-            match d.props.group {
-                None | Some(form_model::GroupKind::Vertical) => rows.sum(),
-                Some(_) => rows.max().unwrap_or(0),
+    if it.tag == "table" {
+        return 99;
+    }
+    if let Some(h) = d.and_then(|d| d.props.height).filter(|h| *h > 0) {
+        return h;
+    }
+    let children = || {
+        cx.items
+            .iter()
+            .filter(|c| c.parent == Some(it.id) && !c.predefined)
+            .map(|c| rows(cx, c, depth + 1))
+    };
+    match it.kind.as_deref() {
+        Some("UsualGroup" | "Page") => {
+            let vertical = match d {
+                Some(d) => matches!(d.props.group, None | Some(form_model::GroupKind::Vertical)),
+                None => matches!(it.grouping.as_deref(), None | Some("Vertical")),
+            };
+            if vertical {
+                children().sum()
+            } else {
+                children().max().unwrap_or(0)
             }
         }
-        ItemKind::InputField
-        | ItemKind::LabelField
-        | ItemKind::RadioButtonField
-        | ItemKind::SpreadSheetDocumentField => {
-            u32::from(d.props.title_location != Some(form_model::TitleLocation::None))
-        }
-        ItemKind::Stub(t) if t == "CalendarField" || t == "TextDocumentField" => {
-            u32::from(d.props.title_location != Some(form_model::TitleLocation::None))
+        Some("Pages") => children().max().unwrap_or(0),
+        Some(
+            "InputField"
+            | "LabelField"
+            | "RadioButtonField"
+            | "SpreadSheetDocumentField"
+            | "SpreadsheetDocumentField"
+            | "CalendarField"
+            | "TextDocumentField",
+        ) => {
+            let off = match d {
+                Some(d) => d.props.title_location == Some(form_model::TitleLocation::None),
+                None => it.title_location.as_deref() == Some("None"),
+            };
+            u32::from(!off)
         }
         _ => 0,
     }
+}
+
+fn child_rows<'a>(cx: &'a Cx<'a>, group: &'a FormItem) -> impl Iterator<Item = u32> + 'a {
+    cx.items
+        .iter()
+        .filter(move |c| c.parent == Some(group.id) && !c.predefined)
+        .map(move |c| rows(cx, c, 0))
 }
 
 fn enabled(cx: &Cx<'_>, it: &FormItem, d: Option<&Item>) -> bool {
     match d {
         Some(d) if matches!(d.kind, ItemKind::UsualGroup) => {
             it.enabled
-                && (group_has_element(cx, d) || d.props.representation.as_deref() == Some("None"))
+                && (group_has_element(cx, d)
+                    || it
+                        .separation
+                        .as_deref()
+                        .or(d.props.representation.as_deref())
+                        == Some("None"))
         }
         Some(d) if matches!(d.kind, ItemKind::CommandBar) => it.enabled && shows_button(cx, it),
         None if managed_usual_group(cx, it) => {
@@ -2358,18 +3468,228 @@ fn group_has_element(cx: &Cx<'_>, d: &Item) -> bool {
     }
     let titled = d.props.show_title != Some(false) && d.props.title.is_some();
     let (behavior, back) = cx.groups.get(&d.name).cloned().unwrap_or_default();
+    let live_fixed_width = cx
+        .items
+        .iter()
+        .find(|i| i.name == d.name)
+        .is_some_and(|it| {
+            it.width.is_some_and(|w| w > 0)
+                && it.hor_stretch != Some(true)
+                && !in_hidden_group(cx, it)
+                && !in_collapsed(cx, it)
+                && !emptied_group(cx, it)
+        });
     if titled || matches!(behavior.as_deref(), Some("Collapsible" | "PopUp")) || back {
         return true;
     }
-    match d.props.group {
-        None | Some(form_model::GroupKind::Vertical) => false,
-        Some(_) => {
-            d.children
-                .iter()
-                .filter(|c| titled_rows(cx, c) >= 2)
-                .count()
-                >= 2
+    let horizontal = !matches!(d.props.group, None | Some(form_model::GroupKind::Vertical));
+    let item = cx.items.iter().find(|i| i.name == d.name);
+    if let Some(v) = item.and_then(|g| laid_element(cx, g, horizontal)) {
+        return v;
+    }
+    if live_fixed_width {
+        return true;
+    }
+    horizontal && item.is_some_and(|g| child_rows(cx, g).filter(|r| *r >= 2).count() >= 2)
+}
+
+fn shown_children<'a>(cx: &'a Cx<'a>, g: &'a FormItem) -> impl Iterator<Item = &'a FormItem> + 'a {
+    cx.items.iter().filter(move |c| {
+        c.parent == Some(g.id)
+            && !c.predefined
+            && c.visible
+            && !user_hidden_created(c)
+            && shown_page(cx, c)
+            && !off_layout(cx, c)
+    })
+}
+
+fn laid_element(cx: &Cx<'_>, g: &FormItem, horizontal: bool) -> Option<bool> {
+    let layout = cx.view.layout.as_ref()?;
+    let own = layout.sizes.get(&g.name)?;
+    let children: Vec<&FormItem> = shown_children(cx, g)
+        .filter(|c| layout.shows(&c.name))
+        .collect();
+    let unsized_field = |c: &&FormItem| {
+        c.tag == "field"
+            && c.kind.as_deref() != Some("CheckBoxField")
+            && !layout.sizes.get(&c.name).is_some_and(|s| s.sized)
+    };
+    if children.is_empty()
+        || children.iter().any(|c| {
+            !layout.sizes.contains_key(&c.name) && c.kind.as_deref() != Some("CheckBoxField")
+        })
+        || laid_fields(cx, layout, g, 0).iter().any(unsized_field)
+    {
+        return None;
+    }
+    if let Some(w) = own.width {
+        let widths: Option<Vec<u32>> = children
+            .iter()
+            .map(|c| laid_width(cx, layout, c, 0))
+            .collect();
+        let content = widths.map(|w| {
+            if horizontal {
+                w.iter().sum::<u32>() + w.len().saturating_sub(1) as u32
+            } else {
+                w.into_iter().max().unwrap_or(0)
+            }
+        })?;
+        if content < w {
+            return Some(true);
         }
+    }
+    if !horizontal {
+        return Some(false);
+    }
+    let tall = |c: &FormItem| laid_rows(cx, layout, c, 0) >= 2 && laid_stretch(cx, layout, c, 0);
+    Some(children.windows(2).any(|p| tall(p[0]) && tall(p[1])))
+}
+
+fn text_width(t: &str) -> u32 {
+    (t.chars().count() as u32 * 3).div_ceil(5)
+}
+
+fn laid_fields<'a>(
+    cx: &'a Cx<'a>,
+    layout: &onec_client::FormLayout,
+    g: &'a FormItem,
+    depth: u32,
+) -> Vec<&'a FormItem> {
+    if depth > 32 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for c in shown_children(cx, g).filter(|c| layout.shows(&c.name)) {
+        if c.tag == "field" {
+            out.push(c);
+        } else if c.tag != "table" {
+            out.extend(laid_fields(cx, layout, c, depth + 1));
+        }
+    }
+    out
+}
+
+fn laid_rows(cx: &Cx<'_>, layout: &onec_client::FormLayout, it: &FormItem, depth: u32) -> u32 {
+    if depth > 32 {
+        return 0;
+    }
+    if let Some(h) = laid_size(layout, it).and_then(|s| s.height) {
+        return h;
+    }
+    if it.tag == "table" {
+        return 99;
+    }
+    match it.kind.as_deref() {
+        Some("UsualGroup" | "Page" | "Pages") => {
+            let rows = shown_children(cx, it)
+                .filter(|c| layout.shows(&c.name))
+                .map(|c| laid_rows(cx, layout, c, depth + 1));
+            let vertical = matches!(it.kind.as_deref(), Some("UsualGroup" | "Page"))
+                && matches!(it.grouping.as_deref(), None | Some("Vertical"));
+            if vertical {
+                rows.sum()
+            } else {
+                rows.max().unwrap_or(0)
+            }
+        }
+        _ if it.tag == "field" => 1,
+        _ => 0,
+    }
+}
+
+fn laid_stretch(cx: &Cx<'_>, layout: &onec_client::FormLayout, it: &FormItem, depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let size = layout.sizes.get(&it.name);
+    match it.kind.as_deref() {
+        Some("UsualGroup" | "Page" | "Pages") => {
+            size.and_then(|s| s.hor_stretch).unwrap_or_else(|| {
+                shown_children(cx, it)
+                    .filter(|c| layout.shows(&c.name))
+                    .any(|c| laid_stretch(cx, layout, c, depth + 1))
+            })
+        }
+        _ if it.tag == "table" => size
+            .and_then(|s| s.stretch.as_deref())
+            .is_none_or(|s| matches!(s, "Hor" | "Any")),
+        _ => laid_size(layout, it)
+            .and_then(|s| s.stretch)
+            .is_some_and(|s| matches!(s.as_str(), "Hor" | "Any")),
+    }
+}
+
+fn laid_size(
+    layout: &onec_client::FormLayout,
+    it: &FormItem,
+) -> Option<onec_client::formcall::ItemSize> {
+    let rich = layout.sizes.get(&format!("{}#richGroup", it.name));
+    let own = layout.sizes.get(&it.name);
+    match (rich, own) {
+        (None, None) => None,
+        (r, o) => {
+            let mut s = r.or(o).cloned().unwrap_or_default();
+            if let (Some(r), Some(o)) = (r, o) {
+                s.height = r.height.or(o.height);
+                s.width = r.width.or(o.width);
+                s.stretch = r.stretch.clone().or_else(|| o.stretch.clone());
+            }
+            Some(s)
+        }
+    }
+}
+
+fn laid_width(
+    cx: &Cx<'_>,
+    layout: &onec_client::FormLayout,
+    it: &FormItem,
+    depth: u32,
+) -> Option<u32> {
+    if depth > 32 {
+        return None;
+    }
+    let size = layout.sizes.get(&it.name);
+    if let Some(w) = size.and_then(|s| s.width) {
+        let title = match it.tag.as_str() {
+            "field" if it.title_location.as_deref() != Some("None") => {
+                layout.titles.get(&it.name).map_or(0, |t| text_width(t) + 1)
+            }
+            _ => 0,
+        };
+        return Some(w + 1 + title + 2 * size.map_or(0, |s| s.buttons));
+    }
+    if it.kind.as_deref() == Some("CheckBoxField") {
+        return Some(3 + layout.titles.get(&it.name).map_or(0, |t| text_width(t)));
+    }
+    match it.kind.as_deref() {
+        Some("UsualGroup" | "Page" | "Pages") => {
+            let pages = it.kind.as_deref() == Some("Pages");
+            let w: Option<Vec<u32>> = cx
+                .items
+                .iter()
+                .filter(|c| {
+                    c.parent == Some(it.id)
+                        && !c.predefined
+                        && (if pages {
+                            true
+                        } else {
+                            shown_children(cx, it).any(|x| x.id == c.id)
+                        })
+                })
+                .filter(|c| layout.shows(&c.name))
+                .map(|c| laid_width(cx, layout, c, depth + 1))
+                .collect();
+            let w = w?;
+            let horizontal = matches!(it.kind.as_deref(), Some("UsualGroup" | "Page"))
+                && !matches!(it.grouping.as_deref(), None | Some("Vertical"));
+            Some(if horizontal {
+                w.iter().sum::<u32>() + w.len().saturating_sub(1) as u32
+            } else {
+                w.into_iter().max().unwrap_or(0)
+            })
+        }
+        _ => None,
     }
 }
 
@@ -2389,40 +3709,9 @@ fn created_group_has_element(cx: &Cx<'_>, it: &FormItem) -> bool {
         return true;
     }
     match it.grouping.as_deref() {
-        None | Some("Vertical") => false,
-        Some(_) => {
-            cx.items
-                .iter()
-                .filter(|c| c.parent == Some(it.id) && !c.predefined)
-                .filter(|c| created_rows(cx, c) >= 2)
-                .count()
-                >= 2
-        }
-    }
-}
-
-fn created_rows(cx: &Cx<'_>, it: &FormItem) -> u32 {
-    if !it.visible || user_hidden_created(it) {
-        return 0;
-    }
-    match (it.tag.as_str(), it.kind.as_deref()) {
-        ("table", _) => 99,
-        (_, Some("UsualGroup")) => {
-            let rows = cx
-                .items
-                .iter()
-                .filter(|c| c.parent == Some(it.id) && !c.predefined)
-                .map(|c| created_rows(cx, c));
-            match it.grouping.as_deref() {
-                None | Some("Vertical") => rows.sum(),
-                Some(_) => rows.max().unwrap_or(0),
-            }
-        }
-        (
-            _,
-            Some("InputField" | "LabelField" | "RadioButtonField" | "SpreadSheetDocumentField"),
-        ) => u32::from(it.title_location.as_deref() != Some("None")),
-        _ => 0,
+        None | Some("Vertical") => laid_element(cx, it, false).unwrap_or(false),
+        Some(_) => laid_element(cx, it, true)
+            .unwrap_or_else(|| child_rows(cx, it).filter(|r| *r >= 2).count() >= 2),
     }
 }
 
@@ -2433,12 +3722,8 @@ fn shown_page(cx: &Cx<'_>, it: &FormItem) -> bool {
     let Some(group) = it.parent.and_then(|p| cx.items.iter().find(|x| x.id == p)) else {
         return true;
     };
-    let tabless = match cx.desc {
-        Some(d) => {
-            d.find(&group.name)
-                .and_then(|g| g.props.pages_representation.as_deref())
-                == Some("None")
-        }
+    let tabless = match cx.desc.and_then(|d| d.find(&group.name)) {
+        Some(g) => g.props.pages_representation.as_deref() == Some("None"),
         None => group.separation.as_deref() == Some("None"),
     };
     if !tabless {
@@ -2491,9 +3776,22 @@ fn table_part(it: &FormItem) -> bool {
 }
 
 fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table: bool) {
+    walk_live(cx, out, parent, depth, in_table, true);
+}
+
+fn walk_live(
+    cx: &Cx<'_>,
+    out: &mut Vec<J>,
+    parent: Option<i64>,
+    depth: u32,
+    in_table: bool,
+    parent_live: bool,
+) {
     let mut children: Vec<&FormItem> = cx.items.iter().filter(|i| i.parent == parent).collect();
     if in_table {
-        children.sort_by_key(|i| !table_part(i));
+        children.sort_by_key(|i| (!table_part(i), i.tag != "extTooltip"));
+    } else {
+        children.sort_by_key(|i| i.tag != "extTooltip");
     }
     for it in children {
         if !listed(it, cx.items, platform_form(cx)) && search_history_title(cx, it).is_none() {
@@ -2507,6 +3805,27 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         if placed_nowhere(cx, it) {
             continue;
         }
+        if it.tag == "extTooltip" {
+            let parent_item = it
+                .parent
+                .and_then(|pid| cx.items.iter().find(|x| x.id == pid));
+            let in_ctrl_map = parent_live
+                && it.visible
+                && !in_hidden_group(cx, it)
+                && !in_collapsed(cx, it)
+                && parent_item.is_some_and(|p| tooltip_repres_shown(p.tooltip_repres.as_deref()));
+            out.push(json!({
+                "d": depth,
+                "t": t,
+                "name": it.name,
+                "title": ext_tooltip_text(it),
+                "kind": kind,
+                "visible": in_ctrl_map,
+                "enabled": in_ctrl_map && it.enabled,
+                "readonly": true,
+            }));
+            continue;
+        }
         if it.tag == "addition" {
             let string = kind == "Отображение строки поиска" && !platform_form(cx);
             out.push(json!({
@@ -2516,7 +3835,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 "enabled": if string { J::Null } else { json!(false) },
                 "readonly": if string { J::Null } else { json!(true) },
             }));
-            walk(cx, out, Some(it.id), depth + 1, in_table);
+            walk_live(cx, out, Some(it.id), depth + 1, in_table, false);
             continue;
         }
         if d_item.is_some_and(|d| {
@@ -2525,16 +3844,28 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             continue;
         }
         let layout = cx.view.layout.as_ref();
-        let off_layout = off_layout(cx, it);
+        let item_off_layout = off_layout(cx, it);
         let under_search = it.tag == "button"
-            && in_search_control(it, cx.items)
-            && !table_of(cx, it).is_some_and(|(ti, t)| dynamic_list(cx, Some(ti), t));
+            && it.title.is_none()
+            && search_control_of(it, cx.items).is_some_and(|sc| {
+                !table_of(cx, it).is_some_and(|(ti, t)| dynamic_list(cx, Some(ti), t))
+                    || layout.is_some_and(|l| l.has_typed_elems() && !l.has_form_item(&sc.name))
+            });
         let no_window = matches!(
             it.tag.as_str(),
-            "searchStringRepresentationRef" | "viewStatusRepresentationRef"
+            "searchStringRepresentationRef" | "viewStatusRepresentationRef" | "searchControlRef"
         );
-        let off_column = off_layout && in_table && it.tag == "field" && user_hidden_column(cx, it);
-        let off = (off_layout && !off_column) || no_window;
+        let in_off_layout_table =
+            in_table && table_of(cx, it).is_some_and(|(table, _)| off_layout(cx, table));
+        let off_column = item_off_layout
+            && in_table
+            && it.tag == "field"
+            && (in_off_layout_table
+                || user_hidden(d_item)
+                || user_hidden_column(cx, it)
+                || it.user_visible == Some(false)
+                || table_of(cx, it).is_some_and(|(ti, t)| dynamic_list(cx, Some(ti), t)));
+        let off = (item_off_layout && !off_column) || no_window;
         let folded = in_collapsed(cx, it) || emptied_group(cx, it) || empty_titled_group(cx, it);
         let plain_platform_group =
             platform_usual_group(cx, it) && it.separation.as_deref() == Some("None");
@@ -2547,9 +3878,14 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         let bar_veiled = platform_form(cx)
             && it.kind.as_deref() == Some("CommandBar")
             && in_hidden_group(cx, it);
-        let page_veiled = it.kind.as_deref() == Some("Page") && in_hidden_group(cx, it);
-        let veiled =
-            (in_hidden && t != "group") || bar_veiled || page_veiled || user_hidden_created(it);
+        let page_veiled =
+            it.kind.as_deref() == Some("Page") && (in_hidden_group(cx, it) || in_collapsed(cx, it));
+        let user_hidden_group =
+            it.kind.as_deref() == Some("UsualGroup") && it.user_visible == Some(false);
+        let veiled = (in_hidden && t != "group")
+            || bar_veiled
+            || page_veiled
+            || (user_hidden_created(it) && !under_bar_or_table(cx, it));
         let bar_group = matches!(it.kind.as_deref(), Some("Popup" | "ButtonGroup"))
             && under_bar_or_table(cx, it);
         let hidden_own_page = it.kind.as_deref() == Some("Page") && !it.visible;
@@ -2563,10 +3899,14 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             ))
             || hidden_own_page
             || veiled
+            || user_hidden_group
             || hidden_page(cx, it);
         let plain_group = it.kind.as_deref() == Some("UsualGroup")
-            && (it.separation.as_deref() == Some("None")
-                || d_item.is_some_and(|d| d.props.representation.as_deref() == Some("None")));
+            && it
+                .separation
+                .as_deref()
+                .or(d_item.and_then(|d| d.props.representation.as_deref()))
+                == Some("None");
         let seen_string = it.tag == "searchStringRepresentationRef" && search_string_seen(cx, it);
         let bar_off = d_item.is_some_and(|d| matches!(d.kind, ItemKind::CommandBar))
             && !enabled(cx, it, d_item);
@@ -2574,9 +3914,27 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             None if bar_off => String::new(),
             _ if it.tag == "searchControlRef" => search_control_title(cx, it),
             _ if let Some(h) = search_history_title(cx, it) => h,
-            _ if seen_string => it.name.clone(),
-            _ if it.tag == "searchStringRepresentationRef" => String::new(),
-            _ if off_layout || under_search || user_hidden(d_item) => String::new(),
+            Some(t) if it.tag == "searchStringRepresentationRef" && !t.is_empty() => t.clone(),
+            _ if it.tag == "searchStringRepresentationRef" => {
+                if search_string_in_layout(cx, it) {
+                    it.name.clone()
+                } else {
+                    String::new()
+                }
+            }
+            Some(t) if it.tag == "viewStatusRepresentationRef" && !t.is_empty() => t.clone(),
+            _ if it.tag == "viewStatusRepresentationRef"
+                && layout.is_some_and(|l| l.has_typed_elems() && !l.has_form_item(&it.name)) =>
+            {
+                String::new()
+            }
+            _ if under_search => String::new(),
+            Some(t) if it.title_formatted => formatted_text(t),
+            Some(t) => t.clone(),
+            None if view_status_dropped(cx, it) => String::new(),
+            _ if (item_off_layout && !off_column && it.tag != "table") || user_hidden(d_item) => {
+                String::new()
+            }
             _ if in_table
                 && it.tag == "field"
                 && d_item.is_some_and(|d| d.props.title.is_none())
@@ -2584,9 +3942,26 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
             {
                 String::new()
             }
-            Some(t) if it.title_formatted => formatted_text(t),
-            Some(t) => t.clone(),
-            None if platform_common_command(cx, it, d_item) => String::new(),
+            None if item_off_layout => String::new(),
+            None if (!it.created || it.created_at_opening)
+                && (it.tag == "button"
+                    || matches!(it.kind.as_deref(), Some("UsualGroup" | "ButtonGroup")))
+                && layout.is_some_and(|l| !l.shows(&it.name)) =>
+            {
+                String::new()
+            }
+            None if in_off_layout_table
+                && (it.tag == "button"
+                    || (it.tag == "group"
+                        && !matches!(it.kind.as_deref(), Some("ContextMenu"))))
+                && layout.is_some_and(|l| !l.shows(&it.name)) =>
+            {
+                String::new()
+            }
+            None if platform_common_command(cx, it, d_item) => layout
+                .and_then(|l| l.titles.get(&it.name))
+                .cloned()
+                .unwrap_or_default(),
             None if let Some(t) = formatted_document_title(it) => t,
             None if let Some(t) = list_command_title(cx, it) => t,
             None if it.tag == "group"
@@ -2602,12 +3977,19 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 (_, Some(_)) if d_item.is_some_and(|i| titled_by_name(i, in_table)) => {
                     it.name.clone()
                 }
-                (_, Some(d)) => default_title(cx.presenter.cfg, d, cx.owner, d_item, &it.name),
+                (_, Some(d)) => default_title_opt(cx.presenter.cfg, d, cx.owner, d_item)
+                    .or_else(|| layout.and_then(|l| l.inv_titles.get(&it.name)).cloned())
+                    .unwrap_or_else(|| it.name.clone()),
                 (_, None) => layout
                     .and_then(|l| l.inv_titles.get(&it.name))
                     .cloned()
                     .unwrap_or_else(|| it.name.clone()),
             },
+        };
+        let title = if cx.client {
+            title
+        } else {
+            normalize_tm_title(title)
         };
         let mut o = Map::new();
         o.insert("d".into(), json!(depth));
@@ -2615,10 +3997,20 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         o.insert("name".into(), json!(it.name));
         o.insert("title".into(), json!(title));
         o.insert("kind".into(), json!(kind));
-        o.insert(
-            "visible".into(),
-            json!(!off && !folded && !veiled && !bar_off && it.visible && shown_page(cx, it)),
-        );
+        let show_title_off = it.kind.as_deref() == Some("UsualGroup")
+            && (it.show_title == Some(false)
+                || d_item.is_some_and(|d| d.props.show_title == Some(false)));
+        let vis = if show_title_off && !off && !user_hidden_group {
+            it.visible
+        } else {
+            !off && !folded
+                && !veiled
+                && !user_hidden_group
+                && !bar_off
+                && it.visible
+                && shown_page(cx, it)
+        };
+        o.insert("visible".into(), json!(vis));
         let available = !off
             && ((!hidden && !in_hidden) || (plain_group && !veiled))
             && enabled(cx, it, d_item);
@@ -2632,15 +4024,23 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         );
         match t {
             "button" => {
-                o.insert(
-                    "check".into(),
-                    json!(
-                        it.check
-                            || (!cx.client
-                                && !spreadsheet_window(cx.view)
-                                && formatted_document_checked(it))
-                    ),
-                );
+                let checked = if let Some((target, _)) = it
+                    .command
+                    .as_deref()
+                    .and_then(onec_client::view_mode_command)
+                {
+                    !view_mode_table_off_layout(cx, it)
+                        && it.check
+                        && vis
+                        && !under_search
+                        && view_mode_target_active(cx, target)
+                } else {
+                    it.check
+                        || (!cx.client
+                            && !spreadsheet_window(cx.view)
+                            && formatted_document_checked(it))
+                };
+                o.insert("check".into(), json!(checked));
                 if !cx.client && it.name.contains('.') {
                     for k in ["visible", "enabled", "check"] {
                         o.insert(k.into(), J::Null);
@@ -2655,40 +4055,42 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                     && !created_group_has_element(cx, it));
                 let columns_read_only = it.kind.as_deref() == Some("ColumnGroup")
                     && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
-                o.insert(
-                    "readonly".into(),
-                    json!(
-                        it.read_only
-                            || no_element
-                            || platform_usual_group(cx, it)
-                            || hidden
-                            || in_hidden
-                            || columns_read_only
-                            || !available
-                    ),
-                );
+                let group_read_only = if it.kind.as_deref() == Some("ColumnGroup") && in_table {
+                    columns_read_only || hidden || in_hidden || !available
+                } else {
+                    it.read_only
+                        || no_element
+                        || platform_usual_group(cx, it)
+                        || off
+                        || hidden
+                        || in_hidden
+                        || columns_read_only
+                        || bar_off
+                };
+                o.insert("readonly".into(), json!(group_read_only));
                 let page = (it.kind.as_deref() == Some("Pages"))
                     .then(|| current_page(cx, it))
                     .flatten();
                 o.insert("page".into(), json!(page));
             }
             "table" => {
-                o.insert("readonly".into(), json!(it.read_only || hidden));
+                o.insert("readonly".into(), json!(it.read_only || hidden || off));
                 o.insert("row".into(), J::Null);
             }
             "field" => {
                 let column_read_only = in_table
-                    && user_hidden_column(cx, it)
+                    && (off_column || user_hidden_column(cx, it) || hidden_column(cx, it))
                     && table_of(cx, it).is_some_and(|(table, _)| table.read_only);
                 let in_hidden_table =
                     in_table && table_of(cx, it).is_some_and(|(table, _)| !table.visible);
                 let in_group_hidden_table = in_table
                     && !in_hidden_table
                     && table_of(cx, it).is_some_and(|(table, _)| in_hidden_group(cx, table));
-                let field_read_only = if in_group_hidden_table {
+                let field_read_only = if in_group_hidden_table || in_off_layout_table || off_column
+                {
                     table_of(cx, it).is_some_and(|(table, _)| table.read_only)
                 } else {
-                    (off_layout && !off_column)
+                    (item_off_layout && !off_column)
                         || hidden
                         || it.read_only
                         || column_read_only
@@ -2698,7 +4100,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                 let formatted = !cx.client && it.kind.as_deref() == Some("FormattedDocumentField");
                 o.insert(
                     "text".into(),
-                    if in_hidden_table || in_group_hidden_table {
+                    if in_hidden_table || in_group_hidden_table || in_off_layout_table {
                         json!("")
                     } else if let Some(t) = in_table.then(|| editor_text(cx, it)).flatten() {
                         json!(t)
@@ -2708,6 +4110,8 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                         json!(t)
                     } else if formatted {
                         formatted_field_text(cx.view, d_item, it, in_table, cx.desc.is_none())
+                    } else if let Some(t) = current_data_field_text(cx, it, d_item, in_table) {
+                        json!(t)
                     } else {
                         field_text(
                             &cx.presenter,
@@ -2716,6 +4120,7 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
                             it,
                             in_table,
                             cx.desc.is_none(),
+                            cx.today,
                         )
                     },
                 );
@@ -2732,7 +4137,17 @@ fn walk(cx: &Cx<'_>, out: &mut Vec<J>, parent: Option<i64>, depth: u32, in_table
         }
         let at = out.len();
         out.push(J::Object(o));
-        walk(cx, out, Some(it.id), depth + 1, in_table || t == "table");
+        if matches!(t, "group" | "table" | "decoration" | "addition") {
+            let child_live = parent_live && vis && !in_hidden_group(cx, it);
+            walk_live(
+                cx,
+                out,
+                Some(it.id),
+                depth + 1,
+                in_table || t == "table",
+                child_live,
+            );
+        }
         if t == "table" {
             let row = row_of(cx, it, out.get(at + 1..).unwrap_or_default());
             if let Some(J::Object(o)) = out.get_mut(at) {
@@ -2779,18 +4194,31 @@ pub(super) fn form(
     view: &FormView,
     refs: Option<&onec_client::Presentations>,
     client: bool,
+    today: (i64, u32, u32),
 ) -> J {
     let cfg = &app.model().config;
     let name = russian_name(view);
-    let generated = crate::proto::descr::generated_form_text(cfg, &name);
-    let spec = FormSpec::of(app, &name).ok().or_else(|| {
+    let module_form = view.module.as_ref().and_then(|m| {
+        m.name
+            .strip_suffix(".Форма")
+            .or_else(|| m.name.strip_suffix(".Form"))
+    });
+    let direct_spec = FormSpec::of(app, &name)
+        .ok()
+        .or_else(|| module_form.and_then(|m| FormSpec::of(app, m).ok()));
+    let direct_text = form_text(cfg, &name).or_else(|| module_form.and_then(|m| form_text(cfg, m)));
+    let generated = direct_spec
+        .is_none()
+        .then(|| crate::proto::descr::generated_form_text(cfg, &name))
+        .flatten();
+    let spec = direct_spec.or_else(|| {
         generated
             .as_deref()
             .and_then(|t| FormSpec::from_text(app, &name, t).ok())
     });
     let desc = spec.as_ref().map(|s| &s.desc);
     let owner = form_owner(cfg, &name);
-    let text = form_text(cfg, &name).or(generated);
+    let text = direct_text.or(generated);
     let cx = Cx {
         presenter: Presenter { cfg, refs },
         desc,
@@ -2801,6 +4229,7 @@ pub(super) fn form(
         groups: text.as_deref().map(group_props).unwrap_or_default(),
         collapsed: text.as_deref().map(collapsed_groups).unwrap_or_default(),
         hidden: text.as_deref().map(hidden_cells).unwrap_or_default(),
+        today,
     };
     let mut out = Vec::new();
     walk(&cx, &mut out, None, 0, false);
@@ -2931,13 +4360,15 @@ fn module_line(app: &Application, module: &str, line: u32) -> J {
     }
 }
 
-pub(super) fn error_window_items() -> J {
+pub(super) const DEFAULT_ERROR_TEXT: &str = "К сожалению, возникла непредвиденная ошибка  Попробуйте повторить операцию. Если ошибка повторится, попробуйте перезапустить приложение или обратитесь к администратору приложения или техническому специалисту.";
+
+pub(super) fn error_window_items_with(title: &str, can_create_report: bool) -> J {
     json!([
         {"d": 3, "enabled": true, "kind": "Надпись", "name": "ErrorInfo", "readonly": true, "t": "decoration",
-         "title": "К сожалению, возникла непредвиденная ошибка  Попробуйте повторить операцию. Если ошибка повторится, попробуйте перезапустить приложение или обратитесь к администратору приложения или техническому специалисту.",
+         "title": title,
          "visible": true},
         {"check": false, "d": 3, "enabled": true, "kind": "Обычная кнопка", "name": "OK", "t": "button", "title": "OK", "visible": true},
-        {"check": false, "d": 3, "enabled": true, "kind": "Гиперссылка", "name": "OpenReport", "t": "button", "title": "Сформировать отчет об ошибке", "visible": true},
+        {"check": false, "d": 3, "enabled": can_create_report, "kind": "Гиперссылка", "name": "OpenReport", "t": "button", "title": "Сформировать отчет об ошибке", "visible": can_create_report},
     ])
 }
 

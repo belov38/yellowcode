@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 pub const NATIVE_VERSION: u16 = 1;
 
+const FIRST_LOGGED_SESSION: u32 = 4;
+
 #[derive(Clone, Debug)]
 pub struct NativeContext {
     pub version: u16,
@@ -284,7 +286,7 @@ impl RuntimeProcess {
             form_host::register(&mut registry);
             extend(&mut registry);
             let runtime = Runtime::new(catalog, registry, app.host());
-            let numbers = Arc::new(AtomicU32::new(5));
+            let numbers = Arc::new(AtomicU32::new(FIRST_LOGGED_SESSION));
             let jobs: Arc<dyn appobj::JobHost> = Arc::new(appobj::ThreadJobHost::new(
                 runtime.clone(),
                 &app,
@@ -452,7 +454,7 @@ impl RuntimeProcess {
 
     pub fn log_start(&self) -> Result<(), ProcessError> {
         if let Some(sep) = self.separation.get() {
-            let number = self.next_number()?;
+            let number = FIRST_LOGGED_SESSION - 1;
             sep.sink.startup_session(number);
             for mut e in self.zone_records(&sep.separators, AppKind::BackgroundJob, number) {
                 e.app = "ImplAppID".to_owned();

@@ -119,6 +119,12 @@ struct Command {
     url_answer: Option<String>,
 }
 
+impl Command {
+    fn hidden_by(&self, hidden: &HashSet<String>) -> bool {
+        hidden.contains(&self.object) || hidden.contains(&self.reference.1)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Node {
     id: String,
@@ -198,8 +204,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             return Ok(None);
         }
         let root = self.root.as_ref().map_err(|r| r.0.clone())?;
-        let shown =
-            |c: &&Command, g: Group| c.group == g && c.visible && !hidden.contains(&c.object);
+        let shown = |c: &&Command, g: Group| c.group == g && c.visible && !c.hidden_by(hidden);
         let mut nav = Vec::new();
         for (group, important) in [(Group::Important, true), (Group::Navigator, false)] {
             nav.extend(
@@ -293,7 +298,7 @@ impl Section {
         {
             return Err(e.clone());
         }
-        let shown = |c: &&Command| !hidden.contains(&c.object) && c.searched == Ok(true);
+        let shown = |c: &&Command| !c.hidden_by(hidden) && c.searched == Ok(true);
         let navigation = |n: &Node, out: &mut Vec<SearchEntry>| {
             for g in [Group::Important, Group::Navigator] {
                 out.extend(
@@ -546,7 +551,7 @@ fn group_xml(node: &Node, hidden: &HashSet<String>, group: Group) -> Result<Stri
     for c in node
         .commands
         .iter()
-        .filter(|c| c.group == group && c.visible && !hidden.contains(&c.object))
+        .filter(|c| c.group == group && c.visible && !c.hidden_by(hidden))
     {
         if let Some(u) = &c.unseen {
             return Err(u.clone());
@@ -709,6 +714,15 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
                 )
                 .replace(NO_TOOLTIP, ""),
             ),
+            ("100", tooltip) if o.kind == MdKind::CommonForm => Some(command_answer(
+                &format!("100:{}", p.id),
+                &p.name_int,
+                &p.name_rus,
+                p.md,
+                &format!("e1cib/command/{}", p.name_rus),
+                (&p.text, tooltip.unwrap_or(&p.text)),
+                "",
+            )),
             _ => None,
         },
         group: p.group,
@@ -770,7 +784,10 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 o,
                 Part {
                     group: Group::Navigator,
-                    visible: o.kind != MdKind::AccumulationRegister,
+                    visible: !(o.kind == MdKind::AccumulationRegister
+                        || o.kind == MdKind::InformationRegister
+                            && super::model::text(o.prop("WriteMode"))
+                                == Some("RecorderSubordinate")),
                     index: "0",
                     id: id.clone(),
                     name_int: format!("{en}.{}.OpenList", o.name),
@@ -925,12 +942,6 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
         let group_name = group;
         let group = group
             .and_then(Group::of)
-            .filter(|g| {
-                matches!(
-                    g,
-                    Group::Navigator | Group::Reports | Group::Tools | Group::Create
-                )
-            })
             .ok_or_else(|| Refusal(format!("the group {} of {full}", group.unwrap_or("(none)"))))?;
         if is_set(o.prop("CommandParameterType"), lang) {
             return Err(Refusal(format!("CommandParameterType of {full}")));
@@ -961,6 +972,9 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
         .filter(|ch| ch.tag == md_model::ChildTag::Command)
     {
         if is_set(cmd.prop("CommandParameterType"), lang) {
+            continue;
+        }
+        if text(cmd.prop("Group")).is_some_and(|g| g.starts_with("Form")) {
             continue;
         }
         let name = format!("{full}.Command.{}", cmd.name);
@@ -1263,18 +1277,22 @@ fn node(
         }
         commands = own;
         lifted.append(&mut children_lifted);
+        order(&settings, &mut commands);
     } else {
+        let mut from_nested = Vec::new();
         for c in children_lifted {
             if !commands
                 .iter()
                 .any(|x| x.reference == c.reference && x.visible)
             {
                 commands.retain(|x| x.reference != c.reference);
-                commands.push(c);
+                from_nested.push(c);
             }
         }
+        order(&settings, &mut commands);
+        order(&settings, &mut from_nested);
+        commands.append(&mut from_nested);
     }
-    order(&settings, &mut commands);
     if !commands.iter().any(|c| c.visible) && children.is_empty() {
         return Ok(None);
     }
@@ -1477,11 +1495,13 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
             }
         };
         let mut objects = Vec::new();
+        let mut commands = Vec::new();
         for name in &names {
-            let mut parts = name.split('.');
-            let (Some(kind), Some(object), None) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
+            let parts: Vec<&str> = name.split('.').collect();
+            let (kind, object, command) = match parts.as_slice() {
+                [kind, object] => (*kind, *object, None),
+                [kind, object, "Command", command] => (*kind, *object, Some(*command)),
+                _ => continue,
             };
             let found = MdKind::from_name(kind)
                 .and_then(|k| c.objects.iter().find(|o| o.kind == k && o.name == object))
@@ -1491,15 +1511,38 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
                         option.name
                     ))
                 })?;
-            objects.push(found.id.to_string());
+            match command {
+                None => objects.push(found.id.to_string()),
+                Some(command) => {
+                    if let Some(cmd) = found
+                        .children
+                        .iter()
+                        .find(|ch| ch.tag == md_model::ChildTag::Command && ch.name == command)
+                    {
+                        commands.push(cmd.id.to_string());
+                    }
+                }
+            }
         }
         if objects.is_empty() {
+            if !commands.is_empty() && kept_in_boolean_constant(c, option) {
+                out.push((option.name.clone(), commands));
+            }
             continue;
         }
+        objects.extend(commands);
+        let form_group = |g: &str| {
+            g.starts_with("Form")
+                || g.strip_prefix("CommandGroup.").is_some_and(|name| {
+                    c.find(MdKind::CommandGroup, name).is_some_and(|grp| {
+                        text(grp.prop("Category")).is_some_and(|k| k.starts_with("Form"))
+                    })
+                })
+        };
         let form_commands = names.iter().filter(|n| n.split('.').count() == 2).all(|n| {
             n.strip_prefix("CommonCommand.").is_some_and(|cmd| {
                 c.find(MdKind::CommonCommand, cmd)
-                    .is_some_and(|o| text(o.prop("Group")).is_some_and(|g| g.starts_with("Form")))
+                    .is_some_and(|o| text(o.prop("Group")).is_some_and(form_group))
             })
         });
         if form_commands {
@@ -1510,19 +1553,7 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
         {
             continue;
         }
-        let kept = match option.prop("Location") {
-            Some(Value::Ref(r)) => r.name.strip_prefix("Constant.").and_then(|n| {
-                c.objects
-                    .iter()
-                    .find(|o| o.kind == MdKind::Constant && o.name == n)
-            }),
-            _ => None,
-        };
-        let boolean = kept.is_some_and(|k| {
-            matches!(k.prop("Type"), Some(Value::Type(t))
-                if t.types.len() == 1 && t.types.iter().all(|x| x.name.is_qname("xs:boolean")))
-        });
-        if !boolean {
+        if !kept_in_boolean_constant(c, option) {
             return Err(Refusal(format!(
                 "the functional option {} of objects not kept in a Boolean constant",
                 option.name
@@ -1531,6 +1562,21 @@ pub(crate) fn hiding_options(c: &Configuration) -> Result<Vec<(String, Vec<Strin
         out.push((option.name.clone(), objects));
     }
     Ok(out)
+}
+
+fn kept_in_boolean_constant(c: &Configuration, option: &MdObject) -> bool {
+    let kept = match option.prop("Location") {
+        Some(Value::Ref(r)) => r.name.strip_prefix("Constant.").and_then(|n| {
+            c.objects
+                .iter()
+                .find(|o| o.kind == MdKind::Constant && o.name == n)
+        }),
+        _ => None,
+    };
+    kept.is_some_and(|k| {
+        matches!(k.prop("Type"), Some(Value::Type(t))
+            if t.types.len() == 1 && t.types.iter().all(|x| x.name.is_qname("xs:boolean")))
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1802,7 +1848,7 @@ pub(crate) fn settings(ci: &md_model::parts::CommandInterface) -> Option<Setting
         for _ in 0..n {
             let item = items.get(i..i.checked_add(width)?)?;
             i += width;
-            let dangling = |r: &Tree| matches!(r, Tree::List(x) if matches!(x.as_slice(), [only] if only.text() == Some("0")));
+            let dangling = |r: &Tree| matches!(r, Tree::List(x) if matches!(x.as_slice(), [only] if only.text().is_some()));
             if matches!((section, item), (0 | 1, [r, ..]) | (2, [_, r]) if dangling(r)) {
                 continue;
             }

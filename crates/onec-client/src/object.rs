@@ -413,6 +413,14 @@ pub(crate) fn main_of<'a, 'i>(
         )));
     };
     let values: Vec<Node> = uo_children(props).collect();
+    if let Some(sparse) = crate::formdescr::sparse_nodes(props, &values, properties.len())
+        .map_err(|e| ObjectError::Shape(format!("props: {e}")))?
+    {
+        return sparse
+            .get(*at)
+            .and_then(|v| *v)
+            .ok_or_else(|| ObjectError::Shape("no value of the main attribute".into()));
+    }
     if values.len() != properties.len() {
         return Err(ObjectError::Shape(format!(
             "props has a value for each attribute of the form: values {}, attributes {}",
@@ -469,25 +477,48 @@ fn read_object(
         )));
     }
     let values: Vec<Node> = uo_children(main).collect();
-    if values.len() != data.layout.len() || values.iter().any(|v| v.tag_name().name() != "v") {
+    if values.iter().any(|v| v.tag_name().name() != "v") {
         return Err(ObjectError::Shape(format!(
             "{} values for {} fields of the description",
             values.len(),
             data.layout.len()
         )));
     }
+    let slot_nodes: Vec<Option<Node>> =
+        match crate::formdescr::sparse_nodes(main, &values, data.layout.len())
+            .map_err(|e| ObjectError::Shape(format!("main object: {e}")))?
+        {
+            Some(sparse) => sparse,
+            None => {
+                if values.len() != data.layout.len() {
+                    return Err(ObjectError::Shape(format!(
+                        "{} values for {} fields of the description",
+                        values.len(),
+                        data.layout.len()
+                    )));
+                }
+                values.into_iter().map(Some).collect()
+            }
+        };
     let mut fields = Vec::with_capacity(data.fields.len());
     let mut tables = Vec::with_capacity(data.tables.len());
-    for (v, slot) in values.iter().zip(&data.layout) {
-        match *slot {
-            Slot::Field(i) => {
+    for (opt_v, slot) in slot_nodes.iter().zip(&data.layout) {
+        match (*slot, opt_v) {
+            (Slot::Field(i), Some(v)) => {
                 let f = &data.fields[i];
                 fields.push(ObjectField {
                     field: f.clone(),
                     value: object_cell(*v, f, implied_type(&f.ty, types).as_ref())?,
                 });
             }
-            Slot::Table(i) => {
+            (Slot::Field(i), None) => {
+                let f = &data.fields[i];
+                fields.push(ObjectField {
+                    field: f.clone(),
+                    value: Cell::Raw(String::new()),
+                });
+            }
+            (Slot::Table(i), Some(v)) => {
                 let t = &data.tables[i];
                 tables.push(ObjectTable {
                     field: t.field.clone(),
@@ -495,7 +526,15 @@ fn read_object(
                     rows: table_rows(*v, t, types)?,
                 });
             }
-            Slot::Records(r) => {
+            (Slot::Table(i), None) => {
+                let t = &data.tables[i];
+                tables.push(ObjectTable {
+                    field: t.field.clone(),
+                    columns: t.columns.clone(),
+                    rows: Vec::new(),
+                });
+            }
+            (Slot::Records(r), Some(v)) => {
                 let rec = &data.records[r];
                 let sets: Vec<Node> = uo_children(*v)
                     .filter(|x| x.tag_name().name() == "v")
@@ -521,7 +560,18 @@ fn read_object(
                     });
                 }
             }
-            Slot::Other => {}
+            (Slot::Records(r), None) => {
+                let rec = &data.records[r];
+                for ti in &rec.sets {
+                    let t = &data.tables[*ti];
+                    tables.push(ObjectTable {
+                        field: t.field.clone(),
+                        columns: t.columns.clone(),
+                        rows: Vec::new(),
+                    });
+                }
+            }
+            (Slot::Other, _) => {}
         }
     }
     let shown = fields

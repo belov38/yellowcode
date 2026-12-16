@@ -989,6 +989,7 @@ name=\"ЗаписатьКомментарий\" params=\"3\"/></srvWOCMtd></meth
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(if has_rows { FLAG_ROWS_ENABLED } else { 0 }),
+        added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
         events: Vec::new(),

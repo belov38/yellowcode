@@ -947,18 +947,17 @@ fn check_filling_inner(ex: &mut Execution, inst: &Rc<ObjectInstance>) -> CallRes
         .temp_value()
         .and_then(|v| bsl_stdlib::array_items(&v))
         .unwrap_or_default();
-    let mut ok = !refused;
+    let mut set: Vec<String> = Vec::new();
     for path in &wanted {
-        let Value::String(path) = path else {
-            return Err(HostError::not_implemented(
-                &inst.type_name(),
-                "ПроверитьЗаполнение: элемент ПроверяемыеРеквизиты не строка",
-            )
-            .into());
-        };
-        ok &= check_path(ex, inst, &path.to_string_lossy())?;
+        if let Value::String(path) = path {
+            let name = fold_name(&path.to_string_lossy());
+            if !set.contains(&name) {
+                set.push(name);
+            }
+        }
     }
-    Ok(ok)
+    let ok = check_set(ex, inst, &set)?;
+    Ok(!refused && ok)
 }
 
 fn section_checked(md: Option<&md_model::MdObject>, section: crate::model::Uuid16) -> bool {
@@ -967,15 +966,10 @@ fn section_checked(md: Option<&md_model::MdObject>, section: crate::model::Uuid1
         .is_some_and(|p| matches!(&p.value, md_model::Value::Text(t) if t == "ShowError"))
 }
 
-fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResult<bool> {
+fn check_set(ex: &mut Execution, inst: &ObjectInstance, set: &[String]) -> CallResult<bool> {
     let app = &inst.app;
     let def = app.model().obj(inst.obj);
-    let unknown = || {
-        HostError::not_implemented(
-            &inst.type_name(),
-            &format!("ПроверитьЗаполнение: реквизит {path}"),
-        )
-    };
+    let has = |name: &str| set.contains(&fold_name(name));
     let about = match def
         .fields
         .iter()
@@ -987,78 +981,89 @@ fn check_path(ex: &mut Execution, inst: &ObjectInstance, path: &str) -> CallResu
     let message = |ex: &mut Execution, text: String, field: String| {
         crate::user_message::send_about(ex, text, field, String::new(), None, about.clone());
     };
-    let Some((section, column)) = path.split_once('.') else {
-        if crate::read::field_index(def, path).is_none()
-            && let Some(t) = crate::read::tabular_index(def, path)
-        {
-            let empty = inst
-                .state
-                .borrow()
-                .tabular
-                .get(t)
-                .is_none_or(|tab| tab.is_empty());
-            if !empty {
-                return Ok(true);
-            }
-            let tab = def.tabular.get(t).ok_or_else(unknown)?;
-            let name = shown(app, &tab.synonym, &tab.name);
-            let text = errors::render(keys::TABLE_NOT_FILLED, &[name.as_str()], ex.lang());
-            message(ex, text, tab.name.clone());
-            return Ok(false);
-        }
-        let i = crate::read::field_index(def, path).ok_or_else(unknown)?;
-        let field = def.fields.get(i).ok_or_else(unknown)?;
+    let mut ok = true;
+    let named: Vec<usize> = def
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| has(&f.name) && !inst.hidden(*i))
+        .map(|(i, _)| i)
+        .collect();
+    let off = crate::functional_option::unchecked_fields(app, ex, inst.obj, &named)?;
+    for &i in named.iter().filter(|i| !off.contains(i)) {
+        let field = def.fields.get(i).ok_or_else(|| {
+            HostError::not_implemented(&inst.type_name(), "ПроверитьЗаполнение: реквизит")
+        })?;
         let value = inst.attr(ex, i)?;
         if filled(ex, &value) {
-            return Ok(true);
+            continue;
         }
         if def.kind == crate::model::ObjKind::Task
             && field.std != Some(crate::model::StdAttr::Description)
         {
             return Err(HostError::not_implemented(
                 &inst.type_name(),
-                &format!("ПроверитьЗаполнение: незаполненный реквизит задачи {path}"),
+                &format!(
+                    "ПроверитьЗаполнение: незаполненный реквизит задачи {}",
+                    field.name
+                ),
             )
             .into());
         }
+        ok = false;
         let name = shown(app, &field.synonym, &field.name);
         let text = errors::render(keys::VALUE_NOT_FILLED, &[name.as_str()], ex.lang());
         message(ex, text, field.name.clone());
-        return Ok(false);
-    };
-    let t = crate::read::tabular_index(def, section).ok_or_else(unknown)?;
-    let tab = def.tabular.get(t).ok_or_else(unknown)?;
-    let c = tab
-        .fields
-        .iter()
-        .position(|f| fold_name(&f.name) == fold_name(column))
-        .ok_or_else(unknown)?;
-    let column = tab.fields.get(c).ok_or_else(unknown)?;
-    let lines = inst
-        .state
-        .borrow()
-        .tabular
-        .get(t)
-        .map(|tab| tab.lines())
-        .unwrap_or_default();
-    let (column_name, list_name) = (
-        shown(app, &column.synonym, &column.name),
-        shown(app, &tab.synonym, &tab.name),
-    );
-    let mut ok = true;
-    for (n, line) in lines.iter().enumerate() {
-        ex.charge(1)?;
-        if line.get(c).is_some_and(|v| filled(ex, v)) {
+    }
+    if let Some(c) = def.common.iter().find(|c| has(&c.name)) {
+        return Err(HostError::not_implemented(
+            &inst.type_name(),
+            &format!("ПроверитьЗаполнение: общий реквизит {}", c.name),
+        )
+        .into());
+    }
+    for (t, tab) in def.tabular.iter().enumerate() {
+        let lines = inst
+            .state
+            .borrow()
+            .tabular
+            .get(t)
+            .map(|tab| tab.lines())
+            .unwrap_or_default();
+        let list_name = shown(app, &tab.synonym, &tab.name);
+        if lines.is_empty() && has(&tab.name) {
+            ok = false;
+            let text = errors::render(keys::TABLE_NOT_FILLED, &[list_name.as_str()], ex.lang());
+            message(ex, text, tab.name.clone());
             continue;
         }
-        ok = false;
-        let row = (n + 1).to_string();
-        let text = errors::render(
-            keys::TABLE_VALUE_NOT_FILLED,
-            &[column_name.as_str(), row.as_str(), list_name.as_str()],
-            ex.lang(),
-        );
-        message(ex, text, format!("{}[{n}].{}", tab.name, column.name));
+        let columns: Vec<(usize, String)> = tab
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| has(&format!("{}.{}", tab.name, f.name)))
+            .map(|(c, f)| (c, shown(app, &f.synonym, &f.name)))
+            .collect();
+        if columns.is_empty() {
+            continue;
+        }
+        for (n, line) in lines.iter().enumerate() {
+            for (c, column_name) in &columns {
+                ex.charge(1)?;
+                if line.get(*c).is_some_and(|v| filled(ex, v)) {
+                    continue;
+                }
+                ok = false;
+                let row = (n + 1).to_string();
+                let text = errors::render(
+                    keys::TABLE_VALUE_NOT_FILLED,
+                    &[column_name.as_str(), row.as_str(), list_name.as_str()],
+                    ex.lang(),
+                );
+                let column = tab.fields.get(*c).map_or("", |f| f.name.as_str());
+                message(ex, text, format!("{}[{n}].{column}", tab.name));
+            }
+        }
     }
     Ok(ok)
 }

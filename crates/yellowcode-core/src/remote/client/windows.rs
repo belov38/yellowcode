@@ -54,7 +54,15 @@ const MEMBERS: &[(&str, &str)] = &[
     ),
     ("Окно", "Window"),
     ("КлючТекущегоВарианта", "CurrentVariantKey"),
+    ("ВариантМодифицирован", "VariantModified"),
+    (
+        "ПользовательскиеНастройкиМодифицированы",
+        "UserSettingsModified",
+    ),
 ];
+
+const ADD_PROP_VARIANT_MODIFIED: u32 = 14;
+const ADD_PROP_USER_SETTINGS_MODIFIED: u32 = 16;
 
 const FIRST_PROPERTY: usize = 13;
 
@@ -69,6 +77,20 @@ pub(super) fn member(name: &str) -> Option<MemberId> {
         .map(|i| MemberId(MEMBER_BASE + i))
 }
 
+pub(super) fn member_for_form(run: &onec_client::FormRun, name: &str) -> Option<MemberId> {
+    let m = member(name)?;
+    let class = run.opened_form().class.as_deref();
+    match name_of(m) {
+        "ВариантМодифицирован" if class != Some("report") => None,
+        "ПользовательскиеНастройкиМодифицированы"
+            if !matches!(class, Some("report" | "settingsComposer")) =>
+        {
+            None
+        }
+        _ => Some(m),
+    }
+}
+
 pub(super) fn is_member(name: &str) -> bool {
     member(name).is_some()
 }
@@ -79,11 +101,14 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
     if i >= FIRST_PROPERTY {
         let writable = matches!(
             *ru,
-            "ОписаниеОповещенияОЗакрытии"
+            "КлючУникальности"
+                | "ОписаниеОповещенияОЗакрытии"
                 | "ЗакрыватьПриВыборе"
                 | "Заголовок"
                 | "Модифицированность"
                 | "СохраняемыеВНастройкахДанныеМодифицированы"
+                | "ВариантМодифицирован"
+                | "ПользовательскиеНастройкиМодифицированы"
         );
         return Some(MemberKind::Property {
             readable: true,
@@ -288,6 +313,23 @@ fn same_key(ex: &mut Execution, name: &str, key: &VmValue) -> Option<usize> {
     }
     let d = host_data(ex)?;
     let b = d.bridge.borrow();
+    if !b.main_closed {
+        let main_name = b
+            .run
+            .view()
+            .names
+            .iter()
+            .any(|n| fold_name(n) == fold_name(name));
+        let main_id = b.run.instance_id();
+        if main_name
+            && !main_id.is_empty()
+            && d.form_unique_keys
+                .get(main_id)
+                .is_some_and(|k| same_value(k, key))
+        {
+            return Some(0);
+        }
+    }
     d.ui_forms.iter().enumerate().find_map(|(i, f)| {
         let o = b.ui.forms.get(i)?;
         let same = fold_name(&o.name) == fold_name(name)
@@ -377,13 +419,55 @@ fn open_form(ex: &mut Execution, args: &mut [Arg], how: Open) -> CallResult<VmVa
     let name = name.to_string_lossy();
     let params = arg(ex, args, 1)?;
     let owner = arg(ex, args, 2)?;
-    let (key, on_close, mode) = match how {
+    let (key, on_close, mut mode) = match how {
         Open::Modal => (VmValue::Undefined, VmValue::Undefined, VmValue::Undefined),
         Open::Get => (arg(ex, args, 3)?, VmValue::Undefined, VmValue::Undefined),
         Open::Show => (arg(ex, args, 3)?, arg(ex, args, 6)?, arg(ex, args, 7)?),
     };
+    if how == Open::Show {
+        let target_window = arg(ex, args, 4)?;
+        let single = bsl_stdlib::enums::as_enum_value(&target_window)
+            .is_some_and(|e| e.name_en() == "SingleWindow");
+        if single {
+            let compat = bridge(ex)?
+                .borrow()
+                .session
+                .login_info()
+                .and_then(|l| l.compatibility_mode);
+            if !compat.is_some_and(|c| c >= 80310) {
+                return Err(super::stop(
+                    ex,
+                    "ОткрытьФорму: ВариантОткрытияОкна.ОтдельноеОкно in a compatibility mode below 8.3.10 (a window of \
+                     its own) is not observed: not implemented on this client",
+                    false,
+                )
+                .into());
+            }
+        } else if !matches!(target_window, VmValue::Undefined) {
+            let is_win = target_window.as_object().is_some_and(|o| {
+                o.as_any().is::<FormWindow>() || o.as_any().is::<super::MainWindow>()
+            });
+            if !is_win {
+                return Err(HostError::text(
+                    "Неверный тип параметра (5)",
+                    "Invalid parameter type (5)",
+                )
+                .into());
+            }
+            mode = platform_catalog::catalog()
+                .find_type("РежимОткрытияОкнаФормы")
+                .and_then(|t| {
+                    bsl_stdlib::enums::enum_value(t, "Независимый")
+                        .or_else(|| bsl_stdlib::enums::client_enum_value(t, "Независимый"))
+                })
+                .unwrap_or(VmValue::Undefined);
+        }
+    }
     if let Some(k) = same_key(ex, &name, &key) {
         journal(ex, "activated", k, None);
+        if k == 0 {
+            return Ok(host_data(ex).map_or(VmValue::Undefined, |d| d.main.clone()));
+        }
         return Ok(vm(ex, k).map_or(VmValue::Undefined, |f| f.object.clone()));
     }
     let (params, raw) = params_of(ex, &params)?;
@@ -874,6 +958,40 @@ pub(super) fn get(ex: &mut Execution, k: usize, m: MemberId) -> CallResult<VmVal
                  command (not observed on 1C)";
         return Err(CallError::Exc(stop(ex, t, false)));
     }
+    if name == "КлючУникальности" && k == 0 {
+        let fid = bridge(ex)?.borrow().run.instance_id().to_string();
+        return Ok(host_data(ex)
+            .and_then(|d| d.form_unique_keys.get(&fid).cloned())
+            .unwrap_or(VmValue::Undefined));
+    }
+    if matches!(
+        name,
+        "ВариантМодифицирован" | "ПользовательскиеНастройкиМодифицированы"
+    ) {
+        let id = if name == "ВариантМодифицирован" {
+            ADD_PROP_VARIANT_MODIFIED
+        } else {
+            ADD_PROP_USER_SETTINGS_MODIFIED
+        };
+        let (fid, val) = {
+            let b = bridge(ex)?;
+            let bb = b.borrow();
+            let Some(run) = bb.run_at(k) else {
+                return Ok(VmValue::Bool(false));
+            };
+            (
+                run.instance_id().to_string(),
+                run.main_add_prop(id).cloned().unwrap_or(Value::Bool(false)),
+            )
+        };
+        if let Some(v) =
+            host_data(ex).and_then(|d| d.form_add_props_override.get(&(fid, id)).cloned())
+        {
+            return Ok(v);
+        }
+        let ty = host_data(ex).map_or(bsl_vm::TypeId::UNDEFINED, |d| d.types.server);
+        return Ok(super::values::to_vm(ex, &val, ty));
+    }
     let f = vm(ex, k);
     Ok(match (name, f) {
         ("ВладелецФормы", Some(f)) => f.owner.clone(),
@@ -1024,6 +1142,51 @@ pub(super) fn set(ex: &mut Execution, k: usize, m: MemberId, v: VmValue) -> Call
         };
         let b = bridge(ex)?;
         b.borrow_mut().frm_mut(k).view_mut().settings_data_modified = modified;
+        return Ok(());
+    }
+    if name == "КлючУникальности" {
+        if k == 0 {
+            let fid = bridge(ex)?.borrow().run.instance_id().to_string();
+            if let Some(d) = host_data(ex) {
+                d.form_unique_keys.insert(fid, v);
+            }
+        } else if let Some(f) = vm(ex, k) {
+            f.key = v;
+        }
+        return Ok(());
+    }
+    if matches!(
+        name,
+        "ВариантМодифицирован" | "ПользовательскиеНастройкиМодифицированы"
+    ) {
+        let id = if name == "ВариантМодифицирован" {
+            ADD_PROP_VARIANT_MODIFIED
+        } else {
+            ADD_PROP_USER_SETTINGS_MODIFIED
+        };
+        let fid = bridge(ex)?
+            .borrow()
+            .run_at(k)
+            .map(|r| r.instance_id().to_string())
+            .unwrap_or_default();
+        match super::values::from_vm(ex, &v) {
+            Ok(val) => {
+                if let Some(d) = host_data(ex) {
+                    d.form_add_props_override.remove(&(fid, id));
+                }
+                let b = bridge(ex)?;
+                b.borrow_mut().frm_mut(k).set_main_add_prop(id, val);
+            }
+            Err(_) => {
+                if let Some(d) = host_data(ex) {
+                    d.form_add_props_override.insert((fid, id), v);
+                }
+                let b = bridge(ex)?;
+                b.borrow_mut()
+                    .frm_mut(k)
+                    .set_main_add_prop(id, Value::Undefined);
+            }
+        }
         return Ok(());
     }
     if k == 0 {

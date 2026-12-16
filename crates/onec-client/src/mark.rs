@@ -92,7 +92,7 @@ fn mark_answer(status: u16, body: &[u8]) -> Result<Result<String, String>, Objec
         .to_string()))
 }
 
-impl Session {
+impl<R: crate::session::RandomSource> Session<R> {
     pub fn deletion_mark(&mut self, r: &Ref) -> Result<bool, SessionError> {
         let req = crate::body::zstd_compress(mark_now_body(r).as_bytes());
         let h = self.headers("application/xml", true, true);
@@ -159,14 +159,15 @@ impl Session {
             ))
         })?;
         let types = run.list_type_index();
+        let pending = run.take_list_pending_settings(form.data_path);
         let q = crate::dlist::DlistQuery {
             form: &form,
             forward: true,
             backward: true,
             page: 22,
             position: crate::dlist::Position::AtRecord(key.clone()),
-            settings: None,
-            period: None,
+            settings: pending.as_deref().map(|s| (s, form.changes_version)),
+            period: form.period.as_ref(),
             refresh: true,
             choice_mode: false,
         };
@@ -191,6 +192,7 @@ impl Session {
             ))
         })?;
         let types = run.list_type_index();
+        let pending = run.take_list_pending_settings(form.data_path);
         let position = if run.list_is_grouped(table) {
             crate::dlist::Position::GroupedAt(current.clone())
         } else {
@@ -202,8 +204,8 @@ impl Session {
             backward: true,
             page: 22,
             position,
-            settings: None,
-            period: None,
+            settings: pending.as_deref().map(|s| (s, form.changes_version)),
+            period: form.period.as_ref(),
             refresh: true,
             choice_mode: false,
         };

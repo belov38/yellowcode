@@ -52,7 +52,7 @@ pub use dcs::{
     Available, Change, DcsError, DcsForm, DetailsItem, DetailsValue, SettingKind, SettingValue,
     UserSetting, Variant,
 };
-pub use dlist::{ListError, ListQuery, ListView};
+pub use dlist::{ListError, ListQuery, ListView, TablePeriod};
 pub use enums::{EnumPresentation, EnumPresentations};
 pub use eventlog::{
     Column as EventLogColumn, ColumnValues, Event, EventFilter, EventLog, EventLogError,
@@ -60,12 +60,13 @@ pub use eventlog::{
 };
 pub use formcall::{
     AttrValue, CallOutcome, CallbackKind, Called, Changed, ChoiceParamLink, ClickedPages,
-    ClientEvent, ClientOutcome, ClientRun, Coll, CommandRun, Current, CurrentView, EventHandler,
-    EventPlan, FormAction, FormAttr, FormCommand, FormError, FormEvent, FormItem, FormLayout,
-    FormModule, FormRequest, FormRun, FormStep, FormTarget, FormValue, FormView, HandlerPlace,
-    ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan, PropValue, Ran, ReportHint,
-    ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button, command_bar_alone,
-    first_input, read_form_events, user_setting_value,
+    ClientEvent, ClientOutcome, ClientRun, Coll, CommandRun, Current, CurrentView,
+    DcsAvailableSettings, EventHandler, EventPlan, FormAction, FormAttr, FormCommand, FormError,
+    FormEvent, FormItem, FormLayout, FormModule, FormRequest, FormRun, FormStep, FormTarget,
+    FormValue, FormView, HandlerPlace, ItemEvent, ItemProp, MethodPlace, Opening, Period, Plan,
+    PropValue, Ran, ReportHint, ServerMethod, SetValue, TableCurrent, TableView, bar_shows_button,
+    command_bar_alone, current_item_valid, first_input, initial_current, read_form_events,
+    user_setting_value, view_mode_command,
 };
 pub use formdescr::{FieldType, FormData, FormField, FormKind, FormTable};
 pub use info::{InfoError, Member, MemberKind, ServerInfo};
@@ -102,4 +103,4 @@ pub use write::{
     Applied, Assign, Input, ObjectChange, Outcome, RowEdit, TableEdit, Target, UserMessage,
     WriteMode, WriteRequest, WriteResult,
 };
-pub use xml::{CallValues, RawValue};
+pub use xml::{CallValues, ExceptionInfo, RawValue};

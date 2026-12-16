@@ -180,7 +180,7 @@ pub struct Model {
     pub lang: String,
     pub desktop: String,
     pub desktop_plain: String,
-    pub splash: Result<Option<(Vec<u8>, String)>, Refusal>,
+    pub splash: Result<Option<Splash>, Refusal>,
     pub panels: Result<Option<String>, Refusal>,
     pub hiding_options: Result<Vec<(String, Vec<String>)>, Refusal>,
     pub options: Vec<String>,
@@ -363,10 +363,10 @@ impl Model {
                 h.update(main);
             }
         }
-        if let Ok(Some((png, copyright))) = &splash {
-            h.update((png.len() as u64).to_le_bytes());
-            h.update(png);
-            h.update(copyright.as_bytes());
+        if let Ok(Some(sp)) = &splash {
+            h.update((sp.file.len() as u64).to_le_bytes());
+            h.update(&sp.file);
+            h.update(sp.copyright.as_bytes());
         }
         let forms = form_host::proto::session::forms_token(c);
         h.update((forms.len() as u64).to_le_bytes());
@@ -632,6 +632,49 @@ fn main_section_picture(c: &Configuration) -> Result<Option<(Vec<u8>, bool)>, Re
     Ok(config_png(c, "MainSectionPicture")?.map(|png| (png, false)))
 }
 
+type PictureAnswer = (Vec<u8>, &'static str, String);
+
+fn config_picture_file(c: &Configuration, name: &str) -> Result<Option<PictureAnswer>, Refusal> {
+    let Some(p) = c.config_picture(name) else {
+        return Ok(None);
+    };
+    if p.load_transparent || p.transparent_pixel.is_some() {
+        return Err(Refusal(format!(
+            "the transparent picture {name} of the configuration of the form {}",
+            p.ext
+        )));
+    }
+    let d = &p.data;
+    let inline = "inline; filename*=\"utf-8'en'untitled\"".to_owned();
+    let attachment = |ext: &str| format!("attachment; filename*=\"utf-8'en'picture.{ext}\"");
+    let (ty, disposition) = if d.starts_with(b"BM") {
+        ("image/bmp", inline)
+    } else if d.starts_with(b"\x89PNG") {
+        ("image/png", inline)
+    } else if d.starts_with(b"GIF8") {
+        ("image/gif", inline)
+    } else if d.starts_with(&[0xff, 0xd8, 0xff]) {
+        ("image/jpeg", inline)
+    } else if d.starts_with(b"II*\0") || d.starts_with(b"MM\0*") {
+        ("image/tiff", inline)
+    } else if d.starts_with(&[0, 0, 1, 0]) {
+        ("application/octet-stream", attachment("ico"))
+    } else if d.starts_with(&[1, 0, 0, 0]) && d.get(40..44) == Some(b" EMF") {
+        ("application/octet-stream", attachment("emf"))
+    } else if d.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a]) || d.starts_with(&[1, 0, 9, 0]) {
+        ("application/octet-stream", attachment("wmf"))
+    } else if d.starts_with(b"PK\x03\x04") {
+        ("application/octet-stream", attachment("zip"))
+    } else if p.ext == "svg" || d.windows(4).take(512).any(|w| w == b"<svg") {
+        return Err(Refusal(format!(
+            "the SVG picture {name} of the configuration"
+        )));
+    } else {
+        ("application/octet-stream", inline)
+    };
+    Ok(Some((p.data.clone(), ty, disposition)))
+}
+
 fn config_png(c: &Configuration, name: &str) -> Result<Option<Vec<u8>>, Refusal> {
     let Some(p) = c.config_picture(name) else {
         return Ok(None);
@@ -645,14 +688,27 @@ fn config_png(c: &Configuration, name: &str) -> Result<Option<Vec<u8>>, Refusal>
     Ok(Some(p.data.clone()))
 }
 
+#[derive(Debug, Clone)]
+pub struct Splash {
+    pub file: Vec<u8>,
+    pub content_type: &'static str,
+    pub disposition: String,
+    pub copyright: String,
+}
+
 /// answer and `metadata/splash`) [S, demo base 000, 003]. The text is not `Copyright` (a «Copyright © …» text there) but
-fn splash(c: &Configuration, lang: &str) -> Result<Option<(Vec<u8>, String)>, Refusal> {
-    let Some(png) = config_png(c, "Splash")? else {
+fn splash(c: &Configuration, lang: &str) -> Result<Option<Splash>, Refusal> {
+    let Some((file, content_type, disposition)) = config_picture_file(c, "Splash")? else {
         return Ok(None);
     };
     match config_prop(c, "BriefInformation") {
         Some(Value::LStr(t)) => match local(t, lang) {
-            Some(text) if !text.is_empty() => Ok(Some((png, text))),
+            Some(copyright) if !copyright.is_empty() => Ok(Some(Splash {
+                file,
+                content_type,
+                disposition,
+                copyright,
+            })),
             _ => Err(Refusal("a splash without BriefInformation".into())),
         },
         _ => Err(Refusal("a splash without BriefInformation".into())),

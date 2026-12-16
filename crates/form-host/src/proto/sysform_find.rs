@@ -203,64 +203,97 @@ pub(crate) const FORM: super::pform::PlatformForm = super::pform::PlatformForm {
 };
 
 const CLIENT_MODULE_CTX: &str = "\u{feff}&AtClient\r\n\
-Procedure ApplyField()\r\n\
+Var CurrentPatternType;\r\n\
+&AtClient\r\n\
+Var KeepCompareType;\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure SyncCompareType()\r\n\
+\tCanCompare = False;\r\n\
+\tIf FieldIndex >= 0 And FieldIndex < AvailableFields.Count() Then\r\n\
+\t\tNextCompare = 2;\r\n\
+\t\tIf Not AvailableFields[FieldIndex].DisableCompareType Then\r\n\
+\t\t\tIf CurrentPatternType = Type(\"String\") Then\r\n\
+\t\t\t\tNextCompare = 1;\r\n\
+\t\t\t\tCanCompare = True;\r\n\
+\t\t\tElsIf RefTypes <> Undefined And RefTypes.ContainsType(CurrentPatternType) Then\r\n\
+\t\t\t\tCanCompare = True;\r\n\
+\t\t\tEndIf;\r\n\
+\t\tEndIf;\r\n\
+\t\tIf Not (KeepCompareType And CanCompare) Then\r\n\
+\t\t\tCompareType = NextCompare;\r\n\
+\t\tEndIf;\r\n\
+\tEndIf;\r\n\
+\tItems.CompareType.Enabled = CanCompare;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure ApplyPatternTypes(PatternTypes)\r\n\
+\tItems.Pattern.AvailableTypes = PatternTypes;\r\n\
+\tItems.Pattern.TypeRestriction = PatternTypes;\r\n\
+\tItems.Pattern.ClearButton = ?(PatternTypes <> Undefined And PatternTypes.Types().Count() > 1, True, Undefined);\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure SyncPatternType()\r\n\
+\tSyncCompareType();\r\n\
+\tIf Not Items.Pattern.ListChoiceMode Then\r\n\
+\t\tItems.Pattern.ChoiceList.Clear();\r\n\
+\t\tFor Each Entry In SearchHistory Do\r\n\
+\t\t\tIf TypeOf(Entry.Value) = CurrentPatternType Then\r\n\
+\t\t\t\tItems.Pattern.ChoiceList.Add(Entry.Value);\r\n\
+\t\t\tEndIf;\r\n\
+\t\tEndDo;\r\n\
+\tEndIf;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure NotifyPatternChanged()\r\n\
+\tPrevType = CurrentPatternType;\r\n\
+\tCurrentPatternType = TypeOf(Pattern);\r\n\
+\tIf PrevType <> CurrentPatternType Then\r\n\
+\t\tSyncPatternType();\r\n\
+\tEndIf;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure CoercePattern()\r\n\
+\tPrevValue = Pattern;\r\n\
+\tIf Items.Pattern.TypeRestriction <> Undefined Then\r\n\
+\t\tPattern = Items.Pattern.TypeRestriction.AdjustValue(PrevValue);\r\n\
+\tEndIf;\r\n\
+\tIf PrevValue = Undefined And TypeOf(Pattern) = Type(\"String\") Then\r\n\
+\t\tPattern = \"\";\r\n\
+\tEndIf;\r\n\
+\tIf PrevValue <> Pattern Then\r\n\
+\t\tNotifyPatternChanged();\r\n\
+\tEndIf;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure RebuildPattern()\r\n\
 \tIf FieldIndex < 0 Or FieldIndex >= AvailableFields.Count() Then\r\n\
+\t\tItems.Pattern.Enabled = False;\r\n\
 \t\tReturn;\r\n\
 \tEndIf;\r\n\
+\tItems.Pattern.Enabled = True;\r\n\
 \tField = AvailableFields[FieldIndex];\r\n\
-\tIf Field.TDP <> Undefined Then\r\n\
-\t\tItems.Pattern.TypeRestriction = Field.TDP;\r\n\
-\t\tPattern = Field.TDP.AdjustValue(Pattern);\r\n\
-\tEndIf;\r\n\
-\tItems.CompareType.Enabled = Not Field.DisableCompareType\r\n\
-\t\tAnd Field.TDP <> Undefined And Field.TDP.ContainsType(Type(\"String\"));\r\n\
-\tIf Not Items.CompareType.Enabled Then\r\n\
-\t\tCompareType = 2;\r\n\
-\tElsIf CompareType = 2 Then\r\n\
-\t\tCompareType = 1;\r\n\
-\tEndIf;\r\n\
-EndProcedure\r\n\
-\r\n\
-&AtClient\r\n\
-Procedure OnOpen(Cancel)\r\n\
-\tChoices = Items.FieldSelector.ChoiceList;\r\n\
-\tChoices.Clear();\r\n\
-\tFor Index = 0 To AvailableFields.Count() - 1 Do\r\n\
-\t\tChoices.Add(Index, AvailableFields[Index].Title);\r\n\
-\tEndDo;\r\n\
-\tCompareType = 1;\r\n\
-\tApplyField();\r\n\
-\tIf HaveHierarchy Then\r\n\
-\t\tItems.HierarchyOptions.CurrentPage = Items.HierNormal;\r\n\
-\t\tIf CurrentGroup = \"\" Then\r\n\
-\t\t\tCurrentGroup = NStr(\"ru = 'Корневая группа'\");\r\n\
-\t\tEndIf;\r\n\
+\tApplyPatternTypes(Field.TDP);\r\n\
+\tItems.Pattern.Format = Field.Format;\r\n\
+\tItems.Pattern.EditFormat = Field.EditFormat;\r\n\
+\tItems.Pattern.PasswordMode = Field.IsPassword;\r\n\
+\tItems.Pattern.ListChoiceMode = Field.UseChoiceList;\r\n\
+\tIf Field.UseChoiceList Then\r\n\
+\t\tItems.Pattern.ChoiceList.LoadValues(Field.ChoiceList.UnloadValues());\r\n\
 \tElse\r\n\
-\t\tItems.HierarchyOptions.CurrentPage = Items.HierNone;\r\n\
+\t\tItems.Pattern.ChoiceList.Clear();\r\n\
 \tEndIf;\r\n\
-\tItems.ExcludeChildrenGroups.Enabled = OnlyCurrentGroup;\r\n\
-\tCurrentItem = Items.Pattern;\r\n\
+\tCoercePattern();\r\n\
+\tSyncPatternType();\r\n\
 EndProcedure\r\n\
 \r\n\
 &AtClient\r\n\
-Procedure FieldSelectorOnChange(Item)\r\n\
-\tApplyField();\r\n\
-EndProcedure\r\n\
-\r\n\
-&AtClient\r\n\
-Procedure PatternOnChange(Item)\r\n\
-EndProcedure\r\n\
-\r\n\
-&AtClient\r\n\
-Procedure PatternClearing(Item, StandardProcessing)\r\n\
-EndProcedure\r\n\
-\r\n\
-&AtClient\r\n\
-Procedure CompareTypeOnChange(Item)\r\n\
-EndProcedure\r\n\
-\r\n\
-&AtClient\r\n\
-Procedure OnlyCurrentGroupOnChange(Item)\r\n\
+Procedure SyncGroupFlags()\r\n\
 \tItems.ExcludeChildrenGroups.Enabled = OnlyCurrentGroup;\r\n\
 \tIf Not OnlyCurrentGroup Then\r\n\
 \t\tExcludeChildrenGroups = False;\r\n\
@@ -268,11 +301,77 @@ Procedure OnlyCurrentGroupOnChange(Item)\r\n\
 EndProcedure\r\n\
 \r\n\
 &AtClient\r\n\
+Procedure OnOpen(Cancel)\r\n\
+\tCurrentItem = Items.Pattern;\r\n\
+\tCurrentPatternType = TypeOf(Pattern);\r\n\
+\tKeepCompareType = False;\r\n\
+\tChoices = Items.FieldSelector.ChoiceList;\r\n\
+\tChoices.Clear();\r\n\
+\tFor Index = 0 To AvailableFields.Count() - 1 Do\r\n\
+\t\tChoices.Add(Index, AvailableFields[Index].Title);\r\n\
+\tEndDo;\r\n\
+\tInitialPattern = Pattern;\r\n\
+\tInitialCompare = CompareType;\r\n\
+\tRebuildPattern();\r\n\
+\tItems.HierarchyOptions.CurrentPage = ?(HaveHierarchy, Items.HierNormal, Items.HierNone);\r\n\
+\tIf HaveHierarchy And CurrentGroup = \"\" Then\r\n\
+\t\tCurrentGroup = NStr(\"ru = 'Корневая группа'\");\r\n\
+\tEndIf;\r\n\
+\tSyncGroupFlags();\r\n\
+\tIf InitialPattern <> Undefined Then\r\n\
+\t\tIf InitialCompare <> CompareType And Items.CompareType.Enabled Then\r\n\
+\t\t\tCompareType = InitialCompare;\r\n\
+\t\t\tCompareTypeOnChange(Items.CompareType);\r\n\
+\t\tEndIf;\r\n\
+\t\tPattern = InitialPattern;\r\n\
+\t\tCoercePattern();\r\n\
+\tEndIf;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure FieldSelectorOnChange(Item)\r\n\
+\tRebuildPattern();\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure PatternOnChange(Item)\r\n\
+\tNotifyPatternChanged();\r\n\
+\tModified = False;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure PatternClearing(Item, StandardProcessing)\r\n\
+\tRebuildPattern();\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure CompareTypeOnChange(Item)\r\n\
+\tKeepCompareType = True;\r\n\
+\tIf CompareType = 2 Then\r\n\
+\t\tRebuildPattern();\r\n\
+\tElse\r\n\
+\t\tApplyPatternTypes(New TypeDescription(\"String\"));\r\n\
+\t\tCoercePattern();\r\n\
+\tEndIf;\r\n\
+\tKeepCompareType = False;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure OnlyCurrentGroupOnChange(Item)\r\n\
+\tSyncGroupFlags();\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
 Procedure ExcludeChildrenGroupsПриИзменении(Item)\r\n\
+\tSyncGroupFlags();\r\n\
 EndProcedure\r\n\
 \r\n\
 &AtClient\r\n\
 Procedure FindPattern(Command)\r\n\
+\tIf CurrentPatternType = Type(\"String\") And IsBlankString(Pattern) Then\r\n\
+\t\tShowMessageBox(, NStr(\"ru = 'Пожалуйста, укажите значение для поиска!'\"));\r\n\
+\t\tReturn;\r\n\
+\tEndIf;\r\n\
 \tClose(1);\r\n\
 EndProcedure\r\n\
 \r\n\
@@ -482,6 +581,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
+        added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
         events: Vec::new(),

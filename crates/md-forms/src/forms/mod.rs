@@ -50,6 +50,10 @@ pub trait FormResolution: FormSettingsLookup {
         let _ = full;
         false
     }
+    fn master_dimensions(&self, full: &str) -> Option<Vec<&str>> {
+        let _ = full;
+        None
+    }
 }
 impl FormResolution for Configuration {
     fn predefined_name(&self, id: &Guid) -> Option<&str> {
@@ -67,6 +71,20 @@ impl FormResolution for Configuration {
                     Some(md_model::Value::Bool(false))
                 )
             })
+    }
+    fn master_dimensions(&self, full: &str) -> Option<Vec<&str>> {
+        let (kind, name) = full.split_once('.')?;
+        let o = md_model::MdKind::from_name(kind).and_then(|k| self.find(k, name))?;
+        Some(
+            o.children
+                .iter()
+                .filter(|d| {
+                    d.tag == md_model::ChildTag::Dimension
+                        && matches!(d.prop("Master"), Some(md_model::Value::Bool(true)))
+                })
+                .map(|d| d.name.as_str())
+                .collect(),
+        )
     }
 }
 

@@ -67,6 +67,9 @@ pub(crate) fn module_src(id: &str) -> Option<Vec<u8>> {
             .or_else(|| super::sysform_lock::module_src(id))
             .or_else(|| super::sysform_url::module_src(id))
             .or_else(|| super::sysform_scale::module_src(id))
+            .or_else(|| super::sysform_header::module_src(id))
+            .or_else(|| super::sysform_favorites::module_src(id))
+            .or_else(|| super::sysform_allfunc::module_src(id))
             .or_else(|| super::sysform_history::module_src(id))
             .or_else(|| super::sysform_history_filter::module_src(id))
             .or_else(|| super::sysform_help::module_src(id))
@@ -182,6 +185,7 @@ name=\"OnCreateAtServer\" params=\"2\"/></srvMtd></methods></moduleIds>",
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
+        added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
         events: Vec::new(),

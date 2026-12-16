@@ -9,7 +9,7 @@ use super::client::{
     write_live,
 };
 use super::client::{CloseNotify, CloseResult, NotifyCall, NotifyExtra};
-pub use super::client::{FieldChange, FormOwner, ListChosen, RowAction};
+pub use super::client::{CodeWindowMode, FieldChange, FormOwner, ListChosen, RowAction};
 use super::client::{
     after_write_live, before_write_live, create_value_live, list_settings_live, open_help_live,
     refresh_help_live, show_in_list_live, write_choice_live,
@@ -94,7 +94,7 @@ pub struct LiveForms {
     deferred: Vec<onec_client::FormRun>,
     close_notify: Vec<(usize, usize, CloseNotify)>,
     start_unrun: Vec<usize>,
-    code_modal: Vec<usize>,
+    code_mode: Vec<(usize, CodeWindowMode)>,
     opened_by: Vec<(usize, usize)>,
     created: Vec<usize>,
     selecting: bool,
@@ -138,7 +138,7 @@ impl LiveForms {
             deferred: Vec::new(),
             close_notify: Vec::new(),
             start_unrun: Vec::new(),
-            code_modal: Vec::new(),
+            code_mode: Vec::new(),
             opened_by: Vec::new(),
             created: Vec::new(),
             selecting: false,
@@ -165,6 +165,12 @@ impl LiveForms {
             Some(f) => super::client::FileDialogs::Chosen(f),
             None => super::client::FileDialogs::Refused,
         };
+    }
+
+    pub fn set_connection(&mut self, base: &str) {
+        let c = super::client::connection_of(base);
+        self.opts.connection = c.clone();
+        self.state.set_connection(c);
     }
 
     pub fn set_client_machine(&mut self, machine: super::client::ClientMachine) {
@@ -259,6 +265,20 @@ impl LiveForms {
 
     pub fn session_mut(&mut self) -> Option<&mut Session> {
         self.session.as_mut()
+    }
+
+    pub fn take_stray_messages(&mut self) -> Vec<onec_client::write::UserMessage> {
+        self.session
+            .as_mut()
+            .map(Session::take_stray_messages)
+            .unwrap_or_default()
+    }
+
+    pub fn last_exception(&self) -> Option<onec_client::ExceptionInfo> {
+        self.session
+            .as_ref()
+            .and_then(|s| s.last_exception())
+            .cloned()
     }
 
     fn take(&mut self) -> Result<Session, SessionError> {
@@ -1528,6 +1548,9 @@ impl LiveForms {
                 let _ = run.set_item_local(item, p, onec_client::PropValue::Bool(v));
             };
         set(run, "Pattern", onec_client::ItemProp::Enabled, true);
+        if let Some(pid) = run.find_item("Pattern").map(|i| i.id) {
+            run.current_mut().item = Some(pid);
+        }
         set(
             run,
             "CompareType",
@@ -2074,11 +2097,12 @@ impl LiveForms {
         let base = self.forms.len();
         let owners = std::mem::take(&mut state.kept_owners);
         let notifies = std::mem::take(&mut state.kept_notify);
-        let modal = std::mem::take(&mut state.kept_modal);
+        let modes = std::mem::take(&mut state.kept_mode);
         let unrun = std::mem::take(&mut state.kept_unrun);
         for (m, live) in std::mem::take(&mut state.kept).into_iter().enumerate() {
-            if modal.get(m).copied().unwrap_or(false) {
-                self.code_modal.push(self.forms.len());
+            let mode = modes.get(m).copied().unwrap_or_default();
+            if mode != CodeWindowMode::Default {
+                self.code_mode.push((self.forms.len(), mode));
             }
             if unrun.get(m).copied().unwrap_or(false) {
                 self.start_unrun.push(self.forms.len());
@@ -2126,8 +2150,15 @@ impl LiveForms {
             .and_then(|l| l.run.lock_mode().map(str::to_string))
     }
 
+    pub fn opened_mode(&self, k: usize) -> CodeWindowMode {
+        self.code_mode
+            .iter()
+            .find(|(f, _)| *f == k)
+            .map_or(CodeWindowMode::Default, |(_, m)| *m)
+    }
+
     pub fn opened_modal(&self, k: usize) -> bool {
-        self.code_modal.contains(&k)
+        self.opened_mode(k) == CodeWindowMode::LockWholeInterface
     }
 
     pub fn owner(&self, k: usize) -> FormOwner {

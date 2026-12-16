@@ -10,12 +10,19 @@ xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=\"http://v8
 xmlns:sys=\"http://v8.1c.ru/8.1/data/ui/fonts/system\" xmlns:web=\"http://v8.1c.ru/8.1/data/ui/colors/web\" \
 xmlns:win=\"http://v8.1c.ru/8.1/data/ui/colors/windows\">";
 
-pub(crate) fn opening_part(form_text: &str, d: &Descr, offset: i64) -> String {
+pub(crate) type ListFieldPath<'a> = &'a dyn Fn(&str) -> Option<(Vec<String>, Vec<String>, String)>;
+
+pub(crate) fn opening_part(
+    form_text: &str,
+    d: &Descr,
+    offset: i64,
+    lists: ListFieldPath,
+) -> String {
     let Ok(doc) = roxmltree::Document::parse(form_text.trim_start_matches('\u{feff}')) else {
         return String::new();
     };
     match described_node(&doc) {
-        Some(ca) => part_of(ca, d, offset),
+        Some(ca) => part_of(ca, d, offset, lists),
         None => String::new(),
     }
 }
@@ -72,10 +79,10 @@ pub(crate) fn code_part(
     if !ca.children().any(|n| n.has_tag_name((NS_SET, "item"))) {
         return Ok(String::new());
     }
-    Ok(part_of(ca, d, offset))
+    Ok(part_of(ca, d, offset, &|_| None))
 }
 
-fn part_of(ca: roxmltree::Node, d: &Descr, offset: i64) -> String {
+fn part_of(ca: roxmltree::Node, d: &Descr, offset: i64, lists: ListFieldPath) -> String {
     let mut out = String::new();
     let mut seen: Vec<String> = Vec::new();
     for left in ca
@@ -90,7 +97,7 @@ fn part_of(ca: roxmltree::Node, d: &Descr, offset: i64) -> String {
             continue;
         }
         seen.push(name.to_string());
-        if let Some((path, tpath, internal)) = field_path(d, name) {
+        if let Some((path, tpath, internal)) = field_path(d, name).or_else(|| lists(name)) {
             out.push_str("<fmi name=\"");
             escape(name, &mut out);
             if internal != name {

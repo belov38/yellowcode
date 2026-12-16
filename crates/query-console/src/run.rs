@@ -124,6 +124,8 @@ pub struct ErrorOut {
     )]
     pub(crate) chain: query_testhost::FailureChain,
     pub at: Option<(u32, u32)>,
+    #[serde(skip)]
+    pub(crate) reason: Option<query_testhost::FailureReason>,
 }
 
 fn serialize_chain<S: serde::Serializer>(
@@ -147,14 +149,27 @@ impl ErrorOut {
         chain: query_testhost::FailureChain,
         at: Option<(u32, u32)>,
     ) -> Self {
-        Self { phase, chain, at }
+        Self {
+            phase,
+            chain,
+            at,
+            reason: None,
+        }
     }
     pub(crate) fn new(phase: Phase, text: impl Into<String>) -> ErrorOut {
         ErrorOut {
             phase,
             chain: query_testhost::FailureChain::unbudgeted(vec![text.into()]),
             at: None,
+            reason: None,
         }
+    }
+    pub(crate) fn with_reason(mut self, reason: Option<query_testhost::FailureReason>) -> Self {
+        self.reason = reason;
+        self
+    }
+    pub fn reason(&self) -> Option<query_testhost::FailureReason> {
+        self.reason
     }
 
     pub fn at_text(&self) -> Option<String> {
@@ -440,7 +455,16 @@ impl Console {
                     _ => vec![param_error_text(name, error)],
                 },
             );
-        ErrorOut::from_chain(phase, chain, None)
+        let reason = match error {
+            query_testhost::ParamError::Unsupported(what) => {
+                Some(query_testhost::FailureReason::Later {
+                    what,
+                    stage: "params",
+                })
+            }
+            _ => None,
+        };
+        ErrorOut::from_chain(phase, chain, None).with_reason(reason)
     }
 
     pub(crate) fn parameter_bytes(
@@ -535,7 +559,8 @@ impl Console {
         ) {
             return Ok(Report::failed(
                 started,
-                ErrorOut::new(Phase::Runtime, m.public_text()),
+                ErrorOut::new(Phase::Runtime, m.public_text())
+                    .with_reason(Some(query_testhost::FailureReason::Memory)),
                 None,
             ));
         }
@@ -592,7 +617,8 @@ impl Console {
             return self.run_budgeted(req, cancel).unwrap_or_else(|error| {
                 Report::failed(
                     started,
-                    ErrorOut::new(Phase::Runtime, error.to_string()),
+                    ErrorOut::new(Phase::Runtime, error.to_string())
+                        .with_reason(Some(query_testhost::FailureReason::Memory)),
                     None,
                 )
             });
@@ -634,7 +660,11 @@ impl Console {
 
     pub(crate) fn failure(&self, started: Instant, f: RunFailure, cancel: &AtomicBool) -> Report {
         if let Some(w) = f.later {
-            return Report::failed(started, ErrorOut::new(Phase::Later, later_text(w)), Some(w));
+            return Report::failed(
+                started,
+                ErrorOut::new(Phase::Later, later_text(w)).with_reason(f.reason),
+                Some(w),
+            );
         }
         let interrupted = f.chain.iter().any(|c| c.contains(INTERRUPTED));
         if interrupted && cancel.load(Ordering::Relaxed) {
@@ -655,6 +685,7 @@ impl Console {
             },
             chain: f.chain,
             at: f.at,
+            reason: f.reason,
         };
         Report::failed(started, err, None)
     }

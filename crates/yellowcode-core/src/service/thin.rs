@@ -9,9 +9,11 @@ pub use onec_client::cred::{self, cred_from_json, cred_json, server as cred_serv
 pub use onec_client::refs::{
     Presentation, build_answer as build_refs_answer, parse_request as parse_refs_request,
 };
+pub use onec_client::roxmltree;
+pub use onec_client::tabular::{ListItem as WireListItem, ValueList as WireValueList};
 pub use onec_client::user_settings::{
-    WireSaveArrayItem, WireSearchHistoryItem, WireSetting, build_user_setting_response,
-    parse_user_setting, parse_user_settings_array,
+    SearchValue, WireSaveArrayItem, WireSearchHistoryItem, WireSetting,
+    build_user_setting_response, parse_user_setting, parse_user_settings_array,
 };
 pub use onec_client::value::{
     Array, Date, Decimal, EnumRef, Kind, MAX_DEPTH, Map, Ref, Structure, TypeName, UiPart, Uuid,

@@ -169,7 +169,7 @@ fn type_mismatch(n: usize) -> HostError {
     e
 }
 
-fn app_presentation(app: AppKind) -> Option<&'static str> {
+pub(crate) fn app_presentation(app: AppKind) -> Option<&'static str> {
     Some(match app {
         AppKind::HttpService => "Cоединение c HTTP-сервисом",
         AppKind::BackgroundJob => "Фоновое задание",
@@ -178,13 +178,18 @@ fn app_presentation(app: AppKind) -> Option<&'static str> {
     })
 }
 
-fn conflict(h: &HolderInfo) -> HostError {
+fn conflict(h: &HolderInfo, offset: i64) -> HostError {
     let Some(app) = app_presentation(h.app) else {
         return refusal(&format!(
             "{LOCK}: блокировка сеанса приложения без представления"
         ));
     };
-    let p = h.started.parts();
+    let started = if h.started == bsl_prim::BslDate::EMPTY {
+        h.started
+    } else {
+        crate::session_info::local_time(h.started, offset)
+    };
+    let p = started.parts();
     let date = format!("{:02}.{:02}.{:04}", p.day, p.month, p.year);
     let time = format!("{}:{:02}:{:02}", p.hour, p.minute, p.second);
     let text = |lang| {
@@ -294,21 +299,23 @@ fn lock_for_edit(
     let Some(key) = key_of(ex, app, &key_value)? else {
         return Err(type_mismatch(1).into());
     };
+    let mut stale = false;
     if !matches!(args.get(1), None | Some(Arg::Omitted)) {
         match crate::meta::arg_value(ex, args, 1)? {
             Value::Undefined => {}
             Value::String(s) if s.is_empty() => {}
             Value::String(s) if as_ref(&key_value).is_some() => {
                 let current = ex.get_member(&key_value, "ВерсияДанных")?;
-                let same = matches!(&current, Value::String(c) if *c == s);
-                if !same {
-                    return Err(platform_text(keys::OBJECT_VERSION_MISMATCH).into());
-                }
+                stale = !matches!(&current, Value::String(c) if *c == s);
             }
             _ => return Err(refusal(&format!("{LOCK}: версия данных")).into()),
         }
     }
     let form = form_of(ex, args, 2, LOCK)?;
+    let version_error = || platform_text(keys::OBJECT_VERSION_MISMATCH);
+    if stale && form.is_none() {
+        return Err(version_error().into());
+    }
     let info = current(ex)?;
     let session = info.session;
     let owner = match form {
@@ -318,9 +325,17 @@ fn lock_for_edit(
     if form.is_some() {
         hold_session(ex, app)?;
     }
+    let held_before = app.edit_locks().holds(&key, owner);
+    let offset = crate::session_info::local_offset(ex)?;
     app.edit_locks()
-        .acquire(key, owner, info, false)
-        .map_err(|h| conflict(&h))?;
+        .acquire(key.clone(), owner, info, false)
+        .map_err(|h| conflict(&h, offset))?;
+    if stale {
+        if !held_before {
+            let _ = app.edit_locks().release(&key, owner);
+        }
+        return Err(version_error().into());
+    }
     Ok(Value::Undefined)
 }
 
@@ -379,7 +394,10 @@ pub(crate) fn lock_object(
         .acquire(format!("ref {r:?}"), owner, info, true)
     {
         let mut e = platform_text(keys::RECORD_LOCKING);
-        e.cause = Some(Cause::Host(Box::new(conflict(&h))));
+        e.cause = Some(Cause::Host(Box::new(conflict(
+            &h,
+            crate::session_info::local_offset(ex)?,
+        ))));
         return Err(e.into());
     }
     Ok(Value::Undefined)

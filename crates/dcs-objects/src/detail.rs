@@ -175,6 +175,8 @@ pub(crate) fn synonym(ex: &mut Execution, query: &str, column: &str) -> CallResu
 pub(crate) struct Computed {
     pub rows: Vec<Vec<String>>,
     pub numbers: Vec<Option<u32>>,
+    pub values: Vec<Vec<Value>>,
+    pub resources: Vec<bool>,
 }
 
 pub(crate) fn compute(ex: &mut Execution, plan: &Plan, d: &DetailPlan) -> CallResult<Computed> {
@@ -201,12 +203,20 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, d: &DetailPlan) -> CallRe
     }
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
     let mut rows = Vec::new();
+    let mut values = Vec::new();
+    let resources: Vec<bool> = d
+        .columns
+        .iter()
+        .map(|c| plan.resources.iter().any(|r| r.path == c.path))
+        .collect();
     while matches!(
         ex.call_method(&sel, "Следующий", &mut [], true)?,
         Value::Bool(true)
     ) {
         let mut row = Vec::with_capacity(d.columns.len());
+        let mut vals = Vec::with_capacity(d.columns.len());
         for (c, number) in d.columns.iter().zip(&numbers) {
+            vals.push(ex.get_member(&sel, &c.path)?);
             let v = ex.get_member(&sel, c.presentation.as_deref().unwrap_or(&c.path))?;
             let text = match number {
                 Some(scale) if matches!(v, Value::Number(_)) => {
@@ -218,8 +228,14 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, d: &DetailPlan) -> CallRe
             row.push(text);
         }
         rows.push(row);
+        values.push(vals);
     }
-    Ok(Computed { rows, numbers })
+    Ok(Computed {
+        rows,
+        numbers,
+        values,
+        resources,
+    })
 }
 
 fn width_of<'a>(title: &str, texts: impl Iterator<Item = &'a str>) -> u32 {
@@ -282,10 +298,32 @@ pub(crate) fn write(
         put(&mut sheet, 0, i, &col.title, &header, None);
     }
     let mut r = 1u32;
-    for row in &c.rows {
+    for (ri, row) in c.rows.iter().enumerate() {
         for (i, text) in row.iter().enumerate() {
             let Some(fmt) = looks.get(i) else { continue };
-            put(&mut sheet, r, i, text, fmt, id());
+            let cell_id = id();
+            if let (Some(det), Some(col), Some(v)) = (
+                details,
+                d.columns.get(i),
+                c.values.get(ri).and_then(|vs| vs.get(i)),
+            ) {
+                det.values(
+                    cell_id,
+                    vec![crate::details::FieldValue {
+                        path: col.path.clone(),
+                        title: col.title.clone(),
+                        value: v.clone(),
+                        text: text.clone(),
+                        kind: if c.resources.get(i).copied().unwrap_or(false) {
+                            crate::details::FieldKind::Resource
+                        } else {
+                            crate::details::FieldKind::Detail
+                        },
+                    }],
+                    &[],
+                );
+            }
+            put(&mut sheet, r, i, text, fmt, cell_id);
         }
         r += 1;
     }

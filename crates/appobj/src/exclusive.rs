@@ -1,7 +1,8 @@
 use crate::Application;
+use crate::errors::{self, keys};
 use crate::session::{AppKind, SessionState, SessionUser, call_ctx};
 use crate::session_info::outside_call;
-use bsl_vm::{Arg, CallResult, Execution, HostError, MsgRef, Registry, Value};
+use bsl_vm::{Arg, CallResult, Execution, HostError, Lang, MsgRef, Registry, Value};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +17,7 @@ pub(crate) struct LiveSessionRecord {
     pub user: SessionUser,
     pub started_at: bsl_prim::BslDate,
     pub job: Option<Arc<crate::bgjobs::record::JobRecord>>,
+    pub computer: String,
 }
 
 #[derive(Default)]
@@ -63,6 +65,16 @@ impl ExclusiveState {
         }
         *holder = Some(id);
         true
+    }
+
+    fn others(&self, id: u64) -> Vec<LiveSessionRecord> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(k, _)| *k != id)
+            .map(|(_, r)| r.clone())
+            .collect()
     }
 }
 
@@ -174,9 +186,67 @@ fn set(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         return Ok(Value::Undefined);
     }
     if !p.state.try_acquire(p.id) {
-        return Err(refusal(&format!("{SET}: работают другие сеансы")).into());
+        let others = p.state.others(p.id);
+        return Err(shared_access(&others, crate::session_info::local_offset(ex)?)?.into());
     }
     Ok(Value::Undefined)
+}
+
+fn shared_access(holders: &[LiveSessionRecord], offset: i64) -> CallResult<HostError> {
+    if holders.is_empty() {
+        return Err(refusal(&format!("{SET}: режим другого сеанса")).into());
+    }
+    let mut lines = Vec::with_capacity(holders.len());
+    for h in holders {
+        let Some(app) = crate::object_locks::app_presentation(h.app) else {
+            return Err(refusal(&format!("{SET}: сеанс приложения без представления")).into());
+        };
+        let started = if h.started_at == bsl_prim::BslDate::EMPTY {
+            h.started_at
+        } else {
+            crate::session_info::local_time(h.started_at, offset)
+        };
+        let p = started.parts();
+        let date = format!("{:02}.{:02}.{:04}", p.day, p.month, p.year);
+        let time = format!("{}:{:02}:{:02}", p.hour, p.minute, p.second);
+        lines.push((h.computer.clone(), date, time, app));
+    }
+    let locked = |lang| {
+        let mut s = format!("{}:\n", errors::render(keys::DB_LOCKED, &[], lang));
+        let words: Vec<String> = lines
+            .iter()
+            .map(|(computer, date, time, app)| {
+                let mut parts = Vec::new();
+                if !computer.is_empty() {
+                    parts.push(format!(
+                        "{}{computer}",
+                        errors::render(keys::DB_LOCKED_COMPUTER, &[], lang)
+                    ));
+                }
+                parts.push(errors::render(keys::DB_LOCKED_STARTED, &[date, time], lang));
+                parts.push(format!(
+                    "{}{app}",
+                    errors::render(keys::DB_LOCKED_APPLICATION, &[], lang)
+                ));
+                parts.join(", ")
+            })
+            .collect();
+        s.push_str(&words.join(";\n"));
+        s
+    };
+    let (ru, en) = (locked(Lang::Ru), locked(Lang::En));
+    let cause = HostError::text(&ru, &en);
+    Ok(HostError::text(
+        &format!(
+            "{}\n{ru}",
+            errors::render(keys::DB_SHARING_ERROR, &[], Lang::Ru)
+        ),
+        &format!(
+            "{}\n{en}",
+            errors::render(keys::DB_SHARING_ERROR, &[], Lang::En)
+        ),
+    )
+    .caused_by(bsl_vm::error::Cause::Host(Box::new(cause))))
 }
 
 pub(crate) fn register(_app: &Arc<Application>, reg: &mut Registry) {

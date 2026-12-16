@@ -79,9 +79,16 @@ pub(crate) fn exports_of(module: &str, text: &str) -> Vec<AppMethodSig> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NamesKind {
+    Form,
+    Application,
+    Command,
+}
+
 pub(crate) struct ClientNames {
     form_module: String,
-    application: bool,
+    kind: NamesKind,
     attrs: HashSet<String>,
     form_props: HashSet<String>,
     form_methods: HashSet<String>,
@@ -140,13 +147,16 @@ fn guid_text(g: &[u8; 16]) -> String {
 }
 
 pub(crate) fn extensions_of(run: &FormRun) -> Vec<&'static str> {
-    let Some(main) = run.attributes().iter().find(|a| a.main) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    if run.opened_form().class.as_deref() == Some(CONSTANTS_CLASS) {
-        out.push(CONSTANTS_EXTENSION);
+    match run.opened_form().class.as_deref() {
+        Some(CONSTANTS_CLASS) => out.push(CONSTANTS_EXTENSION),
+        Some("report") => out.push(REPORT_EXTENSION),
+        Some("settingsComposer") => out.push(COMPOSER_EXTENSION),
+        _ => {}
     }
+    let Some(main) = run.attributes().iter().find(|a| a.main) else {
+        return out;
+    };
     if matches!(&main.value, AttrValue::Object { .. }) {
         let name = run.view().names.last().map(String::as_str).unwrap_or("");
         if name.starts_with("Справочник.") {
@@ -159,6 +169,7 @@ pub(crate) fn extensions_of(run: &FormRun) -> Vec<&'static str> {
         && fields
             .iter()
             .any(|(f, _)| f.name.as_deref() == Some(REPORT_TYPE_ID))
+        && !out.contains(&REPORT_EXTENSION)
     {
         out.push(REPORT_EXTENSION);
     }
@@ -176,6 +187,7 @@ pub(crate) fn extensions_of(run: &FormRun) -> Vec<&'static str> {
             .ids
             .iter()
             .any(|id| id.eq_ignore_ascii_case(&c))
+        && !out.contains(&COMPOSER_EXTENSION)
     {
         out.push(COMPOSER_EXTENSION);
     }
@@ -256,7 +268,7 @@ impl ClientNames {
         }
         ClientNames {
             form_module: run.module_name().unwrap_or(FORM_MODULE).to_string(),
-            application: false,
+            kind: NamesKind::Form,
             attrs,
             form_props,
             form_methods,
@@ -274,7 +286,24 @@ impl ClientNames {
     ) -> ClientNames {
         ClientNames {
             form_module: APPLICATION_MODULE.to_string(),
-            application: true,
+            kind: NamesKind::Application,
+            attrs: HashSet::new(),
+            form_props: HashSet::new(),
+            form_methods: HashSet::new(),
+            extension: HashSet::new(),
+            ..ClientNames::new(run, exports, app_vars)
+        }
+    }
+
+    pub(crate) fn command(
+        run: &FormRun,
+        module: &str,
+        exports: Vec<AppMethodSig>,
+        app_vars: HashSet<String>,
+    ) -> ClientNames {
+        ClientNames {
+            form_module: module.to_string(),
+            kind: NamesKind::Command,
             attrs: HashSet::new(),
             form_props: HashSet::new(),
             form_methods: HashSet::new(),
@@ -307,7 +336,11 @@ impl ClientNames {
     }
 
     fn is_form(&self, module: &str) -> bool {
-        !self.application && fold_name(module) == fold_name(&self.form_module)
+        self.kind == NamesKind::Form && fold_name(module) == fold_name(&self.form_module)
+    }
+
+    fn is_command(&self, module: &str) -> bool {
+        self.kind == NamesKind::Command && fold_name(module) == fold_name(&self.form_module)
     }
 }
 
@@ -336,6 +369,9 @@ impl AppNames for ClientNames {
 
     fn context_value(&self, module: &str, name: &str) -> Option<ContextValue> {
         let n = fold_name(name);
+        if self.is_command(module) {
+            return matches!(&*n, "этотобъект" | "thisobject").then_some(ContextValue::ThisObject);
+        }
         if !self.is_form(module) {
             return (is_this(&n))
                 .then(|| self.client_common(module))

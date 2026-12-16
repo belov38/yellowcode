@@ -89,6 +89,7 @@ pub struct FormData {
     pub layout: Vec<Slot>,
     pub records: Vec<FormRecords>,
     pub(crate) structure: String,
+    pub(crate) unreadable: Vec<String>,
 }
 
 struct Structure<'a, 'i> {
@@ -176,6 +177,11 @@ fn form_data(r: &Reader, main_id: Option<&str>) -> Result<FormData, AnswerError>
         ..FormData::default()
     };
     for f in &rows.fields {
+        if is_unreadable(*f)
+            && let Some(id) = attr(*f, "id")
+        {
+            data.unreadable.push(id);
+        }
         match object_of(*f) {
             None => {
                 data.layout.push(Slot::Field(data.fields.len()));
@@ -428,9 +434,113 @@ pub(crate) fn field(r: &Reader, f: Node) -> Result<FormField, AnswerError> {
         name: attr(f, "name"),
         name_ru: attr(f, "nameRu"),
         ty,
-        read_only: f.attribute("mode") == Some("r"),
-        no_edit: f.attribute("imode") == Some("r"),
+        read_only: matches!(f.attribute("mode"), Some("r" | "none")),
+        no_edit: matches!(f.attribute("imode"), Some("r" | "none")),
     })
+}
+
+pub(crate) fn is_unreadable(f: Node) -> bool {
+    matches!(f.attribute("mode"), Some("none")) || matches!(f.attribute("imode"), Some("none"))
+}
+
+pub(crate) fn read_unreadable_root(body: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = read(
+        "logForm/dataDescrWMethods",
+        body,
+        NS_WS,
+        &[],
+        &mut Vec::new(),
+        |r| {
+            let Some(descr) = r.one(NS_WS, "descr")? else {
+                return Ok(());
+            };
+            if let Some(root) = descr.children().find(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == Some(NS_UO)
+                    && n.tag_name().name() == "structure"
+                    && n.attribute("name") == Some("root")
+            }) {
+                for f in root.children().filter(|n| {
+                    n.is_element()
+                        && n.tag_name().namespace() == Some(NS_UO)
+                        && n.tag_name().name() == "field"
+                }) {
+                    if is_unreadable(f)
+                        && let Some(id) = attr(f, "id")
+                    {
+                        out.push(id);
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    out
+}
+
+pub(crate) fn read_added_unreadable(body: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = read("logForm/query", body, NS_WS, &[], &mut Vec::new(), |r| {
+        let Some(pdchs) = r.one(NS_WS, "pdchs")? else {
+            return Ok(());
+        };
+        for changed in pdchs.children().filter(|n| {
+            n.is_element()
+                && n.tag_name().namespace() == Some(NS_UO)
+                && n.tag_name().name() == "changed"
+                && n.attribute("name") == Some("root")
+        }) {
+            for c in changed.children().filter(|n| {
+                n.is_element()
+                    && n.tag_name().namespace() == Some(NS_UO)
+                    && n.tag_name().name() == "added"
+            }) {
+                if is_unreadable(c)
+                    && let Some(id) = attr(c, "id")
+                {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(())
+    });
+    out
+}
+
+pub(crate) fn sparse_nodes<'a, 'i>(
+    container: Node<'a, 'i>,
+    values: &[Node<'a, 'i>],
+    total: usize,
+) -> Result<Option<Vec<Option<Node<'a, 'i>>>>, String> {
+    let Some(fields_attr) = container.attribute("fields") else {
+        return Ok(None);
+    };
+    let places: Vec<usize> = fields_attr
+        .split_whitespace()
+        .map(|p| {
+            p.parse()
+                .map_err(|_| format!("bad fields index {p:?} in {fields_attr:?}"))
+        })
+        .collect::<Result<_, _>>()?;
+    if places.len() != values.len() {
+        return Err(format!(
+            "{} fields for {} values",
+            places.len(),
+            values.len()
+        ));
+    }
+    let mut out = vec![None; total];
+    for (place, &v) in places.into_iter().zip(values) {
+        if place >= total {
+            return Err(format!("field index {place} out of {total}"));
+        }
+        if out[place].is_some() {
+            return Err(format!("duplicate field index {place}"));
+        }
+        out[place] = Some(v);
+    }
+    Ok(Some(out))
 }
 
 const NUMBER: &str = "b0be78f2-0ee6-4d31-a3bb-77dd32ba5bec";

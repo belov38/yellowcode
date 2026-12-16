@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
 use bsl_prim::{BslDate, Number};
-use ibschema::storage::{FieldId, TableId};
+use ibschema::storage::{FieldId, IndexId, TableId};
 use query_ir::ir::raw_layout as raw;
 use query_ir::lower::{AccumulationRowsL, RegisterRowsKindL, RegisterRowsL, StoredTotals};
 use query_ir::schema::VtKind;
 use query_ir::{ExecError, QValue};
+use std::ops::Bound;
 
 use super::accounting::{self, DrCrSelection};
 use super::{Cx, Op, accounting_balance, accounting_balance_and_turnovers, accounting_turnovers};
@@ -406,6 +407,29 @@ fn balance_parts(
     Ok(())
 }
 
+fn one_point_in_index_order(
+    src: &dyn crate::source::DataSource,
+    st: &AccumulationRowsL,
+    s: &RegisterSettings,
+    parts: &[Part],
+) -> Result<bool, ExecError> {
+    if s.use_splitter || !matches!(parts, [Part::Totals { .. }]) {
+        return Ok(false);
+    }
+    let Some(t) = st.totals.as_ref() else {
+        return Ok(false);
+    };
+    let Some((i, prefix)) = by_dims(src.map(), t) else {
+        return Ok(false);
+    };
+    if prefix == 0 {
+        return Ok(true);
+    }
+    Ok(src
+        .index_prefixes(t.table, i, prefix, 1)?
+        .is_some_and(|p| p.tuples.len() <= 1))
+}
+
 fn turnover_months(
     st: &AccumulationRowsL,
     s: &RegisterSettings,
@@ -638,9 +662,30 @@ impl<'a> RegisterRows<'a> {
                 fields.extend(st.resources.iter().copied());
                 src.scan_fields(st.movements, &fields)
             }
-            Part::Totals { .. } => {
+            Part::Totals { at } => {
                 let t = st.totals.as_ref().ok_or_else(|| fatal("no totals table"))?;
-                src.scan_fields(t.table, &stored_fields(t))
+                match by_dims(src.map(), t) {
+                    Some((i, 0)) => {
+                        let k = [QValue::Date(*at)];
+                        src.range_fields(
+                            t.table,
+                            i,
+                            Bound::Included(&k[..]),
+                            Bound::Included(&k[..]),
+                            false,
+                            &stored_fields(t),
+                        )
+                    }
+                    Some((i, _)) => src.range_fields(
+                        t.table,
+                        i,
+                        Bound::Unbounded,
+                        Bound::Unbounded,
+                        false,
+                        &stored_fields(t),
+                    ),
+                    None => src.scan_fields(t.table, &stored_fields(t)),
+                }
             }
             Part::Turnovers { .. } => {
                 let t = st
@@ -651,6 +696,17 @@ impl<'a> RegisterRows<'a> {
             }
         }
     }
+}
+
+fn by_dims(map: &ibschema::storage::StorageMap, t: &StoredTotals) -> Option<(IndexId, usize)> {
+    let info = map.try_table(t.table)?;
+    let k = info.indexes.iter().position(|x| {
+        x.name == ibschema::names::purpose::BY_DIMS
+            && !x.absent
+            && x.fields.get(x.prefix) == Some(&t.period)
+    })?;
+    let prefix = info.indexes.get(k)?.prefix;
+    Some((IndexId::Named(u16::try_from(k).ok()?), prefix))
 }
 
 fn stored_fields(t: &StoredTotals) -> Vec<FieldId> {
@@ -704,6 +760,15 @@ impl<'a> Op<'a> for RegisterRows<'a> {
                 return Err(totals_off());
             }
             let parts = select_parts(&self.step, &bounds, &s)?;
+            if let RegisterRowsKindL::Accumulation(st) = &self.step.rows
+                && st.index_order
+                && !one_point_in_index_order(cx.src, st, &s, &parts)?
+            {
+                return Err(ExecError::Later {
+                    what: "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки не из одной точки итогов",
+                    stage: "Q5d",
+                });
+            }
             let selected = Rc::new(SelectedRegister {
                 bounds,
                 settings: s,

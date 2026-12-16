@@ -13,6 +13,71 @@ pub struct Customization {
     pub shown: Vec<String>,
     pub skipped: Vec<String>,
     pub source: Option<String>,
+    pub added: Vec<AddedField>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AddedField {
+    pub name: String,
+    pub path: String,
+    pub attr: String,
+    pub column: String,
+    pub kind: String,
+    pub parent: Option<String>,
+    pub auto_cell_height: bool,
+    pub prop: Vec<u32>,
+    pub id: Option<i64>,
+}
+
+fn characteristic_path(path: &str) -> Option<(String, String, String)> {
+    let mut parts = path.split('.');
+    let (Some(attr), Some(node), Some(kind), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    let uuid = kind.strip_prefix('[')?.strip_suffix(']')?;
+    let guid = brace::Guid::parse(uuid)?;
+    if attr.is_empty() || node.is_empty() || node.contains(['[', ']']) {
+        return None;
+    }
+    let node = if node.eq_ignore_ascii_case("Ref") || crate::names::same(node, "Ссылка") {
+        "Ref".to_string()
+    } else {
+        node.to_string()
+    };
+    Some((attr.to_string(), node, guid.to_string().to_lowercase()))
+}
+
+fn field_node(form: &brace::Node, name: &str) -> Option<bool> {
+    let l = form.as_list()?;
+    if l.first().and_then(|k| k.as_atom()) == Some("37")
+        && l.get(7).and_then(|n| n.as_str()) == Some(name)
+    {
+        return Some(l.get(29).and_then(|v| v.as_atom()) == Some("1"));
+    }
+    l.iter().find_map(|c| field_node(c, name))
+}
+
+fn added_field(name: &str, rec: &[brace::Node], form: Option<&brace::Node>) -> Option<AddedField> {
+    let mask = rec.first()?.as_atom()?.parse::<u64>().ok()?;
+    if rec.get(1)?.as_atom()? != "1" || rec.get(2)?.as_atom()? != "1" || mask & !1 != 0 {
+        return None;
+    }
+    let path = rec.get(13)?.as_str()?;
+    let (attr, column, kind) = characteristic_path(path)?;
+    let auto_cell_height = field_node(form?, name)?;
+    Some(AddedField {
+        name: name.to_string(),
+        path: path.to_string(),
+        attr,
+        column,
+        kind,
+        parent: None,
+        auto_cell_height,
+        prop: Vec::new(),
+        id: None,
+    })
 }
 
 pub fn version(form_id: &str, n: u64) -> String {
@@ -99,6 +164,64 @@ pub fn read(body: &str, usver: &str) -> Result<(Request, Option<Customization>),
     Ok((req, Some(c)))
 }
 
+pub fn user_fields(body: &str) -> Result<Vec<AddedField>, String> {
+    let doc = Document::parse(body.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("the request: {e}"))?;
+    let Some(ce) = doc
+        .root_element()
+        .children()
+        .find(|c| c.is_element() && c.tag_name().name() == "ce")
+    else {
+        return Ok(Vec::new());
+    };
+    ce.descendants()
+        .filter(|n| n.is_element() && n.attribute("users") == Some("true"))
+        .map(|n| user_field(n, n.attribute("name").unwrap_or_default()))
+        .collect()
+}
+
+fn user_field(n: Node, name: &str) -> Result<AddedField, String> {
+    let kid = |tag: &str| {
+        n.children()
+            .find(|k| k.is_element() && k.tag_name().name() == tag)
+    };
+    if n.tag_name().name() != "field" {
+        return Err(format!("the item {name} the user added is not a field"));
+    }
+    let path = kid("propName")
+        .and_then(|p| p.text())
+        .ok_or_else(|| format!("the field {name} the user added without its path"))?;
+    let (attr, column, kind) = characteristic_path(path).ok_or_else(|| {
+        format!("the field {name} the user added over {path}: not a characteristic of a column")
+    })?;
+    let prop = kid("prop")
+        .map(|p| {
+            p.children()
+                .filter(|i| i.is_element())
+                .map(|i| i.text().and_then(|t| t.trim().parse::<u32>().ok()))
+                .collect::<Option<Vec<u32>>>()
+        })
+        .unwrap_or_default()
+        .ok_or_else(|| format!("the numbered path of the field {name}"))?;
+    let parent = n
+        .ancestors()
+        .skip(1)
+        .find(|a| a.is_element() && a.attribute("name").is_some())
+        .and_then(|a| a.attribute("name"))
+        .map(str::to_string);
+    Ok(AddedField {
+        name: name.to_string(),
+        path: path.to_string(),
+        attr,
+        column,
+        kind,
+        parent,
+        auto_cell_height: n.attribute("autoCellHeight") == Some("true"),
+        prop,
+        id: n.attribute("id").and_then(|i| i.parse().ok()),
+    })
+}
+
 const STORED_TYPE: &str = "26dd7966-73e2-493e-b3f2-ceedf6b9f0c9";
 
 pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, String> {
@@ -134,6 +257,7 @@ pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, S
         usver: usver.to_string(),
         ..Default::default()
     };
+    let mut named: Vec<(&str, &[brace::Node])> = Vec::with_capacity(records.len());
     for r in records {
         let (Some(name), Some(rec)) = (
             r.at(0).and_then(|n| n.as_str()),
@@ -141,11 +265,22 @@ pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, S
         ) else {
             return Err("the stored settings: a record of an item".into());
         };
+        named.push((name, rec));
+    }
+    for (name, rec) in &named {
+        if let Some(a) = added_field(name, rec, body.get(2)) {
+            c.added.push(a);
+        }
+    }
+    for (name, rec) in named {
+        if c.added.iter().any(|a| a.name == name) {
+            continue;
+        }
         if let Err(why) = stored_record(&mut c, name, rec) {
             c.skipped.push(why);
         }
     }
-    if !c.skipped.is_empty() {
+    if !c.skipped.is_empty() || !c.added.is_empty() {
         c.source = Some(text.to_string());
     }
     Ok(c)
@@ -165,7 +300,11 @@ fn stored_record(c: &mut Customization, name: &str, rec: &[brace::Node]) -> Resu
                 .get(1)
                 .and_then(|o| o.as_list())
                 .ok_or_else(|| format!("the order of {name}"))?;
-            let order = stored_order(name, order)?;
+            let added: Vec<&str> = c.added.iter().map(|a| a.name.as_str()).collect();
+            let (order, placed) = stored_order(name, order, &added)?;
+            if let Some(a) = placed.and_then(|p| c.added.iter_mut().find(|a| a.name == p)) {
+                a.parent = Some(name.to_string());
+            }
             c.order.push((name.to_string(), order));
             Ok(())
         }
@@ -193,7 +332,11 @@ fn stored_record(c: &mut Customization, name: &str, rec: &[brace::Node]) -> Resu
     }
 }
 
-fn stored_order(name: &str, order: &[brace::Node]) -> Result<Vec<String>, String> {
+fn stored_order(
+    name: &str,
+    order: &[brace::Node],
+    added: &[&str],
+) -> Result<(Vec<String>, Option<String>), String> {
     let bad = || format!("the stored settings: the order of {name}");
     let [moves, standard] = order else {
         return Err(bad());
@@ -206,15 +349,19 @@ fn stored_order(name: &str, order: &[brace::Node]) -> Result<Vec<String>, String
     let mut items = names(&standard[1..])
         .filter(|l| l.len() == count)
         .ok_or_else(bad)?;
+    let mut placed = None;
     match moves.as_list().ok_or_else(bad)? {
         [k, item, place] if k.as_atom() == Some("1") => {
             let item = item.as_str().ok_or_else(bad)?;
             let place = place.as_u32().ok_or_else(bad)? as usize;
-            let at = items
-                .iter()
-                .position(|i| i == item)
-                .ok_or_else(|| format!("the stored settings: {item} added by the user"))?;
-            let moved = items.remove(at);
+            let moved = match items.iter().position(|i| i == item) {
+                Some(at) => items.remove(at),
+                None if added.contains(&item) => {
+                    placed = Some(item.to_string());
+                    item.to_string()
+                }
+                None => return Err(format!("the stored settings: {item} added by the user")),
+            };
             if place > items.len() {
                 return Err(bad());
             }
@@ -223,7 +370,7 @@ fn stored_order(name: &str, order: &[brace::Node]) -> Result<Vec<String>, String
         [k, ..] if k.as_atom() == Some("0") => {}
         _ => return Err(format!("the stored settings: several moves in {name}")),
     }
-    Ok(items)
+    Ok((items, placed))
 }
 
 pub fn apply(elements: &str, c: &Customization) -> Result<String, String> {
@@ -374,7 +521,16 @@ pub fn delta(
         .flat_map(|p| p.hidden.iter())
         .filter(|h| !new.hidden.contains(h) && in_form(h))
     {
-        let (pre, p) = created(layout, n)?;
+        let (pre, p) = created(layout, n, false)?;
+        out.push_str(&pre);
+        post.push_str(&p);
+    }
+    for a in new.added.iter().filter(|a| {
+        !in_form(&a.name)
+            && !new.hidden.contains(&a.name)
+            && prev.is_none_or(|p| !p.added.iter().any(|b| b.name == a.name))
+    }) {
+        let (pre, p) = created(layout, &a.name, true)?;
         out.push_str(&pre);
         post.push_str(&p);
     }
@@ -418,7 +574,7 @@ pub fn delta(
     Ok((out, post))
 }
 
-fn created(layout: &str, name: &str) -> Result<(String, String), String> {
+fn created(layout: &str, name: &str, added: bool) -> Result<(String, String), String> {
     const NS_HL: &str = "http://v8.1c.ru/8.3/managed-application/logform/hippo";
     let text = layout.trim_start_matches('\u{feff}');
     let doc = Document::parse(text).map_err(|e| format!("the layout: {e}"))?;
@@ -453,7 +609,13 @@ fn created(layout: &str, name: &str) -> Result<(String, String), String> {
     let elem = item.children().find(|c| c.has_tag_name((NS_HL, "elem")));
     let e = elem.and_then(|el| el.children().find(|c| c.has_tag_name((NS_HL, "e"))));
     let read_only = e.is_some_and(|e| e.attribute("readOnly") == Some("true"));
+    let tooltip = elem
+        .filter(|_| added)
+        .and_then(|el| el.children().find(|c| c.has_tag_name((NS_HL, "tooltip"))));
     let mut whole = text[item.range()].to_string();
+    if let Some(t) = tooltip {
+        whole = whole.replacen(&text[t.range()], "", 1);
+    }
     whole = whole.replacen(
         "create=\"true\"",
         &format!("create=\"true\" index=\"{index}\""),
@@ -473,16 +635,23 @@ fn created(layout: &str, name: &str) -> Result<(String, String), String> {
         }
     }
     let mut post = String::new();
-    if read_only {
+    if read_only || tooltip.is_some() {
         let ty = elem
             .and_then(|el| el.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type")))
             .unwrap_or("");
         post.push_str("<hlfl:item name=\"");
         escape(name, &mut post);
         post.push_str(&format!(
-            "\"><hlfl:elem xsi:type=\"hlfl:{}\"><hlfl:e readOnly=\"true\"/></hlfl:elem></hlfl:item>",
+            "\"><hlfl:elem xsi:type=\"hlfl:{}\">",
             ty.rsplit(':').next().unwrap_or(ty)
         ));
+        if let Some(t) = tooltip {
+            post.push_str(&text[t.range()]);
+        }
+        if read_only {
+            post.push_str("<hlfl:e readOnly=\"true\"/>");
+        }
+        post.push_str("</hlfl:elem></hlfl:item>");
     }
     Ok((pre, post))
 }
@@ -495,6 +664,13 @@ pub fn delta_key(usver: &str, n: u64) -> String {
     )
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AddedParts {
+    pub tri: String,
+    pub uc: String,
+    pub dsfd: String,
+}
+
 pub fn query_layouter_answer(
     req: &Request,
     usver: Option<&str>,
@@ -502,6 +678,7 @@ pub fn query_layouter_answer(
     key: &str,
     pre: &str,
     post: &str,
+    added: &AddedParts,
 ) -> String {
     let mut out = String::from(super::xml::PROLOG);
     out.push_str(
@@ -523,13 +700,20 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
     out.push_str(&format!(
         "<props sinDesc=\"0\" sin=\"0\" seq=\"0\"><uo:structure>{props}</uo:structure></props>"
     ));
+    out.push_str(&added.tri);
     if let Some(dd) = &req.dd {
         out.push_str(&with_row_pictures(dd));
     }
     if let Some(c) = &req.cur_elm {
         leaf(&mut out, "curElm", c);
     }
-    out.push_str("<ucDsc/><hippo>");
+    if added.uc.is_empty() {
+        out.push_str("<ucDsc/>");
+    } else {
+        out.push_str(&format!("<ucDsc>{}</ucDsc>", added.uc));
+    }
+    out.push_str(&added.dsfd);
+    out.push_str("<hippo>");
     leaf(&mut out, "key", key);
     out.push_str(&format!("<pre>{pre}</pre>"));
     if !post.is_empty() {

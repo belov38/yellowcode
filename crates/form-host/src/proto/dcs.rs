@@ -73,6 +73,13 @@ pub(crate) fn is_settings_query(body: &[u8]) -> bool {
 pub(crate) struct SettingsForm {
     pub(crate) fid: String,
     pub(crate) list_fid: String,
+    next_id: usize,
+    first_page: usize,
+    mains: usize,
+    added: Vec<(String, String)>,
+    main_page: Option<MainPage>,
+    focus: Option<usize>,
+    title: Option<String>,
 }
 
 struct Params<'a, 'i> {
@@ -157,6 +164,42 @@ pub(crate) fn open_settings(
     open_with(cfg, &elements, body, seq, tokens, &field)
 }
 
+pub(crate) fn call_list_settings(
+    cfg: &Configuration,
+    t: Option<&MainTable>,
+    sf: &mut SettingsForm,
+    body: &[u8],
+    tokens: &Tokens,
+) -> Result<String, QueryError> {
+    let field = |path: &str| {
+        t.and_then(|t| fields_of(cfg, t).ok()).and_then(|fields| {
+            fields
+                .into_iter()
+                .find(|f| f.int == path || f.rus == Some(path))
+                .map(|f| (f.title, f.kind, f.folders))
+        })
+    };
+    let elements = super::elements::elements(cfg, SETTINGS_FORM_ID)
+        .map_err(|e| unobserved(format!("the items of the settings form of a list: {e:?}")))?;
+    call_settings_form(cfg, &elements, &field, sf, body, tokens)
+}
+
+pub(crate) fn filter_field(
+    cfg: &Configuration,
+    t: &MainTable,
+    left: &str,
+) -> Result<(String, String), QueryError> {
+    let fields = fields_of(cfg, t)?;
+    let field = |path: &str| {
+        fields
+            .iter()
+            .find(|f| f.int == path || f.rus == Some(path))
+            .map(|f| (f.title.clone(), f.kind.clone(), f.folders.clone()))
+    };
+    let c = comparison_of(&field, left)?;
+    Ok((c.title, c.choice))
+}
+
 type FieldOf<'a> = dyn Fn(&str) -> Option<(String, Kind, Option<String>)> + 'a;
 
 fn open_with(
@@ -193,6 +236,11 @@ fn open_with(
                 .unwrap_or("")
         })
         .collect();
+    if !additional_items(p.user)?.is_empty() {
+        return Err(unobserved(
+            "the settings form of a list with an additional user setting",
+        ));
+    }
     let comparison = match kinds.first() {
         Some(&"FilterItemComparison") => Some(comparison_item(p.settings, p.user, field)?),
         _ => None,
@@ -231,7 +279,29 @@ xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind><dl:formUU
         picmnf: &generated.picmnf,
         hippo: &generated.hippo(),
     });
-    Ok((answer, SettingsForm { fid, list_fid }))
+    let next_id = generated
+        .elemcs
+        .match_indices("<lf:elemcs type=\"0\" id=\"")
+        .filter_map(|(at, m)| {
+            let rest = &generated.elemcs[at + m.len()..];
+            rest[..rest.find('"')?].parse::<usize>().ok()
+        })
+        .max()
+        .map_or(generated.first_page, |l| l + 2);
+    Ok((
+        answer,
+        SettingsForm {
+            fid,
+            list_fid,
+            next_id,
+            first_page: generated.first_page,
+            mains: generated.mains,
+            added: Vec::new(),
+            main_page: None,
+            focus: Some(generated.focus),
+            title: None,
+        },
+    ))
 }
 
 struct Comparison {
@@ -258,18 +328,7 @@ fn comparison_item(
                 && kid_text(*n, "userSettingID") == id
         })
         .ok_or_else(|| unobserved("a filter item of the user settings not in the settings"))?;
-    let left = kid_text(own, "left");
-    let (title, kind, folders) = field(left).ok_or_else(|| {
-        unobserved(format!(
-            "a filter item of the user settings of the field {left}"
-        ))
-    })?;
-    match (kind, folders) {
-        (Kind::Ref(_), Some(choice)) => Ok(Comparison { title, choice }),
-        _ => Err(unobserved(format!(
-            "a filter item of the user settings of the field {left} other than a reference"
-        ))),
-    }
+    comparison_of(field, kid_text(own, "left"))
 }
 
 pub(crate) struct Generated {
@@ -281,24 +340,32 @@ pub(crate) struct Generated {
     pub(crate) picmnf: String,
     pub(crate) pre: String,
     pub(crate) post: String,
+    pub(crate) first_page: usize,
+    pub(crate) mains: usize,
 }
 
 impl Generated {
     pub(crate) fn hippo(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(self.pre.as_bytes());
-        h.update(self.post.as_bytes());
-        let d = h.finalize();
-        let mut key: String = d[..16].iter().map(|b| format!("{b:02X}")).collect();
-        let len = u32::try_from(self.pre.len() + self.post.len()).unwrap_or(u32::MAX);
-        key.extend(len.to_le_bytes().iter().map(|b| format!("{b:02X}")));
-        key.push_str("00000000");
         format!(
-            "<key>{key}</key><pre>{}</pre><post>{}</post>",
-            self.pre, self.post
+            "<key>{}</key><pre>{}</pre><post>{}</post>",
+            patch_key(&self.pre, &self.post),
+            self.pre,
+            self.post
         )
     }
+}
+
+pub(crate) fn patch_key(pre: &str, post: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(pre.as_bytes());
+    h.update(post.as_bytes());
+    let d = h.finalize();
+    let mut key: String = d[..16].iter().map(|b| format!("{b:02X}")).collect();
+    let len = u32::try_from(pre.len() + post.len()).unwrap_or(u32::MAX);
+    key.extend(len.to_le_bytes().iter().map(|b| format!("{b:02X}")));
+    key.push_str("00000000");
+    key
 }
 
 struct PageIds {
@@ -310,6 +377,7 @@ struct PageIds {
     data_name: String,
     title: String,
     choice: String,
+    untitled: bool,
 }
 
 impl super::composer_items::Ids for PageIds {
@@ -337,6 +405,9 @@ impl super::composer_items::Ids for PageIds {
     }
     fn item_title(&self) -> &str {
         &self.title
+    }
+    fn untitled(&self) -> bool {
+        self.untitled
     }
     fn item_choice(&self) -> &str {
         &self.choice
@@ -817,6 +888,7 @@ pub(crate) fn generate(
                 data_name,
                 title: item.title.clone(),
                 choice: item.choice.clone(),
+                untitled: false,
             }
         })
         .collect();
@@ -861,8 +933,24 @@ pub(crate) fn generate(
         (a_bases[0] + 6, format!("Элемент{}", shown[0].0))
     };
     let dd = format!("<g id=\"1\" cp=\"КомпоновщикНастроекПользовательскиеНастройки{page}\"/>");
+    let picmnf = picture_manifests(&pre, &post)?;
+    Ok(Generated {
+        elemcs,
+        created_a,
+        cd,
+        focus,
+        dd,
+        picmnf,
+        pre,
+        post,
+        first_page: a_bases[0],
+        mains,
+    })
+}
+
+fn picture_manifests(pre: &str, post: &str) -> Result<String, QueryError> {
     let mut urls: Vec<&str> = Vec::new();
-    for part in [pre.as_str(), post.as_str()] {
+    for part in [pre, post] {
         for (at, _) in part.match_indices("url=\"") {
             let u = &part[at + 5..];
             let u = &u[..u.find('"').unwrap_or(0)];
@@ -881,16 +969,7 @@ pub(crate) fn generate(
             ))
         })?);
     }
-    Ok(Generated {
-        elemcs,
-        created_a,
-        cd,
-        focus,
-        dd,
-        picmnf,
-        pre,
-        post,
-    })
+    Ok(picmnf)
 }
 
 fn raw_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
@@ -1050,20 +1129,95 @@ pub(crate) fn appearance_restriction(is_dyn_list: bool, v85: bool) -> String {
     answer(&items)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Additional {
+    pub(crate) index: usize,
+    pub(crate) left: String,
+    pub(crate) comparison: String,
+    pub(crate) view_mode: String,
+}
+
+pub(crate) fn additional_items(user: Node) -> Result<Vec<Additional>, QueryError> {
+    let tops: Vec<Node> = user.children().filter(|c| c.is_element()).collect();
+    let kind_of = |n: Node| {
+        n.attribute((NS_XSI, "type"))
+            .unwrap_or("")
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut out = Vec::new();
+    for top in &tops {
+        let filter = kind_of(*top) == "Filter";
+        for n in top
+            .descendants()
+            .filter(|n| *n != *top && n.is_element() && n.tag_name().name() == "item")
+        {
+            if kid(n, "userSettingID").is_none() {
+                continue;
+            }
+            let kind = kind_of(n);
+            if !filter || n.parent() != Some(*top) || kind != "FilterItemComparison" {
+                return Err(unobserved(format!(
+                    "an additional user setting {kind} in {} of the user settings of a list",
+                    kind_of(*top)
+                )));
+            }
+            out.push(Additional {
+                index: tops.len() + out.len(),
+                left: kid_text(n, "left").to_string(),
+                comparison: match kid_text(n, "comparisonType") {
+                    "" => "Equal".to_string(),
+                    c => c.to_string(),
+                },
+                view_mode: match kid_text(n, "viewMode") {
+                    "" => "QuickAccess".to_string(),
+                    v => v.to_string(),
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn user_kinds<'a>(user: Node<'a, '_>) -> Vec<&'a str> {
+    user.children()
+        .filter(|c| c.is_element())
+        .map(|c| {
+            c.attribute((NS_XSI, "type"))
+                .unwrap_or("")
+                .rsplit(':')
+                .next()
+                .unwrap_or("")
+        })
+        .collect()
+}
+
 pub(crate) fn call_settings_form(
-    sf: &SettingsForm,
+    cfg: &Configuration,
+    elements: &str,
+    field: &FieldOf<'_>,
+    sf: &mut SettingsForm,
     body: &[u8],
     tokens: &Tokens,
 ) -> Result<String, QueryError> {
     let d = parse(body)?;
     let r = d.root_element();
+    let text = d.input_text();
     let prm = kid(r, "prm").ok_or_else(|| QueryError::Request("call: no prm".into()))?;
     let method = prm
         .attribute("name")
         .ok_or_else(|| QueryError::Request("call: no method name".into()))?;
-    if method != super::compose::UPDATE_USER_SETTINGS && method != super::compose::STANDARD {
+    let standard = method == super::compose::STANDARD;
+    if method != super::compose::UPDATE_USER_SETTINGS && !standard {
         return Err(unobserved(format!(
             "logForm?cmd=call {method} of the settings form of a list"
+        )));
+    }
+    if prm.children().any(|c| c.is_element()) {
+        return Err(unobserved(format!(
+            "{method} of the settings form of a list with parameters"
         )));
     }
     let id = kid(r, "id")
@@ -1071,108 +1225,68 @@ pub(crate) fn call_settings_form(
         .unwrap_or(SETTINGS_FORM_ID);
     let fid = kid(r, "fid")
         .and_then(|n| n.text())
-        .unwrap_or(sf.fid.as_str());
+        .map_or_else(|| sf.fid.clone(), str::to_string);
     let fover = kid(r, "fover")
         .and_then(|n| n.text())
         .unwrap_or(tokens.fover.as_str());
-
-    let mut single_items: Vec<(usize, bool, bool)> = Vec::new();
-    if let Some(us) = r
-        .descendants()
-        .find(|n| n.is_element() && n.tag_name().name() == "userSettings")
-    {
-        for (idx, item) in us.children().filter(|c| c.is_element()).enumerate() {
-            let xsi_ty = item
-                .attribute((NS_XSI, "type"))
-                .unwrap_or("")
-                .rsplit(':')
-                .next()
-                .unwrap_or("");
-            if !matches!(
-                xsi_ty,
-                "Filter" | "Order" | "Selection" | "ConditionalAppearance" | "SettingStructure"
-            ) {
-                let is_filter_item = xsi_ty == "FilterItemComparison";
-                let cmp = kid_text(item, "comparisonType");
-                let has_value = !matches!(cmp, "Filled" | "NotFilled");
-                single_items.push((idx, is_filter_item, has_value));
-            }
-        }
+    let title = kid(r, "elchs")
+        .into_iter()
+        .flat_map(|e| e.children())
+        .filter(|c| c.is_element() && c.attribute("id") == Some("0"))
+        .filter_map(|c| kid(c, "main").and_then(|m| kid(m, "title")))
+        .next_back()
+        .map(|t| t.text().unwrap_or("").to_string());
+    if let Some(t) = &title {
+        sf.title = Some(t.clone());
     }
-
-    let mut elchs = String::new();
-    if !single_items.is_empty() {
-        let mut next_id = 550u32;
-        let main_id = next_id;
-        next_id += 2;
-        elchs.push_str(&format!(
-            "<lf:elemcs type=\"0\" id=\"{main_id}\" pid=\"1\" aid=\"29\" \
-name=\"КомпоновщикНастроекПользовательскиеНастройкиОсновные\">\
-<lf:guid>2883b55c-ecd7-431a-9da5-46fb5127d8ee</lf:guid></lf:elemcs>\
-<lf:elemcs type=\"3\" id=\"{main_id}\"><lf:group org=\"AutoGenerated\" kind=\"Page\" verStretch=\"false\">\
-<lf:title>Основные</lf:title><lf:pageData grouping=\"Vertical\">\
-<lf:pic url=\"v8res://dcscore/_items.zip\"/></lf:pageData></lf:group></lf:elemcs>"
-        ));
-        for (idx, is_filter_item, has_value) in single_items {
-            let grp_id = next_id;
-            next_id += 2;
-            let use_id = next_id;
-            next_id += 4;
-            elchs.push_str(&format!(
-                "<lf:elemcs type=\"0\" id=\"{grp_id}\" pid=\"{main_id}\" aid=\"0\" \
-name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}\">\
-<lf:guid>2883b55c-ecd7-431a-9da5-46fb5127d8ee</lf:guid></lf:elemcs>\
-<lf:elemcs type=\"3\" id=\"{grp_id}\"><lf:group org=\"AutoGenerated\" kind=\"UsualGroup\">\
-<lf:usualData repres=\"None\" bhv=\"Usual\" showTitle=\"false\" grouping=\"AlwaysHorizontal\"/></lf:group></lf:elemcs>\
-<lf:elemcs type=\"0\" id=\"{use_id}\" pid=\"{grp_id}\" aid=\"0\" \
-name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}Использование\">\
-<lf:guid>fd61cb9e-92dc-4c31-950a-c5105c637e71</lf:guid></lf:elemcs>\
-<lf:elemcs type=\"3\" id=\"{use_id}\"><lf:field org=\"AutoGenerated\" kind=\"CheckBoxField\" titleLocation=\"Left\" clearEvents=\"true\">\
-<lf:prop><lf:id>1</lf:id><lf:id>1</lf:id><lf:id>{idx}:e67e2953-cebe-4d97-bb93-12b17e6384f8</lf:id><lf:id>10000</lf:id></lf:prop>\
-<lf:propName>КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{idx}].USE</lf:propName>\
-<lf:tdp><v8:Type>xs:boolean</v8:Type></lf:tdp><lf:checkData/></lf:field></lf:elemcs>"
-            ));
-            if is_filter_item {
-                let cmp_id = next_id;
-                next_id += 4;
-                elchs.push_str(&format!(
-                    "<lf:elemcs type=\"0\" id=\"{cmp_id}\" pid=\"{grp_id}\" aid=\"0\" \
-name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}ВидСравненияЭлементаОтбора\">\
-<lf:guid>fd61cb9e-92dc-4c31-950a-c5105c637e71</lf:guid></lf:elemcs>\
-<lf:elemcs type=\"3\" id=\"{cmp_id}\"><lf:field org=\"AutoGenerated\" kind=\"InputField\" titleLocation=\"None\" horStretch=\"false\" clearEvents=\"true\">\
-<lf:prop><lf:id>1</lf:id><lf:id>1</lf:id><lf:id>{idx}:e67e2953-cebe-4d97-bb93-12b17e6384f8</lf:id><lf:id>10003</lf:id></lf:prop>\
-<lf:propName>КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{idx}].COMPARISONTYPE</lf:propName>\
-<lf:tdp><v8:Type xmlns:dcsset=\"{NS_DCS_SETTINGS}\">dcsset:DataCompositionComparisonType</v8:Type></lf:tdp>\
-<lf:inputData openBtn=\"false\" allowInputEmptyMultipleValues=\"true\"/></lf:field></lf:elemcs>"
+    let dd = kid(r, "dd");
+    let m = dd.and_then(|d| kid(d, "m"));
+    if let Some(ce) = m
+        .and_then(|m| m.attribute("ce"))
+        .and_then(|c| c.parse().ok())
+    {
+        sf.focus = Some(ce);
+    }
+    let user = kid(r, "pchs").and_then(|p| {
+        p.descendants()
+            .find(|n| n.is_element() && n.tag_name().name() == "userSettings")
+    });
+    let mut change = None;
+    if let Some(user) = user {
+        let top_mains = usize::from(user_kinds(user).first() == Some(&"FilterItemComparison"));
+        let added = if standard {
+            Vec::new()
+        } else {
+            additional_items(user)?
+        };
+        let shown: Vec<(String, String)> = added
+            .iter()
+            .map(|a| (a.left.clone(), a.comparison.clone()))
+            .collect();
+        if shown != sf.added {
+            if top_mains != 0 {
+                return Err(unobserved(
+                    "the main items the user added to the settings form of a list beside a main item of its opening",
                 ));
             }
-            if has_value {
-                let val_id = next_id;
-                next_id += 4;
-                elchs.push_str(&format!(
-                    "<lf:elemcs type=\"0\" id=\"{val_id}\" pid=\"{grp_id}\" aid=\"0\" \
-name=\"КомпоновщикНастроекПользовательскиеНастройкиЭлемент{idx}Значение\">\
-<lf:guid>fd61cb9e-92dc-4c31-950a-c5105c637e71</lf:guid></lf:elemcs>\
-<lf:elemcs type=\"3\" id=\"{val_id}\"><lf:field org=\"AutoGenerated\" kind=\"InputField\" titleLocation=\"None\" autoMaxWidth=\"false\" clearEvents=\"true\">\
-<lf:prop><lf:id>1</lf:id><lf:id>1</lf:id><lf:id>{idx}:e67e2953-cebe-4d97-bb93-12b17e6384f8</lf:id><lf:id>10005</lf:id></lf:prop>\
-<lf:propName>КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{idx}].VALUE</lf:propName>\
-<lf:inputData openBtn=\"false\" allowInputEmptyMultipleValues=\"true\"/></lf:field></lf:elemcs>"
-                ));
-            }
+            change = Some(main_page_changed(
+                cfg,
+                elements,
+                field,
+                sf,
+                &added,
+                title.as_deref(),
+            )?);
+            sf.mains = added.len();
+            sf.added = shown;
         }
     }
 
     let mut out = String::from(PROLOG);
-    out.push_str("<request xmlns=\"");
-    out.push_str(NS_WS);
-    out.push('"');
-    for (p, u) in PREFIXES {
-        out.push_str(&format!(" xmlns:{p}=\"{u}\""));
-    }
-    out.push_str("><id>");
+    out.push_str(&format!("<request {}><id>", super::call::REQUEST_NS));
     escape(id, &mut out);
     out.push_str("</id><fid>");
-    escape(fid, &mut out);
+    escape(&fid, &mut out);
     out.push_str("</fid><fover>");
     escape(fover, &mut out);
     out.push_str(
@@ -1180,20 +1294,288 @@ name=\"КомпоновщикНастроекПользовательскиеН�
     );
     escape(method, &mut out);
     out.push_str("\"><m:ret xsi:nil=\"true\"/></prm>");
-    if !elchs.is_empty() {
-        out.push_str("<elchs>");
-        out.push_str(&elchs);
-        out.push_str("</elchs>");
+    if let Some(c) = &change {
+        out.push_str(&format!("<elchs>{}</elchs>", c.elemcs));
     }
     out.push_str("<pchs/>");
-    if let Some(dd) = kid(r, "dd") {
-        let raw_text = std::str::from_utf8(body)
-            .unwrap_or("")
-            .trim_start_matches('\u{feff}');
-        out.push_str(&raw_text[dd.range()]);
+    if let Some(dd) = dd {
+        let whole = &text[dd.range()];
+        let deleted_alone = change.as_ref().is_some_and(|c| !c.created);
+        match (m, sf.focus) {
+            (Some(m), Some(focus))
+                if !deleted_alone
+                    && m.attributes().all(|a| a.name() == "ce")
+                    && !m.has_children() =>
+            {
+                let at = m.range().start - dd.range().start;
+                let end = m.range().end - dd.range().start;
+                out.push_str(&whole[..at]);
+                out.push_str(&format!("<m ce=\"{focus}\"/>"));
+                out.push_str(&whole[end..]);
+            }
+            _ => out.push_str(whole),
+        }
+    }
+    if let Some(c) = &change {
+        out.push_str("<ucDsc/>");
+        if !c.picmnf.is_empty() {
+            out.push_str(&format!("<picmnf>{}</picmnf>", c.picmnf));
+        }
+        if !c.pre.is_empty() || !c.post.is_empty() {
+            out.push_str(&format!(
+                "<hippo><key>{}</key><pre>{}</pre>",
+                patch_key(&c.pre, &c.post),
+                c.pre
+            ));
+            if !c.post.is_empty() {
+                out.push_str(&format!("<post>{}</post>", c.post));
+            }
+            out.push_str("</hippo>");
+        }
     }
     out.push_str("</request>");
     Ok(out)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MainPage {
+    id: usize,
+    items: Vec<Vec<usize>>,
+    layout: (String, String),
+}
+
+struct MainChange {
+    elemcs: String,
+    picmnf: String,
+    pre: String,
+    post: String,
+    created: bool,
+}
+
+pub(crate) fn compared_with_value(c: &str) -> bool {
+    !matches!(c, "Filled" | "NotFilled")
+}
+
+fn main_page_changed(
+    cfg: &Configuration,
+    elements: &str,
+    field: &FieldOf<'_>,
+    sf: &mut SettingsForm,
+    added: &[Additional],
+    title: Option<&str>,
+) -> Result<MainChange, QueryError> {
+    let old = sf.main_page.take();
+    let mut deleted: Vec<usize> = Vec::new();
+    if let Some(p) = &old {
+        deleted.extend(p.items.iter().flatten());
+        if added.is_empty() {
+            deleted.push(p.id);
+        }
+    }
+    let mut elemcs = String::new();
+    for id in &deleted {
+        elemcs.push_str(&format!("<lf:elemcs type=\"1\" id=\"{id}\"/>"));
+    }
+    let old_layout = old.as_ref().map(|p| p.layout.clone()).unwrap_or_default();
+    let mut new_layout = (String::new(), String::new());
+    let mut first_field = None;
+    if !added.is_empty() {
+        let built = main_items(cfg, elements, field, sf, added, old.as_ref().map(|p| p.id))?;
+        elemcs.push_str(&built.elemcs);
+        new_layout = built.page.layout.clone();
+        first_field = built.first_field;
+        sf.main_page = Some(built.page);
+        sf.next_id = built.next;
+    }
+    if sf.focus.is_some_and(|f| deleted.contains(&f)) {
+        sf.focus = first_field;
+    }
+    let (pre, post) =
+        super::hippo::user_settings_layout_diff(&old_layout, &new_layout).map_err(|e| {
+            unobserved(format!(
+                "the layout of the page «Основные» of the settings form of a list: {e}"
+            ))
+        })?;
+    let mut with_title = String::new();
+    if let Some(t) = title.filter(|_| !pre.is_empty() || !post.is_empty()) {
+        with_title.push_str(
+            "<hlfl:item name=\"\"><hlfl:elem xsi:type=\"hlfl:Form\"><hlfl:e><hlfl:title>",
+        );
+        escape(t, &mut with_title);
+        with_title.push_str("</hlfl:title></hlfl:e></hlfl:elem></hlfl:item>");
+    }
+    with_title.push_str(&post);
+    let picmnf = picture_manifests(&pre, &with_title)?;
+    Ok(MainChange {
+        elemcs,
+        picmnf,
+        pre,
+        post: with_title,
+        created: !added.is_empty(),
+    })
+}
+
+struct MainItems {
+    page: MainPage,
+    elemcs: String,
+    next: usize,
+    first_field: Option<usize>,
+}
+
+fn main_items(
+    cfg: &Configuration,
+    elements: &str,
+    field: &FieldOf<'_>,
+    sf: &SettingsForm,
+    added: &[Additional],
+    page: Option<usize>,
+) -> Result<MainItems, QueryError> {
+    use super::composer_items as ci;
+    const ROOT: &str = "КомпоновщикНастроекПользовательскиеНастройки";
+    let page_id = page.unwrap_or(sf.next_id);
+    let mut created: Vec<(Vec<ci::Node>, Option<&str>)> = Vec::new();
+    let mut created_ids: Vec<PageIds> = Vec::new();
+    let mut laid: Vec<(Vec<ci::Node>, Option<&str>)> = Vec::new();
+    let mut laid_ids: Vec<PageIds> = Vec::new();
+    let mut items: Vec<Vec<usize>> = Vec::new();
+    let mut next = sf.next_id;
+    for (k, a) in added.iter().enumerate() {
+        if a.view_mode != "QuickAccess" && a.view_mode != "Normal" && a.view_mode != "Auto" {
+            return Err(unobserved(format!(
+                "an additional user setting of the view mode {}",
+                a.view_mode
+            )));
+        }
+        let c = comparison_of(field, &a.left)?;
+        let with_page = ci::filter_item_of(compared_with_value(&a.comparison));
+        let ids_at = |base: usize, root: usize| PageIds {
+            a: base,
+            b: base,
+            root,
+            prefix: format!("{ROOT}Элемент{}", a.index),
+            data_ids: vec![
+                "1".into(),
+                "1".into(),
+                format!("{}:e67e2953-cebe-4d97-bb93-12b17e6384f8", a.index),
+            ],
+            data_name: format!("КОМПОНОВЩИКНАСТРОЕК.USERSETTINGS[{}]", a.index),
+            title: c.title.clone(),
+            choice: c.choice.clone(),
+            untitled: a.left.is_empty(),
+        };
+        let nodes = if page.is_none() && k == 0 {
+            with_page.clone()
+        } else {
+            ci::off_page(with_page.clone())
+        };
+        let base = next;
+        let ids = ids_at(base, if page.is_none() && k == 0 { 1 } else { page_id });
+        let mut fields: Vec<usize> = Vec::new();
+        let mut groups: Vec<usize> = Vec::new();
+        for n in &nodes {
+            let id = base + usize::from(n.at.1);
+            match n.kind {
+                ci::Kind::Field(_) => fields.push(id),
+                ci::Kind::Usual { .. } => groups.push(id),
+                _ => {}
+            }
+        }
+        fields.extend(groups);
+        items.push(fields);
+        next += usize::from(ci::span(&nodes, ci::Phase::A));
+        created.push((nodes, None));
+        created_ids.push(ids);
+        if k == 0 {
+            laid.push((with_page, None));
+            laid_ids.push(ids_at(page_id, 1));
+        } else {
+            laid.push((ci::off_page(with_page), None));
+            laid_ids.push(ids_at(base, page_id));
+        }
+    }
+    let first_field = created
+        .first()
+        .zip(created_ids.first())
+        .and_then(|((nodes, _), ids)| {
+            nodes
+                .iter()
+                .find(|n| matches!(n.kind, ci::Kind::Field(_)))
+                .and_then(|n| ci::Ids::id(ids, n.at).parse().ok())
+        });
+    let mut elemcs = String::new();
+    for ((p, _), i) in created.iter().zip(&created_ids) {
+        ci::write_created(&mut elemcs, i, p);
+    }
+    for ((p, _), i) in created.iter().zip(&created_ids) {
+        ci::write_types(&mut elemcs, i, p);
+    }
+    if page.is_none() {
+        let page_at = format!("<lf:elemcs type=\"0\" id=\"{page_id}\" pid=\"1\" aid=\"0\" ");
+        if !elemcs.starts_with(&page_at) {
+            return Err(unobserved("the page «Основные» not the first item created"));
+        }
+        elemcs.replace_range(
+            ..page_at.len(),
+            &format!(
+                "<lf:elemcs type=\"0\" id=\"{page_id}\" pid=\"1\" aid=\"{}\" ",
+                sf.first_page
+            ),
+        );
+    }
+    let (pre, post) = layout_patch(cfg, SETTINGS_FORM_ID, elements, &laid, &laid_ids)?;
+    let mut kept = String::new();
+    let mut rest = pre.as_str();
+    while let Some(at) = rest.find("<hlfl:item name=\"") {
+        let tail = &rest[at..];
+        let end = item_end(tail).ok_or_else(|| unobserved("a layout item without its end"))?;
+        let item = &tail[..end];
+        rest = &tail[end..];
+        let name = &item["<hlfl:item name=\"".len()..];
+        let name = &name[..name.find('"').unwrap_or(0)];
+        if name == ROOT || name == format!("{ROOT}#richGroup") {
+            continue;
+        }
+        if name == format!("{ROOT}Основные") {
+            kept.push_str(&item.replacen(" create=\"true\"", " create=\"true\" index=\"0\"", 1));
+        } else {
+            kept.push_str(item);
+        }
+    }
+    Ok(MainItems {
+        page: MainPage {
+            id: page_id,
+            items,
+            layout: (kept, post),
+        },
+        elemcs,
+        next,
+        first_field,
+    })
+}
+
+fn comparison_of(field: &FieldOf<'_>, left: &str) -> Result<Comparison, QueryError> {
+    if left.is_empty() {
+        return Ok(Comparison {
+            title: String::new(),
+            choice: String::new(),
+        });
+    }
+    let (title, kind, folders) = field(left).ok_or_else(|| {
+        unobserved(format!(
+            "a filter item of the user settings of the field {left}"
+        ))
+    })?;
+    match (kind, folders) {
+        (Kind::Ref(_), Some(choice)) => Ok(Comparison { title, choice }),
+        (Kind::Str(_) | Kind::Num { .. } | Kind::Date(_) | Kind::Bool, _) => Ok(Comparison {
+            title,
+            choice: "FoldersAndItems".to_string(),
+        }),
+        _ => Err(unobserved(format!(
+            "a filter item of the user settings of the field {left} other than a reference, a string, a number, \
+a date, a boolean"
+        ))),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1574,6 +1956,47 @@ pub(super) fn object_fields_for_ref(
     let table_name = format!("{prefix}.{}", obj.name);
     let mt = super::dlist::main_table(cfg, &table_name)?;
     fields_of(cfg, &mt)
+}
+
+pub(crate) struct RefField {
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) tdp: String,
+    pub(crate) table: bool,
+}
+
+pub(crate) fn ref_type_fields<'c>(
+    cfg: &'c Configuration,
+    r: &str,
+) -> Result<Option<(&'c MdObject, Vec<RefField>)>, QueryError> {
+    let Some(obj) = ref_object(cfg, r) else {
+        return Ok(None);
+    };
+    if !matches!(
+        obj.kind,
+        MdKind::Catalog | MdKind::Document | MdKind::ChartOfCharacteristicTypes
+    ) {
+        return Ok(None);
+    }
+    let fields = object_fields_for_ref(cfg, obj)?
+        .into_iter()
+        .map(|f| {
+            let mut tdp = String::new();
+            write_kind_value_type(&mut tdp, &f.kind, false);
+            let tdp = tdp
+                .strip_prefix("<valueType>")
+                .and_then(|t| t.strip_suffix("</valueType>"))
+                .unwrap_or_default()
+                .to_string();
+            RefField {
+                table: matches!(f.kind, Kind::Table),
+                name: f.int,
+                title: f.title,
+                tdp,
+            }
+        })
+        .collect();
+    Ok(Some((obj, fields)))
 }
 
 fn tabular_section_fields(
@@ -1972,6 +2395,85 @@ pub(crate) fn cached_filter_fields(
         write_field_as(&mut out, f, FieldUse::Filter, true);
     }
     out.push_str("</fields></item>");
+    Ok(out)
+}
+
+pub(crate) fn cached_fields(
+    cfg: &Configuration,
+    t: &MainTable,
+    field_uses: &[u8],
+) -> Result<String, QueryError> {
+    if field_uses.is_empty() {
+        return Ok("<item/>".to_string());
+    }
+    let mut out = String::from("<item>");
+    for &u in field_uses {
+        let mut fields = fields_of(cfg, t)?;
+        match u {
+            0 | 2 | 4 => {}
+            5 => retain_by_field_use(&mut fields, 5),
+            other => {
+                return Err(unobserved(format!(
+                    "a cached available field of the use {other}"
+                )));
+            }
+        }
+        if fields.iter().any(|f| {
+            matches!(
+                f.kind,
+                Kind::Uuid | Kind::Characteristic(_) | Kind::RefOrFixedStr(..)
+            ) || (u == 0
+                && (matches!(f.kind, Kind::Str(0) | Kind::DocType(_)) || f.predefined_name))
+        }) {
+            return Err(unobserved(format!(
+                "a cached available field of the use {u} of a kind not observed"
+            )));
+        }
+        let moment = u == 0
+            && match t.object.kind {
+                MdKind::Document => true,
+                MdKind::DocumentJournal => {
+                    return Err(unobserved(
+                        "a cached available field of an appearance of a journal",
+                    ));
+                }
+                _ => false,
+            };
+        let mut titles: Vec<(String, Option<&Field>)> = fields
+            .iter()
+            .map(|f| (bsl_prim::fold_name(&f.title).replace('ё', "е"), Some(f)))
+            .collect();
+        if moment {
+            titles.push((bsl_prim::fold_name("Момент времени"), None));
+        }
+        titles.sort_by(|a, b| a.0.cmp(&b.0));
+        out.push_str(&format!("<fields><use>{}</use>", 1u32 << u));
+        for (_, f) in titles {
+            match f {
+                None => out.push_str(
+                    "<field><dataPathInt>PointInTime</dataPathInt><dataPathRus>МоментВремени</dataPathRus>\
+<title>Момент времени</title><valueType><v8:Type>ent:PointOfTime</v8:Type></valueType><isLeaf>true</isLeaf></field>",
+                ),
+                Some(f) if u == 0 && matches!(f.kind, Kind::Table) => {
+                    let mut one = String::new();
+                    write_field_as(&mut one, f, FieldUse::Order, true);
+                    out.push_str(&one.replace("<availableCompareKind>1048575</availableCompareKind>", ""));
+                }
+                Some(f) => write_field_as(
+                    &mut out,
+                    f,
+                    if u == 0 || u == 5 {
+                        FieldUse::Order
+                    } else {
+                        FieldUse::Filter
+                    },
+                    true,
+                ),
+            }
+        }
+        out.push_str("</fields>");
+    }
+    out.push_str("</item>");
     Ok(out)
 }
 

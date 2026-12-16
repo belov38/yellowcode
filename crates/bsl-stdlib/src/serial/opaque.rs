@@ -81,7 +81,13 @@ fn all_same(x: &[Node], y: &[Node]) -> bool {
     x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same(a, b))
 }
 
-fn paragraphs(body: &[Node]) -> Option<Vec<String>> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FdParagraph {
+    Text(String),
+    Break,
+}
+
+fn paragraphs(body: &[Node]) -> Option<Vec<FdParagraph>> {
     let s = shapes()?;
     let [one, id, Node::List(content), rest @ ..] = body else {
         return None;
@@ -94,24 +100,38 @@ fn paragraphs(body: &[Node]) -> Option<Vec<String>> {
         return None;
     };
     let count = n.as_atom()?.parse::<usize>().ok()?;
-    if zero.as_atom()? != "0" || zero2.as_atom()? != "0" || n2 != n || count != paras.len() {
+    if zero.as_atom()? != "0"
+        || zero2.as_atom()? != "0"
+        || n2 != n
+        || count != paras.len()
+        || paras.is_empty()
+    {
         return None;
     }
-    let (closing, runs) = paras.split_last()?;
     let mut out = Vec::with_capacity(paras.len());
-    for (i, p) in runs.iter().enumerate() {
-        let [one, idx, head @ .., Node::List(run), tail] = p.as_list()? else {
+    for (i, p) in paras.iter().enumerate() {
+        let [one, idx, head @ .., run, tail] = p.as_list()? else {
+            return None;
+        };
+        if one.as_atom()? != "1"
+            || idx.as_atom()?.parse::<usize>().ok()? != i
+            || !same(tail, &s.para_tail)
+        {
+            return None;
+        }
+        if all_same(head, s.closing_head.get(1..)?) && same(run, &s.closing_run) {
+            out.push(FdParagraph::Break);
+            continue;
+        }
+        let Node::List(run) = run else {
             return None;
         };
         let [r1, text, run_rest @ ..] = run.as_slice() else {
             return None;
         };
-        if one.as_atom()? != "1"
-            || idx.as_atom()?.parse::<usize>().ok()? != i
-            || !all_same(head, s.run_head.get(1..)?)
+        if !all_same(head, s.run_head.get(1..)?)
             || r1.as_atom()? != "1"
-            || !all_same(run_rest, &s.run_tail)
-            || !same(tail, &s.para_tail)
+            || !(all_same(run_rest, &s.run_tail) || all_same(run_rest, &s.run_tail_written))
         {
             return None;
         }
@@ -119,20 +139,8 @@ fn paragraphs(body: &[Node]) -> Option<Vec<String>> {
         if text.chars().any(char::is_control) {
             return None;
         }
-        out.push(text);
+        out.push(FdParagraph::Text(text));
     }
-    let [one, idx, head @ .., run, tail] = closing.as_list()? else {
-        return None;
-    };
-    if one.as_atom()? != "1"
-        || idx.as_atom()?.parse::<usize>().ok()? != runs.len()
-        || !all_same(head, s.closing_head.get(1..)?)
-        || !same(run, &s.closing_run)
-        || !same(tail, &s.para_tail)
-    {
-        return None;
-    }
-    out.push(String::new());
     Some(out)
 }
 
@@ -150,10 +158,14 @@ fn empty_document(body: &[Node]) -> bool {
         && all_same(rest, &s.doc_tail)
 }
 
-fn html_of(paras: &[String]) -> String {
+fn html_of(paras: &[FdParagraph]) -> String {
     let mut out = String::from(HTML_HEAD);
     for p in paras {
         out.push_str(HTML_PARA);
+        let p = match p {
+            FdParagraph::Text(t) => t.as_str(),
+            FdParagraph::Break => "",
+        };
         if p.is_empty() {
             out.push_str("<br>");
         }
@@ -172,48 +184,71 @@ fn html_of(paras: &[String]) -> String {
     out
 }
 
-fn text_of(paras: &[String]) -> String {
-    let mut out = paras.join("\n");
-    out.push('\n');
+fn text_of(paras: &[FdParagraph]) -> String {
+    let mut out = String::new();
+    for (i, p) in paras.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        match p {
+            FdParagraph::Text(t) => out.push_str(t),
+            FdParagraph::Break => out.push('\n'),
+        }
+    }
     out
 }
 
 struct Stored {
     t: TypeIdx,
     id: Option<String>,
-    paras: Option<Vec<String>>,
+    paras: Option<Vec<FdParagraph>>,
 }
 
-fn written_body(id: &str, paras: &[String]) -> Option<Node> {
+fn written_body(id: &str, paras: &[FdParagraph]) -> Option<Node> {
     let s = shapes()?;
-    let (_, runs) = paras.split_last()?;
     let n = Node::int(i64::try_from(paras.len()).ok()?);
     let mut content = vec![Node::int(0), n.clone(), Node::int(0), n];
-    for (i, text) in runs.iter().enumerate() {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let mut run = vec![Node::int(1), encode_str(&units)];
-        run.extend(s.run_tail_written.iter().cloned());
+    for (i, para) in paras.iter().enumerate() {
         let mut p = vec![Node::int(1), Node::int(i64::try_from(i).ok()?)];
-        p.extend(s.run_head.get(1..)?.iter().cloned());
-        p.push(Node::List(run));
+        match para {
+            FdParagraph::Text(text) => {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let mut run = vec![Node::int(1), encode_str(&units)];
+                run.extend(s.run_tail_written.iter().cloned());
+                p.extend(s.run_head.get(1..)?.iter().cloned());
+                p.push(Node::List(run));
+            }
+            FdParagraph::Break => {
+                p.extend(s.closing_head.get(1..)?.iter().cloned());
+                p.push(s.closing_run.clone());
+            }
+        }
         p.push(s.para_tail.clone());
         content.push(Node::List(p));
     }
-    let mut closing = vec![Node::int(1), Node::int(i64::try_from(runs.len()).ok()?)];
-    closing.extend(s.closing_head.get(1..)?.iter().cloned());
-    closing.push(s.closing_run.clone());
-    closing.push(s.para_tail.clone());
-    content.push(Node::List(closing));
     let mut body = vec![Node::int(1), Node::atom(id), Node::List(content)];
     body.extend(s.doc_tail.iter().cloned());
     Some(Node::List(body))
+}
+
+pub fn stored_formatted_document(v: &Value) -> Option<(String, Vec<FdParagraph>)> {
+    let Value::Object(o) = v else { return None };
+    let d = o.as_any().downcast_ref::<Stored>()?;
+    Some((d.id.clone()?, d.paras.clone()?))
+}
+
+fn para_bytes(p: &FdParagraph) -> u64 {
+    match p {
+        FdParagraph::Text(t) => t.capacity() as u64 + 24,
+        FdParagraph::Break => 24,
+    }
 }
 
 impl Stored {
     fn bytes(&self) -> u64 {
         self.paras
             .as_ref()
-            .map_or(0, |p| p.iter().map(|s| s.capacity() as u64 + 24).sum())
+            .map_or(0, |p| p.iter().map(para_bytes).sum())
     }
 }
 
@@ -349,7 +384,7 @@ impl ValueCodec for Opaque {
             _ => (None, None),
         };
         if let Some(p) = &paras {
-            ex.reserve(p.iter().map(|s| s.len() as u64 + 24).sum())?;
+            ex.reserve(p.iter().map(para_bytes).sum())?;
         }
         Ok(Value::Object(Rc::new(Stored {
             t: self.t,

@@ -33,8 +33,9 @@ pub use http::{
 mod select;
 mod system;
 pub use system::{
-    SystemSettingsRecord, delete_system_settings_record, save_system_settings_text,
-    system_settings_record,
+    SystemSettingsRecord, delete_system_settings_record, save_settings_parts_in,
+    save_system_settings_parts, save_system_settings_text, settings_files_in,
+    system_settings_files, system_settings_record,
 };
 
 struct Global {

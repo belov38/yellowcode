@@ -1,7 +1,10 @@
 use roxmltree::{Document, Node};
 
+use crate::tabular::ValueList;
 use crate::value::{NS_CONFIG, NS_CORE, NS_XS, Value, fits_depth};
-use crate::xml::{XmlError, escape_text, value_element, value_of, value_text};
+use crate::xml::{
+    XmlError, escape_text, value_element, value_list_content, value_list_of, value_of, value_text,
+};
 
 const NS_WS: &str = "http://v8.1c.ru/8.2/mngsrv/ws";
 const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
@@ -12,8 +15,14 @@ const NS_US: &str = "http://v8.1c.ru/8.2/managed-application/user-settings";
 pub struct WireSearchHistoryItem {
     pub path: String,
     pub comp: i64,
-    pub value: Value,
+    pub value: SearchValue,
     pub pres: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchValue {
+    Value(Value),
+    Type { ns: String, name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +30,10 @@ pub enum WireSetting {
     Value(Value),
     SearchHistory(Vec<WireSearchHistoryItem>),
     WindowSettings(Vec<(String, String)>),
+    HelpSettings {
+        ih: Box<ValueList>,
+        sh: Box<ValueList>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +64,7 @@ fn parse_search_history(node: Node<'_, '_>) -> Result<Vec<WireSearchHistoryItem>
         }
         let mut path = String::new();
         let mut comp: Option<i64> = None;
-        let mut value = Value::Undefined;
+        let mut value = SearchValue::Value(Value::Undefined);
         let mut pres = String::new();
         for f in child.children().filter(|c| c.is_element()) {
             if f.tag_name().namespace() != Some(NS_DL) {
@@ -69,7 +82,10 @@ fn parse_search_history(node: Node<'_, '_>) -> Result<Vec<WireSearchHistoryItem>
                             .map_err(|_| XmlError::Shape(format!("bad dl:comp {t:?}")))?,
                     );
                 }
-                "value" => value = value_of(f)?,
+                "value" if resolve_xsi_type(f) == Some((Some(NS_CORE), "Type")) => {
+                    value = type_of(f)?;
+                }
+                "value" => value = SearchValue::Value(value_of(f)?),
                 "pres" => pres = f.text().unwrap_or_default().to_owned(),
                 other => {
                     return Err(XmlError::Shape(format!(
@@ -129,6 +145,37 @@ fn parse_window_settings(node: Node<'_, '_>) -> Result<Vec<(String, String)>, Xm
     Ok(entries)
 }
 
+fn parse_help_settings(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
+    let (mut ih, mut sh) = (None, None);
+    for child in node.children().filter(|c| c.is_element()) {
+        let slot = match (child.tag_name().namespace(), child.tag_name().name()) {
+            (Some(NS_US), "ih") => &mut ih,
+            (Some(NS_US), "sh") => &mut sh,
+            (_, other) => {
+                return Err(XmlError::UnsupportedPart(format!(
+                    "us:HelpSettings element {other}"
+                )));
+            }
+        };
+        if slot.is_some() {
+            return Err(XmlError::Shape(format!(
+                "us:HelpSettings: us:{} twice",
+                child.tag_name().name()
+            )));
+        }
+        *slot = Some(value_list_of(child)?);
+    }
+    match (ih, sh) {
+        (Some(ih), Some(sh)) => Ok(WireSetting::HelpSettings {
+            ih: Box::new(ih),
+            sh: Box::new(sh),
+        }),
+        _ => Err(XmlError::UnsupportedPart(
+            "us:HelpSettings without us:ih or us:sh".to_owned(),
+        )),
+    }
+}
+
 fn parse_setting_node(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
     if node.attribute((NS_XSI, "nil")) == Some("true") {
         return Ok(WireSetting::Value(Value::Undefined));
@@ -139,6 +186,9 @@ fn parse_setting_node(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
         }
         if ns == Some(NS_US) && local == "WindowSettings" {
             return parse_window_settings(node).map(WireSetting::WindowSettings);
+        }
+        if ns == Some(NS_US) && local == "HelpSettings" {
+            return parse_help_settings(node);
         }
     }
     value_of(node).map(WireSetting::Value)
@@ -255,6 +305,48 @@ pub fn parse_user_settings_array(body: &[u8]) -> Result<Vec<WireSaveArrayItem>, 
     Ok(out)
 }
 
+fn type_of(node: Node<'_, '_>) -> Result<SearchValue, XmlError> {
+    let text = node.text().unwrap_or_default().trim();
+    let bad = || XmlError::Shape(format!("bad v8:Type {text:?}"));
+    let (ns, name) = if let Some(rest) = text.strip_prefix('{') {
+        let (ns, name) = rest.split_once('}').ok_or_else(bad)?;
+        (ns.to_owned(), name.to_owned())
+    } else if let Some((prefix, name)) = text.split_once(':') {
+        let ns = node.lookup_namespace_uri(Some(prefix)).ok_or_else(bad)?;
+        (ns.to_owned(), name.to_owned())
+    } else {
+        let ns = node.lookup_namespace_uri(None).unwrap_or_default();
+        (ns.to_owned(), text.to_owned())
+    };
+    if name.is_empty() {
+        return Err(bad());
+    }
+    Ok(SearchValue::Type { ns, name })
+}
+
+fn search_value_element(value: &SearchValue) -> Result<String, XmlError> {
+    match value {
+        SearchValue::Value(v) => value_element("dl:value", v),
+        SearchValue::Type { ns, name } => {
+            let (decl, prefix) = match ns.as_str() {
+                NS_CONFIG => (String::new(), "cfg"),
+                NS_CORE => (String::new(), "v8"),
+                NS_XS => (String::new(), "xs"),
+                "" => (String::new(), ""),
+                other => (format!(" xmlns:d3p2=\"{}\"", escape_text(other)), "d3p2"),
+            };
+            let qname = if prefix.is_empty() {
+                escape_text(name)
+            } else {
+                format!("{prefix}:{}", escape_text(name))
+            };
+            Ok(format!(
+                "<dl:value{decl} xsi:type=\"v8:Type\">{qname}</dl:value>"
+            ))
+        }
+    }
+}
+
 pub fn build_user_setting_response(setting: &WireSetting) -> Result<Vec<u8>, XmlError> {
     match setting {
         WireSetting::Value(v) => {
@@ -288,7 +380,7 @@ xsi:type=\"dl:SearchHistory\""
                 r.push_str("</dl:path><dl:comp>");
                 r.push_str(&item.comp.to_string());
                 r.push_str("</dl:comp>");
-                r.push_str(&value_element("dl:value", &item.value)?);
+                r.push_str(&search_value_element(&item.value)?);
                 r.push_str("<dl:pres>");
                 r.push_str(&escape_text(&item.pres));
                 r.push_str("</dl:pres></dl:item>");
@@ -313,6 +405,18 @@ xmlns:xsi=\"{NS_XSI}\" xsi:type=\"us:WindowSettings\""
                 r.push_str("</us:viewKey><us:viewElement>");
                 r.push_str(&escape_text(v));
                 r.push_str("</us:viewElement>");
+            }
+            r.push_str("</response>");
+            Ok(r.into_bytes())
+        }
+        WireSetting::HelpSettings { ih, sh } => {
+            let mut r = format!(
+                "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<response xmlns=\"{NS_WS}\" xmlns:us=\"{NS_US}\" xmlns:v8=\"{NS_CORE}\" xmlns:xs=\"{NS_XS}\" \
+xmlns:xsi=\"{NS_XSI}\" xsi:type=\"us:HelpSettings\">"
+            );
+            for (name, l) in [("ih", ih), ("sh", sh)] {
+                r.push_str(&format!("<us:{name}>{}</us:{name}>", value_list_content(l)));
             }
             r.push_str("</response>");
             Ok(r.into_bytes())

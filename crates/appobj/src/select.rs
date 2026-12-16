@@ -965,6 +965,11 @@ impl SelectionObject {
                     .transpose()
                     .map_err(|_| ex.out_of_memory())?;
                 budget::reserve(ex, self.bytes(&st).saturating_add(conversion))?;
+                if let QValue::PointInTime(m) = q {
+                    let m = **m;
+                    drop(st);
+                    return Ok(crate::queryhost::moment_value(&self.app, ex, &m)?);
+                }
                 Ok(to_value(&self.app, q, fd)?)
             }
             None => match fd {

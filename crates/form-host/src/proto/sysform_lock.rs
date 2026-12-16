@@ -199,6 +199,14 @@ const CHANGED_FORM_XML: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" 
 </Form>"#;
 
 const BLOCKING_CLIENT_CTX: &str = "\u{feff}&AtClient\r\n\
+Var ExternalObject;\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure Init(Owner)\r\n\
+\tExternalObject = Owner;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
 Procedure OnOpen(Cancel)\r\n\
 \tAttributeTimer = 10;\r\n\
 \tAttachIdleHandler(\"UpdateTimer\", 1);\r\n\
@@ -210,7 +218,29 @@ Procedure UpdateTimer()\r\n\
 \t\tAttributeTimer = AttributeTimer - 1;\r\n\
 \tElse\r\n\
 \t\tAttributeTimer = 10;\r\n\
+\t\tAskLockAgain();\r\n\
 \tEndIf;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure AskLockAgain()\r\n\
+\tAnswer = ExternalObject.RetryBlock();\r\n\
+\tIf Answer = 1 Then\r\n\
+\t\tDetachIdleHandler(\"UpdateTimer\");\r\n\
+\t\tClose();\r\n\
+\tElsIf Answer = 2 Then\r\n\
+\t\tDetachIdleHandler(\"UpdateTimer\");\r\n\
+\t\tOpenForm(\"sysForm:ObjectChangedOrDeleted\", , , , , ,\r\n\
+\t\t\tNew NotifyDescription(\"AfterDataChanged\", ThisObject), FormWindowOpeningMode.LockWholeInterface);\r\n\
+\tEndIf;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure AfterDataChanged(Result, Parameters) Export\r\n\
+\tIf Result <> Undefined Then\r\n\
+\t\tExternalObject.UpdateData();\r\n\
+\tEndIf;\r\n\
+\tClose();\r\n\
 EndProcedure\r\n\
 \r\n\
 &AtClient\r\n\
@@ -231,6 +261,7 @@ EndProcedure\r\n\
 &AtClient\r\n\
 Procedure RetryBlock(Command)\r\n\
 \tAttributeTimer = 10;\r\n\
+\tAskLockAgain();\r\n\
 EndProcedure\r\n\
 \r\n\
 &AtClient\r\n\
@@ -638,6 +669,7 @@ pub(crate) fn open_blocking(
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
+        added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
         events: Vec::new(),
@@ -760,6 +792,7 @@ pub(crate) fn open_changed(
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
+        added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
         events: Vec::new(),

@@ -284,7 +284,7 @@ impl TablePeriod {
     }
 
     pub fn is_none(&self) -> bool {
-        self.start == EMPTY_DATE && self.end == EMPTY_DATE
+        self.variant == "Custom" && self.start == EMPTY_DATE && self.end == EMPTY_DATE
     }
 
     pub fn parse(s: &str) -> Result<TablePeriod, ListError> {
@@ -317,19 +317,33 @@ impl TablePeriod {
         })
     }
 
+    pub(crate) fn xml_inner(&self) -> String {
+        if self.variant == "Custom" {
+            format!(
+                "<v8:variant xsi:type=\"v8:StandardPeriodVariant\">{}</v8:variant><v8:startDate>{}</v8:startDate>\
+<v8:endDate>{}</v8:endDate>",
+                escape_text(&self.variant),
+                escape_text(&self.start),
+                escape_text(&self.end)
+            )
+        } else {
+            format!(
+                "<v8:variant xsi:type=\"v8:StandardPeriodVariant\">{}</v8:variant>",
+                escape_text(&self.variant)
+            )
+        }
+    }
+
     fn xml(&self) -> String {
-        format!(
-            "<period><v8:variant xsi:type=\"v8:StandardPeriodVariant\">{}</v8:variant><v8:startDate>{}</v8:startDate>\
-<v8:endDate>{}</v8:endDate></period>",
-            escape_text(&self.variant),
-            escape_text(&self.start),
-            escape_text(&self.end)
-        )
+        format!("<period>{}</period>", self.xml_inner())
     }
 }
 
 impl std::fmt::Display for TablePeriod {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.variant != "Custom" {
+            return f.write_str(&self.variant);
+        }
         let side = |d: &str| {
             if d == EMPTY_DATE {
                 String::new()
@@ -343,17 +357,26 @@ impl std::fmt::Display for TablePeriod {
 
 const EMPTY_DATE: &str = "0001-01-01T00:00:00";
 
-fn standard_period(n: Node) -> Option<TablePeriod> {
+pub(crate) fn standard_period(n: Node) -> Option<TablePeriod> {
     if n.attribute((NS_XSI, "type"))
         .is_none_or(|t| !t.ends_with(":StandardPeriod"))
     {
         return None;
     }
     const NS_V8: &str = "http://v8.1c.ru/8.1/data/core";
+    let variant = child_text(n, NS_V8, "variant")?;
+    let (start, end) = if variant == "Custom" {
+        (
+            child_text(n, NS_V8, "startDate").unwrap_or_else(|| EMPTY_DATE.into()),
+            child_text(n, NS_V8, "endDate").unwrap_or_else(|| EMPTY_DATE.into()),
+        )
+    } else {
+        (EMPTY_DATE.into(), EMPTY_DATE.into())
+    };
     Some(TablePeriod {
-        variant: child_text(n, NS_V8, "variant")?,
-        start: child_text(n, NS_V8, "startDate")?,
-        end: child_text(n, NS_V8, "endDate")?,
+        variant,
+        start,
+        end,
     })
 }
 
@@ -1525,6 +1548,7 @@ pub enum Position {
         parent: Option<Ref>,
     },
     CancelFlat(Ref),
+    RefreshTop,
     AtRecord(RecordKey),
 }
 
@@ -1660,6 +1684,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         Position::Group(_)
         | Position::After(_)
         | Position::FirstRow
+        | Position::RefreshTop
         | Position::Next(..)
         | Position::CancelFlat(_)
         | Position::AtRecord(_) => false,
@@ -1672,6 +1697,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
     let source = match &q.position {
         Position::Shown
         | Position::FirstRow
+        | Position::RefreshTop
         | Position::Search(_)
         | Position::CancelFlat(_)
         | Position::AtRecord(_) => 0,
@@ -1710,9 +1736,10 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             a.push_str(" showTree=\"true\" level=\"-1\" autoLevel=\"true\"")
         }
         Position::After(After::Group(_)) => a.push_str(" showTree=\"true\" level=\"-1\""),
-        Position::After(After::Record(_)) | Position::Shown | Position::FirstRow => {
-            a.push_str(" level=\"-1\"")
-        }
+        Position::After(After::Record(_))
+        | Position::Shown
+        | Position::FirstRow
+        | Position::RefreshTop => a.push_str(" level=\"-1\""),
         Position::GroupAround(_) => a.push_str(" autoParent=\"true\" level=\"-1\""),
         _ => a.push_str(" autoParent=\"true\" level=\"-1\" autoLevel=\"true\""),
     }
@@ -1726,6 +1753,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
             | Position::ViewMode { .. }
             | Position::GroupedAt(_)
             | Position::AtRecord(_)
+            | Position::RefreshTop
     );
     match (&q.settings, &f.descr.digest) {
         (None, _) if matches!(q.position, Position::GroupAround(_)) => {}
@@ -1823,6 +1851,7 @@ pub fn dlist_query(q: &DlistQuery) -> Vec<u8> {
         Position::Current(_) | Position::GroupAround(_) => {}
         Position::Top
         | Position::FirstRow
+        | Position::RefreshTop
         | Position::Shown
         | Position::Parent(_)
         | Position::InGroup(..)
@@ -2333,6 +2362,43 @@ pub fn save_element_settings_request(
     ))
 }
 
+fn set_first_list_row(run: &mut crate::formcall::FormRun, table: i64, from_end: bool) {
+    let target = run.list_rows(table).and_then(|rows| {
+        if from_end {
+            rows.into_iter().last()
+        } else {
+            rows.into_iter().next()
+        }
+    });
+    let tc = run.current_mut().table_mut(table);
+    match target {
+        Some(row) => {
+            if let Some(k) = row.key {
+                tc.row = Some(k);
+                tc.record = None;
+                tc.group = None;
+            } else if let Some(rec) = row.record {
+                tc.row = None;
+                tc.record = Some(rec);
+                tc.group = None;
+            } else if let Some(grp) = row.group {
+                tc.row = None;
+                tc.record = None;
+                tc.group = Some(grp);
+            } else {
+                tc.row = None;
+                tc.record = None;
+                tc.group = None;
+            }
+        }
+        None => {
+            tc.row = None;
+            tc.record = None;
+            tc.group = None;
+        }
+    }
+}
+
 impl<R: RandomSource> Session<R> {
     pub fn save_element_settings(
         &mut self,
@@ -2375,14 +2441,15 @@ impl<R: RandomSource> Session<R> {
             return Ok(false);
         };
         let types = run.list_type_index();
+        let pending = run.take_list_pending_settings(form.data_path);
         let q = DlistQuery {
             form: &form,
             forward: true,
             backward: false,
             page: 22,
             position: Position::Shown,
-            settings: None,
-            period: None,
+            settings: pending.as_deref().map(|s| (s, form.changes_version)),
+            period: form.period.as_ref(),
             refresh: false,
             choice_mode: false,
         };
@@ -2420,7 +2487,7 @@ impl<R: RandomSource> Session<R> {
             page: 22,
             position: Position::InGroup(parent.clone(), level),
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh: false,
             choice_mode: choice,
         };
@@ -2447,7 +2514,7 @@ impl<R: RandomSource> Session<R> {
             page: 22,
             position: Position::FirstRow,
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh: false,
             choice_mode: run.table_choice_mode(table),
         };
@@ -2489,7 +2556,7 @@ impl<R: RandomSource> Session<R> {
             page: 42,
             position: Position::Root(empty),
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh: false,
             choice_mode: run.table_choice_mode(table),
         };
@@ -2531,7 +2598,7 @@ impl<R: RandomSource> Session<R> {
             page: 42,
             position,
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh,
             choice_mode: false,
         };
@@ -2572,7 +2639,7 @@ impl<R: RandomSource> Session<R> {
             page: 22,
             position: Position::Next(last, parent, level),
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh: false,
             choice_mode: run.table_choice_mode(table),
         };
@@ -2605,7 +2672,7 @@ impl<R: RandomSource> Session<R> {
                 parent,
             },
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh: true,
             choice_mode: run.table_choice_mode(table),
         };
@@ -2648,7 +2715,7 @@ impl<R: RandomSource> Session<R> {
             page: 22,
             position: Position::Expand(parent.clone(), None),
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh: false,
             choice_mode: run.table_choice_mode(table),
         };
@@ -2700,13 +2767,80 @@ impl<R: RandomSource> Session<R> {
             page: 22,
             position: Position::Group(group.clone()),
             settings: None,
-            period: None,
+            period: form.period.as_ref(),
             refresh: false,
             choice_mode: run.table_choice_mode(table),
         };
         let portion = self.dlist(&q, &types)?;
         run.merge_list_refs(table, &portion);
         Ok(())
+    }
+
+    pub fn form_list_refresh_table(
+        &mut self,
+        run: &mut crate::formcall::FormRun,
+        table: i64,
+    ) -> Result<bool, SessionError> {
+        if !run.has_dynamic_list(table) {
+            return Ok(false);
+        }
+        let current = run.current().table(table).cloned();
+        if let Some(key) = current.as_ref().and_then(|t| t.record.clone()) {
+            self.form_list_refresh_record(run, table, &key)?;
+            let still = run
+                .list_rows(table)
+                .is_some_and(|rows| rows.iter().any(|r| r.record.as_ref() == Some(&key)));
+            if !still {
+                set_first_list_row(run, table, false);
+            }
+            return Ok(true);
+        }
+        if let Some(Value::Ref(r)) = current.as_ref().and_then(|t| t.row.clone()) {
+            self.form_list_refresh(run, table, &r)?;
+            let still = run.list_rows(table).is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.key.as_ref() == Some(&Value::Ref(r.clone())))
+            });
+            if !still {
+                set_first_list_row(run, table, false);
+            }
+            return Ok(true);
+        }
+        let kept = run.list_form(table);
+        let shown = kept.is_none();
+        let Some(form) = kept.or_else(|| run.shown_list_form(table)) else {
+            return Ok(false);
+        };
+        let types = run.list_type_index();
+        let pending = run.take_list_pending_settings(form.data_path);
+        let q = DlistQuery {
+            form: &form,
+            forward: true,
+            backward: false,
+            page: 42,
+            position: Position::RefreshTop,
+            settings: pending.as_deref().map(|s| (s, form.changes_version)),
+            period: form.period.as_ref(),
+            refresh: true,
+            choice_mode: run.table_choice_mode(table),
+        };
+        let req = crate::body::zstd_compress(&dlist_query(&q));
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step("dlist", "POST", "/e1cib/dlist?cmd=query", &h, &req, &[200])?;
+        let decoded = Self::decoded(&resp)?;
+        let portion = parse_dlist_described(&decoded, &types)?;
+        let from_end = !portion.not_found
+            && portion.current.is_none()
+            && portion.backward.as_ref().is_none_or(|b| b.rows.is_empty());
+        if shown {
+            if let Some(list) = list_of_portion(table, &portion) {
+                run.add_list(list);
+            }
+        } else {
+            run.replace_list_portion(table, &portion);
+        }
+        set_first_list_row(run, table, from_end);
+        Ok(true)
     }
 
     pub fn run_list(&mut self, q: &ListQuery) -> Result<ListView, SessionError> {

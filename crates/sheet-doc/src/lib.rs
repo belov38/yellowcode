@@ -34,6 +34,50 @@ pub fn register(reg: &mut Registry) {
         bsl_stdlib::register_codec(t, Arc::new(serial::Refused));
         let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(serial::Refused));
     }
+    if let Some(t) = platform_catalog::catalog().find_type("PageOrientation") {
+        let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(PageOrientationXdto(t)));
+    }
+}
+
+struct PageOrientationXdto(platform_catalog::TypeIdx);
+
+impl bsl_stdlib::XdtoCodec for PageOrientationXdto {
+    fn to_xdto(
+        &self,
+        ex: &mut bsl_vm::Execution,
+        v: &bsl_vm::ObjRef,
+        s: &mut bsl_stdlib::XdtoCtx,
+    ) -> Result<bsl_stdlib::XdtoData, bsl_vm::Exception> {
+        let value = bsl_vm::Value::Object(v.clone());
+        let Some(e) = bsl_stdlib::enums::as_enum_value(&value) else {
+            return Err(s.mismatch(ex));
+        };
+        let name = e.name_en().to_string();
+        Ok(bsl_stdlib::XdtoData::Value {
+            projection: None,
+            ty: self.xdto_type(),
+            value: bsl_vm::Value::from(name.as_str()),
+            lexical: name,
+        })
+    }
+
+    fn from_xdto(
+        &self,
+        ex: &mut bsl_vm::Execution,
+        d: &bsl_stdlib::XdtoData,
+        s: &mut bsl_stdlib::XdtoCtx,
+    ) -> Result<bsl_vm::Value, bsl_vm::Exception> {
+        match d {
+            bsl_stdlib::XdtoData::Value { lexical, .. } => {
+                bsl_stdlib::enums::enum_value(self.0, lexical).ok_or_else(|| s.mismatch(ex))
+            }
+            _ => Err(s.mismatch(ex)),
+        }
+    }
+
+    fn xdto_type(&self) -> bsl_lib::xdto::QName {
+        bsl_lib::xdto::QName::new("http://v8.1c.ru/8.2/data/spreadsheet", "PageOrientation")
+    }
 }
 
 pub fn from_template_xml(text: &str) -> Result<Value, XmlError> {

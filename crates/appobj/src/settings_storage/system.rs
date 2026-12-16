@@ -9,6 +9,10 @@ use bsl_vm::Execution;
 use ibschema::fields::FieldValue;
 use ibschema::values::RefId;
 
+type FoundRecord = (String, Option<Vec<u8>>);
+
+pub type SettingsFile = (String, Vec<u8>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemSettingsRecord {
     pub version: String,
@@ -21,8 +25,46 @@ pub fn system_settings_record(
     settings: &str,
     user: &str,
 ) -> Result<Option<SystemSettingsRecord>, String> {
+    Ok(
+        find_record(app, object, settings, user)?.map(|(version, data)| SystemSettingsRecord {
+            version,
+            text: data.as_deref().and_then(stream_text),
+        }),
+    )
+}
+
+fn system_settings_blob(
+    app: &Application,
+    object: &str,
+    settings: &str,
+    user: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    Ok(find_record(app, object, settings, user)?.and_then(|(_, data)| data))
+}
+
+type FoundRecordIn = (String, Option<Vec<u8>>, String);
+
+fn find_record(
+    app: &Application,
+    object: &str,
+    settings: &str,
+    user: &str,
+) -> Result<Option<FoundRecord>, String> {
+    Ok(
+        find_record_in(app, "SystemSettings", object, settings, user)?
+            .map(|(version, data, _)| (version, data)),
+    )
+}
+
+fn find_record_in(
+    app: &Application,
+    table_name: &str,
+    object: &str,
+    settings: &str,
+    user: &str,
+) -> Result<Option<FoundRecordIn>, String> {
     let storage = app.store().storage();
-    let Some(id) = storage.table_by_name("SystemSettings") else {
+    let Some(id) = storage.table_by_name(table_name) else {
         return Ok(None);
     };
     let table = storage.table(id).clone();
@@ -39,6 +81,7 @@ pub fn system_settings_record(
         at("Version")?,
         at("SettingsData")?,
     );
+    let presentation_at = at("SettingsPresentation").ok();
     let key = |row: &[FieldValue], at: usize| match row.get(at) {
         Some(FieldValue::String(s)) => s.clone(),
         _ => String::new(),
@@ -67,13 +110,103 @@ pub fn system_settings_record(
             .to_string(),
             _ => return Err("the version of a record of the system settings".to_string()),
         };
-        let text = match row.get(data_at) {
-            Some(FieldValue::Storage(b) | FieldValue::Binary(b)) => stream_text(b),
+        let data = match row.get(data_at) {
+            Some(FieldValue::Storage(b) | FieldValue::Binary(b)) => Some(b.to_vec()),
             _ => None,
         };
-        return Ok(Some(SystemSettingsRecord { version, text }));
+        let presentation = presentation_at.map(|p| key(&row, p)).unwrap_or_default();
+        return Ok(Some((version, data, presentation)));
     }
     Ok(None)
+}
+
+pub fn system_settings_files(
+    app: &Application,
+    object: &str,
+    settings: &str,
+    user: &str,
+) -> Result<Option<Vec<SettingsFile>>, String> {
+    let Some(blob) = system_settings_blob(app, object, settings, user)? else {
+        return Ok(None);
+    };
+    container_files(&blob).map(Some)
+}
+
+fn container_files(blob: &[u8]) -> Result<Vec<SettingsFile>, String> {
+    let c =
+        v8cont::Container::open(blob).map_err(|e| format!("the container of a record: {e:?}"))?;
+    let mut files = Vec::new();
+    for e in c.entries() {
+        let mut data = c
+            .read_data(e)
+            .map_err(|e| format!("a file of the container of a record: {e:?}"))?;
+        if e.name == "$Stream$" {
+            if data.starts_with(b"\xef\xbb\xbf") {
+                data.drain(..3);
+            }
+            while data.last() == Some(&0) {
+                data.pop();
+            }
+        }
+        files.push((e.name.clone(), data));
+    }
+    Ok(files)
+}
+
+pub fn settings_files_in(
+    app: &Application,
+    table_name: &str,
+    object: &str,
+    settings: &str,
+    user: &str,
+) -> Result<Option<Vec<SettingsFile>>, String> {
+    let Some((_, Some(blob), _)) = find_record_in(app, table_name, object, settings, user)? else {
+        return Ok(None);
+    };
+    container_files(&blob).map(Some)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the keys and the value of one record"
+)]
+pub fn save_settings_parts_in(
+    app: &Application,
+    ex: &mut Execution,
+    table_name: &str,
+    object: &str,
+    settings: &str,
+    user: &str,
+    presentation: Option<&str>,
+    text: &str,
+    parts: &[Vec<u8>],
+) -> Result<String, String> {
+    if app.options().read_only_scope.is_some() {
+        return Err("the application is read-only".to_string());
+    }
+    if object.chars().count() > OBJECT_KEY_LEN {
+        return Err("the object key of the settings is too long".to_string());
+    }
+    let kept = match presentation {
+        Some(p) => p.to_string(),
+        None => find_record_in(app, table_name, object, settings, user)?
+            .map(|(_, _, p)| p)
+            .unwrap_or_default(),
+    };
+    let now = now(ex).map_err(|e| format!("{e:?}"))?;
+    let changed = universal_now(ex).map_err(|e| format!("{e:?}"))?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let blob = container::build(body, parts, now)?;
+    let fresh = Fresh {
+        object,
+        settings,
+        user,
+        presentation: &kept,
+        data: Some(blob),
+        changed,
+    };
+    let version = put_in(app, table_name, ex, "Сохранить", &fresh).map_err(|e| format!("{e:?}"))?;
+    Ok(version.to_string())
 }
 
 pub fn save_system_settings_text(
@@ -84,6 +217,18 @@ pub fn save_system_settings_text(
     user: &str,
     text: &str,
 ) -> Result<String, String> {
+    save_system_settings_parts(app, ex, object, settings, user, text, &[])
+}
+
+pub fn save_system_settings_parts(
+    app: &Application,
+    ex: &mut Execution,
+    object: &str,
+    settings: &str,
+    user: &str,
+    text: &str,
+    parts: &[Vec<u8>],
+) -> Result<String, String> {
     if app.options().read_only_scope.is_some() {
         return Err("the application is read-only".to_string());
     }
@@ -93,7 +238,7 @@ pub fn save_system_settings_text(
     let now = now(ex).map_err(|e| format!("{e:?}"))?;
     let changed = universal_now(ex).map_err(|e| format!("{e:?}"))?;
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let blob = container::build(body, &[], now)?;
+    let blob = container::build(body, parts, now)?;
     let fresh = Fresh {
         object,
         settings,

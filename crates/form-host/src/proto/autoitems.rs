@@ -1447,6 +1447,21 @@ fn full_name_en(o: &MdObject) -> String {
     format!("{word}.{}", o.name)
 }
 
+fn object_name_en(o: &MdObject) -> String {
+    let word = match o.kind {
+        MdKind::Catalog => "Catalog",
+        MdKind::Document => "Document",
+        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypes",
+        MdKind::ExchangePlan => "ExchangePlan",
+        MdKind::ChartOfAccounts => "ChartOfAccounts",
+        MdKind::BusinessProcess => "BusinessProcess",
+        MdKind::Task => "Task",
+        MdKind::ChartOfCalculationTypes => "ChartOfCalculationTypes",
+        _ => "",
+    };
+    format!("{word}.{}", o.name)
+}
+
 fn text_is(o: &MdObject, prop: &str, value: &str) -> bool {
     matches!(o.prop(prop), Some(Value::Text(t)) if t == value)
 }
@@ -1526,7 +1541,7 @@ fn kind_word(o: &MdObject) -> &'static str {
     }
 }
 
-fn based_on_cmd_index(kind: MdKind) -> &'static str {
+pub(crate) fn based_on_cmd_index(kind: MdKind) -> &'static str {
     match kind {
         MdKind::Catalog | MdKind::ChartOfCharacteristicTypes | MdKind::ChartOfAccounts => "3",
         _ => "2",
@@ -1538,17 +1553,51 @@ fn based_on(
     o: &MdObject,
     prefix: &str,
     denied: &std::collections::HashSet<brace::Guid>,
+    added: &[AddedCommand],
 ) -> AutoItem {
-    let children = based_on_objects(cfg, o)
+    let title = |x: &MdObject| {
+        format!(
+            "{}: создать на основании",
+            ru(x.prop("ObjectPresentation")).unwrap_or_else(|| synonym(x))
+        )
+    };
+    let mut rest: Vec<&MdObject> = based_on_objects(cfg, o)
         .filter(|x| !denied.contains(&x.id))
+        .collect();
+    let mut placed: Vec<&AddedCommand> = added
+        .iter()
+        .filter(|a| a.group == "FormCommandBarCreateBasedOn")
+        .collect();
+    placed.sort_by_key(|a| a.index);
+    let mut ordered = Vec::new();
+    for a in placed {
+        let Some(at) = rest.iter().position(|x| {
+            a.command == format!("{}.StandardCommand.CreateBasedOn", object_name_en(x))
+        }) else {
+            continue;
+        };
+        ordered.push(rest.remove(at));
+    }
+    let nocase = |t: &str| -> Vec<u16> {
+        t.chars()
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+            .encode_utf16()
+            .collect()
+    };
+    rest.sort_by_cached_key(|x| {
+        (
+            nocase(&title(x)),
+            format!("{}:{}", based_on_cmd_index(x.kind), x.id),
+        )
+    });
+    ordered.extend(rest);
+    let children = ordered
+        .into_iter()
         .map(|x| {
-            let title = format!(
-                "{}: создать на основании",
-                ru(x.prop("ObjectPresentation")).unwrap_or_else(|| synonym(x))
-            );
             AutoItem::button(
                 format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name),
-                &title,
+                &title(x),
             )
         })
         .collect();
@@ -1565,7 +1614,11 @@ fn based_on_objects<'c>(
     cfg: &'c Configuration,
     o: &MdObject,
 ) -> impl Iterator<Item = &'c MdObject> {
-    let me = full_name_en(o);
+    let me: Vec<String> = if o.kind == MdKind::DocumentJournal {
+        refs(o, "RegisteredDocuments")
+    } else {
+        vec![full_name_en(o)]
+    };
     cfg.objects
         .iter()
         .filter(|x| {
@@ -1582,7 +1635,11 @@ fn based_on_objects<'c>(
             )
         })
         .filter(|x| !matches!(x.prop("UseStandardCommands"), Some(Value::Bool(false))))
-        .filter(move |x| refs(x, "BasedOn").iter().any(|r| r == &me))
+        .filter(move |x| refs(x, "BasedOn").iter().any(|r| me.contains(r)))
+}
+
+pub(crate) fn based_on_candidates(cfg: &Configuration, o: &MdObject) -> Vec<brace::Guid> {
+    based_on_objects(cfg, o).map(|x| x.id).collect()
 }
 
 pub(crate) fn based_on_target(cfg: &Configuration, form: &str, item: &str) -> Option<String> {
@@ -1794,7 +1851,7 @@ pub(crate) fn object_form_bar(
     important.extend(common_important(cfg, added, rights));
     out.extend(menus_and_tail(
         important,
-        based_on(cfg, o, "Форма", &rights.based_on_denied),
+        based_on(cfg, o, "Форма", &rights.based_on_denied, added),
         group_menus(cfg, Some(o), added, rights),
         own,
     ));
@@ -1831,15 +1888,17 @@ fn object_commands(
         MdKind::Catalog => "CatalogRef",
         MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
         MdKind::Document => "DocumentRef",
+        MdKind::DocumentJournal => "",
         _ => return,
     };
     let me = format!("{word}.{}", o.name);
     let mut ids: Vec<(String, String)> = Vec::new();
     for x in cfg.objects.iter().filter(|x| {
-        matches!(
-            x.kind,
-            MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
-        )
+        !word.is_empty()
+            && matches!(
+                x.kind,
+                MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
+            )
     }) {
         for c in x
             .children
@@ -2029,10 +2088,8 @@ pub(crate) fn list_form_bar(
     if editable {
         let docs = refs(o, "RegisteredDocuments");
         if o.kind == MdKind::DocumentJournal && docs.len() > 1 {
-            let children = cfg
-                .objects
-                .iter()
-                .filter(|d| docs.contains(&full_name_en(d)))
+            let children = journal_documents_by_name(cfg, &docs)
+                .into_iter()
                 .map(|d| AutoItem {
                     command: Some(format!("0:{FORM_CREATE_BY_PARAM}")),
                     param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
@@ -2126,7 +2183,7 @@ pub(crate) fn list_form_bar(
     let owner = matches!(o.kind, MdKind::Catalog | MdKind::Document).then_some(o);
     out.extend(menus_and_tail(
         important(cfg, o, rights),
-        based_on(cfg, o, "Форма", &rights.based_on_denied),
+        based_on(cfg, o, "Форма", &rights.based_on_denied, added),
         group_menus(cfg, owner, added, rights),
         own,
     ));
@@ -2192,10 +2249,8 @@ pub(crate) fn list_form_bar_85(
     }
     if let Some(o) = journal.filter(|_| create) {
         let docs = refs(o, "RegisteredDocuments");
-        let children = cfg
-            .objects
-            .iter()
-            .filter(|d| docs.contains(&full_name_en(d)))
+        let children = journal_documents_by_name(cfg, &docs)
+            .into_iter()
             .map(|d| AutoItem {
                 command: Some(format!("0:{FORM_CREATE_BY_PARAM}")),
                 param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
@@ -2252,6 +2307,7 @@ const EXPLICIT_STANDARD: &[(&str, &str)] = &[
     ("Help", "ФормаСправка"),
     ("CustomizeForm", "ФормаИзменитьФорму"),
     ("Cancel", "ФормаОтмена"),
+    ("OK", "ФормаОК"),
 ];
 
 pub(crate) fn without_explicit(
@@ -2480,6 +2536,7 @@ const RESULT_COMMANDS: &[&str] = &[
 pub(crate) fn report_form_bar(
     cfg: &Configuration,
     result: Option<i32>,
+    own: bool,
     added: &[AddedCommand],
     rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
@@ -2493,8 +2550,8 @@ pub(crate) fn report_form_bar(
         let mut b = AutoItem::button(format!("{p}{name}"), "");
         b.command = Some(command.replace("RESULT", &result.to_string()));
         b.location = *location;
-        b.default_button =
-            *name == "Сформировать" || (result_field.is_none() && *name == "ИзменитьВариант");
+        b.default_button = *name == "Сформировать"
+            || (result_field.is_none() && !own && *name == "ИзменитьВариант");
         match group {
             Some((g, title)) => {
                 let gname = format!("{p}{g}");
@@ -2510,7 +2567,7 @@ pub(crate) fn report_form_bar(
         Vec::new(),
         empty_based_on(),
         group_menus(cfg, None, added, rights),
-        false,
+        own,
     );
     commands(&mut tail, Main::Processor);
     let taken = item_names(&out);
@@ -2713,12 +2770,20 @@ const CREATE_BY_PARAM: &str = "b59f3c87-e213-4947-abae-9dbaffaef147";
 
 const FORM_CREATE_BY_PARAM: &str = "0ce53bd5-a3c5-43e0-b051-54c835a87be5";
 
-fn journal_create_popup(cfg: &Configuration, o: &MdObject, prefix: &str, id: i32) -> AutoItem {
-    let docs = refs(o, "RegisteredDocuments");
-    let children = cfg
+fn journal_documents_by_name<'c>(cfg: &'c Configuration, docs: &[String]) -> Vec<&'c MdObject> {
+    let mut out: Vec<&MdObject> = cfg
         .objects
         .iter()
         .filter(|d| docs.contains(&full_name_en(d)))
+        .collect();
+    out.sort_by_key(|d| super::dlist::collation_key(&synonym(d)));
+    out
+}
+
+fn journal_create_popup(cfg: &Configuration, o: &MdObject, prefix: &str, id: i32) -> AutoItem {
+    let docs = refs(o, "RegisteredDocuments");
+    let children = journal_documents_by_name(cfg, &docs)
+        .into_iter()
         .map(|d| AutoItem {
             command: Some(format!("{id}:{CREATE_BY_PARAM}")),
             param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
@@ -3046,7 +3111,7 @@ fn list_table_items(
     menu.push(Some(copying));
     if main {
         let prefix = format!("{name}КонтекстноеМеню");
-        let mut based = based_on(cfg, o, &prefix, based_on_denied);
+        let mut based = based_on(cfg, o, &prefix, based_on_denied, &[]);
         object_commands(std::slice::from_mut(&mut based), cfg, o, &prefix, &|a| {
             a.current_data = Some((name.to_string(), id));
         });
@@ -3116,7 +3181,7 @@ fn list_table_items_85(
         || s.folders
         || s.search_first
         || s.platform
-        || !s.menu_own.is_empty()
+        || s.menu_own.iter().any(|m| !m.starts_with("CreateBasedOn:"))
     {
         return None;
     }
@@ -3193,7 +3258,7 @@ fn list_table_items_85(
                 }
             }
             let mut out = important;
-            let mut based = based_on(cfg, o, prefix, &s.based_on_denied);
+            let mut based = based_on(cfg, o, prefix, &s.based_on_denied, &[]);
             for c in based.children.iter_mut() {
                 if let Some(x) = based_on_objects(cfg, o).find(|x| {
                     c.name == format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name)
@@ -3678,10 +3743,13 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
             commands
                 .iter()
                 .chain(
-                    [(
-                        "ShowRowRearrangement",
-                        "8af6ebff-cd02-4bfe-a984-44a292623708",
-                    )]
+                    [
+                        (
+                            "ShowRowRearrangement",
+                            "8af6ebff-cd02-4bfe-a984-44a292623708",
+                        ),
+                        ("Choose", "8969c93a-23e5-4bef-941d-aaef315858d2"),
+                    ]
                     .iter(),
                 )
                 .find(|(c, _)| c == e)

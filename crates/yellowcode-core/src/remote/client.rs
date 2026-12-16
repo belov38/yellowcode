@@ -1,6 +1,7 @@
 mod check;
 mod clipboard;
 mod collections;
+mod composer;
 mod dialogs;
 mod event;
 mod files;
@@ -199,6 +200,11 @@ const SHOWN_TYPES: &[(&str, &str, &str)] = &[
         "Command run option manager",
     ),
     (
+        "КомандаКомандногоИнтерфейса",
+        "КомандаКомандногоИнтерфейса",
+        "CommandInterfaceCommand",
+    ),
+    (
         "ОкноКлиентскогоПриложения",
         "Окно приложения",
         "Application window",
@@ -234,6 +240,7 @@ pub(crate) struct Types {
     dom: TypeId,
     help_ext: TypeId,
     cmd_params: TypeId,
+    cmd_object: TypeId,
     window: TypeId,
     windows: TypeId,
     items: items::ItemTypes,
@@ -275,6 +282,8 @@ pub(crate) struct HostData {
     attr_values: Vec<((usize, usize), String, bsl_vm::Value)>,
     item_values: Vec<((usize, i64), &'static str, bsl_vm::Value)>,
     planners: Vec<((String, usize), String)>,
+    form_unique_keys: std::collections::HashMap<String, bsl_vm::Value>,
+    form_add_props_override: std::collections::HashMap<(String, u32), bsl_vm::Value>,
     pub(super) notification_handlers: Vec<NotificationHandler>,
     field_doms: html_dom::FieldDoms,
     help_topics: std::collections::HashMap<String, String>,
@@ -442,7 +451,7 @@ fn with_server_methods(text: &str, methods: &[onec_client::ServerMethod]) -> Str
     out
 }
 
-fn registry(catalogs: &[String]) -> (Registry, Types, Vec<(String, TypeId)>) {
+fn registry(ref_names: &[(String, String)]) -> (Registry, Types, Vec<(String, TypeId)>) {
     let mut reg = Registry::new(platform_catalog::catalog());
     bsl_stdlib::register(&mut reg);
     bsl_stdlib::values::register_system_info(&mut reg, Some(Arc::new(platform::system_info)));
@@ -457,6 +466,7 @@ fn registry(catalogs: &[String]) -> (Registry, Types, Vec<(String, TypeId)>) {
     ui::register(&mut reg);
     files::register(&mut reg);
     queue::register(&mut reg);
+    listvalue::register(&mut reg);
     let mut app = |ru: &str, en: &str| {
         let (shown, shown_en) = SHOWN_TYPES
             .iter()
@@ -484,11 +494,18 @@ fn registry(catalogs: &[String]) -> (Registry, Types, Vec<(String, TypeId)>) {
         dom: app("ДокументПоляHTMLКлиента", "ClientHTMLFieldDocument"),
         help_ext: app("ОбъектРасширенияСправкиКлиента", "ClientHelpExtObject"),
         cmd_params: app("ПараметрыВыполненияКоманды", "CommandExecuteParameters"),
+        cmd_object: app("КомандаКомандногоИнтерфейса", "CommandInterfaceCommand"),
         window: app("ОкноКлиентскогоПриложения", "ClientApplicationWindow"),
         windows: app("ОкнаКлиентскогоПриложения", "ClientApplicationWindows"),
         items: items::ItemTypes {
             all: app("ЭлементыФормыКлиента", "ClientFormItems"),
             item: app("ЭлементФормыКлиента", "ClientFormItem"),
+            group: app("ГруппаФормы", "FormGroup"),
+            field: app("ПолеФормы", "FormField"),
+            button: app("КнопкаФормы", "FormButton"),
+            table: app("ТаблицаФормы", "FormTable"),
+            decoration: app("ДекорацияФормы", "FormDecoration"),
+            state: app("ОтображениеСостояния", "StatePresentation"),
             list: app("СписокВыбораКлиента", "ClientChoiceList"),
             rows: app("ВыделенныеСтрокиКлиента", "ClientSelectedRows"),
         },
@@ -499,22 +516,20 @@ fn registry(catalogs: &[String]) -> (Registry, Types, Vec<(String, TypeId)>) {
     };
     reg.register_type_alias("УправляемаяФорма", types.form);
     reg.register_type_alias("ManagedForm", types.form);
-    let refs = catalogs
+    let refs = ref_names
         .iter()
-        .map(|n| {
-            let ru = format!("СправочникСсылка.{n}");
-            let en = format!("CatalogRef.{n}");
+        .map(|(ru, en)| {
             let ty = reg.register_app_type(bsl_vm::AppTypeInfo {
                 name_ru: ru.clone(),
                 name_en: en.clone(),
-                presentation_ru: ru,
+                presentation_ru: ru.clone(),
                 presentation_en: en.clone(),
                 guid: [0; 16],
                 xdto: None,
                 template: None,
                 default_value: None,
             });
-            (en, ty)
+            (en.clone(), ty)
         })
         .collect();
     (reg, types, refs)
@@ -675,18 +690,21 @@ pub(crate) struct ClientState {
     pub(crate) choice_cancelled: bool,
     pub(crate) file_dialog: Option<bool>,
     pub(crate) new_row: bool,
+    pub(crate) searched_into: Vec<String>,
     pub(crate) drop: Option<Vec<String>>,
     pub(crate) drag_standard: Option<bool>,
     pub(crate) expanded: Vec<(String, String, i64)>,
     pub(crate) closed_by_code: bool,
     pub(crate) kept_notify: Vec<Option<CloseNotify>>,
-    pub(crate) kept_modal: Vec<bool>,
+    pub(crate) kept_mode: Vec<CodeWindowMode>,
     pub(crate) closed_result: CloseResult,
     pub(crate) notify_context: Option<FormRun>,
     pub(crate) run_owner: Option<Vec<bsl_compiler::AppMethodSig>>,
     pub(crate) owner_calls: Vec<(String, Vec<Value>)>,
     pub(crate) form_exports: std::collections::HashMap<String, Vec<bsl_compiler::AppMethodSig>>,
     pub(crate) form_vars: std::collections::HashMap<String, Vec<ModuleVar>>,
+    pub(crate) form_unique_keys: std::collections::HashMap<String, bsl_vm::Value>,
+    pub(crate) form_add_props_override: std::collections::HashMap<(String, u32), bsl_vm::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -988,6 +1006,10 @@ impl ClientState {
         self.input_filter.take()
     }
 
+    pub(crate) fn set_connection(&mut self, connection: String) {
+        self.connection = connection;
+    }
+
     pub(crate) fn take_clock(&mut self) -> Option<Arc<dyn bsl_vm::SessionEnv>> {
         self.clock.take()
     }
@@ -1104,6 +1126,127 @@ fn compile_command(
     })
 }
 
+pub(super) struct CommandObject {
+    ty: TypeId,
+    inst: Rc<RefCell<Option<bsl_vm::ModuleInstanceRef>>>,
+}
+
+impl CommandObject {
+    pub(super) fn instance(&self) -> Option<bsl_vm::ModuleInstanceRef> {
+        self.inst.borrow().clone()
+    }
+}
+
+impl bsl_vm::HostObject for CommandObject {
+    fn type_id(&self) -> TypeId {
+        self.ty
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn equals(&self, other: &dyn bsl_vm::HostObject) -> Option<bool> {
+        other
+            .as_any()
+            .downcast_ref::<CommandObject>()
+            .map(|o| Rc::ptr_eq(&self.inst, &o.inst))
+    }
+    fn presentation(&self, _ex: &mut Execution) -> bsl_vm::CallResult<Option<bsl_prim::Str>> {
+        Ok(Some(bsl_prim::Str::from("КомандаКомандногоИнтерфейса")))
+    }
+    fn find_member(&self, name: &str) -> Option<bsl_vm::MemberId> {
+        let n = fold_name(name);
+        if matches!(&*n, "этотобъект" | "thisobject") {
+            return Some(bsl_vm::MemberId(0));
+        }
+        let guard = self.inst.borrow();
+        let inst = guard.as_ref()?;
+        let (idx, m) = inst.module().method(name)?;
+        m.export.then(|| bsl_vm::MemberId(idx + 1))
+    }
+    fn member_kind(&self, m: bsl_vm::MemberId) -> Option<bsl_vm::MemberKind> {
+        if m.0 == 0 {
+            return Some(bsl_vm::MemberKind::Property {
+                readable: true,
+                writable: false,
+            });
+        }
+        let guard = self.inst.borrow();
+        let inst = guard.as_ref()?;
+        let method = inst.module().methods.get((m.0 - 1) as usize)?;
+        let min_args = u16::try_from(
+            method
+                .params
+                .iter()
+                .take_while(|p| p.default.is_none())
+                .count(),
+        )
+        .unwrap_or(u16::MAX);
+        let max_args = u16::try_from(method.params.len()).unwrap_or(u16::MAX);
+        Some(bsl_vm::MemberKind::Method {
+            is_function: method.kind == bsl_syntax::ast::MethodKind::Function,
+            min_args,
+            max_args: Some(max_args),
+        })
+    }
+    fn get(&self, _ex: &mut Execution, m: bsl_vm::MemberId) -> bsl_vm::CallResult<bsl_vm::Value> {
+        if m.0 == 0 {
+            return Ok(bsl_vm::Value::Object(Rc::new(CommandObject {
+                ty: self.ty,
+                inst: Rc::clone(&self.inst),
+            })));
+        }
+        Err(bsl_vm::HostError::text("Поле объекта не обнаружено", "Object field not found").into())
+    }
+    fn set(
+        &self,
+        _ex: &mut Execution,
+        m: bsl_vm::MemberId,
+        _v: bsl_vm::Value,
+    ) -> bsl_vm::CallResult<()> {
+        if m.0 == 0 {
+            return Err(bsl_vm::HostError::text(
+                "Поле объекта недоступно для записи",
+                "Object field is read-only",
+            )
+            .into());
+        }
+        Err(bsl_vm::HostError::text("Поле объекта не обнаружено", "Object field not found").into())
+    }
+    fn call(
+        &self,
+        ex: &mut Execution,
+        m: bsl_vm::MemberId,
+        args: &mut [Arg],
+    ) -> bsl_vm::CallResult<bsl_vm::Value> {
+        if m.0 == 0 {
+            return Err(bsl_vm::HostError::text(
+                "Метод объекта не обнаружен",
+                "Object method not found",
+            )
+            .into());
+        }
+        let (inst, name) = {
+            let guard = self.inst.borrow();
+            let Some(inst) = guard.as_ref() else {
+                return Err(bsl_vm::HostError::text(
+                    "Метод объекта не обнаружен",
+                    "Object method not found",
+                )
+                .into());
+            };
+            let Some(method) = inst.module().methods.get((m.0 - 1) as usize) else {
+                return Err(bsl_vm::HostError::text(
+                    "Метод объекта не обнаружен",
+                    "Object method not found",
+                )
+                .into());
+            };
+            (inst.clone(), method.name.name.to_string())
+        };
+        ex.call(&inst, &name, args).map_err(bsl_vm::CallError::Exc)
+    }
+}
+
 fn run_command(
     ex: &mut Execution,
     compiled: &Arc<bsl_compiler::CompiledModule>,
@@ -1111,7 +1254,13 @@ fn run_command(
     types: Types,
     form: &bsl_vm::ObjRef,
 ) -> Result<bsl_vm::Value, Exception> {
-    let inst = ex.instantiate(compiled, ModuleContext::None)?;
+    let inst_slot: Rc<RefCell<Option<bsl_vm::ModuleInstanceRef>>> = Rc::new(RefCell::new(None));
+    let cmd_obj: bsl_vm::ObjRef = Rc::new(CommandObject {
+        ty: types.cmd_object,
+        inst: Rc::clone(&inst_slot),
+    });
+    let inst = ex.instantiate(compiled, ModuleContext::Object(cmd_obj))?;
+    *inst_slot.borrow_mut() = Some(inst.clone());
     let params = inst
         .module()
         .method(&c.handler)
@@ -1129,9 +1278,12 @@ fn run_command(
         }))),
     ];
     args.truncate(params);
-    let v = ex.call(&inst, &c.handler, &mut args)?;
-    queue::drain(ex)?;
-    Ok(v)
+    let r = ex.call(&inst, &c.handler, &mut args).and_then(|v| {
+        queue::drain(ex)?;
+        Ok(v)
+    });
+    *inst_slot.borrow_mut() = None;
+    r
 }
 
 struct CommandParams {
@@ -1582,8 +1734,11 @@ fn exec_handler(
         | Entry::AfterWrite { .. }
         | Entry::HelpInit
         | Entry::HelpRefresh => ClientNames::new(&run, code.exports.clone(), code.app_vars.clone()),
-        Entry::Start | Entry::ErrorDisplay(_) | Entry::GlobalSearch(_) | Entry::Command(_) => {
+        Entry::Start | Entry::ErrorDisplay(_) | Entry::GlobalSearch(_) => {
             ClientNames::application(&run, code.exports.clone(), code.app_vars.clone())
+        }
+        Entry::Command(c) => {
+            ClientNames::command(&run, &c.module, code.exports.clone(), code.app_vars.clone())
         }
     };
     let globals: Vec<String> = names
@@ -1686,7 +1841,7 @@ fn exec_handler(
         return (session, run, done, initial);
     }
     let app_names = ClientNames::application(&run, code.exports.clone(), code.app_vars.clone());
-    let (reg, types, ref_types) = registry(&run.catalog_names());
+    let (reg, types, ref_types) = registry(&run.ref_type_names());
     let host = Arc::new(host::ClientHost::new(names));
     let rt = Runtime::new(platform_catalog::catalog(), reg, host.clone());
     let checked: Vec<&str> = match entry {
@@ -1758,7 +1913,8 @@ fn exec_handler(
         }),
         None => Arc::new(own),
     };
-    let mut windowed: Vec<(bool, bool, Owner, Option<CloseNotify>, bool, bool)> = Vec::new();
+    let mut windowed: Vec<(bool, bool, Owner, Option<CloseNotify>, CodeWindowMode, bool)> =
+        Vec::new();
     let result = {
         let mut ex = rt.execution(
             env,
@@ -1784,6 +1940,8 @@ fn exec_handler(
             attr_values: Vec::new(),
             item_values: Vec::new(),
             planners: std::mem::take(&mut state.planners),
+            form_unique_keys: std::mem::take(&mut state.form_unique_keys),
+            form_add_props_override: std::mem::take(&mut state.form_add_props_override),
             notification_handlers: std::mem::take(&mut state.notification_handlers),
             field_doms: std::mem::take(&mut state.field_doms),
             help_topics: std::mem::take(&mut state.help_topics),
@@ -2115,6 +2273,7 @@ fn exec_handler(
         planner::kept_changes(&mut ex);
         form::collection_changes(&mut ex);
         form::period_changes(&mut ex);
+        listvalue::sync_list_filters(&mut ex, &bridge);
         ex.drop_suspended();
         state.reuse = ex.detach_reuse();
         if let Some(d) = ex.take_host_data()
@@ -2138,6 +2297,29 @@ fn exec_handler(
             state.short_title = d.short_title;
             state.interface_refreshed |= d.interface_refreshed;
             state.planners = d.planners;
+            state.form_unique_keys = d.form_unique_keys;
+            state.form_add_props_override = d.form_add_props_override;
+            if closed || opening_id.is_empty() {
+                state.form_unique_keys.remove(&opening_id);
+                state
+                    .form_add_props_override
+                    .retain(|(fid, _), _| fid != &opening_id);
+            }
+            {
+                let bb = bridge.borrow();
+                for (i, f) in d.ui_forms.iter().enumerate() {
+                    if let Some(opened) = bb.ui.forms.get(i)
+                        && !matches!(f.key, bsl_vm::Value::Undefined)
+                    {
+                        let fid = opened.run.instance_id();
+                        if !fid.is_empty() {
+                            state
+                                .form_unique_keys
+                                .insert(fid.to_string(), f.key.clone());
+                        }
+                    }
+                }
+            }
             state.notification_handlers = d.notification_handlers;
             state.field_doms = d.field_doms;
             state.help_topics = d.help_topics;
@@ -2157,19 +2339,33 @@ fn exec_handler(
                         d.ui_forms.iter().position(|o| same(&f.owner, &o.object))
                     {
                         Owner::Code(j)
+                    } else if let Some(item) = f
+                        .owner
+                        .as_object()
+                        .and_then(|o| o.as_any().downcast_ref::<items::ItemObject>())
+                    {
+                        match item.form_index() {
+                            0 => Owner::Run,
+                            k => Owner::Code(k - 1),
+                        }
+                    } else if f.owner.as_object().is_some_and(|o| {
+                        o.as_any().is::<CommandObject>() || o.as_any().is::<MainWindow>()
+                    }) {
+                        Owner::Absent
                     } else {
                         Owner::Other
                     };
                     let notify = close_notify(&mut ex, &f.on_close, &f.object, &d.main);
-                    let modal = lock_whole_interface(&f.mode);
+                    let mode = code_window_mode(&f.mode);
                     let unrun = state.keep_start && matches!(notify, Some(Err(_)));
                     (
-                        (matches!(f.mode, bsl_vm::Value::Undefined) || modal)
+                        (matches!(f.mode, bsl_vm::Value::Undefined)
+                            || mode != CodeWindowMode::Default)
                             && (unrun || notify.as_ref().is_none_or(Result::is_ok)),
-                        !matches!(f.owner, bsl_vm::Value::Undefined),
+                        !matches!(owner, Owner::Absent | Owner::Other),
                         owner,
                         notify.and_then(Result::ok),
-                        modal,
+                        mode,
                         unrun,
                     )
                 })
@@ -2248,19 +2444,19 @@ fn exec_handler(
             state
                 .kept_notify
                 .push(windowed.get(i).and_then(|w| w.3.clone()));
-            state.kept_modal.push(windowed.get(i).is_some_and(|w| w.4));
+            state
+                .kept_mode
+                .push(windowed.get(i).map_or(CodeWindowMode::Default, |w| w.4));
             state.kept_unrun.push(windowed.get(i).is_some_and(|w| w.5));
             let modified = f.run.view().modified;
             let mut run = f.run;
-            if run.current().item.is_none() {
-                let view = run.snapshot();
-                if let Some(x) = onec_client::first_input(&view.item_states, view.layout.as_ref())
-                    .or_else(|| {
-                        onec_client::command_bar_alone(&view.item_states, view.layout.as_ref())
-                    })
-                {
-                    run.current_mut().item = Some(x);
-                }
+            let view = run.snapshot();
+            if run.current().item.is_none_or(|id| {
+                !onec_client::current_item_valid(&view.item_states, view.layout.as_ref(), id)
+            }) {
+                let pages = run.current().pages;
+                run.current_mut().item =
+                    onec_client::initial_current(&view.item_states, view.layout.as_ref(), &pages);
             }
             let own: Vec<usize> = outputs
                 .iter()
@@ -2716,13 +2912,34 @@ pub(super) fn run_form(
     (session, Ok(view))
 }
 
-fn lock_whole_interface(v: &bsl_vm::Value) -> bool {
-    v.as_object()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CodeWindowMode {
+    #[default]
+    Default,
+    Independent,
+    LockOwner,
+    LockWholeInterface,
+}
+
+fn code_window_mode(v: &bsl_vm::Value) -> CodeWindowMode {
+    let is_enum = platform_catalog::catalog()
+        .find_type("РежимОткрытияОкнаФормы")
+        .is_some_and(|t| v.type_id() == bsl_vm::TypeId::of_catalog(t));
+    if !is_enum {
+        return CodeWindowMode::Default;
+    }
+    let Some(e) = v
+        .as_object()
         .and_then(|o| o.as_any().downcast_ref::<bsl_stdlib::enums::EnumValue>())
-        .is_some_and(|e| e.name_en() == "LockWholeInterface")
-        && platform_catalog::catalog()
-            .find_type("РежимОткрытияОкнаФормы")
-            .is_some_and(|t| v.type_id() == bsl_vm::TypeId::of_catalog(t))
+    else {
+        return CodeWindowMode::Default;
+    };
+    match e.name_en() {
+        "Independent" => CodeWindowMode::Independent,
+        "LockOwnerWindow" => CodeWindowMode::LockOwner,
+        "LockWholeInterface" => CodeWindowMode::LockWholeInterface,
+        _ => CodeWindowMode::Default,
+    }
 }
 
 pub(crate) struct Live {
@@ -2885,7 +3102,12 @@ fn opened_live(
     opts: &ClientOptions,
     state: &mut ClientState,
 ) -> (Session, Live) {
-    state.form_vars.remove(run.instance_id());
+    let opening_id = run.instance_id().to_string();
+    state.form_vars.remove(&opening_id);
+    state.form_unique_keys.remove(&opening_id);
+    state
+        .form_add_props_override
+        .retain(|(fid, _), _| fid != &opening_id);
     let mut pending = Vec::new();
     let mut shown = true;
     let mut failed = None;
@@ -2921,11 +3143,12 @@ fn opened_live(
     }
     observe_items(&mut session, &mut run, true);
     let view = run.snapshot();
-    if run.current().item.is_none()
-        && let Some(bar) = onec_client::first_input(&view.item_states, view.layout.as_ref())
-            .or_else(|| onec_client::command_bar_alone(&view.item_states, view.layout.as_ref()))
-    {
-        run.current_mut().item = Some(bar);
+    if run.current().item.is_none_or(|id| {
+        !onec_client::current_item_valid(&view.item_states, view.layout.as_ref(), id)
+    }) {
+        let pages = run.current().pages;
+        run.current_mut().item =
+            onec_client::initial_current(&view.item_states, view.layout.as_ref(), &pages);
     }
     if shown && failed.is_none() {
         (session, run, pending, failed) =
@@ -3776,7 +3999,12 @@ pub(crate) fn open_help_live(
         answers: opts.answers.clone(),
         taken: 0,
     };
-    state.form_vars.remove(run.instance_id());
+    let opening_id = run.instance_id().to_string();
+    state.form_vars.remove(&opening_id);
+    state.form_unique_keys.remove(&opening_id);
+    state
+        .form_add_props_override
+        .retain(|(fid, _), _| fid != &opening_id);
     session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
     let (s, r, ran_init, mut pending) = exec_handler(
         session,
@@ -3826,43 +4054,12 @@ pub(crate) fn open_help_live(
     }
     observe_items(&mut session, &mut run, true);
     let view = run.snapshot();
-    let effectively_visible = |id: i64| -> bool {
-        let mut cur = Some(id);
-        while let Some(cid) = cur {
-            let Some(it) = view.item_states.iter().find(|x| x.id == cid) else {
-                return false;
-            };
-            if !it.visible {
-                return false;
-            }
-            cur = it.parent;
-        }
-        true
-    };
-    if run.current().item.is_none_or(|id| !effectively_visible(id)) {
-        let shown_items: Vec<onec_client::FormItem> = view
-            .item_states
-            .iter()
-            .filter(|i| effectively_visible(i.id))
-            .cloned()
-            .collect();
-        if let Some(bar) = onec_client::first_input(&shown_items, view.layout.as_ref())
-            .or_else(|| onec_client::command_bar_alone(&shown_items, view.layout.as_ref()))
-            .or_else(|| {
-                shown_items
-                    .iter()
-                    .find(|i| {
-                        i.tag == "group"
-                            && i.kind.as_deref() == Some("CommandBar")
-                            && i.enabled
-                            && !i.placed_nowhere
-                            && onec_client::bar_shows_button(&shown_items, i)
-                    })
-                    .map(|i| i.id)
-            })
-        {
-            run.current_mut().item = Some(bar);
-        }
+    if run.current().item.is_none_or(|id| {
+        !onec_client::current_item_valid(&view.item_states, view.layout.as_ref(), id)
+    }) {
+        let pages = run.current().pages;
+        run.current_mut().item =
+            onec_client::initial_current(&view.item_states, view.layout.as_ref(), &pages);
     }
     if shown && failed.is_none() {
         (session, run, pending, failed) =
@@ -4496,9 +4693,11 @@ pub(crate) fn change_live(
         );
     }
     let found;
+    let mut searched = false;
     let given = match search_text(&mut session, &run, &pending, item, change) {
         Ok(None) => Ok(change),
         Ok(Some(Searched::Taken(v))) => {
+            searched = true;
             found = FieldChange::Value(v);
             Ok(&found)
         }
@@ -4545,8 +4744,18 @@ pub(crate) fn change_live(
                     modified = true;
                     run.view_mut().modified = true;
                 }
-                if cell_is_number(&run, item) {
+                if cell_is_number(&run, item) || matches!(change, FieldChange::Text(_)) {
                     end_edit(&mut run, item);
+                }
+                if searched
+                    && let Some(t) = run
+                        .find_item(item)
+                        .and_then(|i| table_of(&run, i))
+                        .and_then(|t| run.item(t))
+                        .map(|t| t.name.clone())
+                    && !state.searched_into.contains(&t)
+                {
+                    state.searched_into.push(t);
                 }
                 if matches!(
                     change,
@@ -4570,7 +4779,10 @@ pub(crate) fn change_live(
             if cell {
                 end_edit(&mut run, item);
                 if let Some(t) = run.find_item(item).and_then(|i| table_of(&run, i)) {
-                    run.current_mut().item = Some(t);
+                    let keep_table = run.items().iter().any(|i| {
+                        i.tag == "field" && i.default_item && table_of(&run, i) == Some(t)
+                    });
+                    run.current_mut().item = keep_table.then_some(t);
                 }
             } else if let Some(next) = next_input_item(&run, id, state) {
                 run.current_mut().item = next;
@@ -5488,6 +5700,7 @@ pub(crate) fn row_live(
         )
         .map(|()| None),
         RowAction::Add => {
+            let before = run.current().item;
             let handled =
                 run.view().handlers.iter().any(|h| {
                     h.item.as_deref() == Some(table) && h.event_en == Some("BeforeAddRow")
@@ -5531,6 +5744,7 @@ pub(crate) fn row_live(
                         run.view_mut().modified = true;
                     }
                     start_edit_new(&mut run, table);
+                    table_add_current(&mut run, state, table, before);
                     state.new_row = true;
                     Some(("ПриНачалеРедактирования", "OnStartEdit"))
                 })
@@ -5666,6 +5880,7 @@ pub(crate) fn row_live(
             if row.is_none() {
                 Err(format!("the table {table} has no current row"))
             } else if matches!(action, RowAction::StartEdit) {
+                state.searched_into.retain(|t| t != table);
                 start_edit(&mut run, table);
                 Ok(Some(("ПриНачалеРедактирования", "OnStartEdit")))
             } else if !run
@@ -6698,6 +6913,14 @@ fn edit_of(run: &FormRun, item: &str) -> Option<(String, usize)> {
         .iter()
         .position(|(t, _, _)| *t == table)?;
     Some((table, at))
+}
+
+fn table_add_current(run: &mut FormRun, state: &mut ClientState, table: &str, before: Option<i64>) {
+    let searched = state.searched_into.iter().any(|t| t == table);
+    state.searched_into.retain(|t| t != table);
+    if searched && before.is_none() {
+        run.current_mut().item = None;
+    }
 }
 
 fn start_edit(run: &mut FormRun, table: &str) {

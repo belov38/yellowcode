@@ -20,6 +20,7 @@ pub(super) const ITEM_TAGS: &[&str] = &[
     "autoCommandBar",
     "contextMenu",
     "contextMenuRef",
+    "extTooltip",
     "extTooltipRef",
     "searchControlRef",
     "searchStringRepresentationRef",
@@ -30,6 +31,7 @@ pub(super) const ITEM_TAGS: &[&str] = &[
     "addition",
 ];
 
+const TABLE_PERIOD: &str = "7";
 const ROW_FILTER: &str = "13";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +59,9 @@ pub struct FormItem {
     pub check: bool,
     pub choice: ValueList,
     pub row_filter: Option<Value>,
+    pub period: Option<crate::dlist::TablePeriod>,
     pub created: bool,
+    pub created_at_opening: bool,
     pub choice_folders: bool,
     pub min_value: Option<Value>,
     pub command: Option<String>,
@@ -65,6 +69,7 @@ pub struct FormItem {
     pub source: Option<i64>,
     pub org: Option<String>,
     pub plcm: Option<String>,
+    pub format: Option<String>,
     pub command_param: Option<String>,
     pub command_type: Option<String>,
     pub user_visible: Option<bool>,
@@ -80,6 +85,9 @@ pub struct FormItem {
     pub tdp_types: Vec<String>,
     pub single_row: bool,
     pub representation: Option<String>,
+    pub tooltip_repres: Option<String>,
+    pub width: Option<u32>,
+    pub hor_stretch: Option<bool>,
 }
 
 impl FormItem {
@@ -100,7 +108,9 @@ impl FormItem {
             check: false,
             choice: ValueList::default(),
             row_filter: None,
+            period: None,
             created: false,
+            created_at_opening: false,
             choice_folders: false,
             min_value: None,
             command: None,
@@ -108,6 +118,7 @@ impl FormItem {
             source: None,
             org: None,
             plcm: None,
+            format: None,
             command_param: None,
             command_type: None,
             user_visible: None,
@@ -123,6 +134,9 @@ impl FormItem {
             tdp_types: Vec::new(),
             single_row: false,
             representation: None,
+            tooltip_repres: None,
+            width: None,
+            hor_stretch: None,
         }
     }
 
@@ -135,6 +149,8 @@ impl FormItem {
             ItemProp::Title => PropValue::Text(self.title.clone()),
             ItemProp::ChoiceList => PropValue::List(self.choice.clone()),
             ItemProp::RowFilter => PropValue::Value(self.row_filter.clone()),
+            ItemProp::Period => PropValue::Period(self.period.clone()),
+            ItemProp::Representation => PropValue::Text(self.representation.clone()),
         }
     }
 
@@ -150,6 +166,8 @@ impl FormItem {
             }
             (ItemProp::ChoiceList, PropValue::List(l)) => self.choice = l,
             (ItemProp::RowFilter, PropValue::Value(v)) => self.row_filter = v,
+            (ItemProp::Period, PropValue::Period(p)) => self.period = p,
+            (ItemProp::Representation, PropValue::Text(r)) => self.representation = r,
             (p, v) => {
                 return Err(format!(
                     "{}: not a value of the property: {v:?}",
@@ -174,7 +192,9 @@ impl FormItem {
             ItemProp::ReadOnly => matches!(self.tag.as_str(), "field" | "table"),
             ItemProp::Check => self.tag == "button",
             ItemProp::ChoiceList => self.tag == "field" && kind == Some("InputField"),
-            ItemProp::RowFilter => self.tag == "table",
+            ItemProp::RowFilter | ItemProp::Period | ItemProp::Representation => {
+                self.tag == "table"
+            }
         };
         fits.then_some(data)
     }
@@ -189,6 +209,8 @@ pub enum ItemProp {
     Check,
     ChoiceList,
     RowFilter,
+    Period,
+    Representation,
 }
 
 impl ItemProp {
@@ -201,6 +223,8 @@ impl ItemProp {
             ItemProp::Check => "Пометка",
             ItemProp::ChoiceList => "СписокВыбора",
             ItemProp::RowFilter => "ОтборСтрок",
+            ItemProp::Period => "Период",
+            ItemProp::Representation => "Отображение",
         }
     }
 }
@@ -211,6 +235,7 @@ pub enum PropValue {
     Text(Option<String>),
     List(ValueList),
     Value(Option<Value>),
+    Period(Option<crate::dlist::TablePeriod>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -666,6 +691,7 @@ pub(super) struct Given {
     title_formatted: bool,
     choice: Option<ValueList>,
     row_filter: Option<Option<Value>>,
+    period: Option<Option<crate::dlist::TablePeriod>>,
     choice_folders: Option<bool>,
     min_value: Option<Value>,
     command: Option<String>,
@@ -676,6 +702,9 @@ pub(super) struct Given {
     behavior: Option<String>,
     separation: Option<String>,
     repres: Option<String>,
+    tooltip_repres: Option<String>,
+    width: Option<u32>,
+    hor_stretch: Option<bool>,
     single_row: Option<bool>,
     tdp_types: Option<Vec<String>>,
 }
@@ -743,6 +772,12 @@ fn given(n: Node) -> Given {
                 Ok(v) => Some(v),
             })
     });
+    let period = lf_child(n, "addProps").and_then(|a| {
+        a.children()
+            .filter(|p| p.is_element() && local(p) == "prop")
+            .find(|p| lf_child(*p, "id").and_then(|i| i.text()) == Some(TABLE_PERIOD))
+            .map(|p| lf_child(p, "val").and_then(crate::dlist::standard_period))
+    });
     let choice_folders = lf_child(n, "inputData")
         .and_then(|d| d.attribute("choice"))
         .map(|c| c == "Folders");
@@ -766,6 +801,7 @@ fn given(n: Node) -> Given {
             .is_some_and(|f| f.text() == Some("true")),
         choice,
         row_filter,
+        period,
         choice_folders,
         min_value,
         command: lf_child(n, "command").and_then(|c| c.text().map(str::to_string)),
@@ -773,12 +809,16 @@ fn given(n: Node) -> Given {
         title_location: n.attribute("titleLocation").map(str::to_string),
         show_title: lf_child(n, "usualData").and_then(|d| flag(d, "showTitle")),
         grouping: lf_child(n, "usualData")
+            .or_else(|| lf_child(n, "pageData"))
             .and_then(|d| d.attribute("grouping").map(str::to_string)),
         behavior: lf_child(n, "usualData").and_then(|d| d.attribute("bhv").map(str::to_string)),
         separation: lf_child(n, "usualData")
             .or_else(|| lf_child(n, "pagesData"))
             .and_then(|d| d.attribute("repres").map(str::to_string)),
         repres: n.attribute("repres").map(str::to_string),
+        tooltip_repres: n.attribute("tooltipRepres").map(str::to_string),
+        width: n.attribute("width").and_then(|v| v.parse().ok()),
+        hor_stretch: flag(n, "horStretch"),
         single_row: n.attribute("rowsSelection").map(|v| v == "SingleRow"),
         tdp_types: lf_child(n, "tdp").map(|tdp| {
             tdp.children()
@@ -795,6 +835,7 @@ pub(super) enum ElemChange {
     Created {
         id: i64,
         parent: Option<i64>,
+        anchor: i64,
         name: String,
         class: Option<String>,
     },
@@ -847,6 +888,116 @@ const TABLE_PARTS: [(i64, i64, &str, &str); 12] = [
     ),
 ];
 
+pub(super) const MAIN_PROP_VARIANT_MODIFIED: u32 = 14;
+pub(super) const MAIN_PROP_USER_SETTINGS_MODIFIED: u32 = 16;
+
+pub(super) fn form_add_prop_values(root: Node, ids: &[u32]) -> Vec<(u32, Value)> {
+    let mut out = Vec::new();
+    for p in ws_children(root, "elchs")
+        .flat_map(|e| e.children())
+        .filter(|e| {
+            e.is_element()
+                && local(e) == "elemcs"
+                && e.attribute("type") == Some("3")
+                && e.attribute("id") == Some("0")
+        })
+        .filter_map(|e| e.children().find(|c| c.is_element() && local(c) == "main"))
+        .filter_map(|m| {
+            m.children()
+                .find(|c| c.is_element() && local(c) == "addProps")
+        })
+        .flat_map(|a| {
+            a.children()
+                .filter(|c| c.is_element() && local(c) == "prop")
+        })
+    {
+        let Some(id) = p
+            .children()
+            .find(|c| c.is_element() && local(c) == "id")
+            .and_then(|c| c.text())
+            .and_then(|t| t.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            continue;
+        }
+        let Some(v) = p.children().find(|c| c.is_element() && local(c) == "val") else {
+            continue;
+        };
+        if let Ok(val) = xml::value_of(v) {
+            if let Some((_, slot)) = out.iter_mut().find(|(k, _)| *k == id) {
+                *slot = val;
+            } else {
+                out.push((id, val));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn elements_add_prop_values(body: &[u8], ids: &[u32]) -> Vec<(u32, Value)> {
+    let text = xml::value_text(body);
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in doc
+        .root_element()
+        .children()
+        .filter(|c| c.is_element() && local(c) == "addProps")
+        .flat_map(|a| {
+            a.children()
+                .filter(|c| c.is_element() && local(c) == "prop")
+        })
+    {
+        let Some(id) = p
+            .children()
+            .find(|c| c.is_element() && local(c) == "id")
+            .and_then(|c| c.text())
+            .and_then(|t| t.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            continue;
+        }
+        let Some(v) = p.children().find(|c| c.is_element() && local(c) == "val") else {
+            continue;
+        };
+        if let Ok(val) = xml::value_of(v) {
+            if let Some((_, slot)) = out.iter_mut().find(|(k, _)| *k == id) {
+                *slot = val;
+            } else {
+                out.push((id, val));
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn main_add_props_elemcs(props: &[(u32, &Value)]) -> String {
+    let mut inner = String::new();
+    for &(id, val) in props {
+        if let Ok(v) = xml::value_element("lf:val", val) {
+            inner.push_str(&format!("<lf:prop><lf:id>{id}</lf:id>{v}</lf:prop>"));
+        }
+    }
+    if inner.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<lf:elemcs type=\"3\" id=\"0\"><lf:main><lf:addProps>{inner}</lf:addProps></lf:main></lf:elemcs>"
+    )
+}
+
+pub(super) fn wrap_elchs(inner: &str) -> String {
+    if inner.is_empty() {
+        return String::new();
+    }
+    format!("<elchs xmlns:lf=\"{NS_LF}\">{inner}</elchs>")
+}
+
 pub(super) fn form_variant_key(root: Node) -> Option<String> {
     ws_children(root, "elchs")
         .flat_map(|e| e.children())
@@ -891,6 +1042,7 @@ pub(super) fn elchs_of(root: Node) -> Vec<ElemChange> {
             (Some("0"), Some(id)) => out.push(ElemChange::Created {
                 id,
                 parent: id_of(e, "pid").filter(|p| *p != 0),
+                anchor: id_of(e, "aid").unwrap_or(0),
                 name: e.attribute("name").unwrap_or("").to_string(),
                 class: e
                     .children()
@@ -950,7 +1102,71 @@ pub(super) struct Items {
 }
 
 const HIERARCHICAL_LIST: &str = "0:ffc5e8d5-40a7-4893-a590-49bd588f9466";
+const FORM_LIST: &str = "0:a2b927a1-35af-43e3-af73-4af22ac2c0fa";
 const FORM_TREE: &str = "0:0b83270d-7f95-4cdd-93c3-342d7991fed5";
+const TBL_LIST: &str = "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc";
+const TBL_HIER: &str = "01833a5a-6553-4c49-b445-095018107bb5";
+const TBL_TREE: &str = "05468165-f954-45a5-84f2-6641c51f9f23";
+
+pub fn view_mode_command(cmd: &str) -> Option<(Option<i64>, &'static str)> {
+    match cmd {
+        FORM_LIST => return Some((None, "List")),
+        HIERARCHICAL_LIST => return Some((None, "HierarchicalList")),
+        FORM_TREE => return Some((None, "Tree")),
+        _ => {}
+    }
+    let (prefix, suffix) = cmd.split_once(':')?;
+    let tid = prefix.parse::<i64>().ok()?;
+    let mode = match suffix {
+        TBL_LIST => "List",
+        TBL_HIER => "HierarchicalList",
+        TBL_TREE => "Tree",
+        _ => return None,
+    };
+    Some((Some(tid), mode))
+}
+
+fn sync_view_mode_checks(items: &mut [FormItem], main_attr: Option<&str>) {
+    let main_table_repres: String = items
+        .iter()
+        .find(|i| {
+            i.tag == "table"
+                && main_attr
+                    .is_some_and(|m| i.data_path.as_deref().is_some_and(|p| same_name(p, m)))
+        })
+        .or_else(|| items.iter().find(|i| i.tag == "table" && i.default_item))
+        .or_else(|| items.iter().find(|i| i.tag == "table"))
+        .and_then(|t| t.representation.clone())
+        .unwrap_or_else(|| "HierarchicalList".to_string());
+    let table_repres: Vec<(i64, String)> = items
+        .iter()
+        .filter(|i| i.tag == "table")
+        .map(|t| {
+            (
+                t.id,
+                t.representation
+                    .clone()
+                    .unwrap_or_else(|| "HierarchicalList".to_string()),
+            )
+        })
+        .collect();
+    for item in items.iter_mut() {
+        let Some((target, btn_mode)) = item.command.as_deref().and_then(view_mode_command) else {
+            continue;
+        };
+        let active = match target {
+            None => main_table_repres.as_str(),
+            Some(tid) => match table_repres.iter().find(|(id, _)| *id == tid) {
+                Some((_, r)) => r.as_str(),
+                None => {
+                    item.check = false;
+                    continue;
+                }
+            },
+        };
+        item.check = btn_mode == active;
+    }
+}
 
 const ADDITIONS: [&str; 6] = [
     "searchStringRepresentationRef",
@@ -980,7 +1196,6 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     let mut list = Vec::new();
     let mut multiple = Vec::new();
     let mut choice_tables = Vec::new();
-    let mut tree_default = false;
     let mut choice_links = Vec::new();
     let mut choice_params = Vec::new();
     let mut choice_forms = Vec::new();
@@ -1029,12 +1244,6 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         if local(&n) == "table" && n.attribute("choiceMode") == Some("true") {
             choice_tables.push(id);
         }
-        if local(&n) == "table"
-            && n.attribute("defItem") == Some("true")
-            && n.attribute("repres") == Some("Tree")
-        {
-            tree_default = true;
-        }
         let links = choice_links_of(n);
         if !links.is_empty() {
             choice_links.push((name.to_string(), links));
@@ -1058,6 +1267,12 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         item.predefined = predefined;
         item.org = n.attribute("org").map(str::to_string);
         item.plcm = n.attribute("plcm").map(str::to_string);
+        item.format = ["textData", "inputData"]
+            .into_iter()
+            .filter_map(|d| lf_child(n, d))
+            .find_map(|d| d.attribute("format"))
+            .filter(|f| !f.is_empty())
+            .map(str::to_string);
         item.command_param = lf_child(n, "commandParam")
             .filter(|c| {
                 c.attributes()
@@ -1090,23 +1305,12 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         item.auto_insert = local(&n) == "table" && n.attribute("autoInsert") == Some("true");
         item.skip_on_input = n.attribute("skipOnInput") == Some("true");
         item.skip_on_input_off = n.attribute("skipOnInput") == Some("false");
-        if lf_child(n, "command").and_then(|c| c.text()) == Some(HIERARCHICAL_LIST) {
-            item.check = true;
-        }
         list.push(item);
     }
     if list.is_empty() {
         return Err("no items".to_string());
     }
-    if tree_default {
-        for item in &mut list {
-            match item.command.as_deref() {
-                Some(HIERARCHICAL_LIST) => item.check = false,
-                Some(FORM_TREE) => item.check = true,
-                _ => {}
-            }
-        }
-    }
+    sync_view_mode_checks(&mut list, None);
     if root.attribute("showCommandBar") == Some("false") {
         for item in list
             .iter_mut()
@@ -1154,6 +1358,54 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
     })
 }
 
+fn effectively_visible(items: &[FormItem], id: i64) -> bool {
+    let mut cur = Some(id);
+    while let Some(cid) = cur {
+        let Some(it) = items.iter().find(|x| x.id == cid) else {
+            return false;
+        };
+        if !it.visible {
+            return false;
+        }
+        cur = it.parent;
+    }
+    true
+}
+
+fn item_laid_out(it: &FormItem, layout: Option<&super::FormLayout>) -> bool {
+    it.created
+        || !matches!(it.tag.as_str(), "field" | "table" | "searchControlRef")
+        || layout.is_none_or(|l| l.shows(&it.name))
+}
+
+fn bar_shows_laid_out_button(
+    items: &[FormItem],
+    bar: &FormItem,
+    layout: Option<&super::FormLayout>,
+) -> bool {
+    items.iter().any(|c| {
+        c.parent == Some(bar.id)
+            && c.visible
+            && match c.tag.as_str() {
+                "button" => c.created || layout.is_none_or(|l| l.shows(&c.name)),
+                "group" => {
+                    (c.kind.as_deref() == Some("Popup")
+                        && (c.created || layout.is_none_or(|l| l.shows(&c.name))))
+                        || bar_shows_laid_out_button(items, c, layout)
+                }
+                "addition" => bar_shows_laid_out_button(items, c, layout),
+                _ => false,
+            }
+    })
+}
+
+pub fn current_item_valid(items: &[FormItem], layout: Option<&super::FormLayout>, id: i64) -> bool {
+    let Some(it) = items.iter().find(|i| i.id == id) else {
+        return false;
+    };
+    effectively_visible(items, id) && it.enabled && !it.placed_nowhere && item_laid_out(it, layout)
+}
+
 pub fn first_input(items: &[FormItem], layout: Option<&super::FormLayout>) -> Option<i64> {
     items
         .iter()
@@ -1163,8 +1415,14 @@ pub fn first_input(items: &[FormItem], layout: Option<&super::FormLayout>) -> Op
                 "field" => matches!(i.kind.as_deref(), Some("InputField" | "CheckBoxField")),
                 _ => false,
             };
-            let laid_out = i.created || i.tag != "field" || layout.is_none_or(|l| l.shows(&i.name));
-            input && laid_out && i.visible && i.enabled && !i.predefined && !i.placed_nowhere
+            let laid_out = item_laid_out(i, layout);
+            input
+                && laid_out
+                && i.visible
+                && i.enabled
+                && !i.predefined
+                && !i.placed_nowhere
+                && effectively_visible(items, i.id)
         })
         .map(|i| i.id)
 }
@@ -1204,13 +1462,117 @@ pub fn command_bar_alone(items: &[FormItem], layout: Option<&super::FormLayout>)
     let shown: Vec<&FormItem> = items
         .iter()
         .filter(|i| {
-            let laid_out = i.created
-                || !matches!(i.tag.as_str(), "field" | "searchControlRef")
-                || layout.is_none_or(|l| l.shows(&i.name));
+            let laid_out = item_laid_out(i, layout);
             i.visible && laid_out && !i.predefined && i.id != bar.id
         })
         .collect();
     (!shown.is_empty() && shown.iter().all(|i| in_bar(i.id))).then_some(bar.id)
+}
+
+pub fn initial_current(
+    items: &[FormItem],
+    layout: Option<&super::FormLayout>,
+    pages: &[(i64, String)],
+) -> Option<i64> {
+    if let Some(l) = layout {
+        let order = l.tab_order();
+        if !order.is_empty() {
+            return order
+                .iter()
+                .filter_map(|n| items.iter().find(|i| i.name == *n))
+                .find(|i| takes_focus(items, i, l, pages))
+                .map(|i| i.id);
+        }
+    }
+    if let Some(id) = first_input(items, layout) {
+        return Some(id);
+    }
+    if let Some(id) = command_bar_alone(items, layout) {
+        return Some(id);
+    }
+    items
+        .iter()
+        .find(|i| {
+            if !i.visible || !i.enabled || i.placed_nowhere || !effectively_visible(items, i.id) {
+                return false;
+            }
+            match i.tag.as_str() {
+                "autoCommandBar" => {
+                    i.parent.is_none()
+                        && (i.created || layout.is_none_or(|l| l.shows(&i.name)))
+                        && bar_shows_laid_out_button(items, i, layout)
+                }
+                "group" if i.kind.as_deref() == Some("CommandBar") => {
+                    (i.created || layout.is_none_or(|l| l.shows(&i.name)))
+                        && bar_shows_laid_out_button(items, i, layout)
+                }
+                "decoration"
+                    if i.kind.as_deref() == Some("Label") && i.title_formatted && !i.predefined =>
+                {
+                    i.created || layout.is_none_or(|l| l.shows(&i.name))
+                }
+                _ => false,
+            }
+        })
+        .map(|i| i.id)
+}
+
+fn takes_focus(
+    items: &[FormItem],
+    it: &FormItem,
+    layout: &super::FormLayout,
+    pages: &[(i64, String)],
+) -> bool {
+    if (it.predefined && it.tag != "autoCommandBar")
+        || it.placed_nowhere
+        || !effectively_visible(items, it.id)
+    {
+        return false;
+    }
+    let by_id = |id: i64| items.iter().find(|i| i.id == id);
+    let mut up = Some(it);
+    while let Some(x) = up {
+        if !x.enabled {
+            return false;
+        }
+        let parent = x.parent.and_then(by_id);
+        if x.id != it.id
+            && (x.tag == "autoCommandBar"
+                || matches!(x.kind.as_deref(), Some("CommandBar" | "ContextMenu")))
+        {
+            return false;
+        }
+        if x.kind.as_deref() == Some("Page")
+            && let Some(p) = parent
+            && p.kind.as_deref() == Some("Pages")
+        {
+            let current = pages
+                .iter()
+                .find(|(g, _)| *g == p.id)
+                .map(|(_, n)| n.as_str())
+                .or_else(|| {
+                    items
+                        .iter()
+                        .find(|c| c.parent == Some(p.id) && c.visible)
+                        .map(|c| c.name.as_str())
+                });
+            if current != Some(x.name.as_str()) {
+                return false;
+            }
+        }
+        up = parent;
+    }
+    match it.tag.as_str() {
+        "table" => true,
+        "field" => matches!(it.kind.as_deref(), Some("InputField" | "CheckBoxField")),
+        "button" => true,
+        "autoCommandBar" => bar_shows_laid_out_button(items, it, Some(layout)),
+        "group" if it.kind.as_deref() == Some("CommandBar") => {
+            bar_shows_laid_out_button(items, it, Some(layout))
+        }
+        "decoration" => it.kind.as_deref() == Some("Label"),
+        _ => false,
+    }
 }
 
 impl Items {
@@ -1258,6 +1620,9 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     if let Some(f) = &g.row_filter {
         item.row_filter = f.clone();
     }
+    if let Some(p) = &g.period {
+        item.period = Some(p.clone().unwrap_or_else(crate::dlist::TablePeriod::none));
+    }
     if let Some(f) = g.choice_folders {
         item.choice_folders = f;
     }
@@ -1293,9 +1658,18 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     if let Some(r) = &g.repres {
         item.representation = Some(r.clone());
     }
+    if let Some(r) = &g.tooltip_repres {
+        item.tooltip_repres = Some(r.clone());
+    }
+    if let Some(w) = g.width {
+        item.width = Some(w);
+    }
+    if let Some(h) = g.hor_stretch {
+        item.hor_stretch = Some(h);
+    }
 }
 
-const PROPS: [ItemProp; 7] = [
+const PROPS: [ItemProp; 9] = [
     ItemProp::Visible,
     ItemProp::Enabled,
     ItemProp::ReadOnly,
@@ -1303,6 +1677,8 @@ const PROPS: [ItemProp; 7] = [
     ItemProp::Check,
     ItemProp::ChoiceList,
     ItemProp::RowFilter,
+    ItemProp::Period,
+    ItemProp::Representation,
 ];
 
 impl Items {
@@ -1412,6 +1788,49 @@ impl Items {
         id.and_then(|i| self.get(i)).map(|i| i.name.clone())
     }
 
+    fn end_of_parent(&self, parent: Option<i64>) -> usize {
+        let Some(p) = parent else {
+            return self.list.len();
+        };
+        let Some(pi) = self.list.iter().position(|i| i.id == p) else {
+            return self.list.len();
+        };
+        let under = |i: &FormItem| {
+            let mut up = i.parent;
+            while let Some(x) = up {
+                if x == p {
+                    return true;
+                }
+                up = self.list.iter().find(|j| j.id == x).and_then(|j| j.parent);
+            }
+            false
+        };
+        pi + 1 + self.list[pi + 1..].iter().take_while(|i| under(i)).count()
+    }
+
+    fn first_child_of(&self, parent: Option<i64>) -> usize {
+        self.list
+            .iter()
+            .position(|i| i.parent == parent && !self.is_predefined_anchor(i))
+            .unwrap_or_else(|| self.end_of_parent(parent))
+    }
+
+    fn is_predefined_anchor(&self, it: &FormItem) -> bool {
+        if it.tag == "button"
+            && it
+                .parent
+                .and_then(|p| self.get(p))
+                .is_some_and(|p| ADDITIONS.contains(&p.tag.as_str()))
+        {
+            return false;
+        }
+        it.predefined
+            || matches!(
+                it.kind.as_deref(),
+                Some("ContextMenu" | "AutoCommandBar" | "SelectedItemsActionsPanel")
+            )
+    }
+
     pub(super) fn apply(
         &mut self,
         changes: &[ElemChange],
@@ -1423,12 +1842,35 @@ impl Items {
                 ElemChange::Created {
                     id,
                     parent,
+                    anchor,
                     name,
                     class,
                 } => {
                     if self.get(*id).is_some() {
                         continue;
                     }
+                    let mut at = if *anchor != 0 {
+                        if let Some(a) = self.get(*anchor) {
+                            if a.parent != *parent {
+                                warnings.push(format!(
+                                    "the server created the item {id} with anchor {anchor} under a different parent"
+                                ));
+                                continue;
+                            }
+                            if self.is_predefined_anchor(a) {
+                                self.first_child_of(*parent)
+                            } else {
+                                self.list
+                                    .iter()
+                                    .position(|i| i.id == *anchor)
+                                    .unwrap_or_else(|| self.end_of_parent(*parent))
+                            }
+                        } else {
+                            self.end_of_parent(*parent)
+                        }
+                    } else {
+                        self.end_of_parent(*parent)
+                    };
                     let mut item = FormItem::new(*id, name.clone(), String::new());
                     item.parent = *parent;
                     item.created = true;
@@ -1438,23 +1880,6 @@ impl Items {
                         kind: None,
                         parent: self.name(*parent),
                     });
-                    let at = parent
-                        .and_then(|p| self.list.iter().position(|i| i.id == p))
-                        .map(|p| {
-                            let under = |i: &FormItem| {
-                                let mut up = i.parent;
-                                while let Some(x) = up {
-                                    if Some(x) == *parent {
-                                        return true;
-                                    }
-                                    up =
-                                        self.list.iter().find(|j| j.id == x).and_then(|j| j.parent);
-                                }
-                                false
-                            };
-                            p + 1 + self.list[p + 1..].iter().take_while(|i| under(i)).count()
-                        });
-                    let mut at = at.unwrap_or(self.list.len());
                     self.list.insert(at, item);
                     if class.as_deref() == Some(TABLE_CLASS) {
                         for (offset, parent_offset, tag, part) in TABLE_PARTS {
@@ -1486,15 +1911,20 @@ impl Items {
                     self.list.retain(|i| !gone.contains(&i.id));
                 }
                 ElemChange::Moved { id, parent, anchor } => {
-                    if *anchor != 0 {
-                        warnings.push(format!(
-                            "the server moved the item {id} after the item {anchor}: not observed, not followed by the client"
-                        ));
-                        continue;
-                    }
-                    if !self.list.iter().any(|i| i.id == *id) {
+                    let Some(existing) = self.get(*id) else {
                         warnings.push(format!(
                             "the server moved the item {id}, which the client does not know"
+                        ));
+                        continue;
+                    };
+                    if existing.predefined || *parent == Some(*id) {
+                        continue;
+                    }
+                    if let Some(p) = parent
+                        && self.get(*p).is_none()
+                    {
+                        warnings.push(format!(
+                            "the server moved the item {id} under the item {p}, which the client does not know"
                         ));
                         continue;
                     }
@@ -1510,6 +1940,10 @@ impl Items {
                         );
                         at += 1;
                     }
+                    if parent.is_some_and(|p| moved.contains(&p)) {
+                        continue;
+                    }
+                    let anchor_known = *anchor != 0 && self.get(*anchor).is_some();
                     let (mut sub, rest): (Vec<FormItem>, Vec<FormItem>) =
                         std::mem::take(&mut self.list)
                             .into_iter()
@@ -1518,33 +1952,15 @@ impl Items {
                     if let Some(top) = sub.iter_mut().find(|i| i.id == *id) {
                         top.parent = *parent;
                     }
-                    let place = match parent {
-                        None => self.list.len(),
-                        Some(p) => match self.list.iter().position(|i| i.id == *p) {
-                            Some(pi) => {
-                                let under = |i: &FormItem| {
-                                    let mut up = i.parent;
-                                    while let Some(x) = up {
-                                        if x == *p {
-                                            return true;
-                                        }
-                                        up = self
-                                            .list
-                                            .iter()
-                                            .find(|j| j.id == x)
-                                            .and_then(|j| j.parent);
-                                    }
-                                    false
-                                };
-                                pi + 1 + self.list[pi + 1..].iter().take_while(|i| under(i)).count()
-                            }
-                            None => {
-                                warnings.push(format!(
-                                    "the server moved the item {id} under the item {p}, which the client does not know"
-                                ));
-                                self.list.len()
-                            }
-                        },
+                    let place = if !anchor_known {
+                        self.end_of_parent(*parent)
+                    } else if let Some(ai) = self.list.iter().position(|i| i.id == *anchor)
+                        && self.list[ai].parent == *parent
+                        && !self.is_predefined_anchor(&self.list[ai])
+                    {
+                        ai
+                    } else {
+                        self.first_child_of(*parent)
                     };
                     for (k, it) in sub.into_iter().enumerate() {
                         self.list.insert(place + k, it);
@@ -1637,7 +2053,7 @@ impl Items {
         x
     }
 
-    pub(super) fn elchs(&self) -> String {
+    pub(super) fn elchs_inner(&self) -> String {
         let mut out = String::new();
         for &(id, p) in &self.journal {
             let Some(item) = self.get(id) else { continue };
@@ -1646,10 +2062,11 @@ impl Items {
             };
             out.push_str(&elemcs(item, p, data));
         }
-        if out.is_empty() {
-            return out;
-        }
-        format!("<elchs xmlns:lf=\"{NS_LF}\">{out}</elchs>")
+        out
+    }
+
+    pub(super) fn elchs(&self) -> String {
+        wrap_elchs(&self.elchs_inner())
     }
 }
 
@@ -1673,7 +2090,16 @@ fn elemcs(item: &FormItem, p: ItemProp, data: Option<&str>) -> String {
             };
             (String::new(), title)
         }
-        ItemProp::ChoiceList | ItemProp::RowFilter => (String::new(), String::new()),
+        ItemProp::Representation => (
+            format!(
+                " repres=\"{}\"",
+                escape_attr(item.representation.as_deref().unwrap_or("HierarchicalList"))
+            ),
+            String::new(),
+        ),
+        ItemProp::ChoiceList | ItemProp::RowFilter | ItemProp::Period => {
+            (String::new(), String::new())
+        }
     };
     let data_xml = match (p, data) {
         (ItemProp::ChoiceList, Some(d)) => {
@@ -1695,6 +2121,15 @@ fn elemcs(item: &FormItem, p: ItemProp, data: Option<&str>) -> String {
         };
         inner = format!(
             "<lf:addProps><lf:prop><lf:id>{ROW_FILTER}</lf:id>{val}</lf:prop></lf:addProps>"
+        );
+    } else if p == ItemProp::Period {
+        let period = item
+            .period
+            .clone()
+            .unwrap_or_else(crate::dlist::TablePeriod::none);
+        inner = format!(
+            "<lf:addProps><lf:prop><lf:id>{TABLE_PERIOD}</lf:id><lf:val xsi:type=\"v8:StandardPeriod\">{}</lf:val></lf:prop></lf:addProps>",
+            period.xml_inner()
         );
     }
     inner.push_str(&data_xml);
@@ -2517,6 +2952,48 @@ impl FormRun {
         self.lists.push(list);
     }
 
+    pub fn set_list_settings(
+        &mut self,
+        attr_index: usize,
+        settings_xml: String,
+        changes_version: u64,
+    ) {
+        let Some(data_path) = self
+            .st
+            .attrs
+            .get(attr_index)
+            .and_then(|a| a.attribute.field.id.parse::<u32>().ok())
+        else {
+            return;
+        };
+        if let Some((_, v)) = self
+            .list_versions
+            .iter_mut()
+            .find(|(id, _)| *id == data_path)
+        {
+            *v = changes_version;
+        } else {
+            self.list_versions.push((data_path, changes_version));
+        }
+        if let Some((_, s)) = self
+            .list_pending_settings
+            .iter_mut()
+            .find(|(id, _)| *id == data_path)
+        {
+            *s = settings_xml;
+        } else {
+            self.list_pending_settings.push((data_path, settings_xml));
+        }
+    }
+
+    pub(crate) fn take_list_pending_settings(&mut self, data_path: u32) -> Option<String> {
+        let pos = self
+            .list_pending_settings
+            .iter()
+            .position(|(id, _)| *id == data_path)?;
+        Some(self.list_pending_settings.remove(pos).1)
+    }
+
     fn list_form_with(
         &self,
         table: i64,
@@ -2552,7 +3029,7 @@ impl FormRun {
             descr,
             roles,
             ref_type: None,
-            period: None,
+            period: self.item(table).and_then(|i| i.period.clone()),
             first: crate::dlist::Portion::default(),
         })
     }
@@ -2730,30 +3207,17 @@ impl FormRun {
     }
 
     pub fn set_list_view_checked(&mut self, active: crate::dlist::ListViewMode) {
-        const FORM_LIST: &str = "0:a2b927a1-35af-43e3-af73-4af22ac2c0fa";
-        const FORM_HIER: &str = HIERARCHICAL_LIST;
-        const TBL_TREE: &str = "05468165-f954-45a5-84f2-6641c51f9f23";
-        const TBL_LIST: &str = "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc";
-        const TBL_HIER: &str = "01833a5a-6553-4c49-b445-095018107bb5";
         let Some(items) = self.items.as_mut() else {
             return;
         };
+        let active_name = match active {
+            crate::dlist::ListViewMode::Tree => "Tree",
+            crate::dlist::ListViewMode::List => "List",
+            crate::dlist::ListViewMode::HierarchicalList => "HierarchicalList",
+        };
         for it in &mut items.list {
-            let Some(cmd) = it.command.as_deref() else {
-                continue;
-            };
-            let suffix = cmd.split_once(':').map(|(_, u)| u).unwrap_or("");
-            let btn_mode = if cmd == FORM_TREE || suffix == TBL_TREE {
-                Some(crate::dlist::ListViewMode::Tree)
-            } else if cmd == FORM_LIST || suffix == TBL_LIST {
-                Some(crate::dlist::ListViewMode::List)
-            } else if cmd == FORM_HIER || suffix == TBL_HIER {
-                Some(crate::dlist::ListViewMode::HierarchicalList)
-            } else {
-                None
-            };
-            if let Some(m) = btn_mode {
-                it.check = m == active;
+            if let Some((_, mode)) = it.command.as_deref().and_then(view_mode_command) {
+                it.check = mode == active_name;
             }
         }
     }
@@ -2954,6 +3418,14 @@ impl FormRun {
         if auto_save_settings(body) {
             run.view.auto_save_settings = true;
         }
+        for (id, val) in elements_add_prop_values(
+            body,
+            &[MAIN_PROP_VARIANT_MODIFIED, MAIN_PROP_USER_SETTINGS_MODIFIED],
+        ) {
+            if !run.main_add_props.iter().any(|(k, _)| *k == id) {
+                run.main_add_props.push((id, val));
+            }
+        }
         let mut items = read_elements(body)
             .map_err(|e| SessionError::Protocol(format!("logForm/elements: {e}")))?;
         let early = std::mem::take(&mut run.early_elchs);
@@ -2971,19 +3443,23 @@ impl FormRun {
             })
             .collect();
         items.apply(&opening, &mut Vec::new(), &mut warnings);
+        for it in items.list.iter_mut().filter(|i| i.created) {
+            it.created_at_opening = true;
+        }
         items.apply(&calls, &mut run.view.items, &mut warnings);
+        let main_attr = run
+            .view
+            .attributes
+            .iter()
+            .find(|a| a.main)
+            .and_then(|a| a.attribute.field.name.as_deref());
+        sync_view_mode_checks(&mut items.list, main_attr);
         run.items = Some(items);
         run.sync_sheet_checks(&mut warnings);
         run.view.warnings.append(&mut warnings);
         run.tree_tables = tree_tables(body);
         for (id, repres) in kept_views {
-            let mode = match repres.as_str() {
-                "Tree" => crate::dlist::ListViewMode::Tree,
-                "List" => crate::dlist::ListViewMode::List,
-                _ => continue,
-            };
-            run.set_list_view_checked(mode);
-            if mode == crate::dlist::ListViewMode::Tree {
+            if repres == "Tree" {
                 if let Some(name) = run
                     .items()
                     .iter()
@@ -2997,11 +3473,11 @@ impl FormRun {
             }
         }
         if !run.view.title_by_code
-            && let Some((t, auto)) = form_title(body)
-            && (!auto || run.view.title.as_deref().is_none_or(str::is_empty))
+            && let Some(own) = form_title(body)
         {
-            run.view.title = Some(t);
-            run.opened.own_title = true;
+            let data = run.view.title.take();
+            run.view.title = super::shown_title(Some(&own), data);
+            run.opened.form_title = Some(own);
         }
         Ok(())
     }
@@ -3023,10 +3499,12 @@ fn form_title(body: &[u8]) -> Option<(String, bool)> {
     let doc = roxmltree::Document::parse(&text).ok()?;
     let root = doc.root_element();
     let auto = root.attribute("autoTitle") != Some("false");
-    root.children()
+    let title = root
+        .children()
         .find(|c| c.is_element() && c.tag_name().namespace() == Some(NS_LF) && local(c) == "title")
         .and_then(|c| c.text())
-        .map(|t| (t.to_string(), auto))
+        .unwrap_or_default();
+    Some((title.to_string(), auto))
 }
 
 fn no_auto_title(body: &[u8]) -> bool {

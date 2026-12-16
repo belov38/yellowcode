@@ -945,10 +945,29 @@ pub(crate) fn write(
         None,
         false,
     );
+    let fv =
+        |path: &str, title: &str, value: &Value, text: &str, kind| crate::details::FieldValue {
+            path: path.to_string(),
+            title: title.to_string(),
+            value: value.clone(),
+            text: text.to_string(),
+            kind,
+        };
+    let group_kind = crate::details::FieldKind::Group;
+    let resource_kind = crate::details::FieldKind::Resource;
     let mut header_ids = Vec::with_capacity(nc);
-    for _ in 0..nc {
-        let _group = id();
-        header_ids.push(id());
+    for k in &c.cols {
+        let col_group = id();
+        let value_id = id();
+        if let Some(d) = details {
+            d.group(col_group, &[t.col.path.as_str()], &[]);
+            d.values(
+                value_id,
+                vec![fv(&t.col.path, &t.col.title, &k.value, &k.text, group_kind)],
+                &[col_group],
+            );
+        }
+        header_ids.push(value_id);
     }
     if nc > 0 {
         let _ = (id(), id());
@@ -1011,8 +1030,16 @@ pub(crate) fn write(
     };
     let mut r = 2u32;
     for (ri, k) in c.rows.iter().enumerate() {
-        let _group = id();
+        let row_group = id();
         let name_id = id();
+        if let Some(d) = details {
+            d.group(row_group, &[t.row.path.as_str()], &[]);
+            d.values(
+                name_id,
+                vec![fv(&t.row.path, &t.row.title, &k.value, &k.text, group_kind)],
+                &[row_group],
+            );
+        }
         put(
             &mut sheet, &mut texts, r, 0, &k.text, &group, name_id, false,
         );
@@ -1037,6 +1064,13 @@ pub(crate) fn write(
                 Some(v) => {
                     let text = number_text(ex, &v, number_format.as_deref())?;
                     let f = value_format(ex, &v, false)?;
+                    if let Some(d) = details {
+                        d.values(
+                            cell_id,
+                            vec![fv(&resource, &t.resource_title, &v, &text, resource_kind)],
+                            &[name_id, header_ids.get(ci).copied().flatten()],
+                        );
+                    }
                     put(&mut sheet, &mut texts, r, ci + 1, &text, &f, cell_id, false);
                 }
                 None => put(
@@ -1055,6 +1089,13 @@ pub(crate) fn write(
             Some(v) => {
                 let text = number_text(ex, &v, number_format.as_deref())?;
                 let f = value_format(ex, &v, false)?;
+                if let Some(d) = details {
+                    d.values(
+                        total_id,
+                        vec![fv(&resource, &t.resource_title, &v, &text, resource_kind)],
+                        &[name_id],
+                    );
+                }
                 put(
                     &mut sheet,
                     &mut texts,
@@ -1169,6 +1210,22 @@ pub(crate) fn write(
 pub(crate) fn columns_id(ex: &mut Execution) -> CallResult<String> {
     let u = ex.construct_by_name("УникальныйИдентификатор", &mut [])?;
     Ok(ex.present(&u)?.to_string_lossy())
+}
+
+pub(crate) fn filter_lines(
+    ex: &mut Execution,
+    filters: &[crate::compose::FilterPlan],
+) -> CallResult<Vec<String>> {
+    filters
+        .iter()
+        .map(|f| {
+            Ok(format!(
+                "{} Равно {}",
+                f.title,
+                filter_value_text(ex, &f.value)?
+            ))
+        })
+        .collect()
 }
 
 fn filter_value_text(ex: &mut Execution, v: &Value) -> CallResult<String> {

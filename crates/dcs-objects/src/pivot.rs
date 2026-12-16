@@ -313,6 +313,7 @@ pub(crate) struct Computed {
     order: Vec<Vec<usize>>,
     recs: Vec<Rec>,
     scales: Vec<u32>,
+    res_paths: Vec<String>,
 }
 
 pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallResult<Computed> {
@@ -410,11 +411,22 @@ pub(crate) fn compute(ex: &mut Execution, plan: &Plan, t: &PivotPlan) -> CallRes
     for (axis, list) in axes.iter().zip(&keys) {
         order.push(sorted(ex, list, axis)?);
     }
+    let res_paths = t
+        .res
+        .iter()
+        .map(|r| {
+            plan.resources
+                .get(r.index)
+                .map(|x| x.path.clone())
+                .unwrap_or_default()
+        })
+        .collect();
     Ok(Computed {
         keys,
         order,
         recs,
         scales,
+        res_paths,
     })
 }
 
@@ -670,7 +682,7 @@ pub(crate) fn write(
     doc: &Value,
     t: &PivotPlan,
     c: &Computed,
-    param: Option<&str>,
+    lines: &[(&str, String)],
     details: Option<&crate::details::DetailsData>,
 ) -> CallResult<()> {
     let id = || -> Option<u32> { details.map(crate::details::DetailsData::new_number) };
@@ -766,12 +778,16 @@ pub(crate) fn write(
         default_format: Some(width_format(72)),
         ..Sheet::default()
     };
-    let (top, table_id) = match param {
-        Some(text) => {
-            crate::output::params_block(ex, &mut sheet, text)?;
-            (3u32, Some(columns_id(ex)?))
+    let (top, table_id) = match lines {
+        [_, ..] => {
+            let font = crate::appearance::Font {
+                height: 10,
+                ..crate::appearance::Font::default()
+            };
+            crate::output::info_block_font(ex, &mut sheet, lines, Some(&font))?;
+            (2 + lines.len() as u32, Some(columns_id(ex)?))
         }
-        None => (0u32, None),
+        [] => (0u32, None),
     };
     let width = 1 + ncols * nres;
     let mut texts: Vec<Vec<(String, bool, bool)>> = vec![Vec::new(); width];
@@ -801,9 +817,29 @@ pub(crate) fn write(
     };
     let _table = id();
     let mut header_ids = Vec::with_capacity(ncols);
+    let mut header_groups = Vec::with_capacity(ncols);
     for _ in 0..ncols {
-        let _group = id();
+        header_groups.push(id());
         header_ids.push(id());
+    }
+    if let Some(d) = details {
+        for (j, &k) in col_order.iter().enumerate() {
+            let group = header_groups.get(j).copied().flatten();
+            d.group(group, &[t.col.path.as_str()], &[]);
+            if let Some(key) = c.keys.get(ncol_axis).and_then(|l| l.get(k)) {
+                d.values(
+                    header_ids.get(j).copied().flatten(),
+                    vec![crate::details::FieldValue {
+                        path: t.col.path.clone(),
+                        title: t.col.title.clone(),
+                        value: key.value.clone(),
+                        text: key.text.clone(),
+                        kind: crate::details::FieldKind::Group,
+                    }],
+                    &[group],
+                );
+            }
+        }
     }
     let mut h1 = new_row();
     let mut h2 = new_row();
@@ -866,15 +902,18 @@ pub(crate) fn write(
     sheet.rows.insert(top + 1, h2);
     let mut r = top + 2;
     let mut vgs: Vec<String> = Vec::new();
-    if param.is_some() {
-        vgs.push("<vg><b>1</b><g>Begin</g></vg>".to_string());
+    match lines.len() {
+        0 => {}
+        1 => vgs.push("<vg><b>1</b><g>Begin</g></vg>".to_string()),
+        n => vgs.push(format!("<vg><b>1</b><e>{n}</e><g>Begin</g></vg>")),
     }
     let mut came_all: Vec<usize> = Vec::new();
     let cells = |ex: &mut Execution,
                  row: &mut Row,
                  texts: &mut Vec<Vec<(String, bool, bool)>>,
                  set: &[usize],
-                 total: Option<&[usize]>|
+                 total: Option<&[usize]>,
+                 parent: Option<u32>|
      -> CallResult<Vec<usize>> {
         let mut came: Vec<usize> = Vec::new();
         match total {
@@ -936,6 +975,20 @@ pub(crate) fn write(
                 } else {
                     filled.get(n)
                 };
+                if let (Some(d), Some(v)) = (details, &v) {
+                    let path = c.res_paths.get(n).cloned().unwrap_or_default();
+                    d.values(
+                        cid,
+                        vec![crate::details::FieldValue {
+                            path,
+                            title: res.title.clone(),
+                            value: v.clone(),
+                            text: text.clone(),
+                            kind: crate::details::FieldKind::Resource,
+                        }],
+                        &[parent, header_ids.get(j).copied().flatten()],
+                    );
+                }
                 if let Some(f) = f {
                     put(row, texts, col, &text, f, cid, false);
                 }
@@ -962,16 +1015,27 @@ pub(crate) fn write(
     }
     for &k in &outer_order {
         let set = by_outer.get(k).map(Vec::as_slice).unwrap_or(&[]);
-        let _group = id();
-        let name = c
-            .keys
-            .first()
-            .and_then(|l| l.get(k))
-            .map(|k| k.text.clone())
-            .unwrap_or_default();
+        let outer_group = id();
+        let outer_key = c.keys.first().and_then(|l| l.get(k));
+        let name = outer_key.map(|k| k.text.clone()).unwrap_or_default();
         let mut row = new_row();
-        put(&mut row, &mut texts, 0, &name, &group, id(), false);
-        let outer_came = cells(ex, &mut row, &mut texts, set, None)?;
+        let name_id = id();
+        if let (Some(d), Some(level), Some(key)) = (details, t.rows.first(), outer_key) {
+            d.group(outer_group, &[level.axis.path.as_str()], &[]);
+            d.values(
+                name_id,
+                vec![crate::details::FieldValue {
+                    path: level.axis.path.clone(),
+                    title: level.axis.title.clone(),
+                    value: key.value.clone(),
+                    text: key.text.clone(),
+                    kind: crate::details::FieldKind::Group,
+                }],
+                &[outer_group],
+            );
+        }
+        put(&mut row, &mut texts, 0, &name, &group, name_id, false);
+        let outer_came = cells(ex, &mut row, &mut texts, set, None, name_id)?;
         for ck in &outer_came {
             if !came_all.contains(ck) {
                 came_all.push(*ck);
@@ -1017,15 +1081,34 @@ pub(crate) fn write(
                 };
                 let vg_begin = r;
                 for (ik, inner_set, _) in inner_groups {
-                    let _inner_item = id();
-                    let iname = c
-                        .keys
-                        .get(1)
-                        .and_then(|l| l.get(ik))
-                        .map(|key| key.text.clone())
-                        .unwrap_or_default();
+                    let inner_item = id();
+                    let inner_key = c.keys.get(1).and_then(|l| l.get(ik));
+                    let iname = inner_key.map(|key| key.text.clone()).unwrap_or_default();
                     let mut irow = new_row();
-                    put(&mut irow, &mut texts, 0, &iname, &inner_group, id(), false);
+                    let iname_id = id();
+                    if let (Some(d), Some(key)) = (details, inner_key) {
+                        d.group(inner_item, &[inner.axis.path.as_str()], &[name_id]);
+                        d.values(
+                            iname_id,
+                            vec![crate::details::FieldValue {
+                                path: inner.axis.path.clone(),
+                                title: inner.axis.title.clone(),
+                                value: key.value.clone(),
+                                text: key.text.clone(),
+                                kind: crate::details::FieldKind::Group,
+                            }],
+                            &[inner_item],
+                        );
+                    }
+                    put(
+                        &mut irow,
+                        &mut texts,
+                        0,
+                        &iname,
+                        &inner_group,
+                        iname_id,
+                        false,
+                    );
                     let mut came: Vec<usize> = Vec::new();
                     for &i in &inner_set {
                         if let Some(ck) = c.recs.get(i).and_then(|rec| rec.keys.get(ncol_axis))
@@ -1216,7 +1299,7 @@ pub(crate) fn write(
     if !has_inner {
         let _total = id();
     }
-    cells(ex, &mut row, &mut texts, &all, Some(&came_all))?;
+    cells(ex, &mut row, &mut texts, &all, Some(&came_all), None)?;
     sheet.rows.insert(r, row);
     sheet.height = r + 1;
     let mut set = ColumnSet {

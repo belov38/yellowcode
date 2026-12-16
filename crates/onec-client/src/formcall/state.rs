@@ -250,6 +250,21 @@ pub(super) fn row_cells(
     let values: Vec<Node> = uo_children(holder)
         .filter(|v| v.tag_name().name() == "v")
         .collect();
+    if let Some(sparse) = crate::formdescr::sparse_nodes(holder, &values, columns.len())? {
+        let cells = sparse
+            .iter()
+            .zip(columns)
+            .map(|(opt_v, c)| match opt_v {
+                Some(v) => field_cell(*v, c, types),
+                None => Cell::Raw(String::new()),
+            })
+            .collect();
+        let raw = sparse
+            .iter()
+            .map(|opt_v| opt_v.map(raw_of).unwrap_or_default())
+            .collect();
+        return Ok((cells, raw));
+    }
     if values.len() != columns.len() {
         return Err(format!(
             "a row of {} values for {} columns",
@@ -451,15 +466,34 @@ fn full_value(
             let values: Vec<Node> = uo_children(n)
                 .filter(|v| v.tag_name().name() == "v")
                 .collect();
-            for (x, slot) in values.iter().zip(&d.layout) {
+            let slot_nodes = match crate::formdescr::sparse_nodes(n, &values, d.layout.len()) {
+                Ok(Some(sparse)) => sparse,
+                Ok(None) if values.len() == d.layout.len() => {
+                    values.into_iter().map(Some).collect()
+                }
+                _ => Vec::new(),
+            };
+            for (opt_x, slot) in slot_nodes.iter().zip(&d.layout) {
                 if let Slot::Table(ti) = slot {
-                    let mut rows = Rows::default();
-                    let ok = apply_rows(&mut rows, *x, &d.tables[*ti].columns, types).is_ok();
-                    tables.push(((place, Some(*ti)), ok.then_some(rows)));
+                    let rows = match opt_x {
+                        Some(x) => {
+                            let mut rows = Rows::default();
+                            apply_rows(&mut rows, *x, &d.tables[*ti].columns, types)
+                                .is_ok()
+                                .then_some(rows)
+                        }
+                        None => Some(Rows::default()),
+                    };
+                    tables.push(((place, Some(*ti)), rows));
                 }
                 if let Slot::Records(r) = slot {
-                    let given = super::record_set_collections(*x, &d.records[*r], "logForm/query")
-                        .unwrap_or_default();
+                    let given = match opt_x {
+                        Some(x) => {
+                            super::record_set_collections(*x, &d.records[*r], "logForm/query")
+                                .unwrap_or_default()
+                        }
+                        None => Vec::new(),
+                    };
                     for ti in &d.records[*r].sets {
                         let rows = given.iter().find(|(g, _)| g == ti).and_then(|(_, c)| {
                             let mut rows = Rows::default();

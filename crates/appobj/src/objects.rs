@@ -1610,57 +1610,65 @@ impl ObjectInstance {
     }
 
     fn fill_from_structure(&self, ex: &mut Execution, data: &Value) -> CallResult<()> {
-        let def = self.app.model().obj(self.obj);
-        if let Some(md) = self.app.model().config.object(def.md) {
-            for f in def.fields.iter().filter(|f| f.std.is_none()) {
-                let on =
-                    f.md.and_then(|id| md.children.iter().find(|c| c.id == id))
-                        .and_then(|c| c.props.iter().find(|p| p.name == "FillFromFillingValue"))
-                        .is_some_and(|p| match &p.value {
-                            md_model::Value::Bool(b) => *b,
-                            md_model::Value::Text(t) => t == "true",
-                            _ => false,
-                        });
-                if on && bsl_stdlib::structure_get(data, &f.name).is_some() {
-                    return Err(self
-                        .not_implemented(&format!("Заполнить: {} из структуры", f.name))
-                        .into());
-                }
-            }
+        if bsl_stdlib::structure_fields(data).is_none() {
+            return Ok(());
         }
-        for attr in [StdAttr::Parent, StdAttr::Owner] {
-            let name = attr.names().0;
-            let Some(v) = bsl_stdlib::structure_get(data, name) else {
-                continue;
+        let model = self.app.model();
+        let def = model.obj(self.obj);
+        let md = model.config.object(def.md);
+        for (i, f) in def.fields.iter().enumerate() {
+            let flag = |props: &[md_model::Prop]| {
+                props
+                    .iter()
+                    .find(|p| p.name == "FillFromFillingValue")
+                    .map(|p| match &p.value {
+                        md_model::Value::Bool(b) => *b,
+                        md_model::Value::Text(t) => t == "true",
+                        _ => false,
+                    })
             };
-            if attr == StdAttr::Owner && matches!(v, Value::String(_)) {
+            let (on, ru, en) = match f.std {
+                None => (
+                    f.md.and_then(|id| md.and_then(|m| m.children.iter().find(|c| c.id == id)))
+                        .and_then(|c| flag(&c.props))
+                        .unwrap_or(false),
+                    f.name.as_str(),
+                    f.name.as_str(),
+                ),
+                Some(a) => {
+                    let (ru, en) = a.names();
+                    let declared = md
+                        .and_then(|m| m.standard_attributes().iter().find(|s| s.name == en))
+                        .and_then(|s| flag(&s.props));
+                    (
+                        declared.unwrap_or(matches!(a, StdAttr::Owner | StdAttr::Parent)),
+                        ru,
+                        en,
+                    )
+                }
+            };
+            if !on {
                 continue;
             }
-            let Some((i, field)) = def
-                .fields
-                .iter()
-                .enumerate()
-                .find(|(_, f)| f.std == Some(attr))
+            let Some(v) =
+                bsl_stdlib::structure_get(data, en).or_else(|| bsl_stdlib::structure_get(data, ru))
             else {
                 continue;
             };
-            let plain = platform_catalog::catalog()
-                .find_type("Структура")
-                .is_some_and(|t| data.type_id() == TypeId::of_catalog(t));
-            let fits = as_ref(&v).is_some_and(|r| {
-                let kind = self.app.model().obj(r.obj).kind;
-                field.types.atoms.iter().any(|a| match a {
-                    TypeAtom::Ref(o) => *o == r.obj,
-                    TypeAtom::AnyRef(k) => k.is_none_or(|k| k == kind),
-                    _ => false,
-                })
-            });
-            if !plain || !fits {
-                return Err(self
-                    .not_implemented(&format!("Заполнить: {name} из структуры"))
-                    .into());
+            let td = crate::values::typedesc::description_of(&self.app, ex, &f.types)?;
+            let td = bsl_stdlib::typedesc::new_type_description(td);
+            let cast = ex.call_method(&td, "ПривестиЗначение", &mut [Arg::Val(v)], true)?;
+            let empty = ex.call_method(&td, "ПривестиЗначение", &mut [], true)?;
+            if bsl_vm::ops::equal(&cast, &empty) {
+                continue;
             }
-            self.assign(ex, i, v)?;
+            let current = self.attr(ex, i)?;
+            if !bsl_vm::ops::equal(&current, &empty)
+                && !matches!(current, Value::Undefined | Value::Null)
+            {
+                continue;
+            }
+            self.assign(ex, i, cast)?;
         }
         Ok(())
     }

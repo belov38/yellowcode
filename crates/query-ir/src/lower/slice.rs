@@ -17,6 +17,7 @@ pub struct SliceL {
     pub active: Option<u16>,
     pub width: usize,
     pub view: Option<query_syntax::Span>,
+    pub top_unordered: Option<u64>,
 }
 
 impl Lower<'_> {
@@ -215,6 +216,9 @@ impl Lower<'_> {
                     active,
                     width: input.width,
                     view: v.span,
+                    top_unordered: self
+                        .slice_top
+                        .and_then(|(src, n)| (src == v.src).then_some(n)),
                 }),
             },
             rep: Some(v.src),

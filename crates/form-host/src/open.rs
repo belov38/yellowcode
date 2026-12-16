@@ -1162,6 +1162,71 @@ fn new_record_period(ex: &mut Execution, v: &Value, name: &str) -> Result<(), Ex
     ex.set_member(v, "Период", start)
 }
 
+fn type_description(ex: &mut Execution, ty: &TypeDesc) -> Result<Option<Value>, Exception> {
+    if ty.types.is_empty() {
+        return Ok(None);
+    }
+    let list = ex.construct_by_name("Массив", &mut [])?;
+    for t in &ty.types {
+        let Some((prefix, local)) = t.split_once(':') else {
+            return Ok(None);
+        };
+        let ns = match prefix {
+            "xs" => "http://www.w3.org/2001/XMLSchema",
+            "cfg" => "http://v8.1c.ru/8.1/data/enterprise/current-config",
+            "v8" => "http://v8.1c.ru/8.1/data/core",
+            "v8ui" => "http://v8.1c.ru/8.1/data/ui",
+            _ => return Ok(None),
+        };
+        let found = if prefix == "cfg" {
+            ex.call_global("Тип", &mut [Arg::Val(Value::from(local))])
+        } else {
+            ex.call_global(
+                "ИзXMLТипа",
+                &mut [Arg::Val(Value::from(local)), Arg::Val(Value::from(ns))],
+            )
+        };
+        let found = match found {
+            Ok(Value::Undefined) => return Ok(None),
+            Ok(t) => t,
+            Err(e @ Exception::Fatal(_)) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        ex.call_method(&list, "Добавить", &mut [Arg::Val(found)], false)?;
+    }
+    let (digits, fraction) = ty.number.unwrap_or((0, 0));
+    let numbers = ex.construct_by_name(
+        "КвалификаторыЧисла",
+        &mut [
+            Arg::Val(Value::from(i64::from(digits))),
+            Arg::Val(Value::from(i64::from(fraction))),
+        ],
+    )?;
+    let strings = ex.construct_by_name(
+        "КвалификаторыСтроки",
+        &mut [Arg::Val(Value::from(i64::from(ty.string_len.unwrap_or(0))))],
+    )?;
+    let part = system_enum_value(
+        ex,
+        "ЧастиДаты",
+        match ty.date {
+            Some(form_model::DateParts::Date) => "Дата",
+            Some(form_model::DateParts::Time) => "Время",
+            _ => "ДатаВремя",
+        },
+    )?;
+    let dates = ex.construct_by_name("КвалификаторыДаты", &mut [Arg::Val(part)])?;
+    Ok(Some(ex.construct_by_name(
+        "ОписаниеТипов",
+        &mut [
+            Arg::Val(list),
+            Arg::Val(numbers),
+            Arg::Val(strings),
+            Arg::Val(dates),
+        ],
+    )?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn initial(
     ex: &mut Execution,
@@ -1189,6 +1254,7 @@ fn initial(
             }
             _ => Value::Undefined,
         },
+        K::Other(t) if t == "v8:UUID" => bsl_stdlib::values::new_uuid([0; 16]),
         K::Other(t) if t == "v8:StandardPeriod" => {
             ex.construct_by_name("СтандартныйПериод", &mut [])?
         }
@@ -1564,6 +1630,18 @@ pub fn open_on_server(
                 if a.main { &spec.record_fills } else { &[] },
             )?
         };
+        if !a.columns.is_empty()
+            && let Value::Object(o) = &v
+            && let Some(c) = o.as_any().downcast_ref::<crate::data::FormColl>()
+        {
+            let mut types = Vec::with_capacity(a.columns.len());
+            for col in &a.columns {
+                if let Some(t) = type_description(ex, &col.ty)? {
+                    types.push((col.name.clone(), t));
+                }
+            }
+            c.set_column_types(types);
+        }
         if a.main {
             if key.is_some_and(|k| !matches!(k, Value::Undefined)) {
                 read_movements(ex, &v, &shown_registers(&spec.desc.items, &a.name))?;
@@ -1859,6 +1937,7 @@ pub fn open_on_server(
             .as_ref()
             .is_some_and(|k| !matches!(k, Value::Undefined));
         load_data_settings(ex, spec, &form, None, existing)?;
+        form.set_created();
         return Ok(OpenOutcome::Opened(ServerForm {
             form,
             instance: None,
@@ -1894,6 +1973,7 @@ pub fn open_on_server(
         };
         call_handler(ex, &inst, h, vec![current])?;
     }
+    form.set_created();
     Ok(OpenOutcome::Opened(ServerForm {
         form,
         instance: Some(inst),

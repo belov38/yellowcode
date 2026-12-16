@@ -213,6 +213,28 @@ fn wokey_in(mode: &str, name: &str) -> String {
     format!("{name}/{interface}/{settings}")
 }
 
+pub fn start_window_versions(
+    cfg: &Configuration,
+    mut version_of: impl FnMut(&str) -> Option<String>,
+) -> [(&'static str, String); 4] {
+    let compat: u32 = compat_number(cfg).parse().unwrap_or(80501);
+    let desktop = if compat < 80303 {
+        "РабочийСтол"
+    } else if compat < 80309 {
+        "СтартоваяСтраница"
+    } else {
+        "НачальнаяСтраница"
+    };
+    let zero = "00000000-0000-0000-0000-000000000000";
+    let mut ver = |name: &str| version_of(&wokey(cfg, name)).unwrap_or_else(|| zero.to_string());
+    [
+        ("mainWindowOptionsVer", ver("ОсновноеОкно")),
+        ("notifyWindowOptionsVer", ver("ОкноОповещений")),
+        ("stateWindowOptionsVer", ver("ОкноСостояния")),
+        ("desktopSpliterPosVer", ver(desktop)),
+    ]
+}
+
 fn compat_number(cfg: &Configuration) -> String {
     let m = text_prop(&cfg.props, "CompatibilityMode");
     let digits: Vec<u32> = m

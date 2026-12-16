@@ -47,6 +47,8 @@ pub(super) struct Lower<'a> {
     pub requires_calculation_admission: bool,
     pub policy_depth: u32,
     pub applied_security: std::collections::HashSet<SrcId>,
+    pub balance_top: Option<SrcId>,
+    pub slice_top: Option<(SrcId, u64)>,
 }
 
 const LEFT: u8 = 1;
@@ -102,6 +104,49 @@ fn unordered_balance_rows(r: &Rel, lower: &Lower<'_>) -> bool {
     }
 }
 
+fn balance_top_in_index_order(r: &Rel, lower: &Lower<'_>) -> Option<SrcId> {
+    match r {
+        Rel::RegisterVt(v) => {
+            if v.kind != crate::schema::VtKind::Balance
+                || v.bounds.iter().any(Option::is_some)
+                || v.cond.is_some()
+            {
+                return None;
+            }
+            let shape = super::vt::vt_shape(lower.schema, v.table);
+            let fields = &lower.schema.table(v.table).fields;
+            lower
+                .vt_used
+                .get(v.src.0 as usize)
+                .is_some_and(|used| {
+                    shape
+                        .dims
+                        .iter()
+                        .filter(|f| {
+                            fields
+                                .get(usize::from(f.0))
+                                .is_some_and(|x| x.role == crate::schema::FieldRole::Dimension)
+                        })
+                        .all(|field| used.contains(field))
+                })
+                .then_some(v.src)
+        }
+        Rel::Subquery { input, .. } | Rel::Project { input, .. } | Rel::Filter { input, .. } => {
+            balance_top_in_index_order(input, lower)
+        }
+        _ => None,
+    }
+}
+
+fn top_leaf(r: &Rel) -> &Rel {
+    match r {
+        Rel::Subquery { input, .. } | Rel::Project { input, .. } | Rel::Filter { input, .. } => {
+            top_leaf(input)
+        }
+        other => other,
+    }
+}
+
 impl<'a> Lower<'a> {
     pub fn new(
         schema: &'a QuerySchema,
@@ -145,6 +190,8 @@ impl<'a> Lower<'a> {
             requires_calculation_admission: false,
             policy_depth: 0,
             applied_security: Default::default(),
+            balance_top: None,
+            slice_top: None,
         }
     }
 
@@ -546,13 +593,29 @@ impl<'a> Lower<'a> {
                 Ok(row)
             }
             Rel::Top { input, n } => {
+                let mut index_order = None;
                 if *n > 0 && unordered_balance_rows(input, self) {
-                    return later(
-                        "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки",
-                        "Q5d",
-                    );
+                    index_order = balance_top_in_index_order(input, self);
+                    if index_order.is_none() {
+                        return later(
+                            "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки",
+                            "Q5d",
+                        );
+                    }
                 }
-                let mut row = self.rel(input)?;
+                let mut slice_top = None;
+                if *n > 0
+                    && let Rel::Slice(v) = top_leaf(input)
+                    && v.bounds.iter().all(Option::is_none)
+                {
+                    slice_top = Some((v.src, *n));
+                }
+                let outer = std::mem::replace(&mut self.balance_top, index_order);
+                let outer_slice = std::mem::replace(&mut self.slice_top, slice_top);
+                let row = self.rel(input);
+                self.balance_top = outer;
+                self.slice_top = outer_slice;
+                let mut row = row?;
                 row.rel = RelL::Top {
                     input: row.take(),
                     n: *n,

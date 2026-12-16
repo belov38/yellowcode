@@ -14,6 +14,22 @@ pub struct FormLayout {
     pub quick_choice: BTreeSet<String>,
     pub folder_choice: BTreeSet<String>,
     pub inv_titles: BTreeMap<String, String>,
+    item_refs: BTreeMap<String, BTreeSet<String>>,
+    typed_elems: bool,
+    seq: BTreeMap<String, u64>,
+    pub sizes: BTreeMap<String, ItemSize>,
+    pub column_formats: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemSize {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub stretch: Option<String>,
+    pub hor_stretch: Option<bool>,
+    pub ver_stretch: Option<bool>,
+    pub buttons: u32,
+    pub sized: bool,
 }
 
 fn form_item(name: &str) -> &str {
@@ -30,12 +46,20 @@ impl FormLayout {
             .children()
             .find(|n| n.tag_name().name() == "hippo")?;
         let mut l = FormLayout::default();
-        l.apply_items(hippo);
+        l.apply_items(hippo, true);
         Some(l)
     }
 
     pub fn shows(&self, name: &str) -> bool {
         self.parents.keys().any(|n| form_item(n) == name)
+    }
+
+    pub fn has_form_item(&self, name: &str) -> bool {
+        self.shows(name) || self.item_refs.values().any(|s| s.contains(name))
+    }
+
+    pub fn has_typed_elems(&self) -> bool {
+        self.typed_elems
     }
 
     pub fn is_quick_choice(&self, name: &str) -> bool {
@@ -54,6 +78,40 @@ impl FormLayout {
             .collect()
     }
 
+    pub fn tab_order(&self) -> Vec<&str> {
+        let mut children: BTreeMap<&str, Vec<(u64, &str)>> = BTreeMap::new();
+        for (n, p) in &self.parents {
+            let at = self.seq.get(n).copied().unwrap_or(u64::MAX);
+            children
+                .entry(p.as_deref().unwrap_or(""))
+                .or_default()
+                .push((at, n.as_str()));
+        }
+        for c in children.values_mut() {
+            c.sort();
+        }
+        let mut out: Vec<&str> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut stack: Vec<&str> = children
+            .get("")
+            .map(|c| c.iter().rev().map(|(_, n)| *n).collect())
+            .unwrap_or_default();
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        while let Some(n) = stack.pop() {
+            if !visited.insert(n) {
+                continue;
+            }
+            let item = form_item(n);
+            if !item.is_empty() && !item.starts_with('$') && seen.insert(item) {
+                out.push(item);
+            }
+            if let Some(c) = children.get(n) {
+                stack.extend(c.iter().rev().map(|(_, n)| *n));
+            }
+        }
+        out
+    }
+
     pub fn apply_answer(&mut self, text: &str) {
         let Ok(doc) = Document::parse(text) else {
             return;
@@ -67,17 +125,17 @@ impl FormLayout {
                 .children()
                 .filter(|n| matches!(n.tag_name().name(), "pre" | "post"))
             {
-                self.apply_items(part);
+                self.apply_items(part, false);
             }
             if hippo.attribute("full") == Some("true") {
                 let mut l = FormLayout::default();
-                l.apply_items(hippo);
+                l.apply_items(hippo, true);
                 *self = l;
             }
         }
     }
 
-    fn apply_items(&mut self, parent: Node<'_, '_>) {
+    fn apply_items(&mut self, parent: Node<'_, '_>, full: bool) {
         for item in parent
             .children()
             .filter(|n| n.tag_name().namespace() == Some(NS_HIPPO))
@@ -97,10 +155,42 @@ impl FormLayout {
             if item.attribute("create") == Some("true") || self.parents.contains_key(name) {
                 let known = self.parents.get(name).cloned().flatten();
                 self.parents.insert(name.to_string(), given.or(known));
+                if !self.seq.contains_key(name) {
+                    let n = self.seq.len() as u64;
+                    self.seq.insert(name.to_string(), n);
+                }
             }
             if let Some(elem) = item.children().find(|n| {
                 n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "elem"
             }) {
+                let num = |n: Node, a: &str| n.attribute(a).and_then(|v| v.parse::<u32>().ok());
+                let flag = |a: &str| elem.attribute(a).map(|v| v == "true");
+                let fe = elem.children().find(|n| {
+                    n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "fe"
+                });
+                let size = self.sizes.entry(name.to_string()).or_default();
+                if let Some(f) = fe {
+                    size.sized = true;
+                    size.width = num(f, "width");
+                    size.height = num(f, "height");
+                    size.stretch = f.attribute("stretch").map(str::to_string);
+                }
+                if let Some(n) = num(elem, "buttonsCount") {
+                    size.buttons = n;
+                }
+                size.hor_stretch = flag("horStretch").or(size.hor_stretch);
+                size.ver_stretch = flag("verStretch").or(size.ver_stretch);
+                if full && !name.is_empty() && elem.attributes().any(|a| a.name() == "type") {
+                    self.typed_elems = true;
+                }
+                if elem
+                    .attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with("TableColumn"))
+                    && let Some(f) = elem.attribute("format").filter(|f| !f.is_empty())
+                {
+                    self.column_formats
+                        .insert(form_item(name).to_string(), f.to_string());
+                }
                 let is_textbox = elem
                     .attributes()
                     .any(|a| a.name() == "type" && a.value().ends_with("TextBox"));
@@ -150,9 +240,16 @@ impl FormLayout {
                 .filter(|n| n.tag_name().namespace() == Some(NS_HIPPO))
                 .filter(|n| n.tag_name().name() == "e")
             {
-                let Some(of) = e.attribute("formItem") else {
+                let of = e.attribute("formItem").unwrap_or_else(|| form_item(name));
+                if of.is_empty() {
                     continue;
-                };
+                }
+                if e.attribute("formItem").is_some() && self.parents.contains_key(name) {
+                    self.item_refs
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(of.to_string());
+                }
                 if let Some(t) = e.children().find(|n| n.tag_name().name() == "title") {
                     self.titles
                         .insert(of.to_string(), t.text().unwrap_or("").to_string());
@@ -176,9 +273,11 @@ impl FormLayout {
             gone.extend(more);
         }
         self.parents.retain(|n, _| !gone.contains(n));
+        self.sizes.retain(|n, _| !gone.contains(n));
         for g in &gone {
             self.quick_choice.remove(form_item(g));
             self.folder_choice.remove(form_item(g));
+            self.item_refs.remove(g);
         }
     }
 }

@@ -50,6 +50,7 @@ pub struct AccumulationRowsL {
     pub coarse: bool,
     pub periodic: bool,
     pub needed_dims: Vec<bool>,
+    pub index_order: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -427,6 +428,7 @@ impl Lower<'_> {
                 coarse,
                 periodic: !matches!(v.periodicity, Periodicity::Absent) && !flat_auto,
                 needed_dims,
+                index_order: self.balance_top == Some(v.src),
             }),
         };
         let nd = shape.dims.len();

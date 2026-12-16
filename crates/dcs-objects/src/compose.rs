@@ -696,7 +696,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     if table.is_some() && !charts.is_empty() {
         return Err(no("таблица и диаграммы в одной структуре"));
     }
-    if pivot.is_some() && (!charts.is_empty() || detail.is_some() || !filter_items.is_empty()) {
+    if pivot.is_some() && (!charts.is_empty() || detail.is_some()) {
         return Err(no(
             "таблица ресурсов с другими элементами структуры или с отбором",
         ));
@@ -729,7 +729,7 @@ fn plan(ex: &mut Execution, schema: &Value, settings: &Value) -> CallResult<Plan
     if detail.is_some() && !filter_items.is_empty() {
         return Err(no("отбор настроек над детальными записями"));
     }
-    if table.is_none() && !filter_items.is_empty() {
+    if table.is_none() && charts.len() != 1 && pivot.is_none() && !filter_items.is_empty() {
         return Err(no("отбор настроек"));
     }
     let (args, mut params, data_params) = parameters(ex, schema, settings)?;

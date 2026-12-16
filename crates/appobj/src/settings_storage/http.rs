@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 const CLSID_SEARCH_HISTORY: &str = "a92a9892-86ab-48d1-91c6-754a3c40bfa5";
 const CLSID_WINDOW_SETTINGS: &str = "63a2bd5a-67e3-40d1-86dd-c52a31209da2";
+const CLSID_HELP_SETTINGS: &str = "f3cae74e-d0e4-4d3f-a607-f9a49ffe1cc3";
+const TYPE_CLIENT_INTERFACE: &str = "a78eb151-4b15-4521-962d-b210ab03a094";
 
 #[derive(Debug, Clone)]
 pub struct SearchHistoryItem {
@@ -30,6 +32,8 @@ pub enum UserSettingValue {
     Bsl(Value),
     SearchHistory(Vec<SearchHistoryItem>),
     WindowSettings(Vec<(String, String)>),
+    ClientInterface(String),
+    HelpSettings { ih: Value, sh: Value },
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +339,32 @@ fn encode_setting(
             out.push_str("}\r\n}");
             Ok((out, Vec::new()))
         }
+        UserSettingValue::ClientInterface(text) => Ok((text.clone(), Vec::new())),
+        UserSettingValue::HelpSettings { ih, sh } => {
+            let mut body = vec![brace::Node::int(0)];
+            for list in [ih, sh] {
+                let mut w = bsl_stdlib::serial::codec::InternalWriter::storage();
+                let node = w
+                    .write_value(ex, list)
+                    .map_err(|e| classify_call_error(ex, CallError::Exc(e)))?;
+                let inner = match node.as_list() {
+                    Some([tag, _, body]) if tag.as_str() == Some("#") => Some(body.clone()),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    UserSettingsError::NotImplemented(
+                        "us:HelpSettings: список не СписокЗначений".to_owned(),
+                    )
+                })?;
+                body.push(inner);
+            }
+            let root = brace::Node::list(vec![
+                brace::Node::str("#"),
+                brace::Node::atom(CLSID_HELP_SETTINGS),
+                brace::Node::list(body),
+            ]);
+            Ok((brace::to_text_with(&root, brace::Newline::CrLf), Vec::new()))
+        }
         UserSettingValue::WindowSettings(entries) => {
             let mut out = format!("{{\"#\",{CLSID_WINDOW_SETTINGS},\r\n{{3,{}", entries.len());
             for (k, v) in entries {
@@ -376,8 +406,16 @@ fn decode_setting(
     if clean.starts_with(&format!("{{\"#\",{CLSID_SEARCH_HISTORY},")) {
         return decode_search_history(ex, &clean).map(Some);
     }
+    if clean.starts_with(&format!("{{\"#\",{TYPE_CLIENT_INTERFACE},")) {
+        return Ok(Some(UserSettingValue::ClientInterface(structure_breaks(
+            &clean, "\n", "\r\n",
+        ))));
+    }
     if clean.starts_with(&format!("{{\"#\",{CLSID_WINDOW_SETTINGS},")) {
         return decode_window_settings(&clean).map(Some);
+    }
+    if clean.starts_with(&format!("{{\"#\",{CLSID_HELP_SETTINGS},")) {
+        return decode_help_settings(ex, &clean).map(Some);
     }
     let val = decode(ex, blob).map_err(|e| classify_call_error(ex, e))?;
     if matches!(val, Value::Undefined) {
@@ -436,6 +474,54 @@ fn decode_search_history(
         });
     }
     Ok(UserSettingValue::SearchHistory(items))
+}
+
+fn decode_help_settings(
+    ex: &mut Execution,
+    text: &str,
+) -> Result<UserSettingValue, UserSettingsError> {
+    let bad = |why: &str| {
+        UserSettingsError::NotImplemented(format!("userSettings: us:HelpSettings ({why})"))
+    };
+    let root = brace::parse(text).map_err(|_| bad("brace parse"))?;
+    let [tag, clsid, body] = root.as_list().ok_or_else(|| bad("not a list"))? else {
+        return Err(bad("root arity"));
+    };
+    if tag.as_str() != Some("#") || clsid.text() != Some(CLSID_HELP_SETTINGS) {
+        return Err(bad("clsid"));
+    }
+    let body = body.as_list().ok_or_else(|| bad("body not a list"))?;
+    let empty = bsl_stdlib::new_value_list(Vec::new());
+    let mut w = bsl_stdlib::serial::codec::InternalWriter::storage();
+    let probe = w
+        .write_value(ex, &empty)
+        .map_err(|_| bad("СписокЗначений"))?;
+    let list_type = probe
+        .as_list()
+        .and_then(|l| l.get(1).cloned())
+        .ok_or_else(|| bad("СписокЗначений"))?;
+    let mut lists = Vec::with_capacity(2);
+    for at in [1, 2] {
+        let inner = body
+            .get(at)
+            .filter(|n| n.is_list())
+            .ok_or_else(|| bad("list"))?;
+        let whole = brace::Node::list(vec![
+            brace::Node::str("#"),
+            list_type.clone(),
+            inner.clone(),
+        ]);
+        let units: Vec<u16> = brace::to_text_with(&whole, brace::Newline::Lf)
+            .encode_utf16()
+            .collect();
+        lists.push(
+            bsl_stdlib::serial::internal::value_from_internal(ex, &units)
+                .map_err(|_| bad("list value"))?,
+        );
+    }
+    let sh = lists.pop().ok_or_else(|| bad("sh"))?;
+    let ih = lists.pop().ok_or_else(|| bad("ih"))?;
+    Ok(UserSettingValue::HelpSettings { ih, sh })
 }
 
 fn decode_window_settings(text: &str) -> Result<UserSettingValue, UserSettingsError> {

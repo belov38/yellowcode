@@ -2663,3 +2663,56 @@ impl HostObject for CriterionManager {
         )
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum FormSetEdit {
+    Remove(usize),
+    Move(usize, i64),
+    Swap(usize, usize),
+}
+
+pub fn form_set_edit(set: &Value, edit: FormSetEdit) -> Option<Result<(), String>> {
+    let s = set.as_object()?.as_any().downcast_ref::<AccumSet>()?;
+    Some(s.form_edit(edit))
+}
+
+impl AccumSet {
+    fn form_edit(&self, edit: FormSetEdit) -> Result<(), String> {
+        let mut records = self.records.borrow_mut();
+        let n = records.len();
+        let outside = || {
+            format!(
+                "the edit {edit:?} of a set of {} records of the form data",
+                n
+            )
+        };
+        match edit {
+            FormSetEdit::Remove(i) => {
+                if i >= n {
+                    return Err(outside());
+                }
+                records.remove(i);
+            }
+            FormSetEdit::Move(i, delta) => {
+                let to = i64::try_from(i).ok().and_then(|i| i.checked_add(delta));
+                let Some(to) = to.and_then(|t| usize::try_from(t).ok()).filter(|t| *t < n) else {
+                    return Err(outside());
+                };
+                if i >= n {
+                    return Err(outside());
+                }
+                let r = records.remove(i);
+                records.insert(to, r);
+            }
+            FormSetEdit::Swap(i, j) => {
+                if i >= n || j >= n {
+                    return Err(outside());
+                }
+                records.swap(i, j);
+            }
+        }
+        drop(records);
+        self.state.changed();
+        Ok(())
+    }
+}

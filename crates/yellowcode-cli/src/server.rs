@@ -54,7 +54,8 @@ HTTP-сервисы и веб-сервисы: Basic-аутентификация
 о модулях со статусом не equal и не empty и о модулях, текст которых из образа не восстановился (они не исполняются), сервер
 пишет предупреждения в stderr при открытии базы.
 
-Журнал запросов (метод, адрес без параметров, код ответа, без тел и паролей) — в stderr. Если клиент ждёт на окне
+Журнал запросов (метод, адрес без параметров, код ответа, без тел и паролей) — в stderr. С --failure-bodies запросы и
+ответы с кодом 400 и выше пишутся целиком в файлы на диске (только локально, последние 200). Если клиент ждёт на окне
 ошибки, в журнале будет строка с кодом 501 и названием неподдержанного случая.")]
 pub(crate) struct Args {
     #[arg(help = "Файловая база: каталог или файл 1Cv8.1CD; открывается на запись монопольно")]
@@ -93,6 +94,15 @@ pub(crate) struct Args {
         help = "Каталог данных платформы (с manifest.json): системные картинки тонкого клиента отдаются из него"
     )]
     platform_data: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        num_args = 0..=1,
+        help = "Записывать запрос и ответ каждого ответа тонкому клиенту с кодом 400 и выше в каталог (по умолчанию \
+yellowcode-failures рядом с базой), файл на ответ, последние 200; тела входа и заголовки Authorization и Cookie не \
+пишутся. В журнал — строка thin-dump с именем файла"
+    )]
+    failure_bodies: Option<Option<PathBuf>>,
 }
 
 pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()> {
@@ -107,6 +117,16 @@ pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()
     } else {
         None
     };
+    let failure_bodies = args.failure_bodies.map(|dir| {
+        dir.unwrap_or_else(|| {
+            let home = if args.base.is_dir() {
+                args.base.clone()
+            } else {
+                args.base.parent().map(PathBuf::from).unwrap_or_default()
+            };
+            home.join("yellowcode-failures")
+        })
+    });
     yellowcode_http::thin::run(
         yellowcode_http::thin::Config {
             base: args.base,
@@ -115,6 +135,7 @@ pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()
             idle: Duration::from_secs(args.idle.max(1)),
             max_connections: args.connections.max(1),
             restore_modules,
+            failure_bodies,
             platform_data: args.platform_data,
             on_listening: Some(Box::new(crate::server_listening)),
         },

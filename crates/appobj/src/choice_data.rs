@@ -473,6 +473,7 @@ fn word_marks(value: &str, text: &str, mode: Mode) -> Option<Vec<(usize, usize)>
 }
 
 fn markup(value: &str, other: &str, text: &str, mode: Mode) -> Result<String, HostError> {
+    let (value, other) = (value.trim_end(), other.trim_end());
     let spans = if text.split_whitespace().count() > 1 {
         word_marks(value, text, mode)
     } else {

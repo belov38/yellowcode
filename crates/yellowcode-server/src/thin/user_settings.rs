@@ -6,7 +6,7 @@ use appobj::{
     user_settings_delete, user_settings_load, user_settings_load_default, user_settings_save,
     user_settings_save_array, user_settings_version,
 };
-use bsl_vm::Execution;
+use bsl_vm::{Arg, Execution, Value};
 use md_model::Configuration;
 use std::sync::Arc;
 use yellowcode_core::service::thin as w;
@@ -50,7 +50,7 @@ fn wire_to_appobj(
         w::WireSetting::SearchHistory(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                match values::from_wire(ex, &item.value)? {
+                match search_value_from_wire(ex, &item.value)? {
                     Ok(val) => out.push(SearchHistoryItem {
                         path: item.path.clone(),
                         comp: item.comp,
@@ -65,7 +65,61 @@ fn wire_to_appobj(
         w::WireSetting::WindowSettings(entries) => {
             Ok(Ok(UserSettingValue::WindowSettings(entries.clone())))
         }
+        w::WireSetting::HelpSettings { ih, sh } => {
+            let ih = match help_list_from_wire(ex, ih)? {
+                Ok(v) => v,
+                Err(why) => return Ok(Err(why)),
+            };
+            let sh = match help_list_from_wire(ex, sh)? {
+                Ok(v) => v,
+                Err(why) => return Ok(Err(why)),
+            };
+            Ok(Ok(UserSettingValue::HelpSettings { ih, sh }))
+        }
     }
+}
+
+fn help_list_from_wire(ex: &mut Execution, l: &w::WireValueList) -> values::Converted<Value> {
+    let td = &l.value_type;
+    if !td.types.is_empty() || td.number.is_some() || td.string.is_some() || td.date.is_some() {
+        return Ok(Err("us:HelpSettings: список с типом значений".to_owned()));
+    }
+    let mut items = Vec::with_capacity(l.items().len());
+    for item in l.items() {
+        if item.picture.is_some() {
+            return Ok(Err("us:HelpSettings: элемент списка с картинкой".to_owned()));
+        }
+        let v = match values::from_wire(ex, &item.value)? {
+            Ok(v) => v,
+            Err(why) => return Ok(Err(why)),
+        };
+        items.push((v, item.presentation.clone(), item.check));
+    }
+    Ok(Ok(bsl_stdlib::new_value_list(items)))
+}
+
+fn help_list_to_wire(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+) -> values::Converted<w::WireValueList> {
+    let Some(items) = bsl_stdlib::value_list_items(v) else {
+        return Ok(Err("us:HelpSettings: не СписокЗначений".to_owned()));
+    };
+    let mut l = w::WireValueList::default();
+    for (value, presentation, check) in items {
+        let wv = match values::to_wire(ex, cfg, &value)? {
+            Ok(wv) => wv,
+            Err(why) => return Ok(Err(why)),
+        };
+        let mut item = w::WireListItem::new(wv);
+        item.presentation = presentation;
+        item.check = check;
+        if l.push(item).is_err() {
+            return Ok(Err("us:HelpSettings: элемент списка".to_owned()));
+        }
+    }
+    Ok(Ok(l))
 }
 
 fn appobj_to_wire(
@@ -81,7 +135,7 @@ fn appobj_to_wire(
         UserSettingValue::SearchHistory(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                match values::to_wire(ex, cfg, &item.value)? {
+                match search_value_to_wire(ex, cfg, &item.value)? {
                     Ok(wv) => out.push(w::WireSearchHistoryItem {
                         path: item.path.clone(),
                         comp: item.comp,
@@ -96,7 +150,76 @@ fn appobj_to_wire(
         UserSettingValue::WindowSettings(entries) => {
             Ok(Ok(w::WireSetting::WindowSettings(entries.clone())))
         }
+        UserSettingValue::HelpSettings { ih, sh } => {
+            let ih = match help_list_to_wire(ex, cfg, ih)? {
+                Ok(l) => l,
+                Err(why) => return Ok(Err(why)),
+            };
+            let sh = match help_list_to_wire(ex, cfg, sh)? {
+                Ok(l) => l,
+                Err(why) => return Ok(Err(why)),
+            };
+            Ok(Ok(w::WireSetting::HelpSettings {
+                ih: Box::new(ih),
+                sh: Box::new(sh),
+            }))
+        }
+        UserSettingValue::ClientInterface(_) => Ok(Err(
+            "настройки панелей (НастройкиИнтерфейсаКлиентскогоПриложения) через userSettings"
+                .to_owned(),
+        )),
     }
+}
+
+const NS_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
+
+fn search_value_from_wire(ex: &mut Execution, v: &w::SearchValue) -> values::Converted<Value> {
+    match v {
+        w::SearchValue::Value(v) => values::from_wire(ex, v),
+        w::SearchValue::Type { ns, name } => {
+            let uri = if ns == NS_CONFIG { "" } else { ns.as_str() };
+            let mut args = [
+                Arg::Val(Value::from(name.as_str())),
+                Arg::Val(Value::from(uri)),
+            ];
+            Ok(match ex.call_global("ИзXMLТипа", &mut args) {
+                Ok(t @ Value::Type(_)) => Ok(t),
+                _ => Err(format!("тип {{{ns}}}{name} в истории поиска")),
+            })
+        }
+    }
+}
+
+fn search_value_to_wire(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    v: &Value,
+) -> values::Converted<w::SearchValue> {
+    let Value::Type(_) = v else {
+        return Ok(values::to_wire(ex, cfg, v)?.map(w::SearchValue::Value));
+    };
+    let named = ex
+        .call_global("XMLТип", &mut [Arg::Val(v.clone())])
+        .and_then(|x| {
+            Ok((
+                ex.get_member(&x, "ИмяТипа")?,
+                ex.get_member(&x, "URIПространстваИмен")?,
+            ))
+        });
+    Ok(match named {
+        Ok((Value::String(name), Value::String(uri))) => {
+            let uri = uri.to_string_lossy();
+            Ok(w::SearchValue::Type {
+                ns: if uri.is_empty() {
+                    NS_CONFIG.to_owned()
+                } else {
+                    uri
+                },
+                name: name.to_string_lossy(),
+            })
+        }
+        _ => Err("тип без XML-типа в истории поиска".to_owned()),
+    })
 }
 
 fn xml_error_response(err: w::XmlError) -> ResponseData {

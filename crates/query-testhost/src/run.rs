@@ -155,11 +155,26 @@ enum Stop {
     Unsupported(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureReason {
+    Later {
+        what: &'static str,
+        stage: &'static str,
+    },
+    Compile(Option<query_syntax::MsgId>),
+    Runtime,
+    Rights,
+    Internal,
+    Memory,
+    Native,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunFailure {
     pub chain: FailureChain,
     pub at: Option<(u32, u32)>,
     pub later: Option<&'static str>,
+    pub reason: Option<FailureReason>,
 }
 
 impl RunFailure {
@@ -168,15 +183,35 @@ impl RunFailure {
             chain: FailureChain::unbudgeted(chain),
             at: None,
             later: None,
+            reason: None,
         }
     }
 
-    fn later(what: &'static str) -> RunFailure {
+    fn internal(chain: Vec<String>) -> RunFailure {
+        RunFailure {
+            reason: Some(FailureReason::Internal),
+            ..RunFailure::err(chain)
+        }
+    }
+
+    fn later(what: &'static str, stage: &'static str) -> RunFailure {
         RunFailure {
             chain: FailureChain::unbudgeted(Vec::new()),
             at: None,
             later: Some(what),
+            reason: Some(FailureReason::Later { what, stage }),
         }
+    }
+}
+
+fn exec_reason(e: &ExecError) -> FailureReason {
+    match e {
+        ExecError::Later { what, stage } => FailureReason::Later { what, stage },
+        ExecError::Runtime(_) => FailureReason::Runtime,
+        ExecError::Rights(_) => FailureReason::Rights,
+        ExecError::Host(_) | ExecError::Fatal(_) => FailureReason::Internal,
+        ExecError::Memory(_) | ExecError::Structure(_) => FailureReason::Memory,
+        ExecError::Native(_) => FailureReason::Native,
     }
 }
 
@@ -242,6 +277,7 @@ fn compile_chain(e: &CompileError, text: &str, lang: Lang, base: &TestBase) -> R
         chain: FailureChain::unbudgeted(chain),
         at: e.at.map(|a| (a.pos.line, a.pos.col)),
         later: None,
+        reason: Some(FailureReason::Compile(Some(e.msg))),
     }
 }
 
@@ -274,13 +310,16 @@ pub fn compile_failure_budgeted(
         node = error.cause.as_deref();
     }
     let at = error.at.map(|a| (a.pos.line, a.pos.col));
+    let mut reason = FailureReason::Memory;
     let chain = FailureChain::render(base.memory_budget(), bytes, || {
+        reason = FailureReason::Compile(Some(error.msg));
         compile_chain(error, text, lang, base).chain.to_vec()
     });
     RunFailure {
         chain,
         at,
         later: None,
+        reason: Some(reason),
     }
 }
 fn batch_failure_budgeted(
@@ -318,15 +357,18 @@ fn batch_failure_budgeted(
                 _ => (),
             }
             let mut later = None;
+            let mut reason = FailureReason::Memory;
             let chain = FailureChain::render(base.memory_budget(), bytes, || {
                 let failure = exec_chain(&error, lang, base);
                 later = failure.later;
+                reason = exec_reason(&error);
                 failure.chain.to_vec()
             });
             RunFailure {
                 chain,
                 at: None,
                 later,
+                reason: Some(reason),
             }
         }
     }
@@ -347,9 +389,12 @@ fn exec_chain(e: &ExecError, lang: Lang, base: &TestBase) -> RunFailure {
         if verbose() {
             eprintln!("LATER: {what}: {stage}");
         }
-        return RunFailure::later("construct of a later stage");
+        return RunFailure {
+            reason: Some(exec_reason(e)),
+            ..RunFailure::later("construct of a later stage", stage)
+        };
     }
-    RunFailure::err(match e {
+    let mut failure = RunFailure::err(match e {
         ExecError::Runtime(r) | ExecError::Rights(r) => r.messages(lang, base.schema.script()),
         ExecError::Host(h) => host_chain(h),
         ExecError::Fatal(s) => vec![format!("internal: {s}")],
@@ -360,7 +405,9 @@ fn exec_chain(e: &ExecError, lang: Lang, base: &TestBase) -> RunFailure {
             "MEMORY_LIMIT: execution".to_string(),
             ExecError::structure_text(*l).to_string(),
         ],
-    })
+    });
+    failure.reason = Some(exec_reason(e));
+    failure
 }
 
 fn case_lang(case: &Value) -> Lang {
@@ -610,7 +657,7 @@ pub fn run_text_with_plan(
     let lang = mode.lang;
     let cancel = AtomicBool::new(false);
     let host = TestHost::with_cancel(base, lang, &cancel)
-        .map_err(|e| RunFailure::err(vec![format!("internal: {e}")]))?
+        .map_err(|e| RunFailure::internal(vec![format!("internal: {e}")]))?
         .with_plan(plan);
     let exec = if mode.inter {
         ExecMode::Intermediate
@@ -644,7 +691,7 @@ pub fn run_text_cancel_with_session(
 ) -> Result<Vec<StmtRun>, RunFailure> {
     let lang = mode.lang;
     let host = TestHost::with_cancel(base, lang, cancel)
-        .map_err(|e| RunFailure::err(vec![format!("internal: {e}")]))?
+        .map_err(|e| RunFailure::internal(vec![format!("internal: {e}")]))?
         .with_session(session);
     let exec = if mode.inter {
         ExecMode::Intermediate
@@ -690,7 +737,7 @@ pub fn run_text_cancel_budgeted_with_session(
 ) -> Result<Vec<StmtRun>, RunFailure> {
     let lang = mode.lang;
     let host = TestHost::with_memory(base, lang, cancel, memory)
-        .map_err(|e| RunFailure::err(vec![format!("internal: {e}")]))?
+        .map_err(|e| RunFailure::internal(vec![format!("internal: {e}")]))?
         .with_session(session);
     let exec = if mode.inter {
         ExecMode::Intermediate
@@ -754,14 +801,14 @@ pub fn explain_text_with_session(
             temps.insert(t.clone());
         }
         let s = build_stmt(&st, schema).map_err(|e| match e {
-            BuildError::Later { what, .. } => RunFailure::later(what),
-            BuildError::Internal(s) => RunFailure::err(vec![format!("internal: {s}")]),
+            BuildError::Later { what, stage } => RunFailure::later(what, stage),
+            BuildError::Internal(s) => RunFailure::internal(vec![format!("internal: {s}")]),
             BuildError::Compile(e) => compile_chain(&e, text, lang, base),
         })?;
         ir.push(query_ir::ir::print(&s, schema));
     }
     let host = TestHost::with_cancel(base, lang, cancel)
-        .map_err(|e| RunFailure::err(vec![format!("internal: {e}")]))?
+        .map_err(|e| RunFailure::internal(vec![format!("internal: {e}")]))?
         .with_session(session);
     let mut temp = TempTables::new();
     let plan = explain_last(&host, text, params, &mut temp)
@@ -824,8 +871,8 @@ pub fn explain_text_budgeted_with_session(
     let mut schemas = TempMap::default();
     let mut ir = Vec::with_capacity(batch.stmts.len());
     let build_error = |error| match error {
-        BuildError::Later { what, .. } => RunFailure::later(what),
-        BuildError::Internal(message) => RunFailure::err(vec![format!("internal: {message}")]),
+        BuildError::Later { what, stage } => RunFailure::later(what, stage),
+        BuildError::Internal(message) => RunFailure::internal(vec![format!("internal: {message}")]),
         BuildError::Compile(error) => compile_failure_budgeted(&error, text, mode.lang, base),
     };
     for i in 0..batch.stmts.len() {
@@ -871,7 +918,7 @@ pub fn explain_text_budgeted_with_session(
         return Err(RunFailure::err(vec!["Выполнение прервано".into()]));
     }
     let host = TestHost::with_memory(base, mode.lang, cancel, memory)
-        .map_err(|error| RunFailure::err(vec![format!("internal: {error}")]))?
+        .map_err(|error| RunFailure::internal(vec![format!("internal: {error}")]))?
         .with_session(session);
     let evictor: Arc<dyn memory_budget::Evictor + Send + Sync> = memory.evictor.clone();
     let mut temp = TempTables::with_lease(Arc::clone(&memory.exec), evictor);
@@ -932,7 +979,7 @@ pub fn explain_text_budgeted_with_session(
         let origin_source = used_ext1.then(|| unsafe { temp.origin_provider() });
         let (admitted, legacy) = if used_ext1 {
             let provider = origin_source.as_ref().ok_or_else(|| {
-                RunFailure::err(vec![
+                RunFailure::internal(vec![
                     "internal: used Ext1 has no final manager provider".to_string(),
                 ])
             })?;
@@ -1030,7 +1077,7 @@ pub fn explain_text_budgeted_with_session(
             .map(|bound| bound.statement())
             .or(legacy.as_ref())
             .ok_or_else(|| {
-                RunFailure::err(vec!["internal: no budgeted explain plan".to_string()])
+                RunFailure::internal(vec!["internal: no budgeted explain plan".to_string()])
             })?;
         let source = host.read_source();
         query_exec::plan::explain_temps(lowered, &*source, Some(&temp), host.plan_options())

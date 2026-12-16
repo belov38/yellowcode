@@ -485,6 +485,30 @@ impl HostObject for ObjMgr {
                 crate::recordset::create_key(ex, &self.app, self.obj, &empty)
             }
             "ПолучитьМакет" => crate::templates::get(ex, &self.app, self.obj, args),
+            "ПолучитьИмяПредопределенного"
+                if matches!(
+                    self.kind(),
+                    ObjKind::Catalog
+                        | ObjKind::ChartOfCharacteristicTypes
+                        | ObjKind::ChartOfAccounts
+                        | ObjKind::ChartOfCalculationTypes
+                ) =>
+            {
+                let v = arg_value(ex, args, 0)?;
+                let own = crate::values::refs::as_ref(&v)
+                    .is_some_and(|r| r.obj == self.obj && !r.is_empty());
+                if !own {
+                    return Err(HostError::not_implemented(
+                        &self.type_name(),
+                        &format!("{ru}: не ссылка этого объекта"),
+                    )
+                    .into());
+                }
+                match ex.get_member(&v, "ИмяПредопределенныхДанных")? {
+                    s @ Value::String(_) => Ok(s),
+                    _ => Err(HostError::not_implemented(&self.type_name(), ru).into()),
+                }
+            }
             "ПолучитьДанныеВыбора" => {
                 crate::choice_data::get(ex, &self.app, self.obj, args)
             }

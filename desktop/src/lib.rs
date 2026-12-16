@@ -952,6 +952,7 @@ fn start_telemetry(lang: Lang) {
                 }),
                 vec!["launch".to_owned()],
                 yellowcode_telemetry::Outcome::Ok,
+                None,
                 yellowcode_telemetry::SEND_TIMEOUT,
             );
         });

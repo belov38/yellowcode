@@ -70,6 +70,9 @@ pub(crate) fn instance_of(ex: &mut Execution, module: &Value) -> Option<ModuleIn
             .find(|(i, _)| *i == k)
             .map(|(_, inst)| inst.clone());
     }
+    if let Some(c) = obj.as_any().downcast_ref::<super::CommandObject>() {
+        return c.instance();
+    }
     let made: Vec<(u32, ModuleInstanceRef)> = host_data(ex)?.instances.clone();
     for (m, inst) in made {
         let Ok(Value::Object(v)) = ex.module_value(ModuleRef(m)) else {

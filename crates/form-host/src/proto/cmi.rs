@@ -657,15 +657,9 @@ pub fn open_handler_body(
         MdKind::DataProcessor => "Обработка",
         _ => "ОбщаяФорма",
     };
-    let own = o.kind == MdKind::Report
-        && match o.prop("DefaultForm") {
-            Some(Value::Ref(r)) => !r.name.is_empty(),
-            Some(Value::Text(t)) => !t.is_empty(),
-            _ => false,
-        };
-    if own || matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
+    if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
         return Some(Err(format!(
-            "the command Открыть of {word}.{} with a form of its own or without its standard commands (not observed)",
+            "the command Открыть of {word}.{} without its standard commands (not observed)",
             o.name
         )));
     }

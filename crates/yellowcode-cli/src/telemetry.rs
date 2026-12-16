@@ -1,4 +1,5 @@
 use std::io::Write;
+use yellowcode_core::reason;
 use yellowcode_telemetry::{Off, Outcome};
 
 #[derive(clap::Args)]
@@ -6,8 +7,10 @@ use yellowcode_telemetry::{Off, Outcome};
 Выпуски Yellowcode раз в день отправляют анонимную статистику: случайный идентификатор установки (создаётся при первом
 запуске, не связан с компьютером и пользователем), версию, способ установки (npm, PyPI, deb и т. п.), ОС, процессор, язык
 системы и счётчики по дням: имя команды (например, «config metadata tree», без аргументов), исход (ok, error, usage,
-refused, interrupted) и число запусков. Пути, имена файлов, баз и объектов, тексты модулей и запросов, тексты ошибок,
-имена компьютеров и пользователей не отправляются. Окно считает только запуски, yellowcode server — дни работы.
+refused, interrupted, crash), для ошибок — код причины из нашего кода (например, query.later.full_join) или место
+падения в нашем исходном коде (файл и строка), и число запусков. Пути, имена файлов, баз и объектов, тексты модулей и
+запросов, тексты ошибок, имена компьютеров и пользователей не отправляются. Окно считает только запуски,
+yellowcode server — дни работы.
 
 Статистика выключается командой yellowcode telemetry off, переменной YELLOWCODE_TELEMETRY=off или DO_NOT_TRACK=1;
 в CI (переменные CI, GITHUB_ACTIONS и подобные) она не отправляется. Сборки не из выпуска её не отправляют никогда.
@@ -101,5 +104,22 @@ pub(crate) fn outcome(words: &[String], code: i32) -> Outcome {
         4 | 5 => Outcome::Refused,
         129 | 130 | 143 => Outcome::Interrupted,
         _ => Outcome::Error,
+    }
+}
+
+pub(crate) fn reason_for(outcome: Outcome) -> Option<String> {
+    let noted = reason::take();
+    match outcome {
+        Outcome::Error | Outcome::Refused => Some(noted.map_or_else(
+            || reason::UNCLASSIFIED_NONE.to_owned(),
+            |r| r.as_str().to_owned(),
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn note_error(error: &(dyn std::error::Error + 'static)) {
+    if let Some(found) = reason::classify(error) {
+        reason::note(found);
     }
 }

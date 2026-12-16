@@ -17,6 +17,7 @@ appobj = { path = "../appobj" }
 sheet-doc = { path = "../sheet-doc" }
 bsl-compiler = { path = "../bsl-compiler" }
 bsl-prim = { path = "../bsl-prim" }
+bsl-intl = { path = "../bsl-intl" }
 bsl-stdlib = { path = "../bsl-stdlib" }
 bsl-vm = { path = "../bsl-vm" }
 brace = { path = "../brace" }

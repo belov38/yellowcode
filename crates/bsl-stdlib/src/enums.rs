@@ -93,7 +93,42 @@ fn enum_member(t: TypeIdx, i: usize) -> Option<Value> {
 }
 
 pub fn enum_value(t: TypeIdx, name: &str) -> Option<Value> {
-    member_fn(t)?(t, catalog().find_enum_value(t, name)?)
+    member_fn(t)?(t, find_value(t, name)?)
+}
+
+const OLD_NAMES: &[(&str, &str, &str, &str)] = &[
+    (
+        "UsualGroupRepresentation",
+        "Линия",
+        "Line",
+        "WeakSeparation",
+    ),
+    (
+        "UsualGroupRepresentation",
+        "РамкаГруппы",
+        "GroupBox",
+        "StrongSeparation",
+    ),
+    (
+        "UsualGroupRepresentation",
+        "Отступ",
+        "Margin",
+        "NormalSeparation",
+    ),
+];
+
+fn find_value(t: TypeIdx, name: &str) -> Option<usize> {
+    if let Some(i) = catalog().find_enum_value(t, name) {
+        return Some(i);
+    }
+    let ty = catalog().type_info(t).name_en.as_str();
+    let folded = bsl_prim::fold_name(name);
+    OLD_NAMES
+        .iter()
+        .find(|(e, ru, en, _)| {
+            *e == ty && (bsl_prim::fold_name(ru) == folded || bsl_prim::fold_name(en) == folded)
+        })
+        .and_then(|(_, _, _, value)| catalog().find_enum_value(t, value))
 }
 
 pub fn client_enum_value(t: TypeIdx, name: &str) -> Option<Value> {
@@ -317,7 +352,7 @@ impl HostObject for Manager {
     }
 
     fn find_member(&self, name: &str) -> Option<MemberId> {
-        let i = catalog().find_enum_value(self.t, name)?;
+        let i = find_value(self.t, name)?;
         let info = catalog().type_info(self.t);
         if info.values.get(i)?.ordinal.is_none() && info.values.iter().any(|v| v.ordinal.is_some())
         {

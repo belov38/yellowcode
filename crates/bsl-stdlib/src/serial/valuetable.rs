@@ -145,6 +145,15 @@ impl ValueCodec for TableCodec {
     }
 }
 
+fn column_parts(ver: u64, column: &Node) -> Option<(&Node, &Node, &Node, &Node, Option<&Node>)> {
+    match (column.as_list()?, ver) {
+        ([id, name, pattern, title, width], 8..) => Some((id, name, pattern, title, Some(width))),
+        ([id, name, pattern, title], 7) => Some((id, name, pattern, title, None)),
+        ([id, _flag, name, pattern, title], 6) => Some((id, name, pattern, title, None)),
+        _ => None,
+    }
+}
+
 pub(super) fn preflight(ex: &mut Execution, node: &Node) -> Result<u64, Exception> {
     ex.charge(1)?;
     ex.reserve(512)?;
@@ -221,12 +230,25 @@ fn read_table(
     r: &mut InternalReader,
     scratch: u64,
 ) -> Result<Value, Exception> {
-    let Some([version, columns, rows, indexes]) = node.as_list() else {
+    let Some([version, columns, rows, rest @ ..]) = node.as_list() else {
         return Err(r.format_error(ex));
     };
-    if !atom(version, "9") {
-        return Err(r.format_error(ex));
+    let ver = unsigned_field(version).ok_or_else(|| r.format_error(ex))?;
+    if ver < 6 {
+        return Err(ex.error(HostError::not_implemented(
+            "ТаблицаЗначений",
+            &format!("Чтение внутреннего формата версии {ver}"),
+        )));
     }
+    let no_indexes = Node::List(vec![
+        Node::atom("0".to_string()),
+        Node::atom("0".to_string()),
+    ]);
+    let indexes = match (ver > 8, rest) {
+        (true, [indexes]) => indexes,
+        (false, []) => &no_indexes,
+        _ => return Err(r.format_error(ex)),
+    };
     let Some([count, cols @ ..]) = columns.as_list() else {
         return Err(r.format_error(ex));
     };
@@ -261,18 +283,18 @@ fn read_table(
         .map_err(|_| ex.out_of_memory())?;
     ex.charge((cols.len() as u64).saturating_mul(cols.len() as u64 + 1))?;
     for (i, column) in cols.iter().enumerate() {
-        let Some([id, name, pattern, title, width]) = column.as_list() else {
+        let Some((id, name, pattern, title, width)) = column_parts(ver, column) else {
             return Err(r.format_error(ex));
         };
         let id = unsigned_field(id)
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n < next_col)
+            .filter(|n| *n < u32::MAX - 0x10000)
             .ok_or_else(|| r.format_error(ex))?;
         if ids.contains(&id)
             || unsigned_field(&row_fields[2 + 2 * i]) != Some(i as u64)
             || unsigned_field(&row_fields[3 + 2 * i]) != Some(id as u64)
             || pattern.as_list().is_none()
-            || signed_field(width).is_none()
+            || width.is_some_and(|w| signed_field(w).is_none())
         {
             return Err(r.format_error(ex));
         }
@@ -373,12 +395,16 @@ fn read_table(
     )?;
     ValueTable::serial_admit(ex, &result, None, scratch)?;
     for (i, column) in cols.iter().enumerate() {
-        let fields = column.as_list().ok_or_else(|| r.format_error(ex))?;
+        let (_, _, pattern, title, width) =
+            column_parts(ver, column).ok_or_else(|| r.format_error(ex))?;
         ValueTable::serial_admit(ex, &result, None, scratch)?;
         let value_type =
-            r.read_inline_object(ex, idx("TypeDescription"), std::slice::from_ref(&fields[2]))?;
-        let title = decode_text(ex, r, &fields[3])?;
-        let width = signed_field(&fields[4]).ok_or_else(|| r.format_error(ex))?;
+            r.read_inline_object(ex, idx("TypeDescription"), std::slice::from_ref(pattern))?;
+        let title = decode_text(ex, r, title)?;
+        let width = match width {
+            Some(w) => signed_field(w).ok_or_else(|| r.format_error(ex))?,
+            None => 0,
+        };
         ValueTable::serial_admit(ex, &result, Some(&value_type), scratch.saturating_add(1024))?;
         table.serial_restore_column(ex, ids[i], names[i].clone(), value_type, title, width)?;
     }

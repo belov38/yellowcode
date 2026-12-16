@@ -512,20 +512,39 @@ pub fn read_opened_sheets(
             n.is_element() && n.tag_name().namespace() == Some(NS_UO) && n.tag_name().name() == "v"
         })
         .collect();
-    if !properties.is_empty() && properties.len() != values.len() {
-        return Err(ReportError::Bad {
-            answer: ANSWER,
-            field: "props",
-            value: format!(
-                "{} values for {} properties",
-                values.len(),
-                properties.len()
-            ),
-        });
-    }
-    if properties.is_empty() && values.len() != attributes.len() {
-        return Ok(Vec::new());
-    }
+    let total = if properties.is_empty() {
+        attributes.len()
+    } else {
+        properties.len()
+    };
+    let slot_values: Vec<Option<Node>> = match crate::formdescr::sparse_nodes(props, &values, total)
+    {
+        Ok(Some(sparse)) => sparse,
+        Ok(None) => {
+            if !properties.is_empty() && properties.len() != values.len() {
+                return Err(ReportError::Bad {
+                    answer: ANSWER,
+                    field: "props",
+                    value: format!(
+                        "{} values for {} properties",
+                        values.len(),
+                        properties.len()
+                    ),
+                });
+            }
+            if properties.is_empty() && values.len() != attributes.len() {
+                return Ok(Vec::new());
+            }
+            values.into_iter().map(Some).collect()
+        }
+        Err(e) => {
+            return Err(ReportError::Bad {
+                answer: ANSWER,
+                field: "props",
+                value: e,
+            });
+        }
+    };
     let mut out = Vec::new();
     for a in attributes.iter().filter(|a| a.is_spreadsheet()) {
         let at = if properties.is_empty() {
@@ -533,7 +552,7 @@ pub fn read_opened_sheets(
         } else {
             properties.iter().position(|id| *id == a.field.id)
         };
-        let Some(v) = at.and_then(|i| values.get(i)) else {
+        let Some(v) = at.and_then(|i| slot_values.get(i).and_then(|n| *n)) else {
             continue;
         };
         let is_document = v.children().any(|n| {
@@ -544,7 +563,7 @@ pub fn read_opened_sheets(
         if !is_document {
             continue;
         }
-        let changes = spreadsheet::read_document(*v, false, limits, count)?;
+        let changes = spreadsheet::read_document(v, false, limits, count)?;
         let height = match &changes {
             SheetChanges::Full(s) | SheetChanges::WithoutContent { sheet: s, .. } => s.height,
         };

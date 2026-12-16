@@ -201,6 +201,7 @@ pub fn run_with_terminals(
     stdin_terminal: bool,
     stderr_terminal: bool,
 ) -> i32 {
+    yellowcode_core::reason::install_panic_hook();
     let args: Vec<OsString> = args.into_iter().collect();
     let parsed = cli_command()
         .try_get_matches_from(&args)
@@ -266,26 +267,58 @@ fn count_run(
     err: &mut dyn Write,
     run: impl FnOnce(&mut dyn Write, &mut bool) -> i32,
 ) -> i32 {
-    let mut refused = false;
-    let code = run(err, &mut refused);
-    if refused || matches!(words.first().map(String::as_str), None | Some("telemetry")) {
-        return code;
-    }
     let product = if words.first().map(String::as_str) == Some("server") {
         yellowcode_telemetry::Product::Server
     } else {
         yellowcode_telemetry::Product::Cli
     };
-    if let Some(notice) = yellowcode_telemetry::count(
-        yellowcode_telemetry::Program::Console,
-        product,
-        VERSION,
-        yellowcode_telemetry::system_lang(),
-        known_commands(),
-        words.to_vec(),
-        telemetry::outcome(words, code),
-        yellowcode_telemetry::SEND_TIMEOUT,
-    ) {
+    count_run_with(words, err, run, |outcome, reason| {
+        yellowcode_telemetry::count(
+            yellowcode_telemetry::Program::Console,
+            product,
+            VERSION,
+            yellowcode_telemetry::system_lang(),
+            known_commands(),
+            words.to_vec(),
+            outcome,
+            reason,
+            yellowcode_telemetry::SEND_TIMEOUT,
+        )
+    })
+}
+
+fn count_run_with(
+    words: &[String],
+    err: &mut dyn Write,
+    run: impl FnOnce(&mut dyn Write, &mut bool) -> i32,
+    count: impl FnOnce(yellowcode_telemetry::Outcome, Option<&str>) -> Option<String>,
+) -> i32 {
+    let _ = yellowcode_core::reason::take();
+    let mut refused = false;
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(err, &mut refused)));
+    let counted =
+        !refused && !matches!(words.first().map(String::as_str), None | Some("telemetry"));
+    let server = words.first().map(String::as_str) == Some("server");
+    let code = match ran {
+        Ok(code) => code,
+        Err(payload) => {
+            let crash = yellowcode_core::reason::take_crash();
+            let _ = yellowcode_core::reason::take();
+            if counted {
+                let reason = (!server).then_some(crash.as_str());
+                if let Some(notice) = count(yellowcode_telemetry::Outcome::Crash, reason) {
+                    let _ = writeln!(err, "{notice}");
+                }
+            }
+            std::panic::resume_unwind(payload);
+        }
+    };
+    let outcome = telemetry::outcome(words, code);
+    let reason = telemetry::reason_for(outcome).filter(|_| !server);
+    if !counted {
+        return code;
+    }
+    if let Some(notice) = count(outcome, reason.as_deref()) {
         let _ = writeln!(err, "{notice}");
     }
     code
@@ -477,6 +510,7 @@ fn run_parsed(
             0
         }
         Err(error) => {
+            telemetry::note_error(&*error);
             let _ = writeln!(err, "yellowcode: {error}");
             let code = if let Some(interrupt) = yellowcode_core::plain::bak::interrupted(&error)
                 .or_else(|| yellowcode_core::plain::convert::interrupted(&error))

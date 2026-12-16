@@ -480,18 +480,37 @@ pub(super) fn guard_equal(
     Ok(())
 }
 
-fn item_text(ex: &mut Execution, value: &Value, presentation: &Str, live: u64) -> CallResult<Str> {
+fn item_text(
+    ex: &mut Execution,
+    value: &Value,
+    presentation: &Str,
+    typed: bool,
+    live: u64,
+) -> CallResult<Str> {
     if !presentation.is_empty() {
         return Ok(presentation.clone());
     }
-    if matches!(value, Value::Undefined | Value::Null) {
+    let text = match value {
+        Value::Undefined | Value::Null => Str::new(),
+        Value::Number(n) if typed && n.is_zero() => Str::new(),
+        Value::Date(d) if typed && *d == bsl_prim::BslDate::EMPTY => Str::new(),
+        _ => guarded_present(ex, value, live)?,
+    };
+    if text.is_empty() && !matches!(value, Value::String(_)) {
         return Ok(Str::from(if ex.script_variant() == bsl_vm::Lang::Ru {
             "<Пустое значение>"
         } else {
             "<Empty value>"
         }));
     }
-    Ok(guarded_present(ex, value, live)?)
+    Ok(text)
+}
+
+fn typed(policy: &Policy) -> bool {
+    policy
+        .borrow()
+        .as_ref()
+        .is_some_and(|t| !t.types().is_empty())
 }
 
 impl ValueListItem {
@@ -531,7 +550,7 @@ impl ValueListItem {
             )?;
             clone_value(ex, &data.value)?
         };
-        item_text(ex, &value, &Str::new(), live)
+        item_text(ex, &value, &Str::new(), typed(&self.policy), live)
     }
     fn key(
         &self,
@@ -1355,7 +1374,7 @@ impl HostObject for ValueList {
                             ex.reserve(live.saturating_add(scalar_clone_bytes(&data.value)))?;
                             (clone_value(ex, &data.value)?, data.presentation.clone())
                         };
-                        let text = item_text(ex, &value, &presentation, live)?;
+                        let text = item_text(ex, &value, &presentation, typed(&self.policy), live)?;
                         if presentation.is_empty() {
                             live = live.saturating_add((text.len() as u64).saturating_mul(2));
                             ex.reserve(live)?;

@@ -161,3 +161,17 @@ pub(crate) fn title_and_importance(uuid: &str, word: &str) -> Option<(Option<&'s
         Some((title, !unimportant))
     })
 }
+
+pub(super) fn texts(
+    uuid: &str,
+) -> Option<(&'static str, Option<&'static str>, Option<&'static str>)> {
+    rows(TABLE).find_map(|l| {
+        let c: Vec<&str> = l.split('\t').collect();
+        if c.len() < 8 || c[0] != uuid || c[1] != "bar" {
+            return None;
+        }
+        let title = text(none(c[5])?).ok()?;
+        let tooltip = none(c[6]).and_then(|k| text(k).ok());
+        Some((title, tooltip, none(c[7])))
+    })
+}

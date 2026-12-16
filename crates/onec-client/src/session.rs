@@ -361,6 +361,8 @@ pub struct Session<R: RandomSource = OsRandom> {
     sync: u32,
     notifications_registered: bool,
     conf_caption: Option<String>,
+    home_page: bool,
+    stray_messages: Vec<crate::write::UserMessage>,
     info: Option<LoginInfo>,
     login_body: Vec<u8>,
     types: Option<Vec<u8>>,
@@ -377,6 +379,7 @@ pub struct Session<R: RandomSource = OsRandom> {
     started: Option<Prologue>,
     start_sent: bool,
     pub(crate) next_form_params: Vec<String>,
+    last_exception: Option<xml::ExceptionInfo>,
 }
 
 #[derive(Clone)]
@@ -440,6 +443,8 @@ impl<R: RandomSource> Session<R> {
             sync: 0,
             notifications_registered: false,
             conf_caption: None,
+            home_page: false,
+            stray_messages: Vec::new(),
             info: None,
             login_body: Vec::new(),
             types: None,
@@ -456,7 +461,16 @@ impl<R: RandomSource> Session<R> {
             started: None,
             start_sent: false,
             next_form_params: Vec::new(),
+            last_exception: None,
         }
+    }
+
+    pub fn last_exception(&self) -> Option<&xml::ExceptionInfo> {
+        self.last_exception.as_ref()
+    }
+
+    pub(crate) fn set_last_exception(&mut self, info: Option<xml::ExceptionInfo>) {
+        self.last_exception = info;
     }
 
     pub fn set_next_form_params(&mut self, prms: Vec<String>) {
@@ -535,7 +549,20 @@ impl<R: RandomSource> Session<R> {
         body: &[u8],
         accept: &[u16],
     ) -> Result<Response, SessionError> {
+        if !matches!(name, "messages" | "logForm/synchException") {
+            self.last_exception = None;
+        }
         let resp = self.step_raw(name, method, path, headers, body, accept)?;
+        if !accept.contains(&resp.status) {
+            let decoded =
+                body::decode(&resp.body, resp.header("content-encoding")).unwrap_or_default();
+            if xml::is_exception(&decoded) {
+                self.last_exception = Some(xml::parse_exception_info(&decoded));
+            }
+            if resp.header("vrs-messages").is_some() && !self.logging_in && name != "messages" {
+                self.stray_messages = self.user_messages().unwrap_or_default();
+            }
+        }
         Self::accepted(name, resp, accept)
     }
 
@@ -754,18 +781,25 @@ impl<R: RandomSource> Session<R> {
                 error: e.to_string(),
             },
         };
+        if !matches!(name, "messages" | "logForm/synchException") {
+            self.last_exception = None;
+        }
         let h = self.headers("application/xml", true, true);
         let resp = self
             .step_sent(name, "POST", path, &h, body, &[200], call)
             .map_err(sent)?;
         let decoded = Self::decoded(&resp).map_err(sent)?;
         if resp.status != 200 {
+            if resp.header("vrs-messages").is_some() && !self.logging_in && name != "messages" {
+                self.stray_messages = self.user_messages().unwrap_or_default();
+            }
             if !xml::is_exception(&decoded) {
                 return Err(SessionError::Sent {
                     step: name,
                     error: format!("HTTP {} without an exception of the server", resp.status),
                 });
             }
+            self.last_exception = Some(xml::parse_exception_info(&decoded));
             return Err(SessionError::Step {
                 step: name,
                 status: resp.status,
@@ -1003,6 +1037,7 @@ impl<R: RandomSource> Session<R> {
         )?;
         let start_info = Self::decoded(&resp)?;
         self.conf_caption = conf_name_of(&start_info);
+        self.home_page = desktop_has_forms(&start_info);
 
         let sysver = self.version.clone();
         let h = self.headers("*/*", false, false);
@@ -1444,8 +1479,16 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         Ok(())
     }
 
+    pub fn take_stray_messages(&mut self) -> Vec<crate::write::UserMessage> {
+        std::mem::take(&mut self.stray_messages)
+    }
+
     pub fn conf_caption(&self) -> Option<&str> {
         self.conf_caption.as_deref()
+    }
+
+    pub fn has_home_page(&self) -> bool {
+        self.home_page
     }
 
     pub fn register_client_notifications(&mut self) -> Result<(), SessionError> {
@@ -3500,6 +3543,19 @@ pub fn writable(
 
 fn clear_history_body() -> &'static str {
     "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+}
+
+fn desktop_has_forms(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return false;
+    };
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "desktop")
+        .any(|d| {
+            d.children()
+                .any(|c| c.is_element() && matches!(c.tag_name().name(), "left" | "right"))
+        })
 }
 
 fn conf_name_of(body: &[u8]) -> Option<String> {

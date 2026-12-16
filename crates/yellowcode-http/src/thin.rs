@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use yellowcode_core::service::thin as codec;
 use yellowcode_server::front::{Front, Raw, cookie_tag};
-use yellowcode_server::service::ResponseData;
 use yellowcode_server::service::wire::{Unimplemented, WireResponse};
+use yellowcode_server::service::{RequestData, ResponseData};
 use yellowcode_server::thin::{
-    Encoding, ThinConfig, ThinServer, negotiate, open_process, seance_of,
+    Encoding, ThinConfig, ThinServer, negotiate, open_process_at, seance_of,
 };
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
@@ -24,6 +24,7 @@ pub struct Config {
     pub restore_modules: Option<Arc<yellowcode_core::plain::restored::ReplicaRestorer>>,
     pub platform_data: Option<std::path::PathBuf>,
     pub on_listening: Option<Box<dyn FnOnce() + Send>>,
+    pub failure_bodies: Option<std::path::PathBuf>,
 }
 
 pub fn run(mut config: Config, err: &mut dyn Write) -> Result<(), String> {
@@ -48,7 +49,9 @@ pub fn run(mut config: Config, err: &mut dyn Write) -> Result<(), String> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "base".to_owned())
     });
-    let process = open_process(&base, &alias)?;
+    let listener = TcpListener::bind(config.listen).map_err(|e| e.to_string())?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    let process = open_process_at(&base, &alias, Some(address))?;
     process.on_notice(Arc::new(|text: &str| {
         let _ = writeln!(io::stderr(), "yellowcode: {text}");
     }));
@@ -60,8 +63,6 @@ pub fn run(mut config: Config, err: &mut dyn Write) -> Result<(), String> {
         },
     )
     .map_err(|r| r.to_string());
-    let listener = TcpListener::bind(config.listen).map_err(|e| e.to_string())?;
-    let address = listener.local_addr().map_err(|e| e.to_string())?;
     match &server {
         Ok(server) => writeln!(
             err,
@@ -128,6 +129,101 @@ pub const SILENT_AFTER_LOGIN: Duration = Duration::from_secs(30);
 #[derive(Default)]
 struct Logins {
     silent: Mutex<HashMap<String, Instant>>,
+    dumps: Option<Dumps>,
+}
+
+pub const FAILURES_KEPT: usize = 200;
+
+struct Dumps {
+    dir: std::path::PathBuf,
+    files: Mutex<(u64, std::collections::VecDeque<std::path::PathBuf>)>,
+}
+
+impl Dumps {
+    fn open(dir: std::path::PathBuf) -> io::Result<Dumps> {
+        std::fs::create_dir_all(&dir)?;
+        let mut found: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let (n, rest) = name.split_once('-')?;
+                (rest.ends_with(".txt") && n.len() == 8)
+                    .then(|| n.parse().ok())
+                    .flatten()
+                    .map(|n| (n, e.path()))
+            })
+            .collect();
+        found.sort();
+        let next = found.last().map_or(1, |(n, _)| n + 1);
+        Ok(Dumps {
+            dir,
+            files: Mutex::new((next, found.into_iter().map(|(_, p)| p).collect())),
+        })
+    }
+
+    fn write(
+        &self,
+        number: u64,
+        request: &RequestData,
+        response: &ResponseData,
+    ) -> io::Result<String> {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let name = format!("{:08}-c{number}-{}.txt", files.0, response.status);
+        files.0 += 1;
+        std::fs::write(self.dir.join(&name), dump_text(request, response))?;
+        files.1.push_back(self.dir.join(&name));
+        while files.1.len() > FAILURES_KEPT {
+            if let Some(old) = files.1.pop_front() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Ok(name)
+    }
+}
+
+fn dump_text(request: &RequestData, response: &ResponseData) -> Vec<u8> {
+    let login = matches!(
+        request.path.as_str(),
+        "/e1cib/login" | "/e1cib/additionalAuthSettings"
+    );
+    let mut out = Vec::new();
+    let query: Vec<String> = request
+        .query
+        .iter()
+        .map(|(k, v)| {
+            if v.is_empty() {
+                k.clone()
+            } else {
+                format!("{k}={v}")
+            }
+        })
+        .collect();
+    let target = if query.is_empty() || login {
+        request.path.clone()
+    } else {
+        format!("{}?{}", request.path, query.join("&"))
+    };
+    out.extend_from_slice(format!("{} {target}\n", request.method).as_bytes());
+    for (k, v) in &request.headers {
+        if k.eq_ignore_ascii_case("Authorization") || k.eq_ignore_ascii_case("Cookie") {
+            continue;
+        }
+        out.extend_from_slice(format!("{k}: {v}\n").as_bytes());
+    }
+    out.push(b'\n');
+    if login {
+        out.extend_from_slice("<тело входа не записывается>".as_bytes());
+    } else {
+        out.extend_from_slice(&request.body);
+    }
+    out.extend_from_slice(format!("\n\n--- {}\n", response.status).as_bytes());
+    for (k, v) in &response.headers {
+        out.extend_from_slice(format!("{k}: {v}\n").as_bytes());
+    }
+    out.push(b'\n');
+    out.extend_from_slice(&response.body);
+    out.push(b'\n');
+    out
 }
 
 impl Logins {
@@ -164,7 +260,14 @@ pub fn serve(
     stop: &Arc<AtomicBool>,
     log: Arc<dyn Log>,
 ) -> io::Result<()> {
-    let logins = Arc::new(Logins::default());
+    let dumps = match &config.failure_bodies {
+        Some(dir) => Some(Dumps::open(dir.clone())?),
+        None => None,
+    };
+    let logins = Arc::new(Logins {
+        dumps,
+        ..Logins::default()
+    });
     let watching = Arc::new(AtomicBool::new(true));
     {
         let (logins, watching, log) =
@@ -336,6 +439,14 @@ fn thin_request(
     ));
     if let Some(line) = journal_line(number, &request.method, &request.path, &cmd, &response) {
         log.line(&line);
+    }
+    if response.status >= 400
+        && let Some(dumps) = &logins.dumps
+    {
+        match dumps.write(number, &request, &response) {
+            Ok(name) => log.line(&format!("thin-dump c{number}: {name}")),
+            Err(e) => log.line(&format!("thin-dump c{number}: не записан: {e}")),
+        }
     }
     if request.method == "POST"
         && request.path == "/e1cib/login"

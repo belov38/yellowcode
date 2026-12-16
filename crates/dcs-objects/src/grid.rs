@@ -436,6 +436,7 @@ fn font(p: &Value) -> CallResult<String> {
 
 pub(crate) struct Computed {
     pub rows: Vec<Vec<String>>,
+    pub values: Vec<Vec<Value>>,
     pub numbers: Vec<Option<Option<String>>>,
     pub totals: Vec<Option<String>>,
 }
@@ -471,12 +472,14 @@ pub(crate) fn compute(
     }
     let sel = ex.call_method(&result, "Выбрать", &mut [], true)?;
     let mut rows = Vec::new();
+    let mut values = Vec::new();
     let mut sums: Vec<Option<Value>> = vec![None; cells.len()];
     while matches!(
         ex.call_method(&sel, "Следующий", &mut [], true)?,
         Value::Bool(true)
     ) {
         let mut row = Vec::with_capacity(cells.len());
+        let mut vals = Vec::with_capacity(cells.len());
         for (i, c) in cells.iter().enumerate() {
             let raw = ex.get_member(&sel, &c.path)?;
             if c.resource
@@ -507,8 +510,10 @@ pub(crate) fn compute(
                 },
             };
             row.push(text);
+            vals.push(v);
         }
         rows.push(row);
+        values.push(vals);
     }
     let mut totals = Vec::with_capacity(cells.len());
     for (i, c) in cells.iter().enumerate() {
@@ -526,6 +531,7 @@ pub(crate) fn compute(
     }
     Ok(Computed {
         rows,
+        values,
         numbers,
         totals,
     })
@@ -671,23 +677,41 @@ pub(crate) fn write(
             ),
         })
         .collect();
-    for row in &c.rows {
+    for (ri, row) in c.rows.iter().enumerate() {
         for k in 0..h {
             mark_row(sheet, r + k);
         }
         let mut i = 0usize;
         for (ci, col) in g.cols.iter().enumerate() {
-            for k in 0..col.cells.len() {
+            for (k, cell) in col.cells.iter().enumerate() {
                 let (Some(text), Some(fmt)) = (row.get(i), formats.get(i)) else {
                     continue;
                 };
+                let cell_id = id();
+                if let (Some(d), Some(v)) = (details, c.values.get(ri).and_then(|vs| vs.get(i))) {
+                    d.values(
+                        cell_id,
+                        vec![crate::details::FieldValue {
+                            path: cell.path.clone(),
+                            title: cell.title.clone(),
+                            value: v.clone(),
+                            text: text.clone(),
+                            kind: if cell.resource {
+                                crate::details::FieldKind::Resource
+                            } else {
+                                crate::details::FieldKind::Detail
+                            },
+                        }],
+                        &[],
+                    );
+                }
                 put(
                     sheet,
                     r + u32::try_from(k).unwrap_or(0),
                     ci,
                     text,
                     fmt.clone(),
-                    id(),
+                    cell_id,
                 );
                 i += 1;
             }

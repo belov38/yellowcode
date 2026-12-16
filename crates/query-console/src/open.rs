@@ -7,6 +7,20 @@ use std::sync::Arc;
 
 const FILE_NAME: &str = "1Cv8.1CD";
 
+pub struct NotABase(String);
+
+impl std::fmt::Display for NotABase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::fmt::Debug for NotABase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for NotABase {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Info {
     pub path: String,
@@ -63,10 +77,10 @@ impl Console {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case(FILE_NAME));
             if !is_base {
-                return Err(format!(
+                return Err(NotABase(format!(
                     "{}: expected a file named {FILE_NAME} or a directory with it",
                     path.display()
-                )
+                ))
                 .into());
             }
             let dir = path
@@ -82,10 +96,14 @@ impl Console {
                 .to_path_buf();
             (dir, path.to_path_buf())
         } else {
-            return Err(format!("{}: no such file or directory", path.display()).into());
+            return Err(NotABase(format!("{}: no such file or directory", path.display())).into());
         };
         if !file.is_file() {
-            return Err(format!("{}: no {FILE_NAME} in the directory", path.display()).into());
+            return Err(NotABase(format!(
+                "{}: no {FILE_NAME} in the directory",
+                path.display()
+            ))
+            .into());
         }
         let (base, profile) = match memory {
             Some((budget, cache)) => (

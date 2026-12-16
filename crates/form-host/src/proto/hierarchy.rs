@@ -1,10 +1,58 @@
-use md_model::{Configuration, MdKind};
+use md_model::{Configuration, MdKind, MdObject, Value};
 
 use super::query::QueryError;
 use super::xml::PROLOG;
 
-fn unobserved(what: impl Into<String>) -> QueryError {
-    QueryError::Unobserved(what.into())
+const REF_KINDS: &[(&str, MdKind, &str)] = &[
+    ("CatalogRef.", MdKind::Catalog, "СправочникСсылка."),
+    (
+        "ChartOfCharacteristicTypesRef.",
+        MdKind::ChartOfCharacteristicTypes,
+        "ПланВидовХарактеристикСсылка.",
+    ),
+    ("ChartOfAccountsRef.", MdKind::ChartOfAccounts, ""),
+    ("DocumentRef.", MdKind::Document, ""),
+    ("EnumRef.", MdKind::Enum, ""),
+    (
+        "ChartOfCalculationTypesRef.",
+        MdKind::ChartOfCalculationTypes,
+        "",
+    ),
+    ("ExchangePlanRef.", MdKind::ExchangePlan, ""),
+    ("BusinessProcessRef.", MdKind::BusinessProcess, ""),
+    ("TaskRef.", MdKind::Task, ""),
+];
+
+fn has_groups(o: &MdObject) -> bool {
+    match o.kind {
+        MdKind::Catalog => {
+            matches!(o.prop("Hierarchical"), Some(Value::Bool(true)))
+                && !matches!(o.prop("HierarchyType"), Some(Value::Text(t)) if t == "HierarchyOfItems")
+        }
+        MdKind::ChartOfCharacteristicTypes => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn ref_object<'c>(
+    cfg: &'c Configuration,
+    local: &str,
+) -> Option<(&'c MdObject, &'static str)> {
+    REF_KINDS.iter().find_map(|(xml, kind, ru)| {
+        let name = local.strip_prefix(xml)?;
+        cfg.objects
+            .iter()
+            .find(|o| o.kind == *kind && o.name == name)
+            .map(|o| (o, *ru))
+    })
+}
+
+pub(crate) fn hierarchy_kind_of(o: &MdObject) -> u8 {
+    match o.kind {
+        _ if has_groups(o) => 2,
+        MdKind::Catalog | MdKind::ChartOfAccounts => 1,
+        _ => 0,
+    }
 }
 
 pub(crate) fn hierarchy(
@@ -22,21 +70,17 @@ pub(crate) fn hierarchy(
         .ok_or_else(|| QueryError::Request("misc/hierarchy: no type".into()))?;
     let local = ty.split_once(':').map_or(ty, |(_, l)| l);
     let uuid = r.text().map(str::trim).unwrap_or_default();
-    let known =
-        |kind: MdKind, name: &str| cfg.objects.iter().any(|o| o.kind == kind && o.name == name);
-    let n = if let Some(name) = local.strip_prefix("DocumentRef.")
-        && known(MdKind::Document, name)
-    {
+    let Some((o, ru)) = ref_object(cfg, local) else {
+        return Err(QueryError::Unobserved(format!(
+            "misc/hierarchy of the type {local}"
+        )));
+    };
+    let n = if !has_groups(o) {
         2
-    } else if let Some(name) = local.strip_prefix("CatalogRef.")
-        && known(MdKind::Catalog, name)
-    {
-        if folder(&format!("СправочникСсылка.{name}"), uuid)? {
-            return Err(unobserved(format!("misc/hierarchy of a group of {local}")));
-        }
-        0
+    } else if folder(&format!("{ru}{}", o.name), uuid)? {
+        1
     } else {
-        return Err(unobserved(format!("misc/hierarchy of the type {local}")));
+        0
     };
     Ok(format!(
         "{PROLOG}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \

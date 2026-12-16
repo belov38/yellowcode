@@ -1,4 +1,5 @@
-use query_console::{Console, Mode, ParamIn, RunRequest};
+use crate::reason::{self, Reason};
+use query_console::{Console, FailureReason, Mode, ParamIn, Phase, RunRequest};
 use std::{
     fs::File,
     io::{Read, Write},
@@ -123,10 +124,13 @@ fn parameters(
         None => super::input::parameters_json(b"[]", budget)?,
     };
     for flag in &args.params {
-        let (name, repr) = flag.split_once('=').ok_or("--param expects NAME=REPR")?;
+        let (name, repr) = flag
+            .split_once('=')
+            .ok_or("--param expects NAME=REPR")
+            .inspect_err(|_| note_args())?;
         params = super::input::append_parameter(params, name, repr, budget)?;
     }
-    validate_parameters(&params)?;
+    validate_parameters(&params).inspect_err(|_| note_args())?;
     Ok(params)
 }
 
@@ -158,7 +162,7 @@ pub fn run(
     err: &mut dyn Write,
     tty: bool,
 ) -> crate::Result<i32> {
-    args.check()?;
+    args.check().inspect_err(|_| note_args())?;
     let (memory, reserve) = args.memory.resolve()?;
     recorded(
         super::control::CliMemory::new(memory, reserve),
@@ -247,6 +251,7 @@ fn run_with_memory(
     let text = match &args.source {
         Source::Text(text) => {
             if text.len() > MAX_INPUT_BYTES {
+                note_args();
                 return Err("query input exceeds 8 MiB".into());
             }
             super::input::copy_text(
@@ -260,6 +265,7 @@ fn run_with_memory(
     memory.refresh()?;
     if let Some(refusal) = memory.admission() {
         diagnostic.reason = refusal.reason();
+        reason::note(Reason::new("limit.memory"));
         return Err(refusal.text.into());
     }
     let console = memory.open(&args.base)?;
@@ -279,6 +285,7 @@ fn run_with_memory(
             let refusal = super::memory::Refusal::run(&refusal);
             diagnostic.reason = refusal.reason();
             diagnostic.reader = console.reader_stats();
+            reason::note(Reason::new("limit.memory"));
             let _ = writeln!(err, "yellowcode: {}", refusal.text);
             return Ok(1);
         }
@@ -296,6 +303,9 @@ fn run_with_memory(
     }
     let code = i32::from(report.error().is_some());
     diagnostic.reason = super::memory::report_reason(&report, timed_out);
+    if let Some(code) = report_code(&report, timed_out) {
+        reason::note(code);
+    }
     let format = args
         .format
         .unwrap_or(if tty { Format::Table } else { Format::Json });
@@ -310,6 +320,56 @@ fn run_with_memory(
     );
     diagnostic.reader = console.reader_stats();
     finish_output(result, code, diagnostic)
+}
+
+fn note_args() {
+    reason::note(Reason::new("user.args"));
+}
+
+fn report_code(report: &query_console::Report, timed_out: bool) -> Option<Reason> {
+    match super::memory::report_reason(report, timed_out) {
+        "ok" => None,
+        "timeout" => Some(Reason::new("user.timeout")),
+        "cancelled" => Some(Reason::new("user.cancelled")),
+        "query_error" => {
+            let error = report.error()?;
+            match (error.reason(), error.phase) {
+                (Some(kind), _) => Some(failure_code(kind)),
+                (None, Phase::Params) => Some(Reason::new("user.param")),
+                (None, Phase::Compile) => Some(Reason::new("query.compile")),
+                (None, Phase::Later) => Some(Reason::new("query.later")),
+                (None, Phase::Runtime) => None,
+            }
+        }
+        _ => Some(Reason::new("limit.memory")),
+    }
+}
+
+fn failure_code(kind: FailureReason) -> Reason {
+    match kind {
+        FailureReason::Later { what, stage } => {
+            let code = Reason::derived("query.later", what, "query.later");
+            if code.as_str() == "query.later" {
+                Reason::derived("query.later", stage, "query.later")
+            } else {
+                code
+            }
+        }
+        FailureReason::Compile(Some(msg)) => {
+            let key = msg.key();
+            Reason::derived(
+                "query.compile",
+                key.strip_prefix("IDS_").unwrap_or(key),
+                "query.compile",
+            )
+        }
+        FailureReason::Compile(None) => Reason::new("query.compile"),
+        FailureReason::Runtime => Reason::new("query.runtime"),
+        FailureReason::Rights => Reason::new("query.rights"),
+        FailureReason::Internal => Reason::new("internal.query"),
+        FailureReason::Memory => Reason::new("limit.memory"),
+        FailureReason::Native => Reason::new("internal.native"),
+    }
 }
 
 pub fn finish_output(

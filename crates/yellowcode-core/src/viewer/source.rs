@@ -176,8 +176,44 @@ fn infobase_file(dir: &Path) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
+#[derive(Debug)]
+pub struct Reasoned {
+    code: &'static str,
+    message: String,
+}
+
+impl Reasoned {
+    fn boxed(code: &'static str, message: String) -> crate::Error {
+        Box::new(Reasoned { code, message })
+    }
+
+    pub fn note(error: crate::Error) -> crate::Error {
+        if let Some(reasoned) = error.downcast_ref::<Reasoned>() {
+            crate::reason::note(crate::reason::Reason::new(reasoned.code));
+        }
+        error
+    }
+}
+
+impl std::fmt::Display for Reasoned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Reasoned {}
+
+fn path_error(path: &Path, error: &std::io::Error) -> crate::Error {
+    let code = match error.kind() {
+        std::io::ErrorKind::NotFound => "user.file_not_found",
+        std::io::ErrorKind::PermissionDenied => "user.access_denied",
+        _ => return format!("{}: {error}", path.display()).into(),
+    };
+    Reasoned::boxed(code, format!("{}: {error}", path.display()))
+}
+
 pub fn detect(path: &Path) -> Result<SourceKind> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|e| path_error(path, &e))?;
     if meta.is_dir() {
         if let Some(file) = infobase_file(path) {
             return detect(&file);
@@ -185,18 +221,18 @@ pub fn detect(path: &Path) -> Result<SourceKind> {
         return if path.join("Configuration.xml").is_file() {
             Ok(SourceKind::XmlDir)
         } else {
-            Err(format!(
-                "{}: a directory with neither Configuration.xml nor {INFOBASE_FILE}",
-                path.display()
-            )
-            .into())
+            Err(Reasoned::boxed(
+                "convert.format.unknown",
+                format!(
+                    "{}: a directory with neither Configuration.xml nor {INFOBASE_FILE}",
+                    path.display()
+                ),
+            ))
         };
     }
-    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = File::open(path).map_err(|e| path_error(path, &e))?;
     let mut head = [0u8; 8];
-    let n = f
-        .read(&mut head)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let n = f.read(&mut head).map_err(|e| path_error(path, &e))?;
     if head.get(..n) == Some(SIG_1CD.as_slice()) {
         return Ok(SourceKind::Infobase);
     }
@@ -207,11 +243,13 @@ pub fn detect(path: &Path) -> Result<SourceKind> {
     }
     match v8cont::detect(&f) {
         Ok(Some(_)) => Ok(SourceKind::Cf),
-        _ => Err(format!(
-            "{}: neither a v8 container (.cf, .cfe) nor a DT dump nor an infobase (1Cv8.1CD) nor a directory with Configuration.xml",
-            path.display()
-        )
-        .into()),
+        _ => Err(Reasoned::boxed(
+            "convert.format.unknown",
+            format!(
+                "{}: neither a v8 container (.cf, .cfe) nor a DT dump nor an infobase (1Cv8.1CD) nor a directory with Configuration.xml",
+                path.display()
+            ),
+        )),
     }
 }
 
@@ -948,6 +986,9 @@ fn with_config_entries_inner<T>(
             };
             consume(&config)
         }
-        SourceKind::XmlDir => Err("XML sources need stages C7/C8 (load_xml)".into()),
+        SourceKind::XmlDir => Err(Reasoned::boxed(
+            "convert.direction.xml_cf",
+            "XML sources need stages C7/C8 (load_xml)".into(),
+        )),
     }
 }

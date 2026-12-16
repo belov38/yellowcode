@@ -22,6 +22,7 @@ const WRONG_PASSWORD: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_WRONG_PASSWORD";
 const NOT_ITEM: &str = "ext:IDS_EXT_ZIP64_OBJECT_INVALID_ITEM_TO_EXTRACT";
 const ALREADY_OPEN: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_ARCHIVE_IS_ALREADY_OPENED";
 const BAD_CRC: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_CRC";
+const ARCHIVER_ERROR: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_UNKNOWN_LIB_ERROR";
 const BAD_FILE_NAME: &str = "ext:IDS_EXT_ZIP64_ERROR_DESCR_OBJECT_INVALID_FILE_NAME";
 const BAD_PARAM: &str = "ext:IDS_EXT_ZIP64_OBJECT_INVALID_PARAM";
 
@@ -529,13 +530,26 @@ fn extract(
         let Some(p) = password else {
             return Err(wrong().into());
         };
+        if !item.aes {
+            match zipcrypto_password_fits(a, &mut z, item.index, p.as_bytes()) {
+                Some(true) => {}
+                Some(false) => return Err(wrong().into()),
+                None => return Err(refuse("Извлечь: заголовок шифрования").into()),
+            }
+        }
         let mut f = match z.by_index_decrypt(item.index, p.as_bytes()) {
             Ok(f) => f,
             Err(zip::result::ZipError::InvalidPassword) if !item.aes => return Err(wrong().into()),
             Err(_) => return Err(refuse("Извлечь: способ шифрования").into()),
         };
-        f.read_to_end(&mut data)
-            .map_err(|_| refuse("Извлечь: ошибка данных после пароля"))?;
+        let deflated = f.compression() == zip::CompressionMethod::Deflated;
+        if let Err(e) = f.read_to_end(&mut data) {
+            let broken_stream = e.to_string().contains("corrupt deflate stream");
+            if item.aes || !deflated || !broken_stream || !item.path().is_empty() {
+                return Err(refuse("Извлечь: ошибка данных после пароля").into());
+            }
+            return Err(key_error(ARCHIVER_ERROR, Vec::new(), format!(": {}", item.name())).into());
+        }
     } else {
         let mut f = z
             .by_index(item.index)
@@ -565,6 +579,77 @@ fn extract(
     let file = format!("{target_dir}\\{}", item.name());
     f.get().write(&file, &data, false).map_err(fs_error)?;
     Ok(())
+}
+
+fn zipcrypto_password_fits(
+    a: &Archive,
+    z: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+    password: &[u8],
+) -> Option<bool> {
+    let f = z.by_index_raw(index).ok()?;
+    let (start, crc) = (f.header_start(), f.crc32());
+    let central_time = f.last_modified().map(|t| t.timepart());
+    drop(f);
+    let bytes = a.bytes.as_slice();
+    let at = |o: u64| usize::try_from(start.checked_add(o)?).ok();
+    let u16_at = |o: u64| -> Option<u16> {
+        let i = at(o)?;
+        Some(u16::from_le_bytes([
+            *bytes.get(i)?,
+            *bytes.get(i.checked_add(1)?)?,
+        ]))
+    };
+    let (flags, time) = (u16_at(6)?, u16_at(10)?);
+    let data = at(30 + u64::from(u16_at(26)?) + u64::from(u16_at(28)?))?;
+    let header = bytes.get(data..data.checked_add(12)?)?;
+    let mut keys = ZipCryptoKeys::new(password);
+    let plain: Vec<u8> = header.iter().map(|&c| keys.decrypt(c)).collect();
+    if flags & 0x0008 != 0 {
+        if central_time != Some(time) {
+            return None;
+        }
+        Some(plain[10..12] == time.to_le_bytes())
+    } else {
+        Some(plain[11] == (crc >> 24) as u8)
+    }
+}
+
+struct ZipCryptoKeys([u32; 3]);
+
+impl ZipCryptoKeys {
+    fn new(password: &[u8]) -> Self {
+        let mut k = ZipCryptoKeys([0x1234_5678, 0x2345_6789, 0x3456_7890]);
+        for &b in password {
+            k.update(b);
+        }
+        k
+    }
+    fn crc(c: u32, b: u8) -> u32 {
+        let mut c = c ^ u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+        }
+        c
+    }
+    fn update(&mut self, b: u8) {
+        self.0[0] = Self::crc(self.0[0], b);
+        self.0[1] = self.0[1]
+            .wrapping_add(self.0[0] & 0xFF)
+            .wrapping_mul(134_775_813)
+            .wrapping_add(1);
+        self.0[2] = Self::crc(self.0[2], (self.0[1] >> 24) as u8);
+    }
+    fn decrypt(&mut self, c: u8) -> u8 {
+        let t = (self.0[2] | 2) & 0xFFFF;
+        let p = c ^ ((t.wrapping_mul(t ^ 1) >> 8) & 0xFF) as u8;
+        self.update(p);
+        p
+    }
 }
 
 fn make_dirs(fs: &dyn bsl_vm::FileSystem, dir: &str) -> CallResult<()> {

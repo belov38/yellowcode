@@ -187,6 +187,20 @@ impl HostObject for FormCommands {
             _ => Err(refuse(self.t, m).into()),
         }
     }
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        Some(self.list.borrow().len())
+    }
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<Value> {
+        self.at(i)
+            .map(|c| Value::Object(c as ObjRef))
+            .ok_or_else(|| {
+                HostError::text(
+                    "Значение индекса выходит за границы диапазона",
+                    "Index value out of range",
+                )
+                .into()
+            })
+    }
 }
 
 impl FormCommand {

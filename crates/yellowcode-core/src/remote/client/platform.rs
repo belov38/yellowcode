@@ -170,31 +170,36 @@ pub(super) fn register(reg: &mut Registry) {
             Ok(Value::Undefined)
         }),
     );
-    add(
-        reg,
+    let set_title: bsl_vm::GlobalFn = Arc::new(|ex, args| {
+        if matches!(args.first(), None | Some(Arg::Omitted)) {
+            return Err(super::stop(
+                ex,
+                "УстановитьЗаголовокКлиентскогоПриложения without its parameter: ibsrv does not compile it \
+                 (Недостаточно фактических параметров), not implemented on this client",
+                false,
+            )
+            .into());
+        }
+        let t = text_of(ex, args, 0)?;
+        if let Some(d) = host_data(ex) {
+            d.app_title = Some(t);
+        }
+        Ok(Value::Undefined)
+    });
+    let get_title: bsl_vm::GlobalFn =
+        Arc::new(|ex, _args| Ok(Value::String(app_title(ex).as_str().into())));
+    for name in [
         "УстановитьЗаголовокКлиентскогоПриложения",
-        Arc::new(|ex, args| {
-            if matches!(args.first(), None | Some(Arg::Omitted)) {
-                return Err(super::stop(
-                    ex,
-                    "УстановитьЗаголовокКлиентскогоПриложения without its parameter: ibsrv does not compile it \
-                     (Недостаточно фактических параметров), not implemented on this client",
-                    false,
-                )
-                .into());
-            }
-            let t = text_of(ex, args, 0)?;
-            if let Some(d) = host_data(ex) {
-                d.app_title = Some(t);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    add(
-        reg,
+        "УстановитьЗаголовокПриложения",
+    ] {
+        add(reg, name, set_title.clone());
+    }
+    for name in [
         "ПолучитьЗаголовокКлиентскогоПриложения",
-        Arc::new(|ex, _args| Ok(Value::String(app_title(ex).as_str().into()))),
-    );
+        "ПолучитьЗаголовокПриложения",
+    ] {
+        add(reg, name, get_title.clone());
+    }
     add(
         reg,
         "ПолучитьОкна",

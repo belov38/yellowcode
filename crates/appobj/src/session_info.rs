@@ -142,18 +142,22 @@ fn session_started_of(ex: &mut Execution, started: bsl_prim::BslDate) -> CallRes
         )
         .into());
     }
+    Ok(Value::Date(local_time(started, local_offset(ex)?)))
+}
+
+pub(crate) fn local_offset(ex: &mut Execution) -> CallResult<i64> {
     let (Value::Date(local), Value::Date(utc)) = (
         ex.call_global("ТекущаяДата", &mut [])?,
         ex.call_global("ТекущаяУниверсальнаяДата", &mut [])?,
     ) else {
         return Err(HostError::text("internal: ТекущаяДата", "internal: CurrentDate").into());
     };
-    let offset = local.whole_seconds() - utc.whole_seconds();
-    Ok(Value::Date(
-        started
-            .trunc_seconds()
-            .add_seconds(&bsl_prim::Number::from_i64(offset)),
-    ))
+    Ok(local.whole_seconds() - utc.whole_seconds())
+}
+
+pub(crate) fn local_time(utc: bsl_prim::BslDate, offset: i64) -> bsl_prim::BslDate {
+    utc.trunc_seconds()
+        .add_seconds(&bsl_prim::Number::from_i64(offset))
 }
 
 fn refused(name: &str, what: &str) -> HostError {
@@ -285,6 +289,7 @@ pub(crate) fn register(app: &Application, reg: &mut Registry) {
                 user: sess.user().clone(),
                 started_at: sess.started_at(),
                 job: sess.job.clone(),
+                computer: sess.computer().to_string(),
             };
             Ok(Value::Object(Rc::new(SessionInfo { ty, record })))
         }),

@@ -1,9 +1,13 @@
+mod choice_history;
 mod errors;
 pub(crate) mod evlog;
 mod extensions;
+mod favorites;
+pub mod files;
 mod forms;
 mod help;
 mod model;
+mod panels;
 mod pictures;
 mod raised;
 mod sections;
@@ -163,6 +167,7 @@ pub struct ThinServer {
     system_files: OnceLock<SystemFiles>,
     platform_help: OnceLock<help::PlatformHelp>,
     history: Mutex<HashMap<String, Vec<HistoryItem>>>,
+    choice_history: Mutex<HashMap<String, choice_history::ChoiceHistory>>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +200,7 @@ fn random_guid() -> Result<String, ProcessError> {
 enum UrlRef {
     Item((String, String, String, String)),
     Record(url_refs::RecordLink),
+    Unresolved(String),
 }
 
 fn split_url_refs(body: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
@@ -282,18 +288,23 @@ fn named_seance(req: &RequestData) -> Option<String> {
         })
 }
 
-fn splash_xml(splash: &Result<Option<(Vec<u8>, String)>, Refusal>) -> String {
+fn splash_xml(splash: &Result<Option<model::Splash>, Refusal>) -> String {
     match splash {
-        Ok(Some((_, copyright))) => format!(
+        Ok(Some(s)) => format!(
             "<app:splash exist=\"true\"><app:copyright>{}</app:copyright></app:splash>",
-            esc(copyright)
+            esc(&s.copyright)
         ),
         _ => String::new(),
     }
 }
 
-fn picture_file(png: Vec<u8>, cache: &str, version: Option<&String>) -> ResponseData {
-    let mut r = answer(200, Some("image/png"), png);
+fn picture_file(
+    file: Vec<u8>,
+    content_type: &str,
+    cache: &str,
+    version: Option<&String>,
+) -> ResponseData {
+    let mut r = answer(200, Some(content_type), file);
     r.headers.push((
         "Content-Disposition".to_owned(),
         "inline; filename*=\"utf-8'en'untitled\"".to_owned(),
@@ -377,6 +388,7 @@ impl ThinServer {
             system_files: OnceLock::new(),
             platform_help: OnceLock::new(),
             history: Mutex::new(HashMap::new()),
+            choice_history: Mutex::new(HashMap::new()),
         })
     }
 
@@ -699,7 +711,16 @@ impl ThinServer {
                 None => refused("представления ссылок вне сеанса"),
             },
             ("GET", "/e1cib/metadata/splash") => match &self.model.splash {
-                Ok(Some((png, _))) => picture_file(png.clone(), "private, max-age=31536000", None),
+                Ok(Some(s)) => {
+                    let mut r = answer(200, Some(s.content_type), s.file.clone());
+                    r.headers
+                        .push(("Content-Disposition".to_owned(), s.disposition.clone()));
+                    r.headers.push((
+                        "Cache-Control".to_owned(),
+                        "private, max-age=31536000".to_owned(),
+                    ));
+                    r
+                }
                 Ok(None) => not_found(req),
                 Err(r) => refused(&format!("заставка (metadata/splash): {r}")),
             },
@@ -719,9 +740,12 @@ impl ThinServer {
                         ));
                         r
                     }
-                    Some((png, version)) => {
-                        picture_file(png.clone(), "private, max-age=259200", Some(version))
-                    }
+                    Some((png, version)) => picture_file(
+                        png.clone(),
+                        "image/png",
+                        "private, max-age=259200",
+                        Some(version),
+                    ),
                     None => match &w.main_unserved {
                         Some(r) => refused(&format!(
                             "картинка основного раздела (metadata/MainSectionPicture): {r}"
@@ -751,16 +775,12 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 <shapesAppearance xsi:nil=\"true\"/><iconsAppearance xsi:nil=\"true\"/></request>",
                 ))
             }
-            ("POST", "/e1cib/misc")
-                if cmd == Some("syncLFEFChoiceHistory") && query(req, "saveOnly").is_some() =>
-            {
-                match live {
-                    Some(_) => empty(204),
-                    None => refused(
-                        "сохранение истории выбора вне сеанса (misc?cmd=syncLFEFChoiceHistory&saveOnly)",
-                    ),
-                }
-            }
+            ("POST", "/e1cib/misc") if cmd == Some("syncLFEFChoiceHistory") => match live {
+                Some(l) => self.sync_choice_history(req, l),
+                None => refused(
+                    "синхронизация истории выбора вне сеанса (misc?cmd=syncLFEFChoiceHistory)",
+                ),
+            },
             ("POST", "/e1cib/refresh") => match live {
                 Some(l) => {
                     match self
@@ -779,8 +799,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 Some(l) => self.update_interface(l),
                 None => refused("обновление интерфейса вне сеанса (misc?cmd=updateInterface)"),
             },
+            ("POST", "/e1cib/misc") if cmd == Some("savePanels") => self.save_panels(req, live),
+            ("POST", "/e1cib/misc/savePersistingViews") => self.save_panels(req, live),
             ("GET", "/e1cib/misc") if cmd == Some("getPanels") => match live {
-                Some(l) => self.get_panels(l),
+                Some(l) => self.panels_answer(req, l),
                 None => refused("панели главного окна вне сеанса (misc?cmd=getPanels)"),
             },
             ("GET", "/e1cib/desktop") if query(req, "applyUserSettings").is_some() => {
@@ -801,11 +823,12 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             ("GET", "/e1cib/about") => self.about(req, live),
             ("POST", "/e1cib/additionalAuthSettings") => auth_settings(),
             ("GET", "/e1cib/favorites") => {
-                let mut r = xml(EMPTY_RESPONSE);
+                let mut r = self.get_favorites(live);
                 r.headers
                     .push(("Cache-Control".to_owned(), "no-cache, no-store".to_owned()));
                 r
             }
+            ("POST", "/e1cib/favorites") => self.post_favorites(req, live),
             ("POST", "/e1cib/history") if cmd == Some("addHistoryItems") => {
                 self.add_history_items(req, live)
             }
@@ -1328,24 +1351,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         )
     }
 
-    fn get_panels(&self, live: &Live<'_>) -> ResponseData {
-        let panels = self.panels(live);
-        let inner = panels
-            .trim_start_matches("<app:panels>")
-            .trim_end_matches("</app:panels>")
-            .replace("<app:", "<")
-            .replace("</app:", "</");
-        let core = " xmlns=\"http://v8.1c.ru/8.2/managed-application/core\"";
-        let inner = inner
-            .replace("<top>", &format!("<top{core}>"))
-            .replace("<panelDef ", &format!("<panelDef{core} "));
-        xml(format!(
-            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{inner}</response>"
-        ))
-    }
-
     fn ecs_status(&self, live: &Live<'_>) -> ResponseData {
         let anonymous = self
             .lock()
@@ -1407,7 +1412,7 @@ clientId=\"\" admin=\"true\"/>"
         WinRef::Own(built)
     }
 
-    fn panels(&self, live: &Live<'_>) -> String {
+    fn standard_panels(&self, live: &Live<'_>) -> String {
         let served = |w: &Window| {
             w.sections.iter().all(|s| {
                 self.section_hidden(s, Some(live), "startInfo")
@@ -1460,11 +1465,42 @@ clientId=\"\" admin=\"true\"/>"
             Err(r) => return r,
         };
         let interface = interface_attributes(m.interface);
+        let user = live.shown.name.clone();
+        let app = self.process.application();
+        let [
+            (_, main_window_ver),
+            (_, notify_window_ver),
+            (_, state_window_ver),
+            (_, desktop_ver),
+        ] = form_host::proto::session::start_window_versions(&app.model().config, |key| {
+            appobj::system_settings_record(app, key, "", &user)
+                .ok()
+                .flatten()
+                .map(|r| r.version)
+        });
         let (all_functions, save_user_data) = match self.configuration_rights(live.handle) {
             Ok(r) => r,
             Err(r) => return r,
         };
-        let panels = self.panels(live);
+        let panels = self.current_panels(live);
+        let choice_history = {
+            let day = query(req, "clientTime")
+                .and_then(choice_history::client_day)
+                .unwrap_or_else(choice_history::server_day);
+            let mut map = self
+                .choice_history
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let written = map.get_mut(live.user_id).map_or_else(String::new, |h| {
+                h.age(&day);
+                h.write("app:")
+            });
+            if written.is_empty() {
+                String::from("<app:choiceHistory/>")
+            } else {
+                format!("<app:choiceHistory>{written}</app:choiceHistory>")
+            }
+        };
         let styles = styles::style_entries(&self.process.application().model().config, m.interface);
         let desktop = &m.desktop;
         let templates = self.message_templates();
@@ -1486,14 +1522,14 @@ xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
 hasConfigExt=\"{has_ext}\" mainWindowMode=\"Normal\" infoBaseInstanceID=\"{}\" confName=\"{shown}\" commConfName=\"{shown}\" \
 commConfURL=\"\" commProvName=\"{}\" commProvURL=\"{vendor_url}\" subsystemsPanelVer=\"{zero}\" foVer=\"{fo_version}\" \
-mainWindowOptionsVer=\"{zero}\" notifyWindowOptionsVer=\"{zero}\" stateWindowOptionsVer=\"{zero}\" \
-desktopSpliterPosVer=\"{zero}\" desktopFormsWindowSettingsVerHash=\"{EMPTY_MD5}\" enableOutput=\"true\" \
+mainWindowOptionsVer=\"{main_window_ver}\" notifyWindowOptionsVer=\"{notify_window_ver}\" \
+stateWindowOptionsVer=\"{state_window_ver}\" desktopSpliterPosVer=\"{desktop_ver}\" desktopFormsWindowSettingsVerHash=\"{EMPTY_MD5}\" enableOutput=\"true\" \
 allowAllFunctionsMode=\"{all_functions}\" allowSaveUserData=\"{save_user_data}\" clientSettings=\"{client_settings}\" debugServerHTTP=\"\" \
 allowFullTextSearch=\"true\" {interface} searchFormPresent=\"false\" allowMWMNormal=\"true\" \
 allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreenWorkplace=\"true\" allowMWMKiosk=\"true\">\
 <app:navStartPoint fragment=\"{id}\" subTheme=\"0:{id}\"/>{desktop}\
 {styles}<app:fullConfName>{}</app:fullConfName>{ext_name}<app:extensionLicensingText/>\
-<app:configLicenseInfo>{}</app:configLicenseInfo><app:compress>{}</app:compress>{panels}<app:choiceHistory/>\
+<app:configLicenseInfo>{}</app:configLicenseInfo><app:compress>{}</app:compress>{panels}{choice_history}\
 {}{}<app:externalResourceMode/><app:deploymentType>2</app:deploymentType>\
 <app:errorProcessingSettings><app:createReportMode>AskUser</app:createReportMode>\
 <app:createCrashReport>AskUser</app:createCrashReport><app:addUserName>AskUser</app:addUserName>\
@@ -1997,6 +2033,7 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
         let config = &self.process.application().model().config;
         match form_host::proto::cmi::url_body(config, link) {
             Some(t) => cached(xml(t), "private"),
+            None if constant_open(config, link) => wire::unknown_command(),
             None => refused(&format!("навигационная ссылка {link} (cmi/url)")),
         }
     }
@@ -2009,9 +2046,17 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
         if of.starts_with("0:") {
             return match form_host::proto::cmi::handler_short_body(config, of) {
                 Ok(Some(t)) => cached(xml(t), "private"),
-                Ok(None) => match form_host::proto::cmi::handler_nav_body(config, of) {
-                    Ok(t) => cached(xml(t), "private"),
-                    Err(e) => refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of))),
+                Ok(None) => match form_host::proto::cmi::open_handler_body(config, of, None) {
+                    Some(Ok(t)) => cached(xml(t), "private"),
+                    Some(Err(e)) => {
+                        refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of)))
+                    }
+                    None => match form_host::proto::cmi::handler_nav_body(config, of) {
+                        Ok(t) => cached(xml(t), "private"),
+                        Err(e) => {
+                            refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of)))
+                        }
+                    },
                 },
                 Err(e) => refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of))),
             };
@@ -2082,6 +2127,15 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
     }
 
     fn picture(&self, of: &str) -> ResponseData {
+        if of == "0" {
+            return exception(
+                400,
+                &format!(
+                    "HTTP: Bad request\n{}",
+                    texts::request_failed("GET", "/e1cib/pictureCollection/item/0")
+                ),
+            );
+        }
         let std = of
             .strip_prefix("0:")
             .or_else(|| of.starts_with('-').then_some(of));
@@ -2189,6 +2243,92 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             }
         }
         empty(200)
+    }
+
+    fn get_favorites(&self, live: Option<&Live<'_>>) -> ResponseData {
+        let Some(l) = live else {
+            return xml(EMPTY_RESPONSE);
+        };
+        let read = self
+            .process
+            .client_call(&self.context(), l.handle, |app, ex| {
+                let user = favorites_user(ex);
+                Ok(appobj::system_settings_record(
+                    app,
+                    favorites::OBJECT_KEY,
+                    "",
+                    &user,
+                ))
+            });
+        match read {
+            Ok(Ok(record)) => {
+                let items = record
+                    .and_then(|r| r.text)
+                    .and_then(|t| favorites::parse_stored(&t))
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    xml(EMPTY_RESPONSE)
+                } else {
+                    xml(favorites::answer(&items))
+                }
+            }
+            Ok(Err(e)) => refused(&format!("избранное: {e}")),
+            Err(e) => refused(&format!("избранное: {e}")),
+        }
+    }
+
+    fn post_favorites(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        let Some(l) = live else {
+            return refused("избранное без сеанса");
+        };
+        let items = favorites::parse_posted(&req.body);
+        let text = favorites::stored_text(&items);
+        let saved = self
+            .process
+            .client_call(&self.context(), l.handle, |app, ex| {
+                let user = favorites_user(ex);
+                Ok(appobj::save_system_settings_text(
+                    app,
+                    ex,
+                    favorites::OBJECT_KEY,
+                    "",
+                    &user,
+                    &text,
+                ))
+            });
+        match saved {
+            Ok(Ok(_)) => empty(200),
+            Ok(Err(e)) => refused(&format!("избранное: {e}")),
+            Err(e) => refused(&format!("избранное: {e}")),
+        }
+    }
+
+    fn sync_choice_history(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
+        let mut map = self
+            .choice_history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let history = map.entry(live.user_id.to_owned()).or_default();
+        if let Err(choice_history::BadHistory(why)) = history.merge(&req.body) {
+            return exception(500, &format!("Ошибка разбора истории выбора: {why}"));
+        }
+        let day = match query(req, "saveOnly") {
+            Some(_) => None,
+            None => query(req, "clientTime").and_then(choice_history::client_day),
+        };
+        let Some(day) = day else {
+            return empty(204);
+        };
+        history.age(&day);
+        let groups = history.write("");
+        if groups.is_empty() {
+            return xml(EMPTY_RESPONSE);
+        }
+        xml(format!(
+            "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{groups}</response>"
+        ))
     }
 
     fn get_history(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
@@ -3233,6 +3373,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             Err(e) => return exception(400, &e),
         };
         let config = &self.process.application().model().config;
+        let mut urls = urls;
+        urls.sort();
+        urls.dedup();
         let mut url_refs = Vec::with_capacity(urls.len());
         for url in &urls {
             let r = if url.starts_with("e1cib/data/РегистрСведений.") {
@@ -3240,7 +3383,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     .map(UrlRef::Record)
                     .map_err(|e| format!("значение навигационной ссылки (misc?cmd=refs): {e}"))
             } else {
-                self.url_ref(url).map(UrlRef::Item)
+                Ok(self
+                    .url_ref(url)
+                    .map_or_else(|| UrlRef::Unresolved(url.clone()), UrlRef::Item))
             };
             match r {
                 Ok(r) => url_refs.push(r),
@@ -3289,14 +3434,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
             let mut valid = Vec::with_capacity(url_refs.len());
             for u in &url_refs {
                 let found = match u {
-                    UrlRef::Item((_, ty, _, id)) => {
-                        let Some(t) = ex.runtime().types().by_name(ty) else {
-                            return Ok(Err(format!("ссылка по навигационной ссылке типа {ty}")));
-                        };
-                        let r = bsl_stdlib::from_xml_string(ex, t, id)?;
-                        let object = ex.call_method(&r, "ПолучитьОбъект", &mut [], true)?;
-                        !matches!(object, bsl_vm::Value::Undefined)
-                    }
+                    UrlRef::Item(_) | UrlRef::Unresolved(_) => true,
                     UrlRef::Record(r) => {
                         let regs = ex.global_property("РегистрыСведений")?;
                         let manager = ex.get_member(&regs, &r.register)?;
@@ -3343,6 +3481,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                                 esc(id)
                             )),
                             UrlRef::Record(r) => part.push_str(&url_refs::item(r, *ok)),
+                            UrlRef::Unresolved(url) => {
+                                part.push_str(&format!("<item><url>{}</url></item>", esc(url)))
+                            }
                         }
                     }
                     part.push_str("</urlRefs>");
@@ -3358,43 +3499,58 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         }
     }
 
-    fn url_ref(&self, url: &str) -> Result<(String, String, String, String), String> {
-        let unseen = || format!("ссылка по навигационной ссылке {url} (misc?cmd=refs)");
-        let rest = url.strip_prefix("e1cib/data/").ok_or_else(unseen)?;
-        let (full, hex) = rest.split_once("?ref=").ok_or_else(unseen)?;
-        let (word, name) = full.split_once('.').ok_or_else(unseen)?;
-        if word != "Справочник" || hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(unseen());
-        }
-        let h = hex.to_ascii_lowercase();
-        let id = format!(
-            "{}-{}-{}-{}-{}",
-            &h[24..32],
-            &h[20..24],
-            &h[16..20],
-            &h[0..4],
-            &h[4..16]
-        );
+    fn url_ref(&self, url: &str) -> Option<(String, String, String, String)> {
+        let rest = url.strip_prefix("e1cib/data/")?;
+        let (full, hex) = rest.split_once("?ref=")?;
+        let (word, name) = full.split_once('.')?;
+        let (kind, xml) = match word {
+            "Справочник" => (md_model::MdKind::Catalog, "CatalogRef"),
+            "Документ" => (md_model::MdKind::Document, "DocumentRef"),
+            "ПланВидовХарактеристик" => (
+                md_model::MdKind::ChartOfCharacteristicTypes,
+                "ChartOfCharacteristicTypesRef",
+            ),
+            "ПланСчетов" => (md_model::MdKind::ChartOfAccounts, "ChartOfAccountsRef"),
+            "ПланВидовРасчета" => (
+                md_model::MdKind::ChartOfCalculationTypes,
+                "ChartOfCalculationTypesRef",
+            ),
+            "ПланОбмена" => (md_model::MdKind::ExchangePlan, "ExchangePlanRef"),
+            "БизнесПроцесс" => {
+                (md_model::MdKind::BusinessProcess, "BusinessProcessRef")
+            }
+            "Задача" => (md_model::MdKind::Task, "TaskRef"),
+            "Перечисление" => (md_model::MdKind::Enum, "EnumRef"),
+            _ => return None,
+        };
+        let id = if hex.is_empty() {
+            "00000000-0000-0000-0000-000000000000".to_string()
+        } else {
+            if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let h = hex.to_ascii_lowercase();
+            format!(
+                "{}-{}-{}-{}-{}",
+                &h[24..32],
+                &h[20..24],
+                &h[16..20],
+                &h[0..4],
+                &h[4..16]
+            )
+        };
         let cfg = &self.process.application().model().config;
         let o = cfg
             .objects
             .iter()
-            .find(|o| o.kind == md_model::MdKind::Catalog && o.name == name)
-            .ok_or_else(unseen)?;
+            .find(|o| o.kind == kind && o.name == name)?;
         let clsid = o
             .generated_types
             .iter()
             .find(|g| g.category == "Ref")
-            .map(|g| g.type_id.to_string())
-            .ok_or_else(unseen)?;
-        let ty = self
-            .model
-            .ref_types
-            .get(&clsid)
-            .cloned()
-            .ok_or_else(unseen)?;
-        Ok((url.to_string(), ty, format!("cfg:CatalogRef.{name}"), id))
+            .map(|g| g.type_id.to_string())?;
+        let ty = self.model.ref_types.get(&clsid).cloned()?;
+        Some((url.to_string(), ty, format!("cfg:{xml}.{name}"), id))
     }
 
     fn logout(&self, live: Option<&Live<'_>>) -> ResponseData {
@@ -3444,6 +3600,30 @@ pub fn open_process(
     base: &yellowcode_core::service::thin::FileBase,
     alias: &str,
 ) -> Result<Arc<RuntimeProcess>, String> {
+    open_process_at(base, alias, None)
+}
+
+fn infobase_url(a: std::net::SocketAddr) -> Option<String> {
+    let ip = a.ip();
+    if ip.is_unspecified() {
+        return None;
+    }
+    let host = match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    Some(match a.port() {
+        80 => format!("http://{host}/"),
+        port => format!("http://{host}:{port}/"),
+    })
+}
+
+pub fn open_process_at(
+    base: &yellowcode_core::service::thin::FileBase,
+    alias: &str,
+    listen: Option<std::net::SocketAddr>,
+) -> Result<Arc<RuntimeProcess>, String> {
+    let infobase_url = listen.and_then(infobase_url);
     let users = crate::users::UserDirectory::load(base.database())
         .map_err(|e| format!("cannot read the users of the base: {e}"))?
         .with_writer(Arc::new(base.user_rows()));
@@ -3487,6 +3667,14 @@ pub fn open_process(
         catalog: platform_catalog::catalog(),
         event_sink,
         options: appobj::AppOptions {
+            file_system: Some(Arc::new(files::DirFs::at_start(base.dir()).map_err(
+                |e| {
+                    format!(
+                        "cannot prepare the directory of the files of the server {}: {e}",
+                        base.dir().join(files::DIR_NAME).display()
+                    )
+                },
+            )?)),
             templates: Some(Arc::new(BaseTemplates(base.template_reader()))),
             separator_params_fixed: separating.is_some(),
             data_area,
@@ -3517,6 +3705,10 @@ pub fn open_process(
                 } else {
                     Vec::new()
                 }
+            },
+            machine: appobj::ServerMachine {
+                infobase_url,
+                ..appobj::ServerMachine::default()
             },
             ..app_options(base.locale(), level, &computer, alias)
         },
@@ -3933,6 +4125,13 @@ fn parse_history_items(body: &[u8]) -> Vec<HistoryItem> {
     out
 }
 
+fn favorites_user(ex: &mut bsl_vm::Execution) -> String {
+    match ex.call_global("ИмяПользователя", &mut []) {
+        Ok(bsl_vm::Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    }
+}
+
 fn parse_history_maxcount(body: &[u8]) -> usize {
     let text = String::from_utf8_lossy(body);
     let text = text.trim_start_matches('\u{feff}').trim();
@@ -4070,4 +4269,29 @@ fn auth_settings() -> ResponseData {
     r.headers
         .push(("1C-AuthSettingsProtoVersion".to_owned(), "1".to_owned()));
     r
+}
+
+fn constant_open(config: &md_model::Configuration, link: &str) -> bool {
+    let Some(path) = link.strip_prefix("e1cib/command/") else {
+        return false;
+    };
+    let parts: Vec<&str> = path.split('.').collect();
+    let [kind, name, command] = parts.as_slice() else {
+        return false;
+    };
+    if !matches!(*kind, "Константа" | "Constant") || !matches!(*command, "Открыть" | "Open")
+    {
+        return false;
+    }
+    match config
+        .objects
+        .iter()
+        .find(|o| o.kind == md_model::MdKind::Constant && o.name == *name)
+    {
+        None => true,
+        Some(o) => matches!(
+            o.prop("UseStandardCommands"),
+            Some(md_model::Value::Bool(false))
+        ),
+    }
 }

@@ -38,9 +38,10 @@ pub use event::EventPlan;
 pub use handlers::{EventHandler, HandlerPlace, ReportHint};
 pub use items::{
     ChoiceParamLink, ClickedPages, Current, CurrentView, FormItem, ItemEvent, ItemProp, ListRow,
-    PropValue, RowCell, TableCurrent, TableView, bar_shows_button, command_bar_alone, first_input,
+    PropValue, RowCell, TableCurrent, TableView, bar_shows_button, command_bar_alone,
+    current_item_valid, first_input, initial_current, view_mode_command,
 };
-pub use layout::FormLayout;
+pub use layout::{FormLayout, ItemSize};
 pub use list_settings::{LIST_SETTINGS_FORM, ListComposer, ListSource, composer_of};
 use state::{FormState, Kind, Place};
 pub use user_settings::user_setting_value;
@@ -528,15 +529,22 @@ fn commands_with(
         .collect())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DcsAvailableSettings {
+    pub parameters: Vec<String>,
+    pub filter_fields: Vec<String>,
+}
+
 struct Opened {
     fid: String,
     title: Option<String>,
     title_by_code: bool,
-    own_title: bool,
+    form_title: Option<(String, bool)>,
     read_only: bool,
     properties: Vec<(String, bool)>,
     stored: Vec<String>,
     active_fields: Vec<(String, String)>,
+    dcs_available: Option<DcsAvailableSettings>,
 }
 
 fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
@@ -584,15 +592,95 @@ fn read_opened(body: &[u8]) -> Result<Opened, FormError> {
             Some((attr(t, "id")?, field))
         })
         .collect();
+    let dcs_available = parse_dcs_available_settings(root);
     Ok(Opened {
         fid,
         title,
         title_by_code,
-        own_title: false,
+        form_title: None,
         read_only,
         properties,
         stored,
         active_fields,
+        dcs_available,
+    })
+}
+
+fn parse_dcs_available_settings(root: Node<'_, '_>) -> Option<DcsAvailableSettings> {
+    const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+    let mut parameters = Vec::new();
+    let mut filter_fields = Vec::new();
+    let mut found = false;
+    for cd in ws_children(root, "cd") {
+        for m in cd
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "m")
+        {
+            for ccd in m
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "ccd")
+            {
+                if ccd
+                    .attribute((NS_XSI, "type"))
+                    .is_none_or(|t| !t.ends_with("DCSAvailableSettingsInfoCache"))
+                {
+                    continue;
+                }
+                found = true;
+                for n in ccd.descendants().filter(|n| n.is_element()) {
+                    match n.tag_name().name() {
+                        "parameter" => {
+                            if let Some(p) = n
+                                .children()
+                                .find(|c| c.is_element() && c.tag_name().name() == "dataPathInt")
+                                .and_then(|c| c.text())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && !parameters
+                                    .iter()
+                                    .any(|x: &String| x.eq_ignore_ascii_case(p))
+                            {
+                                parameters.push(p.to_string());
+                            }
+                        }
+                        "fields" => {
+                            let is_filter = n
+                                .children()
+                                .find(|c| c.is_element() && c.tag_name().name() == "use")
+                                .and_then(|c| c.text())
+                                .is_some_and(|u| u.trim() == "4");
+                            if !is_filter {
+                                continue;
+                            }
+                            for f in n
+                                .children()
+                                .filter(|c| c.is_element() && c.tag_name().name() == "field")
+                            {
+                                if let Some(p) = f
+                                    .children()
+                                    .find(|c| {
+                                        c.is_element() && c.tag_name().name() == "dataPathInt"
+                                    })
+                                    .and_then(|c| c.text())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    && !filter_fields
+                                        .iter()
+                                        .any(|x: &String| x.eq_ignore_ascii_case(p))
+                                {
+                                    filter_fields.push(p.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    found.then_some(DcsAvailableSettings {
+        parameters,
+        filter_fields,
     })
 }
 
@@ -600,11 +688,22 @@ fn props_of<'a, 'i>(
     root: Node<'a, 'i>,
     properties: usize,
     what: &'static str,
-) -> Result<Vec<Node<'a, 'i>>, FormError> {
-    let values: Vec<Node> = match ws_children(root, "props").next() {
-        Some(props) => uo_children(props).collect(),
-        None => Vec::new(),
+) -> Result<Vec<Option<Node<'a, 'i>>>, FormError> {
+    let Some(props) = ws_children(root, "props").next() else {
+        if properties == 0 {
+            return Ok(Vec::new());
+        }
+        return Err(shape(
+            what,
+            format!("props has 0 values for {properties} attributes (property)"),
+        ));
     };
+    let values: Vec<Node> = uo_children(props).collect();
+    if let Some(sparse) = crate::formdescr::sparse_nodes(props, &values, properties)
+        .map_err(|e| shape(what, format!("props: {e}")))?
+    {
+        return Ok(sparse);
+    }
     if values.len() != properties {
         return Err(shape(
             what,
@@ -615,7 +714,7 @@ fn props_of<'a, 'i>(
             ),
         ));
     }
-    Ok(values)
+    Ok(values.into_iter().map(Some).collect())
 }
 
 fn raw_of(n: Node) -> String {
@@ -693,18 +792,24 @@ fn main_value(n: Node, data: &FormData, types: &[MdType]) -> AttrValue {
     let values: Vec<Node> = uo_children(n)
         .filter(|v| v.tag_name().name() == "v")
         .collect();
-    if values.len() != data.layout.len() {
-        return AttrValue::Other(raw_of(n));
-    }
+    let slot_nodes = match crate::formdescr::sparse_nodes(n, &values, data.layout.len()) {
+        Ok(Some(sparse)) => sparse,
+        Ok(None) if values.len() == data.layout.len() => values.into_iter().map(Some).collect(),
+        _ => return AttrValue::Other(raw_of(n)),
+    };
     let mut fields = Vec::new();
     let mut tables = Vec::new();
-    for (v, slot) in values.iter().zip(&data.layout) {
-        match *slot {
-            Slot::Field(i) => {
+    for (opt_v, slot) in slot_nodes.iter().zip(&data.layout) {
+        match (*slot, opt_v) {
+            (Slot::Field(i), Some(v)) => {
                 let f = &data.fields[i];
                 fields.push((f.clone(), field_cell(*v, f, types)));
             }
-            Slot::Table(i) => {
+            (Slot::Field(i), None) => {
+                let f = &data.fields[i];
+                fields.push((f.clone(), Cell::Raw(String::new())));
+            }
+            (Slot::Table(i), Some(v)) => {
                 let t = &data.tables[i];
                 let (_, rows) = rows_of(*v, &t.columns, types);
                 tables.push((
@@ -713,7 +818,11 @@ fn main_value(n: Node, data: &FormData, types: &[MdType]) -> AttrValue {
                     rows.into_iter().map(|(_, r)| r).collect(),
                 ));
             }
-            Slot::Records(r) => {
+            (Slot::Table(i), None) => {
+                let t = &data.tables[i];
+                tables.push((t.field.clone(), t.columns.clone(), Vec::new()));
+            }
+            (Slot::Records(r), Some(v)) => {
                 let rec = &data.records[r];
                 let given = record_set_collections(*v, rec, "logForm/query").unwrap_or_default();
                 for ti in &rec.sets {
@@ -730,7 +839,14 @@ fn main_value(n: Node, data: &FormData, types: &[MdType]) -> AttrValue {
                     ));
                 }
             }
-            Slot::Other => {}
+            (Slot::Records(r), None) => {
+                let rec = &data.records[r];
+                for ti in &rec.sets {
+                    let t = &data.tables[*ti];
+                    tables.push((t.field.clone(), t.columns.clone(), Vec::new()));
+                }
+            }
+            (Slot::Other, _) => {}
         }
     }
     AttrValue::Object { fields, tables }
@@ -743,10 +859,12 @@ struct Described {
     collections: HashMap<String, Vec<FormField>>,
     trees: HashMap<String, Vec<FormField>>,
     objects: HashMap<String, FormData>,
+    unreadable_root: Vec<String>,
 }
 
 fn described(descr: &[u8], main_id: Option<&str>) -> Result<Described, SessionError> {
     let attributes = report::read_attributes(descr)?;
+    let unreadable_root = crate::formdescr::read_unreadable_root(descr);
     let data = match main_id {
         Some(id) => FormData::from_answer_main(descr, id).ok(),
         None => FormData::from_answer(descr, &mut Vec::new()).ok(),
@@ -765,6 +883,7 @@ fn described(descr: &[u8], main_id: Option<&str>) -> Result<Described, SessionEr
         collections,
         trees,
         objects,
+        unreadable_root,
     })
 }
 
@@ -778,7 +897,7 @@ fn state_of(
     let text = xml::value_text(answer);
     let doc = Document::parse(&text).map_err(|e| shape(what, e.to_string()))?;
     let root = doc.root_element();
-    let (values, properties): (Vec<Node>, Vec<(String, bool)>) =
+    let (values, properties): (Vec<Option<Node>>, Vec<(String, bool)>) =
         if properties.is_empty() && !d.attributes.is_empty() {
             let values = props_of(root, d.attributes.len(), what)?;
             let main = d.data.as_ref().map(|data| data.object.clone());
@@ -805,7 +924,7 @@ fn state_of(
             main: at.is_some_and(|i| properties[i].1),
             value: AttrValue::Other(String::new()),
         });
-        nodes.push(at.map(|i| values[i]));
+        nodes.push(at.and_then(|i| values[i]));
     }
     let mut st = FormState::from_values(attrs, &nodes, d, types);
     st.dd = ws_children(root, "dd").next().map(items::Dd::read);
@@ -927,7 +1046,7 @@ fn form_value(
         return Ok((FormValue::Cell(Cell::Raw(el.clone())), el));
     }
     if is_period(field) {
-        let Input::Text(t) = input else {
+        let (Input::Text(t) | Input::Value(Value::String(t))) = input else {
             return Err(
                 "a standard period is set by its text: ГГГГ-ММ-ДД..ГГГГ-ММ-ДД or a variant (ThisYear…)"
                     .to_string(),
@@ -1360,6 +1479,24 @@ fn code_title(root: Node) -> Option<String> {
         .last()
 }
 
+pub(crate) fn shown_title(form: Option<&(String, bool)>, data: Option<String>) -> Option<String> {
+    let Some((title, auto)) = form else {
+        return data;
+    };
+    let auto_part = if *auto {
+        data.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Some(if title.is_empty() {
+        auto_part
+    } else if auto_part.is_empty() {
+        title.clone()
+    } else {
+        format!("{title}: {auto_part}")
+    })
+}
+
 fn dd_title(root: Node) -> Option<String> {
     ws_children(root, "dd")
         .next()
@@ -1641,6 +1778,11 @@ fn redescribe(run: &mut FormRun, answer: &[u8]) -> Result<Option<Vec<Changed>>, 
     let added = report::read_added_attributes(as_response.as_bytes(), run.d.attributes.len())
         .map_err(|e| shape(CALL, e.to_string()))?;
     run.d.attributes.extend(added);
+    run.d
+        .unreadable_root
+        .extend(crate::formdescr::read_added_unreadable(
+            as_response.as_bytes(),
+        ));
     let mut after = state_of(answer, CALL, &[], &run.d, &run.types)?;
     let mut changed = diff(&run.st.attrs, &after.attrs);
     for a in after.attrs.iter().skip(run.st.attrs.len()) {
@@ -2191,6 +2333,7 @@ pub struct FormRun {
     conf: String,
     lists: Vec<crate::dlist::FormListRows>,
     list_versions: Vec<(u32, u64)>,
+    list_pending_settings: Vec<(u32, String)>,
     list_roots: Vec<(i64, String)>,
     tree_tables: Vec<String>,
     defs: Vec<u8>,
@@ -2198,6 +2341,8 @@ pub struct FormRun {
     sheet_answers: Vec<Vec<u8>>,
     user_types: Option<Vec<Vec<String>>>,
     states: Vec<String>,
+    main_add_props: Vec<(u32, Value)>,
+    main_add_props_journal: Vec<u32>,
     view: FormView,
 }
 
@@ -2209,6 +2354,7 @@ impl FormRun {
             collections: HashMap::new(),
             trees: HashMap::new(),
             objects: HashMap::new(),
+            unreadable_root: Vec::new(),
         };
         let st = FormState::from_values(Vec::new(), &[], &d, &[]);
         let mut view = FormView::default();
@@ -2227,11 +2373,12 @@ impl FormRun {
                 fid: String::new(),
                 title: None,
                 title_by_code: false,
-                own_title: false,
+                form_title: None,
                 read_only: false,
                 properties: Vec::new(),
                 stored: Vec::new(),
                 active_fields: Vec::new(),
+                dcs_available: None,
             },
             d,
             st,
@@ -2250,6 +2397,7 @@ impl FormRun {
             conf: conf.to_string(),
             lists: Vec::new(),
             list_versions: Vec::new(),
+            list_pending_settings: Vec::new(),
             list_roots: Vec::new(),
             tree_tables: Vec::new(),
             defs: defs.to_vec(),
@@ -2257,8 +2405,60 @@ impl FormRun {
             sheet_answers: Vec::new(),
             user_types: None,
             states: Vec::new(),
+            main_add_props: Vec::new(),
+            main_add_props_journal: Vec::new(),
             view,
         }
+    }
+
+    pub fn main_add_prop(&self, id: u32) -> Option<&Value> {
+        self.main_add_props
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map(|(_, v)| v)
+    }
+
+    pub fn set_main_add_prop(&mut self, id: u32, value: Value) {
+        let current = self.main_add_prop(id).cloned().or_else(|| {
+            matches!(
+                id,
+                items::MAIN_PROP_VARIANT_MODIFIED | items::MAIN_PROP_USER_SETTINGS_MODIFIED
+            )
+            .then_some(Value::Bool(false))
+        });
+        if current.as_ref() == Some(&value) {
+            return;
+        }
+        if let Some((_, slot)) = self.main_add_props.iter_mut().find(|(k, _)| *k == id) {
+            *slot = value;
+        } else {
+            self.main_add_props.push((id, value));
+        }
+        if !self.main_add_props_journal.contains(&id) {
+            self.main_add_props_journal.push(id);
+        }
+    }
+
+    fn apply_server_main_add_props(&mut self, props: Vec<(u32, Value)>) {
+        for (id, val) in props {
+            if let Some((_, slot)) = self.main_add_props.iter_mut().find(|(k, _)| *k == id) {
+                *slot = val;
+            } else {
+                self.main_add_props.push((id, val));
+            }
+        }
+    }
+
+    fn main_add_props_elchs_inner(&self) -> String {
+        if self.main_add_props_journal.is_empty() {
+            return String::new();
+        }
+        let changed: Vec<(u32, &Value)> = self
+            .main_add_props_journal
+            .iter()
+            .filter_map(|&id| self.main_add_prop(id).map(|v| (id, v)))
+            .collect();
+        items::main_add_props_elemcs(&changed)
     }
 
     pub fn detached_like(&self) -> FormRun {
@@ -2306,6 +2506,32 @@ impl FormRun {
 
     pub fn attributes(&self) -> &[FormAttr] {
         &self.st.attrs
+    }
+
+    pub fn attr_unreadable(&self, index: usize) -> bool {
+        self.st.attrs.get(index).is_some_and(|a| {
+            self.d
+                .unreadable_root
+                .iter()
+                .any(|id| id == &a.attribute.field.id)
+        })
+    }
+
+    pub fn object_field_unreadable(&self, attr_index: usize, field_id: &str) -> bool {
+        let Some(a) = self.st.attrs.get(attr_index) else {
+            return false;
+        };
+        if a.main {
+            return self
+                .d
+                .data
+                .as_ref()
+                .is_some_and(|d| d.unreadable.iter().any(|id| id == field_id));
+        }
+        self.d
+            .objects
+            .get(&a.attribute.field.id)
+            .is_some_and(|d| d.unreadable.iter().any(|id| id == field_id))
     }
 
     pub fn stored_data(&self, id: &str) -> bool {
@@ -2498,6 +2724,33 @@ impl FormRun {
             .collect()
     }
 
+    pub fn ref_type_names(&self) -> Vec<(String, String)> {
+        use crate::metadata::MdKind;
+        self.types
+            .iter()
+            .filter_map(|t| {
+                let (ru, en) = match t.kind {
+                    MdKind::Catalog => ("СправочникСсылка", "CatalogRef"),
+                    MdKind::Document => ("ДокументСсылка", "DocumentRef"),
+                    MdKind::Enum => ("ПеречислениеСсылка", "EnumRef"),
+                    MdKind::ExchangePlan => ("ПланОбменаСсылка", "ExchangePlanRef"),
+                    MdKind::ChartOfCharacteristicTypes => (
+                        "ПланВидовХарактеристикСсылка",
+                        "ChartOfCharacteristicTypesRef",
+                    ),
+                    MdKind::ChartOfAccounts => ("ПланСчетовСсылка", "ChartOfAccountsRef"),
+                    MdKind::ChartOfCalculationTypes => {
+                        ("ПланВидовРасчетаСсылка", "ChartOfCalculationTypesRef")
+                    }
+                    MdKind::BusinessProcess => ("БизнесПроцессСсылка", "BusinessProcessRef"),
+                    MdKind::Task => ("ЗадачаСсылка", "TaskRef"),
+                    _ => return None,
+                };
+                Some((format!("{ru}.{}", t.name), format!("{en}.{}", t.name)))
+            })
+            .collect()
+    }
+
     pub fn modifies_data(&self, name: &str) -> bool {
         self.modifying.iter().any(|c| c == name)
     }
@@ -2619,11 +2872,35 @@ impl FormRun {
             let Some(a) = v.attributes.get_mut(at) else {
                 continue;
             };
+            let period = match value {
+                Value::String(t) => dcs::period_parts(t).ok().map(|(variant, dates)| {
+                    let (start, end) = dates.unzip();
+                    Period {
+                        variant: variant.to_string(),
+                        start,
+                        end,
+                    }
+                }),
+                _ => None,
+            };
             match (&mut a.value, in_main) {
                 (AttrValue::Cell(c), None) => *c = Cell::Value(value.clone()),
+                (AttrValue::Period(p), None) => {
+                    if let Some(new) = period {
+                        *p = new;
+                    }
+                }
                 (AttrValue::Object { fields, .. }, Some((_, f))) => {
-                    if let Some((_, c)) = fields.iter_mut().find(|(x, _)| x.id == f.id) {
-                        *c = Cell::Value(value.clone());
+                    if let Some((x, c)) = fields.iter_mut().find(|(x, _)| x.id == f.id) {
+                        *c = match (is_period(x), &value) {
+                            (true, Value::String(t)) => match dcs::period(t) {
+                                Ok(inner) => Cell::Raw(format!(
+                                    "<uo:v xmlns:uo=\"{NS_UO}\" xmlns:v8=\"{NS_CORE}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{inner}</uo:v>"
+                                )),
+                                Err(_) => continue,
+                            },
+                            _ => Cell::Value(value.clone()),
+                        };
                     }
                 }
                 _ => {}
@@ -2653,6 +2930,17 @@ impl FormRun {
 
     pub fn raw_value(&self, raw: &str) -> Option<crate::xml::RawValue> {
         crate::recipe::raw_value(raw, &crate::report::root_namespaces(&self.form))
+    }
+
+    pub fn raw_period(&self, raw: &str) -> Option<Period> {
+        let ns = crate::report::root_namespaces(&self.form);
+        let text = format!("<w {ns}>{raw}</w>");
+        let doc = roxmltree::Document::parse(&text).ok()?;
+        state::period_of(doc.root_element().first_element_child()?)
+    }
+
+    pub fn dcs_available(&self) -> Option<&DcsAvailableSettings> {
+        self.opened.dcs_available.as_ref()
     }
 
     pub fn method(&self, name: &str) -> Option<&ServerMethod> {
@@ -3272,7 +3560,11 @@ impl<R: RandomSource> Session<R> {
         let mut d = described(&descr, main_id)?;
         let mut added_warning = None;
         match report::read_added_attributes(answer, d.attributes.len()) {
-            Ok(added) => d.attributes.extend(added),
+            Ok(added) => {
+                d.attributes.extend(added);
+                d.unreadable_root
+                    .extend(crate::formdescr::read_added_unreadable(answer));
+            }
             Err(e) => {
                 added_warning = Some(format!("the attributes the form added are not read: {e}"))
             }
@@ -3368,6 +3660,18 @@ impl<R: RandomSource> Session<R> {
             .into_iter()
             .map(|c| (false, c))
             .collect();
+        let main_add_props = Document::parse(&text)
+            .ok()
+            .map(|doc| {
+                items::form_add_prop_values(
+                    doc.root_element(),
+                    &[
+                        items::MAIN_PROP_VARIANT_MODIFIED,
+                        items::MAIN_PROP_USER_SETTINGS_MODIFIED,
+                    ],
+                )
+            })
+            .unwrap_or_default();
         let opening_layout = text.contains("<hippo").then(|| text.to_string());
         Ok(FormRun {
             form,
@@ -3389,6 +3693,7 @@ impl<R: RandomSource> Session<R> {
             conf: conf.to_string(),
             lists,
             list_versions,
+            list_pending_settings: Vec::new(),
             list_roots,
             tree_tables: Vec::new(),
             defs: defs.to_vec(),
@@ -3396,6 +3701,8 @@ impl<R: RandomSource> Session<R> {
             sheet_answers: Vec::new(),
             user_types: crate::dcs::user_setting_types(answer),
             states: Vec::new(),
+            main_add_props,
+            main_add_props_journal: Vec::new(),
             view,
         })
     }
@@ -3653,11 +3960,11 @@ impl<R: RandomSource> Session<R> {
                     run.st
                         .apply_own(&state::request_doc(&pchs), &run.d, &run.types, warnings)?;
                 }
-                let elchs = run
-                    .items
-                    .as_ref()
-                    .map(items::Items::elchs)
-                    .unwrap_or_default();
+                let mut elchs_inner = run.main_add_props_elchs_inner();
+                if let Some(items) = run.items.as_ref() {
+                    elchs_inner.push_str(&items.elchs_inner());
+                }
+                let elchs = items::wrap_elchs(&elchs_inner);
                 let locked = run.view.calls.iter().any(|c| {
                     c.method == "form::forceLockProperties"
                         && matches!(c.outcome, CallOutcome::Done { .. })
@@ -3682,6 +3989,7 @@ impl<R: RandomSource> Session<R> {
                     )?,
                 };
                 run.st.journal.clear();
+                run.main_add_props_journal.clear();
                 for (_, t) in &mut run.st.sheet_trees {
                     t.modified = false;
                 }
@@ -3781,6 +4089,16 @@ impl<R: RandomSource> Session<R> {
                     {
                         run.view.variant_key = Some(k);
                     }
+                    if let Ok(doc) = Document::parse(&text) {
+                        let props = items::form_add_prop_values(
+                            doc.root_element(),
+                            &[
+                                items::MAIN_PROP_VARIANT_MODIFIED,
+                                items::MAIN_PROP_USER_SETTINGS_MODIFIED,
+                            ],
+                        );
+                        run.apply_server_main_add_props(props);
+                    }
                     if let Some(t) = Document::parse(&text)
                         .ok()
                         .and_then(|d| code_title(d.root_element()))
@@ -3789,15 +4107,15 @@ impl<R: RandomSource> Session<R> {
                         run.view.title_by_code = true;
                     }
                     if !run.view.title_by_code
-                        && !run.opened.own_title
                         && let Some(t) = Document::parse(&text)
                             .ok()
                             .and_then(|d| dd_title(d.root_element()))
                     {
-                        run.view.title = Some(t);
+                        run.view.title = shown_title(run.opened.form_title.as_ref(), Some(t));
                     }
                     run.answer_layout(&text);
                 }
+                self.set_last_exception(None);
                 CallOutcome::Done { ret, changed }
             }
             Ok(Answer::Failed {
@@ -3805,6 +4123,7 @@ impl<R: RandomSource> Session<R> {
                 text,
                 causes,
             }) => {
+                let exc_info = xml::parse_exception_info(&decoded);
                 let changed = if method.place == MethodPlace::Server {
                     match self.synch(&run.form.remote_key, run.st.desc, d, types) {
                         Ok(mut after) => {
@@ -3825,6 +4144,7 @@ impl<R: RandomSource> Session<R> {
                 } else {
                     Vec::new()
                 };
+                self.set_last_exception(Some(exc_info));
                 CallOutcome::Failed {
                     reason,
                     text,

@@ -264,6 +264,7 @@ ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_CRC	Ошибка контрольной сум
 ext:IDS_EXT_ZIP64_ERROR_DESCR_BAD_FILE_FORMAT	Некорректный формат файла	Invalid file format
 ext:IDS_EXT_ZIP64_ERROR_DESCR_FILE_ALREADY_ADDED	Файл с таким именем в архиве уже существует	The is a file with this name in archive
 ext:IDS_EXT_ZIP64_ERROR_DESCR_OBJECT_INVALID_FILE_NAME	Некорректное имя файла	Invalid file name
+ext:IDS_EXT_ZIP64_ERROR_DESCR_UNKNOWN_LIB_ERROR	Неожиданная ошибка в работе архиватора	Unexpected error in archive manager
 ext:IDS_EXT_ZIP64_ERROR_DESCR_WRONG_PASSWORD	Некорректный пароль	Invalid password
 ext:IDS_EXT_ZIP64_OBJECT_INVALID_ITEM_TO_EXTRACT	Переданный объект не является элементом ZIP файла	Object passed is not a ZIP file element
 ext:IDS_EXT_ZIP64_OBJECT_INVALID_PARAM	Некорректный параметр	Invalid parameter

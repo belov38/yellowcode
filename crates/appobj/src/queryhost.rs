@@ -96,6 +96,19 @@ fn ref_of(app: &Application, table: u32, id: RefId) -> Result<Value, bsl_vm::Hos
     ref_value(app, RefValue { obj, id })
 }
 
+pub(crate) fn moment_value(
+    app: &Application,
+    ex: &mut bsl_vm::Execution,
+    m: &query_ir::value::Moment,
+) -> Result<Value, bsl_vm::HostError> {
+    let reference = match m.reference {
+        Some((table, id)) => ref_of(app, table, RefId(id))?,
+        None => Value::Undefined,
+    };
+    bsl_stdlib::api::new_point_in_time(ex, m.date, &reference)
+        .map_err(|_| bsl_vm::HostError::text("МоментВремени", "PointInTime"))
+}
+
 pub(crate) fn to_value(
     app: &Application,
     v: &QValue,
@@ -122,10 +135,28 @@ pub(crate) fn to_value(
         QValue::Storage(b) if b.is_empty() => crate::values::field::empty_storage(),
         QValue::Storage(b) => crate::values::field::storage_of(app, &b[..])?,
         QValue::SysEnum(t, i) => sys_enum_value(*t, *i)?,
-        QValue::Type(_) | QValue::Binary(_) | QValue::PointInTime(_) | QValue::Boundary(_) => {
+        QValue::Type(_) => {
             return Err(bsl_vm::HostError::not_implemented(
                 "Выборка",
-                "значение этого типа",
+                "значение типа Тип",
+            ));
+        }
+        QValue::Binary(_) => {
+            return Err(bsl_vm::HostError::not_implemented(
+                "Выборка",
+                "значение типа ДвоичныеДанные",
+            ));
+        }
+        QValue::PointInTime(_) => {
+            return Err(bsl_vm::HostError::not_implemented(
+                "Выборка",
+                "значение типа МоментВремени",
+            ));
+        }
+        QValue::Boundary(_) => {
+            return Err(bsl_vm::HostError::not_implemented(
+                "Выборка",
+                "значение типа Граница",
             ));
         }
         QValue::Nested(_) => {

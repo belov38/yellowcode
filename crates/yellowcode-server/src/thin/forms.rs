@@ -77,7 +77,10 @@ pub(super) fn run(
                 } else if req.path.starts_with("/e1cib/misc?") && req.path.contains("cmd=gsFetch") {
                     forms.fetch(&req.body)
                 } else if misc::serves(&req.method, &req.path) {
-                    misc::answer(app, &mut Ready(ex), &req.method, &req.path, &req.body)
+                    let mut r =
+                        misc::answer(app, &mut Ready(ex), &req.method, &req.path, &req.body);
+                    forms.attach_messages(app, &mut Ready(ex), &mut r);
+                    r
                 } else {
                     forms.answer(app, &mut Ready(ex), &req.method, &req.path, &req.body)
                 };

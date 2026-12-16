@@ -82,6 +82,7 @@ fn doc_defaults() -> Vec<(&'static str, Value)> {
         ("PrintParametersName", Value::from("")),
         ("WindowOptionsKey", Value::from("")),
         ("FitToPage", Value::Bool(false)),
+        ("PrintScale", Value::Undefined),
         ("PageOrientation", enum_value("PageOrientation", "Portrait")),
         ("TopMargin", Value::from(10i64)),
         ("BottomMargin", Value::from(10i64)),

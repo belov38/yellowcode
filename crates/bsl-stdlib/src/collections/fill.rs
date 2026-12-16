@@ -393,6 +393,81 @@ fn inventory(
     Ok(names)
 }
 
+fn fill_by_name(
+    ex: &mut Execution,
+    args: &[Arg],
+    cached: &[Value; 4],
+    names: &Vec<Str>,
+    listed: bool,
+) -> CallResult<Value> {
+    let retained = live(ex, args, cached, names, &Vec::new(), &Value::Undefined, 0)?;
+    ex.reserve(
+        retained.saturating_add((names.len() as u64).saturating_mul(size_of::<Write>() as u64)),
+    )?;
+    let mut writes: Vec<Write> = vec_with_capacity(ex, names.len() as u64)?;
+    let mut order: Vec<(String, Option<usize>)> = Vec::new();
+    for name in names {
+        let retained = live(ex, args, cached, names, &writes, &Value::Undefined, 0)?;
+        let scratch = (name.len() as u64).saturating_mul(4).saturating_add(64);
+        ex.reserve(retained.saturating_add(scratch))?;
+        ex.charge(name.len() as u64 + 1)?;
+        let name = name.to_string_lossy();
+        if !listed
+            && let Value::String(list) = &cached[3]
+            && contains(ex, list, &name, retained.saturating_add(scratch))?
+        {
+            continue;
+        }
+        if listed {
+            let refused = refusal(ex, &cached[1], &cached[0], &name);
+            live(ex, args, cached, names, &writes, &Value::Undefined, scratch)?;
+            if let Some(error) = refused? {
+                return Err(error.into());
+            }
+        }
+        let readable = property(ex, &cached[1], &name, false);
+        let retained = live(ex, args, cached, names, &writes, &Value::Undefined, scratch)?;
+        if !readable? {
+            order.push((name, None));
+            continue;
+        }
+        let result = ex.get_member_with_retained(&cached[1], &name, retained);
+        live(
+            ex,
+            args,
+            cached,
+            names,
+            &writes,
+            result.as_ref().unwrap_or(&Value::Undefined),
+            scratch,
+        )?;
+        let value = result?;
+        if listed {
+            ex.set_member(&cached[0], &name, value)?;
+            continue;
+        }
+        order.push((name.clone(), Some(writes.len())));
+        writes.push(Write {
+            name,
+            value,
+            member: bsl_vm::MemberId(0),
+            stamp: [0; 2],
+            extra: Extra::None,
+        });
+    }
+    let mut values: Vec<Option<Value>> = writes.into_iter().map(|w| Some(w.value)).collect();
+    for (name, at) in order {
+        if at.is_none() || !property(ex, &cached[0], &name, true)? {
+            continue;
+        }
+        let Some(value) = at.and_then(|k| values[k].take()) else {
+            continue;
+        };
+        ex.set_member(&cached[0], &name, value)?;
+    }
+    Ok(Value::Undefined)
+}
+
 pub(super) fn fill(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let mut cached = std::array::from_fn(|_| Value::Undefined);
     let mut names = Vec::new();
@@ -451,6 +526,9 @@ pub(super) fn fill(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         check_exclusions(ex, list, &cached[1], &cached[0], retained)?;
     }
     live(ex, args, &cached, &names, &writes, &Value::Undefined, 0)?;
+    if Target::of(&cached[0]).is_none() {
+        return fill_by_name(ex, args, &cached, &names, listed);
+    }
     let retained = live(ex, args, &cached, &names, &writes, &Value::Undefined, 0)?;
     ex.reserve(
         retained.saturating_add((names.len() as u64).saturating_mul(size_of::<Write>() as u64)),
@@ -601,9 +679,7 @@ pub(super) fn fill(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
         }
         super::retire::run(retired);
     } else {
-        for write in writes {
-            ex.set_member(&cached[0], &write.name, write.value)?;
-        }
+        unreachable!("a receiver that is not a collection is filled name by name (`fill_by_name`)");
     }
     pending.map_or(Ok(Value::Undefined), |error| Err(error.into()))
 }

@@ -20,6 +20,7 @@ pub(crate) const DATE: &str = "aae38c48-a877-411c-a6d3-fbaa1f83c4bd";
 pub(crate) const DYNAMIC_LIST: &str = "65abad24-838b-4987-8b35-ed9e2bd4d9c8";
 pub(crate) const VALUE_LIST: &str = "4772b3b4-f4a3-49c0-a1a5-8cb5961511a3";
 pub(crate) const STANDARD_PERIOD: &str = "2fdc88ec-7c9b-43cd-8ba5-873f043bdd88";
+pub(crate) const FORMATTED_STRING: &str = "140b5ff4-37b1-4df5-b5ec-a0bfd2b94f8f";
 pub(crate) const PICTURE: &str = "e6f51714-91cb-4dce-94fe-90ae3e3e1ad1";
 pub(crate) const UUID: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
 const CATALOG_M12: &str = UUID;
@@ -406,6 +407,20 @@ fn form_type(cfg: &Configuration, t: &form_model::TypeDesc) -> Result<FieldType,
                 out.ids.extend(exchange_plan_ref_ids(cfg));
                 if t.types.len() == 1 {
                     out.type_set = Some("cfg:ExchangePlanRef".to_string());
+                }
+                continue;
+            }
+            "cfg:DocumentRef" | "cfg:CatalogRef" => {
+                let prefix = format!("{}.", &q[4..]);
+                out.ids.extend(
+                    cfg.index
+                        .types
+                        .iter()
+                        .filter(|(_, n)| n.starts_with(&prefix))
+                        .map(|(id, _)| id.to_string()),
+                );
+                if t.types.len() == 1 {
+                    out.type_set = Some(q.to_string());
                 }
                 continue;
             }
@@ -1088,7 +1103,12 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
     if let Some(f) = super::pform::by_key(form_id)
         && let Some(id) = brace::Guid::parse(f.uuid)
     {
-        return described(cfg, id, Descr::default());
+        let mut d = described(cfg, id, Descr::default())?;
+        if root_last(f.form_xml) && !d.structures.is_empty() {
+            let root = d.structures.remove(0);
+            d.structures.push(root);
+        }
+        return Ok(d);
     }
     let rest = form_id
         .strip_prefix("urn:form:md:")
@@ -1145,6 +1165,11 @@ pub(crate) fn descr_of(cfg: &Configuration, form_id: &str) -> Result<Descr, Desc
         },
     );
     Ok(d)
+}
+
+fn root_last(form_xml: &str) -> bool {
+    roxmltree::Document::parse(form_xml.trim_start_matches('\u{feff}'))
+        .is_ok_and(|d| d.root_element().attribute("rootLast") == Some("true"))
 }
 
 fn added_columns(

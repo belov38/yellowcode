@@ -18,6 +18,74 @@ fn type_name(t: TypeIdx) -> &'static str {
 pub(crate) struct DetailsData {
     ty: TypeIdx,
     ids: Cell<u32>,
+    items: std::cell::RefCell<std::collections::BTreeMap<u32, Item>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Group,
+    Detail,
+    Resource,
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldValue {
+    pub path: String,
+    pub title: String,
+    pub value: Value,
+    pub text: String,
+    pub kind: FieldKind,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Item {
+    parents: Vec<u32>,
+    group: Vec<String>,
+    values: Vec<FieldValue>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CellDetails {
+    pub own: Vec<FieldValue>,
+    pub above: Vec<FieldValue>,
+    pub restriction: Vec<String>,
+    pub grouped: bool,
+}
+
+pub fn cell_details(v: &Value, id: u32) -> Option<CellDetails> {
+    let d = of(v)?;
+    let items = d.items.borrow();
+    let item = items.get(&id)?;
+    if item.values.is_empty() {
+        return None;
+    }
+    let mut above = Vec::new();
+    let mut restriction = Vec::new();
+    let mut grouped = false;
+    let mut queue: std::collections::VecDeque<u32> = item.parents.iter().copied().collect();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(p) = queue.pop_front() {
+        if !seen.insert(p) {
+            continue;
+        }
+        let Some(it) = items.get(&p) else { continue };
+        if !it.group.is_empty() {
+            grouped = true;
+            for f in &it.group {
+                if !restriction.contains(f) {
+                    restriction.push(f.clone());
+                }
+            }
+        }
+        above.extend(it.values.iter().cloned());
+        queue.extend(it.parents.iter().copied());
+    }
+    Some(CellDetails {
+        own: item.values.clone(),
+        above,
+        restriction,
+        grouped,
+    })
 }
 
 pub(crate) fn construct(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
@@ -25,6 +93,7 @@ pub(crate) fn construct(_: &mut Execution, _: &mut [Arg]) -> CallResult<Value> {
     Ok(Value::Object(Rc::new(DetailsData {
         ty,
         ids: Cell::new(0),
+        items: Default::default(),
     })))
 }
 
@@ -55,8 +124,81 @@ impl DetailsData {
         n
     }
 
+    pub(crate) fn group(&self, id: Option<u32>, fields: &[&str], parents: &[Option<u32>]) {
+        if let Some(id) = id {
+            self.items.borrow_mut().insert(
+                id,
+                Item {
+                    parents: parents.iter().flatten().copied().collect(),
+                    group: fields.iter().map(|f| f.to_string()).collect(),
+                    values: Vec::new(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn values(&self, id: Option<u32>, values: Vec<FieldValue>, parents: &[Option<u32>]) {
+        if let Some(id) = id {
+            self.items.borrow_mut().insert(
+                id,
+                Item {
+                    parents: parents.iter().flatten().copied().collect(),
+                    group: Vec::new(),
+                    values,
+                },
+            );
+        }
+    }
+
     fn refuse(&self, what: &str) -> bsl_vm::CallError {
         HostError::not_implemented(type_name(self.ty), what).into()
+    }
+}
+
+struct SharedDetails {
+    ty: TypeIdx,
+    ids: u32,
+    items: Vec<SharedItem>,
+}
+
+type SharedItem = (u32, Vec<u32>, Vec<String>, Vec<SharedField>);
+
+struct SharedField {
+    path: String,
+    title: String,
+    value: bsl_vm::SharedValue,
+    text: String,
+    kind: FieldKind,
+}
+
+impl bsl_vm::SharedObject for SharedDetails {
+    fn to_value(&self, ex: &mut Execution) -> Result<Value, bsl_vm::Exception> {
+        let mut items = std::collections::BTreeMap::new();
+        for (id, parents, group, values) in &self.items {
+            let mut vs = Vec::with_capacity(values.len());
+            for f in values {
+                vs.push(FieldValue {
+                    path: f.path.clone(),
+                    title: f.title.clone(),
+                    value: f.value.to_value(ex)?,
+                    text: f.text.clone(),
+                    kind: f.kind,
+                });
+            }
+            items.insert(
+                *id,
+                Item {
+                    parents: parents.clone(),
+                    group: group.clone(),
+                    values: vs,
+                },
+            );
+        }
+        Ok(Value::Object(Rc::new(DetailsData {
+            ty: self.ty,
+            ids: Cell::new(self.ids),
+            items: std::cell::RefCell::new(items),
+        })))
     }
 }
 
@@ -66,6 +208,29 @@ impl HostObject for DetailsData {
     }
     fn as_any(&self) -> &dyn Any {
         self
+    }
+    fn to_shared(&self) -> Option<bsl_vm::SharedValue> {
+        let mut items = Vec::new();
+        for (id, it) in self.items.borrow().iter() {
+            let mut values = Vec::with_capacity(it.values.len());
+            for f in &it.values {
+                values.push(SharedField {
+                    path: f.path.clone(),
+                    title: f.title.clone(),
+                    value: bsl_vm::SharedValue::from_value(&f.value)?,
+                    text: f.text.clone(),
+                    kind: f.kind,
+                });
+            }
+            items.push((*id, it.parents.clone(), it.group.clone(), values));
+        }
+        Some(bsl_vm::SharedValue::Object(std::sync::Arc::new(
+            SharedDetails {
+                ty: self.ty,
+                ids: self.ids.get(),
+                items,
+            },
+        )))
     }
     fn get(&self, _: &mut Execution, _: MemberId) -> CallResult<Value> {
         Err(self.refuse("свойство"))

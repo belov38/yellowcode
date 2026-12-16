@@ -1,6 +1,8 @@
 use std::sync::Arc;
 use yellowcode_core::remote::ClientMachine;
-use yellowcode_core::remote::live::{FieldChange, FormOwner, ListChosen, RowAction};
+use yellowcode_core::remote::live::{
+    CodeWindowMode, FieldChange, FormOwner, ListChosen, RowAction,
+};
 
 use appobj::Application;
 use serde_json::{Map, Value as J, json};
@@ -42,6 +44,7 @@ struct Window {
     name: String,
     under: Vec<usize>,
     opener: Option<usize>,
+    locks_home: bool,
 }
 
 impl Window {
@@ -60,6 +63,7 @@ impl Window {
             name: String::new(),
             under: Vec::new(),
             opener: None,
+            locks_home: false,
         }
     }
 }
@@ -85,6 +89,7 @@ struct Side<'a> {
     home: Window,
     pub(crate) home_errors: Vec<String>,
     pending_error: Option<Window>,
+    main_messages: Vec<String>,
     focus: Option<(usize, String)>,
     empty_row: Option<(usize, String)>,
     platform: Option<(usize, Platform)>,
@@ -104,6 +109,7 @@ struct Side<'a> {
     form_settings_open: bool,
     cmi_form_ids: std::collections::HashMap<usize, String>,
     record_forms: std::collections::HashMap<usize, onec_client::dlist::RecordKey>,
+    today: (i64, u32, u32),
 }
 
 pub fn replay(r: &Replica, s: &Scenario) -> Vec<J> {
@@ -259,13 +265,12 @@ fn list_standard_command(command: &str) -> Option<&'static str> {
     })
 }
 
-fn window_locks(
-    opened: &[(Option<usize>, bool, bool, Option<usize>)],
-    owner: impl Fn(usize) -> FormOwner,
-) -> (Vec<usize>, bool) {
+type LockEntry = (Option<usize>, bool, bool, Option<usize>, bool);
+
+fn window_locks(opened: &[LockEntry], owner: impl Fn(usize) -> FormOwner) -> (Vec<usize>, bool) {
     let mut locked = Vec::new();
     let mut home = false;
-    for (i, &(live, modal, lock_owner, opener)) in opened.iter().enumerate() {
+    for (i, &(live, modal, lock_owner, opener, locks_home)) in opened.iter().enumerate() {
         let Some(k) = live else {
             continue;
         };
@@ -275,15 +280,29 @@ fn window_locks(
         } else if lock_owner {
             match owner(k) {
                 FormOwner::Form(o) => {
-                    locked.extend(opened.iter().position(|x| x.0 == Some(o)));
+                    if let Some(pos) = opened.iter().position(|x| x.0 == Some(o)) {
+                        locked.push(pos);
+                    } else if let Some(op) = opener {
+                        locked.extend(opened.iter().position(|x| x.0 == Some(op)));
+                    } else if locks_home {
+                        home = true;
+                    }
                 }
                 FormOwner::Item { form, .. } => {
-                    locked.extend(opened.iter().position(|x| x.0 == Some(form)));
+                    if let Some(pos) = opened.iter().position(|x| x.0 == Some(form)) {
+                        locked.push(pos);
+                    } else if let Some(op) = opener {
+                        locked.extend(opened.iter().position(|x| x.0 == Some(op)));
+                    } else if locks_home {
+                        home = true;
+                    }
                 }
                 FormOwner::Scenario => home = true,
                 _ => {
                     if let Some(o) = opener {
                         locked.extend(opened.iter().position(|x| x.0 == Some(o)));
+                    } else if locks_home {
+                        home = true;
                     }
                 }
             }
@@ -385,6 +404,7 @@ fn dialog_window(name: &str, text: Option<&str>, title: &str, buttons: &[String]
         name: name.into(),
         under: Vec::new(),
         opener: None,
+        locks_home: false,
     }
 }
 
@@ -594,6 +614,8 @@ impl<'a> Side<'a> {
         machine: &ClientMachine,
     ) -> Side<'a> {
         let cfg = &r.app.model().config;
+        let now = clock::session_now(&r.app, r.env.clone()).parts();
+        let today = (i64::from(now.year), now.month, now.day);
         let mut side = Side {
             r,
             forms: None,
@@ -602,6 +624,7 @@ impl<'a> Side<'a> {
             home: Window::plain(HOME_CAPTION, false, true),
             home_errors: Vec::new(),
             pending_error: None,
+            main_messages: Vec::new(),
             focus: None,
             empty_row: None,
             platform: None,
@@ -621,7 +644,9 @@ impl<'a> Side<'a> {
             form_settings_open: false,
             cmi_form_ids: std::collections::HashMap::new(),
             record_forms: std::collections::HashMap::new(),
+            today,
         };
+        let base = onec_client::Wire::base_location(&wire).map(str::to_string);
         let mut session = onec_client::Session::new(wire);
         let logged = session.login_plain(&onec_client::session::login_query(
             1,
@@ -633,6 +658,9 @@ impl<'a> Side<'a> {
                 yellowcode_core::remote::live::LiveForms::new(session, r.client_coverage.clone());
             forms.set_clock(r.env.clone());
             forms.set_client_machine(machine.clone());
+            if let Some(b) = &base {
+                forms.set_connection(b);
+            }
             let app = r.app.clone();
             forms.set_input_filter(std::sync::Arc::new(move |v| {
                 observe::hidden_for_input(&app, v)
@@ -708,7 +736,7 @@ impl<'a> Side<'a> {
             Some(s) if !refs.is_empty() => s.presentations(&refs).ok(),
             _ => None,
         };
-        let mut form = observe::form(&self.r.app, &view, pres.as_ref(), self.row_ids);
+        let mut form = observe::form(&self.r.app, &view, pres.as_ref(), self.row_ids, self.today);
         if let Some((pk, item, text)) = &self.pick_kept
             && *pk == k
             && let Some(it) = form
@@ -846,6 +874,7 @@ impl<'a> Side<'a> {
                         w.modal,
                         w.lock_owner,
                         w.opener,
+                        w.locks_home,
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -881,6 +910,16 @@ impl<'a> Side<'a> {
         };
         let main = Window::plain(&caption, true, false);
         windows.push(self.window_json(&main, &mut messages));
+        if !under_error
+            && !self.main_messages.is_empty()
+            && self
+                .forms
+                .as_mut()
+                .and_then(|f| f.session_mut())
+                .is_some_and(|s| s.has_home_page())
+        {
+            messages.splice(0..0, self.main_messages.iter().cloned());
+        }
         if !self.home.forms.is_empty() {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
             if question
@@ -928,12 +967,16 @@ impl<'a> Side<'a> {
             || self.form_settings_open
     }
 
+    fn interface_blocked(&self) -> bool {
+        self.blocked() || self.opened.iter().any(|w| w.modal || w.blocks_all)
+    }
+
     fn window_locked(&self, at: usize) -> bool {
         let (locked, _) = window_locks(
             &self
                 .opened
                 .iter()
-                .map(|w| (w.live, w.modal, w.lock_owner, w.opener))
+                .map(|w| (w.live, w.modal, w.lock_owner, w.opener, w.locks_home))
                 .collect::<Vec<_>>(),
             |k| self.forms.as_ref().map_or(FormOwner::Other, |f| f.owner(k)),
         );
@@ -1255,8 +1298,10 @@ impl<'a> Side<'a> {
                         .is_some_and(|n| n.split('.').count() == 3)
                 }) =>
             {
-                if self.blocked() {
-                    return Err("the form is blocked by a modal window".into());
+                if self.interface_blocked() {
+                    return Err(
+                        "Недоступный пользователю элемент управления не может выполнять интерактивные действия.".into(),
+                    );
                 }
                 let link = a.link.clone().unwrap_or_default();
                 let forms = self
@@ -1283,6 +1328,11 @@ impl<'a> Side<'a> {
                 }
             }
             "open" => {
+                if self.interface_blocked() {
+                    return Err(
+                        "Недоступный пользователю элемент управления не может выполнять интерактивные действия.".into(),
+                    );
+                }
                 let target = match (a.link.as_deref(), a.form.as_deref()) {
                     (Some(link), _) => {
                         link_target(&self.r.app.model().config, link)?.into_form_target()
@@ -1291,7 +1341,14 @@ impl<'a> Side<'a> {
                     (None, None) => return Err("open without link or form".into()),
                 };
                 let params = open_params(a)?;
-                let w = self.open_target(target, &params)?;
+                let w = if a.link.is_some() {
+                    match self.open_target_or_refused(target, &params)? {
+                        Some(w) => w,
+                        None => return Ok(()),
+                    }
+                } else {
+                    self.open_target(target, &params)?
+                };
                 self.opened.insert(0, w);
                 if let Some(e) = self.pending_error.take() {
                     self.opened.insert(0, e);
@@ -2080,7 +2137,7 @@ impl<'a> Side<'a> {
         let (item, it) = if let Some(it) = view.item_states.iter().find(|i| i.name == item) {
             (item, it)
         } else {
-            let obs = observe::form(&self.r.app, &view, None, false);
+            let obs = observe::form(&self.r.app, &view, None, false, self.today);
             let mut by_title: Vec<String> = obs
                 .get("items")
                 .and_then(J::as_array)
@@ -2810,12 +2867,13 @@ impl<'a> Side<'a> {
             self.section_menu_open = true;
             return Ok(());
         }
-        let in_menu = self
-            .func_menu
-            .iter()
-            .rev()
-            .find(|c| c.text == title)
-            .map(|c| (c.id.clone(), c.url.clone()));
+        let same = |c: &&onec_client::navcmd::FuncCommand| c.text == title;
+        let in_menu = if menu_only {
+            self.func_menu.iter().rev().find(same)
+        } else {
+            self.func_menu.iter().find(same)
+        }
+        .map(|c| (c.id.clone(), c.url.clone()));
         let (cmd_id, cmd_url) = in_menu
             .or_else(|| find_cmd_in(sections, title, self.active_section.as_deref(), false))
             .or_else(|| find_cmd_in(sections, title, None, true))
@@ -3117,8 +3175,7 @@ impl<'a> Side<'a> {
                 ));
             }
             return Err(format!(
-                "the replica does not write the kind of choice list of the radio button field {item} (values other \
-than an enumeration without presentations or strings with presentations)"
+                "the radio button field {item} has an empty choice list"
             ));
         }
         let shown = |v: &onec_client::ListItem| -> String {
@@ -3487,6 +3544,15 @@ than an enumeration without presentations or strings with presentations)"
         target: onec_client::FormTarget,
         params: &[(String, onec_client::Value)],
     ) -> Result<Window, String> {
+        self.open_target_or_refused(target, params)?
+            .ok_or_else(|| "the form is not shown (Отказ)".into())
+    }
+
+    fn open_target_or_refused(
+        &mut self,
+        target: onec_client::FormTarget,
+        params: &[(String, onec_client::Value)],
+    ) -> Result<Option<Window>, String> {
         let forms = self
             .forms
             .as_mut()
@@ -3495,7 +3561,7 @@ than an enumeration without presentations or strings with presentations)"
             Ok(o) => {
                 if !o.shown {
                     forms.close(o.index);
-                    return Err("the form is not shown (Отказ)".into());
+                    return Ok(None);
                 }
                 let error = match o.failed {
                     None => None,
@@ -3518,16 +3584,21 @@ than an enumeration without presentations or strings with presentations)"
                     }
                 };
                 self.pending_error = error;
-                Ok(self.live_window(o.index))
+                Ok(Some(self.live_window(o.index)))
             }
             Err(onec_client::SessionError::Step {
                 status: 400,
                 message,
                 ..
-            }) if message.starts_with("-16:") => {
-                let mut w = self.error_window(&message, None);
+            }) if is_platform_open_error(&message) => {
+                if let Some(f) = self.forms.as_mut() {
+                    self.main_messages
+                        .extend(f.take_stray_messages().into_iter().map(|m| m.text));
+                }
+                let info = self.forms.as_ref().and_then(|f| f.last_exception());
+                let mut w = self.error_window_with(&message, None, info.as_ref());
                 w.error = Some(J::Null);
-                Ok(w)
+                Ok(Some(w))
             }
             Err(e) => {
                 let text = e.to_string();
@@ -3538,8 +3609,9 @@ than an enumeration without presentations or strings with presentations)"
                     onec_client::SessionError::Step { causes, .. } => causes.first().cloned(),
                     _ => None,
                 };
-                let w = self.error_window(&text, cause.as_deref());
-                self.error_displayed(w)
+                let info = self.forms.as_ref().and_then(|f| f.last_exception());
+                let w = self.error_window_with(&text, cause.as_deref(), info.as_ref());
+                self.error_displayed(w).map(Some)
             }
         }
     }
@@ -3555,28 +3627,38 @@ than an enumeration without presentations or strings with presentations)"
             .ok_or("the session of the client did not start")?
             .take_adopted();
         for o in adopted {
-            let w = self.live_window(o.index);
+            let mut w = self.live_window(o.index);
             let owner = self.forms.as_ref().map(|f| f.owner(o.index));
-            let owned = matches!(owner, Some(FormOwner::Form(_)));
-            let lock_owner = w.lock_owner;
-            let name = w.name.clone();
-            let mut w = w;
-            let generated = !name.contains(".Форма.");
-            let opener = opener.or_else(|| {
-                generated
-                    .then(|| self.forms.as_ref().and_then(|f| f.opened_by(o.index)))
-                    .flatten()
-            });
-            if lock_owner && !owned {
-                w.opener = opener;
+            let is_live_win = |k: usize| {
+                self.opened
+                    .iter()
+                    .any(|x| x.under.first().copied().or(x.live) == Some(k))
+            };
+            let live_owner = match owner {
+                Some(FormOwner::Form(k)) | Some(FormOwner::Item { form: k, .. }) => is_live_win(k),
+                _ => false,
+            };
+            if w.lock_owner && !live_owner {
+                let fallback = opener
+                    .filter(|&k| is_live_win(k))
+                    .or_else(|| {
+                        self.forms
+                            .as_ref()
+                            .and_then(|f| f.opened_by(o.index))
+                            .filter(|&k| is_live_win(k))
+                    })
+                    .or_else(|| {
+                        self.opened
+                            .first()
+                            .and_then(|x| x.under.first().copied().or(x.live))
+                    });
+                if let Some(target) = fallback {
+                    w.opener = Some(target);
+                } else if !self.home.forms.is_empty() {
+                    w.locks_home = true;
+                }
             }
             self.opened.insert(0, w);
-            if lock_owner && !owned && opener.is_none() {
-                return Err(format!(
-                    "not implemented in the replica: the form {name} the code opened with the window mode \
-                     БлокироватьОкноВладельца without an owner form (not observed)"
-                ));
-            }
         }
         Ok(())
     }
@@ -3588,16 +3670,30 @@ than an enumeration without presentations or strings with presentations)"
             .and_then(|f| f.view(index))
             .unwrap_or_default();
         let name = observe::russian_name(&view);
-        let mode = self
+        let code_mode = self
             .forms
             .as_ref()
-            .and_then(|f| f.lock_mode(index))
-            .or_else(|| observe::opening_mode(&self.r.app.model().config, &name))
-            .or_else(|| {
-                (name == observe::LIST_SETTINGS_NAME).then(|| "LockWholeInterface".to_string())
-            });
-        let modal = mode.as_deref() == Some("LockWholeInterface")
-            || self.forms.as_ref().is_some_and(|f| f.opened_modal(index));
+            .map_or(CodeWindowMode::Default, |f| f.opened_mode(index));
+        let (modal, lock_owner) = match code_mode {
+            CodeWindowMode::Independent => (false, false),
+            CodeWindowMode::LockOwner => (false, true),
+            CodeWindowMode::LockWholeInterface => (true, false),
+            CodeWindowMode::Default => {
+                let mode = self
+                    .forms
+                    .as_ref()
+                    .and_then(|f| f.lock_mode(index))
+                    .or_else(|| observe::opening_mode(&self.r.app.model().config, &name))
+                    .or_else(|| {
+                        (name == observe::LIST_SETTINGS_NAME)
+                            .then(|| "LockWholeInterface".to_string())
+                    });
+                (
+                    mode.as_deref() == Some("LockWholeInterface"),
+                    mode.as_deref() == Some("LockOwner"),
+                )
+            }
+        };
         Window {
             caption: String::new(),
             main: false,
@@ -3606,12 +3702,13 @@ than an enumeration without presentations or strings with presentations)"
             live: Some(index),
             error: None,
             modal,
-            lock_owner: mode.as_deref() == Some("LockOwner"),
+            lock_owner,
             question: false,
             blocks_all: false,
             name,
             under: Vec::new(),
             opener: None,
+            locks_home: false,
         }
     }
 
@@ -3655,7 +3752,19 @@ than an enumeration without presentations or strings with presentations)"
     }
 
     fn error_window(&self, text: &str, cause: Option<&str>) -> Window {
+        let info = self.forms.as_ref().and_then(|f| f.last_exception());
+        self.error_window_with(text, cause, info.as_ref())
+    }
+
+    fn error_window_with(
+        &self,
+        text: &str,
+        cause: Option<&str>,
+        info: Option<&onec_client::ExceptionInfo>,
+    ) -> Window {
         let error = observe::error_of(&self.r.app, text, cause);
+        let compat = compat_num(&self.r.app.model().config);
+        let (title, can_create_report) = error_window_display(compat, text, info);
         let mut f = Map::new();
         f.insert("name".into(), json!("ErrorWindow"));
         f.insert("title".into(), json!(ERROR_CAPTION));
@@ -3664,7 +3773,10 @@ than an enumeration without presentations or strings with presentations)"
         f.insert("enabled".into(), json!(true));
         f.insert("modified".into(), json!(false));
         f.insert("readonly".into(), json!(false));
-        f.insert("items".into(), observe::error_window_items());
+        f.insert(
+            "items".into(),
+            observe::error_window_items_with(&title, can_create_report),
+        );
         Window {
             caption: ERROR_CAPTION.into(),
             main: false,
@@ -3679,8 +3791,79 @@ than an enumeration without presentations or strings with presentations)"
             name: "ErrorWindow".into(),
             under: Vec::new(),
             opener: None,
+            locks_home: false,
         }
     }
+}
+
+fn compat_num(cfg: &md_model::Configuration) -> u32 {
+    let m = cfg
+        .props
+        .iter()
+        .find_map(|p| {
+            if p.name == "CompatibilityMode"
+                && let md_model::Value::Text(s) = &p.value
+            {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("Version8_5_1");
+    let digits: Vec<u32> = m
+        .trim_start_matches("Version")
+        .split('_')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    match digits.as_slice() {
+        [a, b, c] => a * 10000 + b * 100 + c,
+        _ => 80501,
+    }
+}
+
+fn normalize_error_title(s: &str) -> String {
+    s.replace("\r\n", " ").replace('\n', " ")
+}
+
+fn fallback_brief_error(text: &str) -> String {
+    if let Some((_, rest)) = text.strip_prefix('{').and_then(|r| r.split_once("}: ")) {
+        return rest.trim().to_string();
+    }
+    if let Some((code, rest)) = text.split_once(": ")
+        && code
+            .trim_start_matches('-')
+            .chars()
+            .all(|c| c.is_ascii_digit())
+    {
+        return rest.trim().to_string();
+    }
+    text.trim().to_string()
+}
+
+fn error_window_display(
+    compat: u32,
+    text: &str,
+    info: Option<&onec_client::ExceptionInfo>,
+) -> (String, bool) {
+    let can_create_report = info.is_none_or(|i| i.can_create_report);
+    let raw_title = if compat < 80317 {
+        match info.map(|i| i.brief.as_str()).filter(|b| !b.is_empty()) {
+            Some(brief) => brief.to_string(),
+            None => fallback_brief_error(text),
+        }
+    } else {
+        match info.and_then(|i| i.friendly.as_deref()) {
+            Some(friendly) => friendly.to_string(),
+            None => return (observe::DEFAULT_ERROR_TEXT.to_string(), can_create_report),
+        }
+    };
+    (normalize_error_title(&raw_title), can_create_report)
+}
+
+fn is_platform_open_error(message: &str) -> bool {
+    message.starts_with("-16:")
+        || (place_of(message).is_none()
+            && (message.starts_with("-36:") || message.starts_with("-58:")))
 }
 
 fn place_of(text: &str) -> Option<(String, u32)> {

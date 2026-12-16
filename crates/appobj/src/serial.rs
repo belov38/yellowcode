@@ -230,6 +230,19 @@ impl AppSerializer for AppSerializerImpl {
         t: TypeId,
         root: &XdtoName,
     ) -> Result<Option<Vec<bsl_vm::host::AppXdtoTypeDef>>, Exception> {
+        if let Some((obj, Category::Ref)) = self.app.types().and_then(|ty| ty.describe(t))
+            && root.namespace == NS_CONFIG
+        {
+            let base = if self.app.model().obj(obj).kind == ObjKind::Enum {
+                "AnyMDEnum"
+            } else {
+                "AnyDBRef"
+            };
+            return Ok(Some(vec![bsl_vm::host::AppXdtoTypeDef::Value {
+                name: root.clone(),
+                base: xdto_name(NS_ENTERPRISE, base),
+            }]));
+        }
         Ok(record_set_types_of(&self.app, t, root))
     }
 

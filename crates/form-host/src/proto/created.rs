@@ -2,6 +2,7 @@ use bsl_vm::{Arg, Execution, Value};
 use form_model::Item;
 
 use super::descr::{Descr, FieldKind};
+use super::elements::DECORATION_CLICK_EVENT;
 use super::query::QueryError;
 use super::xml::{end, escape, leaf, open};
 use std::rc::Rc;
@@ -74,10 +75,23 @@ fn xml_name(ex: &Execution, t: bsl_vm::TypeId) -> Result<String, QueryError> {
 }
 
 fn tdp(out: &mut String, ex: &mut Execution, types: &Value) -> Result<(), QueryError> {
+    if bsl_stdlib::type_description_of(types).is_none() {
+        return Ok(());
+    }
+    out.push_str("<lf:tdp>");
+    tdp_content(out, ex, types)?;
+    out.push_str("</lf:tdp>");
+    Ok(())
+}
+
+pub(crate) fn tdp_content(
+    out: &mut String,
+    ex: &mut Execution,
+    types: &Value,
+) -> Result<(), QueryError> {
     let Some(td) = bsl_stdlib::type_description_of(types) else {
         return Ok(());
     };
-    out.push_str("<lf:tdp>");
     let mut number = false;
     let mut string = false;
     let mut date = false;
@@ -122,8 +136,64 @@ fn tdp(out: &mut String, ex: &mut Execution, types: &Value) -> Result<(), QueryE
             "<v8:DateQualifiers><v8:DateFractions>{parts}</v8:DateFractions></v8:DateQualifiers>"
         ));
     }
-    out.push_str("</lf:tdp>");
     Ok(())
+}
+
+pub(crate) fn md_type(
+    ex: &mut Execution,
+    types: &Value,
+) -> Result<Option<md_model::TypeDescription>, QueryError> {
+    let Some(td) = bsl_stdlib::type_description_of(types) else {
+        return Ok(None);
+    };
+    let mut out = md_model::TypeDescription::default();
+    for &t in td.types() {
+        let name = match xml_name(ex, t) {
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
+        let known = matches!(
+            name.as_str(),
+            "xs:string" | "xs:decimal" | "xs:boolean" | "xs:dateTime"
+        ) || name
+            .strip_prefix("cfg:")
+            .and_then(|n| n.split_once('.'))
+            .is_some_and(|(k, _)| k.ends_with("Ref"));
+        let Some(xml) = md_model::XmlTypeName::from_qname(&name).filter(|_| known) else {
+            return Ok(None);
+        };
+        out.types.push(md_model::TypeRef {
+            name: xml,
+            set: false,
+            type_id: None,
+        });
+        match name.as_str() {
+            "xs:decimal" => {
+                let n = td.number();
+                out.number = Some(md_model::NumberQualifiers {
+                    digits: n.digits,
+                    fraction: n.fraction,
+                    nonnegative: matches!(n.sign, bsl_stdlib::AllowedSign::Nonnegative),
+                });
+            }
+            "xs:string" => {
+                let q = td.string();
+                out.string = Some(md_model::StringQualifiers {
+                    length: q.length,
+                    fixed: matches!(q.allowed, bsl_stdlib::AllowedLength::Fixed),
+                });
+            }
+            "xs:dateTime" => {
+                out.date = Some(match td.date().parts {
+                    bsl_stdlib::DateParts::Date => md_model::DateFractions::Date,
+                    bsl_stdlib::DateParts::Time => md_model::DateFractions::Time,
+                    bsl_stdlib::DateParts::DateTime => md_model::DateFractions::DateTime,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(out))
 }
 
 pub(crate) fn opening_created(
@@ -290,7 +360,7 @@ pub(crate) fn created_since(
             continue;
         }
         if it.is_type("ДекорацияФормы") {
-            created_decoration(&mut out, it, &id, &pid, &aid)?;
+            created_decoration(ex, &mut out, it, &id, &pid, &aid)?;
             continue;
         }
         open(
@@ -466,37 +536,115 @@ fn part(out: &mut String, tag: &str, id: &str, attrs: &[(&str, &str)], inner: &s
     end(out, "lf:elemcs");
 }
 
-fn library_pic(ex: &mut Execution, v: &Value, item: &str) -> Result<String, QueryError> {
-    let refuse =
-        || QueryError::Unobserved(format!("the picture of the item {item} the code added"));
+fn common_picture_name(ex: &mut Execution, g: &str) -> Option<String> {
+    let md = ex.global_property("Метаданные").ok()?;
+    let pictures = ex.get_member(&md, "ОбщиеКартинки").ok()?;
+    let library = ex.global_property("БиблиотекаКартинок").ok()?;
+    let n = match ex
+        .call_method(&pictures, "Количество", &mut [], true)
+        .ok()?
+    {
+        Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
+        _ => return None,
+    };
+    for i in 0..n {
+        let p = ex
+            .call_method(
+                &pictures,
+                "Получить",
+                &mut [Arg::Val(Value::from(i as i64))],
+                true,
+            )
+            .ok()?;
+        let Ok(Value::String(name)) = ex.get_member(&p, "Имя") else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let Ok(pic) = ex.get_member(&library, &name) else {
+            continue;
+        };
+        if let Ok(Value::String(t)) = ex.call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(pic)])
+            && t.to_string_lossy().contains(g)
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+pub(crate) fn library_pic_ref(ex: &mut Execution, v: &Value) -> Option<String> {
     let text = match ex
         .call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())])
-        .map_err(|e| QueryError::Unobserved(crate::proto::exc_text(&e)))?
+        .ok()?
     {
         Value::String(s) => s.to_string_lossy(),
-        _ => return Err(refuse()),
+        _ => return None,
     };
     let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let inner = flat
         .split_once("{4,1,{")
         .and_then(|(_, r)| r.split_once('}'))
-        .map(|(x, _)| x)
-        .ok_or_else(refuse)?;
+        .map(|(x, _)| x)?;
     let name = match inner.split_once(',') {
-        Some(("0", g)) => {
-            brace::Guid::parse(g).and_then(|u| appobj::std_picture_name(u.as_bytes()))
-        }
+        Some(("0", g)) => brace::Guid::parse(g)
+            .and_then(|u| appobj::std_picture_name(u.as_bytes()))
+            .or_else(|| common_picture_name(ex, g)),
         None => inner
             .parse::<i32>()
             .ok()
             .and_then(appobj::std_picture_name_by_id),
         _ => None,
-    }
-    .ok_or_else(refuse)?;
-    let mut out = String::from("<lf:pic t=\"false\" ref=\"v8ui:");
+    }?;
+    let mut out = String::from("t=\"false\" ref=\"v8ui:");
     escape(&name, &mut out);
-    out.push_str("\"/>");
-    Ok(out)
+    out.push('"');
+    Some(out)
+}
+
+fn library_pic(ex: &mut Execution, v: &Value, item: &str) -> Result<String, QueryError> {
+    library_pic_ref(ex, v)
+        .map(|r| format!("<lf:pic {r}/>"))
+        .ok_or_else(|| {
+            QueryError::Unobserved(format!("the picture of the item {item} the code added"))
+        })
+}
+
+fn style_color_part(ex: &mut Execution, tag: &str, v: &Value) -> Option<String> {
+    let name = style_color_name(ex, v)?;
+    let mut c = format!("<{tag} xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui/style\">d5p1:");
+    escape(&name, &mut c);
+    c.push_str(&format!("</{tag}>"));
+    Some(c)
+}
+
+pub(crate) fn font_part(tag: &str, v: &Value) -> Option<String> {
+    let (local, attrs, _) = bsl_stdlib::api::ui_wire_parts(v)?;
+    if local != "Font" {
+        return None;
+    }
+    let style_ns = "http://v8.1c.ru/8.1/data/ui/style";
+    let mut out = format!("<{tag}");
+    let mut body = String::new();
+    let mut styled = false;
+    for (k, a) in attrs {
+        let text = match a {
+            bsl_stdlib::api::WirePart::Plain(t) => t,
+            bsl_stdlib::api::WirePart::Name(ns, n) if ns == style_ns => {
+                styled = true;
+                format!("style:{n}")
+            }
+            bsl_stdlib::api::WirePart::Name(..) => return None,
+        };
+        body.push_str(&format!(" {k}=\""));
+        escape(&text, &mut body);
+        body.push('"');
+    }
+    if styled {
+        out.push_str(&format!(" xmlns:style=\"{style_ns}\""));
+    }
+    out.push_str(&body);
+    out.push_str("/>");
+    Some(out)
 }
 
 type GroupChange = (&'static str, Vec<(&'static str, String)>, String);
@@ -519,7 +667,8 @@ fn created_group(
         .ok_or_else(|| refuse("the kind"))?;
     let mut changes: Vec<GroupChange> = Vec::new();
     let (mut title, mut pic, mut importance) = (None, None, None);
-    let (mut show_title, mut grouping) = (None, None);
+    let (mut show_title, mut grouping, mut hor_stretch) = (None, None, None);
+    let (mut title_color, mut title_font): (Option<String>, Option<String>) = (None, None);
     let (mut sub_repres, mut usual_repres, mut h_spacing, mut v_spacing): (
         Option<&str>,
         Option<&str>,
@@ -616,15 +765,47 @@ fn created_group(
                 ));
                 grouping = Some(n);
             }
+            "ЦветТекстаЗаголовка" if kind == "UsualGroup" => {
+                let c = style_color_part(ex, "lf:titleTxtClr", &v).ok_or_else(|| {
+                    refuse("a color of its title not of the style of the configuration")
+                })?;
+                changes.push(("titleColor", Vec::new(), c.clone()));
+                title_color = Some(c);
+            }
+            "ШрифтЗаголовка" if kind == "UsualGroup" => {
+                let f =
+                    font_part("lf:titleFnt", &v).ok_or_else(|| refuse("the font of its title"))?;
+                changes.push(("titleFont", Vec::new(), f.clone()));
+                title_font = Some(f);
+            }
+            "РастягиватьПоГоризонтали" if kind == "UsualGroup" => {
+                let a = match v {
+                    Value::Bool(true) => "true",
+                    Value::Bool(false) => "false",
+                    _ => return Err(refuse("a stretch not a boolean")),
+                };
+                changes.push((
+                    "stretch",
+                    vec![("horStretch", a.to_string())],
+                    String::new(),
+                ));
+                hor_stretch = Some(a);
+            }
             other => return Err(refuse(&format!("the property {other}"))),
         }
     }
     creation(out, it, GROUP_CLASS, id, pid, aid);
     let mut attrs = vec![("org", "AddedFromContext"), ("kind", kind)];
+    if let Some(a) = hor_stretch {
+        attrs.push(("horStretch", a));
+    }
     if let Some(n) = importance {
         attrs.push(("displayImportance", n));
     }
     let mut inner = String::new();
+    for p in [&title_color, &title_font].into_iter().flatten() {
+        inner.push_str(p);
+    }
     if let Some(t) = &title {
         inner.push_str(t);
     }
@@ -709,10 +890,12 @@ fn created_button(
                 leaf(&mut inner, "lf:command", &[], &command_id);
                 changes.push((Vec::new(), inner));
             }
-            "ПоложениеВКоманднойПанели" => changes.push((
-                vec![("locationInCommandBar", location.to_string())],
-                String::new(),
-            )),
+            "ПоложениеВКоманднойПанели" | "ТолькоВоВсехДействиях" => {
+                changes.push((
+                    vec![("locationInCommandBar", location.to_string())],
+                    String::new(),
+                ))
+            }
             other => return Err(refuse(&format!("the property {other}"))),
         }
     }
@@ -809,6 +992,7 @@ pub(crate) fn created_bar_layout(
     auto_bar: Option<&str>,
     layout: &str,
     from: usize,
+    body: bool,
 ) -> Result<(String, String), QueryError> {
     let Some(all) = items_of(form) else {
         return Ok(Default::default());
@@ -843,14 +1027,14 @@ pub(crate) fn created_bar_layout(
         let (mut pre, mut post) = (String::new(), String::new());
         let group = it.is_type("ГруппаФормы");
         let button = it.is_type("КнопкаФормы");
-        if it.is_type("ДекорацияФормы") {
+        if it.is_type("ДекорацияФормы") || (!group && !button) {
+            if body || !it.is_type("ДекорацияФормы") {
+                continue;
+            }
             return Err(QueryError::Unobserved(format!(
-                "the layout of the decoration {} the code added",
+                "the layout of the item {} the code added by a call",
                 it.name()
             )));
-        }
-        if !group && !button {
-            continue;
         }
         let command = match it.property("ИмяКоманды") {
             Some(Value::String(s)) => s.to_string_lossy(),
@@ -890,6 +1074,9 @@ pub(crate) fn created_bar_layout(
                 .iter()
                 .any(|(_, x)| x.parent.as_deref() == Some(name));
             if !has_items && !in_form_bar {
+                continue;
+            }
+            if !in_form_bar && !in_table_bar && body {
                 continue;
             }
             return Err(refuse(
@@ -961,7 +1148,42 @@ pub(crate) fn created_bar_layout(
 
 const DECORATION_CLASS: &str = "291020d4-f904-41fe-8b69-24c27060ac6e";
 
+pub(crate) fn style_color_name(ex: &mut Execution, v: &Value) -> Option<String> {
+    let md = ex.global_property("Метаданные").ok()?;
+    let items = ex.get_member(&md, "ЭлементыСтиля").ok()?;
+    let types = ex.runtime().types();
+    let t = types
+        .by_name("ЦветаСтиля")
+        .and_then(|t| types.catalog_type(t))?;
+    let colors = ex.system_enum(t).ok()?;
+    let n = match ex.call_method(&items, "Количество", &mut [], true).ok()? {
+        Value::Number(n) => n.trunc_to_i64_saturating().max(0) as usize,
+        _ => return None,
+    };
+    for i in 0..n {
+        let item = ex
+            .call_method(
+                &items,
+                "Получить",
+                &mut [Arg::Val(Value::from(i as i64))],
+                true,
+            )
+            .ok()?;
+        let Ok(Value::String(name)) = ex.get_member(&item, "Имя") else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if let Ok(c) = ex.get_member(&colors, &name)
+            && bsl_vm::ops::equal(&c, v)
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
 fn created_decoration(
+    ex: &mut Execution,
     out: &mut String,
     it: &ItemObject,
     id: &str,
@@ -986,30 +1208,179 @@ fn created_decoration(
     let mut title_part = String::from("<lf:title><lf:str>");
     escape(&title, &mut title_part);
     title_part.push_str("</lf:str></lf:title>");
-    let mut changes = Vec::new();
+    let flag = |v: &Value, what: &str| match v {
+        Value::Bool(true) => Ok("true".to_string()),
+        Value::Bool(false) => Ok("false".to_string()),
+        _ => Err(refuse(what)),
+    };
+    let click = |action: &str| {
+        let mut h = format!("<lf:event id=\"{DECORATION_CLICK_EVENT}\"><lf:handlers>");
+        leaf(
+            &mut h,
+            "lf:handler",
+            &[("handlerName", action), ("callType", "Before")],
+            "",
+        );
+        h.push_str("</lf:handlers></lf:event>");
+        h
+    };
+    type Change = (
+        Vec<(&'static str, String)>,
+        String,
+        Vec<(&'static str, String)>,
+        String,
+        String,
+    );
+    let mut changes: Vec<Change> = Vec::new();
+    let (mut height, mut hor, mut ver, mut hyper, mut color, mut handler) =
+        (None, None, None, None, None, None);
+    let mut tooltip: Option<String> = None;
     for (prop, v) in it.changes() {
         match prop.as_str() {
             "Вид" => {}
             "Заголовок" if matches!(v, Value::String(_)) => {
+                changes.push((
+                    Vec::new(),
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                ));
+            }
+            "Гиперссылка" => {
+                let a = flag(&v, "a link not a boolean")?;
+                hyper = Some(a.clone());
+                changes.push((
+                    Vec::new(),
+                    String::new(),
+                    vec![("hyper", a)],
+                    String::new(),
+                    String::new(),
+                ));
+            }
+            "Высота" => {
+                let h = match &v {
+                    Value::Number(n) if n.to_i64().is_some_and(|h| h >= 0) => {
+                        n.to_i64().unwrap_or(0).to_string()
+                    }
+                    _ => return Err(refuse("a height not a whole number")),
+                };
+                height = Some(h.clone());
+                changes.push((
+                    vec![("height", h)],
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                ));
+            }
+            "РастягиватьПоГоризонтали" => {
+                let a = flag(&v, "a stretch not a boolean")?;
+                hor = Some(a.clone());
+                changes.push((
+                    vec![("horStretch", a)],
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                ));
+            }
+            "РастягиватьПоВертикали" => {
+                let a = flag(&v, "a stretch not a boolean")?;
+                ver = Some(a.clone());
+                changes.push((
+                    vec![("verStretch", a)],
+                    String::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                ));
+            }
+            "ЦветТекста" => {
+                let style = style_color_name(ex, &v).ok_or_else(|| {
+                    refuse("a color of its text not of the style of the configuration")
+                })?;
+                let mut c = String::from(
+                    "<lf:txtClr xmlns:d5p1=\"http://v8.1c.ru/8.1/data/ui/style\">d5p1:",
+                );
+                escape(&style, &mut c);
+                c.push_str("</lf:txtClr>");
+                color = Some(c.clone());
+                changes.push((Vec::new(), c, Vec::new(), String::new(), String::new()));
+            }
+            "Подсказка" => {
                 let t = match &v {
                     Value::String(t) => t.to_string_lossy(),
-                    _ => String::new(),
+                    _ => return Err(refuse("a tooltip not a string")),
                 };
-                let mut p = String::from("<lf:title><lf:str>");
+                let mut p = String::from("<lf:tooltip>");
                 escape(&t, &mut p);
-                p.push_str("</lf:str></lf:title><lf:textData/>");
-                changes.push(p);
+                p.push_str("</lf:tooltip>");
+                tooltip = Some(p.clone());
+                changes.push((Vec::new(), String::new(), Vec::new(), String::new(), p));
             }
-            other => return Err(refuse(&format!("the property {other}"))),
+            p if p.strip_prefix(crate::items::ACTION_CHANGE) == Some("Нажатие") => {
+                let action = match &v {
+                    Value::String(a) => a.to_string_lossy(),
+                    _ => return Err(refuse("the handler of Нажатие")),
+                };
+                handler = Some(click(&action));
+                changes.push((
+                    Vec::new(),
+                    String::new(),
+                    vec![("clearEvents", "true".to_string())],
+                    click(&action),
+                    String::new(),
+                ));
+            }
+            other => {
+                let what = match other.strip_prefix(crate::items::ACTION_CHANGE) {
+                    Some(e) => format!("the handler of {e}"),
+                    None => format!("the property {other}"),
+                };
+                return Err(refuse(&what));
+            }
         }
     }
+    let text_data = |attrs: &[(&str, String)], inner: &str| {
+        let mut t = String::from("<lf:textData");
+        for (k, v) in attrs {
+            t.push_str(&format!(" {k}=\"{v}\""));
+        }
+        if inner.is_empty() {
+            t.push_str("/>");
+        } else {
+            t.push_str(&format!(">{inner}</lf:textData>"));
+        }
+        t
+    };
     creation(out, it, DECORATION_CLASS, id, pid, aid);
+    let mut whole: Vec<(&str, &str)> = vec![("org", "AddedFromContext"), ("kind", "Label")];
+    for (k, v) in [
+        ("height", &height),
+        ("horStretch", &hor),
+        ("verStretch", &ver),
+    ] {
+        if let Some(v) = v {
+            whole.push((k, v.as_str()));
+        }
+    }
+    let mut whole_text: Vec<(&str, String)> = Vec::new();
+    if let Some(h) = &hyper {
+        whole_text.push(("hyper", h.clone()));
+    }
+    whole_text.push(("clearEvents", "true".to_string()));
     part(
         out,
         "lf:decoration",
         id,
-        &[("org", "AddedFromContext"), ("kind", "Label")],
-        &format!("{title_part}<lf:textData clearEvents=\"true\"/>"),
+        &whole,
+        &format!(
+            "{}{title_part}{}{}",
+            color.as_deref().unwrap_or(""),
+            tooltip.as_deref().unwrap_or(""),
+            text_data(&whole_text, handler.as_deref().unwrap_or(""))
+        ),
     );
     part(
         out,
@@ -1018,8 +1389,15 @@ fn created_decoration(
         &[("org", "AddedFromContext")],
         &format!("{title_part}<lf:textData/>"),
     );
-    for p in &changes {
-        part(out, "lf:decoration", id, &[], p);
+    for (attrs, c, data_attrs, data, after) in &changes {
+        let a: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        part(
+            out,
+            "lf:decoration",
+            id,
+            &a,
+            &format!("{c}{title_part}{after}{}", text_data(data_attrs, data)),
+        );
     }
     Ok(())
 }

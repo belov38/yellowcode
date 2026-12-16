@@ -289,7 +289,7 @@ pub enum Equivalence {
 
 pub fn table_equivalence(ours: &Table, actual: &Table) -> Option<Equivalence> {
     let mut a = actual.clone();
-    legacy_slice_last_index(ours, &mut a);
+    legacy_slice_index(ours, &mut a);
     legacy_journal_add_order(ours, &mut a);
     legacy_by_field_name(ours, &mut a);
     if same_but_order(ours, &a) {
@@ -430,20 +430,32 @@ fn legacy_journal_add_order(ours: &Table, actual: &mut Table) {
 
 fn legacy_by_field_name(ours: &Table, actual: &mut Table) {
     for a in actual.indexes.iter_mut() {
-        let Some(fld) = a.name.strip_prefix("ByField") else {
+        let Some((prefix, fld)) = ["ByParentField", "ByOwnerField", "ByField"]
+            .into_iter()
+            .find_map(|p| a.name.strip_prefix(p).map(|rest| (p, rest)))
+        else {
             continue;
         };
         if !numbered(fld, "Fld") || ours.indexes.iter().any(|o| o.name == a.name) {
             continue;
         }
         let mut cands = ours.indexes.iter().filter(|o| {
-            numbered(&o.name, "ByField")
+            numbered(&o.name, prefix)
                 && o.fields == a.fields
-                && o.fields.first().map(String::as_str) == Some(fld)
+                && o.fields
+                    .iter()
+                    .find(|f| f.starts_with("Fld"))
+                    .map(String::as_str)
+                    == Some(fld)
                 && same_index_flags(o, a)
         });
         if let (Some(o), None) = (cands.next(), cands.next()) {
             a.name = o.name.clone();
+        }
+    }
+    for n in actual.nested.iter_mut() {
+        if let Some(o) = ours.nested.iter().find(|o| o.name == n.name) {
+            legacy_by_field_name(o, n);
         }
     }
 }
@@ -470,13 +482,10 @@ fn same_index_flags(o: &ibschema::logical::Index, a: &ibschema::logical::Index) 
     )
 }
 
-fn legacy_slice_last_index(ours: &Table, actual: &mut Table) {
+fn legacy_slice_index(ours: &Table, actual: &mut Table) {
     use ibschema::names::{field as f, purpose};
-    let numbered = actual
-        .name
-        .strip_prefix(purpose::INFO_RG_SL)
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    if !numbered {
+    if !numbered(&actual.name, purpose::INFO_RG_SL) && !numbered(&actual.name, purpose::INFO_RG_SF)
+    {
         return;
     }
     let by_dims = |t: &Table| t.indexes.iter().position(|i| i.name == purpose::BY_DIMS);
@@ -489,8 +498,7 @@ fn legacy_slice_last_index(ours: &Table, actual: &mut Table) {
     let Some((last, dims)) = o.fields.split_last() else {
         return;
     };
-    let legacy = o.unique
-        && o.clustered
+    let legacy = o.clustered
         && last == f::PERIOD
         && !dims.is_empty()
         && a.unique

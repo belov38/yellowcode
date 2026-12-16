@@ -1,6 +1,7 @@
 pub(crate) mod appearance;
 pub(crate) mod autoitems;
 mod call;
+mod characteristic;
 pub use call::{
     KeptMessage, form_messages_body, is_spreadsheet_doc, message_reference, messages_body,
     spreadsheet_ret_xml,
@@ -14,6 +15,7 @@ mod customize;
 mod customize_store;
 mod dcs;
 pub mod descr;
+mod details;
 mod dlist;
 pub(crate) mod elements;
 pub mod files;
@@ -22,6 +24,7 @@ mod generated;
 pub mod gsearch;
 mod hierarchy;
 mod hippo;
+pub(crate) mod list_quick;
 pub(crate) use hippo::platform_text;
 pub mod host;
 pub mod misc;
@@ -37,8 +40,11 @@ pub(crate) mod rights;
 mod rows;
 pub mod session;
 pub(crate) mod sysform;
+pub(crate) mod sysform_allfunc;
 pub(crate) mod sysform_dcs_dialogs;
+pub(crate) mod sysform_favorites;
 pub(crate) mod sysform_find;
+pub(crate) mod sysform_header;
 pub(crate) mod sysform_help;
 pub(crate) mod sysform_history;
 pub(crate) mod sysform_history_filter;
@@ -52,6 +58,7 @@ pub(crate) mod sysform_settings;
 pub(crate) mod sysform_storage;
 pub(crate) mod sysform_url;
 mod trdata;
+mod trprops;
 mod type_restriction;
 pub mod wire;
 mod xml;

@@ -40,10 +40,11 @@ pub use job::{
     StateName, TOO_MANY_RUNNING,
 };
 pub use md_model::LoadProfile;
-pub use open::{Console, Info};
+pub use open::{Console, Info, NotABase};
 pub use params::{
     Choice, MAX_CHOICES, ParamInfoOut, ParamKind, Parameters, RefChoices, RetainedList,
 };
+pub use query_testhost::FailureReason;
 pub use refs::{MAX_REFS_PER_KIND, NESTED_LATER, NestedOut, Presented, PresentedCell, Source};
 pub use run::{
     ErrorOut, Lang, MAX_BYTES, MAX_ROWS, Mode, ParamIn, Phase, Report, Rows, RunRefusal,

@@ -752,7 +752,8 @@ fn host_packages(
     }
     for (root, mine) in roots.iter().zip(&defs) {
         match mine.first() {
-            Some(AppXdtoTypeDef::Object { name, .. }) if name == root => {}
+            Some(AppXdtoTypeDef::Object { name, .. } | AppXdtoTypeDef::Value { name, .. })
+                if name == root => {}
             _ => return None,
         }
         let names: Vec<XdtoName> = mine.iter().map(def_name).collect();

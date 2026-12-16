@@ -221,6 +221,13 @@ fn write_cells(
         let text = shown(r, *c);
         match (&text, cell.text.as_slice()) {
             _ if value.is_some() => {}
+            _ if cell.markup.is_some() && flat => {
+                let _ = write!(
+                    body,
+                    "<ft>true</ft><t>{}</t>",
+                    esc(cell.markup.as_deref().unwrap_or(""))
+                );
+            }
             _ if cell.markup.is_some() => {
                 let _ = write!(
                     body,

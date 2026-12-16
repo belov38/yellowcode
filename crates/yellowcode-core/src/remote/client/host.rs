@@ -307,6 +307,9 @@ impl AppHost for ClientHost {
         };
         if method.place == MethodPlace::Server {
             super::form::collection_changes(ex);
+            super::form::period_changes(ex);
+            super::items::sync_table_periods(ex, &bridge);
+            super::listvalue::sync_list_filters(ex, &bridge);
         }
         let planners = match method.place {
             MethodPlace::Server => super::planner::changes(ex, &bridge, k)?,
@@ -387,7 +390,8 @@ impl AppHost for ClientHost {
                         match read {
                             Some(
                                 r @ (onec_client::RawValue::Structure { .. }
-                                | onec_client::RawValue::Array { .. }),
+                                | onec_client::RawValue::Array { .. }
+                                | onec_client::RawValue::Map { .. }),
                             ) => raw_to_vm(ex, &r, ty),
                             _ => super::values::server_value(ty, None, "значение"),
                         }

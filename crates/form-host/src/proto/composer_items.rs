@@ -149,6 +149,9 @@ pub(crate) trait Ids {
     fn item_choice(&self) -> &str {
         ""
     }
+    fn untitled(&self) -> bool {
+        false
+    }
 }
 
 fn class(k: &Kind) -> Option<&'static str> {
@@ -248,6 +251,14 @@ fn title(t: &str) -> String {
     out
 }
 
+fn item_title(ids: &dyn Ids) -> String {
+    if ids.untitled() {
+        String::new()
+    } else {
+        title(ids.item_title())
+    }
+}
+
 pub(crate) fn write_created(out: &mut String, ids: &dyn Ids, nodes: &[Node]) {
     for n in nodes {
         let id = ids.id(n.at);
@@ -321,7 +332,7 @@ fn write_description(out: &mut String, ids: &dyn Ids, id: &str, n: &Node) {
         }
         Kind::Usual { grouping, titled } => {
             let (stretch, t) = if titled {
-                (String::new(), title(ids.item_title()))
+                (String::new(), item_title(ids))
             } else {
                 (
                     " horStretch=\"true\" verStretch=\"true\"".to_string(),
@@ -556,7 +567,7 @@ fn write_field(out: &mut String, ids: &dyn Ids, id: &str, f: &Field) {
         let choice = match f.choice {
             Choice::None => None,
             Choice::Of(c) => Some(c),
-            Choice::OfItem => Some(ids.item_choice()),
+            Choice::OfItem => (!ids.untitled()).then(|| ids.item_choice()),
         };
         if let Some(c) = choice {
             a.push_str(" choice=\"");
@@ -580,7 +591,7 @@ fn write_field(out: &mut String, ids: &dyn Ids, id: &str, f: &Field) {
             prop_name(ids, d),
             tdp(d.ty),
             if f.titled {
-                title(ids.item_title())
+                item_title(ids)
             } else {
                 String::new()
             }
@@ -2348,6 +2359,10 @@ fn main_group() -> [Node; 2] {
 }
 
 pub(crate) fn filter_item() -> Vec<Node> {
+    filter_item_of(true)
+}
+
+pub(crate) fn filter_item_of(value: bool) -> Vec<Node> {
     let mut v = vec![main_page()];
     v.extend(main_group());
     v.push(node(
@@ -2369,18 +2384,20 @@ pub(crate) fn filter_item() -> Vec<Node> {
             )
         }),
     ));
-    v.push(node(
-        a(12),
-        a(2),
-        "Значение",
-        Kind::Field(Field {
-            no_max_width: true,
-            no_open: true,
-            choice: Choice::OfItem,
-            empty_multiple: true,
-            ..titled_field("InputField", "None", data(&["10005"], "VALUE", Ty::Any))
-        }),
-    ));
+    if value {
+        v.push(node(
+            a(12),
+            a(2),
+            "Значение",
+            Kind::Field(Field {
+                no_max_width: true,
+                no_open: true,
+                choice: Choice::OfItem,
+                empty_multiple: true,
+                ..titled_field("InputField", "None", data(&["10005"], "VALUE", Ty::Any))
+            }),
+        ));
+    }
     v
 }
 
@@ -2444,13 +2461,17 @@ pub(crate) fn off_page(nodes: Vec<Node>) -> Vec<Node> {
 }
 
 pub(crate) fn quick_filter_item() -> Vec<Node> {
-    off_page(filter_item())
+    quick_filter_item_of(true, true)
+}
+
+pub(crate) fn quick_filter_item_of(value: bool, comparison_hidden: bool) -> Vec<Node> {
+    off_page(filter_item_of(value))
         .into_iter()
         .map(|mut n| {
             if let Kind::Field(f) = &mut n.kind
                 && n.name == "ВидСравненияЭлементаОтбора"
             {
-                f.hidden = true;
+                f.hidden = comparison_hidden;
             }
             n
         })

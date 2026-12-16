@@ -1115,6 +1115,7 @@ xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\">"
         lists: Vec::new(),
         counters: super::call::Counters::default(),
         writes: std::cell::Cell::new(0),
+        added_lines: Default::default(),
         spec_items: spec.desc.items,
         created_base: None,
         events: Vec::new(),

@@ -27,6 +27,13 @@ fn number(v: &Value) -> Option<i64> {
     }
 }
 
+pub(crate) fn details_address(cfg: &md_model::Configuration, o: &Opened) -> Option<Value> {
+    let (id, _, _) = super::elements::locate(cfg, &o.form_id).ok()?;
+    let text = super::descr::form_xml_text(cfg, id)?;
+    let name = form_prop(&text, "DetailsData")?;
+    o.form.form.attribute(&name)
+}
+
 fn form_prop(text: &str, name: &str) -> Option<String> {
     let doc = roxmltree::Document::parse(text).ok()?;
     doc.root_element()

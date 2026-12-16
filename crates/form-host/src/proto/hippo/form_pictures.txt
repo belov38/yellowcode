@@ -8,3 +8,6 @@ cc60aa57-a0cc-471c-a23d-80a0e52c2cc5:109:pict	<item name="CompareWithPrev.svg" s
 308aef5a-290c-4e0c-b521-c8abb670b490:17:pict	<item scale="LowDPI" width="2" height="1" glyphWidth="1" glyphHeight="1"/>
 308aef5a-290c-4e0c-b521-c8abb670b490:34:pict	<item scale="LowDPI" width="2" height="1" glyphWidth="1" glyphHeight="1"/>
 308aef5a-290c-4e0c-b521-c8abb670b490:37:pict	<item scale="LowDPI" width="2" height="1" glyphWidth="1" glyphHeight="1"/>
+5d3e0f72-94c8-4eab-a8fa-0ce9723cd4e1:29:pict	<item scale="LowDPI" width="63" height="21" glyphWidth="21" glyphHeight="21"/>
+5d3e0f72-94c8-4eab-a8fa-0ce9723cd4e1:23:pict	<item scale="LowDPI" width="16" height="16" glyphWidth="16" glyphHeight="16"/>
+5d3e0f72-94c8-4eab-a8fa-0ce9723cd4e1:26:pict	<item scale="LowDPI" width="16" height="16" glyphWidth="16" glyphHeight="16"/>

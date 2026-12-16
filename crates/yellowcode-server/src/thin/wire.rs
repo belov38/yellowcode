@@ -151,6 +151,29 @@ pub fn exception(status: u16, descr: &str) -> ResponseData {
     exception_of(status, &status.to_string(), "", descr, "")
 }
 
+pub fn unknown_command() -> ResponseData {
+    const CLSID: &str = "f75d7e3f-e0e0-4e83-9e79-6d4edef2c15e";
+    const TEXT: &str = "Неизвестная команда.";
+    const ZERO: &str = "00000000-0000-0000-0000-000000000000";
+    let data = format!(
+        "\u{feff}{{\r\n{{{CLSID},\"{TEXT}\",\r\n{{{ZERO}}},\"\",\"00000000000000000000000000\",{ZERO}}},6}}"
+    );
+    let body = format!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:d1p1=\"http://v8.1c.ru/8.1/data/core\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"d1p1:Exception\" clsid=\"{CLSID}\">\
+<d1p1:descr>{TEXT}</d1p1:descr><d1p1:data>{}</d1p1:data><d1p1:category>00000000000000000000000000</d1p1:category>\
+<d1p1:creationStack/></exception>",
+        base64(data.as_bytes())
+            .as_bytes()
+            .chunks(64)
+            .map(|l| String::from_utf8_lossy(l))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    );
+    answer(400, Some(XML), body.into_bytes())
+}
+
 fn exception_of(status: u16, reason: &str, attrs: &str, descr: &str, inner: &str) -> ResponseData {
     let body = format!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \

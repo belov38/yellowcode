@@ -20,7 +20,7 @@ pub fn serves_route(method: &str, route: &str, cmd: Option<&str>) -> bool {
                 Some("queryEnumSearchResult" | "querySearchResult" | "queryTypesAvailability")
             )
         }
-        ("POST", "/e1cib/misc") => matches!(cmd, Some("deleteMark" | "delete" | "post")),
+        ("POST", "/e1cib/misc") => matches!(cmd, Some("deleteMark" | "delete" | "post" | "move")),
         ("POST", "/e1cib/files") => matches!(cmd, Some("GetInfoBaseFileURL")),
         ("POST", "/e1cib/misc/hierarchy" | "/e1cib/misc/hierarchyKind" | "/e1cib/misc/trdata") => {
             true
@@ -90,8 +90,49 @@ pub fn answer(
     let r = match (route, cmd) {
         ("/e1cib/logForm", Some("querySearchResult")) => super::choice::search(app, ex, body),
         ("/e1cib/misc", Some("deleteMark")) => super::call::mark_now(ex, body),
-        ("/e1cib/misc", Some("delete")) => super::call::mark(ex, body),
-        ("/e1cib/misc", Some("post")) => super::call::post_doc(ex, body),
+        ("/e1cib/misc", Some("delete")) => {
+            return match super::call::mark(ex, body) {
+                Ok(b) => xml(200, b),
+                Err(super::call::ListOpFailed::Write {
+                    inner,
+                    text,
+                    object,
+                }) => xml(
+                    400,
+                    super::call::list_operation_failed_with(inner, &text, &object),
+                ),
+                Err(super::call::ListOpFailed::Query(e)) => done(&what, Err(e)),
+            };
+        }
+        ("/e1cib/misc", Some("post")) => {
+            return match super::call::post_doc(app, ex, body) {
+                Ok(b) => xml(200, b),
+                Err(super::call::ListOpFailed::Write {
+                    inner,
+                    text,
+                    object,
+                }) => xml(
+                    400,
+                    super::call::list_operation_failed_with(inner, &text, &object),
+                ),
+                Err(super::call::ListOpFailed::Query(e)) => done(&what, Err(e)),
+            };
+        }
+        ("/e1cib/misc", Some("move")) => {
+            return match super::call::move_to_folder(ex, body) {
+                Ok(Some(b)) => xml(200, b),
+                Ok(None) => text(204, Vec::new()),
+                Err(super::call::ListOpFailed::Write {
+                    inner,
+                    text,
+                    object,
+                }) => xml(
+                    400,
+                    super::call::list_operation_failed_with(inner, &text, &object),
+                ),
+                Err(super::call::ListOpFailed::Query(e)) => done(&what, Err(e)),
+            };
+        }
         ("/e1cib/misc/hierarchy", _) => {
             let folder = |ty: &str, uuid: &str| -> Result<bool, QueryError> {
                 let r = super::call::xml_value(ex, ty, uuid)?;
@@ -275,22 +316,12 @@ fn hierarchy_kind(cfg: &md_model::Configuration, body: &[u8]) -> Result<String, 
         .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
         .ok_or("no type")?;
     let local = ty.rsplit(':').next().unwrap_or(ty);
-    let name = local
-        .strip_prefix("CatalogRef.")
-        .ok_or_else(|| format!("the type {local}"))?;
-    let o = cfg
-        .objects
-        .iter()
-        .find(|o| o.kind == md_model::MdKind::Catalog && o.name == name)
-        .ok_or_else(|| format!("no catalog {name}"))?;
-    let hierarchical = matches!(o.prop("Hierarchical"), Some(md_model::Value::Bool(true)));
-    let folders = !matches!(o.prop("HierarchyType"), Some(md_model::Value::Text(t)) if t == "HierarchyOfItems");
-    if !(hierarchical && folders) {
-        return Err(format!("the catalog {name} without folders"));
-    }
+    let (o, _) =
+        super::hierarchy::ref_object(cfg, local).ok_or_else(|| format!("the type {local}"))?;
     Ok(format!(
         "{}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
-xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"xs:decimal\">2</response>",
-        super::xml::PROLOG
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"xs:decimal\">{}</response>",
+        super::xml::PROLOG,
+        super::hierarchy::hierarchy_kind_of(o)
     ))
 }

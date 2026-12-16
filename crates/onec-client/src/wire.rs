@@ -41,6 +41,10 @@ pub trait Wire: Send {
     fn keyless(&self) -> bool {
         false
     }
+
+    fn base_location(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl Wire for HttpTransport {
@@ -68,6 +72,10 @@ impl Wire for HttpTransport {
 
     fn set_answer_timeout(&mut self, timeout: Option<std::time::Duration>) {
         HttpTransport::set_answer_timeout(self, timeout)
+    }
+
+    fn base_location(&self) -> Option<&str> {
+        Some(HttpTransport::base_location(self))
     }
 }
 
@@ -116,5 +124,9 @@ impl<W: Wire + ?Sized> Wire for Box<W> {
 
     fn keyless(&self) -> bool {
         (**self).keyless()
+    }
+
+    fn base_location(&self) -> Option<&str> {
+        (**self).base_location()
     }
 }
