@@ -362,6 +362,8 @@ pub struct Session<R: RandomSource = OsRandom> {
     notifications_registered: bool,
     conf_caption: Option<String>,
     home_page: bool,
+    desktop_avail_form_count: u32,
+    interface_variant: Option<String>,
     message_templates: Vec<(usize, String, bool)>,
     stray_messages: Vec<crate::write::UserMessage>,
     info: Option<LoginInfo>,
@@ -445,6 +447,8 @@ impl<R: RandomSource> Session<R> {
             notifications_registered: false,
             conf_caption: None,
             home_page: false,
+            desktop_avail_form_count: 0,
+            interface_variant: None,
             message_templates: Vec::new(),
             stray_messages: Vec::new(),
             info: None,
@@ -1045,14 +1049,17 @@ impl<R: RandomSource> Session<R> {
         let start_info = Self::decoded(&resp)?;
         self.conf_caption = conf_name_of(&start_info);
         self.home_page = desktop_has_forms(&start_info);
+        self.desktop_avail_form_count = desktop_avail_form_count(&start_info);
+        self.interface_variant = interface_variant_of(&start_info);
         self.message_templates = message_templates(&start_info);
 
         let sysver = self.version.clone();
+        let iface_var = self.splash_interface_var();
         let h = self.headers("*/*", false, false);
         self.step(
             "splash",
             "GET",
-            &format!("/e1cib/metadata/splash?sysver={sysver}&confver={conf}&scale=100&interfaceVar=16&operatingSystem=1&theme=1&extract=true"),
+            &format!("/e1cib/metadata/splash?sysver={sysver}&confver={conf}&scale=100&interfaceVar={iface_var}&operatingSystem=1&theme=1&extract=true"),
             &h,
             &[],
             &[200, 404],
@@ -1499,6 +1506,28 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         self.home_page
     }
 
+    pub fn desktop_avail_form_count(&self) -> u32 {
+        self.desktop_avail_form_count
+    }
+
+    pub fn interface_variant(&self) -> Option<&str> {
+        self.interface_variant.as_deref()
+    }
+
+    pub fn is_interface_85(&self) -> bool {
+        self.interface_variant
+            .as_deref()
+            .is_some_and(|v| v.starts_with("Version8_5"))
+    }
+
+    pub(crate) fn iweb(&self) -> u32 {
+        if self.is_interface_85() { 64 } else { 16 }
+    }
+
+    pub(crate) fn splash_interface_var(&self) -> u32 {
+        if self.is_interface_85() { 64 } else { 16 }
+    }
+
     pub fn register_client_notifications(&mut self) -> Result<(), SessionError> {
         if self.notifications_registered {
             return Ok(());
@@ -1784,12 +1813,13 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><key>{}</key><path>{}</p
         }
         let sysver = self.version.clone();
         let h = self.headers("application/xml", false, false);
+        let iweb = self.iweb();
         let (step, path) = match kind {
             FormKind::List => (
                 "logForm/elements",
                 format!(
                     "/e1cib/logForm?sysver={sysver}&cmd=elements&clang={CLANG}&formId={form_id}&confver={conf}\
-                     &rolesId={roles}&iweb=16"
+                     &rolesId={roles}&iweb={iweb}"
                 ),
             ),
             _ => (
@@ -3551,6 +3581,26 @@ pub fn writable(
 
 fn clear_history_body() -> &'static str {
     "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+}
+
+fn desktop_avail_form_count(body: &[u8]) -> u32 {
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return 0;
+    };
+    doc.descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "desktop")
+        .and_then(|d| d.attribute("availFormCount"))
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn interface_variant_of(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    doc.root_element()
+        .attribute("clientInterfaceVariant")
+        .map(str::to_string)
 }
 
 fn desktop_has_forms(body: &[u8]) -> bool {

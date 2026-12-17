@@ -69,7 +69,7 @@ pub(crate) fn values_list(
             o.name
         )));
     }
-    match for_quick_list(ex, app, obj).map_err(|e| unobserved(format!("the choice data: {e:?}")))? {
+    match for_quick_list(ex, app, obj).map_err(super::choice::choice_call_err)? {
         Ok(Some(list)) => return handler_list(ex, cfg, &clsid, &list),
         Ok(None) => {}
         Err(why) => {
@@ -92,7 +92,7 @@ pub(crate) fn values_list(
             "Запрос",
             &mut [Arg::Val(Value::from(
                 format!(
-                    "ВЫБРАТЬ Т.Ссылка КАК Ссылка, Т.ПометкаУдаления КАК Пометка ИЗ Справочник.{} КАК Т \
+                    "ВЫБРАТЬ РАЗРЕШЕННЫЕ Т.Ссылка КАК Ссылка, Т.ПометкаУдаления КАК Пометка ИЗ Справочник.{} КАК Т \
                      {cond}УПОРЯДОЧИТЬ ПО Т.{}, Т.Ссылка",
                     o.name, t.order
                 )

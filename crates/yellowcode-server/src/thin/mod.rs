@@ -6,7 +6,6 @@ mod extensions;
 mod favorites;
 pub mod files;
 mod forms;
-mod gsearch_help;
 mod help;
 mod history;
 mod model;
@@ -33,7 +32,7 @@ use crate::users::{Credentials, LoginRecord};
 use rand::{TryRngCore, rngs::OsRng};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use wire::{answer, cached, empty, esc, exception, refused, xml};
 use yellowcode_core::service::thin as w;
@@ -155,8 +154,6 @@ enum Stage {
     Refused,
 }
 
-pub type SystemFiles = Arc<dyn Fn(&str, &str) -> Option<Vec<u8>> + Send + Sync>;
-
 pub struct ThinServer {
     process: Arc<RuntimeProcess>,
     model: Model,
@@ -168,10 +165,6 @@ pub struct ThinServer {
     pending: Arc<Mutex<HashMap<String, Pending>>>,
     reaper: Option<Reaper>,
     sequence: AtomicU64,
-    system_files: OnceLock<SystemFiles>,
-    platform_help: OnceLock<help::PlatformHelp>,
-    help_search: OnceLock<gsearch_help::HelpSearchIndex>,
-    help_search_results: Mutex<HashMap<String, (String, String)>>,
     choice_history: Mutex<HashMap<String, choice_history::ChoiceHistory>>,
 }
 
@@ -508,10 +501,6 @@ impl ThinServer {
             pending,
             reaper,
             sequence: AtomicU64::new(1),
-            system_files: OnceLock::new(),
-            platform_help: OnceLock::new(),
-            help_search: OnceLock::new(),
-            help_search_results: Mutex::new(HashMap::new()),
             choice_history: Mutex::new(HashMap::new()),
         })
     }
@@ -533,10 +522,6 @@ impl ThinServer {
         self.lock().len()
     }
 
-    pub fn set_system_files(&self, files: SystemFiles) {
-        let _ = self.system_files.set(files);
-    }
-
     fn system_file(&self, path: &str) -> Option<ResponseData> {
         let (package, file) = path.strip_prefix("/e1csys/")?.split_once('/')?;
         let name_ok = |s: &str| {
@@ -548,11 +533,7 @@ impl ThinServer {
         if !name_ok(package) || !name_ok(file) {
             return None;
         }
-        let bytes = self
-            .system_files
-            .get()
-            .and_then(|files| files(package, file))
-            .or_else(|| assets::get(package, file))?;
+        let bytes = assets::get(package, file)?;
         let (ty, disposition) = if file.ends_with(".zip") {
             ("application/zip", "inline")
         } else if file.ends_with(".png") {
@@ -805,7 +786,7 @@ impl ThinServer {
                 None => refused("вывод списка вне сеанса (misc?cmd=outputUL)"),
             },
             ("POST", "/e1cib/misc") if cmd == Some("gsFetch") => match live {
-                Some(l) => self.global_search_fetch(req, l),
+                Some(l) => self.forms(req, l),
                 None => refused("глобальный поиск вне сеанса (misc?cmd=gsFetch)"),
             },
             ("POST", "/e1cib/misc") if cmd == Some("startInfo") => match live {
@@ -1107,9 +1088,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 
     fn plain_login(&self, req: &RequestData) -> ResponseData {
-        if self.lock().len() >= MAX_SESSIONS {
-            return refused(&format!("больше {MAX_SESSIONS} сеансов тонких клиентов"));
-        }
         let context = self.context();
         let opened = self
             .process
@@ -1188,9 +1166,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         };
         if !self.process.has_users() {
             return refused("вход с паролем в базу без пользователей");
-        }
-        if self.lock().len() >= MAX_SESSIONS {
-            return refused(&format!("больше {MAX_SESSIONS} сеансов тонких клиентов"));
         }
         let record = self
             .process
@@ -1561,7 +1536,7 @@ clientId=\"\" admin=\"true\"/>"
         let window = self.window_of(Some(live));
         match (&self.model.panels, &*window) {
             (Ok(Some(p)), Ok(w)) if served(w) => p.clone(),
-            _ if self.model.interface == Interface::Version85EnableTaxi => format!(
+            _ if self.model.interface.is_v85() => format!(
                 "<app:panels><app:left><app:panel><app:uuid>{P_SECTIONS}</app:uuid></app:panel></app:left>\
 <app:panelDef id=\"{P_SECTIONS}\"/><app:panelDef id=\"{P_FUNCTIONS}\"/><app:panelDef id=\"{P_FAVORITES}\"/>\
 <app:panelDef id=\"{P_HISTORY}\"/><app:panelDef id=\"{P_OPEN}\"/></app:panels>"
@@ -1696,11 +1671,9 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
             shown = esc(&m.presentation),
             id = m.config_id,
             vendor_url = esc(&m.vendor_url),
-            client_settings = if m.interface == Interface::Version85EnableTaxi {
-                8240
-            } else {
-                272
-            },
+            client_settings = self
+                .stored_client_settings_flags(live)
+                .unwrap_or(if m.compat < 80303 { 256 } else { 272 },),
             data_zone = if m.separators == 0 {
                 "<app:dataZoneString/>".to_owned()
             } else {
@@ -1712,6 +1685,28 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
             change = !m.supported,
         );
         xml(body)
+    }
+
+    fn stored_client_settings_flags(&self, live: &Live<'_>) -> Option<u32> {
+        let app_arc = Arc::clone(self.process.application());
+        self.process
+            .client_call_in(&self.context(), live.handle, None, |_app, ex| {
+                for key in [
+                    "Common/ClientSettings",
+                    "Общее/НастройкиКлиентскогоПриложения",
+                ] {
+                    if let Ok(appobj::UserSettingLoad {
+                        value: Some(appobj::UserSettingValue::ClientSettings { flags, .. }),
+                        ..
+                    }) = appobj::user_settings_load(&app_arc, ex, 0, key, "", None)
+                    {
+                        return Ok(Some(flags));
+                    }
+                }
+                Ok(None)
+            })
+            .ok()
+            .flatten()
     }
 
     fn commands(&self, req: &RequestData, live: Option<&Live<'_>>, w: &Window) -> ResponseData {
@@ -2414,20 +2409,20 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             return cached(xml(t), "private");
         }
         if of.starts_with("0:") {
-            return match form_host::proto::cmi::handler_short_body(config, of) {
-                Ok(Some(t)) => cached(xml(t), "private"),
-                Ok(None) => match form_host::proto::cmi::open_handler_body(config, of, None) {
-                    Some(Ok(t)) => cached(xml(t), "private"),
-                    Some(Err(e)) => {
-                        refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of)))
-                    }
-                    None => match form_host::proto::cmi::handler_nav_body(config, of) {
-                        Ok(t) => cached(xml(t), "private"),
-                        Err(e) => {
-                            refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of)))
-                        }
-                    },
-                },
+            match form_host::proto::cmi::handler_short_body(config, of) {
+                Ok(Some(t)) => return cached(xml(t), "private"),
+                Ok(None) => {}
+                Err(e) => {
+                    return refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of)));
+                }
+            }
+        }
+        if let Some(r) = form_host::proto::cmi::open_handler_body(config, of, None)
+            .or_else(|| form_host::proto::cmi::open_list_handler_body(config, of, None))
+            .or_else(|| form_host::proto::cmi::create_handler_body(config, of, None))
+        {
+            return match r {
+                Ok(t) => cached(xml(t), "private"),
                 Err(e) => refused(&format!("обработчик {} (cmi/handler): {e}", self.named(of))),
             };
         }
@@ -2464,10 +2459,6 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             );
         }
         match self.model.section(id) {
-            Some(s) if !id.is_empty() && s.picture_std => refused(&format!(
-                "команда раздела {} с картинкой платформы (cmi/command)",
-                s.name
-            )),
             Some(s) if !id.is_empty() => cached(xml(s.command_xml()), "private"),
             _ => {
                 let config = &self.process.application().model().config;
@@ -2594,49 +2585,7 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                 }
             }
         }
-        let resp = self.forms_with(req, live, Some(found));
-        if resp.status == 200
-            && let Some((search_id, req_id)) = gsearch_help::parse_gs_query_help(&req.body)
-        {
-            let help_xml = if let Some(files) = self.system_files.get() {
-                let idx = self
-                    .help_search
-                    .get_or_init(|| gsearch_help::HelpSearchIndex::load(files));
-                let ui = help::ui_mode(self.model.interface);
-                let hits = idx.search(&pattern, "MNG_ENTERPRISE", ui);
-                gsearch_help::format_help_items(&req_id, &pattern, &hits)
-            } else {
-                String::new()
-            };
-            let mut map = self
-                .help_search_results
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if help_xml.is_empty() {
-                map.remove(&search_id);
-            } else {
-                map.insert(search_id, (req_id, help_xml));
-            }
-        }
-        resp
-    }
-
-    fn global_search_fetch(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
-        let search_id = gsearch_help::parse_gs_fetch_id(&req.body);
-        let pending_help = search_id.as_deref().and_then(|id| {
-            self.help_search_results
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(id)
-        });
-        let mut resp = self.forms(req, live);
-        if resp.status == 200
-            && let Some((req_id, items_xml)) = pending_help
-            && let Some(spliced) = gsearch_help::splice_help_items(&resp.body, &req_id, &items_xml)
-        {
-            resp.body = spliced;
-        }
-        resp
+        self.forms_with(req, live, Some(found))
     }
 
     fn history_user_uuid(&self, live: Option<&Live<'_>>) -> ibschema::values::Uuid16 {
@@ -3444,7 +3393,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         r
     }
 
-    fn platform_help(&self, topic: &str, sysver: &str, taxi: bool) -> ResponseData {
+    fn platform_help(&self, topic: &str, sysver: &str) -> ResponseData {
         let what = format!("GET /e1cib/helpservice/topics/v8help/{topic}");
         let book_ok = |s: &str| {
             !s.is_empty()
@@ -3458,65 +3407,28 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 && s.chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
         };
-        let Some((book, page)) = topic
+        let Some((_, page)) = topic
             .split_once('/')
             .filter(|(b, p)| book_ok(b) && page_ok(p))
         else {
             return refused(&what);
         };
-        let ext = page.rsplit_once('.').map(|(_, e)| e);
-        let is_png = ext.is_some_and(|e| e.eq_ignore_ascii_case("png"));
-        let read = |name: &str| {
-            self.system_files
-                .get()
-                .and_then(|files| files(&format!("help:{book}"), name))
-        };
-        if is_png {
-            let Some(bytes) = read(page) else {
-                return refused(&what);
-            };
-            let mut r = answer(200, Some("image/png"), bytes);
-            r.headers
-                .push(("Content-Language".to_owned(), "ru".to_owned()));
-            r.headers.push((
-                "Cache-Control".to_owned(),
-                "private, max-age=31536000".to_owned(),
-            ));
-            return r;
+        if page
+            .rsplit_once('.')
+            .is_some_and(|(_, e)| e.eq_ignore_ascii_case("png"))
+        {
+            return refused(&what);
         }
-        let taxi_name = if ext.is_some_and(|e| e.eq_ignore_ascii_case("lf")) {
-            let stem = &page[..page.len() - 3];
-            format!("{stem}-taxi.lf")
-        } else {
-            format!("{page}-taxi")
-        };
-        let Some(raw) = taxi
-            .then(|| read(&taxi_name))
-            .flatten()
-            .or_else(|| read(page))
-        else {
-            let mut r = answer(
-                200,
-                Some("text/html; charset=UTF-8"),
-                help::missing_topic(sysver).into_bytes(),
-            );
-            r.headers.push((
-                "Cache-Control".to_owned(),
-                "private, max-age=31536000".to_owned(),
-            ));
-            return r;
-        };
-        match help::platform_page(&raw, sysver) {
-            Ok(page) => {
-                let mut r = answer(200, Some("text/html; charset=UTF-8"), page.into_bytes());
-                r.headers.push((
-                    "Cache-Control".to_owned(),
-                    "private, max-age=31536000".to_owned(),
-                ));
-                r
-            }
-            Err(why) => refused(&format!("справка платформы {topic}: {why}")),
-        }
+        let mut r = answer(
+            200,
+            Some("text/html; charset=UTF-8"),
+            help::missing_topic(sysver).into_bytes(),
+        );
+        r.headers.push((
+            "Cache-Control".to_owned(),
+            "private, max-age=31536000".to_owned(),
+        ));
+        r
     }
 
     fn dispatch_helpservice(
@@ -3551,7 +3463,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 return r;
             }
             if let Some(t) = topic.strip_prefix("v8help/") {
-                return self.platform_help(t, sysver, query(req, "taxi").is_some());
+                return self.platform_help(t, sysver);
             }
             let config = &self.process.application().model().config;
             return match help::object_page(config, topic, sysver) {
@@ -3591,14 +3503,6 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         refused(&format!("GET {path}"))
     }
 
-    fn platform_help_data(&self) -> Option<&help::PlatformHelp> {
-        let files = self.system_files.get()?;
-        Some(
-            self.platform_help
-                .get_or_init(|| help::PlatformHelp::load(files)),
-        )
-    }
-
     fn help_hidden_objects(&self, live: Option<&Live<'_>>) -> std::collections::HashSet<String> {
         live.and_then(|l| self.session_options(l).ok())
             .map(|o| o.hidden)
@@ -3617,9 +3521,8 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 
     fn help_contents(&self, node_path: &str, live: Option<&Live<'_>>) -> ResponseData {
         let config = &self.process.application().model().config;
-        let ui = help::ui_mode(self.model.interface);
         let hidden = self.help_hidden_objects(live);
-        match help::contents_at(config, self.platform_help_data(), node_path, ui, &hidden) {
+        match help::contents_at(config, node_path, &hidden) {
             Ok(x) => answer(200, Some("application/xml; charset=utf-8"), x.into_bytes()),
             Err(why) => refused(&format!("справка: {why}")),
         }
@@ -3627,16 +3530,8 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
 
     fn help_path(&self, topic: &str, live: Option<&Live<'_>>) -> ResponseData {
         let config = &self.process.application().model().config;
-        let ui = help::ui_mode(self.model.interface);
         let hidden = self.help_hidden_objects(live);
-        match help::topic_path(
-            config,
-            self.platform_help_data(),
-            self.system_files.get(),
-            topic,
-            ui,
-            &hidden,
-        ) {
+        match help::topic_path(config, topic, &hidden) {
             Ok(p) => answer(
                 200,
                 Some("text/plain; charset=utf-8"),
@@ -3655,14 +3550,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 
     fn help_index(&self) -> ResponseData {
-        let body = match self.platform_help_data() {
-            Some(ph) => help::index_xml(ph, help::ui_mode(self.model.interface)),
-            None => help::empty_ucollection_xml(),
-        };
         answer(
             200,
             Some("application/xml; charset=utf-8"),
-            body.into_bytes(),
+            help::empty_ucollection_xml().into_bytes(),
         )
     }
 
@@ -4350,7 +4241,7 @@ newInterfaceByDefault=\"true\" largeFont=\"true\""
             "clientInterfaceVariant=\"Version8_2\" clientInterfaceTheme=\"Light\" clientInterfaceThemeFromAuto=\"Light\" \
 clientInterfaceScale=\"Normal\" defWindowOpeningVariant=\"OpenDataInDialogs\""
         }
-        Interface::Version85EnableTaxi => {
+        Interface::Version85 | Interface::Version85EnableTaxi => {
             "taxi=\"true\" clientInterfaceVariant=\"Version8_5\" clientInterfaceTheme=\"Light\" clientInterfaceThemeFromAuto=\"Light\" \
 clientInterfaceScale=\"Compact\" defWindowOpeningVariant=\"OpenDataInDialogs\" largeFont=\"true\""
         }
@@ -4446,7 +4337,6 @@ fn element(name: &str, text: &str) -> String {
     }
 }
 
-const MAX_SESSIONS: usize = 64;
 const PENDING_LIFE: Duration = Duration::from_secs(300);
 const MAX_PENDING: usize = 64;
 pub const HIBERNATE: std::time::Duration = std::time::Duration::from_secs(1_200);

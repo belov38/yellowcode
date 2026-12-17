@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(crate) const NS_UI: &str = "http://v8.1c.ru/8.1/data/ui";
 pub(crate) const NS_STYLE: &str = "http://v8.1c.ru/8.1/data/ui/style";
+pub(crate) const NS_SYS_FONT: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
 pub(crate) const NS_WEB: &str = "http://v8.1c.ru/8.1/data/ui/colors/web";
 pub(crate) const NS_PALETTE: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
 
@@ -54,6 +55,7 @@ pub(crate) struct Types {
     pub web_colors: TypeIdx,
     pub style_colors: TypeIdx,
     pub style_fonts: TypeIdx,
+    pub windows_fonts: TypeIdx,
     pub palette_colors: Option<TypeIdx>,
 }
 
@@ -80,6 +82,7 @@ pub(crate) fn types() -> &'static Types {
             web_colors: t("WebColors"),
             style_colors: t("StyleColors"),
             style_fonts: t("StyleFonts"),
+            windows_fonts: t("WindowsFonts"),
             palette_colors: type_by_id("PaletteColors"),
         }
     })
@@ -106,6 +109,10 @@ pub(crate) fn register(reg: &mut Registry) {
     reg.system_enum(
         t.style_fonts,
         style::manager(t.style_fonts, StyleItemKind::Font),
+    );
+    reg.system_enum(
+        t.windows_fonts,
+        manager(t.windows_fonts, font::windows_member),
     );
     if let Some(palette) = t.palette_colors {
         reg.system_enum(palette, manager(palette, color::palette_member));
@@ -283,5 +290,5 @@ pub(crate) fn tenths(t: i64) -> Number {
 }
 
 pub(crate) fn to_tenths(n: &Number) -> i64 {
-    (n.to_f64() * 10.0).round() as i64
+    n.mul(&Number::from_i64(10)).trunc_to_i64_saturating()
 }

@@ -607,6 +607,8 @@ fn no_conversations(desc: Option<&DescIndex<'_>>, list_form: bool) -> Result<boo
     } else if ty == "cfg:DynamicList"
         || ty == "cfg:ConstantsSet"
         || ty == "dcsset:SettingsComposer"
+        || ty == "cfg:ReportObject"
+        || ty == "cfg:DataProcessorObject"
         || object(&["cfg:DataProcessorObject.", "cfg:ReportObject."])
     {
         Ok(true)
@@ -4746,7 +4748,10 @@ fn command_bar_with(
     Ok(())
 }
 
-const USUAL_STANDARD: [&str; 1] = ["39bb0fe9-771d-4dd5-8a6e-2d16984523af"];
+const USUAL_STANDARD: [&str; 2] = [
+    "39bb0fe9-771d-4dd5-8a6e-2d16984523af",
+    "b08b7a35-583a-4756-b814-0436ff9139c0",
+];
 
 fn usual_standard_button(
     o: &mut Out,
@@ -7011,6 +7016,13 @@ fn edit_column(
                 ("listChoice" | "listChoiceMode", "true") => list_choice = true,
                 ("listChoice" | "listChoiceMode", "false") => {}
                 ("spinBtn" | "quickChoice" | "extendedEditMultipleValues" | "clearEvents", _) => {}
+                (
+                    "choiceListBtn" | "choiceBtn" | "dropListBtn" | "openBtn" | "createBtn"
+                    | "choiceBtnRep" | "chooseType" | "multiLine" | "maxWidth" | "autoMaxWidth"
+                    | "mask" | "editFormat" | "autoMark" | "autoChoice" | "markNegatives"
+                    | "multipleValues",
+                    _,
+                ) => {}
                 ("horStretch", _) => {}
                 ("choice" | "allowInputEmptyMultipleValues", _) if composer => {}
                 ("width", _) => {}
@@ -7301,6 +7313,36 @@ height=\"1\"{importance}"
                 if drop_list { " buttonsCount=\"1\"" } else { "" }
             ));
         }
+        (
+            Some(
+                FieldType::CompositeRef
+                | FieldType::AnyRef
+                | FieldType::ExchangePlanRef
+                | FieldType::Characteristic
+                | FieldType::ValueList
+                | FieldType::RefOrString
+                | FieldType::TypeDescription
+                | FieldType::StandardPeriod
+                | FieldType::Date
+                | FieldType::Time
+                | FieldType::Boolean,
+            ),
+            "InputField",
+        ) if !composer => {
+            let editable = !read_only && !table_ro;
+            out.push_str(&input_table_column_attrs(
+                o,
+                c,
+                form,
+                InputTableColumnOpts {
+                    editable,
+                    emit_wrap_and_mark: false,
+                    emit_footer_and_header: false,
+                    emit_auto_width_in_table: false,
+                    importance: &importance,
+                },
+            ));
+        }
         _ => return Err(format!("the layout of the column {name} of the type {t:?}")),
     }
     if let Some(r) = rows {
@@ -7532,6 +7574,871 @@ fn column_catalog<'c>(form: &Form<'c>, c: Node) -> Option<&'c md_model::MdObject
         .find(|o| o.kind == MdKind::Catalog && o.name == name)
 }
 
+struct InputTableColumnOpts<'a> {
+    editable: bool,
+    emit_wrap_and_mark: bool,
+    emit_footer_and_header: bool,
+    emit_auto_width_in_table: bool,
+    importance: &'a str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tri {
+    False,
+    True,
+    Auto,
+}
+
+fn tri_attr(node: Option<Node>, name: &str) -> Tri {
+    match node.and_then(|d| d.attribute(name)) {
+        Some("true") => Tri::True,
+        Some("false") => Tri::False,
+        _ => Tri::Auto,
+    }
+}
+
+fn md_text_prop<'a>(o: &'a md_model::MdObject, prop: &str) -> Option<&'a str> {
+    match o.prop(prop) {
+        Some(Value::Text(t)) => Some(t.as_str()),
+        Some(Value::Bool(true)) => Some("true"),
+        Some(Value::Bool(false)) => Some("false"),
+        _ => None,
+    }
+}
+
+fn md_u32_prop(o: &md_model::MdObject, prop: &str) -> Option<u32> {
+    match o.prop(prop) {
+        Some(Value::Text(t)) => t.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn applied_ref_object<'c>(
+    cfg: &'c Configuration,
+    ty: &str,
+) -> Option<(MdKind, &'c md_model::MdObject)> {
+    let local = ty.split_once(':').map_or(ty, |(_, r)| r);
+    let (prefix, name) = local.split_once('.')?;
+    let kind = match prefix {
+        "CatalogRef" => MdKind::Catalog,
+        "DocumentRef" => MdKind::Document,
+        "ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+        "ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+        "ExchangePlanRef" => MdKind::ExchangePlan,
+        "BusinessProcessRef" => MdKind::BusinessProcess,
+        "TaskRef" => MdKind::Task,
+        "BusinessProcessRoutePointRef" => MdKind::BusinessProcess,
+        _ => return None,
+    };
+    let obj = cfg
+        .objects
+        .iter()
+        .find(|o| o.kind == kind && bsl_prim::fold_name(&o.name) == bsl_prim::fold_name(name))?;
+    Some((kind, obj))
+}
+
+fn enum_ref_object<'c>(cfg: &'c Configuration, ty: &str) -> Option<&'c md_model::MdObject> {
+    let local = ty.split_once(':').map_or(ty, |(_, r)| r);
+    let name = local.strip_prefix("EnumRef.")?;
+    cfg.objects.iter().find(|o| {
+        o.kind == MdKind::Enum && bsl_prim::fold_name(&o.name) == bsl_prim::fold_name(name)
+    })
+}
+
+fn is_set_like_type(ty: &str) -> bool {
+    let local = ty.split_once(':').map_or(ty, |(_, r)| r);
+    matches!(
+        local,
+        "AnyRef"
+            | "CatalogRef"
+            | "DocumentRef"
+            | "EnumRef"
+            | "ChartOfAccountsRef"
+            | "ChartOfCharacteristicTypesRef"
+            | "ExchangePlanRef"
+            | "BusinessProcessRef"
+            | "TaskRef"
+            | "BusinessProcessRoutePointRef"
+    )
+}
+
+fn is_system_enum_type(ty: &str) -> bool {
+    ty.ends_with(":AccumulationRecordType")
+        || ty.ends_with(":AccountType")
+        || ty.ends_with(":AccountingRecordType")
+        || ((ty.starts_with("dcscor:") || ty.starts_with("dcsset:"))
+            && ty.contains(":DataComposition"))
+        || ty.ends_with(":ComparisonType")
+}
+
+fn is_clearable_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "v8:ValueListType"
+            | "dcsset:DataCompositionSettings"
+            | "dcsset:DataCompositionUserSettings"
+            | "dcsset:DataCompositionFilter"
+            | "dcsset:DataCompositionOrder"
+            | "dcsset:DataCompositionSelection"
+            | "dcsset:DataCompositionConditionalAppearance"
+            | "dcsset:DataCompositionDataParameters"
+    )
+}
+
+fn supports_create_on_input(cfg: &Configuration, ty: &str) -> Option<bool> {
+    let local = ty.split_once(':').map_or(ty, |(_, r)| r);
+    if local.starts_with("BusinessProcessRoutePointRef.") {
+        return None;
+    }
+    let (_, obj) = applied_ref_object(cfg, ty)?;
+    Some(md_text_prop(obj, "CreateOnInput") == Some("Use"))
+}
+
+fn table_column_number_width(d: u32, f: u32, nonneg: bool, fallback_w: u32) -> u32 {
+    if d == 0 {
+        return fallback_w;
+    }
+    let int_digits = d.saturating_sub(f);
+    let sep =
+        (int_digits / 3).saturating_sub(u32::from(int_digits > 0 && int_digits.is_multiple_of(3)));
+    let chars = d + u32::from(f != 0) + u32::from(f != 0 && f == d) + u32::from(!nonneg) + sep;
+    let factor = if chars < 6 { 5.5_f64 } else { 5.4_f64 };
+    let w = (f64::from(chars) * factor * 0.125).ceil() as u32;
+    if w == 0 { fallback_w } else { w }
+}
+
+fn applied_ref_qc_mode(kind: MdKind, ty: &str, obj: &md_model::MdObject) -> u8 {
+    let local = ty.split_once(':').map_or(ty, |(_, r)| r);
+    if local.starts_with("BusinessProcessRoutePointRef.") {
+        return 3;
+    }
+    match kind {
+        MdKind::Document => 2,
+        MdKind::BusinessProcess | MdKind::Task => 0,
+        MdKind::ExchangePlan => {
+            if md_text_prop(obj, "QuickChoice") == Some("false") {
+                0
+            } else {
+                1
+            }
+        }
+        MdKind::Catalog | MdKind::ChartOfAccounts | MdKind::ChartOfCharacteristicTypes => {
+            match md_text_prop(obj, "ChoiceMode") {
+                Some("FromForm") => 2,
+                Some("QuickChoice") => 3,
+                _ => u8::from(md_text_prop(obj, "QuickChoice") == Some("true")),
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn resolve_table_column_create_button(
+    cfg: &Configuration,
+    types: &[String],
+    set_like: bool,
+    create_btn_prop: Tri,
+    attr: Option<&md_model::Child>,
+) -> Tri {
+    if create_btn_prop == Tri::False {
+        return Tri::False;
+    }
+    let total = types.len();
+    let can_create: Option<Vec<bool>> = if !set_like && total <= 20 {
+        let v: Vec<bool> = types
+            .iter()
+            .filter_map(|t| supports_create_on_input(cfg, t))
+            .collect();
+        if v.is_empty() {
+            return Tri::False;
+        }
+        if create_btn_prop == Tri::True && v.len() == total {
+            return Tri::True;
+        }
+        Some(v)
+    } else {
+        if create_btn_prop == Tri::True {
+            return Tri::Auto;
+        }
+        None
+    };
+
+    let edit_coi = attr.and_then(|a| match a.prop("CreateOnInput") {
+        Some(Value::Text(t)) => Some(t.as_str()),
+        _ => None,
+    });
+    match edit_coi {
+        Some("DontUse") => return Tri::False,
+        Some("Use") => {
+            return if can_create.as_ref().is_some_and(|v| v.len() == total) {
+                Tri::True
+            } else {
+                Tri::Auto
+            };
+        }
+        _ => {}
+    }
+
+    let Some(v) = can_create else {
+        return Tri::Auto;
+    };
+    if v.len() != total {
+        return Tri::Auto;
+    }
+    let n_use = v.iter().filter(|&&u| u).count();
+    if n_use == 0 {
+        Tri::False
+    } else if n_use == total {
+        Tri::True
+    } else {
+        Tri::Auto
+    }
+}
+
+fn input_table_column_attrs(
+    o: &Out,
+    c: Node,
+    form: &Form,
+    opts: InputTableColumnOpts<'_>,
+) -> String {
+    let name = c.attribute("name").unwrap_or_default();
+    let input = lf(c, "inputData");
+    let attr = data_attribute(form, o.desc, c);
+
+    let compat = super::session::compat_code(form.cfg);
+    let iface = form
+        .cfg
+        .props
+        .iter()
+        .find(|p| p.name == "InterfaceCompatibilityMode")
+        .and_then(|p| match &p.value {
+            Value::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    let is_85 = matches!(iface, "Version8_5EnableTaxi" | "Version8_5");
+    let is_82 = matches!(iface, "Version8_2" | "Version8_2EnableTaxi");
+    let taxi_or_85 = !is_82;
+    let gt_833 = compat > 80303;
+    let fallback_w: u32 = if compat < 80307 { 20 } else { 15 };
+
+    let tdp = lf(c, "tdp");
+    let tdp_child = |tag: &str| -> Option<&str> {
+        tdp.and_then(|t| {
+            t.descendants()
+                .find(|n| n.tag_name().name() == tag)
+                .and_then(|n| n.text())
+        })
+    };
+    let types: Vec<String> = tdp
+        .into_iter()
+        .flat_map(|t| t.children())
+        .filter(|n| n.tag_name().name() == "Type")
+        .filter_map(|n| {
+            let t = n.text()?;
+            Some(match t.split_once(':') {
+                Some((p, local))
+                    if p != "v8ui"
+                        && n.lookup_namespace_uri(Some(p))
+                            == Some("http://v8.1c.ru/8.1/data/ui") =>
+                {
+                    format!("v8ui:{local}")
+                }
+                _ => t.to_string(),
+            })
+        })
+        .collect();
+    let has_typeset = tdp.is_some_and(|t| t.children().any(|n| n.tag_name().name() == "TypeSet"));
+    let set_like = has_typeset || types.iter().any(|t| is_set_like_type(t));
+    let is_single = types.len() == 1 && !set_like;
+    let composite = set_like || types.len() >= 2;
+
+    let str_len: u32 = tdp_child("Length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let num_digits: u32 = tdp_child("Digits")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
+    let num_frac: u32 = tdp_child("FractionDigits")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let num_nonneg = number_nonnegative(c);
+    let date_dq: u8 = match tdp_child("DateFractions") {
+        Some("Date") => 1,
+        Some("Time") => 2,
+        _ => 3,
+    };
+    let default_date_fmt = match date_dq {
+        1 => "DLF=D",
+        2 => "DLF=T",
+        _ => "DLF=DT",
+    };
+
+    let mut mode: u8 = 0;
+    let mut info_clear = false;
+    let mut info_open = false;
+    let mut qc_mode: u8 = 0;
+    let mut ibs_background = false;
+    let mut dhfw: u32 = 0;
+    let mut w0: u32 = fallback_w;
+
+    if is_single {
+        let t = types[0].as_str();
+        if t == "xs:string" {
+            w0 = if str_len == 0 {
+                fallback_w
+            } else {
+                str_len.min(50)
+            };
+            qc_mode = 3;
+            dhfw = if str_len == 0 { 0 } else { str_len.min(20) };
+        } else if t == "xs:decimal" {
+            w0 = table_column_number_width(num_digits, num_frac, num_nonneg, fallback_w);
+            mode = if num_frac == 0 { 0 } else { 2 };
+            qc_mode = 3;
+            if num_digits > 0 {
+                dhfw = (num_digits + if num_frac != 0 { 1 + num_frac } else { 0 }).min(10);
+            }
+        } else if t == "xs:dateTime" {
+            let mut w: u32 = match date_dq {
+                3 => 13,
+                2 => 6,
+                _ => 7,
+            };
+            if compat >= 80307 {
+                w += 2;
+            }
+            if is_85 {
+                w += 3;
+            }
+            w0 = w;
+            mode = if date_dq == 2 && !is_85 { 0 } else { 2 };
+            qc_mode = 3;
+        } else if t == "xs:boolean" {
+            w0 = 10;
+            mode = 1;
+            qc_mode = 3;
+        } else if t == "v8ui:Picture" {
+            w0 = 2;
+            qc_mode = 3;
+        } else if t == "v8:StandardBeginningDate" {
+            w0 = 20;
+            mode = 3;
+            qc_mode = 3;
+        } else if matches!(
+            t,
+            "v8:TypeDescription" | "v8ui:Color" | "v8ui:Font" | "v8ui:Line" | "v8:StandardPeriod"
+        ) {
+            mode = 2;
+            qc_mode = 3;
+        } else if is_clearable_type(t) {
+            mode = 2;
+            info_clear = true;
+            qc_mode = 2;
+        } else if let Some(obj) = enum_ref_object(form.cfg, t) {
+            mode = 4;
+            info_open = false;
+            qc_mode = match md_text_prop(obj, "ChoiceMode") {
+                Some("FromForm") => 2,
+                Some("QuickChoice") => 3,
+                _ => u8::from(md_text_prop(obj, "QuickChoice") != Some("false")),
+            };
+        } else if let Some((kind, obj)) = applied_ref_object(form.cfg, t) {
+            mode = 4;
+            info_open = true;
+            if matches!(kind, MdKind::Catalog | MdKind::ChartOfAccounts) {
+                let len = if md_text_prop(obj, "DefaultPresentation") == Some("AsCode") {
+                    md_u32_prop(obj, "CodeLength")
+                } else {
+                    md_u32_prop(obj, "DescriptionLength")
+                }
+                .unwrap_or(0);
+                w0 = if len == 0 {
+                    fallback_w
+                } else {
+                    len.min(fallback_w)
+                };
+            }
+            qc_mode = applied_ref_qc_mode(kind, t, obj);
+            ibs_background =
+                md_text_prop(obj, "ChoiceDataGetModeOnInputByString") == Some("Background");
+        } else if is_system_enum_type(t) {
+            if compat >= 80303 {
+                mode = 1;
+            }
+            qc_mode = 3;
+        }
+    }
+
+    let auto_hor_stretch = if types.is_empty() || set_like {
+        true
+    } else {
+        types.iter().any(|t| match t.as_str() {
+            "xs:dateTime" | "xs:boolean" => false,
+            "xs:decimal" => num_digits == 0,
+            "xs:string" => str_len == 0 || str_len > 10,
+            _ => true,
+        })
+    };
+
+    let list_choice_mode = input.is_some_and(|d| {
+        matches!(
+            d.attribute("listChoice")
+                .or_else(|| d.attribute("listChoiceMode")),
+            Some("true")
+        )
+    });
+    let choose_type = input.and_then(|d| d.attribute("chooseType")) != Some("false");
+    let multiple_values = input.is_some_and(|d| d.attribute("multipleValues") == Some("true"));
+    let list_only = !composite && multiple_values && types.iter().any(|t| t == "v8:ValueListType");
+
+    let quick_choice_prop = match tri_attr(input, "quickChoice") {
+        Tri::Auto => match attr.and_then(|a| match a.prop("QuickChoice") {
+            Some(Value::Text(t)) => Some(t.as_str()),
+            Some(Value::Bool(true)) => Some("Use"),
+            Some(Value::Bool(false)) => Some("DontUse"),
+            _ => None,
+        }) {
+            Some("Use") => Tri::True,
+            Some("DontUse") => Tri::False,
+            _ => Tri::Auto,
+        },
+        other => other,
+    };
+
+    let auto_mark = match tri_attr(input, "autoMark") {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => attr.is_some_and(checks_filling),
+    };
+    let auto_choice = match tri_attr(input, "autoChoice") {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => auto_mark,
+    };
+    let mark_negatives = match tri_attr(input, "markNegatives") {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => {
+            attr.is_some_and(|a| matches!(a.prop("MarkNegatives"), Some(Value::Bool(true))))
+        }
+    };
+
+    let is_value_list = is_single && types[0] == "v8:ValueListType";
+    let final_qc_for_buttons = is_single;
+    let final_quick_choice = is_single && !is_value_list;
+    let final_ibs_mode = is_single;
+
+    let quick_for_buttons = match quick_choice_prop {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => final_qc_for_buttons,
+    };
+    let editable = opts.editable;
+
+    let choice_btn = match tri_attr(input, "choiceBtn") {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => {
+            if composite && choose_type {
+                true
+            } else if !editable {
+                false
+            } else if taxi_or_85 && gt_833 {
+                if list_choice_mode {
+                    false
+                } else if matches!(mode, 2 | 3) {
+                    true
+                } else if mode == 4 {
+                    !quick_for_buttons
+                } else {
+                    false
+                }
+            } else {
+                list_choice_mode || mode != 0
+            }
+        }
+    };
+
+    let explicit_rep: u8 = match input.and_then(|d| d.attribute("choiceBtnRep")) {
+        Some("ShowInDropList") => 1,
+        Some("ShowInDropListAndInInputField") => 2,
+        Some("ShowInInputField") => 3,
+        _ => 0,
+    };
+    let mut choice_btn_rep: u8 = if !gt_833 {
+        3
+    } else if !taxi_or_85 {
+        if list_choice_mode || quick_for_buttons {
+            3
+        } else if explicit_rep != 0 {
+            explicit_rep
+        } else if mode == 4 {
+            2
+        } else {
+            3
+        }
+    } else if explicit_rep != 0 {
+        explicit_rep
+    } else if mode == 4 {
+        1
+    } else {
+        3
+    };
+    if composite && choose_type {
+        choice_btn_rep = if choice_btn_rep == 1 { 2 } else { 3 };
+    }
+    let choice_btn_rep_str = match choice_btn_rep {
+        1 => "ShowInDropList",
+        2 => "ShowInDropListAndInInputField",
+        _ => "ShowInInputField",
+    };
+
+    let choice_list_btn = if gt_833 {
+        false
+    } else {
+        match tri_attr(input, "choiceListBtn") {
+            Tri::True => true,
+            Tri::False => false,
+            Tri::Auto => editable && mode == 3,
+        }
+    };
+
+    let drop_list_btn = if !gt_833 {
+        false
+    } else {
+        match tri_attr(input, "dropListBtn") {
+            Tri::True => true,
+            Tri::False => false,
+            Tri::Auto => {
+                if !editable {
+                    false
+                } else if mode == 3 {
+                    true
+                } else if taxi_or_85 {
+                    list_choice_mode || matches!(mode, 1 | 3 | 4)
+                } else {
+                    false
+                }
+            }
+        }
+    };
+
+    let clear_btn = match tri_attr(input, "clearBtn") {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => editable && info_clear && !list_only,
+    };
+
+    let spin_btn = match tri_attr(input, "spinBtn") {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => false,
+    };
+
+    let open_btn = match tri_attr(input, "openBtn") {
+        Tri::True => true,
+        Tri::False => false,
+        Tri::Auto => info_open && !list_only,
+    };
+
+    let mut btns: u32 = 0;
+    if choice_list_btn {
+        btns += 1;
+    }
+    if drop_list_btn {
+        btns += 1;
+    }
+    if choice_btn && choice_btn_rep != 1 {
+        btns += 1;
+    }
+    if clear_btn {
+        btns += 1;
+    }
+    if spin_btn {
+        btns += if is_85 { 2 } else { 1 };
+    }
+    if open_btn {
+        btns += 1;
+    }
+    if is_85 {
+        if c.attribute("warningOnEditRepres") == Some("Show")
+            || desc_prop(o.desc, name, "WarningOnEditRepresentation").as_deref() == Some("Show")
+        {
+            btns += 1;
+        }
+        if lf(c, "predefined")
+            .and_then(|p| lf(p, "contextMenuRef"))
+            .and_then(|r| r.attribute("name"))
+            .is_some_and(|cm| {
+                o.desc.and_then(|d| d.by_name.get(cm)).is_some_and(|nodes| {
+                    nodes.iter().any(|n| {
+                        n.children().any(|ch| {
+                            ch.tag_name().name() == "ChildItems"
+                                && ch.children().any(|item| item.is_element())
+                        })
+                    })
+                })
+            })
+        {
+            btns += 1;
+        }
+    }
+    if compat < 80307 {
+        let min_btns = if composite
+            || (!types.iter().any(|t| t == "xs:decimal") && !types.iter().any(|t| t == "xs:string"))
+        {
+            2
+        } else {
+            1
+        };
+        btns = btns.max(min_btns);
+    }
+
+    let own_width = input
+        .and_then(|d| d.attribute("width"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&w| w > 0);
+    let auto_max_width = input.and_then(|d| d.attribute("autoMaxWidth")) != Some("false")
+        && desc_prop(o.desc, name, "AutoMaxWidth").as_deref() != Some("false");
+    let max_width = input
+        .and_then(|d| d.attribute("maxWidth"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .or_else(|| desc_prop(o.desc, name, "MaxWidth").and_then(|s| s.parse::<u32>().ok()))
+        .unwrap_or(0);
+
+    let (width, use_std_font, final_btns) = match own_width {
+        Some(ow) => (ow, true, if compat >= 80307 { btns } else { 0 }),
+        None => {
+            if !auto_max_width && max_width > 0 && max_width < w0 {
+                (max_width, false, 0)
+            } else if auto_max_width && w0 > 40 {
+                (40, false, 0)
+            } else {
+                (w0, false, btns)
+            }
+        }
+    };
+
+    let height: u32 = input
+        .and_then(|d| d.attribute("rowsCount"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&h| h > 0)
+        .unwrap_or_else(|| {
+            if c.attribute("autoCellHeight") == Some("true")
+                || attr.is_some_and(|a| matches!(a.prop("MultiLine"), Some(Value::Bool(true))))
+            {
+                3
+            } else if input.is_some_and(|d| d.attribute("multiLine") == Some("true")) {
+                if is_85 { 3 } else { 2 }
+            } else {
+                1
+            }
+        });
+
+    let stretch = match desc_prop(o.desc, name, "HorizontalStretch")
+        .or_else(|| {
+            input
+                .and_then(|d| d.attribute("horStretch"))
+                .map(str::to_string)
+        })
+        .as_deref()
+    {
+        Some("true") => true,
+        Some("false") => false,
+        _ => is_85 || auto_hor_stretch || (compat >= 80310 && list_choice_mode),
+    };
+
+    let has_date = types.iter().any(|t| t == "xs:dateTime");
+    let format = c
+        .attribute("format")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            attr.and_then(|a| ru(a.prop("Format")))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| has_date.then(|| default_date_fmt.to_string()));
+    let input_format = input
+        .and_then(|d| d.attribute("editFormat"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            attr.and_then(|a| ru(a.prop("EditFormat")))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| has_date.then(|| default_date_fmt.to_string()));
+
+    let mask = input
+        .and_then(|d| d.attribute("mask"))
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            attr.and_then(|a| match a.prop("Mask") {
+                Some(Value::Text(t)) if !t.is_empty() => Some(t.clone()),
+                _ => None,
+            })
+        });
+
+    let enable_create = resolve_table_column_create_button(
+        form.cfg,
+        &types,
+        set_like,
+        tri_attr(input, "createBtn"),
+        attr,
+    );
+
+    let mut resolved_qc = quick_choice_prop;
+    if final_quick_choice {
+        match qc_mode {
+            0 if resolved_qc == Tri::Auto => resolved_qc = Tri::False,
+            1 if resolved_qc == Tri::Auto => resolved_qc = Tri::True,
+            2 => resolved_qc = Tri::False,
+            3 => resolved_qc = Tri::True,
+            _ => {}
+        }
+    }
+
+    let search_on_input = if types.is_empty() || set_like {
+        Some("Check")
+    } else {
+        None
+    };
+
+    let choice_val: Option<&str> = if mode == 4 {
+        if let Some(a) = attr {
+            match a.prop("ChoiceFoldersAndItems") {
+                Some(Value::Text(t)) if t == "Folders" => Some("Folders"),
+                Some(Value::Text(t)) if t == "FoldersAndItems" => None,
+                _ => Some("Items"),
+            }
+        } else if lf(c, "propName")
+            .and_then(|p| p.text())
+            .is_some_and(|p| p.contains('.'))
+            && data_object(form, o.desc, c).is_some()
+        {
+            Some("Items")
+        } else if compat < 80314 {
+            None
+        } else {
+            Some("Items")
+        }
+    } else {
+        None
+    };
+
+    let mut out = String::new();
+    if opts.emit_footer_and_header
+        && let Some(fh) = c.attribute("footerHAlign")
+    {
+        out.push_str(&format!(" footerHAlign=\"{}\"", esc(fh)));
+    }
+    if let Some(f) = &format {
+        out.push_str(&format!(" format=\"{}\"", esc(f)));
+    }
+    if let Some(f) = &input_format {
+        out.push_str(&format!(" inputFormat=\"{}\"", esc(f)));
+    }
+    if opts.emit_wrap_and_mark {
+        if input.is_some_and(|d| d.attribute("wrap") == Some("false")) {
+            out.push_str(" wrap=\"false\"");
+        }
+        if mark_negatives {
+            out.push_str(" markNegatives=\"true\"");
+        }
+    }
+    if drop_list_btn {
+        out.push_str(" dropListBtn=\"true\"");
+    }
+    if choice_btn {
+        out.push_str(" choiceBtn=\"true\"");
+    }
+    if choice_list_btn {
+        out.push_str(" choiceListBtn=\"true\"");
+    }
+    out.push_str(&format!(
+        " choiceBtnRepresentation=\"{choice_btn_rep_str}\""
+    ));
+    if clear_btn {
+        out.push_str(" clearBtn=\"true\"");
+    }
+    if spin_btn {
+        out.push_str(" spinBtn=\"true\"");
+    }
+    if open_btn {
+        out.push_str(" openBtn=\"true\"");
+    }
+    if auto_choice {
+        out.push_str(" autoChoice=\"true\"");
+    }
+    if auto_mark {
+        out.push_str(" autoMark=\"true\"");
+    }
+    if let Some(m) = &mask {
+        out.push_str(&format!(" mask=\"{}\"", esc(m)));
+    }
+    match enable_create {
+        Tri::True => out.push_str(" enableCreateButton=\"true\""),
+        Tri::Auto => out.push_str(" enableCreateButton=\"auto\""),
+        Tri::False => {}
+    }
+    match resolved_qc {
+        Tri::True => out.push_str(" quickChoice=\"true\""),
+        Tri::Auto => out.push_str(" quickChoice=\"auto\""),
+        Tri::False => {}
+    }
+    if !final_quick_choice {
+        out.push_str(" finalQuickChoice=\"false\"");
+    }
+    if ibs_background {
+        out.push_str(" inputByStringChoiceDataGetMode=\"Background\"");
+    }
+    if !final_ibs_mode {
+        out.push_str(" finalInputByStringChoiceDataGetMode=\"false\"");
+    }
+    if let Some(s) = search_on_input {
+        out.push_str(&format!(" searchOnInput=\"{s}\""));
+    }
+    if let Some(ch) = choice_val {
+        out.push_str(&format!(" choice=\"{ch}\""));
+    }
+    if list_choice_mode {
+        out.push_str(" listChoiceMode=\"true\"");
+    }
+    if opts.emit_footer_and_header && c.attribute("showInHeader") == Some("false") {
+        out.push_str(" showInHeader=\"false\"");
+    }
+    if stretch {
+        out.push_str(" stretch=\"Hor\"");
+    }
+    out.push_str(&format!(" width=\"{width}\""));
+    if use_std_font {
+        out.push_str(" useStdFontForWidthCalculate=\"true\"");
+    }
+    if final_btns > 0 {
+        out.push_str(&format!(" buttonsCount=\"{final_btns}\""));
+    }
+    out.push_str(&format!(" height=\"{height}\""));
+    if let Some(fix) = c.attribute("fixedInTable") {
+        out.push_str(&format!(" fixedInTable=\"{}\"", esc(fix)));
+    }
+    out.push_str(opts.importance);
+    if dhfw > 0 {
+        out.push_str(&format!(" defaultHeaderFooterWidth=\"{dhfw}\""));
+    }
+    if opts.emit_auto_width_in_table {
+        let aw = match c.attribute("autoWidthInTable") {
+            Some(v) if v != "Auto" => v,
+            _ if is_85 => "ByDataAndTitle",
+            _ => "None",
+        };
+        out.push_str(&format!(" autoWidthInTable=\"{}\"", esc(aw)));
+    }
+    out
+}
+
 fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> {
     let name = c.attribute("name").unwrap_or_default();
     if form.hidden.contains(name)
@@ -7541,6 +8448,80 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
         return Ok(());
     }
     let input = c.attribute("kind") == Some("InputField");
+    if input && !o.storage {
+        let editable = c.attribute("readOnly") != Some("true")
+            && !c.ancestors().any(|a| {
+                matches!(a.tag_name().name(), "table" | "group")
+                    && a.attribute("readOnly") == Some("true")
+            });
+        let title = column_title(form, o.desc, c, name)?;
+        let importance = match c
+            .attribute("displayImportance")
+            .map(str::to_string)
+            .or_else(|| desc_attr(o.desc, name, "DisplayImportance"))
+        {
+            Some(v) if v != "Usual" => format!(" displayImportance=\"{}\"", esc(&v)),
+            _ => " displayImportance=\"Auto\"".to_string(),
+        };
+        let attrs = input_table_column_attrs(
+            o,
+            c,
+            form,
+            InputTableColumnOpts {
+                editable,
+                emit_wrap_and_mark: true,
+                emit_footer_and_header: true,
+                emit_auto_width_in_table: true,
+                importance: &importance,
+            },
+        );
+        let def = if c.attribute("defItem") == Some("true") {
+            " def=\"true\""
+        } else {
+            ""
+        };
+        let cm =
+            context_menu_name(c).ok_or_else(|| format!("the context menu of the column {name}"))?;
+        let tooltip = if matches!(c.attribute("tooltipRepres"), None | Some("Balloon")) {
+            lf(c, "tooltip")
+                .and_then(|t| t.text())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .or_else(|| data_tooltip(form, o.desc, c))
+                .map(|t| format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(&t)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let headless = c
+            .ancestors()
+            .find(|a| a.has_tag_name((NS_LF, "table")))
+            .is_some_and(|t| t.attribute("showHeader") == Some("false"));
+        let (inv, shown_title) = if headless || c.attribute("showInHeader") == Some("false") {
+            (
+                format!("<hlfl:invTitle>{}</hlfl:invTitle>", esc(&title)),
+                String::new(),
+            )
+        } else {
+            (
+                String::new(),
+                format!("<hlfl:title>{}</hlfl:title>", esc(&title)),
+            )
+        };
+        o.item(
+            name,
+            Some(table),
+            &format!(
+                "<hlfl:elem xsi:type=\"hlfl:TableColumn\"{attrs}>{tooltip}{inv}<hlfl:e \
+formItem=\"{}\" readOnly=\"true\"{def}>{shown_title}<hlfl:cats><hlfl:item>ShowData</hlfl:item><hlfl:item>Primary</hlfl:item>\
+</hlfl:cats></hlfl:e><hlfl:ewcm><hlfl:cm>{}</hlfl:cm></hlfl:ewcm></hlfl:elem>",
+                esc(name),
+                esc(cm)
+            ),
+        );
+        context_menu(o, c);
+        return Ok(());
+    }
     let input_ref = input && column_catalog(form, c).is_some();
     if input && !input_ref && !matches!(field_type(c), Ok(FieldType::String(_))) {
         return Err(format!("the layout of the column {name} (InputField)"));

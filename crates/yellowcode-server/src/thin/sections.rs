@@ -108,7 +108,6 @@ struct Command {
     reference: (String, String),
     key: (String, String, String),
     object: String,
-    object_name: String,
     kind: MdKind,
     unseen: Option<String>,
     xml: String,
@@ -144,8 +143,53 @@ pub struct Section {
     pub explanation: Option<String>,
     pub picture: Option<String>,
     pub picture_transparent: bool,
+    picture_tx: Option<i32>,
+    picture_ty: Option<i32>,
     pub picture_std: bool,
     root: Result<Node, Refusal>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PictureRef {
+    name: String,
+    transparent: bool,
+    std: bool,
+    tx: Option<i32>,
+    ty: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PicContext {
+    CommandAnswer,
+    Commands,
+    FuncMenuCommand,
+}
+
+impl PictureRef {
+    fn xml(&self, ctx: PicContext) -> String {
+        let mut attrs = String::new();
+        if !self.transparent {
+            attrs.push_str(" t=\"false\"");
+        } else {
+            if let Some(x) = self.tx.filter(|&v| v != -1) {
+                attrs.push_str(&format!(" tx=\"{x}\""));
+            }
+            if let Some(y) = self.ty.filter(|&v| v != -1) {
+                attrs.push_str(&format!(" ty=\"{y}\""));
+            }
+        }
+        let name = esc(&self.name);
+        match ctx {
+            PicContext::CommandAnswer => format!(
+                "<pic xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" \
+xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui\"{attrs} ref=\"d2p1:{name}\"/>"
+            ),
+            PicContext::Commands => format!("<cmi:pic{attrs} ref=\"v8ui:{name}\"/>"),
+            PicContext::FuncMenuCommand => format!(
+                "<pic xmlns:d4p1=\"http://v8.1c.ru/8.1/data/ui\"{attrs} ref=\"d4p1:{name}\"/>"
+            ),
+        }
+    }
 }
 
 impl Section {
@@ -154,12 +198,14 @@ impl Section {
             .picture
             .as_ref()
             .map(|p| {
-                format!(
-                    "<pic xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\" xmlns:d2p1=\"http://v8.1c.ru/8.1/data/ui\"{} \
-ref=\"d2p1:{}\"/>",
-                    if self.picture_transparent { "" } else { " t=\"false\"" },
-                    esc(p)
-                )
+                PictureRef {
+                    name: p.clone(),
+                    transparent: self.picture_transparent,
+                    std: self.picture_std,
+                    tx: self.picture_tx,
+                    ty: self.picture_ty,
+                }
+                .xml(PicContext::CommandAnswer)
             })
             .unwrap_or_default();
         command_answer(
@@ -224,12 +270,16 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         }
         let mut blocks = Vec::new();
         for child in &root.children {
-            let cmds: Vec<String> = child
-                .commands
-                .iter()
-                .filter(|c| shown(c, Group::Navigator))
-                .map(|c| menu_item(&c.menu, false))
-                .collect();
+            let mut cmds = Vec::new();
+            for (group, important) in [(Group::Important, true), (Group::Navigator, false)] {
+                cmds.extend(
+                    child
+                        .commands
+                        .iter()
+                        .filter(|c| shown(c, group))
+                        .map(|c| menu_item(&c.menu, important)),
+                );
+            }
             if cmds.is_empty() {
                 continue;
             }
@@ -688,6 +738,9 @@ fn list_words(kind: MdKind) -> Option<(&'static str, &'static str)> {
             ("ChartOfCharacteristicTypes", "ПланВидовХарактеристик")
         }
         MdKind::ChartOfAccounts => ("ChartOfAccounts", "ПланСчетов"),
+        MdKind::AccountingRegister => ("AccountingRegister", "РегистрБухгалтерии"),
+        MdKind::ChartOfCalculationTypes => ("ChartOfCalculationTypes", "ПланВидовРасчета"),
+        MdKind::CalculationRegister => ("CalculationRegister", "РегистрРасчета"),
         MdKind::BusinessProcess => ("BusinessProcess", "БизнесПроцесс"),
         MdKind::Task => ("Task", "Задача"),
         MdKind::InformationRegister => ("InformationRegister", "РегистрСведений"),
@@ -695,6 +748,38 @@ fn list_words(kind: MdKind) -> Option<(&'static str, &'static str)> {
         MdKind::AccumulationRegister => ("AccumulationRegister", "РегистрНакопления"),
         _ => return None,
     })
+}
+
+fn command_xml_with_pic(
+    p: &str,
+    id: &str,
+    (name_int, name_rus): (&str, &str),
+    md: &str,
+    text: &str,
+    tooltip: Option<&str>,
+    picture: Option<&PictureRef>,
+) -> String {
+    let tooltip = tooltip
+        .map(|t| format!("<{p}tooltip>{}</{p}tooltip>", esc(t)))
+        .unwrap_or_default();
+    let pic = picture
+        .map(|pic| {
+            if p == "cmi:" {
+                pic.xml(PicContext::Commands)
+            } else {
+                pic.xml(PicContext::Commands).replace("<cmi:pic", "<pic")
+            }
+        })
+        .unwrap_or_default();
+    format!(
+        "<{p}command id=\"{id}\" nameInt=\"{}\" nameRus=\"{}\" md=\"{}\" url=\"e1cib/command/{}\" include=\"true\">\
+<{p}text>{}</{p}text>{tooltip}{pic}</{p}command>",
+        esc(name_int),
+        esc(name_rus),
+        esc(md),
+        esc(name_rus),
+        esc(text)
+    )
 }
 
 fn command_xml(
@@ -706,26 +791,24 @@ fn command_xml(
     text: &str,
     tooltip: Option<&str>,
 ) -> String {
-    let tooltip = tooltip
-        .map(|t| format!("<{p}tooltip>{}</{p}tooltip>", esc(t)))
-        .unwrap_or_default();
-    format!(
-        "<{p}command id=\"{id}\" nameInt=\"{}\" nameRus=\"{}\" md=\"{}\" url=\"e1cib/command/{}\" include=\"true\">\
-<{p}text>{}</{p}text>{tooltip}</{p}command>",
-        esc(name_int),
-        esc(name_rus),
-        esc(md),
-        esc(name_rus),
-        esc(text)
-    )
+    command_xml_with_pic(p, id, (name_int, name_rus), md, text, tooltip, None)
 }
 
-fn menu_command(id: &str, name_rus: &str, text: &str, tooltip: Option<&str>) -> String {
+fn menu_command(
+    id: &str,
+    name_rus: &str,
+    text: &str,
+    tooltip: Option<&str>,
+    picture: Option<&PictureRef>,
+) -> String {
     let tooltip = tooltip
         .map(|t| format!("<tooltip>{}</tooltip>", esc(t)))
         .unwrap_or_default();
+    let pic = picture
+        .map(|pic| pic.xml(PicContext::FuncMenuCommand))
+        .unwrap_or_default();
     format!(
-        "<id>{id}</id><url>e1cib/command/{}</url><text>{}</text>{tooltip}",
+        "<id>{id}</id><url>e1cib/command/{}</url><text>{}</text>{tooltip}{pic}",
         esc(name_rus),
         esc(text)
     )
@@ -748,26 +831,33 @@ struct Part<'a> {
     md: &'a str,
     text: String,
     tooltip: Option<String>,
+    picture: Option<PictureRef>,
     unseen: Option<String>,
     menu_text: Option<String>,
 }
 
 fn part(o: &MdObject, p: Part<'_>) -> Command {
-    let xml = command_xml(
+    let xml = command_xml_with_pic(
         "cmi:",
         &format!("{}:{}", p.index, p.id),
-        &p.name_int,
-        &p.name_rus,
+        (&p.name_int, &p.name_rus),
         p.md,
         &p.text,
         p.tooltip.as_deref(),
+        p.picture.as_ref(),
     );
     let menu = menu_command(
         &format!("{}:{}", p.index, p.id),
         &p.name_rus,
         p.menu_text.as_deref().unwrap_or(&p.text),
         p.tooltip.as_deref(),
+        p.picture.as_ref(),
     );
+    let more_pic = p
+        .picture
+        .as_ref()
+        .map(|pic| pic.xml(PicContext::CommandAnswer))
+        .unwrap_or_default();
     Command {
         menu,
         url: format!("e1cib/command/{}", p.name_rus),
@@ -781,7 +871,7 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
                 p.md,
                 &format!("e1cib/command/{}", p.name_rus),
                 (&p.text, tooltip),
-                "",
+                &more_pic,
             )),
             ("0", None) => Some(
                 command_answer(
@@ -791,7 +881,7 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
                     p.md,
                     &format!("e1cib/command/{}", p.name_rus),
                     (&p.text, ""),
-                    "",
+                    &more_pic,
                 )
                 .replace(NO_TOOLTIP, ""),
             ),
@@ -802,7 +892,7 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
                 p.md,
                 &format!("e1cib/command/{}", p.name_rus),
                 (&p.text, tooltip.unwrap_or(&p.text)),
-                "",
+                &more_pic,
             )),
             _ => None,
         },
@@ -811,23 +901,54 @@ fn part(o: &MdObject, p: Part<'_>) -> Command {
         reference: (p.index.to_owned(), p.id.to_ascii_lowercase()),
         key: (fold(&p.text), p.text, p.id),
         object: o.id.to_string(),
-        object_name: format!("{}.{}", o.kind.as_str(), o.name),
         kind: o.kind,
         unseen: p.unseen,
         xml,
     }
 }
 
-fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>, Refusal> {
+fn commands_of(
+    ix: &Index<'_>,
+    o: &MdObject,
+    lang: &str,
+    subsystem: &str,
+) -> Result<Vec<Command>, Refusal> {
     let shown = local(&o.synonym, lang).unwrap_or_else(|| o.name.clone());
     let full = format!("{}.{}", o.kind.as_str(), o.name);
     let standard = !matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false)));
     let id = o.id.to_string();
     let mut out = Vec::new();
-    if o.kind == MdKind::CommonPicture {
-        return Ok(out);
-    }
     match o.kind {
+        MdKind::Configuration
+        | MdKind::Language
+        | MdKind::Subsystem
+        | MdKind::StyleItem
+        | MdKind::Style
+        | MdKind::CommonPicture
+        | MdKind::Interface
+        | MdKind::SessionParameter
+        | MdKind::Role
+        | MdKind::CommonTemplate
+        | MdKind::FilterCriterion
+        | MdKind::CommonModule
+        | MdKind::CommonAttribute
+        | MdKind::XDTOPackage
+        | MdKind::WebService
+        | MdKind::HTTPService
+        | MdKind::WSReference
+        | MdKind::EventSubscription
+        | MdKind::ScheduledJob
+        | MdKind::SettingsStorage
+        | MdKind::FunctionalOption
+        | MdKind::FunctionalOptionsParameter
+        | MdKind::DefinedType
+        | MdKind::CommandGroup
+        | MdKind::DocumentNumerator
+        | MdKind::Sequence
+        | MdKind::IntegrationService
+        | MdKind::Bot
+        | MdKind::WebSocketClient
+        | MdKind::PaletteColor => return Ok(out),
         MdKind::Enum => {
             if standard {
                 let text = local_prop(o, "ListPresentation", lang).unwrap_or_else(|| shown.clone());
@@ -843,6 +964,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                         md: &o.name,
                         tooltip: Some(text.clone()),
                         text,
+                        picture: None,
                         unseen: Some(format!("the list of {full}")),
                         menu_text: None,
                     },
@@ -850,7 +972,6 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
             }
             return Ok(out);
         }
-        MdKind::FilterCriterion => return Ok(out),
         _ => {}
     }
     let explanation = explanation(o, lang);
@@ -865,10 +986,13 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 o,
                 Part {
                     group: Group::Navigator,
-                    visible: !(o.kind == MdKind::AccumulationRegister
-                        || o.kind == MdKind::InformationRegister
-                            && super::model::text(o.prop("WriteMode"))
-                                == Some("RecorderSubordinate")),
+                    visible: !(matches!(
+                        o.kind,
+                        MdKind::AccumulationRegister
+                            | MdKind::AccountingRegister
+                            | MdKind::CalculationRegister
+                    ) || o.kind == MdKind::InformationRegister
+                        && super::model::text(o.prop("WriteMode")) == Some("RecorderSubordinate")),
                     index: "0",
                     id: id.clone(),
                     name_int: format!("{en}.{}.OpenList", o.name),
@@ -876,110 +1000,125 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                     md: &o.name,
                     tooltip: Some(tooltip),
                     text,
+                    picture: None,
                     unseen: None,
                     menu_text: None,
                 },
             ));
-            let (presentation, extended) = match o.kind {
-                MdKind::InformationRegister => ("RecordPresentation", "ExtendedRecordPresentation"),
-                _ => ("ObjectPresentation", "ExtendedObjectPresentation"),
-            };
-            let object = local_prop(o, presentation, lang).unwrap_or_else(|| shown.clone());
-            let unseen = if !matches!(
+            if !matches!(
                 o.kind,
-                MdKind::Catalog | MdKind::Document | MdKind::InformationRegister
+                MdKind::AccountingRegister | MdKind::CalculationRegister
             ) {
-                Some(format!("the command Создать of {full}"))
-            } else {
-                local_prop(o, extended, lang)
-                    .filter(|e| explanation.is_none() && *e != object)
-                    .map(|_| format!("{extended} of {full}"))
-            };
-            let template = texts::text(texts::CREATE_COMMAND);
-            let mut lines = template.split('\n');
-            let text = lines.next().unwrap_or_default().replacen("%s", &object, 1);
-            let tooltip = lines.next().unwrap_or_default().replacen(
-                "%s",
-                explanation.as_deref().unwrap_or(&object),
-                1,
-            );
-            let create_tooltip = tooltip.clone();
-            let mut create = part(
-                o,
-                Part {
-                    group: Group::Create,
-                    visible: false,
-                    index: "1",
-                    id: id.clone(),
-                    name_int: format!("{en}.{}.Create", o.name),
-                    name_rus: format!("{ru}.{}.Создать", o.name),
-                    md: &o.name,
-                    text,
-                    tooltip: Some(tooltip),
-                    unseen,
-                    menu_text: Some(object.clone()),
-                },
-            );
-            if o.kind == MdKind::Catalog && create.unseen.is_none() {
-                create.url_answer = Some(command_answer(
-                    &format!("1:{id}"),
-                    &format!("{en}.{}.Create", o.name),
-                    &format!("{ru}.{}.Создать", o.name),
-                    &o.name,
-                    &format!("e1cib/command/{ru}.{}.Создать", o.name),
-                    (&create.text, &create_tooltip),
-                    "",
-                ));
-            }
-            create.searched = match o.kind {
-                MdKind::Catalog
-                | MdKind::Document
-                | MdKind::InformationRegister
-                | MdKind::ChartOfCharacteristicTypes => Ok(true),
-                MdKind::AccumulationRegister | MdKind::DocumentJournal => Ok(false),
-                _ => Err(format!("the command Создать of {full}")),
-            };
-            out.push(create);
-            let mut folder = part(
-                o,
-                Part {
-                    group: Group::Create,
-                    visible: false,
-                    index: "2",
-                    id: id.clone(),
-                    name_int: format!("{en}.{}.CreateFolder", o.name),
-                    name_rus: format!("{ru}.{}.СоздатьГруппу", o.name),
-                    md: &o.name,
-                    text: shown.clone(),
-                    tooltip: None,
-                    unseen: Some(format!("the command СоздатьГруппу of {full}")),
-                    menu_text: None,
-                },
-            );
-            let hierarchy =
-                super::model::text(o.prop("HierarchyType")).unwrap_or("HierarchyFoldersAndItems");
-            folder.searched = match o.kind {
-                MdKind::Catalog
-                    if flag(o, "Hierarchical") && hierarchy == "HierarchyFoldersAndItems" =>
-                {
-                    folder.text = format!("{shown}: создать группу");
-                    Ok(true)
+                let (presentation, extended) = match o.kind {
+                    MdKind::InformationRegister => {
+                        ("RecordPresentation", "ExtendedRecordPresentation")
+                    }
+                    _ => ("ObjectPresentation", "ExtendedObjectPresentation"),
+                };
+                let object = local_prop(o, presentation, lang).unwrap_or_else(|| shown.clone());
+                let unseen = if !matches!(
+                    o.kind,
+                    MdKind::Catalog | MdKind::Document | MdKind::InformationRegister
+                ) {
+                    Some(format!("the command Создать of {full}"))
+                } else {
+                    local_prop(o, extended, lang)
+                        .filter(|e| explanation.is_none() && *e != object)
+                        .map(|_| format!("{extended} of {full}"))
+                };
+                let template = texts::text(texts::CREATE_COMMAND);
+                let mut lines = template.split('\n');
+                let text = lines.next().unwrap_or_default().replacen("%s", &object, 1);
+                let tooltip = lines.next().unwrap_or_default().replacen(
+                    "%s",
+                    explanation.as_deref().unwrap_or(&object),
+                    1,
+                );
+                let create_tooltip = tooltip.clone();
+                let mut create = part(
+                    o,
+                    Part {
+                        group: Group::Create,
+                        visible: false,
+                        index: "1",
+                        id: id.clone(),
+                        name_int: format!("{en}.{}.Create", o.name),
+                        name_rus: format!("{ru}.{}.Создать", o.name),
+                        md: &o.name,
+                        text,
+                        tooltip: Some(tooltip),
+                        picture: None,
+                        unseen,
+                        menu_text: Some(object.clone()),
+                    },
+                );
+                if create.unseen.is_none() {
+                    create.url_answer = Some(command_answer(
+                        &format!("1:{id}"),
+                        &format!("{en}.{}.Create", o.name),
+                        &format!("{ru}.{}.Создать", o.name),
+                        &o.name,
+                        &format!("e1cib/command/{ru}.{}.Создать", o.name),
+                        (&create.text, &create_tooltip),
+                        "",
+                    ));
                 }
-                MdKind::Catalog
-                | MdKind::Document
-                | MdKind::InformationRegister
-                | MdKind::AccumulationRegister
-                | MdKind::DocumentJournal => Ok(false),
-                MdKind::ChartOfCharacteristicTypes if !flag(o, "Hierarchical") => Ok(false),
-                _ => Err(format!("the command СоздатьГруппу of {full}")),
-            };
-            if o.kind == MdKind::Catalog
-                && flag(o, "Hierarchical")
-                && hierarchy != "HierarchyFoldersAndItems"
-            {
-                folder.searched = Err(format!("the command СоздатьГруппу of {full} ({hierarchy})"));
+                create.searched = match o.kind {
+                    MdKind::Catalog
+                    | MdKind::Document
+                    | MdKind::InformationRegister
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ChartOfAccounts
+                    | MdKind::ChartOfCalculationTypes => Ok(true),
+                    MdKind::AccumulationRegister | MdKind::DocumentJournal => Ok(false),
+                    _ => Err(format!("the command Создать of {full}")),
+                };
+                out.push(create);
+                let mut folder = part(
+                    o,
+                    Part {
+                        group: Group::Create,
+                        visible: false,
+                        index: "2",
+                        id: id.clone(),
+                        name_int: format!("{en}.{}.CreateFolder", o.name),
+                        name_rus: format!("{ru}.{}.СоздатьГруппу", o.name),
+                        md: &o.name,
+                        text: shown.clone(),
+                        tooltip: None,
+                        picture: None,
+                        unseen: Some(format!("the command СоздатьГруппу of {full}")),
+                        menu_text: None,
+                    },
+                );
+                let hierarchy = super::model::text(o.prop("HierarchyType"))
+                    .unwrap_or("HierarchyFoldersAndItems");
+                folder.searched = match o.kind {
+                    MdKind::Catalog
+                        if flag(o, "Hierarchical") && hierarchy == "HierarchyFoldersAndItems" =>
+                    {
+                        folder.text = format!("{shown}: создать группу");
+                        Ok(true)
+                    }
+                    MdKind::Catalog
+                    | MdKind::Document
+                    | MdKind::InformationRegister
+                    | MdKind::AccumulationRegister
+                    | MdKind::DocumentJournal
+                    | MdKind::ChartOfAccounts
+                    | MdKind::ChartOfCalculationTypes => Ok(false),
+                    MdKind::ChartOfCharacteristicTypes if !flag(o, "Hierarchical") => Ok(false),
+                    _ => Err(format!("the command СоздатьГруппу of {full}")),
+                };
+                if o.kind == MdKind::Catalog
+                    && flag(o, "Hierarchical")
+                    && hierarchy != "HierarchyFoldersAndItems"
+                {
+                    folder.searched =
+                        Err(format!("the command СоздатьГруппу of {full} ({hierarchy})"));
+                }
+                out.push(folder);
             }
-            out.push(folder);
         }
     } else {
         let open = match o.kind {
@@ -994,8 +1133,21 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 )));
             }
         };
+        let has_open_target = match o.kind {
+            MdKind::Report => {
+                is_set(o.prop("DefaultForm"), lang)
+                    || is_set(o.prop("AuxiliaryForm"), lang)
+                    || is_set(o.prop("MainDataCompositionSchema"), lang)
+            }
+            MdKind::DataProcessor => {
+                is_set(o.prop("DefaultForm"), lang) || is_set(o.prop("AuxiliaryForm"), lang)
+            }
+            MdKind::CommonForm => text(o.prop("FormType")) != Some("Ordinary"),
+            _ => true,
+        };
         if let Some((group, index, en, ru)) = open
             && standard
+            && has_open_target
         {
             let unseen = local_prop(o, "ExtendedPresentation", lang)
                 .filter(|e| explanation.is_none() && *e != shown)
@@ -1012,6 +1164,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                     md: &o.name,
                     text: shown.clone(),
                     tooltip: Some(explanation.clone().unwrap_or_else(|| shown.clone())),
+                    picture: None,
                     unseen,
                     menu_text: None,
                 },
@@ -1027,9 +1180,14 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
         if is_set(o.prop("CommandParameterType"), lang) {
             return Err(Refusal(format!("CommandParameterType of {full}")));
         }
+        let (pic, pic_err) =
+            match parse_picture_prop(o.prop("Picture"), &format!("Picture of {full}")) {
+                Ok(p) => (p, None),
+                Err(r) => (None, Some(r.0)),
+            };
         let unseen = (group == Group::Create)
             .then(|| format!("the group {} of {full}", group_name.unwrap_or_default()))
-            .or_else(|| is_set(o.prop("Picture"), lang).then(|| format!("Picture of {full}")));
+            .or(pic_err);
         out.push(part(
             o,
             Part {
@@ -1042,6 +1200,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                 md: &o.name,
                 text: shown.clone(),
                 tooltip: local_prop(o, "ToolTip", lang),
+                picture: pic,
                 unseen,
                 menu_text: None,
             },
@@ -1055,21 +1214,26 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
         if is_set(cmd.prop("CommandParameterType"), lang) {
             continue;
         }
-        if text(cmd.prop("Group")).is_some_and(|g| g.starts_with("Form")) {
+        if text(cmd.prop("Group")).is_some_and(|g| is_form_group(ix, g)) {
             continue;
         }
         let name = format!("{full}.Command.{}", cmd.name);
         let group = text(cmd.prop("Group")).and_then(Group::of);
         let representation = text(cmd.prop("Representation")).unwrap_or("Auto");
+        let (pic, pic_err) =
+            match parse_picture_prop(cmd.prop("Picture"), &format!("Picture of {name}")) {
+                Ok(p) => (p, None),
+                Err(r) => (None, Some(r.0)),
+            };
         let unseen = match group {
             None => Some(format!(
                 "the group {} of {name}",
                 text(cmd.prop("Group")).unwrap_or("(none)")
             )),
-            Some(_) => ["Picture", "Shortcut"]
-                .into_iter()
-                .find(|p| is_set(cmd.prop(p), lang))
-                .map(|p| format!("{p} of {name}"))
+            Some(_) => pic_err
+                .or_else(|| {
+                    is_set(cmd.prop("Shortcut"), lang).then(|| format!("Shortcut of {name}"))
+                })
                 .or_else(|| {
                     (representation != "Auto")
                         .then(|| format!("the representation {representation} of {name}"))
@@ -1095,6 +1259,7 @@ fn commands_of(o: &MdObject, lang: &str, subsystem: &str) -> Result<Vec<Command>
                     Some(Value::LStr(t)) => local(t, lang),
                     _ => None,
                 },
+                picture: pic,
                 unseen,
                 menu_text: None,
             },
@@ -1107,6 +1272,16 @@ struct Index<'c> {
     by_id: HashMap<String, &'c MdObject>,
     by_name: HashMap<String, &'c MdObject>,
     content_missed: bool,
+}
+
+fn is_form_group(ix: &Index<'_>, g: &str) -> bool {
+    g.starts_with("Form")
+        || ix
+            .by_name
+            .get(g)
+            .or_else(|| ix.by_id.get(g))
+            .filter(|grp| grp.kind == MdKind::CommandGroup)
+            .is_some_and(|grp| text(grp.prop("Category")).is_some_and(|k| k.starts_with("Form")))
 }
 
 impl<'c> Index<'c> {
@@ -1167,61 +1342,65 @@ fn content<'c>(ix: &Index<'c>, s: &MdObject) -> Result<Vec<&'c MdObject>, Refusa
     Ok(out)
 }
 
-pub(crate) fn picture_transparent(s: &MdObject) -> bool {
-    let Some(Value::Xml(x)) = s.prop("Picture") else {
-        return false;
-    };
-    x.children.iter().any(|c| {
-        c.name.rsplit(':').next() == Some("LoadTransparent")
-            && c.text.as_deref().map(str::trim) == Some("true")
-    })
-}
-
-pub(crate) fn picture_std(s: &MdObject) -> bool {
-    let Some(Value::Xml(x)) = s.prop("Picture") else {
-        return false;
-    };
-    x.children.iter().any(|c| {
-        c.name.rsplit(':').next() == Some("Ref")
-            && c.text
-                .as_deref()
-                .is_some_and(|t| t.trim().starts_with("StdPicture."))
-    })
-}
-
-pub(crate) fn picture(s: &MdObject) -> Result<Option<String>, Refusal> {
-    let Some(Value::Xml(x)) = s.prop("Picture") else {
+fn parse_picture_prop(prop: Option<&Value>, what: &str) -> Result<Option<PictureRef>, Refusal> {
+    let Some(Value::Xml(x)) = prop else {
         return Ok(None);
     };
     if x.children.is_empty() && x.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
         return Ok(None);
     }
     let mut name = None;
+    let mut std = false;
+    let mut transparent = false;
+    let mut tx = None;
+    let mut ty = None;
     for child in &x.children {
         let tag = child.name.rsplit(':').next().unwrap_or_default();
         let value = child.text.as_deref().unwrap_or_default().trim();
         match tag {
             "Ref" => {
-                name = value
-                    .strip_prefix("CommonPicture.")
-                    .or_else(|| value.strip_prefix("StdPicture."))
-                    .map(str::to_owned)
+                if let Some(n) = value.strip_prefix("CommonPicture.") {
+                    name = Some(n.to_owned());
+                    std = false;
+                } else if let Some(n) = value.strip_prefix("StdPicture.") {
+                    name = Some(n.to_owned());
+                    std = true;
+                }
             }
-            "LoadTransparent" if value == "false" || value == "true" => {}
+            "LoadTransparent" if value == "true" => transparent = true,
+            "LoadTransparent" if value == "false" => transparent = false,
+            "TransparentPixel" => {
+                for (k, v) in &child.attrs {
+                    if k == "x" {
+                        tx = v.trim().parse::<i32>().ok().filter(|&n| n != -1);
+                    } else if k == "y" {
+                        ty = v.trim().parse::<i32>().ok().filter(|&n| n != -1);
+                    }
+                }
+            }
             _ => {
-                return Err(Refusal(format!(
-                    "the picture of the subsystem {} ({tag})",
-                    s.name
-                )));
+                return Err(Refusal(format!("{what} ({tag})")));
             }
         }
     }
-    name.map(Some).ok_or_else(|| {
-        Refusal(format!(
-            "the picture of the subsystem {} (not a common picture)",
-            s.name
-        ))
+    name.map(|name| {
+        Some(PictureRef {
+            name,
+            transparent,
+            std,
+            tx,
+            ty,
+        })
     })
+    .ok_or_else(|| Refusal(format!("{what} (not a common picture)")))
+}
+
+pub(crate) fn picture(s: &MdObject) -> Result<Option<String>, Refusal> {
+    Ok(parse_picture_prop(
+        s.prop("Picture"),
+        &format!("the picture of the subsystem {}", s.name),
+    )?
+    .map(|p| p.name))
 }
 
 fn by_name(a: &MdObject, b: &MdObject) -> std::cmp::Ordering {
@@ -1262,7 +1441,7 @@ fn node(
     }
     let mut commands = Vec::new();
     for o in content(ix, s)? {
-        for c in commands_of(o, lang, &s.name)? {
+        for c in commands_of(ix, o, lang, &s.name)? {
             if !commands
                 .iter()
                 .any(|x: &Command| x.reference == c.reference)
@@ -1285,31 +1464,23 @@ fn node(
             ))
         })?,
     };
-    let by_roles = apply(&settings, &mut commands, path, access, &denied)?;
+    let by_roles = apply(ix, &settings, &mut commands, path, access)?;
     let mut search = commands.clone();
     order(&settings, &mut search);
     let mut children_lifted = Vec::new();
     let mut nested_ones: Vec<&MdObject> = s.subsystems.iter().collect();
     nested_ones.sort_by(|a, b| by_name(a, b));
     if !settings.subsystems_order.is_empty() {
-        let mut ordered = Vec::new();
+        let mut ordered = Vec::with_capacity(nested_ones.len());
         for id in &settings.subsystems_order {
-            let at = nested_ones
+            if let Some(at) = nested_ones
                 .iter()
                 .position(|o| o.id.to_string().eq_ignore_ascii_case(id))
-                .ok_or_else(|| {
-                    Refusal(format!(
-                        "the order of the subsystems of {path} names {id}, not a nested subsystem"
-                    ))
-                })?;
-            ordered.push(nested_ones.remove(at));
+            {
+                ordered.push(nested_ones.remove(at));
+            }
         }
-        if let Some(left) = nested_ones.first() {
-            return Err(Refusal(format!(
-                "the order of the subsystems of {path} without {}",
-                left.name
-            )));
-        }
+        ordered.append(&mut nested_ones);
         nested_ones = ordered;
     }
     let mut children = Vec::new();
@@ -1340,39 +1511,30 @@ fn node(
         }
     }
     if nested {
+        order(&settings, &mut commands);
         let mut own = Vec::new();
         for c in commands {
             if !c.visible {
                 continue;
             }
             match c.group {
-                Group::Navigator => own.push(c),
-                g if g.is_panel() => lifted.push(c),
-                g => {
-                    return Err(Refusal(format!(
-                        "the command {} in the group {g:?} of the nested subsystem {path}",
-                        c.object_name
-                    )));
-                }
+                Group::Important | Group::Navigator => own.push(c),
+                Group::SeeAlso | Group::Create | Group::Reports | Group::Tools => lifted.push(c),
             }
         }
         commands = own;
         lifted.append(&mut children_lifted);
-        order(&settings, &mut commands);
     } else {
-        let mut from_nested = Vec::new();
+        order(&settings, &mut commands);
         for c in children_lifted {
             if !commands
                 .iter()
                 .any(|x| x.reference == c.reference && x.visible)
             {
                 commands.retain(|x| x.reference != c.reference);
-                from_nested.push(c);
+                commands.push(c);
             }
         }
-        order(&settings, &mut commands);
-        order(&settings, &mut from_nested);
-        commands.append(&mut from_nested);
     }
     if !commands.iter().any(|c| c.visible) && children.is_empty() {
         return Ok(None);
@@ -1409,29 +1571,21 @@ fn node(
 }
 
 fn apply(
+    ix: &Index<'_>,
     settings: &Settings,
     commands: &mut [Command],
     path: &str,
     access: &Access<'_>,
-    denied: &[(String, String)],
 ) -> Result<bool, Refusal> {
     let what = format!("the command interface of the subsystem {path}");
     let mut by_roles = false;
     for (r, v) in &settings.visibility {
-        by_roles |= v.roles > 0;
-        match commands
+        if let Some(c) = commands
             .iter_mut()
             .find(|c| c.reference == (r.index.clone(), r.id.clone()))
         {
-            Some(c) => c.visible = access.visible(v),
-            None if denied.contains(&(r.index.clone(), r.id.clone())) => {}
-            None if v.common => {
-                return Err(Refusal(format!(
-                    "the visible command {}:{} out of the subsystem in {what}",
-                    r.index, r.id
-                )));
-            }
-            None => {}
+            by_roles |= v.roles > 0;
+            c.visible = access.visible(v);
         }
     }
     for (r, group, _) in &settings.placement {
@@ -1441,22 +1595,18 @@ fn apply(
         else {
             continue;
         };
-        c.group = Group::of(group).ok_or_else(|| {
-            Refusal(format!(
+        if let Some(g) = Group::of(group) {
+            c.group = g;
+        } else if ix
+            .by_id
+            .get(&group.to_ascii_lowercase())
+            .is_some_and(|o| o.kind == MdKind::CommandGroup)
+        {
+            return Err(Refusal(format!(
                 "the group {group} of the command {}:{} in {what}",
                 r.index, r.id
-            ))
-        })?;
-    }
-    let groups: Vec<Group> = settings
-        .groups_order
-        .iter()
-        .map(|g| {
-            Group::of(g).ok_or_else(|| Refusal(format!("the group {g} in the order of {what}")))
-        })
-        .collect::<Result<_, _>>()?;
-    if groups.iter().zip(groups.iter().skip(1)).any(|(a, b)| a > b) {
-        return Err(Refusal(format!("the order of the groups of {what}")));
+            )));
+        }
     }
     Ok(by_roles)
 }
@@ -1497,27 +1647,18 @@ pub(crate) fn sections(
         .iter()
         .filter(|o| o.kind == MdKind::Subsystem && flag(o, "IncludeInCommandInterface"))
         .collect();
-    if order.is_empty() {
-        top.sort_by(|a, b| by_name(a, b));
-    } else {
-        let mut ordered = Vec::new();
+    top.sort_by(|a, b| by_name(a, b));
+    if !order.is_empty() {
+        let mut ordered = Vec::with_capacity(top.len());
         for id in order {
-            let at = top
+            if let Some(at) = top
                 .iter()
                 .position(|o| o.id.to_string().eq_ignore_ascii_case(id))
-                .ok_or_else(|| {
-                    Refusal(format!(
-                        "the order of the subsystems names {id}, not a top-level subsystem of the command interface"
-                    ))
-                })?;
-            ordered.push(top.remove(at));
+            {
+                ordered.push(top.remove(at));
+            }
         }
-        if let Some(left) = top.first() {
-            return Err(Refusal(format!(
-                "the order of the subsystems without the subsystem {}",
-                left.name
-            )));
-        }
+        ordered.append(&mut top);
         top = ordered;
     }
     let ix = Index::new(c);
@@ -1547,15 +1688,21 @@ pub(crate) fn sections(
             Ok(None) => continue,
             Err(r) => Err(r),
         };
+        let pic = parse_picture_prop(
+            s.prop("Picture"),
+            &format!("the picture of the subsystem {}", s.name),
+        )?;
         let shown = local(&s.synonym, lang).unwrap_or_else(|| s.name.clone());
         out.push(Section {
             id: s.id.to_string(),
             name: s.name.clone(),
             shown,
             explanation: explanation(s, lang),
-            picture: picture(s)?,
-            picture_transparent: picture_transparent(s),
-            picture_std: picture_std(s),
+            picture: pic.as_ref().map(|p| p.name.clone()),
+            picture_transparent: pic.as_ref().is_some_and(|p| p.transparent),
+            picture_tx: pic.as_ref().and_then(|p| p.tx),
+            picture_ty: pic.as_ref().and_then(|p| p.ty),
+            picture_std: pic.as_ref().is_some_and(|p| p.std),
             root: root.map_err(|r| Refusal(format!("the section {}: {}", s.name, r.0))),
         });
     }
@@ -2132,7 +2279,7 @@ impl MainSection {
                 .iter()
                 .map(|c| {
                     menu_item(
-                        &menu_command(&c.id, &c.name_rus, &c.text, c.tooltip.as_deref()),
+                        &menu_command(&c.id, &c.name_rus, &c.text, c.tooltip.as_deref(), None),
                         false,
                     )
                 })
@@ -2171,15 +2318,16 @@ impl MainSection {
     }
 
     pub fn commands_xml(&self, category: &str) -> Option<String> {
-        let cat = match category {
-            "1" => "navigator",
-            "4" => "panel",
-            _ => return None,
+        let include = |cat: &str| match category {
+            "1" => cat == "navigator",
+            "4" => cat == "panel",
+            "5" => cat == "navigator" || cat == "panel",
+            _ => false,
         };
         let body: String = self
             .groups
             .iter()
-            .filter(|g| g.cat == cat)
+            .filter(|g| include(g.cat))
             .map(|g| g.xml("cmi:"))
             .collect();
         (!body.is_empty()).then(|| {

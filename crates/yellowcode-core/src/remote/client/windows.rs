@@ -2135,12 +2135,13 @@ pub(super) fn windows_value(ex: &mut Execution, app_title: String) -> CallResult
         one.is_none().then_some(None),
         Some(content),
     ));
-    let (opening, title, name) = {
+    let (has_form_window, opening, title, name) = {
         let b = bridge(ex)?;
         let bb = b.borrow();
         let run = bb.frm(0);
         let v = run.view();
         (
+            !run.instance_id().is_empty() && !bb.main_closed,
             v.opening,
             v.title.clone().unwrap_or_default(),
             v.names.last().cloned().unwrap_or_default(),
@@ -2183,7 +2184,7 @@ pub(super) fn windows_value(ex: &mut Execution, app_title: String) -> CallResult
             ));
         }
     }
-    if !placed {
+    if !placed && has_form_window {
         items.push(current(&stub));
     }
     Ok(VmValue::Object(Rc::new(WindowsObject {

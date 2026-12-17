@@ -7,6 +7,7 @@ mod accounting_balance_and_turnovers;
 mod security;
 pub(crate) use security::CheckAccess;
 pub mod agg;
+pub(crate) mod dbeng_hash;
 pub mod expr;
 pub mod hier;
 pub mod join;

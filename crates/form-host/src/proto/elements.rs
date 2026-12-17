@@ -542,7 +542,58 @@ fn write_tdp(out: &mut String, cfg: &Configuration, t: &super::descr::FieldType,
     out.push_str("</lf:tdp>");
 }
 
-fn md_tdp(t: &md_model::TypeDescription) -> String {
+fn expand_defined_types(
+    cfg: &Configuration,
+    t: &md_model::TypeDescription,
+) -> md_model::TypeDescription {
+    let mut out = md_model::TypeDescription {
+        types: Vec::new(),
+        number: t.number,
+        string: t.string,
+        date: t.date,
+        binary: t.binary,
+    };
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut stack: Vec<md_model::TypeRef> = t.types.iter().rev().cloned().collect();
+    while let Some(r) = stack.pop() {
+        let defined = r
+            .name
+            .fixed_local(md_model::FixedNamespace::Cfg)
+            .and_then(|s| s.strip_prefix("DefinedType."))
+            .and_then(|name| {
+                let obj = r
+                    .type_id
+                    .and_then(|id| cfg.generated_type(id))
+                    .map(|g| g.object)
+                    .filter(|o| o.kind == MdKind::DefinedType)
+                    .or_else(|| cfg.find(MdKind::DefinedType, name))?;
+                match obj.prop("Type") {
+                    Some(md_model::Value::Type(inner)) if !inner.types.is_empty() => Some(inner),
+                    _ => None,
+                }
+            });
+        let qname = r.name.to_string();
+        if let Some(inner) = defined
+            && seen.insert(qname)
+        {
+            out.number = out.number.or(inner.number);
+            out.string = out.string.or(inner.string);
+            out.date = out.date.or(inner.date);
+            out.binary = out.binary.or(inner.binary);
+            for tr in inner.types.iter().rev() {
+                stack.push(tr.clone());
+            }
+            continue;
+        }
+        if !out.types.iter().any(|x| x.name == r.name && x.set == r.set) {
+            out.types.push(r);
+        }
+    }
+    out
+}
+
+fn md_tdp(cfg: &Configuration, t: &md_model::TypeDescription) -> String {
+    let t = expand_defined_types(cfg, t);
     let mut out = String::from("<lf:tdp>");
     for r in &t.types {
         let tag = if r.set { "v8:TypeSet" } else { "v8:Type" };
@@ -645,7 +696,7 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         let reference = map.iter().find(|(n, _)| n == "Ref" || n == "Ссылка")?.1;
         return Some((
             vec![list_id, reference.to_string(), id.to_string()],
-            md_tdp(a.type_desc()?),
+            md_tdp(cx.cfg, a.type_desc()?),
             format!("{list}.Ref.{attr}"),
         ));
     }
@@ -784,7 +835,7 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
         }
         Some(_) => return None,
         None if o.kind == MdKind::DocumentJournal => {
-            md_tdp(&super::dlist::journal_column_type(cx.cfg, o, &f.ru)?)
+            md_tdp(cx.cfg, &super::dlist::journal_column_type(cx.cfg, o, &f.ru)?)
         }
         None if matches!(
             o.kind,
@@ -799,7 +850,7 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
                         | md_model::ChildTag::Attribute
                 ) && c.name == f.ru
             })?;
-            md_tdp(child.type_desc()?)
+            md_tdp(cx.cfg, child.type_desc()?)
         }
         None => {
             let td = o
@@ -810,7 +861,7 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
                     super::generated::catalog_common_attr(cx.cfg, o, &f.ru)
                         .and_then(super::generated::md_type_desc)
                 })?;
-            md_tdp(td)
+            md_tdp(cx.cfg, td)
         }
     };
     let name = format!("{list}.{}", f.en.unwrap_or(&f.ru));
@@ -826,12 +877,72 @@ fn list_column(cx: &Ctx, path: &str) -> Option<(Vec<String>, String, String)> {
 fn list_row_ref_of(cx: &Ctx<'_>, table: &str) -> Option<(u32, Vec<String>)> {
     let list = cx.prop(table, "DataPath")?;
     let (_, main) = cx.lists.iter().find(|(n, _)| n == list)?;
-    if let Some(name) = main.strip_prefix("Catalog.") {
+    let single_ref = |prefix: &str, ref_kind: &str| -> Option<(u32, Vec<String>)> {
+        let name = main.strip_prefix(prefix)?;
         let map = super::descr::stored_field_map(cx.cfg, cx.form, list).ok()??;
         let (_, id) = map.iter().find(|(n, _)| n == "Ref")?;
-        return Some((*id, vec![format!("cfg:CatalogRef.{name}")]));
+        Some((*id, vec![format!("cfg:{ref_kind}.{name}")]))
+    };
+    for (prefix, ref_kind) in [
+        ("Catalog.", "CatalogRef"),
+        ("Document.", "DocumentRef"),
+        (
+            "ChartOfCharacteristicTypes.",
+            "ChartOfCharacteristicTypesRef",
+        ),
+        ("ExchangePlan.", "ExchangePlanRef"),
+        ("ChartOfAccounts.", "ChartOfAccountsRef"),
+        ("BusinessProcess.", "BusinessProcessRef"),
+        ("Task.", "TaskRef"),
+        ("ChartOfCalculationTypes.", "ChartOfCalculationTypesRef"),
+    ] {
+        if let Some(found) = single_ref(prefix, ref_kind) {
+            return Some(found);
+        }
     }
     journal_ref_of(cx, table)
+}
+
+fn data_path_ref_objects(cx: &Ctx<'_>, path: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = path.split('.').collect();
+    let table = match parts.as_slice() {
+        [
+            "Items" | "Элементы",
+            table,
+            "CurrentData" | "ТекущиеДанные",
+            "Ref" | "Ссылка",
+        ] => *table,
+        _ => return None,
+    };
+    let list = cx.prop(table, "DataPath")?;
+    let (_, main) = cx.lists.iter().find(|(n, _)| n == list)?;
+    if let Some(jname) = main.strip_prefix("DocumentJournal.") {
+        let o = cx
+            .cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::DocumentJournal && o.name == jname)?;
+        let docs: Vec<String> = super::dlist::journal_documents(cx.cfg, o)
+            .iter()
+            .map(|d| format!("Document.{}", d.name))
+            .collect();
+        return if docs.is_empty() { None } else { Some(docs) };
+    }
+    for prefix in [
+        "Catalog.",
+        "Document.",
+        "ChartOfCharacteristicTypes.",
+        "ExchangePlan.",
+        "ChartOfAccounts.",
+        "BusinessProcess.",
+        "Task.",
+        "ChartOfCalculationTypes.",
+    ] {
+        if main.starts_with(prefix) {
+            return Some(vec![main.clone()]);
+        }
+    }
+    None
 }
 
 fn journal_ref_of(cx: &Ctx<'_>, table: &str) -> Option<(u32, Vec<String>)> {
@@ -904,7 +1015,7 @@ fn through_ref(cx: &Ctx<'_>, path: &str) -> Option<(Vec<String>, String, String)
     let mut ids: Vec<String> = fields.iter().map(|f| f.id.clone()).collect();
     ids.push(id.clone());
     let name = format!("{}.{id}", path_names(cx.descr, head)?);
-    Some((ids, md_tdp(a.type_desc()?), name))
+    Some((ids, md_tdp(cx.cfg, a.type_desc()?), name))
 }
 
 fn background_show_mode(cx: &Ctx, it: &Item, out: &mut String) {
@@ -973,7 +1084,7 @@ struct Ctx<'a> {
     spreadsheets: std::collections::HashMap<String, i32>,
     free_additions: std::collections::HashMap<String, FreeAddition>,
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
-    source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
+    source_bars: &'a [(String, bool, Vec<super::autoitems::AutoItem>)],
     table_groups: &'a [TableGroup],
     group_starts: std::cell::RefCell<std::collections::HashMap<String, i32>>,
     value_types: std::collections::HashMap<String, String>,
@@ -2346,20 +2457,14 @@ fn excluded_command_id(name: &str, main: &str) -> Option<&'static str> {
 }
 
 fn standard_form_command(name: &str, main: &str) -> Option<&'static str> {
-    if let Some((_, id)) = FORM_COMMANDS.iter().find(|(c, _)| *c == name) {
+    if let Some(id) = excluded_command_id(name, main) {
         return Some(id);
     }
     Some(match (name, main) {
         ("CustomizeForm", _) => "198ea630-fda2-4cda-8a23-f999f4c67ee6",
-        ("Create", "cfg:DynamicList") => "4f834c38-add1-45e4-a9f3-cefe3efac5c9",
-        ("Copy", "cfg:DynamicList") => "342c531d-dc73-458a-8ac4-6a746916a33b",
-        ("Write", "cfg:CatalogObject" | "cfg:ChartOfCharacteristicTypesObject") => {
-            "fe558fde-99b3-45d0-a060-9fc2905309f6"
-        }
-        ("ChangeHistory", "cfg:CatalogObject" | "cfg:ChartOfCharacteristicTypesObject") => {
-            "174e58ce-82ad-4787-b956-9367937f7971"
-        }
         ("WriteAndClose", "cfg:ConstantsSet") => "32df4349-2607-4c2b-a4b9-bca4a1a28bd7",
+        ("Write", "cfg:ConstantsSet") => "fe558fde-99b3-45d0-a060-9fc2905309f6",
+        ("Reread", "cfg:ConstantsSet") => "1f317795-c420-4a30-b594-c492abc55f7a",
         _ => return None,
     })
 }
@@ -2395,8 +2500,10 @@ const COLLECTION_COMMANDS: [(&str, &str); 2] = [
     ("CancelSearch", "44ad3ec9-f3c2-4913-9224-5f9fb6418743"),
 ];
 
-const SPREADSHEET_COMMANDS: [(&str, &str); 4] = [
+const SPREADSHEET_COMMANDS: [(&str, &str); 6] = [
     ("Find", "0cf34151-92d3-42fd-954f-5938433908a4"),
+    ("FindNext", "29fc1bfc-7bf8-4849-9b4b-3e42d12ebcbb"),
+    ("FindPrevious", "474180f3-c5bd-49bf-bfd4-fddb03918295"),
     ("ExpandAllGroups", "12acffde-8389-4e5e-bd86-ff248262d84a"),
     ("CollapseAllGroups", "ff5c34f8-b172-4ef2-91d3-48283a66a725"),
     ("Save", "d8e20c4d-3519-49aa-80e5-d6d66fee741a"),
@@ -2744,6 +2851,28 @@ fn not_made(cx: &Ctx, it: &Item) -> bool {
             .is_some_and(|o| cx.rights.is_cmd_denied(o.id));
     }
     let parts: Vec<&str> = c.split('.').collect();
+    if let [kind, object, "StandardCommand", "CreateBasedOn"] = parts.as_slice() {
+        let Some(o) = cfg_object(cx.cfg, kind, object) else {
+            return true;
+        };
+        if matches!(
+            o.prop("UseStandardCommands"),
+            Some(md_model::Value::Bool(false))
+        ) || cx.rights.based_on_denied.contains(&o.id)
+        {
+            return true;
+        }
+        let bases = super::autoitems::based_on_refs(o);
+        if bases.is_empty() {
+            return true;
+        }
+        if let Some(dp) = it.props.data_path.as_deref()
+            && let Some(param_objects) = data_path_ref_objects(cx, dp)
+        {
+            return !param_objects.iter().any(|p| bases.iter().any(|b| b == p));
+        }
+        return false;
+    }
     let [kind, object, "Command", command] = parts.as_slice() else {
         return false;
     };
@@ -2782,6 +2911,12 @@ fn cfg_object<'c>(
         "AccumulationRegister" => MdKind::AccumulationRegister,
         "DocumentJournal" => MdKind::DocumentJournal,
         "FilterCriterion" => MdKind::FilterCriterion,
+        "ChartOfCharacteristicTypes" => MdKind::ChartOfCharacteristicTypes,
+        "ExchangePlan" => MdKind::ExchangePlan,
+        "ChartOfAccounts" => MdKind::ChartOfAccounts,
+        "BusinessProcess" => MdKind::BusinessProcess,
+        "Task" => MdKind::Task,
+        "ChartOfCalculationTypes" => MdKind::ChartOfCalculationTypes,
         _ => return None,
     };
     cfg.objects.iter().find(|o| o.kind == k && o.name == name)
@@ -2920,7 +3055,6 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     let table = tag == "lf:table";
     let mut value_list_table = false;
     let mut dynamic_list_table = false;
-    let mut collection_table = false;
     if table {
         table_attrs(cx, it, &mut attrs);
     }
@@ -3185,7 +3319,6 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             table_border(out, cx, &it.name);
             value_list_table = true;
         } else if table && path_is_collection(cx.descr, p) {
-            collection_table = true;
             let d = cx.depth.get();
             out.push_str(&format!(
                 "<lf:tdp><v8:Type xmlns:d{n}p1=\"http://v8.1c.ru/8.2/uobjects\">d{n}p1:FormDataCollection</v8:Type></lf:tdp>",
@@ -3513,9 +3646,6 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
     }
     if dynamic_list_table {
         list_table_props(out, cx, &it.name);
-        if folders_choice(cx, &it.name) {
-            out.push_str("<lf:commands><lf:uuid>0f8d6d98-2f8b-405a-b8b3-0538e9d95da5</lf:uuid></lf:commands>");
-        }
     }
     if (matches!(tag, "lf:group" | "lf:field") || (cx.platform && tag == "lf:decoration"))
         && let Some(t) = it.props.tooltip.as_ref().and_then(|t| t.any())
@@ -3554,26 +3684,26 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
         out.push_str("</lf:handlers>");
         end(out, "lf:event");
     }
-    let excluded = cx
+    let mut commands: Vec<&str> = cx
         .tables
         .iter()
         .find(|(n, _)| *n == it.name)
         .map(|(_, t)| t.excluded.clone())
-        .filter(|e| !e.is_empty());
-    let excluded_present = excluded.is_some();
+        .unwrap_or_default();
+    if dynamic_list_table && folders_choice(cx, &it.name) {
+        commands.push("0f8d6d98-2f8b-405a-b8b3-0538e9d95da5");
+    }
     let read_only_list = it.props.read_only == Some(true) && it.props.change_row_set == Some(false);
-    let commands: Option<Vec<&str>> = match excluded {
-        Some(e) => Some(e),
-        None if read_only_list && cx.platform => Some(super::autoitems::read_only_list_commands()),
-        None => None,
-    };
-    if (cx.platform
-        && (value_list_table
-            || super::sysform_dcs_dialogs::is_autofill_form(cx.form)
-            || collection_table && excluded_present)
-        || cx.storage && matches!(it.kind, ItemKind::Table))
-        && let Some(commands) = commands
+    if commands.is_empty()
+        && read_only_list
+        && cx.platform
+        && (value_list_table || super::sysform_dcs_dialogs::is_autofill_form(cx.form))
     {
+        commands = super::autoitems::read_only_list_commands();
+    }
+    if !commands.is_empty() && matches!(it.kind, ItemKind::Table) {
+        commands.sort_unstable();
+        commands.dedup();
         out.push_str("<lf:commands>");
         for u in commands {
             leaf(out, "lf:uuid", &[], u);
@@ -3917,22 +4047,22 @@ fn write_item(out: &mut String, cx: &Ctx, it: &Item) {
             write_auto(out, cx, &a);
         }
     }
-    if cx.main_kind == "cfg:DynamicList" && cx.source_bar.is_some_and(|(b, _)| *b == it.name) {
+    if let Some((_, global_only, _)) = cx.source_bars.iter().find(|(b, _, _)| *b == it.name) {
         bar_menu = false;
+        let group_guid = if *global_only {
+            GLOBAL_GROUPS
+        } else {
+            super::autoitems::FORM_GROUPS
+        };
         out.push_str(&format!("<lf:menuData{h_align}>"));
-        leaf(
-            out,
-            "lf:cmdGroups",
-            &[],
-            &format!("0:{}", super::autoitems::FORM_GROUPS),
-        );
+        leaf(out, "lf:cmdGroups", &[], &format!("0:{group_guid}"));
         out.push_str("</lf:menuData>");
     }
     if bar_menu {
         out.push_str(&format!("<lf:menuData{h_align}/>"));
     }
-    match cx.source_bar.filter(|(b, _)| *b == it.name) {
-        Some((_, auto)) => write_filled(out, cx, &it.children, auto),
+    match cx.source_bars.iter().find(|(b, _, _)| *b == it.name) {
+        Some((_, _, auto)) => write_filled(out, cx, &it.children, auto),
         None => {
             for c in &it.children {
                 write_item(out, cx, c);
@@ -5604,7 +5734,16 @@ fn elements_of_description(
         hide_excluded(items, &excluded);
     }
     let group = form_group_items(cfg, &desc, text, rights)?;
-    let source = source_bar_items(cfg, &desc, text, shown_bar, rights)?;
+    let (source_bars, source_placed_default, mut taken_names) =
+        source_bar_items(cfg, id, &desc, text, rights)?;
+    if source_placed_default && let Some(items) = auto.as_mut() {
+        super::autoitems::clear_default_button(items);
+    }
+    if !source_bars.is_empty()
+        && let Some(items) = auto.as_mut()
+    {
+        super::autoitems::dedup_names(items, &mut taken_names);
+    }
     let table_groups = table_groups(cfg, &desc, text, rights)?;
     if let Some(items) = auto.as_mut()
         && desc
@@ -5663,7 +5802,7 @@ fn elements_of_description(
             text,
             manual,
             form_group: group.as_ref(),
-            source_bar: source.as_ref(),
+            source_bars: &source_bars,
             table_groups: &table_groups,
             rights,
         },
@@ -6078,9 +6217,10 @@ pub(crate) fn auto_titles(cfg: &Configuration, form_id: &str) -> Vec<(String, St
     if let Ok(Some((_, auto))) = form_group_items(cfg, &desc, &text, &no_rights) {
         flat(&auto, &mut out);
     }
-    let shown_bar = form_prop(&text, "CommandBarLocation").as_deref() != Some("None");
-    if let Ok(Some((_, auto))) = source_bar_items(cfg, &desc, &text, shown_bar, &no_rights) {
-        flat(&auto, &mut out);
+    if let Ok((bars, _, _)) = source_bar_items(cfg, id, &desc, &text, &no_rights) {
+        for (_, _, auto) in bars {
+            flat(&auto, &mut out);
+        }
     }
     let platform = super::pform::is_platform(form_id);
     for (_, t) in table_items(cfg, &desc, &text, platform, &no_rights) {
@@ -6101,7 +6241,7 @@ struct Added<'a> {
     text: &'a str,
     manual: &'a ManualColumns,
     form_group: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
-    source_bar: Option<&'a (String, Vec<super::autoitems::AutoItem>)>,
+    source_bars: &'a [(String, bool, Vec<super::autoitems::AutoItem>)],
     table_groups: &'a [TableGroup],
     platform: bool,
     row_actions: bool,
@@ -6594,7 +6734,7 @@ fn auto_items(
                     ));
                 }
                 return Ok(Some(super::autoitems::constants_form_bar(
-                    cfg, &added, rights,
+                    cfg, false, &added, rights,
                 )));
             }
             Ok(match own_object {
@@ -6989,84 +7129,300 @@ fn no_main_bar(
     })
 }
 
+fn explicit_standard_commands(
+    items: &[Item],
+    xml: &std::collections::HashMap<String, Vec<(String, String)>>,
+    main_kind: &str,
+    item_ids: &std::collections::HashMap<String, i32>,
+    spreadsheets: &std::collections::HashMap<String, i32>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for it in items {
+        if matches!(it.kind, ItemKind::CommandBar) {
+            continue;
+        }
+        if matches!(it.kind, ItemKind::Button) {
+            let unique = xml
+                .get(&it.name)
+                .and_then(|p| p.iter().find(|(t, _)| t == "CommandUniqueness"))
+                .is_none_or(|(_, v)| v != "false");
+            if unique
+                && let Some(c) = it.props.command_name.as_deref().or_else(|| {
+                    xml.get(&it.name)
+                        .and_then(|p| p.iter().find(|(t, _)| t == "CommandName"))
+                        .map(|(_, v)| v.as_str())
+                })
+            {
+                if let Some(name) = c.strip_prefix("Form.StandardCommand.") {
+                    if let Some(uuid) = excluded_command_id(name, main_kind).or_else(|| {
+                        (name == "WriteAndClose" && main_kind == "cfg:ConstantsSet")
+                            .then_some("32df4349-2607-4c2b-a4b9-bca4a1a28bd7")
+                    }) {
+                        out.push(format!("0:{uuid}"));
+                    }
+                } else if let Some(rest) = c.strip_prefix("Form.Item.")
+                    && let Some((item_name, cmd_name)) = rest.split_once(".StandardCommand.")
+                    && let Some(&field_id) = item_ids.get(item_name)
+                {
+                    let uuid = if spreadsheets.contains_key(item_name) {
+                        SPREADSHEET_COMMANDS
+                            .iter()
+                            .find(|(n, _)| *n == cmd_name)
+                            .map(|(_, u)| *u)
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        ITEM_COMMANDS
+                            .iter()
+                            .find(|(n, _)| *n == cmd_name)
+                            .map(|(_, u)| *u)
+                    });
+                    if let Some(uuid) = uuid {
+                        out.push(format!("{field_id}:{uuid}"));
+                    }
+                }
+            }
+        }
+        out.extend(explicit_standard_commands(
+            &it.children,
+            xml,
+            main_kind,
+            item_ids,
+            spreadsheets,
+        ));
+    }
+    out
+}
+
+fn has_explicit_global_group(
+    items: &[Item],
+    xml: &std::collections::HashMap<String, Vec<(String, String)>>,
+) -> bool {
+    for it in items {
+        if matches!(it.kind, ItemKind::CommandBar) {
+            continue;
+        }
+        if xml.get(&it.name).is_some_and(|p| {
+            p.iter()
+                .any(|(t, v)| t == "CommandSource" && v == "FormCommandPanelGlobalCommands")
+        }) {
+            return true;
+        }
+        if has_explicit_global_group(&it.children, xml) {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::type_complexity)]
 fn source_bar_items(
     cfg: &Configuration,
+    id: brace::Guid,
     desc: &FormDesc,
     text: &str,
-    shown_bar: bool,
     rights: &super::rights::FormRights,
-) -> Result<Option<(String, Vec<super::autoitems::AutoItem>)>, DescrError> {
+) -> Result<
+    (
+        Vec<(String, bool, Vec<super::autoitems::AutoItem>)>,
+        bool,
+        std::collections::HashSet<String>,
+    ),
+    DescrError,
+> {
     let xml = item_props(text);
-    fn walk<'i>(items: &'i [Item], out: &mut Vec<&'i Item>) {
+    fn walk_post<'i>(items: &'i [Item], out: &mut Vec<&'i Item>) {
         for it in items {
+            walk_post(&it.children, out);
+            walk_post(&it.parts, out);
             out.push(it);
-            walk(&it.children, out);
-            walk(&it.parts, out);
         }
     }
     let mut all = Vec::new();
-    walk(&desc.items, &mut all);
-    let bars: Vec<&Item> = all
+    walk_post(&desc.items, &mut all);
+    let bars: Vec<(&Item, bool)> = all
         .into_iter()
         .filter(|it| matches!(it.kind, ItemKind::CommandBar))
-        .filter(|it| {
-            xml.get(&it.name)
-                .is_some_and(|p| p.iter().any(|(t, v)| t == "CommandSource" && v == "Form"))
+        .filter_map(|it| {
+            let src = xml
+                .get(&it.name)
+                .and_then(|p| p.iter().find(|(t, _)| t == "CommandSource"))
+                .map(|(_, v)| v.as_str())?;
+            match src {
+                "Form" => Some((it, false)),
+                "FormCommandPanelGlobalCommands" => Some((it, true)),
+                _ => None,
+            }
         })
         .collect();
-    let Some(bar) = bars.first() else {
-        return Ok(None);
-    };
-    let refuse = |why: &str| {
-        Err(DescrError::Unobserved(format!(
-            "the command bar {} whose command source is the form ({why})",
-            bar.name
-        )))
-    };
-    if bars.len() > 1 {
-        return refuse("two such bars");
+    if bars.is_empty() {
+        return Ok((Vec::new(), false, std::collections::HashSet::new()));
     }
-    let form_unfilled = desc
-        .auto_command_bar
-        .as_ref()
-        .is_some_and(|b| b.props.autofill == Some(false));
-    if shown_bar && !form_unfilled {
-        return refuse("the command bar of the form shown too");
-    }
-    if bar.props.autofill == Some(false) {
-        return refuse("not filled");
-    }
-    let added = added_commands(text);
-    let explicit = explicit_standard(&bar.children, &xml);
-    let items = match processor_bar(cfg, desc, bar, &added, rights, true) {
-        Some(items) => items,
-        None => {
-            if super::session::window_interface(cfg) == "Версия8_5" {
-                return refuse("a list form in the interface 8.5");
+    let mut taken = std::collections::HashSet::new();
+    fn collect_names(items: &[Item], out: &mut std::collections::HashSet<String>) {
+        for it in items {
+            if !it.name.is_empty() {
+                out.insert(bsl_prim::fold_name(&it.name));
             }
-            let Ok(Some(items)) = list_bar(
+            collect_names(&it.children, out);
+            collect_names(&it.parts, out);
+        }
+    }
+    collect_names(&desc.items, &mut taken);
+    if let Some(b) = &desc.auto_command_bar {
+        collect_names(std::slice::from_ref(b), &mut taken);
+    }
+    let mut item_ids = std::collections::HashMap::new();
+    fn collect_ids(items: &[Item], out: &mut std::collections::HashMap<String, i32>) {
+        for it in items {
+            out.insert(it.name.clone(), it.id);
+            collect_ids(&it.children, out);
+            collect_ids(&it.parts, out);
+        }
+    }
+    collect_ids(&desc.items, &mut item_ids);
+    let spreadsheets = fields_of_kind(&desc.items, "SpreadSheetDocumentField");
+    let main_kind_full = command_kind(desc);
+    let added = added_commands(text);
+    let owner = cfg
+        .objects
+        .iter()
+        .find(|o| o.forms.iter().any(|f| f.id == id))
+        .or_else(|| super::generated::of_pseudo(cfg, id).map(|g| g.object));
+    let own_object = owner
+        .filter(|o| {
+            let object_type = match o.kind {
+                MdKind::Catalog => format!("cfg:CatalogObject.{}", o.name),
+                MdKind::ChartOfCharacteristicTypes => {
+                    format!("cfg:ChartOfCharacteristicTypesObject.{}", o.name)
+                }
+                MdKind::Document => format!("cfg:DocumentObject.{}", o.name),
+                MdKind::InformationRegister => {
+                    format!("cfg:InformationRegisterRecordManager.{}", o.name)
+                }
+                _ => String::new(),
+            };
+            !object_type.is_empty()
+                && desc
+                    .attributes
+                    .iter()
+                    .any(|a| a.main && a.ty.types.iter().any(|t| t == &object_type))
+        })
+        .or_else(|| {
+            let ty = desc
+                .attributes
+                .iter()
+                .find(|a| a.main)
+                .and_then(|a| a.ty.types.first())?;
+            let (prefix, name) = ty.split_once('.')?;
+            let kind = match prefix {
+                "cfg:CatalogObject" => MdKind::Catalog,
+                "cfg:ChartOfCharacteristicTypesObject" => MdKind::ChartOfCharacteristicTypes,
+                "cfg:DocumentObject" => MdKind::Document,
+                "cfg:InformationRegisterRecordManager" => MdKind::InformationRegister,
+                _ => return None,
+            };
+            cfg.find(kind, name)
+        });
+    let constants = desc
+        .attributes
+        .iter()
+        .any(|a| a.main && a.ty.types.iter().any(|t| t == "cfg:ConstantsSet"));
+    let customizable = form_prop(text, "Customizable").as_deref() != Some("false");
+    let mut has_auto_default = false;
+    let mut out = Vec::with_capacity(bars.len());
+    for (bar, global_only) in bars {
+        let own = !bar.children.is_empty();
+        if global_only {
+            let mut items = super::autoitems::global_form_bar(cfg, own, &added, rights);
+            super::autoitems::dedup_names(&mut items, &mut taken);
+            out.push((bar.name.clone(), true, items));
+            continue;
+        }
+        let explicit_cmds = explicit_standard_commands(
+            &bar.children,
+            &xml,
+            &main_kind_full,
+            &item_ids,
+            &spreadsheets,
+        );
+        let skip_global = has_explicit_global_group(&bar.children, &xml);
+        let need_default = !has_auto_default;
+        let mut items = if constants {
+            super::autoitems::without_explicit_commands(
+                super::autoitems::constants_form_bar(cfg, own, &added, rights),
+                &explicit_cmds,
+            )
+        } else if let Some(o) = own_object {
+            let main = desc
+                .attributes
+                .iter()
+                .find(|a| a.main)
+                .map(|a| a.name.as_str());
+            let folder = super::generated::of_pseudo(cfg, id)
+                .is_some_and(|g| g.kind == super::generated::GenKind::Folder);
+            let raw = super::autoitems::object_form_bar(cfg, o, own, &added, main, folder, rights)
+                .unwrap_or_default();
+            super::autoitems::without_explicit_commands(raw, &explicit_cmds)
+        } else if is_report_form(desc) {
+            report_bar_with(
                 cfg,
                 desc,
-                !bar.children.is_empty(),
+                bar,
+                text,
                 &added,
-                folders_choice_text(text).is_some(),
-                &[],
                 rights,
-            ) else {
-                return refuse("a form not of a data processor or a list");
-            };
-            let mut items = items;
+                &explicit_cmds,
+                need_default,
+            )?
+        } else if is_settings_form(desc) {
+            super::autoitems::without_explicit_commands(
+                super::autoitems::settings_form_bar(cfg, &added, rights),
+                &explicit_cmds,
+            )
+        } else if let Some(items) = processor_bar(cfg, desc, bar, &added, rights, true) {
+            super::autoitems::without_explicit_commands(items, &explicit_cmds)
+        } else if let Ok(Some(mut items)) = list_bar(
+            cfg,
+            desc,
+            own,
+            &added,
+            folders_choice_text(text).is_some(),
+            &[],
+            rights,
+        ) {
+            super::autoitems::with_save_values(
+                &mut items,
+                form_prop(text, "SaveDataInSettings").as_deref() == Some("UseList")
+                    && super::session::window_interface(cfg) != "Версия8_5",
+            );
             if let Some(e) = main_list_object(cfg, desc).and_then(|o| access_of(&rights.list, o)) {
                 super::autoitems::drop_denied(&mut items, &["Форма".to_string()], &e.denied);
             }
             drop_fixed_rows(&mut items, desc);
+            super::autoitems::without_explicit_commands(items, &explicit_cmds)
+        } else {
+            let raw = super::autoitems::processor_form_bar(cfg, own, &added, rights);
+            super::autoitems::without_explicit_commands(raw, &explicit_cmds)
+        };
+        if !customizable {
             items
+                .retain(|a| a.command.as_deref() != Some("0:198ea630-fda2-4cda-8a23-f999f4c67ee6"));
         }
-    };
-    match super::autoitems::without_explicit(items, &explicit) {
-        Ok(items) => Ok(Some((bar.name.clone(), items))),
-        Err(c) => refuse(&format!("a button of the standard command {c}")),
+        if skip_global {
+            items = super::autoitems::without_global_menus(items);
+        }
+        if !need_default {
+            super::autoitems::clear_default_button(&mut items);
+        } else if super::autoitems::has_default_button(&items) {
+            has_auto_default = true;
+        }
+        super::autoitems::dedup_names(&mut items, &mut taken);
+        hide_excluded(&mut items, &list_excluded(text, &main_kind_full));
+        out.push((bar.name.clone(), false, items));
     }
+    Ok((out, has_auto_default, taken))
 }
 
 fn drop_fixed_rows(items: &mut Vec<super::autoitems::AutoItem>, desc: &FormDesc) {
@@ -7267,9 +7623,23 @@ fn list_bar_of(
     } else {
         rights
     };
-    Ok(super::autoitems::list_form_bar(
-        cfg, o, choice, own, added, table, folders, rights,
-    ))
+    let items = super::autoitems::list_form_bar(cfg, o, choice, own, added, table, folders, rights);
+    Ok(items.map(|list| {
+        if explicit.is_empty() {
+            return list;
+        }
+        let main_kind = command_kind(desc);
+        let cmds: Vec<String> = explicit
+            .iter()
+            .filter_map(|n| standard_form_command(n, &main_kind))
+            .map(|u| format!("0:{u}"))
+            .collect();
+        if cmds.is_empty() {
+            list
+        } else {
+            super::autoitems::without_explicit_commands(list, &cmds)
+        }
+    }))
 }
 
 fn form_based_on(cfg: &Configuration, items: &[Item]) -> Vec<brace::Guid> {
@@ -7458,7 +7828,7 @@ fn is_report_form(desc: &FormDesc) -> bool {
         .iter()
         .filter(|a| a.main)
         .flat_map(|a| a.ty.types.iter())
-        .any(|t| t.starts_with("cfg:ReportObject."))
+        .any(|t| t == "cfg:ReportObject" || t.starts_with("cfg:ReportObject."))
 }
 
 fn report_bar(
@@ -7468,6 +7838,20 @@ fn report_bar(
     text: &str,
     added: &[super::autoitems::AddedCommand],
     rights: &super::rights::FormRights,
+) -> Result<Vec<super::autoitems::AutoItem>, DescrError> {
+    report_bar_with(cfg, desc, bar, text, added, rights, &[], true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn report_bar_with(
+    cfg: &Configuration,
+    desc: &FormDesc,
+    bar: &Item,
+    text: &str,
+    added: &[super::autoitems::AddedCommand],
+    rights: &super::rights::FormRights,
+    explicit_cmds: &[String],
+    need_default: bool,
 ) -> Result<Vec<super::autoitems::AutoItem>, DescrError> {
     let result = roxmltree::Document::parse(text).ok().and_then(|d| {
         d.root_element()
@@ -7486,13 +7870,30 @@ fn report_bar(
         })
     }
     match form_prop(text, "ReportFormType").as_deref() {
-        Some("Settings") => return Ok(super::autoitems::settings_form_bar(cfg, added, rights)),
-        Some("Variant") => return Ok(super::autoitems::variant_form_bar(cfg, added, rights)),
+        Some("Settings") => {
+            return Ok(super::autoitems::without_explicit_commands(
+                super::autoitems::settings_form_bar(cfg, added, rights),
+                explicit_cmds,
+            ));
+        }
+        Some("Variant") => {
+            return Ok(super::autoitems::without_explicit_commands(
+                super::autoitems::variant_form_bar(cfg, added, rights),
+                explicit_cmds,
+            ));
+        }
         _ => {}
     }
     let id = result.as_deref().and_then(|r| by_path(&desc.items, r));
-    let mut items =
-        super::autoitems::report_form_bar(cfg, id, !bar.children.is_empty(), added, rights);
+    let mut items = super::autoitems::report_form_bar_with(
+        cfg,
+        id,
+        !bar.children.is_empty(),
+        added,
+        rights,
+        explicit_cmds,
+        need_default,
+    );
     hide_excluded(&mut items, &list_excluded(text, "cfg:ReportObject"));
     Ok(items)
 }
@@ -7510,7 +7911,7 @@ fn processor_bar(
         .iter()
         .filter(|a| a.main)
         .flat_map(|a| a.ty.types.iter())
-        .any(|t| t.starts_with("cfg:DataProcessorObject."));
+        .any(|t| t == "cfg:DataProcessorObject" || t.starts_with("cfg:DataProcessorObject."));
     let no_main = source_bar && !desc.attributes.iter().any(|a| a.main);
     (processor || no_main)
         .then(|| super::autoitems::processor_form_bar(cfg, !bar.children.is_empty(), added, rights))
@@ -7593,7 +7994,7 @@ fn elements_body(
         text,
         manual,
         form_group,
-        source_bar,
+        source_bars,
         table_groups,
         platform,
         row_actions,
@@ -7838,7 +8239,7 @@ xsi:type=\"d4p1:FoldersAndItemsUse\">{usage}</lf:val></lf:prop><lf:prop><lf:id>2
         radio: radio_fields(text),
         links: choice_links(text),
         form_group,
-        source_bar,
+        source_bars,
         table_groups,
         group_starts: std::cell::RefCell::new(std::collections::HashMap::new()),
         value_types: value_list_types(text),
@@ -7890,6 +8291,8 @@ pub(crate) fn last_id(
     ex: &mut bsl_vm::Execution,
     form_id: &str,
 ) -> Option<i32> {
+    let role_form = super::query::common_of_role(cfg, form_id);
+    let form_id = role_form.as_deref().unwrap_or(form_id);
     let manual = manual_columns(cfg, ex, form_id);
     let body = elements_with(cfg, form_id, &manual, &super::rights::FormRights::default()).ok()?;
     body.split(" id=\"")
@@ -7958,7 +8361,7 @@ pub(crate) fn manual_columns(
                     date: ty.date.filter(|_| has("xs:dateTime")),
                     binary: None,
                 };
-                columns.push((c.clone(), md_tdp(&own), *number));
+                columns.push((c.clone(), md_tdp(cfg, &own), *number));
             }
             out.push((a.name.clone(), columns));
             continue;
@@ -7991,7 +8394,7 @@ pub(crate) fn manual_columns(
             let (used, number) = ids
                 .get(i)
                 .map_or((c.as_str(), 0), |(n, id)| (n.as_str(), *id));
-            let tdp = md_tdp(&own);
+            let tdp = md_tdp(cfg, &own);
             if used != c {
                 columns.push((used.to_string(), tdp.clone(), number));
             }

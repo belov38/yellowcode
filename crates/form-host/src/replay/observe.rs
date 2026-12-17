@@ -285,6 +285,9 @@ fn placed_nowhere(cx: &Cx<'_>, it: &FormItem) -> bool {
         return false;
     };
     let props = &table.props;
+    if it.tag == "autoCommandBar" && super::interface_85(cx.presenter.cfg) {
+        return false;
+    }
     let location = match it.tag.as_str() {
         "autoCommandBar" => props.command_bar_location,
         "searchStringRepresentationRef" => props.search_string_location,
@@ -2893,7 +2896,7 @@ fn in_hidden_group(cx: &Cx<'_>, it: &FormItem) -> bool {
             return false;
         };
         if matches!(p.kind.as_deref(), Some("UsualGroup" | "Pages"))
-            && (!p.visible || emptied_group(cx, p))
+            && (!p.visible || p.user_visible == Some(false) || emptied_group(cx, p))
         {
             return true;
         }
@@ -2978,22 +2981,39 @@ fn row_of(cx: &Cx<'_>, table: &FormItem, below: &[J]) -> J {
         return J::Null;
     };
     if let Some(group_cell) = tv.cells.iter().find(|c| c.en == "RowGroup") {
-        let Some(text) = cell_text(&cx.presenter, group_cell) else {
+        let Some(text) = row_group_text(&cx.presenter, group_cell) else {
             return J::Null;
         };
-        let mut row = Map::new();
-        let mut first = true;
+        let mut cols: Vec<(&str, Option<&FormItem>)> = Vec::new();
         for o in below {
             let shown = o["t"] == "field" && o["visible"] == json!(true);
             let Some(title) = o["title"].as_str().filter(|t| shown && !t.is_empty()) else {
                 continue;
             };
-            if first {
-                row.insert(title.to_string(), json!(text));
-                first = false;
-            } else {
-                row.insert(title.to_string(), json!(""));
+            let it = o["name"]
+                .as_str()
+                .and_then(|n| cx.items.iter().find(|i| i.name == n));
+            if it.is_some_and(|i| i.kind.as_deref() == Some("PictureField")) {
+                continue;
             }
+            cols.push((title, it));
+        }
+        let target_idx = cols
+            .iter()
+            .position(|(_, it)| {
+                it.is_none_or(|i| {
+                    matches!(i.kind.as_deref(), Some("LabelField" | "InputField") | None)
+                })
+            })
+            .or_else(|| (!cols.is_empty()).then_some(0));
+        let mut row = Map::new();
+        for (idx, (title, _)) in cols.into_iter().enumerate() {
+            let cell = if Some(idx) == target_idx {
+                text.as_str()
+            } else {
+                ""
+            };
+            row.insert(title.to_string(), json!(cell));
         }
         return J::Object(row);
     }
@@ -3144,6 +3164,28 @@ fn formatted_cell_text(cell: &onec_client::formcall::RowCell, format: &str) -> O
 fn bsl_date(d: &onec_client::value::Date) -> Option<bsl_prim::BslDate> {
     let (y, mo, day, h, mi, sec) = d.parts();
     bsl_prim::BslDate::from_parts(y, mo, day, h, mi, sec)
+}
+
+fn row_group_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option<String> {
+    if let Some(t) = cell.text.as_deref().filter(|t| !t.is_empty()) {
+        return Some(t.to_string());
+    }
+    if cell.absent {
+        return Some(String::new());
+    }
+    if cell.type_info.is_some() {
+        return cell_text(p, cell);
+    }
+    let Some(value) = cell.value.as_ref() else {
+        return Some(cell.text.clone().unwrap_or_default());
+    };
+    match value {
+        Value::Date(d) => Some(date_only_text(&d.to_string())),
+        Value::Number(d) => Some(number_text(&d.to_string())),
+        Value::Null | Value::Undefined => Some(String::new()),
+        Value::Ref(_) if cell.text.is_some() => cell.text.clone(),
+        v => value_text(p, v),
+    }
 }
 
 fn cell_text(p: &Presenter<'_>, cell: &onec_client::formcall::RowCell) -> Option<String> {
@@ -3621,21 +3663,29 @@ fn laid_element(cx: &Cx<'_>, g: &FormItem, horizontal: bool) -> Option<bool> {
             return Some(true);
         }
     }
+    let hip_collapsed = has_hip_descendant(cx, layout, g, 0)
+        && hip_target_width(cx, layout, g)
+            .is_some_and(|target| laid_min_width(cx, layout, g, 0).is_some_and(|w| w > target));
+    let eff_horizontal =
+        horizontal && !(hip_collapsed && g.grouping.as_deref() == Some("HorizontalIfPossible"));
     if let Some(h) = own.height {
-        let content_h: u32 = if horizontal {
+        let content_h: u32 = if eff_horizontal {
             children
                 .iter()
-                .map(|c| laid_rows(cx, layout, c, 0))
+                .map(|c| laid_rows_at(cx, layout, c, hip_collapsed, 0))
                 .max()
                 .unwrap_or(0)
         } else {
-            children.iter().map(|c| laid_rows(cx, layout, c, 0)).sum()
+            children
+                .iter()
+                .map(|c| laid_rows_at(cx, layout, c, hip_collapsed, 0))
+                .sum()
         };
         if content_h < h {
             return Some(true);
         }
     }
-    let spacing = if horizontal {
+    let spacing = if eff_horizontal {
         own.hor_spacing.as_deref()
     } else {
         own.ver_spacing.as_deref()
@@ -3644,9 +3694,163 @@ fn laid_element(cx: &Cx<'_>, g: &FormItem, horizontal: bool) -> Option<bool> {
         return Some(false);
     }
     let tall = |c: &FormItem| {
-        laid_rows(cx, layout, c, 0) >= 2 && laid_soft_stretch(cx, layout, c, horizontal, 0)
+        laid_rows_at(cx, layout, c, hip_collapsed, 0) >= 2
+            && laid_soft_stretch(cx, layout, c, eff_horizontal, 0)
     };
     Some(children.windows(2).any(|p| tall(p[0]) && tall(p[1])))
+}
+
+fn has_hip_descendant(
+    cx: &Cx<'_>,
+    layout: &onec_client::FormLayout,
+    it: &FormItem,
+    depth: u32,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if matches!(it.kind.as_deref(), Some("UsualGroup" | "Page"))
+        && it.grouping.as_deref() == Some("HorizontalIfPossible")
+    {
+        return true;
+    }
+    if matches!(it.kind.as_deref(), Some("UsualGroup" | "Page" | "Pages")) {
+        return shown_children(cx, it)
+            .filter(|c| layout.shows(&c.name))
+            .any(|c| has_hip_descendant(cx, layout, c, depth + 1));
+    }
+    false
+}
+
+fn hip_target_width(cx: &Cx<'_>, layout: &onec_client::FormLayout, g: &FormItem) -> Option<u32> {
+    let mut best = layout.form_width.filter(|&w| w > 0);
+    let mut cur = Some(g);
+    let mut depth = 0u32;
+    while let Some(it) = cur {
+        if depth > 32 {
+            break;
+        }
+        if let Some(w) = layout
+            .sizes
+            .get(&it.name)
+            .and_then(|s| s.width)
+            .filter(|&w| w > 0)
+        {
+            best = Some(best.map_or(w, |b| b.min(w)));
+        }
+        cur = it.parent.and_then(|p| cx.items.iter().find(|i| i.id == p));
+        depth += 1;
+    }
+    best
+}
+
+fn title_min_width(layout: &onec_client::FormLayout, name: &str) -> u32 {
+    let Some(t) = layout.titles.get(name) else {
+        return 0;
+    };
+    let wraps = layout
+        .sizes
+        .get(&format!("{name}#title"))
+        .is_some_and(|s| s.width_depended_height);
+    if wraps {
+        t.split_whitespace().map(text_width).max().unwrap_or(0)
+    } else {
+        text_width(t)
+    }
+}
+
+fn laid_min_width(
+    cx: &Cx<'_>,
+    layout: &onec_client::FormLayout,
+    it: &FormItem,
+    depth: u32,
+) -> Option<u32> {
+    if depth > 32 {
+        return None;
+    }
+    let size = layout.sizes.get(&it.name);
+    if it.tag == "group"
+        && let Some(w) = size.and_then(|s| s.width)
+    {
+        return Some(w);
+    }
+    if it.tag == "field" {
+        if it.kind.as_deref() == Some("CheckBoxField") {
+            return Some(3 + title_min_width(layout, &it.name));
+        }
+        let hor_stretches = size
+            .and_then(|s| s.stretch.as_deref())
+            .is_some_and(|st| matches!(st, "Hor" | "Any"));
+        let base = if hor_stretches {
+            size.and_then(|s| s.min_width.filter(|&m| m > 0).or(s.width))
+        } else {
+            size.and_then(|s| s.width.or_else(|| s.min_width.filter(|&m| m > 0)))
+        };
+        if let Some(w) = base {
+            let title = if it.title_location.as_deref() != Some("None") {
+                let tw = title_min_width(layout, &it.name);
+                if tw > 0 { tw + 1 } else { 0 }
+            } else {
+                0
+            };
+            return Some(w + 1 + title + 2 * size.map_or(0, |s| s.buttons));
+        }
+    }
+    if it.tag == "table" {
+        return laid_size(layout, it).and_then(|s| s.min_width.filter(|&m| m > 0).or(s.width));
+    }
+    if it.tag == "decoration" && it.kind.as_deref() == Some("Label") {
+        let text = layout
+            .titles
+            .get(&it.name)
+            .or(it.title.as_ref())
+            .map_or("", String::as_str);
+        if text.is_empty() {
+            return Some(0);
+        }
+        let sz = laid_size(layout, it);
+        if let Some(m) = sz.as_ref().and_then(|s| s.min_width).filter(|&m| m > 0) {
+            return Some(m);
+        }
+        if sz.as_ref().is_some_and(|s| {
+            s.width_depended_height
+                || s.stretch
+                    .as_deref()
+                    .is_some_and(|st| matches!(st, "Hor" | "Any"))
+        }) {
+            return Some(text.split_whitespace().map(text_width).max().unwrap_or(0));
+        }
+        return laid_width(cx, layout, it, depth);
+    }
+    match it.kind.as_deref() {
+        Some("UsualGroup" | "Page" | "Pages") => {
+            let pages = it.kind.as_deref() == Some("Pages");
+            let w: Option<Vec<u32>> = cx
+                .items
+                .iter()
+                .filter(|c| {
+                    c.parent == Some(it.id)
+                        && !c.predefined
+                        && (if pages {
+                            true
+                        } else {
+                            shown_children(cx, it).any(|x| x.id == c.id)
+                        })
+                })
+                .filter(|c| layout.shows(&c.name))
+                .map(|c| laid_min_width(cx, layout, c, depth + 1))
+                .collect();
+            let w = w?;
+            let horizontal = matches!(it.kind.as_deref(), Some("UsualGroup" | "Page"))
+                && !matches!(it.grouping.as_deref(), None | Some("Vertical"));
+            Some(if horizontal {
+                w.iter().sum::<u32>() + w.len().saturating_sub(1) as u32
+            } else {
+                w.into_iter().max().unwrap_or(0)
+            })
+        }
+        _ => laid_width(cx, layout, it, depth),
+    }
 }
 
 fn text_width(t: &str) -> u32 {
@@ -3673,7 +3877,13 @@ fn laid_fields<'a>(
     out
 }
 
-fn laid_rows(cx: &Cx<'_>, layout: &onec_client::FormLayout, it: &FormItem, depth: u32) -> u32 {
+fn laid_rows_at(
+    cx: &Cx<'_>,
+    layout: &onec_client::FormLayout,
+    it: &FormItem,
+    hip_collapsed: bool,
+    depth: u32,
+) -> u32 {
     if depth > 32 {
         return 0;
     }
@@ -3711,7 +3921,7 @@ fn laid_rows(cx: &Cx<'_>, layout: &onec_client::FormLayout, it: &FormItem, depth
             } else {
                 shown_children(cx, it)
                     .filter(|c| layout.shows(&c.name))
-                    .map(|c| laid_rows(cx, layout, c, depth + 1))
+                    .map(|c| laid_rows_at(cx, layout, c, hip_collapsed, depth + 1))
                     .max()
                     .unwrap_or(0)
             }
@@ -3719,8 +3929,9 @@ fn laid_rows(cx: &Cx<'_>, layout: &onec_client::FormLayout, it: &FormItem, depth
         Some("UsualGroup" | "Page") => {
             let rows = shown_children(cx, it)
                 .filter(|c| layout.shows(&c.name))
-                .map(|c| laid_rows(cx, layout, c, depth + 1));
-            let vertical = matches!(it.grouping.as_deref(), None | Some("Vertical"));
+                .map(|c| laid_rows_at(cx, layout, c, hip_collapsed, depth + 1));
+            let vertical = matches!(it.grouping.as_deref(), None | Some("Vertical"))
+                || (hip_collapsed && it.grouping.as_deref() == Some("HorizontalIfPossible"));
             if vertical {
                 rows.sum()
             } else {
@@ -3887,6 +4098,7 @@ fn laid_size(
             if let (Some(r), Some(o)) = (r, o) {
                 s.height = r.height.or(o.height);
                 s.width = r.width.or(o.width);
+                s.min_width = r.min_width.or(o.min_width);
                 s.max_width = r.max_width.or(o.max_width);
                 s.max_height = r.max_height.or(o.max_height);
                 s.stretch = r.stretch.clone().or_else(|| o.stretch.clone());
@@ -4325,7 +4537,7 @@ fn walk_live(
         let show_title_off = it.kind.as_deref() == Some("UsualGroup")
             && (it.show_title == Some(false)
                 || d_item.is_some_and(|d| d.props.show_title == Some(false)));
-        let vis = if show_title_off && !off && !user_hidden_group {
+        let vis = if show_title_off && !off {
             it.visible
         } else {
             !off && !folded
@@ -4467,7 +4679,9 @@ fn walk_live(
         let at = out.len();
         out.push(J::Object(o));
         if matches!(t, "group" | "table" | "decoration" | "addition") {
-            let child_live = parent_live && vis && !in_hidden_group(cx, it);
+            let live_inactive_page =
+                it.kind.as_deref() == Some("Page") && !off && !folded && !veiled && it.visible;
+            let child_live = parent_live && (vis || live_inactive_page) && !in_hidden_group(cx, it);
             walk_live(
                 cx,
                 out,
@@ -4700,13 +4914,18 @@ fn module_line(app: &Application, module: &str, line: u32) -> J {
 
 pub(super) const DEFAULT_ERROR_TEXT: &str = "К сожалению, возникла непредвиденная ошибка  Попробуйте повторить операцию. Если ошибка повторится, попробуйте перезапустить приложение или обратитесь к администратору приложения или техническому специалисту.";
 
-pub(super) fn error_window_items_with(title: &str, can_create_report: bool) -> J {
+pub(super) fn error_window_items_with(title: &str, can_create_report: bool, is_v85: bool) -> J {
+    let report_title = if is_v85 {
+        "Сообщить об ошибке"
+    } else {
+        "Сформировать отчет об ошибке"
+    };
     json!([
         {"d": 3, "enabled": true, "kind": "Надпись", "name": "ErrorInfo", "readonly": true, "t": "decoration",
          "title": title,
          "visible": true},
         {"check": false, "d": 3, "enabled": true, "kind": "Обычная кнопка", "name": "OK", "t": "button", "title": "OK", "visible": true},
-        {"check": false, "d": 3, "enabled": can_create_report, "kind": "Гиперссылка", "name": "OpenReport", "t": "button", "title": "Сформировать отчет об ошибке", "visible": can_create_report},
+        {"check": false, "d": 3, "enabled": can_create_report, "kind": "Гиперссылка", "name": "OpenReport", "t": "button", "title": report_title, "visible": can_create_report},
     ])
 }
 

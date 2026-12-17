@@ -374,14 +374,21 @@ fn layout<'a>(
         return Err(refuse_write("приложение только для чтения (read_scope)").into());
     }
     let privileged_posting = posting
+        && !ex.effective_flags().safe_mode
         && app
             .model()
             .obj(recorder.obj)
             .behavior
             .post_in_privileged_mode;
-    let in_call = call_ctx(ex).map(|c| c.sess.user().no_users);
-    if !(privileged_posting && in_call.is_some()) && in_call != Some(true) {
-        return Err(HostError::not_implemented("P6", "application write security provider").into());
+    if !(privileged_posting && call_ctx(ex).is_some()) {
+        match crate::write::data_write(ex, app, def.md, &["Update"])? {
+            crate::write::DataWrite::NoUsers
+            | crate::write::DataWrite::Privileged
+            | crate::write::DataWrite::Allowed => {}
+            crate::write::DataWrite::Denied => {
+                return Err(crate::rights::access_violation().into());
+            }
+        }
     }
     let st = app
         .model()

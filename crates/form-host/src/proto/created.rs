@@ -387,7 +387,7 @@ pub(crate) fn created_since(
             continue;
         }
         if it.is_type("КнопкаФормы") {
-            created_button(form, &mut out, it, &id, &pid, &aid)?;
+            created_button(ex, form, &mut out, it, &id, &pid, &aid)?;
             continue;
         }
         if it.is_type("ДекорацияФормы") {
@@ -396,7 +396,32 @@ pub(crate) fn created_since(
         }
         created_field(ex, &mut out, it, &id, &pid, &aid, &attribute)?;
     }
+    if from == 0 {
+        emit_described_popup_kind_changes(items, all, &mut out);
+    }
     Ok(out)
+}
+
+fn emit_described_popup_kind_changes(items: &[Item], all: &ItemsObject, out: &mut String) {
+    for item in items {
+        if item.kind == form_model::ItemKind::Popup
+            && let Some(obj) = all.by_name(&item.name)
+            && obj
+                .property("Вид")
+                .and_then(|v| enum_name(&v, "FormGroupType"))
+                == Some("ButtonGroup")
+        {
+            part(
+                out,
+                "lf:group",
+                &item.id.to_string(),
+                &[("kind", "ButtonGroup")],
+                "",
+            );
+        }
+        emit_described_popup_kind_changes(&item.children, all, out);
+        emit_described_popup_kind_changes(&item.parts, all, out);
+    }
 }
 
 type AttributeOf<'a> = dyn Fn(&str) -> Option<(String, Option<Value>)> + 'a;
@@ -814,7 +839,7 @@ fn common_picture_name(ex: &mut Execution, g: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn library_pic_ref(ex: &mut Execution, v: &Value) -> Option<String> {
+fn library_pic_parts(ex: &mut Execution, v: &Value) -> Option<(String, bool)> {
     let text = match ex
         .call_global("ЗначениеВСтрокуВнутр", &mut [Arg::Val(v.clone())])
         .ok()?
@@ -827,20 +852,69 @@ pub(crate) fn library_pic_ref(ex: &mut Execution, v: &Value) -> Option<String> {
         .split_once("{4,1,{")
         .and_then(|(_, r)| r.split_once('}'))
         .map(|(x, _)| x)?;
-    let name = match inner.split_once(',') {
+    match inner.split_once(',') {
         Some(("0", g)) => brace::Guid::parse(g)
-            .and_then(|u| appobj::std_picture_name(u.as_bytes()))
-            .or_else(|| common_picture_name(ex, g)),
+            .and_then(|u| appobj::std_picture_name(u.as_bytes()).map(|n| (n, true)))
+            .or_else(|| common_picture_name(ex, g).map(|n| (n, false))),
         None => inner
             .parse::<i32>()
             .ok()
-            .and_then(appobj::std_picture_name_by_id),
+            .and_then(appobj::std_picture_name_by_id)
+            .map(|n| (n, true)),
         _ => None,
-    }?;
+    }
+}
+
+pub(crate) fn library_pic_ref(ex: &mut Execution, v: &Value) -> Option<String> {
+    let (name, _) = library_pic_parts(ex, v)?;
     let mut out = String::from("t=\"false\" ref=\"v8ui:");
     escape(&name, &mut out);
     out.push('"');
     Some(out)
+}
+
+fn hippo_pic_ref(ex: &mut Execution, v: &Value) -> Option<(String, String, bool)> {
+    let (name, is_std) = library_pic_parts(ex, v)?;
+    let mut attrs = if is_std {
+        String::from("ref=\"v8ui:")
+    } else {
+        String::from("t=\"false\" ref=\"v8ui:")
+    };
+    escape(&name, &mut attrs);
+    attrs.push('"');
+    Some((attrs, name, is_std))
+}
+
+fn push_pic_manifest(
+    picmnf: &mut String,
+    pic_attrs: &str,
+    pname: &str,
+    is_std: bool,
+    pictures: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let head = format!("<manifest><pic {pic_attrs}/>");
+    if picmnf.contains(&head) {
+        return true;
+    }
+    if is_std {
+        let Some(manifest) = super::hippo::picture_manifest(&format!("std:{pname}")) else {
+            return false;
+        };
+        if let Some((_, rest)) = manifest.split_once("<extended>") {
+            picmnf.push_str(&head);
+            picmnf.push_str("<extended>");
+            picmnf.push_str(rest);
+            return true;
+        }
+        return false;
+    }
+    let Some(variants) = pictures.get(pname) else {
+        return false;
+    };
+    picmnf.push_str(&format!(
+        "{head}<extended>false</extended>{variants}</manifest>"
+    ));
+    true
 }
 
 fn library_pic(ex: &mut Execution, v: &Value, item: &str) -> Result<String, QueryError> {
@@ -1150,6 +1224,7 @@ fn created_group(
 }
 
 fn created_button(
+    ex: &mut Execution,
     form: &crate::ServerForm,
     out: &mut String,
     it: &ItemObject,
@@ -1178,41 +1253,441 @@ fn created_button(
     let kind = it
         .property("Вид")
         .and_then(|v| enum_name(&v, "FormButtonType"))
-        .filter(|k| matches!(*k, "UsualButton" | "CommandBarButton"))
+        .filter(|k| {
+            matches!(
+                *k,
+                "CommandBarButton" | "UsualButton" | "Hyperlink" | "CommandBarHyperlink"
+            )
+        })
         .ok_or_else(|| refuse("the kind"))?;
-    let location = it
-        .property("ПоложениеВКоманднойПанели")
-        .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"))
-        .ok_or_else(|| refuse("the location"))?;
-    let mut changes: Vec<(Vec<(&'static str, String)>, String)> = Vec::new();
+    let bool_prop = |prop: &str, default: bool| -> bool {
+        match it.property(prop) {
+            Some(Value::Bool(b)) => b,
+            _ => default,
+        }
+    };
+    let bool_str = |b: bool| if b { "true" } else { "false" };
+    let int_prop = |prop: &str| -> i64 {
+        match it.property(prop) {
+            Some(Value::Number(n)) => n.trunc_to_i64_saturating(),
+            _ => 0,
+        }
+    };
+    let enum_prop =
+        |prop: &str, ty: &str, default: &'static str| -> Result<&'static str, QueryError> {
+            match it.property(prop) {
+                None | Some(Value::Undefined) => Ok(default),
+                Some(v) => enum_name(&v, ty).ok_or_else(|| refuse(&format!("the property {prop}"))),
+            }
+        };
+    let visible = bool_prop("Видимость", true);
+    let user_visible = match it.property("ПользовательскаяВидимость") {
+        Some(Value::Bool(b)) => b,
+        _ => true,
+    };
+    let title_rows = int_prop("ВысотаЗаголовка");
+    let repres = enum_prop("Отображение", "ButtonRepresentation", "Auto")?;
+    let group_v_align = enum_prop(
+        "ВертикальноеПоложениеВГруппе",
+        "ItemVerticalAlignment",
+        "Auto",
+    )?;
+    let group_h_align = enum_prop(
+        "ГоризонтальноеПоложениеВГруппе",
+        "ItemHorizontalAlignment",
+        "Auto",
+    )?;
+    let tooltip_repres = enum_prop("ОтображениеПодсказки", "TooltipRepresentation", "Auto")?;
+    let shape = enum_prop("Фигура", "ButtonShape", "Auto")?;
+    let shape_repres = enum_prop("ОтображениеФигуры", "ButtonShapeRepresentation", "Auto")?;
+    let pic_location = enum_prop("ПоложениеКартинки", "ButtonPictureLocation", "Auto")?;
+    let display_importance = enum_prop("ВажностьПриОтображении", "DisplayImportance", "Auto")?;
+    let def_button = bool_prop("КнопкаПоУмолчанию", false);
+    let check = bool_prop("Пометка", false);
+    let skip_on_input = match it.property("ПропускатьПриВводе") {
+        Some(Value::Bool(true)) => "true",
+        Some(Value::Bool(false)) => "false",
+        _ => "auto",
+    };
+    let enabled = bool_prop("Доступность", true);
+    let def_item = bool_prop("АктивизироватьПоУмолчанию", false);
+    let width = int_prop("Ширина");
+    let height = int_prop("Высота");
+    let hor_stretch = bool_prop("РастягиватьПоГоризонтали", false);
+    let ver_stretch = bool_prop("РастягиватьПоВертикали", false);
+    let auto_max_width = bool_prop("АвтоМаксимальнаяШирина", true);
+    let max_width = int_prop("МаксимальнаяШирина");
+    let min_width = int_prop("МинимальнаяШирина");
+    let auto_max_height = bool_prop("АвтоМаксимальнаяВысота", true);
+    let max_height = int_prop("МаксимальнаяВысота");
+    let location = enum_prop(
+        "ПоложениеВКоманднойПанели",
+        "ButtonLocationInCommandBar",
+        "Auto",
+    )?;
+    let cmd_uniqueness = bool_prop("УникальностьКоманды", true);
+    let ricm = enum_prop(
+        "ОтображениеВКонтекстномМеню",
+        "RepresentationInContextMenu",
+        "Auto",
+    )?;
+
+    let mut bk_clr: Option<String> = None;
+    let mut txt_clr: Option<String> = None;
+    let mut brd_clr: Option<String> = None;
+    let mut fnt: Option<String> = None;
+    let mut pic: Option<String> = None;
+    let title_text = match it.property("Заголовок") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let title_xml = if !title_text.is_empty() {
+        let mut t = String::new();
+        leaf(&mut t, "lf:title", &[], &title_text);
+        Some(t)
+    } else {
+        None
+    };
+
+    let mut changes: Vec<GroupChange> = Vec::new();
+    let push_change = |changes: &mut Vec<GroupChange>,
+                       bit: &'static str,
+                       a: Vec<(&'static str, String)>,
+                       inner: String| {
+        if changes.last().is_some_and(|(last, _, _)| *last == bit) {
+            return;
+        }
+        changes.push((bit, a, inner));
+    };
+
     for (prop, _) in it.changes() {
         match prop.as_str() {
-            "Вид" => changes.push((vec![("kind", kind.to_string())], String::new())),
+            "Вид" => push_change(
+                &mut changes,
+                "kind",
+                vec![("kind", kind.to_string())],
+                String::new(),
+            ),
             "ИмяКоманды" => {
                 let mut inner = String::new();
                 leaf(&mut inner, "lf:command", &[], &command_id);
-                changes.push((Vec::new(), inner));
+                push_change(&mut changes, "command", Vec::new(), inner);
             }
+            "Видимость" => push_change(
+                &mut changes,
+                "visible",
+                vec![("visible", bool_str(visible).to_string())],
+                String::new(),
+            ),
+            "ПользовательскаяВидимость" => push_change(
+                &mut changes,
+                "userVisible",
+                vec![("userVisible", bool_str(user_visible).to_string())],
+                String::new(),
+            ),
+            "Доступность" => push_change(
+                &mut changes,
+                "enabled",
+                vec![("enabled", bool_str(enabled).to_string())],
+                String::new(),
+            ),
+            "Заголовок" => {
+                let mut inner = String::new();
+                leaf(&mut inner, "lf:title", &[], &title_text);
+                push_change(&mut changes, "title", Vec::new(), inner);
+            }
+            "ВысотаЗаголовка" => push_change(
+                &mut changes,
+                "titleRowsCount",
+                vec![("titleRowsCount", title_rows.to_string())],
+                String::new(),
+            ),
+            "Отображение" => push_change(
+                &mut changes,
+                "repres",
+                vec![("repres", repres.to_string())],
+                String::new(),
+            ),
+            "ВертикальноеПоложениеВГруппе" => push_change(
+                &mut changes,
+                "groupVAlign",
+                vec![("groupVAlign", group_v_align.to_string())],
+                String::new(),
+            ),
+            "ГоризонтальноеПоложениеВГруппе" => push_change(
+                &mut changes,
+                "groupHAlign",
+                vec![("groupHAlign", group_h_align.to_string())],
+                String::new(),
+            ),
+            "ОтображениеПодсказки" => push_change(
+                &mut changes,
+                "tooltipRepres",
+                vec![("tooltipRepres", tooltip_repres.to_string())],
+                String::new(),
+            ),
+            "Фигура" => push_change(
+                &mut changes,
+                "shape",
+                vec![("shape", shape.to_string())],
+                String::new(),
+            ),
+            "ОтображениеФигуры" => push_change(
+                &mut changes,
+                "shapeRepres",
+                vec![("shapeRepres", shape_repres.to_string())],
+                String::new(),
+            ),
+            "ПоложениеКартинки" => push_change(
+                &mut changes,
+                "picLocation",
+                vec![("picLocation", pic_location.to_string())],
+                String::new(),
+            ),
+            "ВажностьПриОтображении" => push_change(
+                &mut changes,
+                "displayImportance",
+                vec![("displayImportance", display_importance.to_string())],
+                String::new(),
+            ),
+            "КнопкаПоУмолчанию" => push_change(
+                &mut changes,
+                "defButton",
+                vec![("defButton", bool_str(def_button).to_string())],
+                String::new(),
+            ),
+            "Пометка" => push_change(
+                &mut changes,
+                "check",
+                vec![("check", bool_str(check).to_string())],
+                String::new(),
+            ),
+            "ПропускатьПриВводе" => push_change(
+                &mut changes,
+                "skipOnInput",
+                vec![("skipOnInput", skip_on_input.to_string())],
+                String::new(),
+            ),
+            "АктивизироватьПоУмолчанию" => push_change(
+                &mut changes,
+                "defItem",
+                vec![("defItem", bool_str(def_item).to_string())],
+                String::new(),
+            ),
+            "Ширина" => push_change(
+                &mut changes,
+                "width",
+                vec![("width", width.to_string())],
+                String::new(),
+            ),
+            "Высота" => push_change(
+                &mut changes,
+                "height",
+                vec![("height", height.to_string())],
+                String::new(),
+            ),
+            "РастягиватьПоГоризонтали" => push_change(
+                &mut changes,
+                "horStretch",
+                vec![("horStretch", bool_str(hor_stretch).to_string())],
+                String::new(),
+            ),
+            "РастягиватьПоВертикали" => push_change(
+                &mut changes,
+                "verStretch",
+                vec![("verStretch", bool_str(ver_stretch).to_string())],
+                String::new(),
+            ),
+            "АвтоМаксимальнаяШирина" => push_change(
+                &mut changes,
+                "autoMaxWidth",
+                vec![("autoMaxWidth", bool_str(auto_max_width).to_string())],
+                String::new(),
+            ),
+            "МаксимальнаяШирина" => push_change(
+                &mut changes,
+                "maxWidth",
+                vec![("maxWidth", max_width.to_string())],
+                String::new(),
+            ),
+            "МинимальнаяШирина" => push_change(
+                &mut changes,
+                "minWidth",
+                vec![("minWidth", min_width.to_string())],
+                String::new(),
+            ),
+            "АвтоМаксимальнаяВысота" => push_change(
+                &mut changes,
+                "autoMaxHeight",
+                vec![("autoMaxHeight", bool_str(auto_max_height).to_string())],
+                String::new(),
+            ),
+            "МаксимальнаяВысота" => push_change(
+                &mut changes,
+                "maxHeight",
+                vec![("maxHeight", max_height.to_string())],
+                String::new(),
+            ),
             "ПоложениеВКоманднойПанели" | "ТолькоВоВсехДействиях" => {
-                changes.push((
+                push_change(
+                    &mut changes,
+                    "locationInCommandBar",
                     vec![("locationInCommandBar", location.to_string())],
                     String::new(),
-                ))
+                )
             }
+            "УникальностьКоманды" => push_change(
+                &mut changes,
+                "commandUniqueness",
+                vec![("commandUniqueness", bool_str(cmd_uniqueness).to_string())],
+                String::new(),
+            ),
+            "ОтображениеВКонтекстномМеню" => {
+                let mut inner = String::new();
+                leaf(&mut inner, "lf:ricm", &[], ricm);
+                push_change(&mut changes, "ricm", Vec::new(), inner);
+            }
+            "Картинка" => {
+                let v = it.property("Картинка").unwrap_or(Value::Undefined);
+                let p = library_pic(ex, &v, name)?;
+                push_change(&mut changes, "pic", Vec::new(), p.clone());
+                pic = Some(p);
+            }
+            "ЦветФона" => {
+                let v = it.property("ЦветФона").unwrap_or(Value::Undefined);
+                let c =
+                    style_color_part(ex, "lf:bkClr", &v).ok_or_else(|| refuse("the back color"))?;
+                push_change(&mut changes, "bkClr", Vec::new(), c.clone());
+                bk_clr = Some(c);
+            }
+            "ЦветТекста" => {
+                let v = it.property("ЦветТекста").unwrap_or(Value::Undefined);
+                let c = style_color_part(ex, "lf:txtClr", &v)
+                    .ok_or_else(|| refuse("the text color"))?;
+                push_change(&mut changes, "txtClr", Vec::new(), c.clone());
+                txt_clr = Some(c);
+            }
+            "ЦветРамки" => {
+                let v = it.property("ЦветРамки").unwrap_or(Value::Undefined);
+                let c = style_color_part(ex, "lf:brdClr", &v)
+                    .ok_or_else(|| refuse("the border color"))?;
+                push_change(&mut changes, "brdClr", Vec::new(), c.clone());
+                brd_clr = Some(c);
+            }
+            "Шрифт" => {
+                let v = it.property("Шрифт").unwrap_or(Value::Undefined);
+                let f = font_part("lf:fnt", &v).ok_or_else(|| refuse("the font"))?;
+                push_change(&mut changes, "fnt", Vec::new(), f.clone());
+                fnt = Some(f);
+            }
+            "Подсказка" => {}
             other => return Err(refuse(&format!("the property {other}"))),
         }
     }
+
     creation(out, it, BUTTON_CLASS, id, pid, aid);
-    let mut attrs = vec![("org", "AddedFromContext"), ("kind", kind)];
-    if location != "Auto" {
-        attrs.push(("locationInCommandBar", location));
+    let mut attrs: Vec<(&str, String)> = vec![
+        ("org", "AddedFromContext".to_string()),
+        ("kind", kind.to_string()),
+    ];
+    if !visible {
+        attrs.push(("visible", "false".to_string()));
     }
+    if !user_visible {
+        attrs.push(("userVisible", "false".to_string()));
+    }
+    if title_rows != 0 {
+        attrs.push(("titleRowsCount", title_rows.to_string()));
+    }
+    if repres != "Auto" {
+        attrs.push(("repres", repres.to_string()));
+    }
+    if group_v_align != "Auto" {
+        attrs.push(("groupVAlign", group_v_align.to_string()));
+    }
+    if group_h_align != "Auto" {
+        attrs.push(("groupHAlign", group_h_align.to_string()));
+    }
+    if tooltip_repres != "Auto" {
+        attrs.push(("tooltipRepres", tooltip_repres.to_string()));
+    }
+    if shape != "Auto" {
+        attrs.push(("shape", shape.to_string()));
+    }
+    if shape_repres != "Auto" {
+        attrs.push(("shapeRepres", shape_repres.to_string()));
+    }
+    if pic_location != "Auto" {
+        attrs.push(("picLocation", pic_location.to_string()));
+    }
+    if display_importance != "Auto" {
+        attrs.push(("displayImportance", display_importance.to_string()));
+    }
+    if def_button {
+        attrs.push(("defButton", "true".to_string()));
+    }
+    if check {
+        attrs.push(("check", "true".to_string()));
+    }
+    if skip_on_input != "auto" {
+        attrs.push(("skipOnInput", skip_on_input.to_string()));
+    }
+    if !enabled {
+        attrs.push(("enabled", "false".to_string()));
+    }
+    if def_item {
+        attrs.push(("defItem", "true".to_string()));
+    }
+    if width != 0 {
+        attrs.push(("width", width.to_string()));
+    }
+    if height != 0 {
+        attrs.push(("height", height.to_string()));
+    }
+    if hor_stretch {
+        attrs.push(("horStretch", "true".to_string()));
+    }
+    if ver_stretch {
+        attrs.push(("verStretch", "true".to_string()));
+    }
+    if !auto_max_width {
+        attrs.push(("autoMaxWidth", "false".to_string()));
+    }
+    if max_width != 0 {
+        attrs.push(("maxWidth", max_width.to_string()));
+    }
+    if min_width != 0 {
+        attrs.push(("minWidth", min_width.to_string()));
+    }
+    if !auto_max_height {
+        attrs.push(("autoMaxHeight", "false".to_string()));
+    }
+    if max_height != 0 {
+        attrs.push(("maxHeight", max_height.to_string()));
+    }
+    if location != "Auto" {
+        attrs.push(("locationInCommandBar", location.to_string()));
+    }
+    if !cmd_uniqueness {
+        attrs.push(("commandUniqueness", "false".to_string()));
+    }
+
     let mut inner = String::new();
     leaf(&mut inner, "lf:command", &[], &command_id);
     inner.push_str("<lf:commandParam xsi:nil=\"true\"/>");
-    part(out, "lf:button", id, &attrs, &inner);
+    for extra in [&bk_clr, &txt_clr, &brd_clr, &fnt, &pic, &title_xml]
+        .into_iter()
+        .flatten()
+    {
+        inner.push_str(extra);
+    }
+    if ricm != "Auto" {
+        leaf(&mut inner, "lf:ricm", &[], ricm);
+    }
+    let a: Vec<(&str, &str)> = attrs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    part(out, "lf:button", id, &a, &inner);
     part(out, "lf:button", id, &[("org", "AddedFromContext")], "");
-    for (a, inner) in &changes {
+    for (_, a, inner) in &changes {
         let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
         part(out, "lf:button", id, &a, inner);
     }
@@ -1238,8 +1713,9 @@ pub(crate) fn added_commands(
             QueryError::Unobserved(format!("{what} of the command {name} the code added"))
         };
         let action = match c.prop("Действие") {
-            Some(Value::String(s)) if !s.is_empty() => s.to_string_lossy(),
-            _ => return Err(refuse("no action")),
+            Some(Value::String(s)) => s.to_string_lossy(),
+            None | Some(Value::Undefined) => String::new(),
+            _ => return Err(refuse("the action")),
         };
         let id = format!("{n}:{}", super::elements::COMMAND_CLASS);
         let mut attrs: Vec<(&str, String)> = vec![("id", id), ("name", name.to_string())];
@@ -1289,6 +1765,529 @@ pub(crate) fn added_commands(
     Ok(out)
 }
 
+fn has_surviving_bar_children(parent_name: &str, created: &[(Rc<ItemObject>, Created)]) -> bool {
+    created.iter().any(|(x, xc)| {
+        if xc.parent.as_deref() != Some(parent_name) {
+            return false;
+        }
+        if x.is_type("КнопкаФормы") {
+            return matches!(
+                x.property("ИмяКоманды"),
+                Some(Value::String(s)) if !s.to_string_lossy().is_empty()
+            );
+        }
+        if x.is_type("ГруппаФормы") {
+            return has_surviving_bar_children(x.name(), created);
+        }
+        false
+    })
+}
+
+fn mark_subtree_handled(
+    parent_name: &str,
+    created: &[(Rc<ItemObject>, Created)],
+    handled: &mut std::collections::HashSet<String>,
+) {
+    for (x, xc) in created {
+        if xc.parent.as_deref() == Some(parent_name) {
+            handled.insert(x.name().to_string());
+            mark_subtree_handled(x.name(), created, handled);
+        }
+    }
+}
+
+fn collect_described_popups<'a>(
+    items: &'a [Item],
+    parent: Option<&'a str>,
+    out: &mut Vec<(&'a Item, Option<&'a str>)>,
+) {
+    for item in items {
+        if item.kind == form_model::ItemKind::Popup {
+            out.push((item, parent));
+        }
+        collect_described_popups(&item.children, Some(item.name.as_str()), out);
+        collect_described_popups(&item.parts, Some(item.name.as_str()), out);
+    }
+}
+
+fn find_described_item<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
+    items.iter().find_map(|i| {
+        if i.name == name {
+            Some(i)
+        } else {
+            find_described_item(&i.children, name).or_else(|| find_described_item(&i.parts, name))
+        }
+    })
+}
+
+fn bar_layout_children(layout: &str, bar_name: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let parent_tag = format!("<hlfl:parent>{bar_name}</hlfl:parent>");
+    let mut rest = layout;
+    while let Some(p_idx) = rest.find(&parent_tag) {
+        let before = &rest[..p_idx];
+        let after = &rest[p_idx + parent_tag.len()..];
+        if let Some(item_pos) = before.rfind("<hlfl:item ") {
+            let item_hdr = &before[item_pos..];
+            let name = item_hdr
+                .split("name=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap_or_default()
+                .to_string();
+            let elem_hdr = after.split('>').next().unwrap_or_default();
+            let is_tail = elem_hdr.contains("right=\"true\"")
+                || elem_hdr.contains("xsi:type=\"hlfl:TextBox\"")
+                || name.ends_with("СтрокаПоиска")
+                || name.ends_with("УправлениеПоиском")
+                || name.ends_with("ПросмотрИсторииПоиска");
+            if !name.is_empty() {
+                out.push((name, is_tail));
+            }
+        }
+        rest = after;
+    }
+    out
+}
+
+fn bar_insert_index(layout: &str, items: &[Item], bar_name: &str, target: &str) -> Option<usize> {
+    let old = bar_layout_children(layout, bar_name);
+    if old.is_empty() {
+        return None;
+    }
+    if let Some(bar_item) = find_described_item(items, bar_name)
+        && let Some(pos) = bar_item.children.iter().position(|c| c.name == target)
+    {
+        for prev in bar_item.children[..pos].iter().rev() {
+            if let Some(i) = old.iter().position(|(n, tail)| n == &prev.name && !*tail) {
+                let ins = i + 1;
+                return (ins < old.len()).then_some(ins);
+            }
+        }
+        for next in &bar_item.children[pos + 1..] {
+            if let Some(i) = old.iter().position(|(n, _)| n == &next.name) {
+                return Some(i);
+            }
+        }
+    }
+    old.iter().position(|(_, tail)| *tail)
+}
+
+fn flatten_eol(s: &str) -> String {
+    s.replace("\r\n", " ").replace(['\n', '\r'], " ")
+}
+
+fn command_pic_tag(
+    ex: &mut Execution,
+    v: &Value,
+    pictures: &std::collections::BTreeMap<String, String>,
+    picmnf: &mut String,
+    refuse: &dyn Fn(&str) -> QueryError,
+) -> Result<String, QueryError> {
+    if !bsl_stdlib::picture_bytes(v).is_none_or(|(data, _)| data.is_some()) {
+        return Ok(String::new());
+    }
+    let (r, pname, is_std) =
+        hippo_pic_ref(ex, v).ok_or_else(|| refuse("(the picture of its command)"))?;
+    if !push_pic_manifest(picmnf, &r, &pname, is_std, pictures) {
+        return Err(refuse("(the manifest of the picture of its command)"));
+    }
+    Ok(format!("<hlfl:pic {r}/>"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_bar_command(
+    ex: &mut Execution,
+    b: &ItemObject,
+    parent_escaped: &str,
+    index: Option<usize>,
+    in_popup: bool,
+    is_v85: bool,
+    force_right: bool,
+    commands: Option<&crate::commands::FormCommands>,
+    pictures: &std::collections::BTreeMap<String, String>,
+    pre: &mut String,
+    post: &mut String,
+    picmnf: &mut String,
+) -> Result<(), QueryError> {
+    let bname = b.name();
+    let refuse = |what: &str| {
+        QueryError::Unobserved(format!(
+            "the layout of the button {bname} the code added {what}"
+        ))
+    };
+    let command = match b.property("ИмяКоманды") {
+        Some(Value::String(s)) if !s.to_string_lossy().is_empty() => s.to_string_lossy(),
+        _ => return Ok(()),
+    };
+    let Some(cmd) = commands.and_then(|cs| cs.command(&command)) else {
+        return Err(refuse("(its command)"));
+    };
+    let btn_title = match b.property("Заголовок") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let cmd_title = match cmd.prop("Заголовок") {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let raw_title = if !btn_title.is_empty() {
+        btn_title
+    } else if !cmd_title.is_empty() {
+        cmd_title
+    } else {
+        command.clone()
+    };
+    let title = flatten_eol(&raw_title);
+
+    let pic = if let Some(bv) = b.property("Картинка")
+        && bsl_stdlib::picture_bytes(&bv).is_none_or(|(data, _)| data.is_some())
+        && hippo_pic_ref(ex, &bv).is_some()
+    {
+        command_pic_tag(ex, &bv, pictures, picmnf, &refuse)?
+    } else if let Some(cv) = cmd.prop("Картинка") {
+        command_pic_tag(ex, &cv, pictures, picmnf, &refuse)?
+    } else {
+        String::new()
+    };
+    let has_pic = !pic.is_empty();
+
+    let btn_repres = b
+        .property("Отображение")
+        .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+    let cmd_repres = cmd
+        .prop("Отображение")
+        .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+    let eff_repres = match btn_repres {
+        Some(r) if r != "Auto" => Some(r),
+        _ => match cmd_repres {
+            Some(r) if r != "Auto" => Some(r),
+            _ => None,
+        },
+    };
+    let repres_attr = match eff_repres {
+        Some("Text") => " repres=\"Text\"",
+        Some("Picture") => {
+            if has_pic {
+                " repres=\"Picture\""
+            } else {
+                " repres=\"Text\""
+            }
+        }
+        Some("PictureAndText") => "",
+        _ => {
+            if in_popup {
+                ""
+            } else if has_pic {
+                " repres=\"Picture\""
+            } else {
+                " repres=\"Text\""
+            }
+        }
+    };
+
+    let location = b
+        .property("ПоложениеВКоманднойПанели")
+        .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"))
+        .ok_or_else(|| refuse("(its location)"))?;
+    let loc_attrs = match location {
+        "InAdditionalSubmenu" => {
+            " important=\"false\" locationInCommandBar=\"InAdditionalSubmenu\"".to_string()
+        }
+        "Auto" => {
+            if !is_v85 {
+                " locationInCommandBar=\"InCommandBarAndInAdditionalSubmenu\"".to_string()
+            } else if !in_popup {
+                " locationInCommandBar=\"InCommandBar\"".to_string()
+            } else {
+                String::new()
+            }
+        }
+        "InCommandBarAndInAdditionalSubmenu" => {
+            if is_v85 {
+                " locationInCommandBar=\"InCommandBar\"".to_string()
+            } else {
+                " locationInCommandBar=\"InCommandBarAndInAdditionalSubmenu\"".to_string()
+            }
+        }
+        l => format!(" locationInCommandBar=\"{l}\""),
+    };
+
+    let def_btn_attr = if !is_v85
+        && matches!(b.property("КнопкаПоУмолчанию"), Some(Value::Bool(true)))
+    {
+        " defBtn=\"true\""
+    } else {
+        ""
+    };
+    let uniq_attr = if matches!(b.property("УникальностьКоманды"), Some(Value::Bool(false)))
+    {
+        " commandUniqueness=\"false\""
+    } else {
+        ""
+    };
+    let right_attr = if force_right { " right=\"true\"" } else { "" };
+    let hyper_attr = if b
+        .property("Вид")
+        .and_then(|v| enum_name(&v, "FormButtonType"))
+        == Some("CommandBarHyperlink")
+    {
+        " hyper=\"true\""
+    } else {
+        ""
+    };
+
+    let mut e_attrs = String::new();
+    if matches!(b.property("Видимость"), Some(Value::Bool(false))) {
+        e_attrs.push_str(" visible=\"false\"");
+    }
+    if matches!(b.property("Доступность"), Some(Value::Bool(false))) {
+        e_attrs.push_str(" enabled=\"false\"");
+    }
+
+    let idx_attr = index.map_or_else(String::new, |i| format!(" index=\"{i}\""));
+    let mut bn = String::new();
+    escape(bname, &mut bn);
+    pre.push_str(&format!(
+        "<hlfl:item name=\"{bn}\" create=\"true\"{idx_attr}><hlfl:parent>{parent_escaped}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:Command\"{repres_attr}{def_btn_attr}{loc_attrs}{uniq_attr}{right_attr}{hyper_attr}>\
+{pic}<hlfl:e formItem=\"{bn}\"{e_attrs}><hlfl:title>"
+    ));
+    escape(&title, pre);
+    pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
+
+    let tip_repres = b
+        .property("ОтображениеПодсказки")
+        .and_then(|v| enum_name(&v, "TooltipRepresentation"));
+    if matches!(tip_repres, None | Some("Auto" | "Balloon")) {
+        let btn_tip = match b.property("Подсказка") {
+            Some(Value::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        let cmd_tip = match cmd.prop("Подсказка") {
+            Some(Value::String(s)) => s.to_string_lossy(),
+            _ => String::new(),
+        };
+        let tip = if !btn_tip.is_empty() {
+            btn_tip
+        } else {
+            cmd_tip
+        };
+        if !tip.is_empty() {
+            post.push_str(&format!(
+                "<hlfl:item name=\"{bn}\"><hlfl:elem xsi:type=\"hlfl:Command\"><hlfl:tooltip>"
+            ));
+            escape(&tip, post);
+            post.push_str("</hlfl:tooltip></hlfl:elem></hlfl:item>");
+        }
+    }
+    Ok(())
+}
+
+fn emit_menu_separator(
+    pre: &mut String,
+    group_name: &str,
+    side: &str,
+    parent_escaped: &str,
+    index: Option<usize>,
+) {
+    let mut g = String::new();
+    escape(group_name, &mut g);
+    let idx_attr = index.map_or_else(String::new, |i| format!(" index=\"{i}\""));
+    pre.push_str(&format!(
+        "<hlfl:item name=\"{g}#{side}Sep\" create=\"true\"{idx_attr}><hlfl:parent>{parent_escaped}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:MenuSeparator\" auto=\"false\"><hlfl:e formItem=\"{g}\"/></hlfl:elem></hlfl:item>"
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_bar_children(
+    ex: &mut Execution,
+    container_name: &str,
+    target_parent_escaped: &str,
+    next_idx: &mut Option<usize>,
+    in_popup: bool,
+    is_v85: bool,
+    created: &[(Rc<ItemObject>, Created)],
+    commands: Option<&crate::commands::FormCommands>,
+    pictures: &std::collections::BTreeMap<String, String>,
+    pre: &mut String,
+    post: &mut String,
+    picmnf: &mut String,
+) -> Result<(), QueryError> {
+    let take_idx = |next_idx: &mut Option<usize>| -> Option<usize> {
+        let cur = *next_idx;
+        if let Some(i) = next_idx.as_mut() {
+            *i += 1;
+        }
+        cur
+    };
+    for (child, cc) in created {
+        if cc.parent.as_deref() != Some(container_name) {
+            continue;
+        }
+        if child.is_type("ГруппаФормы") {
+            let gname = child.name();
+            if !has_surviving_bar_children(gname, created) {
+                continue;
+            }
+            if child
+                .property("Вид")
+                .and_then(|v| enum_name(&v, "FormGroupType"))
+                != Some("ButtonGroup")
+            {
+                return Err(QueryError::Unobserved(format!(
+                    "the layout of the item {gname} the code added (a group in a submenu of another kind)"
+                )));
+            }
+            let b_idx = take_idx(next_idx);
+            emit_menu_separator(pre, gname, "begin", target_parent_escaped, b_idx);
+            emit_bar_children(
+                ex,
+                gname,
+                target_parent_escaped,
+                next_idx,
+                in_popup,
+                is_v85,
+                created,
+                commands,
+                pictures,
+                pre,
+                post,
+                picmnf,
+            )?;
+            let e_idx = take_idx(next_idx);
+            emit_menu_separator(pre, gname, "end", target_parent_escaped, e_idx);
+            continue;
+        }
+        if child.is_type("КнопкаФормы") {
+            if !matches!(
+                child.property("ИмяКоманды"),
+                Some(Value::String(s)) if !s.to_string_lossy().is_empty()
+            ) {
+                continue;
+            }
+            let idx = take_idx(next_idx);
+            emit_bar_command(
+                ex,
+                child,
+                target_parent_escaped,
+                idx,
+                in_popup,
+                is_v85,
+                false,
+                commands,
+                pictures,
+                pre,
+                post,
+                picmnf,
+            )?;
+            continue;
+        }
+        return Err(QueryError::Unobserved(format!(
+            "the layout of the item {} the code added in a submenu (not a button)",
+            child.name()
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_described_submenu_creation(
+    ex: &mut Execution,
+    popup: &Item,
+    live: Option<&ItemObject>,
+    parent_escaped: &str,
+    index: Option<usize>,
+    pictures: &std::collections::BTreeMap<String, String>,
+    pre: &mut String,
+    picmnf: &mut String,
+) -> Result<(), QueryError> {
+    let pname_raw = popup.name.as_str();
+    let refuse = |what: &str| {
+        QueryError::Unobserved(format!(
+            "the layout of the described submenu {pname_raw} {what}"
+        ))
+    };
+    let live_title = live
+        .and_then(|o| o.property("Заголовок"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty());
+    let title = live_title
+        .or_else(|| {
+            popup
+                .props
+                .title
+                .as_ref()
+                .and_then(|t| t.any())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| pname_raw.to_string());
+
+    let pic_info: Option<(String, String, bool)> = if let Some(v) =
+        live.and_then(|o| o.property("Картинка"))
+        && bsl_stdlib::picture_bytes(&v).is_none_or(|(data, _)| data.is_some())
+        && let Some(info) = hippo_pic_ref(ex, &v)
+    {
+        Some(info)
+    } else {
+        match popup.props.picture.as_ref() {
+            Some(form_model::PictureRef::Std(n)) => {
+                let mut a = String::from("ref=\"v8ui:");
+                escape(n, &mut a);
+                a.push('"');
+                Some((a, n.clone(), true))
+            }
+            Some(form_model::PictureRef::Config(n)) => {
+                let mut a = String::from("t=\"false\" ref=\"v8ui:");
+                escape(n, &mut a);
+                a.push('"');
+                Some((a, n.clone(), false))
+            }
+            _ => None,
+        }
+    };
+    let pic_tag = if let Some((attrs, pic_name, is_std)) = pic_info {
+        if !push_pic_manifest(picmnf, &attrs, &pic_name, is_std, pictures) {
+            return Err(refuse("(its picture manifest)"));
+        }
+        format!("<hlfl:pic {attrs}/>")
+    } else {
+        String::new()
+    };
+
+    let live_repres = live
+        .and_then(|o| o.property("Отображение"))
+        .and_then(|v| enum_name(&v, "ButtonRepresentation"));
+    let desc_repres = popup.props.representation.as_deref();
+    let eff = match live_repres {
+        Some(r) if r != "Auto" => Some(r),
+        _ => desc_repres.filter(|r| *r != "Auto"),
+    };
+    let repres_attr = match eff {
+        Some("Text") => "",
+        Some("Picture") if !pic_tag.is_empty() => " repres=\"Picture\"",
+        Some("PictureAndText") => " repres=\"TextPicture\"",
+        _ if !pic_tag.is_empty() => " repres=\"TextPicture\"",
+        _ => "",
+    };
+
+    let idx_attr = index.map_or_else(String::new, |i| format!(" index=\"{i}\""));
+    let mut sn = String::new();
+    escape(pname_raw, &mut sn);
+    pre.push_str(&format!(
+        "<hlfl:item name=\"{sn}\" create=\"true\"{idx_attr}><hlfl:parent>{parent_escaped}</hlfl:parent>\
+<hlfl:elem xsi:type=\"hlfl:Submenu\"{repres_attr}>{pic_tag}<hlfl:e formItem=\"{sn}\"><hlfl:title>"
+    ));
+    escape(&flatten_eol(&title), pre);
+    pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn created_bar_layout(
     ex: &mut Execution,
@@ -1325,12 +2324,141 @@ pub(crate) fn created_bar_layout(
         (None, direct)
     };
     let laid_out = |name: &str| layout.contains(&format!("name=\"{name}\""));
+    let is_v85 = laid_out("ФормаВерхняяКоманднаяПанель")
+        || (!layout.is_empty()
+            && !layout.contains("InCommandBarAndInAdditionalSubmenu")
+            && layout.contains("InCommandBar"));
+
+    let mut parts: Vec<(usize, String, String)> = Vec::new();
+    let mut handled: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if body {
+        let mut popups = Vec::new();
+        collect_described_popups(items, None, &mut popups);
+        let mut bar_next_idx: std::collections::BTreeMap<String, Option<usize>> =
+            std::collections::BTreeMap::new();
+        for (popup, popup_parent) in popups {
+            let has_created = created
+                .iter()
+                .skip(from)
+                .any(|(_, c)| root_of(c).0.as_deref() == Some(popup.name.as_str()));
+            if !has_created {
+                continue;
+            }
+            mark_subtree_handled(&popup.name, &created, &mut handled);
+            if !has_surviving_bar_children(&popup.name, &created) {
+                continue;
+            }
+            let live = all.by_name(&popup.name);
+            let switched_to_button_group = live.as_ref().is_some_and(|o| {
+                o.property("Вид")
+                    .and_then(|v| enum_name(&v, "FormGroupType"))
+                    == Some("ButtonGroup")
+            });
+            let (mut pre, mut post) = (String::new(), String::new());
+            let mut sm = String::new();
+            escape(&popup.name, &mut sm);
+
+            if switched_to_button_group {
+                let bar_name = popup_parent.or(auto_bar).ok_or_else(|| {
+                    QueryError::Unobserved(format!(
+                        "the parent command bar of the submenu {} switched to ButtonGroup",
+                        popup.name
+                    ))
+                })?;
+                if !laid_out(bar_name) {
+                    continue;
+                }
+                let mut bar_esc = String::new();
+                escape(bar_name, &mut bar_esc);
+                if laid_out(&popup.name) {
+                    pre.push_str(&format!("<hlfl:item name=\"{sm}\" delete=\"true\"/>"));
+                }
+                let next_idx = bar_next_idx
+                    .entry(bar_name.to_string())
+                    .or_insert_with(|| bar_insert_index(layout, items, bar_name, &popup.name));
+                let b_idx = *next_idx;
+                if let Some(i) = next_idx.as_mut() {
+                    *i += 1;
+                }
+                emit_menu_separator(&mut pre, &popup.name, "begin", &bar_esc, b_idx);
+                emit_bar_children(
+                    ex,
+                    &popup.name,
+                    &bar_esc,
+                    next_idx,
+                    false,
+                    is_v85,
+                    &created,
+                    commands,
+                    pictures,
+                    &mut pre,
+                    &mut post,
+                    &mut picmnf,
+                )?;
+                let e_idx = *next_idx;
+                if let Some(i) = next_idx.as_mut() {
+                    *i += 1;
+                }
+                emit_menu_separator(&mut pre, &popup.name, "end", &bar_esc, e_idx);
+                parts.push((usize::MAX, pre, post));
+                continue;
+            }
+
+            if !laid_out(&popup.name) {
+                let Some(bar_name) = popup_parent.or(auto_bar) else {
+                    continue;
+                };
+                if !laid_out(bar_name) {
+                    continue;
+                }
+                let mut bar_esc = String::new();
+                escape(bar_name, &mut bar_esc);
+                let next_idx = bar_next_idx
+                    .entry(bar_name.to_string())
+                    .or_insert_with(|| bar_insert_index(layout, items, bar_name, &popup.name));
+                let sub_idx = *next_idx;
+                if let Some(i) = next_idx.as_mut() {
+                    *i += 1;
+                }
+                emit_described_submenu_creation(
+                    ex,
+                    popup,
+                    live.as_deref(),
+                    &bar_esc,
+                    sub_idx,
+                    pictures,
+                    &mut pre,
+                    &mut picmnf,
+                )?;
+            }
+            let mut no_idx = None;
+            emit_bar_children(
+                ex,
+                &popup.name,
+                &sm,
+                &mut no_idx,
+                true,
+                is_v85,
+                &created,
+                commands,
+                pictures,
+                &mut pre,
+                &mut post,
+                &mut picmnf,
+            )?;
+            parts.push((usize::MAX, pre, post));
+        }
+    }
+
     let order: Vec<String> = auto_bar
         .and_then(|b| all.by_name(b))
         .map(|b| b.child_names())
         .unwrap_or_default();
-    let mut parts: Vec<(usize, String, String)> = Vec::new();
     for (it, c) in created.iter().skip(from) {
+        if handled.contains(it.name()) {
+            continue;
+        }
         let (mut pre, mut post) = (String::new(), String::new());
         let group = it.is_type("ГруппаФормы");
         let button = it.is_type("КнопкаФормы");
@@ -1358,16 +2486,8 @@ pub(crate) fn created_bar_layout(
         };
         let (root, direct) = root_of(c);
         let in_table_bar = root.as_deref().is_some_and(|r| {
-            fn find<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
-                items.iter().find_map(|i| {
-                    if i.name == name {
-                        Some(i)
-                    } else {
-                        find(&i.children, name).or_else(|| find(&i.parts, name))
-                    }
-                })
-            }
-            find(items, r).is_some_and(|i| i.kind == form_model::ItemKind::AutoCommandBar)
+            find_described_item(items, r)
+                .is_some_and(|i| i.kind == form_model::ItemKind::AutoCommandBar)
         });
         let in_form_bar = root.is_some() && root.as_deref() == auto_bar;
         if in_table_bar && !in_form_bar {
@@ -1377,144 +2497,24 @@ pub(crate) fn created_bar_layout(
             continue;
         }
         let in_submenu = |n: &str| {
-            fn find<'a>(items: &'a [Item], name: &str) -> Option<&'a Item> {
-                items.iter().find_map(|i| {
-                    if i.name == name {
-                        Some(i)
-                    } else {
-                        find(&i.children, name).or_else(|| find(&i.parts, name))
-                    }
-                })
-            }
-            find(items, n).is_some_and(|i| i.kind == form_model::ItemKind::Popup)
+            find_described_item(items, n).is_some_and(|i| i.kind == form_model::ItemKind::Popup)
         };
-        if button
-            && let Some(p) = c.parent.as_deref()
-            && let Some((_, pc)) = created.iter().find(|(x, _)| x.name() == p)
-            && pc.parent.as_deref().is_some_and(in_submenu)
-        {
-            continue;
-        }
         if group && direct && root.as_deref().is_some_and(in_submenu) {
-            if !body {
-                return Err(refuse("(a group in a submenu by a call)"));
-            }
-            if it
-                .property("Вид")
-                .and_then(|v| enum_name(&v, "FormGroupType"))
-                != Some("ButtonGroup")
-            {
-                return Err(refuse("(a group in a submenu of another kind)"));
-            }
-            let submenu = root.as_deref().unwrap_or_default();
-            let mut sm = String::new();
-            escape(submenu, &mut sm);
-            let mut g = String::new();
-            escape(name, &mut g);
-            let sep = |side: &str| {
-                format!(
-                    "<hlfl:item name=\"{g}#{side}Sep\" create=\"true\"><hlfl:parent>{sm}</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:MenuSeparator\" auto=\"false\"><hlfl:e formItem=\"{g}\"/></hlfl:elem></hlfl:item>"
-                )
-            };
-            pre.push_str(&sep("begin"));
-            for (b, bc) in created.iter() {
-                if bc.parent.as_deref() != Some(name) {
-                    continue;
-                }
-                let bname = b.name();
-                let refuse = |what: &str| {
-                    QueryError::Unobserved(format!(
-                        "the layout of the button {bname} the code added in a submenu {what}"
-                    ))
-                };
-                if !b.is_type("КнопкаФормы") {
-                    return Err(refuse("(not a button)"));
-                }
-                let command = match b.property("ИмяКоманды") {
-                    Some(Value::String(s)) => s.to_string_lossy(),
-                    _ => return Err(refuse("(without a command)")),
-                };
-                let Some(cmd) = commands.and_then(|cs| cs.command(&command)) else {
-                    return Err(refuse("(its command)"));
-                };
-                let repres = cmd
-                    .prop("Отображение")
-                    .and_then(|v| enum_name(&v, "ButtonRepresentation"));
-                if !matches!(repres, None | Some("Auto")) {
-                    return Err(refuse("(the representation of its command)"));
-                }
-                let title = match cmd.prop("Заголовок") {
-                    Some(Value::String(s)) if !s.to_string_lossy().is_empty() => {
-                        s.to_string_lossy()
-                    }
-                    _ => command.clone(),
-                };
-                let location = b
-                    .property("ПоложениеВКоманднойПанели")
-                    .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"))
-                    .ok_or_else(|| refuse("(its location)"))?;
-                let attrs = match location {
-                    "Auto" => String::new(),
-                    "InAdditionalSubmenu" => {
-                        " important=\"false\" locationInCommandBar=\"InAdditionalSubmenu\""
-                            .to_string()
-                    }
-                    l => format!(" locationInCommandBar=\"{l}\""),
-                };
-                let pic = match cmd.prop("Картинка") {
-                    Some(v)
-                        if bsl_stdlib::picture_bytes(&v).is_none_or(|(data, _)| data.is_some()) =>
-                    {
-                        let r = library_pic_ref(ex, &v)
-                            .ok_or_else(|| refuse("(the picture of its command)"))?;
-                        let pname = r
-                            .split("ref=\"v8ui:")
-                            .nth(1)
-                            .and_then(|s| s.split('"').next())
-                            .unwrap_or_default()
-                            .to_string();
-                        let variants = pictures.get(&pname).ok_or_else(|| {
-                            refuse("(the manifest of the picture of its command)")
-                        })?;
-                        let head = format!("<manifest><pic {r}/>");
-                        if !picmnf.contains(&head) {
-                            picmnf.push_str(&format!(
-                                "{head}<extended>false</extended>{variants}</manifest>"
-                            ));
-                        }
-                        format!("<hlfl:pic {r}/>")
-                    }
-                    _ => String::new(),
-                };
-                let mut bn = String::new();
-                escape(bname, &mut bn);
-                pre.push_str(&format!(
-                    "<hlfl:item name=\"{bn}\" create=\"true\"><hlfl:parent>{sm}</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:Command\"{attrs}>{pic}<hlfl:e formItem=\"{bn}\"><hlfl:title>"
-                ));
-                escape(&title, &mut pre);
-                pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
-                if let Some(Value::String(tip)) = cmd.prop("Подсказка") {
-                    let tip = tip.to_string_lossy();
-                    if !tip.is_empty() {
-                        post.push_str(&format!(
-                            "<hlfl:item name=\"{bn}\"><hlfl:elem xsi:type=\"hlfl:Command\"><hlfl:tooltip>"
-                        ));
-                        escape(&tip, &mut post);
-                        post.push_str("</hlfl:tooltip></hlfl:elem></hlfl:item>");
-                    }
-                }
-            }
-            pre.push_str(&sep("end"));
-            parts.push((usize::MAX, pre, post));
-            continue;
+            return Err(refuse("(a group in a submenu by a call)"));
         }
         if group {
-            let has_items = created
-                .iter()
-                .any(|(_, x)| x.parent.as_deref() == Some(name));
-            if !has_items && !in_form_bar {
+            let is_button_group = it
+                .property("Вид")
+                .and_then(|v| enum_name(&v, "FormGroupType"))
+                == Some("ButtonGroup");
+            let has_items = if is_button_group {
+                has_surviving_bar_children(name, &created)
+            } else {
+                created
+                    .iter()
+                    .any(|(_, x)| x.parent.as_deref() == Some(name))
+            };
+            if !has_items && (is_button_group || !in_form_bar) {
                 continue;
             }
             if !in_form_bar && !in_table_bar && body {
@@ -1533,51 +2533,39 @@ pub(crate) fn created_bar_layout(
         let location = it
             .property("ПоложениеВКоманднойПанели")
             .and_then(|v| enum_name(&v, "ButtonLocationInCommandBar"));
-        if kind != Some("UsualButton") || location != Some("Auto") {
+        if !matches!(kind, Some("UsualButton" | "CommandBarButton")) || location.is_none() {
             return Err(refuse("(a kind or a location of the button)"));
         }
-        if !laid_out("ФормаВерхняяКоманднаяПанель") {
+        let target_bar = if laid_out("ФормаВерхняяКоманднаяПанель") {
+            "ФормаВерхняяКоманднаяПанель"
+        } else if let Some(ab) = auto_bar
+            && laid_out(ab)
+        {
+            ab
+        } else {
             return Err(refuse("(the command bar of the form not laid out)"));
-        }
-        let Some(cmd) = commands.and_then(|cs| cs.command(&command)) else {
-            return Err(refuse("(its command)"));
         };
-        let text = |p: &str| match cmd.prop(p) {
-            Some(Value::String(s)) => s.to_string_lossy(),
-            _ => String::new(),
+        let mut bar_esc = String::new();
+        escape(target_bar, &mut bar_esc);
+        let idx = if target_bar == "ФормаВерхняяКоманднаяПанель" {
+            None
+        } else {
+            bar_insert_index(layout, items, target_bar, name)
         };
-        let title = Some(text("Заголовок"))
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| command.clone());
-        let repres = cmd
-            .prop("Отображение")
-            .and_then(|v| enum_name(&v, "ButtonRepresentation"));
-        if !matches!(repres, None | Some("Auto" | "Text")) {
-            return Err(refuse("(the representation of its command)"));
-        }
-        let pictured = cmd
-            .prop("Картинка")
-            .is_some_and(|v| bsl_stdlib::picture_bytes(&v).is_none_or(|(data, _)| data.is_some()));
-        if pictured {
-            return Err(refuse("(the picture of its command)"));
-        }
-        let mut n = String::new();
-        escape(name, &mut n);
-        pre.push_str(&format!(
-            "<hlfl:item name=\"{n}\" create=\"true\"><hlfl:parent>ФормаВерхняяКоманднаяПанель</hlfl:parent>\
-<hlfl:elem xsi:type=\"hlfl:Command\" repres=\"Text\" locationInCommandBar=\"InCommandBar\" right=\"true\">\
-<hlfl:e formItem=\"{n}\"><hlfl:title>"
-        ));
-        escape(&title, &mut pre);
-        pre.push_str("</hlfl:title><hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats></hlfl:e></hlfl:elem></hlfl:item>");
-        let tip = text("Подсказка");
-        if !tip.is_empty() {
-            post.push_str(&format!(
-                "<hlfl:item name=\"{n}\"><hlfl:elem xsi:type=\"hlfl:Command\"><hlfl:tooltip>"
-            ));
-            escape(&tip, &mut post);
-            post.push_str("</hlfl:tooltip></hlfl:elem></hlfl:item>");
-        }
+        emit_bar_command(
+            ex,
+            it,
+            &bar_esc,
+            idx,
+            false,
+            is_v85,
+            target_bar == "ФормаВерхняяКоманднаяПанель",
+            commands,
+            pictures,
+            &mut pre,
+            &mut post,
+            &mut picmnf,
+        )?;
         let at = order.iter().position(|x| x == name).unwrap_or(usize::MAX);
         parts.push((at, pre, post));
     }

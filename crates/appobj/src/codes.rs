@@ -6,7 +6,7 @@ use crate::model::{CodeSeries, CodeType, FieldDef, NumberPeriodicity, ObjDef, Ob
 use crate::numerator::{self, IssueCtx, IssueError, Issued, SeriesKey};
 use crate::objects::ObjectInstance;
 use crate::predefined::AreaKey;
-use crate::read::{admit_data_read, read_view, store_call_error};
+use crate::read::{read_view, store_call_error};
 use crate::txn::{CallTxn, View};
 use crate::values::field::to_field;
 use crate::values::refs::{RefValue, as_ref};
@@ -892,7 +892,11 @@ pub(crate) fn set_new_code_method(
     if let Some(refused) = refuse_after_rollback(ex, inst, &layout, &prefix)? {
         return Err(refused.into());
     }
-    admit_data_read(ex)?;
+    if ex.effective_flags().safe_mode
+        && crate::rights::data_read(ex, &app, layout.def.md)? == crate::rights::DataRead::Denied
+    {
+        return Err(crate::rights::access_violation().into());
+    }
     app.predefined()
         .ensure(&app, inst.obj, &AreaKey::default())?;
     set_new_code(ex, inst, &layout, &prefix)?;
@@ -1297,7 +1301,12 @@ pub(crate) fn set_new_number_method(
         Value::String(_) => return Err(number_refusal(inst, "префикс номера").into()),
         _ => return Err(type_mismatch(1).into()),
     }
-    admit_data_read(ex)?;
+    if ex.effective_flags().safe_mode {
+        let md = inst.app.model().obj(inst.obj).md;
+        if crate::rights::data_read(ex, &inst.app, md)? == crate::rights::DataRead::Denied {
+            return Err(crate::rights::access_violation().into());
+        }
+    }
     if !inst.state.borrow().is_new {
         return Err(number_refusal(inst, "новый номер записанного документа").into());
     }

@@ -546,13 +546,16 @@ fn admit_user_read(
     manager_get: bool,
 ) -> CallResult<()> {
     let def = app.model().obj(obj);
-    if def.kind != crate::model::ObjKind::InformationRegister {
-        return crate::read::admit_data_read(ex).map_err(Into::into);
-    }
-    let scope = if manager_get {
-        crate::rights::ReadFieldScope::InfoRegManagerGet
-    } else {
-        crate::rights::ReadFieldScope::InfoRegRecordSetRead
+    let scope = match def.kind {
+        crate::model::ObjKind::InformationRegister => {
+            if manager_get {
+                crate::rights::ReadFieldScope::InfoRegManagerGet
+            } else {
+                crate::rights::ReadFieldScope::InfoRegRecordSetRead
+            }
+        }
+        crate::model::ObjKind::AccumulationRegister => crate::rights::ReadFieldScope::All,
+        _ => return crate::read::admit_data_read(ex).map_err(Into::into),
     };
     match crate::rights::data_read_scoped(ex, app, def.md, scope)? {
         crate::rights::DataRead::Allowed => Ok(()),
@@ -562,8 +565,11 @@ fn admit_user_read(
 
 pub(super) fn read(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {
     let core = &set.core;
-    let is_info_reg = core.def().kind == crate::model::ObjKind::InformationRegister;
-    if is_info_reg {
+    let is_checked_reg = matches!(
+        core.def().kind,
+        crate::model::ObjKind::InformationRegister | crate::model::ObjKind::AccumulationRegister
+    );
+    if is_checked_reg {
         admit_user_read(ex, &core.app, core.obj, false)?;
     }
     if no_recorder_filter(ex, set)? {
@@ -572,7 +578,7 @@ pub(super) fn read(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {
         return Ok(Value::Undefined);
     }
     let plan = Plan::new(core, "Прочитать", false)?;
-    if !is_info_reg {
+    if !is_checked_reg {
         crate::read::admit_data_read(ex)?;
     }
     let filter = set.filter(ex)?;
@@ -739,14 +745,28 @@ fn admit_user_write(
     ex: &mut Execution,
     app: &Application,
     obj: crate::model::ObjId,
+    mode: Mode,
+    non_empty: bool,
 ) -> CallResult<()> {
     let def = app.model().obj(obj);
+    let supported = matches!(
+        def.kind,
+        crate::model::ObjKind::InformationRegister | crate::model::ObjKind::AccumulationRegister
+    );
     match crate::write::data_write(ex, app, def.md, &["Update"]) {
         Ok(crate::write::DataWrite::NoUsers | crate::write::DataWrite::Privileged) => Ok(()),
-        _ if def.kind != crate::model::ObjKind::InformationRegister => {
+        _ if !supported => {
             Err(HostError::not_implemented("P6", "application write security provider").into())
         }
-        Ok(crate::write::DataWrite::Allowed) => Ok(()),
+        Ok(crate::write::DataWrite::Allowed) => {
+            if def.kind == crate::model::ObjKind::AccumulationRegister
+                && (non_empty || !matches!(mode, Mode::Replace))
+                && crate::rights::data_read(ex, app, def.md)? == crate::rights::DataRead::Denied
+            {
+                return Err(crate::rights::access_violation().into());
+            }
+            Ok(())
+        }
         Ok(crate::write::DataWrite::Denied) => Err(crate::rights::access_violation().into()),
         Err(e) => Err(e.into()),
     }
@@ -770,7 +790,7 @@ pub(super) fn write(ex: &mut Execution, set: &Rc<RecordSet>, args: &[Arg]) -> Ca
         return Err(HostError::text(&text(Lang::Ru), &text(Lang::En)).into());
     }
     let plan = Plan::new(&core, "Записать", true)?;
-    admit_user_write(ex, &app, core.obj)?;
+    admit_user_write(ex, &app, core.obj, replace.0, !set.records().is_empty())?;
     let txn =
         CallTxn::of_call(ex).ok_or_else(|| internal("the write of a record set outside a call"))?;
     txn.check().map_err(|e| e.host())?;

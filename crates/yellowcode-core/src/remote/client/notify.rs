@@ -44,6 +44,23 @@ pub(crate) fn is_notify(v: &Value) -> bool {
     of(v).is_some()
 }
 
+pub(crate) fn is_empty(v: &Value) -> bool {
+    of(v).is_some_and(|n| n.procedure().is_empty() && matches!(n.fields[1], Value::Undefined))
+}
+
+pub(crate) fn is_client_common_module(module: &Value) -> bool {
+    let Some(obj) = module.as_object() else {
+        return false;
+    };
+    let Some(module_type) = platform_catalog::catalog()
+        .find_type("ОбщийМодуль")
+        .map(TypeId::of_catalog)
+    else {
+        return false;
+    };
+    HostObject::type_id(&**obj) == module_type && !super::host::is_server_module(&**obj)
+}
+
 pub(crate) fn extra(notify: &Value) -> Value {
     of(notify).map_or(Value::Undefined, |n| n.fields[2].clone())
 }
@@ -134,6 +151,9 @@ pub(crate) fn call(
         return Ok(Value::Undefined);
     };
     let (name, module) = (n.procedure(), n.fields[1].clone());
+    if name.is_empty() || matches!(module, Value::Undefined) {
+        return Ok(Value::Undefined);
+    }
     match instance_of(ex, &module) {
         Some(inst) => ex.call(&inst, &name, args),
         None => ex.call_method(&module, &name, args, false),
@@ -150,6 +170,11 @@ pub(crate) fn run(ex: &mut Execution, notify: &Value, result: Value) -> Result<V
 }
 
 fn ctor(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    if args.is_empty() {
+        return Ok(Value::Object(Rc::new(Notify {
+            fields: Default::default(),
+        })));
+    }
     let mut fields: [Value; 5] = Default::default();
     for (slot, a) in fields.iter_mut().zip(args.iter()) {
         *slot = super::values::arg_value(ex, a)?;

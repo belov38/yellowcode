@@ -193,6 +193,10 @@ d673d512-f71a-48a6-ae5d-527a64ffd813	bar	Text	submenu	unimportant	mngbase:IDS_FI
 0e355e57-d603-4ac6-998b-c522c43d3668	bar	Text	both	-	mngbase:IDS_FIELDCMD_FLOWCHARTPRINTIMM	mngbase:IDS_FIELDCMD_MOXELPRINTDIRECTDESCR	Ctrl+Shift+P	v8res://core/_printCheck1.zip	-
 5aa38159-2001-42ae-8451-f8cabe0762c3	bar	Text	both	-	mngbase:IDS_FIELDCMD_FLOWCHARTPREVIEW	mngbase:IDS_FIELDCMD_FORMATTEDDOCPRINTPREVIEWDESCR	-	v8res://core/_documentSearch.zip	-
 41c1bb40-1027-4fd1-a19e-17976100e64b	bar	Text	submenu	unimportant	mngbase:IDS_FIELDCMD_FLOWCHARTPAGESETUP	mngbase:IDS_FIELDCMD_MOXELPAGESETUPDESCR	-	v8res://core/_arrowsFromCenter.zip	-
+# Spreadsheet document group collapse/expand commands in a command bar of the form (1C:Terminal `ОбщаяФорма.ФормаОтчета`
+# `ЛеваяЧастьКоманднойПанели`, ibsrv 8.5.1.1529 `term.m.00`).
+12acffde-8389-4e5e-bd86-ff248262d84a	bar	Text	both	-	mngbase:IDS_FIELDCMD_MOXELEXPANDBLOCKALL	mngbase:IDS_FIELDCMD_MOXELEXPANDBLOCKALLSDESCR	Ctrl+Shift+NumAdd	v8res://core/_arrowUnfold.zip	-
+ff5c34f8-b172-4ef2-91d3-48283a66a725	bar	Text	both	-	mngbase:IDS_FIELDCMD_MOXELCOLLAPLSEBLOCKALL	mngbase:IDS_FIELDCMD_MOXELCOLLAPSEBLOCKALLSDESCR	Ctrl+Shift+NumSubtract	v8res://core/_arrowFold.zip	-
 # the marks of a value list in a command bar of its table among the items (`AvailableColumnsElementCommands` of `UniversalListOutput`, livelistcap12 062)
 18248aa8-e621-4e19-a611-54fb8923644c	tablebar	Picture	bar	-	mngbase:IDS_GRIDCMD_CHECKALL	mngbase:IDS_GRIDCMD_CHECKALLDESCR	-	v8res://core/checked.zip	-
 5048cc44-702b-44e3-8445-9af75c02724d	tablebar	Picture	bar	-	mngbase:IDS_GRIDCMD_UNCHECKALL	mngbase:IDS_GRIDCMD_UNCHECKALLDESCR	-	v8res://core/unchecked.zip	-

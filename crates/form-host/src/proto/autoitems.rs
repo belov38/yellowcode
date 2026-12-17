@@ -1726,6 +1726,10 @@ fn based_on(
     .based_on_menu()
 }
 
+pub(crate) fn based_on_refs(o: &MdObject) -> Vec<String> {
+    refs(o, "BasedOn")
+}
+
 fn based_on_objects<'c>(
     cfg: &'c Configuration,
     o: &MdObject,
@@ -2452,6 +2456,101 @@ const EXPLICIT_STANDARD: &[(&str, &str)] = &[
     ("OK", "ФормаОК"),
 ];
 
+pub(crate) fn without_explicit_commands(
+    items: Vec<AutoItem>,
+    explicit_cmds: &[String],
+) -> Vec<AutoItem> {
+    if explicit_cmds.is_empty() {
+        return items;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        if item.kind.is_empty() {
+            out.push(item);
+            continue;
+        }
+        if item.kind == "CommandBarButton" {
+            if item
+                .command
+                .as_deref()
+                .is_some_and(|c| explicit_cmds.iter().any(|e| e == c))
+            {
+                continue;
+            }
+            out.push(item);
+        } else if item.kind == "ButtonGroup" {
+            let had_children = !item.children.is_empty();
+            item.children = without_explicit_commands(item.children, explicit_cmds);
+            if had_children && item.children.is_empty() {
+                continue;
+            }
+            out.push(item);
+        } else {
+            out.push(item);
+        }
+    }
+    out
+}
+
+pub(crate) fn without_global_menus(items: Vec<AutoItem>) -> Vec<AutoItem> {
+    items
+        .into_iter()
+        .filter(|a| !a.after_tail && a.kind != "Popup")
+        .collect()
+}
+
+pub(crate) fn global_form_bar(
+    cfg: &Configuration,
+    own: bool,
+    added: &[AddedCommand],
+    rights: &super::rights::FormRights,
+) -> Vec<AutoItem> {
+    let mut menus = vec![empty_based_on()];
+    menus.extend(group_menus(cfg, None, added, rights));
+    if own {
+        menus.push(AutoItem::group(String::new(), "", "", Vec::new()));
+    }
+    menus
+}
+
+pub(crate) fn dedup_names(items: &mut [AutoItem], taken: &mut std::collections::HashSet<String>) {
+    for a in items {
+        if !a.name.is_empty() {
+            let folded = bsl_prim::fold_name(&a.name);
+            if taken.contains(&folded) {
+                let base = a.name.clone();
+                let mut n = 1usize;
+                loop {
+                    let cand = format!("{base}{n}");
+                    let cf = bsl_prim::fold_name(&cand);
+                    if !taken.contains(&cf) {
+                        a.name = cand;
+                        taken.insert(cf);
+                        break;
+                    }
+                    n += 1;
+                }
+            } else {
+                taken.insert(folded);
+            }
+        }
+        dedup_names(&mut a.children, taken);
+    }
+}
+
+pub(crate) fn has_default_button(items: &[AutoItem]) -> bool {
+    items
+        .iter()
+        .any(|a| a.default_button || has_default_button(&a.children))
+}
+
+pub(crate) fn clear_default_button(items: &mut [AutoItem]) {
+    for a in items {
+        a.default_button = false;
+        clear_default_button(&mut a.children);
+    }
+}
+
 pub(crate) fn without_explicit(
     items: Vec<AutoItem>,
     explicit: &[String],
@@ -2675,25 +2774,49 @@ const RESULT_COMMANDS: &[&str] = &[
     "КомпактныйРежимОтображения",
 ];
 
-pub(crate) fn report_form_bar(
+const REPORT_DEFAULT_CAPABLE: &[&str] = &[
+    "Сформировать",
+    "ИзменитьВариант",
+    "ЗагрузитьВариант",
+    "СохранитьВариант",
+    "ЗагрузитьНастройкиОтчета",
+    "СохранитьНастройкиОтчета",
+    "СтандартныеНастройки",
+];
+
+pub(crate) fn report_form_bar_with(
     cfg: &Configuration,
     result: Option<i32>,
     own: bool,
     added: &[AddedCommand],
     rights: &super::rights::FormRights,
+    explicit_cmds: &[String],
+    need_default: bool,
 ) -> Vec<AutoItem> {
     let p = "Форма";
     let result_field = result;
     let mut out: Vec<AutoItem> = Vec::new();
+    let mut placed_default = !need_default;
     for (group, name, command, location) in REPORT_COMMANDS {
         let Some(result) = result.or_else(|| (!RESULT_COMMANDS.contains(name)).then_some(0)) else {
             continue;
         };
+        let cmd_id = command.replace("RESULT", &result.to_string());
+        if explicit_cmds.iter().any(|e| e == &cmd_id) {
+            continue;
+        }
         let mut b = AutoItem::button(format!("{p}{name}"), "");
-        b.command = Some(command.replace("RESULT", &result.to_string()));
+        b.command = Some(cmd_id);
         b.location = *location;
-        b.default_button = *name == "Сформировать"
-            || (result_field.is_none() && !own && *name == "ИзменитьВариант");
+        let can_def = if explicit_cmds.is_empty() && result_field.is_none() && own {
+            false
+        } else {
+            REPORT_DEFAULT_CAPABLE.contains(name)
+        };
+        if !placed_default && can_def {
+            b.default_button = true;
+            placed_default = true;
+        }
         match group {
             Some((g, title)) => {
                 let gname = format!("{p}{g}");
@@ -2712,6 +2835,8 @@ pub(crate) fn report_form_bar(
         own,
     );
     commands(&mut tail, Main::Processor);
+    let tail = without_explicit_commands(tail, explicit_cmds);
+    let mut tail = tail;
     let taken = item_names(&out);
     numbered(&mut tail, &taken);
     out.extend(tail);
@@ -2806,6 +2931,7 @@ fn editing_bar(
 
 pub(crate) fn constants_form_bar(
     cfg: &Configuration,
+    own: bool,
     added: &[AddedCommand],
     rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
@@ -2823,7 +2949,7 @@ pub(crate) fn constants_form_bar(
         Vec::new(),
         empty_based_on(),
         group_menus(cfg, None, added, rights),
-        false,
+        own,
     ));
     commands(&mut out, Main::Object);
     out
@@ -2952,8 +3078,13 @@ fn list_table_bar(
     excluded: &[String],
     keep: bool,
 ) -> Option<Vec<AutoItem>> {
+    let is_excluded = |command: &str| {
+        excluded
+            .iter()
+            .any(|e| e == command || (command == "DeleteRecord" && e == "Delete"))
+    };
     let b = |suffix: &str, command: &str| -> Option<AutoItem> {
-        if excluded.iter().any(|e| e == command) {
+        if is_excluded(command) {
             return keep.then(|| AutoItem::hidden(format!("{name}{suffix}")));
         }
         let uuid = LIST_COMMANDS
@@ -3126,8 +3257,13 @@ fn list_table_items(
     based_on_denied: &std::collections::HashSet<brace::Guid>,
     cmd_denied: &std::collections::HashSet<brace::Guid>,
 ) -> TableItems {
+    let is_excluded = |command: &str| {
+        excluded
+            .iter()
+            .any(|e| e == command || (command == "DeleteRecord" && e == "Delete"))
+    };
     let b = |suffix: &str, command: &str, search: bool| -> Option<AutoItem> {
-        if excluded.iter().any(|e| e == command) {
+        if is_excluded(command) {
             return keep.then(|| AutoItem::hidden(format!("{name}{suffix}")));
         }
         let uuid = LIST_COMMANDS
@@ -4268,10 +4404,39 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
     } else {
         TABLE_COMMANDS
     };
+    let dlist_obj = match s.data {
+        TableData::DynamicList { object, .. } => object.and_then(|i| cfg.objects.get(i)),
+        _ => None,
+    };
     let mut excluded: Vec<&'static str> = s
         .excluded
         .iter()
         .filter_map(|e| {
+            if matches!(s.data, TableData::DynamicList { .. }) && e == "Delete" {
+                let o = dlist_obj?;
+                return match o.kind {
+                    MdKind::InformationRegister
+                        if !text_is(o, "WriteMode", "RecorderSubordinate") =>
+                    {
+                        Some("8d772f97-c0ef-47c0-9cb0-efea28c61341")
+                    }
+                    MdKind::Catalog
+                    | MdKind::Document
+                    | MdKind::DocumentJournal
+                    | MdKind::ChartOfCharacteristicTypes
+                    | MdKind::ExchangePlan
+                    | MdKind::ChartOfAccounts
+                    | MdKind::BusinessProcess
+                    | MdKind::Task
+                    | MdKind::ChartOfCalculationTypes => {
+                        Some("ec576e13-1e76-4c33-98aa-a33204514227")
+                    }
+                    _ => None,
+                };
+            }
+            if e == "CancelEdit" {
+                return Some("8149a06a-c6a7-46c6-9c2d-07a0b6c6a244");
+            }
             commands
                 .iter()
                 .chain(
@@ -4289,6 +4454,7 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
         })
         .collect();
     excluded.sort_unstable();
+    excluded.dedup();
     items.excluded = excluded;
     items
 }
@@ -4319,7 +4485,7 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
                 s.bar,
                 s.search_first,
                 s.folders,
-                s.platform,
+                true,
                 &s.based_on_denied,
                 &s.cmd_denied,
             );

@@ -194,7 +194,14 @@ pub enum Interface {
     Taxi,
     TaxiEnableVersion82,
     Version82,
+    Version85,
     Version85EnableTaxi,
+}
+
+impl Interface {
+    pub(crate) fn is_v85(self) -> bool {
+        matches!(self, Interface::Version85 | Interface::Version85EnableTaxi)
+    }
 }
 
 pub(crate) fn text(v: Option<&Value>) -> Option<&str> {
@@ -263,6 +270,7 @@ fn interface(c: &Configuration) -> Result<Interface, Refusal> {
         "Taxi" => Ok(Interface::Taxi),
         "TaxiEnableVersion8_2" => Ok(Interface::TaxiEnableVersion82),
         "Version8_2" => Ok(Interface::Version82),
+        "Version8_5" => Ok(Interface::Version85),
         "Version8_5EnableTaxi" => Ok(Interface::Version85EnableTaxi),
         other => Err(Refusal(format!("InterfaceCompatibilityMode = {other}"))),
     }
@@ -557,7 +565,10 @@ pub(crate) fn window(
     };
     if !matches!(
         interface,
-        Interface::Taxi | Interface::Version85EnableTaxi | Interface::TaxiEnableVersion82
+        Interface::Taxi
+            | Interface::Version85
+            | Interface::Version85EnableTaxi
+            | Interface::TaxiEnableVersion82
     ) && (!main.is_empty()
         || main_picture.is_some()
         || main_unserved.is_some()
@@ -888,11 +899,7 @@ fn dimension_type(
         if !one.set {
             types.push(name);
         } else if name == "cfg:AnyIBRef" && t.types.len() == 1 {
-            let what = format!(
-                "the dimension {} of InformationRegister.{}",
-                d.name, register.name
-            );
-            return Ok(format!(" type=\"{}\"", any_ib_ref(compat, &what)?));
+            return Ok(format!(" type=\"{}\"", any_ib_ref(compat)));
         } else {
             types.extend(set_members(c, &name).ok_or_else(refused)?);
         }
@@ -1267,18 +1274,20 @@ fn recorders<'a>(c: &'a Configuration, o: &MdObject, full: &str) -> Vec<&'a MdOb
         .collect()
 }
 
-const ANY_REF_UNTIL: u32 = 80312;
-const ANY_IB_REF_FROM: u32 = 80327;
+const ANY_IB_REF_FROM: u32 = 80323;
 
-fn any_ib_ref(compat: u32, what: &str) -> Result<&'static str, Refusal> {
-    if compat <= ANY_REF_UNTIL {
-        Ok("ent:AnyRef")
-    } else if compat >= ANY_IB_REF_FROM {
-        Ok("ent:AnyIBRef")
+fn any_ib_ref(compat: u32) -> &'static str {
+    if compat < ANY_IB_REF_FROM {
+        "ent:AnyRef"
     } else {
-        Err(Refusal(format!(
-            "{what}: a reference of any object in the compatibility mode {compat}"
-        )))
+        "ent:AnyIBRef"
+    }
+}
+
+fn recorder_type(c: &Configuration, o: &MdObject, full: &str, compat: u32) -> String {
+    match recorders(c, o, full).as_slice() {
+        [one] => format!("cfg:DocumentRef.{}", esc(&one.name)),
+        _ => any_ib_ref(compat).to_owned(),
     }
 }
 
@@ -1368,11 +1377,7 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
         );
         for o in registers {
             let full = format!("AccumulationRegister.{}", o.name);
-            let recorder = match recorders(c, o, &full).as_slice() {
-                [] => return Err(Refusal(format!("{full} with 0 recorders"))),
-                [one] => format!("cfg:DocumentRef.{}", esc(&one.name)),
-                _ => any_ib_ref(compat, &full)?.to_owned(),
-            };
+            let recorder = recorder_type(c, o, &full, compat);
             r.push_str(&format!(
                 "<app:type clsid=\"{}\" code=\"{}\" recorder=\"{recorder}\"/>",
                 type_of(o, "RecordKey")?.type_id,
@@ -1388,16 +1393,7 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
         );
         for o in registers {
             let full = format!("AccountingRegister.{}", o.name);
-            let found = recorders(c, o, &full).len();
-            if found < 2 {
-                return Err(Refusal(format!("{full} with {found} recorders")));
-            }
-            if compat > ANY_REF_UNTIL {
-                return Err(Refusal(format!(
-                    "{full} of several recorders in the compatibility mode {compat}"
-                )));
-            }
-            let recorder = any_ib_ref(compat, &full)?;
+            let recorder = recorder_type(c, o, &full, compat);
             r.push_str(&format!(
                 "<app:type clsid=\"{}\" code=\"{}\" recorder=\"{recorder}\"/>",
                 type_of(o, "RecordKey")?.type_id,
@@ -1416,18 +1412,7 @@ namespace=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">",
             let recorder = match text(o.prop("WriteMode")) {
                 None | Some("Independent") => String::new(),
                 Some("RecorderSubordinate") => {
-                    let recorders: Vec<&MdObject> = c
-                        .of_kind(MdKind::Document)
-                        .filter(|d| {
-                            matches!(d.prop("RegisterRecords"), Some(Value::RefList(r))
-                                if r.iter().any(|x| x.id == Some(o.id) || x.name == full))
-                        })
-                        .collect();
-                    match recorders.as_slice() {
-                        [] => return Err(Refusal(format!("{full} with 0 recorders"))),
-                        [one] => format!(" recorder=\"cfg:DocumentRef.{}\"", esc(&one.name)),
-                        _ => format!(" recorder=\"{}\"", any_ib_ref(compat, &full)?),
-                    }
+                    format!(" recorder=\"{}\"", recorder_type(c, o, &full, compat))
                 }
                 Some(m) => return Err(Refusal(format!("{full} of the write mode {m}"))),
             };

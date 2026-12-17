@@ -526,7 +526,7 @@ impl Storage {
     fn own_user(
         &self,
         ex: &mut Execution,
-        member: &str,
+        _member: &str,
         given: Option<String>,
         access: Access,
     ) -> CallResult<String> {
@@ -552,23 +552,14 @@ impl Storage {
                 .has_right(&user, crate::RightTarget::Configuration, crate::Right(r)))
         };
         if access != Access::Read && !right("SaveUserData")? {
-            return Err(match access {
-                Access::Save => crate::rights::access_violation(),
-                _ => refusal(&format!("{member}: без права СохранениеДанныхПользователя")),
-            }
-            .into());
+            return Err(crate::rights::access_violation().into());
         }
         match given {
             Some(other) if other != user.name => {
                 if right("Administration")? {
                     Ok(other)
-                } else if access == Access::Read {
-                    Err(crate::rights::access_violation().into())
                 } else {
-                    Err(refusal(&format!(
-                        "{member}: настройки другого пользователя без права Администрирование"
-                    ))
-                    .into())
+                    Err(crate::rights::access_violation().into())
                 }
             }
             _ => Ok(user.name.clone()),
@@ -747,16 +738,29 @@ impl Storage {
         let object = key_arg(ex, args, 0, MEMBER, "ключ объекта")?.map(|o| fold_name(&o));
         let settings = key_arg(ex, args, 1, MEMBER, "ключ настроек")?;
         let named = user_arg(ex, args, 2, MEMBER)?;
-        let users = crate::session::call_ctx(ex).is_some_and(|c| !c.sess.user().no_users);
-        let user = match named {
-            None if users => {
-                return Err(refusal(&format!(
-                    "{MEMBER}: записи всех пользователей в сеансе с пользователями"
-                ))
-                .into());
+        let sess_user = crate::session::call_ctx(ex).map(|c| c.sess.user().clone());
+        let user = match (named, sess_user.as_ref().filter(|u| !u.no_users)) {
+            (None, Some(u)) => {
+                let has = |name: &str| -> CallResult<bool> {
+                    let r = md_model::parts::Right::from_name(name)
+                        .ok_or_else(|| internal(&format!("the right {name}")))?;
+                    Ok(self
+                        .app
+                        .has_right(u, crate::RightTarget::Configuration, crate::Right(r)))
+                };
+                if !has("SaveUserData")? || !has("Administration")? {
+                    return Err(crate::rights::access_violation().into());
+                }
+                None
             }
-            None => None,
-            Some(n) => Some(self.own_user(ex, MEMBER, Some(n), Access::Write)?),
+            (None, None) => None,
+            (Some(n), u_opt) => {
+                let effective = match u_opt {
+                    Some(u) if fold_name(&n) == fold_name(&u.name) => u.name.clone(),
+                    _ => n,
+                };
+                Some(self.own_user(ex, MEMBER, Some(effective), Access::Write)?)
+            }
         };
         let (id, table) = self.table(MEMBER)?;
         let cols = Columns::of(&table)?;

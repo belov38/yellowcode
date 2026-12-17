@@ -85,7 +85,8 @@ fn object_to_wire(
 ) -> Converted<w::Value> {
     let collection = bsl_stdlib::array_items(v).is_some()
         || bsl_stdlib::structure_fields(v).is_some()
-        || bsl_stdlib::map_pairs(v).is_some();
+        || bsl_stdlib::map_pairs(v).is_some()
+        || bsl_stdlib::value_list_items(v).is_some();
     if collection && depth >= w::MAX_DEPTH {
         return Ok(Err(format!(
             "collections nested deeper than {}",
@@ -93,6 +94,22 @@ fn object_to_wire(
         )));
     }
     let depth = depth + 1;
+    if let Some(items) = bsl_stdlib::value_list_items(v) {
+        let mut out = w::WireValueList::default();
+        for (val, pres, check) in items {
+            let wire_val = match to_wire_at(ex, cfg, &val, depth)? {
+                Ok(x) => x,
+                Err(e) => return Ok(Err(e)),
+            };
+            let mut item = w::WireListItem::new(wire_val);
+            item.presentation = pres;
+            item.check = check;
+            if out.push(item).is_err() {
+                return Ok(Err("СписокЗначений with too many items".into()));
+            }
+        }
+        return Ok(Ok(w::Value::ValueList(out)));
+    }
     if let Some(items) = bsl_stdlib::array_items(v) {
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
@@ -256,6 +273,17 @@ pub fn from_wire(ex: &mut Execution, v: &w::Value) -> Converted<Value> {
                 Some(t) => fatal(bsl_stdlib::from_xml_string(ex, t, &r.uuid().to_string())),
                 None => Ok(Err(format!("the reference type {name}"))),
             };
+        }
+        w::Value::ValueList(l) => {
+            let mut items = Vec::with_capacity(l.items().len());
+            for item in l.items() {
+                let val = match from_wire(ex, &item.value)? {
+                    Ok(x) => x,
+                    Err(e) => return Ok(Err(e)),
+                };
+                items.push((val, item.presentation.clone(), item.check));
+            }
+            bsl_stdlib::new_value_list(items)
         }
         w::Value::Array(a) => {
             let mut items = Vec::with_capacity(a.items.len());

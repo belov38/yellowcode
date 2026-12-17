@@ -3095,6 +3095,8 @@ fn write(
             QueryError::Raised(log_form_version_mismatch())
         } else if let Some(text) = posting_refused(&e) {
             QueryError::Raised(posting_refused_body(&text))
+        } else if let Some(text) = record_key_exists(&e) {
+            QueryError::Raised(record_key_exists_body(&text))
         } else {
             QueryError::Code(format!("Не удалось записать: {}", super::exc_text(&e)))
         }
@@ -3416,7 +3418,7 @@ fn in_command_bar(items: &[Item], id: i32, bar: bool) -> Option<bool> {
     None
 }
 
-fn posting_refused(e: &bsl_vm::Exception) -> Option<String> {
+fn innermost_error_text(e: &bsl_vm::Exception) -> Option<String> {
     let bsl_vm::Exception::Catchable(i) = e else {
         return None;
     };
@@ -3426,7 +3428,18 @@ fn posting_refused(e: &bsl_vm::Exception) -> Option<String> {
         last = x.description.to_string_lossy();
         c = x.cause.clone();
     }
+    Some(last)
+}
+
+fn posting_refused(e: &bsl_vm::Exception) -> Option<String> {
+    let last = innermost_error_text(e)?;
     last.starts_with("Не удалось провести").then_some(last)
+}
+
+fn record_key_exists(e: &bsl_vm::Exception) -> Option<String> {
+    let last = innermost_error_text(e)?;
+    last.starts_with("Запись с такими ключевыми полями существует!")
+        .then_some(last)
 }
 
 fn posting_refused_body(text: &str) -> String {
@@ -3437,6 +3450,27 @@ fn posting_refused_body(text: &str) -> String {
         "\u{feff}{{\r\n{{{INNER},\"{}\",\r\n{{00000000-0000-0000-0000-000000000000}},\"\",\"{CATEGORY}\",{HELPER}}},3}}",
         text.replace('"', "\"\"")
     );
+    log_form_write_refused_xml(INNER, text, &data, CATEGORY, HELPER)
+}
+
+fn record_key_exists_body(text: &str) -> String {
+    const INNER: &str = "7c2862d8-d2cc-4c2e-a1bb-6e1e478ffc0f";
+    const CATEGORY: &str = "00000000000000100000000000";
+    const HELPER: &str = "ab1674df-d2d4-4e38-b24d-fc5ac6cc7c9e";
+    let data = format!(
+        "\u{feff}{{\r\n{{\r\n{{{INNER},\"{}\",\r\n{{00000000-0000-0000-0000-000000000000}},\"\",\"{CATEGORY}\",{HELPER}}},10}},12}}",
+        text.replace('"', "\"\"")
+    );
+    log_form_write_refused_xml(INNER, text, &data, CATEGORY, HELPER)
+}
+
+fn log_form_write_refused_xml(
+    inner_clsid: &str,
+    text: &str,
+    data: &str,
+    category: &str,
+    helper: &str,
+) -> String {
     let mut out = String::from(super::xml::PROLOG);
     out.push_str(
         "<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
@@ -3445,13 +3479,13 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"lfexc:LogForm
 clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-52\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\"/>\
 <inner xmlns=\"http://v8.1c.ru/8.1/data/core\" xsi:type=\"Exception\" clsid=\"",
     );
-    out.push_str(INNER);
+    out.push_str(inner_clsid);
     out.push_str("\"><descr>");
     escape(text, &mut out);
     out.push_str("</descr><data>");
     out.push_str(&super::dlist::base64_lines(data.as_bytes()));
     out.push_str(&format!(
-        "</data><category>{CATEGORY}</category><uiHelperUUID>{HELPER}</uiHelperUUID><creationStack/></inner>\
+        "</data><category>{category}</category><uiHelperUUID>{helper}</uiHelperUUID><creationStack/></inner>\
 <lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/>\
 <category xmlns=\"http://v8.1c.ru/8.1/data/core\">00000000000000000000000000</category>\
 <creationStack xmlns=\"http://v8.1c.ru/8.1/data/core\"/></exception>"
@@ -7212,6 +7246,18 @@ pub(crate) fn apply_live_item_props(elements: &str, o: &Opened) -> String {
         let Some(it) = all.by_name(&d.name) else {
             continue;
         };
+        let supports_read_only = !matches!(
+            d.kind,
+            ItemKind::Button
+                | ItemKind::LabelDecoration
+                | ItemKind::PictureDecoration
+                | ItemKind::SearchStringAddition
+                | ItemKind::SearchControlAddition
+                | ItemKind::ViewStatusAddition
+                | ItemKind::ContextMenu
+                | ItemKind::ExtendedTooltip
+                | ItemKind::AutoCommandBar
+        );
         for (prop, attr, default_val, omit_when) in [
             (
                 "Видимость",
@@ -7232,6 +7278,9 @@ pub(crate) fn apply_live_item_props(elements: &str, o: &Opened) -> String {
                 false,
             ),
         ] {
+            if attr == "readOnly" && !supports_read_only {
+                continue;
+            }
             if let Some(Value::Bool(now)) = it.property(prop)
                 && now != default_val
             {
@@ -7301,10 +7350,18 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{pre}</r>"
             continue;
         };
         let end = out[at..].find("</hlfl:item>").map_or(out.len(), |k| at + k);
-        let Some(e_rel) = out[at..end].find("<hlfl:e") else {
+        let Some(e_pos) = out[at..end]
+            .match_indices("<hlfl:e")
+            .map(|(k, _)| at + k)
+            .find(|&p| {
+                matches!(
+                    out.as_bytes().get(p + "<hlfl:e".len()),
+                    Some(b' ' | b'>' | b'/')
+                )
+            })
+        else {
             continue;
         };
-        let e_pos = at + e_rel;
         let Some(e_close) = out[e_pos..end].find('>').map(|k| e_pos + k) else {
             continue;
         };

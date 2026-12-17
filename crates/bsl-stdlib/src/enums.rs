@@ -10,12 +10,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-const NOT_HERE: [&str; 6] = [
+const NOT_HERE: [&str; 7] = [
     "ErrorCategory",
     "Chars",
     "WebColors",
     "StyleColors",
     "StyleFonts",
+    "WindowsFonts",
     "PaletteColors",
 ];
 

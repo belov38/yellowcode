@@ -1346,14 +1346,19 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
             let id = n.attribute("id")?.parse::<i64>().ok()?;
             Some(
                 [
-                    ("commandBarLocation", "autoCommandBar"),
-                    ("searchStringLocation", "searchStringRepresentationRef"),
-                    ("viewStatusLocation", "viewStatusRepresentationRef"),
-                    ("searchControlLocation", "searchControlRef"),
+                    ("commandBarLocation", "None", "autoCommandBar"),
+                    ("showCommandBar", "false", "autoCommandBar"),
+                    (
+                        "searchStringLocation",
+                        "None",
+                        "searchStringRepresentationRef",
+                    ),
+                    ("viewStatusLocation", "None", "viewStatusRepresentationRef"),
+                    ("searchControlLocation", "None", "searchControlRef"),
                 ]
                 .into_iter()
-                .filter(move |(a, _)| n.attribute(*a) == Some("None"))
-                .map(move |(_, tag)| (id, tag)),
+                .filter(move |(a, v, _)| n.attribute(*a) == Some(*v))
+                .map(move |(_, _, tag)| (id, tag)),
             )
         })
         .flatten()
@@ -1592,7 +1597,9 @@ fn takes_focus(
                 .or_else(|| {
                     items
                         .iter()
-                        .find(|c| c.parent == Some(p.id) && c.visible)
+                        .find(|c| {
+                            c.parent == Some(p.id) && c.kind.as_deref() == Some("Page") && c.visible
+                        })
                         .map(|c| c.name.as_str())
                 });
             if current != Some(x.name.as_str()) {

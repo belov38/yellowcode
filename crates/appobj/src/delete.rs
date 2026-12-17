@@ -224,17 +224,20 @@ fn admit_user(
     use crate::write::{DataWrite, data_write, user_refusal};
     let asked = match op {
         Op::Delete => data_write(ex, app, def.md, &["Delete"])?,
-        Op::Mark(_) => data_write(ex, app, def.md, &[])?,
+        Op::Mark(_) => data_write(ex, app, def.md, &["Update"])?,
     };
+    if matches!(op, Op::Mark(_)) {
+        return match asked {
+            DataWrite::NoUsers | DataWrite::Privileged | DataWrite::Allowed => Ok(()),
+            DataWrite::Denied => Err(crate::rights::access_violation().into()),
+        };
+    }
     match asked {
         DataWrite::NoUsers => return Ok(()),
         DataWrite::Privileged => {
             return Err(user_refusal("удаление или пометка в привилегированном режиме").into());
         }
         DataWrite::Denied | DataWrite::Allowed => {}
-    }
-    if op != Op::Delete {
-        return Err(user_refusal("пометка удаления").into());
     }
     if def.kind != ObjKind::Catalog {
         return Err(user_refusal(&format!(

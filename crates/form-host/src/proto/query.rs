@@ -1056,7 +1056,11 @@ fn own_form(cfg: &Configuration, k: &str, n: &str, f: &str) -> bool {
     };
     matches!(
         kind,
-        MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
+        MdKind::Catalog
+            | MdKind::Document
+            | MdKind::Report
+            | MdKind::DataProcessor
+            | MdKind::InformationRegister
     ) && cfg
         .objects
         .iter()
@@ -1066,6 +1070,25 @@ fn own_form(cfg: &Configuration, k: &str, n: &str, f: &str) -> bool {
                 .iter()
                 .any(|x| x.kind == SubKind::Form && x.name == f)
         })
+}
+
+fn table_no_expand_tree(form_text: &str, table_name: &str) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(form_text) else {
+        return false;
+    };
+    let Some(t) = doc.descendants().find(|n| {
+        n.is_element() && n.tag_name().name() == "Table" && n.attribute("name") == Some(table_name)
+    }) else {
+        return false;
+    };
+    let child = |tag: &str| {
+        t.children()
+            .find(|c| c.is_element() && c.tag_name().name() == tag)
+            .and_then(|c| c.text())
+            .map(str::trim)
+    };
+    child("Representation") == Some("Tree")
+        && child("InitialTreeView").is_none_or(|v| v == "NoExpand")
 }
 
 fn default_of(cfg: &Configuration, k: &str, n: &str, role: impl Fn(&str) -> bool) -> bool {
@@ -5181,6 +5204,9 @@ pub(crate) fn query(
         return super::sysform_history_filter::open_users(cfg, app, ex, body, seq, tokens);
     }
     let t = target(cfg, &req.key)?;
+    if t.common() && !t.storage() && !has_md_right(app, ex, t.object, "View") {
+        return Err(QueryError::Raised(no_view_right()));
+    }
     let (en, ru) = match t.kind {
         Some(k) => kind_words(k),
         None if t.object.kind == MdKind::FilterCriterion => ("FilterCriterion", CRITERION_WORD),
@@ -5298,10 +5324,20 @@ pub(crate) fn query(
         None if t.generated.is_some() => Some(t.object),
         None => None,
     };
-    if let Some(o) = viewed
-        && !view_right(app, ex, o)
-    {
-        return Err(QueryError::Raised(no_view_right()));
+    if let Some(o) = viewed {
+        if !has_md_right(app, ex, o, "View") {
+            return Err(QueryError::Raised(no_view_right()));
+        }
+        let is_new_key = match &key {
+            None | Some(Value::Undefined) => true,
+            Some(k) => appobj::values::refs::as_ref(k).is_some_and(|r| r.is_empty()),
+        };
+        if is_new_key && objform && !has_md_right(app, ex, o, "InteractiveInsert") {
+            return Err(QueryError::Raised(no_new_right()));
+        }
+        if is_new_key && record_form && !has_md_right(app, ex, o, "Edit") {
+            return Err(QueryError::Raised(no_view_right()));
+        }
     }
     let described_id = common_of_role(cfg, &form_id).unwrap_or_else(|| form_id.clone());
     let mut rights = super::rights::compute(app, ex, &described_id);
@@ -6755,12 +6791,20 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             || value
                 .as_ref()
                 .is_some_and(|v| crate::items::list_changes_delta(v) > 0);
+        let no_expand_tree = given.is_none()
+            && saved_repres.is_none()
+            && matches!(
+                mt.object.prop("Hierarchical"),
+                Some(md_model::Value::Bool(true))
+            )
+            && table_no_expand_tree(&form_text, &table_name)
+            && super::elements::table_root_row(&form_text, &table_name);
         if !connected || !visible {
             if connected || list_dirty {
                 super::dlist::write_dsfd_not_shown(&mut part, table);
                 dsfd.push_str(&part);
             }
-        } else if saved_repres == Some("Tree") {
+        } else if saved_repres == Some("Tree") || no_expand_tree {
             super::rows::write_dsfd_tree_empty(&mut part, table);
             dsfd.push_str(&part);
         } else {
@@ -8797,8 +8841,8 @@ fn main_attribute_object<'a>(
         .find(|o| o.kind == kind && o.name == name)
 }
 
-fn view_right(app: &Application, ex: &mut Execution, o: &MdObject) -> bool {
-    let Some(r) = md_model::parts::Right::from_name("View") else {
+fn has_md_right(app: &Application, ex: &mut Execution, o: &MdObject, name: &str) -> bool {
+    let Some(r) = md_model::parts::Right::from_name(name) else {
         return true;
     };
     if !r.is_applicable(o.kind) {
@@ -8807,18 +8851,30 @@ fn view_right(app: &Application, ex: &mut Execution, o: &MdObject) -> bool {
     app.session_md_right(ex, appobj::RightTarget::Object(o.id), appobj::Right(r))
 }
 
-fn no_view_right() -> String {
+fn view_right(app: &Application, ex: &mut Execution, o: &MdObject) -> bool {
+    has_md_right(app, ex, o, "View")
+}
+
+fn access_denied_exception(reason: i32, descr: &str) -> String {
     let mut body = String::from(super::xml::PROLOG);
-    body.push_str(
+    body.push_str(&format!(
         "<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
 xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
 xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"lfexc:LogFormException\" \
-clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-25\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">\
-Недостаточно прав для просмотра</descr><lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/>\
+clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"{reason}\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">\
+{descr}</descr><lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/>\
 <category xmlns=\"http://v8.1c.ru/8.1/data/core\">00000000000000000000000001</category>\
-<uiHelperUUID xmlns=\"http://v8.1c.ru/8.1/data/core\">f0a73adb-f073-43ba-9bc9-b00ecc8938bd</uiHelperUUID></exception>",
-    );
+<uiHelperUUID xmlns=\"http://v8.1c.ru/8.1/data/core\">f0a73adb-f073-43ba-9bc9-b00ecc8938bd</uiHelperUUID></exception>"
+    ));
     body
+}
+
+fn no_view_right() -> String {
+    access_denied_exception(-25, "Недостаточно прав для просмотра")
+}
+
+fn no_new_right() -> String {
+    access_denied_exception(-26, "Недостаточно прав для создания")
 }
 
 fn key_object<'a>(cfg: &'a Configuration, body: &[u8]) -> Option<&'a MdObject> {
@@ -8832,7 +8888,11 @@ fn key_object<'a>(cfg: &'a Configuration, body: &[u8]) -> Option<&'a MdObject> {
     }
     let key = req.key.rsplit('/').next().unwrap_or(&req.key);
     let mut parts = key.split('.');
-    let kind = ObjKind::from_word(parts.next()?)?.md_kind();
+    let word = parts.next()?;
+    let kind = match word {
+        "ОбщаяФорма" | "CommonForm" => MdKind::CommonForm,
+        _ => ObjKind::from_word(word)?.md_kind(),
+    };
     let name = parts.next()?;
     cfg.objects
         .iter()

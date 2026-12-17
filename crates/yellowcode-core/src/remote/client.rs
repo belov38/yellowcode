@@ -271,6 +271,7 @@ pub(crate) struct HostData {
     module_body: Vec<bsl_vm::Value>,
     vars_restored: bool,
     instances: Vec<(u32, bsl_vm::ModuleInstanceRef)>,
+    common_instances: Vec<(String, bsl_vm::ModuleInstanceRef)>,
     forms: Vec<(usize, bsl_vm::ModuleInstanceRef)>,
     ui_forms: Vec<windows::FormVm>,
     main: bsl_vm::Value,
@@ -672,6 +673,7 @@ pub(crate) struct ClientState {
     reuse: bsl_vm::ReuseStore,
     server_reuse: ServerReuse,
     compiled: Vec<(String, Arc<bsl_compiler::CompiledModule>)>,
+    common_instances: Vec<(String, bsl_vm::ModuleInstanceRef)>,
     connection: String,
     client_id: [u8; 16],
     pub(crate) app_title: Option<String>,
@@ -684,8 +686,6 @@ pub(crate) struct ClientState {
     clock: Option<Arc<dyn bsl_vm::SessionEnv>>,
     input_filter: Option<super::live::InputFilter>,
     pub(crate) keep_opened: bool,
-    pub(crate) keep_start: bool,
-    pub(crate) kept_unrun: Vec<bool>,
     detached: Option<FormRun>,
     pub(crate) kept: Vec<Live>,
     owned: Vec<String>,
@@ -1025,21 +1025,30 @@ impl CloseResult {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum CloseNotifyTarget {
+    RunForm,
+    FormFid(String),
+    Module(bsl_vm::Value),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct CloseNotify {
     pub(crate) procedure: String,
+    pub(crate) target: CloseNotifyTarget,
     pub(crate) extra: NotifyExtra,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum NotifyExtra {
     Form,
-    Value(values::KeptValue),
+    Vm(bsl_vm::Value),
 }
 
 pub(crate) struct NotifyCall {
     pub(crate) notify: CloseNotify,
     pub(crate) result: CloseResult,
     pub(crate) args: Option<Vec<Value>>,
+    pub(crate) owner_closed: bool,
 }
 
 struct ClientEnv {
@@ -1166,6 +1175,7 @@ pub(crate) enum Entry<'a> {
     ErrorDisplay(&'a ErrorShown),
     Command(&'a CommandRun),
     Notify(&'a NotifyCall),
+    NotifyModule(&'a NotifyCall),
     GlobalSearch(&'a str),
     HelpInit,
     HelpRefresh,
@@ -1794,12 +1804,12 @@ fn exec_handler(
     };
     state.drag_standard = None;
     let mut notify_context = match entry {
-        Entry::Notify(_) => state.notify_context.take(),
+        Entry::Notify(_) | Entry::NotifyModule(_) => state.notify_context.take(),
         _ => None,
     };
     let (command, handler) = match entry {
         Entry::Handler { command, handler } => (command, handler.to_string()),
-        Entry::Notify(n) => ("", n.notify.procedure.clone()),
+        Entry::Notify(n) | Entry::NotifyModule(n) => ("", n.notify.procedure.clone()),
         Entry::Event(p) => ("", p.handler.clone()),
         Entry::Open { handler } => ("", handler.to_string()),
         Entry::Item { item, handler, .. } | Entry::Planner { item, handler, .. } => {
@@ -1838,7 +1848,8 @@ fn exec_handler(
         Entry::Start
         | Entry::ErrorDisplay(_)
         | Entry::GlobalSearch(_)
-        | Entry::IdleGlobal { .. } => {
+        | Entry::IdleGlobal { .. }
+        | Entry::NotifyModule(_) => {
             ClientNames::application(&run, code.exports.clone(), code.app_vars.clone())
         }
         Entry::Command(c) => {
@@ -1857,11 +1868,14 @@ fn exec_handler(
             Entry::Start
             | Entry::ErrorDisplay(_)
             | Entry::GlobalSearch(_)
-            | Entry::IdleGlobal { .. },
+            | Entry::IdleGlobal { .. }
+            | Entry::NotifyModule(_),
             _,
             Some(text),
         ) => compile_application(text, &names),
-        (Entry::IdleGlobal { .. }, _, None) => compile_application("", &names),
+        (Entry::IdleGlobal { .. } | Entry::NotifyModule(_), _, None) => {
+            compile_application("", &names)
+        }
         (Entry::Start | Entry::ErrorDisplay(_) | Entry::GlobalSearch(_), _, None) => {
             let done = ClientRun {
                 command: String::new(),
@@ -1938,6 +1952,7 @@ fn exec_handler(
             | Entry::GlobalSearch(_)
             | Entry::Command(_)
             | Entry::IdleGlobal { .. }
+            | Entry::NotifyModule(_)
     ) {
         state.form_exports.insert(
             run.instance_id().to_string(),
@@ -1975,7 +1990,7 @@ fn exec_handler(
         Entry::Planner { .. } => vec![handler],
         Entry::Start => START_HANDLERS.to_vec(),
         Entry::Command(c) => vec![c.handler.as_str()],
-        Entry::Close(_) | Entry::IdleGlobal { .. } => Vec::new(),
+        Entry::Close(_) | Entry::IdleGlobal { .. } | Entry::NotifyModule(_) => Vec::new(),
         Entry::ErrorDisplay(_) => vec![ERROR_HANDLER],
         Entry::GlobalSearch(_) => vec![gsearch::ON_SEARCH, gsearch::ON_CHOICE],
     };
@@ -2032,8 +2047,7 @@ fn exec_handler(
         }),
         None => Arc::new(own),
     };
-    let mut windowed: Vec<(bool, bool, Owner, Option<CloseNotify>, CodeWindowMode, bool)> =
-        Vec::new();
+    let mut windowed: Vec<(bool, bool, Owner, Option<CloseNotify>, CodeWindowMode)> = Vec::new();
     let mut host_meta: Vec<(usize, usize, bool, Option<ClientOutcome>)> = Vec::new();
     let result = {
         let mut ex = rt.execution(
@@ -2060,11 +2074,17 @@ fn exec_handler(
         } else {
             Default::default()
         };
+        let common_instances = std::mem::take(&mut state.common_instances);
+        let instances: Vec<(u32, bsl_vm::ModuleInstanceRef)> = common_instances
+            .iter()
+            .filter_map(|(code, inst)| host.module_ref_by_code(code).map(|idx| (idx, inst.clone())))
+            .collect();
         ex.set_host_data(Box::new(HostData {
             bridge: bridge.clone(),
             home_forms: state.home_forms.clone(),
             windows: state.windows.clone(),
-            instances: Vec::new(),
+            instances,
+            common_instances,
             forms: Vec::new(),
             ui_forms: Vec::new(),
             main: bsl_vm::Value::Object(form.clone()),
@@ -2205,6 +2225,9 @@ fn exec_handler(
                         d.forms.push((0, inst.clone()));
                     }
                     restore_module_vars(&mut ex, &inst, kept_vars.as_deref(), types)?;
+                    if n.owner_closed {
+                        bridge.borrow_mut().main_closed = true;
+                    }
                     let result = n.result.to_vm(&ex, types.server);
                     let extra = match (&n.notify.extra, notify_context.take()) {
                         (NotifyExtra::Form, Some(closed)) => {
@@ -2215,7 +2238,7 @@ fn exec_handler(
                             }
                         }
                         (NotifyExtra::Form, None) => bsl_vm::Value::Undefined,
-                        (NotifyExtra::Value(v), _) => values::kept_to_vm(&mut ex, v, types.server)?,
+                        (NotifyExtra::Vm(v), _) => v.clone(),
                     };
                     if let Some(given) = &n.args {
                         if !inst.module().method(handler).is_some_and(|(_, m)| m.export) {
@@ -2242,6 +2265,39 @@ fn exec_handler(
                     queue::drain(&mut ex)?;
                     Ok(v)
                 }),
+            Entry::NotifyModule(n) => {
+                application_instance(&mut ex, state, &code, &app_names).and_then(|_| {
+                    let result = n.result.to_vm(&ex, types.server);
+                    let extra = match (&n.notify.extra, notify_context.take()) {
+                        (NotifyExtra::Form, Some(closed)) => {
+                            match windows::context_form(&mut ex, &bridge, closed) {
+                                Ok(v) => v,
+                                Err(bsl_vm::CallError::Exc(e)) => return Err(e),
+                                Err(bsl_vm::CallError::Host(e)) => return Err(ex.error(e)),
+                            }
+                        }
+                        (NotifyExtra::Form, None) => bsl_vm::Value::Undefined,
+                        (NotifyExtra::Vm(v), _) => v.clone(),
+                    };
+                    let CloseNotifyTarget::Module(module) = &n.notify.target else {
+                        return Ok(bsl_vm::Value::Undefined);
+                    };
+                    let inst = notify::instance_of(&mut ex, module);
+                    let params = inst.as_ref().map_or(2, |i| {
+                        i.module()
+                            .method(handler)
+                            .map_or(2, |(_, m)| m.params.len())
+                    });
+                    let mut args: Vec<Arg> =
+                        [result, extra].into_iter().take(params).map(Arg::Val).collect();
+                    let v = match inst {
+                        Some(i) => ex.call(&i, handler, &mut args)?,
+                        None => ex.call_method(module, handler, &mut args, false)?,
+                    };
+                    queue::drain(&mut ex)?;
+                    Ok(v)
+                })
+            }
             Entry::Handler { .. }
             | Entry::Open { .. }
             | Entry::Event(_)
@@ -2543,6 +2599,7 @@ fn exec_handler(
             }
             state.server_reuse = d.server_reuse;
             state.compiled = d.compiled;
+            state.common_instances = d.common_instances;
             state.app_title = d.app_title;
             state.short_title = d.short_title;
             state.interface_refreshed |= d.interface_refreshed;
@@ -2577,6 +2634,15 @@ fn exec_handler(
                 (bsl_vm::Value::Object(x), bsl_vm::Value::Object(y)) => Rc::ptr_eq(x, y),
                 _ => false,
             };
+            let detached_main = matches!(
+                entry,
+                Entry::Start
+                    | Entry::ErrorDisplay(_)
+                    | Entry::GlobalSearch(_)
+                    | Entry::Command(_)
+                    | Entry::IdleGlobal { .. }
+                    | Entry::NotifyModule(_)
+            );
             windowed = d
                 .ui_forms
                 .iter()
@@ -2605,18 +2671,17 @@ fn exec_handler(
                     } else {
                         Owner::Other
                     };
-                    let notify = close_notify(&mut ex, &f.on_close, &f.object, &d.main);
+                    let notify =
+                        close_notify(&mut ex, &f.on_close, &f.object, &d.main, detached_main);
                     let mode = code_window_mode(&f.mode);
-                    let unrun = state.keep_start && matches!(notify, Some(Err(_)));
                     (
                         (matches!(f.mode, bsl_vm::Value::Undefined)
                             || mode != CodeWindowMode::Default)
-                            && (unrun || notify.as_ref().is_none_or(Result::is_ok)),
+                            && notify.as_ref().is_none_or(Result::is_ok),
                         !matches!(owner, Owner::Absent | Owner::Other),
                         owner,
                         notify.and_then(Result::ok),
                         mode,
-                        unrun,
                     )
                 })
                 .collect();
@@ -2750,17 +2815,9 @@ fn exec_handler(
             state
                 .kept_mode
                 .push(windowed.get(i).map_or(CodeWindowMode::Default, |w| w.4));
-            state.kept_unrun.push(windowed.get(i).is_some_and(|w| w.5));
             let modified = f.run.view().modified;
             let mut run = f.run;
-            let view = run.snapshot();
-            if run.current().item.is_none_or(|id| {
-                !onec_client::current_item_valid(&view.item_states, view.layout.as_ref(), id)
-            }) {
-                let pages = run.current().pages;
-                run.current_mut().item =
-                    onec_client::initial_current(&view.item_states, view.layout.as_ref(), &pages);
-            }
+            resolve_initial_current(&mut run, b.session.is_interface_85());
             let own: Vec<usize> = outputs
                 .iter()
                 .filter(|(_, k)| *k == i + 1)
@@ -2841,6 +2898,7 @@ fn close_notify(
     on_close: &bsl_vm::Value,
     object: &bsl_vm::Value,
     main: &bsl_vm::Value,
+    detached_main: bool,
 ) -> Option<Result<CloseNotify, String>> {
     if matches!(on_close, bsl_vm::Value::Undefined) {
         return None;
@@ -2855,6 +2913,9 @@ fn close_notify(
     if !notify::is_notify(on_close) {
         return Some(Err("the callback of the close is not a description".into()));
     }
+    if notify::is_empty(on_close) {
+        return None;
+    }
     let mut field = |name: &str| {
         let m = o.find_member(name)?;
         o.get(ex, m).ok()
@@ -2864,20 +2925,32 @@ fn close_notify(
     else {
         return Some(Err("the callback of the close is not a description".into()));
     };
-    if !same(&module, main) {
+    let target = if !detached_main && same(&module, main) {
+        CloseNotifyTarget::RunForm
+    } else if let Some(f) = module
+        .as_object()
+        .and_then(|m| m.as_any().downcast_ref::<form::FormObject>())
+        && !f.fid().is_empty()
+    {
+        CloseNotifyTarget::FormFid(f.fid().to_string())
+    } else if module
+        .as_object()
+        .is_some_and(|m| m.as_any().is::<CommandObject>())
+        || notify::is_client_common_module(&module)
+    {
+        CloseNotifyTarget::Module(module)
+    } else {
         return Some(Err("the callback of the close in another module".into()));
-    }
+    };
     let extra = notify::extra(on_close);
     let extra = if same(&extra, object) {
         NotifyExtra::Form
     } else {
-        match values::kept_from_vm(ex, &extra) {
-            Ok(v) => NotifyExtra::Value(v),
-            Err(e) => return Some(Err(e)),
-        }
+        NotifyExtra::Vm(extra)
     };
     Some(Ok(CloseNotify {
         procedure: procedure.to_string_lossy(),
+        target,
         extra,
     }))
 }
@@ -3533,14 +3606,7 @@ fn opened_live(
         v.runs.push(Ran::Client(i));
     }
     observe_items(&mut session, &mut run, true);
-    let view = run.snapshot();
-    if run.current().item.is_none_or(|id| {
-        !onec_client::current_item_valid(&view.item_states, view.layout.as_ref(), id)
-    }) {
-        let pages = run.current().pages;
-        run.current_mut().item =
-            onec_client::initial_current(&view.item_states, view.layout.as_ref(), &pages);
-    }
+    resolve_initial_current(&mut run, session.is_interface_85());
     if shown && failed.is_none() {
         (session, run, pending, failed) =
             document_complete(session, run, pending, dialogs, opts, state);
@@ -4448,14 +4514,7 @@ pub(crate) fn open_help_live(
         v.runs.push(Ran::Client(i));
     }
     observe_items(&mut session, &mut run, true);
-    let view = run.snapshot();
-    if run.current().item.is_none_or(|id| {
-        !onec_client::current_item_valid(&view.item_states, view.layout.as_ref(), id)
-    }) {
-        let pages = run.current().pages;
-        run.current_mut().item =
-            onec_client::initial_current(&view.item_states, view.layout.as_ref(), &pages);
-    }
+    resolve_initial_current(&mut run, session.is_interface_85());
     if shown && failed.is_none() {
         (session, run, pending, failed) =
             document_complete(session, run, pending, &mut dialogs, opts, state);
@@ -4469,6 +4528,19 @@ pub(crate) fn open_help_live(
         modified,
     };
     (session, source, Ok(help_live))
+}
+
+fn resolve_initial_current(run: &mut onec_client::FormRun, is_v85: bool) {
+    let view = run.snapshot();
+    let cur = run.current().item;
+    let invalid_ce = cur.is_some_and(|id| {
+        !onec_client::current_item_valid(&view.item_states, view.layout.as_ref(), id)
+    });
+    if invalid_ce || (cur.is_none() && !is_v85) {
+        let pages = run.current().pages;
+        run.current_mut().item =
+            onec_client::initial_current(&view.item_states, view.layout.as_ref(), &pages);
+    }
 }
 
 pub(crate) fn refresh_help_live(
@@ -4757,6 +4829,9 @@ pub(crate) fn notify_live(
     );
     (session, run) = (s, r);
     pending = left;
+    for kept in &mut state.kept {
+        observe_items(&mut session, &mut kept.run, opts.observe);
+    }
     let out = outcome_refusal(&ran.outcome);
     if out.is_none()
         && state.kept.is_empty()
@@ -8222,6 +8297,9 @@ pub(crate) fn after_write_live(
     );
     (session, run) = (s, r);
     pending = left;
+    for kept in &mut state.kept {
+        observe_items(&mut session, &mut kept.run, opts.observe);
+    }
     let out = outcome_refusal(&ran.outcome);
     let v = run.view_mut();
     v.clients.push(ran);
@@ -8941,6 +9019,68 @@ pub(crate) fn idle_form_live(
         failed,
     };
     (s, live, outcome)
+}
+
+pub(crate) fn notify_module_live(
+    mut session: Session,
+    call: &NotifyCall,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Vec<ClientEvent>, ClientOutcome) {
+    if let CloseResult::Unsupported(t) = &call.result {
+        let text = format!(
+            "{}: the value the form was closed with is not carried to the callback of its close: {t}",
+            call.notify.procedure
+        );
+        return (
+            session,
+            Vec::new(),
+            ClientOutcome::Refused {
+                text,
+                module: None,
+                line: None,
+            },
+        );
+    }
+    let detached = match state.detached.as_ref().map(FormRun::detached_like) {
+        Some(r) => r,
+        None => match session.client_start() {
+            Ok(r) => {
+                state.detached = Some(r.detached_like());
+                r
+            }
+            Err(e) => {
+                return (
+                    session,
+                    Vec::new(),
+                    ClientOutcome::Refused {
+                        text: e.to_string(),
+                        module: None,
+                        line: None,
+                    },
+                );
+            }
+        },
+    };
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (mut session, _, ran, _) = exec_handler(
+        session,
+        detached,
+        Vec::new(),
+        Entry::NotifyModule(call),
+        &mut dialogs,
+        Vec::new(),
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    for kept in &mut state.kept {
+        observe_items(&mut session, &mut kept.run, opts.observe);
+    }
+    (session, ran.events, ran.outcome)
 }
 
 pub(crate) fn idle_global_live(

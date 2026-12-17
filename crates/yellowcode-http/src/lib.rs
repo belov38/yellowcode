@@ -12,7 +12,6 @@
 mod body;
 mod conn;
 mod guard;
-mod platform_files;
 pub mod runtime;
 pub mod service;
 pub mod thin;

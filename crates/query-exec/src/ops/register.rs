@@ -1,7 +1,8 @@
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use bsl_prim::{BslDate, Number};
-use ibschema::storage::{FieldId, IndexId, TableId};
+use ibschema::storage::{FieldId, IndexId, TableId, TableInfo};
 use query_ir::ir::raw_layout as raw;
 use query_ir::lower::{AccumulationRowsL, RegisterRowsKindL, RegisterRowsL, StoredTotals};
 use query_ir::schema::VtKind;
@@ -9,7 +10,12 @@ use query_ir::{ExecError, QValue};
 use std::ops::Bound;
 
 use super::accounting::{self, DrCrSelection};
-use super::{Cx, Op, accounting_balance, accounting_balance_and_turnovers, accounting_turnovers};
+use super::dbeng_hash::{BalanceHashSpec, DbengHashTable, field_hash_supported, hash_field};
+use super::{
+    Cx, MemBudget, Op, accounting_balance, accounting_balance_and_turnovers, accounting_turnovers,
+};
+use crate::key::{Key, try_key_of};
+use crate::model::row_model;
 use crate::register::{RegisterKind, RegisterSettings};
 use crate::source::{Row, RowIter};
 
@@ -224,6 +230,9 @@ impl SelectedRegister {
 pub struct RegisterRows<'a> {
     step: RegisterRowsL,
     chart: Option<super::BoxOp<'a>>,
+    balance_hash: Option<BalanceHashSpec>,
+    buffered: Option<VecDeque<Row>>,
+    buffered_bytes: u64,
     selected: Option<Rc<SelectedRegister>>,
     cursor: usize,
     observation: Option<crate::observe::RegisterObservation>,
@@ -240,6 +249,11 @@ impl<'a> RegisterRows<'a> {
         self
     }
 
+    pub(crate) fn with_balance_hash(mut self, spec: Option<BalanceHashSpec>) -> Self {
+        self.balance_hash = spec;
+        self
+    }
+
     pub fn new(step: RegisterRowsL) -> RegisterRows<'a> {
         Self::observed(step, None)
     }
@@ -251,6 +265,9 @@ impl<'a> RegisterRows<'a> {
         RegisterRows {
             step,
             chart: None,
+            balance_hash: None,
+            buffered: None,
+            buffered_bytes: 0,
             selected: None,
             cursor: 0,
             observation,
@@ -259,6 +276,14 @@ impl<'a> RegisterRows<'a> {
             turnovers: None,
             balance: None,
             balance_and_turnovers: None,
+        }
+    }
+
+    fn release_buffered(&mut self, mem: &MemBudget<'_>) {
+        self.buffered = None;
+        let bytes = std::mem::take(&mut self.buffered_bytes);
+        if bytes > 0 {
+            mem.shrink(bytes);
         }
     }
 }
@@ -422,12 +447,82 @@ fn one_point_in_index_order(
     let Some((i, prefix)) = by_dims(src.map(), t) else {
         return Ok(false);
     };
+    single_area(src, t.table, i, prefix)
+}
+
+fn single_area(
+    src: &dyn crate::source::DataSource,
+    table: TableId,
+    index: IndexId,
+    prefix: usize,
+) -> Result<bool, ExecError> {
     if prefix == 0 {
         return Ok(true);
     }
     Ok(src
-        .index_prefixes(t.table, i, prefix, 1)?
+        .index_prefixes(table, index, prefix, 1)?
         .is_some_and(|p| p.tuples.len() <= 1))
+}
+
+fn has_nonzero_selected(row: &Row, nd: usize, selected_resources: &[usize]) -> bool {
+    selected_resources.iter().any(|&r| {
+        row.get(raw::component(nd, r, raw::BALANCE))
+            .is_some_and(|v| !num(v).is_zero())
+    })
+}
+
+fn add_balance_row(dst: &mut Row, src: &Row, nd: usize, nr: usize) {
+    for r in 0..nr {
+        let pos_bal = raw::component(nd, r, raw::BALANCE);
+        let pos_cls = raw::component(nd, r, raw::CLOSING);
+        let delta = src.get(pos_bal).map_or_else(Number::zero, num);
+        let sum = dst.get(pos_bal).map_or_else(Number::zero, num).add(&delta);
+        if let Some(slot) = dst.get_mut(pos_bal) {
+            *slot = QValue::Number(sum.clone());
+        }
+        if let Some(slot) = dst.get_mut(pos_cls) {
+            *slot = QValue::Number(sum);
+        }
+    }
+}
+
+struct BalanceHashCtx<'a> {
+    dim_order: &'a [usize],
+    table_info: &'a TableInfo,
+    dim_fields: &'a [FieldId],
+    nd: usize,
+    nr: usize,
+}
+
+fn feed_balance_hash(
+    ht: &mut DbengHashTable<Row>,
+    row: Row,
+    hcx: &BalanceHashCtx<'_>,
+    cx: &Cx<'_>,
+) -> Result<(), ExecError> {
+    let mut hash = 0u32;
+    let mut keys = Vec::with_capacity(hcx.dim_order.len());
+    let mut keys_bytes = 0u64;
+    for &d in hcx.dim_order {
+        let val = row.get(raw::DIMS + d).unwrap_or(&QValue::Null);
+        let field = *hcx
+            .dim_fields
+            .get(d)
+            .ok_or_else(|| fatal("balance hash: dimension field out of range"))?;
+        hash = hash_field(hash, hcx.table_info, field, val)
+            .ok_or_else(|| fatal("balance hash: unsupported dimension column"))?;
+        let k = try_key_of(val, cx.coll)?;
+        keys_bytes = keys_bytes
+            .saturating_add(std::mem::size_of::<Key>() as u64)
+            .saturating_add(k.0.len() as u64);
+        keys.push(k);
+    }
+    if let Some(existing) = ht.get_mut(hash, &keys) {
+        add_balance_row(existing, &row, hcx.nd, hcx.nr);
+        return Ok(());
+    }
+    let extra_bytes = keys_bytes.saturating_add(row_model(&row));
+    ht.insert_new(hash, keys, row, extra_bytes, &cx.mem)
 }
 
 fn turnover_months(
@@ -696,6 +791,318 @@ impl<'a> RegisterRows<'a> {
             }
         }
     }
+    fn open_movements_by_period(
+        &self,
+        part: &Part,
+        st: &AccumulationRowsL,
+        idx: IndexId,
+        prefix: usize,
+        cx: &Cx<'a>,
+    ) -> Result<RowIter<'a>, ExecError> {
+        let mut fields = vec![st.period, st.recorder, st.line, st.active];
+        fields.extend(st.record_kind);
+        fields.extend(st.dims.iter().copied());
+        fields.extend(st.resources.iter().copied());
+        if prefix == 0
+            && let Part::Movements { keep, .. } = part
+        {
+            match keep {
+                Keep::InBalanceFrom(_, from) => {
+                    let lo = [QValue::Date(*from)];
+                    return cx.src.range_fields(
+                        st.movements,
+                        idx,
+                        Bound::Included(&lo[..]),
+                        Bound::Unbounded,
+                        false,
+                        &fields,
+                    );
+                }
+                Keep::OutBalanceBefore(_, to) => {
+                    let hi = [QValue::Date(*to)];
+                    return cx.src.range_fields(
+                        st.movements,
+                        idx,
+                        Bound::Unbounded,
+                        Bound::Excluded(&hi[..]),
+                        false,
+                        &fields,
+                    );
+                }
+                Keep::InBalance(_) | Keep::Window { .. } => {}
+            }
+        }
+        cx.src.range_fields(
+            st.movements,
+            idx,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            false,
+            &fields,
+        )
+    }
+
+    fn build_balance_hash_rows(
+        &self,
+        st: &AccumulationRowsL,
+        s: &RegisterSettings,
+        parts: &[Part],
+        cx: &mut Cx<'a>,
+    ) -> Result<Option<Vec<Row>>, ExecError> {
+        let Some(spec) = self.balance_hash.as_ref() else {
+            return Ok(None);
+        };
+        let Some(dim_order) = spec.dim_order.as_ref() else {
+            return Ok(None);
+        };
+        let nd = st.dims.len();
+        let nr = st.resources.len();
+        if dim_order.iter().any(|&d| d >= nd) {
+            return Ok(None);
+        }
+        let selected = &spec.selected_resources;
+
+        struct TotalsInput<'t> {
+            stored: &'t StoredTotals,
+            info: &'t TableInfo,
+            dim_fields: Vec<FieldId>,
+        }
+
+        let check_totals = || -> Result<Option<TotalsInput<'_>>, ExecError> {
+            let Some(t) = st.totals.as_ref() else {
+                return Ok(None);
+            };
+            let Some((idx, prefix)) = by_dims(cx.src.map(), t) else {
+                return Ok(None);
+            };
+            if !single_area(cx.src, t.table, idx, prefix)? {
+                return Ok(None);
+            }
+            let Some(info) = cx.src.map().try_table(t.table) else {
+                return Ok(None);
+            };
+            let mut dim_fields = Vec::with_capacity(nd);
+            for (d, slot) in t.dims.iter().enumerate() {
+                if let Some(f) = *slot {
+                    if dim_order.contains(&d) && !field_hash_supported(info, f) {
+                        return Ok(None);
+                    }
+                    dim_fields.push(f);
+                } else {
+                    if dim_order.contains(&d) {
+                        return Ok(None);
+                    }
+                    dim_fields.push(FieldId(0));
+                }
+            }
+            Ok(Some(TotalsInput {
+                stored: t,
+                info,
+                dim_fields,
+            }))
+        };
+
+        let check_movements = || -> Result<Option<(IndexId, usize, &TableInfo)>, ExecError> {
+            let Some((idx, prefix)) = by_period(cx.src.map(), st) else {
+                return Ok(None);
+            };
+            if !single_area(cx.src, st.movements, idx, prefix)? {
+                return Ok(None);
+            }
+            let Some(info) = cx.src.map().try_table(st.movements) else {
+                return Ok(None);
+            };
+            for &d in dim_order {
+                let Some(&f) = st.dims.get(d) else {
+                    return Ok(None);
+                };
+                if !field_hash_supported(info, f) {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((idx, prefix, info)))
+        };
+
+        match parts {
+            [part @ Part::Totals { .. }] => {
+                let Some(tot) = check_totals()? else {
+                    return Ok(None);
+                };
+                let t_hcx = BalanceHashCtx {
+                    dim_order,
+                    table_info: tot.info,
+                    dim_fields: &tot.dim_fields,
+                    nd,
+                    nr,
+                };
+                let mut ht = DbengHashTable::new(&cx.mem)?;
+                let run = (|| -> Result<(), ExecError> {
+                    for row in self.open(part, cx)? {
+                        cx.tick()?;
+                        let row = row?;
+                        let Some(raw_row) = self.stored(part, tot.stored, &row) else {
+                            continue;
+                        };
+                        if !selected.is_empty() && !has_nonzero_selected(&raw_row, nd, selected) {
+                            continue;
+                        }
+                        feed_balance_hash(&mut ht, raw_row, &t_hcx, cx)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = run {
+                    ht.free(&cx.mem);
+                    return Err(e);
+                }
+                let out = ht
+                    .into_values_ordered(&cx.mem)
+                    .into_iter()
+                    .filter(|r| selected.is_empty() || has_nonzero_selected(r, nd, selected))
+                    .collect();
+                Ok(Some(out))
+            }
+            [part @ Part::Movements { .. }] => {
+                let Some((mv_idx, mv_prefix, mv_info)) = check_movements()? else {
+                    return Ok(None);
+                };
+                let mv_hcx = BalanceHashCtx {
+                    dim_order,
+                    table_info: mv_info,
+                    dim_fields: &st.dims,
+                    nd,
+                    nr,
+                };
+                let mut ht = DbengHashTable::new(&cx.mem)?;
+                let run = (|| -> Result<(), ExecError> {
+                    for row in self.open_movements_by_period(part, st, mv_idx, mv_prefix, cx)? {
+                        cx.tick()?;
+                        let row = row?;
+                        let Some(raw_row) = self.movement(part, &row) else {
+                            continue;
+                        };
+                        feed_balance_hash(&mut ht, raw_row, &mv_hcx, cx)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = run {
+                    ht.free(&cx.mem);
+                    return Err(e);
+                }
+                let out = ht
+                    .into_values_ordered(&cx.mem)
+                    .into_iter()
+                    .filter(|r| selected.is_empty() || has_nonzero_selected(r, nd, selected))
+                    .collect();
+                Ok(Some(out))
+            }
+            [p_tot @ Part::Totals { .. }, p_mov @ Part::Movements { .. }] => {
+                let Some(tot) = check_totals()? else {
+                    return Ok(None);
+                };
+                let Some((mv_idx, mv_prefix, mv_info)) = check_movements()? else {
+                    return Ok(None);
+                };
+                let t_hcx = BalanceHashCtx {
+                    dim_order,
+                    table_info: tot.info,
+                    dim_fields: &tot.dim_fields,
+                    nd,
+                    nr,
+                };
+                let mv_hcx = BalanceHashCtx {
+                    dim_order,
+                    table_info: mv_info,
+                    dim_fields: &st.dims,
+                    nd,
+                    nr,
+                };
+                let mut h_out = DbengHashTable::new(&cx.mem)?;
+                let run = (|| -> Result<(), ExecError> {
+                    if s.use_splitter {
+                        let mut h1 = DbengHashTable::new(&cx.mem)?;
+                        let r1 = (|| -> Result<(), ExecError> {
+                            for row in self.open(p_tot, cx)? {
+                                cx.tick()?;
+                                let row = row?;
+                                let Some(raw_row) = self.stored(p_tot, tot.stored, &row) else {
+                                    continue;
+                                };
+                                if !selected.is_empty()
+                                    && !has_nonzero_selected(&raw_row, nd, selected)
+                                {
+                                    continue;
+                                }
+                                feed_balance_hash(&mut h1, raw_row, &t_hcx, cx)?;
+                            }
+                            Ok(())
+                        })();
+                        if let Err(e) = r1 {
+                            h1.free(&cx.mem);
+                            return Err(e);
+                        }
+                        for row in h1.into_values_ordered(&cx.mem) {
+                            cx.tick()?;
+                            if !selected.is_empty() && !has_nonzero_selected(&row, nd, selected) {
+                                continue;
+                            }
+                            feed_balance_hash(&mut h_out, row, &mv_hcx, cx)?;
+                        }
+                    } else {
+                        for row in self.open(p_tot, cx)? {
+                            cx.tick()?;
+                            let row = row?;
+                            let Some(raw_row) = self.stored(p_tot, tot.stored, &row) else {
+                                continue;
+                            };
+                            if !selected.is_empty() && !has_nonzero_selected(&raw_row, nd, selected)
+                            {
+                                continue;
+                            }
+                            feed_balance_hash(&mut h_out, raw_row, &mv_hcx, cx)?;
+                        }
+                    }
+
+                    let mut h2 = DbengHashTable::new(&cx.mem)?;
+                    let r2 = (|| -> Result<(), ExecError> {
+                        for row in
+                            self.open_movements_by_period(p_mov, st, mv_idx, mv_prefix, cx)?
+                        {
+                            cx.tick()?;
+                            let row = row?;
+                            let Some(raw_row) = self.movement(p_mov, &row) else {
+                                continue;
+                            };
+                            feed_balance_hash(&mut h2, raw_row, &mv_hcx, cx)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r2 {
+                        h2.free(&cx.mem);
+                        return Err(e);
+                    }
+                    for row in h2.into_values_ordered(&cx.mem) {
+                        cx.tick()?;
+                        if !selected.is_empty() && !has_nonzero_selected(&row, nd, selected) {
+                            continue;
+                        }
+                        feed_balance_hash(&mut h_out, row, &mv_hcx, cx)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = run {
+                    h_out.free(&cx.mem);
+                    return Err(e);
+                }
+                let out = h_out
+                    .into_values_ordered(&cx.mem)
+                    .into_iter()
+                    .filter(|r| selected.is_empty() || has_nonzero_selected(r, nd, selected))
+                    .collect();
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
 }
 
 fn by_dims(map: &ibschema::storage::StorageMap, t: &StoredTotals) -> Option<(IndexId, usize)> {
@@ -704,6 +1111,18 @@ fn by_dims(map: &ibschema::storage::StorageMap, t: &StoredTotals) -> Option<(Ind
         x.name == ibschema::names::purpose::BY_DIMS
             && !x.absent
             && x.fields.get(x.prefix) == Some(&t.period)
+    })?;
+    let prefix = info.indexes.get(k)?.prefix;
+    Some((IndexId::Named(u16::try_from(k).ok()?), prefix))
+}
+
+fn by_period(
+    map: &ibschema::storage::StorageMap,
+    st: &AccumulationRowsL,
+) -> Option<(IndexId, usize)> {
+    let info = map.try_table(st.movements)?;
+    let k = info.indexes.iter().position(|x| {
+        x.name == "ByPeriod" && !x.absent && x.fields.get(x.prefix) == Some(&st.period)
     })?;
     let prefix = info.indexes.get(k)?.prefix;
     Some((IndexId::Named(u16::try_from(k).ok()?), prefix))
@@ -764,10 +1183,20 @@ impl<'a> Op<'a> for RegisterRows<'a> {
                 && st.index_order
                 && !one_point_in_index_order(cx.src, st, &s, &parts)?
             {
-                return Err(ExecError::Later {
-                    what: "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки не из одной точки итогов",
-                    stage: "Q5d",
-                });
+                let Some(rows) = self.build_balance_hash_rows(st, &s, &parts, cx)? else {
+                    return Err(ExecError::Later {
+                        what: "Q5c-BalanceTopUnordered: ПЕРВЫЕ без порядка над Остатки не из одной точки итогов",
+                        stage: "Q5d",
+                    });
+                };
+                let bytes: u64 = rows
+                    .iter()
+                    .fold(0u64, |acc, r| acc.saturating_add(row_model(r)));
+                if bytes > 0 {
+                    cx.mem.grow(bytes)?;
+                }
+                self.buffered = Some(VecDeque::from(rows));
+                self.buffered_bytes = bytes;
             }
             let selected = Rc::new(SelectedRegister {
                 bounds,
@@ -779,6 +1208,13 @@ impl<'a> Op<'a> for RegisterRows<'a> {
                 observation.publish(session, &self.step, selected.clone());
             }
             self.selected = Some(selected);
+        }
+        if let Some(buf) = self.buffered.as_mut() {
+            if let Some(row) = buf.pop_front() {
+                return Ok(Some(row));
+            }
+            self.release_buffered(&cx.mem);
+            return Ok(None);
         }
         loop {
             if self.cur.is_none() {
@@ -840,6 +1276,7 @@ impl<'a> Op<'a> for RegisterRows<'a> {
     }
 
     fn close(&mut self, cx: &mut Cx<'a>) {
+        self.release_buffered(&cx.mem);
         if let Some(mut chart) = self.chart.take() {
             chart.close(cx);
         }

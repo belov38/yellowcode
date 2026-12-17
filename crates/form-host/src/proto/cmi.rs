@@ -600,18 +600,13 @@ pub fn create_handler_body(
     let (ru, md) = match o.kind {
         MdKind::Catalog => ("Справочник", 0),
         MdKind::Document => ("Документ", 0),
+        MdKind::ChartOfCharacteristicTypes => ("ПланВидовХарактеристик", 0),
         MdKind::InformationRegister => ("РегистрСведений", 3),
         _ => return None,
     };
     if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
         return Some(Err(format!(
             "the command Создать of {ru}.{} without its standard commands (not observed)",
-            o.name
-        )));
-    }
-    if section.is_none() && o.kind != MdKind::Catalog {
-        return Some(Err(format!(
-            "the command Создать of {ru}.{} out of a section (not observed)",
             o.name
         )));
     }
@@ -645,7 +640,7 @@ pub fn open_handler_body(
     let uuid = uuid.to_lowercase();
     let (kinds, md): (&[MdKind], u8) = match index {
         "0" => (&[MdKind::Report, MdKind::DataProcessor], 8),
-        "100" => (&[MdKind::CommonForm], 7),
+        "100" => (&[MdKind::CommonForm, MdKind::Constant], 7),
         _ => return None,
     };
     let o = cfg
@@ -655,6 +650,7 @@ pub fn open_handler_body(
     let word = match o.kind {
         MdKind::Report => "Отчет",
         MdKind::DataProcessor => "Обработка",
+        MdKind::Constant => "Константа",
         _ => "ОбщаяФорма",
     };
     if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {

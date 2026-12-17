@@ -1,1 +1,1 @@
-const ICON_VERSION: &str = "fff259d670";
+const ICON_VERSION: &str = "c168f34901";

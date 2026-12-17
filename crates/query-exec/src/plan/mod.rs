@@ -661,7 +661,155 @@ fn skip_text(skip: usize) -> String {
     }
 }
 
+fn extract_balance_hash_spec(input: &Plan) -> Option<crate::ops::dbeng_hash::BalanceHashSpec> {
+    use crate::ops::dbeng_hash::BalanceHashSpec;
+    use query_ir::ir::raw_layout as raw;
+    use query_ir::lower::RegisterRowsKindL;
+
+    enum Step<'a> {
+        Filter(&'a PExpr),
+        Project(&'a [PExpr]),
+    }
+
+    let mut steps = Vec::new();
+    let mut cur = input;
+    let (agg_keys, st) = loop {
+        match cur {
+            Plan::Filter { input, pred } => {
+                steps.push(Step::Filter(pred));
+                cur = input;
+            }
+            Plan::Project { input, exprs } => {
+                steps.push(Step::Project(exprs));
+                cur = input;
+            }
+            Plan::Aggregate {
+                input,
+                keys,
+                sets: None,
+                ..
+            } => {
+                let Plan::RegisterRows { step, .. } = &**input else {
+                    return None;
+                };
+                let RegisterRowsKindL::Accumulation(st) = &step.rows else {
+                    return None;
+                };
+                if !st.index_order {
+                    return None;
+                }
+                break (keys.as_slice(), st);
+            }
+            _ => return None,
+        }
+    };
+
+    let mut key_dims = Vec::with_capacity(agg_keys.len());
+    for k in agg_keys {
+        let PExpr::Col(c) = *k else {
+            return None;
+        };
+        let d = usize::from(c).checked_sub(raw::DIMS)?;
+        if d >= st.dims.len() {
+            return None;
+        }
+        key_dims.push(d);
+    }
+
+    steps.reverse();
+    let mut idx = 0usize;
+    let nk = key_dims.len();
+    let nr = st.resources.len();
+
+    let mut selected_resources = Vec::new();
+    if let Some(Step::Filter(pred)) = steps.get(idx) {
+        idx += 1;
+        walk(pred, &mut |e| {
+            if let PExpr::Col(c) = *e
+                && let Some(off) = usize::from(c).checked_sub(nk)
+            {
+                let r = off / raw::PER_RESOURCE;
+                if r < nr && !selected_resources.contains(&r) {
+                    selected_resources.push(r);
+                }
+            }
+        });
+    }
+    if selected_resources.is_empty() {
+        selected_resources.extend(0..nr);
+    }
+
+    let mut col_to_dim: Vec<Option<usize>> = key_dims.iter().copied().map(Some).collect();
+    let mut seen_vt_project = false;
+    let mut outer_filter_touches_dim = false;
+    let mut seen_order: Vec<usize> = Vec::new();
+
+    for step in steps.get(idx..).unwrap_or(&[]) {
+        match step {
+            Step::Filter(pred) => {
+                if seen_vt_project {
+                    walk(pred, &mut |e| {
+                        if let PExpr::Col(c) = *e
+                            && col_to_dim.get(usize::from(c)).copied().flatten().is_some()
+                        {
+                            outer_filter_touches_dim = true;
+                        }
+                    });
+                }
+            }
+            Step::Project(exprs) => {
+                if !seen_vt_project {
+                    seen_vt_project = true;
+                } else {
+                    for expr in *exprs {
+                        walk(expr, &mut |e| {
+                            if let PExpr::Col(c) = *e
+                                && let Some(d) = col_to_dim.get(usize::from(c)).copied().flatten()
+                                && !seen_order.contains(&d)
+                            {
+                                seen_order.push(d);
+                            }
+                        });
+                    }
+                }
+                let next_map: Vec<Option<usize>> = exprs
+                    .iter()
+                    .map(|e| match *e {
+                        PExpr::Col(c) => col_to_dim.get(usize::from(c)).copied().flatten(),
+                        _ => None,
+                    })
+                    .collect();
+                col_to_dim = next_map;
+            }
+        }
+    }
+
+    let dim_order = if key_dims.len() <= 1 {
+        Some(key_dims)
+    } else if outer_filter_touches_dim {
+        None
+    } else if seen_order.len() == key_dims.len() {
+        Some(seen_order)
+    } else if seen_order.is_empty() {
+        Some(key_dims)
+    } else {
+        None
+    };
+
+    Some(BalanceHashSpec {
+        dim_order,
+        selected_resources,
+    })
+}
+
 pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
+    build_with_balance_hash(p, None)
+}
+
+fn build_with_balance_hash<'a>(
+    p: &Plan,
+    balance_hash: Option<&crate::ops::dbeng_hash::BalanceHashSpec>,
+) -> BoxOp<'a> {
     match p {
         Plan::Empty => Box::new(Empty::new()),
         Plan::Scan { table, fields, .. } => Box::new(Scan::new(*table, fields.clone())),
@@ -690,7 +838,8 @@ pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
                 crate::accounting_inputs::clone_register_step_without_chart(step),
                 observation.clone(),
             )
-            .with_chart(chart.as_ref().map(|p| build(p))),
+            .with_chart(chart.as_ref().map(|p| build(p)))
+            .with_balance_hash(balance_hash.cloned()),
         ),
         Plan::TempIndexRange {
             table,
@@ -747,15 +896,21 @@ pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
         Plan::CheckAccess { input, signal } => {
             Box::new(crate::ops::CheckAccess::new(build(input), *signal))
         }
-        Plan::Filter { input, pred } => Box::new(Filter::new(build(input), pred.clone())),
-        Plan::Project { input, exprs } => Box::new(Project::new(build(input), exprs.clone())),
+        Plan::Filter { input, pred } => Box::new(Filter::new(
+            build_with_balance_hash(input, balance_hash),
+            pred.clone(),
+        )),
+        Plan::Project { input, exprs } => Box::new(Project::new(
+            build_with_balance_hash(input, balance_hash),
+            exprs.clone(),
+        )),
         Plan::Aggregate {
             input,
             keys,
             sets,
             aggs,
         } => Box::new(HashAggregate::new(
-            build(input),
+            build_with_balance_hash(input, balance_hash),
             keys.clone(),
             sets.clone(),
             aggs.clone(),
@@ -763,7 +918,13 @@ pub fn build<'a>(p: &Plan) -> BoxOp<'a> {
         Plan::Distinct(x) => Box::new(Distinct::new(build(x))),
         Plan::Sort { input, keys } => Box::new(Sort::new(build(input), keys.clone())),
         Plan::TopN { input, keys, n } => Box::new(TopN::new(build(input), keys.clone(), *n)),
-        Plan::Limit { input, n } => Box::new(Limit::new(build(input), *n)),
+        Plan::Limit { input, n } => {
+            let spec = (*n > 0).then(|| extract_balance_hash_spec(input)).flatten();
+            Box::new(Limit::new(
+                build_with_balance_hash(input, spec.as_ref()),
+                *n,
+            ))
+        }
         Plan::Union { parts, all } => union(parts.iter().map(build).collect(), all),
         Plan::SemiJoin {
             input,

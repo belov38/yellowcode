@@ -23,12 +23,14 @@ pub struct FormLayout {
     pub picture_buttons: BTreeSet<String>,
     pub hyperlink_images: BTreeSet<String>,
     pub loaded_images: BTreeSet<String>,
+    pub form_width: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemSize {
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub min_width: Option<u32>,
     pub max_width: Option<u32>,
     pub max_height: Option<u32>,
     pub stretch: Option<String>,
@@ -39,6 +41,7 @@ pub struct ItemSize {
     pub hor_stretch_priority: bool,
     pub content_stretchable_mode: bool,
     pub collapsible_group_title: bool,
+    pub width_depended_height: bool,
     pub show_data: bool,
     pub title_plcm: Option<String>,
     pub height_in_table_rows: Option<u32>,
@@ -190,6 +193,7 @@ impl FormLayout {
                     size.sized = true;
                     size.width = num(f, "width");
                     size.height = num(f, "height");
+                    size.min_width = num(f, "minWidth").or(size.min_width);
                     size.max_width = num(f, "maxWidth").or(size.max_width);
                     size.max_height = num(f, "maxHeight").or(size.max_height);
                     size.stretch = f.attribute("stretch").map(str::to_string);
@@ -223,6 +227,7 @@ impl FormLayout {
                             "HorStretchPriority" => size.hor_stretch_priority = true,
                             "ContentStretchableMode" => size.content_stretchable_mode = true,
                             "CollapsibleGroupTitle" => size.collapsible_group_title = true,
+                            "WidthDependedHeight" => size.width_depended_height = true,
                             "ShowData" => size.show_data = true,
                             _ => {}
                         }
@@ -230,6 +235,13 @@ impl FormLayout {
                 }
                 size.hor_stretch = flag("horStretch").or(size.hor_stretch);
                 size.ver_stretch = flag("verStretch").or(size.ver_stretch);
+                if name.is_empty()
+                    && elem
+                        .attributes()
+                        .any(|a| a.name() == "type" && a.value().ends_with("Form"))
+                {
+                    self.form_width = num(elem, "width").filter(|&w| w > 0).or(self.form_width);
+                }
                 if full && !name.is_empty() && elem.attributes().any(|a| a.name() == "type") {
                     self.typed_elems = true;
                 }
@@ -442,6 +454,7 @@ impl<R: RandomSource> Session<R> {
             &roles,
             run.form.fover.as_deref(),
             &run.form.fop,
+            self.iweb(),
         );
         let h = self.headers("application/xml", false, false);
         let read = self
@@ -470,6 +483,7 @@ pub(crate) fn layouter_query(
     roles: &str,
     fover: Option<&str>,
     fop: &[(String, String)],
+    iweb: u32,
 ) -> String {
     let mut q = format!(
         "/e1cib/logForm?mw=0&sysver={sysver}&cmd=layouter&formId={form_id}\
@@ -478,7 +492,7 @@ pub(crate) fn layouter_query(
     if let Some(f) = fover {
         q.push_str(&format!("&fover={}", encode(f)));
     }
-    q.push_str("&mh=0&ch=0&iweb=16");
+    q.push_str(&format!("&mh=0&ch=0&iweb={iweb}"));
     for (name, value) in fop {
         q.push_str(&format!("&fop.{}={}", encode(name), encode(value)));
     }

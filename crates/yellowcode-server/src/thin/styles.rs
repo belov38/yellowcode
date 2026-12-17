@@ -3,7 +3,7 @@ use md_model::{Configuration, MdKind, Value};
 use super::model::Interface;
 
 pub(crate) fn style_entries(cfg: &Configuration, interface: Interface) -> String {
-    let v85 = interface == Interface::Version85EnableTaxi;
+    let v85 = interface.is_v85();
     let mut items = String::new();
     for o in cfg.of_kind(MdKind::StyleItem) {
         let kind = match o.prop("Type") {

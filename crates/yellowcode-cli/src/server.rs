@@ -31,8 +31,8 @@ HTTP-сервисы и веб-сервисы: Basic-аутентификация
   # Другой адрес и имя базы, которое увидит клиент
   yellowcode server base-copy --listen 127.0.0.1:8400 --alias Склад
 
-  # С внешней справкой платформы и восстановлением модулей без исходников (картинки и шрифты уже встроены)
-  yellowcode server base-copy --platform-data ./platform-data --restore-modules
+  # С восстановлением модулей без исходников
+  yellowcode server base-copy --restore-modules
 
   # Тонкий клиент 1С: база без пользователей
   1cv8c ENTERPRISE /WS\"http://127.0.0.1:8314\"
@@ -91,12 +91,6 @@ pub(crate) struct Args {
     #[arg(
         long,
         value_name = "DIR",
-        help = "Каталог данных платформы (с manifest.json): перекрывает встроенные картинки и шрифты и подключает справку платформы"
-    )]
-    platform_data: Option<PathBuf>,
-    #[arg(
-        long,
-        value_name = "DIR",
         num_args = 0..=1,
         help = "Записывать запрос и ответ каждого ответа тонкому клиенту с кодом 400 и выше в каталог (по умолчанию \
 yellowcode-failures рядом с базой), файл на ответ, последние 200; тела входа и заголовки Authorization и Cookie не \
@@ -136,7 +130,6 @@ pub(crate) fn run(args: Args, err: &mut dyn Write) -> yellowcode_core::Result<()
             max_connections: args.connections.max(1),
             restore_modules,
             failure_bodies,
-            platform_data: args.platform_data,
             on_listening: Some(Box::new(crate::server_listening)),
         },
         err,

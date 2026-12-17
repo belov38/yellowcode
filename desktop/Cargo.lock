@@ -3094,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.55"
+version = "0.1.0-alpha.56"
 dependencies = [
  "cf-fixtures",
  "dunce",
@@ -6239,7 +6239,6 @@ dependencies = [
  "x-qbuilder",
  "yellowcode-core",
  "yellowcode-server",
- "zip",
 ]
 
 [[package]]

@@ -3442,12 +3442,13 @@ impl<R: RandomSource> Session<R> {
             .unwrap_or_else(|| "0".to_string());
         let sysver = self.version.clone();
         let h = self.headers("application/xml", false, false);
+        let iweb = self.iweb();
         let resp = self.step(
             "logForm/elements",
             "GET",
             &format!(
                 "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={conf}&rolesId={roles}\
-&iweb=16",
+&iweb={iweb}",
                 crate::object::form_id_query(&run.form.id)
             ),
             &h,

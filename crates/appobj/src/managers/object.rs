@@ -320,7 +320,6 @@ impl HostObject for ObjMgr {
             && (VALUE_BASE..EXPORT_BASE).contains(&m.0)
             && let Some(name) = predefined::item_name(&self.app, self.obj, i)
         {
-            crate::read::admit_data_read(ex)?;
             let own = CallTxn::of_call(ex);
             let r = self.app.predefined().by_name(
                 &self.app,

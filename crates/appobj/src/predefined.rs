@@ -1271,7 +1271,6 @@ fn predefined_value(
     if rest.len() != 1 {
         return Err(other(keys::PREDEFINED_ITEM_NOT_EXISTS, &[]));
     }
-    crate::read::admit_data_read(ex)?;
     let own = CallTxn::of_call(ex);
     let r = app.predefined().by_name_with(
         app,

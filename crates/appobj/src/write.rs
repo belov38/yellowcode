@@ -564,53 +564,46 @@ fn admit_write(
 ) -> CallResult<()> {
     let is_new = inst.state.borrow().is_new;
     let op = document.map(|m| m.op);
-    let asked = match data_write(ex, app, def.md, &["Update"])? {
-        DataWrite::NoUsers => return Ok(()),
-        DataWrite::Privileged
-            if matches!(def.kind, ObjKind::Catalog | ObjKind::ExchangePlan)
-                && op.is_none()
-                && !inst.loading() =>
-        {
-            return Ok(());
-        }
-        DataWrite::Privileged => {
-            return Err(user_refusal("запись в привилегированном режиме").into());
-        }
+    let base_right = if is_new { "Insert" } else { "Update" };
+    let asked = match data_write(ex, app, def.md, &[base_right])? {
+        DataWrite::NoUsers | DataWrite::Privileged => return Ok(()),
         asked => asked,
     };
     if def.kind == ObjKind::ExchangePlan {
         return Err(user_refusal("запись узла плана обмена").into());
     }
-    if is_new
-        && (def.kind != ObjKind::Catalog
-            || op.is_some()
-            || data_write(ex, app, def.md, &["Insert"])? != DataWrite::Allowed)
-    {
-        return Err(user_refusal("запись нового объекта").into());
-    }
-    match op {
-        None | Some(DocWrite::Write) | Some(DocWrite::Post) => {}
-        Some(DocWrite::Unpost) => return Err(user_refusal("отмена проведения").into()),
-        Some(DocWrite::Mark(_)) => return Err(user_refusal("пометка удаления").into()),
-    }
-    if inst.loading() {
-        return Err(user_refusal("ОбменДанными.Загрузка").into());
-    }
-    if is_new {
-        return plans_read(ex, app, def);
-    }
     if asked == DataWrite::Denied {
         return Err(crate::rights::access_violation().into());
     }
-    match op {
-        None => plans_read(ex, app, def),
-        Some(DocWrite::Post)
-            if data_write(ex, app, def.md, &["Posting"])? != DataWrite::Allowed =>
-        {
-            Err(user_refusal("проведение с правом Изменение без права Проведение").into())
+    let std_flag = |ex: &mut Execution, std: StdAttr| -> CallResult<bool> {
+        match def.fields.iter().position(|f| f.std == Some(std)) {
+            Some(i) => Ok(matches!(inst.attr(ex, i)?, Value::Bool(true))),
+            None => Ok(false),
         }
-        _ => plans_read(ex, app, def),
+    };
+    match op {
+        Some(DocWrite::Post) => {
+            if !std_flag(ex, StdAttr::DeletionMark)?
+                && data_write(ex, app, def.md, &["Posting"])? == DataWrite::Denied
+            {
+                return Err(crate::rights::access_violation().into());
+            }
+        }
+        Some(DocWrite::Unpost) => {
+            if data_write(ex, app, def.md, &["UndoPosting"])? == DataWrite::Denied {
+                return Err(crate::rights::access_violation().into());
+            }
+        }
+        Some(DocWrite::Mark(true)) => {
+            if std_flag(ex, StdAttr::Posted)?
+                && data_write(ex, app, def.md, &["UndoPosting"])? == DataWrite::Denied
+            {
+                return Err(crate::rights::access_violation().into());
+            }
+        }
+        None | Some(DocWrite::Write) | Some(DocWrite::Mark(false)) => {}
     }
+    plans_read(ex, app, def)
 }
 
 fn plans_read(ex: &mut Execution, app: &Application, def: &ObjDef) -> CallResult<()> {

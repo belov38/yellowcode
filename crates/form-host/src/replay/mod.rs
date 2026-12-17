@@ -18,6 +18,7 @@ pub use link::{LinkTarget, link_target};
 pub use observe::platform_form_compared;
 
 const HOME_CAPTION: &str = "Начальная страница";
+const HOME_CAPTION_85: &str = "Начало";
 const ERROR_CAPTION: &str = "1С:Предприятие";
 
 const PLATFORM_CLOSE_QUESTION: &str = "Данные были изменены. Сохранить изменения?";
@@ -691,13 +692,19 @@ impl<'a> Side<'a> {
             }
             side.show_asked_events(None, &start_events);
         }
-        let home = if home_page {
+        if side.is_v85() {
+            side.home.caption = HOME_CAPTION_85.into();
+        }
+        let mut home = if home_page {
             observe::home_forms(cfg)
         } else {
             Vec::new()
         };
+        if side.is_v85() && home.len() > 1 {
+            home.truncate(1);
+        }
         let mut home_known = Vec::new();
-        for name in home {
+        for name in &home {
             match side.open_target(onec_client::FormTarget::Form(name.clone()), &[]) {
                 Ok(w) if w.error.is_none() => {
                     let (form, _) = side.form_json(&w);
@@ -712,6 +719,33 @@ impl<'a> Side<'a> {
                     side.opened.insert(0, w);
                 }
                 Err(e) => side.home_errors.push(format!("{name}: {e}")),
+            }
+        }
+        if home_page && side.is_v85() && side.home.forms.is_empty() && side.forms.is_some() {
+            let enable_choice = side
+                .forms
+                .as_ref()
+                .and_then(|f| f.session())
+                .is_some_and(|s| s.desktop_avail_form_count() != 0);
+            match side.open_target(
+                onec_client::FormTarget::Form("sysForm:G5HomePlaceholder".to_string()),
+                &[(
+                    "EnableChoice".into(),
+                    onec_client::Value::Bool(enable_choice),
+                )],
+            ) {
+                Ok(w) if w.error.is_none() => {
+                    let (form, _) = side.form_json(&w);
+                    side.home.forms.extend(form);
+                    if let (Some(k), Some(f)) = (w.live, side.forms.as_mut()) {
+                        home_known.extend(f.home_form_of(k));
+                        f.close(k);
+                    }
+                }
+                Ok(w) => side
+                    .home_errors
+                    .push(format!("G5HomePlaceholder: {:?}", w.error)),
+                Err(e) => side.home_errors.push(format!("G5HomePlaceholder: {e}")),
             }
         }
         side.flush_open_events();
@@ -919,13 +953,9 @@ impl<'a> Side<'a> {
         } else {
             format!("{short}.{}", self.main.caption)
         };
-        let active = if interface_85(self.r.app.model().config.as_ref()) {
-            J::String(caption.clone())
-        } else {
-            active
-        };
+        let v85 = self.is_v85();
         let main = Window::plain(&caption, true, false);
-        windows.push(self.window_json(&main, &mut messages));
+        let main_json = self.window_json(&main, &mut messages);
         if !under_error
             && !self.main_messages.is_empty()
             && self
@@ -936,7 +966,7 @@ impl<'a> Side<'a> {
         {
             messages.splice(0..0, self.main_messages.iter().cloned());
         }
-        if !self.home.forms.is_empty() {
+        let home_json = if !self.home.forms.is_empty() {
             let mut home = json!({"caption": self.home.caption, "forms": self.home.forms, "home": true, "main": false});
             if question
                 || under_error
@@ -947,8 +977,42 @@ impl<'a> Side<'a> {
             {
                 block_forms(&mut home);
             }
-            windows.push(home);
-        }
+            Some(home)
+        } else {
+            None
+        };
+        let (active, windows) = if v85 {
+            let active = match self.opened.first() {
+                Some(w) if !is_v85_top_level(w) => windows
+                    .first()
+                    .and_then(|j| j.get("caption").cloned())
+                    .unwrap_or_else(|| J::String(caption.clone())),
+                _ => J::String(caption.clone()),
+            };
+            let mut top_level = Vec::new();
+            let mut regular = Vec::new();
+            for (w, j) in self.opened.iter().zip(windows) {
+                if is_v85_top_level(w) {
+                    top_level.push(j);
+                } else {
+                    regular.push(j);
+                }
+            }
+            regular.reverse();
+            let mut ordered = top_level;
+            ordered.push(main_json);
+            if let Some(home) = home_json {
+                ordered.push(home);
+            }
+            ordered.extend(regular);
+            (active, ordered)
+        } else {
+            windows.push(main_json);
+            if let Some(home) = home_json {
+                windows.push(home);
+            }
+            (active, windows)
+        };
         (error, messages, active, windows)
     }
 
@@ -1361,6 +1425,11 @@ impl<'a> Side<'a> {
             return Ok(true);
         }
         let closed = r?;
+        let cb_events = self
+            .forms
+            .as_mut()
+            .map(yellowcode_core::remote::live::LiveForms::take_command_events)
+            .unwrap_or_default();
         let shown = self.opened.len();
         self.show_asked(k, before);
         let asked = self.opened.len() > shown;
@@ -1374,6 +1443,12 @@ impl<'a> Side<'a> {
             self.closing = Some(k);
         } else if closed {
             self.close_window(at);
+        }
+        if closed {
+            self.adopt_windows()?;
+            if !cb_events.is_empty() {
+                self.show_asked_events(None, &cb_events);
+            }
         }
         Ok(closed)
     }
@@ -1661,7 +1736,10 @@ impl<'a> Side<'a> {
                 self.get_file_shown = false;
                 let max = a.max.unwrap_or(8) as usize;
                 let mut at = 0;
-                for _ in 0..self.opened.len().min(max) {
+                for _ in 0..max {
+                    if at >= self.opened.len() {
+                        break;
+                    }
                     let held = match (
                         self.opened.get(at).and_then(|w| w.live),
                         self.forms.as_ref(),
@@ -1671,13 +1749,13 @@ impl<'a> Side<'a> {
                     };
                     if held {
                         at += 1;
-                    } else if at < self.opened.len() {
+                    } else {
                         self.user_close(at, answers_of(a), true)?;
                         if let Some(k) = self.closing.take() {
                             self.later_questions.clear();
                             self.opened.retain(|w| !w.question);
-                            if let Some(at) = self.opened.iter().position(|w| w.live == Some(k)) {
-                                self.close_window(at);
+                            if let Some(pos) = self.opened.iter().position(|w| w.live == Some(k)) {
+                                self.close_window(pos);
                             }
                         }
                     }
@@ -2522,6 +2600,14 @@ impl<'a> Side<'a> {
             };
             self.adopt_windows()?;
             self.show_asked(k, before);
+            let cb_events = self
+                .forms
+                .as_mut()
+                .map(yellowcode_core::remote::live::LiveForms::take_command_events)
+                .unwrap_or_default();
+            if !cb_events.is_empty() {
+                self.show_asked_events(None, &cb_events);
+            }
             if let Some((text, module, line, cause)) = raised {
                 self.log_client_error(&text, &module, line);
                 let w = self.error_window(&raised_text(&text, &module, line), cause.as_deref());
@@ -2602,6 +2688,14 @@ impl<'a> Side<'a> {
             });
             self.adopt_windows()?;
             self.show_asked(k, before);
+            let cb_events = self
+                .forms
+                .as_mut()
+                .map(yellowcode_core::remote::live::LiveForms::take_command_events)
+                .unwrap_or_default();
+            if !cb_events.is_empty() {
+                self.show_asked_events(None, &cb_events);
+            }
             if let Some((text, module, line, cause)) = raised {
                 self.log_client_error(&text, &module, line);
                 let w = self.error_window(&raised_text(&text, &module, line), cause.as_deref());
@@ -3740,7 +3834,7 @@ impl<'a> Side<'a> {
                     .unwrap_or_default();
                 if !o.shown {
                     let w = self.live_window(o.index);
-                    let destroys_async_dialogs = if interface_85(&self.r.app.model().config) {
+                    let destroys_async_dialogs = if self.is_v85() {
                         w.modal
                     } else {
                         w.lock_owner || w.modal
@@ -3996,7 +4090,7 @@ impl<'a> Side<'a> {
         f.insert("readonly".into(), json!(false));
         f.insert(
             "items".into(),
-            observe::error_window_items_with(&title, can_create_report),
+            observe::error_window_items_with(&title, can_create_report, self.is_v85()),
         );
         Window {
             caption: ERROR_CAPTION.into(),
@@ -4015,8 +4109,18 @@ impl<'a> Side<'a> {
             locks_home: false,
         }
     }
+    fn is_v85(&self) -> bool {
+        self.forms
+            .as_ref()
+            .and_then(|f| f.session())
+            .is_some_and(onec_client::Session::is_interface_85)
+            || interface_85(self.r.app.model().config.as_ref())
+    }
 }
 
+fn is_v85_top_level(w: &Window) -> bool {
+    w.error.is_some() || w.modal || w.blocks_all || w.modal_dialog() || choosing_element(Some(w))
+}
 fn compat_num(cfg: &md_model::Configuration) -> u32 {
     let m = cfg
         .props

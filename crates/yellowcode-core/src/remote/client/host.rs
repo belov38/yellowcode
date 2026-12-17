@@ -109,6 +109,13 @@ impl ClientHost {
         &self.names
     }
 
+    pub(crate) fn module_ref_by_code(&self, code: &str) -> Option<u32> {
+        self.clients
+            .iter()
+            .position(|m| fold_name(&m.code) == fold_name(code))
+            .and_then(|i| u32::try_from(i).ok())
+    }
+
     fn bridge(ex: &mut Execution) -> Option<Shared> {
         host_data(ex).map(|d| d.bridge.clone())
     }
@@ -255,8 +262,22 @@ impl AppHost for ClientHost {
         let Some(module) = self.clients.get(m.0 as usize).cloned() else {
             return Err(ex.error(HostError::text("Модуль не найден", "Module not found")));
         };
-        let compiled = self.compile_client(ex, &module)?;
-        let inst = ex.instantiate(&compiled, ModuleContext::None)?;
+        let persisted = host_data(ex).and_then(|d| {
+            d.common_instances
+                .iter()
+                .find(|(c, _)| fold_name(c) == fold_name(&module.code))
+                .map(|(_, inst)| inst.clone())
+        });
+        let inst = if let Some(inst) = persisted {
+            inst
+        } else {
+            let compiled = self.compile_client(ex, &module)?;
+            let inst = ex.instantiate(&compiled, ModuleContext::None)?;
+            if let Some(d) = host_data(ex) {
+                d.common_instances.push((module.code.clone(), inst.clone()));
+            }
+            inst
+        };
         if let Some(d) = host_data(ex) {
             d.instances.push((m.0, inst.clone()));
         }
@@ -428,6 +449,10 @@ fn reused(
             fold_name(m) == fold_name(module) && fold_name(f) == fold_name(method) && p == params
         })
         .map(|(_, _, _, r)| r.clone())
+}
+
+pub(super) fn is_server_module(obj: &dyn HostObject) -> bool {
+    obj.as_any().is::<ServerModuleValue>()
 }
 
 struct ServerModuleValue {

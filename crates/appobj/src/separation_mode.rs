@@ -96,12 +96,13 @@ pub(crate) fn guard_session_param(
     Ok(())
 }
 
-fn conditionally_off(
+pub(crate) fn conditionally_off(
     app: &Application,
     ex: &mut Execution,
     ca: &md_model::MdObject,
 ) -> CallResult<bool> {
-    let Some(cond) = text(ca, "ConditionalSeparation").and_then(|t| t.strip_prefix("Constant."))
+    let Some(cond) =
+        named_prop(ca, "ConditionalSeparation").and_then(|t| t.strip_prefix("Constant."))
     else {
         return Ok(false);
     };
@@ -185,7 +186,7 @@ pub struct LogSeparator {
     pub value: (crate::model::Uuid16, String),
 }
 
-fn session_param_of(ca: &md_model::MdObject, prop: &str) -> Option<String> {
+pub(crate) fn session_param_of(ca: &md_model::MdObject, prop: &str) -> Option<String> {
     named_prop(ca, prop)?
         .strip_prefix("SessionParameter.")
         .map(str::to_owned)

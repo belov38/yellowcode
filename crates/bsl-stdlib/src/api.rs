@@ -63,6 +63,12 @@ pub fn ui_wire_parts(v: &Value) -> Option<UiWireParts> {
     crate::ui::color::wire_text(v).map(|t| ("Color", Vec::new(), Some(t)))
 }
 
+pub fn validate_time_zone(units: &[u16]) -> Result<(), bsl_vm::HostError> {
+    crate::globals::tz::parse_zone(units)
+        .map(|_| ())
+        .map_err(crate::bind::intl_error)
+}
+
 pub fn new_value_table(ex: &mut Execution) -> Result<Value, Exception> {
     ex.construct(crate::typedesc::idx("ValueTable"), &mut [])
 }

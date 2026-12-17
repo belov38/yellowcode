@@ -2924,6 +2924,7 @@ impl<R: RandomSource> Session<R> {
         roles: &str,
     ) -> Result<Read, SessionError> {
         let sysver = self.version.clone();
+        let iweb = self.iweb();
         let h = self.headers("application/xml", false, false);
         let elements = self
             .step(
@@ -2931,7 +2932,7 @@ impl<R: RandomSource> Session<R> {
                 "GET",
                 &format!(
                     "/e1cib/logForm?sysver={sysver}&cmd=elements&clang=ru&formId={}&confver={conf}&rolesId={roles}\
-&iweb=16",
+&iweb={iweb}",
                     crate::object::form_id_query(&form.form_id)
                 ),
                 &h,

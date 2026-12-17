@@ -1367,7 +1367,12 @@ fn initial(
                         )));
                     }
                     if record_key.is_none() {
-                        return data::to_form(ex, &v);
+                        let fresh = ex.call_method(&m, method, &mut [], true)?;
+                        for field in data::record_manager_names(ex, &v, name)? {
+                            let val = ex.get_member(&v, &field)?;
+                            ex.set_member(&fresh, &field, val)?;
+                        }
+                        return data::to_form(ex, &fresh);
                     }
                     return data::to_form_of_record(ex, &v, k);
                 }
@@ -2385,11 +2390,22 @@ pub(crate) fn write_form(
             return Ok(WriteOutcome::Cancelled);
         }
     }
+    let new_record = data::has_source_key(&data)
+        && matches!(
+            ex.get_member(&data, "ИсходныйКлючЗаписи"),
+            Ok(Value::String(s)) if s.is_empty()
+        );
     match doc_mode {
         Some((m, Some(p))) => {
             ex.call_method(&object, "Записать", &mut [Arg::Val(m), Arg::Val(p)], false)?
         }
         Some((m, _)) => ex.call_method(&object, "Записать", &mut [Arg::Val(m)], false)?,
+        None if new_record => ex.call_method(
+            &object,
+            "Записать",
+            &mut [Arg::Val(Value::Bool(false))],
+            false,
+        )?,
         None => ex.call_method(&object, "Записать", &mut [], false)?,
     };
     if let (Some(inst), Some(h)) = (&inst, ev.handler("OnWriteAtServer")) {

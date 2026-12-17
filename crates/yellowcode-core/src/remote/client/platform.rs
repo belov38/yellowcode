@@ -326,6 +326,7 @@ pub(super) fn register(reg: &mut Registry) {
         );
     }
     super::clipboard::register(reg);
+    register_job_schedule(reg);
     let library = "БиблиотекаКартинок";
     if let Some(p) = platform_catalog::catalog().find_global_property(library) {
         let en = p.name_en.clone();
@@ -614,11 +615,27 @@ impl HostObject for ClientApplication {
                 }
                 Ok(Value::Undefined)
             }
-            _ => Ok(bsl_stdlib::api::system_enum_value(
-                "ВариантИнтерфейсаКлиентскогоПриложения",
-                "Такси",
-            )
-            .unwrap_or(Value::Undefined)),
+            _ => {
+                let variant = match host_data(ex)
+                    .and_then(|d| {
+                        d.bridge
+                            .borrow()
+                            .session
+                            .interface_variant()
+                            .map(str::to_string)
+                    })
+                    .as_deref()
+                {
+                    Some(v) if v.starts_with("Version8_5") => "Версия8_5",
+                    Some(v) if v.starts_with("Version8_2") => "Версия8_2",
+                    _ => "Такси",
+                };
+                Ok(bsl_stdlib::api::system_enum_value(
+                    "ВариантИнтерфейсаКлиентскогоПриложения",
+                    variant,
+                )
+                .unwrap_or(Value::Undefined))
+            }
         }
     }
 }
@@ -735,6 +752,191 @@ impl HostObject for Pictures {
     }
     fn call(&self, _ex: &mut Execution, _m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
         Err(HostError::text("Нет метода", "No method").into())
+    }
+}
+
+fn register_job_schedule(reg: &mut Registry) {
+    let Some(ty) = platform_catalog::catalog().find_type("РасписаниеРегламентногоЗадания")
+    else {
+        return;
+    };
+    reg.type_impl(
+        ty,
+        bsl_vm::TypeImpl {
+            ctor: Some(Arc::new(move |_ex, args| {
+                if !args.is_empty() {
+                    return Err(HostError::text(
+                        "Слишком много фактических параметров",
+                        "Too many actual parameters",
+                    )
+                    .into());
+                }
+                Ok(Value::Object(std::rc::Rc::new(ClientJobSchedule {
+                    ty,
+                    value: std::cell::RefCell::new(ClientSchedule::default()),
+                })))
+            })),
+        },
+    );
+}
+
+#[derive(Clone)]
+struct ClientSchedule {
+    begin_date: bsl_prim::BslDate,
+    end_date: bsl_prim::BslDate,
+    begin_time: bsl_prim::BslDate,
+    end_time: bsl_prim::BslDate,
+    completion_time: bsl_prim::BslDate,
+    completion_interval: bsl_prim::Number,
+    repeat_period_in_day: bsl_prim::Number,
+    repeat_pause: bsl_prim::Number,
+    week_days: Vec<Value>,
+    week_day_in_month: bsl_prim::Number,
+    day_in_month: bsl_prim::Number,
+    months: Vec<Value>,
+    weeks_period: bsl_prim::Number,
+    days_repeat_period: bsl_prim::Number,
+    detailed: Vec<Value>,
+}
+
+impl Default for ClientSchedule {
+    fn default() -> Self {
+        let zero = bsl_prim::Number::from_i64(0);
+        Self {
+            begin_date: bsl_prim::BslDate::EMPTY,
+            end_date: bsl_prim::BslDate::EMPTY,
+            begin_time: bsl_prim::BslDate::EMPTY,
+            end_time: bsl_prim::BslDate::EMPTY,
+            completion_time: bsl_prim::BslDate::EMPTY,
+            completion_interval: zero.clone(),
+            repeat_period_in_day: zero.clone(),
+            repeat_pause: zero.clone(),
+            week_days: Vec::new(),
+            week_day_in_month: zero.clone(),
+            day_in_month: zero.clone(),
+            months: Vec::new(),
+            weeks_period: bsl_prim::Number::from_i64(1),
+            days_repeat_period: zero,
+            detailed: Vec::new(),
+        }
+    }
+}
+
+struct ClientJobSchedule {
+    ty: platform_catalog::TypeIdx,
+    value: std::cell::RefCell<ClientSchedule>,
+}
+
+impl ClientJobSchedule {
+    fn member_name(&self, m: MemberId) -> Option<(bool, &'static str, &'static str)> {
+        let info = platform_catalog::catalog().type_info(self.ty);
+        let i = m.0 as usize;
+        match info.properties.get(i) {
+            Some(p) => Some((false, p.name_ru.as_str(), p.name_en.as_str())),
+            None => info
+                .methods
+                .get(i - info.properties.len())
+                .map(|m| (true, m.name_ru.as_str(), m.name_en.as_str())),
+        }
+    }
+}
+
+impl HostObject for ClientJobSchedule {
+    fn type_id(&self) -> TypeId {
+        TypeId::of_catalog(self.ty)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn get(&self, _ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let s = self.value.borrow();
+        let v = match self.member_name(m) {
+            Some((false, _, "BeginDate")) => Value::Date(s.begin_date),
+            Some((false, _, "EndDate")) => Value::Date(s.end_date),
+            Some((false, _, "BeginTime")) => Value::Date(s.begin_time),
+            Some((false, _, "EndTime")) => Value::Date(s.end_time),
+            Some((false, _, "CompletionTime")) => Value::Date(s.completion_time),
+            Some((false, _, "CompletionInterval")) => Value::Number(s.completion_interval.clone()),
+            Some((false, _, "RepeatPeriodInDay")) => Value::Number(s.repeat_period_in_day.clone()),
+            Some((false, _, "RepeatPause")) => Value::Number(s.repeat_pause.clone()),
+            Some((false, _, "WeekDayInMonth")) => Value::Number(s.week_day_in_month.clone()),
+            Some((false, _, "DayInMonth")) => Value::Number(s.day_in_month.clone()),
+            Some((false, _, "WeeksPeriod")) => Value::Number(s.weeks_period.clone()),
+            Some((false, _, "DaysRepeatPeriod")) => Value::Number(s.days_repeat_period.clone()),
+            Some((false, _, "WeekDays")) => bsl_stdlib::new_array(s.week_days.clone()),
+            Some((false, _, "Months")) => bsl_stdlib::new_array(s.months.clone()),
+            Some((false, _, "DetailedDailySchedules")) => bsl_stdlib::new_array(s.detailed.clone()),
+            Some((_, ru, _)) => {
+                return Err(
+                    HostError::not_implemented("РасписаниеРегламентногоЗадания", ru).into(),
+                );
+            }
+            None => return Err(HostError::text("Нет свойства", "No property").into()),
+        };
+        Ok(v)
+    }
+
+    fn set(&self, _ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        let Some((false, ru, en)) = self.member_name(m) else {
+            return Err(HostError::text("Нет свойства", "No property").into());
+        };
+        let take_date = |v: Value| match v {
+            Value::Date(d) => Ok(d),
+            _ => Err(HostError::not_implemented(
+                "РасписаниеРегламентногоЗадания",
+                &format!("{ru}: значение не Дата"),
+            )),
+        };
+        let take_number = |v: Value| match v {
+            Value::Number(n) => Ok(n),
+            _ => Err(HostError::not_implemented(
+                "РасписаниеРегламентногоЗадания",
+                &format!("{ru}: значение не Число"),
+            )),
+        };
+        let take_array = |v: &Value| {
+            bsl_stdlib::array_items(v).ok_or_else(|| {
+                HostError::not_implemented(
+                    "РасписаниеРегламентногоЗадания",
+                    &format!("{ru}: значение не Массив"),
+                )
+            })
+        };
+        let mut s = self.value.borrow_mut();
+        match en {
+            "BeginDate" => s.begin_date = take_date(v)?,
+            "EndDate" => s.end_date = take_date(v)?,
+            "BeginTime" => s.begin_time = take_date(v)?,
+            "EndTime" => s.end_time = take_date(v)?,
+            "CompletionTime" => s.completion_time = take_date(v)?,
+            "CompletionInterval" => s.completion_interval = take_number(v)?,
+            "RepeatPeriodInDay" => s.repeat_period_in_day = take_number(v)?,
+            "RepeatPause" => s.repeat_pause = take_number(v)?,
+            "WeekDayInMonth" => s.week_day_in_month = take_number(v)?,
+            "DayInMonth" => s.day_in_month = take_number(v)?,
+            "WeeksPeriod" => s.weeks_period = take_number(v)?,
+            "DaysRepeatPeriod" => s.days_repeat_period = take_number(v)?,
+            "WeekDays" => s.week_days = take_array(&v)?,
+            "Months" => s.months = take_array(&v)?,
+            "DetailedDailySchedules" => s.detailed = take_array(&v)?,
+            _ => {
+                return Err(
+                    HostError::not_implemented("РасписаниеРегламентногоЗадания", ru).into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn call(&self, _ex: &mut Execution, m: MemberId, _args: &mut [Arg]) -> CallResult<Value> {
+        match self.member_name(m) {
+            Some((_, ru, _)) => {
+                Err(HostError::not_implemented("РасписаниеРегламентногоЗадания", ru).into())
+            }
+            None => Err(HostError::text("Метод не найден", "Method not found").into()),
+        }
     }
 }
 

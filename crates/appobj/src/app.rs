@@ -44,6 +44,7 @@ pub struct AppOptions {
     pub connection_string: Option<String>,
     pub event_log_level: Option<u32>,
     pub ibparams: Option<Vec<u8>>,
+    pub params_source: Option<Arc<dyn crate::ParamsSource>>,
     pub password_policies: Option<Vec<Vec<u8>>>,
     pub extension_model: ExtensionModel,
     pub templates: Option<Arc<dyn crate::TemplateSource>>,
@@ -111,6 +112,7 @@ impl Default for AppOptions {
             connection_string: None,
             event_log_level: None,
             ibparams: None,
+            params_source: None,
             password_policies: None,
             extension_model: ExtensionModel::Unknown,
             templates: None,
@@ -327,6 +329,7 @@ pub struct Application {
     exclusive: Arc<crate::exclusive::ExclusiveState>,
     session_lock: Arc<crate::session_lock::SessionLockState>,
     auth_settings: Arc<crate::auth_settings::AuthState>,
+    ib_timezone: Arc<crate::ib_timezone::IbTimeZoneState>,
     password_policies: crate::password_policies::Policies,
     written_users: crate::users::WrittenUsers,
     edit_locks: Arc<crate::object_locks::EditLocks>,
@@ -398,6 +401,10 @@ impl Application {
         let auth_settings = Arc::new(crate::auth_settings::AuthState::of_file(
             o.options.ibparams.as_deref(),
         ));
+        let ib_timezone = Arc::new(crate::ib_timezone::IbTimeZoneState::new(
+            o.options.ibparams.as_deref(),
+            o.options.params_source.clone(),
+        ));
         let password_policies =
             crate::password_policies::Policies::of_rows(o.options.password_policies.as_deref());
         Ok(Arc::new_cyclic(|me| Application {
@@ -421,6 +428,7 @@ impl Application {
             exclusive: Default::default(),
             session_lock: Default::default(),
             auth_settings,
+            ib_timezone,
             password_policies,
             written_users: Default::default(),
             edit_locks: Default::default(),
@@ -641,6 +649,10 @@ impl Application {
         &self.auth_settings
     }
 
+    pub(crate) fn ib_timezone(&self) -> &Arc<crate::ib_timezone::IbTimeZoneState> {
+        &self.ib_timezone
+    }
+
     pub(crate) fn password_policies(&self) -> &crate::password_policies::Policies {
         &self.password_policies
     }
@@ -771,6 +783,7 @@ impl Application {
         crate::exclusive::register(self, reg);
         crate::session_lock::register(self, reg);
         crate::auth_settings::register(self, reg);
+        crate::ib_timezone::register(self, reg);
         crate::password_policies::register(self, reg);
         crate::server_env::register(self, reg);
         crate::misc_globals::register(self, reg);

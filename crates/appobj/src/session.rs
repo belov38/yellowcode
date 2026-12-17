@@ -681,3 +681,18 @@ pub(crate) fn session_params_value(app: &Arc<Application>, ty: TypeId) -> Value 
         ty,
     }))
 }
+
+pub(crate) fn read_session_param(
+    app: &Arc<Application>,
+    ex: &mut Execution,
+    name: &str,
+) -> CallResult<Option<Value>> {
+    let Some((i, _)) = app.model().session_param(name) else {
+        return Ok(None);
+    };
+    let sp = SessionParams {
+        app: app.clone(),
+        ty: TypeId(0),
+    };
+    sp.read(ex, i).map(Some)
+}

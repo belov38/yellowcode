@@ -11,6 +11,20 @@ fn unobserved(what: impl Into<String>) -> QueryError {
     QueryError::Unobserved(what.into())
 }
 
+pub(crate) fn choice_call_err(e: bsl_vm::CallError) -> QueryError {
+    match e {
+        bsl_vm::CallError::Exc(exc) => {
+            let text = super::exc_text(&exc);
+            if text.contains("Не реализовано в реплике") {
+                unobserved(format!("the choice data: {text}"))
+            } else {
+                QueryError::Code(text)
+            }
+        }
+        bsl_vm::CallError::Host(h) => unobserved(format!("the choice data: {h:?}")),
+    }
+}
+
 fn text_of(n: roxmltree::Node) -> String {
     n.text().unwrap_or("").to_string()
 }
@@ -72,20 +86,18 @@ pub(crate) fn search(
             o.name
         )));
     }
-    let (search, pick, mut filter) = match for_field(ex, app, obj, &search, pick)
-        .map_err(|e| unobserved(format!("the choice data: {e:?}")))?
-    {
-        Ok(p) => p,
-        Err(why) => {
-            return Err(unobserved(format!(
-                "querySearchResult of {}: {why}",
-                o.name
-            )));
-        }
-    };
+    let (search, pick, mut filter) =
+        match for_field(ex, app, obj, &search, pick).map_err(choice_call_err)? {
+            Ok(p) => p,
+            Err(why) => {
+                return Err(unobserved(format!(
+                    "querySearchResult of {}: {why}",
+                    o.name
+                )));
+            }
+        };
     filter.extend(by_choice);
-    let hits = by_string(ex, app, obj, &search, pick, &filter, count)
-        .map_err(|e| unobserved(format!("the choice data: {e:?}")))?;
+    let hits = by_string(ex, app, obj, &search, pick, &filter, count).map_err(choice_call_err)?;
     let mut out = String::from(super::xml::PROLOG);
     out.push_str(
         "<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" \

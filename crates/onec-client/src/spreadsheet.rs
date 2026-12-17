@@ -200,8 +200,25 @@ pub fn read_document(
         .children()
         .filter(|n| is_sheet(*n, "rowsItem"))
         .collect();
+    let has_cells = |item: &Node| {
+        child(*item, "row").is_some_and(|row| {
+            row.children()
+                .any(|n| n.is_element() && n.tag_name().name() == "c")
+        })
+    };
+    let is_empty_row = |item: &Node| {
+        !has_cells(item)
+            && child(*item, "row")
+                .and_then(|row| child(row, "empty"))
+                .and_then(text)
+                .as_deref()
+                == Some("true")
+    };
     let mut last = 0u32;
     for item in &items {
+        if is_empty_row(item) {
+            continue;
+        }
         let (_, to) = rows_of(*item)?;
         last = last.max(to.saturating_add(1));
     }
@@ -225,12 +242,6 @@ pub fn read_document(
             rows: child(m, "h").map_or(Ok(0), |n| number(n, "merge h"))?,
         });
     }
-    let has_cells = |item: &Node| {
-        child(*item, "row").is_some_and(|row| {
-            row.children()
-                .any(|n| n.is_element() && n.tag_name().name() == "c")
-        })
-    };
     let mut inline = std::collections::BTreeSet::new();
     for item in items.iter().filter(|i| has_cells(i)) {
         let (from, to) = rows_of(*item)?;

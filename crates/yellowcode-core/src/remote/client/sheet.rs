@@ -26,6 +26,12 @@ pub(super) fn area_type() -> TypeId {
         .map_or(TypeId::UNDEFINED, TypeId::of_catalog)
 }
 
+fn selected_areas_type() -> TypeId {
+    platform_catalog::catalog()
+        .find_type("ВыделенныеОбластиТабличногоДокумента")
+        .map_or(TypeId::UNDEFINED, TypeId::of_catalog)
+}
+
 pub(super) fn area_value(form: usize, attr: usize, name: String, rect: [u32; 4]) -> VmValue {
     VmValue::Object(Rc::new(AreaObject {
         form,
@@ -86,6 +92,7 @@ const WIDTH: MemberId = MemberId(2);
 const LEVELS: MemberId = MemberId(3);
 const SHOW_LEVEL: MemberId = MemberId(4);
 const CURRENT_AREA: MemberId = MemberId(5);
+const SELECTED_AREAS: MemberId = MemberId(6);
 
 struct SheetObject {
     bridge: WeakShared,
@@ -117,6 +124,7 @@ impl HostObject for SheetObject {
                 Ok(Some(SHOW_LEVEL))
             }
             "текущаяобласть" | "currentarea" => Ok(Some(CURRENT_AREA)),
+            "выделенныеобласти" | "selectedareas" => Ok(Some(SELECTED_AREAS)),
             _ => Err(stop(
                 ex,
                 &format!(
@@ -133,7 +141,7 @@ impl HostObject for SheetObject {
                 min_args: 0,
                 max_args: Some(4),
             }),
-            HEIGHT | WIDTH | CURRENT_AREA => Some(MemberKind::Property {
+            HEIGHT | WIDTH | CURRENT_AREA | SELECTED_AREAS => Some(MemberKind::Property {
                 readable: true,
                 writable: false,
             }),
@@ -151,6 +159,13 @@ impl HostObject for SheetObject {
         }
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        if m == SELECTED_AREAS {
+            return Ok(VmValue::Object(Rc::new(SelectedAreasObject {
+                bridge: self.bridge.clone(),
+                form: self.form,
+                attr: self.attr,
+            })));
+        }
         if m == CURRENT_AREA {
             let b = self.bridge.upgrade().ok_or_else(|| {
                 HostError::text("Сеанс клиента закрыт", "The client session is closed")
@@ -332,7 +347,15 @@ impl SheetObject {
     }
 }
 
-const AREA_PROPS: [&str; 6] = ["Имя", "Верх", "Низ", "Лево", "Право", "ТипОбласти"];
+const AREA_PROPS: [&str; 7] = [
+    "Имя",
+    "Верх",
+    "Низ",
+    "Лево",
+    "Право",
+    "ТипОбласти",
+    "Расшифровка",
+];
 const CELL_PROPS: [&str; 3] = ["Видимость", "Текст", "СодержитЗначение"];
 
 fn area_member(name: &str) -> Option<(MemberId, &'static str)> {
@@ -421,6 +444,7 @@ impl HostObject for AreaObject {
             "Видимость" => VmValue::Bool(!self.hidden),
             "СодержитЗначение" => VmValue::Bool(false),
             "Текст" => VmValue::String(Str::from(self.cell.as_deref().unwrap_or_default())),
+            "Расшифровка" => VmValue::Undefined,
             other => return Err(not_here(ex, &format!("{WHAT}.Область.{other}"))),
         })
     }
@@ -436,5 +460,189 @@ impl HostObject for AreaObject {
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         let o = other.as_any().downcast_ref::<AreaObject>()?;
         Some(o.form == self.form && o.attr == self.attr && o.rect == self.rect)
+    }
+}
+
+fn selected_areas_member(name: &str) -> Option<(MemberId, &'static str)> {
+    let c = platform_catalog::catalog();
+    let n = fold_name(name);
+    let info = c.type_info(c.find_type("ВыделенныеОбластиТабличногоДокумента")?);
+    let base = info.properties.len();
+    info.methods
+        .iter()
+        .enumerate()
+        .find(|(_, m)| fold_name(&m.name_ru) == n || fold_name(&m.name_en) == n)
+        .and_then(|(i, m)| Some((MemberId(u32::try_from(base + i).ok()?), m.name_ru.as_str())))
+}
+
+fn selected_areas_member_name(m: MemberId) -> Option<&'static str> {
+    let c = platform_catalog::catalog();
+    let info = c.type_info(c.find_type("ВыделенныеОбластиТабличногоДокумента")?);
+    let idx = (m.0 as usize).checked_sub(info.properties.len())?;
+    info.methods.get(idx).map(|m| m.name_ru.as_str())
+}
+
+const SELECTED_AREAS_METHODS: [&str; 3] = ["Количество", "Получить", "Индекс"];
+
+struct SelectedAreasObject {
+    bridge: WeakShared,
+    form: usize,
+    attr: usize,
+}
+
+impl SelectedAreasObject {
+    fn rects(&self) -> CallResult<Vec<[u32; 4]>> {
+        let b = self.bridge.upgrade().ok_or_else(|| {
+            HostError::text("Сеанс клиента закрыт", "The client session is closed")
+        })?;
+        let bb = b.borrow();
+        let run = bb.frm(self.form);
+        let rect = run
+            .items()
+            .iter()
+            .filter(|i| {
+                i.data_path.as_deref().and_then(|p| run.sheet_attribute(p)) == Some(self.attr)
+            })
+            .find_map(|i| run.current_area(i.id));
+        if let Some(r) = rect {
+            return Ok(vec![r]);
+        }
+        if bb.session.is_interface_85() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![[0, 0, 0, 0]])
+    }
+
+    fn item_at(&self, index: usize) -> CallResult<VmValue> {
+        let rects = self.rects()?;
+        let Some(&r) = rects.get(index) else {
+            return Err(HostError::text(
+                "Значение индекса выходит за пределы диапазона",
+                "Index value is out of range",
+            )
+            .into());
+        };
+        Ok(selected_area(self.form, self.attr, r))
+    }
+}
+
+impl HostObject for SelectedAreasObject {
+    fn type_id(&self) -> TypeId {
+        selected_areas_type()
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        let found = selected_areas_member(name)
+            .filter(|(_, ru)| SELECTED_AREAS_METHODS.contains(ru))
+            .map(|(m, _)| m);
+        match found {
+            Some(m) => Ok(Some(m)),
+            None => Err(stop(
+                ex,
+                &format!(
+                    "ВыделенныеОбластиТабличногоДокумента.{name}: a value of the server is not looked into on this client (not implemented)"
+                ),
+                false,
+            )),
+        }
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        match selected_areas_member_name(m)? {
+            "Количество" => Some(MemberKind::Method {
+                is_function: true,
+                min_args: 0,
+                max_args: Some(0),
+            }),
+            "Получить" | "Индекс" => Some(MemberKind::Method {
+                is_function: true,
+                min_args: 1,
+                max_args: Some(1),
+            }),
+            _ => None,
+        }
+    }
+    fn get(&self, _ex: &mut Execution, _m: MemberId) -> CallResult<VmValue> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn set(&self, _ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
+        Err(HostError::text("Нет свойства", "No property").into())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
+        match selected_areas_member_name(m) {
+            Some("Количество") => {
+                let len = u32::try_from(self.rects()?.len()).unwrap_or(u32::MAX);
+                Ok(num(len))
+            }
+            Some("Получить") => {
+                let [a] = args else {
+                    return Err(HostError::text("Неверные параметры", "Invalid arguments").into());
+                };
+                let idx = match super::values::arg_value(ex, a)? {
+                    VmValue::Number(x) => usize::try_from(x.trunc().to_i64().unwrap_or(-1)).ok(),
+                    _ => None,
+                };
+                let Some(idx) = idx else {
+                    return Err(HostError::text(
+                        "Значение индекса выходит за пределы диапазона",
+                        "Index value is out of range",
+                    )
+                    .into());
+                };
+                self.item_at(idx)
+            }
+            Some("Индекс") => {
+                let [a] = args else {
+                    return Err(HostError::text("Неверные параметры", "Invalid arguments").into());
+                };
+                let target = super::values::arg_value(ex, a)?;
+                let rects = self.rects()?;
+                let pos = area_of(&target)
+                    .filter(|(f, at, _)| *f == self.form && *at == self.attr)
+                    .and_then(|(_, _, r)| rects.iter().position(|x| *x == r));
+                Ok(VmValue::Number(bsl_prim::Number::from_i64(
+                    pos.map_or(-1, |i| i as i64),
+                )))
+            }
+            other => Err(not_here(
+                ex,
+                &format!(
+                    "ВыделенныеОбластиТабличногоДокумента.{}",
+                    other.unwrap_or("?")
+                ),
+            )),
+        }
+    }
+    fn index_get(&self, _ex: &mut Execution, key: &VmValue) -> CallResult<VmValue> {
+        let idx = match key {
+            VmValue::Number(x) => usize::try_from(x.trunc().to_i64().unwrap_or(-1)).ok(),
+            _ => None,
+        };
+        let Some(idx) = idx else {
+            return Err(HostError::text(
+                "Значение индекса выходит за пределы диапазона",
+                "Index value is out of range",
+            )
+            .into());
+        };
+        self.item_at(idx)
+    }
+    fn iter_len(&self, _ex: &mut Execution) -> Option<usize> {
+        self.rects().ok().map(|v| v.len())
+    }
+    fn iter_get(&self, _ex: &mut Execution, i: usize) -> CallResult<VmValue> {
+        self.item_at(i)
+    }
+    fn presentation(&self, _ex: &mut Execution) -> CallResult<Option<Str>> {
+        Ok(Some(Str::from("Выделенные области табличного документа")))
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        let o = other.as_any().downcast_ref::<SelectedAreasObject>()?;
+        Some(o.form == self.form && o.attr == self.attr)
     }
 }

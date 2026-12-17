@@ -3,7 +3,7 @@ use crate::errors::{self, keys};
 use crate::session::{AppKind, SessionState, SessionUser, call_ctx};
 use crate::session_info::outside_call;
 use bsl_vm::{Arg, CallResult, Execution, HostError, Lang, MsgRef, Registry, Value};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const GLOBAL: &str = "Глобальный контекст";
@@ -21,60 +21,71 @@ pub(crate) struct LiveSessionRecord {
 }
 
 #[derive(Default)]
+struct ExclusiveInner {
+    holder: Option<u64>,
+    sessions: Vec<(u64, LiveSessionRecord)>,
+}
+
+#[derive(Default)]
 pub(crate) struct ExclusiveState {
-    live: AtomicUsize,
     next_id: AtomicU64,
-    holder: Mutex<Option<u64>>,
-    sessions: Mutex<Vec<(u64, LiveSessionRecord)>>,
+    inner: Mutex<ExclusiveInner>,
 }
 
 impl ExclusiveState {
     #[allow(dead_code)]
     pub(crate) fn live(&self) -> usize {
-        self.live.load(Ordering::SeqCst)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .len()
     }
 
     pub(crate) fn live_records(&self) -> Vec<LiveSessionRecord> {
-        self.sessions
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .sessions
             .iter()
             .map(|(_, r)| r.clone())
             .collect()
     }
 
     fn set_job(&self, id: u64, job: Arc<crate::bgjobs::record::JobRecord>) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, record)) = sessions.iter_mut().find(|(k, _)| *k == id) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, record)) = inner.sessions.iter_mut().find(|(k, _)| *k == id) {
             record.job = Some(job);
         }
     }
 
     fn holder(&self) -> Option<u64> {
-        *self.holder.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).holder
     }
 
-    fn set_holder(&self, h: Option<u64>) {
-        *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = h;
-    }
-
-    fn try_acquire(&self, id: u64) -> bool {
-        let mut holder = self.holder.lock().unwrap_or_else(|e| e.into_inner());
-        if holder.is_some() || self.live.load(Ordering::SeqCst) > 1 {
-            return false;
+    fn release_holder(&self, id: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.holder == Some(id) {
+            inner.holder = None;
         }
-        *holder = Some(id);
-        true
     }
 
-    fn others(&self, id: u64) -> Vec<LiveSessionRecord> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    fn try_acquire(&self, id: u64) -> Result<(), Vec<LiveSessionRecord>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.holder == Some(id) {
+            return Ok(());
+        }
+        let others: Vec<LiveSessionRecord> = inner
+            .sessions
             .iter()
             .filter(|(k, _)| *k != id)
             .map(|(_, r)| r.clone())
-            .collect()
+            .collect();
+        if inner.holder.is_some() || !others.is_empty() {
+            return Err(others);
+        }
+        inner.holder = Some(id);
+        Ok(())
     }
 }
 
@@ -85,12 +96,12 @@ pub struct SessionPresence {
 
 impl SessionPresence {
     pub(crate) fn new(state: &Arc<ExclusiveState>, record: LiveSessionRecord) -> SessionPresence {
-        state.live.fetch_add(1, Ordering::SeqCst);
         let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         state
-            .sessions
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .sessions
             .push((id, record));
         SessionPresence {
             state: state.clone(),
@@ -113,15 +124,11 @@ impl SessionPresence {
 
 impl Drop for SessionPresence {
     fn drop(&mut self) {
-        if self.holds() {
-            self.state.set_holder(None);
+        let mut inner = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.holder == Some(self.id) {
+            inner.holder = None;
         }
-        self.state
-            .sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(k, _)| *k != self.id);
-        self.state.live.fetch_sub(1, Ordering::SeqCst);
+        inner.sessions.retain(|(k, _)| *k != self.id);
     }
 }
 
@@ -177,16 +184,10 @@ fn set(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
     let c = call_ctx(ex).ok_or_else(outside_call)?;
     let p = presence(&c.sess)?;
     if !on {
-        if p.holds() {
-            p.state.set_holder(None);
-        }
+        p.state.release_holder(p.id);
         return Ok(Value::Undefined);
     }
-    if p.holds() {
-        return Ok(Value::Undefined);
-    }
-    if !p.state.try_acquire(p.id) {
-        let others = p.state.others(p.id);
+    if let Err(others) = p.state.try_acquire(p.id) {
         return Err(shared_access(&others, crate::session_info::local_offset(ex)?)?.into());
     }
     Ok(Value::Undefined)

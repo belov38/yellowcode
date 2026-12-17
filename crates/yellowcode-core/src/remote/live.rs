@@ -4,11 +4,11 @@ use super::client::{
     ClientOptions, ClientState, Coverage, IdleOwner, Live, StartMode, change_live, close_live,
     command_link_live, command_live, compose_report_live, document_complete_live, drop_live,
     global_search_live, html_click_live, idle_form_live, idle_global_live, list_choose_live,
-    mark_list_now_live, mark_now_live, notify_live, object_command_live, open_live, page_live,
-    planner_live, post_list_live, reread_live, row_live, set_list_mark_live, set_mark_live,
-    start_choice_live, start_live, write_live,
+    mark_list_now_live, mark_now_live, notify_live, notify_module_live, object_command_live,
+    open_live, page_live, planner_live, post_list_live, reread_live, row_live, set_list_mark_live,
+    set_mark_live, start_choice_live, start_live, write_live,
 };
-use super::client::{CloseNotify, CloseResult, NotifyCall, NotifyExtra};
+use super::client::{CloseNotify, CloseNotifyTarget, CloseResult, NotifyCall, NotifyExtra};
 pub use super::client::{CodeWindowMode, FieldChange, FormOwner, ListChosen, RowAction};
 use super::client::{
     after_write_live, before_write_live, create_value_live, list_settings_live, open_help_live,
@@ -90,6 +90,13 @@ pub struct Opened {
 
 pub type InputFilter = std::sync::Arc<dyn Fn(&onec_client::FormView) -> Vec<i64> + Send + Sync>;
 
+#[derive(Debug, Clone)]
+enum CloseTarget {
+    Form(usize),
+    FormFid(String),
+    Module,
+}
+
 pub struct LiveForms {
     session: Option<Session>,
     forms: Vec<Option<Live>>,
@@ -102,8 +109,8 @@ pub struct LiveForms {
     closed: Vec<usize>,
     for_choice: Vec<usize>,
     deferred: Vec<onec_client::FormRun>,
-    close_notify: Vec<(usize, usize, CloseNotify)>,
-    start_unrun: Vec<usize>,
+    close_notify: Vec<(usize, CloseTarget, CloseNotify)>,
+    closed_owners: std::collections::HashMap<usize, Live>,
     code_mode: Vec<(usize, CodeWindowMode)>,
     opened_by: Vec<(usize, usize)>,
     created: Vec<usize>,
@@ -147,7 +154,7 @@ impl LiveForms {
             for_choice: Vec::new(),
             deferred: Vec::new(),
             close_notify: Vec::new(),
-            start_unrun: Vec::new(),
+            closed_owners: std::collections::HashMap::new(),
             code_mode: Vec::new(),
             opened_by: Vec::new(),
             created: Vec::new(),
@@ -408,12 +415,10 @@ impl LiveForms {
             self.state.set_input_filter(f);
         }
         self.state.keep_opened = true;
-        self.state.keep_start = true;
         let session = self.take().map_err(|e| e.to_string())?;
         let (session, events, r) = start_live(session, &self.opts, &mut self.state);
         self.session = Some(session);
         self.state.keep_opened = false;
-        self.state.keep_start = false;
         let opts = self.opts.clone();
         let mut state = std::mem::take(&mut self.state);
         self.adopt(&mut state, &opts, None);
@@ -442,6 +447,10 @@ impl LiveForms {
             super::client::error_display_live(session, &self.opts, &mut self.state, &shown);
         self.session = Some(session);
         r
+    }
+
+    pub fn session(&self) -> Option<&Session> {
+        self.session.as_ref()
     }
 
     pub fn session_mut(&mut self) -> Option<&mut Session> {
@@ -685,6 +694,17 @@ impl LiveForms {
         r
     }
 
+    fn has_close_notify_for(&self, k: usize, fid: &str) -> bool {
+        self.close_notify.iter().any(|(f, target, _)| {
+            *f != k
+                && match target {
+                    CloseTarget::Form(owner) => *owner == k,
+                    CloseTarget::FormFid(target_fid) => !fid.is_empty() && target_fid == fid,
+                    CloseTarget::Module => false,
+                }
+        })
+    }
+
     fn notify_closed(
         &mut self,
         k: usize,
@@ -694,15 +714,16 @@ impl LiveForms {
         let Some(at) = self.close_notify.iter().position(|(f, _, _)| *f == k) else {
             return Ok(());
         };
-        let (_, owner, notify) = self.close_notify.remove(at);
-        if self.forms.get(owner).and_then(Option::as_ref).is_none() {
-            return Ok(());
-        }
-        let mut held = None;
+        let (_, target, notify) = self.close_notify.remove(at);
+        let mut held_live = if deferred {
+            None
+        } else {
+            self.forms.get_mut(k).and_then(Option::take)
+        };
+        let mut held_parts = None;
         let context = match notify.extra {
-            NotifyExtra::Value(_) => None,
             NotifyExtra::Form if deferred => self.deferred.pop(),
-            NotifyExtra::Form => self.forms.get_mut(k).and_then(Option::take).map(|l| {
+            NotifyExtra::Form => held_live.take().map(|l| {
                 let Live {
                     run,
                     pending,
@@ -710,9 +731,10 @@ impl LiveForms {
                     failed,
                     modified,
                 } = l;
-                held = Some((pending, shown, failed, modified));
+                held_parts = Some((pending, shown, failed, modified));
                 run
             }),
+            NotifyExtra::Vm(_) => None,
         };
         let opts = ClientOptions {
             answers: self.opts.answers.clone(),
@@ -725,22 +747,159 @@ impl LiveForms {
             connection: self.opts.connection.clone(),
             documents: false,
         };
-        let call = NotifyCall {
-            notify,
-            result,
-            args: None,
+        let (r, back) = match target {
+            CloseTarget::Module => {
+                self.note_windows(None);
+                let call = NotifyCall {
+                    notify,
+                    result,
+                    args: None,
+                    owner_closed: false,
+                };
+                let mut state = std::mem::take(&mut self.state);
+                state.keep_opened = true;
+                state.notify_context = context;
+                let res = match self.take() {
+                    Ok(session) => {
+                        let (session, events, outcome) =
+                            notify_module_live(session, &call, &opts, &mut state);
+                        self.session = Some(session);
+                        self.command_events.extend(events);
+                        match outcome {
+                            onec_client::ClientOutcome::Done
+                            | onec_client::ClientOutcome::NeedsAnswer { .. } => Ok(()),
+                            onec_client::ClientOutcome::Failed {
+                                text, module, line, ..
+                            } => {
+                                if module.is_empty() {
+                                    Err(text)
+                                } else {
+                                    Err(format!("{{{module}({line})}}: {text}"))
+                                }
+                            }
+                            onec_client::ClientOutcome::Refused { text, .. }
+                            | onec_client::ClientOutcome::Unsupported { text, .. }
+                            | onec_client::ClientOutcome::Unknown(text) => Err(text),
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+                state.keep_opened = false;
+                let back = state.notify_context.take();
+                self.adopt(&mut state, &opts, None);
+                self.state = state;
+                (res, back)
+            }
+            CloseTarget::Form(_) | CloseTarget::FormFid(_) => {
+                let resolved = match &target {
+                    CloseTarget::Form(owner) => Some(*owner),
+                    CloseTarget::FormFid(fid) => self
+                        .forms
+                        .iter()
+                        .position(|f| f.as_ref().is_some_and(|l| l.run.instance_id() == fid))
+                        .or_else(|| {
+                            self.closed_owners
+                                .iter()
+                                .find(|(_, l)| l.run.instance_id() == fid)
+                                .map(|(idx, _)| *idx)
+                        }),
+                    CloseTarget::Module => None,
+                };
+                if let Some(owner) = resolved {
+                    if self.forms.get(owner).and_then(Option::as_ref).is_some() {
+                        let call = NotifyCall {
+                            notify,
+                            result,
+                            args: None,
+                            owner_closed: false,
+                        };
+                        let mut state = std::mem::take(&mut self.state);
+                        state.keep_opened = true;
+                        state.notify_context = context;
+                        let r = self
+                            .with_live(owner, |s, l| notify_live(s, l, &call, &opts, &mut state));
+                        state.keep_opened = false;
+                        let back = state.notify_context.take();
+                        self.adopt(&mut state, &opts, Some(owner));
+                        self.state = state;
+                        (r, back)
+                    } else if let Some(closed_live) = self.closed_owners.remove(&owner) {
+                        self.note_windows(None);
+                        let call = NotifyCall {
+                            notify,
+                            result,
+                            args: None,
+                            owner_closed: true,
+                        };
+                        let mut state = std::mem::take(&mut self.state);
+                        state.keep_opened = true;
+                        state.notify_context = context;
+                        let (res, returned_live) = match self.take() {
+                            Ok(session) => {
+                                let (session, live, r) =
+                                    notify_live(session, closed_live, &call, &opts, &mut state);
+                                self.session = Some(session);
+                                (r, live)
+                            }
+                            Err(e) => (Err(e.to_string()), closed_live),
+                        };
+                        state.keep_opened = false;
+                        let back = state.notify_context.take();
+                        self.adopt(&mut state, &opts, None);
+                        self.state = state;
+                        let owner_fid = returned_live.run.instance_id().to_string();
+                        if self.has_close_notify_for(owner, &owner_fid) {
+                            self.closed_owners.insert(owner, returned_live);
+                        } else {
+                            self.deferred.push(returned_live.run);
+                        }
+                        (res, back)
+                    } else {
+                        (Ok(()), context)
+                    }
+                } else if let CloseTarget::FormFid(fid) = &target
+                    && let Some(self_live) = held_live.take_if(|l| l.run.instance_id() == fid)
+                {
+                    self.note_windows(None);
+                    let call = NotifyCall {
+                        notify,
+                        result,
+                        args: None,
+                        owner_closed: true,
+                    };
+                    let mut state = std::mem::take(&mut self.state);
+                    state.keep_opened = true;
+                    state.notify_context = context;
+                    let (res, returned_live) = match self.take() {
+                        Ok(session) => {
+                            let (session, live, r) =
+                                notify_live(session, self_live, &call, &opts, &mut state);
+                            self.session = Some(session);
+                            (r, live)
+                        }
+                        Err(e) => (Err(e.to_string()), self_live),
+                    };
+                    state.keep_opened = false;
+                    let back = state.notify_context.take();
+                    self.adopt(&mut state, &opts, None);
+                    self.state = state;
+                    held_live = Some(returned_live);
+                    (res, back)
+                } else {
+                    (Ok(()), context)
+                }
+            }
         };
-        let mut state = std::mem::take(&mut self.state);
-        state.notify_context = context;
-        let r = self.with_live(owner, |s, l| notify_live(s, l, &call, &opts, &mut state));
-        let back = state.notify_context.take();
-        self.adopt(&mut state, &opts, Some(owner));
-        self.state = state;
+        if let Some(live) = held_live
+            && let Some(slot) = self.forms.get_mut(k)
+        {
+            *slot = Some(live);
+        }
         match (deferred, back) {
             (true, Some(run)) => self.deferred.push(run),
             (false, Some(run)) => {
                 if let (Some((pending, shown, failed, modified)), Some(slot)) =
-                    (held, self.forms.get_mut(k))
+                    (held_parts, self.forms.get_mut(k))
                 {
                     *slot = Some(Live {
                         run,
@@ -766,10 +925,12 @@ impl LiveForms {
             let call = NotifyCall {
                 notify: CloseNotify {
                     procedure,
-                    extra: NotifyExtra::Value(onec_client::Value::Undefined.into()),
+                    target: CloseNotifyTarget::RunForm,
+                    extra: NotifyExtra::Vm(bsl_vm::Value::Undefined),
                 },
                 result: CloseResult::Undefined,
                 args: Some(args),
+                owner_closed: false,
             };
             let mut state = std::mem::take(&mut self.state);
             let r = self.with_live(n, |s, l| notify_live(s, l, &call, opts, &mut state));
@@ -782,12 +943,17 @@ impl LiveForms {
 
     fn closed_by_code(&mut self, k: usize) {
         self.left.retain(|x| *x != k);
-        let Some(live) = self.forms.get_mut(k).and_then(Option::take) else {
+        let Some(mut live) = self.forms.get_mut(k).and_then(Option::take) else {
             return;
         };
         let fid = live.run.instance_id().to_string();
         self.remove_form_idle(&fid);
-        self.deferred.push(live.run);
+        if self.has_close_notify_for(k, &fid) {
+            live.shown = false;
+            self.closed_owners.insert(k, live);
+        } else {
+            self.deferred.push(live.run);
+        }
         self.closed.push(k);
     }
 
@@ -2287,20 +2453,24 @@ impl LiveForms {
         let owners = std::mem::take(&mut state.kept_owners);
         let notifies = std::mem::take(&mut state.kept_notify);
         let modes = std::mem::take(&mut state.kept_mode);
-        let unrun = std::mem::take(&mut state.kept_unrun);
         for (m, live) in std::mem::take(&mut state.kept).into_iter().enumerate() {
             let mode = modes.get(m).copied().unwrap_or_default();
             if mode != CodeWindowMode::Default {
                 self.code_mode.push((self.forms.len(), mode));
             }
-            if unrun.get(m).copied().unwrap_or(false) {
-                self.start_unrun.push(self.forms.len());
-            }
             if let Some(r) = run {
                 self.opened_by.push((self.forms.len(), r));
             }
-            if let (Some(Some(n)), Some(r)) = (notifies.get(m), run) {
-                self.close_notify.push((self.forms.len(), r, n.clone()));
+            if let Some(Some(n)) = notifies.get(m) {
+                let target = match &n.target {
+                    CloseNotifyTarget::RunForm => run.map(CloseTarget::Form),
+                    CloseNotifyTarget::FormFid(fid) => Some(CloseTarget::FormFid(fid.clone())),
+                    CloseNotifyTarget::Module(_) => Some(CloseTarget::Module),
+                };
+                if let Some(target) = target {
+                    self.close_notify
+                        .push((self.forms.len(), target, n.clone()));
+                }
             }
             let owner = match owners.get(m).copied().unwrap_or(FormOwner::Other) {
                 FormOwner::Run => run.map_or(FormOwner::Other, FormOwner::Form),
@@ -2912,7 +3082,6 @@ impl LiveForms {
         all: bool,
         result: CloseResult,
     ) -> Result<bool, String> {
-        self.start_unrun.retain(|x| *x != k);
         let opts = ClientOptions {
             answers: self.opts.answers.clone(),
             in_form: Vec::new(),
@@ -2948,14 +3117,19 @@ impl LiveForms {
     pub fn close(&mut self, k: usize) {
         self.save_view_modes(k);
         self.left.retain(|x| *x != k);
-        let Some(live) = self.forms.get_mut(k).and_then(Option::take) else {
+        let Some(mut live) = self.forms.get_mut(k).and_then(Option::take) else {
             return;
         };
         let fid = live.run.instance_id().to_string();
         self.remove_form_idle(&fid);
         let mut runs = std::mem::take(&mut self.deferred);
-        runs.push(live.run);
-        if let Some(s) = self.session.as_mut() {
+        if self.has_close_notify_for(k, &fid) {
+            live.shown = false;
+            self.closed_owners.insert(k, live);
+        } else {
+            runs.push(live.run);
+        }
+        if let (false, Some(s)) = (runs.is_empty(), self.session.as_mut()) {
             let _ = s.forms_close_at_once(runs);
         }
     }
@@ -2963,7 +3137,8 @@ impl LiveForms {
 
 impl Drop for LiveForms {
     fn drop(&mut self) {
-        let runs = std::mem::take(&mut self.deferred);
+        let mut runs = std::mem::take(&mut self.deferred);
+        runs.extend(self.closed_owners.drain().map(|(_, l)| l.run));
         if let (false, Some(s)) = (runs.is_empty(), self.session.as_mut()) {
             let _ = s.forms_close_at_once(runs);
         }

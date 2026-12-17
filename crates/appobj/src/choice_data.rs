@@ -26,11 +26,8 @@ pub(crate) fn get(
     if bsl_stdlib::structure_fields(&params).is_none() {
         return Err(crate::meta::type_mismatch(1).into());
     }
-    let privileged = ex.effective_flags().privileged;
-    match crate::session::call_ctx(ex) {
-        Some(ctx) if ctx.sess.user().no_users || privileged => {}
-        Some(_) => return Err(refusal(app, obj, "сеанс с пользователями").into()),
-        None => return Err(refusal(app, obj, "вне вызова").into()),
+    if crate::session::call_ctx(ex).is_none() {
+        return Err(refusal(app, obj, "вне вызова").into());
     }
     if let Some(why) = extension(app, obj) {
         return Err(refusal(app, obj, &why).into());
@@ -90,11 +87,8 @@ pub fn for_field(
     search: &str,
     pick: Pick,
 ) -> CallResult<Result<(String, Pick, Vec<(String, Value)>), String>> {
-    let privileged = ex.effective_flags().privileged;
-    match crate::session::call_ctx(ex) {
-        Some(ctx) if ctx.sess.user().no_users || privileged => {}
-        Some(_) => return Ok(Err("сеанс с пользователями".to_string())),
-        None => return Ok(Err("вне вызова".to_string())),
+    if crate::session::call_ctx(ex).is_none() {
+        return Ok(Err("вне вызова".to_string()));
     }
     if let Some(why) = extension(app, obj) {
         return Ok(Err(why));
@@ -166,11 +160,8 @@ pub fn for_quick_list(
     app: &Application,
     obj: ObjId,
 ) -> CallResult<Result<Option<Value>, String>> {
-    let privileged = ex.effective_flags().privileged;
-    match crate::session::call_ctx(ex) {
-        Some(ctx) if ctx.sess.user().no_users || privileged => {}
-        Some(_) => return Ok(Err("сеанс с пользователями".to_string())),
-        None => return Ok(Err("вне вызова".to_string())),
+    if crate::session::call_ctx(ex).is_none() {
+        return Ok(Err("вне вызова".to_string()));
     }
     if let Some(why) = extension(app, obj) {
         return Ok(Err(why));
@@ -571,7 +562,7 @@ pub fn by_string(
             params.push((format!("Отбор{k}"), v.clone()));
         }
         let q = format!(
-            "ВЫБРАТЬ ПЕРВЫЕ {} Т.Ссылка КАК Ссылка, Т.Наименование КАК Наименование, Т.Код КАК Код, \
+            "ВЫБРАТЬ РАЗРЕШЕННЫЕ ПЕРВЫЕ {} Т.Ссылка КАК Ссылка, Т.Наименование КАК Наименование, Т.Код КАК Код, \
              Т.ПометкаУдаления КАК ПометкаУдаления ИЗ Справочник.{} КАК Т ГДЕ Т.{column} ПОДОБНО &Строка СПЕЦСИМВОЛ \"~\"{filter}{cond} \
              УПОРЯДОЧИТЬ ПО Т.{column}",
             limit + hits.len(),

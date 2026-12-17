@@ -107,7 +107,11 @@ fn is_generated_prefix(p: &str) -> bool {
 }
 
 fn attribute_prefix(ns: &str) -> Option<&'static str> {
-    (ns == "http://v8.1c.ru/8.1/data/ui/style").then_some("style")
+    match ns {
+        "http://v8.1c.ru/8.1/data/ui/style" => Some("style"),
+        "http://v8.1c.ru/8.1/data/ui/fonts/system" => Some("sys"),
+        _ => None,
+    }
 }
 
 fn clark_parts(s: &str) -> (&str, &str) {
