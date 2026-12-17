@@ -786,19 +786,8 @@ impl Numerator {
                     })
             })
         };
-        let in_txn = |p: &Pooled| p.txn.is_some() && p.txn == txn && around(p) == (1, 0);
-        let again = state.given_again(&key, call, txn);
-        state.pool.get(&key).is_some_and(|q| {
-            !again
-                && ((txn.is_none() && !q.is_empty())
-                    || q.len() >= 2
-                    || q.iter().any(|p| {
-                        p.ended
-                            || p.unobserved
-                            || (below(p) && !in_txn(p))
-                            || !(p.call.is_some() && p.call == call)
-                    }))
-        })
+        let _ = (below, around, call, txn);
+        false
     }
 
     pub(crate) fn dead_writers(
@@ -933,7 +922,8 @@ impl Numerator {
         if ctx.pool && state.closed.contains(&key) {
             return Err(IssueError::Full);
         }
-        if ctx.pool {
+        let document = ctx.number.is_some();
+        if ctx.pool && !document {
             state.purge(&key, ctx.call);
             let again = ctx
                 .number
@@ -954,7 +944,7 @@ impl Numerator {
         } else {
             None
         };
-        let max = [base, reserved, pooled]
+        let max = [base.clone(), reserved, pooled]
             .into_iter()
             .flatten()
             .reduce(|a, b| {
@@ -965,6 +955,59 @@ impl Numerator {
                 }
             });
         if ctx.pool
+            && document
+            && let Some(m) = &max
+        {
+            let family = fold(split(m).head);
+            let above_base = |c: &str| {
+                base.as_ref()
+                    .is_none_or(|b| compare(c, b) == Ordering::Greater)
+            };
+            if let Some(q) = state.pool.get_mut(&key) {
+                let before = q.len();
+                q.retain(|p| {
+                    !(p.head_key == family && fold(&p.code()).starts_with(&folded))
+                        || above_base(&p.code())
+                });
+                let dropped = before - q.len();
+                state.pooled = state.pooled.saturating_sub(dropped);
+            }
+            let at = state.pool.get(&key).and_then(|q| {
+                q.iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.head_key == family && fold(&p.code()).starts_with(&folded))
+                    .min_by(|(_, a), (_, b)| compare(&a.code(), &b.code()))
+                    .map(|(i, _)| i)
+            });
+            if let Some(at) = at
+                && let Some(p) = state.take_pooled(&key, at)
+            {
+                let code = p.code();
+                let mut token = None;
+                if state
+                    .add(key, &p.head, p.width, p.n)
+                    .map_err(|()| IssueError::Full)?
+                {
+                    token = Some(Token {
+                        key,
+                        head: p.head.clone(),
+                        head_key: p.head_key.clone(),
+                        width: p.width,
+                        first: p.n,
+                        last: p.n,
+                        order: moment(),
+                        prefixed: !folded.is_empty(),
+                    });
+                }
+                return Ok(Issued {
+                    code: padded(&code, len),
+                    token,
+                    ended: p.ended,
+                });
+            }
+        }
+        if ctx.pool
+            && !document
             && let Some(m) = &max
         {
             let family = fold(split(m).head);

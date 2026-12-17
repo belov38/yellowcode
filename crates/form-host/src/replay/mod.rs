@@ -89,6 +89,7 @@ struct Side<'a> {
     home: Window,
     pub(crate) home_errors: Vec<String>,
     pending_error: Option<Window>,
+    pending_open_events: Vec<(Option<usize>, Vec<onec_client::ClientEvent>)>,
     main_messages: Vec<String>,
     focus: Option<(usize, String)>,
     empty_row: Option<(usize, String)>,
@@ -155,7 +156,9 @@ pub fn replay_over_on(
     for e in &side.home_errors {
         eprintln!("{}: the home page: {e}", s.id);
     }
-    out.push(side.line(0, "start", None));
+    let mut start_fail = None;
+    let start_settled = side.settle_step(s.settle, &mut start_fail);
+    out.push(side.line(0, "start", start_fail, start_settled));
     let stand = Stand::write(s);
     for (k, a) in s.actions.iter().enumerate() {
         let started = std::time::Instant::now();
@@ -164,9 +167,11 @@ pub fn replay_over_on(
             let chosen = stand.chosen(a, f.path_separator());
             f.set_files(chosen);
         }
-        let fail = side.act(a).err();
+        let mut fail = side.act(a).err();
+        side.flush_open_events();
         side.drop_closed_windows();
-        let mut line = side.line(k as u32 + 1, &a.kind, fail);
+        let settled = side.settle_step(s.settle, &mut fail);
+        let mut line = side.line(k as u32 + 1, &a.kind, fail, settled);
         if let Some(o) = line.as_object_mut() {
             o.insert("ms".into(), json!(started.elapsed().as_millis() as u64));
         }
@@ -333,10 +338,14 @@ fn question_window(text: &str, title: &str, buttons: &[String]) -> Window {
 }
 
 fn platform_message(text: &str) -> Window {
-    let mut w = question_window(text, ERROR_CAPTION, &["OK".to_string()]);
+    platform_message_titled(text, ERROR_CAPTION)
+}
+
+fn platform_message_titled(text: &str, title: &str) -> Window {
+    let mut w = question_window(text, title, &["OK".to_string()]);
     if let Some(J::Array(items)) = w.forms.first_mut().and_then(|f| f.get_mut("items")) {
         for i in 1..=9 {
-            items.push(json!({"check": false, "d": 3, "enabled": true, "kind": "Обычная кнопка",
+            items.push(json!({"check": false, "d": 3, "enabled": false, "kind": "Обычная кнопка",
                 "name": format!("Button{i}"), "t": "button", "title": format!("Command{}", i.min(8)),
                 "visible": false}));
         }
@@ -421,12 +430,15 @@ fn no_such_button(w: &Window, answer: Option<&String>) -> Result<(), String> {
     if w.name != "MessageBox" {
         return Ok(());
     }
-    let a = a.strip_prefix("close_all:").unwrap_or(a);
+    let (is_close_all, a) = match a.strip_prefix("close_all:") {
+        Some(rest) => (true, rest),
+        None => (false, a.as_str()),
+    };
     let titles: Vec<&str> = w
         .forms
         .iter()
         .flat_map(|f| f["items"].as_array().into_iter().flatten())
-        .filter(|i| i["t"] == "button")
+        .filter(|i| i["t"] == "button" && (is_close_all || i["visible"] == true))
         .filter_map(|i| i["title"].as_str())
         .collect();
     if titles.is_empty() {
@@ -624,6 +636,7 @@ impl<'a> Side<'a> {
             home: Window::plain(HOME_CAPTION, false, true),
             home_errors: Vec::new(),
             pending_error: None,
+            pending_open_events: Vec::new(),
             main_messages: Vec::new(),
             focus: None,
             empty_row: None,
@@ -656,6 +669,7 @@ impl<'a> Side<'a> {
         if logged.is_ok() {
             let mut forms =
                 yellowcode_core::remote::live::LiveForms::new(session, r.client_coverage.clone());
+            forms.set_persist_idle(true);
             forms.set_clock(r.env.clone());
             forms.set_client_machine(machine.clone());
             if let Some(b) = &base {
@@ -669,11 +683,13 @@ impl<'a> Side<'a> {
                 side.home_errors
                     .push(format!("the start of the client: {e}"));
             }
+            let start_events = forms.take_command_events();
             side.forms = Some(forms);
             if let Err(e) = side.adopt_windows() {
                 side.home_errors
                     .push(format!("the start of the client: {e}"));
             }
+            side.show_asked_events(None, &start_events);
         }
         let home = if home_page {
             observe::home_forms(cfg)
@@ -698,6 +714,7 @@ impl<'a> Side<'a> {
                 Err(e) => side.home_errors.push(format!("{name}: {e}")),
             }
         }
+        side.flush_open_events();
         if let Some(f) = side.forms.as_mut() {
             let _ = f.take_interface_refreshed();
             if home_page {
@@ -805,8 +822,7 @@ impl<'a> Side<'a> {
         json!({"caption": caption, "forms": forms, "home": w.home, "main": w.main})
     }
 
-    fn line(&mut self, n: u32, kind: &str, fail: Option<String>) -> J {
-        let fail = fail.or_else(|| self.items_not_read());
+    fn observe_state(&mut self) -> (J, Vec<String>, J, Vec<J>) {
         let error = self
             .opened
             .iter()
@@ -933,10 +949,115 @@ impl<'a> Side<'a> {
             }
             windows.push(home);
         }
+        (error, messages, active, windows)
+    }
+
+    fn snapshot_json(&mut self) -> J {
+        let (error, messages, active, windows) = self.observe_state();
+        json!({"error": error, "messages": messages, "active": active, "windows": windows})
+    }
+
+    fn settle_step(&mut self, settle: crate::scenario::Settle, fail: &mut Option<String>) -> bool {
+        if settle.quiet_s == 0 || settle.max_s == 0 {
+            return true;
+        }
+        let start = std::time::Instant::now();
+        let quiet = std::time::Duration::from_secs(u64::from(settle.quiet_s));
+        let max = std::time::Duration::from_secs(u64::from(settle.max_s));
+        let deadline = start + max;
+        let Some(first_due) = self.forms.as_ref().and_then(|f| f.next_idle_due()) else {
+            return true;
+        };
+        if first_due > (start + quiet).min(deadline) {
+            return true;
+        }
+        let mut prev = self.snapshot_json();
+        let mut last_change = start;
+        loop {
+            let now = std::time::Instant::now();
+            let quiet_end = last_change + quiet;
+            if now >= quiet_end {
+                return true;
+            }
+            if now >= deadline {
+                return false;
+            }
+            let Some(due) = self.forms.as_ref().and_then(|f| f.next_idle_due()) else {
+                return true;
+            };
+            let stop_at = quiet_end.min(deadline);
+            if due > stop_at {
+                return quiet_end <= deadline;
+            }
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+            let tick = {
+                let Some(forms) = self.forms.as_mut() else {
+                    return true;
+                };
+                forms.run_due_idle(std::time::Instant::now())
+            };
+            match tick {
+                Err(e) => {
+                    if fail.is_none() {
+                        *fail = Some(e);
+                    }
+                    return false;
+                }
+                Ok(run) => {
+                    self.drop_closed_windows();
+                    if let Err(e) = self.adopt_windows() {
+                        if fail.is_none() {
+                            *fail = Some(e);
+                        }
+                        return false;
+                    }
+                    for (fk, before) in run.touched_forms {
+                        self.show_asked(fk, before);
+                    }
+                    if !run.events.is_empty() {
+                        self.show_asked_events(None, &run.events);
+                    }
+                    for (text, module, line) in run.errors {
+                        if !module.is_empty() {
+                            self.log_client_error(&text, &module, line);
+                        }
+                        let full = if module.is_empty() {
+                            text.clone()
+                        } else {
+                            format!("{{{module}({line})}}: {text}")
+                        };
+                        let w = self.error_window(&full, None);
+                        match self.error_displayed(w) {
+                            Ok(w) => self.opened.insert(0, w),
+                            Err(e) => {
+                                if fail.is_none() {
+                                    *fail = Some(e);
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    if run.ran {
+                        let cur = self.snapshot_json();
+                        if cur != prev {
+                            prev = cur;
+                            last_change = std::time::Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn line(&mut self, n: u32, kind: &str, fail: Option<String>, settled: bool) -> J {
+        let fail = fail.or_else(|| self.items_not_read());
+        let (error, messages, active, windows) = self.observe_state();
         self.held = None;
         self.held_caption = None;
         json!({
-            "n": n, "do": kind, "fail": fail, "settled": true, "error": error, "messages": messages,
+            "n": n, "do": kind, "fail": fail, "settled": settled, "error": error, "messages": messages,
             "active": active, "windows": windows,
         })
     }
@@ -1126,45 +1247,70 @@ impl<'a> Side<'a> {
         self.show_asked_events(Some(k), &events);
     }
 
+    fn flush_open_events(&mut self) {
+        let pending = std::mem::take(&mut self.pending_open_events);
+        for (k, events) in pending {
+            self.show_asked_events(k, &events);
+        }
+    }
+
     fn show_asked_events(&mut self, form_k: Option<usize>, events: &[onec_client::ClientEvent]) {
-        let dialogs = events.iter().filter_map(|e| match e {
-            onec_client::ClientEvent::Dialog {
-                kind,
-                text,
-                title,
-                buttons,
-                ..
-            } if !buttons.is_empty() => {
-                Some((kind.as_str(), text.as_str(), title.as_str(), buttons))
-            }
-            _ => None,
-        });
-        let mut asked = Vec::new();
-        for (kind, text, title, buttons) in dialogs {
-            if !self.row_ids && is_choice(kind) {
-                if let Some(k) = form_k {
-                    self.blind = Some(k);
+        let mut immediate = Vec::new();
+        let mut later = Vec::new();
+        let mut saw_callback_after_dialog = false;
+        for e in events {
+            match e {
+                onec_client::ClientEvent::Callback { .. } => {
+                    if !immediate.is_empty() {
+                        saw_callback_after_dialog = true;
+                    }
                 }
-                continue;
+                onec_client::ClientEvent::Dialog {
+                    kind,
+                    text,
+                    title,
+                    buttons,
+                    ..
+                } if !buttons.is_empty() => {
+                    if !self.row_ids && is_choice(kind) {
+                        if let Some(k) = form_k {
+                            self.blind = Some(k);
+                        }
+                        continue;
+                    }
+                    if immediate.is_empty() {
+                        self.get_file_shown = kind == "ПолучитьФайл";
+                    }
+                    let win = if matches!(
+                        kind.as_str(),
+                        "НачатьУстановкуРасширенияРаботыСФайлами"
+                            | "НачатьУстановкуРасширенияРаботыСКриптографией"
+                    ) {
+                        platform_message(text)
+                    } else if matches!(kind.as_str(), "ПоказатьПредупреждение" | "Предупреждение")
+                    {
+                        platform_message_titled(text, title)
+                    } else {
+                        asked_window(kind, text, title, buttons)
+                    };
+                    if immediate.is_empty()
+                        || (!saw_callback_after_dialog && kind == "ПоказатьПредупреждение")
+                    {
+                        immediate.push(win);
+                    } else {
+                        later.push(win);
+                    }
+                }
+                _ => {}
             }
-            if asked.is_empty() {
-                self.get_file_shown = kind == "ПолучитьФайл";
-            }
-            let win = if matches!(
-                kind,
-                "НачатьУстановкуРасширенияРаботыСФайлами"
-                    | "НачатьУстановкуРасширенияРаботыСКриптографией"
-            ) {
-                platform_message(text)
-            } else {
-                asked_window(kind, text, title, buttons)
-            };
-            asked.push(win);
         }
-        if !asked.is_empty() {
-            self.opened.insert(0, asked.remove(0));
+        if immediate.is_empty() && later.is_empty() {
+            return;
         }
-        self.later_questions = asked;
+        for win in immediate {
+            self.opened.insert(0, win);
+        }
+        self.later_questions.extend(later);
     }
 
     fn user_close(&mut self, at: usize, answers: Vec<String>, all: bool) -> Result<bool, String> {
@@ -2392,6 +2538,8 @@ impl<'a> Side<'a> {
             let action = match cmd {
                 "MoveUp" => RowAction::MoveUp,
                 "MoveDown" => RowAction::MoveDown,
+                "SortListAsc" => RowAction::Sort { asc: true },
+                "SortListDesc" => RowAction::Sort { asc: false },
                 "Add" => RowAction::Add,
                 "ClearMarks" => return forms.load_table_marks_appearances(),
                 _ => {
@@ -2485,6 +2633,8 @@ impl<'a> Side<'a> {
                 }
                 "MoveUp" => forms.row(k, field, RowAction::MoveUp),
                 "MoveDown" => forms.row(k, field, RowAction::MoveDown),
+                "SortListAsc" => forms.row(k, field, RowAction::Sort { asc: true }),
+                "SortListDesc" => forms.row(k, field, RowAction::Sort { asc: false }),
                 "LevelUp" | "Tree" | "List" | "HierarchicalList" => {
                     forms.list_view_command(k, field, c)
                 }
@@ -2521,7 +2671,17 @@ impl<'a> Side<'a> {
                 let before = forms.view(k).map_or(0, |v| v.clients.len());
                 let r = forms.write(k, document).map(drop);
                 self.show_asked(k, before);
-                r
+                match r {
+                    Err(text) if is_platform_write_error(&text) => {
+                        let w = self.error_window(&text, None);
+                        let mut w = self.error_displayed(w)?;
+                        w.error = Some(J::Null);
+                        w.blocks_all = true;
+                        self.opened.insert(0, w);
+                        Ok(())
+                    }
+                    r => r,
+                }
             }
             Some("WriteAndClose") if forms.is_created(k) => {
                 forms.write_created(k)?;
@@ -3307,7 +3467,9 @@ impl<'a> Side<'a> {
             "table_copy" => RowAction::Copy,
             "table_add" => RowAction::Add,
             "table_delete" => RowAction::Delete,
-            _ => RowAction::EndEdit,
+            _ => RowAction::EndEdit {
+                cancel: a.cancel.unwrap_or(false),
+            },
         };
         if action == RowAction::Add && self.open_new_list_object(at, table, false)? {
             return Ok(());
@@ -3553,15 +3715,61 @@ impl<'a> Side<'a> {
         target: onec_client::FormTarget,
         params: &[(String, onec_client::Value)],
     ) -> Result<Option<Window>, String> {
-        let forms = self
-            .forms
-            .as_mut()
-            .ok_or("the session of the client did not start")?;
-        match forms.open_with(&target, params) {
+        let opened = {
+            let forms = self
+                .forms
+                .as_mut()
+                .ok_or("the session of the client did not start")?;
+            forms.set_answers(std::mem::take(&mut self.answers));
+            let opened = forms.open_with(&target, params);
+            forms.set_answers(Vec::new());
+            opened
+        };
+        match opened {
             Ok(o) => {
+                let events: Vec<onec_client::ClientEvent> = self
+                    .forms
+                    .as_ref()
+                    .and_then(|forms| forms.view(o.index))
+                    .map(|v| {
+                        v.clients
+                            .iter()
+                            .flat_map(|c| c.events.iter().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if !o.shown {
-                    forms.close(o.index);
+                    let w = self.live_window(o.index);
+                    let destroys_async_dialogs = if interface_85(&self.r.app.model().config) {
+                        w.modal
+                    } else {
+                        w.lock_owner || w.modal
+                    };
+                    if let Some(forms) = self.forms.as_mut() {
+                        forms.close(o.index);
+                    }
+                    if destroys_async_dialogs {
+                        let kept: Vec<_> = events
+                            .into_iter()
+                            .filter(|e| {
+                                !matches!(
+                                    e,
+                                    onec_client::ClientEvent::Dialog { kind, .. }
+                                        if matches!(
+                                            kind.as_str(),
+                                            "ПоказатьПредупреждение" | "ПредупреждениеАсинх"
+                                        )
+                                )
+                            })
+                            .collect();
+                        self.show_asked_events(None, &kept);
+                    } else {
+                        self.show_asked_events(None, &events);
+                    }
                     return Ok(None);
+                }
+                if !events.is_empty() {
+                    self.pending_open_events.push((Some(o.index), events));
                 }
                 let error = match o.failed {
                     None => None,
@@ -3577,7 +3785,9 @@ impl<'a> Side<'a> {
                         Some(self.error_displayed(w)?)
                     }
                     Some(other) => {
-                        forms.close(o.index);
+                        if let Some(forms) = self.forms.as_mut() {
+                            forms.close(o.index);
+                        }
                         return Err(format!(
                             "not implemented in the replica (client): {other:?}"
                         ));
@@ -3605,12 +3815,22 @@ impl<'a> Side<'a> {
                 if text.contains("not implemented in the replica") {
                     return Err(text);
                 }
-                let cause = match &e {
-                    onec_client::SessionError::Step { causes, .. } => causes.first().cloned(),
-                    _ => None,
+                let (err_text, cause) = match &e {
+                    onec_client::SessionError::Step {
+                        status: 400,
+                        message,
+                        causes,
+                        ..
+                    } if message.trim() == "-52:" && !causes.is_empty() => {
+                        (String::new(), causes.first().cloned())
+                    }
+                    onec_client::SessionError::Step { causes, .. } => {
+                        (text.clone(), causes.first().cloned())
+                    }
+                    _ => (text.clone(), None),
                 };
                 let info = self.forms.as_ref().and_then(|f| f.last_exception());
-                let w = self.error_window_with(&text, cause.as_deref(), info.as_ref());
+                let w = self.error_window_with(&err_text, cause.as_deref(), info.as_ref());
                 self.error_displayed(w).map(Some)
             }
         }
@@ -3659,6 +3879,7 @@ impl<'a> Side<'a> {
                 }
             }
             self.opened.insert(0, w);
+            self.show_asked(o.index, 0);
         }
         Ok(())
     }
@@ -3864,6 +4085,12 @@ fn is_platform_open_error(message: &str) -> bool {
     message.starts_with("-16:")
         || (place_of(message).is_none()
             && (message.starts_with("-36:") || message.starts_with("-58:")))
+}
+
+fn is_platform_write_error(message: &str) -> bool {
+    message
+        .strip_prefix("-52:")
+        .is_some_and(|rest| place_of(rest.trim_start()).is_none())
 }
 
 fn place_of(text: &str) -> Option<(String, u32)> {

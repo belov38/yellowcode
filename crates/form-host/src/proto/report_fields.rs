@@ -452,19 +452,6 @@ fn document_path<'c>(
     ))
 }
 
-const PERIODS: [(&str, &str); 10] = [
-    ("ПериодСекунда", "Период, секунда"),
-    ("ПериодМинута", "Период, минута"),
-    ("ПериодЧас", "Период, час"),
-    ("ПериодДень", "Период, день"),
-    ("ПериодНеделя", "Период, неделя"),
-    ("ПериодДекада", "Период, декада"),
-    ("ПериодМесяц", "Период, месяц"),
-    ("ПериодКвартал", "Период, квартал"),
-    ("ПериодПолугодие", "Период, полугодие"),
-    ("ПериодГод", "Период, год"),
-];
-
 const BALANCES_AND_TURNOVERS: [(&str, &str); 5] = [
     ("НачальныйОстаток", "Начальный остаток"),
     ("КонечныйОстаток", "Конечный остаток"),
@@ -477,7 +464,10 @@ fn register_title(o: &MdObject, table: &str, name: &str) -> Option<String> {
     if !is(table, "ОстаткиИОбороты") {
         return None;
     }
-    if let Some((_, t)) = PERIODS.iter().find(|(p, _)| is(p, name)) {
+    if let Some((_, t)) = dcs_objects::BALANCE_PERIODS
+        .iter()
+        .find(|(p, _)| is(p, name))
+    {
         return Some((*t).to_string());
     }
     BALANCES_AND_TURNOVERS.iter().find_map(|(suffix, t)| {
@@ -528,7 +518,10 @@ fn register_field<'c>(
         return Err(unobserved(format!("the field {name} of {}", o.name)));
     };
     if o.kind == MdKind::AccumulationRegister && is(table, "ОстаткиИОбороты") {
-        if PERIODS.iter().any(|(p, _)| is(p, name)) {
+        if dcs_objects::BALANCE_PERIODS
+            .iter()
+            .any(|(p, _)| is(p, name))
+        {
             return Ok(Typed::Value(Kind::Date("DateTime"), None, false));
         }
         if is(name, "Регистратор") {

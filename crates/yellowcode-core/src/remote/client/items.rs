@@ -485,6 +485,7 @@ const MEMBERS: &[(&str, &str, Member)] = &[
     ("Формат", "format", Member::Local),
     ("ФорматРедактирования", "editformat", Member::Local),
     ("Редактирование", "edit", Member::Local),
+    ("Защита", "protection", Member::Local),
     (
         "ГиперссылкаПеренесенногоЗаголовкаШкалыВремени",
         "wrappedtimescaleheaderhyperlink",
@@ -580,6 +581,136 @@ impl ItemObject {
     fn refuse(&self, ex: &mut Execution, what: &str) -> CallError {
         let name = self.item().map(|i| i.name).unwrap_or_default();
         refuse(ex, &format!("Элементы.{name}.{what}"))
+    }
+}
+
+fn apply_collection_row_filter(
+    b: &Shared,
+    form: usize,
+    table_id: i64,
+    coll: Coll,
+    filter: Option<&Value>,
+) -> CallResult<()> {
+    let props: &[(String, Value)] = match filter {
+        None => &[],
+        Some(Value::Structure(s)) => s.props(),
+        Some(_) => &[],
+    };
+    if props.is_empty() {
+        b.borrow_mut()
+            .frm_mut(form)
+            .current_mut()
+            .table_mut(table_id)
+            .filtered_rows = None;
+        return Ok(());
+    }
+    let (matched, first_col) = {
+        let guard = b.borrow();
+        let run = guard.frm(form);
+        let cols = run.coll_columns(coll);
+        let mut criteria: Vec<(usize, &Value)> = Vec::with_capacity(props.len());
+        for (key, fval) in props {
+            let folded = fold_name(key);
+            let col_idx = cols
+                .iter()
+                .position(|c| {
+                    c.name.as_deref().is_some_and(|n| fold_name(n) == folded)
+                        || c.name_ru.as_deref().is_some_and(|n| fold_name(n) == folded)
+                })
+                .ok_or_else(|| {
+                    HostError::text(
+                        &format!("Поле объекта не обнаружено ({key})"),
+                        &format!("Column not found ({key})"),
+                    )
+                })?;
+            criteria.push((col_idx, fval));
+        }
+        let Ok(rows) = run.coll_rows(coll, None) else {
+            return Ok(());
+        };
+        let mut matched = Vec::new();
+        for id in rows {
+            let mut ok = true;
+            for &(col_idx, fval) in &criteria {
+                let matches = match run.coll_cell(coll, id, col_idx) {
+                    Ok(onec_client::object::Cell::Value(cv)) => row_filter_matches(&cv, fval),
+                    _ => false,
+                };
+                if !matches {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                matched.push(id);
+            }
+        }
+        (matched, first_column(run, table_id))
+    };
+
+    let mut bb = b.borrow_mut();
+    let t = bb.frm_mut(form).current_mut().table_mut(table_id);
+    t.filtered_rows = Some(matched.clone());
+    if let Some(&first_id) = matched.first() {
+        let keep = t
+            .row
+            .as_ref()
+            .and_then(row_id)
+            .is_some_and(|cur| matched.contains(&cur));
+        if !keep && let Ok(dec) = onec_client::Decimal::parse(&first_id.to_string()) {
+            let first_val = Value::Number(dec);
+            t.row = Some(first_val.clone());
+            t.selected = vec![first_val];
+            if t.column.is_none() {
+                t.column = first_col;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn row_filter_matches(cell: &Value, flt: &Value) -> bool {
+    if let Value::Array(arr) = flt {
+        return arr.items.iter().all(|e| row_filter_matches(cell, e));
+    }
+    match (cell, flt) {
+        (Value::Date(d1), Value::Date(d2)) => {
+            let (y1, m1, day1, ..) = d1.parts();
+            let (y2, m2, day2, ..) = d2.parts();
+            (y1, m1, day1) == (y2, m2, day2)
+        }
+        (Value::String(rs), Value::String(fs)) => row_filter_string_matches(rs, fs),
+        (_, Value::String(fs)) => {
+            let rs = row_filter_value_string(cell);
+            row_filter_string_matches(&rs, fs)
+        }
+        (Value::String(_), _) => false,
+        _ => cell == flt,
+    }
+}
+
+fn row_filter_string_matches(row_str: &str, flt_str: &str) -> bool {
+    if row_str.is_empty() {
+        return false;
+    }
+    if flt_str.is_empty() {
+        return true;
+    }
+    row_str.to_lowercase().contains(&flt_str.to_lowercase())
+}
+
+fn row_filter_value_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(true) => "Да".to_string(),
+        Value::Bool(false) => "Нет".to_string(),
+        Value::Date(d) if !d.is_empty() => {
+            let (y, m, day, h, mi, s) = d.parts();
+            format!("{day:02}.{m:02}.{y:04} {h}:{mi:02}:{s:02}")
+        }
+        Value::Uuid(u) => u.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -1009,13 +1140,22 @@ impl HostObject for ItemObject {
                         .data_path
                         .as_deref()
                         .and_then(|p| run.sheet_attribute(p));
-                    let rect = run.current_area(self.id);
-                    attr.zip(rect)
-                        .and_then(|(a, r)| run.sheet_area_at(a, r).map(|n| (a, n, r)))
+                    attr.map(|a| match run.current_area(self.id) {
+                        Some(r) => (
+                            a,
+                            run.sheet_area_at(a, r)
+                                .unwrap_or_else(|| super::sheet::corners_name(r)),
+                            r,
+                        ),
+                        None => (a, "R1C1".to_string(), [0, 0, 0, 0]),
+                    })
                 };
                 match found {
                     Some((a, n, r)) => Ok(super::sheet::area_value(self.form, a, n, r)),
-                    None => Err(self.refuse(ex, "ТекущаяОбласть not set by the code")),
+                    None => Err(self.refuse(
+                        ex,
+                        "ТекущаяОбласть of an item that is no spreadsheet document field",
+                    )),
                 }
             }
             Member::Document => {
@@ -1133,16 +1273,21 @@ impl HostObject for ItemObject {
                 }))
             }
             Member::CurrentData => {
-                let (row, coll) = {
+                let (row, coll, excluded) = {
                     let guard = b.borrow();
                     let run = guard.frm(self.form);
-                    (
-                        run.current().table(self.id).and_then(|c| c.row.clone()),
-                        self.collection(run, &item),
-                    )
+                    let cur = run.current();
+                    let tc = cur.table(self.id);
+                    let row = tc.and_then(|c| c.row.clone());
+                    let excluded = row.as_ref().and_then(row_id).is_some_and(|id| {
+                        tc.and_then(|c| c.filtered_rows.as_ref())
+                            .is_some_and(|ids| !ids.contains(&id))
+                    });
+                    (row, self.collection(run, &item), excluded)
                 };
                 match (row, coll) {
                     (None, _) => Ok(VmValue::Undefined),
+                    (Some(_), Some(_)) if excluded => Ok(VmValue::Undefined),
                     (Some(r), Some(c)) => {
                         let Some(id) = row_id(&r) else {
                             return Ok(VmValue::Undefined);
@@ -1298,7 +1443,7 @@ impl HostObject for ItemObject {
             Member::Prop(ItemProp::RowFilter) => {
                 let value = match kept(ex, &v, "ОтборСтрок")? {
                     Value::Undefined => None,
-                    Value::Structure(s) => {
+                    Value::Structure(s) if s.is_fixed() => {
                         let mut fixed = onec_client::Structure::new_fixed();
                         for (k, x) in s.props() {
                             fixed
@@ -1315,6 +1460,15 @@ impl HostObject for ItemObject {
                         .into());
                     }
                 };
+                if item.tag == "table" {
+                    let coll = {
+                        let guard = b.borrow();
+                        self.collection(guard.frm(self.form), &item)
+                    };
+                    if let Some(c) = coll {
+                        apply_collection_row_filter(&b, self.form, self.id, c, value.as_ref())?;
+                    }
+                }
                 set(&b, ItemProp::RowFilter, PropValue::Value(value))
             }
             Member::Prop(ItemProp::Period) => {

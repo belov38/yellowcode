@@ -464,6 +464,11 @@ pub(crate) fn read_user_settings_into<S: Src>(
         return Ok(());
     };
     for c in el.kids() {
+        if c.name() == "additionalProperties" {
+            let extra = additional_properties(ex, c)?;
+            node.assign("AdditionalProperties", extra);
+            continue;
+        }
         if c.name() != "item" {
             continue;
         }
@@ -481,6 +486,37 @@ pub(crate) fn read_user_settings_into<S: Src>(
         child.set_user(true);
     }
     Ok(())
+}
+
+fn additional_properties<S: Src>(ex: &mut Execution, el: S) -> CallResult<Value> {
+    if el.raw_is_data() {
+        let v = el.object_value(ex)?;
+        return match bsl_stdlib::structure_fields(&v) {
+            Some(_) => Ok(v),
+            None => Err(fail("ДополнительныеСвойства: не структура")),
+        };
+    }
+    let mut fields: Vec<(String, Value)> = Vec::new();
+    for p in el.kids() {
+        if p.name() != "Property" {
+            return Err(fail("ДополнительныеСвойства: элемент не свойство"));
+        }
+        let name = p
+            .attr("name")
+            .ok_or_else(|| fail("ДополнительныеСвойства: свойство без имени"))?;
+        let v = match p.kids().into_iter().find(|k| k.name() == "Value") {
+            Some(k) if k.nil() => Value::Undefined,
+            Some(k) => value(ex, k)?,
+            None => Value::Undefined,
+        };
+        fields.push((name, v));
+    }
+    Ok(bsl_stdlib::new_structure(
+        fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect(),
+    ))
 }
 
 pub fn user_settings_from_xml(ex: &mut Execution, xml: &[u8]) -> CallResult<Value> {
@@ -688,6 +724,15 @@ pub(crate) trait Src: Copy {
     fn namespace_of(self, _prefix: &str) -> Option<String> {
         None
     }
+    fn type_description(self, _ex: &mut Execution) -> Option<Value> {
+        None
+    }
+    fn attr(self, _name: &str) -> Option<String> {
+        None
+    }
+    fn raw_is_data(self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -726,6 +771,36 @@ impl Src for X<'_> {
     }
     fn namespace_of(self, prefix: &str) -> Option<String> {
         self.0.lookup_namespace_uri(Some(prefix)).map(str::to_owned)
+    }
+    fn attr(self, name: &str) -> Option<String> {
+        self.0.attribute(name).map(str::to_owned)
+    }
+    fn type_description(self, ex: &mut Execution) -> Option<Value> {
+        let text = fragment(self.0).ok()?;
+        let reader_ty = platform_catalog::catalog().find_type("XMLReader")?;
+        let td_ty = platform_catalog::catalog().find_type("TypeDescription")?;
+        let reader = ex.construct(reader_ty, &mut []).ok()?;
+        ex.call_method(
+            &reader,
+            "УстановитьСтроку",
+            &mut [Arg::Val(Value::from(text.as_str()))],
+            false,
+        )
+        .ok()?;
+        ex.call_method(&reader, "Прочитать", &mut [], true).ok()?;
+        let with = ex.global_property("СериализаторXDTO").ok()?;
+        let v = ex
+            .call_method(
+                &with,
+                "ПрочитатьXML",
+                &mut [
+                    Arg::Val(reader),
+                    Arg::Val(Value::Type(TypeId::of_catalog(td_ty))),
+                ],
+                true,
+            )
+            .ok()?;
+        bsl_stdlib::type_description_of(&v).map(|_| v)
     }
 }
 
@@ -949,6 +1024,7 @@ fn fragment(el: roxmltree::Node) -> CallResult<String> {
 }
 
 pub(crate) const TYPES_UNREAD: &str = "#valueType unread";
+pub(crate) const EDIT_READ: &str = "#inputParameters read";
 
 pub(crate) fn prop_name_of(container: &str, element: &str) -> Option<&'static str> {
     if let Some((_, _, p)) = RENAMES
@@ -1107,6 +1183,9 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             }
             continue;
         }
+        if name == "inputParameters" {
+            node.assign(EDIT_READ, Value::Bool(true));
+        }
         if name == "availableValue" && key == "DataCompositionSchemaParameter" {
             let kids = c.kids();
             let known = kids
@@ -1247,7 +1326,10 @@ pub(crate) fn read_into<S: Src>(ex: &mut Execution, el: S, node: &Rc<Node>) -> C
             Init::Bool(_) | Init::Flag(_) => {
                 node.assign(prop.en, Value::Bool(c.text() == "true"));
             }
-            Init::Types => node.assign(TYPES_UNREAD, Value::Bool(true)),
+            Init::Types => match c.type_description(ex) {
+                Some(td) => node.assign(prop.en, td),
+                None => node.assign(TYPES_UNREAD, Value::Bool(true)),
+            },
             Init::Field => node.assign(prop.en, crate::field::new_field(&c.text())),
             Init::Param => node.assign(prop.en, crate::field::new_parameter(&c.text())),
             Init::Enum(t, _) => {

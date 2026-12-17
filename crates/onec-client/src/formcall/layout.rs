@@ -19,15 +19,29 @@ pub struct FormLayout {
     seq: BTreeMap<String, u64>,
     pub sizes: BTreeMap<String, ItemSize>,
     pub column_formats: BTreeMap<String, String>,
+    pub group_back_color: BTreeSet<String>,
+    pub picture_buttons: BTreeSet<String>,
+    pub hyperlink_images: BTreeSet<String>,
+    pub loaded_images: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemSize {
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub max_width: Option<u32>,
+    pub max_height: Option<u32>,
     pub stretch: Option<String>,
     pub hor_stretch: Option<bool>,
     pub ver_stretch: Option<bool>,
+    pub hor_spacing: Option<String>,
+    pub ver_spacing: Option<String>,
+    pub hor_stretch_priority: bool,
+    pub content_stretchable_mode: bool,
+    pub collapsible_group_title: bool,
+    pub show_data: bool,
+    pub title_plcm: Option<String>,
+    pub height_in_table_rows: Option<u32>,
     pub buttons: u32,
     pub sized: bool,
 }
@@ -168,15 +182,51 @@ impl FormLayout {
                 let fe = elem.children().find(|n| {
                     n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "fe"
                 });
+                let fg = elem.children().find(|n| {
+                    n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "fg"
+                });
                 let size = self.sizes.entry(name.to_string()).or_default();
                 if let Some(f) = fe {
                     size.sized = true;
                     size.width = num(f, "width");
                     size.height = num(f, "height");
+                    size.max_width = num(f, "maxWidth").or(size.max_width);
+                    size.max_height = num(f, "maxHeight").or(size.max_height);
                     size.stretch = f.attribute("stretch").map(str::to_string);
+                }
+                if let Some(g) = fg {
+                    size.hor_spacing = g
+                        .attribute("horizontalSpacing")
+                        .map(str::to_string)
+                        .or(size.hor_spacing.take());
+                    size.ver_spacing = g
+                        .attribute("verticalSpacing")
+                        .map(str::to_string)
+                        .or(size.ver_spacing.take());
                 }
                 if let Some(n) = num(elem, "buttonsCount") {
                     size.buttons = n;
+                }
+                if let Some(p) = elem.attribute("titlePlcm") {
+                    size.title_plcm = Some(p.to_string());
+                }
+                if let Some(h) = num(elem, "heightInTableRows") {
+                    size.height_in_table_rows = Some(h);
+                }
+                if let Some(e_node) = elem.children().find(|n| {
+                    n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "e"
+                }) && let Some(cats) = e_node.children().find(|n| {
+                    n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "cats"
+                }) {
+                    for cat in cats.children().filter(|c| c.tag_name().name() == "item") {
+                        match cat.text().unwrap_or("") {
+                            "HorStretchPriority" => size.hor_stretch_priority = true,
+                            "ContentStretchableMode" => size.content_stretchable_mode = true,
+                            "CollapsibleGroupTitle" => size.collapsible_group_title = true,
+                            "ShowData" => size.show_data = true,
+                            _ => {}
+                        }
+                    }
                 }
                 size.hor_stretch = flag("horStretch").or(size.hor_stretch);
                 size.ver_stretch = flag("verStretch").or(size.ver_stretch);
@@ -190,6 +240,98 @@ impl FormLayout {
                 {
                     self.column_formats
                         .insert(form_item(name).to_string(), f.to_string());
+                }
+                if elem
+                    .attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with("LogGroup"))
+                    && let Some(bk) = elem.children().find(|n| {
+                        n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "bkClr"
+                    })
+                {
+                    let nil = bk
+                        .attributes()
+                        .any(|a| a.name() == "nil" && a.value() == "true");
+                    let non_auto = !nil
+                        && bk.text().is_some_and(|t| {
+                            let t = t.trim();
+                            !t.is_empty() && !t.eq_ignore_ascii_case("auto")
+                        });
+                    if non_auto {
+                        self.group_back_color.insert(form_item(name).to_string());
+                    } else {
+                        self.group_back_color.remove(form_item(name));
+                    }
+                }
+                if elem
+                    .attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with("Button"))
+                {
+                    match elem.attribute("representation") {
+                        Some("Picture" | "Auto") => {
+                            self.picture_buttons.insert(form_item(name).to_string());
+                        }
+                        Some("Text" | "PictureAndText") => {
+                            self.picture_buttons.remove(form_item(name));
+                        }
+                        _ => {}
+                    }
+                }
+                if elem
+                    .attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with("Image"))
+                {
+                    let fi = form_item(name).to_string();
+                    if elem.attribute("hyper") == Some("true") {
+                        self.hyperlink_images.insert(fi.clone());
+                    } else {
+                        self.hyperlink_images.remove(&fi);
+                    }
+                    let has_pic = elem.children().any(|n| {
+                        n.tag_name().namespace() == Some(NS_HIPPO)
+                            && n.tag_name().name() == "pic"
+                            && !n
+                                .attributes()
+                                .any(|a| a.name() == "nil" && a.value() == "true")
+                            && (n.attribute("ref").is_some_and(|v| !v.is_empty())
+                                || n.attribute("id").is_some_and(|v| !v.is_empty())
+                                || n.attribute("url").is_some_and(|v| !v.is_empty())
+                                || n.text().is_some_and(|t| !t.trim().is_empty()))
+                    });
+                    let auto_size = matches!(
+                        elem.attribute("sizeMode")
+                            .or_else(|| elem.attribute("picSize")),
+                        Some("AutoSize")
+                    );
+                    if has_pic && !auto_size {
+                        self.loaded_images.insert(fi);
+                    } else {
+                        self.loaded_images.remove(&fi);
+                    }
+                }
+                if elem
+                    .attributes()
+                    .any(|a| a.name() == "type" && a.value().ends_with("Picture"))
+                    && let Some(e) = elem.children().find(|n| {
+                        n.tag_name().namespace() == Some(NS_HIPPO) && n.tag_name().name() == "e"
+                    })
+                {
+                    let primary = e
+                        .children()
+                        .find(|n| n.tag_name().name() == "cats")
+                        .is_some_and(|cats| {
+                            cats.children().any(|c| {
+                                c.tag_name().name() == "item" && c.text() == Some("Primary")
+                            })
+                        });
+                    let has_title = e.children().any(|n| {
+                        n.tag_name().name() == "title" && n.text().is_some_and(|t| !t.is_empty())
+                    });
+                    if primary && !has_title {
+                        let of = e.attribute("formItem").unwrap_or_else(|| form_item(name));
+                        if !of.is_empty() {
+                            self.picture_buttons.insert(of.to_string());
+                        }
+                    }
                 }
                 let is_textbox = elem
                     .attributes()
@@ -277,6 +419,8 @@ impl FormLayout {
         for g in &gone {
             self.quick_choice.remove(form_item(g));
             self.folder_choice.remove(form_item(g));
+            self.group_back_color.remove(form_item(g));
+            self.picture_buttons.remove(form_item(g));
             self.item_refs.remove(g);
         }
     }

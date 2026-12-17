@@ -128,6 +128,146 @@ pub(crate) fn hidden(
     let Some(desc) = super::descr::form_desc(cfg, id) else {
         return out;
     };
+    let form_text = super::descr::form_xml_text(cfg, id).unwrap_or_default();
+    let mut cache: BTreeMap<String, bool> = BTreeMap::new();
+    let all_off_cached =
+        |ex: &mut Execution, cache: &mut BTreeMap<String, bool>, names: &[String]| -> bool {
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| !*cache.entry(n.clone()).or_insert_with(|| on(ex, n, params)))
+        };
+    let mut hidden_attrs: BTreeSet<String> = BTreeSet::new();
+    let mut list_prefixes: Vec<(String, String)> = Vec::new();
+    if form_text.contains("FunctionalOptions")
+        && let Ok(doc) = Document::parse(&form_text)
+    {
+        for attr in doc
+            .descendants()
+            .filter(|n| n.tag_name().name() == "Attribute")
+        {
+            let Some(name) = attr.attribute("name") else {
+                continue;
+            };
+            let Some(fo_node) = attr
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "FunctionalOptions")
+            else {
+                continue;
+            };
+            let names: Vec<String> = fo_node
+                .children()
+                .filter(|c| c.is_element() && c.tag_name().name() == "Item")
+                .filter_map(|c| c.text().map(str::trim))
+                .filter(|t| !t.is_empty())
+                .map(|t| t.strip_prefix("FunctionalOption.").unwrap_or(t).to_string())
+                .collect();
+            if all_off_cached(ex, &mut cache, &names) {
+                hidden_attrs.insert(bsl_prim::fold_name(name));
+            }
+        }
+    }
+    for attr in &desc.attributes {
+        if !attr.ty.types.iter().any(|t| t == "cfg:DynamicList") {
+            continue;
+        }
+        let la = super::dlist::list_attr(&form_text, &attr.name);
+        let Some(mt) = la.main_table.as_deref() else {
+            continue;
+        };
+        let Some(obj) = super::dlist::table_object(cfg, mt) else {
+            continue;
+        };
+        let names = of_object(cfg, obj.kind, &obj.name);
+        if all_off_cached(ex, &mut cache, &names) {
+            hidden_attrs.insert(bsl_prim::fold_name(&attr.name));
+        } else {
+            list_prefixes.push((
+                bsl_prim::fold_name(&attr.name),
+                format!("{}.{}", obj.kind.as_str(), obj.name),
+            ));
+        }
+    }
+    if !hidden_attrs.is_empty() || !list_prefixes.is_empty() {
+        let mut stack: Vec<&form_model::Item> = desc.items.iter().collect();
+        while let Some(it) = stack.pop() {
+            stack.extend(it.children.iter());
+            let Some(path) = it.props.data_path.as_deref() else {
+                continue;
+            };
+            let mut parts = path.split('.');
+            let Some(head) = parts.next() else {
+                continue;
+            };
+            let head_folded = bsl_prim::fold_name(head);
+            if hidden_attrs.contains(&head_folded) {
+                out.insert(it.name.clone());
+                continue;
+            }
+            if let Some(field) = parts.next()
+                && parts.next().is_none()
+                && let Some((_, prefix)) = list_prefixes.iter().find(|(a, _)| *a == head_folded)
+            {
+                let full = format!("{prefix}.Attribute.{field}");
+                let names: Vec<String> = options
+                    .iter()
+                    .filter(|(_, c)| c.contains(&full))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if all_off_cached(ex, &mut cache, &names) {
+                    out.insert(it.name.clone());
+                }
+            }
+        }
+    }
+    {
+        let off_type = |ex: &mut Execution, cache: &mut BTreeMap<String, bool>, t: &str| -> bool {
+            let Some((word, name)) = t.strip_prefix("cfg:").and_then(|t| t.split_once('.')) else {
+                return false;
+            };
+            let kind = match word {
+                "CatalogRef" => MdKind::Catalog,
+                "DocumentRef" => MdKind::Document,
+                "ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+                "ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+                "ChartOfCalculationTypesRef" => MdKind::ChartOfCalculationTypes,
+                "ExchangePlanRef" => MdKind::ExchangePlan,
+                "BusinessProcessRef" => MdKind::BusinessProcess,
+                "TaskRef" => MdKind::Task,
+                "EnumRef" => MdKind::Enum,
+                _ => return false,
+            };
+            let names = of_object(cfg, kind, name);
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| !*cache.entry(n.clone()).or_insert_with(|| on(ex, n, params)))
+        };
+        let mut stack: Vec<&form_model::Item> = desc.items.iter().collect();
+        while let Some(it) = stack.pop() {
+            stack.extend(it.children.iter());
+            if !matches!(
+                it.kind,
+                form_model::ItemKind::InputField | form_model::ItemKind::LabelField
+            ) {
+                continue;
+            }
+            let Some(path) = it.props.data_path.as_deref().filter(|p| !p.contains('.')) else {
+                continue;
+            };
+            let Some(a) = desc
+                .attributes
+                .iter()
+                .find(|a| bsl_prim::fold_name(&a.name) == bsl_prim::fold_name(path))
+            else {
+                continue;
+            };
+            let types = &a.ty.types;
+            if !types.is_empty() && types.iter().all(|t| off_type(ex, &mut cache, t)) {
+                out.insert(it.name.clone());
+            }
+        }
+    }
     let Some(main) = desc
         .attributes
         .iter()
@@ -137,7 +277,6 @@ pub(crate) fn hidden(
         return out;
     };
     let prefix = format!("{}.{}", owner.kind.as_str(), owner.name);
-    let mut cache: BTreeMap<String, bool> = BTreeMap::new();
     let mut stack: Vec<&form_model::Item> = desc.items.iter().collect();
     while let Some(it) = stack.pop() {
         stack.extend(it.children.iter());
@@ -172,6 +311,336 @@ pub(crate) fn hidden(
         });
         if all_off {
             out.insert(it.name.clone());
+        }
+    }
+    if !out.is_empty() {
+        let mut all_items: Vec<&form_model::Item> = Vec::new();
+        let mut stack: Vec<&form_model::Item> = desc.items.iter().collect();
+        while let Some(it) = stack.pop() {
+            all_items.push(it);
+            stack.extend(it.children.iter());
+        }
+        let mut hidden_folded: BTreeSet<String> =
+            out.iter().map(|n| bsl_prim::fold_name(n)).collect();
+        loop {
+            let mut added = false;
+            for it in &all_items {
+                if out.contains(&it.name) {
+                    continue;
+                }
+                let Some(path) = it.props.data_path.as_deref() else {
+                    continue;
+                };
+                let mut parts = path.split('.');
+                let Some(first) = parts.next() else {
+                    continue;
+                };
+                let Some(target) = parts.next() else {
+                    continue;
+                };
+                let f = bsl_prim::fold_name(first);
+                if (f == "items" || f == "элементы")
+                    && hidden_folded.contains(&bsl_prim::fold_name(target))
+                {
+                    out.insert(it.name.clone());
+                    hidden_folded.insert(bsl_prim::fold_name(&it.name));
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn disabled_additional_data_fields(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    params: &Value,
+    obj: &MdObject,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let options = options(cfg);
+    if options.is_empty() {
+        return out;
+    }
+    let mut cache: BTreeMap<String, bool> = BTreeMap::new();
+    let all_off_names =
+        |ex: &mut Execution, cache: &mut BTreeMap<String, bool>, names: &[String]| -> bool {
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| !*cache.entry(n.clone()).or_insert_with(|| on(ex, n, params)))
+        };
+    let direct_key_off =
+        |ex: &mut Execution, cache: &mut BTreeMap<String, bool>, full: &str| -> bool {
+            let names: Vec<String> = options
+                .iter()
+                .filter(|(_, c)| c.iter().any(|x| x == full))
+                .map(|(n, _)| n.clone())
+                .collect();
+            all_off_names(ex, cache, &names)
+        };
+    let check_domain = super::session::compat_code(cfg) >= 80215;
+    let domain_disabled = |ex: &mut Execution,
+                           cache: &mut BTreeMap<String, bool>,
+                           td: &md_model::TypeDescription|
+     -> bool {
+        if !check_domain || td.types.is_empty() {
+            return false;
+        }
+        let expanded = cfg.expand_type(td);
+        if expanded.types.is_empty() {
+            return false;
+        }
+        let mut md_objects: Vec<(MdKind, &str)> = Vec::new();
+        for r in &expanded.types {
+            if !r.set {
+                let Some((word, name)) = r
+                    .name
+                    .fixed_local(md_model::FixedNamespace::Cfg)
+                    .and_then(|l| l.split_once('.'))
+                else {
+                    return false;
+                };
+                let kind = match word {
+                    "CatalogRef" | "CatalogObject" => MdKind::Catalog,
+                    "DocumentRef" | "DocumentObject" => MdKind::Document,
+                    "ChartOfCharacteristicTypesRef" | "ChartOfCharacteristicTypesObject" => {
+                        MdKind::ChartOfCharacteristicTypes
+                    }
+                    "ChartOfAccountsRef" | "ChartOfAccountsObject" => MdKind::ChartOfAccounts,
+                    "ChartOfCalculationTypesRef" | "ChartOfCalculationTypesObject" => {
+                        MdKind::ChartOfCalculationTypes
+                    }
+                    "ExchangePlanRef" | "ExchangePlanObject" => MdKind::ExchangePlan,
+                    "BusinessProcessRef" | "BusinessProcessObject" => MdKind::BusinessProcess,
+                    "TaskRef" | "TaskObject" => MdKind::Task,
+                    "EnumRef" => MdKind::Enum,
+                    _ => return false,
+                };
+                md_objects.push((kind, name));
+            } else {
+                const ALL_REFS: &[MdKind] = &[
+                    MdKind::Catalog,
+                    MdKind::Document,
+                    MdKind::ChartOfCharacteristicTypes,
+                    MdKind::ChartOfAccounts,
+                    MdKind::ChartOfCalculationTypes,
+                    MdKind::ExchangePlan,
+                    MdKind::BusinessProcess,
+                    MdKind::Task,
+                    MdKind::Enum,
+                ];
+                let kinds: &[MdKind] = match r.name.fixed_local(md_model::FixedNamespace::Cfg) {
+                    Some("AnyRef") => ALL_REFS,
+                    Some("CatalogRef") => &[MdKind::Catalog],
+                    Some("DocumentRef") => &[MdKind::Document],
+                    Some("EnumRef") => &[MdKind::Enum],
+                    Some("ExchangePlanRef") => &[MdKind::ExchangePlan],
+                    Some("BusinessProcessRef") => &[MdKind::BusinessProcess],
+                    Some("TaskRef") => &[MdKind::Task],
+                    Some("ChartOfCharacteristicTypesRef") => &[MdKind::ChartOfCharacteristicTypes],
+                    Some("ChartOfAccountsRef") => &[MdKind::ChartOfAccounts],
+                    Some("ChartOfCalculationTypesRef") => &[MdKind::ChartOfCalculationTypes],
+                    _ => return false,
+                };
+                for o in &cfg.objects {
+                    if kinds.contains(&o.kind) {
+                        md_objects.push((o.kind, o.name.as_str()));
+                    }
+                }
+            }
+        }
+        if md_objects.is_empty() {
+            return false;
+        }
+        md_objects.into_iter().all(|(kind, name)| {
+            let names = of_object(cfg, kind, name);
+            all_off_names(ex, cache, &names)
+        })
+    };
+
+    let prefix = format!("{}.{}", obj.kind.as_str(), obj.name);
+    for child in &obj.children {
+        let tag_word = match child.tag {
+            md_model::ChildTag::Attribute => "Attribute",
+            md_model::ChildTag::TabularSection => "TabularSection",
+            md_model::ChildTag::Column => "Column",
+            md_model::ChildTag::Dimension => "Dimension",
+            md_model::ChildTag::Resource => "Resource",
+            _ => continue,
+        };
+        let full = format!("{prefix}.{tag_word}.{}", child.name);
+        if direct_key_off(ex, &mut cache, &full)
+            || (matches!(
+                child.tag,
+                md_model::ChildTag::Attribute
+                    | md_model::ChildTag::Dimension
+                    | md_model::ChildTag::Resource
+            ) && child
+                .type_desc()
+                .is_some_and(|td| domain_disabled(ex, &mut cache, td)))
+        {
+            out.insert(child.name.clone());
+        }
+    }
+    if obj.kind == MdKind::Catalog {
+        for ca in super::generated::catalog_common_attrs(cfg, obj, true)
+            .into_iter()
+            .chain(super::generated::catalog_common_attrs(cfg, obj, false))
+        {
+            let full = format!("CommonAttribute.{}", ca.name);
+            if direct_key_off(ex, &mut cache, &full)
+                || super::generated::md_type_desc(ca)
+                    .is_some_and(|td| domain_disabled(ex, &mut cache, td))
+            {
+                out.insert(ca.name.clone());
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn hidden_commands(
+    cfg: &Configuration,
+    ex: &mut Execution,
+    elements: &str,
+    params: &Value,
+    hidden: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let options = options(cfg);
+    if options.is_empty() && hidden.is_empty() {
+        return out;
+    }
+    let Ok(doc) = Document::parse(elements) else {
+        return out;
+    };
+    let mut cache: BTreeMap<String, bool> = BTreeMap::new();
+    let all_off_names =
+        |ex: &mut Execution, cache: &mut BTreeMap<String, bool>, names: &[String]| -> bool {
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| !*cache.entry(n.clone()).or_insert_with(|| on(ex, n, params)))
+        };
+    let param_all_off = |ex: &mut Execution,
+                         cache: &mut BTreeMap<String, bool>,
+                         param_type: Option<&md_model::Value>|
+     -> bool {
+        let Some(md_model::Value::Type(td)) = param_type else {
+            return false;
+        };
+        if td.types.is_empty() {
+            return false;
+        }
+        let expanded = cfg.expand_type(td);
+        if expanded.types.is_empty() {
+            return false;
+        }
+        expanded.types.iter().all(|r| {
+            if r.set {
+                return false;
+            }
+            let Some((word, name)) = r
+                .name
+                .fixed_local(md_model::FixedNamespace::Cfg)
+                .and_then(|l| l.split_once('.'))
+            else {
+                return false;
+            };
+            let kind = match word {
+                "CatalogRef" => MdKind::Catalog,
+                "DocumentRef" => MdKind::Document,
+                "ChartOfCharacteristicTypesRef" => MdKind::ChartOfCharacteristicTypes,
+                "ChartOfAccountsRef" => MdKind::ChartOfAccounts,
+                "ChartOfCalculationTypesRef" => MdKind::ChartOfCalculationTypes,
+                "ExchangePlanRef" => MdKind::ExchangePlan,
+                "BusinessProcessRef" => MdKind::BusinessProcess,
+                "TaskRef" => MdKind::Task,
+                "EnumRef" => MdKind::Enum,
+                _ => return false,
+            };
+            let names = of_object(cfg, kind, name);
+            !names.is_empty()
+                && names
+                    .iter()
+                    .all(|n| !*cache.entry(n.clone()).or_insert_with(|| on(ex, n, params)))
+        })
+    };
+    let hidden_folded: BTreeSet<String> = hidden.iter().map(|h| bsl_prim::fold_name(h)).collect();
+    for b in doc
+        .descendants()
+        .filter(|n| n.is_element() && n.has_tag_name((NS_LF, "button")))
+    {
+        let Some(name) = b.attribute("name") else {
+            continue;
+        };
+        let Some(cmd) = b
+            .children()
+            .find(|c| c.has_tag_name((NS_LF, "command")))
+            .and_then(|c| c.text())
+        else {
+            continue;
+        };
+        let Some((source, uuid)) = cmd.split_once(':') else {
+            continue;
+        };
+        if let Some(prop_name) = b
+            .children()
+            .find(|c| c.has_tag_name((NS_LF, "propName")))
+            .and_then(|c| c.text())
+            && let Some(rest) = prop_name.strip_prefix("ITEMS.")
+            && let Some((table, _)) = rest.split_once('.')
+            && hidden_folded.contains(&bsl_prim::fold_name(table))
+        {
+            out.insert(name.to_string());
+            continue;
+        }
+        if options.is_empty() {
+            continue;
+        }
+        let hide = match source {
+            "0" => {
+                if let Some(o) = cfg
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == MdKind::CommonCommand && o.id.to_string() == uuid)
+                {
+                    let cov = covering(cfg, &format!("CommonCommand.{}", o.name));
+                    all_off_names(ex, &mut cache, &cov)
+                        || param_all_off(ex, &mut cache, o.prop("CommandParameterType"))
+                } else if let Some((owner, c)) = cfg.objects.iter().find_map(|o| {
+                    o.children
+                        .iter()
+                        .find(|c| c.tag == md_model::ChildTag::Command && c.id.to_string() == uuid)
+                        .map(|c| (o, c))
+                }) {
+                    let cov = covering(
+                        cfg,
+                        &format!("{}.{}.Command.{}", owner.kind.as_str(), owner.name, c.name),
+                    );
+                    all_off_names(ex, &mut cache, &cov)
+                        || param_all_off(ex, &mut cache, c.prop("CommandParameterType"))
+                } else {
+                    false
+                }
+            }
+            "2" | "3" => cfg
+                .objects
+                .iter()
+                .find(|o| o.id.to_string() == uuid)
+                .is_some_and(|o| {
+                    let cov = of_object(cfg, o.kind, &o.name);
+                    all_off_names(ex, &mut cache, &cov)
+                }),
+            _ => false,
+        };
+        if hide {
+            out.insert(name.to_string());
         }
     }
     out

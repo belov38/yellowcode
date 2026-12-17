@@ -115,14 +115,33 @@ enum FieldType {
     ComposerField,
 }
 
+fn is_ref_typeset(t: &str) -> bool {
+    t == "cfg:AnyRef"
+        || t.starts_with("cfg:Characteristic.")
+        || matches!(
+            t,
+            "cfg:CatalogRef"
+                | "cfg:DocumentRef"
+                | "cfg:EnumRef"
+                | "cfg:ExchangePlanRef"
+                | "cfg:BusinessProcessRef"
+                | "cfg:BusinessProcessRoutePointRef"
+                | "cfg:TaskRef"
+                | "cfg:ChartOfCharacteristicTypesRef"
+                | "cfg:ChartOfAccountsRef"
+                | "cfg:ChartOfCalculationTypesRef"
+        )
+}
+
 fn list_column_type(c: Node) -> Result<FieldType, String> {
     let t = field_type(c)
         .map(|t| match t {
             FieldType::CompositeRef
             | FieldType::Characteristic
+            | FieldType::ExchangePlanRef
+            | FieldType::AnyRef
             | FieldType::RefOrString
             | FieldType::TypeDescription => Ok(FieldType::Ref),
-            FieldType::AnyRef => Err("a column of references of any kind".to_string()),
             t => Ok(t),
         })
         .and_then(|t| t);
@@ -133,26 +152,25 @@ fn list_column_type(c: Node) -> Result<FieldType, String> {
             .filter(|n| n.tag_name().name() == "Type")
             .filter_map(|n| n.text())
             .collect();
+        let type_sets: Vec<&str> = lf(c, "tdp")
+            .into_iter()
+            .flat_map(|t| t.children())
+            .filter(|n| n.tag_name().name() == "TypeSet")
+            .filter_map(|n| n.text())
+            .collect();
         let reference = |t: &&str| {
             t.strip_prefix("cfg:")
                 .and_then(|r| r.split_once('.'))
                 .is_some_and(|(k, _)| k.ends_with("Ref"))
         };
-        let characteristic = lf(c, "tdp")
-            .into_iter()
-            .flat_map(|t| t.children())
-            .any(|n| {
-                n.tag_name().name() == "TypeSet"
-                    && n.text()
-                        .is_some_and(|t| t.starts_with("cfg:Characteristic."))
-            });
+        let ref_sets_only = !type_sets.is_empty() && type_sets.iter().all(|s| is_ref_typeset(s));
         if types == ["v8:Type"]
             || types == ["v8:TypeDescription"]
             || (!types.is_empty() && types.iter().all(reference))
             || (!types.is_empty()
                 && types.iter().any(reference)
                 && types.iter().all(|t| reference(t) || *t == "xs:string"))
-            || (types.is_empty() && characteristic)
+            || (ref_sets_only && types.iter().all(|t| reference(t) || *t == "xs:string"))
         {
             Ok(FieldType::Ref)
         } else {
@@ -1045,7 +1063,12 @@ fn config_command(
     let cats = "<hlfl:cats><hlfl:item>Primary</hlfl:item></hlfl:cats>";
     match source {
         "0" => {
-            if let Some(o) = form.cfg.objects.iter().find(|o| o.id.to_string() == uuid) {
+            if let Some(o) = form
+                .cfg
+                .objects
+                .iter()
+                .find(|o| o.kind != MdKind::CommonCommand && o.id.to_string() == uuid)
+            {
                 let synonym = o
                     .synonym
                     .0
@@ -1062,27 +1085,68 @@ fn config_command(
                     l = esc(list)
                 ));
             }
-            let c = form
+            let (cmd_name, cmd_synonym, pic_prop, rep_prop, tip_prop) = if let Some(cc) = form
                 .cfg
                 .objects
                 .iter()
-                .flat_map(|o| o.children.iter())
-                .find(|c| c.tag == ChildTag::Command && c.id.to_string() == uuid)
-                .ok_or_else(refuse)?;
-            let picture = if unset(c.prop("Picture")) {
+                .find(|o| o.kind == MdKind::CommonCommand && o.id.to_string() == uuid)
+            {
+                (
+                    cc.name.as_str(),
+                    &cc.synonym,
+                    cc.prop("Picture"),
+                    cc.prop("Representation"),
+                    cc.prop("ToolTip"),
+                )
+            } else {
+                let c = form
+                    .cfg
+                    .objects
+                    .iter()
+                    .flat_map(|o| o.children.iter())
+                    .find(|c| c.tag == ChildTag::Command && c.id.to_string() == uuid)
+                    .ok_or_else(refuse)?;
+                (
+                    c.name.as_str(),
+                    &c.synonym,
+                    c.prop("Picture"),
+                    c.prop("Representation"),
+                    c.prop("ToolTip"),
+                )
+            };
+            let picture = if unset(pic_prop) {
                 None
             } else {
-                Some(command_picture(c.prop("Picture")).ok_or_else(refuse)?)
+                Some(command_picture(pic_prop).ok_or_else(refuse)?)
             };
-            let representation = match c.prop("Representation") {
+            let representation = match rep_prop {
                 Some(Value::Text(r)) => r.as_str(),
+                _ => "Auto",
+            };
+            let eff_rep = match representation {
+                "" | "Auto" => {
+                    if in_bar {
+                        "Picture"
+                    } else {
+                        "TextPicture"
+                    }
+                }
+                "Text" => "Text",
+                "Picture" => "Picture",
+                "PictureAndText" | "TextPicture" => "TextPicture",
+                _ => return Err(refuse()),
+            };
+            let eff_rep = if eff_rep == "Picture" && picture.is_none() {
+                "Text"
+            } else {
+                eff_rep
+            };
+            let repres = match eff_rep {
+                "Picture" => " repres=\"Picture\"",
+                "Text" => " repres=\"Text\"",
                 _ => "",
             };
-            let both = representation == "PictureAndText" && picture.is_some();
-            if !(representation == "Auto" || both) {
-                return Err(refuse());
-            }
-            let tooltip = match c.prop("ToolTip") {
+            let tooltip = match tip_prop {
                 Some(Value::LStr(l)) => {
                     l.0.iter()
                         .find(|(lang, t)| lang == "ru" && !t.is_empty())
@@ -1091,20 +1155,18 @@ fn config_command(
                 v if unset(v) => None,
                 _ => return Err(refuse()),
             };
-            let title = c
-                .synonym
+            let title = cmd_synonym
                 .0
                 .iter()
-                .find(|(l, t)| l == "ru" && !t.is_empty())
-                .map_or(c.name.as_str(), |(_, t)| t.as_str());
-            let repres = match (in_bar, picture.is_some()) {
-                _ if both => "",
-                (true, true) => " repres=\"Picture\"",
-                (true, false) => " repres=\"Text\"",
-                (false, _) => "",
+                .find(|(l, t)| l == "ru" && !t.trim().is_empty())
+                .map_or(cmd_name, |(_, t)| t.as_str());
+            let loc = if super::session::window_interface(form.cfg) == "Версия8_5" {
+                "InCommandBar"
+            } else {
+                "InCommandBarAndInAdditionalSubmenu"
             };
             Ok(format!(
-                "<hlfl:elem xsi:type=\"hlfl:Command\"{repres} locationInCommandBar=\"InCommandBarAndInAdditionalSubmenu\">{}{}{}\
+                "<hlfl:elem xsi:type=\"hlfl:Command\"{repres} locationInCommandBar=\"{loc}\">{}{}{}\
 <hlfl:e formItem=\"{}\"><hlfl:title>{}</hlfl:title>{cats}</hlfl:e></hlfl:elem>",
                 tooltip.unwrap_or_default(),
                 picture.unwrap_or_default(),
@@ -1113,7 +1175,7 @@ fn config_command(
                 esc(title)
             ))
         }
-        "2" if !in_bar => {
+        "2" | "3" if !in_bar => {
             let o = form
                 .cfg
                 .objects
@@ -1568,6 +1630,18 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 out.push_str(&format!(
                     "<manifest><pic{} url=\"{}\"/><extended>false</extended>{variants}</manifest>",
                     own.1, own.0
+                ));
+                continue;
+            }
+            if let Some(name) = own.0.strip_prefix("std-t:")
+                && picture_manifest(own.0).is_none()
+            {
+                let m = picture_manifest(&format!("std:{name}"))
+                    .ok_or_else(|| format!("the manifest of the picture {url}"))?;
+                out.push_str(&m.replacen(
+                    "<pic xmlns:d4p1=\"http://v8.1c.ru/8.1/data/ui\" ref=",
+                    "<pic xmlns:d4p1=\"http://v8.1c.ru/8.1/data/ui\" t=\"false\" ref=",
+                    1,
                 ));
                 continue;
             }
@@ -3167,14 +3241,6 @@ quickChoice=\"true\" choice=\"Items\" enableCreateButton=\"false\" buttonsCount=
         .or((multi_line && matches!(t, FieldType::String(_))).then_some("3"));
     let ver_fixed = text_data.and_then(|d| d.attribute("verStretch")) == Some("false")
         || (o.platform && rows_count == Some("1"));
-    let kept = composer_type(n) && input.and_then(|d| d.attribute("horStretch")) == Some("false");
-    let group_fe = if rows_count.is_some() && !ver_fixed {
-        "<hlfl:fe stretch=\"Any\"/>"
-    } else if (stretch && !kept) || (wraps && !kept) || progress || rows_count.is_some() {
-        "<hlfl:fe stretch=\"Hor\"/>"
-    } else {
-        ""
-    };
     let place = if untitled(o, n) {
         None
     } else {
@@ -3194,6 +3260,21 @@ quickChoice=\"true\" choice=\"Items\" enableCreateButton=\"false\" buttonsCount=
             "the layout of the field {name} with its tooltip {r}"
         ));
     }
+    let hor_attr = input.or(text_data).and_then(|d| d.attribute("horStretch"));
+    let ctrl_hor = match hor_attr {
+        Some("false") => false,
+        Some("true") => true,
+        _ => stretch,
+    };
+    let title_hor = place.is_some() && wraps && !composer_type(n);
+    let ext_hor = tooltip_repres == Some("ShowRight");
+    let group_fe = if rows_count.is_some() && !ver_fixed {
+        "<hlfl:fe stretch=\"Any\"/>"
+    } else if ctrl_hor || title_hor || ext_hor || progress || rows_count.is_some() {
+        "<hlfl:fe stretch=\"Hor\"/>"
+    } else {
+        ""
+    };
     let disabled = n.attribute("enabled") == Some("false");
     let rich_enabled = if disabled { " enabled=\"false\"" } else { "" };
     let child_enabled = if disabled {
@@ -3535,11 +3616,28 @@ fn ref_attrs(form: &Form, desc: Option<&DescIndex<'_>>, n: Node, parent: bool) -
     if background {
         out.push_str(" inputByStringChoiceDataGetMode=\"Background\"");
     }
-    out.push_str(if parent {
-        " choice=\"Folders\""
+    let choice_val: Option<&str> = if parent {
+        Some("Folders")
+    } else if let Some(attr) = data_attribute(form, desc, n) {
+        match attr.prop("ChoiceFoldersAndItems") {
+            Some(Value::Text(t)) if t == "Folders" => Some("Folders"),
+            Some(Value::Text(t)) if t == "FoldersAndItems" => None,
+            _ => Some("Items"),
+        }
+    } else if lf(n, "propName")
+        .and_then(|p| p.text())
+        .is_some_and(|p| p.contains('.'))
+        && data_object(form, desc, n).is_some()
+    {
+        Some("Items")
+    } else if super::session::compat_code(form.cfg) < 80314 {
+        None
     } else {
-        " choice=\"Items\""
-    });
+        Some("Items")
+    };
+    if let Some(c) = choice_val {
+        out.push_str(&format!(" choice=\"{c}\""));
+    }
     out.push_str(&format!(
         " enableCreateButton=\"{create}\" choiceHistory=\"true\" buttonsCount=\"2\"{}",
         if quick {
@@ -3613,14 +3711,19 @@ fn input_data(n: Node, t: &FieldType, attrs: &str) -> Result<String, String> {
                 );
             }
             ("textEdit", "false") => {
-                let choice = attr_of(&format!(" {out}"), "choice")
-                    .ok_or_else(|| format!("the layout of the field {name} without its text edit"))?
-                    .to_string();
-                out = out.replacen(
-                    &format!(" choice=\"{choice}\""),
-                    &format!(" choice=\"{choice}\" textEdit=\"false\""),
-                    1,
-                );
+                if let Some(choice) = attr_of(&format!(" {out}"), "choice").map(str::to_string) {
+                    out = out.replacen(
+                        &format!(" choice=\"{choice}\""),
+                        &format!(" choice=\"{choice}\" textEdit=\"false\""),
+                        1,
+                    );
+                } else {
+                    out = out.replacen(
+                        " enableCreateButton=",
+                        " textEdit=\"false\" enableCreateButton=",
+                        1,
+                    );
+                }
             }
             ("choiceBtnRepresentation", v) => {
                 let old = attr_of(&format!(" {out}"), "choiceBtnRepresentation")
@@ -3668,14 +3771,23 @@ fn input_data(n: Node, t: &FieldType, attrs: &str) -> Result<String, String> {
                 }
             }
             ("choice", v) => {
-                let old = attr_of(&format!(" {out}"), "choice")
-                    .ok_or_else(|| format!("the layout of the field {name} without its choice"))?
-                    .to_string();
-                out = out.replacen(
-                    &format!(" choice=\"{old}\""),
-                    &format!(" choice=\"{}\"", esc(v)),
-                    1,
-                );
+                if let Some(old) = attr_of(&format!(" {out}"), "choice").map(str::to_string) {
+                    if v == "FoldersAndItems" {
+                        out = out.replacen(&format!(" choice=\"{old}\""), "", 1);
+                    } else {
+                        out = out.replacen(
+                            &format!(" choice=\"{old}\""),
+                            &format!(" choice=\"{}\"", esc(v)),
+                            1,
+                        );
+                    }
+                } else if v != "FoldersAndItems" {
+                    out = out.replacen(
+                        " enableCreateButton=",
+                        &format!(" choice=\"{}\" enableCreateButton=", esc(v)),
+                        1,
+                    );
+                }
             }
             ("autoChoice" | "autoMark", "true") => {
                 if !out.contains(" autoChoice=\"true\"") {
@@ -3701,16 +3813,20 @@ fn input_data(n: Node, t: &FieldType, attrs: &str) -> Result<String, String> {
             }
             ("quickChoice", "true") => {
                 if !out.contains(" quickChoice=\"true\"") {
-                    let choice = attr_of(&format!(" {out}"), "choice")
-                        .ok_or_else(|| {
-                            format!("the layout of the field {name} without its choice")
-                        })?
-                        .to_string();
-                    out = out.replacen(
-                        &format!(" choice=\"{choice}\""),
-                        &format!(" quickChoice=\"true\" choice=\"{choice}\""),
-                        1,
-                    );
+                    if let Some(choice) = attr_of(&format!(" {out}"), "choice").map(str::to_string)
+                    {
+                        out = out.replacen(
+                            &format!(" choice=\"{choice}\""),
+                            &format!(" quickChoice=\"true\" choice=\"{choice}\""),
+                            1,
+                        );
+                    } else {
+                        out = out.replacen(
+                            " enableCreateButton=",
+                            " quickChoice=\"true\" enableCreateButton=",
+                            1,
+                        );
+                    }
                 }
                 out = out.replacen(" mobileTextEdit=\"false\"", "", 1);
             }
@@ -5319,7 +5435,10 @@ fn usual_group(o: &mut Out, g: Node, parent: &str, form: &Form) -> Result<(), St
     let repres =
         data.attribute("repres")
             .unwrap_or(if o.platform { "WeakSeparation" } else { "None" });
-    let behavior = data.attribute("bhv").unwrap_or("Usual");
+    let behavior = match data.attribute("bhv") {
+        None | Some("Auto") => "Usual",
+        Some(b) => b,
+    };
     let shown = data.attribute("showTitle") != Some("false");
     let grouping = data.attribute("grouping").unwrap_or(if o.platform {
         "HorizontalIfPossible"
@@ -7545,12 +7664,19 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
         None => size,
     };
     let mode = if input_ref {
+        let wrap = if !o.storage
+            && lf(c, "inputData").is_some_and(|d| d.attribute("wrap") == Some("false"))
+        {
+            " wrap=\"false\""
+        } else {
+            ""
+        };
         let attrs = ref_attrs(form, o.desc, c, false);
         let attrs = attrs
             .split_once(" enableCreateButton=")
             .map_or(attrs.as_str(), |(head, _)| head)
             .to_string();
-        format!(" {attrs}")
+        format!("{wrap} {attrs}")
     } else if input {
         let wrap = if !o.storage
             && lf(c, "inputData").is_some_and(|d| d.attribute("wrap") == Some("false"))
@@ -7564,7 +7690,21 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
         } else {
             ""
         };
-        format!("{wrap} choiceBtnRepresentation=\"ShowInInputField\"{auto} quickChoice=\"true\"")
+        let mask = lf(c, "inputData")
+            .and_then(|d| d.attribute("mask"))
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                data_attribute(form, o.desc, c).and_then(|a| match a.prop("Mask") {
+                    Some(Value::Text(t)) if !t.is_empty() => Some(t.clone()),
+                    _ => None,
+                })
+            })
+            .map(|m| format!(" mask=\"{}\"", esc(&m)))
+            .unwrap_or_default();
+        format!(
+            "{wrap} choiceBtnRepresentation=\"ShowInInputField\"{auto}{mask} quickChoice=\"true\""
+        )
     } else if t == FieldType::Boolean {
         " mode=\"Check\"".to_string()
     } else if data_attribute(form, o.desc, c)
@@ -7595,12 +7735,17 @@ fn column(o: &mut Out, c: Node, table: &str, form: &Form) -> Result<(), String> 
     };
     let cm =
         context_menu_name(c).ok_or_else(|| format!("the context menu of the column {name}"))?;
-    let tooltip = lf(c, "tooltip")
-        .and_then(|t| t.text())
-        .map(str::to_string)
-        .or_else(|| data_tooltip(form, o.desc, c))
-        .map(|t| format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(&t)))
-        .unwrap_or_default();
+    let tooltip = if matches!(c.attribute("tooltipRepres"), None | Some("Balloon")) {
+        lf(c, "tooltip")
+            .and_then(|t| t.text())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .or_else(|| data_tooltip(form, o.desc, c))
+            .map(|t| format!("<hlfl:tooltip>{}</hlfl:tooltip>", esc(&t)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let headless = c
         .ancestors()
         .find(|a| a.has_tag_name((NS_LF, "table")))
@@ -7703,13 +7848,68 @@ fn data_attribute<'c>(
     })
 }
 
-fn data_object<'c>(
+fn resolve_table_field<'c>(
+    cfg: &'c Configuration,
+    table: &str,
+    field: String,
+) -> Option<(&'c md_model::MdObject, String)> {
+    let (kind, name) = table.split_once('.')?;
+    let name = name.split('.').next().unwrap_or(name);
+    let o = cfg.objects.iter().find(|o| {
+        o.name == name
+            && matches!(
+                (kind, o.kind),
+                ("Catalog" | "Справочник", MdKind::Catalog)
+                    | ("Document" | "Документ", MdKind::Document)
+                    | ("DataProcessor" | "Обработка", MdKind::DataProcessor)
+                    | (
+                        "ChartOfCharacteristicTypes" | "ПланВидовХарактеристик",
+                        MdKind::ChartOfCharacteristicTypes
+                    )
+                    | ("ChartOfAccounts" | "ПланСчетов", MdKind::ChartOfAccounts)
+                    | (
+                        "ChartOfCalculationTypes" | "ПланВидовРасчета",
+                        MdKind::ChartOfCalculationTypes
+                    )
+                    | (
+                        "InformationRegister" | "РегистрСведений",
+                        MdKind::InformationRegister
+                    )
+                    | (
+                        "AccumulationRegister" | "РегистрНакопления",
+                        MdKind::AccumulationRegister
+                    )
+                    | (
+                        "AccountingRegister" | "РегистрБухгалтерии",
+                        MdKind::AccountingRegister
+                    )
+                    | (
+                        "CalculationRegister" | "РегистрРасчета",
+                        MdKind::CalculationRegister
+                    )
+                    | (
+                        "DocumentJournal" | "ЖурналДокументов",
+                        MdKind::DocumentJournal
+                    )
+                    | ("ExchangePlan" | "ПланОбмена", MdKind::ExchangePlan)
+                    | ("BusinessProcess" | "БизнесПроцесс", MdKind::BusinessProcess)
+                    | ("Task" | "Задача", MdKind::Task)
+            )
+    })?;
+    Some((o, field))
+}
+
+fn data_objects<'c>(
     form: &Form<'c>,
     desc: Option<&DescIndex<'_>>,
     c: Node,
-) -> Option<(&'c md_model::MdObject, String)> {
-    let path = lf(c, "propName")?.text()?;
-    let (list, field) = path.split_once('.')?;
+) -> Vec<(&'c md_model::MdObject, String)> {
+    let Some(path) = lf(c, "propName").and_then(|p| p.text()) else {
+        return Vec::new();
+    };
+    let Some((list, field)) = path.split_once('.') else {
+        return Vec::new();
+    };
     let fallback_xml: Option<std::sync::Arc<str>>;
     let fallback_doc: Option<Document<'_>>;
     let fallback_idx: Option<DescIndex<'_>>;
@@ -7721,14 +7921,18 @@ fn data_object<'c>(
                 .as_deref()
                 .and_then(|d| Document::parse(d.trim_start_matches('\u{feff}')).ok());
             fallback_idx = fallback_doc.as_ref().map(DescIndex::new);
-            fallback_idx.as_ref()?
+            let Some(i) = fallback_idx.as_ref() else {
+                return Vec::new();
+            };
+            i
         }
     };
-    let a = idx
-        .attr_by_folded
-        .get(&bsl_prim::fold_name(list))
-        .copied()?;
-    let attr = a.attribute("name")?;
+    let Some(a) = idx.attr_by_folded.get(&bsl_prim::fold_name(list)).copied() else {
+        return Vec::new();
+    };
+    let Some(attr) = a.attribute("name") else {
+        return Vec::new();
+    };
     let object_type = a
         .descendants()
         .find(|n| n.tag_name().name() == "Type" && n.children().all(|c| !c.is_element()))
@@ -7738,53 +7942,35 @@ fn data_object<'c>(
             let (k, n) = t.split_once('.')?;
             Some(format!("{}.{n}", k.strip_suffix("Object")?))
         });
-    let mut field = field.to_string();
-    let main = match object_type {
-        Some(m) => m,
-        None => match idx.list_main_table(attr) {
-            Some(m) => m,
-            None => {
-                let la = super::dlist::list_attr(idx.doc.input_text(), attr);
-                if !la.manual_query {
-                    return None;
-                }
-                let column = match field.as_str() {
-                    "CODE" => "Код",
-                    "DESCRIPTION" => "Наименование",
-                    "REF" => "Ссылка",
-                    f => f,
-                }
-                .to_string();
-                let (table, f) = super::dlist::column_source(la.query_text.as_deref()?, &column)?;
-                field = f;
-                table
-            }
-        },
+    if let Some(m) = object_type {
+        return resolve_table_field(form.cfg, &m, field.to_string())
+            .into_iter()
+            .collect();
+    }
+    let la = super::dlist::list_attr(idx.doc.input_text(), attr);
+    if la.manual_query {
+        let Some(q) = la.query_text.as_deref() else {
+            return Vec::new();
+        };
+        return super::dlist::column_sources(q, field)
+            .into_iter()
+            .filter_map(|(t, f)| resolve_table_field(form.cfg, &t, f))
+            .collect();
+    }
+    let Some(m) = idx.list_main_table(attr) else {
+        return Vec::new();
     };
-    let (kind, name) = main.split_once('.')?;
-    let cfg: &'c Configuration = form.cfg;
-    let o = cfg.objects.iter().find(|o| {
-        o.name == name
-            && matches!(
-                (kind, o.kind),
-                ("Catalog" | "Справочник", MdKind::Catalog)
-                    | ("Document" | "Документ", MdKind::Document)
-                    | ("DataProcessor" | "Обработка", MdKind::DataProcessor)
-                    | (
-                        "InformationRegister" | "РегистрСведений",
-                        MdKind::InformationRegister
-                    )
-                    | (
-                        "AccumulationRegister" | "РегистрНакопления",
-                        MdKind::AccumulationRegister
-                    )
-                    | (
-                        "DocumentJournal" | "ЖурналДокументов",
-                        MdKind::DocumentJournal
-                    )
-            )
-    })?;
-    Some((o, field))
+    resolve_table_field(form.cfg, &m, field.to_string())
+        .into_iter()
+        .collect()
+}
+
+fn data_object<'c>(
+    form: &Form<'c>,
+    desc: Option<&DescIndex<'_>>,
+    c: Node,
+) -> Option<(&'c md_model::MdObject, String)> {
+    data_objects(form, desc, c).into_iter().next()
 }
 
 fn formatted_string(n: Node) -> bool {
@@ -7883,62 +8069,91 @@ fn constant_of<'c>(
         .find(|o| o.kind == MdKind::Constant && crate::names::same(&o.name, constant))
 }
 
+fn standard_attr_en(field: &str) -> Option<&'static str> {
+    const MAP: &[(&str, &str)] = &[
+        ("Code", "Код"),
+        ("Description", "Наименование"),
+        ("Owner", "Владелец"),
+        ("Parent", "Родитель"),
+        ("Ref", "Ссылка"),
+        ("DeletionMark", "ПометкаУдаления"),
+        ("IsFolder", "ЭтоГруппа"),
+        ("Predefined", "Предопределенный"),
+        ("PredefinedDataName", "ИмяПредопределенныхДанных"),
+        ("Date", "Дата"),
+        ("Number", "Номер"),
+        ("Posted", "Проведен"),
+        ("Period", "Период"),
+        ("Recorder", "Регистратор"),
+        ("LineNumber", "НомерСтроки"),
+        ("Active", "Активность"),
+        ("ValueType", "ТипЗначения"),
+        ("Order", "Порядок"),
+        ("Type", "Вид"),
+        ("OffBalance", "Забалансовый"),
+        ("Started", "Стартован"),
+        ("Completed", "Завершен"),
+        ("HeadTask", "ВедущаяЗадача"),
+        ("BusinessProcess", "БизнесПроцесс"),
+        ("RoutePoint", "ТочкаМаршрута"),
+        ("Executed", "Выполнена"),
+        ("ThisNode", "ЭтотУзел"),
+        ("SentNo", "НомерОтправленного"),
+        ("ReceivedNo", "НомерПринятого"),
+    ];
+    MAP.iter()
+        .find(|(en, ru)| crate::names::same(field, en) || crate::names::same(field, ru))
+        .map(|(en, _)| *en)
+}
+
 fn data_tooltip(form: &Form, desc: Option<&DescIndex<'_>>, c: Node) -> Option<String> {
-    if let Some(a) = data_attribute(form, desc, c) {
-        return ru(a.prop("ToolTip")).map(str::to_string);
-    }
-    if let Some((o, field)) = data_object(form, desc, c).filter(|(o, _)| o.kind == MdKind::Catalog)
-    {
-        let en = match field.as_str() {
-            f if crate::names::same(f, "Код") || f == "CODE" => Some("Code"),
-            f if crate::names::same(f, "Наименование") || f == "DESCRIPTION" => {
-                Some("Description")
-            }
-            _ => None,
-        };
-        if let Some(en) = en {
-            return match o.prop("StandardAttributes") {
-                Some(Value::StandardAttributes(l)) => l
+    for (o, field) in data_objects(form, desc, c) {
+        if let Some(a) = o.children.iter().find(|a| {
+            matches!(
+                a.tag,
+                ChildTag::Attribute | ChildTag::Dimension | ChildTag::Resource
+            ) && crate::names::same(&a.name, &field)
+        }) && let Some(tip) = ru(a.prop("ToolTip"))
+        {
+            return Some(tip.to_string());
+        }
+        if let Some(en) = standard_attr_en(&field)
+            && let Some(Value::StandardAttributes(l)) = o.prop("StandardAttributes")
+            && let Some(tip) = l.iter().find(|a| a.name == en).and_then(|a| {
+                ru(a.props
                     .iter()
-                    .find(|a| a.name == en)
-                    .and_then(|a| {
-                        ru(a.props
-                            .iter()
-                            .find(|p| p.name == "ToolTip")
-                            .map(|p| &p.value))
-                    })
-                    .map(str::to_string),
-                _ => None,
-            };
+                    .find(|p| p.name == "ToolTip")
+                    .map(|p| &p.value))
+            })
+        {
+            return Some(tip.to_string());
+        }
+        if o.kind == MdKind::DocumentJournal
+            && let Some(col) = o
+                .children
+                .iter()
+                .find(|ch| ch.tag == ChildTag::Column && crate::names::same(&ch.name, &field))
+            && let Some(Value::RefList(refs)) = col.prop("References")
+            && let Some(first) = refs.first()
+        {
+            let parts: Vec<&str> = first.name.split('.').collect();
+            if let ["Document" | "Документ", doc, "Attribute" | "Реквизит", attr] = parts.as_slice()
+                && let Some(d) = form
+                    .cfg
+                    .objects
+                    .iter()
+                    .find(|d| d.kind == MdKind::Document && d.name == *doc)
+                && let Some(a) = d
+                    .children
+                    .iter()
+                    .find(|ch| ch.tag == ChildTag::Attribute && ch.name == *attr)
+                && let Some(tip) = ru(a.prop("ToolTip"))
+            {
+                return Some(tip.to_string());
+            }
         }
     }
-    let (o, field) = data_object(form, desc, c)?;
-    if o.kind != MdKind::DocumentJournal {
-        return None;
-    }
-    let col = o
-        .children
-        .iter()
-        .find(|ch| ch.tag == ChildTag::Column && crate::names::same(&ch.name, &field))?;
-    let Some(Value::RefList(refs)) = col.prop("References") else {
-        return None;
-    };
-    let first = refs.first()?;
-    let parts: Vec<&str> = first.name.split('.').collect();
-    let ["Document" | "Документ", doc, "Attribute" | "Реквизит", attr] = parts.as_slice()
-    else {
-        return None;
-    };
-    let d = form
-        .cfg
-        .objects
-        .iter()
-        .find(|d| d.kind == MdKind::Document && d.name == *doc)?;
-    let a = d
-        .children
-        .iter()
-        .find(|ch| ch.tag == ChildTag::Attribute && ch.name == *attr)?;
-    ru(a.prop("ToolTip")).map(str::to_string)
+    None
 }
 
 fn name_words(name: &str) -> String {
@@ -8018,6 +8233,11 @@ fn column_title(
             "TYPE" => Some("Тип документа"),
             "VALUETYPE" => Some("Тип значения"),
             "REF" => Some("Ссылка"),
+            "DELETIONMARK" => Some("Пометка удаления"),
+            "PREDEFINED" => Some("Предопределенный"),
+            "PREDEFINEDDATANAME" => Some("Имя предопределенных данных"),
+            "PARENT" => Some("Родитель"),
+            "OWNER" => Some("Владелец"),
             _ => None,
         };
         if let Some(t) = standard {
@@ -8110,6 +8330,16 @@ fn column_title(
     }
     if let Some(t) = desc_column_title(desc, c) {
         return Ok(t);
+    }
+    if let Some((o, field)) = data_object(form, desc, c)
+        && let Some(ca) = super::generated::catalog_common_attr(form.cfg, o, &field)
+    {
+        return Ok(ca
+            .synonym
+            .0
+            .iter()
+            .find(|(l, t)| l == "ru" && !t.is_empty())
+            .map_or_else(|| ca.name.clone(), |(_, t)| t.clone()));
     }
     let a = data_attribute(form, desc, c)
         .or_else(|| collection_attr(form, desc, c).and_then(|(_, a)| a))

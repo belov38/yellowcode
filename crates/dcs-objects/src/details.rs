@@ -59,27 +59,40 @@ pub fn cell_details(v: &Value, id: u32) -> Option<CellDetails> {
     if item.values.is_empty() {
         return None;
     }
+    let only_resources = item.values.iter().all(|f| f.kind == FieldKind::Resource);
     let mut above = Vec::new();
-    let mut restriction = Vec::new();
+    let mut restriction: Vec<String> = Vec::new();
     let mut grouped = false;
-    let mut queue: std::collections::VecDeque<u32> = item.parents.iter().copied().collect();
+    let mut stack: Vec<(u32, bool)> = item
+        .parents
+        .iter()
+        .rev()
+        .map(|&p| (p, only_resources))
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(p) = queue.pop_front() {
+    while let Some((p, take)) = stack.pop() {
+        let Some(it) = items.get(&p) else { continue };
+        let take = take && it.group.is_empty();
+        if take {
+            above.extend(it.values.iter().cloned());
+        }
         if !seen.insert(p) {
             continue;
         }
-        let Some(it) = items.get(&p) else { continue };
         if !it.group.is_empty() {
             grouped = true;
             for f in &it.group {
-                if !restriction.contains(f) {
+                if !restriction
+                    .iter()
+                    .any(|r| r.to_lowercase() == f.to_lowercase())
+                {
                     restriction.push(f.clone());
                 }
             }
         }
-        above.extend(it.values.iter().cloned());
-        queue.extend(it.parents.iter().copied());
+        stack.extend(it.parents.iter().rev().map(|&q| (q, take)));
     }
+    restriction.sort_by_key(|f| f.to_lowercase());
     Some(CellDetails {
         own: item.values.clone(),
         above,

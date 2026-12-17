@@ -185,9 +185,13 @@ ref=\"d2p1:{}\"/>",
         self.explanation.as_deref().unwrap_or(&self.shown)
     }
 
-    pub fn navigator_xml(&self, hidden: &HashSet<String>) -> Result<Option<String>, String> {
+    pub fn commands_xml(
+        &self,
+        hidden: &HashSet<String>,
+        cats: u8,
+    ) -> Result<Option<String>, String> {
         let root = self.root.as_ref().map_err(|r| r.0.clone())?;
-        let body = node_body(root, hidden, true)?;
+        let body = node_body_cats(root, hidden, true, cats)?;
         let Some(body) = body else {
             return Ok(None);
         };
@@ -197,6 +201,10 @@ xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:cmi=\"htt
 xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{body}</response>"
         )))
+    }
+
+    pub fn navigator_xml(&self, hidden: &HashSet<String>) -> Result<Option<String>, String> {
+        self.commands_xml(hidden, 5)
     }
 
     pub fn func_menu_xml(&self, hidden: &HashSet<String>) -> Result<Option<String>, String> {
@@ -357,6 +365,68 @@ impl Section {
             (Some(u), _) => Err(u.clone()),
             (None, None) => Err(format!("the command {url} of an index other than 0")),
         })
+    }
+
+    pub fn nav_command_name(
+        &self,
+        kind: u32,
+        uuid: &str,
+        hidden: &HashSet<String>,
+        use_fo: bool,
+    ) -> Option<String> {
+        let root = self.root.as_ref().ok()?;
+        let kind_s = kind.to_string();
+        fn walk<'a>(node: &'a Node, kind_s: &str, uuid: &str) -> Option<&'a Command> {
+            if let Some(c) = node
+                .commands
+                .iter()
+                .chain(&node.search)
+                .find(|c| c.reference.0 == kind_s && c.reference.1.eq_ignore_ascii_case(uuid))
+            {
+                return Some(c);
+            }
+            for child in &node.children {
+                if let Some(c) = walk(child, kind_s, uuid) {
+                    return Some(c);
+                }
+            }
+            None
+        }
+        let c = walk(root, &kind_s, uuid)?;
+        if use_fo && c.hidden_by(hidden) {
+            return None;
+        }
+        c.url.strip_prefix("e1cib/command/").map(str::to_owned)
+    }
+
+    pub fn find_command_by_name(
+        &self,
+        name: &str,
+        hidden: &HashSet<String>,
+        use_fo: bool,
+    ) -> Option<String> {
+        let root = self.root.as_ref().ok()?;
+        let wanted = super::model::fold(name);
+        fn walk<'a>(node: &'a Node, wanted: &str) -> Option<&'a Command> {
+            if let Some(c) = node.search.iter().chain(&node.commands).find(|c| {
+                c.url
+                    .strip_prefix("e1cib/command/")
+                    .is_some_and(|u| super::model::fold(u) == wanted)
+            }) {
+                return Some(c);
+            }
+            for child in &node.children {
+                if let Some(c) = walk(child, wanted) {
+                    return Some(c);
+                }
+            }
+            None
+        }
+        let c = walk(root, &wanted)?;
+        if use_fo && c.hidden_by(hidden) {
+            return None;
+        }
+        Some(format!("{}:{}", c.reference.0, c.reference.1))
     }
 }
 
@@ -569,29 +639,40 @@ fn group_xml(node: &Node, hidden: &HashSet<String>, group: Group) -> Result<Stri
     ))
 }
 
-fn node_body(node: &Node, hidden: &HashSet<String>, top: bool) -> Result<Option<String>, String> {
-    let mut out = group_xml(node, hidden, Group::Important)?;
-    out.push_str(&group_xml(node, hidden, Group::Navigator)?);
-    let own = !out.is_empty();
-    for child in &node.children {
-        if let Some(body) = node_body(child, hidden, false)? {
-            if !own {
-                return Err(format!(
-                    "{} без видимых своих команд над вложенными",
-                    node.path
+fn node_body_cats(
+    node: &Node,
+    hidden: &HashSet<String>,
+    top: bool,
+    cats: u8,
+) -> Result<Option<String>, String> {
+    let mut out = String::new();
+    if cats & 1 != 0 {
+        out.push_str(&group_xml(node, hidden, Group::Important)?);
+        out.push_str(&group_xml(node, hidden, Group::Navigator)?);
+        let own = !out.is_empty();
+        for child in &node.children {
+            if let Some(body) = node_body_cats(child, hidden, false, 1)? {
+                if !own {
+                    return Err(format!(
+                        "{} без видимых своих команд над вложенными",
+                        node.path
+                    ));
+                }
+                let shown = esc(&child.shown);
+                out.push_str(&format!(
+                    "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"><cmi:text>{shown}</cmi:text>\
+<cmi:tooltip>{shown}</cmi:tooltip>{body}</cmi:section>",
+                    child.id,
+                    esc(&child.path)
                 ));
             }
-            let shown = esc(&child.shown);
-            out.push_str(&format!(
-                "<cmi:section id=\"{}\" name=\"{}\" include=\"true\"><cmi:text>{shown}</cmi:text>\
-<cmi:tooltip>{shown}</cmi:tooltip>{body}</cmi:section>",
-                child.id,
-                esc(&child.path)
-            ));
+        }
+        if top {
+            out.push_str(&group_xml(node, hidden, Group::SeeAlso)?);
         }
     }
-    if top {
-        for group in [Group::SeeAlso, Group::Create, Group::Reports, Group::Tools] {
+    if top && cats & 4 != 0 {
+        for group in [Group::Create, Group::Reports, Group::Tools] {
             out.push_str(&group_xml(node, hidden, group)?);
         }
     }
@@ -1991,6 +2072,55 @@ impl MainSection {
             .iter()
             .flat_map(|g| &g.commands)
             .filter_map(|c| c.option_object.as_deref())
+    }
+
+    pub fn nav_command_name(
+        &self,
+        kind: u32,
+        uuid: &str,
+        hidden: &HashSet<String>,
+        use_fo: bool,
+    ) -> Option<String> {
+        let wanted = format!("{kind}:{uuid}");
+        let c = self
+            .groups
+            .iter()
+            .flat_map(|g| &g.commands)
+            .find(|c| c.id.eq_ignore_ascii_case(&wanted))?;
+        if use_fo
+            && c.option_object
+                .as_deref()
+                .is_some_and(|o| hidden.contains(o))
+        {
+            return None;
+        }
+        if !c.name_rus.is_empty() {
+            Some(c.name_rus.clone())
+        } else if !c.name_int.is_empty() {
+            Some(c.name_int.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn find_command_by_name(
+        &self,
+        name: &str,
+        hidden: &HashSet<String>,
+        use_fo: bool,
+    ) -> Option<String> {
+        let wanted = super::model::fold(name);
+        let c = self.groups.iter().flat_map(|g| &g.commands).find(|c| {
+            super::model::fold(&c.name_rus) == wanted || super::model::fold(&c.name_int) == wanted
+        })?;
+        if use_fo
+            && c.option_object
+                .as_deref()
+                .is_some_and(|o| hidden.contains(o))
+        {
+            return None;
+        }
+        Some(c.id.clone())
     }
 
     pub fn func_menu_xml(&self) -> Result<String, String> {

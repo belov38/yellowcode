@@ -17,6 +17,8 @@ use std::sync::Arc;
 const CLSID_SEARCH_HISTORY: &str = "a92a9892-86ab-48d1-91c6-754a3c40bfa5";
 const CLSID_WINDOW_SETTINGS: &str = "63a2bd5a-67e3-40d1-86dd-c52a31209da2";
 const CLSID_HELP_SETTINGS: &str = "f3cae74e-d0e4-4d3f-a607-f9a49ffe1cc3";
+const CLSID_CLIENT_SETTINGS: &str = "c2884475-436b-4b59-9fc6-98d34c0cf3d5";
+const CLSID_GLOBAL_SEARCH_HISTORY: &str = "31b7d045-28e3-45ed-b21d-b1a6355a52f1";
 const TYPE_CLIENT_INTERFACE: &str = "a78eb151-4b15-4521-962d-b210ab03a094";
 
 #[derive(Debug, Clone)]
@@ -33,7 +35,16 @@ pub enum UserSettingValue {
     SearchHistory(Vec<SearchHistoryItem>),
     WindowSettings(Vec<(String, String)>),
     ClientInterface(String),
-    HelpSettings { ih: Value, sh: Value },
+    HelpSettings {
+        ih: Value,
+        sh: Value,
+    },
+    ClientSettings {
+        flags: u32,
+        debug_server_http: String,
+        main_style: Option<String>,
+    },
+    GlobalSearchHistory(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -365,6 +376,48 @@ fn encode_setting(
             ]);
             Ok((brace::to_text_with(&root, brace::Newline::CrLf), Vec::new()))
         }
+        UserSettingValue::ClientSettings {
+            flags,
+            debug_server_http,
+            main_style,
+        } => {
+            let style = match main_style.as_deref() {
+                None => vec![brace::Node::int(0)],
+                Some(text) => composite_id_nodes(text).ok_or_else(|| {
+                    UserSettingsError::NotImplemented(format!(
+                        "us:ClientSettings: mainStyle {text:?}"
+                    ))
+                })?,
+            };
+            let root = brace::Node::list(vec![
+                brace::Node::str("#"),
+                brace::Node::atom(CLSID_CLIENT_SETTINGS),
+                brace::Node::list(vec![
+                    brace::Node::int(2),
+                    brace::Node::atom(flags.to_string()),
+                    brace::Node::str(debug_server_http),
+                    brace::Node::list(style),
+                ]),
+            ]);
+            Ok((brace::to_text_with(&root, brace::Newline::CrLf), Vec::new()))
+        }
+        UserSettingValue::GlobalSearchHistory(items) => {
+            let mut body = vec![
+                brace::Node::int(0),
+                brace::Node::atom(items.len().to_string()),
+            ];
+            body.extend(
+                items
+                    .iter()
+                    .map(|s| brace::Node::list(vec![brace::Node::str(s)])),
+            );
+            let root = brace::Node::list(vec![
+                brace::Node::str("#"),
+                brace::Node::atom(CLSID_GLOBAL_SEARCH_HISTORY),
+                brace::Node::list(body),
+            ]);
+            Ok((brace::to_text_with(&root, brace::Newline::CrLf), Vec::new()))
+        }
         UserSettingValue::WindowSettings(entries) => {
             let mut out = format!("{{\"#\",{CLSID_WINDOW_SETTINGS},\r\n{{3,{}", entries.len());
             for (k, v) in entries {
@@ -416,6 +469,12 @@ fn decode_setting(
     }
     if clean.starts_with(&format!("{{\"#\",{CLSID_HELP_SETTINGS},")) {
         return decode_help_settings(ex, &clean).map(Some);
+    }
+    if clean.starts_with(&format!("{{\"#\",{CLSID_CLIENT_SETTINGS},")) {
+        return decode_client_settings(&clean).map(Some);
+    }
+    if clean.starts_with(&format!("{{\"#\",{CLSID_GLOBAL_SEARCH_HISTORY},")) {
+        return decode_global_search_history(&clean).map(Some);
     }
     let val = decode(ex, blob).map_err(|e| classify_call_error(ex, e))?;
     if matches!(val, Value::Undefined) {
@@ -522,6 +581,114 @@ fn decode_help_settings(
     let sh = lists.pop().ok_or_else(|| bad("sh"))?;
     let ih = lists.pop().ok_or_else(|| bad("ih"))?;
     Ok(UserSettingValue::HelpSettings { ih, sh })
+}
+
+fn composite_id_nodes(text: &str) -> Option<Vec<brace::Node>> {
+    let (id, uuid) = match text.split_once(':') {
+        Some((id, uuid)) => (id, Some(uuid)),
+        None => (text, None),
+    };
+    let id: i64 = id.trim().parse().ok()?;
+    let mut nodes = vec![brace::Node::atom(id.to_string())];
+    if let Some(uuid) = uuid {
+        let uuid = uuid.trim().to_ascii_lowercase();
+        let ok = uuid.len() == 36
+            && uuid.char_indices().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    c == '-'
+                } else {
+                    c.is_ascii_hexdigit()
+                }
+            });
+        if !ok {
+            return None;
+        }
+        nodes.push(brace::Node::atom(uuid));
+    }
+    Some(nodes)
+}
+
+fn decode_client_settings(text: &str) -> Result<UserSettingValue, UserSettingsError> {
+    let bad = |why: &str| {
+        UserSettingsError::NotImplemented(format!("userSettings: us:ClientSettings ({why})"))
+    };
+    let root = brace::parse(text).map_err(|_| bad("brace parse"))?;
+    let [tag, clsid, body] = root.as_list().ok_or_else(|| bad("not a list"))? else {
+        return Err(bad("root arity"));
+    };
+    if tag.as_str() != Some("#") || clsid.text() != Some(CLSID_CLIENT_SETTINGS) {
+        return Err(bad("clsid"));
+    }
+    let body = body.as_list().ok_or_else(|| bad("body not a list"))?;
+    let ver = body
+        .first()
+        .and_then(|n| n.as_atom())
+        .and_then(|a| a.parse::<i64>().ok())
+        .ok_or_else(|| bad("version"))?;
+    let flags = body
+        .get(1)
+        .and_then(|n| n.as_u32())
+        .ok_or_else(|| bad("flags"))?;
+    let debug_server_http = if ver >= 1 {
+        body.get(2)
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| bad("debugServerHTTP"))?
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let main_style = if ver >= 2 {
+        let parts = body
+            .get(3)
+            .and_then(|n| n.as_list())
+            .ok_or_else(|| bad("mainStyle"))?;
+        match parts {
+            [id] if id.as_atom() == Some("0") => None,
+            [id] => Some(id.as_atom().ok_or_else(|| bad("mainStyle id"))?.to_owned()),
+            [id, uuid, ..] => Some(format!(
+                "{}:{}",
+                id.as_atom().ok_or_else(|| bad("mainStyle id"))?,
+                uuid.text().ok_or_else(|| bad("mainStyle uuid"))?
+            )),
+            [] => return Err(bad("mainStyle")),
+        }
+    } else {
+        None
+    };
+    Ok(UserSettingValue::ClientSettings {
+        flags,
+        debug_server_http,
+        main_style,
+    })
+}
+
+fn decode_global_search_history(text: &str) -> Result<UserSettingValue, UserSettingsError> {
+    let bad = |why: &str| {
+        UserSettingsError::NotImplemented(format!("userSettings: app:GlobalSearchHistory ({why})"))
+    };
+    let root = brace::parse(text).map_err(|_| bad("brace parse"))?;
+    let [tag, clsid, body] = root.as_list().ok_or_else(|| bad("not a list"))? else {
+        return Err(bad("root arity"));
+    };
+    if tag.as_str() != Some("#") || clsid.text() != Some(CLSID_GLOBAL_SEARCH_HISTORY) {
+        return Err(bad("clsid"));
+    }
+    let body = body.as_list().ok_or_else(|| bad("body not a list"))?;
+    let count = body
+        .get(1)
+        .and_then(|n| n.as_u32())
+        .ok_or_else(|| bad("count"))? as usize;
+    let raw = body.get(2..2 + count).ok_or_else(|| bad("item count"))?;
+    let mut items = Vec::with_capacity(count);
+    for item in raw {
+        let s = item
+            .as_list()
+            .and_then(|l| l.first())
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| bad("item"))?;
+        items.push(s.to_owned());
+    }
+    Ok(UserSettingValue::GlobalSearchHistory(items))
 }
 
 fn decode_window_settings(text: &str) -> Result<UserSettingValue, UserSettingsError> {

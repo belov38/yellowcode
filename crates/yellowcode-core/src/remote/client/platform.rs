@@ -110,29 +110,6 @@ pub(super) fn register(reg: &mut Registry) {
     );
     add(
         reg,
-        "ПоказатьПредупреждение",
-        Arc::new(|ex, args| {
-            let callback = callback_arg(ex, args, 0)?;
-            let t = text_of(ex, args, 1)?;
-            output(ex, "ПоказатьПредупреждение", t);
-            if !matches!(callback, Value::Undefined) {
-                let extra = super::notify::extra(&callback);
-                super::queue::later(ex, callback, vec![extra]);
-            }
-            Ok(Value::Undefined)
-        }),
-    );
-    add(
-        reg,
-        "Предупреждение",
-        Arc::new(|ex, args| {
-            let t = text_of(ex, args, 0)?;
-            output(ex, "Предупреждение", t);
-            Ok(Value::Undefined)
-        }),
-    );
-    add(
-        reg,
         "Состояние",
         Arc::new(|ex, args| {
             let mut t = text_of(ex, args, 0)?;

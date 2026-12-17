@@ -4,7 +4,7 @@ use brace::{Guid, Node};
 use md_model::{Configuration, MdKind, MdObject};
 use mdconf::EntryData;
 
-use super::customize::Customization;
+use super::customize::{AddedField, Customization};
 
 const STORED_TYPE: &str = "26dd7966-73e2-493e-b3f2-ceedf6b9f0c9";
 
@@ -24,6 +24,18 @@ const DEFAULT_NAVIGATOR: &str = "{22,{0},0,0,0,7,\"Navigator\",{1,0},{1,0},0,1,0
 {0,0,0},0,0,1,0,1,{12,{0},0,0,0,0,\"NavigatorExtendedTooltip\",{1,0},{1,0},1,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},\
 {0,0,0},1,{5,0,0,3,0,{0,1,0},{4,4,{0},4},{4,4,{0},4},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e}},\
 0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0},0,3,3,0}";
+
+const ADDED_FIELD_NODE: &str = "{48,{0,02023637-7868-4a5f-8576-835a76e0c9ba},0,1,1,{0,{0,{\"B\",1},0}},1,\"\",1,0,{1,0},{1,0},{0},{0},1,0,2,\
+0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},\"\",-1,-1,1,0,\"\"},{4,0,{0},\"\",-1,-1,1,0,\"\"},{4,4,{0},4},{8,3,0,\
+1,100},{4,4,{0},4},{4,4,{0},4},{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{12,0,0,2,2,2,{1,0},0,{4,4,{0},4},{4,\
+4,{0},4},{8,3,0,1,100},2,{0,1,0},{4,4,{0},4},{3,0,{0},0,1,0,48312c09-257f-4b29-b280-284dd89efc1e},1,0,0,\
+1,0,2},{0,1,0},1,{22,{0,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,\"КонтекстноеМеню\",{1,0},{1,0},0,1,\
+0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{1,1},0,1,0,0,0,3,3,0},1,{\"Pattern\"},{\"Pattern\"},\"\",\"\",{0},\
+0,0,1,{12,{0,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,0,\"РасширеннаяПодсказка\",{1,0},{1,0},1,0,0,2,2,\
+{4,4,{0},4},{8,3,0,1,100},{0,0,0},1,{5,0,0,3,0,{0,1,0},{4,4,{0},4},{4,4,{0},4},{3,0,{0},0,1,0,\
+48312c09-257f-4b29-b280-284dd89efc1e}},0,1,2,{1,{1,0},0},0,0,1,0,0,1,0,3,3,0,0},3,3,0,0,0,0,2,0,1,1,{22,\
+{0},1,0,0,10,\"ПанельДействийВыделенныхСтрок\",{1,0},{1,0},0,1,0,0,0,2,2,{4,4,{0},4},{8,3,0,1,100},{0,0,0},\
+1,{0,1,0,1},0,1,0,0,0,3,3,0},0,0,2,0,0,1,2,0,0,0}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ItemClass {
@@ -150,6 +162,21 @@ struct ItemMeta {
     kind_code: String,
     base_visible: bool,
     base_children: Vec<String>,
+    table_flags: Option<[String; 4]>,
+}
+
+fn table_flags(list: &[Node]) -> Option<[String; 4]> {
+    if list.first().and_then(Node::as_atom) != Some("73") {
+        return None;
+    }
+    let shift = usize::from(has_user_visible(list, ItemClass::Table));
+    let at = |i: usize| {
+        list.get(i - 1 + shift)
+            .and_then(Node::as_atom)
+            .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .map(str::to_string)
+    };
+    Some([at(34)?, at(17)?, at(40)?, at(20)?])
 }
 
 fn uv_index(class: ItemClass) -> usize {
@@ -275,6 +302,9 @@ fn collect_item_meta(
             idx += 2;
         }
     }
+    let table_flags = (class == ItemClass::Table)
+        .then(|| table_flags(list))
+        .flatten();
     out.insert(
         name.clone(),
         ItemMeta {
@@ -282,6 +312,7 @@ fn collect_item_meta(
             kind_code,
             base_visible,
             base_children,
+            table_flags,
         },
     );
     Some(name)
@@ -391,6 +422,68 @@ fn field_record_v7(visible: bool, kind_code: &str) -> Node {
     ])
 }
 
+fn item_id(id: i64) -> Node {
+    Node::list(vec![
+        Node::atom(id.to_string()),
+        Node::atom("02023637-7868-4a5f-8576-835a76e0c9ba"),
+    ])
+}
+
+fn added_field_node(a: &AddedField) -> Result<Node, String> {
+    let no = |what: &str| format!("the field {} the user added: {what}", a.name);
+    let stored = a.stored.as_ref().ok_or_else(|| no("not resolved"))?;
+    let id = a.id.ok_or_else(|| no("without its id"))?;
+    let (menu, tooltip) = a.parts.ok_or_else(|| no("without the ids of its parts"))?;
+    if a.prop.is_empty() {
+        return Err(no("without its numbered path"));
+    }
+    let pattern = brace::parse(&stored.pattern).map_err(|e| no(&format!("its type: {e:?}")))?;
+    let mut node =
+        brace::parse(ADDED_FIELD_NODE).map_err(|e| format!("the added field node: {e:?}"))?;
+    let l = node.as_list_mut().ok_or("the added field node")?;
+    let shape = || "the added field node".to_string();
+    let mut prop = vec![Node::atom(a.prop.len().to_string())];
+    prop.extend(
+        a.prop
+            .iter()
+            .map(|p| Node::list(vec![Node::atom(p.to_string())])),
+    );
+    let mut set = |i: usize, v: Node| -> Result<(), String> {
+        *l.get_mut(i).ok_or_else(shape)? = v;
+        Ok(())
+    };
+    set(1, item_id(id))?;
+    set(7, Node::str(a.name.clone()))?;
+    set(12, Node::list(prop))?;
+    set(29, Node::atom(if a.auto_cell_height { "1" } else { "0" }))?;
+    set(45, pattern)?;
+    set(47, Node::str(a.path.clone()))?;
+    for (at, part_id, suffix) in [
+        (43, Some(menu), "КонтекстноеМеню"),
+        (53, Some(tooltip), "РасширеннаяПодсказка"),
+        (64, None, "ПанельДействийВыделенныхСтрок"),
+    ] {
+        let part = l
+            .get_mut(at)
+            .and_then(Node::as_list_mut)
+            .ok_or_else(shape)?;
+        if let Some(pid) = part_id {
+            *part.get_mut(1).ok_or_else(shape)? = item_id(pid);
+        }
+        *part.get_mut(6).ok_or_else(shape)? = Node::str(format!("{}{suffix}", a.name));
+    }
+    Ok(node)
+}
+
+fn added_field_record_v7(data_path: &str) -> Node {
+    let mut rec = field_record_v7(true, "0");
+    if let Some(l) = rec.as_list_mut() {
+        l[1] = Node::atom("1");
+        l[13] = Node::str(data_path.to_string());
+    }
+    rec
+}
+
 fn button_record_v7(visible: bool) -> Node {
     Node::list(vec![
         Node::atom("1"),
@@ -434,7 +527,10 @@ fn table_record_v7(
     visible: bool,
     moved: &[(String, usize)],
     base: &[String],
+    flags: Option<&[String; 4]>,
 ) -> Node {
+    let flag =
+        |i: usize, default: &str| Node::atom(flags.map_or(default, |f| f[i].as_str()).to_string());
     let props = Node::list(vec![
         Node::atom(if vis_changed { "1" } else { "0" }),
         Node::atom("0"),
@@ -443,14 +539,14 @@ fn table_record_v7(
         empty_lws(),
         empty_lws(),
         Node::atom("0"),
-        Node::atom("0"),
-        Node::atom("1"),
+        flag(0, "0"),
+        flag(1, "1"),
         Node::atom("0"),
         Node::atom("60"),
         Node::atom("0"),
-        Node::atom("1"),
+        flag(2, "1"),
         Node::atom("0"),
-        Node::atom("0"),
+        flag(3, "0"),
         Node::atom("2"),
         Node::atom("0"),
         Node::atom("0"),
@@ -582,6 +678,7 @@ fn keep_unapplied(
     prev: &str,
     meta: &HashMap<String, ItemMeta>,
     hidden: &HashSet<&str>,
+    written: &[&str],
     records: &mut BTreeMap<String, Node>,
     grafts: &mut Grafts,
 ) -> Result<(), String> {
@@ -597,7 +694,9 @@ fn keep_unapplied(
         .unwrap_or_default()
         .iter()
         .filter_map(|r| Some((r.at(0)?.as_str()?, r.at(1)?.as_list()?)))
-        .filter(|(name, rec)| !super::customize::applied(name, rec) || !meta.contains_key(*name))
+        .filter(|(name, rec)| {
+            !super::customize::applied_with(name, rec, written) || !meta.contains_key(*name)
+        })
         .collect();
     if kept.is_empty() {
         return Ok(());
@@ -764,6 +863,19 @@ fn prune_form_59(
     Ok(Node::List(list))
 }
 
+fn record_names(prev: Option<&str>) -> HashSet<String> {
+    let Some(root) = prev.and_then(|p| brace::parse(p.trim_start_matches('\u{feff}')).ok()) else {
+        return HashSet::new();
+    };
+    root.at(2)
+        .and_then(Node::as_list)
+        .and_then(|b| b.get(5..))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| r.at(0)?.as_str().map(str::to_string))
+        .collect()
+}
+
 pub(crate) fn encode_form_settings_v7(
     kind: &str,
     uuid: &str,
@@ -774,6 +886,26 @@ pub(crate) fn encode_form_settings_v7(
     let (_top_base, meta) = collect_form_meta(base_form_59)?;
     let hidden_set: HashSet<&str> = custom.hidden.iter().map(String::as_str).collect();
     let order_map: HashMap<String, Vec<String>> = custom.order.iter().cloned().collect();
+
+    let prev_names = record_names(prev);
+    let mut created: Vec<&AddedField> = Vec::new();
+    let mut written: Vec<&str> = Vec::new();
+    for a in &custom.added {
+        let in_table = a
+            .parent
+            .as_ref()
+            .and_then(|p| meta.get(p))
+            .is_some_and(|m| m.class == ItemClass::Table);
+        if !in_table || meta.contains_key(&a.name) || hidden_set.contains(a.name.as_str()) {
+            continue;
+        }
+        if prev_names.contains(&a.name) {
+            written.push(&a.name);
+        } else if a.stored.is_some() {
+            written.push(&a.name);
+            created.push(a);
+        }
+    }
 
     let mut records: BTreeMap<String, Node> = BTreeMap::new();
     let mut vis_updates: HashMap<String, bool> = HashMap::new();
@@ -788,10 +920,14 @@ pub(crate) fn encode_form_settings_v7(
             Some(cur_order) if !m.base_children.is_empty() => {
                 let filtered: Vec<String> = cur_order
                     .iter()
-                    .filter(|c| m.base_children.contains(c))
+                    .filter(|c| m.base_children.contains(c) || written.contains(&c.as_str()))
                     .cloned()
                     .collect();
-                if filtered.len() == m.base_children.len() {
+                let of_base = filtered
+                    .iter()
+                    .filter(|c| m.base_children.contains(c))
+                    .count();
+                if of_base == m.base_children.len() {
                     compute_order_diff(&m.base_children, &filtered)
                 } else {
                     Vec::new()
@@ -806,7 +942,13 @@ pub(crate) fn encode_form_settings_v7(
             ItemClass::Field => field_record_v7(cur_vis, &m.kind_code),
             ItemClass::Button => button_record_v7(cur_vis),
             ItemClass::Decoration => decoration_record_v7(cur_vis, &m.kind_code),
-            ItemClass::Table => table_record_v7(vis_changed, cur_vis, &moved, &m.base_children),
+            ItemClass::Table => table_record_v7(
+                vis_changed,
+                cur_vis,
+                &moved,
+                &m.base_children,
+                m.table_flags.as_ref(),
+            ),
             ItemClass::Group => {
                 group_record_v7(vis_changed, cur_vis, &m.kind_code, &moved, &m.base_children)
             }
@@ -819,7 +961,25 @@ pub(crate) fn encode_form_settings_v7(
 
     let mut grafts = Grafts::new();
     if let Some(prev) = prev {
-        keep_unapplied(prev, &meta, &hidden_set, &mut records, &mut grafts)?;
+        keep_unapplied(
+            prev,
+            &meta,
+            &hidden_set,
+            &written,
+            &mut records,
+            &mut grafts,
+        )?;
+    }
+    for a in created {
+        let (Some(parent), Some(stored)) = (&a.parent, &a.stored) else {
+            continue;
+        };
+        records.insert(a.name.clone(), added_field_record_v7(&stored.data_path));
+        grafts.entry(parent.clone()).or_default().push((
+            a.name.clone(),
+            Node::atom(CLASSES[1].0),
+            added_field_node(a)?,
+        ));
     }
 
     if records.is_empty() {

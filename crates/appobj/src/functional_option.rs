@@ -326,14 +326,10 @@ fn register_value(
     {
         return Err(refused("регистр периодический или подчинённый регистратору").into());
     }
-    if def
-        .fields
-        .iter()
-        .find(|f| f.name == resource)
-        .is_none_or(|f| f.types.single() != Some(&TypeAtom::Bool))
-    {
-        return Err(refused("ресурс не Булево").into());
-    }
+    let Some(field) = def.fields.iter().find(|f| f.name == resource) else {
+        return Err(refused("ресурс не найден").into());
+    };
+    let boolean = field.types.single() == Some(&TypeAtom::Bool);
     let params = register_parameters(app, reg)
         .ok_or_else(|| refused("параметр функциональных опций не на измерении"))?;
     let mut filter: Vec<(String, Value)> = Vec::new();
@@ -358,6 +354,20 @@ fn register_value(
             }
         }
     }
+    if !boolean {
+        let dims: Vec<&str> = def
+            .fields
+            .iter()
+            .filter(|f| f.role == FieldRole::Dimension)
+            .map(|f| f.name.as_str())
+            .collect();
+        if !dims
+            .iter()
+            .all(|d| filter.iter().any(|(f, _)| fold_name(f) == fold_name(d)))
+        {
+            return Err(refused("не заданы все параметры функциональной опции не Булево").into());
+        }
+    }
     if data_read(ex, app, def.md)? == DataRead::Denied {
         return Err(refused("регистр без права Чтение").into());
     }
@@ -377,6 +387,9 @@ fn register_value(
         }
         if !matches {
             continue;
+        }
+        if !boolean {
+            return Ok(ex.get_member(&selection, resource)?);
         }
         match ex.get_member(&selection, resource)? {
             Value::Bool(b) => any |= b,

@@ -293,6 +293,7 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
                         | "expression"
                         | "denyIncompleteValues"
                         | "use"
+                        | "availableAsField"
                 ) {
                     return Err(refuse(format!("a parameter with {n}")));
                 }
@@ -338,6 +339,11 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
                     out.push_str(
                         "<defaultValue xsi:type=\"xs:dateTime\">0001-01-01T00:00:00</defaultValue>",
                     );
+                } else if applied
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("cfg:DocumentRef."))
+                {
+                    out.push_str("<defaultValue xsi:nil=\"true\"/>");
                 } else if let Some(t) = applied.as_deref().filter(|t| t.contains("Ref.")) {
                     out.push_str("<defaultValue xsi:type=\"");
                     escape(t, &mut out);
@@ -347,6 +353,34 @@ pub(crate) fn params(xml: &[u8]) -> Result<String, QueryError> {
                         "the parameter {name} with a nil value of an unobserved type"
                     )));
                 }
+            } else if value
+                .attribute((XSI, "type"))
+                .is_some_and(|t| t.ends_with(":DesignTimeValue"))
+            {
+                let t = applied
+                    .as_deref()
+                    .filter(|t| t.starts_with("cfg:EnumRef."))
+                    .ok_or_else(|| {
+                        refuse(format!(
+                            "the parameter {name} with a design time value of another type"
+                        ))
+                    })?;
+                let text = value.text().unwrap_or("");
+                let enum_name = t.trim_start_matches("cfg:EnumRef.");
+                let v = text
+                    .strip_prefix("Перечисление.")
+                    .and_then(|r| r.strip_prefix(enum_name))
+                    .and_then(|r| r.strip_prefix('.'))
+                    .ok_or_else(|| {
+                        refuse(format!(
+                            "the parameter {name} with the design time value {text}"
+                        ))
+                    })?;
+                out.push_str("<defaultValue xsi:type=\"");
+                escape(t, &mut out);
+                out.push_str("\">");
+                escape(v, &mut out);
+                out.push_str("</defaultValue>");
             } else {
                 element(value, "defaultValue", &mut out)?;
             }

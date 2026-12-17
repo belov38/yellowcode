@@ -82,8 +82,10 @@ pub(crate) struct FormRights {
     pub restricted: bool,
     pub based_on_denied: HashSet<Guid>,
     pub cmd_denied: HashSet<Guid>,
+    pub denied_cmd_buttons: HashSet<String>,
     pub form_cmd_denied: HashSet<String>,
     pub nav_denied: HashSet<Guid>,
+    pub object_denied: Vec<&'static str>,
     pub unviewable_items: HashSet<String>,
     pub user_hidden_items: BTreeSet<String>,
     pub user_shown_items: BTreeSet<String>,
@@ -110,8 +112,10 @@ impl FormRights {
             || !self.list.is_empty()
             || !self.based_on_denied.is_empty()
             || !self.cmd_denied.is_empty()
+            || !self.denied_cmd_buttons.is_empty()
             || !self.form_cmd_denied.is_empty()
             || !self.nav_denied.is_empty()
+            || !self.object_denied.is_empty()
             || !self.unviewable_items.is_empty()
             || !self.user_hidden_items.is_empty()
             || !self.user_shown_items.is_empty()
@@ -232,6 +236,7 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
     let cfg = &app.model().config;
     let restricted = app.session_has_role_restrictions(ex);
     let form_roles = app.form_roles(ex);
+    let cmi_roles = app.cmi_roles(ex);
 
     let mut out = FormRights {
         list: super::elements::list_rights(cfg, ex, form_id),
@@ -263,7 +268,11 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
             }
             if let Some(vr) = view_r {
                 if o.kind == MdKind::CommonCommand
-                    && !app.session_md_right(ex, RightTarget::Object(o.id), Right(vr))
+                    && !app.cmi_has_right(
+                        cmi_roles.as_deref(),
+                        RightTarget::Object(o.id),
+                        Right(vr),
+                    )
                 {
                     out.cmd_denied.insert(o.id);
                 }
@@ -276,12 +285,34 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                 }
                 for c in &o.children {
                     if c.tag == ChildTag::Command
-                        && !app.session_md_right(ex, RightTarget::Object(c.id), Right(vr))
+                        && !app.cmi_has_right(
+                            cmi_roles.as_deref(),
+                            RightTarget::Object(c.id),
+                            Right(vr),
+                        )
                     {
                         out.cmd_denied.insert(c.id);
                     }
                 }
             }
+        }
+    }
+
+    let generated = super::generated::of_urn(cfg, form_id).or_else(|| {
+        super::elements::locate(cfg, form_id)
+            .ok()
+            .and_then(|(id, _, _)| super::generated::of_pseudo(cfg, id))
+    });
+    if let Some(g) = generated {
+        use super::generated::GenKind;
+        if matches!(g.kind, GenKind::Object | GenKind::Folder | GenKind::Record) {
+            let o = g.object;
+            out.object_denied =
+                object_denied(o.kind, g.kind == GenKind::Record, &mut |right: &str| {
+                    MdRight::from_name(right).is_none_or(|r| {
+                        app.session_md_right(ex, RightTarget::Object(o.id), Right(r))
+                    })
+                });
         }
     }
 
@@ -339,6 +370,24 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
                     .find(|n| n.is_element() && n.tag_name().name() == "Edit")
                     .is_none_or(|n| UseForRoles::parse(n).is_use(cfg, &form_roles));
             let source = attr_source(cfg, a);
+            if let Some(AttrSource::Object(i)) = source
+                && a.children().any(|n| {
+                    n.is_element()
+                        && n.tag_name().name() == "MainAttribute"
+                        && n.text() == Some("true")
+                })
+            {
+                let o = &cfg.objects[i];
+                let ty = attr_type(a).unwrap_or_default();
+                let record = ty.contains("RecordManager");
+                if !ty.contains("RecordSet") {
+                    out.object_denied = object_denied(o.kind, record, &mut |right: &str| {
+                        MdRight::from_name(right).is_none_or(|r| {
+                            app.session_md_right(ex, RightTarget::Object(o.id), Right(r))
+                        })
+                    });
+                }
+            }
             if !view {
                 out.field_imode
                     .insert(("root".to_string(), fold_name(name)), FieldIMode::None);
@@ -486,10 +535,197 @@ pub(crate) fn compute(app: &Application, ex: &mut bsl_vm::Execution, form_id: &s
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "ChildItems")
     {
-        walk_items(cfg, ex, &form_roles, items_node, &eval_path, &mut out);
+        walk_items(
+            app,
+            cfg,
+            ex,
+            &form_roles,
+            cmi_roles.as_deref(),
+            items_node,
+            &eval_path,
+            &mut out,
+        );
+    }
+    if let Some(bar_node) = root
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "AutoCommandBar")
+        && let Some(bar_items) = bar_node
+            .children()
+            .find(|n| n.is_element() && n.tag_name().name() == "ChildItems")
+    {
+        walk_bar_cmd_buttons(app, cfg, cmi_roles.as_deref(), bar_items, &mut out);
     }
 
     out
+}
+
+fn md_kind_of_cmd(kind: &str) -> Option<MdKind> {
+    Some(match kind {
+        "Catalog" => MdKind::Catalog,
+        "Document" => MdKind::Document,
+        "DocumentJournal" => MdKind::DocumentJournal,
+        "InformationRegister" => MdKind::InformationRegister,
+        "AccumulationRegister" => MdKind::AccumulationRegister,
+        "AccountingRegister" => MdKind::AccountingRegister,
+        "CalculationRegister" => MdKind::CalculationRegister,
+        "ChartOfAccounts" => MdKind::ChartOfAccounts,
+        "ChartOfCharacteristicTypes" => MdKind::ChartOfCharacteristicTypes,
+        "ChartOfCalculationTypes" => MdKind::ChartOfCalculationTypes,
+        "ExchangePlan" => MdKind::ExchangePlan,
+        "BusinessProcess" => MdKind::BusinessProcess,
+        "Task" => MdKind::Task,
+        "DataProcessor" => MdKind::DataProcessor,
+        "Report" => MdKind::Report,
+        "FilterCriterion" => MdKind::FilterCriterion,
+        "Constant" => MdKind::Constant,
+        "CommonForm" => MdKind::CommonForm,
+        _ => return None,
+    })
+}
+
+fn has_form_ref(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Ref(r)) => r.id.is_some_and(|u| u != Guid::NIL) || !r.name.is_empty(),
+        Some(Value::Text(s)) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn cmi_command_allowed(
+    cfg: &Configuration,
+    app: &Application,
+    cmi_roles: Option<&[Guid]>,
+    cmd_name: &str,
+) -> Option<bool> {
+    let view_r = MdRight::from_name("View");
+    let check_right = |target: RightTarget<'_>, kind: MdKind, right: Option<MdRight>| -> bool {
+        let Some(r) = right else {
+            return true;
+        };
+        if !r.is_applicable(kind) {
+            return true;
+        }
+        app.cmi_has_right(cmi_roles, target, Right(r))
+    };
+
+    if let Some(common_cmd) = cmd_name.strip_prefix("CommonCommand.") {
+        let Some(o) = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == MdKind::CommonCommand && o.name == common_cmd)
+        else {
+            return Some(false);
+        };
+        return Some(check_right(
+            RightTarget::Object(o.id),
+            MdKind::CommonCommand,
+            view_r,
+        ));
+    }
+
+    if let Some((object, cmd)) = cmd_name.split_once(".StandardCommand.") {
+        let (kind_str, name) = object.split_once('.')?;
+        if kind_str == "Form" {
+            return None;
+        }
+        let kind = md_kind_of_cmd(kind_str)?;
+        let Some(o) = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == kind && o.name == name)
+        else {
+            return Some(false);
+        };
+        if matches!(o.prop("UseStandardCommands"), Some(Value::Bool(false))) {
+            return Some(false);
+        }
+        match (kind, cmd) {
+            (MdKind::CommonForm, "Open") => {
+                if matches!(o.prop("FormType"), Some(Value::Text(t)) if t == "Ordinary") {
+                    return Some(false);
+                }
+                return Some(check_right(RightTarget::Object(o.id), kind, view_r));
+            }
+            (MdKind::DataProcessor, "Open") => {
+                if !has_form_ref(o.prop("DefaultForm")) && !has_form_ref(o.prop("AuxiliaryForm")) {
+                    return Some(false);
+                }
+                return Some(check_right(RightTarget::Object(o.id), kind, view_r));
+            }
+            (MdKind::Report, "Open") => {
+                return Some(check_right(RightTarget::Object(o.id), kind, view_r));
+            }
+            (_, "OpenList" | "Open") => {
+                return Some(check_right(RightTarget::Object(o.id), kind, view_r));
+            }
+            (MdKind::InformationRegister, "Create") => {
+                let r = MdRight::from_name("Update");
+                return Some(check_right(RightTarget::Object(o.id), kind, r));
+            }
+            (_, "Create" | "CreateFolder") => {
+                let r = MdRight::from_name("InteractiveInsert");
+                return Some(check_right(RightTarget::Object(o.id), kind, r));
+            }
+            _ => return None,
+        }
+    }
+
+    if let Some((object, cmd)) = cmd_name.split_once(".Command.") {
+        let (kind_str, name) = object.split_once('.')?;
+        if kind_str == "Form" {
+            return None;
+        }
+        let kind = md_kind_of_cmd(kind_str)?;
+        let Some(o) = cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == kind && o.name == name)
+        else {
+            return Some(false);
+        };
+        let Some(ch) = o
+            .children
+            .iter()
+            .find(|c| c.tag == ChildTag::Command && c.name == cmd)
+        else {
+            return Some(false);
+        };
+        let allowed = view_r
+            .is_none_or(|vr| app.cmi_has_right(cmi_roles, RightTarget::Object(ch.id), Right(vr)));
+        return Some(allowed);
+    }
+
+    None
+}
+
+fn walk_bar_cmd_buttons(
+    app: &Application,
+    cfg: &Configuration,
+    cmi_roles: Option<&[Guid]>,
+    container: roxmltree::Node<'_, '_>,
+    out: &mut FormRights,
+) {
+    for node in container.children().filter(|n| n.is_element()) {
+        if node.tag_name().name() == "Button"
+            && let Some(name) = node.attribute("name")
+            && let Some(cmd) = node
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "CommandName")
+                .and_then(|c| c.text())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            && cmi_command_allowed(cfg, app, cmi_roles, cmd) == Some(false)
+        {
+            out.denied_cmd_buttons.insert(name.to_string());
+            continue;
+        }
+        if let Some(ch) = node
+            .children()
+            .find(|c| c.is_element() && c.tag_name().name() == "ChildItems")
+        {
+            walk_bar_cmd_buttons(app, cfg, cmi_roles, ch, out);
+        }
+    }
 }
 
 fn eval_data_path(
@@ -675,10 +911,13 @@ fn eval_data_path(
     (can_view, can_edit, is_dl)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_items<F>(
+    app: &Application,
     cfg: &Configuration,
     ex: &mut bsl_vm::Execution,
     form_roles: &[Guid],
+    cmi_roles: Option<&[Guid]>,
     container: roxmltree::Node<'_, '_>,
     eval_path: &F,
     out: &mut FormRights,
@@ -689,6 +928,19 @@ fn walk_items<F>(
         let tag = node.tag_name().name();
         let name = node.attribute("name");
         if let Some(name) = name {
+            if tag == "Button"
+                && let Some(cmd) = node
+                    .children()
+                    .find(|c| c.is_element() && c.tag_name().name() == "CommandName")
+                    .and_then(|c| c.text())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                && cmi_command_allowed(cfg, app, cmi_roles, cmd) == Some(false)
+            {
+                out.denied_cmd_buttons.insert(name.to_string());
+                continue;
+            }
+
             if let Some(dp) = node
                 .children()
                 .find(|c| c.is_element() && c.tag_name().name() == "DataPath")
@@ -740,7 +992,7 @@ fn walk_items<F>(
             .children()
             .find(|c| c.is_element() && c.tag_name().name() == "ChildItems")
         {
-            walk_items(cfg, ex, form_roles, ch, eval_path, out);
+            walk_items(app, cfg, ex, form_roles, cmi_roles, ch, eval_path, out);
         }
     }
 }
@@ -750,6 +1002,46 @@ fn is_editable_field_tag(tag: &str) -> bool {
         tag,
         "InputField" | "CheckBoxField" | "RadioButtonField" | "PictureField" | "Table"
     )
+}
+
+fn attr_type<'a>(attr_node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    let ty_node = attr_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "Type")?;
+    ty_node
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "Type")
+        .and_then(|n| n.text())
+        .map(str::trim)
+}
+
+fn object_denied(
+    kind: MdKind,
+    record: bool,
+    has: &mut dyn FnMut(&str) -> bool,
+) -> Vec<&'static str> {
+    let applicable = |name: &str| MdRight::from_name(name).is_some_and(|r| r.is_applicable(kind));
+    let mut allowed = |rights: &[&str]| -> bool {
+        let rights: Vec<&str> = rights.iter().copied().filter(|r| applicable(r)).collect();
+        rights.is_empty() || rights.iter().any(|r| has(r))
+    };
+    let mut out = Vec::new();
+    if record {
+        if !allowed(&["Update"]) {
+            out.push("Copy");
+        }
+        return out;
+    }
+    if !allowed(&["InteractiveInsert"]) {
+        out.push("Copy");
+    }
+    if !allowed(&["InteractiveSetDeletionMark", "InteractiveClearDeletionMark"]) {
+        out.push("SetDeletionMark");
+    }
+    if !allowed(&["InteractiveDelete"]) {
+        out.push("Delete");
+    }
+    out
 }
 
 fn attr_source(cfg: &Configuration, attr_node: roxmltree::Node<'_, '_>) -> Option<AttrSource> {

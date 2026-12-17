@@ -708,6 +708,61 @@ impl FormRun {
         self.collection(attr, Some(ti))
     }
 
+    pub fn coll_uobject_path(&self, c: Coll) -> Result<String, String> {
+        let CollKey::Table((at, table)) = c.0 else {
+            return Err(format!(
+                "{}: uobjects path of a value tree is not used (trees sort locally)",
+                self.coll_path(c)
+            ));
+        };
+        let attr_id = &self
+            .st
+            .attrs
+            .get(at)
+            .ok_or_else(|| not_known(&self.coll_path(c)))?
+            .attribute
+            .field
+            .id;
+        let a_idx = self
+            .opened
+            .properties
+            .iter()
+            .position(|(x, _)| x == attr_id)
+            .unwrap_or(at);
+        let Some(ti) = table else {
+            return Ok(a_idx.to_string());
+        };
+        let data = self
+            .d
+            .data
+            .as_ref()
+            .ok_or_else(|| not_known(&self.coll_path(c)))?;
+        if let Some(slot) = data
+            .layout
+            .iter()
+            .position(|s| *s == super::Slot::Table(ti))
+        {
+            return Ok(format!("{a_idx} {slot}"));
+        }
+        if let Some((r, rec)) = data
+            .records
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.sets.contains(&ti))
+            && let Some(slot) = data
+                .layout
+                .iter()
+                .position(|s| *s == super::Slot::Records(r))
+            && let Some(j) = rec.sets.iter().position(|&t| t == ti)
+        {
+            return Ok(format!("{a_idx} {slot} {j}"));
+        }
+        Err(format!(
+            "{}: no slot in form data layout",
+            self.coll_path(c)
+        ))
+    }
+
     pub fn coll_fragment(&self, c: Coll, id: i64) -> Option<FragmentAsk> {
         let CollKey::Table((at, None)) = c.0 else {
             return None;

@@ -238,51 +238,186 @@ fn extension_always_available(
 
 const WARNING_TITLE: &str = "1С:Предприятие";
 
-fn warning(ex: &mut Execution, args: &[Arg]) -> CallResult<bool> {
-    const KIND: &str = "ПредупреждениеАсинх";
-    let text = text(ex, args, 0)?;
-    let scenario = host_data(ex)
-        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
-    if !scenario {
-        super::platform::output(ex, KIND, text);
-        return Ok(true);
-    }
-    for (i, what) in [(1, "the timeout"), (2, "the title")] {
-        if !matches!(arg(ex, args, i)?, Value::Undefined) {
-            return Err(CallError::Exc(super::stop(
-                ex,
-                &format!(
-                    "{KIND}: {what} of a warning shown to the user was not observed: not implemented on this client"
-                ),
-                false,
-            )));
+struct WarningArgs {
+    text: String,
+    positive_timeout: u32,
+    title: String,
+}
+
+fn parse_warning_args(ex: &mut Execution, args: &[Arg], first: usize) -> CallResult<WarningArgs> {
+    let raw_text = arg(ex, args, first)?;
+    let is_formatted = platform_catalog::catalog()
+        .find_type("ФорматированнаяСтрока")
+        .is_some_and(|t| raw_text.type_id() == bsl_vm::TypeId::of_catalog(t));
+    let text = match &raw_text {
+        Value::String(s) => s.to_string_lossy(),
+        _ if is_formatted => ex.present(&raw_text)?.to_string_lossy(),
+        _ => {
+            let pos = first + 1;
+            return Err(bsl_vm::HostError::text(
+                &format!("Неверный тип параметра ({pos})"),
+                &format!("Invalid parameter type ({pos})"),
+            )
+            .into());
         }
+    };
+    let positive_timeout = match arg(ex, args, first + 1)? {
+        Value::Undefined => 0,
+        Value::Number(n) => {
+            let compat = host_data(ex)
+                .and_then(|d| {
+                    d.bridge
+                        .borrow()
+                        .session
+                        .login_info()
+                        .and_then(|l| l.compatibility_mode)
+                })
+                .unwrap_or(80501);
+            if n.is_negative() && compat > 80308 {
+                let pos = first + 2;
+                return Err(bsl_vm::HostError::text(
+                    &format!("Недопустимое значение параметра (параметр номер '{pos}')"),
+                    &format!("Invalid parameter value (parameter number '{pos}')"),
+                )
+                .into());
+            }
+            let trunc = n.trunc_to_i64_saturating();
+            if trunc >= 1 {
+                u32::try_from(trunc).unwrap_or(u32::MAX)
+            } else {
+                0
+            }
+        }
+        _ => {
+            let pos = first + 2;
+            return Err(bsl_vm::HostError::text(
+                &format!("Неверный тип параметра ({pos})"),
+                &format!("Invalid parameter type ({pos})"),
+            )
+            .into());
+        }
+    };
+    let title = match arg(ex, args, first + 2)? {
+        Value::Undefined => String::new(),
+        Value::String(s) => s.to_string_lossy(),
+        _ => {
+            let pos = first + 3;
+            return Err(bsl_vm::HostError::text(
+                &format!("Неверный тип параметра ({pos})"),
+                &format!("Invalid parameter type ({pos})"),
+            )
+            .into());
+        }
+    };
+    Ok(WarningArgs {
+        text,
+        positive_timeout,
+        title,
+    })
+}
+
+fn warning_in_scenario(
+    ex: &mut Execution,
+    kind: &str,
+    parsed: &WarningArgs,
+    close_all_closes: bool,
+) -> CallResult<bool> {
+    if parsed.positive_timeout > 0 {
+        return Err(CallError::Exc(super::stop(
+            ex,
+            &format!(
+                "{kind}: a positive timeout ({}s) of a warning shown to the user was not observed: not implemented on this client",
+                parsed.positive_timeout
+            ),
+            false,
+        )));
     }
-    let waits = host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(&text));
-    let (settled, answer, by) = match got_unless(ex, KIND, &text, "OK", waits)? {
+    let waits = host_data(ex).is_some_and(|d| d.bridge.borrow().ui.waits(&parsed.text));
+    let (settled, answer, by) = match got_unless(ex, kind, &parsed.text, "OK", waits)? {
         None => (false, String::new(), "waits"),
         Some(Got::Timeout) => (true, "OK".to_string(), "timeout"),
         Some(Got::Default) => (true, "OK".to_string(), "default"),
         Some(Got::Answer { text: a, by }) => {
-            let a = closing(&a).1;
-            let a = a.trim();
-            if a == "1" || fold_name(a) == fold_name("OK") {
+            let (is_close_all, rest) = closing(&a);
+            let trimmed = rest.trim();
+            if (close_all_closes && is_close_all)
+                || trimmed == "1"
+                || fold_name(trimmed) == fold_name("OK")
+            {
                 (true, "OK".to_string(), by)
             } else {
                 (false, String::new(), "waits")
             }
         }
     };
+    let title = if parsed.title.is_empty() {
+        WARNING_TITLE.to_string()
+    } else {
+        parsed.title.clone()
+    };
     journal_question(
         ex,
-        KIND,
-        &text,
+        kind,
+        &parsed.text,
         answer,
         by,
         vec!["OK".to_string()],
-        WARNING_TITLE.to_string(),
+        title,
     );
     Ok(settled)
+}
+
+fn warning_async(ex: &mut Execution, args: &[Arg]) -> CallResult<bool> {
+    const KIND: &str = "ПредупреждениеАсинх";
+    let parsed = parse_warning_args(ex, args, 0)?;
+    let scenario = host_data(ex)
+        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
+    if !scenario {
+        super::platform::output(ex, KIND, parsed.text);
+        return Ok(true);
+    }
+    warning_in_scenario(ex, KIND, &parsed, false)
+}
+
+fn show_warning(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+    const KIND: &str = "ПоказатьПредупреждение";
+    let callback = super::platform::callback_arg(ex, args, 0)?;
+    let parsed = parse_warning_args(ex, args, 1)?;
+    let scenario = host_data(ex)
+        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
+    if !scenario {
+        super::platform::output(ex, KIND, parsed.text);
+        if !matches!(callback, Value::Undefined) {
+            let extra = super::notify::extra(&callback);
+            super::queue::later(ex, callback, vec![extra]);
+        }
+        return Ok(Value::Undefined);
+    }
+    let answered = warning_in_scenario(ex, KIND, &parsed, true)?;
+    if answered && !matches!(callback, Value::Undefined) {
+        let extra = super::notify::extra(&callback);
+        super::queue::later(ex, callback, vec![extra]);
+    }
+    Ok(Value::Undefined)
+}
+
+fn modal_warning(ex: &mut Execution, args: &[Arg]) -> CallResult<Value> {
+    const KIND: &str = "Предупреждение";
+    let parsed = parse_warning_args(ex, args, 0)?;
+    let scenario = host_data(ex)
+        .is_some_and(|d| d.bridge.borrow().ui.answers.unanswered == super::ui::Unanswered::Wait);
+    if !scenario {
+        super::platform::output(ex, KIND, parsed.text);
+        return Ok(Value::Undefined);
+    }
+    if !warning_in_scenario(ex, KIND, &parsed, true)? {
+        return Err(CallError::Exc(super::stop_with(
+            ex,
+            &format!("{KIND}: the code waits for the warning window"),
+            super::StopKind::Waits,
+        )));
+    }
+    Ok(Value::Undefined)
 }
 
 fn question(ex: &mut Execution, kind: &str, args: &[Arg], first: usize) -> CallResult<Value> {
@@ -756,10 +891,20 @@ pub(super) fn register(reg: &mut Registry) {
     );
     add(
         reg,
+        "ПоказатьПредупреждение",
+        Arc::new(|ex, args| show_warning(ex, args)),
+    );
+    add(
+        reg,
+        "Предупреждение",
+        Arc::new(|ex, args| modal_warning(ex, args)),
+    );
+    add(
+        reg,
         "ПредупреждениеАсинх",
         Arc::new(|ex, args| {
             let p = ex.new_promise();
-            if warning(ex, args)? {
+            if warning_async(ex, args)? {
                 super::queue::settle_later(ex, p.clone(), Ok(Value::Undefined));
             }
             Ok(p)

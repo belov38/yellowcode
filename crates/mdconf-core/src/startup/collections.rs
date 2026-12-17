@@ -22,6 +22,13 @@ macro_rules! present {
 pub(super) fn count(node: &Node) -> Option<usize> {
     usize::try_from(node.text()?.trim().parse::<i64>().ok()?).ok()
 }
+fn format_i64(n: i64, buf: &mut [u8; 24]) -> &str {
+    use std::io::Write;
+    let mut cursor = std::io::Cursor::new(buf.as_mut_slice());
+    let _ = write!(cursor, "{n}");
+    let len = usize::try_from(cursor.position()).unwrap_or(0);
+    std::str::from_utf8(buf.get(..len).unwrap_or(&[])).unwrap_or("")
+}
 pub(super) fn slice(nodes: &[Node], from: usize, count: usize) -> &[Node] {
     let tail = nodes.get(from..).unwrap_or(&[]);
     tail.get(..count.min(tail.len())).unwrap_or(tail)
@@ -288,16 +295,30 @@ impl ManagedValueContext<'_> {
         } else {
             "false"
         };
-        Ok(Some(
-            Xml::new(self.memory_budget(), tag, 0, 2)?
-                .child(Xml::leaf(self.memory_budget(), "xr:Ref", name.as_str(), 0)?)?
-                .child(Xml::leaf(
-                    self.memory_budget(),
-                    "xr:LoadTransparent",
-                    transparent,
-                    0,
-                )?)?,
-        ))
+        let pixel = list
+            .get(4)
+            .and_then(|n| n.text()?.trim().parse::<i64>().ok())
+            .zip(
+                list.get(5)
+                    .and_then(|n| n.text()?.trim().parse::<i64>().ok()),
+            )
+            .filter(|&(tx, ty)| tx != -1 || ty != -1);
+        let budget = self.memory_budget();
+        let mut root = Xml::new(budget, tag, 0, if pixel.is_some() { 3 } else { 2 })?
+            .child(Xml::leaf(budget, "xr:Ref", name.as_str(), 0)?)?
+            .child(Xml::leaf(budget, "xr:LoadTransparent", transparent, 0)?)?;
+        if let Some((tx, ty)) = pixel {
+            let mut bx = [0u8; 24];
+            let mut by = [0u8; 24];
+            let x = format_i64(tx, &mut bx);
+            let y = format_i64(ty, &mut by);
+            root = root.child(
+                Xml::new(budget, "xr:TransparentPixel", 2, 0)?
+                    .attr(budget, "x", x)?
+                    .attr(budget, "y", y)?,
+            )?;
+        }
+        Ok(Some(root))
     }
     fn cp_links(
         &self,

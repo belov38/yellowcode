@@ -975,6 +975,7 @@ dependencies = [
  "bsl-stdlib",
  "bsl-vm",
  "platform-catalog",
+ "query",
  "query-builder",
  "query-syntax",
  "roxmltree",
@@ -3093,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "onec-desktop"
-version = "0.1.0-alpha.54"
+version = "0.1.0-alpha.55"
 dependencies = [
  "cf-fixtures",
  "dunce",

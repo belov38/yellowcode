@@ -41,6 +41,7 @@ pub(crate) struct PivotPlan {
     pub res: Vec<PivotRes>,
     pub dims: Vec<String>,
     pub periods: Vec<String>,
+    pub period_roles: Vec<(u32, String)>,
 }
 
 pub(crate) fn applies(
@@ -64,6 +65,9 @@ pub(crate) fn applies(
 fn field_title(f: &SetField) -> String {
     if !f.title.is_empty() {
         return f.title.clone();
+    }
+    if let Some((_, t)) = crate::BALANCE_PERIODS.iter().find(|(p, _)| *p == f.path) {
+        return (*t).to_string();
     }
     for (suffix, t) in [
         ("НачальныйОстаток", "Начальный остаток"),
@@ -207,6 +211,17 @@ pub(crate) fn plan(
         })
         .collect();
     main.sort();
+    let period_roles: Vec<(u32, String)> = main
+        .iter()
+        .map(|(n, p)| {
+            let title = fields
+                .iter()
+                .find(|f| f.path == *p)
+                .map(field_title)
+                .unwrap_or_default();
+            (*n, title)
+        })
+        .collect();
     let periods: Vec<String> = main.into_iter().map(|(_, p)| p).collect();
     let rows = used_items(ex, item, "Строки")?;
     let cols = used_items(ex, item, "Колонки")?;
@@ -298,6 +313,7 @@ pub(crate) fn plan(
         res,
         dims,
         periods,
+        period_roles,
     })
 }
 
@@ -560,6 +576,39 @@ impl BalanceGroups {
     fn count(&self) -> usize {
         self.open_res.len()
     }
+}
+
+fn record_fields(
+    ex: &mut Execution,
+    t: &PivotPlan,
+    path: &str,
+    group: crate::details::FieldValue,
+    first: Option<&Rec>,
+) -> CallResult<Vec<crate::details::FieldValue>> {
+    let mut out = vec![group];
+    let own = t.periods.iter().position(|p| fold(p) == fold(path));
+    if let (Some(own), Some(rec)) = (own, first) {
+        let n = t.period_roles.get(own).map_or(u32::MAX, |r| r.0);
+        for (j, p) in t.periods.iter().enumerate() {
+            let Some((m, title)) = t.period_roles.get(j) else {
+                continue;
+            };
+            if *m <= n || j == own {
+                continue;
+            }
+            let value = rec.periods.get(j).cloned().unwrap_or(Value::Null);
+            let text = ex.present(&value)?.to_string_lossy();
+            out.push(crate::details::FieldValue {
+                path: p.clone(),
+                title: title.clone(),
+                value,
+                text,
+                kind: crate::details::FieldKind::Group,
+            });
+        }
+    }
+    out.sort_by_key(|f| f.path.to_lowercase());
+    Ok(out)
 }
 
 struct DimSlot {
@@ -907,6 +956,22 @@ pub(crate) fn write(
         1 => vgs.push("<vg><b>1</b><g>Begin</g></vg>".to_string()),
         n => vgs.push(format!("<vg><b>1</b><e>{n}</e><g>Begin</g></vg>")),
     }
+    let resource_details =
+        |cid: Option<u32>, n: usize, v: &Value, text: &str, row: Option<u32>, j: usize| {
+            if let Some(d) = details {
+                d.values(
+                    cid,
+                    vec![crate::details::FieldValue {
+                        path: c.res_paths.get(n).cloned().unwrap_or_default(),
+                        title: t.res.get(n).map(|r| r.title.clone()).unwrap_or_default(),
+                        value: v.clone(),
+                        text: text.to_string(),
+                        kind: crate::details::FieldKind::Resource,
+                    }],
+                    &[row, header_ids.get(j).copied().flatten()],
+                );
+            }
+        };
     let mut came_all: Vec<usize> = Vec::new();
     let cells = |ex: &mut Execution,
                  row: &mut Row,
@@ -975,19 +1040,8 @@ pub(crate) fn write(
                 } else {
                     filled.get(n)
                 };
-                if let (Some(d), Some(v)) = (details, &v) {
-                    let path = c.res_paths.get(n).cloned().unwrap_or_default();
-                    d.values(
-                        cid,
-                        vec![crate::details::FieldValue {
-                            path,
-                            title: res.title.clone(),
-                            value: v.clone(),
-                            text: text.clone(),
-                            kind: crate::details::FieldKind::Resource,
-                        }],
-                        &[parent, header_ids.get(j).copied().flatten()],
-                    );
+                if let Some(v) = &v {
+                    resource_details(cid, n, v, &text, parent, j);
                 }
                 if let Some(f) = f {
                     put(row, texts, col, &text, f, cid, false);
@@ -1044,7 +1098,10 @@ pub(crate) fn write(
         sheet.rows.insert(r, row);
         r += 1;
         if let Some(inner) = t.rows.get(1) {
-            let _inner_grouping = id();
+            let inner_grouping = id();
+            if let Some(d) = details {
+                d.group(inner_grouping, &[inner.axis.path.as_str()], &[name_id]);
+            }
             let mut inner_groups: Vec<(usize, Vec<usize>, usize)> = Vec::new();
             let mut inner_pos: Vec<Option<usize>> = vec![None; c.keys.get(1).map_or(0, Vec::len)];
             for (pos_in_set, &i) in set.iter().enumerate() {
@@ -1087,18 +1144,17 @@ pub(crate) fn write(
                     let mut irow = new_row();
                     let iname_id = id();
                     if let (Some(d), Some(key)) = (details, inner_key) {
-                        d.group(inner_item, &[inner.axis.path.as_str()], &[name_id]);
-                        d.values(
-                            iname_id,
-                            vec![crate::details::FieldValue {
-                                path: inner.axis.path.clone(),
-                                title: inner.axis.title.clone(),
-                                value: key.value.clone(),
-                                text: key.text.clone(),
-                                kind: crate::details::FieldKind::Group,
-                            }],
-                            &[inner_item],
-                        );
+                        let value = crate::details::FieldValue {
+                            path: inner.axis.path.clone(),
+                            title: inner.axis.title.clone(),
+                            value: key.value.clone(),
+                            text: key.text.clone(),
+                            kind: crate::details::FieldKind::Group,
+                        };
+                        let first = inner_set.first().and_then(|&i| c.recs.get(i));
+                        let record = record_fields(ex, t, &inner.axis.path, value.clone(), first)?;
+                        d.values(inner_item, record, &[inner_grouping]);
+                        d.values(iname_id, vec![value], &[inner_item]);
                     }
                     put(
                         &mut irow,
@@ -1223,6 +1279,9 @@ pub(crate) fn write(
                                     Some(v) => number_text(ex, v, number(scale).as_deref())?,
                                     None => String::new(),
                                 };
+                                if let Some(v) = &v {
+                                    resource_details(cid, n, v, &text, inner_item, j);
+                                }
                                 if let Some(f) = inner_filled.get(n) {
                                     put(&mut irow, &mut texts, col, &text, f, cid, false);
                                 }
@@ -1258,6 +1317,7 @@ pub(crate) fn write(
                                     Some(v) => {
                                         let scale = c.scales.get(n).copied().unwrap_or(0);
                                         let text = number_text(ex, v, number(scale).as_deref())?;
+                                        resource_details(cid, n, v, &text, inner_item, j);
                                         if let Some(f) = inner_filled.get(n) {
                                             put(&mut irow, &mut texts, col, &text, f, cid, false);
                                         }

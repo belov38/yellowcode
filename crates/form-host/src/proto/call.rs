@@ -3360,15 +3360,8 @@ xsi:type=\"d5p1:DocumentPostingMode\">{}</v8:Value></v8:Property></m:param>",
                 && document
                 && !current_sent
                 && let Some(c) = o.opening_ce
-                && let Some(at) = t.find("<m ").or_else(|| t.find("<m>"))
-                && let Some(end) = t[at..].find('>').map(|e| at + e)
             {
-                let close = if t[..end].ends_with('/') {
-                    end - 1
-                } else {
-                    end
-                };
-                t.insert_str(close, &format!(" ce=\"{c}\" fsff=\"true\""));
+                t = with_opening_current(&t, c);
             }
         }
         out.push_str(&t);
@@ -3963,6 +3956,7 @@ fn apply_pchs(
                                 unobserved("the settings of a dynamic list changed in a call")
                             })?;
                         super::rows::unchanged_user_settings(cfg, l, *v)?;
+                        super::list_quick::note_changed(&o.form.form, l.table, *v);
                     }
                 }
                 FieldKind::Value(t) if t.ids == [super::descr::VALUE_LIST] => {
@@ -4068,9 +4062,7 @@ pub(crate) fn call(
     let doc = roxmltree::Document::parse(&text).map_err(|e| QueryError::Request(e.to_string()))?;
     let r = doc.root_element();
     let prm = child(r, "prm").ok_or_else(|| QueryError::Request("call: no prm".into()))?;
-    if let Some(dd) = child(r, "dd") {
-        *o.dd.borrow_mut() = canonical(dd);
-    }
+    *o.dd.borrow_mut() = child(r, "dd").map(canonical).unwrap_or_default();
     let method = prm
         .attribute("name")
         .ok_or_else(|| QueryError::Request("call: no method name".into()))?
@@ -4501,6 +4493,16 @@ pub(crate) fn call(
         if let Some(id) = current {
             t = with_current_item(&t, id);
         }
+        if method == READ
+            && current.is_none()
+            && !dd
+                .children()
+                .any(|m| m.tag_name().name() == "m" && m.attribute("ce").is_some())
+            && is_document_form(cfg, o)
+            && let Some(c) = o.opening_ce
+        {
+            t = with_opening_current(&t, c);
+        }
         let pages_after = super::query::page_states(&o.spec_items, &o.form);
         let changed: Vec<(i32, String)> = pages_after
             .into_iter()
@@ -4599,7 +4601,8 @@ pub(crate) fn call(
         let layout = super::query::opening_layout(cfg, &o.form_id, pictures)
             .map(|(_, l)| l)
             .unwrap_or_default();
-        super::created::created_bar_layout(
+        let (p, q, _) = super::created::created_bar_layout(
+            ex,
             &o.form,
             &o.spec_items,
             o.spec_items
@@ -4609,7 +4612,9 @@ pub(crate) fn call(
             &layout,
             created_before,
             false,
-        )?
+            pictures,
+        )?;
+        (p, q)
     };
     out.push_str(&with_bar_layout(
         hippo,
@@ -5098,6 +5103,32 @@ fn with_rrvm(dd: &str, mode: &str) -> String {
 
 fn verbatim<'a>(n: Node<'a, '_>) -> &'a str {
     &n.document().input_text()[n.range()]
+}
+
+fn with_opening_current(t: &str, c: impl std::fmt::Display) -> String {
+    let mut t = t.to_string();
+    if let Some(at) = t.find("<m ").or_else(|| t.find("<m>"))
+        && let Some(end) = t[at..].find('>').map(|e| at + e)
+    {
+        let close = if t[..end].ends_with('/') {
+            end - 1
+        } else {
+            end
+        };
+        let head = &t[at..close];
+        if let Some(pos) = head.find(" fsff=") {
+            t.insert_str(at + pos, &format!(" ce=\"{c}\""));
+        } else {
+            t.insert_str(close, &format!(" ce=\"{c}\" fsff=\"true\""));
+        }
+    }
+    t
+}
+
+fn is_document_form(cfg: &Configuration, o: &Opened) -> bool {
+    o.owner
+        .and_then(|id| cfg.objects.iter().find(|x| x.id == id))
+        .is_some_and(|x| x.kind == MdKind::Document)
 }
 
 fn dd_echo(dd: Node<'_, '_>) -> String {
@@ -5717,7 +5748,11 @@ reason=\"1\" userID=\"",
     out
 }
 
-fn force_lock_properties(ex: &mut Execution, args: &[Arg]) -> Result<Value, QueryError> {
+fn force_lock_properties(
+    app: &Application,
+    ex: &mut Execution,
+    args: &[Arg],
+) -> Result<Value, QueryError> {
     if args.len() < 5 {
         return Err(QueryError::Request(format!(
             "{FORCE_LOCK}: expected at least 5 parameters, got {}",
@@ -5789,6 +5824,15 @@ fn force_lock_properties(ex: &mut Execution, args: &[Arg]) -> Result<Value, Quer
                 code(e)
             }
         })?;
+    } else if matches!(arg_val(&args[2]), Value::Bool(true)) {
+        match appobj::force_unlock(app, ex, &key) {
+            Ok(()) => {}
+            Err(bsl_vm::CallError::Exc(e)) => return Err(code(e)),
+            Err(bsl_vm::CallError::Host(h)) => {
+                let e = ex.error(h);
+                return Err(code(e));
+            }
+        }
     } else {
         ex.call_global(
             "РазблокироватьДанныеДляРедактирования",
@@ -6254,7 +6298,7 @@ pub(crate) fn call_without_context(
         args.push(param_arg(ex, p)?);
     }
     let ret = if method == FORCE_LOCK {
-        force_lock_properties(ex, &args)?
+        force_lock_properties(app, ex, &args)?
     } else {
         o.form
             .call(ex, &method, &mut args)
@@ -7126,6 +7170,166 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     Some(out)
 }
 
+pub(crate) fn request_fop(body: &[u8]) -> Vec<(String, String)> {
+    let Ok(text) = parse(body) else {
+        return Vec::new();
+    };
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return Vec::new();
+    };
+    doc.root_element()
+        .children()
+        .filter(|c| c.is_element() && c.tag_name().name() == "fop")
+        .filter_map(|f| {
+            let name = child(f, "name").map(text_of)?;
+            let value = child(f, "value").map(text_of)?;
+            if name.is_empty() || value.is_empty() {
+                None
+            } else {
+                Some((name, value))
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn apply_live_item_props(elements: &str, o: &Opened) -> String {
+    let Some(all) = items_of(o) else {
+        return elements.to_string();
+    };
+    fn collect_spec<'i>(items: &'i [Item], out: &mut Vec<&'i Item>) {
+        for i in items {
+            if i.id > 0 {
+                out.push(i);
+            }
+            collect_spec(&i.children, out);
+            collect_spec(&i.parts, out);
+        }
+    }
+    let mut desc = Vec::new();
+    collect_spec(&o.spec_items, &mut desc);
+    let mut edits: Vec<(i32, String, &'static str, bool)> = Vec::new();
+    for d in &desc {
+        let Some(it) = all.by_name(&d.name) else {
+            continue;
+        };
+        for (prop, attr, default_val, omit_when) in [
+            (
+                "Видимость",
+                "visible",
+                d.props.visible.unwrap_or(true),
+                true,
+            ),
+            (
+                "Доступность",
+                "enabled",
+                d.props.enabled.unwrap_or(true),
+                true,
+            ),
+            (
+                "ТолькоПросмотр",
+                "readOnly",
+                d.props.read_only.unwrap_or(false),
+                false,
+            ),
+        ] {
+            if let Some(Value::Bool(now)) = it.property(prop)
+                && now != default_val
+            {
+                edits.push((d.id, d.name.clone(), attr, now == omit_when));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return elements.to_string();
+    }
+    let mut out = elements.to_string();
+    for (id, name, attr, omit) in edits {
+        let mut esc_name = String::new();
+        escape(&name, &mut esc_name);
+        let needle = format!("id=\"{id}\" name=\"{esc_name}\"");
+        let Some(pos) = out.find(&needle) else {
+            continue;
+        };
+        let Some(tag_end) = out[pos..].find('>').map(|k| pos + k) else {
+            continue;
+        };
+        let self_closing = out[..tag_end].ends_with('/');
+        let attr_end = if self_closing { tag_end - 1 } else { tag_end };
+        let val = if attr == "readOnly" { "true" } else { "false" };
+        let token = format!(" {attr}=\"{val}\"");
+        let tag_slice = &out[pos..attr_end];
+        if omit {
+            if let Some(at) = tag_slice.find(&token) {
+                let start = pos + at;
+                out.replace_range(start..start + token.len(), "");
+            }
+        } else if !tag_slice.contains(&format!(" {attr}=\"")) {
+            out.insert_str(attr_end, &token);
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_live_layout_state(layout: &str, o: &Opened) -> String {
+    let off = opening_switched_off(&o.form, &o.spec_items);
+    if off.is_empty() {
+        return layout.to_string();
+    }
+    let pre = super::hippo::opening_pre(layout, &off);
+    if pre.is_empty() {
+        return layout.to_string();
+    }
+    let wrapped = format!(
+        "<r xmlns:hlfl=\"http://v8.1c.ru/8.3/managed-application/logform/hippo\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{pre}</r>"
+    );
+    let Ok(doc) = roxmltree::Document::parse(&wrapped) else {
+        return layout.to_string();
+    };
+    let mut out = layout.to_string();
+    for item in doc.root_element().children().filter(|c| c.is_element()) {
+        let Some(name) = item.attribute("name") else {
+            continue;
+        };
+        let Some(e) = item.descendants().find(|d| d.tag_name().name() == "e") else {
+            continue;
+        };
+        let mut esc_name = String::new();
+        escape(name, &mut esc_name);
+        let head = format!("<hlfl:item name=\"{esc_name}\"");
+        let Some(at) = out.find(&head) else {
+            continue;
+        };
+        let end = out[at..].find("</hlfl:item>").map_or(out.len(), |k| at + k);
+        let Some(e_rel) = out[at..end].find("<hlfl:e") else {
+            continue;
+        };
+        let e_pos = at + e_rel;
+        let Some(e_close) = out[e_pos..end].find('>').map(|k| e_pos + k) else {
+            continue;
+        };
+        let e_end = if out[..e_close].ends_with('/') {
+            e_close - 1
+        } else {
+            e_close
+        };
+        let mut insert = String::new();
+        for a in e.attributes() {
+            let k = a.name();
+            if matches!(k, "visible" | "groupVisible" | "enabled" | "groupEnabled") {
+                let check = format!(" {k}=\"");
+                if !out[e_pos..e_end].contains(&check) {
+                    insert.push_str(&format!(" {k}=\"{}\"", a.value()));
+                }
+            }
+        }
+        if !insert.is_empty() {
+            out.insert_str(e_end, &insert);
+        }
+    }
+    out
+}
+
 pub(crate) fn synch_key(body: &[u8]) -> Option<String> {
     let text = parse(body).ok()?;
     let doc = roxmltree::Document::parse(&text).ok()?;
@@ -7136,6 +7340,7 @@ pub(crate) fn synch(
     app: &Application,
     ex: &mut Execution,
     o: &Opened,
+    elements: Option<&str>,
     layout: Option<&str>,
 ) -> Result<String, QueryError> {
     let cfg: &Configuration = &app.model().config;
@@ -7193,8 +7398,18 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
     }
     out.push_str(&props_inner);
     out.push_str("</props>");
-    let manual = super::elements::manual_columns(cfg, ex, &o.form_id);
-    if let Ok(els) = super::elements::elements_with(cfg, &o.form_id, &manual, &o.rights)
+    let fallback_els;
+    let els_xml = match elements {
+        Some(els) => Some(els),
+        None => {
+            let manual = super::elements::manual_columns(cfg, ex, &o.form_id);
+            fallback_els = super::elements::elements_with(cfg, &o.form_id, &manual, &o.rights)
+                .ok()
+                .map(|b| apply_live_item_props(&b, o));
+            fallback_els.as_deref()
+        }
+    };
+    if let Some(els) = els_xml
         && let (Some(a), Some(b)) = (els.find("<response"), els.rfind("</response>"))
     {
         let start = els[a..].find('>').map_or(a, |k| a + k + 1);
@@ -7216,8 +7431,13 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
     if let Some(layout) = layout {
         out.push_str(&synch_layout(layout));
     }
-    out.push_str("<hasdd>true</hasdd>");
-    out.push_str(&o.dd.borrow());
+    let dd = std::mem::take(&mut *o.dd.borrow_mut());
+    if dd.is_empty() {
+        out.push_str("<hasdd>false</hasdd>");
+    } else {
+        out.push_str("<hasdd>true</hasdd>");
+        out.push_str(&dd);
+    }
     out.push_str("</response>");
     Ok(out)
 }
@@ -7350,6 +7570,9 @@ pub(crate) fn opening_actions(
                 Some(("FormDecorationType", _))
             )
         });
+        if it.is_type("ПолеФормы") {
+            continue;
+        }
         if let Some((event, _)) = it
             .actions()
             .iter()
@@ -7511,6 +7734,13 @@ pub(crate) fn title_layout(
                     .is_some_and(|i| i.props.button_type.as_deref() == Some("UsualButton")) =>
             {
                 (n.clone(), "hlfl:Button", "")
+            }
+            ItemKind::Button
+                if items_named(items, name).is_some_and(|i| {
+                    i.props.button_type.as_deref() == Some("CommandBarButton")
+                }) =>
+            {
+                (n.clone(), "hlfl:Command", "")
             }
             ItemKind::UsualGroup => continue,
             _ => {

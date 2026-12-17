@@ -48,10 +48,6 @@ pub(crate) fn extra(notify: &Value) -> Value {
     of(notify).map_or(Value::Undefined, |n| n.fields[2].clone())
 }
 
-#[allow(
-    dead_code,
-    reason = "read by the error handler of the callbacks (CC-5)"
-)]
 pub(crate) fn error_handler(notify: &Value) -> Option<(String, Value)> {
     let n = of(notify)?;
     match &n.fields[3] {
@@ -63,12 +59,18 @@ pub(crate) fn error_handler(notify: &Value) -> Option<(String, Value)> {
 pub(crate) fn instance_of(ex: &mut Execution, module: &Value) -> Option<ModuleInstanceRef> {
     let obj = module.as_object()?;
     if let Some(f) = obj.as_any().downcast_ref::<super::form::FormObject>() {
-        let k = f.index();
-        return host_data(ex)?
-            .forms
-            .iter()
-            .find(|(i, _)| *i == k)
-            .map(|(_, inst)| inst.clone());
+        if f.bridge_alive() {
+            let k = f.index();
+            return host_data(ex)?
+                .forms
+                .iter()
+                .find(|(i, _)| *i == k)
+                .map(|(_, inst)| inst.clone());
+        }
+        return super::resolve_host_form_instance(ex, f.fid())
+            .ok()
+            .flatten()
+            .map(|(_, inst)| inst);
     }
     if let Some(c) = obj.as_any().downcast_ref::<super::CommandObject>() {
         return c.instance();
@@ -83,6 +85,17 @@ pub(crate) fn instance_of(ex: &mut Execution, module: &Value) -> Option<ModuleIn
         }
     }
     None
+}
+
+pub(crate) fn form_index_of(ex: &mut Execution, module: &Value) -> Option<usize> {
+    let f = module
+        .as_object()?
+        .as_any()
+        .downcast_ref::<super::form::FormObject>()?;
+    if f.bridge_alive() {
+        return Some(f.index());
+    }
+    super::host_form_index_by_fid(ex, f.fid())
 }
 
 pub(crate) fn common_module_of(ex: &mut Execution, notify: &Value) -> Option<u32> {

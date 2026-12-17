@@ -149,6 +149,7 @@ enum Member {
     GetElementById,
     GetElementsByTagName,
     QuerySelector,
+    QueryCommandSupported,
     GetAttribute,
     InnerHtml,
     InnerText,
@@ -168,6 +169,7 @@ const MEMBERS: &[(&str, Member)] = &[
     ("getelementbyid", Member::GetElementById),
     ("getelementsbytagname", Member::GetElementsByTagName),
     ("queryselector", Member::QuerySelector),
+    ("querycommandsupported", Member::QueryCommandSupported),
     ("getattribute", Member::GetAttribute),
     ("innerhtml", Member::InnerHtml),
     ("innertext", Member::InnerText),
@@ -336,6 +338,7 @@ impl HostObject for DomNode {
             Member::GetElementById
             | Member::GetElementsByTagName
             | Member::QuerySelector
+            | Member::QueryCommandSupported
             | Member::GetAttribute => MemberKind::Method {
                 is_function: true,
                 min_args: 1,
@@ -449,6 +452,7 @@ impl HostObject for DomNode {
             Member::GetElementById
             | Member::GetElementsByTagName
             | Member::QuerySelector
+            | Member::QueryCommandSupported
             | Member::GetAttribute
             | Member::Body
             | Member::Url
@@ -525,6 +529,13 @@ impl HostObject for DomNode {
             }
             Member::QuerySelector if self.idx == DOCUMENT || self.is_element() => {
                 Ok(VmValue::Undefined)
+            }
+            Member::QueryCommandSupported if self.idx == DOCUMENT => {
+                if t.eq_ignore_ascii_case("print") {
+                    Ok(VmValue::Bool(true))
+                } else {
+                    Err(refuse(ex, &format!("queryCommandSupported({t})")))
+                }
             }
             Member::GetAttribute if self.is_element() => Ok(match self.attribute(&t) {
                 Some(v) => VmValue::String(Str::from(v.as_str())),

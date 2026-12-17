@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod appearance;
+mod avail;
 mod charts;
 mod compose;
 mod detail;
@@ -34,11 +35,11 @@ mod xml;
 
 pub use charts::{ChartScales, chart_scales};
 pub use details::{CellDetails, FieldKind, FieldValue, cell_details};
-pub use field::{field_path, new_field, new_parameter};
+pub use field::{BALANCE_PERIODS, field_path, new_field, new_parameter};
 pub use node::{
-    apply_user_settings_xml, clear_fixed_settings, clear_user_settings, is_settings,
-    is_user_settings, new_conditional_appearance, new_filter, new_list_composer, new_settings,
-    settings_with_appearance,
+    apply_user_settings_xml, clear_fixed_settings, clear_user_settings, composer_notifications,
+    is_settings, is_user_settings, new_conditional_appearance, new_filter, new_list_composer,
+    new_settings, reset_composer_notifications, settings_with_appearance,
 };
 pub use quick::{QuickKind, QuickSetting, quick_settings};
 pub use xml::{
@@ -80,6 +81,14 @@ pub fn register(reg: &mut Registry) {
         bsl_stdlib::register_codec(t, Arc::new(storage::SettingsStorage));
     }
     id::register();
+    for key in [
+        "DataCompositionFilterItem",
+        "DataCompositionSettingsParameterValue",
+    ] {
+        if let Some(t) = c.find_type(key) {
+            let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::ItemCodec(key)));
+        }
+    }
     if let Some(t) = c.find_type("DataCompositionUserSettings") {
         let _ = bsl_stdlib::register_xdto_codec(t, Arc::new(xdto::UserSettingsCodec));
         bsl_stdlib::register_codec(t, Arc::new(storage::UserSettingsStorage));

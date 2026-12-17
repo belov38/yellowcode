@@ -54,6 +54,7 @@ pub struct FormSession {
     settings_forms: Vec<super::dcs::SettingsForm>,
     settings_pool: std::collections::HashMap<(brace::Guid, String), u32>,
     layout_options: std::collections::HashMap<String, Vec<(String, String)>>,
+    call_fop: std::collections::HashMap<String, Vec<(String, String)>>,
     customizations: Vec<super::customize::Customization>,
     customization_changes: u64,
     form_changes: std::collections::HashMap<String, u32>,
@@ -410,6 +411,7 @@ impl FormSession {
             settings_forms: Vec::new(),
             settings_pool: std::collections::HashMap::new(),
             layout_options: std::collections::HashMap::new(),
+            call_fop: std::collections::HashMap::new(),
             customizations: Vec::new(),
             customization_changes: 0,
             form_changes: std::collections::HashMap::new(),
@@ -819,6 +821,11 @@ impl FormSession {
             }
             ("POST", "/e1cib/logForm", Some("query")) => {
                 let seq = self.next_seq(0);
+                if let Ok(ex) = exs.execution(app)
+                    && let Some(denied) = super::query::view_denied(app, ex, body)
+                {
+                    return xml(400, denied);
+                }
                 if self.native
                     && let Err(e) = super::query::native_scope(cfg, body)
                 {
@@ -935,6 +942,7 @@ impl FormSession {
                 };
                 let write_ctx = (cmd == "call" && super::call::is_write_call(body))
                     .then(|| (o.fid.clone(), o.main.clone()));
+                let call_fid_lc = (cmd == "call").then(|| o.fid.to_lowercase());
                 let mut counters = o.counters;
                 let r = if cmd == "call" {
                     super::call::call(app, ex, o, &mut counters, body, &self.common_pictures)
@@ -942,6 +950,12 @@ impl FormSession {
                     super::call::call_without_context(app, ex, o, body)
                 };
                 o.counters = counters;
+                if let Some(fid_lc) = call_fid_lc {
+                    let req_fop = super::call::request_fop(body);
+                    if !req_fop.is_empty() {
+                        self.call_fop.insert(fid_lc, req_fop);
+                    }
+                }
                 if let Some((ref wfid, ref main)) = write_ctx {
                     self.keep_write_messages(app, exs, wfid, main.as_deref());
                 } else {
@@ -986,23 +1000,44 @@ impl FormSession {
                 let Some(key) = super::call::synch_key(body) else {
                     return text(400, b"synchException: no key".to_vec());
                 };
-                let Some(o) = self.forms.iter().find(|f| f.fid.eq_ignore_ascii_case(&key)) else {
+                let Some(idx) = self
+                    .forms
+                    .iter()
+                    .position(|f| f.fid.eq_ignore_ascii_case(&key))
+                else {
                     return xml(400, unknown_form_body(BASE));
                 };
-                let fop = self
-                    .layout_options
-                    .get(&o.form_id)
-                    .cloned()
-                    .unwrap_or_default();
-                let custom = self.customization(&o.form_id).cloned();
-                let layout = self.layout_answer(app, exs, &o.form_id, &fop, custom.as_ref());
-                let layout = (layout.status == 200)
-                    .then(|| String::from_utf8_lossy(&layout.body).into_owned());
+                let form_id = self.forms[idx].form_id.clone();
+                let fop = {
+                    let ex = match exs.execution(app) {
+                        Ok(ex) => ex,
+                        Err(e) => return text(500, e.into_bytes()),
+                    };
+                    self.opened_fop(cfg, ex, &self.forms[idx])
+                };
+                let custom = self.customization(&form_id).cloned();
+                let built = self
+                    .elements_and_layout_for(
+                        app,
+                        exs,
+                        &form_id,
+                        &fop,
+                        custom.as_ref(),
+                        Some(&self.forms[idx]),
+                    )
+                    .ok();
                 let ex = match exs.execution(app) {
                     Ok(ex) => ex,
                     Err(e) => return text(500, e.into_bytes()),
                 };
-                match super::call::synch(app, ex, o, layout.as_deref()) {
+                let o = &self.forms[idx];
+                match super::call::synch(
+                    app,
+                    ex,
+                    o,
+                    built.as_ref().map(|(e, _)| e.as_str()),
+                    built.as_ref().map(|(_, l)| l.as_str()),
+                ) {
                     Ok(body) => xml(200, body),
                     Err(QueryError::Code(t)) => code_failed(&t),
                     Err(e) => not_implemented(&format!("logForm?cmd=synchException: {e:?}")),
@@ -1042,21 +1077,17 @@ impl FormSession {
                     Err(e) => return added_refused(&e),
                 };
                 let usver = super::customize::version(&req.id, self.customization_changes);
-                let custom = super::customize::Customization {
+                let mut custom = super::customize::Customization {
                     usver: usver.clone(),
                     added,
                     ..custom
                 };
                 let prev = self.customization(&req.id).cloned();
-                let new_cols = match self.apply_added(app, exs, &req, &custom, prev.as_ref()) {
+                let new_cols = match self.apply_added(app, exs, &req, &mut custom, prev.as_ref()) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
-                let fop = self
-                    .layout_options
-                    .get(&req.id.to_lowercase())
-                    .cloned()
-                    .unwrap_or_default();
+                let fop = self.fop_for_fid(app, exs, cfg, &req.id, Some(&req.fid));
                 let elements =
                     match self.elements_and_layout(app, exs, &req.id, &fop, prev.as_ref()) {
                         Ok((e, _)) => e,
@@ -1194,11 +1225,7 @@ impl FormSession {
                     Ok((r, _)) => r,
                     Err(e) => return not_implemented(&format!("{what}: {e}")),
                 };
-                let fop = self
-                    .layout_options
-                    .get(&req.id.to_lowercase())
-                    .cloned()
-                    .unwrap_or_default();
+                let fop = self.fop_for_fid(app, exs, cfg, &req.id, Some(&req.fid));
                 let layout = match self.elements_and_layout(app, exs, &req.id, &fop, None) {
                     Ok((_, l)) => l,
                     Err(r) => return r,
@@ -1341,6 +1368,9 @@ impl FormSession {
                             app.release_form_locks(session, bytes);
                         }
                     }
+                }
+                for fid in &closing {
+                    self.call_fop.remove(&fid.to_lowercase());
                 }
                 for f in self
                     .forms
@@ -1506,6 +1536,45 @@ impl FormSession {
         }
     }
 
+    fn opened_fop(
+        &self,
+        cfg: &Configuration,
+        ex: &mut bsl_vm::Execution,
+        o: &super::query::Opened,
+    ) -> Vec<(String, String)> {
+        let fo_params = o.form.form.fo_params();
+        if matches!(fo_params, bsl_vm::Value::Object(_)) {
+            super::fo::fop_of(cfg, ex, &fo_params)
+        } else if let Some(fop) = self.call_fop.get(&o.fid.to_lowercase()) {
+            fop.clone()
+        } else {
+            self.layout_options
+                .get(&o.form_id.to_lowercase())
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+
+    fn fop_for_fid(
+        &self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        cfg: &Configuration,
+        id: &str,
+        fid: Option<&str>,
+    ) -> Vec<(String, String)> {
+        if let Some(fid) = fid
+            && let Some(o) = self.forms.iter().find(|f| f.fid.eq_ignore_ascii_case(fid))
+            && let Ok(ex) = exs.execution(app)
+        {
+            return self.opened_fop(cfg, ex, o);
+        }
+        self.layout_options
+            .get(&id.to_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn layout_answer(
         &self,
         app: &Application,
@@ -1527,6 +1596,18 @@ impl FormSession {
         id: &str,
         fop: &[(String, String)],
         custom: Option<&super::customize::Customization>,
+    ) -> Result<(String, String), Response> {
+        self.elements_and_layout_for(app, exs, id, fop, custom, None)
+    }
+
+    fn elements_and_layout_for(
+        &self,
+        app: &Application,
+        exs: &mut dyn ExecSource,
+        id: &str,
+        fop: &[(String, String)],
+        custom: Option<&super::customize::Customization>,
+        opened: Option<&super::query::Opened>,
     ) -> Result<(String, String), Response> {
         let cfg: &Configuration = &app.model().config;
         let (manual, mut rights) = match exs.execution(app) {
@@ -1566,6 +1647,10 @@ impl FormSession {
                 return Err(not_implemented(&format!("layouter of {what}")));
             }
         };
+        let elements = match opened {
+            Some(o) => super::call::apply_live_item_props(&elements, o),
+            None => elements,
+        };
         let ex = match exs.execution(app) {
             Ok(ex) => ex,
             Err(e) => return Err(text(500, e.into_bytes())),
@@ -1574,6 +1659,9 @@ impl FormSession {
         let mut hidden = super::fo::hidden(cfg, ex, id, &params);
         hidden.extend(super::elements::user_hidden_with(cfg, id, &rights));
         hidden.extend(super::elements::bar_hidden(cfg, id));
+        hidden.extend(super::fo::hidden_commands(
+            cfg, ex, &elements, &params, &hidden,
+        ));
         if let Some(c) = custom {
             hidden.extend(c.hidden.iter().cloned());
             hidden.retain(|n| !c.shown.contains(n));
@@ -1589,6 +1677,10 @@ impl FormSession {
         match super::hippo::layouter_with_rights(&elements, &form, &rights) {
             Ok(body) => {
                 let body = self.with_added_columns(id, custom, &elements, &hidden, body);
+                let body = match opened {
+                    Some(o) => super::call::apply_live_layout_state(&body, o),
+                    None => body,
+                };
                 Ok((elements, body))
             }
             Err(what) if self.native => Err(not_implemented(&format!("layouter: {what}"))),
@@ -1596,6 +1688,10 @@ impl FormSession {
                 let mut shown = super::elements::auto_titles(cfg, id);
                 shown.extend(list_column_titles(cfg, id, &titles));
                 let layout = super::fo::layouter(&elements, &hidden, &shown);
+                let layout = match opened {
+                    Some(o) => super::call::apply_live_layout_state(&layout, o),
+                    None => layout,
+                };
                 Ok((elements, layout))
             }
         }
@@ -1606,7 +1702,7 @@ impl FormSession {
         app: &Application,
         exs: &mut dyn ExecSource,
         req: &super::customize::Request,
-        custom: &super::customize::Customization,
+        custom: &mut super::customize::Customization,
         prev: Option<&super::customize::Customization>,
     ) -> Result<Vec<(super::dlist::CharColumn, Option<i64>)>, Response> {
         let had = prev.map_or(&[][..], |p| p.added.as_slice());
@@ -1636,10 +1732,11 @@ impl FormSession {
         };
         let cols = super::query::opened_added_columns(ex, cfg, custom, &self.forms[at])
             .map_err(|e| added_refused(&format!("{e:?}")))?;
-        for a in &custom.added {
+        for a in &mut custom.added {
             let Some(c) = cols.iter().find(|c| c.item == a.name) else {
                 return Err(added_refused(&format!("поле {} ({})", a.name, a.path)));
             };
+            a.stored = super::characteristic::stored_field(cfg, c);
             let own: Option<Vec<u32>> = c
                 .attr_id
                 .parse::<u32>()
@@ -1938,7 +2035,7 @@ impl FormSession {
             ));
         }
         let list_fid = super::dcs::ul_form(body)?;
-        if cmd != "getChildFields"
+        if !matches!(cmd, "getChildFields" | "getInitialInfo")
             && !self
                 .settings_forms
                 .iter()
@@ -1969,6 +2066,7 @@ impl FormSession {
         self.settings_forms.clear();
         self.messages.clear();
         self.layout_options.clear();
+        self.call_fop.clear();
     }
 }
 

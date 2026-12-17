@@ -240,10 +240,26 @@ fn read_refusal(what: &str) -> HostError {
     HostError::not_implemented("P6", &format!("чтение данных под пользователем: {what}"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadFieldScope {
+    All,
+    InfoRegRecordSetRead,
+    InfoRegManagerGet,
+}
+
 pub(crate) fn data_read(
     ex: &mut bsl_vm::Execution,
     app: &crate::Application,
     md: Uuid16,
+) -> Result<DataRead, HostError> {
+    data_read_scoped(ex, app, md, ReadFieldScope::All)
+}
+
+pub(crate) fn data_read_scoped(
+    ex: &mut bsl_vm::Execution,
+    app: &crate::Application,
+    md: Uuid16,
+    scope: ReadFieldScope,
 ) -> Result<DataRead, HostError> {
     let privileged = ex.effective_flags().privileged;
     let Some(ctx) = crate::session::call_ctx(ex) else {
@@ -266,12 +282,37 @@ pub(crate) fn data_read(
     if !read.is_applicable(obj.kind) {
         return Err(read_refusal("вид объекта без права Чтение"));
     }
-    let mut fields = Vec::new();
-    let mut stack: Vec<&md_model::Child> = obj.children.iter().collect();
-    while let Some(c) = stack.pop() {
-        fields.push(c.id);
-        stack.extend(c.children.iter());
+    if matches!(
+        scope,
+        ReadFieldScope::InfoRegRecordSetRead | ReadFieldScope::InfoRegManagerGet
+    ) {
+        if !app.has_right(&user, RightTarget::Object(md), Right(read)) {
+            return Ok(DataRead::Denied);
+        }
+        if scope == ReadFieldScope::InfoRegManagerGet
+            && !obj.children.iter().any(|c| c.tag == ChildTag::Resource)
+        {
+            return Ok(DataRead::Allowed);
+        }
     }
+    let mut fields = Vec::new();
+    match scope {
+        ReadFieldScope::All | ReadFieldScope::InfoRegRecordSetRead => {
+            let mut stack: Vec<&md_model::Child> = obj.children.iter().collect();
+            while let Some(c) = stack.pop() {
+                fields.push(c.id);
+                stack.extend(c.children.iter());
+            }
+        }
+        ReadFieldScope::InfoRegManagerGet => {
+            for c in &obj.children {
+                if matches!(c.tag, ChildTag::Dimension | ChildTag::Resource) {
+                    fields.push(c.id);
+                }
+            }
+        }
+    }
+    let check_std_attrs = scope != ReadFieldScope::InfoRegManagerGet;
     let object = MdTarget::Object(md);
     for role in user.roles.iter().filter_map(|id| config.object(*id)) {
         let Some(rights) = role.rights() else {
@@ -287,7 +328,7 @@ pub(crate) fn data_read(
         let field_right = rights.objects.iter().any(|o| {
             let named = match &o.target {
                 MdTarget::Child { id, field: true } => fields.contains(id),
-                MdTarget::StandardAttribute { owner, .. } => *owner == md,
+                MdTarget::StandardAttribute { owner, .. } => check_std_attrs && *owner == md,
                 _ => false,
             };
             named && o.rights.iter().any(|rv| rv.right == read)

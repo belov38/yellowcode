@@ -2,7 +2,6 @@ pub(crate) enum Init {
     Bool(bool),
     Str(&'static str),
     Undef,
-    #[allow(dead_code)]
     Num(i64),
     Field,
     Param,
@@ -383,6 +382,12 @@ static SPECS: &[Spec] = &[
         )
     },
     coll("DataCompositionAvailableFieldCollection", &[], None),
+    obj(
+        "DataCompositionTypeLink",
+        &[p("Field", Init::Field), p("LinkItem", Init::Num(0))],
+    ),
+    coll("DataCompositionChoiceParameters", &[], None),
+    coll("DataCompositionChoiceParameterLinks", &[], None),
     obj(
         "DataCompositionFilter",
         &[
@@ -897,10 +902,13 @@ static SPECS: &[Spec] = &[
         methods: &["GetIDByObject", "GetObjectByID"],
         ..obj(
             "DataCompositionUserSettings",
-            &[p(
-                "Items",
-                Init::Child("DataCompositionUserSettingsItemCollection"),
-            )],
+            &[
+                p(
+                    "Items",
+                    Init::Child("DataCompositionUserSettingsItemCollection"),
+                ),
+                p("AdditionalProperties", Init::Structure),
+            ],
         )
     },
     coll("DataCompositionUserSettingsItemCollection", &[], None),

@@ -382,11 +382,12 @@ impl FormSpec {
         summary: Option<&md_model::forms::Form>,
         config_form: bool,
     ) -> Result<FormSpec, OpenError> {
-        let desc = match cached_desc {
+        let mut desc = match cached_desc {
             Some(d) => d.clone(),
             None => form_model::parse_form_xml(text)
                 .map_err(|_| OpenError::NoDescription(name.to_string()))?,
         };
+        crate::proto::descr::drop_unavailable_list_buttons(&mut desc);
         let parameter_types = parameter_types(text);
         let list_queries = list_queries(text);
         let additional_columns = additional_columns(text);

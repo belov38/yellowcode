@@ -17,6 +17,121 @@ pub(crate) struct Node {
     items: RefCell<Vec<Value>>,
     parent: RefCell<Weak<Node>>,
     user: Cell<bool>,
+    notifications: Cell<u32>,
+    tracked_structures: RefCell<Vec<(&'static str, ObjRef)>>,
+}
+
+struct TrackedStructure {
+    inner: ObjRef,
+    owner: Weak<Node>,
+}
+
+impl TrackedStructure {
+    fn make_value(owner: &Rc<Node>, prop_name: &'static str) -> Value {
+        let s = bsl_stdlib::new_structure(vec![]);
+        let Value::Object(inner) = s else {
+            return s;
+        };
+        owner
+            .tracked_structures
+            .borrow_mut()
+            .push((prop_name, inner.clone()));
+        Value::Object(Rc::new(Self {
+            inner,
+            owner: Rc::downgrade(owner),
+        }))
+    }
+
+    fn notify(&self) {
+        if let Some(o) = self.owner.upgrade() {
+            o.notify();
+        }
+    }
+}
+
+impl HostObject for TrackedStructure {
+    fn property_names(&self, ex: &mut Execution, retained: u64) -> CallResult<Option<Vec<Str>>> {
+        self.inner.property_names(ex, retained)
+    }
+    fn type_id(&self) -> TypeId {
+        HostObject::type_id(&*self.inner)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self.inner.as_any()
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        self.inner.get(ex, m)
+    }
+    fn get_with_retained(
+        &self,
+        ex: &mut Execution,
+        m: MemberId,
+        retained: u64,
+    ) -> CallResult<Value> {
+        self.inner.get_with_retained(ex, m, retained)
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, v: Value) -> CallResult<()> {
+        self.inner.set(ex, m, v)?;
+        self.notify();
+        Ok(())
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        let res = self.inner.call(ex, m, args)?;
+        if let Some(ty) = catalog_type("Structure")
+            && matches!(member(ty, m, true), "Insert" | "Delete" | "Clear")
+        {
+            self.notify();
+        }
+        Ok(res)
+    }
+    fn find_member(&self, name: &str) -> Option<MemberId> {
+        self.inner.find_member(name)
+    }
+    fn find_member_guarded(
+        &self,
+        ex: &mut Execution,
+        name: &str,
+    ) -> Result<Option<MemberId>, bsl_vm::Exception> {
+        self.inner.find_member_guarded(ex, name)
+    }
+    fn member_kind(&self, m: MemberId) -> Option<MemberKind> {
+        self.inner.member_kind(m)
+    }
+    fn lacks_property(&self, name: &str) -> bool {
+        self.inner.lacks_property(name)
+    }
+    fn index_get(&self, ex: &mut Execution, key: &Value) -> CallResult<Value> {
+        self.inner.index_get(ex, key)
+    }
+    fn index_check(&self, ex: &mut Execution, key: &Value) -> CallResult<()> {
+        self.inner.index_check(ex, key)
+    }
+    fn index_set(&self, ex: &mut Execution, key: &Value, v: Value) -> CallResult<()> {
+        self.inner.index_set(ex, key, v)?;
+        self.notify();
+        Ok(())
+    }
+    fn iter_len(&self, ex: &mut Execution) -> Option<usize> {
+        self.inner.iter_len(ex)
+    }
+    fn iter_get(&self, ex: &mut Execution, i: usize) -> CallResult<Value> {
+        self.inner.iter_get(ex, i)
+    }
+    fn iter_keys(&self, ex: &mut Execution) -> CallResult<Option<Vec<Value>>> {
+        self.inner.iter_keys(ex)
+    }
+    fn iter_value(&self, ex: &mut Execution, key: &Value) -> CallResult<Option<Value>> {
+        self.inner.iter_value(ex, key)
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        self.inner.presentation(ex)
+    }
+    fn boost_hash(&self) -> Option<i32> {
+        self.inner.boost_hash()
+    }
+    fn equals(&self, other: &dyn HostObject) -> Option<bool> {
+        self.inner.equals(other)
+    }
 }
 
 fn catalog_type(id: &str) -> Option<TypeIdx> {
@@ -111,10 +226,12 @@ fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
         items: RefCell::new(Vec::new()),
         parent: RefCell::new(parent.map_or_else(Weak::new, Rc::downgrade)),
         user: Cell::new(false),
+        notifications: Cell::new(0),
+        tracked_structures: RefCell::new(Vec::new()),
     });
     let mut props = Vec::with_capacity(spec.props.len());
     for p in spec.props {
-        props.push((p.en, initial(&p.init, &node)));
+        props.push((p.en, initial(p.en, &p.init, &node)));
     }
     *node.props.borrow_mut() = props;
     if !spec.predefined.is_empty() {
@@ -152,7 +269,7 @@ fn build(id: &str, parent: Option<&Rc<Node>>) -> Option<ObjRef> {
     Some(node)
 }
 
-fn initial(init: &Init, owner: &Rc<Node>) -> Value {
+fn initial(prop_name: &'static str, init: &Init, owner: &Rc<Node>) -> Value {
     match init {
         Init::Bool(b) => Value::Bool(*b),
         Init::Str(s) => Value::from(*s),
@@ -164,7 +281,7 @@ fn initial(init: &Init, owner: &Rc<Node>) -> Value {
             .and_then(|t| bsl_stdlib::enums::enum_value(t, v))
             .unwrap_or(Value::Undefined),
         Init::Child(id) => build(id, Some(owner)).map_or(Value::Undefined, Value::Object),
-        Init::Structure => bsl_stdlib::new_structure(vec![]),
+        Init::Structure => TrackedStructure::make_value(owner, prop_name),
         Init::Types => Value::Undefined,
         Init::Flag(b) => Value::Bool(*b),
     }
@@ -179,6 +296,20 @@ pub(crate) fn rc_of(v: &Value) -> Option<Rc<Node>> {
 }
 
 impl Node {
+    fn notify(&self) {
+        let mut cur = self.me.upgrade();
+        let mut root = None;
+        while let Some(n) = cur {
+            let parent = n.parent.borrow().upgrade();
+            root = Some(n);
+            cur = parent;
+        }
+        if let Some(root) = root {
+            root.notifications
+                .set(root.notifications.get().saturating_add(1));
+        }
+    }
+
     fn get_prop(&self, en: &str) -> Option<Value> {
         self.props
             .borrow()
@@ -279,6 +410,8 @@ impl Node {
             Some(_) => return Err(range().into()),
             None => list.push(v.clone()),
         }
+        drop(list);
+        self.notify();
         Ok(v)
     }
 
@@ -319,15 +452,34 @@ impl Node {
             items: RefCell::new(Vec::new()),
             parent: RefCell::new(parent.map_or_else(Weak::new, Rc::downgrade)),
             user: Cell::new(false),
+            notifications: Cell::new(0),
+            tracked_structures: RefCell::new(Vec::new()),
         });
+        let tracked = self.tracked_structures.borrow();
         let props: Vec<(&'static str, Value)> = self
             .props
             .borrow()
             .iter()
             .filter(|(n, _)| *n != AVAILABLE_EMPTY)
             .map(|(n, v)| match node_of(v) {
+                Some(_) if *n == AVAIL_SOURCE => (*n, v.clone()),
                 Some(child) => (*n, Value::Object(child.deep_copy(Some(&node)))),
-                None => (*n, v.clone()),
+                None => {
+                    if let Some((_, inner)) = tracked.iter().find(|(k, _)| k == n) {
+                        node.tracked_structures
+                            .borrow_mut()
+                            .push((*n, inner.clone()));
+                        (
+                            *n,
+                            Value::Object(Rc::new(TrackedStructure {
+                                inner: inner.clone(),
+                                owner: Rc::downgrade(&node),
+                            })),
+                        )
+                    } else {
+                        (*n, v.clone())
+                    }
+                }
             })
             .collect();
         *node.props.borrow_mut() = props;
@@ -419,6 +571,18 @@ impl HostObject for Node {
         if en == "Items" && self.spec.id == AVAILABLE_FIELDS && !self.available_empty() {
             return Err(refuse("ДоступныеПоля: доступные поля по схеме").into());
         }
+        if en == "AvailableParameters" && self.spec.id == "DataCompositionDataParameterValues" {
+            let settings = self.parent.borrow().upgrade();
+            if let Some(schema) = settings.as_ref().and_then(|s| s.source_schema()) {
+                return Ok(crate::avail::available_parameters(&schema));
+            }
+            if settings.is_some_and(|s| s.get_prop(AVAILABLE_EMPTY).is_some()) {
+                return Ok(Value::Undefined);
+            }
+            return Err(
+                refuse("ДоступныеПараметры: настройки без источника доступных настроек").into(),
+            );
+        }
         if en == "Value" && self.get_prop(VALUE_UNKNOWN).is_some() {
             let name = self
                 .get_prop("Parameter")
@@ -470,7 +634,16 @@ impl HostObject for Node {
                     }
                     _ => v,
                 };
+                let check_change = p.en == "UserSettingID"
+                    || (p.en == "ViewMode" && self.spec.id != "DataCompositionOrderItem");
+                let changed = !check_change
+                    || !self
+                        .get_prop(p.en)
+                        .is_some_and(|old| bsl_vm::ops::equal(&old, &v));
                 self.put(p.en, v);
+                if changed {
+                    self.notify();
+                }
                 Ok(())
             }
             _ => Err(HostError::not_implemented(type_name(self.ty), en).into()),
@@ -522,6 +695,8 @@ impl HostObject for Node {
                         return Err(range().into());
                     }
                     list.remove(i);
+                    drop(list);
+                    self.notify();
                     return Ok(Value::Undefined);
                 }
                 "Find" if self.spec.id == PARAM_VALUES => {
@@ -551,6 +726,7 @@ impl HostObject for Node {
                 }
                 "Clear" => {
                     self.items.borrow_mut().clear();
+                    self.notify();
                     return Ok(Value::Undefined);
                 }
                 "Move" => {
@@ -565,6 +741,8 @@ impl HostObject for Node {
                         .ok_or_else(range)?;
                     let v = list.remove(i);
                     list.insert(to, v);
+                    drop(list);
+                    self.notify();
                     return Ok(Value::Undefined);
                 }
                 _ => {}
@@ -618,7 +796,9 @@ impl HostObject for Node {
                     Some(item) => {
                         if let Some(n) = node_of(&item) {
                             n.put("Value", value);
+                            n.notify();
                             n.put("Use", Value::Bool(true));
+                            n.notify();
                         }
                         Ok(Value::Undefined)
                     }
@@ -696,7 +876,28 @@ impl HostObject for Node {
                 }
             }
             "FindField" if self.available_empty() => Ok(Value::Undefined),
-            "FindField" => Err(refuse("ДоступныеПоля.НайтиПоле: доступные поля по схеме").into()),
+            "FindField" => {
+                let settings = self.parent.borrow().upgrade();
+                let schema = settings.as_ref().and_then(|s| s.source_schema());
+                let (Some(settings), Some(schema)) = (settings, schema) else {
+                    return Err(refuse("ДоступныеПоля.НайтиПоле: доступные поля по схеме").into());
+                };
+                let use_ = [
+                    ("SelectionAvailableFields", crate::avail::Use::Selection),
+                    ("FilterAvailableFields", crate::avail::Use::Filter),
+                    ("OrderAvailableFields", crate::avail::Use::Order),
+                    ("GroupAvailableFields", crate::avail::Use::Group),
+                ]
+                .into_iter()
+                .find(|(p, _)| settings.child(p).is_some_and(|c| Rc::ptr_eq(&c, &me)))
+                .map(|(_, u)| u)
+                .ok_or_else(|| refuse("ДоступныеПоля.НайтиПоле: доступные поля по схеме"))?;
+                let v = arg_value(ex, args.first())?;
+                let Some(path) = crate::field::path_of(&v, crate::field::Kind::Field) else {
+                    return Err(refuse("ДоступныеПоля.НайтиПоле: не поле компоновки данных").into());
+                };
+                crate::avail::find_field(ex, &schema, use_, &path)
+            }
             "FindParameterValue" => {
                 if self.spec.id == "DataCompositionEditParameters"
                     && matches!(arg_value(ex, args.first())?, Value::String(_))
@@ -714,10 +915,12 @@ impl HostObject for Node {
                 let copy = src.deep_copy(Some(&me));
                 if let Some(source) = self.get_prop(SOURCE_PROP) {
                     add_schema_params(&copy, &source);
+                    copy.put(AVAIL_SOURCE, source);
                 }
                 self.put("Settings", Value::Object(copy));
                 self.put("UserSettings", Value::Undefined);
                 self.put(LOADED, Value::Bool(true));
+                self.notify();
                 Ok(Value::Undefined)
             }
             "LoadFixedSettings" => {
@@ -727,6 +930,7 @@ impl HostObject for Node {
                     .ok_or_else(|| type_mismatch(1))?;
                 let copy = src.deep_copy(Some(&me));
                 self.put("FixedSettings", Value::Object(copy));
+                self.notify();
                 Ok(Value::Undefined)
             }
             "GetSettings" => {
@@ -768,6 +972,7 @@ impl HostObject for Node {
                 }
                 if let Some(settings) = self.child("Settings") {
                     add_schema_params(&settings, &v);
+                    settings.put(AVAIL_SOURCE, v.clone());
                 }
                 self.put("UserSettings", Value::Undefined);
                 self.put(SOURCE_PROP, v);
@@ -805,6 +1010,20 @@ impl HostObject for Node {
                     .map(|c| c.items_rc())
                     .unwrap_or_default();
                 let src_items = src.child("Items").map(|c| c.items_rc()).unwrap_or_default();
+                if let Some(fields) = src
+                    .get_prop("AdditionalProperties")
+                    .and_then(|v| bsl_stdlib::structure_fields(&v))
+                {
+                    dest.put(
+                        "AdditionalProperties",
+                        bsl_stdlib::new_structure(
+                            fields
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.clone()))
+                                .collect(),
+                        ),
+                    );
+                }
                 for u in &src_items {
                     let Some(uid) = user_id(u) else {
                         continue;
@@ -868,6 +1087,7 @@ impl HostObject for Node {
                         _ => {}
                     }
                 }
+                self.notify();
                 Ok(Value::Undefined)
             }
             _ => Err(HostError::not_implemented(type_name(self.ty), en).into()),
@@ -933,6 +1153,16 @@ impl HostObject for Node {
             .get(i)
             .cloned()
             .ok_or_else(|| range().into())
+    }
+    fn is_empty_value(&self) -> bool {
+        self.spec.id == "DataCompositionTypeLink"
+            && self
+                .get_prop("Field")
+                .and_then(|f| crate::field::path_of(&f, crate::field::Kind::Field))
+                .is_none_or(|p| p.is_empty())
+            && self
+                .get_prop("LinkItem")
+                .is_none_or(|n| bsl_vm::ops::equal(&n, &Value::from(0)))
     }
     fn presentation(&self, _: &mut Execution) -> CallResult<Option<Str>> {
         if self.spec.items.is_some()
@@ -1018,6 +1248,10 @@ impl Node {
         self.get_prop(en)
     }
 
+    pub(crate) fn source_schema(&self) -> Option<Rc<Node>> {
+        self.child(AVAIL_SOURCE)?.child(SCHEMA_PROP)
+    }
+
     pub(crate) fn is_element(&self) -> bool {
         self.spec.element
     }
@@ -1036,6 +1270,7 @@ const SOURCE: &str = "DataCompositionAvailableSettingsSource";
 const COMPOSER: &str = "КомпоновщикНастроекКомпоновкиДанных";
 const LOADED: &str = "#loaded";
 pub(crate) const SOURCE_PROP: &str = "#source";
+const AVAIL_SOURCE: &str = "\u{0}available settings source";
 const PARAM_VALUES: &str = "DataCompositionParameterValueCollection";
 const AVAILABLE_FIELDS: &str = "DataCompositionAvailableFields";
 const AVAILABLE_EMPTY: &str = "\u{0}available fields empty";
@@ -1271,6 +1506,7 @@ fn with_user_setting_id(n: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
         .props
         .borrow()
         .iter()
+        .filter(|(name, _)| *name != AVAIL_SOURCE)
         .filter_map(|(_, v)| rc_of(v))
         .chain(n.items_rc())
         .collect();
@@ -1451,6 +1687,18 @@ pub fn clear_fixed_settings(composer: &Value) {
         && let Some(empty) = build("DataCompositionSettings", Some(&n))
     {
         n.put("FixedSettings", Value::Object(empty));
+    }
+}
+
+pub fn composer_notifications(composer: &Value) -> u32 {
+    node_of(composer)
+        .filter(|n| n.spec.id == "DataCompositionSettingsComposer")
+        .map_or(0, |n| n.notifications.get())
+}
+
+pub fn reset_composer_notifications(composer: &Value) {
+    if let Some(n) = node_of(composer).filter(|n| n.spec.id == "DataCompositionSettingsComposer") {
+        n.notifications.set(0);
     }
 }
 

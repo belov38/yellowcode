@@ -1198,6 +1198,14 @@ fn characteristic_xml(c: &Configuration, o: &MdObject, clsid: &str) -> Result<St
                     .ok_or_else(|| unseen(&format!("the type {q}")))?;
                 type_of(r, "Ref")?.type_id.to_string().to_lowercase()
             }
+            q if q.starts_with("cfg:ChartOfCharacteristicTypesRef.") && !t.set => {
+                let name = &q["cfg:ChartOfCharacteristicTypesRef.".len()..];
+                let r = c
+                    .of_kind(MdKind::ChartOfCharacteristicTypes)
+                    .find(|r| r.name == name)
+                    .ok_or_else(|| unseen(&format!("the type {q}")))?;
+                type_of(r, "Ref")?.type_id.to_string().to_lowercase()
+            }
             other => return Err(unseen(&format!("the type {other}"))),
         };
         ids.push(id);
@@ -1233,6 +1241,10 @@ clsid=\"{}\" name=\"cfg:Characteristic.{}\">",
             Some(n) if n.fraction == 0 && !n.nonnegative => {
                 r.push_str(&format!("<app:number length=\"{}\"/>", n.digits))
             }
+            Some(n) if !n.nonnegative => r.push_str(&format!(
+                "<app:number length=\"{}\" precision=\"{}\"/>",
+                n.digits, n.fraction
+            )),
             _ => return Err(unseen("the qualifiers of the number")),
         }
     }

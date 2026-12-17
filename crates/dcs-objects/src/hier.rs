@@ -811,8 +811,27 @@ fn walk(
         let _ = (o.id(), o.id());
         let formats = records(depth);
         for rec in &g.records {
+            let appearance = rec.len() + rec.iter().filter(|s| s.picture.is_some()).count();
+            let mut texts = 0usize;
             for (i, shown) in rec.iter().enumerate() {
                 let Some(f) = formats.get(i) else { continue };
+                let named;
+                let shown = if shown.picture.is_none() {
+                    let n = appearance + texts;
+                    texts += 1;
+                    if shown.markup.as_deref() == Some("") {
+                        named = Shown {
+                            text: format!("p{n}"),
+                            markup: Some(format!("p{n}")),
+                            picture: None,
+                        };
+                        &named
+                    } else {
+                        shown
+                    }
+                } else {
+                    shown
+                };
                 let id = o.id();
                 if let Some(Some(data)) = &shown.picture {
                     o.pictures.push(data.clone());

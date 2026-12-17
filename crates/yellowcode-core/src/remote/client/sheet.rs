@@ -48,7 +48,7 @@ pub(super) fn selected_area(form: usize, attr: usize, rect: [u32; 4]) -> VmValue
     }))
 }
 
-fn corners_name([r0, c0, r1, c1]: [u32; 4]) -> String {
+pub(super) fn corners_name([r0, c0, r1, c1]: [u32; 4]) -> String {
     let one = format!("R{}C{}", r0 + 1, c0 + 1);
     if (r0, c0) == (r1, c1) {
         one
@@ -85,6 +85,7 @@ const HEIGHT: MemberId = MemberId(1);
 const WIDTH: MemberId = MemberId(2);
 const LEVELS: MemberId = MemberId(3);
 const SHOW_LEVEL: MemberId = MemberId(4);
+const CURRENT_AREA: MemberId = MemberId(5);
 
 struct SheetObject {
     bridge: WeakShared,
@@ -115,6 +116,7 @@ impl HostObject for SheetObject {
             "показатьуровеньгруппировокстрок" | "showrowgrouplevel" => {
                 Ok(Some(SHOW_LEVEL))
             }
+            "текущаяобласть" | "currentarea" => Ok(Some(CURRENT_AREA)),
             _ => Err(stop(
                 ex,
                 &format!(
@@ -131,7 +133,7 @@ impl HostObject for SheetObject {
                 min_args: 0,
                 max_args: Some(4),
             }),
-            HEIGHT | WIDTH => Some(MemberKind::Property {
+            HEIGHT | WIDTH | CURRENT_AREA => Some(MemberKind::Property {
                 readable: true,
                 writable: false,
             }),
@@ -149,6 +151,29 @@ impl HostObject for SheetObject {
         }
     }
     fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<VmValue> {
+        if m == CURRENT_AREA {
+            let b = self.bridge.upgrade().ok_or_else(|| {
+                HostError::text("Сеанс клиента закрыт", "The client session is closed")
+            })?;
+            let bb = b.borrow();
+            let run = bb.frm(self.form);
+            let rect = run
+                .items()
+                .iter()
+                .filter(|i| {
+                    i.data_path.as_deref().and_then(|p| run.sheet_attribute(p)) == Some(self.attr)
+                })
+                .find_map(|i| run.current_area(i.id));
+            let (name, rect) = match rect {
+                Some(r) => (
+                    run.sheet_area_at(self.attr, r)
+                        .unwrap_or_else(|| corners_name(r)),
+                    r,
+                ),
+                None => ("R1C1".to_string(), [0, 0, 0, 0]),
+            };
+            return Ok(area_value(self.form, self.attr, name, rect));
+        }
         if m != HEIGHT && m != WIDTH {
             return Err(HostError::text("Нет свойства", "No property").into());
         }

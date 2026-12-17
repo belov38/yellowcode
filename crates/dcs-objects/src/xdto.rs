@@ -102,6 +102,9 @@ impl Src for D<'_, '_> {
         let m = self.ctx.borrow().model().clone();
         Some(xdto_to_xml(&m, self.name, self.data))
     }
+    fn raw_is_data(self) -> bool {
+        true
+    }
 }
 
 fn escape_xml(s: &str, out: &mut String) {
@@ -1083,6 +1086,14 @@ impl XdtoCodec for UserSettingsCodec {
         if !items.is_empty() {
             props.push(("item".to_string(), items));
         }
+        if let Some(extra) = node.prop_value("AdditionalProperties")
+            && bsl_stdlib::structure_fields(&extra).is_some_and(|f| !f.is_empty())
+        {
+            props.push((
+                "additionalProperties".to_string(),
+                vec![s.to_data(ex, &extra)?],
+            ));
+        }
         Ok(XdtoData::Object {
             ty: q(SETTINGS, "UserSettings"),
             props,
@@ -1108,6 +1119,46 @@ impl XdtoCodec for UserSettingsCodec {
 
     fn xdto_type(&self) -> QName {
         q(SETTINGS, "UserSettings")
+    }
+
+    fn root_namespaces(&self) -> &'static [(&'static str, &'static str)] {
+        ROOT_NAMESPACES
+    }
+}
+
+pub(crate) struct ItemCodec(pub(crate) &'static str);
+
+impl XdtoCodec for ItemCodec {
+    fn to_xdto(
+        &self,
+        ex: &mut Execution,
+        v: &ObjRef,
+        s: &mut XdtoCtx,
+    ) -> Result<XdtoData, Exception> {
+        let Some(node) = crate::node::rc_of_obj(v).filter(|n| n.key() == self.0) else {
+            return Err(s.mismatch(ex));
+        };
+        let ty = item_type(self.0).ok_or_else(|| s.mismatch(ex))?;
+        Ok(write(ex, s, &node, &ty)?.unwrap_or(XdtoData::Object {
+            ty,
+            props: Vec::new(),
+        }))
+    }
+
+    fn from_xdto(
+        &self,
+        ex: &mut Execution,
+        _d: &XdtoData,
+        _s: &mut XdtoCtx,
+    ) -> Result<Value, Exception> {
+        Err(ex.error(bsl_vm::HostError::not_implemented(
+            "НастройкиКомпоновкиДанных",
+            &format!("XDTO: чтение элемента {}", self.0),
+        )))
+    }
+
+    fn xdto_type(&self) -> QName {
+        item_type(self.0).unwrap_or_else(|| q(SETTINGS, "Settings"))
     }
 
     fn root_namespaces(&self) -> &'static [(&'static str, &'static str)] {

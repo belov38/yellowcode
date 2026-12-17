@@ -65,20 +65,37 @@ enum Task {
 
 type Owner = Option<(usize, ModuleInstanceRef)>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IdleOwner {
+    Global,
+    Form(String),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PersistedIdle {
+    pub(crate) owner: IdleOwner,
+    pub(crate) name: String,
+    pub(crate) interval: Duration,
+    pub(crate) once: bool,
+    pub(crate) due_at: Option<Instant>,
+    pub(crate) seq: u64,
+}
+
 #[derive(Clone)]
 struct Idle {
     owner: Owner,
+    owner_key: IdleOwner,
     name: String,
     interval: Duration,
     once: bool,
     due: Duration,
+    due_at: Option<Instant>,
     seq: u64,
 }
 
 impl Idle {
-    fn same(&self, owner: &Owner, name: &str) -> bool {
-        fold_name(&self.name) == fold_name(name)
-            && self.owner.as_ref().map(|(i, _)| *i) == owner.as_ref().map(|(i, _)| *i)
+    fn same(&self, owner_key: &IdleOwner, name: &str) -> bool {
+        fold_name(&self.name) == fold_name(name) && self.owner_key == *owner_key
     }
 
     fn at_once(&self) -> bool {
@@ -86,14 +103,19 @@ impl Idle {
     }
 
     fn module(&self) -> String {
-        self.owner
-            .as_ref()
-            .map_or_else(|| "global".to_string(), |(_, i)| i.module().name.clone())
+        self.owner.as_ref().map_or_else(
+            || match &self.owner_key {
+                IdleOwner::Global => "global".to_string(),
+                IdleOwner::Form(fid) => format!("form:{fid}"),
+            },
+            |(_, i)| i.module().name.clone(),
+        )
     }
 }
 
 pub(crate) struct Queue {
     opts: IdleOptions,
+    persist: bool,
     started: Instant,
     waited: Duration,
     tasks: VecDeque<Task>,
@@ -108,6 +130,7 @@ impl Queue {
     pub(crate) fn new(opts: IdleOptions) -> Queue {
         Queue {
             opts,
+            persist: false,
             started: Instant::now(),
             waited: Duration::ZERO,
             tasks: VecDeque::new(),
@@ -117,6 +140,55 @@ impl Queue {
             done: 0,
             notified_none: false,
         }
+    }
+
+    pub(crate) fn new_persisted(opts: IdleOptions, saved: Vec<PersistedIdle>, seq: u64) -> Queue {
+        let started = Instant::now();
+        let idle = saved
+            .into_iter()
+            .map(|p| {
+                let due = p
+                    .due_at
+                    .map_or(Duration::MAX, |t| t.saturating_duration_since(started));
+                Idle {
+                    owner: None,
+                    owner_key: p.owner,
+                    name: p.name,
+                    interval: p.interval,
+                    once: p.once,
+                    due,
+                    due_at: p.due_at,
+                    seq: p.seq,
+                }
+            })
+            .collect();
+        Queue {
+            opts,
+            persist: true,
+            started,
+            waited: Duration::ZERO,
+            tasks: VecDeque::new(),
+            idle,
+            seq,
+            runs: HashMap::new(),
+            done: 0,
+            notified_none: false,
+        }
+    }
+
+    pub(crate) fn take_persisted(&mut self) -> (Vec<PersistedIdle>, u64) {
+        let saved = std::mem::take(&mut self.idle)
+            .into_iter()
+            .map(|h| PersistedIdle {
+                owner: h.owner_key,
+                name: h.name,
+                interval: h.interval,
+                once: h.once,
+                due_at: h.due_at,
+                seq: h.seq,
+            })
+            .collect();
+        (saved, self.seq)
     }
 
     fn now(&self) -> Duration {
@@ -136,7 +208,18 @@ impl Queue {
     }
 
     fn next_idle(&self) -> Option<&Idle> {
-        self.idle.iter().min_by_key(|h| (h.due, h.seq))
+        if self.persist {
+            self.idle
+                .iter()
+                .filter(|h| {
+                    h.at_once()
+                        && (h.owner_key == IdleOwner::Global || h.owner.is_some())
+                        && !self.runs.contains_key(fold_name(&h.name).as_str())
+                })
+                .min_by_key(|h| (h.due, h.seq))
+        } else {
+            self.idle.iter().min_by_key(|h| (h.due, h.seq))
+        }
     }
 }
 
@@ -283,13 +366,7 @@ pub(crate) fn notify_now(
 
 fn notify_form(ex: &mut Execution, notify: &Value) -> usize {
     target(ex, notify)
-        .and_then(|(_, m)| {
-            m.as_object().and_then(|o| {
-                o.as_any()
-                    .downcast_ref::<super::form::FormObject>()
-                    .map(super::form::FormObject::index)
-            })
-        })
+        .and_then(|(_, m)| notify::form_index_of(ex, &m))
         .unwrap_or(0)
 }
 
@@ -310,10 +387,6 @@ pub(crate) fn settle_later(ex: &mut Execution, promise: Value, outcome: PromiseO
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "the asynchronous functions of files and components are not implemented yet"
-)]
 pub(crate) fn fail_later(ex: &mut Execution, notify: Value, info: Rc<ErrorInfo>) {
     if let Some(q) = queue(ex) {
         q.tasks.push_back(Task::Error { notify, info });
@@ -328,7 +401,12 @@ fn text_arg(ex: &mut Execution, args: &[Arg], i: usize) -> CallResult<String> {
     Ok(ex.present(&v)?.to_string_lossy())
 }
 
-fn attach(ex: &mut Execution, owner: Owner, args: &[Arg]) -> CallResult<Value> {
+fn attach(
+    ex: &mut Execution,
+    owner: Owner,
+    owner_key: IdleOwner,
+    args: &[Arg],
+) -> CallResult<Value> {
     let name = text_arg(ex, args, 0)?;
     let interval = match args.get(1) {
         Some(a) => {
@@ -341,9 +419,20 @@ fn attach(ex: &mut Execution, owner: Owner, args: &[Arg]) -> CallResult<Value> {
         Some(Arg::Omitted) | None => false,
         Some(a) => {
             let v = arg_value(ex, a)?;
-            bsl_vm::ops::to_bool(ex, &v)?
+            if matches!(v, Value::Undefined) {
+                false
+            } else {
+                bsl_vm::ops::to_bool(ex, &v)?
+            }
         }
     };
+    if !interval.is_finite() || interval <= 0.0 {
+        return Err(HostError::text(
+            "Недопустимое значение параметра (параметр номер '2')",
+            "Invalid parameter value (parameter number '2')",
+        )
+        .into());
+    }
     if !once && interval < 1.0 {
         let t = format!("a repeating idle handler with an interval below 1 s ({interval} s)");
         event(
@@ -357,28 +446,36 @@ fn attach(ex: &mut Execution, owner: Owner, args: &[Arg]) -> CallResult<Value> {
         );
         return Err(HostError::text("Непредвиденная ошибка", "Unexpected error").into());
     }
-    let interval = Duration::try_from_secs_f64(interval.max(0.0)).unwrap_or(Duration::MAX);
+    let tenths = (interval * 10.0).floor();
+    let interval = if tenths <= f64::from(u32::MAX) {
+        Duration::from_millis((tenths as u64).saturating_mul(100))
+    } else {
+        Duration::MAX
+    };
     if let Some(q) = queue(ex) {
-        q.idle.retain(|h| !h.same(&owner, &name));
+        q.idle.retain(|h| !h.same(&owner_key, &name));
         q.seq += 1;
         let due = q.now().saturating_add(interval);
+        let due_at = (interval != Duration::MAX).then(|| Instant::now() + interval);
         let seq = q.seq;
         q.idle.push(Idle {
             owner,
+            owner_key,
             name,
             interval,
             once,
             due,
+            due_at,
             seq,
         });
     }
     Ok(Value::Undefined)
 }
 
-fn detach(ex: &mut Execution, owner: Owner, args: &[Arg]) -> CallResult<Value> {
+fn detach(ex: &mut Execution, owner_key: IdleOwner, args: &[Arg]) -> CallResult<Value> {
     let name = text_arg(ex, args, 0)?;
     if let Some(q) = queue(ex) {
-        q.idle.retain(|h| !h.same(&owner, &name));
+        q.idle.retain(|h| !h.same(&owner_key, &name));
     }
     Ok(Value::Undefined)
 }
@@ -401,13 +498,25 @@ pub(crate) fn form_call(
     k: usize,
     args: &[Arg],
 ) -> CallResult<Value> {
-    let owner = host_data(ex).and_then(|d| d.forms.iter().find(|(i, _)| *i == form).cloned());
+    let (owner, owner_key) = match host_data(ex) {
+        Some(d) => {
+            let owner = d.forms.iter().find(|(i, _)| *i == form).cloned();
+            let fid = d.bridge.borrow().frm(form).instance_id().to_string();
+            let key = if fid.is_empty() {
+                IdleOwner::Form(format!("#{form}"))
+            } else {
+                IdleOwner::Form(fid)
+            };
+            (owner, key)
+        }
+        None => (None, IdleOwner::Form(format!("#{form}"))),
+    };
     if owner.is_none() {
         return Err(HostError::text("Форма не открыта", "The form is not open").into());
     }
     match k {
-        0 => attach(ex, owner, args),
-        _ => detach(ex, owner, args),
+        0 => attach(ex, owner, owner_key, args),
+        _ => detach(ex, owner_key, args),
     }
 }
 
@@ -454,13 +563,36 @@ pub(super) fn register(reg: &mut Registry) {
     add(
         reg,
         "ПодключитьОбработчикОжидания",
-        Arc::new(|ex, args| attach(ex, None, args)),
+        Arc::new(|ex, args| attach(ex, None, IdleOwner::Global, args)),
     );
     add(
         reg,
         "ОтключитьОбработчикОжидания",
-        Arc::new(|ex, args| detach(ex, None, args)),
+        Arc::new(|ex, args| detach(ex, IdleOwner::Global, args)),
     );
+}
+
+pub(crate) fn run_global_procedure(ex: &mut Execution, name: &str) -> Result<(), Exception> {
+    let inst = global_instance(ex, name)?;
+    let Some(inst) = inst.filter(|i| {
+        i.module()
+            .method(name)
+            .is_some_and(|(_, m)| !m.callable_only)
+    }) else {
+        let t = format!(
+            "the procedure {name} of the idle handler is not a client procedure of its module (global)"
+        );
+        return Err(ex.error(HostError::text(&t, &t)));
+    };
+    event(
+        ex,
+        ClientEvent::Callback {
+            kind: CallbackKind::Idle { run: 1 },
+            procedure: name.to_string(),
+            module: inst.module().name.clone(),
+        },
+    );
+    ex.call(&inst, name, &mut []).map(drop)
 }
 
 fn run_idle(ex: &mut Execution, h: &Idle, run: u32) -> Result<(), Exception> {
@@ -492,6 +624,14 @@ fn run_idle(ex: &mut Execution, h: &Idle, run: u32) -> Result<(), Exception> {
 }
 
 fn global_instance(ex: &mut Execution, name: &str) -> Result<Option<ModuleInstanceRef>, Exception> {
+    if let Some(app_inst) = host_data(ex).and_then(|d| d.app.clone())
+        && app_inst
+            .module()
+            .method(name)
+            .is_some_and(|(_, m)| !m.callable_only)
+    {
+        return Ok(Some(app_inst));
+    }
     let globals = host_data(ex).map(|d| d.globals.clone()).unwrap_or_default();
     let app = ex.runtime().app().clone();
     for g in globals {
@@ -545,7 +685,8 @@ fn run_task(ex: &mut Execution, t: Task) -> Result<(), Exception> {
                 },
             );
             let inst = checked(ex, &procedure, &module, args.len())?;
-            ex.call(&inst, &procedure, &mut args)?;
+            let form = notify::form_index_of(ex, &module).unwrap_or(0);
+            super::running_as(ex, form, |ex| ex.call(&inst, &procedure, &mut args))?;
             match standard.temp_value() {
                 Some(Value::Bool(false)) => Ok(()),
                 _ => Err(Exception::Catchable(info)),
@@ -700,7 +841,9 @@ fn drain_inner(ex: &mut Execution) -> Result<(), Exception> {
                 if !skipped && poll_notification(ex) {
                     continue;
                 }
-                left(ex, skipped);
+                if !queue(ex).is_some_and(|q| q.persist) {
+                    left(ex, skipped);
+                }
                 return Ok(());
             }
         };

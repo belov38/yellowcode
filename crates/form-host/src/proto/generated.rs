@@ -92,8 +92,8 @@ pub(crate) struct Generated<'c> {
 }
 
 impl Generated<'_> {
-    pub(crate) fn reserved(&self) -> i32 {
-        let fields = fields(self.object, self.kind).len() as i32;
+    pub(crate) fn reserved(&self, cfg: &Configuration) -> i32 {
+        let fields = fields(cfg, self.object, self.kind).len() as i32;
         match self.kind {
             GenKind::Object | GenKind::Folder | GenKind::Record => 4 * fields,
             GenKind::List | GenKind::Choice | GenKind::FolderChoice => 23 + 4 * fields,
@@ -214,44 +214,65 @@ pub(crate) fn of_role<'c>(object: &'c MdObject, word: &str) -> Option<Generated<
 }
 
 pub(crate) fn refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -> Option<String> {
-    if object.kind == MdKind::Catalog && kind == GenKind::List {
-        return catalog_list_refusal(cfg, object);
-    }
-    if object.kind == MdKind::Catalog && kind == GenKind::Choice {
-        return fields(object, GenKind::Choice).is_empty().then(|| {
-            format!(
-                "the generated form of the catalog {} without a column",
-                object.name
-            )
-        });
+    if object.kind == MdKind::Catalog && matches!(kind, GenKind::List | GenKind::Choice) {
+        return catalog_list_refusal(cfg, object, kind);
     }
     object_refusal(object, kind)
 }
 
-fn catalog_list_refusal(cfg: &Configuration, object: &MdObject) -> Option<String> {
+pub(crate) fn catalog_common_attrs<'a>(
+    cfg: &'a Configuration,
+    object: &MdObject,
+    separators: bool,
+) -> Vec<&'a MdObject> {
+    if object.kind != MdKind::Catalog {
+        return Vec::new();
+    }
     let full = format!("{}.{}", MdKind::Catalog.as_str(), object.name);
-    for ca in cfg
-        .objects
+    cfg.objects
         .iter()
         .filter(|o| o.kind == MdKind::CommonAttribute && common_applies(o, &full))
-    {
-        let separator =
-            matches!(ca.prop("DataSeparation"), Some(Value::Text(t)) if t == "Separate");
-        let independent = !matches!(
-            ca.prop("SeparatedDataUse"),
-            Some(Value::Text(t)) if t == "IndependentlyAndSimultaneously"
-        );
-        if separator && independent {
-            continue;
-        }
-        return Some(format!(
-            "the generated form of the catalog {} with the common attribute {}",
-            object.name, ca.name
-        ));
+        .filter(|ca| {
+            let is_sep =
+                matches!(ca.prop("DataSeparation"), Some(Value::Text(t)) if t == "Separate");
+            if separators {
+                is_sep
+                    && matches!(
+                        ca.prop("SeparatedDataUse"),
+                        Some(Value::Text(t)) if t == "IndependentlyAndSimultaneously"
+                    )
+            } else {
+                !is_sep
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn catalog_common_attr<'a>(
+    cfg: &'a Configuration,
+    object: &MdObject,
+    name: &str,
+) -> Option<&'a MdObject> {
+    let want = bsl_prim::fold_name(name);
+    catalog_common_attrs(cfg, object, true)
+        .into_iter()
+        .chain(catalog_common_attrs(cfg, object, false))
+        .find(|ca| bsl_prim::fold_name(&ca.name) == want)
+}
+
+pub(crate) fn md_type_desc(o: &MdObject) -> Option<&md_model::TypeDescription> {
+    match o.prop("Type") {
+        Some(Value::Type(td)) => Some(td),
+        _ => None,
     }
-    if fields(object, GenKind::List).is_empty() {
+}
+
+fn catalog_list_refusal(cfg: &Configuration, object: &MdObject, kind: GenKind) -> Option<String> {
+    if primary_catalog_fields(cfg, object, kind).is_empty()
+        && object.tabular_sections().next().is_some()
+    {
         return Some(format!(
-            "the generated form of the catalog {} without a column",
+            "the generated form of the catalog {} without a column and with tabular sections",
             object.name
         ));
     }
@@ -413,9 +434,22 @@ struct Field {
     boolean: bool,
 }
 
-fn is_boolean(c: &md_model::Child) -> bool {
-    c.type_desc().is_some_and(|t| {
+fn type_is_boolean(td: Option<&md_model::TypeDescription>) -> bool {
+    td.is_some_and(|t| {
         t.types.len() == 1 && t.types.iter().all(|x| x.name.to_string() == "xs:boolean")
+    })
+}
+
+fn is_boolean(c: &md_model::Child) -> bool {
+    type_is_boolean(c.type_desc())
+}
+
+fn type_has_uuid_or_storage(td: Option<&md_model::TypeDescription>) -> bool {
+    td.is_some_and(|t| {
+        t.types.iter().any(|x| {
+            let n = x.name.to_string();
+            n == "v8:UUID" || n == "v8:ValueStorage"
+        })
     })
 }
 
@@ -426,7 +460,136 @@ fn periodic_info_register(o: &MdObject) -> bool {
     )
 }
 
-fn fields(o: &MdObject, kind: GenKind) -> Vec<Field> {
+fn primary_catalog_fields(cfg: &Configuration, o: &MdObject, kind: GenKind) -> Vec<Field> {
+    let std = |name: &str, en: &str| Field {
+        name: name.to_string(),
+        path: en.to_string(),
+        boolean: false,
+    };
+    let code_len = match o.prop("CodeLength") {
+        Some(Value::Text(t)) => t.trim().parse().unwrap_or(9u32),
+        _ => 9,
+    };
+    let descr_len = match o.prop("DescriptionLength") {
+        Some(Value::Text(t)) => t.trim().parse().unwrap_or(25u32),
+        _ => 25,
+    };
+    let mut out = Vec::new();
+    if descr_len > 0 {
+        out.push(std("Наименование", "Description"));
+    }
+    if code_len > 0 {
+        out.push(std("Код", "Code"));
+    }
+    if kind == GenKind::Choice {
+        if !out.is_empty() {
+            return out;
+        }
+        for a in o.attributes() {
+            if has_uuid_or_storage(a) {
+                continue;
+            }
+            out.push(Field {
+                name: a.name.clone(),
+                path: a.name.clone(),
+                boolean: is_boolean(a),
+            });
+        }
+        return out;
+    }
+    for ca in catalog_common_attrs(cfg, o, true) {
+        let td = md_type_desc(ca);
+        if type_has_uuid_or_storage(td) {
+            continue;
+        }
+        out.push(Field {
+            name: ca.name.clone(),
+            path: ca.name.clone(),
+            boolean: type_is_boolean(td),
+        });
+    }
+    if has_owners(o) {
+        out.push(std("Владелец", "Owner"));
+    }
+    for a in o.attributes() {
+        if has_uuid_or_storage(a) {
+            continue;
+        }
+        out.push(Field {
+            name: a.name.clone(),
+            path: a.name.clone(),
+            boolean: is_boolean(a),
+        });
+    }
+    for ca in catalog_common_attrs(cfg, o, false) {
+        let td = md_type_desc(ca);
+        if type_has_uuid_or_storage(td) {
+            continue;
+        }
+        out.push(Field {
+            name: ca.name.clone(),
+            path: ca.name.clone(),
+            boolean: type_is_boolean(td),
+        });
+    }
+    out
+}
+
+fn fallback_catalog_fields(cfg: &Configuration, o: &MdObject) -> Vec<Field> {
+    let std = |name: &str, en: &str, boolean: bool| Field {
+        name: name.to_string(),
+        path: en.to_string(),
+        boolean,
+    };
+    let mut out = vec![std("Ссылка", "Ref", false)];
+    for ca in catalog_common_attrs(cfg, o, true) {
+        out.push(Field {
+            name: ca.name.clone(),
+            path: ca.name.clone(),
+            boolean: type_is_boolean(md_type_desc(ca)),
+        });
+    }
+    if has_owners(o) {
+        out.push(std("Владелец", "Owner", false));
+    }
+    if hierarchical(o) {
+        out.push(std("Родитель", "Parent", false));
+    }
+    out.push(std("ПометкаУдаления", "DeletionMark", true));
+    out.push(std("Предопределенный", "Predefined", true));
+    if super::session::compat_code(cfg) >= 80303 {
+        out.push(std(
+            "ИмяПредопределенныхДанных",
+            "PredefinedDataName",
+            false,
+        ));
+    }
+    for a in o.attributes() {
+        out.push(Field {
+            name: a.name.clone(),
+            path: a.name.clone(),
+            boolean: is_boolean(a),
+        });
+    }
+    for ca in catalog_common_attrs(cfg, o, false) {
+        out.push(Field {
+            name: ca.name.clone(),
+            path: ca.name.clone(),
+            boolean: type_is_boolean(md_type_desc(ca)),
+        });
+    }
+    out
+}
+
+fn fields(cfg: &Configuration, o: &MdObject, kind: GenKind) -> Vec<Field> {
+    if o.kind == MdKind::Catalog && matches!(kind, GenKind::List | GenKind::Choice) {
+        let primary = primary_catalog_fields(cfg, o, kind);
+        return if primary.is_empty() {
+            fallback_catalog_fields(cfg, o)
+        } else {
+            primary
+        };
+    }
     let std = |name: &str, en: &str| Field {
         name: name.to_string(),
         path: en.to_string(),
@@ -672,7 +835,7 @@ pub(crate) fn form_xml(cfg: &Configuration, g: &Generated) -> Result<String, Str
                 ("Объект", "cfg:CatalogObject")
             };
             let mut id = 1;
-            for f in fields(o, g.kind) {
+            for f in fields(cfg, o, g.kind) {
                 if f.name.is_empty() {
                     id += 4;
                     continue;
@@ -720,7 +883,7 @@ pub(crate) fn form_xml(cfg: &Configuration, g: &Generated) -> Result<String, Str
             let all_default = (g.kind == GenKind::Choice
                 && o.kind == MdKind::ChartOfCharacteristicTypes)
                 || (o.kind == MdKind::InformationRegister && !periodic_info_register(o));
-            for (k, f) in fields(o, g.kind).iter().enumerate() {
+            for (k, f) in fields(cfg, o, g.kind).iter().enumerate() {
                 let tag = if f.boolean {
                     "CheckBoxField"
                 } else {

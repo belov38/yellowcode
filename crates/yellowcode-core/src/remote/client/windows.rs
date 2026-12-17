@@ -138,10 +138,79 @@ pub(super) fn member_kind(m: MemberId) -> Option<MemberKind> {
     })
 }
 
-fn name_of(m: MemberId) -> &'static str {
+pub(super) fn name_of(m: MemberId) -> &'static str {
     m.0.checked_sub(MEMBER_BASE)
         .and_then(|i| MEMBERS.get(i as usize))
         .map_or("", |(ru, _)| ru)
+}
+
+pub(super) fn instantiate_host_form(
+    ex: &mut Execution,
+    k: usize,
+) -> Result<bsl_vm::ModuleInstanceRef, bsl_vm::Exception> {
+    if let Some(inst) = host_data(ex).and_then(|d| {
+        d.forms
+            .iter()
+            .find(|(j, _)| *j == k)
+            .map(|(_, i)| i.clone())
+    }) {
+        return Ok(inst);
+    }
+    let b = match bridge(ex) {
+        Ok(b) => b,
+        Err(bsl_vm::CallError::Exc(e)) => return Err(e),
+        Err(bsl_vm::CallError::Host(e)) => return Err(ex.error(e)),
+    };
+    let (module, text, fid, names) = {
+        let bb = b.borrow();
+        let run = bb.frm(k);
+        let module = run.module_name().unwrap_or("Форма").to_string();
+        let text = match run.client_module() {
+            Some(t) => Some(super::with_server_methods(t, &run.view().methods)),
+            None if !run.has_client_module() => {
+                Some(super::with_server_methods("", &run.view().methods))
+            }
+            None => None,
+        };
+        let fid = run.instance_id().to_string();
+        let (exports, app_vars) = host_data(ex).map_or_else(Default::default, |d| {
+            (d.code.exports.clone(), d.code.app_vars.clone())
+        });
+        let names = super::names::ClientNames::new(run, exports, app_vars);
+        (module, text, fid, names)
+    };
+    let compiled = match text {
+        Some(t) => super::compile_form(&t, &module, &names)
+            .map_err(|(t, _)| stop(ex, &format!("{module}: {t}"), false))?,
+        None => {
+            let t = format!("{module}: the client module of the form was not read");
+            return Err(stop(ex, &t, false));
+        }
+    };
+    let (obj, types, kept_vars) = {
+        let Some(d) = host_data(ex) else {
+            return Err(ex.error(HostError::text(
+                "Сеанс клиента закрыт",
+                "The client session is closed",
+            )));
+        };
+        let obj = match d.ui_forms.get(k - 1).map(|f| &f.object) {
+            Some(VmValue::Object(o)) => o.clone(),
+            _ => {
+                return Err(ex.error(HostError::text("Нет формы", "No form")));
+            }
+        };
+        let types = d.types;
+        let kept_vars = d.host_form_vars.get(&fid).cloned();
+        (obj, types, kept_vars)
+    };
+    let inst = ex.instantiate(&compiled, ModuleContext::Form(obj))?;
+    let body = super::restore_host_form_vars(ex, &inst, kept_vars.as_deref(), types)?;
+    if let Some(d) = host_data(ex) {
+        d.forms.push((k, inst.clone()));
+        d.host_form_body.push((k, body));
+    }
+    Ok(inst)
 }
 
 fn vm(ex: &mut Execution, k: usize) -> Option<&mut FormVm> {
@@ -614,7 +683,8 @@ fn instantiate(
     let Some(types) = host_data(ex).map(|d| d.types) else {
         return Err(HostError::text("Сеанс клиента закрыт", "The client session is closed").into());
     };
-    let object = VmValue::Object(super::form::form_value(Rc::downgrade(b), types, k));
+    let fid = b.borrow().frm(k).instance_id().to_string();
+    let object = VmValue::Object(super::form::form_value(Rc::downgrade(b), types, k, fid));
     if let Some(d) = host_data(ex) {
         d.ui_forms.push(FormVm {
             object: object.clone(),
@@ -664,6 +734,24 @@ fn show(ex: &mut Execution, k: usize) -> CallResult<()> {
             f.open = false;
         }
         journal(ex, "not shown", k, Some("Отказ in ПриОткрытии".to_string()));
+    } else {
+        let mut bb = b.borrow_mut();
+        for t in &mut bb.frm_mut(k).current_mut().tables {
+            if let Some(ids) = &t.filtered_rows {
+                let valid = t
+                    .row
+                    .as_ref()
+                    .and_then(|r| match r {
+                        onec_client::Value::Number(n) => n.to_string().parse::<i64>().ok(),
+                        _ => None,
+                    })
+                    .is_some_and(|id| ids.contains(&id));
+                if !valid {
+                    t.row = None;
+                    t.selected.clear();
+                }
+            }
+        }
     }
     Ok(())
 }

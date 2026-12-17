@@ -362,6 +362,7 @@ pub struct Session<R: RandomSource = OsRandom> {
     notifications_registered: bool,
     conf_caption: Option<String>,
     home_page: bool,
+    message_templates: Vec<(usize, String, bool)>,
     stray_messages: Vec<crate::write::UserMessage>,
     info: Option<LoginInfo>,
     login_body: Vec<u8>,
@@ -444,6 +445,7 @@ impl<R: RandomSource> Session<R> {
             notifications_registered: false,
             conf_caption: None,
             home_page: false,
+            message_templates: Vec::new(),
             stray_messages: Vec::new(),
             info: None,
             login_body: Vec::new(),
@@ -470,7 +472,12 @@ impl<R: RandomSource> Session<R> {
     }
 
     pub(crate) fn set_last_exception(&mut self, info: Option<xml::ExceptionInfo>) {
-        self.last_exception = info;
+        self.last_exception = info.map(|mut i| {
+            if let Some(t) = user_text(&self.message_templates, &i) {
+                i.friendly = Some(t);
+            }
+            i
+        });
     }
 
     pub fn set_next_form_params(&mut self, prms: Vec<String>) {
@@ -1038,6 +1045,7 @@ impl<R: RandomSource> Session<R> {
         let start_info = Self::decoded(&resp)?;
         self.conf_caption = conf_name_of(&start_info);
         self.home_page = desktop_has_forms(&start_info);
+        self.message_templates = message_templates(&start_info);
 
         let sysver = self.version.clone();
         let h = self.headers("*/*", false, false);
@@ -3556,6 +3564,101 @@ fn desktop_has_forms(body: &[u8]) -> bool {
             d.children()
                 .any(|c| c.is_element() && matches!(c.tag_name().name(), "left" | "right"))
         })
+}
+
+fn message_templates(body: &[u8]) -> Vec<(usize, String, bool)> {
+    let text = String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body));
+    let Ok(doc) = roxmltree::Document::parse(&text) else {
+        return Vec::new();
+    };
+    let child = |n: roxmltree::Node<'_, '_>, name: &str| {
+        n.descendants()
+            .find(|c| c.is_element() && c.tag_name().name() == name)
+            .map(|c| c.text().unwrap_or("").to_string())
+    };
+    doc.descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "errorProcessingSettings")
+        .take(1)
+        .flat_map(|s| {
+            s.descendants()
+                .filter(|n| n.is_element() && n.tag_name().name() == "item")
+        })
+        .filter_map(|item| {
+            let category = xml::error_category(child(item, "category")?.trim())?;
+            let template = child(item, "templateNotRequiresRestart")?;
+            let formatted =
+                child(item, "templateNotRequiresRestartFormatted").as_deref() == Some("true");
+            Some((category, template, formatted))
+        })
+        .collect()
+}
+
+const SIMPLE_TEMPLATE_CATEGORIES: [usize; 10] = [7, 8, 11, 13, 15, 17, 19, 20, 22, 23];
+
+fn user_text(templates: &[(usize, String, bool)], info: &xml::ExceptionInfo) -> Option<String> {
+    let category = info.category?;
+    if !SIMPLE_TEMPLATE_CATEGORIES.contains(&category) {
+        return None;
+    }
+    let for_user = info.helper_text.clone().unwrap_or_default();
+    let Some((_, template, formatted)) = templates
+        .iter()
+        .find(|t| t.0 == category)
+        .or_else(|| templates.iter().find(|t| t.0 == 28))
+    else {
+        return Some(for_user);
+    };
+    let mut s = if *formatted {
+        formatted_text(template)
+    } else {
+        template.clone()
+    };
+    for (names, value) in [
+        (
+            [
+                "[StandardErrorMessageForUser]",
+                "[СтандартноеСообщениеОбОшибкеДляПользователя]",
+            ],
+            &for_user,
+        ),
+        (
+            ["[BriefErrorDescription]", "[КраткоеПредставлениеОшибки]"],
+            &info.brief,
+        ),
+        (
+            ["[DetailErrorDescription]", "[ПодробноеПредставлениеОшибки]"],
+            &info.brief,
+        ),
+        (
+            [
+                "[ErrorDescriptionForUser]",
+                "[ПредставлениеОшибкиДляПользователя]",
+            ],
+            &for_user,
+        ),
+    ] {
+        for n in names {
+            s = s.replace(n, value);
+        }
+    }
+    Some(s)
+}
+
+fn formatted_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        match rest[i..].find('>') {
+            Some(j) => rest = &rest[i + j + 1..],
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn conf_name_of(body: &[u8]) -> Option<String> {

@@ -25,7 +25,7 @@ pub(crate) struct AutoItem {
     pub text_menu: bool,
     pub location: Option<&'static str>,
     pub repres: Option<&'static str>,
-    pub picture_ref: Option<(String, bool)>,
+    pub picture_ref: Option<PictureRef>,
     pub own_tooltip: Option<String>,
     pub after_tail: bool,
     pub degeneratable: bool,
@@ -1425,8 +1425,147 @@ pub(super) fn synonym(o: &MdObject) -> String {
 
 fn ru_or(s: &md_model::LocalString, name: &str) -> String {
     s.0.iter()
-        .find(|(l, t)| l == "ru" && !t.is_empty())
+        .find(|(l, t)| l == "ru" && !t.trim().is_empty())
         .map_or_else(|| name.to_string(), |(_, t)| t.clone())
+}
+
+fn ref_type_prefix(kind: MdKind) -> Option<&'static str> {
+    match kind {
+        MdKind::Catalog => Some("CatalogRef"),
+        MdKind::Document => Some("DocumentRef"),
+        MdKind::ChartOfCharacteristicTypes => Some("ChartOfCharacteristicTypesRef"),
+        MdKind::ExchangePlan => Some("ExchangePlanRef"),
+        MdKind::ChartOfAccounts => Some("ChartOfAccountsRef"),
+        MdKind::BusinessProcess => Some("BusinessProcessRef"),
+        MdKind::Task => Some("TaskRef"),
+        MdKind::ChartOfCalculationTypes => Some("ChartOfCalculationTypesRef"),
+        _ => None,
+    }
+}
+
+fn command_takes_ref(cfg: &Configuration, param_type: Option<&Value>, o: &MdObject) -> bool {
+    let Some(word) = ref_type_prefix(o.kind) else {
+        return false;
+    };
+    let me = bsl_prim::fold_name(&format!("{word}.{}", o.name));
+    let matches_td = |td: &md_model::TypeDescription| -> bool {
+        if td.types.is_empty() {
+            return false;
+        }
+        let expanded = cfg.expand_type(td);
+        expanded.types.iter().any(|r| {
+            let Some(local) = r.name.fixed_local(md_model::FixedNamespace::Cfg) else {
+                return false;
+            };
+            if r.set && (local == "AnyRef" || local == word) {
+                return true;
+            }
+            bsl_prim::fold_name(local) == me
+        })
+    };
+    match param_type {
+        Some(Value::Type(td)) => matches_td(td),
+        Some(Value::Xml(x)) => x.children.iter().any(|c| {
+            let tag = c.name.rsplit(':').next().unwrap_or(&c.name);
+            let set = match tag {
+                "TypeSet" => true,
+                "Type" => false,
+                _ => return false,
+            };
+            let Some(text) = c.text.as_deref().map(str::trim) else {
+                return false;
+            };
+            let local = text.split_once(':').map_or(text, |(_, l)| l);
+            if set && (local == "AnyRef" || local == word) {
+                return true;
+            }
+            if set
+                && (local.starts_with("DefinedType.") || local.starts_with("Characteristic."))
+                && let Some(name) = md_model::XmlTypeName::from_qname(&format!("cfg:{local}"))
+            {
+                let td = md_model::TypeDescription {
+                    types: vec![md_model::TypeRef {
+                        name,
+                        set: true,
+                        type_id: None,
+                    }],
+                    ..Default::default()
+                };
+                return matches_td(&td);
+            }
+            !set && bsl_prim::fold_name(local) == me
+        }),
+        _ => false,
+    }
+}
+
+fn nocase_utf16(t: &str) -> Vec<u16> {
+    t.chars()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .encode_utf16()
+        .collect()
+}
+
+struct ParamCmd {
+    cmd_ref: String,
+    comp_id: String,
+    item: AutoItem,
+}
+
+fn param_commands(
+    cfg: &Configuration,
+    o: &MdObject,
+    prefix: &str,
+    group_key: &str,
+    cmd_denied: &std::collections::HashSet<brace::Guid>,
+) -> Vec<ParamCmd> {
+    if ref_type_prefix(o.kind).is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for x in &cfg.objects {
+        if x.kind == MdKind::CommonCommand {
+            if cmd_denied.contains(&x.id)
+                || !matches!(x.prop("Group"), Some(Value::Text(g)) if g == group_key)
+                || !command_takes_ref(cfg, x.prop("CommandParameterType"), o)
+            {
+                continue;
+            }
+            out.push(ParamCmd {
+                cmd_ref: format!("CommonCommand.{}", x.name),
+                comp_id: format!("0:{}", x.id),
+                item: AutoItem::button(
+                    format!("{prefix}ОбщаяКоманда{}", x.name),
+                    &ru_or(&x.synonym, &x.name),
+                ),
+            });
+            continue;
+        }
+        let kind_ru = kind_word(x);
+        if kind_ru.is_empty() {
+            continue;
+        }
+        for c in &x.children {
+            if c.tag != md_model::ChildTag::Command
+                || cmd_denied.contains(&c.id)
+                || !matches!(c.prop("Group"), Some(Value::Text(g)) if g == group_key)
+                || !command_takes_ref(cfg, c.prop("CommandParameterType"), o)
+            {
+                continue;
+            }
+            out.push(ParamCmd {
+                cmd_ref: format!("{}.{}.Command.{}", x.kind.as_str(), x.name, c.name),
+                comp_id: format!("0:{}", c.id),
+                item: AutoItem::button(
+                    format!("{prefix}{kind_ru}{}{}", x.name, c.name),
+                    &ru_or(&c.synonym, &c.name),
+                ),
+            });
+        }
+    }
+    out.sort_by_cached_key(|c| (nocase_utf16(&c.item.title), c.comp_id.clone()));
+    out
 }
 
 pub(super) fn refs(o: &MdObject, prop: &str) -> Vec<String> {
@@ -1494,35 +1633,10 @@ fn important(
     o: &MdObject,
     rights: &super::rights::FormRights,
 ) -> Vec<AutoItem> {
-    let word = match o.kind {
-        MdKind::Catalog => "CatalogRef",
-        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
-        MdKind::Document => "DocumentRef",
-        _ => return Vec::new(),
-    };
-    let me = format!("{word}.{}", o.name);
-    let mut out = Vec::new();
-    for x in &cfg.objects {
-        for c in &x.children {
-            if c.tag != md_model::ChildTag::Command
-                || rights.is_cmd_denied(c.id)
-                || !matches!(c.prop("Group"), Some(Value::Text(g)) if g == "FormCommandBarImportant")
-            {
-                continue;
-            }
-            let takes = match c.prop("CommandParameterType") {
-                Some(Value::Type(t)) => t.types.iter().any(|r| r.name.local == me),
-                _ => false,
-            };
-            if takes {
-                out.push(AutoItem::button(
-                    format!("Форма{}{}{}", kind_word(x), x.name, c.name),
-                    &ru_or(&c.synonym, &c.name),
-                ));
-            }
-        }
-    }
-    out
+    param_commands(cfg, o, "Форма", IMPORTANT_GROUP, &rights.cmd_denied)
+        .into_iter()
+        .map(|c| c.item)
+        .collect()
 }
 
 fn kind_word(o: &MdObject) -> &'static str {
@@ -1537,6 +1651,11 @@ fn kind_word(o: &MdObject) -> &'static str {
         MdKind::ChartOfCalculationTypes => "ПланВидовРасчета",
         MdKind::Report => "Отчет",
         MdKind::DataProcessor => "Обработка",
+        MdKind::InformationRegister => "РегистрСведений",
+        MdKind::AccumulationRegister => "РегистрНакопления",
+        MdKind::DocumentJournal => "ЖурналДокументов",
+        MdKind::Enum => "Перечисление",
+        MdKind::FilterCriterion => "КритерийОтбора",
         _ => "",
     }
 }
@@ -1553,6 +1672,7 @@ fn based_on(
     o: &MdObject,
     prefix: &str,
     denied: &std::collections::HashSet<brace::Guid>,
+    cmd_denied: &std::collections::HashSet<brace::Guid>,
     added: &[AddedCommand],
 ) -> AutoItem {
     let title = |x: &MdObject| {
@@ -1561,9 +1681,27 @@ fn based_on(
             ru(x.prop("ObjectPresentation")).unwrap_or_else(|| synonym(x))
         )
     };
-    let mut rest: Vec<&MdObject> = based_on_objects(cfg, o)
+    let mut rest: Vec<ParamCmd> = based_on_objects(cfg, o)
         .filter(|x| !denied.contains(&x.id))
+        .map(|x| {
+            let t = title(x);
+            ParamCmd {
+                cmd_ref: format!("{}.StandardCommand.CreateBasedOn", object_name_en(x)),
+                comp_id: format!("{}:{}", based_on_cmd_index(x.kind), x.id),
+                item: AutoItem::button(
+                    format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name),
+                    &t,
+                ),
+            }
+        })
         .collect();
+    rest.extend(param_commands(
+        cfg,
+        o,
+        prefix,
+        "FormCommandBarCreateBasedOn",
+        cmd_denied,
+    ));
     let mut placed: Vec<&AddedCommand> = added
         .iter()
         .filter(|a| a.group == "FormCommandBarCreateBasedOn")
@@ -1571,36 +1709,14 @@ fn based_on(
     placed.sort_by_key(|a| a.index);
     let mut ordered = Vec::new();
     for a in placed {
-        let Some(at) = rest.iter().position(|x| {
-            a.command == format!("{}.StandardCommand.CreateBasedOn", object_name_en(x))
-        }) else {
+        let Some(at) = rest.iter().position(|c| a.command == c.cmd_ref) else {
             continue;
         };
         ordered.push(rest.remove(at));
     }
-    let nocase = |t: &str| -> Vec<u16> {
-        t.chars()
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-            .encode_utf16()
-            .collect()
-    };
-    rest.sort_by_cached_key(|x| {
-        (
-            nocase(&title(x)),
-            format!("{}:{}", based_on_cmd_index(x.kind), x.id),
-        )
-    });
+    rest.sort_by_cached_key(|c| (nocase_utf16(&c.item.title), c.comp_id.clone()));
     ordered.extend(rest);
-    let children = ordered
-        .into_iter()
-        .map(|x| {
-            AutoItem::button(
-                format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name),
-                &title(x),
-            )
-        })
-        .collect();
+    let children = ordered.into_iter().map(|c| c.item).collect();
     AutoItem::group(
         format!("{prefix}СоздатьНаОсновании"),
         "Popup",
@@ -1677,24 +1793,12 @@ fn group_menus(
         .map(|g| {
             let key = format!("CommandGroup.{}", g.name);
             let mut children: Vec<AutoItem> = match owner {
-                Some(o) => o
-                    .children
-                    .iter()
-                    .filter(|c| {
-                        c.tag == md_model::ChildTag::Command
-                            && !rights.is_cmd_denied(c.id)
-                            && matches!(c.prop("Group"), Some(Value::Text(t)) if *t == key)
-                    })
-                    .map(|c| {
-                        AutoItem::button(
-                            format!("{p}{}{}{}", kind_word(o), o.name, c.name),
-                            &ru_or(&c.synonym, &c.name),
-                        )
-                    })
+                Some(o) => param_commands(cfg, o, p, &key, &rights.cmd_denied)
+                    .into_iter()
+                    .map(|c| c.item)
                     .collect(),
                 None => Vec::new(),
             };
-            children.sort_by(|a, b| a.title.cmp(&b.title));
             let mut own: Vec<&AddedCommand> = added.iter().filter(|a| a.group == key).collect();
             own.sort_by_key(|a| a.index);
             for a in own {
@@ -1842,6 +1946,17 @@ pub(crate) fn object_form_bar(
         }
         _ => return None,
     }
+    out.retain(|a| {
+        !rights.object_denied.iter().any(|c| {
+            a.name
+                == match *c {
+                    "Copy" => "ФормаСкопировать",
+                    "SetDeletionMark" => "ФормаУстановитьПометкуУдаления",
+                    "Delete" => "ФормаУдалить",
+                    _ => return false,
+                }
+        })
+    });
     if history(cfg, o) {
         out.push(b("ИсторияИзменений", "История изменений"));
     } else if matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes) {
@@ -1851,7 +1966,14 @@ pub(crate) fn object_form_bar(
     important.extend(common_important(cfg, added, rights));
     out.extend(menus_and_tail(
         important,
-        based_on(cfg, o, "Форма", &rights.based_on_denied, added),
+        based_on(
+            cfg,
+            o,
+            "Форма",
+            &rights.based_on_denied,
+            &rights.cmd_denied,
+            added,
+        ),
         group_menus(cfg, Some(o), added, rights),
         own,
     ));
@@ -1884,36 +2006,37 @@ fn object_commands(
     prefix: &str,
     param: &dyn Fn(&mut AutoItem),
 ) {
-    let word = match o.kind {
-        MdKind::Catalog => "CatalogRef",
-        MdKind::ChartOfCharacteristicTypes => "ChartOfCharacteristicTypesRef",
-        MdKind::Document => "DocumentRef",
-        MdKind::DocumentJournal => "",
-        _ => return,
-    };
-    let me = format!("{word}.{}", o.name);
+    let has_ref = ref_type_prefix(o.kind).is_some();
+    if !has_ref && o.kind != MdKind::DocumentJournal {
+        return;
+    }
     let mut ids: Vec<(String, String)> = Vec::new();
-    for x in cfg.objects.iter().filter(|x| {
-        !word.is_empty()
-            && matches!(
-                x.kind,
-                MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
-            )
-    }) {
-        for c in x
-            .children
-            .iter()
-            .filter(|c| c.tag == md_model::ChildTag::Command)
-        {
-            let takes = match c.prop("CommandParameterType") {
-                Some(Value::Type(t)) => t.types.iter().any(|r| r.name.local == me),
-                _ => false,
-            };
-            if takes {
-                ids.push((
-                    format!("{prefix}{}{}{}", kind_word(x), x.name, c.name),
-                    format!("0:{}", c.id),
-                ));
+    if has_ref {
+        for x in &cfg.objects {
+            if x.kind == MdKind::CommonCommand {
+                if command_takes_ref(cfg, x.prop("CommandParameterType"), o) {
+                    ids.push((
+                        format!("{prefix}ОбщаяКоманда{}", x.name),
+                        format!("0:{}", x.id),
+                    ));
+                }
+                continue;
+            }
+            let kind_ru = kind_word(x);
+            if kind_ru.is_empty() {
+                continue;
+            }
+            for c in x
+                .children
+                .iter()
+                .filter(|c| c.tag == md_model::ChildTag::Command)
+            {
+                if command_takes_ref(cfg, c.prop("CommandParameterType"), o) {
+                    ids.push((
+                        format!("{prefix}{kind_ru}{}{}", x.name, c.name),
+                        format!("0:{}", c.id),
+                    ));
+                }
             }
         }
     }
@@ -2055,9 +2178,6 @@ pub(crate) fn list_form_bar(
     let p = "Форма";
     let b = |n: &str, t: &str| AutoItem::button(format!("{p}{n}"), t);
     let chart = o.kind == MdKind::ChartOfCharacteristicTypes;
-    if chart && matches!(o.prop("Hierarchical"), Some(Value::Bool(true))) {
-        return None;
-    }
     let catalog = o.kind == MdKind::Catalog || chart;
     let hierarchical = catalog && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
     let folders = hierarchical && !text_is(o, "HierarchyType", "HierarchyOfItems");
@@ -2180,10 +2300,17 @@ pub(crate) fn list_form_bar(
     out.push(b("ПолучитьНавигационнуюСсылку", "Получить ссылку..."));
     out.push(settings(p));
     out.push(b("ВывестиСписок", "Вывести список..."));
-    let owner = matches!(o.kind, MdKind::Catalog | MdKind::Document).then_some(o);
+    let owner = ref_type_prefix(o.kind).is_some().then_some(o);
     out.extend(menus_and_tail(
         important(cfg, o, rights),
-        based_on(cfg, o, "Форма", &rights.based_on_denied, added),
+        based_on(
+            cfg,
+            o,
+            "Форма",
+            &rights.based_on_denied,
+            &rights.cmd_denied,
+            added,
+        ),
         group_menus(cfg, owner, added, rights),
         own,
     ));
@@ -2226,19 +2353,34 @@ pub(crate) fn list_form_bar_85(
     let (editable, journal) = match o {
         None => (false, None),
         Some(o) => match o.kind {
-            MdKind::Catalog => (true, None),
-            MdKind::Document => (true, None),
-            MdKind::DocumentJournal if refs(o, "RegisteredDocuments").len() > 1 => (true, Some(o)),
+            MdKind::Catalog
+            | MdKind::ChartOfCharacteristicTypes
+            | MdKind::ChartOfAccounts
+            | MdKind::ChartOfCalculationTypes
+            | MdKind::Document
+            | MdKind::BusinessProcess
+            | MdKind::Task
+            | MdKind::ExchangePlan => (true, None),
+            MdKind::DocumentJournal => {
+                let docs = refs(o, "RegisteredDocuments");
+                let count = journal_documents_by_name(cfg, &docs).len();
+                match count {
+                    0 => (false, None),
+                    1 => (true, None),
+                    _ => (true, Some(o)),
+                }
+            }
             MdKind::InformationRegister if !text_is(o, "WriteMode", "RecorderSubordinate") => {
                 (true, None)
             }
-            MdKind::AccumulationRegister => (false, None),
+            MdKind::InformationRegister
+            | MdKind::AccumulationRegister
+            | MdKind::AccountingRegister
+            | MdKind::CalculationRegister
+            | MdKind::FilterCriterion => (false, None),
             _ => return Err(format!("a list of {}", full_name_en(o))),
         },
     };
-    if choice && !o.is_some_and(|o| o.kind == MdKind::Catalog) {
-        return Err("a list shown to choose not of a catalog".to_string());
-    }
     let create = editable && !explicit.iter().any(|c| c == "Create");
     let mut out = Vec::new();
     if choice {
@@ -2693,6 +2835,7 @@ pub(crate) struct TableItems {
     pub bar: Vec<AutoItem>,
     pub search_control: Vec<AutoItem>,
     pub no_std_bar: bool,
+    pub force_bar_fill: bool,
     pub excluded: Vec<&'static str>,
     pub refused: Option<String>,
 }
@@ -2720,10 +2863,10 @@ pub(crate) enum TableData {
     ValueTable,
     ValueTree,
     ValueList,
-    DynamicList { object: usize, main: bool },
+    DynamicList { object: Option<usize>, main: bool },
 }
 
-const LIST_COMMANDS: &[(&str, &str)] = &[
+pub(crate) const LIST_COMMANDS: &[(&str, &str)] = &[
     ("Create", "0f8d6d98-2f8b-405a-b8b3-0538e9d95da5"),
     ("CreateFolder", "d82ca05c-2966-4d77-9a39-a1eea087bfa7"),
     ("Copy", "0ae4bea5-23be-42a7-b69e-97b11b29c453"),
@@ -2745,6 +2888,10 @@ const LIST_COMMANDS: &[(&str, &str)] = &[
     ("DeleteRecord", "8d772f97-c0ef-47c0-9cb0-efea28c61341"),
     ("ChangeHistory", "11761e12-cf32-4826-a175-b23213e3b229"),
     ("Choose", "8969c93a-23e5-4bef-941d-aaef315858d2"),
+    ("EditList", "ef1f648a-27f6-46f1-bd7b-9f8c00775ba7"),
+    ("WriteChanges", "47e5fcad-79e8-401f-a58d-a1ce409b5399"),
+    ("ReadChanges", "6577d007-771a-48b6-a2ec-66b7c926ceef"),
+    ("CreateInitialImage", "e86afc8e-47c8-4cfd-8c92-2e10b2f67f53"),
     ("Delete", "ec576e13-1e76-4c33-98aa-a33204514227"),
     ("Refresh", "403bc6e6-b98e-4181-9f43-9c75cbbf82cf"),
     ("HierarchicalList", "01833a5a-6553-4c49-b445-095018107bb5"),
@@ -2828,9 +2975,6 @@ fn list_table_bar(
     };
     let chart = o.kind == MdKind::ChartOfCharacteristicTypes;
     let hierarchical = matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
-    if chart && hierarchical {
-        return None;
-    }
     let catalog = o.kind == MdKind::Catalog || chart;
     let folders = catalog && hierarchical && !text_is(o, "HierarchyType", "HierarchyOfItems");
     let (editable, marked, dated, posting) = match o.kind {
@@ -2980,6 +3124,7 @@ fn list_table_items(
     folders: bool,
     keep: bool,
     based_on_denied: &std::collections::HashSet<brace::Guid>,
+    cmd_denied: &std::collections::HashSet<brace::Guid>,
 ) -> TableItems {
     let b = |suffix: &str, command: &str, search: bool| -> Option<AutoItem> {
         if excluded.iter().any(|e| e == command) {
@@ -2995,7 +3140,7 @@ fn list_table_items(
             ..AutoItem::button(format!("{name}{suffix}"), "")
         })
     };
-    let hierarchical = o.kind == MdKind::Catalog
+    let hierarchical = matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes)
         && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)))
         && !text_is(o, "HierarchyType", "HierarchyOfItems");
     let document = o.kind == MdKind::Document;
@@ -3041,8 +3186,8 @@ fn list_table_items(
             false,
         ));
     }
-    let any_hierarchy =
-        o.kind == MdKind::Catalog && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
+    let any_hierarchy = matches!(o.kind, MdKind::Catalog | MdKind::ChartOfCharacteristicTypes)
+        && matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
     if any_hierarchy {
         menu.push(b("КонтекстноеМенюПеренестиЭлемент", "MoveItem", false));
         menu.push(b("КонтекстноеМенюУровеньВверх", "LevelUp", false));
@@ -3111,7 +3256,7 @@ fn list_table_items(
     menu.push(Some(copying));
     if main {
         let prefix = format!("{name}КонтекстноеМеню");
-        let mut based = based_on(cfg, o, &prefix, based_on_denied, &[]);
+        let mut based = based_on(cfg, o, &prefix, based_on_denied, cmd_denied, &[]);
         object_commands(std::slice::from_mut(&mut based), cfg, o, &prefix, &|a| {
             a.current_data = Some((name.to_string(), id));
         });
@@ -3157,38 +3302,207 @@ fn list_table_items(
         excluded: Vec::new(),
         context_menu: menu.into_iter().flatten().collect(),
         no_std_bar: bar.is_none(),
+        force_bar_fill: false,
         bar: bar.unwrap_or_default(),
         search_control: search,
         refused: None,
     }
 }
 
+struct ListCaps85<'c> {
+    has_main_table: bool,
+    editable: bool,
+    marked: bool,
+    delete_ref: bool,
+    delete_reg: bool,
+    can_change: bool,
+    hierarchical: bool,
+    folders: bool,
+    dated: bool,
+    posting: bool,
+    exchange: bool,
+    has_history: bool,
+    has_get_url: bool,
+    journal_docs: Vec<&'c MdObject>,
+}
+
+fn list_caps_85<'c>(cfg: &'c Configuration, o: Option<&'c MdObject>) -> ListCaps85<'c> {
+    let base = ListCaps85 {
+        has_main_table: false,
+        editable: false,
+        marked: false,
+        delete_ref: false,
+        delete_reg: false,
+        can_change: false,
+        hierarchical: false,
+        folders: false,
+        dated: false,
+        posting: false,
+        exchange: false,
+        has_history: false,
+        has_get_url: false,
+        journal_docs: Vec::new(),
+    };
+    let Some(o) = o else {
+        return base;
+    };
+    match o.kind {
+        MdKind::Catalog | MdKind::ChartOfCharacteristicTypes => {
+            let hierarchical = matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
+            let folders = hierarchical && !text_is(o, "HierarchyType", "HierarchyOfItems");
+            ListCaps85 {
+                has_main_table: true,
+                editable: true,
+                marked: true,
+                delete_ref: true,
+                can_change: true,
+                hierarchical,
+                folders,
+                has_history: history(cfg, o),
+                has_get_url: true,
+                ..base
+            }
+        }
+        MdKind::ChartOfAccounts => {
+            let hierarchical = matches!(o.prop("Hierarchical"), Some(Value::Bool(true)));
+            ListCaps85 {
+                has_main_table: true,
+                editable: true,
+                marked: true,
+                delete_ref: true,
+                can_change: true,
+                hierarchical,
+                has_history: history(cfg, o),
+                has_get_url: true,
+                ..base
+            }
+        }
+        MdKind::ChartOfCalculationTypes | MdKind::BusinessProcess | MdKind::Task => ListCaps85 {
+            has_main_table: true,
+            editable: true,
+            marked: true,
+            delete_ref: true,
+            can_change: true,
+            has_history: history(cfg, o),
+            has_get_url: true,
+            ..base
+        },
+        MdKind::ExchangePlan => ListCaps85 {
+            has_main_table: true,
+            editable: true,
+            marked: true,
+            delete_ref: true,
+            can_change: true,
+            exchange: matches!(o.prop("DistributedInfoBase"), Some(Value::Bool(true))),
+            has_history: history(cfg, o),
+            has_get_url: true,
+            ..base
+        },
+        MdKind::Document => ListCaps85 {
+            has_main_table: true,
+            editable: true,
+            marked: true,
+            delete_ref: true,
+            can_change: true,
+            dated: true,
+            posting: text_is(o, "Posting", "Allow"),
+            has_history: history(cfg, o),
+            has_get_url: true,
+            ..base
+        },
+        MdKind::DocumentJournal => {
+            let reg_docs = refs(o, "RegisteredDocuments");
+            let docs = journal_documents_by_name(cfg, &reg_docs);
+            if docs.is_empty() {
+                return base;
+            }
+            let posting = docs.iter().any(|d| text_is(d, "Posting", "Allow"));
+            let has_history = docs.iter().any(|d| history(cfg, d));
+            ListCaps85 {
+                has_main_table: true,
+                editable: true,
+                marked: true,
+                delete_ref: true,
+                can_change: true,
+                dated: true,
+                posting,
+                has_history,
+                has_get_url: true,
+                journal_docs: docs,
+                ..base
+            }
+        }
+        MdKind::InformationRegister => {
+            let recorder_sub = text_is(o, "WriteMode", "RecorderSubordinate");
+            let periodic = !text_is(o, "InformationRegisterPeriodicity", "Nonperiodical");
+            ListCaps85 {
+                has_main_table: true,
+                editable: !recorder_sub,
+                delete_reg: !recorder_sub,
+                can_change: true,
+                dated: periodic,
+                has_history: history(cfg, o),
+                has_get_url: true,
+                ..base
+            }
+        }
+        MdKind::AccumulationRegister | MdKind::AccountingRegister | MdKind::CalculationRegister => {
+            ListCaps85 {
+                has_main_table: true,
+                can_change: true,
+                dated: true,
+                has_get_url: true,
+                ..base
+            }
+        }
+        MdKind::FilterCriterion => {
+            let non_empty = matches!(o.prop("Content"), Some(Value::RefList(l)) if !l.is_empty());
+            ListCaps85 {
+                has_main_table: non_empty,
+                can_change: non_empty,
+                has_get_url: non_empty,
+                ..base
+            }
+        }
+        _ => base,
+    }
+}
+
 #[allow(clippy::too_many_arguments, reason = "the shape of the table")]
 fn list_table_items_85(
     cfg: &Configuration,
-    o: &MdObject,
+    o: Option<&MdObject>,
     name: &str,
     id: i32,
     s: &TableShape,
     main: bool,
-) -> Option<TableItems> {
-    if o.kind != MdKind::Catalog
-        || s.choice
-        || !main
-        || !s.excluded.is_empty()
-        || !s.bar
-        || !s.menu
-        || s.folders
-        || s.search_first
-        || s.platform
-        || s.menu_own.iter().any(|m| !m.starts_with("CreateBasedOn:"))
-    {
-        return None;
-    }
-    let folders = matches!(o.prop("Hierarchical"), Some(Value::Bool(true)))
-        && !text_is(o, "HierarchyType", "HierarchyOfItems");
-    let deletable = s.delete_right != Some(false);
-    let cmd = |suffix: &str, command: &str, location: Option<&'static str>| -> Option<AutoItem> {
+) -> TableItems {
+    let caps = list_caps_85(cfg, o);
+    let is_excluded = |command: &str| {
+        s.excluded
+            .iter()
+            .any(|e| e == command || (command == "DeleteRecord" && e == "Delete"))
+    };
+    let cmd = |suffix: &str,
+               command: &str,
+               location: Option<&'static str>,
+               in_menu: bool|
+     -> Option<AutoItem> {
+        if s.denied.contains(&command) {
+            return None;
+        }
+        if command == "Delete" && s.delete_right == Some(false) {
+            return None;
+        }
+        if !s.change_row_set && FIXED_ROWS.contains(&command) {
+            return None;
+        }
+        if in_menu && s.menu_own.iter().any(|m| m == command) {
+            return None;
+        }
+        if is_excluded(command) {
+            return Some(AutoItem::hidden(format!("{name}{suffix}")));
+        }
         let uuid = LIST_COMMANDS
             .iter()
             .find(|(c, _)| *c == command)
@@ -3199,311 +3513,525 @@ fn list_table_items_85(
             ..AutoItem::button(format!("{name}{suffix}"), "")
         })
     };
-    let select_all = |suffix: &str| AutoItem {
-        command: Some(format!("{id}:{}", table_command("SelectAll"))),
-        ..AutoItem::button(format!("{name}{suffix}"), "")
+    let select_all = |suffix: &str, in_menu: bool| -> Option<AutoItem> {
+        if in_menu && s.menu_own.iter().any(|m| m == "SelectAll") {
+            return None;
+        }
+        if s.excluded.iter().any(|e| e == "SelectAll") {
+            return Some(AutoItem::hidden(format!("{name}{suffix}")));
+        }
+        Some(AutoItem {
+            command: Some(format!("{id}:{}", table_command("SelectAll"))),
+            ..AutoItem::button(format!("{name}{suffix}"), "")
+        })
     };
-    let clear_marks = |suffix: &str| AutoItem {
-        command: Some(format!("{id}:{}", table_command("ClearMarks"))),
-        location: Some(MORE),
-        ..AutoItem::button(format!("{name}{suffix}"), "")
+    let clear_marks = |suffix: &str| -> Option<AutoItem> {
+        if !caps.has_main_table {
+            return None;
+        }
+        if s.excluded.iter().any(|e| e == "ClearTableMarksAppearance") {
+            return Some(AutoItem::hidden(format!("{name}{suffix}")));
+        }
+        Some(AutoItem {
+            command: Some(format!("{id}:{}", table_command("ClearMarks"))),
+            location: Some(MORE),
+            ..AutoItem::button(format!("{name}{suffix}"), "")
+        })
     };
-    let group = |suffix: &str, title: &str, children: Vec<Option<AutoItem>>| {
-        let mut g = AutoItem::group(
-            format!("{name}{suffix}"),
-            "ButtonGroup",
-            title,
-            children.into_iter().flatten().collect(),
-        );
+    let group = |suffix: &str, title: &str, children: Vec<Option<AutoItem>>| -> Option<AutoItem> {
+        let children: Vec<AutoItem> = children.into_iter().flatten().collect();
+        if children.is_empty() {
+            return None;
+        }
+        let mut g = AutoItem::group(format!("{name}{suffix}"), "ButtonGroup", title, children);
         g.untitled = title.is_empty();
-        g
+        Some(g)
     };
-    let tail =
-        |prefix: &str| -> Vec<AutoItem> {
-            let me = format!("CatalogRef.{}", o.name);
-            let mut important = Vec::new();
-            let mut grouped: Vec<(String, AutoItem)> = Vec::new();
-            for x in cfg.objects.iter().filter(|x| {
-                matches!(
-                    x.kind,
-                    MdKind::Catalog | MdKind::Document | MdKind::Report | MdKind::DataProcessor
-                )
-            }) {
-                for c in x.children.iter().filter(|c| {
-                    c.tag == md_model::ChildTag::Command && !s.cmd_denied.contains(&c.id)
-                }) {
-                    let takes = match c.prop("CommandParameterType") {
-                        Some(Value::Type(t)) => t.types.iter().any(|r| r.name.local == me),
-                        _ => false,
-                    };
-                    if !takes {
-                        continue;
-                    }
-                    let b = AutoItem {
-                        command: Some(format!("0:{}", c.id)),
-                        auto_cmds: true,
-                        current_data: Some((name.to_string(), id)),
-                        ..AutoItem::button(
-                            format!("{prefix}{}{}{}", kind_word(x), x.name, c.name),
-                            &ru_or(&c.synonym, &c.name),
-                        )
-                    };
-                    match c.prop("Group") {
-                        Some(Value::Text(g)) if g == IMPORTANT_GROUP => important.push(b),
-                        Some(Value::Text(g)) if g.starts_with("CommandGroup.") => {
-                            grouped.push((g.clone(), b));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let mut out = important;
-            let mut based = based_on(cfg, o, prefix, &s.based_on_denied, &[]);
-            for c in based.children.iter_mut() {
-                if let Some(x) = based_on_objects(cfg, o).find(|x| {
-                    c.name == format!("{prefix}{}{}СоздатьНаОсновании", kind_word(x), x.name)
-                }) {
-                    c.command = Some(format!("{}:{}", based_on_cmd_index(x.kind), x.id));
-                    c.auto_cmds = true;
-                    c.current_data = Some((name.to_string(), id));
-                }
-            }
-            out.push(based);
-            for g in cfg.objects.iter().filter(|g| {
-                g.kind == MdKind::CommandGroup
-                    && matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormCommandBar")
-            }) {
-                let key = format!("CommandGroup.{}", g.name);
-                let mut children: Vec<AutoItem> = grouped
-                    .iter()
-                    .filter(|(k, _)| *k == key)
-                    .map(|(_, b)| b.clone())
-                    .collect();
-                children.sort_by(|a, b| a.title.cmp(&b.title));
-                let mut menu = AutoItem::group(
-                    format!("{prefix}{}", g.name),
-                    "Popup",
-                    &synonym(g),
-                    children,
-                );
-                menu.cmd_groups = Some(format!("0:{}", g.id).into());
-                menu.picture_ref = group_picture(g);
-                menu.own_tooltip = match g.prop("ToolTip") {
-                    Some(Value::LStr(l)) => Some(ru_or(l, "")).filter(|t| !t.is_empty()),
-                    _ => None,
-                };
-                out.push(menu);
-            }
-            out
+    let popup = |suffix: &str,
+                 title: &str,
+                 picture: Option<&'static str>,
+                 degeneratable: bool,
+                 children: Vec<Option<AutoItem>>|
+     -> Option<AutoItem> {
+        let children: Vec<AutoItem> = children.into_iter().flatten().collect();
+        if children.is_empty() {
+            return None;
+        }
+        Some(AutoItem {
+            picture,
+            degeneratable,
+            ..AutoItem::group(format!("{name}{suffix}"), "Popup", title, children)
+        })
+    };
+    let tail = |prefix: &str| -> Vec<AutoItem> {
+        let ref_obj = o.filter(|o| ref_type_prefix(o.kind).is_some());
+        let mut out: Vec<AutoItem> = if let Some(ro) = ref_obj {
+            param_commands(cfg, ro, prefix, IMPORTANT_GROUP, &s.cmd_denied)
+                .into_iter()
+                .map(|c| c.item)
+                .collect()
+        } else {
+            Vec::new()
         };
-    let m = |suffix: &str| format!("КонтекстноеМеню{suffix}");
-    let mut menu: Vec<Option<AutoItem>> = vec![
-        cmd(&m("Скопировать"), "Copy", None),
-        cmd(&m("Изменить"), "Change", None),
-        cmd(&m("КопироватьВБуферОбмена"), "CopyToClipboard", None),
-        cmd(&m("УстановитьПометкуУдаления"), "SetDeletionMark", None),
-        deletable
-            .then(|| cmd(&m("Удалить"), "Delete", None))
-            .flatten(),
-    ];
-    if folders {
-        menu.push(Some(group(
-            &m("Группы"),
-            "",
-            vec![
-                cmd(&m("УровеньВверх"), "LevelUp", None),
-                cmd(&m("УровеньВниз"), "LevelDown", None),
-            ],
-        )));
-        menu.push(Some(group(
-            &m("Переместить"),
-            "",
-            vec![cmd(&m("ПеренестиЭлемент"), "MoveItem", None)],
-        )));
-    }
-    menu.push(Some(group(
-        &m("Поиск"),
-        "",
-        vec![
-            cmd(&m("ПоискПоТекущемуЗначению"), "FindByCurrentValue", None),
-            cmd(&m("НайтиВезде"), "SearchEverywhere", None),
-            cmd(&m("ОтменитьПоиск"), "CancelSearch", None),
-        ],
-    )));
-    menu.push(Some(group(
-        &m("Прочее"),
-        "",
-        vec![
-            if history(cfg, o) {
-                cmd(&m("ИсторияИзменений"), "ChangeHistory", None)
+        out.push(if let Some(ro) = ref_obj {
+            based_on(cfg, ro, prefix, &s.based_on_denied, &s.cmd_denied, &[])
+        } else {
+            AutoItem::group(
+                format!("{prefix}СоздатьНаОсновании"),
+                "Popup",
+                "Создать на основании",
+                Vec::new(),
+            )
+            .based_on_menu()
+        });
+        for g in cfg.objects.iter().filter(|g| {
+            g.kind == MdKind::CommandGroup
+                && matches!(g.prop("Category"), Some(Value::Text(c)) if c == "FormCommandBar")
+        }) {
+            let key = format!("CommandGroup.{}", g.name);
+            let children: Vec<AutoItem> = if let Some(ro) = ref_obj {
+                param_commands(cfg, ro, prefix, &key, &s.cmd_denied)
+                    .into_iter()
+                    .map(|c| c.item)
+                    .collect()
             } else {
-                None
-            },
-            cmd(&m("ПолучитьНавигационнуюСсылку"), "GetURL", None),
-            Some(select_all(&m("ВыделитьВсе"))),
-            cmd(&m("ВывестиСписок"), "OutputList", None),
-        ],
-    )));
-    menu.extend(
-        tail(&format!("{name}КонтекстноеМеню"))
-            .into_iter()
-            .map(Some),
-    );
-    let mut bar: Vec<Option<AutoItem>> = vec![
-        Some(group(
-            "ГруппаКомандТаблица",
+                Vec::new()
+            };
+            let mut menu = AutoItem::group(
+                format!("{prefix}{}", g.name),
+                "Popup",
+                &synonym(g),
+                children,
+            );
+            menu.cmd_groups = Some(format!("0:{}", g.id).into());
+            menu.picture_ref = group_picture(g);
+            menu.own_tooltip = match g.prop("ToolTip") {
+                Some(Value::LStr(l)) => Some(ru_or(l, "")).filter(|t| !t.is_empty()),
+                _ => None,
+            };
+            out.push(menu);
+        }
+        if let Some(ro) = ref_obj {
+            object_commands(&mut out, cfg, ro, prefix, &|a| {
+                a.current_data = Some((name.to_string(), id));
+            });
+        }
+        out
+    };
+
+    let mut context_menu: Vec<AutoItem> = Vec::new();
+    if s.menu {
+        let m = |suffix: &str| format!("КонтекстноеМеню{suffix}");
+        let mut menu: Vec<Option<AutoItem>> = Vec::new();
+        if s.choice {
+            menu.push(cmd(&m("Выбрать"), "Choose", None, true));
+        }
+        if caps.editable {
+            menu.push(cmd(&m("Скопировать"), "Copy", None, true));
+        }
+        if caps.can_change {
+            menu.push(cmd(&m("Изменить"), "Change", None, true));
+        }
+        menu.push(cmd(
+            &m("КопироватьВБуферОбмена"),
+            "CopyToClipboard",
+            None,
+            true,
+        ));
+        if caps.marked {
+            menu.push(cmd(
+                &m("УстановитьПометкуУдаления"),
+                "SetDeletionMark",
+                None,
+                true,
+            ));
+        }
+        if caps.delete_reg {
+            menu.push(cmd(&m("Удалить"), "DeleteRecord", None, true));
+        }
+        if caps.delete_ref {
+            menu.push(cmd(&m("Удалить"), "Delete", None, true));
+        }
+        if caps.hierarchical {
+            menu.push(group(
+                &m("Группы"),
+                "",
+                vec![
+                    cmd(&m("УровеньВверх"), "LevelUp", None, true),
+                    cmd(&m("УровеньВниз"), "LevelDown", None, true),
+                ],
+            ));
+        }
+        if caps.dated {
+            menu.push(group(
+                &m("Интервал"),
+                "Период данных",
+                vec![cmd(&m("УстановитьИнтервал"), "SetDateInterval", None, true)],
+            ));
+        }
+        if caps.hierarchical {
+            menu.push(group(
+                &m("Переместить"),
+                "",
+                vec![cmd(&m("ПеренестиЭлемент"), "MoveItem", None, true)],
+            ));
+        }
+        if caps.posting {
+            menu.push(group(
+                &m("Проведение"),
+                "Проведение",
+                vec![
+                    cmd(&m("Провести"), "Post", None, true),
+                    cmd(&m("ОтменаПроведения"), "UndoPosting", None, true),
+                ],
+            ));
+        }
+        menu.push(group(
+            &m("Поиск"),
             "",
             vec![
-                cmd("Создать", "Create", Some(BAR)),
-                if folders {
-                    cmd("СоздатьГруппу", "CreateFolder", Some(BAR))
+                cmd(
+                    &m("ПоискПоТекущемуЗначению"),
+                    "FindByCurrentValue",
+                    None,
+                    true,
+                ),
+                cmd(&m("НайтиВезде"), "SearchEverywhere", None, true),
+                cmd(&m("ОтменитьПоиск"), "CancelSearch", None, true),
+            ],
+        ));
+        menu.push(group(
+            &m("Прочее"),
+            "",
+            vec![
+                if caps.has_history {
+                    cmd(&m("ИсторияИзменений"), "ChangeHistory", None, true)
+                } else {
+                    None
+                },
+                if caps.has_get_url {
+                    cmd(&m("ПолучитьНавигационнуюСсылку"), "GetURL", None, true)
+                } else {
+                    None
+                },
+                select_all(&m("ВыделитьВсе"), true),
+                cmd(&m("ВывестиСписок"), "OutputList", None, true),
+            ],
+        ));
+        if caps.exchange {
+            menu.push(group(
+                &m("ОбменДанными"),
+                "Обмен данными",
+                vec![
+                    cmd(&m("ЗаписатьИзменения"), "WriteChanges", None, true),
+                    cmd(&m("ПрочитатьИзменения"), "ReadChanges", None, true),
+                    cmd(
+                        &m("СоздатьНачальныйОбраз"),
+                        "CreateInitialImage",
+                        None,
+                        true,
+                    ),
+                ],
+            ));
+        }
+        if main {
+            menu.extend(
+                tail(&format!("{name}КонтекстноеМеню"))
+                    .into_iter()
+                    .map(Some),
+            );
+        }
+        context_menu = menu.into_iter().flatten().collect();
+    }
+
+    let mut bar_out: Vec<AutoItem> = Vec::new();
+    if s.bar {
+        let mut bar: Vec<Option<AutoItem>> = Vec::new();
+        if s.choice {
+            bar.push(cmd("Выбрать", "Choose", None, false));
+        }
+        if caps.editable && caps.journal_docs.len() >= 2 {
+            if s.change_row_set && !s.denied.contains(&"Create") {
+                let excl = is_excluded("CreateByParameter") || is_excluded("Create");
+                let children: Vec<Option<AutoItem>> = caps
+                    .journal_docs
+                    .iter()
+                    .map(|d| {
+                        let bname = format!("{name}СоздатьПоПараметру{}", d.name);
+                        Some(if excl {
+                            AutoItem::hidden(bname)
+                        } else {
+                            AutoItem {
+                                command: Some(format!("{id}:{CREATE_BY_PARAM}")),
+                                param_type: Some(format!("cfg:DocumentRef.{}", d.name)),
+                                ..AutoItem::button(bname, "")
+                            }
+                        })
+                    })
+                    .collect();
+                bar.push(popup(
+                    "Создать",
+                    "Создать",
+                    Some("v8res://core/_plus.zip"),
+                    true,
+                    children,
+                ));
+            }
+        } else if caps.editable {
+            let create_btn = if s.folders {
+                (s.change_row_set && !s.denied.contains(&"Create"))
+                    .then(|| AutoItem::hidden(format!("{name}Создать")))
+            } else {
+                cmd("Создать", "Create", Some(BAR), false)
+            };
+            bar.push(group(
+                "ГруппаКомандТаблица",
+                "",
+                vec![
+                    create_btn,
+                    if caps.folders {
+                        cmd("СоздатьГруппу", "CreateFolder", Some(BAR), false)
+                    } else {
+                        None
+                    },
+                ],
+            ));
+        }
+        if caps.editable {
+            bar.push(group(
+                "ГруппаКомандСтрока",
+                "",
+                vec![cmd("Скопировать", "Copy", Some(BAR), false).map(|mut a| {
+                    if !a.hidden {
+                        a.repres = Some("Picture");
+                    }
+                    a
+                })],
+            ));
+        }
+        if caps.hierarchical {
+            bar.push(popup(
+                "РежимПросмотра",
+                "Режим просмотра",
+                Some("v8res://basic/_lineItemFolderFill.zip"),
+                false,
+                vec![
+                    cmd("ИерархическийСписок", "HierarchicalList", Some(MORE), false),
+                    cmd("Список", "List", Some(MORE), false),
+                    cmd("Дерево", "Tree", Some(MORE), false),
+                ],
+            ));
+            bar.push(group(
+                "ГруппаКомандУровни",
+                "",
+                vec![
+                    cmd("УровеньВниз", "LevelDown", Some(MORE), false),
+                    cmd("УровеньВверх", "LevelUp", Some(MORE), false),
+                ],
+            ));
+        }
+        bar.push(group(
+            "ГруппаКомандНастройкиИВывод",
+            "",
+            vec![
+                popup(
+                    "Настройки",
+                    "Настройки списка",
+                    None,
+                    false,
+                    vec![
+                        cmd("НастройкаСписка", "ListSettings", Some(MORE), false),
+                        cmd(
+                            "ЗагрузитьНастройкиДинамическогоСписка",
+                            "LoadDynamicListSettings",
+                            Some(MORE),
+                            false,
+                        ),
+                        cmd(
+                            "СохранитьНастройкиДинамическогоСписка",
+                            "SaveDynamicListSettings",
+                            Some(MORE),
+                            false,
+                        ),
+                        cmd(
+                            "СтандартныеНастройкиДинамическогоСписка",
+                            "DynamicListStandardSettings",
+                            Some(MORE),
+                            false,
+                        ),
+                        clear_marks("ОчиститьОформлениеОтметокТаблицы"),
+                    ],
+                ),
+                cmd("ВывестиСписок", "OutputList", Some(MORE), false),
+            ],
+        ));
+        bar.push(group(
+            "ГруппаКомандОбновить",
+            "",
+            vec![
+                if s.choice {
+                    cmd("РедактироватьСписок", "EditList", None, false)
+                } else {
+                    None
+                },
+                cmd("Обновить", "Refresh", Some(MORE), false),
+            ],
+        ));
+        bar.push(group(
+            "Редактирование",
+            "",
+            vec![
+                if caps.can_change {
+                    cmd("Изменить", "Change", Some(MORE), false)
+                } else {
+                    None
+                },
+                cmd(
+                    "КопироватьВБуферОбмена",
+                    "CopyToClipboard",
+                    Some(MORE),
+                    false,
+                ),
+                if caps.marked {
+                    cmd(
+                        "УстановитьПометкуУдаления",
+                        "SetDeletionMark",
+                        Some(MORE),
+                        false,
+                    )
+                } else {
+                    None
+                },
+                if caps.delete_reg {
+                    cmd("Удалить", "DeleteRecord", Some(MORE), false)
+                } else {
+                    None
+                },
+                if caps.delete_ref {
+                    cmd("Удалить", "Delete", Some(MORE), false)
                 } else {
                     None
                 },
             ],
-        )),
-        Some(group(
-            "ГруппаКомандСтрока",
-            "",
-            vec![cmd("Скопировать", "Copy", Some(BAR)).map(|mut a| {
-                a.repres = Some("Picture");
-                a
-            })],
-        )),
-    ];
-    if folders {
-        bar.push(Some(AutoItem {
-            picture: Some("v8res://basic/_lineItemFolderFill.zip"),
-            ..AutoItem::group(
-                format!("{name}РежимПросмотра"),
-                "Popup",
-                "Режим просмотра",
-                [
-                    cmd("ИерархическийСписок", "HierarchicalList", Some(MORE)),
-                    cmd("Список", "List", Some(MORE)),
-                    cmd("Дерево", "Tree", Some(MORE)),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            )
-        }));
-        bar.push(Some(group(
-            "ГруппаКомандУровни",
-            "",
-            vec![
-                cmd("УровеньВниз", "LevelDown", Some(MORE)),
-                cmd("УровеньВверх", "LevelUp", Some(MORE)),
-            ],
-        )));
+        ));
+        if caps.hierarchical {
+            bar.push(group(
+                "Переместить",
+                "",
+                vec![cmd("ПеренестиЭлемент", "MoveItem", Some(MORE), false)],
+            ));
+        }
+        if caps.posting {
+            bar.push(group(
+                "Проведение",
+                "",
+                vec![
+                    cmd("Провести", "Post", Some(MORE), false),
+                    cmd("ОтменаПроведения", "UndoPosting", Some(MORE), false),
+                ],
+            ));
+        }
+        if caps.has_get_url {
+            bar.push(group(
+                "Прочее",
+                "",
+                vec![cmd(
+                    "ПолучитьНавигационнуюСсылку",
+                    "GetURL",
+                    Some(MORE),
+                    false,
+                )],
+            ));
+        }
+        if caps.exchange {
+            bar.push(group(
+                "ОбменДанными",
+                "Обмен данными",
+                vec![
+                    cmd("ЗаписатьИзменения", "WriteChanges", None, false),
+                    cmd("ПрочитатьИзменения", "ReadChanges", None, false),
+                    cmd("СоздатьНачальныйОбраз", "CreateInitialImage", None, false),
+                ],
+            ));
+        }
+        bar.push(select_all("ВыделитьВсе", false));
+        if main {
+            bar.extend(tail(name).into_iter().map(Some));
+        }
+        bar_out = bar.into_iter().flatten().collect();
     }
-    bar.push(Some(group(
-        "ГруппаКомандНастройкиИВывод",
-        "",
-        vec![
-            Some(AutoItem::group(
-                format!("{name}Настройки"),
-                "Popup",
-                "Настройки списка",
-                [
-                    cmd("НастройкаСписка", "ListSettings", Some(MORE)),
-                    cmd(
-                        "ЗагрузитьНастройкиДинамическогоСписка",
-                        "LoadDynamicListSettings",
-                        Some(MORE),
-                    ),
-                    cmd(
-                        "СохранитьНастройкиДинамическогоСписка",
-                        "SaveDynamicListSettings",
-                        Some(MORE),
-                    ),
-                    cmd(
-                        "СтандартныеНастройкиДинамическогоСписка",
-                        "DynamicListStandardSettings",
-                        Some(MORE),
-                    ),
-                    Some(clear_marks("ОчиститьОформлениеОтметокТаблицы")),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            )),
-            cmd("ВывестиСписок", "OutputList", Some(MORE)),
-        ],
-    )));
-    bar.push(Some(group(
-        "ГруппаКомандОбновить",
-        "",
-        vec![cmd("Обновить", "Refresh", Some(MORE))],
-    )));
-    bar.push(Some(group(
-        "Редактирование",
-        "",
-        vec![
-            cmd("Изменить", "Change", Some(MORE)),
-            cmd("КопироватьВБуферОбмена", "CopyToClipboard", Some(MORE)),
-            cmd("УстановитьПометкуУдаления", "SetDeletionMark", Some(MORE)),
-            deletable
-                .then(|| cmd("Удалить", "Delete", Some(MORE)))
-                .flatten(),
-        ],
-    )));
-    if folders {
-        bar.push(Some(group(
-            "Переместить",
-            "",
-            vec![cmd("ПеренестиЭлемент", "MoveItem", Some(MORE))],
-        )));
-    }
-    bar.push(Some(group(
-        "Прочее",
-        "",
-        vec![cmd("ПолучитьНавигационнуюСсылку", "GetURL", Some(MORE))],
-    )));
-    bar.push(Some(select_all("ВыделитьВсе")));
-    bar.extend(tail(name).into_iter().map(Some));
+
     let search = vec![
-        cmd("ПоискПоТекущемуЗначению", "FindByCurrentValue", Some(BAR)),
-        cmd("НайтиВезде", "SearchEverywhere", Some(BAR)),
-        cmd("Найти", "Find", Some(BAR)),
-        Some(AutoItem::group(
-            format!("{name}Интервал"),
-            "ButtonGroup",
+        if caps.dated {
+            cmd("УстановитьИнтервал", "SetDateInterval", Some(BAR), false)
+        } else {
+            None
+        },
+        cmd(
+            "ПоискПоТекущемуЗначению",
+            "FindByCurrentValue",
+            Some(BAR),
+            false,
+        ),
+        cmd("НайтиВезде", "SearchEverywhere", Some(BAR), false),
+        cmd("Найти", "Find", Some(BAR), false),
+        group(
+            "Интервал",
             "Период данных",
-            cmd("ИсторияПоиска", "SearchHistory", Some(BAR))
-                .into_iter()
-                .collect(),
-        )),
-        cmd("ОтменитьПоиск", "CancelSearch", Some(BAR)),
+            vec![cmd("ИсторияПоиска", "SearchHistory", Some(BAR), false)],
+        ),
+        cmd("ОтменитьПоиск", "CancelSearch", Some(BAR), false),
     ];
-    Some(TableItems {
+    TableItems {
         excluded: Vec::new(),
-        context_menu: menu.into_iter().flatten().collect(),
+        context_menu,
         no_std_bar: false,
-        bar: bar.into_iter().flatten().collect(),
+        force_bar_fill: false,
+        bar: bar_out,
         search_control: search.into_iter().flatten().collect(),
         refused: None,
-    })
+    }
 }
 
-fn group_picture(g: &MdObject) -> Option<(String, bool)> {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PictureRef {
+    pub name: String,
+    pub opaque: bool,
+    pub tx: Option<i32>,
+    pub ty: Option<i32>,
+}
+
+fn group_picture(g: &MdObject) -> Option<PictureRef> {
     let Some(Value::Xml(x)) = g.prop("Picture") else {
         return None;
     };
-    let child = |n: &str| {
+    let child_elem = |n: &str| {
         x.children
             .iter()
             .find(|c| c.name.rsplit(':').next() == Some(n))
-            .and_then(|c| c.text.as_deref())
-            .map(str::trim)
     };
+    let child = |n: &str| child_elem(n).and_then(|c| c.text.as_deref()).map(str::trim);
     let r = child("Ref")?;
-    if let Some(n) = r.strip_prefix("CommonPicture.") {
-        Some((n.to_string(), child("LoadTransparent") == Some("false")))
+    let (name, opaque) = if let Some(n) = r.strip_prefix("CommonPicture.") {
+        (n.to_string(), child("LoadTransparent") == Some("false"))
     } else {
-        r.strip_prefix("StdPicture.")
-            .map(|n| (n.to_string(), false))
-    }
+        (r.strip_prefix("StdPicture.")?.to_string(), false)
+    };
+    let (tx, ty) = child_elem("TransparentPixel").map_or((None, None), |p| {
+        let attr = |k: &str| {
+            p.attrs
+                .iter()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.trim().parse::<i32>().ok())
+        };
+        (attr("x"), attr("y"))
+    });
+    Some(PictureRef {
+        name,
+        opaque,
+        tx,
+        ty,
+    })
 }
 
 const BAR: &str = "InCommandBar";
@@ -3726,10 +4254,14 @@ fn record_set_items(
 
 pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
     let mut items = table_items_of(cfg, name, id, s);
+    let prefixes = [name.to_string(), format!("{name}КонтекстноеМеню")];
     if !s.denied.is_empty() {
-        let prefixes = [name.to_string(), format!("{name}КонтекстноеМеню")];
         drop_denied(&mut items.context_menu, &prefixes, &s.denied);
         drop_denied(&mut items.bar, &prefixes, &s.denied);
+    }
+    if matches!(s.data, TableData::DynamicList { .. }) && !s.change_row_set {
+        drop_denied(&mut items.context_menu, &prefixes, FIXED_ROWS);
+        drop_denied(&mut items.bar, &prefixes, FIXED_ROWS);
     }
     let commands: &[(&str, &str)] = if matches!(s.data, TableData::DynamicList { .. }) {
         LIST_COMMANDS
@@ -3762,9 +4294,7 @@ pub(crate) fn table_items(cfg: &Configuration, name: &str, id: i32, s: &TableSha
 }
 
 fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> TableItems {
-    if let TableData::DynamicList { object, main } = s.data
-        && let Some(o) = cfg.objects.get(object)
-    {
+    if let TableData::DynamicList { object, main } = s.data {
         if s.v85 && s.form_group {
             return TableItems {
                 refused: Some(format!(
@@ -3773,33 +4303,35 @@ fn table_items_of(cfg: &Configuration, name: &str, id: i32, s: &TableShape) -> T
                 ..TableItems::default()
             };
         }
-        if s.v85
-            && let Some(items) = list_table_items_85(cfg, o, name, id, s, main)
-        {
+        let o = object.and_then(|i| cfg.objects.get(i));
+        if s.v85 && (!s.platform || o.is_none()) {
+            return list_table_items_85(cfg, o, name, id, s, main);
+        }
+        if let Some(o) = o {
+            let mut items = list_table_items(
+                cfg,
+                o,
+                name,
+                id,
+                s.choice,
+                main,
+                &s.excluded,
+                s.bar,
+                s.search_first,
+                s.folders,
+                s.platform,
+                &s.based_on_denied,
+                &s.cmd_denied,
+            );
+            if !s.menu {
+                items.context_menu.clear();
+            }
+            if s.delete_right == Some(false) {
+                let delete = format!("{name}Удалить");
+                items.bar.retain(|a| a.name != delete);
+            }
             return items;
         }
-        let mut items = list_table_items(
-            cfg,
-            o,
-            name,
-            id,
-            s.choice,
-            main,
-            &s.excluded,
-            s.bar,
-            s.search_first,
-            s.folders,
-            s.platform,
-            &s.based_on_denied,
-        );
-        if !s.menu {
-            items.context_menu.clear();
-        }
-        if s.delete_right == Some(false) {
-            let delete = format!("{name}Удалить");
-            items.bar.retain(|a| a.name != delete);
-        }
-        return items;
     }
     let b = |suffix: &str, title: &str, command: &str| -> Option<AutoItem> {
         if s.excluded.iter().any(|e| e == command) {
@@ -4162,6 +4694,16 @@ const fn cr(
         condition: None,
     }
 }
+
+pub(crate) const FIXED_ROWS: &[&str] = &[
+    "Create",
+    "CreateFolder",
+    "Copy",
+    "SetDeletionMark",
+    "Delete",
+    "DeleteRecord",
+    "MoveItem",
+];
 
 pub(crate) const LIST_COMMAND_RIGHTS: &[CommandRights] = &[
     cr("Create", "Создать", &["InteractiveInsert", "Update"]),

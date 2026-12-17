@@ -182,11 +182,18 @@ pub(crate) fn decode(
             } else {
                 "false"
             };
-            Some(Value::Xml(
-                XmlElem::new(tag)
-                    .child(XmlElem::leaf("xr:Ref", &nm))
-                    .child(XmlElem::leaf("xr:LoadTransparent", transparent)),
-            ))
+            let mut elem = XmlElem::new(tag)
+                .child(XmlElem::leaf("xr:Ref", &nm))
+                .child(XmlElem::leaf("xr:LoadTransparent", transparent));
+            if let (Some(tx), Some(ty)) = (l.get(4).and_then(int), l.get(5).and_then(int))
+                && (tx != -1 || ty != -1)
+            {
+                let mut pixel = XmlElem::new("xr:TransparentPixel");
+                pixel.attrs.push(("x".to_string(), tx.to_string()));
+                pixel.attrs.push(("y".to_string(), ty.to_string()));
+                elem = elem.child(pixel);
+            }
+            Some(Value::Xml(elem))
         }
         Codec::Shortcut => {
             let l = v.as_list()?;

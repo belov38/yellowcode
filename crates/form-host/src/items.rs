@@ -56,16 +56,25 @@ impl ItemObject {
 
 const PICTURE_CHANGED: &str = "\u{1}picture changed";
 
+#[derive(Clone, Copy, Default)]
+struct ListMutations {
+    direct: u32,
+    source_reset: bool,
+    source_events: u32,
+}
+
 struct ListState {
     ids: ListUserIds,
     restricted: std::cell::Cell<bool>,
     restrictions: RefCell<[Vec<String>; 3]>,
+    mutations: std::cell::Cell<ListMutations>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct Created {
     pub parent: Option<String>,
     pub in_bar: bool,
+    pub in_pages: bool,
     pub before: Option<String>,
 }
 
@@ -178,6 +187,7 @@ pub(crate) fn dynamic_list(
             ids,
             restricted: std::cell::Cell::new(false),
             restrictions: RefCell::new(Default::default()),
+            mutations: std::cell::Cell::new(ListMutations::default()),
         }),
         choices: Vec::new(),
         described_choices: RefCell::new(None),
@@ -264,6 +274,7 @@ impl ItemObject {
             ex.set_member(&it, "Параметр", dcs_objects::new_parameter(&p))?;
             ex.set_member(&it, "Использование", Value::Bool(false))?;
         }
+        dcs_objects::reset_composer_notifications(&composer);
         for (own, of, part) in LIST_PARTS {
             let holder = if *of == "Настройки" {
                 &settings
@@ -300,19 +311,45 @@ impl ItemObject {
             };
             fields.push(f.to_string_lossy());
         }
-        if n > 0
-            && let Some(list) = &self.list
-        {
-            list.restricted.set(true);
-            let k = RESTRICTIONS.iter().position(|r| *r == name).unwrap_or(0);
-            let mut all = list.restrictions.borrow_mut();
-            if !all[k].is_empty() {
-                return Err(HostError::not_implemented(name, "повторный вызов").into());
+        if let Some(list) = &self.list {
+            let mut m = list.mutations.get();
+            m.direct = m.direct.saturating_add(1);
+            m.source_reset = true;
+            list.mutations.set(m);
+            if n > 0 {
+                list.restricted.set(true);
+                let k = RESTRICTIONS.iter().position(|r| *r == name).unwrap_or(0);
+                let mut all = list.restrictions.borrow_mut();
+                if !all[k].is_empty() {
+                    return Err(HostError::not_implemented(name, "повторный вызов").into());
+                }
+                all[k] = fields;
             }
-            all[k] = fields;
         }
         Ok(Value::Undefined)
     }
+}
+
+pub(crate) fn list_changes_delta(v: &Value) -> u32 {
+    let Value::Object(o) = v else {
+        return 0;
+    };
+    let Some(item) = o.as_any().downcast_ref::<ItemObject>() else {
+        return 0;
+    };
+    let Some(list) = &item.list else {
+        return 0;
+    };
+    let m = list.mutations.get();
+    let mut total = m
+        .direct
+        .saturating_add(if m.source_reset { 4 } else { 0 })
+        .saturating_add(m.source_events.saturating_mul(2));
+    if let Some(composer) = item.prop(COMPOSER) {
+        total =
+            total.saturating_add(dcs_objects::composer_notifications(&composer).saturating_mul(2));
+    }
+    total
 }
 
 pub(crate) fn list_restricted(v: &Value) -> bool {
@@ -713,7 +750,14 @@ impl ItemsObject {
             }),
             _ => false,
         };
+        let in_pages = match &parent {
+            Value::Object(o) => o.as_any().downcast_ref::<ItemObject>().is_some_and(|p| {
+                p.ext.get().is_some() && p.ext.get() == ext_of(&ItemKind::Pages, false)
+            }),
+            _ => false,
+        };
         let kind = match kind {
+            ItemKind::UsualGroup if in_pages => ItemKind::Page,
             ItemKind::UsualGroup if in_bar => ItemKind::Popup,
             ItemKind::UsualGroup => ItemKind::CommandBar,
             k => k,
@@ -731,6 +775,7 @@ impl ItemsObject {
                 ("Отображение", "ButtonRepresentation", "Auto"),
             ],
             ItemKind::CommandBar => &[("Вид", "FormGroupType", "CommandBar")],
+            ItemKind::Page => &[("Вид", "FormGroupType", "Page")],
             ItemKind::LabelDecoration => &[("Вид", "FormDecorationType", "Label")],
             ItemKind::Button => &[
                 ("Вид", "FormButtonType", "UsualButton"),
@@ -746,6 +791,12 @@ impl ItemsObject {
         for (prop, ty, value) in enums {
             if let Some(v) = bsl_stdlib::api::system_enum_value(ty, value) {
                 props.push((prop.to_string(), v));
+            }
+        }
+        if type_name == "ПолеФормы" {
+            for p in ["Маска", "ФормаВыбора", "ФорматРедактирования"]
+            {
+                props.push((p.to_string(), Value::from("")));
             }
         }
         if kind == ItemKind::Button {
@@ -773,6 +824,7 @@ impl ItemsObject {
             created: Some(Created {
                 parent: group.clone(),
                 in_bar,
+                in_pages,
                 before: before.clone(),
             }),
             list: None,
@@ -1060,6 +1112,7 @@ fn described_choice(
 }
 
 pub(crate) const ACTION_CHANGE: &str = "#Действие:";
+pub(crate) const CHOICE_LIST_CHANGE: &str = "#СписокВыбора";
 
 impl ItemObject {
     fn note(&self, name: &str, v: &Value) {
@@ -1301,6 +1354,11 @@ impl HostObject for ItemObject {
                 *self.described_choices.borrow_mut() = bsl_stdlib::value_list_items(&v);
             }
             self.props.borrow_mut().push((name.to_string(), v));
+            if self.created.is_some() {
+                self.log
+                    .borrow_mut()
+                    .push((CHOICE_LIST_CHANGE.to_string(), Value::Undefined));
+            }
         }
         self.prop(name).ok_or_else(|| refuse(t, k).into())
     }
@@ -1321,6 +1379,15 @@ impl HostObject for ItemObject {
         {
             let allowed: &[&str] = if created.in_bar {
                 &["Popup", "ButtonGroup"]
+            } else if created.in_pages {
+                if kind != "Page" {
+                    return Err(HostError::not_implemented(
+                        "ГруппаФормы",
+                        "Вид группы в группе страниц",
+                    )
+                    .into());
+                }
+                &["Page"]
             } else {
                 &["UsualGroup", "CommandBar", "Pages"]
             };
@@ -1392,13 +1459,46 @@ impl HostObject for ItemObject {
         self.note(name, &v);
         let mut props = self.props.borrow_mut();
         let old = match props.iter_mut().find(|(n, _)| same(n, name)) {
-            Some(p) => Some(std::mem::replace(&mut p.1, v)),
+            Some(p) => Some(std::mem::replace(&mut p.1, v.clone())),
             None => {
-                props.push((name.to_string(), v));
+                props.push((name.to_string(), v.clone()));
                 None
             }
         };
         drop(props);
+        if self.t == type_idx("ДинамическийСписок")
+            && let Some(list) = &self.list
+        {
+            let mut m = list.mutations.get();
+            let changed = !old.as_ref().is_some_and(|o| bsl_vm::ops::equal(o, &v));
+            match name {
+                "ТекстЗапроса" => {
+                    m.direct = m.direct.saturating_add(1);
+                    m.source_reset = true;
+                }
+                "ОсновнаяТаблица" => {
+                    m.direct = m.direct.saturating_add(1);
+                    if changed {
+                        m.source_events = m.source_events.saturating_add(1);
+                    }
+                }
+                "ДинамическоеСчитываниеДанных" | "ВидКлюча" => {
+                    if changed {
+                        m.direct = m.direct.saturating_add(1);
+                    }
+                }
+                "ПроизвольныйЗапрос" => {
+                    if changed && matches!(v, Value::Bool(false)) {
+                        m.direct = m.direct.saturating_add(1);
+                    }
+                }
+                "АвтоЗаполнениеДоступныхПолей" => {
+                    m.direct = m.direct.saturating_add(1);
+                }
+                _ => {}
+            }
+            list.mutations.set(m);
+        }
         drop(old);
         Ok(())
     }

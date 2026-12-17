@@ -559,12 +559,66 @@ fn is_enum(v: &Value, name: &str) -> bool {
     bsl_stdlib::enums::as_enum_value(v).is_some_and(|e| e.name_ru() == name)
 }
 
+fn get_from_temp_storage(ex: &mut Execution, args: &mut [Arg]) -> CallResult<Value> {
+    const WHAT: &str = "ПолучитьИзВременногоХранилища";
+    let addr = match given(ex, args, 0)? {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => {
+            return Err(ex
+                .error(HostError::text(
+                    "Недопустимое значение параметра (параметр номер '1')",
+                    "Invalid parameter value (parameter number '1')",
+                ))
+                .into());
+        }
+    };
+    if !addr.starts_with("e1cib/tempstorage/") {
+        return Err(ex
+            .error(HostError::text(
+                "Недопустимое значение параметра (параметр номер '1')",
+                "Invalid parameter value (parameter number '1')",
+            ))
+            .into());
+    }
+    let (got, server_ty) = match host_data(ex) {
+        Some(d) => (
+            d.bridge.borrow_mut().session.get_from_temp_storage(&addr),
+            d.types.server,
+        ),
+        None => return Err(refused(ex, WHAT)),
+    };
+    match got {
+        Ok(raw) => Ok(super::values::raw_to_vm(ex, &raw, server_ty)),
+        Err(onec_client::SessionError::Step {
+            status, message, ..
+        }) if (400..500).contains(&status) => {
+            Err(ex.error(HostError::text(&message, &message)).into())
+        }
+        Err(e) => Err(refused(ex, &format!("{WHAT}: {e}"))),
+    }
+}
+
+fn begin_attach_extension(
+    ex: &mut Execution,
+    args: &mut [Arg],
+    what: &str,
+    on: bool,
+) -> CallResult<Value> {
+    no_user(ex, what)?;
+    if let Some(cb) = given(ex, args, 0)?
+        && super::notify::is_notify(&cb)
+    {
+        let extra = super::notify::extra(&cb);
+        super::queue::later(ex, cb, vec![Value::Bool(on), extra]);
+    }
+    Ok(Value::Undefined)
+}
+
 const NOT_DONE: &[&str] = &[
     "НайтиФайлыАсинх",
     "КаталогВременныхФайловАсинх",
     "ЗапуститьПриложениеАсинх",
     "ПоместитьВоВременноеХранилище",
-    "ПолучитьИзВременногоХранилища",
 ];
 
 const NOT_DONE_TYPES: &[&str] = &["ПараметрыДиалогаПомещенияФайлов"];
@@ -616,6 +670,161 @@ impl HostObject for CryptoManager {
             }
             Some((_, name)) => Err(refused(ex, &format!("МенеджерКриптографии.{name}"))),
             None => Err(refused(ex, &format!("МенеджерКриптографии.{}", m.0))),
+        }
+    }
+}
+
+const CRYPTO_CONTEXT_ERR_RU: &str = "Ошибка при получении контекста модуля криптографии.";
+const CRYPTO_CONTEXT_ERR_EN: &str = "Error acquiring cryptography module context.";
+
+fn crypto_tools_type() -> Option<TypeIdx> {
+    platform_catalog::catalog().find_type("СредстваКриптографии")
+}
+
+fn crypto_tools_member(m: MemberId) -> Option<(bool, &'static str)> {
+    let info = platform_catalog::catalog().type_info(crypto_tools_type()?);
+    let i = m.0 as usize;
+    match info.properties.get(i) {
+        Some(p) => Some((false, p.name_ru.as_str())),
+        None => info
+            .methods
+            .get(i - info.properties.len())
+            .map(|x| (true, x.name_ru.as_str())),
+    }
+}
+
+fn make_error_info(ex: &mut Execution, ru: &str, en: &str) -> CallResult<Rc<bsl_vm::ErrorInfo>> {
+    match ex.error(HostError::text(ru, en)) {
+        Exception::Catchable(info) => Ok(info),
+        e @ Exception::Fatal(_) => Err(e.into()),
+    }
+}
+
+fn type_mismatch_info(ex: &mut Execution, param_no: usize) -> CallResult<Rc<bsl_vm::ErrorInfo>> {
+    let ru = format!("Несоответствие типов (параметр номер '{param_no}')");
+    let en = format!("Type mismatch (parameter number '{param_no}')");
+    make_error_info(ex, &ru, &en)
+}
+
+fn parse_crypto_module_args(
+    ex: &mut Execution,
+    args: &[Arg],
+    offset: usize,
+) -> CallResult<Result<(String, i64), Rc<bsl_vm::ErrorInfo>>> {
+    let name = match given(ex, args, 0)? {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        _ => return Ok(Err(type_mismatch_info(ex, offset + 1)?)),
+    };
+    match given(ex, args, 1)? {
+        Some(Value::String(_)) => {}
+        _ => return Ok(Err(type_mismatch_info(ex, offset + 2)?)),
+    }
+    let kind = match given(ex, args, 2)? {
+        Some(Value::Number(n)) => n.trunc().to_i64().unwrap_or(0),
+        _ => return Ok(Err(type_mismatch_info(ex, offset + 3)?)),
+    };
+    Ok(Ok((name, kind)))
+}
+
+struct CryptoTools;
+
+impl HostObject for CryptoTools {
+    fn type_id(&self) -> TypeId {
+        crypto_tools_type().map_or(TypeId::UNDEFINED, TypeId::of_catalog)
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn get(&self, ex: &mut Execution, m: MemberId) -> CallResult<Value> {
+        let name = crypto_tools_member(m).map_or_else(|| m.0.to_string(), |(_, n)| n.to_string());
+        Err(refused(ex, &format!("СредстваКриптографии.{name}")))
+    }
+    fn set(&self, ex: &mut Execution, m: MemberId, _v: Value) -> CallResult<()> {
+        let name = crypto_tools_member(m).map_or_else(|| m.0.to_string(), |(_, n)| n.to_string());
+        Err(refused(ex, &format!("СредстваКриптографии.{name}")))
+    }
+    fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<Value> {
+        match crypto_tools_member(m) {
+            Some((true, "ПолучитьИнформациюМодуляКриптографии")) =>
+            {
+                let (name, kind) = match parse_crypto_module_args(ex, args, 0)? {
+                    Ok(v) => v,
+                    Err(info) => return Err(Exception::Catchable(info).into()),
+                };
+                if name.is_empty() && kind == 0 {
+                    return Ok(Value::Undefined);
+                }
+                if !profile(ex).crypto_provider {
+                    return Err(ex
+                        .error(HostError::text(
+                            CRYPTO_CONTEXT_ERR_RU,
+                            CRYPTO_CONTEXT_ERR_EN,
+                        ))
+                        .into());
+                }
+                Err(refused(
+                    ex,
+                    "СредстваКриптографии.ПолучитьИнформациюМодуляКриптографии with a provider",
+                ))
+            }
+            Some((true, "НачатьПолучениеИнформацииМодуляКриптографии")) =>
+            {
+                let cb = match given(ex, args, 0)? {
+                    Some(v) if super::notify::is_notify(&v) => v,
+                    _ => {
+                        let info = type_mismatch_info(ex, 1)?;
+                        return Err(Exception::Catchable(info).into());
+                    }
+                };
+                let rest = args.get(1..).unwrap_or(&[]);
+                let (name, kind) = match parse_crypto_module_args(ex, rest, 1)? {
+                    Ok(v) => v,
+                    Err(info) => {
+                        super::queue::fail_later(ex, cb, info);
+                        return Ok(Value::Undefined);
+                    }
+                };
+                if name.is_empty() && kind == 0 {
+                    let extra = super::notify::extra(&cb);
+                    super::queue::later(ex, cb, vec![Value::Undefined, extra]);
+                    return Ok(Value::Undefined);
+                }
+                if !profile(ex).crypto_provider {
+                    let info = make_error_info(ex, CRYPTO_CONTEXT_ERR_RU, CRYPTO_CONTEXT_ERR_EN)?;
+                    super::queue::fail_later(ex, cb, info);
+                    return Ok(Value::Undefined);
+                }
+                Err(refused(
+                    ex,
+                    "СредстваКриптографии.НачатьПолучениеИнформацииМодуляКриптографии with a provider",
+                ))
+            }
+            Some((true, "ПолучитьИнформациюМодуляКриптографииАсинх")) =>
+            {
+                let (name, kind) = match parse_crypto_module_args(ex, args, 0)? {
+                    Ok(v) => v,
+                    Err(info) => {
+                        let p = ex.new_promise();
+                        settle_later(ex, p.clone(), Err(info));
+                        return Ok(p);
+                    }
+                };
+                if name.is_empty() && kind == 0 {
+                    return Ok(settled(ex, Value::Undefined));
+                }
+                if !profile(ex).crypto_provider {
+                    let info = make_error_info(ex, CRYPTO_CONTEXT_ERR_RU, CRYPTO_CONTEXT_ERR_EN)?;
+                    let p = ex.new_promise();
+                    settle_later(ex, p.clone(), Err(info));
+                    return Ok(p);
+                }
+                Err(refused(
+                    ex,
+                    "СредстваКриптографии.ПолучитьИнформациюМодуляКриптографииАсинх with a provider",
+                ))
+            }
+            Some((_, name)) => Err(refused(ex, &format!("СредстваКриптографии.{name}"))),
+            None => Err(refused(ex, &format!("СредстваКриптографии.{}", m.0))),
         }
     }
 }
@@ -718,12 +927,38 @@ pub(super) fn register(reg: &mut Registry) {
     );
     add(
         reg,
+        "НачатьПодключениеРасширенияРаботыСФайлами",
+        Arc::new(|ex, args| {
+            let on = profile(ex).file_extension;
+            begin_attach_extension(ex, args, "НачатьПодключениеРасширенияРаботыСФайлами", on)
+        }),
+    );
+    add(
+        reg,
         "ПодключитьРасширениеРаботыСКриптографиейАсинх",
         Arc::new(|ex, _args| {
             no_user(ex, "ПодключитьРасширениеРаботыСКриптографиейАсинх")?;
             let on = profile(ex).crypto_extension;
             Ok(settled(ex, Value::Bool(on)))
         }),
+    );
+    add(
+        reg,
+        "НачатьПодключениеРасширенияРаботыСКриптографией",
+        Arc::new(|ex, args| {
+            let on = profile(ex).crypto_extension;
+            begin_attach_extension(
+                ex,
+                args,
+                "НачатьПодключениеРасширенияРаботыСКриптографией",
+                on,
+            )
+        }),
+    );
+    add(
+        reg,
+        "ПолучитьИзВременногоХранилища",
+        Arc::new(get_from_temp_storage),
     );
     add(reg, "ПоместитьФайлНаСерверАсинх", Arc::new(put_file));
     add(reg, "ПоместитьФайлыНаСерверАсинх", Arc::new(put_files));
@@ -780,6 +1015,14 @@ pub(super) fn register(reg: &mut Registry) {
         );
     }
     let c = platform_catalog::catalog();
+    if let Some(p) = c.find_global_property("СредстваКриптографии") {
+        let en = p.name_en.clone();
+        reg.global_prop(
+            "СредстваКриптографии",
+            &en,
+            Arc::new(|_ex| Ok(Value::Object(Rc::new(CryptoTools)))),
+        );
+    }
     if let Some(t) = dialog_type() {
         reg.type_impl(
             t,

@@ -1447,8 +1447,122 @@ pub(crate) fn form_desc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<form
     static CACHE: ConfigCache<brace::Guid, Option<Arc<form_model::FormDesc>>> = ConfigCache::new();
     CACHE.get_or_insert_with(cfg, id, || {
         let text = form_xml_arc(cfg, id)?;
-        form_model::parse_form_xml(&text).ok().map(Arc::new)
+        let mut desc = form_model::parse_form_xml(&text).ok()?;
+        drop_unavailable_list_buttons(&mut desc);
+        Some(Arc::new(desc))
     })
+}
+
+pub(crate) fn drop_unavailable_list_buttons(desc: &mut form_model::FormDesc) {
+    use form_model::ItemKind;
+    let uuid_of = |name: &str| {
+        super::autoitems::LIST_COMMANDS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, u)| *u)
+    };
+    let choose: Vec<&str> = ["Choose"].iter().filter_map(|n| uuid_of(n)).collect();
+    let rows: Vec<&str> = [
+        "Create",
+        "CreateFolder",
+        "Copy",
+        "SetDeletionMark",
+        "Delete",
+        "MoveItem",
+    ]
+    .iter()
+    .filter_map(|n| uuid_of(n))
+    .collect();
+    let lists: Vec<&str> = desc
+        .attributes
+        .iter()
+        .filter(|a| a.ty.types.iter().any(|t| t == "cfg:DynamicList"))
+        .map(|a| a.name.as_str())
+        .collect();
+    let mut absent: Vec<(String, String, Vec<&str>)> = Vec::new();
+    fn tables<'a>(items: &'a [form_model::Item], out: &mut Vec<&'a form_model::Item>) {
+        for it in items {
+            if matches!(it.kind, ItemKind::Table) {
+                out.push(it);
+            }
+            tables(&it.children, out);
+        }
+    }
+    let mut found = Vec::new();
+    tables(&desc.items, &mut found);
+    for t in found {
+        let Some(path) = t.props.data_path.as_deref() else {
+            continue;
+        };
+        if !lists
+            .iter()
+            .any(|l| bsl_prim::fold_name(l) == bsl_prim::fold_name(path))
+        {
+            continue;
+        }
+        let mut gone = Vec::new();
+        if t.props.choice_mode != Some(true) {
+            gone.extend(choose.iter().copied());
+        }
+        if t.props.change_row_set == Some(false) {
+            gone.extend(rows.iter().copied());
+        }
+        if !gone.is_empty() {
+            absent.push((t.id.to_string(), t.name.clone(), gone));
+        }
+    }
+    if absent.is_empty() {
+        return;
+    }
+    let gone = |command: &str| -> bool {
+        if let Some(rest) = command.strip_prefix("Form.Item.")
+            && let Some((table, name)) = rest.split_once(".StandardCommand.")
+        {
+            return uuid_of(name).is_some_and(|u| {
+                absent.iter().any(|(_, t, g)| {
+                    bsl_prim::fold_name(t) == bsl_prim::fold_name(table) && g.contains(&u)
+                })
+            });
+        }
+        command.split_once(':').is_some_and(|(table, uuid)| {
+            absent
+                .iter()
+                .any(|(t, _, g)| t == table && g.iter().any(|x| x.eq_ignore_ascii_case(uuid)))
+        })
+    };
+    fn prune(items: &mut Vec<form_model::Item>, gone: &dyn Fn(&str) -> bool) {
+        items.retain(|it| !it.props.command_name.as_deref().is_some_and(gone));
+        for it in items.iter_mut() {
+            prune(&mut it.children, gone);
+            prune(&mut it.parts, gone);
+        }
+    }
+    prune(&mut desc.items, &gone);
+    if let Some(bar) = desc.auto_command_bar.as_mut() {
+        prune(&mut bar.children, &gone);
+        prune(&mut bar.parts, &gone);
+    }
+}
+
+pub(crate) fn drop_denied_command_buttons(
+    desc: &mut form_model::FormDesc,
+    denied: &std::collections::HashSet<String>,
+) {
+    if denied.is_empty() {
+        return;
+    }
+    fn prune(items: &mut Vec<form_model::Item>, denied: &std::collections::HashSet<String>) {
+        items.retain(|it| !denied.contains(&it.name));
+        for it in items.iter_mut() {
+            prune(&mut it.children, denied);
+            prune(&mut it.parts, denied);
+        }
+    }
+    prune(&mut desc.items, denied);
+    if let Some(bar) = desc.auto_command_bar.as_mut() {
+        prune(&mut bar.children, denied);
+        prune(&mut bar.parts, denied);
+    }
 }
 
 pub(crate) fn generated_form_text(cfg: &Configuration, name: &str) -> Option<String> {
@@ -1593,6 +1707,15 @@ pub(crate) fn stored_field_map(
             .find(|(a, _)| crate::names::same(a, attr))
             .map(|(_, f)| f.clone())),
     }
+}
+
+pub(crate) fn stored_navigator_ext_tooltip(cfg: &Configuration, id: brace::Guid) -> Option<String> {
+    static CACHE: ConfigCache<brace::Guid, Option<Arc<str>>> = ConfigCache::new();
+    CACHE
+        .get_or_insert_with(cfg, id, || {
+            mdconf::forms::navigator_ext_tooltip(cfg, id).map(Arc::from)
+        })
+        .map(|s| s.to_string())
 }
 
 pub(crate) fn form_xml_arc(cfg: &Configuration, id: brace::Guid) -> Option<Arc<str>> {

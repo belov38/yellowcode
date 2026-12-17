@@ -4179,6 +4179,79 @@ impl<R: RandomSource> Session<R> {
         st.desc = st.desc.max(desc);
         Ok(st)
     }
+
+    pub fn sort_collection(
+        &mut self,
+        run: &mut FormRun,
+        c: Coll,
+        field_id: &str,
+        asc: bool,
+        pending: &[(String, Value)],
+    ) -> Result<(), SessionError> {
+        let path = run.coll_uobject_path(c).map_err(refused)?;
+        let change = ObjectChange {
+            set: pending
+                .iter()
+                .map(|(name, value)| Assign {
+                    name: name.clone(),
+                    input: Input::Value(value.clone()),
+                })
+                .collect(),
+            tables: Vec::new(),
+        };
+        let (pchs, _) = pchs_of(&change, &run.st, &run.d, &run.types)?;
+        let pchs_wire = if pchs == report::EMPTY_PCHS {
+            "<pchs/>".to_string()
+        } else {
+            pchs.replacen(
+                "<pchs ",
+                "<pchs xmlns:uo=\"http://v8.1c.ru/8.2/uobjects\" ",
+                1,
+            )
+        };
+        let key = run.form.remote_key.to_ascii_uppercase();
+        let req = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<request xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+<key>{}</key><path>{}</path><sortParam><id>{}</id><asc>{}</asc></sortParam><comparator/>{}</request>",
+            crate::xml::escape_text(&key),
+            crate::xml::escape_text(&path),
+            crate::xml::escape_text(field_id),
+            if asc { "true" } else { "false" },
+            pchs_wire,
+        );
+        let req_body = body::zstd_compress(req.as_bytes());
+        let h = self.headers("application/xml", true, true);
+        let resp = self.step_once(
+            "uobjects/sort",
+            "POST",
+            "/e1cib/uobjects?cmd=sort",
+            &h,
+            &req_body,
+            &[200],
+        )?;
+        let decoded = Self::decoded(&resp)?;
+        let mut warnings = Vec::new();
+        if pchs != report::EMPTY_PCHS {
+            run.st.apply_own(
+                &state::request_doc(&pchs),
+                &run.d,
+                &run.types,
+                &mut warnings,
+            )?;
+        }
+        run.st.journal.clear();
+        for (_, t) in &mut run.st.sheet_trees {
+            t.modified = false;
+        }
+        let text = xml::value_text(&decoded);
+        run.st.apply(&text, &run.d, &run.types, &mut warnings)?;
+        run.st.journal.clear();
+        run.view.warnings.append(&mut warnings);
+        Ok(())
+    }
 }
 
 fn merge_parts(ctx: &str, wo: &str) -> String {

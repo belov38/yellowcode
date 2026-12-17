@@ -569,6 +569,23 @@ fn find_param_item(raw: &str, id: &str) -> Option<VmValue> {
     None
 }
 
+fn filter_is_empty(raw: &str) -> bool {
+    let wrapped = wrap_xml(raw);
+    let Ok(doc) = Document::parse(&wrapped) else {
+        return false;
+    };
+    if !doc
+        .descendants()
+        .any(|n| n.is_element() && n.tag_name().name() == "settings")
+    {
+        return false;
+    }
+    find_settings_child(&doc, "filter").is_none_or(|f| {
+        !f.children()
+            .any(|c| c.is_element() && c.tag_name().name() == "item")
+    })
+}
+
 fn find_filter_item(raw: &str, id: &str) -> Option<VmValue> {
     let wrapped = wrap_xml(raw);
     let doc = Document::parse(&wrapped).ok()?;
@@ -835,6 +852,15 @@ impl HostObject for ClientSettingsFilter {
     }
     fn set(&self, ex: &mut Execution, _m: MemberId, _v: VmValue) -> CallResult<()> {
         Err(refused(ex, "ОтборКомпоновкиДанных: set on this client"))
+    }
+    fn presentation(&self, ex: &mut Execution) -> CallResult<Option<Str>> {
+        if filter_is_empty(&self.raw) {
+            return Ok(Some(Str::new()));
+        }
+        Err(refused(
+            ex,
+            "ОтборКомпоновкиДанных: the string of a filter with items on this client",
+        ))
     }
     fn call(&self, ex: &mut Execution, m: MemberId, args: &mut [Arg]) -> CallResult<VmValue> {
         let name =

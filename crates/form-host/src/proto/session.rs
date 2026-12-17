@@ -235,7 +235,7 @@ pub fn start_window_versions(
     ]
 }
 
-fn compat_number(cfg: &Configuration) -> String {
+pub(crate) fn compat_code(cfg: &Configuration) -> u32 {
     let m = text_prop(&cfg.props, "CompatibilityMode");
     let digits: Vec<u32> = m
         .trim_start_matches("Version")
@@ -243,9 +243,13 @@ fn compat_number(cfg: &Configuration) -> String {
         .filter_map(|p| p.parse().ok())
         .collect();
     match digits.as_slice() {
-        [a, b, c] => format!("{a}{b:02}{c:02}"),
-        _ => "80501".into(),
+        [a, b, c] => a * 10000 + b * 100 + c,
+        _ => 80501,
     }
+}
+
+fn compat_number(cfg: &Configuration) -> String {
+    compat_code(cfg).to_string()
 }
 
 pub fn login_body(cfg: &Configuration, s: &ServerInfo, seance: &str, seance_no: u32) -> String {

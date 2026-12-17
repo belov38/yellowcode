@@ -64,6 +64,7 @@ pub mod names;
 mod navlink;
 mod numerator;
 mod object_locks;
+pub use object_locks::force_unlock;
 pub mod objects;
 mod objtab;
 mod picture_lib;

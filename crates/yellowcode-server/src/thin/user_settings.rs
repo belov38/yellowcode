@@ -76,6 +76,18 @@ fn wire_to_appobj(
             };
             Ok(Ok(UserSettingValue::HelpSettings { ih, sh }))
         }
+        w::WireSetting::ClientSettings {
+            flags,
+            debug_server_http,
+            main_style,
+        } => Ok(Ok(UserSettingValue::ClientSettings {
+            flags: *flags,
+            debug_server_http: debug_server_http.clone(),
+            main_style: main_style.clone(),
+        })),
+        w::WireSetting::GlobalSearchHistory(items) => {
+            Ok(Ok(UserSettingValue::GlobalSearchHistory(items.clone())))
+        }
     }
 }
 
@@ -163,6 +175,18 @@ fn appobj_to_wire(
                 ih: Box::new(ih),
                 sh: Box::new(sh),
             }))
+        }
+        UserSettingValue::ClientSettings {
+            flags,
+            debug_server_http,
+            main_style,
+        } => Ok(Ok(w::WireSetting::ClientSettings {
+            flags: *flags,
+            debug_server_http: debug_server_http.clone(),
+            main_style: main_style.clone(),
+        })),
+        UserSettingValue::GlobalSearchHistory(items) => {
+            Ok(Ok(w::WireSetting::GlobalSearchHistory(items.clone())))
         }
         UserSettingValue::ClientInterface(_) => Ok(Err(
             "настройки панелей (НастройкиИнтерфейсаКлиентскогоПриложения) через userSettings"

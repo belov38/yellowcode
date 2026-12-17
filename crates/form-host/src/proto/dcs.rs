@@ -236,16 +236,25 @@ fn open_with(
                 .unwrap_or("")
         })
         .collect();
-    if !additional_items(p.user)?.is_empty() {
+    let added = additional_items(p.user)?;
+    if kinds.first() == Some(&"FilterItemComparison") && !added.is_empty() {
         return Err(unobserved(
-            "the settings form of a list with an additional user setting",
+            "the settings form of a list with an additional user setting beside a filter item of its user settings",
         ));
     }
     let comparison = match kinds.first() {
         Some(&"FilterItemComparison") => Some(comparison_item(p.settings, p.user, field)?),
         _ => None,
     };
-    let generated = generated_items(cfg, &kinds, comparison.as_ref(), elements)?;
+    let mut shown = Vec::new();
+    for a in &added {
+        check_view_mode(a)?;
+        shown.push((
+            compared_with_value(&a.comparison),
+            comparison_of(field, &a.left)?,
+        ));
+    }
+    let generated = generated_items(cfg, &kinds, comparison.as_ref(), &shown, elements)?;
     for k in p.fixed.children().filter(|c| c.is_element()) {
         if !matches!(k.tag_name().name(), "filter" | "dataParameters") {
             return Err(unobserved(format!(
@@ -288,20 +297,33 @@ xsi:type=\"dl:ULSettingsSourceFormCreationParam\"><dl:kind>0</dl:kind><dl:formUU
         })
         .max()
         .map_or(generated.first_page, |l| l + 2);
-    Ok((
-        answer,
-        SettingsForm {
-            fid,
-            list_fid,
-            next_id,
-            first_page: generated.first_page,
-            mains: generated.mains,
-            added: Vec::new(),
-            main_page: None,
-            focus: Some(generated.focus),
-            title: None,
-        },
-    ))
+    let mut sf = SettingsForm {
+        fid,
+        list_fid,
+        next_id,
+        first_page: generated.first_page,
+        mains: generated.mains,
+        added: Vec::new(),
+        main_page: None,
+        focus: Some(generated.focus),
+        title: None,
+    };
+    if let Some(page) = generated.added_page {
+        let mut from = sf.clone();
+        from.next_id = page;
+        let built = main_items(cfg, elements, field, &from, &added, None)?;
+        if built.page.id != page || built.next != generated.b_start {
+            return Err(unobserved(
+                "the page «Основные» of the opening of the settings form of a list unlike that of its update",
+            ));
+        }
+        sf.main_page = Some(built.page);
+        sf.added = added
+            .iter()
+            .map(|a| (a.left.clone(), a.comparison.clone()))
+            .collect();
+    }
+    Ok((answer, sf))
 }
 
 struct Comparison {
@@ -342,6 +364,8 @@ pub(crate) struct Generated {
     pub(crate) post: String,
     pub(crate) first_page: usize,
     pub(crate) mains: usize,
+    pub(crate) added_page: Option<usize>,
+    pub(crate) b_start: usize,
 }
 
 impl Generated {
@@ -368,6 +392,7 @@ pub(crate) fn patch_key(pre: &str, post: &str) -> String {
     key
 }
 
+#[derive(Clone)]
 struct PageIds {
     a: usize,
     b: usize,
@@ -692,6 +717,7 @@ fn generated_items(
     cfg: &Configuration,
     kinds: &[&str],
     comparison: Option<&Comparison>,
+    added: &[(bool, Comparison)],
     elements: &str,
 ) -> Result<Generated, QueryError> {
     const ORDER: [&str; 5] = [
@@ -730,6 +756,12 @@ fn generated_items(
             _ => Err(refuse()),
         })
         .collect::<Result<_, _>>()?;
+    let mut items = items;
+    items.extend(added.iter().map(|(value, c)| UserItem {
+        part: Part::Added { value: *value },
+        title: c.title.clone(),
+        choice: c.choice.clone(),
+    }));
     let at = Composer {
         form_id: SETTINGS_FORM_ID,
         data_ids: &["1"],
@@ -744,6 +776,9 @@ fn generated_items(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Part {
     Comparison,
+    Added {
+        value: bool,
+    },
     Parameter {
         always: bool,
         mark: bool,
@@ -798,7 +833,7 @@ pub(crate) fn generate(
     let main = |p: Part| {
         matches!(
             p,
-            Part::Comparison | Part::Parameter { .. } | Part::GroupUse
+            Part::Comparison | Part::Added { .. } | Part::Parameter { .. } | Part::GroupUse
         )
     };
     let shown: Vec<(usize, &UserItem)> = items
@@ -807,9 +842,17 @@ pub(crate) fn generate(
         .filter(|(_, i)| i.part != Part::None)
         .collect();
     let mains = shown.iter().filter(|(_, i)| main(i.part)).count();
-    if mains > 0 && !main(shown[0].1.part) {
+    let first_main = shown.iter().position(|(_, i)| main(i.part));
+    if let Some(fm) = first_main
+        && fm > 0
+        && !shown
+            .iter()
+            .filter(|(_, i)| main(i.part))
+            .all(|(_, i)| matches!(i.part, Part::Added { .. }))
+    {
         return Err(refuse());
     }
+    let page_holder = first_main.unwrap_or(0);
     for (n, (_, i)) in shown.iter().enumerate() {
         if !main(i.part)
             && !(report && i.part == Part::Structure)
@@ -830,6 +873,7 @@ pub(crate) fn generate(
         let is_first = Some(k) == first;
         let mut nodes = match i.part {
             Part::Comparison => (ci::filter_item(), None),
+            Part::Added { value } => (ci::filter_item_of(value), None),
             Part::Parameter {
                 always,
                 mark,
@@ -844,7 +888,7 @@ pub(crate) fn generate(
             Part::Structure if !is_first => (ci::structure(), Some("10011:STRUCTURE")),
             _ => return Err(refuse()),
         };
-        if main(i.part) && k > 0 {
+        if main(i.part) && k != page_holder {
             nodes.0 = ci::off_page(nodes.0);
         }
         pages.push(nodes);
@@ -878,8 +922,8 @@ pub(crate) fn generate(
             PageIds {
                 a: a_bases[k],
                 b: b_bases[k],
-                root: if main(item.part) && k > 0 {
-                    a_bases[0]
+                root: if main(item.part) && k != page_holder {
+                    a_bases[page_holder]
                 } else {
                     1
                 },
@@ -888,7 +932,9 @@ pub(crate) fn generate(
                 data_name,
                 title: item.title.clone(),
                 choice: item.choice.clone(),
-                untitled: false,
+                untitled: matches!(item.part, Part::Added { .. })
+                    && item.title.is_empty()
+                    && item.choice.is_empty(),
             }
         })
         .collect();
@@ -901,6 +947,22 @@ pub(crate) fn generate(
     let mut elemcs =
         String::from("<lf:elemcs type=\"3\" id=\"1\"><lf:group kind=\"Pages\"/></lf:elemcs>");
     created(ci::Phase::A, &mut elemcs);
+    if page_holder > 0 {
+        let page_at = format!(
+            "<lf:elemcs type=\"0\" id=\"{}\" pid=\"1\" aid=\"0\" ",
+            a_bases[page_holder]
+        );
+        let at = elemcs
+            .find(&page_at)
+            .ok_or_else(|| unobserved("the page «Основные» of the settings form not created"))?;
+        elemcs.replace_range(
+            at..at + page_at.len(),
+            &format!(
+                "<lf:elemcs type=\"0\" id=\"{}\" pid=\"1\" aid=\"{}\" ",
+                a_bases[page_holder], a_bases[0]
+            ),
+        );
+    }
     let created_a = elemcs.len();
     if f > b_bases[0] {
         let (removed, again) = bar_again(elements, f)?;
@@ -920,15 +982,27 @@ pub(crate) fn generate(
     for ((p, _), ids) in pages.iter().zip(&page_ids) {
         ci::write_controls(&mut cd, ids, p);
     }
-    let (pre, post) = layout_patch(cfg, at.form_id, elements, &pages, &page_ids)?;
+    let (pre, post) = if page_holder > 0 {
+        let order: Vec<usize> = std::iter::once(page_holder)
+            .chain((0..pages.len()).filter(|k| *k != page_holder))
+            .collect();
+        let laid: Vec<_> = order.iter().map(|k| pages[*k].clone()).collect();
+        let laid_ids: Vec<_> = order.iter().map(|k| page_ids[*k].clone()).collect();
+        layout_patch(cfg, at.form_id, elements, &laid, &laid_ids)?
+    } else {
+        layout_patch(cfg, at.form_id, elements, &pages, &page_ids)?
+    };
     let (focus, page) = if mains > 0 {
-        let field = pages[0]
+        let field = pages[page_holder]
             .0
             .iter()
             .find(|n| matches!(n.kind, ci::Kind::Field(_)))
             .map(|n| n.at.1)
             .ok_or_else(refuse)?;
-        (a_bases[0] + usize::from(field), "Основные".to_string())
+        (
+            a_bases[page_holder] + usize::from(field),
+            "Основные".to_string(),
+        )
     } else {
         (a_bases[0] + 6, format!("Элемент{}", shown[0].0))
     };
@@ -945,6 +1019,8 @@ pub(crate) fn generate(
         post,
         first_page: a_bases[0],
         mains,
+        added_page: (page_holder > 0).then(|| a_bases[page_holder]),
+        b_start: b_bases[0],
     })
 }
 
@@ -1440,12 +1516,7 @@ fn main_items(
     let mut items: Vec<Vec<usize>> = Vec::new();
     let mut next = sf.next_id;
     for (k, a) in added.iter().enumerate() {
-        if a.view_mode != "QuickAccess" && a.view_mode != "Normal" && a.view_mode != "Auto" {
-            return Err(unobserved(format!(
-                "an additional user setting of the view mode {}",
-                a.view_mode
-            )));
-        }
+        check_view_mode(a)?;
         let c = comparison_of(field, &a.left)?;
         let with_page = ci::filter_item_of(compared_with_value(&a.comparison));
         let ids_at = |base: usize, root: usize| PageIds {
@@ -1553,6 +1624,17 @@ fn main_items(
     })
 }
 
+fn check_view_mode(a: &Additional) -> Result<(), QueryError> {
+    if matches!(a.view_mode.as_str(), "QuickAccess" | "Normal" | "Auto") {
+        Ok(())
+    } else {
+        Err(unobserved(format!(
+            "an additional user setting of the view mode {}",
+            a.view_mode
+        )))
+    }
+}
+
 fn comparison_of(field: &FieldOf<'_>, left: &str) -> Result<Comparison, QueryError> {
     if left.is_empty() {
         return Ok(Comparison {
@@ -1566,7 +1648,9 @@ fn comparison_of(field: &FieldOf<'_>, left: &str) -> Result<Comparison, QueryErr
         ))
     })?;
     match (kind, folders) {
-        (Kind::Ref(_), Some(choice)) => Ok(Comparison { title, choice }),
+        (Kind::Ref(_) | Kind::Refs(_) | Kind::RefOrFixedStr(..), Some(choice)) => {
+            Ok(Comparison { title, choice })
+        }
         (Kind::Str(_) | Kind::Num { .. } | Kind::Date(_) | Kind::Bool, _) => Ok(Comparison {
             title,
             choice: "FoldersAndItems".to_string(),

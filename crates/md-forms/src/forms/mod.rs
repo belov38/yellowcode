@@ -207,6 +207,62 @@ pub fn dl_field_maps(
     Some(field_maps(root))
 }
 
+pub fn navigator_ext_tooltip(cfg: &Configuration, id: Guid) -> Option<String> {
+    let source = find_form(cfg, id)?.source.as_ref()?;
+    let parsed;
+    let root = if let Some(data) = source.entry() {
+        let EntryData::Brace(doc) = data else {
+            return None;
+        };
+        &doc.root
+    } else {
+        parsed = brace::parse_doc(source.bytes()?).ok()?;
+        &parsed.root
+    };
+    navigator_ext_tooltip_from_root(root, cfg.settings.script_variant)
+}
+
+fn navigator_ext_tooltip_from_root(
+    root: &brace::Node,
+    script_variant: mdconf_core::ScriptVariant,
+) -> Option<String> {
+    let d = decode::decode_form(root)?;
+    let tail = d.tail();
+    if tail.get(2)?.text()? != "1" {
+        return None;
+    }
+    let nav = tail.get(3)?.as_list()?;
+    let ver: u32 = nav.first()?.text()?.parse().ok()?;
+    let fallback = || match script_variant {
+        mdconf_core::ScriptVariant::Russian => "NavigatorРасширеннаяПодсказка".to_string(),
+        mdconf_core::ScriptVariant::English => "NavigatorExtendedTooltip".to_string(),
+    };
+    if ver < 19 {
+        return Some(fallback());
+    }
+    let tooltip = nav.iter().find_map(|x| {
+        let e = x.as_list()?;
+        let ev: u32 = e.first()?.text()?.parse().ok()?;
+        let is_id0 = e
+            .get(1)?
+            .as_list()
+            .is_some_and(|p| p.len() == 1 && p.first().and_then(brace::Node::text) == Some("0"));
+        ((8..=12).contains(&ev) && e.len() > 24 && is_id0).then_some(e)
+    });
+    let Some(e) = tooltip else {
+        return Some(fallback());
+    };
+    let has_uv = e.get(4).and_then(brace::Node::text) == Some("1")
+        && e.get(5).is_some_and(brace::Node::is_list);
+    let name_idx = if has_uv { 7 } else { 6 };
+    let name = e.get(name_idx).and_then(brace::Node::as_str).unwrap_or("");
+    if name.is_empty() {
+        Some(fallback())
+    } else {
+        Some(name.to_string())
+    }
+}
+
 fn field_maps(root: &brace::Node) -> std::result::Result<Vec<FieldMap>, String> {
     let d = decode::decode_form(root).ok_or("the form does not decode")?;
     let mut out = Vec::new();

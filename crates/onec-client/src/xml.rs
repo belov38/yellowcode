@@ -846,6 +846,8 @@ pub struct ExceptionInfo {
     pub brief: String,
     pub friendly: Option<String>,
     pub can_create_report: bool,
+    pub category: Option<usize>,
+    pub helper_text: Option<String>,
 }
 
 impl Default for ExceptionInfo {
@@ -854,7 +856,68 @@ impl Default for ExceptionInfo {
             brief: String::new(),
             friendly: None,
             can_create_report: true,
+            category: None,
+            helper_text: None,
         }
+    }
+}
+
+const UI_HELPER_STORED_DATA: &str = "ab1674df-d2d4-4e38-b24d-fc5ac6cc7c9e";
+
+const STORED_DATA_BITS: [(usize, Option<bool>); 18] = [
+    (0, Some(false)),
+    (1, Some(false)),
+    (2, Some(true)),
+    (3, Some(true)),
+    (11, None),
+    (8, Some(false)),
+    (12, None),
+    (13, None),
+    (15, None),
+    (16, None),
+    (17, None),
+    (22, None),
+    (18, None),
+    (23, Some(true)),
+    (25, None),
+    (19, None),
+    (20, None),
+    (24, Some(false)),
+];
+
+pub fn error_category(name: &str) -> Option<usize> {
+    const NAMES: [&str; 26] = [
+        "AccessViolation",
+        "LocalFileAccessError",
+        "NetworkError",
+        "PrinterError",
+        "ScriptCompileError",
+        "ScriptRuntimeError",
+        "ScriptUseError",
+        "ExceptionRaisedFromScript",
+        "CollaborationSystemError",
+        "DataCompositionSettingsError",
+        "SessionError",
+        "StoredDataError",
+        "FullTextSearchError",
+        "ExternalDataSourceError",
+        "GotoURLError",
+        "DatabaseCopyError",
+        "NoPermissionToUseFunctionality",
+        "MultimediaToolsError",
+        "DocumentConversionError",
+        "InvalidPassword",
+        "SignatureVerificationError",
+        "ConfigurationError",
+        "DatabaseTablespaceError",
+        "SpeechProcessingError",
+        "ForcedShutdown",
+        "UnsupportedFormat",
+    ];
+    match name {
+        "OtherError" => Some(27),
+        "AllErrors" => Some(28),
+        _ => NAMES.iter().position(|n| *n == name),
     }
 }
 
@@ -930,6 +993,8 @@ pub fn parse_exception_info(body: &[u8]) -> ExceptionInfo {
 
     let mut can_create_report = true;
     let mut friendly = None;
+    let mut category = None;
+    let mut helper_text = None;
     for node in &chain {
         let helper = node
             .children()
@@ -938,6 +1003,23 @@ pub fn parse_exception_info(body: &[u8]) -> ExceptionInfo {
             .map(str::trim)
             .unwrap_or("");
         if helper.is_empty() {
+            continue;
+        }
+        if helper.eq_ignore_ascii_case(UI_HELPER_STORED_DATA) {
+            let cats = node
+                .children()
+                .find(|c| core(c, "category"))
+                .and_then(|c| c.text())
+                .unwrap_or("");
+            if let Some((bit, report)) = STORED_DATA_BITS
+                .iter()
+                .find(|(bit, _)| category_bit(cats, *bit))
+            {
+                can_create_report = report.unwrap_or(false);
+                category = Some(*bit);
+                helper_text = Some(node_descr(node).unwrap_or_default());
+                break;
+            }
             continue;
         }
         if helper.eq_ignore_ascii_case(UI_HELPER_BSL_RUNTIME)
@@ -970,6 +1052,8 @@ pub fn parse_exception_info(body: &[u8]) -> ExceptionInfo {
         brief,
         friendly,
         can_create_report,
+        category,
+        helper_text,
     }
 }
 

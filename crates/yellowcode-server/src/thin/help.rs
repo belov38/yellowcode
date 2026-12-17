@@ -5,15 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const PAGE: &str = "038b5c85-fb1c-4082-9c4c-e69f8928bf3a";
 
-const PLATFORM_NODE: (&str, &str, &str) = (
-    "/1С:Предприятие",
-    "1С:Предприятие",
-    "v8help/1cv8/Overview1CEnterpriseSystem",
-);
-
 const MAX_INDEX_KEYWORDS: usize = 800;
 
-const PLATFORM_BOOKS: [&str; 28] = [
+pub(super) const PLATFORM_BOOKS: [&str; 28] = [
     "1cv8", "mngbase", "frame", "frntend", "helpui", "moxelui", "txtedui", "extui", "bpui",
     "schemui", "calcui", "chartui", "mapui", "mngui", "mngcln", "dcsui", "accntui", "basicui",
     "edbui", "htmlui", "perform", "pictedt", "DevTool", "dsgnfrm", "dsgncmd", "ecsui", "integui",
@@ -48,7 +42,7 @@ pub(super) fn with_interface_suffix(page: &str, suffix: &str) -> String {
     }
 }
 
-fn has_interface_suffix(page: &str) -> bool {
+pub(super) fn has_interface_suffix(page: &str) -> bool {
     let base = if page.len() >= 3 && page[page.len() - 3..].eq_ignore_ascii_case(".lf") {
         &page[..page.len() - 3]
     } else {
@@ -453,7 +447,7 @@ fn visible_in_mng(cats: &BookCategories, page_lower: &str) -> bool {
     }
 }
 
-fn is_empty_html(raw: &[u8]) -> bool {
+pub(super) fn is_empty_html(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw));
     if text.trim().is_empty() {
         return true;
@@ -470,7 +464,7 @@ fn is_empty_html(raw: &[u8]) -> bool {
     false
 }
 
-fn extract_html_title(raw: &[u8]) -> Option<String> {
+pub(super) fn extract_html_title(raw: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw));
     let upper = text.to_ascii_uppercase();
     if let Some((_, inner_start, inner_end, _)) = find_h1(&text, &upper) {
@@ -509,7 +503,7 @@ fn strip_html_tags(s: &str) -> String {
     out
 }
 
-fn decode_basic_entities(s: &str) -> String {
+pub(super) fn decode_basic_entities(s: &str) -> String {
     s.replace("&nbsp;", "\u{a0}")
         .replace("&quot;", "\"")
         .replace("&lt;", "<")
@@ -517,7 +511,7 @@ fn decode_basic_entities(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_book_name(raw: &[u8]) -> Option<String> {
+pub(super) fn parse_book_name(raw: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()?;
     let mut chars = text.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -544,8 +538,15 @@ fn parse_book_name(raw: &[u8]) -> Option<String> {
 }
 
 fn parse_categories(raw: &[u8]) -> BookCategories {
+    parse_categories_named(raw)
+        .into_iter()
+        .map(|(page, cats)| (page.to_lowercase(), cats))
+        .collect()
+}
+
+pub(super) fn parse_categories_named(raw: &[u8]) -> Vec<(String, Vec<String>)> {
     let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw));
-    let mut out = HashMap::new();
+    let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
 
@@ -643,25 +644,25 @@ fn parse_categories(raw: &[u8]) -> BookCategories {
                 i += 1;
             }
         }
-        out.insert(page.to_lowercase(), cats);
+        out.push((page, cats));
     }
     out
 }
 
-struct TocEntry {
+pub(super) struct TocEntry {
     id: i64,
     parent: i64,
     children: Vec<i64>,
     title: String,
-    path: String,
+    pub(super) path: String,
 }
 
-struct IndexEntry {
+pub(super) struct IndexEntry {
     word: String,
-    pages: Vec<String>,
+    pub(super) pages: Vec<String>,
 }
 
-fn parse_toc(raw: &[u8]) -> Option<Vec<TocEntry>> {
+pub(super) fn parse_toc(raw: &[u8]) -> Option<Vec<TocEntry>> {
     let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()?;
     let JsonVal::Arr(arr) = parse_json(text)? else {
         return None;
@@ -705,7 +706,7 @@ fn parse_toc(raw: &[u8]) -> Option<Vec<TocEntry>> {
     Some(out)
 }
 
-fn parse_index(raw: &[u8]) -> Option<Vec<IndexEntry>> {
+pub(super) fn parse_index(raw: &[u8]) -> Option<Vec<IndexEntry>> {
     let text = std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)).ok()?;
     let JsonVal::Obj(root) = parse_json(text)? else {
         return None;
@@ -1154,28 +1155,15 @@ pub(super) fn contents_at(
     hidden: &HashSet<String>,
 ) -> Result<String, String> {
     let segs: Vec<&str> = node_path.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.first() == Some(&"1С:Предприятие") && platform.is_none() {
-        return Err("platform help data not configured".into());
+    let active_platform = platform.filter(|p| !p.roots.is_empty());
+    if segs.first() == Some(&"1С:Предприятие") && active_platform.is_none() {
+        return Ok(ucollection_xml(&[]));
     }
     let cfg_nodes = build_config_nodes(cfg, hidden)?;
-    let mut combined: Vec<HelpNode> = Vec::with_capacity(cfg_nodes.len() + 1);
-    if let Some(ph) = platform.filter(|p| !p.roots.is_empty()) {
+    let mut combined: Vec<HelpNode> =
+        Vec::with_capacity(cfg_nodes.len() + active_platform.map_or(0, |p| p.roots.len()));
+    if let Some(ph) = active_platform {
         combined.extend(ph.roots.iter().cloned());
-    } else {
-        combined.push(HelpNode {
-            id: PLATFORM_NODE.0.into(),
-            title: PLATFORM_NODE.1.into(),
-            link: Some(NodeLink::Platform {
-                book: "1cv8".into(),
-                page: "Overview1CEnterpriseSystem".into(),
-            }),
-            children: vec![HelpNode {
-                id: "/1С:Предприятие/_".into(),
-                title: String::new(),
-                link: None,
-                children: Vec::new(),
-            }],
-        });
     }
     combined.extend(cfg_nodes);
 
@@ -1199,8 +1187,8 @@ pub(super) fn topic_path(
 ) -> Result<String, String> {
     let topic = topic.trim_start_matches('/');
     if topic.len() > "v8help/".len() && topic[.."v8help/".len()].eq_ignore_ascii_case("v8help/") {
-        let (Some(ph), Some(f)) = (platform, files) else {
-            return Err("platform help data not configured".into());
+        let (Some(ph), Some(f)) = (platform.filter(|p| !p.roots.is_empty()), files) else {
+            return Ok(String::new());
         };
         let rest = &topic["v8help/".len()..];
         let Some((book, page)) = rest.split_once('/') else {
@@ -1229,6 +1217,15 @@ pub(super) fn topic_path(
         return Ok(find_config_link_path(&cfg_nodes, topic).unwrap_or_default());
     }
     Ok(String::new())
+}
+
+pub(super) fn empty_ucollection_xml() -> String {
+    ucollection_xml(&[])
+}
+
+pub(super) fn empty_find_xml() -> &'static str {
+    "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
 }
 
 pub(super) fn index_xml(platform: &PlatformHelp, ui: HelpUiMode) -> String {

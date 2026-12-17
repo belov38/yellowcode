@@ -221,7 +221,7 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
         ),
         many => {
             out.push_str("<topCommands><id>2</id>");
-            for (n, shown, rest) in many {
+            for (n, shown, rest) in many.iter().rev() {
                 out.push_str(&item(*n, shown, rest));
             }
             out.push_str("<text>Открыть</text><description>Открыть значение поля</description></topCommands>");

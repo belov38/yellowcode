@@ -285,19 +285,29 @@ pub(super) struct FormObject {
     bridge: WeakShared,
     types: Types,
     form: usize,
+    fid: String,
 }
 
 impl FormObject {
     pub(super) fn index(&self) -> usize {
         self.form
     }
+
+    pub(super) fn fid(&self) -> &str {
+        &self.fid
+    }
+
+    pub(super) fn bridge_alive(&self) -> bool {
+        self.bridge.upgrade().is_some()
+    }
 }
 
-pub(super) fn form_value(bridge: WeakShared, types: Types, form: usize) -> ObjRef {
+pub(super) fn form_value(bridge: WeakShared, types: Types, form: usize, fid: String) -> ObjRef {
     Rc::new(FormObject {
         bridge,
         types,
         form,
+        fid,
     })
 }
 
@@ -326,7 +336,9 @@ impl HostObject for FormObject {
         if let Some(k) = super::queue::form_method(name) {
             return u32::try_from(k).ok().map(|k| MemberId(FORM_METHOD - k));
         }
-        let bridge = self.bridge.upgrade()?;
+        let Some(bridge) = self.bridge.upgrade() else {
+            return super::windows::member(name);
+        };
         let b = bridge.borrow();
         let run = b.run_at(self.form)?;
         let i = run
@@ -534,6 +546,14 @@ impl HostObject for FormObject {
                     made
                 }
             }
+            AttrValue::Other(raw)
+                if super::composer::is_settings_composer(&raw)
+                    && !super::listvalue::is_dynamic_list(&raw) =>
+            {
+                kept(ex, (self.form, m.0 as usize), &raw, |_| {
+                    super::composer::composer_value(&self.bridge, self.form, t, &raw)
+                })
+            }
             AttrValue::Other(raw) if super::listvalue::is_dynamic_list(&raw) => {
                 kept(ex, (self.form, m.0 as usize), &raw, |_| {
                     super::listvalue::list_value(t, &name, &raw)
@@ -629,7 +649,18 @@ impl HostObject for FormObject {
             )));
         }
         if m.0 >= super::windows::MEMBER_BASE {
-            return super::windows::call(ex, self.form, m, args);
+            if self.bridge.upgrade().is_some() {
+                return super::windows::call(ex, self.form, m, args);
+            }
+            if let Some(k) = super::host_form_index_by_fid(ex, &self.fid) {
+                return super::windows::call(ex, k, m, args);
+            }
+            if super::windows::name_of(m) == "Открыта" {
+                let open = super::host_data(ex)
+                    .is_some_and(|d| !self.fid.is_empty() && d.open_fids.contains(&self.fid));
+                return Ok(VmValue::Bool(open));
+            }
+            let _ = shared(&self.bridge)?;
         }
         Err(CallError::Exc(unsupported(ex, "ЭтаФорма (a method)")))
     }
@@ -644,7 +675,13 @@ impl HostObject for FormObject {
     }
     fn equals(&self, other: &dyn HostObject) -> Option<bool> {
         let other = other.as_any().downcast_ref::<FormObject>()?;
-        Some(self.form == other.form && self.bridge.ptr_eq(&other.bridge))
+        if self.bridge.ptr_eq(&other.bridge) {
+            return Some(self.form == other.form);
+        }
+        if !self.fid.is_empty() && !other.fid.is_empty() {
+            return Some(self.fid == other.fid);
+        }
+        Some(false)
     }
 }
 

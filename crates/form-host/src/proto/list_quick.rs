@@ -50,6 +50,22 @@ pub(crate) fn note_sent(form: &crate::form::ServerFormObject, table: i32, body: 
     note_user(form, table, user);
 }
 
+pub(crate) fn note_changed(form: &crate::form::ServerFormObject, table: i32, v: roxmltree::Node) {
+    let Some(list) = v.descendants().find(|n| {
+        n.is_element()
+            && n.tag_name().name() == "DynamicList"
+            && n.attribute("ChangeState").is_some_and(|s| s != "0")
+    }) else {
+        return;
+    };
+    if let Some(user) = list
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "userSettings")
+    {
+        note_user(form, table, user);
+    }
+}
+
 pub(crate) fn note_variant(form: &crate::form::ServerFormObject, table: i32, wire: &str) {
     let text = format!("<w{}>{wire}</w>", super::rows::WIRE_ROOT_NS);
     let added = match roxmltree::Document::parse(&text) {

@@ -10,6 +10,7 @@ const NS_WS: &str = "http://v8.1c.ru/8.2/mngsrv/ws";
 const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const NS_DL: &str = "http://v8.1c.ru/8.2/managed-application/dynamic-list";
 const NS_US: &str = "http://v8.1c.ru/8.2/managed-application/user-settings";
+const NS_APP: &str = "http://v8.1c.ru/8.2/managed-application/core";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireSearchHistoryItem {
@@ -34,6 +35,12 @@ pub enum WireSetting {
         ih: Box<ValueList>,
         sh: Box<ValueList>,
     },
+    ClientSettings {
+        flags: u32,
+        debug_server_http: String,
+        main_style: Option<String>,
+    },
+    GlobalSearchHistory(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +183,59 @@ fn parse_help_settings(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
     }
 }
 
+fn parse_client_settings(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
+    let (mut flags, mut debug, mut style) = (None, None, None);
+    for child in node.children().filter(|c| c.is_element()) {
+        let text = child.text().unwrap_or("");
+        match (child.tag_name().namespace(), child.tag_name().name()) {
+            (Some(NS_US), "flags") if flags.is_none() => {
+                flags = Some(text.trim().parse::<u32>().map_err(|_| {
+                    XmlError::Shape(format!("us:ClientSettings: us:flags {text:?}"))
+                })?);
+            }
+            (Some(NS_US), "debugServerHTTP") if debug.is_none() => debug = Some(text.to_owned()),
+            (Some(NS_US), "mainStyle") if style.is_none() => style = Some(text.to_owned()),
+            (_, other) => {
+                return Err(XmlError::UnsupportedPart(format!(
+                    "us:ClientSettings element {other}"
+                )));
+            }
+        }
+    }
+    let flags = flags.ok_or_else(|| {
+        XmlError::UnsupportedPart("us:ClientSettings without us:flags".to_owned())
+    })?;
+    Ok(WireSetting::ClientSettings {
+        flags,
+        debug_server_http: debug.unwrap_or_default(),
+        main_style: style,
+    })
+}
+
+fn parse_global_search_history(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
+    let mut items = Vec::new();
+    for item in node.children().filter(|c| c.is_element()) {
+        if item.tag_name().namespace() != Some(NS_APP) || item.tag_name().name() != "item" {
+            return Err(XmlError::UnsupportedPart(format!(
+                "app:GlobalSearchHistory element {}",
+                item.tag_name().name()
+            )));
+        }
+        let mut search = String::new();
+        for f in item.children().filter(|c| c.is_element()) {
+            if f.tag_name().namespace() != Some(NS_APP) || f.tag_name().name() != "searchString" {
+                return Err(XmlError::UnsupportedPart(format!(
+                    "app:GlobalSearchHistory item element {}",
+                    f.tag_name().name()
+                )));
+            }
+            search = f.text().unwrap_or("").to_owned();
+        }
+        items.push(search);
+    }
+    Ok(WireSetting::GlobalSearchHistory(items))
+}
+
 fn parse_setting_node(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
     if node.attribute((NS_XSI, "nil")) == Some("true") {
         return Ok(WireSetting::Value(Value::Undefined));
@@ -189,6 +249,12 @@ fn parse_setting_node(node: Node<'_, '_>) -> Result<WireSetting, XmlError> {
         }
         if ns == Some(NS_US) && local == "HelpSettings" {
             return parse_help_settings(node);
+        }
+        if ns == Some(NS_US) && local == "ClientSettings" {
+            return parse_client_settings(node);
+        }
+        if ns == Some(NS_APP) && local == "GlobalSearchHistory" {
+            return parse_global_search_history(node);
         }
     }
     value_of(node).map(WireSetting::Value)
@@ -417,6 +483,46 @@ xmlns:xsi=\"{NS_XSI}\" xsi:type=\"us:HelpSettings\">"
             );
             for (name, l) in [("ih", ih), ("sh", sh)] {
                 r.push_str(&format!("<us:{name}>{}</us:{name}>", value_list_content(l)));
+            }
+            r.push_str("</response>");
+            Ok(r.into_bytes())
+        }
+        WireSetting::ClientSettings {
+            flags,
+            debug_server_http,
+            main_style,
+        } => {
+            let mut r = format!(
+                "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<response xmlns=\"{NS_WS}\" xmlns:us=\"{NS_US}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" \
+xsi:type=\"us:ClientSettings\"><us:flags>{flags}</us:flags>"
+            );
+            if !debug_server_http.is_empty() {
+                r.push_str(&format!(
+                    "<us:debugServerHTTP>{}</us:debugServerHTTP>",
+                    escape_text(debug_server_http)
+                ));
+            }
+            if let Some(style) = main_style {
+                r.push_str(&format!(
+                    "<us:mainStyle>{}</us:mainStyle>",
+                    escape_text(style)
+                ));
+            }
+            r.push_str("</response>");
+            Ok(r.into_bytes())
+        }
+        WireSetting::GlobalSearchHistory(items) => {
+            let mut r = format!(
+                "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<response xmlns=\"{NS_WS}\" xmlns:app=\"{NS_APP}\" xmlns:xs=\"{NS_XS}\" xmlns:xsi=\"{NS_XSI}\" \
+xsi:type=\"app:GlobalSearchHistory\">"
+            );
+            for item in items {
+                r.push_str(&format!(
+                    "<app:item><app:searchString>{}</app:searchString></app:item>",
+                    escape_text(item)
+                ));
             }
             r.push_str("</response>");
             Ok(r.into_bytes())

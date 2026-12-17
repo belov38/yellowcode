@@ -1,3 +1,4 @@
+mod assets;
 mod choice_history;
 mod errors;
 pub(crate) mod evlog;
@@ -5,7 +6,9 @@ mod extensions;
 mod favorites;
 pub mod files;
 mod forms;
+mod gsearch_help;
 mod help;
+mod history;
 mod model;
 mod panels;
 mod pictures;
@@ -19,6 +22,7 @@ mod values;
 mod wire;
 pub use wire::seance_of;
 
+pub use assets::{entry_count as embedded_system_asset_count, get as embedded_system_file};
 pub use model::{Interface, Model, Refusal, Window};
 pub use pictures::{PLATFORM_PICTURES, std_url as standard_picture_url};
 pub use texts::{ALL as PLATFORM_TEXTS, MAIN_SECTION_ZIP};
@@ -166,17 +170,10 @@ pub struct ThinServer {
     sequence: AtomicU64,
     system_files: OnceLock<SystemFiles>,
     platform_help: OnceLock<help::PlatformHelp>,
-    history: Mutex<HashMap<String, Vec<HistoryItem>>>,
+    help_search: OnceLock<gsearch_help::HelpSearchIndex>,
+    help_search_results: Mutex<HashMap<String, (String, String)>>,
     choice_history: Mutex<HashMap<String, choice_history::ChoiceHistory>>,
 }
-
-#[derive(Clone, Debug)]
-struct HistoryItem {
-    url: String,
-    date: String,
-}
-
-const MAX_HISTORY: usize = 400;
 
 fn random<const N: usize>() -> Result<[u8; N], ProcessError> {
     let mut b = [0u8; N];
@@ -250,6 +247,132 @@ fn query<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.as_str())
+}
+
+fn query_ci<'a>(req: &'a RequestData, name: &str) -> Option<&'a str> {
+    req.query
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NavPoint {
+    sub_kind: u32,
+    sub_id: String,
+    fragment: String,
+}
+
+impl NavPoint {
+    fn is_null(&self) -> bool {
+        const ZERO: &str = "00000000-0000-0000-0000-000000000000";
+        self.sub_kind == 0 && self.sub_id == ZERO && self.fragment == ZERO
+    }
+}
+
+fn parse_navigation_point(raw: &str) -> Option<NavPoint> {
+    let mut segs = raw.split('/').filter(|s| !s.is_empty());
+    let seg1 = segs.next()?;
+    let seg2 = segs.next()?;
+    if segs.next().is_some() {
+        return None;
+    }
+    let (kind_s, sub_s) = seg1.split_once(':')?;
+    let sub_kind = kind_s.parse::<u32>().ok()?;
+    let sub_id = brace::Guid::parse(sub_s)?.to_string();
+    let fragment = brace::Guid::parse(seg2)?.to_string();
+    Some(NavPoint {
+        sub_kind,
+        sub_id,
+        fragment,
+    })
+}
+
+fn parse_xdto_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn nav_point_xml(fragment: &str, sub_theme: &str) -> ResponseData {
+    xml(format!(
+        "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
+fragment=\"{fragment}\" subTheme=\"{sub_theme}\"/>"
+    ))
+}
+
+fn cmi_error(code: u32) -> ResponseData {
+    let text = match code {
+        2 => "Ошибка при получении ссылки на точку навигации.",
+        3 => "Неправильная схема URL.",
+        4 => "Неверный формат URL.",
+        5 => "Неизвестная подсистема.",
+        _ => "Неизвестная команда.",
+    };
+    wire::cmi_exception(code, text)
+}
+
+fn subsystem_in_cmi(sub: &md_model::MdObject) -> bool {
+    matches!(
+        sub.prop("IncludeInCommandInterface"),
+        Some(md_model::Value::Bool(true))
+    )
+}
+
+fn find_subsystem_chain<'c>(
+    config: &'c md_model::Configuration,
+    target_id: &str,
+) -> Option<Vec<&'c md_model::MdObject>> {
+    fn walk<'c>(
+        subs: &'c [md_model::MdObject],
+        target_id: &str,
+        chain: &mut Vec<&'c md_model::MdObject>,
+    ) -> bool {
+        for s in subs {
+            chain.push(s);
+            if s.id.to_string().eq_ignore_ascii_case(target_id)
+                || walk(&s.subsystems, target_id, chain)
+            {
+                return true;
+            }
+            chain.pop();
+        }
+        false
+    }
+    let mut chain = Vec::new();
+    for s in config.of_kind(md_model::MdKind::Subsystem) {
+        chain.push(s);
+        if s.id.to_string().eq_ignore_ascii_case(target_id)
+            || walk(&s.subsystems, target_id, &mut chain)
+        {
+            return Some(chain);
+        }
+        chain.pop();
+    }
+    None
+}
+
+fn find_subsystem_by_dotted_name<'c>(
+    config: &'c md_model::Configuration,
+    dotted: &str,
+) -> Option<&'c md_model::MdObject> {
+    let mut parts = dotted.split('.');
+    let first = model::fold(parts.next()?);
+    let mut cur = config
+        .of_kind(md_model::MdKind::Subsystem)
+        .find(|s| subsystem_in_cmi(s) && model::fold(&s.name) == first)?;
+    for part in parts {
+        let wanted = model::fold(part);
+        cur = cur
+            .subsystems
+            .iter()
+            .find(|s| subsystem_in_cmi(s) && model::fold(&s.name) == wanted)?;
+    }
+    Some(cur)
 }
 
 fn query_encode(s: &str) -> String {
@@ -387,7 +510,8 @@ impl ThinServer {
             sequence: AtomicU64::new(1),
             system_files: OnceLock::new(),
             platform_help: OnceLock::new(),
-            history: Mutex::new(HashMap::new()),
+            help_search: OnceLock::new(),
+            help_search_results: Mutex::new(HashMap::new()),
             choice_history: Mutex::new(HashMap::new()),
         })
     }
@@ -414,7 +538,6 @@ impl ThinServer {
     }
 
     fn system_file(&self, path: &str) -> Option<ResponseData> {
-        let files = self.system_files.get()?;
         let (package, file) = path.strip_prefix("/e1csys/")?.split_once('/')?;
         let name_ok = |s: &str| {
             !s.is_empty()
@@ -425,7 +548,11 @@ impl ThinServer {
         if !name_ok(package) || !name_ok(file) {
             return None;
         }
-        let bytes = files(package, file)?;
+        let bytes = self
+            .system_files
+            .get()
+            .and_then(|files| files(package, file))
+            .or_else(|| assets::get(package, file))?;
         let (ty, disposition) = if file.ends_with(".zip") {
             ("application/zip", "inline")
         } else if file.ends_with(".png") {
@@ -607,12 +734,10 @@ impl ThinServer {
                 ));
                 cached(r, "private")
             }
-            ("GET", p) if p.starts_with("/e1csys/") && self.system_files.get().is_some() => {
-                match self.system_file(p) {
-                    Some(r) => r,
-                    None => refused(&format!("{method} {p}")),
-                }
-            }
+            ("GET", p) if p.starts_with("/e1csys/") => match self.system_file(p) {
+                Some(r) => r,
+                None => refused(&format!("{method} {p}")),
+            },
             ("POST", "/e1cib/login") => self.login(req),
             ("POST", "/e1cib/cn") if cmd == Some("register") && live.is_some() => empty(200),
             ("GET", p) if p.strip_prefix("/e1cib/types/") == Some(model::ANY_REF) => {
@@ -674,12 +799,13 @@ impl ThinServer {
             ("POST", "/e1cib/misc") if cmd == Some("getPresentations") => {
                 self.presentations(req, live)
             }
+            ("POST", "/e1cib/misc") if cmd == Some("findInHelp") => self.help_find(),
             ("POST", "/e1cib/misc") if cmd == Some("outputUL") => match live {
                 Some(l) => self.forms(req, l),
                 None => refused("вывод списка вне сеанса (misc?cmd=outputUL)"),
             },
             ("POST", "/e1cib/misc") if cmd == Some("gsFetch") => match live {
-                Some(l) => self.forms(req, l),
+                Some(l) => self.global_search_fetch(req, l),
                 None => refused("глобальный поиск вне сеанса (misc?cmd=gsFetch)"),
             },
             ("POST", "/e1cib/misc") if cmd == Some("startInfo") => match live {
@@ -829,12 +955,14 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 r
             }
             ("POST", "/e1cib/favorites") => self.post_favorites(req, live),
+            ("POST", "/e1cib/history") if cmd == Some("addHistory") => self.add_history(req, live),
             ("POST", "/e1cib/history") if cmd == Some("addHistoryItems") => {
                 self.add_history_items(req, live)
             }
             ("POST", "/e1cib/history") if cmd == Some("getHistory") => self.get_history(req, live),
+            ("POST", "/e1cib/history") if cmd == Some("clearHistory") => self.clear_history(live),
             ("POST", "/e1cib/history") if cmd == Some("clearAllHistory") => {
-                self.clear_all_history(live)
+                self.clear_all_history()
             }
             ("POST", "/e1cib/logout") => self.logout(live),
             ("GET", "/e1cib/ping") => match live {
@@ -932,8 +1060,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                     "картинки конфигурации (pictureCollection/info): {r}"
                 )),
             },
+            "/e1cib/cmi/point" => self.point(req, live, w, ""),
             p if p.starts_with("/e1cib/cmi/point/") => {
-                self.point(p.trim_start_matches("/e1cib/cmi/point/"))
+                self.point(req, live, w, p.trim_start_matches("/e1cib/cmi/point/"))
             }
             p if p.starts_with("/e1cib/cmi/handlerEx/") => {
                 self.handler(req, p.trim_start_matches("/e1cib/cmi/handlerEx/"))
@@ -942,7 +1071,7 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 self.command(p.trim_start_matches("/e1cib/cmi/command/"))
             }
             p if p.starts_with("/e1cib/cmi/url/") => {
-                self.object_command_url(p.trim_start_matches("/e1cib/cmi/url/"))
+                self.object_command_url(live, p.trim_start_matches("/e1cib/cmi/url/"))
             }
             p if p.starts_with("/e1cib/cmi/handler/") => {
                 self.navigation_handler(p.trim_start_matches("/e1cib/cmi/handler/"))
@@ -1313,20 +1442,29 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
     }
 
     fn cmi_update_interface(&self, req: &RequestData, live: &Live<'_>, w: &Window) -> ResponseData {
-        let id = &self.model.config_id;
-        let np = query(req, "np").unwrap_or_default();
-        if !np.eq_ignore_ascii_case(&format!("/0:{id}/{id}")) {
-            return refused(&format!(
-                "командный интерфейс после обновления для точки {np} (cmi/cmiUpdateInterface)"
-            ));
+        if let Some(raw) = query_ci(req, "fillsubsimgsize")
+            && parse_xdto_bool(raw).is_none()
+        {
+            return exception(400, "Invalid fillsubsimgsize parameter");
         }
-        let version = match self.session_options(live) {
-            Ok(o) => o.version,
+        let opts = match self.session_options(live) {
+            Ok(o) => o,
             Err(r) => return r,
         };
         if let Err(r) = self.main_options(Some(live), w) {
             return r;
         }
+        let id = &self.model.config_id;
+        let current_url = match query(req, "np").and_then(parse_navigation_point) {
+            Some(np) if !np.is_null() => {
+                match self.url_by_navigation_point(Some(live), w, &opts.hidden, &np, true) {
+                    Ok(u) if !u.is_empty() => Some(u),
+                    Ok(_) | Err(2) => None,
+                    Err(code) => return cmi_error(code),
+                }
+            }
+            _ => None,
+        };
         let start = w.cmi_xml.replace(model::CONFVER_SLOT, &self.model.confver);
         let Some(body) = start
             .find("<response")
@@ -1339,16 +1477,17 @@ noFontConfigOnServer=\"false\" noFontsOnServer=\"false\" confNotSaved=\"false\">
         };
         let ns = " xmlns=\"http://v8.1c.ru/8.2/managed-application/cmi\"";
         let inner = body.replace(ns, "");
-        cached(
-            xml(format!(
-                "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+        let current_tag = current_url
+            .map(|u| format!("<currentNPUrl{ns}>{}</currentNPUrl>", esc(&u)))
+            .unwrap_or_default();
+        wire::no_cache(xml(format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?><response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
 xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
 xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
-<foVer{ns}>{version}</foVer><defaultNP{ns} fragment=\"{id}\" subTheme=\"0:{id}\"/>\
-<currentNPUrl{ns}>e1cib/navigationpoint/startpage</currentNPUrl><startUpData{ns}>{inner}</startUpData></response>"
-            )),
-            "private",
-        )
+<foVer{ns}>{}</foVer><defaultNP{ns} fragment=\"{id}\" subTheme=\"0:{id}\"/>\
+{current_tag}<startUpData{ns}>{inner}</startUpData></response>",
+            opts.version
+        )))
     }
 
     fn ecs_status(&self, live: &Live<'_>) -> ResponseData {
@@ -1589,13 +1728,19 @@ allowMWMWorkplace=\"true\" allowMWMEmbeddedWorkplace=\"true\" allowMWMFullscreen
                 r
             }
             Some(f) => match (section_in(w, f), query(req, "categories")) {
-                (Some(s), Some("5")) => {
+                (Some(s), Some(c @ ("1" | "4" | "5"))) => {
+                    let cats = match c {
+                        "1" => 1,
+                        "4" => 4,
+                        _ => 5,
+                    };
                     let hidden = match self.section_hidden(s, live, "cmi/commands") {
                         Ok(h) => h,
                         Err(r) => return r,
                     };
-                    match s.navigator_xml(&hidden) {
+                    match s.commands_xml(&hidden, cats) {
                         Ok(Some(x)) => cached(xml(x), "private"),
+                        Ok(None) if cats != 5 => cached(empty(204), "private"),
                         Ok(None) => refused(&format!(
                             "раздел {} без видимых команд (cmi/commands)",
                             s.name
@@ -1908,24 +2053,206 @@ ibscm=\"{ibscm}\" ibscmr=\"true\" choi=\"{choi}\"/>"
         Ok(Options { version, hidden })
     }
 
-    fn point(&self, link: &str) -> ResponseData {
-        let fragment = if link == "e1cib/navigationpoint/startpage" {
-            Some(self.model.config_id.as_str())
-        } else {
-            self.model.section_of_point(link).map(|s| s.id.as_str())
-        };
-        match fragment {
-            Some(id) => cached(
-                xml(format!(
-                    "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" \
-fragment=\"{id}\" subTheme=\"0:{id}\"/>"
-                )),
-                "private",
-            ),
-            None => refused(&format!("навигационная ссылка {link} (cmi/point)")),
+    fn point(
+        &self,
+        req: &RequestData,
+        live: Option<&Live<'_>>,
+        w: &Window,
+        tail: &str,
+    ) -> ResponseData {
+        let tail = tail.trim_start_matches('/');
+        if tail.is_empty() {
+            let id = &self.model.config_id;
+            return cached(nav_point_xml(id, &format!("0:{id}")), "private");
         }
+        let hidden = match live {
+            Some(l) => match self.session_options(l) {
+                Ok(o) => o.hidden,
+                Err(r) => return r,
+            },
+            None => std::collections::HashSet::new(),
+        };
+        if let Some(np) = parse_navigation_point(tail) {
+            let use_fo = !matches!(query_ci(req, "useFO"), Some("0"));
+            return match self.url_by_navigation_point(live, w, &hidden, &np, use_fo) {
+                Ok(url) => cached(
+                    xml(format!(
+                        "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
+xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
+xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{}</response>",
+                        esc(&url)
+                    )),
+                    "private",
+                ),
+                Err(code) => cmi_error(code),
+            };
+        }
+        match self.navigation_point_by_url(live, w, &hidden, tail) {
+            Ok((fragment, sub_theme)) => cached(nav_point_xml(&fragment, &sub_theme), "private"),
+            Err(code) => cmi_error(code),
+        }
+    }
+
+    fn url_by_navigation_point(
+        &self,
+        live: Option<&Live<'_>>,
+        w: &Window,
+        hidden: &std::collections::HashSet<String>,
+        np: &NavPoint,
+        use_fo: bool,
+    ) -> Result<String, u32> {
+        if np.is_null() {
+            return Ok(String::new());
+        }
+        let root_id = &self.model.config_id;
+        let root_name = if self.model.compat >= 80303 {
+            "startpage"
+        } else {
+            "desktop"
+        };
+        if np.sub_kind == 0
+            && np.sub_id.eq_ignore_ascii_case(root_id)
+            && np.fragment.eq_ignore_ascii_case(root_id)
+        {
+            return Ok(format!("e1cib/navigationpoint/{root_name}"));
+        }
+        let config = &self.process.application().model().config;
+        let (base_path, top_section_id) = if np.fragment.eq_ignore_ascii_case(root_id) {
+            (root_name.to_owned(), None)
+        } else {
+            let chain = find_subsystem_chain(config, &np.fragment).ok_or(2u32)?;
+            for s in &chain {
+                if !subsystem_in_cmi(s) {
+                    return Err(2);
+                }
+                if !self.subsystem_allowed(live, s.id) {
+                    return Err(2);
+                }
+                if use_fo && hidden.contains(&s.id.to_string().to_ascii_lowercase()) {
+                    return Err(2);
+                }
+            }
+            let names: Vec<&str> = chain.iter().map(|s| s.name.as_str()).collect();
+            let top_id = chain.first().map(|s| s.id.to_string().to_ascii_lowercase());
+            (names.join("."), top_id)
+        };
+        let mut url = format!("e1cib/navigationpoint/{base_path}");
+        if np.sub_kind == 0 && np.sub_id.eq_ignore_ascii_case(&np.fragment) {
+            return Ok(url);
+        }
+        let cmd_name = if np.fragment.eq_ignore_ascii_case(root_id) {
+            w.main
+                .nav_command_name(np.sub_kind, &np.sub_id, hidden, use_fo)
+        } else {
+            top_section_id
+                .as_deref()
+                .and_then(|sid| section_in(w, sid))
+                .and_then(|sec| sec.nav_command_name(np.sub_kind, &np.sub_id, hidden, use_fo))
+        };
+        let Some(cmd_name) = cmd_name else {
+            return Err(2);
+        };
+        if !cmd_name.is_empty() {
+            url.push('/');
+            url.push_str(&cmd_name);
+        }
+        Ok(url)
+    }
+
+    fn navigation_point_by_url(
+        &self,
+        live: Option<&Live<'_>>,
+        w: &Window,
+        hidden: &std::collections::HashSet<String>,
+        url: &str,
+    ) -> Result<(String, String), u32> {
+        let segs: Vec<&str> = url.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+        let (Some(&s0), Some(&s1)) = (segs.first(), segs.get(1)) else {
+            return Err(3);
+        };
+        if segs.len() > 4 {
+            return Err(3);
+        }
+        if !s0.eq_ignore_ascii_case("e1cib") || !s1.eq_ignore_ascii_case("navigationpoint") {
+            return Err(4);
+        }
+        let root_id = &self.model.config_id;
+        let mut fragment = root_id.clone();
+        let mut sub_theme = format!("0:{root_id}");
+        if let Some(&sub_seg) = segs.get(2) {
+            let toks: Vec<&str> = sub_seg.split('.').filter(|t| !t.is_empty()).collect();
+            if !toks.is_empty() {
+                let config = &self.process.application().model().config;
+                let mut prefix = String::new();
+                let mut cand = String::new();
+                let mut hit = None;
+                let mut broke_early = false;
+                for (i, tok) in toks.iter().enumerate() {
+                    if prefix.is_empty() {
+                        cand = (*tok).to_owned();
+                    } else {
+                        cand = format!("{prefix}.{tok}");
+                    }
+                    hit = find_subsystem_by_dotted_name(config, &cand);
+                    if hit.is_none() {
+                        if i + 1 < toks.len() {
+                            broke_early = true;
+                        }
+                        break;
+                    }
+                    prefix.clone_from(&cand);
+                }
+                if !broke_early {
+                    match hit {
+                        None => {
+                            if !cand.eq_ignore_ascii_case("desktop")
+                                && !cand.eq_ignore_ascii_case("startpage")
+                            {
+                                return Err(5);
+                            }
+                        }
+                        Some(sub) => {
+                            if !self.subsystem_allowed(live, sub.id) {
+                                return Err(5);
+                            }
+                            let sid = sub.id.to_string().to_ascii_lowercase();
+                            fragment.clone_from(&sid);
+                            sub_theme = format!("0:{sid}");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(&cmd_seg) = segs.get(3) {
+            let found = w
+                .main
+                .find_command_by_name(cmd_seg, hidden, true)
+                .or_else(|| {
+                    w.sections
+                        .iter()
+                        .find_map(|s| s.find_command_by_name(cmd_seg, hidden, true))
+                });
+            match found {
+                Some(cmd_id) => sub_theme = cmd_id,
+                None => return Err(6),
+            }
+        }
+        Ok((fragment, sub_theme))
+    }
+
+    fn subsystem_allowed(&self, live: Option<&Live<'_>>, sub_id: brace::Guid) -> bool {
+        let app = self.process.application();
+        let roles = live
+            .and_then(|l| self.process.session_user(l.handle))
+            .and_then(|u| app.cmi_roles_for_user(&u));
+        let Some(view) = md_model::parts::Right::from_name("View") else {
+            return true;
+        };
+        app.cmi_has_right(
+            roles.as_deref(),
+            appobj::RightTarget::Object(sub_id),
+            appobj::Right(view),
+        )
     }
 
     fn handler(&self, req: &RequestData, of: &str) -> ResponseData {
@@ -2018,7 +2345,10 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
         }
     }
 
-    fn object_command_url(&self, link: &str) -> ResponseData {
+    fn object_command_url(&self, live: Option<&Live<'_>>, link: &str) -> ResponseData {
+        if !self.command_link_allowed(live, link) {
+            return wire::unknown_command();
+        }
         if let Ok(w) = &self.model.window {
             for sec in &w.sections {
                 match sec.url_answer(link) {
@@ -2036,6 +2366,46 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
             None if constant_open(config, link) => wire::unknown_command(),
             None => refused(&format!("навигационная ссылка {link} (cmi/url)")),
         }
+    }
+
+    fn command_link_allowed(&self, live: Option<&Live<'_>>, link: &str) -> bool {
+        let Some(user) = live
+            .filter(|_| self.process.has_users())
+            .and_then(|l| self.process.session_user(l.handle))
+            .filter(|u| !u.no_users)
+        else {
+            return true;
+        };
+        let Some(path) = link.strip_prefix("e1cib/command/") else {
+            return true;
+        };
+        let parts: Vec<&str> = path.split('.').collect();
+        let [kind, name, command] = parts.as_slice() else {
+            return true;
+        };
+        let Some(kind) = command_object_kind(kind) else {
+            return true;
+        };
+        let app = self.process.application();
+        let Some(object) = app
+            .model()
+            .config
+            .objects
+            .iter()
+            .find(|o| o.kind == kind && o.name == *name)
+        else {
+            return true;
+        };
+        let right = match (*command, kind) {
+            ("Создать" | "Create", md_model::MdKind::InformationRegister) => "Edit",
+            ("Создать" | "Create" | "СоздатьГруппу" | "CreateFolder", _) => {
+                "InteractiveInsert"
+            }
+            _ => "View",
+        };
+        let uuid = object.id.to_string();
+        let roles = app.cmi_roles_for_user(&user);
+        with_access(app, roles.as_deref(), |access| (access.has)(&uuid, right))
     }
 
     fn navigation_handler(&self, of: &str) -> ResponseData {
@@ -2224,25 +2594,98 @@ defGroupCat=\"navigator\"><cmi:listFilter>false</cmi:listFilter><cmi:usageMode>S
                 }
             }
         }
-        self.forms_with(req, live, Some(found))
+        let resp = self.forms_with(req, live, Some(found));
+        if resp.status == 200
+            && let Some((search_id, req_id)) = gsearch_help::parse_gs_query_help(&req.body)
+        {
+            let help_xml = if let Some(files) = self.system_files.get() {
+                let idx = self
+                    .help_search
+                    .get_or_init(|| gsearch_help::HelpSearchIndex::load(files));
+                let ui = help::ui_mode(self.model.interface);
+                let hits = idx.search(&pattern, "MNG_ENTERPRISE", ui);
+                gsearch_help::format_help_items(&req_id, &pattern, &hits)
+            } else {
+                String::new()
+            };
+            let mut map = self
+                .help_search_results
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if help_xml.is_empty() {
+                map.remove(&search_id);
+            } else {
+                map.insert(search_id, (req_id, help_xml));
+            }
+        }
+        resp
+    }
+
+    fn global_search_fetch(&self, req: &RequestData, live: &Live<'_>) -> ResponseData {
+        let search_id = gsearch_help::parse_gs_fetch_id(&req.body);
+        let pending_help = search_id.as_deref().and_then(|id| {
+            self.help_search_results
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(id)
+        });
+        let mut resp = self.forms(req, live);
+        if resp.status == 200
+            && let Some((req_id, items_xml)) = pending_help
+            && let Some(spliced) = gsearch_help::splice_help_items(&resp.body, &req_id, &items_xml)
+        {
+            resp.body = spliced;
+        }
+        resp
+    }
+
+    fn history_user_uuid(&self, live: Option<&Live<'_>>) -> ibschema::values::Uuid16 {
+        match live {
+            Some(l) if l.user_id != self.nobody => {
+                history::parse_non_nil_uuid(l.user_id).unwrap_or_else(history::default_user_uuid)
+            }
+            _ => history::default_user_uuid(),
+        }
+    }
+
+    fn add_history(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
+        let Some(item) = history::parse_add_single(&req.body) else {
+            return empty(200);
+        };
+        let target_user = item.uuid.unwrap_or_else(|| self.history_user_uuid(live));
+        let dt = self
+            .process
+            .with_execution(|_, ex| history::resolve_item_date(ex, item.date_utc));
+        match history::write_items(
+            self.process.application(),
+            target_user,
+            &[(item.url, dt, item.ecs_activity)],
+        ) {
+            Ok(()) => empty(200),
+            Err(e) => refused(&format!("история работы (addHistory): {e}")),
+        }
     }
 
     fn add_history_items(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
-        let user_id = live.map_or(self.nobody.as_str(), |l| l.user_id);
-        let added = parse_history_items(&req.body);
-        if !added.is_empty() {
-            let mut map = self.history.lock().unwrap_or_else(|p| p.into_inner());
-            let entries = map.entry(user_id.to_owned()).or_default();
-            for item in added {
-                entries.retain(|e| e.url != item.url);
-                entries.push(item);
-            }
-            entries.sort_by(|a, b| b.date.cmp(&a.date));
-            if entries.len() > MAX_HISTORY {
-                entries.truncate(MAX_HISTORY);
-            }
+        let added = history::parse_add_items(&req.body);
+        if added.is_empty() {
+            return empty(200);
         }
-        empty(200)
+        let target_user = self.history_user_uuid(live);
+        let resolved: Vec<(String, onecd::DateTime, bool)> =
+            self.process.with_execution(|_, ex| {
+                added
+                    .into_iter()
+                    .map(|it| {
+                        let dt = history::resolve_item_date(ex, it.date_utc);
+                        (it.url, dt, it.ecs_activity)
+                    })
+                    .collect()
+            });
+        match history::write_items(self.process.application(), target_user, &resolved) {
+            Ok(()) => empty(200),
+            Err(e) => refused(&format!("история работы (addHistoryItems): {e}")),
+        }
     }
 
     fn get_favorites(&self, live: Option<&Live<'_>>) -> ResponseData {
@@ -2332,101 +2775,45 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
     }
 
     fn get_history(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
-        let user_id = live.map_or(self.nobody.as_str(), |l| l.user_id);
-        let max_count = parse_history_maxcount(&req.body).min(MAX_HISTORY);
-        if max_count == 0 {
-            return xml(EMPTY_RESPONSE);
-        }
-        let items: Vec<HistoryItem> = {
-            let map = self.history.lock().unwrap_or_else(|p| p.into_inner());
-            map.get(user_id)
-                .map(|v| v.iter().take(max_count).cloned().collect())
-                .unwrap_or_default()
+        let (max_count, req_uuid) = history::parse_get_request(&req.body);
+        let target_user = req_uuid.unwrap_or_else(|| self.history_user_uuid(live));
+        let app = self.process.application();
+        let items = match history::read_items(app, target_user, max_count) {
+            Ok(items) => items,
+            Err(e) => return refused(&format!("история работы (getHistory): {e}")),
         };
         if items.is_empty() {
             return xml(EMPTY_RESPONSE);
         }
-        let presentations = self.history_presentations(&items, live);
-        let mut out = format!(
-            "{HEAD}<response xmlns=\"http://v8.1c.ru/8.2/mngsrv/ws\" \
-xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" \
-xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
-        );
-        for (item, pres) in items.iter().zip(presentations.iter()) {
-            out.push_str(&format!(
-                "<item><uuid>{}</uuid><url>{}</url><date>{}</date><presentation>{}</presentation></item>",
-                esc(user_id),
-                esc(&item.url),
-                esc(&item.date),
-                esc(pres),
-            ));
-        }
-        out.push_str("</response>");
-        xml(out)
-    }
-
-    fn clear_all_history(&self, live: Option<&Live<'_>>) -> ResponseData {
-        let user_id = live.map_or(self.nobody.as_str(), |l| l.user_id);
-        self.history
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(user_id);
-        empty(200)
-    }
-
-    fn history_presentations(&self, items: &[HistoryItem], live: Option<&Live<'_>>) -> Vec<String> {
-        let config = &self.process.application().model().config;
-        let mut out: Vec<Option<String>> = vec![None; items.len()];
-        let mut data_refs: Vec<(usize, String, String)> = Vec::new();
-        for (idx, item) in items.iter().enumerate() {
-            if let Some(rest) = item.url.strip_prefix("e1cib/list/") {
-                if let Some(pres) = metadata_link_presentation(config, rest, true)
-                    && let Some(slot) = out.get_mut(idx)
-                {
-                    *slot = Some(pres);
-                }
-            } else if let Some(rest) = item.url.strip_prefix("e1cib/app/") {
-                let obj_path = rest.split('.').take(2).collect::<Vec<_>>().join(".");
-                if let Some(pres) = metadata_link_presentation(config, &obj_path, false)
-                    && let Some(slot) = out.get_mut(idx)
-                {
-                    *slot = Some(pres);
-                }
-            } else if let Some(rest) = item.url.strip_prefix("e1cib/data/")
-                && let Some((obj_path, query)) = rest.split_once('?')
-                && let Some(hex) = query.strip_prefix("ref=")
-                && let Some(uuid) = decode_nav_ref_uuid(hex)
-                && let Some(ref_type) = ref_type_of_nav_path(obj_path)
-            {
-                data_refs.push((idx, ref_type, uuid));
-            }
-        }
-        if !data_refs.is_empty()
-            && let Some(l) = live
-        {
-            let _ = self
+        let config = &app.model().config;
+        let presentations = match live {
+            Some(l) => self
                 .process
                 .client_call(&self.context(), l.handle, |_, ex| {
-                    for (idx, ref_type, uuid) in &data_refs {
-                        if let Some(t) = ex.runtime().types().by_name(ref_type)
-                            && let Ok(r) = bsl_stdlib::from_xml_string(ex, t, uuid)
-                            && let Ok(p) = ex.present(&r)
-                        {
-                            let s = p.to_string_lossy();
-                            if !s.is_empty()
-                                && let Some(slot) = out.get_mut(*idx)
-                            {
-                                *slot = Some(s);
-                            }
-                        }
-                    }
-                    Ok(())
-                });
+                    Ok(history::resolve_presentations(config, &items, Some(ex)))
+                })
+                .unwrap_or_else(|_| history::resolve_presentations(config, &items, None)),
+            None => history::resolve_presentations(config, &items, None),
+        };
+        match history::format_get_response(HEAD, target_user, &items, &presentations) {
+            Some(body) => xml(body),
+            None => xml(EMPTY_RESPONSE),
         }
-        out.into_iter()
-            .zip(items)
-            .map(|(p, item)| p.unwrap_or_else(|| item.url.clone()))
-            .collect()
+    }
+
+    fn clear_history(&self, live: Option<&Live<'_>>) -> ResponseData {
+        let target_user = self.history_user_uuid(live);
+        match history::clear_user(self.process.application(), target_user) {
+            Ok(()) => empty(200),
+            Err(e) => refused(&format!("история работы (clearHistory): {e}")),
+        }
+    }
+
+    fn clear_all_history(&self) -> ResponseData {
+        match history::clear_all(self.process.application()) {
+            Ok(()) => empty(200),
+            Err(e) => refused(&format!("история работы (clearAllHistory): {e}")),
+        }
     }
 
     fn presentations(&self, req: &RequestData, live: Option<&Live<'_>>) -> ResponseData {
@@ -3077,12 +3464,13 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         else {
             return refused(&what);
         };
-        let Some(files) = self.system_files.get() else {
-            return refused(&what);
-        };
         let ext = page.rsplit_once('.').map(|(_, e)| e);
         let is_png = ext.is_some_and(|e| e.eq_ignore_ascii_case("png"));
-        let read = |name: &str| files(&format!("help:{book}"), name);
+        let read = |name: &str| {
+            self.system_files
+                .get()
+                .and_then(|files| files(&format!("help:{book}"), name))
+        };
         if is_png {
             let Some(bytes) = read(page) else {
                 return refused(&what);
@@ -3147,7 +3535,10 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 return refused(&format!("GET {path}"));
             };
             let sysver = query(req, "sysver").unwrap_or("8.5.1.1529");
-            if topic == "v8help/service_book/service_style" {
+            if matches!(
+                topic,
+                "v8help/service_book/service_style" | "v8help/service_book/service_style85"
+            ) {
                 let mut r = answer(
                     200,
                     Some("text/css; charset=UTF-8"),
@@ -3190,6 +3581,9 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
                 Some(topic) => self.help_path(topic, live),
                 None => refused(&format!("GET {path}")),
             };
+        }
+        if action.eq_ignore_ascii_case("title") {
+            return self.help_title();
         }
         if action.eq_ignore_ascii_case("index") {
             return self.help_index();
@@ -3252,16 +3646,35 @@ xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001
         }
     }
 
+    fn help_title(&self) -> ResponseData {
+        answer(
+            200,
+            Some("text/plain; charset=utf-8"),
+            "\u{feff}".as_bytes().to_vec(),
+        )
+    }
+
     fn help_index(&self) -> ResponseData {
-        let Some(ph) = self.platform_help_data() else {
-            return refused("GET /e1cib/helpservice/index");
+        let body = match self.platform_help_data() {
+            Some(ph) => help::index_xml(ph, help::ui_mode(self.model.interface)),
+            None => help::empty_ucollection_xml(),
         };
-        let ui = help::ui_mode(self.model.interface);
         answer(
             200,
             Some("application/xml; charset=utf-8"),
-            help::index_xml(ph, ui).into_bytes(),
+            body.into_bytes(),
         )
+    }
+
+    fn help_find(&self) -> ResponseData {
+        let mut r = answer(
+            200,
+            Some("application/xml; charset=utf-8"),
+            help::empty_find_xml().as_bytes().to_vec(),
+        );
+        r.headers
+            .push(("Cache-Control".to_owned(), "no-cache, no-store".to_owned()));
+        r
     }
 
     fn help_topic(&self, path: &str) -> ResponseData {
@@ -3618,6 +4031,13 @@ fn infobase_url(a: std::net::SocketAddr) -> Option<String> {
     })
 }
 
+fn host_label(name: &str) -> &str {
+    name.split('.')
+        .next()
+        .filter(|l| !l.is_empty())
+        .unwrap_or(name)
+}
+
 pub fn open_process_at(
     base: &yellowcode_core::service::thin::FileBase,
     alias: &str,
@@ -3627,18 +4047,19 @@ pub fn open_process_at(
     let users = crate::users::UserDirectory::load(base.database())
         .map_err(|e| format!("cannot read the users of the base: {e}"))?
         .with_writer(Arc::new(base.user_rows()));
-    let computer = ["COMPUTERNAME", "HOSTNAME"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+    let computer = std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+            ["COMPUTERNAME", "HOSTNAME"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
         })
+        .map(|name| host_label(&name).to_owned())
         .unwrap_or_else(|| "localhost".to_owned());
     let (event_sink, level) = evlog::open_sink(base)?;
     let config = base.configuration();
@@ -4101,43 +4522,11 @@ fn unescape_xml(s: &str) -> String {
     out
 }
 
-fn parse_history_items(body: &[u8]) -> Vec<HistoryItem> {
-    let text = String::from_utf8_lossy(body);
-    let text = text.trim_start_matches('\u{feff}').trim();
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for chunk in text.split("<item>").skip(1) {
-        let Some(item) = chunk.split("</item>").next() else {
-            continue;
-        };
-        let url = xml_tag_text(item, "url")
-            .map(|s| unescape_xml(s.trim()))
-            .unwrap_or_default();
-        let date = xml_tag_text(item, "date")
-            .map(|s| unescape_xml(s.trim()))
-            .unwrap_or_default();
-        if !url.is_empty() {
-            out.push(HistoryItem { url, date });
-        }
-    }
-    out
-}
-
 fn favorites_user(ex: &mut bsl_vm::Execution) -> String {
     match ex.call_global("ИмяПользователя", &mut []) {
         Ok(bsl_vm::Value::String(s)) => s.to_string_lossy(),
         _ => String::new(),
     }
-}
-
-fn parse_history_maxcount(body: &[u8]) -> usize {
-    let text = String::from_utf8_lossy(body);
-    let text = text.trim_start_matches('\u{feff}').trim();
-    xml_tag_text(text, "maxcount")
-        .and_then(|t| t.trim().parse::<usize>().ok())
-        .unwrap_or(MAX_HISTORY)
 }
 
 fn decode_nav_ref_uuid(hex: &str) -> Option<String> {
@@ -4269,6 +4658,26 @@ fn auth_settings() -> ResponseData {
     r.headers
         .push(("1C-AuthSettingsProtoVersion".to_owned(), "1".to_owned()));
     r
+}
+
+fn command_object_kind(word: &str) -> Option<md_model::MdKind> {
+    use md_model::MdKind as K;
+    Some(match word {
+        "Справочник" | "Catalog" => K::Catalog,
+        "Документ" | "Document" => K::Document,
+        "ЖурналДокументов" | "DocumentJournal" => K::DocumentJournal,
+        "Перечисление" | "Enum" => K::Enum,
+        "ПланВидовХарактеристик" | "ChartOfCharacteristicTypes" => {
+            K::ChartOfCharacteristicTypes
+        }
+        "РегистрСведений" | "InformationRegister" => K::InformationRegister,
+        "РегистрНакопления" | "AccumulationRegister" => K::AccumulationRegister,
+        "Отчет" | "Report" => K::Report,
+        "Обработка" | "DataProcessor" => K::DataProcessor,
+        "Константа" | "Constant" => K::Constant,
+        "ПланОбмена" | "ExchangePlan" => K::ExchangePlan,
+        _ => return None,
+    })
 }
 
 fn constant_open(config: &md_model::Configuration, link: &str) -> bool {

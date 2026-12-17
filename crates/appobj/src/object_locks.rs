@@ -123,6 +123,10 @@ impl EditLocks {
         }
     }
 
+    fn take_off(&self, key: &str) {
+        self.state().held.remove(key);
+    }
+
     fn holds(&self, key: &str, owner: Owner) -> bool {
         self.state().held.get(key).is_some_and(|h| h.owner == owner)
     }
@@ -373,6 +377,17 @@ fn unlock_for_edit(
         return Err(refusal(&format!("{UNLOCK}: ключ сеанса другого владельца (формы)")).into());
     }
     Ok(Value::Undefined)
+}
+
+pub fn force_unlock(app: &Application, ex: &mut Execution, key_value: &Value) -> CallResult<()> {
+    if matches!(key_value, Value::Undefined) {
+        return Ok(());
+    }
+    let Some(key) = key_of(ex, app, key_value)? else {
+        return Err(type_mismatch(1).into());
+    };
+    app.edit_locks().take_off(&key);
+    Ok(())
 }
 
 pub(crate) fn lock_object(

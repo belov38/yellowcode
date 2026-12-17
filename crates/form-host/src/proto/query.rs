@@ -2095,8 +2095,15 @@ fn list_tables_part(
         attrs.push(("lsfid", format!("urn:form:md:19:{}", cfg.id)));
         attrs.push(("objk", format!("{full_ru}.{}", table.name)));
         if matches!(o.prop("Owners"), Some(md_model::Value::RefList(l)) if !l.is_empty()) {
-            attrs.push(("ofni", "Владелец;Owner".to_string()));
-            attrs.push(("ofnr", "Владелец;Владелец".to_string()));
+            let aliases = super::dlist::owner_field_aliases(cfg, &attr, o);
+            let (ofni, ofnr) = if aliases.is_empty() {
+                ("Owner".to_string(), "Владелец".to_string())
+            } else {
+                let prefix = aliases.join(";");
+                (format!("{prefix};Owner"), format!("{prefix};Владелец"))
+            };
+            attrs.push(("ofni", ofni));
+            attrs.push(("ofnr", ofnr));
         }
         if folders {
             attrs.push(("pfni", "Parent".to_string()));
@@ -2497,6 +2504,9 @@ pub(crate) fn value_text(ex: &mut Execution, v: &Value) -> Result<Option<String>
         Value::Bool(b) => b.to_string(),
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.to_string_lossy(),
+        Value::Object(_) if dcs_objects::field_path(v).is_some() => {
+            dcs_objects::field_path(v).unwrap_or_default()
+        }
         Value::Date(_) | Value::Object(_) | Value::Type(_) => {
             let s = match ex.call_global("XMLСтрока", &mut [Arg::Val(v.clone())]) {
                 Ok(s) => s,
@@ -3003,6 +3013,9 @@ pub(crate) fn write_value(
     }
     if write_sheet(out, ex, v, None)? {
         return Ok(());
+    }
+    if is_of(v, "DataCompositionFilterItem") || is_of(v, "DataCompositionSettingsParameterValue") {
+        return write_dcs_item(out, ex, v);
     }
     if let Some(text) = dcs_objects::id_text(v) {
         out.push_str(
@@ -3824,6 +3837,132 @@ fn write_xdto_typed(out: &mut String, ex: &mut Execution, v: &Value) -> Result<(
         super::dlist::write_xml(c, out);
     }
     out.push_str("</uo:v>");
+    Ok(())
+}
+
+const NS_DCS_CORE: &str = "http://v8.1c.ru/8.1/data-composition-system/core";
+
+fn write_dcs_item(out: &mut String, ex: &mut Execution, v: &Value) -> Result<(), QueryError> {
+    let failed = |e: Exception| {
+        QueryError::Unobserved(format!(
+            "a value of the form data (an element of settings): {}",
+            crate::proto::exc_text(&e)
+        ))
+    };
+    let w = ex.construct_by_name("ЗаписьXML", &mut []).map_err(failed)?;
+    ex.call_method(&w, "УстановитьСтроку", &mut [], false)
+        .map_err(failed)?;
+    let ser = ex.global_property("СериализаторXDTO").map_err(failed)?;
+    let explicit = bsl_stdlib::api::system_enum_value("НазначениеТипаXML", "Явное")
+        .ok_or_else(|| QueryError::Unobserved("НазначениеТипаXML.Явное".into()))?;
+    ex.call_method(
+        &ser,
+        "ЗаписатьXML",
+        &mut [Arg::Val(w.clone()), Arg::Val(v.clone()), Arg::Val(explicit)],
+        false,
+    )
+    .map_err(failed)?;
+    let text = match ex
+        .call_method(&w, "Закрыть", &mut [], true)
+        .map_err(failed)?
+    {
+        Value::String(s) => s.to_string_lossy(),
+        _ => String::new(),
+    };
+    let doc = roxmltree::Document::parse(&text)
+        .map_err(|e| QueryError::Unobserved(format!("an element of settings: {e}")))?;
+    let root = doc.root_element();
+    let local = root
+        .attribute(("http://www.w3.org/2001/XMLSchema-instance", "type"))
+        .and_then(|t| t.rsplit(':').next())
+        .ok_or_else(|| {
+            QueryError::Unobserved(format!("the type of an element of settings: {text}"))
+        })?;
+    out.push_str(&format!(
+        "<uo:v xmlns:dcsset=\"{NS_DCS_SETTINGS}\" xsi:type=\"dcsset:{local}\">"
+    ));
+    for c in root.children() {
+        dcs_node(c, false, out)?;
+    }
+    out.push_str("</uo:v>");
+    Ok(())
+}
+
+fn dcs_node(n: roxmltree::Node, core: bool, out: &mut String) -> Result<(), QueryError> {
+    if n.is_text() {
+        escape(n.text().unwrap_or(""), out);
+        return Ok(());
+    }
+    if !n.is_element() {
+        return Ok(());
+    }
+    let ns = n.tag_name().namespace().unwrap_or("");
+    let local = n.tag_name().name();
+    let mut decls = String::new();
+    let (name, inner_core) = match ns {
+        NS_DCS_SETTINGS => (format!("dcsset:{local}"), core),
+        NS_DCS_CORE if core => (local.to_string(), true),
+        NS_DCS_CORE => {
+            decls.push_str(&format!(" xmlns=\"{NS_DCS_CORE}\""));
+            (local.to_string(), true)
+        }
+        other => match super::dlist::prefix_of(other) {
+            Some(p) => (format!("{p}:{local}"), core),
+            None => {
+                return Err(QueryError::Unobserved(format!(
+                    "an element of settings: the namespace {other}"
+                )));
+            }
+        },
+    };
+    out.push('<');
+    out.push_str(&name);
+    out.push_str(&decls);
+    for a in n.attributes() {
+        let value = if a.namespace() == Some("http://www.w3.org/2001/XMLSchema-instance")
+            && a.name() == "type"
+        {
+            let (p, l) = a.value().split_once(':').unwrap_or(("", a.value()));
+            let uri = n
+                .lookup_namespace_uri((!p.is_empty()).then_some(p))
+                .unwrap_or("");
+            match uri {
+                NS_DCS_CORE => {
+                    out.push_str(&format!(" xmlns:dcscor=\"{NS_DCS_CORE}\""));
+                    format!("dcscor:{l}")
+                }
+                u => match super::dlist::prefix_of(u) {
+                    Some(px) => format!("{px}:{l}"),
+                    None => {
+                        return Err(QueryError::Unobserved(format!(
+                            "an element of settings: the type of the namespace {u}"
+                        )));
+                    }
+                },
+            }
+        } else if a.namespace().is_none() {
+            a.value().to_string()
+        } else {
+            continue;
+        };
+        let qn = match a.namespace() {
+            Some("http://www.w3.org/2001/XMLSchema-instance") => format!("xsi:{}", a.name()),
+            _ => a.name().to_string(),
+        };
+        out.push_str(&format!(" {qn}=\""));
+        escape(&value, out);
+        out.push('"');
+    }
+    let kids: Vec<_> = n.children().collect();
+    if kids.is_empty() {
+        out.push_str("/>");
+        return Ok(());
+    }
+    out.push('>');
+    for c in kids {
+        dcs_node(c, inner_core, out)?;
+    }
+    out.push_str(&format!("</{name}>"));
     Ok(())
 }
 
@@ -5089,7 +5228,7 @@ pub(crate) fn query(
             format!("{ru}.{}.Форма.{}", t.object.name, t.form_name),
         )
     };
-    let spec = match (t.generated, t.owner) {
+    let mut spec = match (t.generated, t.owner) {
         (Some(_), _) => {
             let text = form_xml_text(cfg, t.form_id).ok_or_else(|| {
                 QueryError::Unobserved(format!("the generated form of {}", req.key))
@@ -5153,6 +5292,20 @@ pub(crate) fn query(
     });
     let mut fixed_filter = false;
     params.uuid = Some(fid.clone());
+    let main_text = super::descr::form_xml_text(cfg, t.form_id).unwrap_or_default();
+    let viewed = match main_attribute_object(cfg, &spec, &main_text) {
+        Some(o) => Some(o),
+        None if t.generated.is_some() => Some(t.object),
+        None => None,
+    };
+    if let Some(o) = viewed
+        && !view_right(app, ex, o)
+    {
+        return Err(QueryError::Raised(no_view_right()));
+    }
+    let described_id = common_of_role(cfg, &form_id).unwrap_or_else(|| form_id.clone());
+    let mut rights = super::rights::compute(app, ex, &described_id);
+    super::descr::drop_denied_command_buttons(&mut spec.desc, &rights.denied_cmd_buttons);
     let form = match open_on_server(ex, &spec, &params) {
         Ok(OpenOutcome::Opened(f)) => f,
         Ok(OpenOutcome::Cancelled) => return Err(QueryError::Cancelled),
@@ -5180,7 +5333,6 @@ pub(crate) fn query(
         ));
     }
     let fop = super::fo::fop_of(cfg, ex, &form.form.fo_params());
-    let described_id = common_of_role(cfg, &form_id).unwrap_or_else(|| form_id.clone());
     let mut descr = descr_of(cfg, &described_id).map_err(|e| match e {
         DescrError::UnknownForm => QueryError::Request(format!("no form {}", req.key)),
         DescrError::Unobserved(w) => QueryError::Unobserved(w),
@@ -5252,9 +5404,11 @@ pub(crate) fn query(
     }
     el(&mut out, "name", &full_en);
     el(&mut out, "name", &full_ru);
+    let repeat_alt_names = super::session::compat_code(cfg) > 80311;
     if let Some(word) = t.default.filter(|_| t.generated.is_none()) {
         let (_, en_w, _) = default_prop(word).unwrap_or(("", "Form", "Форма"));
-        for _ in 0..2 {
+        let times = if repeat_alt_names { 2 } else { 1 };
+        for _ in 0..times {
             el(&mut out, "name", &format!("{en}.{}.{en_w}", t.object.name));
             el(&mut out, "name", &format!("{ru}.{}.{word}", t.object.name));
         }
@@ -5281,7 +5435,7 @@ pub(crate) fn query(
         el(&mut out, "name", &format!("{en}.{}.{en_w}", t.object.name));
         el(&mut out, "name", &format!("{ru}.{}.{ru_w}", t.object.name));
     }
-    if let Some((_, [en_n, ru_n])) = variants {
+    if repeat_alt_names && let Some((_, [en_n, ru_n])) = variants {
         el(&mut out, "name", en_n);
         el(&mut out, "name", ru_n);
     }
@@ -5290,7 +5444,7 @@ pub(crate) fn query(
         el(&mut out, "name", &format!("{ru}.{}.Форма", t.object.name));
     }
     if let (Some(o), Some((en_r, ru_r, en_n, ru_n))) = (t.owner, &owner_names) {
-        if !o.by_config {
+        if !o.by_config && repeat_alt_names {
             el(&mut out, "name", en_r);
             el(&mut out, "name", ru_r);
         }
@@ -5753,7 +5907,6 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         .structure("root")
         .ok_or_else(|| QueryError::Unobserved("the root of the description".into()))?;
     let added = write_attribute_changes(&mut out, ex, cfg, &form, &root.fields, &code_columns)?;
-    let mut rights = super::rights::compute(app, ex, &form_id);
     if let Some(c) = &custom {
         rights.user_shown_items.extend(c.shown.iter().cloned());
         rights
@@ -5798,6 +5951,8 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         .iter()
         .find(|a| a.main)
         .map(|a| a.name.as_str());
+    let fo_hidden = super::fo::hidden(cfg, ex, &form_id, &form.form.fo_params());
+    let user_hidden = super::elements::user_hidden_with(cfg, &form_id, &rights);
     for f in &root.fields {
         let name = f.name.clone().unwrap_or_default();
         if removed.contains(&name) {
@@ -5833,6 +5988,14 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
             let from_pool = *pooled_lists
                 .entry(name.clone())
                 .or_insert_with(|| pooled(t.form_id, &name));
+            let connected = super::dlist::table_connected(
+                &spec.desc.items,
+                Some(form.form.items()),
+                &fo_hidden,
+                &user_hidden,
+                &rights.unviewable_items,
+                &name,
+            );
             super::dlist::write(
                 &mut props_inner,
                 ex,
@@ -5849,6 +6012,8 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
                 &list_chars(&name),
                 loaded.as_ref(),
                 from_pool,
+                connected,
+                &form.form.fo_params(),
             )?;
             continue;
         }
@@ -6174,75 +6339,35 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
         }
         other => other,
     };
-    let main_list_table = if list_form {
-        main_attr.and_then(|a| super::dlist::table_id(&spec.desc.items, &a.name))
-    } else {
-        None
-    };
-    let fo_hidden = super::fo::hidden(cfg, ex, &form_id, &form.form.fo_params());
-    fn name_of(items: &[form_model::Item], id: i32) -> Option<&str> {
-        items.iter().find_map(|it| {
-            if it.id == id {
-                Some(it.name.as_str())
-            } else {
-                name_of(&it.children, id)
-            }
-        })
-    }
     let all = form.form.items().as_object().cloned();
     let set = all
         .as_ref()
         .and_then(|o| o.as_any().downcast_ref::<crate::items::ItemsObject>());
-    let off = |name: &str| {
-        set.and_then(|a| a.by_name(name)).is_some_and(|i| {
-            ["Видимость", "Доступность"]
-                .iter()
-                .any(|p| matches!(i.property(p), Some(Value::Bool(false))))
-        })
+    let autonumbered = match t.object.prop("Autonumbering") {
+        Some(md_model::Value::Bool(b)) => *b,
+        Some(md_model::Value::Text(v)) => v == "true",
+        _ => false,
     };
-    fn buttons(items: &[form_model::Item], out: &mut Vec<(i32, String)>) {
-        for it in items {
-            if matches!(it.kind, form_model::ItemKind::Button) {
-                out.push((it.id, it.name.clone()));
-            }
-            buttons(&it.children, out);
-        }
-    }
-    let mut all_buttons = Vec::new();
-    buttons(&spec.desc.items, &mut all_buttons);
-    let code_default = all_buttons.into_iter().find_map(|(id, name)| {
-        let made = set
-            .and_then(|a| a.by_name(&name))
-            .is_some_and(|i| matches!(i.property("КнопкаПоУмолчанию"), Some(Value::Bool(true))));
-        (made && !off(&name) && !fo_hidden.contains(&name)).then_some(id)
-    });
-    let ce = main_list_table
-        .or(code_default)
-        .or_else(|| {
-            default_item(&form_text)
-                .filter(|id| name_of(&spec.desc.items, *id).is_none_or(|n| !fo_hidden.contains(n)))
-        })
-        .or_else(|| {
-            let skipped = skipped_on_input(&form_text);
-            let autonumbered = match t.object.prop("Autonumbering") {
-                Some(md_model::Value::Bool(b)) => *b,
-                Some(md_model::Value::Text(v)) => v == "true",
-                _ => false,
-            };
-            let skip = |it: &form_model::Item| {
-                skipped.contains(&it.name)
-                    || off(&it.name)
-                    || fo_hidden.contains(&it.name)
-                    || (autonumbered
-                        && objform
-                        && matches!(
-                            it.props.data_path.as_deref(),
-                            Some("Объект.Code" | "Объект.Number" | "Объект.Код" | "Объект.Номер")
-                        ))
-            };
-            first_field(&spec.desc.items, &skip)
-        });
+    let (ce, fsff) = if t.generated == Some(super::generated::GenKind::ReportVariant) {
+        (Some(1), true)
+    } else if let Some(g) = &user_generated {
+        (i32::try_from(g.focus).ok(), false)
+    } else {
+        finalize_current_element(
+            &spec.desc.items,
+            &form_text,
+            &form,
+            set,
+            &fo_hidden,
+            &user_hidden,
+            &rights.unviewable_items,
+            autonumbered && objform,
+        )
+    };
     let mut m_attrs = String::new();
+    if let Some(cba) = opening_cba(cfg, &req.params) {
+        m_attrs.push_str(&format!(" cba=\"{cba}\""));
+    }
     let given_true = |names: &[&str]| {
         req.params.iter().any(|(n, p)| {
             names.contains(&n.as_str()) && matches!(p, Param::Text { text, .. } if text == "true")
@@ -6253,28 +6378,12 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
     {
         m_attrs.push_str(" coc=\"true\"");
     }
-
-    let ce = if t.generated == Some(super::generated::GenKind::ReportVariant) {
-        Some(1)
-    } else if let Some(g) = &user_generated {
-        i32::try_from(g.focus).ok()
-    } else {
-        ce
-    };
     if let Some(c) = ce {
         m_attrs.push_str(&format!(" ce=\"{c}\""));
     }
-    let storage_fsff = t.storage() && ce.is_some() && ce == default_item(&form_text);
-    let fsff = storage_fsff
-        || (!t.storage()
-            && ce.is_some_and(|c| {
-                tables.iter().any(|(id, class)| {
-                    *id == c
-                        && (class.contains("universalList")
-                            || class.contains("valueList")
-                            || class == "<ccn>universalCollection</ccn>")
-                })
-            }));
+    if fsff && ce.is_some() {
+        m_attrs.push_str(" fsff=\"true\"");
+    }
     let report_form = main_attr.is_some_and(|a| {
         matches!(a.ty.kind(), form_model::TypeKind::Other(q) if q.starts_with("cfg:ReportObject."))
     });
@@ -6285,14 +6394,6 @@ name=\"ПриСозданииНаСервере\" params=\"2\"/></srvMtd></metho
     let result_field = result_attr
         .as_deref()
         .and_then(|r| item_by_path(&spec.desc.items, r));
-    let spreadsheet_current = ce.is_some_and(|c| {
-        result_field.as_ref().is_some_and(|(id, kind)| {
-            *id == c && matches!(kind, form_model::ItemKind::SpreadSheetDocumentField)
-        })
-    });
-    if fsff || spreadsheet_current {
-        m_attrs.push_str(" fsff=\"true\"");
-    }
     if report_form {
         let mode = super::report_form::opening_rrvm(
             ex,
@@ -6374,9 +6475,32 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
                 Some(&value),
             )?;
             l.stored = super::descr::stored_field_map(cfg, t.form_id, &name)?;
+            let connected = super::dlist::table_connected(
+                &spec.desc.items,
+                Some(form.form.items()),
+                &fo_hidden,
+                &user_hidden,
+                &rights.unviewable_items,
+                &name,
+            );
+            let visible = super::dlist::table_visible_for_dsfd(
+                &spec.desc.items,
+                Some(form.form.items()),
+                &fo_hidden,
+                &user_hidden,
+                &rights.unviewable_items,
+                &name,
+            );
+            l.connected = connected;
             let mut part = String::new();
-            if super::dlist::on_hidden_page(&spec.desc.items, form.form.items(), &name) {
-                super::dlist::write_dsfd_not_shown(&mut part, table);
+            let list_dirty = l.bsl_changes > 0;
+            if !connected
+                || !visible
+                || super::dlist::on_hidden_page(&spec.desc.items, form.form.items(), &name)
+            {
+                if connected || list_dirty {
+                    super::dlist::write_dsfd_not_shown(&mut part, table);
+                }
             } else {
                 let main_list = main_attr.is_some_and(|a| a.name == name);
                 let given = given_row
@@ -6611,7 +6735,32 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
             .iter()
             .find(|s| s.form_id.eq_ignore_ascii_case(&form_id) && s.element == table_name)
             .map(|s| s.representation.as_str());
-        if saved_repres == Some("Tree") {
+        let connected = super::dlist::table_connected(
+            &spec.desc.items,
+            Some(form.form.items()),
+            &fo_hidden,
+            &user_hidden,
+            &rights.unviewable_items,
+            &name,
+        );
+        let visible = super::dlist::table_visible_for_dsfd(
+            &spec.desc.items,
+            Some(form.form.items()),
+            &fo_hidden,
+            &user_hidden,
+            &rights.unviewable_items,
+            &name,
+        );
+        let list_dirty = loaded_some
+            || value
+                .as_ref()
+                .is_some_and(|v| crate::items::list_changes_delta(v) > 0);
+        if !connected || !visible {
+            if connected || list_dirty {
+                super::dlist::write_dsfd_not_shown(&mut part, table);
+                dsfd.push_str(&part);
+            }
+        } else if saved_repres == Some("Tree") {
             super::rows::write_dsfd_tree_empty(&mut part, table);
             dsfd.push_str(&part);
         } else {
@@ -6648,6 +6797,7 @@ vis=\"true\" adsm=\"Irrelevance\"/></f>"
         + &current_rows(&spec.desc.items, &form)
         + &selected_dates(ex, &spec.desc.items, &form)?
         + &result_state
+        + &super::created::created_pages(&form, &all_items, created_base)
         + &choice_marks
         + user_generated.as_ref().map_or("", |g| g.dd.as_str());
     let title = match title {
@@ -6739,10 +6889,12 @@ restoreRepresentation=\"true\"",
         out.push_str(&g.picmnf);
         out.push_str("</picmnf>");
     }
+    let picmnf_at = out.len();
+    let mut bar_picmnf = String::new();
     let off = super::call::opening_switched_off(&form, &all_items);
     let created_any = user_generated.is_none() && elchs.contains("<lf:elemcs type=\"0\"");
     let opened = (!off.is_empty() || created_any)
-        .then(|| opening_layout(cfg, &form_id, pictures))
+        .then(|| opening_layout(cfg, &described_id, pictures))
         .flatten();
     let mut pre = match &opened {
         Some((_, layout)) if !off.is_empty() => super::hippo::opening_pre(layout, &off),
@@ -6763,25 +6915,39 @@ restoreRepresentation=\"true\"",
     }
     let mut post = hyper_post;
     if created_any && let Some((elements, layout)) = &opened {
-        let (p, q) = created_layouts(cfg, &form_id, &elchs, elements, layout);
+        let (p, q) = created_layouts(cfg, &described_id, &elchs, elements, layout);
         pre.push_str(&p);
         post.push_str(&q);
-        let (p, q) = created_body_layout(cfg, &form_id, &elchs, elements, layout)?;
+        let (p, q) = created_body_layout(cfg, &described_id, &elchs, elements, layout)?;
         pre.push_str(&p);
         post.push_str(&q);
     }
     if created_any {
         let layout = opened.as_ref().map_or("", |(_, l)| l.as_str());
-        let (p, q) = super::created::created_bar_layout(
+        let (p, q, pics) = super::created::created_bar_layout(
+            ex,
             &form,
             &all_items,
             spec.desc.auto_command_bar.as_ref().map(|b| b.name.as_str()),
             layout,
             0,
             true,
+            pictures,
         )?;
         pre.push_str(&p);
         post.push_str(&q);
+        bar_picmnf = pics;
+    }
+    if !bar_picmnf.is_empty() {
+        if user_generated
+            .as_ref()
+            .is_some_and(|g| !g.picmnf.is_empty())
+        {
+            return Err(QueryError::Unobserved(
+                "the manifests of the pictures of the buttons the code added with those of the user settings".into(),
+            ));
+        }
+        out.insert_str(picmnf_at, &format!("<picmnf>{bar_picmnf}</picmnf>"));
     }
     for s in element_settings
         .iter()
@@ -6893,6 +7059,8 @@ pub(crate) fn opening_layout(
     form_id: &str,
     pictures: &std::collections::BTreeMap<String, String>,
 ) -> Option<(String, String)> {
+    let role_form = common_of_role(cfg, form_id);
+    let form_id = role_form.as_deref().unwrap_or(form_id);
     let elements = super::elements::elements(cfg, form_id).ok()?;
     let mut hidden = super::elements::user_hidden(cfg, form_id);
     hidden.extend(super::elements::bar_hidden(cfg, form_id));
@@ -7155,8 +7323,11 @@ xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:cfg=\"http://v8.1c
     let ids: Vec<&str> = made.iter().map(|m| m.0).collect();
     let laid = |name: &str| layout.contains(&format!("name=\"{name}\""));
     let described = |id: &str| {
-        els.descendants()
-            .find(|n| n.attribute("id") == Some(id) && n.attribute("name").is_some())
+        els.descendants().find(|n| {
+            n.attribute("id") == Some(id)
+                && n.attribute("name").is_some()
+                && !n.ancestors().any(|a| a.tag_name().name() == "predefined")
+        })
     };
     let created_under = |pid: &str| -> String {
         made.iter()
@@ -7690,6 +7861,42 @@ fn table_classes(
                     out.push((id, "<ccn>valueList</ccn>".to_string()));
                     continue;
                 }
+                let user_settings_table = path
+                    .rsplit_once('.')
+                    .filter(|(_, tail)| {
+                        tail.eq_ignore_ascii_case("UserSettings")
+                            || bsl_prim::fold_name(tail) == "пользовательскиенастройки"
+                    })
+                    .is_some_and(|(composer_path, _)| {
+                        let composer_id = super::descr::settings_composer_type_id();
+                        let attr_is_composer = desc.attributes.iter().any(|a| {
+                            bsl_prim::fold_name(&a.name) == bsl_prim::fold_name(composer_path)
+                                && a.ty.types.iter().any(|t| t == "dcsset:SettingsComposer")
+                        });
+                        let field_is_composer =
+                            composer_path.rsplit_once('.').is_some_and(|(head, field)| {
+                                descr.structure(&format!("root.{head}")).is_some_and(|st| {
+                                    st.fields.iter().any(|f| {
+                                        (f.name.as_deref().is_some_and(|n| {
+                                            bsl_prim::fold_name(n) == bsl_prim::fold_name(field)
+                                        }) || f.name_ru.as_deref().is_some_and(|n| {
+                                            bsl_prim::fold_name(n) == bsl_prim::fold_name(field)
+                                        })) && matches!(
+                                            &f.ty,
+                                            FieldKind::Value(ty)
+                                                if composer_id
+                                                    .as_ref()
+                                                    .is_some_and(|cid| ty.ids.contains(cid))
+                                        )
+                                    })
+                                })
+                            });
+                        attr_is_composer || field_is_composer
+                    });
+                if user_settings_table {
+                    out.push((id, "<ccn>dataCompositionSelectedSettings</ccn>".to_string()));
+                    continue;
+                }
                 match descr.collection(&rooted) {
                     Some(c) if c.line_no == Some(super::descr::RECORD_SET_LINE) => format!(
                         "<ccn>universalCollection</ccn><rif>{}</rif><activeFieldId>-5</activeFieldId>\
@@ -7715,90 +7922,465 @@ fn table_classes(
     Ok(out)
 }
 
-fn default_item(text: &str) -> Option<i32> {
-    let doc = roxmltree::Document::parse(text).ok()?;
-    let item = doc
-        .descendants()
-        .find(|n| n.tag_name().name() == "DefaultItem" && n.text().map(str::trim) == Some("true"))
-        .and_then(|n| n.parent_element())?;
-    let id = |n: roxmltree::Node| n.attribute("id").and_then(|id| id.parse().ok());
-    if item.tag_name().name() == "Button"
-        && item
-            .ancestors()
-            .skip(1)
-            .any(|a| matches!(a.tag_name().name(), "AutoCommandBar" | "CommandBar"))
-    {
-        return None;
-    }
-    let Some(table) = item
-        .ancestors()
-        .skip(1)
-        .find(|a| a.tag_name().name() == "Table")
-    else {
-        return id(item);
+fn opening_cba(cfg: &Configuration, params: &[(String, Param)]) -> Option<&'static str> {
+    let find = |target: &str| {
+        params
+            .iter()
+            .find(|(n, _)| crate::names::same(n, target))
+            .map(|(_, p)| p)
     };
-    let path = table
-        .children()
-        .find(|c| c.tag_name().name() == "DataPath")
-        .and_then(|c| c.text())
-        .map(str::trim)?;
-    let dynamic_list = doc
-        .descendants()
-        .filter(|n| {
-            n.tag_name().name() == "Attribute"
-                && n.parent_element()
-                    .is_some_and(|p| p.tag_name().name() == "Attributes")
-                && n.parent_element()
-                    .and_then(|p| p.parent_element())
-                    .is_some_and(|f| f.tag_name().name() == "Form")
-        })
-        .find(|a| a.attribute("name") == Some(path))
-        .and_then(|a| a.children().find(|c| c.tag_name().name() == "Type"))
-        .is_some_and(|t| {
-            t.children().any(|c| {
-                c.tag_name().name() == "Type" && c.text().map(str::trim) == Some("cfg:DynamicList")
-            })
-        });
-    if dynamic_list { id(table) } else { None }
+    if let Some(Param::Text { ty, text }) =
+        find("ChoiceByAdding").or_else(|| find("ВыборДобавлением"))
+        && ty == "xs:boolean"
+    {
+        if text == "true" {
+            return Some("true");
+        }
+        if text == "false" {
+            return Some("false");
+        }
+    }
+    if super::session::compat_code(cfg) < 80323 {
+        Some("false")
+    } else {
+        None
+    }
 }
 
-fn first_field(
+#[derive(Default)]
+struct FocusXml {
+    default_item: bool,
+    read_only: bool,
+    enabled_false: bool,
+    visible_false: bool,
+    skip_on_input: Option<String>,
+    warn_on_edit: Option<String>,
+    behavior: Option<String>,
+    collapsed: bool,
+    hyperlink: bool,
+}
+
+fn focus_xml_map(text: &str) -> std::collections::HashMap<i32, FocusXml> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(doc) = roxmltree::Document::parse(text) else {
+        return map;
+    };
+    let Some(child_items) = doc
+        .root_element()
+        .children()
+        .find(|n| n.is_element() && n.tag_name().name() == "ChildItems")
+    else {
+        return map;
+    };
+    for n in child_items.descendants().filter(|n| n.is_element()) {
+        let Some(id) = n.attribute("id").and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let mut meta = FocusXml::default();
+        for c in n.children().filter(|c| c.is_element()) {
+            let val = c.text().map(str::trim).unwrap_or("");
+            match c.tag_name().name() {
+                "DefaultItem" => meta.default_item = val == "true",
+                "ReadOnly" => meta.read_only = val == "true",
+                "Enabled" => meta.enabled_false = val == "false",
+                "Visible" => meta.visible_false = val == "false",
+                "SkipOnInput" => meta.skip_on_input = Some(val.to_string()),
+                "WarningOnEditRepresentation" => meta.warn_on_edit = Some(val.to_string()),
+                "Behavior" => meta.behavior = Some(val.to_string()),
+                "Collapsed" => meta.collapsed = val == "true",
+                "Hyperlink" => meta.hyperlink = val == "true",
+                _ => {}
+            }
+        }
+        map.insert(id, meta);
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_current_element(
     items: &[form_model::Item],
-    skip: &dyn Fn(&form_model::Item) -> bool,
-) -> Option<i32> {
+    form_text: &str,
+    form: &ServerForm,
+    set: Option<&crate::items::ItemsObject>,
+    fo_hidden: &std::collections::BTreeSet<String>,
+    user_hidden: &std::collections::BTreeSet<String>,
+    unviewable_items: &std::collections::HashSet<String>,
+    autonumbered_obj: bool,
+) -> (Option<i32>, bool) {
     use form_model::ItemKind as K;
-    let mut button = None;
-    fn walk(
+
+    let xml = focus_xml_map(form_text);
+    let pages: std::collections::HashMap<i32, String> =
+        page_states(items, form).into_iter().collect();
+
+    let is_visible = |it: &form_model::Item| -> bool {
+        if fo_hidden.contains(&it.name)
+            || user_hidden.contains(&it.name)
+            || unviewable_items.contains(&it.name)
+        {
+            return false;
+        }
+        if let Some(Value::Bool(v)) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("Видимость"))
+        {
+            return v;
+        }
+        !xml.get(&it.id).is_some_and(|m| m.visible_false)
+    };
+    let is_enabled = |it: &form_model::Item| -> bool {
+        if let Some(Value::Bool(v)) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("Доступность"))
+        {
+            return v;
+        }
+        !xml.get(&it.id).is_some_and(|m| m.enabled_false)
+    };
+    let is_read_only = |it: &form_model::Item| -> bool {
+        if let Some(Value::Bool(v)) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("ТолькоПросмотр"))
+        {
+            return v;
+        }
+        xml.get(&it.id).is_some_and(|m| m.read_only)
+    };
+    let is_collapsed = |it: &form_model::Item| -> bool {
+        if let Some(Value::Bool(v)) = set
+            .and_then(|a| a.by_name(&it.name))
+            .and_then(|i| i.property("Свернута"))
+        {
+            return v;
+        }
+        xml.get(&it.id).is_some_and(|m| m.collapsed)
+    };
+    let is_default_button = |it: &form_model::Item| -> bool {
+        matches!(
+            set.and_then(|a| a.by_name(&it.name))
+                .and_then(|i| i.property("КнопкаПоУмолчанию")),
+            Some(Value::Bool(true))
+        )
+    };
+    let is_default_item =
+        |it: &form_model::Item| -> bool { xml.get(&it.id).is_some_and(|m| m.default_item) };
+
+    let is_activatable = |it: &form_model::Item, allow_decor: bool| -> bool {
+        if !is_visible(it) {
+            return false;
+        }
+        match &it.kind {
+            K::InputField
+            | K::CheckBoxField
+            | K::RadioButtonField
+            | K::SpreadSheetDocumentField
+            | K::Stub(_) => !is_read_only(it) && is_enabled(it),
+            K::Table | K::Button => is_enabled(it),
+            K::LabelDecoration | K::PictureDecoration if allow_decor => {
+                is_enabled(it) && xml.get(&it.id).is_some_and(|m| m.hyperlink)
+            }
+            _ => false,
+        }
+    };
+
+    let active_page_name = |pages_item: &form_model::Item| -> Option<String> {
+        if let Some(cp) = pages.get(&pages_item.id) {
+            return Some(cp.clone());
+        }
+        pages_item
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, K::Page) && is_visible(c))
+            .map(|c| c.name.clone())
+    };
+
+    let group_open = |g: &form_model::Item| -> bool {
+        if !is_visible(g) || !is_enabled(g) {
+            return false;
+        }
+        if matches!(g.kind, K::UsualGroup) {
+            match xml.get(&g.id).and_then(|m| m.behavior.as_deref()) {
+                Some("Collapsible") if is_collapsed(g) => return false,
+                Some("PopUp") => return false,
+                _ => {}
+            }
+        }
+        true
+    };
+
+    if let Some(Value::Object(obj)) = form.form.assigned_current_item()
+        && let Some(target_name) = obj
+            .as_any()
+            .downcast_ref::<crate::items::ItemObject>()
+            .map(|i| i.name().to_string())
+    {
+        #[allow(clippy::too_many_arguments)]
+        fn find_explicit(
+            items: &[form_model::Item],
+            target: &str,
+            is_visible: &dyn Fn(&form_model::Item) -> bool,
+            is_activatable: &dyn Fn(&form_model::Item, bool) -> bool,
+            group_open: &dyn Fn(&form_model::Item) -> bool,
+            active_page_name: &dyn Fn(&form_model::Item) -> Option<String>,
+        ) -> Option<i32> {
+            for it in items {
+                if crate::names::same(&it.name, target) {
+                    return is_activatable(it, true).then_some(it.id);
+                }
+                if !is_visible(it) {
+                    continue;
+                }
+                match &it.kind {
+                    K::UsualGroup => {
+                        if !group_open(it) {
+                            continue;
+                        }
+                    }
+                    K::Pages => {
+                        let Some(active) = active_page_name(it) else {
+                            continue;
+                        };
+                        for p in &it.children {
+                            if matches!(p.kind, K::Page)
+                                && crate::names::same(&p.name, &active)
+                                && let Some(id) = find_explicit(
+                                    &p.children,
+                                    target,
+                                    is_visible,
+                                    is_activatable,
+                                    group_open,
+                                    active_page_name,
+                                )
+                            {
+                                return Some(id);
+                            }
+                        }
+                        continue;
+                    }
+                    K::Table
+                    | K::CommandBar
+                    | K::AutoCommandBar
+                    | K::ButtonGroup
+                    | K::Popup
+                    | K::ContextMenu
+                    | K::ColumnGroup => continue,
+                    _ => {}
+                }
+                if let Some(id) = find_explicit(
+                    &it.children,
+                    target,
+                    is_visible,
+                    is_activatable,
+                    group_open,
+                    active_page_name,
+                ) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        if let Some(id) = find_explicit(
+            items,
+            &target_name,
+            &is_visible,
+            &is_activatable,
+            &group_open,
+            &active_page_name,
+        ) {
+            return (Some(id), true);
+        }
+    }
+
+    let field_skipped = |it: &form_model::Item| -> bool {
+        let meta = xml.get(&it.id);
+        match meta.and_then(|m| m.skip_on_input.as_deref()) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => match meta.and_then(|m| m.warn_on_edit.as_deref()) {
+                Some("Show") => true,
+                Some("DontShow") => false,
+                _ => {
+                    autonumbered_obj
+                        && matches!(
+                            it.props.data_path.as_deref(),
+                            Some("Объект.Code" | "Объект.Number" | "Объект.Код" | "Объект.Номер")
+                        )
+                }
+            },
+        }
+    };
+    let explicit_skip = |it: &form_model::Item| -> bool {
+        xml.get(&it.id).and_then(|m| m.skip_on_input.as_deref()) == Some("true")
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_focus(
         items: &[form_model::Item],
-        skip: &dyn Fn(&form_model::Item) -> bool,
-        button: &mut Option<i32>,
+        pass: u8,
+        is_visible: &dyn Fn(&form_model::Item) -> bool,
+        is_activatable: &dyn Fn(&form_model::Item, bool) -> bool,
+        group_open: &dyn Fn(&form_model::Item) -> bool,
+        active_page_name: &dyn Fn(&form_model::Item) -> Option<String>,
+        is_default_item: &dyn Fn(&form_model::Item) -> bool,
+        is_default_button: &dyn Fn(&form_model::Item) -> bool,
+        field_skipped: &dyn Fn(&form_model::Item) -> bool,
+        explicit_skip: &dyn Fn(&form_model::Item) -> bool,
+        fallback_button: &mut Option<i32>,
     ) -> Option<i32> {
         for it in items {
+            if !is_visible(it) {
+                continue;
+            }
             match &it.kind {
-                K::LabelField | K::PictureField => {}
                 K::InputField
                 | K::CheckBoxField
                 | K::RadioButtonField
                 | K::SpreadSheetDocumentField
-                | K::Table
                 | K::Stub(_) => {
-                    if !skip(it) {
-                        return Some(it.id);
+                    if is_activatable(it, false) {
+                        if pass == 0 {
+                            if is_default_item(it) {
+                                return Some(it.id);
+                            }
+                        } else if !field_skipped(it) {
+                            return Some(it.id);
+                        }
                     }
-                }
-                K::Button if button.is_none() => *button = Some(it.id),
-                K::CommandBar | K::AutoCommandBar | K::ButtonGroup | K::Popup | K::ContextMenu => {
                     continue;
                 }
-                _ => {}
-            }
-            if let Some(id) = walk(&it.children, skip, button) {
-                return Some(id);
+                K::Table => {
+                    if is_activatable(it, false) {
+                        if pass == 0 {
+                            if is_default_item(it) {
+                                return Some(it.id);
+                            }
+                        } else if !explicit_skip(it) {
+                            return Some(it.id);
+                        }
+                    }
+                    continue;
+                }
+                K::Button => {
+                    if is_activatable(it, false) && !explicit_skip(it) {
+                        if pass == 0 {
+                            if is_default_item(it) || is_default_button(it) {
+                                return Some(it.id);
+                            }
+                        } else if fallback_button.is_none() {
+                            *fallback_button = Some(it.id);
+                        }
+                    }
+                    continue;
+                }
+                K::UsualGroup => {
+                    if !group_open(it) {
+                        continue;
+                    }
+                    if let Some(id) = walk_focus(
+                        &it.children,
+                        pass,
+                        is_visible,
+                        is_activatable,
+                        group_open,
+                        active_page_name,
+                        is_default_item,
+                        is_default_button,
+                        field_skipped,
+                        explicit_skip,
+                        fallback_button,
+                    ) {
+                        return Some(id);
+                    }
+                }
+                K::Pages => {
+                    if !group_open(it) {
+                        continue;
+                    }
+                    let Some(active) = active_page_name(it) else {
+                        continue;
+                    };
+                    for p in &it.children {
+                        if matches!(p.kind, K::Page)
+                            && crate::names::same(&p.name, &active)
+                            && group_open(p)
+                            && let Some(id) = walk_focus(
+                                &p.children,
+                                pass,
+                                is_visible,
+                                is_activatable,
+                                group_open,
+                                active_page_name,
+                                is_default_item,
+                                is_default_button,
+                                field_skipped,
+                                explicit_skip,
+                                fallback_button,
+                            )
+                        {
+                            return Some(id);
+                        }
+                    }
+                }
+                K::Page => {
+                    if !group_open(it) {
+                        continue;
+                    }
+                    if let Some(id) = walk_focus(
+                        &it.children,
+                        pass,
+                        is_visible,
+                        is_activatable,
+                        group_open,
+                        active_page_name,
+                        is_default_item,
+                        is_default_button,
+                        field_skipped,
+                        explicit_skip,
+                        fallback_button,
+                    ) {
+                        return Some(id);
+                    }
+                }
+                _ => continue,
             }
         }
         None
     }
-    walk(items, skip, &mut button).or(button)
+
+    let mut unused_btn = None;
+    if let Some(id) = walk_focus(
+        items,
+        0,
+        &is_visible,
+        &is_activatable,
+        &group_open,
+        &active_page_name,
+        &is_default_item,
+        &is_default_button,
+        &field_skipped,
+        &explicit_skip,
+        &mut unused_btn,
+    ) {
+        return (Some(id), true);
+    }
+
+    let mut fallback_btn = None;
+    let id = walk_focus(
+        items,
+        1,
+        &is_visible,
+        &is_activatable,
+        &group_open,
+        &active_page_name,
+        &is_default_item,
+        &is_default_button,
+        &field_skipped,
+        &explicit_skip,
+        &mut fallback_btn,
+    )
+    .or(fallback_btn);
+    (id, false)
 }
 
 fn current_pages(items: &[form_model::Item], form: &ServerForm) -> String {
@@ -7914,28 +8496,6 @@ fn selected_dates(
         out.push_str("</sds></f>");
     }
     Ok(out)
-}
-
-fn skipped_on_input(text: &str) -> Vec<String> {
-    let Ok(doc) = roxmltree::Document::parse(text) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = doc
-        .descendants()
-        .filter(|n| n.tag_name().name() == "SkipOnInput" && n.text().map(str::trim) == Some("true"))
-        .filter_map(|n| n.parent_element()?.attribute("name").map(str::to_string))
-        .collect();
-    for g in doc.descendants().filter(|n| {
-        n.children()
-            .any(|c| c.tag_name().name() == "Behavior" && c.text().map(str::trim) == Some("PopUp"))
-    }) {
-        out.extend(
-            g.descendants()
-                .filter(|d| *d != g)
-                .filter_map(|d| d.attribute("name").map(str::to_string)),
-        );
-    }
-    out
 }
 
 fn list_presentation(o: &MdObject) -> String {
@@ -8188,4 +8748,98 @@ fn value_type_fields(
         ));
     }
     Ok(out)
+}
+
+fn main_attribute_object<'a>(
+    cfg: &'a Configuration,
+    spec: &FormSpec,
+    form_text: &str,
+) -> Option<&'a MdObject> {
+    let main = spec.desc.attributes.iter().find(|a| a.main)?;
+    let ty = main.ty.types.first()?;
+    if ty == "cfg:DynamicList" {
+        let table = super::dlist::list_attr(form_text, &main.name).main_table?;
+        let (kind, name) = table.split_once('.')?;
+        let kind = match kind {
+            "Catalog" => MdKind::Catalog,
+            "Document" => MdKind::Document,
+            "DocumentJournal" => MdKind::DocumentJournal,
+            "ChartOfCharacteristicTypes" => MdKind::ChartOfCharacteristicTypes,
+            "ChartOfAccounts" => MdKind::ChartOfAccounts,
+            "ChartOfCalculationTypes" => MdKind::ChartOfCalculationTypes,
+            "ExchangePlan" => MdKind::ExchangePlan,
+            "BusinessProcess" => MdKind::BusinessProcess,
+            "Task" => MdKind::Task,
+            "InformationRegister" => MdKind::InformationRegister,
+            "AccumulationRegister" => MdKind::AccumulationRegister,
+            "AccountingRegister" => MdKind::AccountingRegister,
+            "CalculationRegister" => MdKind::CalculationRegister,
+            "FilterCriterion" => MdKind::FilterCriterion,
+            _ => return None,
+        };
+        return cfg
+            .objects
+            .iter()
+            .find(|o| o.kind == kind && o.name == name);
+    }
+    let (kind, name) = ty.strip_prefix("cfg:")?.split_once('.')?;
+    let kind = match kind {
+        "CatalogObject" => MdKind::Catalog,
+        "DocumentObject" => MdKind::Document,
+        "ChartOfCharacteristicTypesObject" => MdKind::ChartOfCharacteristicTypes,
+        "ExchangePlanObject" => MdKind::ExchangePlan,
+        "BusinessProcessObject" => MdKind::BusinessProcess,
+        "TaskObject" => MdKind::Task,
+        _ => return None,
+    };
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)
+}
+
+fn view_right(app: &Application, ex: &mut Execution, o: &MdObject) -> bool {
+    let Some(r) = md_model::parts::Right::from_name("View") else {
+        return true;
+    };
+    if !r.is_applicable(o.kind) {
+        return true;
+    }
+    app.session_md_right(ex, appobj::RightTarget::Object(o.id), appobj::Right(r))
+}
+
+fn no_view_right() -> String {
+    let mut body = String::from(super::xml::PROLOG);
+    body.push_str(
+        "<exception xmlns=\"http://v8.1c.ru/8.2/virtual-resource-system\" \
+xmlns:lfexc=\"http://v8.1c.ru/8.2/managed-application/logformexception\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" \
+xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"lfexc:LogFormException\" \
+clsid=\"afd2b550-0d52-4e03-b448-15ed68d87ac5\" reason=\"-25\"><descr xmlns=\"http://v8.1c.ru/8.1/data/core\">\
+Недостаточно прав для просмотра</descr><lfexc:string0/><lfexc:string1/><lfexc:string2/><lfexc:string3/>\
+<category xmlns=\"http://v8.1c.ru/8.1/data/core\">00000000000000000000000001</category>\
+<uiHelperUUID xmlns=\"http://v8.1c.ru/8.1/data/core\">f0a73adb-f073-43ba-9bc9-b00ecc8938bd</uiHelperUUID></exception>",
+    );
+    body
+}
+
+fn key_object<'a>(cfg: &'a Configuration, body: &[u8]) -> Option<&'a MdObject> {
+    let req = read_request(cfg, body).ok()?;
+    if let Some(rest) = req.key.strip_prefix("urn:form:md:")
+        && let Some((kind, uuid)) = rest.split_once(':')
+        && kind != "0"
+        && kind != "7"
+    {
+        return cfg.objects.iter().find(|o| o.id.to_string() == uuid);
+    }
+    let key = req.key.rsplit('/').next().unwrap_or(&req.key);
+    let mut parts = key.split('.');
+    let kind = ObjKind::from_word(parts.next()?)?.md_kind();
+    let name = parts.next()?;
+    cfg.objects
+        .iter()
+        .find(|o| o.kind == kind && o.name == name)
+}
+
+pub(crate) fn view_denied(app: &Application, ex: &mut Execution, body: &[u8]) -> Option<String> {
+    let o = key_object(&app.model().config, body)?;
+    (!view_right(app, ex, o)).then(no_view_right)
 }

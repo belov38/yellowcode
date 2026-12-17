@@ -200,6 +200,8 @@ const CHANGED_FORM_XML: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" 
 
 const BLOCKING_CLIENT_CTX: &str = "\u{feff}&AtClient\r\n\
 Var ExternalObject;\r\n\
+&AtClient\r\n\
+Var TriesLeft;\r\n\
 \r\n\
 &AtClient\r\n\
 Procedure Init(Owner)\r\n\
@@ -227,9 +229,11 @@ Procedure AskLockAgain()\r\n\
 \tAnswer = ExternalObject.RetryBlock();\r\n\
 \tIf Answer = 1 Then\r\n\
 \t\tDetachIdleHandler(\"UpdateTimer\");\r\n\
+\t\tDetachIdleHandler(\"TryTakeOver\");\r\n\
 \t\tClose();\r\n\
 \tElsIf Answer = 2 Then\r\n\
 \t\tDetachIdleHandler(\"UpdateTimer\");\r\n\
+\t\tDetachIdleHandler(\"TryTakeOver\");\r\n\
 \t\tOpenForm(\"sysForm:ObjectChangedOrDeleted\", , , , , ,\r\n\
 \t\t\tNew NotifyDescription(\"AfterDataChanged\", ThisObject), FormWindowOpeningMode.LockWholeInterface);\r\n\
 \tEndIf;\r\n\
@@ -245,7 +249,40 @@ EndProcedure\r\n\
 \r\n\
 &AtClient\r\n\
 Procedure CommandUnblock(Command)\r\n\
-\tClose(True);\r\n\
+\tTakeOver(True);\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure TakeOver(WithServer)\r\n\
+\tAnswer = ExternalObject.ForceUnlock(WithServer);\r\n\
+\tIf Answer = 1 Then\r\n\
+\t\tDetachIdleHandler(\"UpdateTimer\");\r\n\
+\t\tDetachIdleHandler(\"TryTakeOver\");\r\n\
+\t\tClose();\r\n\
+\tElsIf Answer = 2 Then\r\n\
+\t\tDetachIdleHandler(\"UpdateTimer\");\r\n\
+\t\tDetachIdleHandler(\"TryTakeOver\");\r\n\
+\t\tOpenForm(\"sysForm:ObjectChangedOrDeleted\", , , , , ,\r\n\
+\t\t\tNew NotifyDescription(\"AfterDataChanged\", ThisObject), FormWindowOpeningMode.LockWholeInterface);\r\n\
+\tElsIf Answer = 0 Then\r\n\
+\t\tItems.CommandButtonUnblock.Enabled = False;\r\n\
+\t\tDetachIdleHandler(\"UpdateTimer\");\r\n\
+\t\tTriesLeft = 5;\r\n\
+\t\tAttachIdleHandler(\"TryTakeOver\", 1);\r\n\
+\tEndIf;\r\n\
+EndProcedure\r\n\
+\r\n\
+&AtClient\r\n\
+Procedure TryTakeOver()\r\n\
+\tIf TriesLeft = 0 Then\r\n\
+\t\tItems.CommandButtonUnblock.Enabled = True;\r\n\
+\t\tDetachIdleHandler(\"TryTakeOver\");\r\n\
+\t\tTakeOver(False);\r\n\
+\t\tAttachIdleHandler(\"UpdateTimer\", 1);\r\n\
+\tElse\r\n\
+\t\tTriesLeft = TriesLeft - 1;\r\n\
+\t\tAskLockAgain();\r\n\
+\tEndIf;\r\n\
 EndProcedure\r\n\
 \r\n\
 &AtClient\r\n\

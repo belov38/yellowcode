@@ -106,7 +106,59 @@ pub fn read_save_answer(body: &[u8]) -> Option<String> {
         .then(|| text.to_string())
 }
 
+pub fn temp_storage_path(address: &str) -> Result<String, SessionError> {
+    let rest = address
+        .strip_prefix("e1cib/tempstorage/")
+        .ok_or_else(|| SessionError::Step {
+            step: "files/GetFromTempStorage",
+            status: 0,
+            message: format!("not a temporary storage address: {address}"),
+            causes: Vec::new(),
+        })?;
+    let id = rest.split('?').next().unwrap_or("");
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('%')
+        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(SessionError::Step {
+            step: "files/GetFromTempStorage",
+            status: 0,
+            message: format!("invalid temporary storage identifier: {address}"),
+            causes: Vec::new(),
+        });
+    }
+    Ok(format!("/e1cib/files/{id}?cmd=GetFromTempStorage"))
+}
+
+pub fn read_temp_storage_answer(body: &[u8]) -> Option<crate::RawValue> {
+    let text = std::str::from_utf8(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).ok()?;
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let root = doc.root_element();
+    (root.tag_name().name() == "response").then(|| crate::xml::raw_value_of(root))
+}
+
 impl<R: RandomSource> Session<R> {
+    pub fn get_from_temp_storage(
+        &mut self,
+        address: &str,
+    ) -> Result<crate::RawValue, SessionError> {
+        let path = temp_storage_path(address)?;
+        let h = self.headers("application/xml", false, false);
+        let resp = self.step("files/GetFromTempStorage", "GET", &path, &h, &[], &[200])?;
+        let text = Self::decoded(&resp)?;
+        read_temp_storage_answer(&text).ok_or_else(|| SessionError::Step {
+            step: "files/GetFromTempStorage",
+            status: resp.status,
+            message: format!(
+                "not an XML response value: {}",
+                String::from_utf8_lossy(&text)
+            ),
+            causes: Vec::new(),
+        })
+    }
     pub fn file_url(&mut self, r: &Ref, field: &str) -> Result<String, SessionError> {
         let body = body::zstd_compress(file_url_request(r, field).as_bytes());
         let h = self.headers("application/xml", true, true);

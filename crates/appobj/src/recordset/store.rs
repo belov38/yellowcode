@@ -539,15 +539,42 @@ fn cancelled(core: &SetCore) -> HostError {
     e
 }
 
+fn admit_user_read(
+    ex: &mut Execution,
+    app: &Application,
+    obj: crate::model::ObjId,
+    manager_get: bool,
+) -> CallResult<()> {
+    let def = app.model().obj(obj);
+    if def.kind != crate::model::ObjKind::InformationRegister {
+        return crate::read::admit_data_read(ex).map_err(Into::into);
+    }
+    let scope = if manager_get {
+        crate::rights::ReadFieldScope::InfoRegManagerGet
+    } else {
+        crate::rights::ReadFieldScope::InfoRegRecordSetRead
+    };
+    match crate::rights::data_read_scoped(ex, app, def.md, scope)? {
+        crate::rights::DataRead::Allowed => Ok(()),
+        crate::rights::DataRead::Denied => Err(crate::rights::access_violation().into()),
+    }
+}
+
 pub(super) fn read(ex: &mut Execution, set: &RecordSet) -> CallResult<Value> {
     let core = &set.core;
+    let is_info_reg = core.def().kind == crate::model::ObjKind::InformationRegister;
+    if is_info_reg {
+        admit_user_read(ex, &core.app, core.obj, false)?;
+    }
     if no_recorder_filter(ex, set)? {
         set.replace_records(Vec::new());
         core.modified.set(false);
         return Ok(Value::Undefined);
     }
     let plan = Plan::new(core, "Прочитать", false)?;
-    crate::read::admit_data_read(ex)?;
+    if !is_info_reg {
+        crate::read::admit_data_read(ex)?;
+    }
     let filter = set.filter(ex)?;
     let scope = plan.filter_scope(&filter, "Прочитать")?;
     let txn = CallTxn::of_call(ex);
@@ -594,8 +621,16 @@ pub(super) fn get_record(
     core: &Rc<SetCore>,
     values: &[(usize, Value)],
 ) -> CallResult<Option<Rc<Record>>> {
+    admit_user_read(ex, &core.app, core.obj, true)?;
+    if !core
+        .def()
+        .fields
+        .iter()
+        .any(|f| f.role == FieldRole::Resource)
+    {
+        return Ok(None);
+    }
     let plan = Plan::new(core, "Получить", false)?;
-    crate::read::admit_data_read(ex)?;
     let mut key = plan.area()?;
     for &col in &plan.dims {
         let v = values

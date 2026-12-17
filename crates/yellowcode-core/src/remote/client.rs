@@ -32,6 +32,7 @@ pub use ui::{Answers, ClientMachine, FileDialogs, StartMode, Unanswered};
 pub(crate) use ui::{ClientOptions, Coverage, InFormAction, InFormStep};
 
 pub use items::{SelectedRow, Selection};
+pub(crate) use queue::IdleOwner;
 pub use queue::{IdleMode, IdleOptions};
 pub(super) use recipe::find as find_recipe;
 
@@ -92,10 +93,12 @@ pub(crate) struct Bridge {
     ui: ui::Ui,
     main_closed: bool,
     choice_cancelled: bool,
+    edit_end_refused: bool,
     drag_standard: Option<bool>,
     pub(crate) file_dialog: Option<bool>,
     pub(crate) main_result: CloseResult,
     pub(crate) context_forms: Vec<usize>,
+    pub(crate) host_forms: Vec<(usize, usize, String)>,
     pub(crate) chosen: Option<Value>,
     pub(crate) owner_lost: bool,
     pub(crate) owner_form: Option<Vec<bsl_compiler::AppMethodSig>>,
@@ -293,6 +296,9 @@ pub(crate) struct HostData {
     globals: Vec<String>,
     clear_rows: Option<String>,
     ref_types: Vec<(String, TypeId)>,
+    pub(super) open_fids: Vec<String>,
+    pub(super) host_form_vars: std::collections::HashMap<String, Vec<ModuleVar>>,
+    pub(super) host_form_body: Vec<(usize, Vec<bsl_vm::Value>)>,
 }
 
 pub(crate) fn running_form(ex: &mut Execution) -> usize {
@@ -690,6 +696,9 @@ pub(crate) struct ClientState {
     pub(crate) choice_cancelled: bool,
     pub(crate) file_dialog: Option<bool>,
     pub(crate) new_row: bool,
+    pub(crate) edit_cancel: bool,
+    pub(crate) edit_end_refused: bool,
+    pub(crate) edit_new_rows: Vec<(String, String, i64, Option<Value>)>,
     pub(crate) searched_into: Vec<String>,
     pub(crate) drop: Option<Vec<String>>,
     pub(crate) drag_standard: Option<bool>,
@@ -705,6 +714,12 @@ pub(crate) struct ClientState {
     pub(crate) form_vars: std::collections::HashMap<String, Vec<ModuleVar>>,
     pub(crate) form_unique_keys: std::collections::HashMap<String, bsl_vm::Value>,
     pub(crate) form_add_props_override: std::collections::HashMap<(String, u32), bsl_vm::Value>,
+    pub(crate) persist_idle: bool,
+    pub(crate) idle_handlers: Vec<queue::PersistedIdle>,
+    pub(crate) idle_seq: u64,
+    pub(crate) open_fids: Vec<String>,
+    pub(crate) host_open_forms: Vec<(usize, Live)>,
+    pub(crate) host_closed_indices: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -796,6 +811,81 @@ impl bsl_vm::HostObject for LostVar {
     fn iter_get(&self, ex: &mut bsl_vm::Execution, _i: usize) -> bsl_vm::CallResult<bsl_vm::Value> {
         Err(self.refused(ex))
     }
+}
+
+pub(super) fn restore_host_form_vars(
+    ex: &mut bsl_vm::Execution,
+    inst: &bsl_vm::ModuleInstanceRef,
+    kept: Option<&[ModuleVar]>,
+    types: Types,
+) -> Result<Vec<bsl_vm::Value>, bsl_vm::Exception> {
+    let body = inst.var_values();
+    let Some(kept) = kept else {
+        return Ok(body);
+    };
+    let weak_bridge = host_data(ex).map(|d| Rc::downgrade(&d.bridge));
+    let values = kept
+        .iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            ModuleVar::Value(v) => values::to_vm(ex, v, types.server),
+            ModuleVar::Lost(name) => bsl_vm::Value::Object(Rc::new(LostVar {
+                name: name.clone(),
+                ty: types.form,
+            })),
+            ModuleVar::Body => body.get(i).cloned().unwrap_or(bsl_vm::Value::Undefined),
+            ModuleVar::Dom(v) => v.clone(),
+            ModuleVar::HelpExt => weak_bridge
+                .as_ref()
+                .map(|w| help::value(w, types.help_ext))
+                .unwrap_or(bsl_vm::Value::Undefined),
+        })
+        .collect();
+    inst.set_var_values(values).map_err(|(has, kept)| {
+        let t = format!(
+            "the client module of the form has {has} variables, its previous run left {kept}: they are not carried on \
+             this client"
+        );
+        stop(ex, &t, false)
+    })?;
+    Ok(body)
+}
+
+pub(super) fn host_form_index_by_fid(ex: &mut Execution, fid: &str) -> Option<usize> {
+    if fid.is_empty() {
+        return None;
+    }
+    let b = host_data(ex)?.bridge.clone();
+    let bb = b.borrow();
+    if !bb.main_closed && bb.run.instance_id() == fid {
+        return Some(0);
+    }
+    bb.ui
+        .forms
+        .iter()
+        .enumerate()
+        .find(|(_, f)| !f.closed && f.run.instance_id() == fid)
+        .map(|(i, _)| i + 1)
+}
+
+pub(super) fn resolve_host_form_instance(
+    ex: &mut Execution,
+    fid: &str,
+) -> Result<Option<(usize, bsl_vm::ModuleInstanceRef)>, Exception> {
+    let Some(k) = host_form_index_by_fid(ex, fid) else {
+        return Ok(None);
+    };
+    if k == 0 {
+        let inst = host_data(ex).and_then(|d| {
+            d.forms
+                .iter()
+                .find(|(j, _)| *j == 0)
+                .map(|(_, i)| i.clone())
+        });
+        return Ok(inst.map(|i| (0, i)));
+    }
+    let inst = windows::instantiate_host_form(ex, k)?;
+    Ok(Some((k, inst)))
 }
 
 fn restore_module_vars(
@@ -1079,6 +1169,12 @@ pub(crate) enum Entry<'a> {
     GlobalSearch(&'a str),
     HelpInit,
     HelpRefresh,
+    IdleForm {
+        handler: &'a str,
+    },
+    IdleGlobal {
+        handler: &'a str,
+    },
 }
 
 pub(crate) struct ErrorShown {
@@ -1686,6 +1782,7 @@ fn exec_handler(
 ) -> Handled {
     let code = state.code(&mut session, &run);
     let new_row = std::mem::take(&mut state.new_row);
+    let edit_cancel = std::mem::take(&mut state.edit_cancel);
     let dropped = state.drop.take();
     let unreached = match entry {
         Entry::Event(p) if p.event_en == Some("Selection") => state
@@ -1716,6 +1813,7 @@ fn exec_handler(
         Entry::Command(c) => ("", c.handler.clone()),
         Entry::HelpInit => ("", "Init".to_string()),
         Entry::HelpRefresh => ("", "Refresh".to_string()),
+        Entry::IdleForm { handler } | Entry::IdleGlobal { handler } => ("", handler.to_string()),
     };
     let handler = handler.as_str();
     let event = match entry {
@@ -1733,8 +1831,14 @@ fn exec_handler(
         | Entry::BeforeWrite { .. }
         | Entry::AfterWrite { .. }
         | Entry::HelpInit
-        | Entry::HelpRefresh => ClientNames::new(&run, code.exports.clone(), code.app_vars.clone()),
-        Entry::Start | Entry::ErrorDisplay(_) | Entry::GlobalSearch(_) => {
+        | Entry::HelpRefresh
+        | Entry::IdleForm { .. } => {
+            ClientNames::new(&run, code.exports.clone(), code.app_vars.clone())
+        }
+        Entry::Start
+        | Entry::ErrorDisplay(_)
+        | Entry::GlobalSearch(_)
+        | Entry::IdleGlobal { .. } => {
             ClientNames::application(&run, code.exports.clone(), code.app_vars.clone())
         }
         Entry::Command(c) => {
@@ -1749,9 +1853,15 @@ fn exec_handler(
     let module = names.form_module().to_string();
     let compiled = match (entry, run.client_module(), &code.app_text) {
         (Entry::Command(c), _, _) => compile_command(c, &names),
-        (Entry::Start | Entry::ErrorDisplay(_) | Entry::GlobalSearch(_), _, Some(text)) => {
-            compile_application(text, &names)
-        }
+        (
+            Entry::Start
+            | Entry::ErrorDisplay(_)
+            | Entry::GlobalSearch(_)
+            | Entry::IdleGlobal { .. },
+            _,
+            Some(text),
+        ) => compile_application(text, &names),
+        (Entry::IdleGlobal { .. }, _, None) => compile_application("", &names),
         (Entry::Start | Entry::ErrorDisplay(_) | Entry::GlobalSearch(_), _, None) => {
             let done = ClientRun {
                 command: String::new(),
@@ -1775,7 +1885,8 @@ fn exec_handler(
             | Entry::BeforeWrite { .. }
             | Entry::AfterWrite { .. }
             | Entry::HelpInit
-            | Entry::HelpRefresh,
+            | Entry::HelpRefresh
+            | Entry::IdleForm { .. },
             Some(text),
             _,
         ) => compile_form(
@@ -1794,7 +1905,8 @@ fn exec_handler(
             | Entry::BeforeWrite { .. }
             | Entry::AfterWrite { .. }
             | Entry::HelpInit
-            | Entry::HelpRefresh,
+            | Entry::HelpRefresh
+            | Entry::IdleForm { .. },
             None,
             _,
         ) => Err((
@@ -1821,7 +1933,11 @@ fn exec_handler(
     };
     if !matches!(
         entry,
-        Entry::Start | Entry::ErrorDisplay(_) | Entry::GlobalSearch(_) | Entry::Command(_)
+        Entry::Start
+            | Entry::ErrorDisplay(_)
+            | Entry::GlobalSearch(_)
+            | Entry::Command(_)
+            | Entry::IdleGlobal { .. }
     ) {
         state.form_exports.insert(
             run.instance_id().to_string(),
@@ -1853,12 +1969,13 @@ fn exec_handler(
         | Entry::BeforeWrite { .. }
         | Entry::AfterWrite { .. }
         | Entry::HelpInit
-        | Entry::HelpRefresh => vec![handler],
+        | Entry::HelpRefresh
+        | Entry::IdleForm { .. } => vec![handler],
         Entry::Planner { .. } if handler.is_empty() => Vec::new(),
         Entry::Planner { .. } => vec![handler],
         Entry::Start => START_HANDLERS.to_vec(),
         Entry::Command(c) => vec![c.handler.as_str()],
-        Entry::Close(_) => Vec::new(),
+        Entry::Close(_) | Entry::IdleGlobal { .. } => Vec::new(),
         Entry::ErrorDisplay(_) => vec![ERROR_HANDLER],
         Entry::GlobalSearch(_) => vec![gsearch::ON_SEARCH, gsearch::ON_CHOICE],
     };
@@ -1896,10 +2013,12 @@ fn exec_handler(
         },
         main_closed: false,
         choice_cancelled: false,
+        edit_end_refused: false,
         drag_standard: None,
         file_dialog: None,
         main_result: CloseResult::Undefined,
         context_forms: Vec::new(),
+        host_forms: Vec::new(),
         chosen: None,
         owner_lost,
         owner_form,
@@ -1915,6 +2034,7 @@ fn exec_handler(
     };
     let mut windowed: Vec<(bool, bool, Owner, Option<CloseNotify>, CodeWindowMode, bool)> =
         Vec::new();
+    let mut host_meta: Vec<(usize, usize, bool, Option<ClientOutcome>)> = Vec::new();
     let result = {
         let mut ex = rt.execution(
             env,
@@ -1925,7 +2045,21 @@ fn exec_handler(
         );
         ex.set_client_reuse(true);
         ex.attach_reuse(std::mem::take(&mut state.reuse));
-        let form = form::form_value(Rc::downgrade(&bridge), types, 0);
+        let form = form::form_value(Rc::downgrade(&bridge), types, 0, opening_id.clone());
+        let queue = if state.persist_idle {
+            queue::Queue::new_persisted(
+                idle.clone(),
+                std::mem::take(&mut state.idle_handlers),
+                state.idle_seq,
+            )
+        } else {
+            queue::Queue::new(idle.clone())
+        };
+        let host_form_vars = if matches!(entry, Entry::IdleGlobal { .. }) {
+            state.form_vars.clone()
+        } else {
+            Default::default()
+        };
         ex.set_host_data(Box::new(HostData {
             bridge: bridge.clone(),
             home_forms: state.home_forms.clone(),
@@ -1952,15 +2086,66 @@ fn exec_handler(
             interface_refreshed: false,
             compiled: std::mem::take(&mut state.compiled),
             types,
-            queue: queue::Queue::new(idle.clone()),
+            queue,
             globals,
             clear_rows: state.clear_rows.take(),
             ref_types,
+            open_fids: state.open_fids.clone(),
+            host_form_vars,
+            host_form_body: Vec::new(),
             module_body: Vec::new(),
             vars_restored: true,
         }));
         let r = match entry {
             Entry::Start => run_start(&mut ex, state, &code, &app_names),
+            Entry::IdleGlobal { handler } => {
+                for (live_k, live) in std::mem::take(&mut state.host_open_forms) {
+                    let fid = live.run.instance_id().to_string();
+                    let name = live
+                        .run
+                        .view()
+                        .names
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| live.run.form_id().to_string());
+                    let bk = {
+                        let mut bb = bridge.borrow_mut();
+                        bb.ui.forms.push(ui::Opened {
+                            run: live.run,
+                            name,
+                            pending: live.pending,
+                            open: live.shown,
+                            closed: false,
+                        });
+                        let bk = bb.ui.forms.len();
+                        bb.host_forms.push((bk, live_k, fid.clone()));
+                        bk
+                    };
+                    host_meta.push((bk, live_k, live.shown, live.failed));
+                    let obj = bsl_vm::Value::Object(form::form_value(
+                        Rc::downgrade(&bridge),
+                        types,
+                        bk,
+                        fid,
+                    ));
+                    if let Some(d) = host_data(&mut ex) {
+                        d.ui_forms.push(windows::FormVm {
+                            object: obj,
+                            owner: bsl_vm::Value::Undefined,
+                            key: bsl_vm::Value::Undefined,
+                            mode: bsl_vm::Value::Undefined,
+                            on_close: bsl_vm::Value::Undefined,
+                            close_on_choice: true,
+                            result: None,
+                        });
+                    }
+                }
+                application_instance(&mut ex, state, &code, &app_names).and_then(|_| {
+                    queue::run_global_procedure(&mut ex, handler)?;
+                    queue::drain(&mut ex)?;
+                    Ok(bsl_vm::Value::Undefined)
+                })
+            }
             Entry::Close(all) => ex
                 .instantiate(&compiled, ModuleContext::Form(form))
                 .and_then(|inst| {
@@ -2063,7 +2248,8 @@ fn exec_handler(
             | Entry::Item { .. }
             | Entry::Planner { .. }
             | Entry::HelpInit
-            | Entry::HelpRefresh => ex
+            | Entry::HelpRefresh
+            | Entry::IdleForm { .. } => ex
                 .instantiate(&compiled, ModuleContext::Form(form))
                 .and_then(|inst| {
                     if let Some(d) = host_data(&mut ex) {
@@ -2110,6 +2296,18 @@ fn exec_handler(
                         match event::args_of(p.event_en, params, &of, page, p.text.as_deref(), &row) {
                             Ok(mut a) if p.event_en == Some("OnStartEdit") && new_row => {
                                 if let Some(x) = a.get_mut(1) {
+                                    *x = Arg::Place(bsl_vm::Place::temp(bsl_vm::Value::Bool(true)));
+                                }
+                                a
+                            }
+                            Ok(mut a)
+                                if matches!(p.event_en, Some("BeforeEditEnd" | "OnEditEnd"))
+                                    && (new_row || edit_cancel) =>
+                            {
+                                if new_row && let Some(x) = a.get_mut(1) {
+                                    *x = Arg::Place(bsl_vm::Place::temp(bsl_vm::Value::Bool(true)));
+                                }
+                                if edit_cancel && let Some(x) = a.get_mut(2) {
                                     *x = Arg::Place(bsl_vm::Place::temp(bsl_vm::Value::Bool(true)));
                                 }
                                 a
@@ -2184,7 +2382,7 @@ fn exec_handler(
                         }
                     } else if matches!(entry, Entry::HelpInit) {
                         vec![Arg::Val(help::value(&Rc::downgrade(&bridge), types.help_ext))]
-                    } else if matches!(entry, Entry::HelpRefresh) {
+                    } else if matches!(entry, Entry::HelpRefresh | Entry::IdleForm { .. }) {
                         Vec::new()
                     } else {
                         (0..params.min(1))
@@ -2237,6 +2435,16 @@ fn exec_handler(
                         ));
                     }
                     if let Entry::Event(p) = entry
+                        && p.event_en == Some("BeforeEditEnd")
+                        && matches!(
+                            args.get(3),
+                            Some(Arg::Place(c)) if matches!(c.temp_value(), Some(bsl_vm::Value::Bool(true)))
+                        )
+                        && let Some(d) = host_data(&mut ex)
+                    {
+                        d.bridge.borrow_mut().edit_end_refused = true;
+                    }
+                    if let Entry::Event(p) = entry
                         && p.event_en == Some("StartChoice")
                         && matches!(
                             args.get(2),
@@ -2270,6 +2478,23 @@ fn exec_handler(
             Err(bsl_vm::CallError::Host(e)) => Err(ex.error(e)),
         });
         flush_messages(&mut ex);
+        if matches!(entry, Entry::Open { .. }) && matches!(bridge.borrow().stop, Some(Stop::Waits))
+        {
+            let mut b = bridge.borrow_mut();
+            let already = b.events.iter().any(
+                |e| matches!(e, ClientEvent::Form { form: 0, what, .. } if what == "not shown"),
+            );
+            if !already {
+                b.main_closed = true;
+                let name = b.run.view().names.last().cloned().unwrap_or_default();
+                b.events.push(ClientEvent::Form {
+                    what: "not shown".to_string(),
+                    form: 0,
+                    name,
+                    detail: Some("waits in ПриОткрытии".to_string()),
+                });
+            }
+        }
         planner::kept_changes(&mut ex);
         form::collection_changes(&mut ex);
         form::period_changes(&mut ex);
@@ -2277,7 +2502,7 @@ fn exec_handler(
         ex.drop_suspended();
         state.reuse = ex.detach_reuse();
         if let Some(d) = ex.take_host_data()
-            && let Ok(d) = d.downcast::<HostData>()
+            && let Ok(mut d) = d.downcast::<HostData>()
         {
             let closed = bridge.borrow().main_closed
                 || (matches!(entry, Entry::Close(_))
@@ -2290,6 +2515,31 @@ fn exec_handler(
                 let vars =
                     keep_module_vars(&mut ex, inst, &d.module_body, d.types.dom, d.types.help_ext);
                 state.form_vars.insert(opening_id.clone(), vars);
+            }
+            if state.persist_idle {
+                let (kept_idle, next_seq) = d.queue.take_persisted();
+                state.idle_handlers = kept_idle;
+                state.idle_seq = next_seq;
+            }
+            {
+                let bb = bridge.borrow();
+                for (bk, body) in &d.host_form_body {
+                    if let Some((_, _, fid)) = bb.host_forms.iter().find(|(k, _, _)| k == bk) {
+                        let is_closed = bb.ui.forms.get(bk - 1).is_some_and(|f| f.closed);
+                        if is_closed || fid.is_empty() {
+                            state.form_vars.remove(fid);
+                        } else if let Some((_, inst)) = d.forms.iter().find(|(k, _)| k == bk) {
+                            let vars = keep_module_vars(
+                                &mut ex,
+                                inst,
+                                body,
+                                d.types.dom,
+                                d.types.help_ext,
+                            );
+                            state.form_vars.insert(fid.clone(), vars);
+                        }
+                    }
+                }
             }
             state.server_reuse = d.server_reuse;
             state.compiled = d.compiled;
@@ -2385,12 +2635,19 @@ fn exec_handler(
     }
     state.closed_by_code = b.main_closed;
     state.choice_cancelled = b.choice_cancelled;
+    state.edit_end_refused = b.edit_end_refused;
     state.drag_standard = b.drag_standard;
     state.file_dialog = b.file_dialog;
     state.closed_result = std::mem::take(&mut b.main_result);
     state.owner_calls.append(&mut b.owner_calls);
     dialogs.taken = b.ui.taken;
     let opened = std::mem::take(&mut b.ui.forms);
+    let context_at = std::mem::take(&mut b.context_forms);
+    let host_forms = std::mem::take(&mut b.host_forms);
+    let is_host_or_ctx = |i: usize| {
+        let bk = i + 1;
+        context_at.contains(&bk) || host_forms.iter().any(|(k, _, _)| *k == bk)
+    };
     let left = |i: usize, f: &ui::Opened| {
         let own_window = windowed.get(i).is_some_and(|w| w.0);
         (f.open && !f.closed, own_window)
@@ -2400,7 +2657,7 @@ fn exec_handler(
         && let Some(f) = opened
             .iter()
             .enumerate()
-            .find(|(i, f)| left(*i, f) == (true, false))
+            .find(|(i, f)| !is_host_or_ctx(*i) && left(*i, f) == (true, false))
             .map(|(_, f)| f)
     {
         b.stop = Some(Stop::Refused {
@@ -2419,10 +2676,56 @@ fn exec_handler(
     let mut taken: Vec<usize> = Vec::new();
     let base = state.kept.len();
     let mut kept_at: Vec<Option<usize>> = Vec::new();
-    let context_at = std::mem::take(&mut b.context_forms);
     for (i, f) in opened.into_iter().enumerate() {
         if context_at.contains(&(i + 1)) {
             state.notify_context = Some(f.run);
+            continue;
+        }
+        if let Some(&(_, live_k, _)) = host_forms.iter().find(|(bk, _, _)| *bk == i + 1) {
+            let mut run = f.run;
+            let own: Vec<usize> = outputs
+                .iter()
+                .filter(|(_, k)| *k == i + 1)
+                .map(|(at, _)| *at)
+                .collect();
+            if !own.is_empty() {
+                let events: Vec<ClientEvent> = own
+                    .iter()
+                    .filter_map(|at| b.events.get(*at).cloned())
+                    .collect();
+                taken.extend(own);
+                let v = run.view_mut();
+                v.clients.push(ClientRun {
+                    command: String::new(),
+                    event: None,
+                    handler: String::new(),
+                    events,
+                    pending: Vec::new(),
+                    outcome: ClientOutcome::Done,
+                    forms: Vec::new(),
+                });
+                let at = v.clients.len() - 1;
+                v.runs.push(Ran::Client(at));
+            }
+            let (shown, failed) = host_meta
+                .iter_mut()
+                .find(|(bk, _, _, _)| *bk == i + 1)
+                .map(|(_, _, s, fl)| (*s, fl.take()))
+                .unwrap_or((f.open, None));
+            let modified = run.view().modified;
+            state.host_open_forms.push((
+                live_k,
+                Live {
+                    run,
+                    pending: f.pending,
+                    shown,
+                    failed,
+                    modified,
+                },
+            ));
+            if f.closed {
+                state.host_closed_indices.push(live_k);
+            }
             continue;
         }
         if keep && left(i, &f) == (true, true) {
@@ -3037,6 +3340,90 @@ fn document_complete(
     (session, run, pending, failed)
 }
 
+fn spreadsheet_control_built(
+    items: &[onec_client::FormItem],
+    layout: Option<&onec_client::FormLayout>,
+    item: &onec_client::FormItem,
+) -> bool {
+    let mut cur = Some(item);
+    for _ in 0..=items.len() {
+        let Some(it) = cur else { break };
+        if !it.visible || it.user_visible == Some(false) {
+            return false;
+        }
+        if layout.is_some_and(|l| !l.shows(&it.name)) {
+            return false;
+        }
+        cur = it.parent.and_then(|pid| items.iter().find(|p| p.id == pid));
+    }
+    true
+}
+
+fn spreadsheet_activate_area(
+    mut session: Session,
+    mut run: FormRun,
+    mut pending: Vec<(String, Value)>,
+    dialogs: &mut Dialogs,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (
+    Session,
+    FormRun,
+    Vec<(String, Value)>,
+    Option<ClientOutcome>,
+) {
+    const ON_ACTIVATE_AREA_ID: &str = "2042ec93-3108-4190-b767-ec6c10dd9ff4";
+    let mut failed = None;
+    let items = run.items();
+    let layout = run.view().layout.as_ref();
+    let fields: Vec<(String, i64, String)> = items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.kind.as_deref(),
+                Some("SpreadsheetDocumentField" | "SpreadSheetDocumentField")
+            ) && i.data_path.is_some()
+                && spreadsheet_control_built(items, layout, i)
+        })
+        .filter_map(|i| {
+            let h = run.view().handlers.iter().find(|h| {
+                h.item.as_deref() == Some(i.name.as_str())
+                    && h.event_id == ON_ACTIVATE_AREA_ID
+                    && h.place == onec_client::HandlerPlace::Client
+            })?;
+            Some((i.name.clone(), i.id, h.handler.clone()))
+        })
+        .collect();
+    for (item, id, handler) in fields {
+        let carried = std::mem::take(&mut pending);
+        session = start_before_handler(session, &mut run, dialogs, &opts.idle, state);
+        let (s, r, ran, left) = exec_handler(
+            session,
+            run,
+            carried,
+            Entry::Item {
+                item: &item,
+                id,
+                handler: &handler,
+                click: None,
+            },
+            dialogs,
+            Vec::new(),
+            &opts.idle,
+            state,
+            opts.coverage.0.clone(),
+        );
+        (session, run) = (s, r);
+        pending = left;
+        failed = (ran.outcome != ClientOutcome::Done).then(|| ran.outcome.clone());
+        push_start(&mut run, ran);
+        if failed.is_some() {
+            break;
+        }
+    }
+    (session, run, pending, failed)
+}
+
 pub(crate) fn document_complete_live(
     session: Session,
     live: Live,
@@ -3057,8 +3444,12 @@ pub(crate) fn document_complete_live(
         failed: _,
         modified,
     } = live;
-    let (session, run, pending, failed) =
+    let (mut session, mut run, mut pending, mut failed) =
         document_complete(session, run, pending, &mut dialogs, opts, state);
+    if failed.is_none() {
+        (session, run, pending, failed) =
+            spreadsheet_activate_area(session, run, pending, &mut dialogs, opts, state);
+    }
     (
         session,
         Live {
@@ -3153,6 +3544,10 @@ fn opened_live(
     if shown && failed.is_none() {
         (session, run, pending, failed) =
             document_complete(session, run, pending, dialogs, opts, state);
+    }
+    if shown && failed.is_none() {
+        (session, run, pending, failed) =
+            spreadsheet_activate_area(session, run, pending, dialogs, opts, state);
     }
     let modified = run.view().modified;
     (
@@ -4745,17 +5140,21 @@ pub(crate) fn change_live(
                     run.view_mut().modified = true;
                 }
                 if cell_is_number(&run, item) || matches!(change, FieldChange::Text(_)) {
-                    end_edit(&mut run, item);
+                    end_edit(&mut run, state, item);
                 }
-                if searched
-                    && let Some(t) = run
-                        .find_item(item)
-                        .and_then(|i| table_of(&run, i))
-                        .and_then(|t| run.item(t))
-                        .map(|t| t.name.clone())
-                    && !state.searched_into.contains(&t)
+                if let Some(t) = run
+                    .find_item(item)
+                    .and_then(|i| table_of(&run, i))
+                    .and_then(|t| run.item(t))
+                    .map(|t| t.name.clone())
                 {
-                    state.searched_into.push(t);
+                    if searched {
+                        if !state.searched_into.contains(&t) {
+                            state.searched_into.push(t);
+                        }
+                    } else {
+                        state.searched_into.retain(|x| x != &t);
+                    }
                 }
                 if matches!(
                     change,
@@ -4777,8 +5176,11 @@ pub(crate) fn change_live(
         },
         Ok(Target::Untaken(id, cell)) => {
             if cell {
-                end_edit(&mut run, item);
+                end_edit(&mut run, state, item);
                 if let Some(t) = run.find_item(item).and_then(|i| table_of(&run, i)) {
+                    if let Some(name) = run.item(t).map(|it| it.name.clone()) {
+                        state.searched_into.retain(|x| x != &name);
+                    }
                     let keep_table = run.items().iter().any(|i| {
                         i.tag == "field" && i.default_item && table_of(&run, i) == Some(t)
                     });
@@ -5589,7 +5991,8 @@ pub enum RowAction {
     Activate(usize),
     Expand,
     StartEdit,
-    EndEdit,
+    EndEdit { cancel: bool },
+    Sort { asc: bool },
     Choose,
     Copy,
     Delete,
@@ -5646,9 +6049,10 @@ pub(crate) fn row_live(
         mut pending,
         shown,
         failed,
-        modified,
+        mut modified,
     } = live;
     let mut fail_after: Option<String> = None;
+    let before = run.current().item;
     let tree = run
         .find_item(table)
         .filter(|i| i.tag == "table")
@@ -5659,7 +6063,7 @@ pub(crate) fn row_live(
             let t = run.current_mut().table_mut(id);
             t.row = Some(Value::Undefined);
             t.selected = vec![Value::Undefined];
-            table_current(&mut run, table);
+            table_activate_current(&mut run, state, table, before);
             if n > 0 {
                 fail_after =
                     Some("В элементе управления отсутствует указанное значение.".to_string());
@@ -5667,7 +6071,7 @@ pub(crate) fn row_live(
             Ok(Some(("ПриАктивизацииСтроки", "OnActivateRow")))
         }
         RowAction::Activate(0) if empty_table(&mut session, &mut run, table) => {
-            table_current(&mut run, table);
+            table_activate_current(&mut run, state, table, before);
             Ok(None)
         }
         RowAction::Activate(n)
@@ -5677,7 +6081,7 @@ pub(crate) fn row_live(
                     .filter(|i| i.tag == "table")
                     .is_some_and(|i| run.shown_list_without_rows(i.id)) =>
         {
-            table_current(&mut run, table);
+            table_activate_current(&mut run, state, table, before);
             Err("В элементе управления отсутствует указанное значение.".to_string())
         }
         RowAction::Activate(_) | RowAction::Find(_) if list_table(&run, table).is_some() => {
@@ -5689,8 +6093,24 @@ pub(crate) fn row_live(
         )),
         RowAction::Copy if list_table(&run, table).is_some() => Ok(None),
         RowAction::Copy | RowAction::Delete => {
-            copy_or_delete_row(&mut session, &mut run, table, action == RowAction::Copy)
-                .map(|()| None)
+            copy_or_delete_row(&mut session, &mut run, table, action == RowAction::Copy).map(
+                |copied| {
+                    table_activate_current(&mut run, state, table, before);
+                    if let Some((new_id, prev_id)) = copied {
+                        let fid = run.instance_id().to_string();
+                        state
+                            .edit_new_rows
+                            .retain(|(f, t, _, _)| f != &fid || t != table);
+                        state.edit_new_rows.push((
+                            fid,
+                            table.to_string(),
+                            new_id,
+                            Some(Value::Number(onec_client::Decimal::from_i64(prev_id))),
+                        ));
+                    }
+                    None
+                },
+            )
         }
         RowAction::MoveUp | RowAction::MoveDown => move_row(
             &mut session,
@@ -5699,8 +6119,42 @@ pub(crate) fn row_live(
             if action == RowAction::MoveUp { -1 } else { 1 },
         )
         .map(|()| None),
+        RowAction::Sort { asc } => {
+            let sorted = sort_rows(&mut session, &mut run, &mut pending, table, asc);
+            let result = match sorted {
+                Err(e) => Err(e),
+                Ok(None) => Ok(()),
+                Ok(Some(saved_data)) => {
+                    let r;
+                    (session, run, pending, r) = table_event_live(
+                        session,
+                        run,
+                        pending,
+                        table,
+                        ("ПриИзменении", "OnChange"),
+                        opts,
+                        state,
+                    );
+                    if r.is_ok() && saved_data {
+                        modified = true;
+                        run.view_mut().modified = true;
+                    }
+                    r
+                }
+            };
+            return (
+                session,
+                Live {
+                    run,
+                    pending,
+                    shown,
+                    failed,
+                    modified,
+                },
+                result,
+            );
+        }
         RowAction::Add => {
-            let before = run.current().item;
             let handled =
                 run.view().handlers.iter().any(|h| {
                     h.item.as_deref() == Some(table) && h.event_en == Some("BeforeAddRow")
@@ -5724,6 +6178,8 @@ pub(crate) fn row_live(
                 {
                     let _ = add_row(&mut run, table, c);
                 }
+                let prev_row =
+                    tid.and_then(|id| run.current().table(id).and_then(|t| t.row.clone()));
                 let record_set = run.coll_is_record_set(c);
                 let mut locked = Ok(());
                 if record_set
@@ -5738,16 +6194,25 @@ pub(crate) fn row_live(
                         session.form_lock(&mut run).map_err(|e| e.to_string())
                     };
                 }
-                locked.and_then(|()| add_row(&mut run, table, c)).map(|()| {
-                    let path = run.find_item(table).and_then(|i| i.data_path.clone());
-                    if path.is_some_and(|p| marks_modified(&run, &p)) {
-                        run.view_mut().modified = true;
-                    }
-                    start_edit_new(&mut run, table);
-                    table_add_current(&mut run, state, table, before);
-                    state.new_row = true;
-                    Some(("ПриНачалеРедактирования", "OnStartEdit"))
-                })
+                locked
+                    .and_then(|()| add_row(&mut run, table, c))
+                    .map(|new_id| {
+                        let path = run.find_item(table).and_then(|i| i.data_path.clone());
+                        if path.is_some_and(|p| marks_modified(&run, &p)) {
+                            run.view_mut().modified = true;
+                        }
+                        start_edit_new(&mut run, table);
+                        table_activate_current(&mut run, state, table, before);
+                        let fid = run.instance_id().to_string();
+                        state
+                            .edit_new_rows
+                            .retain(|(f, t, _, _)| f != &fid || t != table);
+                        state
+                            .edit_new_rows
+                            .push((fid, table.to_string(), new_id, prev_row));
+                        state.new_row = true;
+                        Some(("ПриНачалеРедактирования", "OnStartEdit"))
+                    })
             } else {
                 Err(format!(
                     "the addition of a row to {table} without ПередНачаломДобавления is not implemented in the replica"
@@ -5825,7 +6290,7 @@ pub(crate) fn row_live(
                     }],
                 )
                 .map(|()| {
-                    table_current(&mut run, table);
+                    table_activate_current(&mut run, state, table, before);
                     Some(("ПриАктивизацииСтроки", "OnActivateRow"))
                 })
                 .map_err(|e| e.to_string()),
@@ -5864,23 +6329,20 @@ pub(crate) fn row_live(
                 ))
             }
         }
-        RowAction::StartEdit | RowAction::EndEdit => {
+        RowAction::StartEdit | RowAction::EndEdit { .. } => {
             let table_id = run
                 .find_item(table)
                 .filter(|i| i.tag == "table")
                 .map(|i| i.id);
-            if let Some(tid) = table_id {
-                run.current_mut().item = Some(tid);
-            }
+            table_activate_current(&mut run, state, table, before);
             let row = table_id.and_then(|id| run.current().table(id).and_then(|t| t.row.clone()));
-            let before_end =
-                run.view().handlers.iter().any(|h| {
-                    h.item.as_deref() == Some(table) && h.event_en == Some("BeforeEditEnd")
-                });
             if row.is_none() {
                 Err(format!("the table {table} has no current row"))
             } else if matches!(action, RowAction::StartEdit) {
-                state.searched_into.retain(|t| t != table);
+                let fid = run.instance_id().to_string();
+                state
+                    .edit_new_rows
+                    .retain(|(f, t, _, _)| f != &fid || t != table);
                 start_edit(&mut run, table);
                 Ok(Some(("ПриНачалеРедактирования", "OnStartEdit")))
             } else if !run
@@ -5890,15 +6352,23 @@ pub(crate) fn row_live(
                 .any(|(t, c, _)| t == table && !c.is_empty())
             {
                 Err(format!("the table {table} has no row in edit"))
-            } else if before_end {
-                Err(format!(
-                    "ПередОкончаниемРедактирования of {table} is not implemented in the replica"
-                ))
             } else {
-                run.view_mut()
-                    .editing
-                    .retain(|(t, _, typed)| t != table || typed.is_some());
-                Ok(Some(("ПриОкончанииРедактирования", "OnEditEnd")))
+                let cancel = matches!(action, RowAction::EndEdit { cancel: true });
+                let result;
+                (session, run, pending, result) = end_edit_row_live(
+                    session, run, pending, table, table_id, row, cancel, opts, state,
+                );
+                return (
+                    session,
+                    Live {
+                        run,
+                        pending,
+                        shown,
+                        failed,
+                        modified,
+                    },
+                    result,
+                );
             }
         }
     };
@@ -5934,7 +6404,7 @@ fn copy_or_delete_row(
     run: &mut FormRun,
     table: &str,
     copy: bool,
-) -> Result<(), String> {
+) -> Result<Option<(i64, i64)>, String> {
     let what = if copy { "copy" } else { "deletion" };
     let tid = run
         .find_item(table)
@@ -5996,7 +6466,7 @@ fn copy_or_delete_row(
         }
         session.form_lock(run).map_err(|e| e.to_string())?;
     }
-    if copy {
+    let copied = if copy {
         let new = run.coll_insert(c, None, Some(at + 1))?;
         for (k, col) in run.coll_columns(c).iter().enumerate() {
             if col.read_only {
@@ -6008,8 +6478,8 @@ fn copy_or_delete_row(
         }
         run.current_mut().table_mut(tid).row =
             Some(Value::Number(onec_client::Decimal::from_i64(new)));
-        run.current_mut().item = Some(tid);
         start_edit(run, table);
+        Some((new, current))
     } else {
         run.coll_remove(c, None, at)?;
         let rem = run.coll_rows(c, None)?;
@@ -6017,15 +6487,15 @@ fn copy_or_delete_row(
             .get(at)
             .or_else(|| rem.last())
             .map(|&id| Value::Number(onec_client::Decimal::from_i64(id)));
-        run.current_mut().item = Some(tid);
-    }
+        None
+    };
     if marks_modified(run, &path) {
         run.view_mut().modified = true;
     }
-    Ok(())
+    Ok(copied)
 }
 
-fn add_row(run: &mut FormRun, table: &str, c: onec_client::Coll) -> Result<(), String> {
+fn add_row(run: &mut FormRun, table: &str, c: onec_client::Coll) -> Result<i64, String> {
     let tid = run
         .find_item(table)
         .map(|i| i.id)
@@ -6033,7 +6503,7 @@ fn add_row(run: &mut FormRun, table: &str, c: onec_client::Coll) -> Result<(), S
     let id = run.coll_add_by_user(c, tid)?;
     run.current_mut().table_mut(tid).row = Some(Value::Number(onec_client::Decimal::from_i64(id)));
     run.current_mut().item = Some(tid);
-    Ok(())
+    Ok(id)
 }
 
 fn move_row(
@@ -6093,6 +6563,386 @@ fn move_row(
         run.view_mut().modified = true;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn end_edit_row_live(
+    mut session: Session,
+    mut run: FormRun,
+    mut pending: Vec<(String, Value)>,
+    table: &str,
+    table_id: Option<i64>,
+    row: Option<Value>,
+    cancel: bool,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> Changed {
+    let fid = run.instance_id().to_string();
+    let cur_row_id = row.as_ref().and_then(|v| match v {
+        Value::Number(n) => n.to_string().parse::<i64>().ok(),
+        _ => None,
+    });
+    let new_entry = state
+        .edit_new_rows
+        .iter()
+        .position(|(f, t, id, _)| f == &fid && t == table && cur_row_id == Some(*id));
+    let is_new_row = new_entry.is_some();
+
+    let before_end = run
+        .view()
+        .handlers
+        .iter()
+        .any(|h| h.item.as_deref() == Some(table) && h.event_en == Some("BeforeEditEnd"));
+    if before_end {
+        state.new_row = is_new_row;
+        state.edit_cancel = cancel;
+        state.edit_end_refused = false;
+        let r;
+        (session, run, pending, r) = table_event_live_outcome(
+            session,
+            run,
+            pending,
+            table,
+            ("ПередОкончаниемРедактирования", "BeforeEditEnd"),
+            opts,
+            state,
+        );
+        match r {
+            Err(e) => return (session, run, pending, Err(e)),
+            Ok(threw) if threw || state.edit_end_refused => {
+                return (session, run, pending, Ok(()));
+            }
+            Ok(_) => {}
+        }
+    }
+
+    if !cancel {
+        run.view_mut()
+            .editing
+            .retain(|(t, _, typed)| t != table || typed.is_some());
+        let still_editing = run
+            .view()
+            .editing
+            .iter()
+            .any(|(t, c, _)| t == table && !c.is_empty());
+        if !still_editing {
+            state
+                .edit_new_rows
+                .retain(|(f, t, _, _)| f != &fid || t != table);
+        }
+        state.new_row = is_new_row;
+        state.edit_cancel = false;
+        return table_event_live(
+            session,
+            run,
+            pending,
+            table,
+            ("ПриОкончанииРедактирования", "OnEditEnd"),
+            opts,
+            state,
+        );
+    }
+
+    run.view_mut().editing.retain(|(t, _, _)| t != table);
+    let removed_new = if let Some(pos) = new_entry {
+        let (_, _, new_id, saved_prev) = state.edit_new_rows.remove(pos);
+        if let Some(tid) = table_id
+            && let Some(path) = run.item(tid).and_then(|i| i.data_path.clone())
+            && let Some(c) = items::collection_of_path(&run, &path)
+        {
+            let next_row = if run.coll_is_tree(c) {
+                match remove_tree_row(&mut run, c, new_id, saved_prev) {
+                    Ok(next) => next,
+                    Err(e) => return (session, run, pending, Err(e)),
+                }
+            } else {
+                let rows = match run.coll_rows(c, None) {
+                    Ok(r) => r,
+                    Err(e) => return (session, run, pending, Err(e)),
+                };
+                let view_before = run
+                    .current()
+                    .table(tid)
+                    .and_then(|t| t.filtered_rows.clone())
+                    .unwrap_or_else(|| rows.clone());
+                let view_idx = view_before.iter().position(|&id| id == new_id);
+                if let Some(idx) = rows.iter().position(|&id| id == new_id)
+                    && let Err(e) = run.coll_remove(c, None, idx)
+                {
+                    return (session, run, pending, Err(e));
+                }
+                let rem = match run.coll_rows(c, None) {
+                    Ok(r) => r,
+                    Err(e) => return (session, run, pending, Err(e)),
+                };
+                let view_after =
+                    if let Some(flt) = run.current_mut().table_mut(tid).filtered_rows.as_mut() {
+                        flt.retain(|&id| id != new_id && rem.contains(&id));
+                        flt.clone()
+                    } else {
+                        rem
+                    };
+                let saved_ok = saved_prev
+                    .as_ref()
+                    .and_then(|v| match v {
+                        Value::Number(n) => n.to_string().parse::<i64>().ok(),
+                        _ => None,
+                    })
+                    .filter(|id| view_after.contains(id));
+                let chosen = saved_ok
+                    .or_else(|| view_idx.and_then(|i| view_after.get(i).copied()))
+                    .or_else(|| {
+                        view_idx
+                            .and_then(|i| i.checked_sub(1))
+                            .and_then(|i| view_after.get(i).copied())
+                    });
+                chosen.map(|id| Value::Number(onec_client::Decimal::from_i64(id)))
+            };
+            let t = run.current_mut().table_mut(tid);
+            t.row = next_row.clone();
+            t.selected = next_row.into_iter().collect();
+            run.current_mut().item = Some(tid);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if removed_new {
+        let r;
+        (session, run, pending, r) = table_event_live(
+            session,
+            run,
+            pending,
+            table,
+            ("ПриАктивизацииСтроки", "OnActivateRow"),
+            opts,
+            state,
+        );
+        if let Err(e) = r {
+            return (session, run, pending, Err(e));
+        }
+    }
+
+    state.new_row = is_new_row;
+    state.edit_cancel = true;
+    table_event_live(
+        session,
+        run,
+        pending,
+        table,
+        ("ПриОкончанииРедактирования", "OnEditEnd"),
+        opts,
+        state,
+    )
+}
+
+fn find_tree_node(
+    run: &FormRun,
+    c: onec_client::Coll,
+    parent: Option<i64>,
+    target: i64,
+) -> Result<Option<(Option<i64>, usize)>, String> {
+    let rows = run.coll_rows(c, parent)?;
+    for (idx, id) in rows.into_iter().enumerate() {
+        if id == target {
+            return Ok(Some((parent, idx)));
+        }
+        if let Some(found) = find_tree_node(run, c, Some(id), target)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+fn remove_tree_row(
+    run: &mut FormRun,
+    c: onec_client::Coll,
+    new_id: i64,
+    saved_prev: Option<Value>,
+) -> Result<Option<Value>, String> {
+    let found = find_tree_node(run, c, None, new_id)?;
+    let Some((parent, idx)) = found else {
+        return Ok(saved_prev);
+    };
+    run.coll_remove(c, parent, idx)?;
+    if let Some(prev) = saved_prev
+        && let Value::Number(ref n) = prev
+        && let Ok(pid) = n.to_string().parse::<i64>()
+        && find_tree_node(run, c, None, pid)?.is_some()
+    {
+        return Ok(Some(prev));
+    }
+    let siblings = run.coll_rows(c, parent)?;
+    let chosen = siblings
+        .get(idx)
+        .copied()
+        .or_else(|| idx.checked_sub(1).and_then(|i| siblings.get(i).copied()))
+        .or(parent);
+    Ok(chosen.map(|id| Value::Number(onec_client::Decimal::from_i64(id))))
+}
+
+fn sort_column_item<'a>(
+    run: &'a FormRun,
+    tid: i64,
+    col_name: &str,
+) -> Option<&'a onec_client::FormItem> {
+    let cf = run.find_item(col_name)?;
+    if cf.id == tid {
+        return None;
+    }
+    let mut in_cell_group = (cf.kind.as_deref() == Some("ColumnGroup")
+        && cf.grouping.as_deref() == Some("InCell"))
+    .then_some(cf.id);
+    let mut cur = cf.parent;
+    let mut under_table = false;
+    while let Some(pid) = cur {
+        if pid == tid {
+            under_table = true;
+            break;
+        }
+        let parent = run.item(pid)?;
+        if parent.kind.as_deref() == Some("ColumnGroup")
+            && parent.grouping.as_deref() == Some("InCell")
+        {
+            in_cell_group = Some(parent.id);
+        }
+        cur = parent.parent;
+    }
+    if !under_table {
+        return None;
+    }
+    if let Some(gid) = in_cell_group {
+        let mut checkbox: Option<&onec_client::FormItem> = None;
+        for item in run.items() {
+            if item.tag != "field" {
+                continue;
+            }
+            let mut p = item.parent;
+            let mut in_group = false;
+            while let Some(pid) = p {
+                if pid == gid {
+                    in_group = true;
+                    break;
+                }
+                if pid == tid {
+                    break;
+                }
+                p = run.item(pid).and_then(|x| x.parent);
+            }
+            if !in_group {
+                continue;
+            }
+            match item.kind.as_deref() {
+                Some("LabelField" | "InputField") => return Some(item),
+                Some("CheckBoxField") if checkbox.is_none() => checkbox = Some(item),
+                _ => {}
+            }
+        }
+        return checkbox;
+    }
+    (cf.tag == "field"
+        && matches!(
+            cf.kind.as_deref(),
+            Some("LabelField" | "InputField" | "CheckBoxField")
+        ))
+    .then_some(cf)
+}
+
+fn sort_rows(
+    session: &mut Session,
+    run: &mut FormRun,
+    pending: &mut Vec<(String, Value)>,
+    table: &str,
+    asc: bool,
+) -> Result<Option<bool>, String> {
+    let tbl = run
+        .find_item(table)
+        .filter(|i| i.tag == "table")
+        .cloned()
+        .ok_or_else(|| format!("no table {table}"))?;
+    let tid = tbl.id;
+    if list_table(run, table).is_some() {
+        return Ok(None);
+    }
+    let read_only = tbl.read_only
+        || run
+            .snapshot()
+            .item_states
+            .iter()
+            .any(|i| i.name == table && i.read_only);
+    if read_only || !tbl.change_row_order {
+        return Ok(None);
+    }
+    let path = tbl.data_path.clone().unwrap_or_default();
+    let c = items::collection_of_path(run, &path).ok_or_else(|| {
+        format!(
+            "sorting {table} (no collection of the form data) is not implemented in the replica"
+        )
+    })?;
+    if run.coll_is_tree(c) {
+        return Err(format!(
+            "sorting the tree {table} is not implemented in the replica"
+        ));
+    }
+    let saved_data = marks_modified(run, &path);
+    let referenced = run.main_reference().is_some_and(|r| !r.is_empty());
+    if saved_data && referenced && !form_locked(run) {
+        if run.view().calls.iter().any(|call| !call.set.is_empty()) {
+            return Err(format!(
+                "{table}: the lock of the object of a form whose changes went to the server without a lock is not implemented in the replica"
+            ));
+        }
+        session.form_lock(run).map_err(|e| e.to_string())?;
+    }
+    let Some(col_name) = run.current().table(tid).and_then(|t| t.column.clone()) else {
+        return Ok(None);
+    };
+    let Some(field_item) = sort_column_item(run, tid, &col_name) else {
+        return Ok(None);
+    };
+    let Some(col_path) = field_item.data_path.as_deref() else {
+        return Ok(None);
+    };
+    let tbl_prefix = format!("{}.", path.to_lowercase());
+    let col_lower = col_path.to_lowercase();
+    let Some(rel) = col_lower.strip_prefix(&tbl_prefix) else {
+        return Ok(None);
+    };
+    if rel.is_empty() || rel.contains('.') {
+        return Ok(None);
+    }
+    let Some(field_id) = run
+        .coll_columns(c)
+        .into_iter()
+        .find(|f| {
+            f.name.as_deref().is_some_and(|n| n.to_lowercase() == rel)
+                || f.name_ru
+                    .as_deref()
+                    .is_some_and(|n| n.to_lowercase() == rel)
+        })
+        .map(|f| f.id)
+    else {
+        return Ok(None);
+    };
+    session
+        .sort_collection(run, c, &field_id, asc, pending)
+        .map_err(|e| e.to_string())?;
+    pending.clear();
+    if run
+        .current()
+        .table(tid)
+        .and_then(|t| t.filtered_rows.as_ref())
+        .is_some()
+        && let Ok(rows) = run.coll_rows(c, None)
+        && let Some(flt) = run.current_mut().table_mut(tid).filtered_rows.as_mut()
+    {
+        let kept: Vec<i64> = rows.into_iter().filter(|id| flt.contains(id)).collect();
+        *flt = kept;
+    }
+    Ok(Some(saved_data))
 }
 
 fn list_table(run: &FormRun, table: &str) -> Option<i64> {
@@ -6626,6 +7476,73 @@ pub(crate) fn drop_live(
     )
 }
 
+type ChangedFlag = (Session, FormRun, Vec<(String, Value)>, Result<bool, String>);
+
+fn table_event_live_outcome(
+    mut session: Session,
+    mut run: FormRun,
+    mut pending: Vec<(String, Value)>,
+    table: &str,
+    (ru, en): (&str, &'static str),
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> ChangedFlag {
+    let handler = run
+        .view()
+        .handlers
+        .iter()
+        .find(|h| h.item.as_deref() == Some(table) && h.event_en == Some(en))
+        .cloned();
+    let result = match handler {
+        None => Ok(false),
+        Some(h) if h.place != onec_client::HandlerPlace::Client => Err(format!(
+            "the handler {} of {ru} of {table} is not run here ({:?})",
+            h.handler, h.place
+        )),
+        Some(_) => {
+            let action = onec_client::FormAction::Event {
+                target: format!("{table}.{ru}"),
+                page: None,
+                text: None,
+            };
+            match run.plan(&action, true) {
+                Ok(Plan::Event(p)) => {
+                    let mut dialogs = Dialogs {
+                        answers: opts.answers.clone(),
+                        taken: 0,
+                    };
+                    let carried = std::mem::take(&mut pending);
+                    session =
+                        start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+                    let (s, r, ran, left) = exec_handler(
+                        session,
+                        run,
+                        carried,
+                        Entry::Event(&p),
+                        &mut dialogs,
+                        Vec::new(),
+                        &opts.idle,
+                        state,
+                        opts.coverage.0.clone(),
+                    );
+                    (session, run) = (s, r);
+                    pending = left;
+                    let res = match &ran.outcome {
+                        onec_client::ClientOutcome::Done => Ok(false),
+                        onec_client::ClientOutcome::Failed { .. } => Ok(true),
+                        other => Err(format!("{other:?}")),
+                    };
+                    push_start(&mut run, ran);
+                    res
+                }
+                Ok(_) => Err(format!("{ru} of {table} is no event")),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    };
+    (session, run, pending, result)
+}
+
 fn table_event_live(
     mut session: Session,
     mut run: FormRun,
@@ -6915,11 +7832,17 @@ fn edit_of(run: &FormRun, item: &str) -> Option<(String, usize)> {
     Some((table, at))
 }
 
-fn table_add_current(run: &mut FormRun, state: &mut ClientState, table: &str, before: Option<i64>) {
-    let searched = state.searched_into.iter().any(|t| t == table);
-    state.searched_into.retain(|t| t != table);
-    if searched && before.is_none() {
+fn table_activate_current(
+    run: &mut FormRun,
+    state: &mut ClientState,
+    table: &str,
+    before: Option<i64>,
+) {
+    if before.is_none() && state.searched_into.iter().any(|t| t == table) {
         run.current_mut().item = None;
+    } else {
+        state.searched_into.retain(|t| t != table);
+        table_current(run, table);
     }
 }
 
@@ -6983,8 +7906,12 @@ fn editor_typed(run: &mut FormRun, item: &str, text: Option<String>) {
     }
 }
 
-fn end_edit(run: &mut FormRun, item: &str) {
-    if let Some((_, at)) = edit_of(run, item) {
+fn end_edit(run: &mut FormRun, state: &mut ClientState, item: &str) {
+    if let Some((table, at)) = edit_of(run, item) {
+        let fid = run.instance_id();
+        state
+            .edit_new_rows
+            .retain(|(f, t, _, _)| f != fid || t != &table);
         run.view_mut().editing.remove(at);
     }
 }
@@ -7916,10 +8843,10 @@ pub(crate) fn start_live(
     mut session: Session,
     opts: &ClientOptions,
     state: &mut ClientState,
-) -> (Session, Result<(), String>) {
+) -> (Session, Vec<ClientEvent>, Result<(), String>) {
     let detached = match session.client_start() {
         Ok(r) => r,
-        Err(e) => return (session, Err(e.to_string())),
+        Err(e) => return (session, Vec::new(), Err(e.to_string())),
     };
     state.detached = Some(detached.detached_like());
     let mut dialogs = Dialogs {
@@ -7938,7 +8865,7 @@ pub(crate) fn start_live(
         ClientOutcome::Done => Ok(()),
         other => Err(outcome_text(other)),
     };
-    (session, result)
+    (session, ran.events, result)
 }
 
 pub(crate) fn error_display_live(
@@ -7970,6 +8897,94 @@ pub(crate) fn error_display_live(
         other => Err(outcome_text(other)),
     };
     (session, result)
+}
+
+pub(crate) fn idle_form_live(
+    mut session: Session,
+    live: Live,
+    handler: &str,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, Live, ClientOutcome) {
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let Live {
+        mut run,
+        pending,
+        shown,
+        failed,
+        modified,
+    } = live;
+    session = start_before_handler(session, &mut run, &mut dialogs, &opts.idle, state);
+    let (s, mut run, ran, pending) = exec_handler(
+        session,
+        run,
+        pending,
+        Entry::IdleForm { handler },
+        &mut dialogs,
+        Vec::new(),
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    let outcome = ran.outcome.clone();
+    let events = ran.events.clone();
+    let _ = events;
+    push_start(&mut run, ran);
+    let live = Live {
+        modified: run.view().modified || modified,
+        run,
+        pending,
+        shown,
+        failed,
+    };
+    (s, live, outcome)
+}
+
+pub(crate) fn idle_global_live(
+    mut session: Session,
+    handler: &str,
+    opts: &ClientOptions,
+    state: &mut ClientState,
+) -> (Session, ClientOutcome, Vec<ClientEvent>) {
+    let detached = match state.detached.as_ref().map(FormRun::detached_like) {
+        Some(r) => r,
+        None => match session.client_start() {
+            Ok(r) => {
+                state.detached = Some(r.detached_like());
+                r
+            }
+            Err(e) => {
+                return (
+                    session,
+                    ClientOutcome::Refused {
+                        text: e.to_string(),
+                        module: None,
+                        line: None,
+                    },
+                    Vec::new(),
+                );
+            }
+        },
+    };
+    let mut dialogs = Dialogs {
+        answers: opts.answers.clone(),
+        taken: 0,
+    };
+    let (session, _, ran, _) = exec_handler(
+        session,
+        detached,
+        Vec::new(),
+        Entry::IdleGlobal { handler },
+        &mut dialogs,
+        Vec::new(),
+        &opts.idle,
+        state,
+        opts.coverage.0.clone(),
+    );
+    (session, ran.outcome, ran.events)
 }
 
 fn started_here(run: &FormRun) -> bool {

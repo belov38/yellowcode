@@ -27,6 +27,14 @@ pub struct AddedField {
     pub auto_cell_height: bool,
     pub prop: Vec<u32>,
     pub id: Option<i64>,
+    pub parts: Option<(i64, i64)>,
+    pub stored: Option<StoredField>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoredField {
+    pub pattern: String,
+    pub data_path: String,
 }
 
 fn characteristic_path(path: &str) -> Option<(String, String, String)> {
@@ -51,7 +59,7 @@ fn characteristic_path(path: &str) -> Option<(String, String, String)> {
 
 fn field_node(form: &brace::Node, name: &str) -> Option<bool> {
     let l = form.as_list()?;
-    if l.first().and_then(|k| k.as_atom()) == Some("37")
+    if matches!(l.first().and_then(|k| k.as_atom()), Some("37" | "48"))
         && l.get(7).and_then(|n| n.as_str()) == Some(name)
     {
         return Some(l.get(29).and_then(|v| v.as_atom()) == Some("1"));
@@ -77,6 +85,8 @@ fn added_field(name: &str, rec: &[brace::Node], form: Option<&brace::Node>) -> O
         auto_cell_height,
         prop: Vec::new(),
         id: None,
+        parts: None,
+        stored: None,
     })
 }
 
@@ -188,6 +198,11 @@ fn user_field(n: Node, name: &str) -> Result<AddedField, String> {
     if n.tag_name().name() != "field" {
         return Err(format!("the item {name} the user added is not a field"));
     }
+    if n.attribute("kind") != Some("LabelField") {
+        return Err(format!(
+            "the field {name} the user added is not a label field"
+        ));
+    }
     let path = kid("propName")
         .and_then(|p| p.text())
         .ok_or_else(|| format!("the field {name} the user added without its path"))?;
@@ -203,6 +218,14 @@ fn user_field(n: Node, name: &str) -> Result<AddedField, String> {
         })
         .unwrap_or_default()
         .ok_or_else(|| format!("the numbered path of the field {name}"))?;
+    let part_id = |tag: &str| {
+        n.children()
+            .filter(|k| k.is_element() && k.tag_name().name() == "predefined")
+            .flat_map(|p| p.children())
+            .find(|k| k.is_element() && k.tag_name().name() == tag)
+            .and_then(|k| k.attribute("id"))
+            .and_then(|i| i.parse::<i64>().ok())
+    };
     let parent = n
         .ancestors()
         .skip(1)
@@ -219,6 +242,8 @@ fn user_field(n: Node, name: &str) -> Result<AddedField, String> {
         auto_cell_height: n.attribute("autoCellHeight") == Some("true"),
         prop,
         id: n.attribute("id").and_then(|i| i.parse().ok()),
+        parts: part_id("contextMenuRef").zip(part_id("extTooltipRef")),
+        stored: None,
     })
 }
 
@@ -286,8 +311,18 @@ pub fn stored(form_id: &str, usver: &str, text: &str) -> Result<Customization, S
     Ok(c)
 }
 
-pub(crate) fn applied(name: &str, rec: &[brace::Node]) -> bool {
-    stored_record(&mut Customization::default(), name, rec).is_ok()
+pub(crate) fn applied_with(name: &str, rec: &[brace::Node], added: &[&str]) -> bool {
+    let mut c = Customization {
+        added: added
+            .iter()
+            .map(|n| AddedField {
+                name: (*n).to_string(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    stored_record(&mut c, name, rec).is_ok()
 }
 
 fn stored_record(c: &mut Customization, name: &str, rec: &[brace::Node]) -> Result<(), String> {
@@ -302,8 +337,10 @@ fn stored_record(c: &mut Customization, name: &str, rec: &[brace::Node]) -> Resu
                 .ok_or_else(|| format!("the order of {name}"))?;
             let added: Vec<&str> = c.added.iter().map(|a| a.name.as_str()).collect();
             let (order, placed) = stored_order(name, order, &added)?;
-            if let Some(a) = placed.and_then(|p| c.added.iter_mut().find(|a| a.name == p)) {
-                a.parent = Some(name.to_string());
+            for p in placed {
+                if let Some(a) = c.added.iter_mut().find(|a| a.name == p) {
+                    a.parent = Some(name.to_string());
+                }
             }
             c.order.push((name.to_string(), order));
             Ok(())
@@ -336,7 +373,7 @@ fn stored_order(
     name: &str,
     order: &[brace::Node],
     added: &[&str],
-) -> Result<(Vec<String>, Option<String>), String> {
+) -> Result<(Vec<String>, Vec<String>), String> {
     let bad = || format!("the stored settings: the order of {name}");
     let [moves, standard] = order else {
         return Err(bad());
@@ -349,26 +386,36 @@ fn stored_order(
     let mut items = names(&standard[1..])
         .filter(|l| l.len() == count)
         .ok_or_else(bad)?;
-    let mut placed = None;
-    match moves.as_list().ok_or_else(bad)? {
-        [k, item, place] if k.as_atom() == Some("1") => {
-            let item = item.as_str().ok_or_else(bad)?;
-            let place = place.as_u32().ok_or_else(bad)? as usize;
-            let moved = match items.iter().position(|i| i == item) {
-                Some(at) => items.remove(at),
-                None if added.contains(&item) => {
-                    placed = Some(item.to_string());
-                    item.to_string()
-                }
-                None => return Err(format!("the stored settings: {item} added by the user")),
-            };
-            if place > items.len() {
-                return Err(bad());
-            }
-            items.insert(place, moved);
+    let moves = moves.as_list().ok_or_else(bad)?;
+    let n = moves.first().and_then(|n| n.as_u32()).ok_or_else(bad)? as usize;
+    let pairs = moves
+        .get(1..)
+        .filter(|p| p.len() == n * 2)
+        .ok_or_else(bad)?;
+    let mut moved: Vec<(String, usize)> = Vec::with_capacity(n);
+    for pair in pairs.chunks(2) {
+        let item = pair[0].as_str().ok_or_else(bad)?;
+        let place = pair[1].as_u32().ok_or_else(bad)? as usize;
+        if moved.last().is_some_and(|(_, p)| *p >= place) || moved.iter().any(|(m, _)| m == item) {
+            return Err(bad());
         }
-        [k, ..] if k.as_atom() == Some("0") => {}
-        _ => return Err(format!("the stored settings: several moves in {name}")),
+        moved.push((item.to_string(), place));
+    }
+    let mut placed = Vec::new();
+    for (item, _) in &moved {
+        match items.iter().position(|i| i == item) {
+            Some(at) => {
+                items.remove(at);
+            }
+            None if added.contains(&item.as_str()) => placed.push(item.clone()),
+            None => return Err(format!("the stored settings: {item} added by the user")),
+        }
+    }
+    for (item, place) in moved {
+        if place > items.len() {
+            return Err(bad());
+        }
+        items.insert(place, item);
     }
     Ok((items, placed))
 }

@@ -10,9 +10,11 @@
 #![forbid(unsafe_code)]
 mod host;
 pub use host::{PresentationException, QueryHost, QueryHostProvider, VmExecHost};
+mod dcs;
 mod errors;
 mod query_obj;
 pub mod schema;
+pub use dcs::{DcsQueryShape, dcs_query_shape};
 
 pub fn register(reg: &mut bsl_vm::Registry, provider: std::sync::Arc<dyn QueryHostProvider>) {
     use bsl_vm::TypeImpl;

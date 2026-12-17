@@ -80,6 +80,7 @@ pub struct FormItem {
     pub separation: Option<String>,
     pub default_item: bool,
     pub auto_insert: bool,
+    pub change_row_order: bool,
     pub skip_on_input: bool,
     pub skip_on_input_off: bool,
     pub tdp_types: Vec<String>,
@@ -88,6 +89,7 @@ pub struct FormItem {
     pub tooltip_repres: Option<String>,
     pub width: Option<u32>,
     pub hor_stretch: Option<bool>,
+    pub has_back_color: bool,
 }
 
 impl FormItem {
@@ -129,6 +131,7 @@ impl FormItem {
             separation: None,
             default_item: false,
             auto_insert: false,
+            change_row_order: true,
             skip_on_input: false,
             skip_on_input_off: false,
             tdp_types: Vec::new(),
@@ -137,6 +140,7 @@ impl FormItem {
             tooltip_repres: None,
             width: None,
             hor_stretch: None,
+            has_back_color: false,
         }
     }
 
@@ -269,6 +273,7 @@ pub struct TableCurrent {
     pub expanded: Vec<Value>,
     pub record: Option<crate::dlist::RecordKey>,
     pub group: Option<crate::dlist::GroupKey>,
+    pub filtered_rows: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -705,6 +710,7 @@ pub(super) struct Given {
     tooltip_repres: Option<String>,
     width: Option<u32>,
     hor_stretch: Option<bool>,
+    has_back_color: Option<bool>,
     single_row: Option<bool>,
     tdp_types: Option<Vec<String>>,
 }
@@ -810,6 +816,7 @@ fn given(n: Node) -> Given {
         show_title: lf_child(n, "usualData").and_then(|d| flag(d, "showTitle")),
         grouping: lf_child(n, "usualData")
             .or_else(|| lf_child(n, "pageData"))
+            .or_else(|| lf_child(n, "columnsData"))
             .and_then(|d| d.attribute("grouping").map(str::to_string)),
         behavior: lf_child(n, "usualData").and_then(|d| d.attribute("bhv").map(str::to_string)),
         separation: lf_child(n, "usualData")
@@ -819,6 +826,17 @@ fn given(n: Node) -> Given {
         tooltip_repres: n.attribute("tooltipRepres").map(str::to_string),
         width: n.attribute("width").and_then(|v| v.parse().ok()),
         hor_stretch: flag(n, "horStretch"),
+        has_back_color: lf_child(n, "usualData")
+            .and_then(|d| lf_child(d, "bkClr"))
+            .map(|c| {
+                let nil = c
+                    .attributes()
+                    .any(|a| a.name() == "nil" && a.value() == "true");
+                !nil && c.text().is_some_and(|t| {
+                    let t = t.trim();
+                    !t.is_empty() && !t.eq_ignore_ascii_case("auto")
+                })
+            }),
         single_row: n.attribute("rowsSelection").map(|v| v == "SingleRow"),
         tdp_types: lf_child(n, "tdp").map(|tdp| {
             tdp.children()
@@ -1303,6 +1321,8 @@ pub(super) fn read_elements(body: &[u8]) -> Result<Items, String> {
         apply_given(&mut item, &given(n));
         item.default_item = n.attribute("defItem") == Some("true");
         item.auto_insert = local(&n) == "table" && n.attribute("autoInsert") == Some("true");
+        item.change_row_order =
+            local(&n) != "table" || n.attribute("changeRowOrder") != Some("false");
         item.skip_on_input = n.attribute("skipOnInput") == Some("true");
         item.skip_on_input_off = n.attribute("skipOnInput") == Some("false");
         list.push(item);
@@ -1477,10 +1497,14 @@ pub fn initial_current(
     if let Some(l) = layout {
         let order = l.tab_order();
         if !order.is_empty() {
+            let post_show = !order
+                .iter()
+                .filter_map(|n| items.iter().find(|i| i.name == *n))
+                .any(|i| !in_pages(items, i) && takes_focus(items, i, l, pages, false));
             return order
                 .iter()
                 .filter_map(|n| items.iter().find(|i| i.name == *n))
-                .find(|i| takes_focus(items, i, l, pages))
+                .find(|i| takes_focus(items, i, l, pages, post_show))
                 .map(|i| i.id);
         }
     }
@@ -1517,11 +1541,26 @@ pub fn initial_current(
         .map(|i| i.id)
 }
 
+fn in_pages(items: &[FormItem], it: &FormItem) -> bool {
+    let mut cur = it.parent;
+    while let Some(pid) = cur {
+        let Some(p) = items.iter().find(|i| i.id == pid) else {
+            break;
+        };
+        if p.kind.as_deref() == Some("Pages") {
+            return true;
+        }
+        cur = p.parent;
+    }
+    false
+}
+
 fn takes_focus(
     items: &[FormItem],
     it: &FormItem,
     layout: &super::FormLayout,
     pages: &[(i64, String)],
+    post_show: bool,
 ) -> bool {
     if (it.predefined && it.tag != "autoCommandBar")
         || it.placed_nowhere
@@ -1570,7 +1609,14 @@ fn takes_focus(
         "group" if it.kind.as_deref() == Some("CommandBar") => {
             bar_shows_laid_out_button(items, it, Some(layout))
         }
-        "decoration" => it.kind.as_deref() == Some("Label"),
+        "decoration" => match it.kind.as_deref() {
+            Some("Label") => true,
+            Some("Picture") => {
+                layout.hyperlink_images.contains(&it.name)
+                    || (post_show && layout.loaded_images.contains(&it.name))
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1666,6 +1712,9 @@ fn apply_given(item: &mut FormItem, g: &Given) {
     }
     if let Some(h) = g.hor_stretch {
         item.hor_stretch = Some(h);
+    }
+    if let Some(b) = g.has_back_color {
+        item.has_back_color = b;
     }
 }
 

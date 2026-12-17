@@ -87,8 +87,16 @@ picmnf!(
     ["v8res://basic/_documentClose.zip"]
 );
 picmnf!(
+    picture_document_marked_posted,
+    ["v8res://basic/_documentCloseCheck.zip"]
+);
+picmnf!(
     picture_document_written,
     ["v8res://basic/_documentFoldedCheck.zip"]
+);
+picmnf!(
+    picture_document_written_marked,
+    ["v8res://basic/_documentFoldedCloseCheck.zip"]
 );
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,24 +104,28 @@ enum DocPicture {
     Posted,
     Unposted,
     MarkedUnposted,
+    MarkedPosted,
     Written,
+    WrittenMarked,
 }
 
 impl DocPicture {
-    fn of(row: &[(String, Value)], unpostable: bool) -> Result<DocPicture, QueryError> {
-        let posted = col(row, "Проведен").is_some_and(|v| matches!(v, Value::Bool(true)));
-        let marked = col(row, "ПометкаУдаления").is_some_and(|v| matches!(v, Value::Bool(true)));
-        Ok(match (posted, marked) {
-            (false, false) if unpostable => DocPicture::Written,
+    fn of_cols(
+        row: &[(String, Value)],
+        unpostable: bool,
+        posted_col: &str,
+        marked_col: &str,
+    ) -> DocPicture {
+        let posted = col(row, posted_col).is_some_and(|v| matches!(v, Value::Bool(true)));
+        let marked = col(row, marked_col).is_some_and(|v| matches!(v, Value::Bool(true)));
+        match (posted, marked) {
             (true, false) => DocPicture::Posted,
+            (true, true) => DocPicture::MarkedPosted,
+            (false, false) if unpostable => DocPicture::Written,
+            (false, true) if unpostable => DocPicture::WrittenMarked,
             (false, false) => DocPicture::Unposted,
             (false, true) => DocPicture::MarkedUnposted,
-            (true, true) => {
-                return Err(unobserved(
-                    "the picture of a posted document marked for deletion",
-                ));
-            }
-        })
+        }
     }
 
     fn manifest(self) -> &'static str {
@@ -121,11 +133,14 @@ impl DocPicture {
             DocPicture::Posted => pictures_document(),
             DocPicture::Unposted => picture_document_unposted(),
             DocPicture::MarkedUnposted => picture_document_marked_unposted(),
+            DocPicture::MarkedPosted => picture_document_marked_posted(),
             DocPicture::Written => picture_document_written(),
+            DocPicture::WrittenMarked => picture_document_written_marked(),
         }
     }
 }
 picmnf!(pictures_info_register, ["v8res://basic/_trendFill.zip"]);
+picmnf!(picture_info_register_inactive, ["v8res://basic/_trend.zip"]);
 picmnf!(
     pictures_accumulation_register,
     ["v8res://basic/_plusGreen.zip"]
@@ -135,9 +150,60 @@ picmnf!(
     ["v8res://basic/_minusRed.zip"]
 );
 picmnf!(
+    picture_accumulation_receipt_inactive,
+    ["v8res://basic/_plusGrey.zip"]
+);
+picmnf!(
     pictures_accumulation_turnovers,
     ["v8res://basic/_dotRed.zip"]
 );
+picmnf!(
+    picture_accumulation_turnovers_inactive,
+    ["v8res://basic/_dotGrey.zip"]
+);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AccumPicture {
+    PlusGreen,
+    MinusRed,
+    PlusGrey,
+    DotRed,
+    DotGrey,
+}
+
+impl AccumPicture {
+    fn of(
+        row: &[(String, Value)],
+        balance: bool,
+        active_col: &str,
+        expense_col: &str,
+    ) -> Option<Self> {
+        let active = !matches!(col(row, active_col), Some(Value::Bool(false)));
+        if balance {
+            let expense = col(row, expense_col).is_some_and(|v| matches!(v, Value::Bool(true)));
+            match (active, expense) {
+                (true, false) => Some(Self::PlusGreen),
+                (true, true) => Some(Self::MinusRed),
+                (false, false) => Some(Self::PlusGrey),
+                (false, true) => None,
+            }
+        } else if active {
+            Some(Self::DotRed)
+        } else {
+            Some(Self::DotGrey)
+        }
+    }
+
+    fn manifest(self) -> &'static str {
+        match self {
+            Self::PlusGreen => pictures_accumulation_register(),
+            Self::MinusRed => picture_accumulation_expense(),
+            Self::PlusGrey => picture_accumulation_receipt_inactive(),
+            Self::DotRed => pictures_accumulation_turnovers(),
+            Self::DotGrey => picture_accumulation_turnovers_inactive(),
+        }
+    }
+}
 
 fn balance_register(o: &MdObject) -> bool {
     matches!(o.prop("RegisterType"), Some(MdValue::Text(t)) if t == "Balance")
@@ -186,11 +252,18 @@ enum Cell {
     },
     InfoKey {
         clsid: String,
-        dims: Vec<String>,
+        dims: Vec<(String, Cell)>,
+        subordinate: bool,
+        recorders: Vec<String>,
+        period_col: String,
+        recorder_col: Option<String>,
+        line_col: Option<String>,
     },
     AccumKey {
         clsid: String,
         recorders: Vec<String>,
+        recorder_col: String,
+        line_col: String,
     },
     Appearance {
         column: String,
@@ -248,7 +321,17 @@ struct Shape {
     cas: std::cell::RefCell<Vec<usize>>,
     doc_pictures: std::cell::RefCell<Vec<DocPicture>>,
     doc_picture_base: i128,
-    accum_pictures: std::cell::RefCell<Vec<bool>>,
+    accum_pictures: std::cell::RefCell<Vec<AccumPicture>>,
+    accum_balance: bool,
+    info_subordinate: bool,
+    info_pictures: std::cell::RefCell<Vec<bool>>,
+    journal_doc_clsids: Vec<String>,
+    journal_unpostable_clsids: Vec<String>,
+    posted_col: String,
+    marked_col: String,
+    active_col: String,
+    expense_col: String,
+    own_allowed: bool,
     predefined_picture: bool,
     group_parent: Option<String>,
     unpostable: bool,
@@ -543,7 +626,12 @@ fn own_field(cfg: &Configuration, t: &MainTable, f: &ListField) -> Result<RowFie
             .ok_or_else(|| unobserved(format!("the type of the journal column {}", f.ru)))?;
         &owned_td
     } else {
-        child_type(o, &f.ru).ok_or_else(|| unobserved(format!("the type of the field {}", f.ru)))?
+        child_type(o, &f.ru)
+            .or_else(|| {
+                super::generated::catalog_common_attr(cfg, o, &f.ru)
+                    .and_then(super::generated::md_type_desc)
+            })
+            .ok_or_else(|| unobserved(format!("the type of the field {}", f.ru)))?
     };
     Ok(RowField {
         id: f.id,
@@ -601,24 +689,28 @@ pub(crate) fn first_row_picture(folders: bool) -> String {
     all[a + "<manifest>".len()..a + b].to_string()
 }
 
-pub(crate) fn has_row_picture(form_text: &str, list: &str) -> bool {
-    let Ok(doc) = roxmltree::Document::parse(form_text) else {
-        return false;
-    };
+pub(crate) fn row_picture_path(form_text: &str, list: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(form_text).ok()?;
     doc.descendants()
         .filter(|n| n.tag_name().name() == "Table")
         .filter(|n| {
             n.children()
                 .any(|c| c.tag_name().name() == "DataPath" && c.text().map(str::trim) == Some(list))
         })
-        .any(|n| {
-            n.children().any(|c| {
-                c.tag_name().name() == "RowPictureDataPath"
-                    && c.text().map(str::trim).is_some_and(|t| {
-                        t.ends_with(".DefaultPicture") || t.ends_with(".СтандартнаяКартинка")
-                    })
+        .find_map(|n| {
+            n.children().find_map(|c| {
+                (c.tag_name().name() == "RowPictureDataPath")
+                    .then(|| c.text().map(str::trim))
+                    .flatten()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
             })
         })
+}
+
+pub(crate) fn has_row_picture(form_text: &str, list: &str) -> bool {
+    row_picture_path(form_text, list)
+        .is_some_and(|t| t.ends_with(".DefaultPicture") || t.ends_with(".СтандартнаяКартинка"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -721,6 +813,13 @@ fn shape(
             if f.en.is_some_and(|e| skip.contains(&e) || e == "Ref") {
                 continue;
             }
+            if fields.iter().any(|x| {
+                x.column
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&f.ru) || c == f.ru)
+            }) {
+                continue;
+            }
             if f.en.is_some() {
                 return Err(unobserved(format!(
                     "the rows of a list showing the field {}",
@@ -752,6 +851,25 @@ fn shape(
     };
     let (part_attrs, key_column, catalog, from_end, pictures, normalize, main_field, order);
     let mut open_end = false;
+    let mut extra_select: Vec<(String, String)> = Vec::new();
+    let mut journal_doc_clsids: Vec<String> = Vec::new();
+    let mut journal_unpostable_clsids: Vec<String> = Vec::new();
+    let mut info_subordinate = false;
+    let mut accum_balance = false;
+    let mut posted_col = "Проведен".to_string();
+    let mut marked_col = "ПометкаУдаления".to_string();
+    let mut active_col = "Активность".to_string();
+    let expense_col = "ВидДвиженияРасход".to_string();
+    let mut accum_rt_col = "ВидДвижения".to_string();
+    let own = t.own.as_ref();
+    let is_role_used =
+        |std_en: &str, role: Option<&super::dlist::OwnRoleField>| -> Option<&ListField> {
+            if let Some(r) = role {
+                used.iter().find(|f| f.ru == r.col || f.en == Some(std_en))
+            } else {
+                is_used(std_en)
+            }
+        };
     let owners = owner_clsids(cfg, o)?;
     if !owners.is_empty() && t.hierarchical {
         return Err(unobserved(
@@ -790,15 +908,6 @@ fn shape(
             ));
         }
     }
-    if o.kind == MdKind::Catalog
-        && num_prop(o, "CodeLength") == 0
-        && num_prop(o, "DescriptionLength") == 0
-    {
-        return Err(unobserved(format!(
-            "the order of the rows of the list of the catalog {} without a code and a description",
-            o.name
-        )));
-    }
     match o.kind {
         MdKind::Catalog | MdKind::ChartOfCharacteristicTypes if !t.hierarchical => {
             if let Some(f) = is_used("Description") {
@@ -833,14 +942,49 @@ fn shape(
                     Cell::TypeDesc,
                 ));
             }
+            if o.kind == MdKind::Catalog {
+                if let Some(f) = is_used("Predefined") {
+                    fields.push(shown(
+                        "Predefined",
+                        "Предопределенный",
+                        f,
+                        simple(CODE_BOOL),
+                        Cell::Bool,
+                    ));
+                }
+                if let Some(f) = is_used("PredefinedDataName") {
+                    fields.push(shown(
+                        "PredefinedDataName",
+                        "ИмяПредопределенныхДанных",
+                        f,
+                        string_pattern(256),
+                        Cell::Str,
+                    ));
+                }
+            }
             let skip: &[&str] = if owners.is_empty() {
-                &["Description", "Code", "ValueType"]
+                &[
+                    "Description",
+                    "Code",
+                    "ValueType",
+                    "DeletionMark",
+                    "Predefined",
+                    "PredefinedDataName",
+                ]
             } else {
-                &["Description", "Code", "Owner", "ValueType"]
+                &[
+                    "Description",
+                    "Code",
+                    "Owner",
+                    "ValueType",
+                    "DeletionMark",
+                    "Predefined",
+                    "PredefinedDataName",
+                ]
             };
             char_fields(&mut fields);
             rest(&mut fields, skip)?;
-            main_field = if num_prop(o, "DescriptionLength") > 0 {
+            main_field = if !t.order.is_empty() && num_prop(o, "DescriptionLength") > 0 {
                 t.order.to_string()
             } else {
                 String::new()
@@ -859,7 +1003,11 @@ fn shape(
             from_end = false;
             pictures = pictures_catalog_items();
             normalize = false;
-            order = format!("Т.{}, Т.Ссылка", t.order);
+            order = if t.order.is_empty() {
+                "Т.Ссылка".to_string()
+            } else {
+                format!("Т.{}, Т.Ссылка", t.order)
+            };
         }
         MdKind::Catalog => {
             let items_hierarchy = text_prop(o, "HierarchyType") == Some("HierarchyOfItems");
@@ -909,8 +1057,47 @@ fn shape(
                     Cell::Str,
                 ));
             }
+            if let Some(f) = is_used("Predefined") {
+                fields.push(shown(
+                    "Predefined",
+                    "Предопределенный",
+                    f,
+                    simple(CODE_BOOL),
+                    Cell::Bool,
+                ));
+            }
+            if let Some(f) = is_used("PredefinedDataName") {
+                fields.push(shown(
+                    "PredefinedDataName",
+                    "ИмяПредопределенныхДанных",
+                    f,
+                    string_pattern(256),
+                    Cell::Str,
+                ));
+            }
+            if !with_parent && let Some(f) = is_used("Parent") {
+                fields.push(shown(
+                    "Parent",
+                    "Родитель",
+                    f,
+                    ref_pattern(&key_clsid)?,
+                    Cell::Ref {
+                        clsid: key_clsid.clone(),
+                    },
+                ));
+            }
             char_fields(&mut fields);
-            rest(&mut fields, &["Description", "Code"])?;
+            rest(
+                &mut fields,
+                &[
+                    "Description",
+                    "Code",
+                    "DeletionMark",
+                    "Parent",
+                    "Predefined",
+                    "PredefinedDataName",
+                ],
+            )?;
             main_field = t.order.to_string();
             let mut a = vec![("key", "Ссылка".to_string())];
             if !items_hierarchy {
@@ -933,77 +1120,201 @@ fn shape(
                 pictures_catalog()
             };
             normalize = false;
-            order = if with_parent && !items_hierarchy {
-                format!("Т.ЭтоГруппа УБЫВ, Т.{}, Т.Ссылка", t.order)
+            let folders_on_top = !matches!(o.prop("FoldersOnTop"), Some(MdValue::Bool(false)));
+            order = if with_parent && !items_hierarchy && folders_on_top {
+                if t.order.is_empty() {
+                    "Т.ЭтоГруппа УБЫВ, Т.Ссылка УБЫВ".to_string()
+                } else {
+                    format!("Т.ЭтоГруппа УБЫВ, Т.{}, Т.Ссылка", t.order)
+                }
+            } else if t.order.is_empty() {
+                "Т.Ссылка".to_string()
             } else {
                 format!("Т.{}, Т.Ссылка", t.order)
             };
         }
         MdKind::Document => {
-            let Some(date) = is_used("Date") else {
-                return Err(unobserved(
-                    "the rows of a list of documents that does not show Дата",
-                ));
-            };
-            fields.push(service(
-                "Ref",
-                "Ссылка",
-                ref_pattern(&key_clsid)?,
-                Some("Ссылка"),
-                Cell::Ref {
-                    clsid: key_clsid.clone(),
-                },
-            ));
-            fields.push(service(
-                "DeletionMark",
-                "ПометкаУдаления",
-                simple(CODE_BOOL),
-                Some("ПометкаУдаления"),
-                Cell::Bool,
-            ));
-            fields.push(shown("Date", "Дата", date, simple(CODE_DATE), Cell::Date));
-            fields.push(service(
-                "Posted",
-                "Проведен",
-                simple(CODE_BOOL),
-                Some("Проведен"),
-                Cell::Bool,
-            ));
-            if let Some(f) = is_used("Number") {
+            let key_r = own.and_then(|m| m.key.as_ref());
+            let mark_r = own.and_then(|m| m.marked.as_ref());
+            let period_r = own.and_then(|m| m.period.as_ref());
+            let posted_r = own.and_then(|m| m.posted.as_ref());
+            let num_r = own.and_then(|m| m.main_field.as_ref());
+            let key_col = key_r.map_or("Ссылка", |r| r.col.as_str());
+            let mark_col = mark_r.map_or("ПометкаУдаления", |r| r.col.as_str());
+            let period_col = period_r.map_or("Дата", |r| r.col.as_str());
+            let post_col = posted_r.map_or("Проведен", |r| r.col.as_str());
+            posted_col = post_col.to_string();
+            marked_col = mark_col.to_string();
+            extra_select.push((format!("Т.{key_col}"), key_col.to_string()));
+            extra_select.push((format!("Т.{mark_col}"), mark_col.to_string()));
+            extra_select.push((format!("Т.{post_col}"), post_col.to_string()));
+            extra_select.push((format!("Т.{period_col}"), period_col.to_string()));
+
+            let key_visible = key_r.is_none_or(|r| r.attr.is_some());
+            if key_visible {
+                let (en, ru) =
+                    key_r.map_or(("Ref", "Ссылка"), |r| (r.en.as_str(), r.ru.as_str()));
+                let rf = if let Some(u) = is_role_used("Ref", key_r) {
+                    RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: ref_pattern(&key_clsid)?,
+                        service: false,
+                        column: Some(key_col.to_string()),
+                        cell: Cell::Ref {
+                            clsid: key_clsid.clone(),
+                        },
+                    }
+                } else {
+                    service(
+                        en,
+                        ru,
+                        ref_pattern(&key_clsid)?,
+                        Some(key_col),
+                        Cell::Ref {
+                            clsid: key_clsid.clone(),
+                        },
+                    )
+                };
+                fields.push(rf);
+            }
+            if mark_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = mark_r
+                    .map_or(("DeletionMark", "ПометкаУдаления"), |r| {
+                        (r.en.as_str(), r.ru.as_str())
+                    });
+                let mf = if let Some(u) = is_role_used("DeletionMark", mark_r) {
+                    RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_BOOL),
+                        service: false,
+                        column: Some(mark_col.to_string()),
+                        cell: Cell::Bool,
+                    }
+                } else {
+                    service(en, ru, simple(CODE_BOOL), Some(mark_col), Cell::Bool)
+                };
+                fields.push(mf);
+            }
+            if period_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) =
+                    period_r.map_or(("Date", "Дата"), |r| (r.en.as_str(), r.ru.as_str()));
+                if let Some(date) = is_role_used("Date", period_r) {
+                    fields.push(RowField {
+                        id: date.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_DATE),
+                        service: false,
+                        column: Some(period_col.to_string()),
+                        cell: Cell::Date,
+                    });
+                } else if own.is_some() {
+                    fields.push(service(
+                        en,
+                        ru,
+                        simple(CODE_DATE),
+                        Some(period_col),
+                        Cell::Date,
+                    ));
+                } else {
+                    return Err(unobserved(
+                        "the rows of a list of documents that does not show Дата",
+                    ));
+                }
+            }
+            if posted_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = posted_r.map_or(("Posted", "Проведен"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                let pf = if let Some(u) = is_role_used("Posted", posted_r) {
+                    RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_BOOL),
+                        service: false,
+                        column: Some(post_col.to_string()),
+                        cell: Cell::Bool,
+                    }
+                } else {
+                    service(en, ru, simple(CODE_BOOL), Some(post_col), Cell::Bool)
+                };
+                fields.push(pf);
+            }
+            let num_used = is_role_used("Number", num_r);
+            if let Some(f) = num_used
+                && num_r.is_none_or(|r| r.attr.is_some())
+            {
                 if text_prop(o, "NumberType") != Some("String") {
                     return Err(unobserved("a numeric number in a list"));
                 }
-                fields.push(shown(
-                    "Number",
-                    "Номер",
-                    f,
-                    string_pattern(num_prop(o, "NumberLength")),
-                    Cell::Str,
-                ));
+                let (en, ru, col) = num_r.map_or(("Number", "Номер", "Номер"), |r| {
+                    (r.en.as_str(), r.ru.as_str(), r.col.as_str())
+                });
+                fields.push(RowField {
+                    id: f.id,
+                    en: en.into(),
+                    ru: ru.into(),
+                    pattern: string_pattern(num_prop(o, "NumberLength")),
+                    service: false,
+                    column: Some(col.to_string()),
+                    cell: Cell::Str,
+                });
             }
-            rest(&mut fields, &["Date", "Number"])?;
+            rest(&mut fields, &["Date", "Number", "DeletionMark", "Posted"])?;
             main_field = if num_prop(o, "NumberLength") > 0 {
-                "Номер"
+                if num_used.is_some() {
+                    num_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                        if own.is_some() {
+                            String::new()
+                        } else {
+                            "Номер".to_string()
+                        }
+                    })
+                } else {
+                    String::new()
+                }
+            } else if is_role_used("Date", period_r).is_some() {
+                period_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                    if own.is_some() {
+                        String::new()
+                    } else {
+                        "Дата".to_string()
+                    }
+                })
             } else {
-                "Дата"
+                String::new()
+            };
+            let mut a = Vec::new();
+            if let Some(v) = key_r.map_or(Some("Ссылка".to_string()), |r| r.attr.clone()) {
+                a.push(("key", v));
             }
-            .to_string();
-            let mut a = vec![
-                ("key", "Ссылка".to_string()),
-                ("period", "Дата".to_string()),
-                ("posted", "Проведен".to_string()),
-            ];
+            if let Some(v) = period_r.map_or(Some("Дата".to_string()), |r| r.attr.clone()) {
+                a.push(("period", v));
+            }
+            if let Some(v) =
+                posted_r.map_or(Some("Проведен".to_string()), |r| r.attr.clone())
+            {
+                a.push(("posted", v));
+            }
             if picture {
                 a.push(("image", "StandardRowPicture".to_string()));
             }
-            a.push(("marked", "ПометкаУдаления".to_string()));
+            if let Some(v) = mark_r.map_or(Some("ПометкаУдаления".to_string()), |r| r.attr.clone())
+            {
+                a.push(("marked", v));
+            }
             part_attrs = a;
-            key_column = Some("Ссылка".to_string());
+            key_column = Some(key_col.to_string());
             catalog = false;
             from_end = true;
             pictures = pictures_document();
             normalize = false;
-            order = "Т.Дата, Т.Ссылка".to_string();
+            order = format!("Т.{period_col}, Т.{key_col}");
         }
         MdKind::FilterCriterion => {
             let docs = super::dlist::criterion_documents(cfg, o);
@@ -1056,95 +1367,247 @@ fn shape(
                         .ok_or_else(|| unobserved(format!("the ref type of document {}", d.name)))
                 })
                 .collect::<Result<_, _>>()?;
-            let Some(date) = is_used("Date") else {
-                return Err(unobserved(
-                    "the rows of a document journal that does not show Дата",
-                ));
-            };
+            journal_doc_clsids = doc_clsids.clone();
+            journal_unpostable_clsids = docs
+                .iter()
+                .zip(doc_clsids.iter())
+                .filter(|(d, _)| matches!(d.prop("Posting"), Some(MdValue::Text(p)) if p == "Deny"))
+                .map(|(_, c)| c.clone())
+                .collect();
+
+            let key_r = own.and_then(|m| m.key.as_ref());
+            let mark_r = own.and_then(|m| m.marked.as_ref());
+            let period_r = own.and_then(|m| m.period.as_ref());
+            let posted_r = own.and_then(|m| m.posted.as_ref());
+            let num_r = own.and_then(|m| m.main_field.as_ref());
+            let key_col = key_r.map_or("Ссылка", |r| r.col.as_str());
+            let mark_col = mark_r.map_or("ПометкаУдаления", |r| r.col.as_str());
+            let period_col = period_r.map_or("Дата", |r| r.col.as_str());
+            let post_col = posted_r.map_or("Проведен", |r| r.col.as_str());
+            posted_col = post_col.to_string();
+            marked_col = mark_col.to_string();
+            extra_select.push((format!("Т.{key_col}"), key_col.to_string()));
+            extra_select.push((format!("Т.{mark_col}"), mark_col.to_string()));
+            extra_select.push((format!("Т.{post_col}"), post_col.to_string()));
+            extra_select.push((format!("Т.{period_col}"), period_col.to_string()));
+
             let mut ref_clsids = doc_clsids.clone();
             ref_clsids.sort();
-            fields.push(service(
-                "Ref",
-                "Ссылка",
-                ref_clsids
+            if key_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) =
+                    key_r.map_or(("Ref", "Ссылка"), |r| (r.en.as_str(), r.ru.as_str()));
+                let pat: Vec<BinNode> = ref_clsids
                     .iter()
                     .map(|c| Ok(BinNode::List(vec![int(CODE_REF), guid(c)?])))
-                    .collect::<Result<_, QueryError>>()?,
-                Some("Ссылка"),
-                Cell::AnyRef {
+                    .collect::<Result<_, QueryError>>()?;
+                let cell = Cell::AnyRef {
                     clsids: ref_clsids.clone(),
-                },
-            ));
-            fields.push(service(
-                "DeletionMark",
-                "ПометкаУдаления",
-                simple(CODE_BOOL),
-                Some("ПометкаУдаления"),
-                Cell::Bool,
-            ));
-            fields.push(shown("Date", "Дата", date, simple(CODE_DATE), Cell::Date));
-            fields.push(service(
-                "Posted",
-                "Проведен",
-                simple(CODE_BOOL),
-                Some("Проведен"),
-                Cell::Bool,
-            ));
+                };
+                if let Some(u) = is_role_used("Ref", key_r) {
+                    fields.push(RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: pat,
+                        service: false,
+                        column: Some(key_col.to_string()),
+                        cell,
+                    });
+                } else {
+                    fields.push(service(en, ru, pat, Some(key_col), cell));
+                }
+            }
+            if mark_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = mark_r
+                    .map_or(("DeletionMark", "ПометкаУдаления"), |r| {
+                        (r.en.as_str(), r.ru.as_str())
+                    });
+                if let Some(u) = is_role_used("DeletionMark", mark_r) {
+                    fields.push(RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_BOOL),
+                        service: false,
+                        column: Some(mark_col.to_string()),
+                        cell: Cell::Bool,
+                    });
+                } else {
+                    fields.push(service(
+                        en,
+                        ru,
+                        simple(CODE_BOOL),
+                        Some(mark_col),
+                        Cell::Bool,
+                    ));
+                }
+            }
+            if period_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) =
+                    period_r.map_or(("Date", "Дата"), |r| (r.en.as_str(), r.ru.as_str()));
+                if let Some(date) = is_role_used("Date", period_r) {
+                    fields.push(RowField {
+                        id: date.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_DATE),
+                        service: false,
+                        column: Some(period_col.to_string()),
+                        cell: Cell::Date,
+                    });
+                } else if own.is_some() {
+                    fields.push(service(
+                        en,
+                        ru,
+                        simple(CODE_DATE),
+                        Some(period_col),
+                        Cell::Date,
+                    ));
+                } else {
+                    return Err(unobserved(
+                        "the rows of a document journal that does not show Дата",
+                    ));
+                }
+            }
+            if posted_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = posted_r.map_or(("Posted", "Проведен"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                if let Some(u) = is_role_used("Posted", posted_r) {
+                    fields.push(RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_BOOL),
+                        service: false,
+                        column: Some(post_col.to_string()),
+                        cell: Cell::Bool,
+                    });
+                } else {
+                    fields.push(service(
+                        en,
+                        ru,
+                        simple(CODE_BOOL),
+                        Some(post_col),
+                        Cell::Bool,
+                    ));
+                }
+            }
             let max_num_len = docs
                 .iter()
                 .map(|d| num_prop(d, "NumberLength"))
                 .max()
                 .unwrap_or(0);
-            if let Some(f) = is_used("Number") {
+            let num_used = is_role_used("Number", num_r);
+            if let Some(f) = num_used
+                && num_r.is_none_or(|r| r.attr.is_some())
+            {
                 if docs
                     .iter()
                     .any(|d| text_prop(d, "NumberType") != Some("String"))
                 {
                     return Err(unobserved("a numeric number in a document journal"));
                 }
-                fields.push(shown(
-                    "Number",
-                    "Номер",
-                    f,
-                    string_pattern(max_num_len),
-                    Cell::Str,
-                ));
-            }
-            if let Some(f) = is_used("Type") {
+                let (en, ru, col) = num_r.map_or(("Number", "Номер", "Номер"), |r| {
+                    (r.en.as_str(), r.ru.as_str(), r.col.as_str())
+                });
                 fields.push(RowField {
                     id: f.id,
-                    en: "Type".into(),
-                    ru: "Тип".into(),
+                    en: en.into(),
+                    ru: ru.into(),
+                    pattern: string_pattern(max_num_len),
+                    service: false,
+                    column: Some(col.to_string()),
+                    cell: Cell::Str,
+                });
+            }
+            let type_used =
+                is_used("Type").or_else(|| own.and_then(|_| used.iter().find(|f| f.ru == "Тип")));
+            if let Some(f) = type_used {
+                let (en, ru) = if f.en.is_some() {
+                    ("Type".to_string(), "Тип".to_string())
+                } else {
+                    (f.ru.clone(), f.ru.clone())
+                };
+                fields.push(RowField {
+                    id: f.id,
+                    en,
+                    ru,
                     pattern: simple(CODE_TYPE),
                     service: false,
                     column: None,
                     cell: Cell::DocType { clsids: doc_clsids },
                 });
             }
-            rest(&mut fields, &["Date", "Number", "Type"])?;
-            main_field = if max_num_len > 0 {
-                "Номер"
-            } else {
-                "Дата"
+            rest(
+                &mut fields,
+                &["Date", "Number", "Type", "DeletionMark", "Posted"],
+            )?;
+            if type_used.is_some_and(|f| f.en.is_none()) {
+                let mut seen_type = false;
+                fields.retain(|f| {
+                    if f.ru == "Тип" {
+                        let keep = !seen_type;
+                        seen_type = true;
+                        keep
+                    } else {
+                        true
+                    }
+                });
             }
-            .to_string();
-            let mut a = vec![
-                ("key", "Ссылка".to_string()),
-                ("period", "Дата".to_string()),
-                ("posted", "Проведен".to_string()),
-                ("owner", "Ссылка".to_string()),
-            ];
+            main_field = if max_num_len > 0 {
+                if num_used.is_some() {
+                    num_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                        if own.is_some() {
+                            String::new()
+                        } else {
+                            "Номер".to_string()
+                        }
+                    })
+                } else {
+                    String::new()
+                }
+            } else if is_role_used("Date", period_r).is_some() {
+                period_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                    if own.is_some() {
+                        String::new()
+                    } else {
+                        "Дата".to_string()
+                    }
+                })
+            } else {
+                String::new()
+            };
+            let mut a = Vec::new();
+            let key_attr = key_r.map_or(Some("Ссылка".to_string()), |r| r.attr.clone());
+            if let Some(v) = &key_attr {
+                a.push(("key", v.clone()));
+            }
+            if let Some(v) = period_r.map_or(Some("Дата".to_string()), |r| r.attr.clone()) {
+                a.push(("period", v));
+            }
+            if let Some(v) =
+                posted_r.map_or(Some("Проведен".to_string()), |r| r.attr.clone())
+            {
+                a.push(("posted", v));
+            }
+            if let Some(v) = key_attr {
+                a.push(("owner", v));
+            }
             if picture {
                 a.push(("image", "StandardRowPicture".to_string()));
             }
-            a.push(("marked", "ПометкаУдаления".to_string()));
+            if let Some(v) = mark_r.map_or(Some("ПометкаУдаления".to_string()), |r| r.attr.clone())
+            {
+                a.push(("marked", v));
+            }
             part_attrs = a;
-            key_column = Some("Ссылка".to_string());
+            key_column = Some(key_col.to_string());
             catalog = false;
             from_end = true;
             pictures = pictures_document();
             normalize = false;
-            order = "Т.Дата, Т.Ссылка".to_string();
+            order = format!("Т.{period_col}, Т.{key_col}");
         }
         MdKind::InformationRegister => {
             let key = generated(o, "RecordKey")
@@ -1159,6 +1622,63 @@ fn shape(
                 text_prop(o, "InformationRegisterPeriodicity").is_some_and(|p| p != "Second");
             let nonperiodic = text_prop(o, "InformationRegisterPeriodicity")
                 .is_some_and(|p| p == "Nonperiodical");
+            let subordinate = text_prop(o, "WriteMode").is_some_and(|m| m == "RecorderSubordinate");
+            info_subordinate = subordinate;
+
+            let period_r = own.and_then(|m| m.period.as_ref());
+            let rec_r = own.and_then(|m| m.registrator.as_ref());
+            let owner_r = own.and_then(|m| m.owner.as_ref());
+            let period_col = period_r.map_or("Период", |r| r.col.as_str());
+            let rec_col = rec_r.map_or("Регистратор", |r| r.col.as_str());
+            let line_col = own
+                .and_then(|m| m.line_number_col.as_deref())
+                .unwrap_or("НомерСтроки");
+            if let Some(ac) = own.and_then(|m| m.active_col.as_deref()) {
+                active_col = ac.to_string();
+            }
+
+            let mut recorders: Vec<String> = Vec::new();
+            if subordinate {
+                recorders = cfg
+                    .objects
+                    .iter()
+                    .filter(|d| d.kind == MdKind::Document)
+                    .filter(|d| match d.prop("RegisterRecords") {
+                        Some(MdValue::RefList(l)) => l.iter().any(|r| {
+                            r.id == Some(o.id)
+                                || r.name == format!("InformationRegister.{}", o.name)
+                        }),
+                        _ => false,
+                    })
+                    .filter_map(|d| generated(d, "Ref"))
+                    .collect();
+                recorders.sort();
+                extra_select.push((format!("Т.{rec_col}"), rec_col.to_string()));
+                extra_select.push((format!("Т.{line_col}"), line_col.to_string()));
+                if picture {
+                    extra_select.push((format!("Т.{active_col}"), active_col.clone()));
+                }
+            }
+            if !nonperiodic {
+                extra_select.push((format!("Т.{period_col}"), period_col.to_string()));
+            }
+            let mut key_dims: Vec<(String, Cell)> = Vec::with_capacity(dims.len());
+            for d in &dims {
+                let qcol = own
+                    .and_then(|m| {
+                        m.dim_cols
+                            .iter()
+                            .find(|(dn, _)| dn == d)
+                            .map(|(_, c)| c.as_str())
+                    })
+                    .unwrap_or(d.as_str());
+                let td = child_type(o, d).ok_or_else(|| {
+                    unobserved(format!("the type of the dimension {d} of {}", o.name))
+                })?;
+                key_dims.push((qcol.to_string(), cell_of_type(cfg, td)?));
+                extra_select.push((format!("Т.{qcol}"), qcol.to_string()));
+            }
+
             let key_name = "СтрокаДинамическогоСписка.ГруппировкаСтроки";
             fields.push(service(
                 key_name,
@@ -1167,7 +1687,12 @@ fn shape(
                 None,
                 Cell::InfoKey {
                     clsid: key,
-                    dims: dims.clone(),
+                    dims: key_dims,
+                    subordinate,
+                    recorders: recorders.clone(),
+                    period_col: period_col.to_string(),
+                    recorder_col: subordinate.then(|| rec_col.to_string()),
+                    line_col: subordinate.then(|| line_col.to_string()),
                 },
             ));
             let pp = if date_only {
@@ -1175,58 +1700,88 @@ fn shape(
             } else {
                 simple(CODE_DATE)
             };
+            let period_used = is_role_used("Period", period_r);
             if nonperiodic {
             } else if t.slice_last {
                 fields.push(service("Period", "Период", pp, Some("Период"), Cell::Date));
-            } else {
-                let Some(period) = is_used("Period") else {
+            } else if period_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = period_r.map_or(("Period", "Период"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                if let Some(period) = period_used {
+                    fields.push(RowField {
+                        id: period.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: pp,
+                        service: false,
+                        column: Some(period_col.to_string()),
+                        cell: Cell::Date,
+                    });
+                } else if own.is_some() {
+                    fields.push(service(en, ru, pp, Some(period_col), Cell::Date));
+                } else {
                     return Err(unobserved(
                         "the rows of a list of a register that does not show Период",
                     ));
-                };
-                fields.push(shown("Period", "Период", period, pp, Cell::Date));
-            }
-            rest(&mut fields, &["Period"])?;
-            for d in &dims {
-                if !fields
-                    .iter()
-                    .any(|f| f.column.as_deref() == Some(d.as_str()))
-                {
-                    return Err(unobserved(
-                        "the rows of a list of a register that does not show each dimension",
-                    ));
                 }
             }
-            let master: Vec<&str> = o
-                .children
-                .iter()
-                .filter(|c| {
-                    c.tag == ChildTag::Dimension
-                        && matches!(c.prop("Master"), Some(MdValue::Bool(true)))
-                })
-                .map(|c| c.name.as_str())
-                .collect();
-            if let [m] = master.as_slice()
-                && !t.slice_last
-                && let Some(i) = fields
+            if subordinate && rec_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = rec_r.map_or(("Recorder", "Регистратор"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                let rec_pat: Vec<BinNode> = recorders
                     .iter()
-                    .position(|f| !f.service && f.column.as_deref() == Some(*m))
-            {
-                let f = fields.remove(i);
-                let at = fields
+                    .map(|c| Ok(BinNode::List(vec![int(CODE_REF), guid(c)?])))
+                    .collect::<Result<_, QueryError>>()?;
+                let rec_cell = Cell::AnyRef {
+                    clsids: recorders.clone(),
+                };
+                if let Some(u) = is_role_used("Recorder", rec_r) {
+                    fields.push(RowField {
+                        id: u.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: rec_pat,
+                        service: false,
+                        column: Some(rec_col.to_string()),
+                        cell: rec_cell,
+                    });
+                } else {
+                    fields.push(service(en, ru, rec_pat, Some(rec_col), rec_cell));
+                }
+                if let Some(u) = used
                     .iter()
-                    .position(|f| !(f.service || f.column.as_deref() == Some("Период")))
-                    .unwrap_or(fields.len());
-                fields.insert(at, f);
+                    .find(|f| f.ru == line_col || f.en == Some("LineNumber"))
+                {
+                    let (len, lru) = if u.en.is_some() {
+                        ("LineNumber", "НомерСтроки")
+                    } else {
+                        (line_col, line_col)
+                    };
+                    fields.push(RowField {
+                        id: u.id,
+                        en: len.into(),
+                        ru: lru.into(),
+                        pattern: vec![BinNode::List(vec![int(CODE_NUM), int(9), int(0), int(1)])],
+                        service: false,
+                        column: Some(line_col.to_string()),
+                        cell: Cell::Num,
+                    });
+                }
             }
-            main_field = if t.slice_last || nonperiodic {
-                String::new()
-            } else {
-                "Период".to_string()
-            };
-            let mut a = vec![("key", key_name.to_string())];
-            if !nonperiodic {
-                a.push(("period", "Период".to_string()));
+            rest(&mut fields, &["Period", "Recorder", "LineNumber"])?;
+            if own.is_none() && !subordinate {
+                for d in &dims {
+                    if !fields
+                        .iter()
+                        .any(|f| f.column.as_deref() == Some(d.as_str()))
+                    {
+                        return Err(unobserved(
+                            "the rows of a list of a register that does not show each dimension",
+                        ));
+                    }
+                }
             }
             let masters: Vec<&str> = o
                 .children
@@ -1237,25 +1792,94 @@ fn shape(
                 })
                 .map(|c| c.name.as_str())
                 .collect();
-            if let [m] = masters.as_slice()
+            let first_master_col: Option<&str> = if subordinate {
+                None
+            } else if let Some(r) = owner_r {
+                r.attr.as_deref()
+            } else {
+                masters.first().copied()
+            };
+            if let Some(mcol) = first_master_col
+                && !t.slice_last
+                && let Some(i) = fields
+                    .iter()
+                    .position(|f| !f.service && f.column.as_deref() == Some(mcol))
+            {
+                let f = fields.remove(i);
+                let at = fields
+                    .iter()
+                    .position(|f| !(f.service || f.column.as_deref() == Some(period_col)))
+                    .unwrap_or(fields.len());
+                fields.insert(at, f);
+            }
+            main_field = if t.slice_last || nonperiodic || period_used.is_none() {
+                String::new()
+            } else {
+                period_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                    if own.is_some() {
+                        String::new()
+                    } else {
+                        "Период".to_string()
+                    }
+                })
+            };
+            let mut a = vec![("key", key_name.to_string())];
+            if !nonperiodic
+                && let Some(v) =
+                    period_r.map_or(Some("Период".to_string()), |r| r.attr.clone())
+            {
+                a.push(("period", v));
+            }
+            if subordinate {
+                if let Some(v) = rec_r.map_or(Some("Регистратор".to_string()), |r| {
+                    r.attr.clone()
+                }) {
+                    a.push(("owner", v));
+                }
+            } else if let Some(mcol) = first_master_col
                 && !t.slice_last
             {
-                a.push(("owner", m.to_string()));
+                a.push(("owner", mcol.to_string()));
             }
             if picture {
                 a.push(("image", "StandardRowPicture".to_string()));
+            }
+            if subordinate
+                && let Some(v) = rec_r.map_or(Some("Регистратор".to_string()), |r| {
+                    r.attr.clone()
+                })
+            {
+                a.push(("registrator", v));
             }
             part_attrs = a;
             key_column = None;
             catalog = false;
             pictures = pictures_info_register();
-            if nonperiodic {
+            if subordinate {
+                from_end = true;
+                normalize = false;
+                order = if nonperiodic {
+                    format!("Т.{rec_col}, Т.{line_col}")
+                } else {
+                    format!("Т.{period_col}, Т.{rec_col}, Т.{line_col}")
+                };
+            } else if nonperiodic {
                 open_end = true;
                 from_end = false;
                 normalize = false;
                 order = dims
                     .iter()
-                    .map(|d| format!("Т.{d}"))
+                    .map(|d| {
+                        let qcol = own
+                            .and_then(|m| {
+                                m.dim_cols
+                                    .iter()
+                                    .find(|(dn, _)| dn == d)
+                                    .map(|(_, c)| c.as_str())
+                            })
+                            .unwrap_or(d.as_str());
+                        format!("Т.{qcol}")
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
             } else if t.slice_last {
@@ -1285,8 +1909,18 @@ fn shape(
             } else {
                 from_end = true;
                 normalize = false;
-                let mut o = vec!["Т.Период".to_string()];
-                o.extend(dims.iter().map(|d| format!("Т.{d}")));
+                let mut o = vec![format!("Т.{period_col}")];
+                o.extend(dims.iter().map(|d| {
+                    let qcol = own
+                        .and_then(|m| {
+                            m.dim_cols
+                                .iter()
+                                .find(|(dn, _)| dn == d)
+                                .map(|(_, c)| c.as_str())
+                        })
+                        .unwrap_or(d.as_str());
+                    format!("Т.{qcol}")
+                }));
                 order = o.join(", ");
             }
         }
@@ -1309,6 +1943,27 @@ fn shape(
             if recorders.is_empty() {
                 return Err(unobserved("an accumulation register without recorders"));
             }
+            accum_balance = balance_register(o);
+            let period_r = own.and_then(|m| m.period.as_ref());
+            let rec_r = own.and_then(|m| m.registrator.as_ref());
+            let period_col = period_r.map_or("Период", |r| r.col.as_str());
+            let rec_col = rec_r.map_or("Регистратор", |r| r.col.as_str());
+            let line_col = own
+                .and_then(|m| m.line_number_col.as_deref())
+                .unwrap_or("НомерСтроки");
+            if let Some(ac) = own.and_then(|m| m.active_col.as_deref()) {
+                active_col = ac.to_string();
+            }
+            if let Some(rt) = own.and_then(|m| m.record_type_col.as_deref()) {
+                accum_rt_col = rt.to_string();
+            }
+            extra_select.push((format!("Т.{period_col}"), period_col.to_string()));
+            extra_select.push((format!("Т.{rec_col}"), rec_col.to_string()));
+            extra_select.push((format!("Т.{line_col}"), line_col.to_string()));
+            if picture {
+                extra_select.push((format!("Т.{active_col}"), active_col.clone()));
+            }
+
             let key_name = "СтрокаДинамическогоСписка.ГруппировкаСтроки";
             fields.push(service(
                 key_name,
@@ -1318,66 +1973,127 @@ fn shape(
                 Cell::AccumKey {
                     clsid: key,
                     recorders: recorders.clone(),
+                    recorder_col: rec_col.to_string(),
+                    line_col: line_col.to_string(),
                 },
             ));
-            let (Some(period), Some(recorder), Some(line)) = (
-                is_used("Period"),
-                is_used("Recorder"),
-                is_used("LineNumber"),
-            ) else {
+            let period_used = is_role_used("Period", period_r);
+            let rec_used = is_role_used("Recorder", rec_r);
+            let line_used = used
+                .iter()
+                .find(|f| f.ru == line_col || f.en == Some("LineNumber"));
+            if own.is_none() && (period_used.is_none() || rec_used.is_none() || line_used.is_none())
+            {
                 return Err(unobserved(
                     "the rows of a list of an accumulation register that does not show Период, Регистратор and \
                      НомерСтроки",
                 ));
-            };
-            fields.push(shown(
-                "Period",
-                "Период",
-                period,
-                simple(CODE_DATE),
-                Cell::Date,
-            ));
-            fields.push(shown(
-                "Recorder",
-                "Регистратор",
-                recorder,
-                recorders
+            }
+            if period_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = period_r.map_or(("Period", "Период"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                if let Some(period) = period_used {
+                    fields.push(RowField {
+                        id: period.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: simple(CODE_DATE),
+                        service: false,
+                        column: Some(period_col.to_string()),
+                        cell: Cell::Date,
+                    });
+                } else {
+                    fields.push(service(
+                        en,
+                        ru,
+                        simple(CODE_DATE),
+                        Some(period_col),
+                        Cell::Date,
+                    ));
+                }
+            }
+            if rec_r.is_none_or(|r| r.attr.is_some()) {
+                let (en, ru) = rec_r.map_or(("Recorder", "Регистратор"), |r| {
+                    (r.en.as_str(), r.ru.as_str())
+                });
+                let rec_pat: Vec<BinNode> = recorders
                     .iter()
                     .map(|c| Ok(BinNode::List(vec![int(CODE_REF), guid(c)?])))
-                    .collect::<Result<_, QueryError>>()?,
-                Cell::AnyRef {
+                    .collect::<Result<_, QueryError>>()?;
+                let rec_cell = Cell::AnyRef {
                     clsids: recorders.clone(),
-                },
-            ));
-            fields.push(shown(
-                "LineNumber",
-                "НомерСтроки",
-                line,
-                vec![BinNode::List(vec![int(CODE_NUM), int(9), int(0), int(1)])],
-                Cell::Num,
-            ));
+                };
+                if let Some(recorder) = rec_used {
+                    fields.push(RowField {
+                        id: recorder.id,
+                        en: en.into(),
+                        ru: ru.into(),
+                        pattern: rec_pat,
+                        service: false,
+                        column: Some(rec_col.to_string()),
+                        cell: rec_cell,
+                    });
+                } else {
+                    fields.push(service(en, ru, rec_pat, Some(rec_col), rec_cell));
+                }
+            }
+            if let Some(line) = line_used {
+                let (en, ru) = if line.en.is_some() {
+                    ("LineNumber", "НомерСтроки")
+                } else {
+                    (line_col, line_col)
+                };
+                fields.push(RowField {
+                    id: line.id,
+                    en: en.into(),
+                    ru: ru.into(),
+                    pattern: vec![BinNode::List(vec![int(CODE_NUM), int(9), int(0), int(1)])],
+                    service: false,
+                    column: Some(line_col.to_string()),
+                    cell: Cell::Num,
+                });
+            }
             rest(&mut fields, &["Period", "Recorder", "LineNumber"])?;
-            main_field = "Регистратор".to_string();
-            let mut a = vec![
-                ("key", key_name.to_string()),
-                ("period", "Период".to_string()),
-                ("owner", "Регистратор".to_string()),
-            ];
+            main_field = if rec_used.is_some() {
+                rec_r.and_then(|r| r.attr.clone()).unwrap_or_else(|| {
+                    if own.is_some() {
+                        String::new()
+                    } else {
+                        "Регистратор".to_string()
+                    }
+                })
+            } else {
+                String::new()
+            };
+            let mut a = vec![("key", key_name.to_string())];
+            if let Some(v) = period_r.map_or(Some("Период".to_string()), |r| r.attr.clone()) {
+                a.push(("period", v));
+            }
+            if let Some(v) = rec_r.map_or(Some("Регистратор".to_string()), |r| {
+                r.attr.clone()
+            }) {
+                a.push(("owner", v));
+            }
             if picture {
                 a.push(("image", "StandardRowPicture".to_string()));
             }
-            a.push(("registrator", "Регистратор".to_string()));
+            if let Some(v) = rec_r.map_or(Some("Регистратор".to_string()), |r| {
+                r.attr.clone()
+            }) {
+                a.push(("registrator", v));
+            }
             part_attrs = a;
             key_column = None;
             catalog = false;
             from_end = true;
-            pictures = if balance_register(o) {
+            pictures = if accum_balance {
                 pictures_accumulation_register()
             } else {
                 pictures_accumulation_turnovers()
             };
             normalize = false;
-            order = "Т.Период, Т.Регистратор, Т.НомерСтроки".to_string();
+            order = format!("Т.{period_col}, Т.{rec_col}, Т.{line_col}");
         }
         _ => return Err(unobserved("the rows of a list of this kind")),
     }
@@ -1444,11 +2160,13 @@ fn shape(
     let hidden_ref = in_all("Ref")
         .filter(|_| is_used("Ref").is_none())
         .map(|r| r.id);
-    if let Some(r) = is_used("Owner")
-        && let Some(f) = fields.iter_mut().find(|f| f.en == "Owner" && f.service)
-    {
-        f.service = false;
-        f.id = r.id;
+    for std_en in ["Owner", "DeletionMark", "Parent"] {
+        if let Some(r) = is_used(std_en)
+            && let Some(f) = fields.iter_mut().find(|f| f.en == std_en && f.service)
+        {
+            f.service = false;
+            f.id = r.id;
+        }
     }
     let first = all_used
         .iter()
@@ -1484,11 +2202,17 @@ fn shape(
             select.push((format!("Т.{c}"), c.clone()));
         }
     }
-    if o.kind == MdKind::AccumulationRegister && picture && balance_register(o) {
+    for (expr, alias) in extra_select {
+        if !select.iter().any(|(_, a)| a == &alias) {
+            select.push((expr, alias));
+        }
+    }
+    if o.kind == MdKind::AccumulationRegister && picture && accum_balance {
         select.push((
-            "ВЫБОР КОГДА Т.ВидДвижения = ЗНАЧЕНИЕ(ВидДвиженияНакопления.Расход) ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ"
-                .to_string(),
-            "ВидДвиженияРасход".to_string(),
+            format!(
+                "ВЫБОР КОГДА Т.{accum_rt_col} = ЗНАЧЕНИЕ(ВидДвиженияНакопления.Расход) ТОГДА ИСТИНА ИНАЧЕ ЛОЖЬ КОНЕЦ"
+            ),
+            expense_col.clone(),
         ));
     }
     let kind_word = match o.kind {
@@ -1513,7 +2237,12 @@ fn shape(
         catalog,
         select,
         source: format!("{kind_word}.{}", o.name),
-        from: if let Some(q) = &t.own_query {
+        from: if let Some(q) = t
+            .own
+            .as_ref()
+            .map(|o| &o.exec_query)
+            .or(t.own_query.as_ref())
+        {
             format!("({q})")
         } else if t.slice_last {
             format!("{kind_word}.{}.СрезПоследних()", o.name)
@@ -1536,6 +2265,16 @@ fn shape(
         doc_pictures: Default::default(),
         doc_picture_base: 0,
         accum_pictures: Default::default(),
+        accum_balance,
+        info_subordinate,
+        info_pictures: Default::default(),
+        journal_doc_clsids,
+        journal_unpostable_clsids,
+        posted_col,
+        marked_col,
+        active_col,
+        expense_col,
+        own_allowed: own.is_some_and(|m| m.allowed),
         predefined_picture: false,
         group_parent: None,
         unpostable: o.kind == MdKind::Document
@@ -2256,8 +2995,13 @@ fn exec_list_table_with(
     } else {
         format!(" УПОРЯДОЧИТЬ ПО {effective_order}")
     };
+    let allowed = if s.own_allowed {
+        "РАЗРЕШЕННЫЕ "
+    } else {
+        ""
+    };
     let text = format!(
-        "ВЫБРАТЬ {top_clause}{} ИЗ {} КАК Т{where_clause}{order}",
+        "ВЫБРАТЬ {allowed}{top_clause}{} ИЗ {} КАК Т{where_clause}{order}",
         cols.join(", "),
         s.from,
     );
@@ -2274,9 +3018,17 @@ fn exec_list_table_with(
         )
         .map_err(code)?;
     }
-    let result = ex
-        .call_method(&q, "Выполнить", &mut [], true)
-        .map_err(code)?;
+    let result = match ex.call_method(&q, "Выполнить", &mut [], true).map_err(code) {
+        Ok(r) => r,
+        Err(QueryError::Code(msg))
+            if s.own_allowed && msg.contains("P6-RecordLevelRestriction") =>
+        {
+            return Err(unobserved(
+                "a dynamic list whose query has РАЗРЕШЕННЫЕ under record-level restrictions",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     ResultTable::open(ex, s, &result)
 }
 
@@ -2292,16 +3044,22 @@ fn lookup_anchor_key(
     ref_ty: &str,
     key_uuid: &str,
 ) -> Result<Option<(Value, Value)>, QueryError> {
+    let key_col = s.key_column.as_deref().unwrap_or("Ссылка");
     let ref_val = super::call::xml_value(ex, ref_ty, key_uuid)?;
     let mut conds = Vec::with_capacity(extra_conds.len() + 1);
-    conds.push("Т.Ссылка = &Ключ".to_string());
+    conds.push(format!("Т.{key_col} = &Ключ"));
     conds.extend(extra_conds.iter().cloned());
     let mut params = Vec::with_capacity(extra_params.len() + 1);
     params.push(("Ключ".to_string(), ref_val));
     params.extend(extra_params.iter().cloned());
     let (where_clause, all_params) = build_list_where(ex, s, t, open_filter, &conds, &params)?;
+    let allowed = if s.own_allowed {
+        "РАЗРЕШЕННЫЕ "
+    } else {
+        ""
+    };
     let text = format!(
-        "ВЫБРАТЬ ПЕРВЫЕ 1 Т.{ord_col} КАК К0, Т.Ссылка КАК К1 ИЗ {} КАК Т{where_clause}",
+        "ВЫБРАТЬ {allowed}ПЕРВЫЕ 1 Т.{ord_col} КАК К0, Т.{key_col} КАК К1 ИЗ {} КАК Т{where_clause}",
         s.from
     );
     let code = |e: bsl_vm::Exception| QueryError::Code(super::exc_text(&e));
@@ -2914,6 +3672,25 @@ fn portion_pictures(s: &Shape, p: &Portion) -> Result<Vec<PictureKind>, QueryErr
     Ok(kinds)
 }
 
+fn row_doc_unpostable(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    row: &[(String, Value)],
+) -> Result<bool, QueryError> {
+    if s.journal_unpostable_clsids.is_empty() {
+        return Ok(s.unpostable);
+    }
+    let key_col = s.key_column.as_deref().unwrap_or("Ссылка");
+    let Some(r) = col(row, key_col) else {
+        return Ok(false);
+    };
+    let clsid = value_clsid(ex, cfg, &s.journal_doc_clsids, r)?;
+    Ok(s.journal_unpostable_clsids
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&clsid)))
+}
+
 fn row_cells(
     ex: &mut Execution,
     cfg: &Configuration,
@@ -2926,7 +3703,7 @@ fn row_cells(
         let c = match &f.cell {
             Cell::Picture => {
                 let marked =
-                    col(row, "ПометкаУдаления").is_some_and(|v| matches!(v, Value::Bool(true)));
+                    col(row, &s.marked_col).is_some_and(|v| matches!(v, Value::Bool(true)));
                 let is_doc = s.key_column.is_some()
                     && (s.source.starts_with("Документ.")
                         || s.source.starts_with("ЖурналДокументов."));
@@ -2953,17 +3730,30 @@ fn row_cells(
                             .map_or(0, |i| i as i128)
                     }
                     _ if s.catalog => 0,
-                    _ if s.source.starts_with("РегистрНакопления.") => {
-                        let expense = col(row, "ВидДвиженияРасход")
-                            .is_some_and(|v| matches!(v, Value::Bool(true)));
-                        s.accum_pictures
+                    _ if s.info_subordinate => {
+                        let inactive = matches!(col(row, &s.active_col), Some(Value::Bool(false)));
+                        s.info_pictures
                             .borrow()
                             .iter()
-                            .position(|k| *k == expense)
+                            .position(|k| *k == inactive)
                             .map_or(0, |i| i as i128)
                     }
+                    _ if s.source.starts_with("РегистрНакопления.") => {
+                        match AccumPicture::of(row, s.accum_balance, &s.active_col, &s.expense_col)
+                        {
+                            Some(kind) => s
+                                .accum_pictures
+                                .borrow()
+                                .iter()
+                                .position(|k| *k == kind)
+                                .map_or(0, |i| i as i128),
+                            None => -1,
+                        }
+                    }
                     Some(_) if is_doc => {
-                        let kind = DocPicture::of(row, s.unpostable)?;
+                        let unpostable = row_doc_unpostable(ex, cfg, s, row)?;
+                        let kind =
+                            DocPicture::of_cols(row, unpostable, &s.posted_col, &s.marked_col);
                         s.doc_pictures
                             .borrow()
                             .iter()
@@ -2976,13 +3766,19 @@ fn row_cells(
                 RowNode::Node(BinNode::List(vec![int(CODE_NUM), int(n)]))
             }
             Cell::DocType { clsids } => {
-                let r = col(row, "Ссылка").cloned().unwrap_or(Value::Undefined);
+                let key_col = s.key_column.as_deref().unwrap_or("Ссылка");
+                let r = col(row, key_col).cloned().unwrap_or(Value::Undefined);
                 let clsid = value_clsid(ex, cfg, clsids, &r)?;
                 RowNode::Node(BinNode::List(vec![int(CODE_TYPE), guid(&clsid)?]))
             }
-            Cell::AccumKey { clsid, recorders } => {
-                let recorder = col(row, "Регистратор").cloned().unwrap_or(Value::Undefined);
-                let line = col(row, "НомерСтроки").cloned().unwrap_or(Value::Undefined);
+            Cell::AccumKey {
+                clsid,
+                recorders,
+                recorder_col,
+                line_col,
+            } => {
+                let recorder = col(row, recorder_col).cloned().unwrap_or(Value::Undefined);
+                let line = col(row, line_col).cloned().unwrap_or(Value::Undefined);
                 RowNode::List(vec![
                     RowNode::Node(int(CODE_REF)),
                     RowNode::Node(guid(clsid)?),
@@ -3001,26 +3797,52 @@ fn row_cells(
                     ]),
                 ])
             }
-            Cell::InfoKey { clsid, dims } => {
-                let period = col(row, "Период").cloned().unwrap_or(Value::Undefined);
+            Cell::InfoKey {
+                clsid,
+                dims,
+                subordinate,
+                recorders,
+                period_col,
+                recorder_col,
+                line_col,
+            } => {
+                let period = col(row, period_col).cloned().unwrap_or(Value::Undefined);
                 let mut k: Vec<RowNode> = vec![
                     RowNode::Node(int(2)),
                     RowNode::Node(BinNode::List(vec![
                         int(CODE_DATE),
                         int(date_ticks(&period)),
                     ])),
-                    RowNode::Node(int(0)),
-                    RowNode::Glued(Atom::int(0)),
-                    RowNode::Node(int(dims.len() as i128)),
                 ];
-                for d in dims {
-                    let f = s
-                        .fields
-                        .iter()
-                        .find(|f| f.column.as_deref() == Some(d.as_str()))
-                        .ok_or_else(|| unobserved("a dimension of the key"))?;
-                    let v = col(row, d).cloned().unwrap_or(Value::Undefined);
-                    k.push(plain_cell(ex, cfg, s, &f.cell, &v)?);
+                if *subordinate {
+                    let rec_val = recorder_col
+                        .as_deref()
+                        .and_then(|c| col(row, c))
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
+                    let line_val = line_col
+                        .as_deref()
+                        .and_then(|c| col(row, c))
+                        .cloned()
+                        .unwrap_or(Value::Undefined);
+                    k.push(plain_cell(
+                        ex,
+                        cfg,
+                        s,
+                        &Cell::AnyRef {
+                            clsids: recorders.clone(),
+                        },
+                        &rec_val,
+                    )?);
+                    k.push(RowNode::Node(number_atom(&line_val)));
+                } else {
+                    k.push(RowNode::Node(int(0)));
+                    k.push(RowNode::Glued(Atom::int(0)));
+                }
+                k.push(RowNode::Node(int(dims.len() as i128)));
+                for (qcol, cell) in dims {
+                    let v = col(row, qcol).cloned().unwrap_or(Value::Undefined);
+                    k.push(plain_cell(ex, cfg, s, cell, &v)?);
                 }
                 k.push(RowNode::Node(int(0)));
                 k.push(RowNode::Node(int(0)));
@@ -3513,20 +4335,32 @@ fn write_portion_rows(
         && (s.source.starts_with("Документ.") || s.source.starts_with("ЖурналДокументов."))
     {
         for r in p.forward.iter().chain(p.backward.iter().rev()) {
-            let k = DocPicture::of(&r.cells, s.unpostable)?;
+            let unpostable = row_doc_unpostable(ex, cfg, s, &r.cells)?;
+            let k = DocPicture::of_cols(&r.cells, unpostable, &s.posted_col, &s.marked_col);
             if !doc_pictures.contains(&k) {
                 doc_pictures.push(k);
             }
         }
     }
     *s.doc_pictures.borrow_mut() = doc_pictures;
-    let mut accum_pictures = Vec::new();
-    if s.picture && s.pictures == pictures_accumulation_register() {
+    let mut info_pictures = Vec::new();
+    if s.picture && s.info_subordinate {
         for r in p.forward.iter().chain(p.backward.iter().rev()) {
-            let expense =
-                col(&r.cells, "ВидДвиженияРасход").is_some_and(|v| matches!(v, Value::Bool(true)));
-            if !accum_pictures.contains(&expense) {
-                accum_pictures.push(expense);
+            let inactive = matches!(col(&r.cells, &s.active_col), Some(Value::Bool(false)));
+            if !info_pictures.contains(&inactive) {
+                info_pictures.push(inactive);
+            }
+        }
+    }
+    *s.info_pictures.borrow_mut() = info_pictures;
+    let mut accum_pictures = Vec::new();
+    if s.picture && s.source.starts_with("РегистрНакопления.") {
+        for r in p.forward.iter().chain(p.backward.iter().rev()) {
+            if let Some(k) =
+                AccumPicture::of(&r.cells, s.accum_balance, &s.active_col, &s.expense_col)
+                && !accum_pictures.contains(&k)
+            {
+                accum_pictures.push(k);
             }
         }
     }
@@ -3709,14 +4543,24 @@ fn write_tail(
                 }
                 out.push_str("</picmnf>");
             }
+        } else if !s.info_pictures.borrow().is_empty() {
+            out.push_str("<picmnf>");
+            for inactive in s.info_pictures.borrow().iter() {
+                let m = if *inactive {
+                    picture_info_register_inactive()
+                } else {
+                    pictures_info_register()
+                };
+                out.push_str(
+                    m.trim_start_matches("<picmnf>")
+                        .trim_end_matches("</picmnf>"),
+                );
+            }
+            out.push_str("</picmnf>");
         } else if !s.accum_pictures.borrow().is_empty() {
             out.push_str("<picmnf>");
-            for expense in s.accum_pictures.borrow().iter() {
-                let m = if *expense {
-                    picture_accumulation_expense()
-                } else {
-                    pictures_accumulation_register()
-                };
+            for k in s.accum_pictures.borrow().iter() {
+                let m = k.manifest();
                 out.push_str(
                     m.trim_start_matches("<picmnf>")
                         .trim_end_matches("</picmnf>"),
@@ -4716,6 +5560,7 @@ pub(crate) struct ListAsk {
     pub(crate) group_sl: Option<(String, String, String)>,
     pub(crate) group_c: Option<(String, String, String)>,
     pub(crate) group_on: Option<(String, String, String)>,
+    pub(crate) group_current: Option<(String, String, String)>,
     pub(crate) check_on: Vec<String>,
     pub(crate) check_c: Option<(String, String)>,
     pub(crate) check_sl: Option<(String, String)>,
@@ -5059,6 +5904,9 @@ fn filter_condition(
             let one = |ex: &mut Execution| -> Result<Value, QueryError> {
                 match right {
                     FilterValue::One(ty, text) => super::query::param_value(ex, ty, text),
+                    FilterValue::None if matches!(comparison.as_str(), "Equal" | "NotEqual") => {
+                        Ok(Value::Undefined)
+                    }
                     _ => Err(unobserved(format!(
                         "the right value of the comparison {comparison} of a filter of a list"
                     ))),
@@ -5733,6 +6581,7 @@ pub(crate) fn read_ask(body: &[u8]) -> Result<ListAsk, QueryError> {
         group_sl: read_group_row(&r, "checkSL"),
         group_c: read_group_row(&r, "checkC"),
         group_on: read_group_row(&r, "checkON"),
+        group_current: read_group_row(&r, "current").filter(|_| b("autoParent")),
         check_on: {
             let mut v: Vec<String> = Vec::new();
             for c in r.children().filter(|c| c.tag_name().name() == "checkON") {
@@ -5949,9 +6798,7 @@ fn compile_search(ex: &mut Execution, search: &ListSearch) -> Result<SearchMatch
                 &search.value
             };
             let v = super::call::xml_value(ex, "Дата", text)?;
-            if text.ends_with("T00:00:00")
-                && let Value::Date(d) = v
-            {
+            if let Value::Date(d) = v {
                 let p = d.parts();
                 return Ok(SearchMatcher::DateDay(p.year, p.month, p.day));
             }
@@ -6181,44 +7028,57 @@ fn user_order_clause(
     let mut parts = Vec::new();
     for (field, desc) in items {
         let d = dir(*desc);
-        let refs: Vec<String> = field_type(cfg, t, field)
+        let mut refs: Vec<String> = field_type(cfg, t, field)
             .map(|td| td.types.iter().map(|x| x.name.to_string()).collect())
             .unwrap_or_default();
-        let single = |prefix: &str| -> Option<String> {
-            match refs.as_slice() {
-                [one] => one.rsplit_once(prefix).map(|(_, n)| n.to_string()),
-                _ => None,
-            }
-        };
-        if let Some(name) = single("CatalogRef.") {
-            let as_code = cfg
+        if let [one] = refs.as_slice()
+            && let Some(chart) = one.strip_prefix("cfg:Characteristic.")
+            && let Some(MdValue::Type(ct)) = cfg
                 .objects
                 .iter()
-                .find(|o| o.kind == MdKind::Catalog && o.name == name)
-                .is_some_and(|o| {
-                    matches!(o.prop("DefaultPresentation"), Some(MdValue::Text(p)) if p == "AsCode")
-                });
-            let by = if as_code {
-                "Код"
-            } else {
-                "Наименование"
-            };
-            parts.push(format!("Т.{field}.{by}{d}"));
-        } else if single("DocumentRef.").is_some()
-            || (refs.is_empty()
-                && matches!(field.as_str(), "Регистратор" | "Recorder")
-                && matches!(
-                    t.object.kind,
-                    MdKind::AccumulationRegister
-                        | MdKind::InformationRegister
-                        | MdKind::AccountingRegister
-                        | MdKind::CalculationRegister
-                ))
+                .find(|o| o.kind == MdKind::ChartOfCharacteristicTypes && o.name == chart)
+                .and_then(|o| o.prop("Type"))
+        {
+            refs = ct.types.iter().map(|x| x.name.to_string()).collect();
+        }
+        if refs.is_empty()
+            && t.object.kind == MdKind::Catalog
+            && matches!(field.as_str(), "Владелец" | "Owner")
+            && let Some(MdValue::RefList(l)) = t.object.prop("Owners")
+        {
+            refs = l
+                .iter()
+                .map(|r| {
+                    r.name
+                        .replacen(
+                            "ChartOfCharacteristicTypes.",
+                            "ChartOfCharacteristicTypesRef.",
+                            1,
+                        )
+                        .replacen("Catalog.", "CatalogRef.", 1)
+                })
+                .collect();
+        }
+        if refs.is_empty()
+            && matches!(field.as_str(), "Регистратор" | "Recorder")
+            && matches!(
+                t.object.kind,
+                MdKind::AccumulationRegister
+                    | MdKind::InformationRegister
+                    | MdKind::AccountingRegister
+                    | MdKind::CalculationRegister
+            )
         {
             parts.push(format!("Т.{field}.Дата{d}"));
             parts.push(format!("Т.{field}{d}"));
-        } else {
-            parts.push(format!("Т.{field}{d}"));
+            continue;
+        }
+        match auto_order(cfg, field, &refs) {
+            Some(first) => {
+                parts.push(format!("{first}{d}"));
+                parts.push(format!("Т.{field}{d}"));
+            }
+            None => parts.push(format!("Т.{field}{d}")),
         }
     }
     let last = items.last().is_some_and(|(_, desc)| *desc);
@@ -6244,6 +7104,64 @@ fn user_order_clause(
         }
     }
     parts.join(", ")
+}
+
+fn auto_order(cfg: &Configuration, field: &str, types: &[String]) -> Option<String> {
+    let mut arms = Vec::new();
+    let mut any_ref = false;
+    for ty in types {
+        let Some((kind, name)) = ty.split_once("Ref.") else {
+            continue;
+        };
+        any_ref = true;
+        let kind = kind.rsplit(':').next().unwrap_or(kind);
+        let (table, by) = match kind {
+            "Catalog" | "ChartOfCharacteristicTypes" => {
+                let md = if kind == "Catalog" {
+                    MdKind::Catalog
+                } else {
+                    MdKind::ChartOfCharacteristicTypes
+                };
+                let as_code = cfg
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == md && o.name == name)
+                    .is_some_and(|o| {
+                        matches!(o.prop("DefaultPresentation"), Some(MdValue::Text(p)) if p == "AsCode")
+                    });
+                let table = if kind == "Catalog" {
+                    "Справочник"
+                } else {
+                    "ПланВидовХарактеристик"
+                };
+                (
+                    table,
+                    if as_code {
+                        "Код"
+                    } else {
+                        "Наименование"
+                    },
+                )
+            }
+            "Document" => ("Документ", "Дата"),
+            _ => return None,
+        };
+        arms.push((format!("{table}.{name}"), by));
+    }
+    if !any_ref {
+        return None;
+    }
+    if let ([(_, by)], 1) = (arms.as_slice(), types.len()) {
+        return Some(format!("Т.{field}.{by}"));
+    }
+    let mut case = String::from("ВЫБОР");
+    for (table, by) in &arms {
+        case.push_str(&format!(
+            " КОГДА Т.{field} ССЫЛКА {table} ТОГДА Т.{field}.{by}"
+        ));
+    }
+    case.push_str(&format!(" ИНАЧЕ Т.{field} КОНЕЦ"));
+    Some(case)
 }
 
 pub(crate) fn unchanged_user_settings(
@@ -6294,7 +7212,7 @@ fn dlist_group_rows(
             && ask.group_sl.is_none()
             && ask.group_on.is_none()
         {
-            return dlist_group_positioned(app, ex, l, ask, group, None, None, None);
+            return dlist_group_positioned(app, ex, l, ask, group, None, None, None, true);
         }
     }
     let plain = ask.search.is_none()
@@ -6316,6 +7234,18 @@ fn dlist_group_rows(
         && ask.forward
         && ask.backward
         && ask.auto_level
+        && ask.check_c.is_none()
+        && ask.check_sl.is_none()
+        && ask.group_current.is_none()
+        && let Some((_, key)) = &ask.current
+    {
+        return dlist_group_current_doc(app, ex, l, ask, group, key);
+    }
+    if plain
+        && ask.refresh
+        && ask.forward
+        && ask.backward
+        && ask.auto_level
         && let Some(c) = &ask.group_c
         && ask.group_sl.as_ref().is_none_or(|sl| sl == c)
     {
@@ -6328,7 +7258,21 @@ fn dlist_group_rows(
             Some(c),
             ask.group_sl.as_ref(),
             ask.group_on.as_ref(),
+            true,
         );
+    }
+    if plain
+        && !ask.refresh
+        && ask.forward
+        && ask.backward
+        && !ask.auto_level
+        && ask.check_c.is_none()
+        && ask.check_sl.is_none()
+        && ask.group_c.is_none()
+        && ask.group_sl.is_none()
+        && let Some(cur) = &ask.group_current
+    {
+        return dlist_group_positioned(app, ex, l, ask, group, Some(cur), None, None, false);
     }
     if plain
         && !ask.refresh
@@ -6340,7 +7284,7 @@ fn dlist_group_rows(
         && ask.group_sl.is_none()
         && let Some(on) = &ask.group_on
     {
-        return dlist_group_positioned(app, ex, l, ask, group, None, None, Some(on));
+        return dlist_group_positioned(app, ex, l, ask, group, None, None, Some(on), true);
     }
     if plain
         && !ask.refresh
@@ -6353,7 +7297,7 @@ fn dlist_group_rows(
         && ask.group_sl.is_none()
         && ask.group_on.is_none()
     {
-        return dlist_group_positioned(app, ex, l, ask, group, None, None, None);
+        return dlist_group_positioned(app, ex, l, ask, group, None, None, None, true);
     }
     if plain
         && !ask.refresh
@@ -6416,6 +7360,7 @@ fn groups_of(
     all: &[Row],
     group: &str,
     clsid: &str,
+    desc: bool,
 ) -> Result<Vec<(String, String, Value)>, QueryError> {
     let mut groups: Vec<(String, String, Value)> = Vec::new();
     for r in all {
@@ -6431,7 +7376,17 @@ fn groups_of(
         groups.push((id, pr, v));
     }
     groups.sort_by_key(|(id, pr, _)| (id != EMPTY_UUID, bsl_prim::fold_name(pr).replace('ё', "е")));
+    if desc {
+        groups.reverse();
+    }
     Ok(groups)
+}
+
+fn group_desc(l: &ListRef, group: &str) -> bool {
+    l.user_order
+        .borrow()
+        .first()
+        .is_some_and(|(f, desc)| *desc && f == group)
 }
 
 fn group_fields(
@@ -6617,10 +7572,16 @@ fn group_parent_xml(vty: &str, value: &str, name: &str) -> String {
     gp
 }
 
-fn doc_pictures_of(rows: &[&Row], unpostable: bool) -> Result<Vec<DocPicture>, QueryError> {
+fn doc_pictures_of(
+    ex: &mut Execution,
+    cfg: &Configuration,
+    s: &Shape,
+    rows: &[&Row],
+) -> Result<Vec<DocPicture>, QueryError> {
     let mut kinds = Vec::new();
     for r in rows {
-        let k = DocPicture::of(&r.cells, unpostable)?;
+        let unpostable = row_doc_unpostable(ex, cfg, s, &r.cells)?;
+        let k = DocPicture::of_cols(&r.cells, unpostable, &s.posted_col, &s.marked_col);
         if !kinds.contains(&k) {
             kinds.push(k);
         }
@@ -6690,7 +7651,7 @@ fn dlist_group_refresh(
         .ok_or_else(|| unobserved("a refresh of a grouped list on a row not in it"))?;
     let gv = col(&row.cells, group).cloned().unwrap_or(Value::Undefined);
     let gid = group_id(ex, cfg, &clsid, &gv)?;
-    let groups = groups_of(ex, cfg, &all, group, &clsid)?;
+    let groups = groups_of(ex, cfg, &all, group, &clsid, group_desc(l, group))?;
     let gpos = groups
         .iter()
         .position(|(i, _, _)| *i == gid)
@@ -6735,7 +7696,7 @@ fn dlist_group_refresh(
     let row_group = s.fields.iter().map(|f| f.id).max().unwrap_or(0) + 1;
     let docs: Vec<&Row> = forward.iter().chain(backward.iter()).copied().collect();
     let kinds = if l.picture {
-        doc_pictures_of(&docs, s.unpostable)?
+        doc_pictures_of(ex, cfg, &s, &docs)?
     } else {
         Vec::new()
     };
@@ -6830,6 +7791,114 @@ fn dlist_group_refresh(
     Ok(out)
 }
 
+fn dlist_group_current_doc(
+    app: &Application,
+    ex: &mut Execution,
+    l: &ListRef,
+    ask: &ListAsk,
+    group: &str,
+    key: &str,
+) -> Result<String, QueryError> {
+    let cfg: &Configuration = &app.model().config;
+    let (t, mut s, all, clsid) = grouped_rows(app, ex, l, group)?;
+    if !(ask.need_descr || !ask.has_digest) || !s.source.starts_with("Документ.") {
+        return Err(unobserved(
+            "a grouped list positioned on <current> other than observed",
+        ));
+    }
+    let row = all
+        .iter()
+        .find(|r| r.key.as_deref() == Some(key))
+        .ok_or_else(|| unobserved("a grouped list positioned on a row not in it"))?;
+    let gv = col(&row.cells, group).cloned().unwrap_or(Value::Undefined);
+    let gid = group_id(ex, cfg, &clsid, &gv)?;
+    let mut in_group: Vec<&Row> = Vec::new();
+    for r in &all {
+        let v = col(&r.cells, group).cloned().unwrap_or(Value::Undefined);
+        if group_id(ex, cfg, &clsid, &v)? == gid {
+            in_group.push(r);
+        }
+    }
+    let at = in_group
+        .iter()
+        .position(|r| r.key.as_deref() == Some(key))
+        .ok_or_else(|| unobserved("the current row in its group"))?;
+    let size = ask
+        .page
+        .checked_add(3)
+        .ok_or_else(|| QueryError::Request(format!("dlist: page {}", ask.page)))?;
+    let forward: Vec<&Row> = in_group[at..].iter().take(size).copied().collect();
+    let back_from = at.saturating_sub(size);
+    let backward: Vec<&Row> = in_group[back_from..at].iter().rev().copied().collect();
+    let vty = format!("cfg:{}", ref_type_name(cfg, &clsid)?);
+    with_group_key(&mut s, group, clsid);
+    s.group_parent = Some(group_parent_xml(&vty, &gid, group));
+    let docs: Vec<&Row> = forward.iter().chain(backward.iter()).copied().collect();
+    let kinds = if l.picture {
+        doc_pictures_of(ex, cfg, &s, &docs)?
+    } else {
+        Vec::new()
+    };
+    *s.doc_pictures.borrow_mut() = kinds.clone();
+    let mut out = String::from(super::xml::PROLOG);
+    open_response(&mut out, &s, "0", true);
+    let mut fa: Vec<(&'static str, String)> = Vec::new();
+    if at == 0 {
+        fa.push(("fif", "true".to_string()));
+    }
+    if at + forward.len() >= in_group.len() {
+        fa.push(("lil", "true".to_string()));
+    }
+    write_part(
+        &mut out,
+        ex,
+        cfg,
+        &s,
+        &t,
+        "forward",
+        fa,
+        true,
+        &forward,
+        None,
+        &[],
+    )?;
+    let ba = if back_from == 0 {
+        vec![("fif", "true".to_string())]
+    } else {
+        Vec::new()
+    };
+    write_part(
+        &mut out,
+        ex,
+        cfg,
+        &s,
+        &t,
+        "backward",
+        ba,
+        false,
+        &backward,
+        None,
+        &[],
+    )?;
+    if l.picture && !kinds.is_empty() {
+        out.push_str("<picmnf>");
+        for k in &kinds {
+            out.push_str(
+                k.manifest()
+                    .trim_start_matches("<picmnf>")
+                    .trim_end_matches("</picmnf>"),
+            );
+        }
+        out.push_str("</picmnf>");
+    }
+    let mut items = Vec::new();
+    column_refs(ex, cfg, &s, &docs, &mut items)?;
+    write_sorted_refs(&mut out, items);
+    leaf(&mut out, "normalizeKeys", &[], "false");
+    out.push_str("</response>");
+    Ok(out)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the rows of a grouped list and the three of its checks"
@@ -6843,6 +7912,7 @@ fn dlist_group_positioned(
     c: Option<&(String, String, String)>,
     sl: Option<&(String, String, String)>,
     on: Option<&(String, String, String)>,
+    echo_c: bool,
 ) -> Result<String, QueryError> {
     let cfg: &Configuration = &app.model().config;
     let named = |g: Option<&(String, String, String)>| g.is_none_or(|g| g.2 == group);
@@ -6857,7 +7927,7 @@ fn dlist_group_positioned(
             "a refresh of a grouped list with an expanded group other than of documents",
         ));
     }
-    let groups = groups_of(ex, cfg, &all, group, &clsid)?;
+    let groups = groups_of(ex, cfg, &all, group, &clsid, group_desc(l, group))?;
     let gpos = match c {
         Some(c) => groups
             .iter()
@@ -6910,7 +7980,7 @@ fn dlist_group_positioned(
         None => String::new(),
     });
     let kinds = if l.picture {
-        doc_pictures_of(&opened, s.unpostable)?
+        doc_pictures_of(ex, cfg, &s, &opened)?
     } else {
         Vec::new()
     };
@@ -6995,7 +8065,7 @@ fn dlist_group_positioned(
         None => items.push((clsid.clone(), shown)),
     }
     write_sorted_refs(&mut out, items);
-    for (tag, g) in [("checkSL", sl), ("checkC", c)] {
+    for (tag, g) in [("checkSL", sl), ("checkC", c.filter(|_| echo_c))] {
         let Some(g) = g else {
             continue;
         };
@@ -7028,7 +8098,7 @@ fn dlist_group_root(
         ));
     }
     let (_t, mut s, all, clsid) = grouped_rows(app, ex, l, group)?;
-    let groups = groups_of(ex, cfg, &all, group, &clsid)?;
+    let groups = groups_of(ex, cfg, &all, group, &clsid, group_desc(l, group))?;
     let size = ask
         .page
         .checked_add(3)
@@ -7771,7 +8841,9 @@ fn dlist_answer_of(
     if let Some(m) = &l.manual {
         return dlist_manual(app, ex, m, ask, form, items);
     }
-    if let Some(g) = &l.group_field {
+    if let Some(g) = &l.group_field
+        && !(ask.source == Some(0) && !ask.show_tree && ask.group_parent.is_none())
+    {
         return dlist_group_rows(app, ex, l, ask, g);
     }
     let cfg: &Configuration = &app.model().config;
@@ -9242,6 +10314,16 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             doc_pictures: Default::default(),
             doc_picture_base: 0,
             accum_pictures: Default::default(),
+            accum_balance: false,
+            info_subordinate: false,
+            info_pictures: Default::default(),
+            journal_doc_clsids: Vec::new(),
+            journal_unpostable_clsids: Vec::new(),
+            posted_col: "Проведен".to_string(),
+            marked_col: "ПометкаУдаления".to_string(),
+            active_col: "Активность".to_string(),
+            expense_col: "ВидДвижения".to_string(),
+            own_allowed: false,
             predefined_picture: false,
             group_parent: None,
             unpostable: false,
@@ -9415,6 +10497,16 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
             doc_pictures: Default::default(),
             doc_picture_base: 0,
             accum_pictures: Default::default(),
+            accum_balance: false,
+            info_subordinate: false,
+            info_pictures: Default::default(),
+            journal_doc_clsids: Vec::new(),
+            journal_unpostable_clsids: Vec::new(),
+            posted_col: "Проведен".to_string(),
+            marked_col: "ПометкаУдаления".to_string(),
+            active_col: "Активность".to_string(),
+            expense_col: "ВидДвижения".to_string(),
+            own_allowed: false,
             predefined_picture: false,
             group_parent: None,
             unpostable: false,
@@ -9621,6 +10713,16 @@ fn shape_manual(cfg: &Configuration, l: &super::dlist::ManualList) -> Result<Sha
         doc_pictures: Default::default(),
         doc_picture_base: 0,
         accum_pictures: Default::default(),
+        accum_balance: false,
+        info_subordinate: false,
+        info_pictures: Default::default(),
+        journal_doc_clsids: Vec::new(),
+        journal_unpostable_clsids: Vec::new(),
+        posted_col: "Проведен".to_string(),
+        marked_col: "ПометкаУдаления".to_string(),
+        active_col: "Активность".to_string(),
+        expense_col: "ВидДвижения".to_string(),
+        own_allowed: false,
         predefined_picture: !l.aliased && l.service_selected.contains(&"Предопределенный"),
         group_parent: None,
         unpostable: false,
@@ -9814,6 +10916,16 @@ fn write_dsfd_manual_grouped(
         doc_pictures: Default::default(),
         doc_picture_base: 0,
         accum_pictures: Default::default(),
+        accum_balance: false,
+        info_subordinate: false,
+        info_pictures: Default::default(),
+        journal_doc_clsids: Vec::new(),
+        journal_unpostable_clsids: Vec::new(),
+        posted_col: "Проведен".to_string(),
+        marked_col: "ПометкаУдаления".to_string(),
+        active_col: "Активность".to_string(),
+        expense_col: "ВидДвижения".to_string(),
+        own_allowed: false,
         predefined_picture: false,
         group_parent: None,
         unpostable: false,

@@ -644,6 +644,65 @@ fn column_of(
     }))
 }
 
+pub(crate) fn stored_field(
+    cfg: &Configuration,
+    c: &CharColumn,
+) -> Option<super::customize::StoredField> {
+    let pattern = pattern(cfg, c.td.as_ref()?)?;
+    Some(super::customize::StoredField {
+        pattern,
+        data_path: format!(
+            "{}.{}.[{}]",
+            c.attr,
+            c.via.as_deref().unwrap_or("Ref"),
+            c.kind.to_lowercase()
+        ),
+    })
+}
+
+pub(crate) fn pattern(cfg: &Configuration, td: &md_model::TypeDescription) -> Option<String> {
+    let [t] = td.types.as_slice() else {
+        return None;
+    };
+    let name = t.name.to_string();
+    let one = match name.as_str() {
+        "xs:boolean" => "{\"B\"}".to_string(),
+        "xs:string" => match td.string {
+            Some(q) if q.length != 0 || q.fixed => {
+                format!("{{\"S\",{},{}}}", q.length, u8::from(!q.fixed))
+            }
+            _ => "{\"S\"}".to_string(),
+        },
+        "xs:decimal" => match td.number {
+            Some(q) if q.digits != 0 || q.fraction != 0 || q.nonnegative => format!(
+                "{{\"N\",{},{},{}}}",
+                q.digits,
+                q.fraction,
+                u8::from(q.nonnegative)
+            ),
+            _ => "{\"N\"}".to_string(),
+        },
+        "xs:dateTime" => match td.date {
+            Some(md_model::DateFractions::Date) => "{\"D\",\"D\"}".to_string(),
+            Some(md_model::DateFractions::Time) => "{\"D\",\"T\"}".to_string(),
+            _ => "{\"D\"}".to_string(),
+        },
+        _ => {
+            let r = name.strip_prefix("cfg:")?;
+            if !r.split_once('.').is_some_and(|(k, _)| k.ends_with("Ref")) {
+                return None;
+            }
+            let mut ids = cfg.index.types.iter().filter(|(_, n)| n.as_str() == r);
+            let (id, _) = ids.next()?;
+            if ids.next().is_some() {
+                return None;
+            }
+            format!("{{\"#\",{}}}", id.to_string().to_lowercase())
+        }
+    };
+    Some(format!("{{\"Pattern\",{one}}}"))
+}
+
 pub(crate) fn place_after(
     table: &form_model::Item,
     order: &[(String, Vec<String>)],

@@ -99,9 +99,9 @@ pub(crate) fn encode_picture(
     if root.name != tag || !root.attrs.is_empty() || root.text.is_some() || root.expanded {
         return Err(PictureEncodeError::InvalidShape);
     }
-    let (candidate, transparent) = match root.children.as_slice() {
-        [] => (None, true),
-        [reference, transparent] => {
+    let (candidate, transparent, tx, ty) = match root.children.as_slice() {
+        [] => (None, true, -1i64, -1i64),
+        [reference, transparent] | [reference, transparent, _] => {
             let reference = leaf(reference, "xr:Ref")?;
             if reference.is_empty() {
                 return Err(PictureEncodeError::InvalidShape);
@@ -111,7 +111,35 @@ pub(crate) fn encode_picture(
                 "false" => false,
                 _ => return Err(PictureEncodeError::InvalidShape),
             };
-            (Some(resolve(ui, index, reference)?), transparent)
+            let (tx, ty) = if let Some(pixel) = root.children.get(2) {
+                if pixel.name != "xr:TransparentPixel"
+                    || !pixel.children.is_empty()
+                    || pixel.text.is_some()
+                    || pixel.expanded
+                {
+                    return Err(PictureEncodeError::InvalidShape);
+                }
+                let [(kx, vx), (ky, vy)] = pixel.attrs.as_slice() else {
+                    return Err(PictureEncodeError::InvalidShape);
+                };
+                if kx != "x" || ky != "y" {
+                    return Err(PictureEncodeError::InvalidShape);
+                }
+                let coord = |v: &str| {
+                    v.parse::<i64>()
+                        .ok()
+                        .filter(|n| n.to_string() == v)
+                        .ok_or(PictureEncodeError::InvalidShape)
+                };
+                let (tx, ty) = (coord(vx)?, coord(vy)?);
+                if tx == -1 && ty == -1 {
+                    return Err(PictureEncodeError::InvalidShape);
+                }
+                (tx, ty)
+            } else {
+                (-1, -1)
+            };
+            (Some(resolve(ui, index, reference)?), transparent, tx, ty)
         }
         _ => return Err(PictureEncodeError::InvalidShape),
     };
@@ -120,8 +148,8 @@ pub(crate) fn encode_picture(
         Node::int(i64::from(candidate.is_some())),
         candidate.map_or_else(|| Node::list(vec![Node::int(0)]), Candidate::node),
         Node::str(""),
-        Node::int(-1),
-        Node::int(-1),
+        Node::int(tx),
+        Node::int(ty),
         Node::int(i64::from(transparent)),
         Node::int(0),
         Node::str(""),

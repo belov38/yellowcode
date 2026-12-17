@@ -50,6 +50,9 @@ pub(crate) struct Query {
     provider: Arc<dyn QueryHostProvider>,
 }
 impl Query {
+    pub(crate) fn provider(&self) -> Arc<dyn QueryHostProvider> {
+        self.provider.clone()
+    }
     pub(crate) fn construct(
         ex: &mut Execution,
         args: &mut [Arg],

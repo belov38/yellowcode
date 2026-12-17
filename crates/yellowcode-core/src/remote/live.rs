@@ -1,12 +1,12 @@
 use onec_client::{FormTarget, FormView, Session, SessionError};
 
 use super::client::{
-    ClientOptions, ClientState, Coverage, Live, StartMode, change_live, close_live,
+    ClientOptions, ClientState, Coverage, IdleOwner, Live, StartMode, change_live, close_live,
     command_link_live, command_live, compose_report_live, document_complete_live, drop_live,
-    global_search_live, html_click_live, list_choose_live, mark_list_now_live, mark_now_live,
-    notify_live, object_command_live, open_live, page_live, planner_live, post_list_live,
-    reread_live, row_live, set_list_mark_live, set_mark_live, start_choice_live, start_live,
-    write_live,
+    global_search_live, html_click_live, idle_form_live, idle_global_live, list_choose_live,
+    mark_list_now_live, mark_now_live, notify_live, object_command_live, open_live, page_live,
+    planner_live, post_list_live, reread_live, row_live, set_list_mark_live, set_mark_live,
+    start_choice_live, start_live, write_live,
 };
 use super::client::{CloseNotify, CloseResult, NotifyCall, NotifyExtra};
 pub use super::client::{CodeWindowMode, FieldChange, FormOwner, ListChosen, RowAction};
@@ -62,6 +62,8 @@ const TREE_ROOT_NOOPS: [&str; 3] = [
 ];
 const TABLE_MOVE_UP: &str = "37740564-9e86-44a0-bea9-3f485a5a3f91";
 const TABLE_MOVE_DOWN: &str = "fa51b106-eae6-44c7-8054-76cbb3100603";
+const TABLE_SORT_ASC: &str = "2bbe4e12-06d2-409b-a972-eea585125d83";
+const TABLE_SORT_DESC: &str = "58b2a785-23f6-4b0e-a324-9a1323285595";
 const TABLE_LEVEL_UP: &str = "0e9b637d-cf6e-4330-8a8f-cd44842e34bb";
 const TABLE_VIEW_TREE: &str = "05468165-f954-45a5-84f2-6641c51f9f23";
 const TABLE_VIEW_LIST: &str = "0d0249a4-2b2f-4fc0-a66f-b36f9494b3cc";
@@ -71,6 +73,14 @@ const TABLE_CLEAR_MARKS: &str = "daf40cdf-c477-48c5-9627-57d5450e1f3d";
 const TABLE_FIND: &str = "c0519548-2a9a-44de-a25e-faf01e089d4d";
 const TABLE_OUTPUT_LIST: &str = "49602716-fea6-497f-8047-726404038857";
 const DLIST_OUTPUT_LIST: &str = "825c1c15-ef8f-47ab-b002-e6b84b3e5b10";
+
+#[derive(Default)]
+pub struct IdleRun {
+    pub ran: bool,
+    pub errors: Vec<(String, String, u32)>,
+    pub events: Vec<onec_client::ClientEvent>,
+    pub touched_forms: Vec<(usize, usize)>,
+}
 
 pub struct Opened {
     pub index: usize,
@@ -192,7 +202,175 @@ impl LiveForms {
         })
     }
 
+    pub fn set_persist_idle(&mut self, on: bool) {
+        self.state.persist_idle = on;
+    }
+
+    pub fn next_idle_due(&self) -> Option<std::time::Instant> {
+        self.state
+            .idle_handlers
+            .iter()
+            .filter(|h| match &h.owner {
+                IdleOwner::Global => true,
+                IdleOwner::Form(fid) => self
+                    .forms
+                    .iter()
+                    .any(|f| f.as_ref().is_some_and(|l| l.run.instance_id() == fid)),
+            })
+            .filter_map(|h| h.due_at)
+            .min()
+    }
+
+    fn remove_form_idle(&mut self, fid: &str) {
+        if fid.is_empty() {
+            return;
+        }
+        self.state
+            .idle_handlers
+            .retain(|h| !matches!(&h.owner, IdleOwner::Form(id) if id == fid));
+    }
+
+    pub fn run_due_idle(&mut self, now: std::time::Instant) -> Result<IdleRun, String> {
+        let mut out = IdleRun::default();
+        let opts = ClientOptions {
+            answers: self.opts.answers.clone(),
+            in_form: Vec::new(),
+            selections: Vec::new(),
+            idle: self.opts.idle.clone(),
+            coverage: self.opts.coverage.clone(),
+            observe: true,
+            start: self.opts.start,
+            connection: self.opts.connection.clone(),
+            documents: false,
+        };
+        for _ in 0..64 {
+            self.state.idle_handlers.retain(|h| match &h.owner {
+                IdleOwner::Global => true,
+                IdleOwner::Form(fid) => self
+                    .forms
+                    .iter()
+                    .any(|f| f.as_ref().is_some_and(|l| l.run.instance_id() == fid)),
+            });
+            let next = self
+                .state
+                .idle_handlers
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, h)| {
+                    let due = h.due_at?;
+                    if due > now {
+                        return None;
+                    }
+                    let key = match &h.owner {
+                        IdleOwner::Global => (0usize, 0usize, h.seq),
+                        IdleOwner::Form(fid) => {
+                            let fk = self.forms.iter().position(|f| {
+                                f.as_ref().is_some_and(|l| l.run.instance_id() == fid)
+                            })?;
+                            (1usize, fk, h.seq)
+                        }
+                    };
+                    Some((pos, key))
+                })
+                .min_by_key(|(_, key)| *key);
+            let Some((pos, (kind, fk, _))) = next else {
+                break;
+            };
+            let Some((name, once)) = self.state.idle_handlers.get_mut(pos).map(|h| {
+                let name = h.name.clone();
+                let once = h.once;
+                if !once {
+                    h.due_at = now.checked_add(h.interval);
+                }
+                (name, once)
+            }) else {
+                break;
+            };
+            if once {
+                self.state.idle_handlers.remove(pos);
+            }
+            out.ran = true;
+            let outcome = if kind == 0 {
+                self.note_windows(None);
+                let mut state = std::mem::take(&mut self.state);
+                state.keep_opened = true;
+                state.host_closed_indices.clear();
+                state.host_open_forms.clear();
+                for (i, slot) in self.forms.iter_mut().enumerate() {
+                    if let Some(live) = slot.take() {
+                        state.host_open_forms.push((i, live));
+                    }
+                }
+                let session = self.take().map_err(|e| e.to_string())?;
+                let (session, outcome, events) =
+                    idle_global_live(session, &name, &opts, &mut state);
+                self.session = Some(session);
+                for (i, live) in std::mem::take(&mut state.host_open_forms) {
+                    if let Some(slot) = self.forms.get_mut(i) {
+                        *slot = Some(live);
+                    }
+                }
+                let closed_indices = std::mem::take(&mut state.host_closed_indices);
+                state.keep_opened = false;
+                self.adopt(&mut state, &opts, None);
+                self.state = state;
+                for ck in closed_indices {
+                    self.closed_by_code(ck);
+                }
+                out.events.extend(events);
+                outcome
+            } else {
+                let before_clients = self
+                    .forms
+                    .get(fk)
+                    .and_then(Option::as_ref)
+                    .map_or(0, |l| l.run.view().clients.len());
+                let mut state = std::mem::take(&mut self.state);
+                state.keep_opened = true;
+                state.closed_by_code = false;
+                let mut outcome = onec_client::ClientOutcome::Done;
+                self.with_live(fk, |s, l| {
+                    let (s, l, o) = idle_form_live(s, l, &name, &opts, &mut state);
+                    outcome = o;
+                    (s, l, Ok(()))
+                })?;
+                state.keep_opened = false;
+                let closed_by_code = std::mem::take(&mut state.closed_by_code);
+                let closed_result = std::mem::take(&mut state.closed_result);
+                self.adopt(&mut state, &opts, Some(fk));
+                self.state = state;
+                out.touched_forms.push((fk, before_clients));
+                if closed_by_code {
+                    self.closed_by_code(fk);
+                    self.notify_closed(fk, closed_result, true)?;
+                }
+                outcome
+            };
+            match outcome {
+                onec_client::ClientOutcome::Done
+                | onec_client::ClientOutcome::NeedsAnswer { .. } => {}
+                onec_client::ClientOutcome::Failed {
+                    text, module, line, ..
+                } => {
+                    out.errors.push((text, module, line));
+                }
+                onec_client::ClientOutcome::Refused { text, .. }
+                | onec_client::ClientOutcome::Unsupported { text, .. }
+                | onec_client::ClientOutcome::Unknown(text) => {
+                    return Err(text);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn note_windows(&mut self, current: Option<usize>) {
+        self.state.open_fids = self
+            .forms
+            .iter()
+            .filter_map(|f| f.as_ref().map(|l| l.run.instance_id().to_string()))
+            .filter(|id| !id.is_empty())
+            .collect();
         self.state.windows = self
             .forms
             .iter()
@@ -220,7 +398,9 @@ impl LiveForms {
         self.opts.start = StartMode::On;
         let clock = self.state.take_clock();
         let filter = self.state.take_input_filter();
+        let persist_idle = self.state.persist_idle;
         self.state = ClientState::new(StartMode::On, self.opts.connection.clone());
+        self.state.persist_idle = persist_idle;
         if let Some(c) = clock {
             self.state.set_clock(c);
         }
@@ -230,7 +410,7 @@ impl LiveForms {
         self.state.keep_opened = true;
         self.state.keep_start = true;
         let session = self.take().map_err(|e| e.to_string())?;
-        let (session, r) = start_live(session, &self.opts, &mut self.state);
+        let (session, events, r) = start_live(session, &self.opts, &mut self.state);
         self.session = Some(session);
         self.state.keep_opened = false;
         self.state.keep_start = false;
@@ -238,6 +418,7 @@ impl LiveForms {
         let mut state = std::mem::take(&mut self.state);
         self.adopt(&mut state, &opts, None);
         self.state = state;
+        self.command_events = events;
         r
     }
 
@@ -301,6 +482,10 @@ impl LiveForms {
         let (session, live) = open_live(session, target, params, &self.opts, &mut self.state);
         self.session = Some(session);
         let live = live?;
+        if !live.shown {
+            let fid = live.run.instance_id().to_string();
+            self.remove_form_idle(&fid);
+        }
         let opened = Opened {
             index: self.forms.len(),
             shown: live.shown,
@@ -428,7 +613,7 @@ impl LiveForms {
                     "{name}: the end of the edit of a row of {table} with a text its column did not take is not implemented in the replica"
                 ));
             }
-            self.row(k, &table, RowAction::EndEdit)?;
+            self.row(k, &table, RowAction::EndEdit { cancel: false })?;
         }
         Ok(())
     }
@@ -600,6 +785,8 @@ impl LiveForms {
         let Some(live) = self.forms.get_mut(k).and_then(Option::take) else {
             return;
         };
+        let fid = live.run.instance_id().to_string();
+        self.remove_form_idle(&fid);
         self.deferred.push(live.run);
         self.closed.push(k);
     }
@@ -1741,6 +1928,8 @@ impl LiveForms {
         let cmd = match uuid {
             TABLE_MOVE_UP => "MoveUp",
             TABLE_MOVE_DOWN => "MoveDown",
+            TABLE_SORT_ASC => "SortListAsc",
+            TABLE_SORT_DESC => "SortListDesc",
             TABLE_LEVEL_UP => "LevelUp",
             TABLE_VIEW_TREE => "Tree",
             TABLE_VIEW_LIST => "List",
@@ -2343,6 +2532,14 @@ impl LiveForms {
         }
         let was_new = self.is_new_object(k);
         self.with_live(k, |s, l| write_live(s, l, document, None))?;
+        if self
+            .forms
+            .get(k)
+            .and_then(Option::as_ref)
+            .is_some_and(|l| l.run.current().item.is_some())
+        {
+            self.state.searched_into.clear();
+        }
         let ok = !self.last_write_refused(k);
         if ok {
             self.after_write(k)?;
@@ -2492,6 +2689,26 @@ impl LiveForms {
     }
 
     pub fn row(&mut self, k: usize, table: &str, action: RowAction) -> Result<(), String> {
+        if let RowAction::Sort { asc } = action {
+            self.end_row_edit(k, if asc { "SortListAsc" } else { "SortListDesc" })?;
+            let still_editing = self.forms.get(k).and_then(Option::as_ref).is_some_and(|l| {
+                l.run
+                    .current()
+                    .item
+                    .and_then(|id| l.run.item(id))
+                    .is_some_and(|it| {
+                        it.tag == "table"
+                            && l.run
+                                .view()
+                                .editing
+                                .iter()
+                                .any(|(t, c, _)| *t == it.name && !c.is_empty())
+                    })
+            });
+            if still_editing {
+                return Ok(());
+            }
+        }
         let opts = ClientOptions {
             answers: self.opts.answers.clone(),
             in_form: Vec::new(),
@@ -2734,6 +2951,8 @@ impl LiveForms {
         let Some(live) = self.forms.get_mut(k).and_then(Option::take) else {
             return;
         };
+        let fid = live.run.instance_id().to_string();
+        self.remove_form_idle(&fid);
         let mut runs = std::mem::take(&mut self.deferred);
         runs.push(live.run);
         if let Some(s) = self.session.as_mut() {
